@@ -230,6 +230,16 @@ async function staticProblems(inputs: Inputs, outRoot: string): Promise<{ proble
   } catch {
     problems.push("the GGUF cannot be read");
   }
+  let draftOk: boolean | null = null;
+  if (config.draftGguf !== null) {
+    try {
+      draftOk = (await sha256File(config.draftGguf)) === config.draftGgufSha256;
+      if (!draftOk) problems.push("the draft GGUF sha256 does not match the config");
+    } catch {
+      draftOk = false;
+      problems.push("the draft GGUF cannot be read");
+    }
+  }
   try {
     accessSync(config.runtimeBin, constants.X_OK);
   } catch {
@@ -269,6 +279,7 @@ async function staticProblems(inputs: Inputs, outRoot: string): Promise<{ proble
       arms: config.arms.map((a) => a.label),
       configSha256: inputs.configSha256,
       ggufSha256Ok: ggufOk,
+      draftGgufSha256Ok: draftOk,
       gatewayOrigin: inputs.gatewayOrigin,
       gpuPci: inputs.gpuPci,
       runnerRelease,

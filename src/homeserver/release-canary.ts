@@ -26,6 +26,13 @@ export interface CanaryConfig {
   model: string;
   gguf: string;
   ggufSha256: string;
+  /**
+   * Optional separate draft model for block speculation (DFlash/DFlash2, INFER-647). Pinned by
+   * sha256 like the main GGUF and passed as `-md` only to arms that select a draft-model spec type,
+   * so control arms never load it. Both fields are present together or absent together.
+   */
+  draftGguf: string | null;
+  draftGgufSha256: string | null;
   runtimeBin: string;
   port: number;
   windowSeconds: number;
@@ -70,9 +77,13 @@ const SERVER_FLAGS = new Set([
   "-c", "-ngl", "-ub", "-b", "-np", "--jinja", "-fa", "-ctk", "-ctv", "--cache-ram", "-t", "--no-mmap",
   // Thinking control for templates that think by default (LFM3: enable_thinking=true).
   "--reasoning", "--reasoning-budget",
-  // Built-in MTP drafting from the same GGUF (NemoChonk, llama.cpp #35052). No draft model path.
-  "--spec-type", "--spec-draft-n-max",
+  // Speculation: built-in MTP from the same GGUF (NemoChonk, llama.cpp #35052), or a DFlash/DFlash2
+  // draft model whose path comes only from the config's pinned draftGguf (INFER-647), never argv.
+  "--spec-type", "--spec-draft-n-max", "-ngld",
 ]);
+
+/** Spec types that need the config's pinned draft model; the runner adds `-md` for them. */
+export const DRAFT_MODEL_SPEC_TYPES: ReadonlySet<string> = new Set(["draft-dflash", "draft-dflash2"]);
 const SUITE_FLAGS = new Set([
   "--only", "--long-k", "--long-tolerance", "--thinking-control", "--suite-deadline", "--speed-prompts",
   "--speed-reps", "--max-tokens", "--timeout", "--request-deadline",
@@ -83,20 +94,33 @@ function fail(message: string): never {
 }
 
 /** Every token that starts with "-" must be an allowed flag; values may not start with "-". */
-function stringArray(value: unknown, what: string, allowed: Set<string>): string[] {
+function stringArray(value: unknown, what: string, allowed: Set<string>, hasDraftModel = false): string[] {
   if (!Array.isArray(value) || value.length > 40) fail(`${what} must be an array of at most 40 strings`);
   const out = value.map((a) => {
     if (typeof a !== "string" || !ARG.test(a)) fail(`${what} has an unsafe argument`);
     if (a.startsWith("-") && !allowed.has(a)) fail(`${what} may not set ${a}`);
     return a;
   });
-  // Value-restricted flags: built-in MTP is the only speculative type (no n-gram or draft model),
-  // and the draft length is a small integer.
+  // Value-restricted flags: built-in MTP, or DFlash/DFlash2 only when the config pins a draft
+  // model (never n-gram or a draft path in argv); the draft length is a small integer and the
+  // draft's GPU layer count a plain integer.
   out.forEach((a, i) => {
-    if (a === "--spec-type" && out[i + 1] !== "draft-mtp") fail(`${what} --spec-type must be draft-mtp`);
-    if (a === "--spec-draft-n-max" && !/^(?:[1-9]|1[0-6])$/.test(out[i + 1] ?? "")) fail(`${what} --spec-draft-n-max must be 1–16`);
+    const next = out[i + 1] ?? "";
+    if (a === "--spec-type" && next !== "draft-mtp" && !(hasDraftModel && DRAFT_MODEL_SPEC_TYPES.has(next))) {
+      fail(`${what} --spec-type must be draft-mtp${hasDraftModel ? ", draft-dflash or draft-dflash2" : " (DFlash needs draftGguf)"}`);
+    }
+    if (a === "--spec-draft-n-max" && !/^(?:[1-9]|1[0-6])$/.test(next)) fail(`${what} --spec-draft-n-max must be 1–16`);
+    if (a === "-ngld" && !/^(?:0|[1-9][0-9]{0,2})$/.test(next)) fail(`${what} -ngld must be 0–999`);
   });
+  if (out.filter((a) => a === "--spec-type").length > 1) fail(`${what} may set --spec-type once`);
+  if (out.includes("-ngld") && !usesDraftModel(out)) fail(`${what} -ngld needs a draft-model --spec-type`);
   return out;
+}
+
+/** True when these server args select a spec type that needs the separate draft model. */
+export function usesDraftModel(serverArgs: readonly string[]): boolean {
+  const i = serverArgs.indexOf("--spec-type");
+  return i >= 0 && DRAFT_MODEL_SPEC_TYPES.has(serverArgs[i + 1] ?? "");
 }
 
 /** Parse and validate the reviewed canary config. Every field is required and checked. */
@@ -108,7 +132,7 @@ export function parseCanaryConfig(text: string): CanaryConfig {
     fail("not valid JSON");
   }
   if (typeof raw !== "object" || raw === null || Array.isArray(raw)) fail("must be an object");
-  const known = new Set(["ticket", "model", "gguf", "ggufSha256", "runtimeBin", "port", "windowSeconds", "minStartUsableGiB", "arms"]);
+  const known = new Set(["ticket", "model", "gguf", "ggufSha256", "draftGguf", "draftGgufSha256", "runtimeBin", "port", "windowSeconds", "minStartUsableGiB", "arms"]);
   for (const key of Object.keys(raw)) if (!known.has(key)) fail(`unknown field ${key}`);
   const { ticket, model, gguf, ggufSha256, runtimeBin, port, windowSeconds, arms } = raw;
   // Default only when the field is absent: an explicit null is invalid, never a lower floor.
@@ -122,6 +146,15 @@ export function parseCanaryConfig(text: string): CanaryConfig {
     if (typeof p !== "string" || !ABS_PATH.test(p) || p.split("/").includes("..")) fail(`${name} must be an absolute path under /home/magnus`);
   }
   if (typeof ggufSha256 !== "string" || !/^[0-9a-f]{64}$/.test(ggufSha256)) fail("ggufSha256 must be 64 lowercase hex");
+  const hasDraftPath = Object.hasOwn(raw, "draftGguf");
+  if (hasDraftPath !== Object.hasOwn(raw, "draftGgufSha256")) fail("draftGguf and draftGgufSha256 must be set together");
+  const draftGguf = hasDraftPath ? raw["draftGguf"] : null;
+  const draftGgufSha256 = hasDraftPath ? raw["draftGgufSha256"] : null;
+  if (hasDraftPath) {
+    if (typeof draftGguf !== "string" || !ABS_PATH.test(draftGguf) || draftGguf.split("/").includes("..")) fail("draftGguf must be an absolute path under /home/magnus");
+    if (draftGguf === gguf) fail("draftGguf must differ from gguf");
+    if (typeof draftGgufSha256 !== "string" || !/^[0-9a-f]{64}$/.test(draftGgufSha256)) fail("draftGgufSha256 must be 64 lowercase hex");
+  }
   if (typeof port !== "number" || !Number.isInteger(port) || port < CANARY_LIMITS.minPort || port > CANARY_LIMITS.maxPort) {
     fail(`port must be ${CANARY_LIMITS.minPort}–${CANARY_LIMITS.maxPort}`);
   }
@@ -146,16 +179,21 @@ export function parseCanaryConfig(text: string): CanaryConfig {
       label: arm["label"],
       required: arm["required"],
       minChildSecondsLeft: left,
-      serverArgs: stringArray(arm["serverArgs"], `arm ${i} serverArgs`, SERVER_FLAGS),
+      serverArgs: stringArray(arm["serverArgs"], `arm ${i} serverArgs`, SERVER_FLAGS, hasDraftPath),
       suiteArgs: stringArray(arm["suiteArgs"], `arm ${i} suiteArgs`, SUITE_FLAGS),
       toolcallTrials: trials,
     };
   });
   if (!parsed.some((a) => a.required)) fail("at least one arm must be required");
+  if (hasDraftPath && !parsed.some((a) => usesDraftModel(a.serverArgs))) fail("draftGguf is set but no arm uses a draft-model --spec-type");
   if (parsed.some((a, i) => a.required && parsed.slice(0, i).some((b) => !b.required))) {
     fail("required arms must come before optional ones");
   }
-  return { ticket, model, gguf: gguf as string, ggufSha256, runtimeBin: runtimeBin as string, port, windowSeconds, minStartUsableGiB, arms: parsed };
+  return {
+    ticket, model, gguf: gguf as string, ggufSha256,
+    draftGguf: draftGguf as string | null, draftGgufSha256: draftGgufSha256 as string | null,
+    runtimeBin: runtimeBin as string, port, windowSeconds, minStartUsableGiB, arms: parsed,
+  };
 }
 
 /** Why the first server may not start, or null: usable memory below the config's start floor. */
@@ -208,11 +246,16 @@ export function canaryOrigin(config: CanaryConfig): string {
   return `http://127.0.0.1:${config.port}`;
 }
 
-/** argv of the transient llama-server: loopback only, the model's own alias, no API surface extras. */
+/**
+ * argv of the transient llama-server: loopback only, the model's own alias, no API surface extras.
+ * The pinned draft model is added only for an arm that selects a draft-model spec type.
+ */
 export function serverArgv(config: CanaryConfig, arm: CanaryArm): string[] {
+  const draft = config.draftGguf !== null && usesDraftModel(arm.serverArgs) ? ["-md", config.draftGguf] : [];
   return [
     config.runtimeBin,
     "-m", config.gguf,
+    ...draft,
     "--alias", config.model,
     "--host", "127.0.0.1",
     "--port", String(config.port),

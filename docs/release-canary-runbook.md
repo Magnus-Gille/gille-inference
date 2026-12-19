@@ -92,6 +92,10 @@ official MXFP4 checkpoint, runtime llama.cpp `87a9305`, start floor 72 GiB, opti
 `nomtp` and `mtp2` that differ only by `--spec-type draft-mtp --spec-draft-n-max 2`). The INFER-583 LFM3 config is kept as a test fixture in
 `tests/fixtures/canary-lfm3.json`.
 
+Staged next config: `deploy/canary/infer-647-glimmer15.json` (INFER-647, Meta's QAD INT4 Q4_K of
+Muse Glimmer 1.5 plus its DFlash-2 drafter). It becomes `current.json` in a separate PR only after
+the INFER-637 canary has run, because the procedure reads one config at a time.
+
 ## Adding the next model
 
 Change `deploy/canary/current.json` in a PR: model id, GGUF path and sha256, runtime binary, port
@@ -99,6 +103,13 @@ Change `deploy/canary/current.json` in a PR: model id, GGUF path and sha256, run
 (`--host`, `--port`, `--alias`, `-m`, API keys, …) by allowing only a fixed list of server and
 suite flags (so an argparse abbreviation such as `--base` cannot slip through), shell
 metacharacters, paths outside `/home/magnus` and windows shorter than 40 minutes.
+
+Speculation: `--spec-type draft-mtp` uses the GGUF's built-in MTP head. A separate block drafter
+(DFlash/DFlash2) is allowed only through the pinned `draftGguf` + `draftGgufSha256` pair; the
+runner verifies its sha256 in preflight and adds `-md <draftGguf>` only to arms whose
+`--spec-type` is `draft-dflash` or `draft-dflash2` (with optional `-ngld 0–999`), so control arms
+never load it. A draft path in argv, n-gram speculation and a pinned draft that no arm uses are
+refused.
 
 ## Host guard (INFER-595)
 

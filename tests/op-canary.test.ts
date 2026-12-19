@@ -190,6 +190,20 @@ describe("op canary", () => {
     expect(host.out.join("\n")).toContain("modell eller port skiljer sig från configen");
   });
 
+  it("refuses a dry run whose pinned draft model hash is not confirmed", async () => {
+    const host = new CanaryM5();
+    const withDraft = JSON.parse(CONFIG) as Record<string, unknown> & { arms: Array<Record<string, unknown>> };
+    withDraft["draftGguf"] = "/home/magnus/models/d.gguf";
+    withDraft["draftGgufSha256"] = "a".repeat(64);
+    withDraft.arms[0]!["serverArgs"] = ["-c", "8192", "--spec-type", "draft-dflash", "--spec-draft-n-max", "15"];
+    host.files.set(`${REPO}/deploy/canary/current.json`, { text: JSON.stringify(withDraft), mode: 0o644 });
+    host.dryRun = { draftGgufSha256Ok: null };
+    expect(await act(host, "run")).toBe(1);
+    expect(errorCode(host)).toBe("DRY_RUN_FAILED");
+    expect(host.out.join("\n")).toContain("draft-GGUF-hashen stämmer inte");
+    expect(host.activeUnits()).toEqual([]);
+  });
+
   it("keeps the key and reports when the end state is not verified, and abort cleans up", async () => {
     const host = new CanaryM5();
     finishOnWait(host, { clean: false });

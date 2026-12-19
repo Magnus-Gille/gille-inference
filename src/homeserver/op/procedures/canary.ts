@@ -286,6 +286,7 @@ export function createCanaryProcedure(paths: CanaryPaths = DEFAULT_CANARY_PATHS)
       if (origin === null || r["gatewayOrigin"] !== origin) problems.push(`gatewayOrigin ${v(r["gatewayOrigin"])} matchar inte lyssnaren`);
       if (config === null || r["model"] !== config.model || r["port"] !== config.port) problems.push("modell eller port skiljer sig från configen");
       if (r["ggufSha256Ok"] !== true) problems.push("GGUF-hashen stämmer inte");
+      if (config !== null && config.draftGguf !== null && r["draftGgufSha256Ok"] !== true) problems.push("draft-GGUF-hashen stämmer inte");
       for (const unit of PROTECTED_UNITS) {
         if (!protectedUnits.some((u) => u.unit === unit && u.activeState === "active")) problems.push(`${unit} inte aktiv`);
       }

@@ -144,6 +144,62 @@ describe("canary config", () => {
     expect(startFloorViolation(base, 8 * 1024 ** 3)).toBeNull();
   });
 
+  it("accepts the staged INFER-647 Glimmer 1.5 INT4 + DFlash-2 config", () => {
+    const c = parseCanaryConfig(readFileSync(new URL("../deploy/canary/infer-647-glimmer15.json", import.meta.url), "utf8"));
+    expect(c.ticket).toBe("INFER-647");
+    expect(c.ggufSha256).toBe("ded20b3bb3e98b9872a53e6e4c59b4b2e4c77d793c9559ac5c534d415addeb91");
+    expect(c.draftGgufSha256).toBe("f60ab6dee1087d830cea161e8b9aa0190fe4e1dd857a78caa892aa2664f461d2");
+    expect(c.arms.map((a) => [a.label, a.required])).toEqual([["int4", true], ["dflash15", true], ["dflash8", false], ["dflash4", false]]);
+    // The control arm never loads the drafter; every DFlash arm gets it once, right after -m.
+    expect(serverArgv(c, c.arms[0]!)).not.toContain("-md");
+    for (const arm of c.arms.slice(1)) {
+      const argv = serverArgv(c, arm);
+      expect(argv.slice(1, 5)).toEqual(["-m", c.gguf, "-md", c.draftGguf]);
+      expect(argv.filter((a) => a === "-md")).toHaveLength(1);
+    }
+  });
+
+  describe("separate draft model (DFlash)", () => {
+    const DRAFT = "/home/magnus/models/d.gguf";
+    const SHA = "a".repeat(64);
+    const withDraft = (c: Record<string, unknown>, serverArgs: string[]): void => {
+      c["draftGguf"] = DRAFT;
+      c["draftGgufSha256"] = SHA;
+      arms(c)[0]!["serverArgs"] = serverArgs;
+    };
+
+    it("accepts DFlash and DFlash2 with a pinned draft and adds -md only to those arms", () => {
+      for (const type of ["draft-dflash", "draft-dflash2"]) {
+        const c = parseCanaryConfig(mutate((x) => withDraft(x, ["-c", "8192", "--spec-type", type, "--spec-draft-n-max", "15", "-ngld", "999"])));
+        expect(c.draftGguf).toBe(DRAFT);
+        expect(serverArgv(c, c.arms[0]!).slice(1, 5)).toEqual(["-m", c.gguf, "-md", DRAFT]);
+      }
+      const plain = parseCanaryConfig(TEXT);
+      expect(plain.draftGguf).toBeNull();
+      expect(serverArgv(plain, plain.arms[0]!)).not.toContain("-md");
+    });
+
+    it.each([
+      ["DFlash without a pinned draft", (c: Record<string, unknown>) => { arms(c)[0]!["serverArgs"] = ["--spec-type", "draft-dflash"]; }],
+      ["a draft path without its sha256", (c: Record<string, unknown>) => { c["draftGguf"] = DRAFT; }],
+      ["a draft sha256 without its path", (c: Record<string, unknown>) => { c["draftGgufSha256"] = SHA; }],
+      ["a draft outside /home/magnus", (c: Record<string, unknown>) => { withDraft(c, ["--spec-type", "draft-dflash"]); c["draftGguf"] = "/tmp/d.gguf"; }],
+      ["a draft path with ..", (c: Record<string, unknown>) => { withDraft(c, ["--spec-type", "draft-dflash"]); c["draftGguf"] = "/home/magnus/../root/d.gguf"; }],
+      ["a draft equal to the main GGUF", (c: Record<string, unknown>) => { withDraft(c, ["--spec-type", "draft-dflash"]); c["draftGguf"] = c["gguf"]; }],
+      ["a bad draft sha256", (c: Record<string, unknown>) => { withDraft(c, ["--spec-type", "draft-dflash"]); c["draftGgufSha256"] = "abc"; }],
+      ["a null draft", (c: Record<string, unknown>) => { withDraft(c, ["--spec-type", "draft-dflash"]); c["draftGguf"] = null; }],
+      ["a pinned draft no arm uses", (c: Record<string, unknown>) => { withDraft(c, ["-c", "8192"]); }],
+      ["a draft path in argv", (c: Record<string, unknown>) => { withDraft(c, ["--spec-type", "draft-dflash", "-md", DRAFT]); }],
+      ["n-gram speculation even with a draft", (c: Record<string, unknown>) => { withDraft(c, ["--spec-type", "ngram-mod"]); }],
+      ["two spec types", (c: Record<string, unknown>) => { withDraft(c, ["--spec-type", "draft-dflash", "--spec-type", "draft-mtp"]); }],
+      ["-ngld without DFlash", (c: Record<string, unknown>) => { withDraft(c, ["-ngld", "999"]); arms(c).push({ ...arms(c)[0]!, label: "d", required: false, serverArgs: ["--spec-type", "draft-dflash"] }); }],
+      ["a non-numeric -ngld", (c: Record<string, unknown>) => { withDraft(c, ["--spec-type", "draft-dflash", "-ngld", "all"]); }],
+      ["an -ngld over 999", (c: Record<string, unknown>) => { withDraft(c, ["--spec-type", "draft-dflash", "-ngld", "1000"]); }],
+    ])("refuses %s", (_name, fn) => {
+      expect(() => parseCanaryConfig(mutate(fn))).toThrow(/canary config/);
+    });
+  });
+
   it("accepts the thinking controls", () => {
     for (const extra of [["--reasoning", "off"], ["--reasoning-budget", "0"], ["--reasoning", "off", "--reasoning-budget", "0"]]) {
       expect(() => parseCanaryConfig(mutate((c) => { arms(c)[0]!["serverArgs"] = ["-c", "8192", ...extra]; }))).not.toThrow();
