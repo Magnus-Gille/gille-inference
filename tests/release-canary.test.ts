@@ -14,7 +14,11 @@ import {
   parseCanaryConfig,
   readSuiteResults,
   renderCanarySummary,
+  fenceTooShortProblem,
+  lateStartProblem,
   residencyProblems,
+  unitLatestEndMs,
+  startFloorViolation,
   serverArgv,
   suiteArgv,
   toolcallRunArgv,
@@ -25,7 +29,7 @@ import {
 import type { HostSample, ProtectedUnitState } from "../src/homeserver/gate-b-calibration.js";
 import { boundFetch, portClosed, runArm, SELF_REVOKE_ALIAS, windowTtlSeconds } from "../scripts/release-canary.js";
 
-const TEXT = readFileSync(new URL("../deploy/canary/current.json", import.meta.url), "utf8");
+const TEXT = readFileSync(new URL("./fixtures/canary-lfm3.json", import.meta.url), "utf8");
 
 function mutate(fn: (c: Record<string, unknown>) => void): string {
   const c = JSON.parse(TEXT) as Record<string, unknown>;
@@ -72,8 +76,72 @@ describe("canary config", () => {
     ["a flag=value form", (c: Record<string, unknown>) => { arms(c)[0]!["serverArgs"] = ["--reasoning-budget=0"]; }],
     ["a negative value", (c: Record<string, unknown>) => { arms(c)[0]!["serverArgs"] = ["--reasoning-budget", "-1"]; }],
     ["a bad sha256", (c: Record<string, unknown>) => { c["ggufSha256"] = "abc"; }],
+    ["a draft model path (only built-in MTP is allowed)", (c: Record<string, unknown>) => { arms(c)[0]!["serverArgs"] = ["--spec-draft-model", "/home/magnus/x.gguf"]; }],
+    ["a draft model download", (c: Record<string, unknown>) => { arms(c)[0]!["serverArgs"] = ["--spec-draft-hf", "x/y"]; }],
+    ["a start floor below the running floor", (c: Record<string, unknown>) => { c["minStartUsableGiB"] = 4; }],
+    ["a start floor above the host", (c: Record<string, unknown>) => { c["minStartUsableGiB"] = 200; }],
+    ["an explicit null start floor", (c: Record<string, unknown>) => { c["minStartUsableGiB"] = null; }],
+    ["a speculative type other than built-in MTP", (c: Record<string, unknown>) => { arms(c)[0]!["serverArgs"] = ["--spec-type", "ngram-mod"]; }],
+    ["a non-numeric draft length", (c: Record<string, unknown>) => { arms(c)[0]!["serverArgs"] = ["--spec-draft-n-max", "--jinja"]; }],
+    ["a draft length over 16", (c: Record<string, unknown>) => { arms(c)[0]!["serverArgs"] = ["--spec-draft-n-max", "64"]; }],
+    ["--spec-type without a value", (c: Record<string, unknown>) => { arms(c)[0]!["serverArgs"] = ["--spec-type"]; }],
+    ["a fractional start floor", (c: Record<string, unknown>) => { c["minStartUsableGiB"] = 60.5; }],
   ])("refuses %s", (_name, fn) => {
     expect(() => parseCanaryConfig(mutate(fn))).toThrow(/canary config/);
+  });
+
+  it("accepts the reviewed live config (INFER-637 NemoChonk Nano)", () => {
+    const c = parseCanaryConfig(readFileSync(new URL("../deploy/canary/current.json", import.meta.url), "utf8"));
+    expect(c.ticket).toBe("INFER-637");
+    expect(c.ggufSha256).toBe("53b0abb97ec5ca6525bcfe12ff88abf8aa6dee3ea8633bfe5a3e615c3260a514");
+    expect(c.runtimeBin).toBe("/home/magnus/llama.cpp/releases/87a9305f08205364d0b1c3fcee77ef72f6477501/bin/llama-server");
+    expect(c.minStartUsableGiB).toBe(72);
+    expect(c.arms.map((a) => [a.label, a.required])).toEqual([["bf16-mxfp4", true], ["nomtp", false], ["mtp2", false]]);
+    // The MTP arm differs from its control only by the speculative flags.
+    const [control, mtp] = [c.arms[1]!, c.arms[2]!];
+    expect(mtp.serverArgs).toEqual([...control.serverArgs, "--spec-type", "draft-mtp", "--spec-draft-n-max", "2"]);
+    expect(mtp.suiteArgs).toEqual(control.suiteArgs);
+  });
+
+  it("refuses a unit that starts more than 60 s after the planned start", () => {
+    const end = Date.parse("2026-12-21T01:30:00Z");
+    expect(lateStartProblem(end - 5400_000 + 30_000, end, 5400)).toBeNull();
+    expect(lateStartProblem(end - 5400_000 + 61_000, end, 5400)).toMatch(/61 s after the planned start/);
+  });
+
+  it("starts no server unless the granted fence outlives the unit's latest end", () => {
+    const end = Date.parse("2026-12-21T01:30:00Z");
+    for (const win of [2400, 5400]) {
+      // The runner requests a fence ending 180 s before the window end: that must suffice.
+      expect(fenceTooShortProblem(end - 180_000, end, win)).toBeNull();
+      expect(unitLatestEndMs(end, win) + 60_000).toBeLessThanOrEqual(end - 180_000);
+      // A gateway that grants less is refused.
+      expect(fenceTooShortProblem(end - 600_000, end, win)).toMatch(/granted fence ends/);
+    }
+    expect(fenceTooShortProblem(Number.NaN, end, 5400)).toMatch(/unreadable/);
+    // Realistic grants: the runner asks for a whole-second TTL at any millisecond of the unit's
+    // allowed start delay, and the gateway opens the fence some time after the request.
+    for (const win of [2400, 5400]) {
+      const plannedStart = end - win * 1000;
+      for (const startDelayMs of [0, 123, 999, 30_500, 60_000]) {
+        for (const openLatencyMs of [0, 250, 2_000]) {
+          const requestAt = plannedStart + startDelayMs;
+          const ttl = windowTtlSeconds(requestAt, end, win);
+          const expiresAt = requestAt + openLatencyMs + ttl * 1000;
+          expect(fenceTooShortProblem(expiresAt, end, win)).toBeNull();
+        }
+      }
+    }
+  });
+
+  it("defaults the start floor to the running floor and enforces a configured one", () => {
+    const base = parseCanaryConfig(TEXT);
+    expect(base.minStartUsableGiB).toBe(CANARY_LIMITS.minStartUsableGiB);
+    const big = parseCanaryConfig(mutate((c) => { c["minStartUsableGiB"] = 72; }));
+    expect(big.minStartUsableGiB).toBe(72);
+    expect(startFloorViolation(big, 80 * 1024 ** 3)).toBeNull();
+    expect(startFloorViolation(big, 71.5 * 1024 ** 3)).toBe("usable memory 71.5 GiB is below the start floor of 72 GiB");
+    expect(startFloorViolation(base, 8 * 1024 ** 3)).toBeNull();
   });
 
   it("accepts the thinking controls", () => {

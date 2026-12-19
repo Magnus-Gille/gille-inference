@@ -29,6 +29,12 @@ export interface CanaryConfig {
   runtimeBin: string;
   port: number;
   windowSeconds: number;
+  /**
+   * Usable host memory the canary needs before every server launch (GiB), also checked by
+   * `op canary` before sudo. Below it a required arm stops the run and an optional arm is skipped,
+   * so a large model never squeezes resident production models. Defaults to the 8 GiB floor.
+   */
+  minStartUsableGiB: number;
   arms: CanaryArm[];
 }
 
@@ -44,6 +50,9 @@ export const CANARY_LIMITS = {
   /** Port range reserved for transient canary servers (5920 was qwen4, 5921 LFM3). */
   minPort: 5920,
   maxPort: 5929,
+  /** Bounds for minStartUsableGiB: never below the running floor, never above the host. */
+  minStartUsableGiB: 8,
+  maxStartUsableGiB: 120,
 } as const;
 
 /** A plain token for argv: no shell is ever used, but odd bytes are still refused. */
@@ -61,6 +70,8 @@ const SERVER_FLAGS = new Set([
   "-c", "-ngl", "-ub", "-b", "-np", "--jinja", "-fa", "-ctk", "-ctv", "--cache-ram", "-t", "--no-mmap",
   // Thinking control for templates that think by default (LFM3: enable_thinking=true).
   "--reasoning", "--reasoning-budget",
+  // Built-in MTP drafting from the same GGUF (NemoChonk, llama.cpp #35052). No draft model path.
+  "--spec-type", "--spec-draft-n-max",
 ]);
 const SUITE_FLAGS = new Set([
   "--only", "--long-k", "--long-tolerance", "--thinking-control", "--suite-deadline", "--speed-prompts",
@@ -74,11 +85,18 @@ function fail(message: string): never {
 /** Every token that starts with "-" must be an allowed flag; values may not start with "-". */
 function stringArray(value: unknown, what: string, allowed: Set<string>): string[] {
   if (!Array.isArray(value) || value.length > 40) fail(`${what} must be an array of at most 40 strings`);
-  return value.map((a) => {
+  const out = value.map((a) => {
     if (typeof a !== "string" || !ARG.test(a)) fail(`${what} has an unsafe argument`);
     if (a.startsWith("-") && !allowed.has(a)) fail(`${what} may not set ${a}`);
     return a;
   });
+  // Value-restricted flags: built-in MTP is the only speculative type (no n-gram or draft model),
+  // and the draft length is a small integer.
+  out.forEach((a, i) => {
+    if (a === "--spec-type" && out[i + 1] !== "draft-mtp") fail(`${what} --spec-type must be draft-mtp`);
+    if (a === "--spec-draft-n-max" && !/^(?:[1-9]|1[0-6])$/.test(out[i + 1] ?? "")) fail(`${what} --spec-draft-n-max must be 1–16`);
+  });
+  return out;
 }
 
 /** Parse and validate the reviewed canary config. Every field is required and checked. */
@@ -90,9 +108,14 @@ export function parseCanaryConfig(text: string): CanaryConfig {
     fail("not valid JSON");
   }
   if (typeof raw !== "object" || raw === null || Array.isArray(raw)) fail("must be an object");
-  const known = new Set(["ticket", "model", "gguf", "ggufSha256", "runtimeBin", "port", "windowSeconds", "arms"]);
+  const known = new Set(["ticket", "model", "gguf", "ggufSha256", "runtimeBin", "port", "windowSeconds", "minStartUsableGiB", "arms"]);
   for (const key of Object.keys(raw)) if (!known.has(key)) fail(`unknown field ${key}`);
   const { ticket, model, gguf, ggufSha256, runtimeBin, port, windowSeconds, arms } = raw;
+  // Default only when the field is absent: an explicit null is invalid, never a lower floor.
+  const minStartUsableGiB = Object.hasOwn(raw, "minStartUsableGiB") ? raw["minStartUsableGiB"] : CANARY_LIMITS.minStartUsableGiB;
+  if (typeof minStartUsableGiB !== "number" || !Number.isInteger(minStartUsableGiB) || minStartUsableGiB < CANARY_LIMITS.minStartUsableGiB || minStartUsableGiB > CANARY_LIMITS.maxStartUsableGiB) {
+    fail(`minStartUsableGiB must be an integer ${CANARY_LIMITS.minStartUsableGiB}–${CANARY_LIMITS.maxStartUsableGiB}`);
+  }
   if (typeof ticket !== "string" || !/^INFER-\d{1,5}$/.test(ticket)) fail("ticket must be INFER-<n>");
   if (typeof model !== "string" || !MODEL.test(model)) fail("model must be a lowercase model id");
   for (const [name, p] of [["gguf", gguf], ["runtimeBin", runtimeBin]] as const) {
@@ -132,7 +155,53 @@ export function parseCanaryConfig(text: string): CanaryConfig {
   if (parsed.some((a, i) => a.required && parsed.slice(0, i).some((b) => !b.required))) {
     fail("required arms must come before optional ones");
   }
-  return { ticket, model, gguf: gguf as string, ggufSha256, runtimeBin: runtimeBin as string, port, windowSeconds, arms: parsed };
+  return { ticket, model, gguf: gguf as string, ggufSha256, runtimeBin: runtimeBin as string, port, windowSeconds, minStartUsableGiB, arms: parsed };
+}
+
+/** Why the first server may not start, or null: usable memory below the config's start floor. */
+export function startFloorViolation(config: Pick<CanaryConfig, "minStartUsableGiB">, usableBytes: number): string | null {
+  const floor = config.minStartUsableGiB * 1024 ** 3;
+  if (usableBytes >= floor) return null;
+  return `usable memory ${(usableBytes / 1024 ** 3).toFixed(1)} GiB is below the start floor of ${config.minStartUsableGiB} GiB`;
+}
+
+/** The unit may start at most this long after the planned start (its RuntimeMaxSec assumes it). */
+export const MAX_START_DELAY_MS = 60_000;
+
+/** systemd stop grace for the canary unit (KillMode=mixed, then SIGKILL). */
+export const CANARY_STOP_TIMEOUT_SECONDS = 5 * 60;
+/**
+ * The unit, including its stop grace, must be gone before the gateway fence ends. The runner asks
+ * for a fence ending at most 180 s before the approved window end (60 s drain + 120 s end margin);
+ * 60 s cover the allowed late start, another 60 s are slack for GPU teardown after SIGKILL, and
+ * 10 s absorb the runner's whole-second TTL and the open request's own latency.
+ */
+export const CANARY_UNIT_FENCE_MARGIN_SECONDS = 180 + 60 + 60 + 10;
+/** Slack the granted fence must leave after the unit's worst-case end. */
+const FENCE_SLACK_MS = 60_000;
+
+export function unitRuntimeMaxSeconds(windowSeconds: number): number {
+  return windowSeconds - CANARY_STOP_TIMEOUT_SECONDS - CANARY_UNIT_FENCE_MARGIN_SECONDS;
+}
+
+/** Latest moment the unit can still exist: latest allowed start + RuntimeMaxSec + stop grace. */
+export function unitLatestEndMs(windowEndMs: number, windowSeconds: number): number {
+  const latestStart = windowEndMs - windowSeconds * 1000 + MAX_START_DELAY_MS;
+  return latestStart + (unitRuntimeMaxSeconds(windowSeconds) + CANARY_STOP_TIMEOUT_SECONDS) * 1000;
+}
+
+/** Why no server may start under this granted fence, or null (fence covers the unit plus slack). */
+export function fenceTooShortProblem(fenceExpiresAtMs: number, windowEndMs: number, windowSeconds: number): string | null {
+  const needed = unitLatestEndMs(windowEndMs, windowSeconds) + FENCE_SLACK_MS;
+  if (Number.isFinite(fenceExpiresAtMs) && fenceExpiresAtMs >= needed) return null;
+  return `the granted fence ends ${Number.isFinite(fenceExpiresAtMs) ? new Date(fenceExpiresAtMs).toISOString() : "at an unreadable time"}, before the unit's latest end plus slack (${new Date(needed).toISOString()})`;
+}
+
+/** Why the runner may not start this late, or null. windowEnd = planned start + windowSeconds. */
+export function lateStartProblem(nowMs: number, windowEndMs: number, windowSeconds: number): string | null {
+  const delay = nowMs - (windowEndMs - windowSeconds * 1000);
+  if (delay <= MAX_START_DELAY_MS) return null;
+  return `the unit started ${Math.round(delay / 1000)} s after the planned start (at most ${MAX_START_DELAY_MS / 1000} s); its lifetime would outlast the fence`;
 }
 
 export function canaryOrigin(config: CanaryConfig): string {

@@ -53,6 +53,31 @@ It never loads or unloads a model in llama-swap, and never changes the roster, t
 configuration, firewall or any key other than its own. Promotion is a separate step with its own
 owner confirmation (INFER-563).
 
+## GPU access after the host guard (INFER-595, INFER-637)
+
+The INFER-595 host guard removed human accounts from `render`/`video` and narrowed `/dev/kfd` and
+`/dev/dri/renderD*` to group `render`. The canary unit runs as the owner in the system slice, so it
+sets `SupplementaryGroups=render video` itself; the plan shows this in the start step. The dry-run
+unit does not get the groups: it starts no server.
+
+**Prerequisite for this launcher (owner decision 2026-12-19, INFER-637):** this procedure may run
+after the host guard without INFER-599, because the one unit that holds the GPU groups is also the
+unit that opens the verified exclusive window, is gone before the gateway fence ends
+(`RuntimeMaxSec` = window − 300 s stop grace − 310 s; the runner refuses to start more than 60 s
+late, starts no server unless the fence the gateway granted covers the unit's latest end plus 60 s,
+and re-checks the window before every server launch),
+starts servers only inside it on loopback, and releases it only after every server is proven
+stopped; if the runner dies, the gateway keeps the fence until its TTL. Every **other** GPU
+envelope launcher (for example `systemd-run --user` children) stays blocked until INFER-599.
+
+## Start floor
+
+`minStartUsableGiB` (optional, integer 8–120, default 8; an explicit `null` is refused) is checked
+read-only by `op canary` before sudo or a key, in the runner's preflight, and again before **every**
+server launch. Below it a required arm stops the run (NO-GO) and an optional arm is skipped; a
+failed memory read stops the run but still goes through the final host and residency checks. The
+8 GiB floor during the arms is unchanged.
+
 ## Verdict
 
 `GO` only when every required arm ran, its server became healthy and stopped cleanly, the suite
@@ -60,16 +85,22 @@ exited 0, the tool-call gate (if configured) is `QUALIFIED`, no stop rule fired,
 released and llama-swap residency is unchanged. Only the summary table goes to the ticket; raw
 answers stay on the box.
 
+## Current config
+
+`deploy/canary/current.json` is INFER-637 (NemoChonk Nano 95B-A7B, own GGUF converted from the
+official MXFP4 checkpoint, runtime llama.cpp `87a9305`, start floor 72 GiB, optional speed arms
+`nomtp` and `mtp2` that differ only by `--spec-type draft-mtp --spec-draft-n-max 2`). The INFER-583 LFM3 config is kept as a test fixture in
+`tests/fixtures/canary-lfm3.json`.
+
 ## Adding the next model
 
 Change `deploy/canary/current.json` in a PR: model id, GGUF path and sha256, runtime binary, port
-(5920–5929), window (≤ 5400 s) and arms. The parser refuses flags the runner sets itself
+(5920–5929), window (≤ 5400 s), optional start floor (`minStartUsableGiB`) and arms. The parser refuses flags the runner sets itself
 (`--host`, `--port`, `--alias`, `-m`, API keys, …) by allowing only a fixed list of server and
 suite flags (so an argparse abbreviation such as `--base` cannot slip through), shell
 metacharacters, paths outside `/home/magnus` and windows shorter than 40 minutes.
 
 ## Host guard (INFER-595)
 
-The unit runs as `magnus` in the system slice and needs the GPU render node. Once the host guard
-removes human accounts from `render`/`video`, this procedure needs the window-bound GPU launcher
-from INFER-599 before it can run again.
+See "GPU access after the host guard" above: this procedure grants itself the GPU groups inside its
+window-holding unit (owner decision 2026-12-19). Other launchers remain blocked until INFER-599.
