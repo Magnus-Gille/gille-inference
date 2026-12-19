@@ -867,15 +867,16 @@ function backfillOwnerRequests(db: Database.Database): {
   // #487: metadata-only rows carry no task text to fingerprint.
   // INFER-646: page only integer ids, then load one messages_json at a time. A single unbounded
   // .all() (and even a row-count batch) can hold arbitrarily many large payloads on the V8 heap.
+  const eligible = `route IN ('chat', 'mcp') ${ownerLogContentRowsPredicate(db)}`;
   const idPage = db.prepare(
     `SELECT id
      FROM owner_request_log
-     WHERE route IN ('chat', 'mcp') ${ownerLogContentRowsPredicate(db)} AND id > ?
+     WHERE ${eligible} AND id > ?
      ORDER BY id
      LIMIT ${OWNER_BACKFILL_ID_PAGE}`
   ).pluck();
   const rowById = db.prepare(
-    `SELECT id, ts, route, messages_json FROM owner_request_log WHERE id = ?`
+    `SELECT id, ts, route, messages_json FROM owner_request_log WHERE id = ? AND ${eligible}`
   );
   let scanned = 0;
   let imported = 0;

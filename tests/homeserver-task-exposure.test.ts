@@ -176,28 +176,41 @@ describe("historical exposure backfill", () => {
       );
     `);
     const insert = db.prepare(`INSERT INTO owner_request_log VALUES (?, ?, ?, ?, ?)`);
-    // Sparse ids (gaps), filtered routes, suppressed rows and corrupt JSON across page boundaries.
+    // Sparse ids (gaps, including id <= 0), filtered routes, suppressed rows, and corrupt JSON exactly
+    // on the 1024-id page boundaries. Excluded and corrupt rows carry out-of-range timestamps, so
+    // from/through would expose them if they were aggregated.
     let expectedScanned = 0;
     let expectedImported = 0;
+    let eligibleSeen = 0;
     db.transaction(() => {
+      insert.run(-5, "2026-07-11T10:00:00.000Z", "chat", JSON.stringify([{ role: "user", content: "negative id task" }]), null);
+      insert.run(0, "2026-07-11T10:00:00.000Z", "mcp", JSON.stringify([{ role: "user", content: "zero id task" }]), null);
+      expectedScanned += 2;
+      expectedImported += 2;
+      eligibleSeen += 2;
       for (let n = 1; n <= 2600; n++) {
         const id = n * 3;
         const ts = `2026-07-${String(10 + (n % 5)).padStart(2, "0")}T10:00:00.000Z`;
         if (n % 97 === 0) {
-          insert.run(id, ts, "embeddings", JSON.stringify([{ role: "user", content: `skip ${n}` }]), null);
-        } else if (n % 89 === 0) {
-          insert.run(id, ts, "chat", JSON.stringify([{ role: "user", content: `hidden ${n}` }]), "suppressed");
-        } else if (n === 1024 || n === 1025 || n % 211 === 0) {
-          insert.run(id, ts, "mcp", "{not json", null);
-          expectedScanned++;
+          insert.run(id, "2026-01-01T00:00:00.000Z", "embeddings", JSON.stringify([{ role: "user", content: `skip ${n}` }]), null);
+          continue;
+        }
+        if (n % 89 === 0) {
+          insert.run(id, "2026-12-31T00:00:00.000Z", "chat", JSON.stringify([{ role: "user", content: `hidden ${n}` }]), "suppressed");
+          continue;
+        }
+        eligibleSeen++;
+        expectedScanned++;
+        if ([1024, 1025, 2048, 2049].includes(eligibleSeen)) {
+          insert.run(id, "2026-01-02T00:00:00.000Z", "mcp", "{not json", null);
         } else {
           insert.run(id, ts, n % 2 === 0 ? "mcp" : "chat",
             JSON.stringify([{ role: "user", content: `owner task ${n}` }]), null);
-          expectedScanned++;
           expectedImported++;
         }
       }
     })();
+    expect(eligibleSeen).toBeGreaterThan(2049);
 
     let maxPayloadsPerRead = 0;
     const realPrepare = db.prepare.bind(db);
@@ -233,7 +246,7 @@ describe("historical exposure backfill", () => {
       sourceThrough: "2026-07-14T10:00:00.000Z",
     });
     expect(maxPayloadsPerRead).toBeGreaterThan(0);
-    expect(maxPayloadsPerRead).toBeLessThanOrEqual(32);
+    expect(maxPayloadsPerRead).toBe(1);
     expect(backfillTaskExposures(db, "2026-07-14T20:05:00.000Z").eventsImported).toBe(0);
 
     const response = lookupTaskExposures({
@@ -241,11 +254,13 @@ describe("historical exposure backfill", () => {
       fingerprints: [
         taskTextFingerprint("owner task 2").sha256,
         taskTextFingerprint("owner task 2599").sha256,
+        taskTextFingerprint("negative id task").sha256,
+        taskTextFingerprint("zero id task").sha256,
         taskTextFingerprint("hidden 89").sha256,
         taskTextFingerprint("skip 97").sha256,
       ],
     }, db, "2026-07-14T20:06:00.000Z");
-    expect(response.results.map((row) => row.seen)).toEqual([true, true, false, false]);
+    expect(response.results.map((row) => row.seen)).toEqual([true, true, true, true, false, false]);
   });
 
   it("imports full owner messages and provably-complete excerpts idempotently, skipping truncation", () => {
