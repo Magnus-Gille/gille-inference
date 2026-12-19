@@ -79,6 +79,25 @@ export const DEFAULT_PAIRS: ReadonlyArray<readonly [string, string]> = [
   ["gpt-oss-120b", "qwen35-122b-a10b"],
   ["qwen35-122b-a10b", "qwen3-coder-next-80b"],
 ];
+/**
+ * The pairs a run measures. `--no-pairs` and `--pair a:b` choose explicitly. Without either, the
+ * default pairs are used only when the run may count a pair as the larger of its two budgets.
+ *
+ * Why (INFER-558, 2026-12-19): under the conservative sum rule every default pair joins two of the
+ * three big models. The sum is 135–176 GiB, more than the host has, so the headroom check refused
+ * every default plan ("needs 176 GiB") and gate B could not run at all. A pair that cannot fit
+ * under the sum rule would also only measure an OOM if llama-swap does not evict. The pairs return
+ * by default once eviction is verified against the running backend (INFER-624).
+ * Why not drop only the pairs that do not fit: all three default pairs exceed the host, and a
+ * silent per-host filter would make the plan depend on the day's free memory.
+ */
+export function selectPairs(args: readonly string[], evictsBeforeLoad: boolean): ReadonlyArray<readonly [string, string]> {
+  const explicit = flags("--pair", args); // validates every --pair first, even with --no-pairs
+  if (args.includes("--no-pairs")) return [];
+  if (explicit.length > 0) return parsePairs(explicit);
+  return evictsBeforeLoad ? DEFAULT_PAIRS : [];
+}
+
 export const LLAMASWAP_ORIGIN = "http://127.0.0.1:8091";
 export { envFileValue, gatewayOriginFromEnv, parseRunning };
 
@@ -181,8 +200,16 @@ function flag(name: string, args: string[]): string | undefined {
   return i >= 0 ? args[i + 1] : undefined;
 }
 
-function flags(name: string, args: string[]): string[] {
-  return args.flatMap((a, i) => (a === name && args[i + 1] !== undefined ? [args[i + 1]!] : []));
+/** Values of a repeated option. An option without a value (last, or followed by another `--x`) throws. */
+export function flags(name: string, args: readonly string[]): string[] {
+  return args.flatMap((a, i) => {
+    if (a !== name) return [];
+    const value = args[i + 1];
+    // Why (INFER-558, Codex #675 P2): a bare trailing `--pair` used to vanish and silently select
+    // the default plan; a missing operand must fail closed instead.
+    if (value === undefined || value.startsWith("--")) throw new Error(`${name} needs a value`);
+    return [value];
+  });
 }
 
 
@@ -280,6 +307,28 @@ interface Inputs {
   runnerRelease: string | null;
 }
 
+/**
+ * The plan and its memory need from the roster snapshot, the budget list and the arguments.
+ * The config file is only a snapshot; it does not prove how the RUNNING llama-swap swaps. Until
+ * eviction is verified against the running backend, a pair always counts both budgets (the
+ * conservative sum) and no default pairs are planned. The file's own reading is reported, not
+ * used (INFER-624, Codex range P1).
+ */
+export function planFromSnapshot(config: string, rawBudgets: string | undefined, args: readonly string[]) {
+  const parsed = parseHostMemoryBudgets(rawBudgets);
+  if (parsed.invalid.length > 0) throw new Error("the budget list has invalid entries");
+  const evictsBeforeLoad = false;
+  const pairs = selectPairs(args, evictsBeforeLoad);
+  const plan = buildGateBPlan({ roster: existingKeys(config), budgeted: new Set(parsed.budgets.keys()), pairs });
+  return {
+    plan,
+    parsed,
+    evictsBeforeLoad,
+    fileSuggestsEviction: rosterEvictsBeforeLoad(config),
+    requiredUsableBytes: requiredUsableBytes(plan, parsed.budgets, evictsBeforeLoad),
+  };
+}
+
 async function readInputs(args: string[]): Promise<Inputs> {
   const configPath = process.env["LLAMASWAP_CONFIG"] ?? "/etc/gille-inference/llama-swap/config.yaml";
   const envPath = process.env["GATE_B_GATEWAY_ENV"] ?? "/etc/gille-inference/gateway/gateway.env";
@@ -291,10 +340,7 @@ async function readInputs(args: string[]): Promise<Inputs> {
     if (process.env["GATE_B_BUDGETS"] === undefined) throw new Error(`cannot read ${envPath}; set GATE_B_BUDGETS or GATE_B_GATEWAY_ENV`);
   }
   const rawBudgets = process.env["GATE_B_BUDGETS"] ?? envFileValue(envText, "HOMESERVER_HOST_MEMORY_MODEL_BUDGETS_GIB");
-  const parsed = parseHostMemoryBudgets(rawBudgets);
-  if (parsed.invalid.length > 0) throw new Error("the budget list has invalid entries");
-  const pairs = args.includes("--no-pairs") ? [] : flags("--pair", args).length > 0 ? parsePairs(flags("--pair", args)) : DEFAULT_PAIRS;
-  const plan = buildGateBPlan({ roster: existingKeys(config), budgeted: new Set(parsed.budgets.keys()), pairs });
+  const { plan, parsed, evictsBeforeLoad, fileSuggestsEviction, requiredUsableBytes: required } = planFromSnapshot(config, rawBudgets, args);
   const liveTree = process.env["GATE_B_LIVE_TREE"] ?? "/home/magnus/home-server-eval";
   let liveRelease: string | null = null;
   try {
@@ -304,14 +350,9 @@ async function readInputs(args: string[]): Promise<Inputs> {
   try {
     runnerRelease = (await run("git", ["rev-parse", "HEAD"], { env: childEnvironmentWithoutMaintenanceKey(process.env), timeout: 10_000 })).stdout.trim();
   } catch { /* recorded as null */ }
-  // The config file is only a snapshot; it does not prove how the RUNNING llama-swap swaps. Until
-  // eviction is verified against the running backend, a pair always counts both budgets (the
-  // conservative sum). The file's own reading is reported, not used (INFER-624, Codex range P1).
-  const fileSuggestsEviction = rosterEvictsBeforeLoad(config);
-  const evictsBeforeLoad = false;
   return {
     plan,
-    requiredUsableBytes: requiredUsableBytes(plan, parsed.budgets, evictsBeforeLoad),
+    requiredUsableBytes: required,
     evictsBeforeLoad,
     fileSuggestsEviction,
     budgets: parsed.budgets,
@@ -459,7 +500,8 @@ async function main(): Promise<void> {
   const sample = await readSample(inputs.gpuPci);
   const summary = {
     plan: { steps: inputs.plan.steps, loads: inputs.plan.loads, unbudgeted: inputs.plan.unbudgeted, roster: inputs.plan.roster, pairs: inputs.plan.pairs },
-    // How a pair's need is counted (INFER-624); choose the pairs with --pair a:b or --no-pairs.
+    // How a pair's need is counted (INFER-624); default pairs are skipped while it is the sum
+    // (selectPairs); choose pairs explicitly with --pair a:b.
     pairBudgetRule: "sum (eviction is not verified against the running llama-swap)",
     configFileShowsNoGroups: inputs.fileSuggestsEviction,
     limits: GATE_B_LIMITS,
