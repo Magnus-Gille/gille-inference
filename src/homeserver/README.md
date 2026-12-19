@@ -1242,9 +1242,9 @@ profile configuration, diagnostics, and transport behavior.
 
 llama-swap serves one model at a time. The production roster, including `qwen4-35b-a3b` once its authenticated `GET /v1/models`
 readback confirms it (approved for serving 2026-12-04), has
-16 entries: the thirteen chat models below plus three separately gated System One entries. The chat roster IDs are `mellum`,
+17 entries: the fourteen chat models below plus three separately gated System One entries. The chat roster IDs are `mellum`,
 `qwen3-30b-instruct`, `gemma4`, `qwen36-a3b`, `vibethinker-3b`,
-`qwen3-coder-next-80b`, `gpt-oss-120b`, `qwen35-122b-a10b`, `muse-glimmer-30b`,
+`qwen3-coder-next-80b`, `gpt-oss-120b`, `qwen35-122b-a10b`, `muse-glimmer-30b`, `muse-glimmer-1.5-30b`,
 `nemotron-3.5-lightning-30b-a3b`, `qwen38-27b`, `qwen4-35b-a3b`, and `ornith-1.5-35b`.
 The additional ordinary chat entry `flint` uses the official
 Recursive Flint 40B-A2.5B INT4/Q4_1 model at revision
@@ -1333,7 +1333,14 @@ visible reasoning; llama.cpp reports no reasoning-token count to verify it). Rel
 runtime (the INFER-538 gate fails on `tool_choice` handling, as for other llama.cpp lanes).
 `muse-glimmer-30b` and `nemotron-3.5-lightning-30b-a3b` remain reversible canaries;
 Glimmer delegation requires a grounded task plus an explicit deterministic verifier, and Nemotron
-is served reasoning-off. A model being present in this roster does not make it a default or an
+is served reasoning-off. `muse-glimmer-1.5-30b` (`ggml-org/Muse-Glimmer-1.5-30B-GGUF`,
+`Muse-Glimmer-1.5-30B-Q8_0.gguf` SHA-256
+`96a42f913739867535d7d8ee2037ac74f7d2d8d858f08da9afb511af79459af5` plus
+`mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf` SHA-256
+`c4710bf65bd1434e801932207a8912944b0b00153c748949fd76b266f7e5eb48`, staged under
+`/home/magnus/models/muse-glimmer-1.5-30b/` per `INFER-642`) is an unmeasured multimodal entry whose
+activation remains conditional on `/etc/gille-inference/llama-swap/config.yaml` wiring and live
+authenticated `GET /v1/models` readback. A model being present in this roster does not make it a default or an
 enforced route.
 `inkling-2-mini` (Thinking Machines Inkling 2 Mini, 26B-A3.4B looped MoE, Unsloth UD-Q4_K_XL plus
 BF16 projector; spec [`deploy/specs/inkling-2-mini.yaml`](../../deploy/specs/inkling-2-mini.yaml)) runs on the

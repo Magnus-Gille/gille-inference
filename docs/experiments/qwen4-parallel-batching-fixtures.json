@@ -1,0 +1,122 @@
+[
+  {
+    "id": "code-slugify-ts",
+    "taskType": "code",
+    "request": {
+      "messages": [
+        {
+          "role": "system",
+          "content": "Return only valid TypeScript code with no markdown fences."
+        },
+        {
+          "role": "user",
+          "content": "Write an exported TypeScript function `slugify(input: string): string` that lowercases ASCII text, replaces runs of non-alphanumeric characters with `-`, and trims leading or trailing `-`."
+        }
+      ]
+    },
+    "oracle": {
+      "kind": "contains_all",
+      "values": ["export function slugify", "toLowerCase"]
+    }
+  },
+  {
+    "id": "reasoning-arithmetic-exact",
+    "taskType": "reasoning",
+    "request": {
+      "messages": [
+        {
+          "role": "system",
+          "content": "Reply with only the final integer, no punctuation or explanation."
+        },
+        {
+          "role": "user",
+          "content": "A server has 131072 context tokens divided equally across 4 parallel slots. How many tokens does each slot receive?"
+        }
+      ]
+    },
+    "oracle": {
+      "kind": "exact",
+      "value": "32768"
+    }
+  },
+  {
+    "id": "json-config-schema",
+    "taskType": "json",
+    "request": {
+      "messages": [
+        {
+          "role": "system",
+          "content": "Return only a JSON object matching the requested keys."
+        },
+        {
+          "role": "user",
+          "content": "Return JSON with keys: model (\"qwen4-35b-a3b\"), parallel (2), contextPerSlot (65536), ok (true)."
+        }
+      ],
+      "response_format": {
+        "type": "json_object"
+      }
+    },
+    "oracle": {
+      "kind": "json_fields",
+      "fields": {
+        "model": "qwen4-35b-a3b",
+        "parallel": 2,
+        "contextPerSlot": 65536,
+        "ok": true
+      }
+    }
+  },
+  {
+    "id": "prose-summary-concise",
+    "taskType": "prose",
+    "request": {
+      "messages": [
+        {
+          "role": "user",
+          "content": "In two short sentences, explain why continuous batching increases aggregate throughput on a shared GPU while reducing per-slot context size when total KV cache is fixed."
+        }
+      ]
+    },
+    "oracle": {
+      "kind": "contains_all",
+      "values": ["throughput", "context"]
+    }
+  },
+  {
+    "id": "tool-read-file",
+    "taskType": "tool",
+    "request": {
+      "messages": [
+        {
+          "role": "user",
+          "content": "Read deploy/specs/qwen4-35b-a3b.yaml to check the current context size."
+        }
+      ],
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": "read_file",
+            "description": "Read a file from the repository.",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "path": { "type": "string" }
+              },
+              "required": ["path"]
+            }
+          }
+        }
+      ],
+      "tool_choice": {
+        "type": "function",
+        "function": { "name": "read_file" }
+      }
+    },
+    "oracle": {
+      "kind": "tool_name",
+      "name": "read_file"
+    }
+  }
+]

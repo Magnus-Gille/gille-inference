@@ -812,6 +812,7 @@ describe("portal page content", () => {
     expect(body).toContain("gpt-oss-120b");
     expect(body).toContain("qwen35-122b-a10b");
     expect(body).toContain("muse-glimmer-30b");
+    expect(body).toContain("muse-glimmer-1.5-30b");
     expect(body).toContain("nemotron-3.5-lightning-30b-a3b");
     expect(body).toContain("qwen38-27b");
     expect(body).toContain("ornith-1.5-35b");
