@@ -3,9 +3,10 @@
  *
  * A single GPU-slot budget (HOMESERVER_MAX_INFLIGHT) is shared across a two-lane priority
  * scheme. `admit()` is the pure chokepoint that lets owner traffic preempt guests under
- * contention: owners are never instantly 503'd while a slot is reachable within
- * ownerQueueMaxMs; guests get an immediate, honest 503 the moment all slots are busy. A
- * per-key in-flight cap (rule 1) stops a single key monopolizing the box.
+ * contention: owners wait in a bounded queue (up to ownerQueueMaxMs) on either global capacity
+ * or a positive tracked per-key cap; guests get an immediate, honest 503 the moment all slots
+ * or their per-key cap are busy. A per-key in-flight cap (rule 1) stops a single key monopolizing
+ * the box.
  *
  * The model-affinity hook (wouldSwapModel) is surfaced for metrics only and is NOT enforced.
  * On the M5 the serving topology is gateway → llama-swap → llama-server (see
@@ -177,7 +178,8 @@ export const MAINTENANCE_RETRY_AFTER_DEFAULT = 30;
  * Rules (in order):
  *  0. Maintenance mode + guest → reject 503, Retry-After = maintenanceRetryAfterSeconds
  *     (issue #108: a heavy job has reserved the box; owners are unaffected and fall through).
- *  1. Per-key cap: keyInflight >= keyMaxParallel → reject 503
+ *  1. Per-key cap: keyInflight >= keyMaxParallel → queue for owner when keyMaxParallel > 0
+ *     and keyId is non-empty (maxWaitMs = ownerQueueMaxMs); otherwise reject 503
  *     (Retry-After = ownerQueueMaxMs/1000 for owner, 1 for guest).
  *  2. Free slot (inflight < maxInflight) → admit.
  *  3. At cap + guest → reject 503, Retry-After = retryAfterAtCapSeconds.
@@ -211,6 +213,12 @@ export function admit(
 
   // Rule 1 — per-key cap.
   if (req.keyInflight >= req.keyMaxParallel) {
+    // Owners with a positive cap and a tracked non-empty keyId wait in the bounded owner queue
+    // (re-checked in drainQueue) instead of failing immediately with 503. Guests, zero/negative
+    // caps, and untracked requests (missing or empty keyId) still reject immediately.
+    if (req.lane === "owner" && req.keyMaxParallel > 0 && req.keyId !== undefined && req.keyId !== "") {
+      return { decision: "queue", maxWaitMs: cfg.ownerQueueMaxMs, wouldSwapModel };
+    }
     const retryAfterSeconds =
       req.lane === "owner" ? Math.max(1, Math.ceil(cfg.ownerQueueMaxMs / 1000)) : 1;
     return { decision: "reject", status: 503, retryAfterSeconds, reason: "key_parallel_cap", wouldSwapModel };
@@ -308,7 +316,8 @@ interface Waiter {
 
 /**
  * Stateful controller wrapping admit() with real slot acquire/release and an async owner
- * queue. Guests never queue; owners wait up to ownerQueueMaxMs for a slot to free.
+ * queue. Guests never queue; owners wait up to ownerQueueMaxMs for a global slot or a positive
+ * tracked per-key cap to free.
  */
 export class AdmissionController {
   private maxInflight: number;
@@ -471,8 +480,9 @@ export class AdmissionController {
     // INFER-528: the caller's per-key count is incremented only after its own async work (host
     // memory admission) completes, so it can lag behind slots this controller already granted.
     // Decide on the larger of the two, as queued admission already does via drainQueue.
+    const hasKeyId = req.keyId !== undefined && req.keyId !== "";
     const ownKeyInflight = req.keyId !== undefined ? (this.keyInflight.get(req.keyId) ?? 0) : 0;
-    const decision = admit(
+    const baseDecision = admit(
       this.state(),
       { ...req, keyMaxParallel: liveKeyMaxParallel, keyInflight: Math.max(req.keyInflight, ownKeyInflight) },
       {
@@ -481,6 +491,15 @@ export class AdmissionController {
         maintenanceRetryAfterSeconds: this.maintenanceRetryAfterSeconds,
       }
     );
+    // Preserve per-key FIFO: when this key already has queued owner waiters, do not let a new
+    // owner request bypass them on the fast path after a live cap increase.
+    const decision =
+      baseDecision.decision === "admit" &&
+      req.lane === "owner" &&
+      hasKeyId &&
+      this.ownerWaiters.some((w) => w.keyId === req.keyId)
+        ? { decision: "queue" as const, maxWaitMs: this.ownerQueueMaxMs, wouldSwapModel: baseDecision.wouldSwapModel }
+        : baseDecision;
 
     if (decision.decision === "admit") {
       this.inflight++;
@@ -516,7 +535,7 @@ export class AdmissionController {
           signal?.removeEventListener("abort", cancel);
         },
         keyId: req.keyId,
-        keyMaxParallel: req.keyMaxParallel,
+        keyMaxParallel: liveKeyMaxParallel,
         id: this.nextOccupancyId++,
         req,
         enqueuedAtMs: this.now(),
@@ -524,6 +543,8 @@ export class AdmissionController {
       this.ownerWaiters.push(waiter);
       signal?.addEventListener("abort", cancel, { once: true });
       if (signal?.aborted) cancel();
+      // Queued only to keep per-key FIFO while capacity is free: let the head waiter take it now.
+      else if (baseDecision.decision === "admit") this.drainQueue();
     });
   }
 

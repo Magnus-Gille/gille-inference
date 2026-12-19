@@ -42,7 +42,9 @@ describe("admit() reject reasons", () => {
 
   it("labels maintenance, per-key cap and guest-at-capacity refusals", () => {
     expect(admit({ ...base, maintenanceMode: true }, guestReq(), cfg)).toMatchObject({ decision: "reject", reason: "maintenance" });
-    expect(admit(base, ownerReq({ keyMaxParallel: 1, keyInflight: 1 }), cfg)).toMatchObject({ decision: "reject", reason: "key_parallel_cap" });
+    expect(admit(base, guestReq({ keyMaxParallel: 1, keyInflight: 1 }), cfg)).toMatchObject({ decision: "reject", reason: "key_parallel_cap" });
+    expect(admit(base, ownerReq({ keyMaxParallel: 0, keyInflight: 0 }), cfg)).toMatchObject({ decision: "reject", reason: "key_parallel_cap" });
+    expect(admit(base, ownerReq({ keyMaxParallel: 1, keyInflight: 1 }), cfg)).toMatchObject({ decision: "queue", maxWaitMs: cfg.ownerQueueMaxMs });
     expect(admit({ ...base, inflight: 1 }, guestReq(), cfg)).toMatchObject({ decision: "reject", reason: "at_capacity" });
   });
 });
@@ -206,7 +208,7 @@ describe("AdmissionController rejection reasons", () => {
     const release = await ctrl.acquire(ownerReq({ keyId: "alice", keyMaxParallel: 1 }));
 
     expect((await rejection(ctrl.acquire(guestReq()))).reason).toBe("at_capacity");
-    expect((await rejection(ctrl.acquire(ownerReq({ keyId: "alice", keyMaxParallel: 1, keyInflight: 1 })))).reason).toBe("key_parallel_cap");
+    expect((await rejection(ctrl.acquire(guestReq({ keyId: "guest-1", keyMaxParallel: 1, keyInflight: 1 })))).reason).toBe("key_parallel_cap");
     expect((await rejection(ctrl.acquire(ownerReq({ keyId: "bob" })))).reason).toBe("owner_queue_timeout");
     expect(ctrl.occupancy(TRUST).queued).toEqual([]);
 
