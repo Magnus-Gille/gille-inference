@@ -72,6 +72,7 @@ function parseGlobalArgs(argv) {
   let timeoutMsRaw;
   let contentCapture;
   let checkLatest = false;
+  let noInference = false;
   let probeInferenceModel;
   let overlapRaw;
   const positional = [];
@@ -173,6 +174,11 @@ function parseGlobalArgs(argv) {
         throw new M5ClientError("invalid_args", "--check-latest may be specified only once.");
       }
       checkLatest = true;
+    } else if (arg === "--no-inference") {
+      if (noInference) {
+        throw new M5ClientError("invalid_args", "--no-inference may be specified only once.");
+      }
+      noInference = true;
     } else if (arg === "--help" || arg === "-h") {
       positional.push("help");
     } else if (arg === "--version" || arg === "-v") {
@@ -194,6 +200,7 @@ function parseGlobalArgs(argv) {
     timeoutMsRaw,
     contentCapture,
     checkLatest,
+    noInference,
     probeInferenceModel,
     overlapRaw,
   };
@@ -283,7 +290,7 @@ function help() {
     usage: [
       "m5 build status",
       "m5 build [--pull relative/file] [--toolchain version] -- command args",
-      "m5 --profile <claude|codex> doctor [--check-latest]",
+      "m5 --profile <claude|codex> [--public|--private] doctor [--check-latest] [--no-inference]",
       "m5 --profile <claude|codex> [--public|--private] doctor --probe-inference <model>",
       "eval \"$(m5 --profile <name> deploy-env --auth-helper <absolute-path>)\"",
       "m5 --profile <claude|codex> [--public|--private] mcp",
@@ -410,6 +417,7 @@ export async function main(
       timeoutMsRaw,
       contentCapture,
       checkLatest,
+      noInference,
       probeInferenceModel,
       overlapRaw,
     } = parseGlobalArgs(argv);
@@ -438,6 +446,15 @@ export async function main(
     }
     if (checkLatest && command !== "doctor") {
       throw new M5ClientError("invalid_args", "--check-latest is only valid with doctor.");
+    }
+    if (noInference && command !== "doctor") {
+      throw new M5ClientError("invalid_args", "--no-inference is only valid with doctor.");
+    }
+    if (noInference && probeInferenceModel !== undefined) {
+      throw new M5ClientError("invalid_args", "--no-inference cannot be combined with --probe-inference.");
+    }
+    if (command === "doctor" && routeFlagCount > 1) {
+      throw new M5ClientError("invalid_args", "Specify at most one of --public or --private with doctor.");
     }
     let inferenceProbe;
     if (probeInferenceModel !== undefined) {
@@ -560,6 +577,8 @@ export async function main(
         fetch: fetchImpl,
         checkLatest,
         inferenceProbe,
+        ...(noInference ? { noInference: true } : {}),
+        ...(inferenceProbe === undefined && privateRequested ? { inferenceRoute: "private" } : {}),
       });
       writeJson(output, result);
       return result.status === "mcp_reachable" ? 0 : 1;

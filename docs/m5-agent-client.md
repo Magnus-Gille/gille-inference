@@ -334,37 +334,51 @@ profile that ran the execution.
 3. `owner` plus `agent|admin|ask` route scope;
 4. visibility of `list_models`, `ask`, all three `code_loop_*` tools, and `record_adoption_evidence`
    (for an `ask`-scope key: only `list_models`, `ask`, `model_status`, and `tokenize`);
-5. a content-free `list_models` call for **model discovery only**; and
-6. identity, tool, and discovery parity between configured public and private paths.
+5. a content-free `list_models` call for **model discovery only**;
+6. identity, tool, and discovery parity between configured public and private paths; and
+7. unless `--no-inference` is passed, one bounded synthetic `ask` (16-token cap, 10-second timeout,
+   single attempt, no retries) on the selected route (default `public`, or `private` with
+   `--private`) targeting the first model `model_status` confirms is already `resident`.
 
 Scope and required-tool validation are reported independently of model discovery. For example, a
 route with the wrong scope or an incomplete tool surface remains `wrong_scope` or `missing_tools`
 even when its `list_models` call is unavailable; `model_discovery` still records that catalogue
 failure.
 
-The discovery call does not run `ask`, load a model, or establish inference readiness. `ask` is a
-metered inference operation, so doctor never issues a paid probe. A successful doctor result
-establishes authenticated MCP catalogue reachability at the instant of the checks. It does not
-establish that a subsequent inference request will succeed.
+The default inference probe never loads or swaps a model: it runs only when `model_status` is
+advertised and reports a model as `resident` (preferring one without active backoff), and skips
+both `model_status` and `ask` when `--no-inference` is passed. It uses the normal authenticated
+`/mcp` `ask` path with `traffic_purpose: "synthetic"`; normal authorization, admission, quotas, and
+credits apply. Prompt, answer text, credentials, and the auto-selected model ID are never printed.
 
-The result makes that boundary explicit:
+When the probe executes:
 
 ```json
 {
   "status": "mcp_reachable",
-  "client_version": "1.5.3",
-  "health_scope": "mcp_catalogue_only",
+  "client_version": "1.6.0",
+  "health_scope": "mcp_catalogue_and_inference_probe",
   "model_discovery": { "public": "available", "private": "available" },
-  "inference": { "public": "not_checked", "private": "not_checked" },
+  "inference": { "public": "succeeded", "private": "not_checked" },
+  "inference_probe": { "status": "succeeded", "route": "public", "checked_at": "...", "elapsed_ms": 120 },
   "endpoints": { "public": "healthy", "private": "healthy" }
 }
 ```
 
+When the probe fails, `status` is `degraded`, top-level `diagnostic_code` is
+`inference_probe_failed` (when no earlier diagnostic code is set), `health_scope` is
+`mcp_catalogue_and_inference_probe`, `inference.<route>` is `failed`, and `inference_probe` carries
+an allowlisted `diagnostic_code` (and numeric `http_status` when available, e.g. 502/503). When the
+probe does not run, `health_scope` stays `mcp_catalogue_only`, `inference.<route>` stays
+`not_checked`, and `inference_probe.reason` is `no_resident_model`,
+`model_status_not_advertised`, `residency_unavailable`, `route_not_configured`, or `opted_out`.
+Neither `no_resident_model` nor `opted_out` is a failure.
+
 `model_discovery` is `available`, `unavailable`, `not_advertised`, or `not_checked`; it describes
 only the catalogue route. Public/private parity compares a SHA-256 digest of each route's sorted
-allowed model IDs internally; the IDs and digest are not returned by doctor. `inference` is
-deliberately `not_checked` in every doctor result. A `model_discovery_unavailable` status identifies
-a failed catalogue check and must not be read as a failed or successful inference result.
+allowed model IDs internally; the IDs and digest are not returned by doctor. A
+`model_discovery_unavailable` status identifies a failed catalogue check and must not be read as a
+failed or successful inference result.
 
 When `list_models` fails, the profile doctor keeps top-level `status` and
 `diagnostic_code` as `model_discovery_unavailable`. An additive `discovery_failure`

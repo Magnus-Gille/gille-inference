@@ -32,9 +32,11 @@ running as the same agent UID. Protect the operating system's home-directory anc
 
 The existing URL-only profile selects the authenticated gateway. BROKKR-165 supplies the
 separate exact-destination network allowance; neither the file reader nor an allowance grants
-admin/residency access. `m5 --profile codex doctor` checks credentials and gateway capabilities
-without inference; `m5 --profile codex mcp` uses the same reader for the stdio bridge. Do not add
-`--probe-inference` without a valid evaluation mandate. The `provision` command remains macOS-only.
+admin/residency access. `m5 --profile codex doctor` checks credentials, gateway capabilities, and
+one minimal synthetic `ask` on an already-resident model (never triggering a cold load or swap; pass
+`--no-inference` to skip it). `m5 --profile codex mcp` uses the same reader for the stdio bridge.
+Do not add `--probe-inference` without a valid evaluation mandate. The `provision` command remains
+macOS-only.
 Host provisioning, network application and a real bounded MCP classification are still required
 for operational acceptance under INFER-450; source tests are not that evidence.
 
@@ -105,12 +107,22 @@ allows up to 105 seconds of admission, coding and verification. Its terminal res
 persistence. External dispatch-to-terminal timing and proved cleanup are required for acceptance.
 Omitting the field preserves the separate engine/check limits.
 
-The default `m5 --profile <name> doctor` remains catalogue and transport discovery only. Its
-historical inference timestamp is global past activity, not current route readiness. To request
-one real synthetic check, explicitly choose `--public` or `--private` and pass
-`--probe-inference MODEL`; this makes one fixed 16-token `ask` on that route with a 30-second
-bound. Normal admission, quotas, and credits apply, and answer text is not returned. The client
-is distributed as a local tarball, not an npm release. See the
+The default `m5 --profile <name> [--public|--private] doctor` runs one minimal synthetic `ask`
+(16-token cap, 10-second bound, single attempt, no retries) on the selected route (default `public`)
+only after `model_status` confirms a model is already `resident`, so it never triggers a cold load
+or swap on the serial GPU. On success, `health_scope` widens to `mcp_catalogue_and_inference_probe`
+and `inference.<route>` is `succeeded`; on failure, top-level `status` is `degraded` with
+`diagnostic_code: "inference_probe_failed"`, `inference.<route>` is `failed`, and
+`inference_probe.diagnostic_code` (plus `http_status` when present) records the safe cause. The
+auto-selected model ID, prompt, and answer text are never echoed. If no model is resident,
+`model_status` is not advertised, residency cannot be observed, or `--no-inference` is passed,
+`health_scope` stays `mcp_catalogue_only`, `inference.<route>` stays `not_checked`, and
+`inference_probe.reason` reports `no_resident_model`, `model_status_not_advertised`,
+`residency_unavailable`, or `opted_out`. Its historical inference timestamp remains global past
+activity, not current route readiness. To target a specific model explicitly, choose `--public` or
+`--private` and pass `--probe-inference MODEL`; this makes one fixed 16-token `ask` on that route
+with a 30-second bound. Normal admission, quotas, and credits apply, and answer text is not
+returned. The client is distributed as a local tarball, not an npm release. See the
 [reliability diagnostics guide](../docs/reliability-diagnostics.md) for probe semantics,
 `model_status`, temporary backoff, incident-window access, and evaluation guidance.
 
