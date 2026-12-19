@@ -9,7 +9,8 @@ import type { CommandResult, RunOptions } from "../src/homeserver/op/host.js";
 import { ROSTER_LIMITS, ROSTER_RUNS_ROOT } from "../src/homeserver/roster-change.js";
 import { CANARY, FakeM5, HOME, NODE, REPO, SHA, type FakeUnit } from "./op-fake-host.js";
 
-const CONFIG = readFileSync(new URL("../deploy/roster/current.json", import.meta.url), "utf8");
+// The fake host serves the INFER-574 fixture as deploy/roster/current.json (see roster-change.test.ts).
+const CONFIG = readFileSync(new URL("./fixtures/roster-infer-574.json", import.meta.url), "utf8");
 const SPEC_PATH = JSON.parse(CONFIG).spec as string;
 const SPEC = readFileSync(new URL(`../${SPEC_PATH}`, import.meta.url), "utf8");
 const MODEL = "qwen4-35b-a3b-q8-swarm";
