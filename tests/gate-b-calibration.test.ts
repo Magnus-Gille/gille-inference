@@ -37,6 +37,8 @@ import {
   gateBWarmupRequest,
   readMaintenanceKey,
   selfRevoke,
+  selectPairs,
+  DEFAULT_PAIRS,
 } from "../scripts/gate-b-calibration.js";
 import { manualWarmupRequest } from "../src/homeserver/manual-promotion.js";
 
@@ -948,5 +950,18 @@ describe("runHeadroom", () => {
     expect(runHeadroom(inputs, "prior")).toEqual({ requiredBytes: 98 * GIB, priorReclaimBytes: 30 * GIB, budgets, evictsBeforeLoad: true, reclaim: inputs.reclaim });
     expect(runHeadroom(inputs, null)).toMatchObject({ requiredBytes: 82 * GIB, priorReclaimBytes: 0 });
     expect(runHeadroom(inputs, "unbudgeted")).toMatchObject({ requiredBytes: 82 * GIB, priorReclaimBytes: 0 });
+  });
+});
+
+describe("selectPairs (INFER-558, 2026-12-19)", () => {
+  it("skips the default pairs while a pair counts both budgets", () => {
+    expect(selectPairs([], false)).toEqual([]);
+  });
+  it("uses the default pairs once eviction is verified", () => {
+    expect(selectPairs([], true)).toBe(DEFAULT_PAIRS);
+  });
+  it("honours explicit choices either way", () => {
+    expect(selectPairs(["--pair", "a:b"], false)).toEqual([["a", "b"]]);
+    expect(selectPairs(["--no-pairs"], true)).toEqual([]);
   });
 });
