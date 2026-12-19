@@ -90,9 +90,11 @@ function stringArray(value: unknown, what: string, allowed: Set<string>): string
     if (a.startsWith("-") && !allowed.has(a)) fail(`${what} may not set ${a}`);
     return a;
   });
-  // Value-restricted flags: built-in MTP is the only speculative type (no n-gram or draft model).
+  // Value-restricted flags: built-in MTP is the only speculative type (no n-gram or draft model),
+  // and the draft length is a small integer.
   out.forEach((a, i) => {
     if (a === "--spec-type" && out[i + 1] !== "draft-mtp") fail(`${what} --spec-type must be draft-mtp`);
+    if (a === "--spec-draft-n-max" && !/^(?:[1-9]|1[0-6])$/.test(out[i + 1] ?? "")) fail(`${what} --spec-draft-n-max must be 1–16`);
   });
   return out;
 }
@@ -161,6 +163,16 @@ export function startFloorViolation(config: Pick<CanaryConfig, "minStartUsableGi
   const floor = config.minStartUsableGiB * 1024 ** 3;
   if (usableBytes >= floor) return null;
   return `usable memory ${(usableBytes / 1024 ** 3).toFixed(1)} GiB is below the start floor of ${config.minStartUsableGiB} GiB`;
+}
+
+/** The unit may start at most this long after the planned start (its RuntimeMaxSec assumes it). */
+export const MAX_START_DELAY_MS = 60_000;
+
+/** Why the runner may not start this late, or null. windowEnd = planned start + windowSeconds. */
+export function lateStartProblem(nowMs: number, windowEndMs: number, windowSeconds: number): string | null {
+  const delay = nowMs - (windowEndMs - windowSeconds * 1000);
+  if (delay <= MAX_START_DELAY_MS) return null;
+  return `the unit started ${Math.round(delay / 1000)} s after the planned start (at most ${MAX_START_DELAY_MS / 1000} s); its lifetime would outlast the fence`;
 }
 
 export function canaryOrigin(config: CanaryConfig): string {

@@ -59,6 +59,7 @@ import {
   parseCanaryConfig,
   readSuiteResults,
   renderCanarySummary,
+  lateStartProblem,
   residencyProblems,
   startFloorViolation,
   serverArgv,
@@ -479,6 +480,8 @@ async function main(): Promise<void> {
   if (!windowEndRaw || !/Z$/.test(windowEndRaw) || !Number.isFinite(windowEnd)) throw new Error("--window-end <ISO-8601 UTC, ending in Z> is required");
   if (outRootArg === undefined) throw new Error("--out-root is required");
   windowTtlSeconds(Date.now(), windowEnd, config.windowSeconds);
+  const late = lateStartProblem(Date.now(), windowEnd, config.windowSeconds);
+  if (late !== null) throw new Error(late);
   const apiKey = readMaintenanceKey(process.env);
   assertKeyShape(apiKey);
   mkdirSync(outRootArg, { recursive: true, mode: 0o700 });
@@ -592,6 +595,12 @@ async function main(): Promise<void> {
               }
               if (!arm.required && left < arm.minChildSecondsLeft) {
                 arms.push(skipped(arm, `only ${Math.floor(left / 60)} min left`));
+                continue;
+              }
+              // Every model load re-checks that the window is still ours (not only every ~30 s).
+              await checkWindow(signal).catch((err: unknown) => trip(errorText(err)));
+              if (signal.aborted) {
+                arms.push(skipped(arm, stopReason ?? "stopped"));
                 continue;
               }
               // Every model load re-checks the start floor (the drain or an earlier arm may have left

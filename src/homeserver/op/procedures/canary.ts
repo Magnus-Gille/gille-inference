@@ -2,7 +2,7 @@
  * Release canary as a guided operator procedure (INFER-592; first use INFER-583, LFM3-1.7B).
  *
  * One command for the owner: `npm run op -- canary run`. The engine verifies the checkout, mints a
- * short-lived admin key, dry-runs the runner in the unit's exact identity, asks for one typed
+ * short-lived admin key, dry-runs the runner as the unit's user and environment (without the GPU groups), asks for one typed
  * confirmation, starts the unit, waits for it and finishes (verify, revoke) in the same command.
  * The runner (scripts/release-canary.ts) opens the exclusive maintenance window itself, runs the
  * arms of the reviewed config deploy/canary/current.json against a transient loopback llama-server,
@@ -43,8 +43,17 @@ export const CANARY_INPUTS_PATTERN = "^(HOMESERVER_GPU_SERVING_PCI_ADDRESS|HOMES
 
 /** The longest window a config may ask for; the unit's lifetimes follow the config's own window. */
 export const WINDOW_SECONDS = CANARY_LIMITS.maxWindowSeconds;
-export const RUNTIME_MAX_SECONDS = WINDOW_SECONDS - 120;
 export const STOP_TIMEOUT_SECONDS = 5 * 60;
+/**
+ * The unit, including its stop grace, must be gone before the gateway fence ends. The fence ends at
+ * most 180 s before the approved window end (60 s drain + 120 s end margin in the runner's TTL);
+ * another 60 s cover a slow unit start (the runner refuses to start later than that).
+ */
+export const UNIT_FENCE_MARGIN_SECONDS = 180 + 60;
+export function unitRuntimeMaxSeconds(windowSeconds: number): number {
+  return windowSeconds - STOP_TIMEOUT_SECONDS - UNIT_FENCE_MARGIN_SECONDS;
+}
+export const RUNTIME_MAX_SECONDS = unitRuntimeMaxSeconds(WINDOW_SECONDS);
 export const KEY_MARGIN_SECONDS = 15 * 60;
 export const KEY_TTL_SECONDS = 9000;
 
@@ -143,7 +152,7 @@ export function createCanaryProcedure(paths: CanaryPaths = DEFAULT_CANARY_PATHS)
       workingDirectory: ctx.repo,
       environment,
       properties: [
-        `RuntimeMaxSec=${windowSeconds() - 120}`,
+        `RuntimeMaxSec=${unitRuntimeMaxSeconds(windowSeconds())}`,
         `TimeoutStopSec=${STOP_TIMEOUT_SECONDS}`,
         "KillMode=mixed",
         // The INFER-595 host guard removed human accounts from render/video; this unit runs as
@@ -193,14 +202,14 @@ export function createCanaryProcedure(paths: CanaryPaths = DEFAULT_CANARY_PATHS)
           root: [`/bin/sh -s -- mint <körning> <alias> admin ${KEY_TTL_SECONDS} maintenance-key   (rotskriptet)`],
         },
         {
-          title: "Torrkörning i enhetens exakta identitet och miljö, med --check-key (en GET /admin/maintenance/window).",
+          title: "Torrkörning som samma användare och med samma miljö som enheten, men utan GPU-grupperna (den startar ingen server), med --check-key (en GET /admin/maintenance/window).",
           why: "Bevisar admin-scope, att inget fönster är aktivt, GGUF-hashen, runtime-binären, att porten är ledig, disk och minne innan något startas.",
           root: ["systemd-run --unit=<körning>-dryrun --pipe --wait --collect --uid=magnus -p LoadCredential=maintenance-key:… node --import tsx scripts/release-canary.ts --dry-run --check-key"],
         },
         { title: "Du skriver canary för att starta.", why: "En enda medveten bekräftelse." },
         {
-          title: `Start av <körning>.service: RuntimeMaxSec=${win - 120}s, TimeoutStopSec=${STOP_TIMEOUT_SECONDS / 60}min, KillMode=mixed, NoNewPrivileges, SupplementaryGroups=render video (GPU-åtkomst), nyckeln via LoadCredential; källfilen tas bort när enheten är aktiv.`,
-          why: `Runnern öppnar fönstret, kör testerna mot en tillfällig llama-server på loopback, stoppar den och släpper fönstret; fönstret slutar senast ${win / 60} min efter start. Host guard (INFER-595) har tagit bort dig ur render/video, så enheten får GPU-grupperna själv; torrkörningen får dem inte eftersom den inte startar någon server.`,
+          title: `Start av <körning>.service: RuntimeMaxSec=${unitRuntimeMaxSeconds(win)}s, TimeoutStopSec=${STOP_TIMEOUT_SECONDS / 60}min, KillMode=mixed, NoNewPrivileges, SupplementaryGroups=render video (GPU-åtkomst), nyckeln via LoadCredential; källfilen tas bort när enheten är aktiv.`,
+          why: `Runnern öppnar fönstret, kör testerna mot en tillfällig llama-server på loopback, stoppar den och släpper fönstret; fönstret slutar senast ${win / 60} min efter start, och enheten inklusive stopptid är borta innan gatewayens spärr släpps. Host guard (INFER-595) har tagit bort dig ur render/video, så enheten får GPU-grupperna själv; torrkörningen får dem inte eftersom den inte startar någon server.`,
           root: [`systemd-run --unit=<körning> -p 'SupplementaryGroups=render video' … --window-end <start+${win / 60}min> --out-root ~/eval-runs/canary/<körning>`, "/bin/sh -s -- remove-key <körning> maintenance-key"],
         },
         {

@@ -14,6 +14,7 @@ import {
   parseCanaryConfig,
   readSuiteResults,
   renderCanarySummary,
+  lateStartProblem,
   residencyProblems,
   startFloorViolation,
   serverArgv,
@@ -79,6 +80,8 @@ describe("canary config", () => {
     ["a start floor above the host", (c: Record<string, unknown>) => { c["minStartUsableGiB"] = 200; }],
     ["an explicit null start floor", (c: Record<string, unknown>) => { c["minStartUsableGiB"] = null; }],
     ["a speculative type other than built-in MTP", (c: Record<string, unknown>) => { arms(c)[0]!["serverArgs"] = ["--spec-type", "ngram-mod"]; }],
+    ["a non-numeric draft length", (c: Record<string, unknown>) => { arms(c)[0]!["serverArgs"] = ["--spec-draft-n-max", "--jinja"]; }],
+    ["a draft length over 16", (c: Record<string, unknown>) => { arms(c)[0]!["serverArgs"] = ["--spec-draft-n-max", "64"]; }],
     ["--spec-type without a value", (c: Record<string, unknown>) => { arms(c)[0]!["serverArgs"] = ["--spec-type"]; }],
     ["a fractional start floor", (c: Record<string, unknown>) => { c["minStartUsableGiB"] = 60.5; }],
   ])("refuses %s", (_name, fn) => {
@@ -96,6 +99,12 @@ describe("canary config", () => {
     const [control, mtp] = [c.arms[1]!, c.arms[2]!];
     expect(mtp.serverArgs).toEqual([...control.serverArgs, "--spec-type", "draft-mtp", "--spec-draft-n-max", "2"]);
     expect(mtp.suiteArgs).toEqual(control.suiteArgs);
+  });
+
+  it("refuses a unit that starts more than 60 s after the planned start", () => {
+    const end = Date.parse("2026-12-21T01:30:00Z");
+    expect(lateStartProblem(end - 5400_000 + 30_000, end, 5400)).toBeNull();
+    expect(lateStartProblem(end - 5400_000 + 61_000, end, 5400)).toMatch(/61 s after the planned start/);
   });
 
   it("defaults the start floor to the running floor and enforces a configured one", () => {

@@ -62,7 +62,9 @@ unit does not get the groups: it starts no server.
 
 **Prerequisite for this launcher (owner decision 2026-12-19, INFER-637):** this procedure may run
 after the host guard without INFER-599, because the one unit that holds the GPU groups is also the
-unit that opens the verified exclusive window, ends (`RuntimeMaxSec`) before the window does,
+unit that opens the verified exclusive window, is gone before the gateway fence ends
+(`RuntimeMaxSec` = window − 300 s stop grace − 240 s; the runner refuses to start more than 60 s
+late, and re-checks the window before every server launch),
 starts servers only inside it on loopback, and releases it only after every server is proven
 stopped; if the runner dies, the gateway keeps the fence until its TTL. Every **other** GPU
 envelope launcher (for example `systemd-run --user` children) stays blocked until INFER-599.

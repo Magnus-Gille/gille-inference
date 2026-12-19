@@ -3,7 +3,8 @@ import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 
 import { Engine, type Action } from "../src/homeserver/op/engine.js";
-import { createCanaryProcedure, KEY_TTL_SECONDS, RUNTIME_MAX_SECONDS, STOP_TIMEOUT_SECONDS, WINDOW_SECONDS } from "../src/homeserver/op/procedures/canary.js";
+import { createCanaryProcedure, KEY_TTL_SECONDS, RUNTIME_MAX_SECONDS, STOP_TIMEOUT_SECONDS, unitRuntimeMaxSeconds, WINDOW_SECONDS } from "../src/homeserver/op/procedures/canary.js";
+import { dryRunArgv, startArgv } from "../src/homeserver/op/systemd.js";
 import { procedures } from "../src/homeserver/op/registry.js";
 import { listRuns } from "../src/homeserver/op/state.js";
 import type { CommandResult } from "../src/homeserver/op/host.js";
@@ -143,8 +144,10 @@ describe("op canary", () => {
     expect(argv).toContain(`TimeoutStopSec=${STOP_TIMEOUT_SECONDS}`);
     // The host guard (INFER-595) took render/video from the owner; the unit grants them itself.
     expect(argv).toContain("SupplementaryGroups=render video");
-    // Lifetimes: unit runtime < window end < key expiry, with the stop grace in between.
-    expect(RUNTIME_MAX_SECONDS).toBeLessThan(WINDOW_SECONDS);
+    // Lifetimes: unit runtime + stop grace end before the gateway fence (window end - 180 s), with
+    // the allowed start delay; the key outlives the window.
+    expect(RUNTIME_MAX_SECONDS + STOP_TIMEOUT_SECONDS + 60).toBeLessThanOrEqual(WINDOW_SECONDS - 180);
+    expect(unitRuntimeMaxSeconds(2400) + STOP_TIMEOUT_SECONDS + 60).toBeLessThanOrEqual(2400 - 180);
     expect(KEY_TTL_SECONDS).toBeGreaterThan(WINDOW_SECONDS + STOP_TIMEOUT_SECONDS);
     const text = host.out.join("\n");
     expect(text).toContain("Resultat: GO");
@@ -318,7 +321,7 @@ describe("op canary", () => {
     host.files.set(`${REPO}/deploy/canary/current.json`, { text: CONFIG.replace('"windowSeconds": 5400', '"windowSeconds": 3600'), mode: 0o644 });
     expect(await act(host, "plan")).toBe(0);
     const text = host.out.join("\n");
-    expect(text).toContain("RuntimeMaxSec=3480s");
+    expect(text).toContain("RuntimeMaxSec=3060s");
     expect(text).toContain("senast 60 min efter start");
   });
 
@@ -330,6 +333,12 @@ describe("op canary", () => {
     expect(text).toContain("startgolv 120 GiB");
     expect(host.sudoValidations).toBe(0);
     expect([...host.units.keys()]).toEqual([]);
+  });
+
+  it("never gives the dry-run unit the GPU groups", () => {
+    const spec = { name: "canary-x", uid: "magnus", workingDirectory: "/r", environment: {}, properties: ["SupplementaryGroups=render video"], credentials: [], command: ["node"] };
+    expect(dryRunArgv(spec)).not.toContain("SupplementaryGroups=render video");
+    expect(startArgv(spec)).toContain("SupplementaryGroups=render video");
   });
 
   it("plan discloses the GPU group grant of the start step (ADR-011 plan contract)", async () => {

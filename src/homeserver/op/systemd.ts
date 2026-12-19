@@ -36,7 +36,7 @@ function commonArgs(spec: UnitSpec): string[] {
   ];
 }
 
-/** argv for a blocking dry run in the unit's exact identity and environment. */
+/** argv for a blocking dry run as the unit's user, with its environment; never its extra properties (e.g. GPU groups). */
 export function dryRunArgv(spec: UnitSpec): string[] {
   return ["systemd-run", `--unit=${spec.name}-dryrun`, "--pipe", "--wait", "--collect", "--quiet", ...commonArgs(spec), ...spec.command];
 }
