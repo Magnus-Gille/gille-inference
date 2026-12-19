@@ -16,6 +16,7 @@
 set -euo pipefail
 export LC_ALL=C
 CONF=${KRUTROK_RENDER_CONF:-/etc/krutrok-render/render.conf}
+unset TZDIR GPU_TZ  # the zone comes from render.conf only, read from the system's zoneinfo
 # shellcheck source=/dev/null
 . "$CONF"
 die() { echo "krutrok-render: $*" >&2; exit 1; }
@@ -27,7 +28,14 @@ if [ "$cmd" = gpu-window ]; then
   [ "$(id -u)" = 0 ] || die "only root (the owner) opens, closes or reads the art session window"
   case ${GPU:-off} in probe|on) ;; *) die "GPU rendering is off in render.conf (install with GPU=on)" ;; esac
   wdir=$(dirname "$GPU_WINDOW")
-  hhmm() { date -d "@$1" +%H:%M; }
+  # GPU_HOURS, the day's count and the times shown are the owner's local time, not the host's
+  # (the M5 runs on UTC). A render.conf from before GPU_TZ means Stockholm.
+  export TZ=${GPU_TZ:-Europe/Stockholm}
+  hhmm() { date -d "@$1" +'%H:%M %Z'; }
+  tz_ok() {  # date silently falls back to UTC for an unknown zone: a window must not open then
+    [[ $TZ =~ ^[A-Za-z_]+(/[A-Za-z_+-]+)*$ ]] && [[ $TZ != right/* && $TZ != posix/* ]] && [ -f "/usr/share/zoneinfo/$TZ" ] \
+      && [ "$(head -c 4 "/usr/share/zoneinfo/$TZ")" = TZif ]
+  }
   current() {  # the open window's end, as the dispatcher reads it
     local until boot
     [ -f "$GPU_WINDOW" ] && [ ! -L "$GPU_WINDOW" ] || return 1
@@ -47,9 +55,10 @@ if [ "$cmd" = gpu-window ]; then
   open)
     [ $# = 3 ] && [[ $3 =~ ^[0-9]{1,3}$ ]] && [ $((10#$3)) -ge 1 ] && [ $((10#$3)) -le "$GPU_WINDOW_MAX_MIN" ] \
       || die "usage: krutrok-render gpu-window open MINUTES (1 to $GPU_WINDOW_MAX_MIN)"
+    tz_ok || die "GPU_TZ ($TZ) is not a time zone on this host; no window opens"
     now=$(date +%s) hour=$((10#$(date +%H))) first=${GPU_HOURS%-*} last=${GPU_HOURS#*-}
     [ "$hour" -ge "$first" ] && [ "$hour" -lt "$last" ] \
-      || die "art session windows are daytime only ($first:00 to $last:00 local time)"
+      || die "art session windows are daytime only ($first:00 to $last:00, $TZ)"
     if [ "$last" = 24 ]; then day_end=$(date -d "tomorrow 00:00" +%s); else day_end=$(date -d "today $last:00" +%s); fi
     until=$((now + 10#$3 * 60))
     [ "$until" -le "$day_end" ] || until=$day_end

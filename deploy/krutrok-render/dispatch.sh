@@ -564,7 +564,7 @@ run_job() {
     if [ "$use_gpu" = 1 ] && ! gpu_start; then use_gpu=0; fi
     if [ "$use_gpu" = 1 ]; then
       [ "$deadline" -le $(($(date +%s) + GPU_JOB_MAX)) ] || deadline=$(($(date +%s) + GPU_JOB_MAX))
-      note "=== GPU: on until $(date -d "@$gpu_until" +%H:%M) (art session window), at most $GPU_JOB_MAX s ==="
+      note "=== GPU: on until $(date -u -d "@$gpu_until" +'%H:%M UTC') (art session window), at most $GPU_JOB_MAX s ==="
     elif [ "${META[GPU]}" = require ]; then
       finish rejected "the job requires the GPU, but $gpu_why"
       return

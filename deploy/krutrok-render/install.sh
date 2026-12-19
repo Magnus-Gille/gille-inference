@@ -107,7 +107,7 @@ GITHUB_HOSTKEY='github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6U
 REPO_RE='^(https://github\.com/|git@github\.com:)[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$'
 # GPU (INFER-633). An upgrade keeps the installed GPU settings unless the environment sets them.
 for v in GPU GPU_NODE GPU_LEASE_DIR GPU_JOB_MAX GPU_MIN_LEFT GPU_JOB_MAX_MIB GPU_FOREIGN_MAX_MIB GPU_IDLE_MAX_MIB \
-         GPU_WINDOW_MAX_MIN GPU_WINDOWS_PER_DAY GPU_HOURS GPU_GATEWAY_HEALTH; do
+         GPU_WINDOW_MAX_MIN GPU_WINDOWS_PER_DAY GPU_HOURS GPU_TZ GPU_GATEWAY_HEALTH; do
   if [ -z "${!v:-}" ] && [ -f "$ETC/render.conf" ]; then
     printf -v "$v" '%s' "$(sed -n "s/^$v=//p" "$ETC/render.conf" | tail -n1)"
   fi
@@ -129,12 +129,13 @@ GPU_FOREIGN_MAX_MIB=${GPU_FOREIGN_MAX_MIB:-256}  # GPU memory other clients may 
 GPU_IDLE_MAX_MIB=${GPU_IDLE_MAX_MIB:-2048}       # the driver's counters' ceiling for a free GPU
 GPU_WINDOW_MAX_MIN=${GPU_WINDOW_MAX_MIN:-60}
 GPU_WINDOWS_PER_DAY=${GPU_WINDOWS_PER_DAY:-3}
-GPU_HOURS=${GPU_HOURS:-7-22}                     # local time, from-to (to excluded)
+GPU_HOURS=${GPU_HOURS:-7-22}                     # owner's local time (GPU_TZ), from-to (to excluded)
+GPU_TZ=${GPU_TZ:-Europe/Stockholm}               # the owner's time zone (the host may run on UTC)
 GPU_GATEWAY_HEALTH=${GPU_GATEWAY_HEALTH:-}       # the gateway's /healthz (it reports its GPU lease)
 GPU_PDEV=""
 # Every GPU setting goes into render.conf unquoted (the dispatcher sources it), in every mode.
 for v in GPU GPU_NODE GPU_LEASE_DIR GPU_JOB_MAX GPU_MIN_LEFT GPU_JOB_MAX_MIB GPU_FOREIGN_MAX_MIB GPU_IDLE_MAX_MIB \
-         GPU_WINDOW_MAX_MIN GPU_WINDOWS_PER_DAY GPU_HOURS GPU_GATEWAY_HEALTH; do
+         GPU_WINDOW_MAX_MIN GPU_WINDOWS_PER_DAY GPU_HOURS GPU_TZ GPU_GATEWAY_HEALTH; do
   [[ ${!v} =~ ^[A-Za-z0-9._/:-]*$ ]] || { echo "ABORT: $v holds characters render.conf cannot carry" >&2; exit 1; }
 done
 cmd=${1:-}
@@ -291,6 +292,10 @@ check_gpu() {  # sets GPU_PDEV; only the configured render node of one AMD GPU, 
   [ "$GPU_WINDOW_MAX_MIN" -ge 1 ] && [ "$GPU_WINDOW_MAX_MIN" -le 120 ] || die "GPU_WINDOW_MAX_MIN must be 1 to 120"
   [[ $GPU_HOURS =~ ^([0-9]{1,2})-([0-9]{1,2})$ ]] && [ "${BASH_REMATCH[1]}" -lt "${BASH_REMATCH[2]}" ] \
     && [ "${BASH_REMATCH[2]}" -le 24 ] || die "GPU_HOURS must be FROM-TO hours, for example 7-22"
+  [[ $GPU_TZ =~ ^[A-Za-z_]+(/[A-Za-z_+-]+)*$ ]] && [[ $GPU_TZ != right/* && $GPU_TZ != posix/* ]] \
+    && [ -f "/usr/share/zoneinfo/$GPU_TZ" ] \
+    && [ "$(head -c 4 "/usr/share/zoneinfo/$GPU_TZ")" = TZif ] \
+    || die "GPU_TZ must be a time zone in /usr/share/zoneinfo, for example Europe/Stockholm"
   name=$(basename "$GPU_NODE")
   [[ $GPU_NODE == /dev/dri/renderD* ]] && [[ $name =~ ^renderD[0-9]+$ ]] || die "GPU_NODE must be a /dev/dri/renderD* node"
   [ -c "$GPU_NODE" ] && [ ! -L "$GPU_NODE" ] || die "$GPU_NODE is not a character device"
@@ -489,6 +494,7 @@ GPU_IDLE_MAX_MIB=$GPU_IDLE_MAX_MIB
 GPU_WINDOW_MAX_MIN=$GPU_WINDOW_MAX_MIN
 GPU_WINDOWS_PER_DAY=$GPU_WINDOWS_PER_DAY
 GPU_HOURS=$GPU_HOURS
+GPU_TZ=$GPU_TZ
 BOOT_ID=/proc/sys/kernel/random/boot_id
 CONF
 }
@@ -707,10 +713,11 @@ verify)
   check_submission_group
   # The installed GPU settings, not this shell's overrides: they are what the dispatcher reads.
   for v in GPU GPU_NODE GPU_LEASE_DIR GPU_JOB_MAX GPU_MIN_LEFT GPU_JOB_MAX_MIB GPU_FOREIGN_MAX_MIB GPU_IDLE_MAX_MIB \
-           GPU_WINDOW_MAX_MIN GPU_WINDOWS_PER_DAY GPU_HOURS GPU_GATEWAY_HEALTH; do
+           GPU_WINDOW_MAX_MIN GPU_WINDOWS_PER_DAY GPU_HOURS GPU_TZ GPU_GATEWAY_HEALTH; do
     printf -v "$v" '%s' "$(sed -n "s/^$v=//p" "$ETC/render.conf" | tail -n1)"
   done
   GPU=${GPU:-off}  # a render.conf from before INFER-633 has no GPU line
+  GPU_TZ=${GPU_TZ:-Europe/Stockholm}  # nor one from before GPU_TZ (the client assumes the same)
   # The installed GPU mode must still name the same device.
   check_gpu
   if [ "$GPU" = off ]; then
