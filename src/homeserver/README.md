@@ -1076,10 +1076,21 @@ and never persisted); lookup is timing-safe. Each request then passes the spine:
    retry delay for an empty zero-RPM bucket. `X-RateLimit-Remaining` is omitted for shared buckets to avoid
    disclosing other consumers' usage.
 4. **Admission (two lanes)** — a single GPU-slot budget (`HOMESERVER_MAX_INFLIGHT`) is
-   shared. When the box is at capacity: **guest** requests get an immediate, honest
-   `503 server_busy`; **owner** requests *queue* up to `HOMESERVER_OWNER_QUEUE_MAX_MS`
-   for a slot to free (owner preempts guest under contention). A per-key `maxParallel`
-   in-flight cap stops one key monopolizing the box.
+   shared. **Guest** requests get an immediate `503 server_busy` when global slots are full
+   (`Retry-After: HOMESERVER_BUSY_RETRY_AFTER_S`) or their per-key `maxParallel` is hit
+   (`Retry-After: 1`). **Owner** requests *queue* up to `HOMESERVER_OWNER_QUEUE_MAX_MS`
+   (code default `5000` ms) when global slots are full or their own positive, tracked per-key
+   `maxParallel` cap is reached (owner preempts guest under contention; other keys are not
+   blocked while global slots are free; `maxParallel <= 0` rejects immediately as
+   `key_parallel_cap`). Disconnecting while queued removes the waiter without consuming a
+   slot or counting a refusal. If the queue deadline expires on either global capacity or
+   per-key `maxParallel`, the gateway records `owner_queue_timeout` in `GET /admin/admission`
+   and returns `503 server_busy` with `Retry-After: max(1, ceil(HOMESERVER_OWNER_QUEUE_MAX_MS / 1000))`.
+   HTTP clients receive `error.code: "server_busy"` plus `Retry-After` (MCP `ask` also sets
+   `_meta.retryable: true` and `_meta.retry_after_seconds`); retry with bounded attempts,
+   `Retry-After` backoff with jitter, and a caller deadline, and do not blindly retry `402`
+   or unknown post-dispatch/streaming outcomes. See `docs/gateway-api-contract.md` for the
+   full client contract.
 5. **Bench / maintenance mode (#108, TTL safety net #105)** — `POST /admin/maintenance {on:true}`
    (or boot with `HOMESERVER_MAINTENANCE_MODE=on`) makes the gateway refuse **guest** admission
    with `503` + `Retry-After: HOMESERVER_MAINTENANCE_RETRY_AFTER_S` while a heavy batch /

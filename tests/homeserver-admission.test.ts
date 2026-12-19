@@ -67,6 +67,38 @@ describe("admit() pure decision", () => {
     expect(r.decision).toBe("reject");
   });
 
+  it("per-key cap queues tracked owner with positive cap, but immediately rejects guest or zero cap", () => {
+    const ownerQueued = admit(
+      state({ inflight: 0 }),
+      reqFor("owner", { keyId: "alice", keyMaxParallel: 2, keyInflight: 2 }),
+      CFG
+    );
+    expect(ownerQueued).toMatchObject({ decision: "queue", maxWaitMs: CFG.ownerQueueMaxMs });
+
+    const guestRejected = admit(
+      state({ inflight: 0 }),
+      reqFor("guest", { keyId: "guest-1", keyMaxParallel: 2, keyInflight: 2 }),
+      CFG
+    );
+    expect(guestRejected).toMatchObject({
+      decision: "reject",
+      status: 503,
+      retryAfterSeconds: 1,
+      reason: "key_parallel_cap",
+    });
+
+    const ownerZeroCap = admit(
+      state({ inflight: 0 }),
+      reqFor("owner", { keyId: "alice", keyMaxParallel: 0, keyInflight: 0 }),
+      CFG
+    );
+    expect(ownerZeroCap).toMatchObject({
+      decision: "reject",
+      status: 503,
+      reason: "key_parallel_cap",
+    });
+  });
+
   it("wouldSwapModel reflects requestedModel vs activeModel", () => {
     const swap = admit(state({ activeModel: "a" }), reqFor("owner", { requestedModel: "b" }), CFG);
     expect(swap.wouldSwapModel).toBe(true);
@@ -261,6 +293,127 @@ describe("AdmissionController", () => {
     await expect(
       ctrl.acquire(reqFor("owner", { keyMaxParallel: 1, keyInflight: 1 }))
     ).rejects.toBeInstanceOf(AdmissionRejected);
+  });
+
+  it("owner exceeding per-key cap queues (while other keys proceed) and admits on same-key release", async () => {
+    const ctrl = new AdmissionController({
+      maxInflight: 4,
+      ownerQueueMaxMs: 1000,
+      retryAfterAtCapSeconds: 2,
+    });
+    const rel1 = await ctrl.acquire(reqFor("owner", { keyId: "alice", keyMaxParallel: 2, keyInflight: 0 }));
+    const rel2 = await ctrl.acquire(reqFor("owner", { keyId: "alice", keyMaxParallel: 2, keyInflight: 1 }));
+
+    // Guest hitting its own cap still gets an immediate 503 with Retry-After: 1.
+    const guestErr = await ctrl.acquire(
+      reqFor("guest", { keyId: "guest-1", keyMaxParallel: 1, keyInflight: 1 })
+    ).then(
+      (rel) => { rel(); return null; },
+      (err: unknown) => err,
+    );
+    expect(guestErr).toBeInstanceOf(AdmissionRejected);
+    expect(guestErr).toMatchObject({ reason: "key_parallel_cap", retryAfterSeconds: 1 });
+
+    // Third owner request for alice queues even though 2 global slots are free.
+    let alice3Admitted = false;
+    const alice3P = ctrl.acquire(reqFor("owner", { keyId: "alice", keyMaxParallel: 2, keyInflight: 2 })).then((rel) => {
+      alice3Admitted = true;
+      return rel;
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(alice3Admitted).toBe(false);
+    expect(ctrl.snapshot()).toMatchObject({ inflight: 2, ownerQueued: 1 });
+
+    // Another key is unaffected while alice is queued on her own cap.
+    const bobRel = await ctrl.acquire(reqFor("owner", { keyId: "bob", keyMaxParallel: 1, keyInflight: 0 }));
+    expect(ctrl.snapshot()).toMatchObject({ inflight: 3, ownerQueued: 1 });
+    bobRel();
+    expect(alice3Admitted).toBe(false);
+
+    rel1();
+    const rel3 = await alice3P;
+    expect(alice3Admitted).toBe(true);
+    expect(ctrl.snapshot()).toMatchObject({ inflight: 2, ownerQueued: 0 });
+    rel2();
+    rel3();
+    expect(ctrl.snapshot()).toMatchObject({ inflight: 0, ownerQueued: 0 });
+  });
+
+  it("owner queued on per-key cap times out with owner_queue_timeout and Retry-After", async () => {
+    const ctrl = new AdmissionController({
+      maxInflight: 4,
+      ownerQueueMaxMs: 30,
+      retryAfterAtCapSeconds: 2,
+    });
+    const rel1 = await ctrl.acquire(reqFor("owner", { keyId: "alice", keyMaxParallel: 1, keyInflight: 0 }));
+    const err = await ctrl.acquire(reqFor("owner", { keyId: "alice", keyMaxParallel: 1, keyInflight: 1 })).then(
+      (rel) => { rel(); return null; },
+      (e: unknown) => e,
+    );
+    expect(err).toBeInstanceOf(AdmissionRejected);
+    expect(err).toMatchObject({ reason: "owner_queue_timeout", retryAfterSeconds: 1 });
+    expect(ctrl.snapshot()).toMatchObject({ inflight: 1, ownerQueued: 0 });
+    expect(ctrl.occupancy().rejections.byReason.owner_queue_timeout).toBe(1);
+    rel1();
+  });
+
+  it("owner with zero per-key cap rejects immediately with key_parallel_cap", async () => {
+    const ctrl = new AdmissionController({
+      maxInflight: 4,
+      ownerQueueMaxMs: 5000,
+      retryAfterAtCapSeconds: 2,
+    });
+    const start = Date.now();
+    const err = await ctrl.acquire(reqFor("owner", { keyId: "disabled", keyMaxParallel: 0, keyInflight: 0 })).then(
+      (rel) => { rel(); return null; },
+      (e: unknown) => e,
+    );
+    expect(Date.now() - start).toBeLessThan(200);
+    expect(err).toBeInstanceOf(AdmissionRejected);
+    expect(err).toMatchObject({ reason: "key_parallel_cap", retryAfterSeconds: 5 });
+  });
+
+  it("removes a disconnected owner waiting on its per-key cap without leaking waiters or slots", async () => {
+    const ctrl = new AdmissionController({
+      maxInflight: 4,
+      ownerQueueMaxMs: 1000,
+      retryAfterAtCapSeconds: 2,
+    });
+    const rel1 = await ctrl.acquire(reqFor("owner", { keyId: "alice", keyMaxParallel: 1, keyInflight: 0 }));
+    const ac = new AbortController();
+    const cancelledP = acquireWithSignal(
+      ctrl,
+      reqFor("owner", { keyId: "alice", keyMaxParallel: 1, keyInflight: 1 }),
+      ac.signal,
+    ).then(
+      (rel) => { rel(); return { kind: "resolved" as const }; },
+      (error: unknown) => ({ kind: "rejected" as const, error }),
+    );
+    const nextP = ctrl.acquire(reqFor("owner", { keyId: "alice", keyMaxParallel: 1, keyInflight: 1 })).then((rel) => {
+      return rel;
+    });
+
+    try {
+      expect(ctrl.snapshot()).toMatchObject({ inflight: 1, ownerQueued: 2 });
+      expect(ctrl.occupancy().queued.every((q) => q.keyCapped)).toBe(true);
+      ac.abort();
+
+      const cancelled = await within(cancelledP, 100);
+      expect(cancelled.settled).toBe(true);
+      if (cancelled.settled && cancelled.value.kind === "rejected") {
+        expect((cancelled.value.error as Error).name).toBe("AdmissionCancelled");
+      }
+      expect(ctrl.snapshot()).toMatchObject({ inflight: 1, ownerQueued: 1 });
+      expect(ctrl.occupancy().rejections.total).toBe(0);
+
+      rel1();
+      const relNext = await within(nextP, 250);
+      expect(relNext.settled).toBe(true);
+      if (relNext.settled) relNext.value();
+      expect(ctrl.snapshot()).toMatchObject({ inflight: 0, ownerQueued: 0 });
+    } finally {
+      rel1();
+    }
   });
 
   it("INFER-528: a stale caller per-key count cannot exceed max_parallel", async () => {
