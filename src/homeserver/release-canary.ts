@@ -173,10 +173,10 @@ export const CANARY_STOP_TIMEOUT_SECONDS = 5 * 60;
 /**
  * The unit, including its stop grace, must be gone before the gateway fence ends. The runner asks
  * for a fence ending at most 180 s before the approved window end (60 s drain + 120 s end margin);
- * 60 s cover the allowed late start and another 60 s are slack for rounding and GPU teardown after
- * SIGKILL.
+ * 60 s cover the allowed late start, another 60 s are slack for GPU teardown after SIGKILL, and
+ * 10 s absorb the runner's whole-second TTL and the open request's own latency.
  */
-export const CANARY_UNIT_FENCE_MARGIN_SECONDS = 180 + 60 + 60;
+export const CANARY_UNIT_FENCE_MARGIN_SECONDS = 180 + 60 + 60 + 10;
 /** Slack the granted fence must leave after the unit's worst-case end. */
 const FENCE_SLACK_MS = 60_000;
 

@@ -119,6 +119,19 @@ describe("canary config", () => {
       expect(fenceTooShortProblem(end - 600_000, end, win)).toMatch(/granted fence ends/);
     }
     expect(fenceTooShortProblem(Number.NaN, end, 5400)).toMatch(/unreadable/);
+    // Realistic grants: the runner asks for a whole-second TTL at any millisecond of the unit's
+    // allowed start delay, and the gateway opens the fence some time after the request.
+    for (const win of [2400, 5400]) {
+      const plannedStart = end - win * 1000;
+      for (const startDelayMs of [0, 123, 999, 30_500, 60_000]) {
+        for (const openLatencyMs of [0, 250, 2_000]) {
+          const requestAt = plannedStart + startDelayMs;
+          const ttl = windowTtlSeconds(requestAt, end, win);
+          const expiresAt = requestAt + openLatencyMs + ttl * 1000;
+          expect(fenceTooShortProblem(expiresAt, end, win)).toBeNull();
+        }
+      }
+    }
   });
 
   it("defaults the start floor to the running floor and enforces a configured one", () => {

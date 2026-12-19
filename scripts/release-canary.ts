@@ -498,12 +498,24 @@ async function main(): Promise<void> {
 
   const pre = await staticProblems(inputs, outRootArg);
   pre.problems.unshift(...timingProblems);
+  // The TTL is computed once, after the (slow) GGUF hash; too little time left is a preflight
+  // problem with a receipt, never an uncaught throw.
+  let ttlSeconds = 0;
+  if (timingProblems.length === 0) {
+    try {
+      ttlSeconds = windowTtlSeconds(Date.now(), windowEnd, config.windowSeconds);
+    } catch (err) {
+      pre.problems.unshift(errorText(err));
+    }
+  }
   const summary = { ...pre.facts, windowEnd: windowEndRaw };
   writeFileSync(join(outDir, "plan.json"), `${JSON.stringify(summary, null, 2)}\n`, { mode: 0o600 });
   const fetchImpl = boundFetch([inputs.gatewayOrigin, LLAMASWAP_ORIGIN, canaryOrigin(config)]);
   if (pre.problems.length > 0) {
     const inactive = await windowInactive(inputs.gatewayOrigin, apiKey, fetchImpl);
-    writeFileSync(join(outDir, "receipt.json"), `${JSON.stringify({ ...summary, verdict: "NO-GO", stopReason: null, anomaly: null, startError: `preflight failed: ${pre.problems.join("; ")}`, closeError: null, windowOpened: false, windowClosed: inactive, serversStopped: true, residency: [], residencyRead: true, keySelfRevoked: false, arms: [] }, null, 2)}\n`, { mode: 0o600 });
+    // Nothing started and the gateway confirms no window: the key is no longer needed.
+    const keySelfRevoked = inactive ? await selfRevoke(inputs.gatewayOrigin, apiKey, process.env["CANARY_KEY_ALIAS"], fetchImpl) : false;
+    writeFileSync(join(outDir, "receipt.json"), `${JSON.stringify({ ...summary, verdict: "NO-GO", stopReason: null, anomaly: null, startError: `preflight failed: ${pre.problems.join("; ")}`, closeError: null, windowOpened: false, windowClosed: inactive, serversStopped: true, residency: [], residencyRead: true, keySelfRevoked, arms: [] }, null, 2)}\n`, { mode: 0o600 });
     log(`preflight failed: ${pre.problems.join("; ")}`);
     throw new Error(`preflight failed: ${pre.problems.join("; ")}`);
   }
@@ -525,7 +537,6 @@ async function main(): Promise<void> {
   let windowOpened = false;
   let residency: string[] = [];
   let residencyRead = false;
-  const ttlSeconds = windowTtlSeconds(Date.now(), windowEnd, config.windowSeconds);
   // The window is released only when every server is proven stopped, llama-swap gained nothing,
   // and no host anomaly (OOM kill, protected unit change) fired; otherwise the gateway keeps the
   // fence until its TTL and the owner looks at the box first (AGENTS.md envelope rule).

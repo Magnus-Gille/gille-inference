@@ -63,7 +63,7 @@ unit does not get the groups: it starts no server.
 **Prerequisite for this launcher (owner decision 2026-12-19, INFER-637):** this procedure may run
 after the host guard without INFER-599, because the one unit that holds the GPU groups is also the
 unit that opens the verified exclusive window, is gone before the gateway fence ends
-(`RuntimeMaxSec` = window − 300 s stop grace − 300 s; the runner refuses to start more than 60 s
+(`RuntimeMaxSec` = window − 300 s stop grace − 310 s; the runner refuses to start more than 60 s
 late, starts no server unless the fence the gateway granted covers the unit's latest end plus 60 s,
 and re-checks the window before every server launch),
 starts servers only inside it on loopback, and releases it only after every server is proven
