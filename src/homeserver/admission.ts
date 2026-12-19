@@ -543,6 +543,8 @@ export class AdmissionController {
       this.ownerWaiters.push(waiter);
       signal?.addEventListener("abort", cancel, { once: true });
       if (signal?.aborted) cancel();
+      // Queued only to keep per-key FIFO while capacity is free: let the head waiter take it now.
+      else if (baseDecision.decision === "admit") this.drainQueue();
     });
   }
 

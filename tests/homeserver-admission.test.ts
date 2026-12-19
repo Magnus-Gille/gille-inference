@@ -433,11 +433,13 @@ describe("AdmissionController", () => {
       reqFor("owner", { keyId: "alice", keyMaxParallel: 1, keyInflight: 1, resolveKeyMaxParallel })
     ).then((rel) => { events.push("A3"); return rel; });
 
+    // The freed per-key capacity goes to the head waiter A2 at once (no idle slot until a
+    // release), while A3 stays queued behind it.
     await new Promise((r) => setTimeout(r, 20));
-    expect(events).toEqual([]);
-    expect(ctrl.snapshot()).toMatchObject({ inflight: 1, ownerQueued: 2 });
+    expect(events).toEqual(["A2"]);
+    expect(ctrl.snapshot()).toMatchObject({ inflight: 2, ownerQueued: 1 });
 
-    // Another key can still take the fast path while alice's waiters stay FIFO.
+    // Another key can still take the fast path while alice's remaining waiter stays queued.
     const bobRel = await ctrl.acquire(reqFor("owner", { keyId: "bob", keyMaxParallel: 1, keyInflight: 0 }));
     bobRel();
 
