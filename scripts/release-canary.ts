@@ -32,7 +32,7 @@
  */
 import { spawn, execFile, type ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
-import { accessSync, closeSync, constants, createReadStream, existsSync, lstatSync, mkdirSync, openSync, readFileSync, statfsSync, writeFileSync, appendFileSync } from "node:fs";
+import { accessSync, closeSync, constants, createReadStream, existsSync, fstatSync, mkdirSync, openSync, readFileSync, statfsSync, writeFileSync, appendFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { connect } from "node:net";
 import { join, resolve } from "node:path";
@@ -156,18 +156,33 @@ async function sha256File(path: string): Promise<string> {
   return hash.digest("hex");
 }
 
+/** Prefix of every draft-file problem; the arm loop turns one into a stop of the whole run. */
+export const DRAFT_PROBLEM_PREFIX = "the draft GGUF ";
+
 /**
  * Why a pinned file may not be used, or null: it must be a regular file (not a symlink) whose
- * sha256 matches. Used for the draft model in preflight and again right before every arm that
- * loads it, so a swap during an earlier arm is caught before the bytes reach llama-server.
+ * sha256 matches. The leaf is opened once with O_NOFOLLOW and both the type check (fstat) and the
+ * hash use that descriptor, so they see the same inode. llama-server still reopens the path by
+ * name afterwards; that residual gap needs write access to the owner's model directory and is
+ * documented in the runbook. Used for the draft in preflight and right before every arm that
+ * loads it.
  */
 export async function pinnedFileProblem(path: string, sha256: string, what: string): Promise<string | null> {
+  let fd: number;
   try {
-    const st = lstatSync(path);
-    if (st.isSymbolicLink() || !st.isFile()) return `the ${what} is not a regular file`;
-    return (await sha256File(path)) === sha256 ? null : `the ${what} sha256 does not match the config`;
+    fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === "ELOOP" ? `the ${what} is not a regular file` : `the ${what} cannot be read`;
+  }
+  try {
+    if (!fstatSync(fd).isFile()) return `the ${what} is not a regular file`;
+    const hash = createHash("sha256");
+    for await (const chunk of createReadStream("", { fd, autoClose: false, start: 0 })) hash.update(chunk as Buffer);
+    return hash.digest("hex") === sha256 ? null : `the ${what} sha256 does not match the config`;
   } catch {
     return `the ${what} cannot be read`;
+  } finally {
+    closeSync(fd);
   }
 }
 
@@ -441,6 +456,12 @@ export async function runArm(
       result.serverStopped = true;
       return result;
     }
+    // Hashing takes seconds: a stop rule that fired meanwhile must still prevent the launch.
+    if (signal.aborted) {
+      result.error = "stopped";
+      result.serverStopped = true;
+      return result;
+    }
   }
   log(`arm ${arm.label}: starting llama-server on ${canaryOrigin(config)}`);
   const t0 = Date.now();
@@ -674,7 +695,14 @@ async function main(): Promise<void> {
                 arms.push(skipped(arm, floor));
                 continue;
               }
-              arms.push(await runArm(inputs, arm, outDir, fetchImpl, signal, tracker, servers));
+              const ran = await runArm(inputs, arm, outDir, fetchImpl, signal, tracker, servers);
+              arms.push(ran);
+              // A draft that changed after preflight stops the run, even on an optional arm: the
+              // verdict must not stay GO when pinned bytes moved during the window.
+              if (ran.error !== null && ran.error.startsWith(DRAFT_PROBLEM_PREFIX)) {
+                trip(ran.error);
+                continue;
+              }
               if (servers.size > 0) {
                 trip("a canary server could not be proven stopped");
                 break;

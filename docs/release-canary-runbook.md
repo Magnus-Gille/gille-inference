@@ -113,7 +113,11 @@ never load it. The draft path must be canonical, and the runner re-checks that i
 n-gram speculation, a repeated speculative flag and a pinned draft that no arm uses are refused.
 `draft-dflash` runs whatever head the draft carries (DFlash2 included) on llama.cpp `87a9305`;
 `draft-dflash2` requires the DFlash2 candidate selector and silently skips speculation on a
-mismatch, so prefer `draft-dflash` and read the per-arm draft acceptance in the summary. Keep the
+mismatch, so prefer `draft-dflash` and read the per-arm draft acceptance in each arm's
+`suite/results.json` / `suite/REPORT.md` (summary.md does not carry it). A draft that fails the
+re-check stops the whole run (NO-GO), even on an optional arm. The check opens the file with
+`O_NOFOLLOW` and hashes that descriptor; llama-server then reopens the path by name, a residual
+gap that needs write access to the owner's model directory (keep staged files `0444`). Keep the
 speed arms matched: same context, suite flags and output budget, differing only by the
 speculative flags.
 

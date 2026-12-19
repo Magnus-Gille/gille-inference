@@ -28,7 +28,7 @@ import {
   type GuardBaseline,
 } from "../src/homeserver/release-canary.js";
 import type { HostSample, ProtectedUnitState } from "../src/homeserver/gate-b-calibration.js";
-import { boundFetch, pinnedFileProblem, portClosed, runArm, SELF_REVOKE_ALIAS, windowTtlSeconds } from "../scripts/release-canary.js";
+import { boundFetch, DRAFT_PROBLEM_PREFIX, pinnedFileProblem, portClosed, runArm, SELF_REVOKE_ALIAS, windowTtlSeconds } from "../scripts/release-canary.js";
 
 const TEXT = readFileSync(new URL("./fixtures/canary-lfm3.json", import.meta.url), "utf8");
 
@@ -209,6 +209,7 @@ describe("canary config", () => {
       ["a duplicate draft length", (c: Record<string, unknown>) => { withDraft(c, ["--spec-type", "draft-dflash", "--spec-draft-n-max", "15", "--spec-draft-n-max", "4"]); }],
       ["a non-canonical draft path (//)", (c: Record<string, unknown>) => { withDraft(c, ["--spec-type", "draft-dflash"]); c["draftGguf"] = "/home/magnus//models/d.gguf"; }],
       ["a non-canonical draft path (/./)", (c: Record<string, unknown>) => { withDraft(c, ["--spec-type", "draft-dflash"]); c["draftGguf"] = "/home/magnus/./models/d.gguf"; }],
+      ["a non-canonical gguf that names the draft", (c: Record<string, unknown>) => { withDraft(c, ["--spec-type", "draft-dflash"]); c["gguf"] = "/home/magnus/models//d.gguf"; }],
     ])("refuses %s", (_name, fn) => {
       expect(() => parseCanaryConfig(mutate(fn))).toThrow(/canary config/);
     });
@@ -398,6 +399,48 @@ describe("canary arm against a stand-in server", () => {
     expect(result.serverStopped).toBe(true);
     expect(await portClosed(5928)).toBe(true);
   }, 60_000);
+
+  it("refuses a changed or symlinked draft before a DFlash arm starts any server", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "canary-draftarm-"));
+    const draft = join(dir, "d.gguf");
+    writeFileSync(draft, "draft bytes");
+    const sha = createHash("sha256").update("draft bytes").digest("hex");
+    const base = { ...parseCanaryConfig(TEXT), runtimeBin: join(dir, "does-not-exist"), gguf: join(dir, "x.gguf"), port: 5926 };
+    const arm = { ...base.arms[0]!, serverArgs: ["--spec-type", "draft-dflash"] };
+    const inputsFor = (config: typeof base): Parameters<typeof runArm>[0] => ({ config, configSha256: "x", gatewayOrigin: "http://127.0.0.1:8080", gpuPci: null, runnerRelease: null, repo: process.cwd() });
+    const link = join(dir, "link.gguf");
+    symlinkSync(draft, link);
+    for (const [path, pinned, expected] of [[draft, "0".repeat(64), "the draft GGUF sha256 does not match the config"], [link, sha, "the draft GGUF is not a regular file"]] as const) {
+      const servers = new Set<never>();
+      const result = await runArm(inputsFor({ ...base, draftGguf: path, draftGgufSha256: pinned }), arm, dir, boundFetch(["http://127.0.0.1:5926"]), new AbortController().signal, { peakGtt: null, minUsable: null }, servers);
+      expect(result.error).toBe(expected);
+      expect(result.error!.startsWith(DRAFT_PROBLEM_PREFIX)).toBe(true);
+      expect(result.serverReady).toBe(false);
+      expect(servers.size).toBe(0);
+      expect(existsSync(join(dir, arm.label, "server.log"))).toBe(false);
+    }
+  });
+
+  it("does not launch when a stop rule fires while the draft is being hashed", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "canary-hashabort-"));
+    const draft = join(dir, "d.gguf");
+    writeFileSync(draft, "draft bytes");
+    const sha = createHash("sha256").update("draft bytes").digest("hex");
+    const config = { ...parseCanaryConfig(TEXT), runtimeBin: join(dir, "does-not-exist"), gguf: join(dir, "x.gguf"), port: 5925, draftGguf: draft, draftGgufSha256: sha };
+    const arm = { ...config.arms[0]!, serverArgs: ["--spec-type", "draft-dflash"] };
+    const stop = new AbortController();
+    const servers = new Set<never>();
+    // runArm passes its first abort check synchronously, then awaits the hash; the abort lands then.
+    const pending = runArm(
+      { config, configSha256: "x", gatewayOrigin: "http://127.0.0.1:8080", gpuPci: null, runnerRelease: null, repo: process.cwd() },
+      arm, dir, boundFetch(["http://127.0.0.1:5925"]), stop.signal, { peakGtt: null, minUsable: null }, servers,
+    );
+    stop.abort(new Error("oom_kill rose"));
+    const result = await pending;
+    expect(result.error).toBe("stopped");
+    expect(servers.size).toBe(0);
+    expect(existsSync(join(dir, arm.label, "server.log"))).toBe(false);
+  });
 
   it("never starts a server for an arm whose signal is already aborted", async () => {
     const dir = mkdtempSync(join(tmpdir(), "canary-preabort-"));

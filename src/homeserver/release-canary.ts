@@ -148,6 +148,7 @@ export function parseCanaryConfig(text: string): CanaryConfig {
   if (typeof model !== "string" || !MODEL.test(model)) fail("model must be a lowercase model id");
   for (const [name, p] of [["gguf", gguf], ["runtimeBin", runtimeBin]] as const) {
     if (typeof p !== "string" || !ABS_PATH.test(p) || p.split("/").includes("..")) fail(`${name} must be an absolute path under /home/magnus`);
+    if (posix.normalize(p) !== p || p.endsWith("/")) fail(`${name} must be a canonical path`);
   }
   if (typeof ggufSha256 !== "string" || !/^[0-9a-f]{64}$/.test(ggufSha256)) fail("ggufSha256 must be 64 lowercase hex");
   const hasDraftPath = Object.hasOwn(raw, "draftGguf");

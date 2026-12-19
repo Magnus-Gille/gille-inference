@@ -83,7 +83,7 @@
     {
       "label": "dflash8",
       "required": false,
-      "minChildSecondsLeft": 1000,
+      "minChildSecondsLeft": 1150,
       "serverArgs": [
         "-c",
         "32768",
