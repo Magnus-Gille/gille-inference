@@ -107,6 +107,8 @@ allows up to 105 seconds of admission, coding and verification. Its terminal res
 persistence. External dispatch-to-terminal timing and proved cleanup are required for acceptance.
 Omitting the field preserves the separate engine/check limits.
 
+### Default doctor inference probe (1.6.1)
+
 The default `m5 --profile <name> [--public|--private] doctor` runs one minimal synthetic `ask`
 (16-token cap, 10-second bound, single attempt, no retries) with `require_resident: true` on the
 selected route (default `public`) only when the gateway advertises `require_resident` in the `ask`

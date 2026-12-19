@@ -7,7 +7,7 @@ task.
 
 ## Owner client checks
 
-`m5` client 1.6.0 is distributed as a local tarball; it is not an npm release. By default,
+`m5` client 1.6.1 is distributed as a local tarball; it is not an npm release. By default,
 `m5 --profile codex [--public|--private] doctor` checks the configured route's MCP catalogue,
 transport, and content-blind historical evidence, then (when the gateway advertises boolean
 `ask.inputSchema.properties.require_resident`) calls `model_status` on the selected route
