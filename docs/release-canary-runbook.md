@@ -108,8 +108,14 @@ Speculation: `--spec-type draft-mtp` uses the GGUF's built-in MTP head. A separa
 (DFlash/DFlash2) is allowed only through the pinned `draftGguf` + `draftGgufSha256` pair; the
 runner verifies its sha256 in preflight and adds `-md <draftGguf>` only to arms whose
 `--spec-type` is `draft-dflash` or `draft-dflash2` (with optional `-ngld 0–999`), so control arms
-never load it. A draft path in argv, n-gram speculation and a pinned draft that no arm uses are
-refused.
+never load it. The draft path must be canonical, and the runner re-checks that it is a regular file
+(not a symlink) with the pinned sha256 right before every arm that loads it. A draft path in argv,
+n-gram speculation, a repeated speculative flag and a pinned draft that no arm uses are refused.
+`draft-dflash` runs whatever head the draft carries (DFlash2 included) on llama.cpp `87a9305`;
+`draft-dflash2` requires the DFlash2 candidate selector and silently skips speculation on a
+mismatch, so prefer `draft-dflash` and read the per-arm draft acceptance in the summary. Keep the
+speed arms matched: same context, suite flags and output budget, differing only by the
+speculative flags.
 
 ## Host guard (INFER-595)
 

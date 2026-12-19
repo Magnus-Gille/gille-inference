@@ -32,7 +32,7 @@
  */
 import { spawn, execFile, type ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
-import { accessSync, closeSync, constants, createReadStream, existsSync, mkdirSync, openSync, readFileSync, statfsSync, writeFileSync, appendFileSync } from "node:fs";
+import { accessSync, closeSync, constants, createReadStream, existsSync, lstatSync, mkdirSync, openSync, readFileSync, statfsSync, writeFileSync, appendFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { connect } from "node:net";
 import { join, resolve } from "node:path";
@@ -68,6 +68,7 @@ import {
   toolcallRunArgv,
   toolcallSummarizeArgv,
   toolcallVerdict,
+  usesDraftModel,
   type ArmResult,
   type CanaryArm,
   type CanaryConfig,
@@ -155,6 +156,21 @@ async function sha256File(path: string): Promise<string> {
   return hash.digest("hex");
 }
 
+/**
+ * Why a pinned file may not be used, or null: it must be a regular file (not a symlink) whose
+ * sha256 matches. Used for the draft model in preflight and again right before every arm that
+ * loads it, so a swap during an earlier arm is caught before the bytes reach llama-server.
+ */
+export async function pinnedFileProblem(path: string, sha256: string, what: string): Promise<string | null> {
+  try {
+    const st = lstatSync(path);
+    if (st.isSymbolicLink() || !st.isFile()) return `the ${what} is not a regular file`;
+    return (await sha256File(path)) === sha256 ? null : `the ${what} sha256 does not match the config`;
+  } catch {
+    return `the ${what} cannot be read`;
+  }
+}
+
 function diskFreeBytes(path: string): number | null {
   try {
     const s = statfsSync(path);
@@ -231,14 +247,10 @@ async function staticProblems(inputs: Inputs, outRoot: string): Promise<{ proble
     problems.push("the GGUF cannot be read");
   }
   let draftOk: boolean | null = null;
-  if (config.draftGguf !== null) {
-    try {
-      draftOk = (await sha256File(config.draftGguf)) === config.draftGgufSha256;
-      if (!draftOk) problems.push("the draft GGUF sha256 does not match the config");
-    } catch {
-      draftOk = false;
-      problems.push("the draft GGUF cannot be read");
-    }
+  if (config.draftGguf !== null && config.draftGgufSha256 !== null) {
+    const problem = await pinnedFileProblem(config.draftGguf, config.draftGgufSha256, "draft GGUF");
+    draftOk = problem === null;
+    if (problem !== null) problems.push(problem);
   }
   try {
     accessSync(config.runtimeBin, constants.X_OK);
@@ -421,6 +433,14 @@ export async function runArm(
     result.error = "stopped";
     result.serverStopped = true;
     return result;
+  }
+  if (config.draftGguf !== null && config.draftGgufSha256 !== null && usesDraftModel(arm.serverArgs)) {
+    const problem = await pinnedFileProblem(config.draftGguf, config.draftGgufSha256, "draft GGUF");
+    if (problem !== null) {
+      result.error = problem;
+      result.serverStopped = true;
+      return result;
+    }
   }
   log(`arm ${arm.label}: starting llama-server on ${canaryOrigin(config)}`);
   const t0 = Date.now();

@@ -1,4 +1,5 @@
-import { chmodSync, existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -27,7 +28,7 @@ import {
   type GuardBaseline,
 } from "../src/homeserver/release-canary.js";
 import type { HostSample, ProtectedUnitState } from "../src/homeserver/gate-b-calibration.js";
-import { boundFetch, portClosed, runArm, SELF_REVOKE_ALIAS, windowTtlSeconds } from "../scripts/release-canary.js";
+import { boundFetch, pinnedFileProblem, portClosed, runArm, SELF_REVOKE_ALIAS, windowTtlSeconds } from "../scripts/release-canary.js";
 
 const TEXT = readFileSync(new URL("./fixtures/canary-lfm3.json", import.meta.url), "utf8");
 
@@ -149,9 +150,16 @@ describe("canary config", () => {
     expect(c.ticket).toBe("INFER-647");
     expect(c.ggufSha256).toBe("ded20b3bb3e98b9872a53e6e4c59b4b2e4c77d793c9559ac5c534d415addeb91");
     expect(c.draftGgufSha256).toBe("f60ab6dee1087d830cea161e8b9aa0190fe4e1dd857a78caa892aa2664f461d2");
-    expect(c.arms.map((a) => [a.label, a.required])).toEqual([["int4", true], ["dflash15", true], ["dflash8", false], ["dflash4", false]]);
+    expect(c.arms.map((a) => [a.label, a.required])).toEqual([["int4", true], ["dflash15", true], ["dflash8", false]]);
+    // Matched arms: each DFlash arm differs from the control only by the speculative flags, and the
+    // shared suite settings (prompt sizes, output budget, thinking control) are identical.
+    const [control, d15, d8] = c.arms as [typeof c.arms[0], typeof c.arms[0], typeof c.arms[0]];
+    expect(d15.serverArgs).toEqual([...control.serverArgs, "--spec-type", "draft-dflash", "--spec-draft-n-max", "15", "-ngld", "999"]);
+    expect(d8.serverArgs).toEqual([...control.serverArgs, "--spec-type", "draft-dflash", "--spec-draft-n-max", "8", "-ngld", "999"]);
+    expect(d15.suiteArgs).toEqual(control.suiteArgs);
+    expect(d8.suiteArgs.slice(2, -2)).toEqual(control.suiteArgs.slice(2, -2));
     // The control arm never loads the drafter; every DFlash arm gets it once, right after -m.
-    expect(serverArgv(c, c.arms[0]!)).not.toContain("-md");
+    expect(serverArgv(c, control)).not.toContain("-md");
     for (const arm of c.arms.slice(1)) {
       const argv = serverArgv(c, arm);
       expect(argv.slice(1, 5)).toEqual(["-m", c.gguf, "-md", c.draftGguf]);
@@ -174,6 +182,8 @@ describe("canary config", () => {
         expect(c.draftGguf).toBe(DRAFT);
         expect(serverArgv(c, c.arms[0]!).slice(1, 5)).toEqual(["-m", c.gguf, "-md", DRAFT]);
       }
+      const mtp = parseCanaryConfig(mutate((x) => withDraft(x, ["-c", "8192", "--spec-type", "draft-mtp"]) || arms(x).push({ ...arms(x)[0]!, label: "d", required: false, serverArgs: ["--spec-type", "draft-dflash"] })));
+      expect(serverArgv(mtp, mtp.arms[0]!)).not.toContain("-md");
       const plain = parseCanaryConfig(TEXT);
       expect(plain.draftGguf).toBeNull();
       expect(serverArgv(plain, plain.arms[0]!)).not.toContain("-md");
@@ -195,6 +205,10 @@ describe("canary config", () => {
       ["-ngld without DFlash", (c: Record<string, unknown>) => { withDraft(c, ["-ngld", "999"]); arms(c).push({ ...arms(c)[0]!, label: "d", required: false, serverArgs: ["--spec-type", "draft-dflash"] }); }],
       ["a non-numeric -ngld", (c: Record<string, unknown>) => { withDraft(c, ["--spec-type", "draft-dflash", "-ngld", "all"]); }],
       ["an -ngld over 999", (c: Record<string, unknown>) => { withDraft(c, ["--spec-type", "draft-dflash", "-ngld", "1000"]); }],
+      ["a duplicate -ngld", (c: Record<string, unknown>) => { withDraft(c, ["--spec-type", "draft-dflash", "-ngld", "999", "-ngld", "0"]); }],
+      ["a duplicate draft length", (c: Record<string, unknown>) => { withDraft(c, ["--spec-type", "draft-dflash", "--spec-draft-n-max", "15", "--spec-draft-n-max", "4"]); }],
+      ["a non-canonical draft path (//)", (c: Record<string, unknown>) => { withDraft(c, ["--spec-type", "draft-dflash"]); c["draftGguf"] = "/home/magnus//models/d.gguf"; }],
+      ["a non-canonical draft path (/./)", (c: Record<string, unknown>) => { withDraft(c, ["--spec-type", "draft-dflash"]); c["draftGguf"] = "/home/magnus/./models/d.gguf"; }],
     ])("refuses %s", (_name, fn) => {
       expect(() => parseCanaryConfig(mutate(fn))).toThrow(/canary config/);
     });
@@ -316,6 +330,19 @@ describe("canary runner helpers", () => {
 
   it("refuses requests outside the approved origins", async () => {
     await expect(boundFetch(["http://127.0.0.1:8080"])("http://127.0.0.1:9999/x")).rejects.toThrow(/approved origins/);
+  });
+
+  it("accepts a pinned draft only as a matching regular file", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "canary-draft-"));
+    const file = join(dir, "d.gguf");
+    writeFileSync(file, "draft bytes");
+    const sha = createHash("sha256").update("draft bytes").digest("hex");
+    expect(await pinnedFileProblem(file, sha, "draft GGUF")).toBeNull();
+    expect(await pinnedFileProblem(file, "0".repeat(64), "draft GGUF")).toBe("the draft GGUF sha256 does not match the config");
+    expect(await pinnedFileProblem(join(dir, "missing.gguf"), sha, "draft GGUF")).toBe("the draft GGUF cannot be read");
+    const link = join(dir, "link.gguf");
+    symlinkSync(file, link);
+    expect(await pinnedFileProblem(link, sha, "draft GGUF")).toBe("the draft GGUF is not a regular file");
   });
 
   it("sees whether a port is closed", async () => {

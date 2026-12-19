@@ -7,6 +7,8 @@
  * exclusive maintenance window, so the transient server never competes with gateway traffic, and it
  * never touches llama-swap, the roster or the gateway configuration.
  */
+import { posix } from "node:path";
+
 import type { HostSample, ProtectedUnitState } from "./gate-b-calibration.js";
 
 export interface CanaryArm {
@@ -112,7 +114,9 @@ function stringArray(value: unknown, what: string, allowed: Set<string>, hasDraf
     if (a === "--spec-draft-n-max" && !/^(?:[1-9]|1[0-6])$/.test(next)) fail(`${what} --spec-draft-n-max must be 1–16`);
     if (a === "-ngld" && !/^(?:0|[1-9][0-9]{0,2})$/.test(next)) fail(`${what} -ngld must be 0–999`);
   });
-  if (out.filter((a) => a === "--spec-type").length > 1) fail(`${what} may set --spec-type once`);
+  for (const once of ["--spec-type", "--spec-draft-n-max", "-ngld"]) {
+    if (out.filter((a) => a === once).length > 1) fail(`${what} may set ${once} once`);
+  }
   if (out.includes("-ngld") && !usesDraftModel(out)) fail(`${what} -ngld needs a draft-model --spec-type`);
   return out;
 }
@@ -152,6 +156,9 @@ export function parseCanaryConfig(text: string): CanaryConfig {
   const draftGgufSha256 = hasDraftPath ? raw["draftGgufSha256"] : null;
   if (hasDraftPath) {
     if (typeof draftGguf !== "string" || !ABS_PATH.test(draftGguf) || draftGguf.split("/").includes("..")) fail("draftGguf must be an absolute path under /home/magnus");
+    // A canonical path only (no "//", "/./" or trailing "/"), so the string comparison with gguf
+    // means what it says; the runner also refuses a symlink before every launch.
+    if (posix.normalize(draftGguf) !== draftGguf || draftGguf.endsWith("/")) fail("draftGguf must be a canonical path");
     if (draftGguf === gguf) fail("draftGguf must differ from gguf");
     if (typeof draftGgufSha256 !== "string" || !/^[0-9a-f]{64}$/.test(draftGgufSha256)) fail("draftGgufSha256 must be 64 lowercase hex");
   }

@@ -15,7 +15,7 @@
       "required": true,
       "serverArgs": [
         "-c",
-        "65536",
+        "32768",
         "-ngl",
         "999",
         "-ub",
@@ -30,17 +30,15 @@
       ],
       "suiteArgs": [
         "--only",
-        "text,long,speed",
-        "--long-k",
-        "32",
+        "text,speed",
         "--speed-prompts",
         "100,4000,16000",
         "--thinking-control",
         "none",
         "--max-tokens",
-        "6144",
+        "1024",
         "--suite-deadline",
-        "1200"
+        "1100"
       ],
       "toolcallTrials": 0
     },
@@ -76,16 +74,16 @@
         "--thinking-control",
         "none",
         "--max-tokens",
-        "6144",
+        "1024",
         "--suite-deadline",
-        "1200"
+        "1100"
       ],
-      "toolcallTrials": 2
+      "toolcallTrials": 0
     },
     {
       "label": "dflash8",
       "required": false,
-      "minChildSecondsLeft": 600,
+      "minChildSecondsLeft": 1000,
       "serverArgs": [
         "-c",
         "32768",
@@ -115,48 +113,9 @@
         "--thinking-control",
         "none",
         "--max-tokens",
-        "2048",
+        "1024",
         "--suite-deadline",
-        "450"
-      ],
-      "toolcallTrials": 0
-    },
-    {
-      "label": "dflash4",
-      "required": false,
-      "minChildSecondsLeft": 600,
-      "serverArgs": [
-        "-c",
-        "32768",
-        "-ngl",
-        "999",
-        "-ub",
-        "2048",
-        "-b",
-        "8192",
-        "-np",
-        "1",
-        "--jinja",
-        "-fa",
-        "on",
-        "--spec-type",
-        "draft-dflash",
-        "--spec-draft-n-max",
-        "4",
-        "-ngld",
-        "999"
-      ],
-      "suiteArgs": [
-        "--only",
-        "speed",
-        "--speed-prompts",
-        "100,4000,16000",
-        "--thinking-control",
-        "none",
-        "--max-tokens",
-        "2048",
-        "--suite-deadline",
-        "450"
+        "700"
       ],
       "toolcallTrials": 0
     }
