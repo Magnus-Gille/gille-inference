@@ -44,7 +44,7 @@
       "minChildSecondsLeft": 1200,
       "serverArgs": [
         "-c",
-        "16384",
+        "32768",
         "-ngl",
         "999",
         "-np",
@@ -60,6 +60,8 @@
       "suiteArgs": [
         "--only",
         "speed",
+        "--speed-prompts",
+        "100,4000",
         "--thinking-control",
         "none",
         "--max-tokens",

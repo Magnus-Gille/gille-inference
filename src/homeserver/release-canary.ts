@@ -85,11 +85,16 @@ function fail(message: string): never {
 /** Every token that starts with "-" must be an allowed flag; values may not start with "-". */
 function stringArray(value: unknown, what: string, allowed: Set<string>): string[] {
   if (!Array.isArray(value) || value.length > 40) fail(`${what} must be an array of at most 40 strings`);
-  return value.map((a) => {
+  const out = value.map((a) => {
     if (typeof a !== "string" || !ARG.test(a)) fail(`${what} has an unsafe argument`);
     if (a.startsWith("-") && !allowed.has(a)) fail(`${what} may not set ${a}`);
     return a;
   });
+  // Value-restricted flags: built-in MTP is the only speculative type (no n-gram or draft model).
+  out.forEach((a, i) => {
+    if (a === "--spec-type" && out[i + 1] !== "draft-mtp") fail(`${what} --spec-type must be draft-mtp`);
+  });
+  return out;
 }
 
 /** Parse and validate the reviewed canary config. Every field is required and checked. */
@@ -104,7 +109,8 @@ export function parseCanaryConfig(text: string): CanaryConfig {
   const known = new Set(["ticket", "model", "gguf", "ggufSha256", "runtimeBin", "port", "windowSeconds", "minStartUsableGiB", "arms"]);
   for (const key of Object.keys(raw)) if (!known.has(key)) fail(`unknown field ${key}`);
   const { ticket, model, gguf, ggufSha256, runtimeBin, port, windowSeconds, arms } = raw;
-  const minStartUsableGiB = raw["minStartUsableGiB"] ?? CANARY_LIMITS.minStartUsableGiB;
+  // Default only when the field is absent: an explicit null is invalid, never a lower floor.
+  const minStartUsableGiB = Object.hasOwn(raw, "minStartUsableGiB") ? raw["minStartUsableGiB"] : CANARY_LIMITS.minStartUsableGiB;
   if (typeof minStartUsableGiB !== "number" || !Number.isInteger(minStartUsableGiB) || minStartUsableGiB < CANARY_LIMITS.minStartUsableGiB || minStartUsableGiB > CANARY_LIMITS.maxStartUsableGiB) {
     fail(`minStartUsableGiB must be an integer ${CANARY_LIMITS.minStartUsableGiB}–${CANARY_LIMITS.maxStartUsableGiB}`);
   }

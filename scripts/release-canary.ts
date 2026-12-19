@@ -584,11 +584,6 @@ async function main(): Promise<void> {
             // A fresh check after the drain and before any server starts.
             await tick();
             await checkWindow(signal).catch((err: unknown) => trip(errorText(err)));
-            // The drain may have let a model load; re-check the start floor before any server.
-            if (!signal.aborted) {
-              const floor = startFloorViolation(config, (await readSample(inputs.gpuPci)).usableBytes);
-              if (floor !== null) trip(floor);
-            }
             for (const arm of config.arms) {
               const left = (childDeadlineAt - Date.now()) / 1000;
               if (signal.aborted) {
@@ -597,6 +592,21 @@ async function main(): Promise<void> {
               }
               if (!arm.required && left < arm.minChildSecondsLeft) {
                 arms.push(skipped(arm, `only ${Math.floor(left / 60)} min left`));
+                continue;
+              }
+              // Every model load re-checks the start floor (the drain or an earlier arm may have left
+              // less memory). Below it a required arm stops the run and an optional arm is skipped; a
+              // failed read stops the run. Neither throws, so the end-state checks below still run.
+              let floor: string | null;
+              try {
+                floor = startFloorViolation(config, (await readSample(inputs.gpuPci)).usableBytes);
+              } catch (err) {
+                floor = `start floor unreadable: ${errorText(err)}`;
+                trip(floor);
+              }
+              if (floor !== null) {
+                if (arm.required) trip(floor);
+                arms.push(skipped(arm, floor));
                 continue;
               }
               arms.push(await runArm(inputs, arm, outDir, fetchImpl, signal, tracker, servers));

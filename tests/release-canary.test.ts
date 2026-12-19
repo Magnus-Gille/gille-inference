@@ -77,6 +77,9 @@ describe("canary config", () => {
     ["a draft model download", (c: Record<string, unknown>) => { arms(c)[0]!["serverArgs"] = ["--spec-draft-hf", "x/y"]; }],
     ["a start floor below the running floor", (c: Record<string, unknown>) => { c["minStartUsableGiB"] = 4; }],
     ["a start floor above the host", (c: Record<string, unknown>) => { c["minStartUsableGiB"] = 200; }],
+    ["an explicit null start floor", (c: Record<string, unknown>) => { c["minStartUsableGiB"] = null; }],
+    ["a speculative type other than built-in MTP", (c: Record<string, unknown>) => { arms(c)[0]!["serverArgs"] = ["--spec-type", "ngram-mod"]; }],
+    ["--spec-type without a value", (c: Record<string, unknown>) => { arms(c)[0]!["serverArgs"] = ["--spec-type"]; }],
     ["a fractional start floor", (c: Record<string, unknown>) => { c["minStartUsableGiB"] = 60.5; }],
   ])("refuses %s", (_name, fn) => {
     expect(() => parseCanaryConfig(mutate(fn))).toThrow(/canary config/);
