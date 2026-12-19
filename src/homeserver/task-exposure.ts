@@ -855,7 +855,7 @@ export function recordMessageTaskExposuresBestEffort(input: {
   return recorded;
 }
 
-const OWNER_BACKFILL_BATCH_ROWS = 256;
+const OWNER_BACKFILL_ID_PAGE = 1024;
 
 function backfillOwnerRequests(db: Database.Database): {
   scanned: number;
@@ -865,26 +865,31 @@ function backfillOwnerRequests(db: Database.Database): {
 } {
   if (!tableExists(db, "owner_request_log")) return { scanned: 0, imported: 0, from: null, through: null };
   // #487: metadata-only rows carry no task text to fingerprint.
-  // INFER-646: keyset batches keep startup memory flat; one unbounded .all() over messages_json
-  // exceeded the V8 heap once the owner log grew.
-  const page = db.prepare(
-    `SELECT id, ts, route, messages_json
+  // INFER-646: page only integer ids, then load one messages_json at a time. A single unbounded
+  // .all() (and even a row-count batch) can hold arbitrarily many large payloads on the V8 heap.
+  const idPage = db.prepare(
+    `SELECT id
      FROM owner_request_log
      WHERE route IN ('chat', 'mcp') ${ownerLogContentRowsPredicate(db)} AND id > ?
      ORDER BY id
-     LIMIT ${OWNER_BACKFILL_BATCH_ROWS}`
+     LIMIT ${OWNER_BACKFILL_ID_PAGE}`
+  ).pluck();
+  const rowById = db.prepare(
+    `SELECT id, ts, route, messages_json FROM owner_request_log WHERE id = ?`
   );
   let scanned = 0;
   let imported = 0;
   let from: string | null = null;
   let through: string | null = null;
-  let afterId = -1;
+  let afterId = Number.MIN_SAFE_INTEGER;
   for (;;) {
-    const rows = page.all(afterId) as OwnerRequestDbRow[];
-    if (rows.length === 0) break;
-    afterId = rows[rows.length - 1]!.id;
-    scanned += rows.length;
-    for (const row of rows) {
+    const ids = idPage.all(afterId) as number[];
+    if (ids.length === 0) break;
+    afterId = ids[ids.length - 1]!;
+    for (const id of ids) {
+      const row = rowById.get(id) as OwnerRequestDbRow | undefined;
+      if (row === undefined) continue;
+      scanned++;
       let messages: unknown;
       try {
         messages = JSON.parse(row.messages_json);

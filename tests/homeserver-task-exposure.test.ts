@@ -167,44 +167,85 @@ describe("task exposure storage and lookup", () => {
 });
 
 describe("historical exposure backfill", () => {
-  it("reads the owner log in bounded batches so startup memory stays flat (INFER-646)", () => {
+  it("never holds more than a few owner-log payloads in memory per read (INFER-646)", () => {
     const db = makeDb();
     db.exec(`
       CREATE TABLE owner_request_log (
-        id INTEGER PRIMARY KEY, ts TEXT NOT NULL, route TEXT NOT NULL, messages_json TEXT NOT NULL
+        id INTEGER PRIMARY KEY, ts TEXT NOT NULL, route TEXT NOT NULL, messages_json TEXT NOT NULL,
+        content_capture TEXT
       );
     `);
-    const insert = db.prepare(`INSERT INTO owner_request_log VALUES (?, ?, ?, ?)`);
-    const total = 1200;
+    const insert = db.prepare(`INSERT INTO owner_request_log VALUES (?, ?, ?, ?, ?)`);
+    // Sparse ids (gaps), filtered routes, suppressed rows and corrupt JSON across page boundaries.
+    let expectedScanned = 0;
+    let expectedImported = 0;
     db.transaction(() => {
-      for (let id = 1; id <= total; id++) {
-        insert.run(id, "2026-07-10T10:00:00.000Z", id % 2 === 0 ? "mcp" : "chat",
-          JSON.stringify([{ role: "user", content: `owner task ${id}` }]));
+      for (let n = 1; n <= 2600; n++) {
+        const id = n * 3;
+        const ts = `2026-07-${String(10 + (n % 5)).padStart(2, "0")}T10:00:00.000Z`;
+        if (n % 97 === 0) {
+          insert.run(id, ts, "embeddings", JSON.stringify([{ role: "user", content: `skip ${n}` }]), null);
+        } else if (n % 89 === 0) {
+          insert.run(id, ts, "chat", JSON.stringify([{ role: "user", content: `hidden ${n}` }]), "suppressed");
+        } else if (n === 1024 || n === 1025 || n % 211 === 0) {
+          insert.run(id, ts, "mcp", "{not json", null);
+          expectedScanned++;
+        } else {
+          insert.run(id, ts, n % 2 === 0 ? "mcp" : "chat",
+            JSON.stringify([{ role: "user", content: `owner task ${n}` }]), null);
+          expectedScanned++;
+          expectedImported++;
+        }
       }
     })();
 
-    let maxRowsPerRead = 0;
+    let maxPayloadsPerRead = 0;
     const realPrepare = db.prepare.bind(db);
     (db as unknown as { prepare: typeof db.prepare }).prepare = ((sql: string) => {
       const stmt = realPrepare(sql);
-      if (!/FROM\s+owner_request_log/i.test(sql)) return stmt;
+      if (!/FROM\s+owner_request_log/i.test(sql) || !/messages_json/i.test(sql)) return stmt;
+      const track = (rows: number) => { maxPayloadsPerRead = Math.max(maxPayloadsPerRead, rows); };
       const realAll = stmt.all.bind(stmt);
+      const realGet = stmt.get.bind(stmt);
       (stmt as unknown as { all: typeof stmt.all }).all = ((...args: unknown[]) => {
         const rows = (realAll as (...a: unknown[]) => unknown[])(...args);
-        maxRowsPerRead = Math.max(maxRowsPerRead, rows.length);
+        track(rows.length);
         return rows;
       }) as typeof stmt.all;
+      (stmt as unknown as { get: typeof stmt.get }).get = ((...args: unknown[]) => {
+        const row = (realGet as (...a: unknown[]) => unknown)(...args);
+        track(row === undefined ? 0 : 1);
+        return row;
+      }) as typeof stmt.get;
+      // An open read cursor while the backfill inserts in the same transaction is not allowed here;
+      // payload reads must complete per call so the bound above is observable.
       (stmt as unknown as { iterate: unknown }).iterate = () => {
-        throw new Error("owner_request_log must be read in explicit bounded batches");
+        throw new Error("owner_request_log payloads must be read with bounded all()/get() calls");
       };
       return stmt;
     }) as typeof db.prepare;
 
     const first = backfillTaskExposures(db, "2026-07-14T20:04:00.000Z");
-    expect(first).toMatchObject({ ownerRowsScanned: total, eventsImported: total });
-    expect(maxRowsPerRead).toBeGreaterThan(0);
-    expect(maxRowsPerRead).toBeLessThanOrEqual(500);
+    expect(first).toMatchObject({
+      ownerRowsScanned: expectedScanned,
+      eventsImported: expectedImported,
+      sourceFrom: "2026-07-10T10:00:00.000Z",
+      sourceThrough: "2026-07-14T10:00:00.000Z",
+    });
+    expect(maxPayloadsPerRead).toBeGreaterThan(0);
+    expect(maxPayloadsPerRead).toBeLessThanOrEqual(32);
     expect(backfillTaskExposures(db, "2026-07-14T20:05:00.000Z").eventsImported).toBe(0);
+
+    const response = lookupTaskExposures({
+      fingerprint_version: TASK_FINGERPRINT_VERSION,
+      fingerprints: [
+        taskTextFingerprint("owner task 2").sha256,
+        taskTextFingerprint("owner task 2599").sha256,
+        taskTextFingerprint("hidden 89").sha256,
+        taskTextFingerprint("skip 97").sha256,
+      ],
+    }, db, "2026-07-14T20:06:00.000Z");
+    expect(response.results.map((row) => row.seen)).toEqual([true, true, false, false]);
   });
 
   it("imports full owner messages and provably-complete excerpts idempotently, skipping truncation", () => {
