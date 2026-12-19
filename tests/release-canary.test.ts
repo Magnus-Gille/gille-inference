@@ -91,8 +91,11 @@ describe("canary config", () => {
     expect(c.ggufSha256).toBe("53b0abb97ec5ca6525bcfe12ff88abf8aa6dee3ea8633bfe5a3e615c3260a514");
     expect(c.runtimeBin).toBe("/home/magnus/llama.cpp/releases/87a9305f08205364d0b1c3fcee77ef72f6477501/bin/llama-server");
     expect(c.minStartUsableGiB).toBe(72);
-    expect(c.arms.map((a) => [a.label, a.required])).toEqual([["bf16-mxfp4", true], ["mtp2", false]]);
-    expect(c.arms[1]!.serverArgs).toContain("draft-mtp");
+    expect(c.arms.map((a) => [a.label, a.required])).toEqual([["bf16-mxfp4", true], ["nomtp", false], ["mtp2", false]]);
+    // The MTP arm differs from its control only by the speculative flags.
+    const [control, mtp] = [c.arms[1]!, c.arms[2]!];
+    expect(mtp.serverArgs).toEqual([...control.serverArgs, "--spec-type", "draft-mtp", "--spec-draft-n-max", "2"]);
+    expect(mtp.suiteArgs).toEqual(control.suiteArgs);
   });
 
   it("defaults the start floor to the running floor and enforces a configured one", () => {

@@ -321,4 +321,12 @@ describe("op canary", () => {
     expect(text).toContain("RuntimeMaxSec=3480s");
     expect(text).toContain("senast 60 min efter start");
   });
+
+  it("plan discloses the GPU group grant of the start step (ADR-011 plan contract)", async () => {
+    const host = new CanaryM5();
+    expect(await act(host, "plan")).toBe(0);
+    const text = host.out.join("\n");
+    expect(text).toContain("SupplementaryGroups=render video (GPU-åtkomst)");
+    expect(text).toContain("systemd-run --unit=<körning> -p 'SupplementaryGroups=render video'");
+  });
 });

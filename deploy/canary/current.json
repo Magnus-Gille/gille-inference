@@ -39,14 +39,47 @@
       "toolcallTrials": 3
     },
     {
-      "label": "mtp2",
+      "label": "nomtp",
       "required": false,
-      "minChildSecondsLeft": 1200,
+      "minChildSecondsLeft": 900,
       "serverArgs": [
         "-c",
         "32768",
         "-ngl",
         "999",
+        "-ub",
+        "512",
+        "-np",
+        "1",
+        "--jinja",
+        "-fa",
+        "on"
+      ],
+      "suiteArgs": [
+        "--only",
+        "speed",
+        "--speed-prompts",
+        "100,4000",
+        "--thinking-control",
+        "none",
+        "--max-tokens",
+        "2048",
+        "--suite-deadline",
+        "450"
+      ],
+      "toolcallTrials": 0
+    },
+    {
+      "label": "mtp2",
+      "required": false,
+      "minChildSecondsLeft": 900,
+      "serverArgs": [
+        "-c",
+        "32768",
+        "-ngl",
+        "999",
+        "-ub",
+        "512",
         "-np",
         "1",
         "--jinja",
@@ -67,7 +100,7 @@
         "--max-tokens",
         "2048",
         "--suite-deadline",
-        "600"
+        "450"
       ],
       "toolcallTrials": 0
     }

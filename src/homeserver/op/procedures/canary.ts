@@ -197,9 +197,9 @@ export function createCanaryProcedure(paths: CanaryPaths = DEFAULT_CANARY_PATHS)
         },
         { title: "Du skriver canary för att starta.", why: "En enda medveten bekräftelse." },
         {
-          title: `Start av <körning>.service: RuntimeMaxSec=${win - 120}s, TimeoutStopSec=${STOP_TIMEOUT_SECONDS / 60}min, KillMode=mixed, NoNewPrivileges, nyckeln via LoadCredential; källfilen tas bort när enheten är aktiv.`,
-          why: `Runnern öppnar fönstret, kör testerna mot en tillfällig llama-server på loopback, stoppar den och släpper fönstret; fönstret slutar senast ${win / 60} min efter start.`,
-          root: [`systemd-run --unit=<körning> … --window-end <start+${win / 60}min> --out-root ~/eval-runs/canary/<körning>`, "/bin/sh -s -- remove-key <körning> maintenance-key"],
+          title: `Start av <körning>.service: RuntimeMaxSec=${win - 120}s, TimeoutStopSec=${STOP_TIMEOUT_SECONDS / 60}min, KillMode=mixed, NoNewPrivileges, SupplementaryGroups=render video (GPU-åtkomst), nyckeln via LoadCredential; källfilen tas bort när enheten är aktiv.`,
+          why: `Runnern öppnar fönstret, kör testerna mot en tillfällig llama-server på loopback, stoppar den och släpper fönstret; fönstret slutar senast ${win / 60} min efter start. Host guard (INFER-595) har tagit bort dig ur render/video, så enheten får GPU-grupperna själv; torrkörningen får dem inte eftersom den inte startar någon server.`,
+          root: [`systemd-run --unit=<körning> -p 'SupplementaryGroups=render video' … --window-end <start+${win / 60}min> --out-root ~/eval-runs/canary/<körning>`, "/bin/sh -s -- remove-key <körning> maintenance-key"],
         },
         {
           title: "Samma kommando väntar sedan, kontrollerar receipt.json (fönster släppt, servern stoppad, port stängd, llama-swap orörd), återkallar nyckeln och skriver ut resultatet.",
