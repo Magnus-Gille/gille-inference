@@ -154,6 +154,7 @@ import {
   parseTaskExposureLookupRequest,
   recordMessageTaskExposuresBestEffort,
   recordExternalProducerHeartbeat,
+  runTaskExposureBackfillChunked,
 } from "./task-exposure.js";
 import { ingestExposureReceipt } from "./exposure-receipt-intake.js";
 import { exposureReceiptSurfaceSchema } from "./exposure-receipt-schema.js";
@@ -4685,9 +4686,16 @@ export function initializeGatewayRegistries(
     ensureRosterProposalSchema,
     expireRosterProposals,
   },
+  options?: { deferTaskExposureBackfill?: boolean; db?: ReturnType<typeof getDb> },
 ): void {
   try {
-    initializers.initializeTaskExposureRegistry();
+    if (options?.deferTaskExposureBackfill === true) {
+      initializers.initializeTaskExposureRegistry(options.db, undefined, { deferBackfill: true });
+    } else if (options?.db !== undefined) {
+      initializers.initializeTaskExposureRegistry(options.db);
+    } else {
+      initializers.initializeTaskExposureRegistry();
+    }
   } catch (err) {
     throw new Error(
       `Could not initialize task exposure registry: ${(err as Error).message}`,
@@ -4719,12 +4727,18 @@ export function startGateway(
       "the per-call content-capture opt-out is unavailable.",
     );
   }
+  let taskExposureDb: ReturnType<typeof getDb>;
   try {
     // Install independent task-exposure and roster-proposal registries before
     // the port accepts traffic; each preserves its own diagnostic cause.
-    initializeGatewayRegistries();
+    // Defer historical backfill until after server.listen() opens the port (INFER-649).
+    taskExposureDb = getDb();
+    initializeGatewayRegistries(undefined, { deferTaskExposureBackfill: true, db: taskExposureDb });
   } catch (err) {
-    return Promise.reject(err);
+    const wrapped = err instanceof Error && err.message.startsWith("Could not initialize ")
+      ? err
+      : new Error(`Could not initialize task exposure registry: ${(err as Error).message}`, { cause: err });
+    return Promise.reject(wrapped);
   }
   if (cfg.requestLog === "on") {
     try {
@@ -4939,14 +4953,22 @@ export function startGateway(
           "⚠  No API keys configured (loopback only). Protected routes still require a bearer; mint the first key with the local CLI."
         );
       console.log(`   proxying inference upstream at ${cfg.lmStudioBaseUrl}`);
+      const backfillAbort = new AbortController();
+      const backfillTask = runTaskExposureBackfillChunked(taskExposureDb, undefined, {
+        signal: backfillAbort.signal,
+      }).catch((err) => {
+        console.error("[task-exposure] deferred historical backfill failed:", err);
+      });
       resolve({
         port,
         stop: async () => {
+            backfillAbort.abort();
             if (imageWorker) imageWorker.stop();
             if (codeLoopSweepTimer !== null) clearInterval(codeLoopSweepTimer);
             clearInterval(rosterProposalExpiryTimer);
             modelLifecycleObserver.stop();
             await askJobs.close();
+            await backfillTask;
             const stopped = new Promise<void>((r) => server.close(() => r()));
             await maintenanceWindow.shutdown();
             await stopped;
