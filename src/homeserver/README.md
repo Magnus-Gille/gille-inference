@@ -539,6 +539,13 @@ the gateway, so the same **credit metering** (`reserveCredits`/`reconcileCredits
   load or infer with the model. Unknown snapshot facts stay `unknown`; see the
   [reliability diagnostics guide](../../docs/reliability-diagnostics.md).
 
+- `ask` optional `require_resident` (`boolean`) — when `true`, re-checks the backend running
+  snapshot after admission (holding the slot) immediately before forwarding to `/chat/completions`,
+  failing closed unbilled with `_meta.m5_code: "not_resident"` (`retryable: false`) and no backend
+  chat call unless the model is currently `ready`. If the running snapshot cannot be observed, it
+  fails closed unbilled with `_meta.m5_code: "upstream_error"`. Omission preserves existing
+  behaviour.
+
 - `list_models` — lists the model ids THIS key may use, each with a one-line strength hint. For
   structured-capable callers it returns `structuredContent.ask_capabilities`, the **live
   call-time** blind-context discovery state for `ask.files`, mirrored in backward-compatible text

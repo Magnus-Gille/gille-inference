@@ -932,28 +932,28 @@ describe("m5 doctor default resident-model inference probe (INFER-648)", () => {
 
   async function diagnoseWithResidency({
     models = [MODEL, "second-resident-model"],
-    residency = {} as Record<string, "resident" | "not_resident" | "unknown" | "unavailable" | "tool_error" | "http_503">,
+    residency = {} as Record<string, "resident" | "not_resident" | "unknown" | "unavailable" | "tool_error" | "rate_limited" | "http_503">,
     backoff = {} as Record<string, boolean>,
     tools = TOOLS_WITH_STATUS,
+    advertiseRequireResident = true,
+    onModelStatus,
     askResponse,
     noInference,
     inferenceRoute,
     profileConfig = PROFILE,
     timeoutMs = 10_000,
-    compatibilityGateway,
-    transport = "available",
   }: {
     models?: string[];
-    residency?: Record<string, "resident" | "not_resident" | "unknown" | "unavailable" | "tool_error" | "http_503">;
+    residency?: Record<string, "resident" | "not_resident" | "unknown" | "unavailable" | "tool_error" | "rate_limited" | "http_503">;
     backoff?: Record<string, boolean>;
     tools?: string[];
+    advertiseRequireResident?: boolean;
+    onModelStatus?: (ctx: { endpoint: "public" | "private"; model: string; index: number }) => void | Promise<void>;
     askResponse?: (ctx: { endpoint: "public" | "private"; args: Record<string, unknown> }) => Response | Promise<Response>;
     noInference?: boolean;
     inferenceRoute?: "public" | "private";
     profileConfig?: { publicGatewayUrl: string; privateGatewayUrl?: string };
     timeoutMs?: number;
-    compatibilityGateway?: Record<string, unknown>;
-    transport?: string;
   } = {}) {
     const modelStatusCalls: Array<{ endpoint: string; model: string }> = [];
     const askCalls: Array<{ endpoint: string; args: Record<string, unknown>; auth: string | null }> = [];
@@ -975,11 +975,10 @@ describe("m5 doctor default resident-model inference probe (INFER-648)", () => {
             alias: "doctor-agent",
             tier: "owner",
             scope: "agent",
-            ...(compatibilityGateway === undefined ? {} : { gateway: compatibilityGateway }),
           });
         }
         if (url.endsWith("/healthz")) {
-          return jsonResponse({ ok: true, codeLoopTransport: transport });
+          return jsonResponse({ ok: true, codeLoopTransport: "available" });
         }
         const request = JSON.parse(String(init?.body)) as {
           id: number;
@@ -988,7 +987,12 @@ describe("m5 doctor default resident-model inference probe (INFER-648)", () => {
         };
         if (request.method === "tools/list") {
           return rpcResult(request.id, {
-            tools: tools.map((name) => ({ name, inputSchema: { type: "object" } })),
+            tools: tools.map((name) => ({
+              name,
+              inputSchema: name === "ask" && advertiseRequireResident
+                ? { type: "object", properties: { require_resident: { type: "boolean" } } }
+                : { type: "object" },
+            })),
           });
         }
         const name = request.params?.name;
@@ -1000,7 +1004,9 @@ describe("m5 doctor default resident-model inference probe (INFER-648)", () => {
         }
         if (name === "model_status") {
           const model = String(request.params?.arguments?.model ?? "");
+          const index = modelStatusCalls.length;
           modelStatusCalls.push({ endpoint, model });
+          await onModelStatus?.({ endpoint, model, index });
           const state = residency[model] ?? "not_resident";
           if (state === "http_503") {
             return new Response(`residency failure ${SECRET} ${ERROR_TEXT}`, { status: 503 });
@@ -1010,6 +1016,13 @@ describe("m5 doctor default resident-model inference probe (INFER-648)", () => {
               isError: true,
               content: [{ type: "text", text: `This model is not available to this key. ${SECRET}` }],
               _meta: { m5_code: "model_not_allowed", retryable: false },
+            });
+          }
+          if (state === "rate_limited") {
+            return rpcResult(request.id, {
+              isError: true,
+              content: [{ type: "text", text: `Rate limit reached. ${SECRET}` }],
+              _meta: { m5_code: "rate_limited", retryable: true },
             });
           }
           return rpcResult(request.id, {
@@ -1070,6 +1083,7 @@ describe("m5 doctor default resident-model inference probe (INFER-648)", () => {
         max_tokens: 16,
         temperature: 0,
         traffic_purpose: "synthetic",
+        require_resident: true,
       },
     });
     expect(result).toMatchObject({
@@ -1085,6 +1099,43 @@ describe("m5 doctor default resident-model inference probe (INFER-648)", () => {
     expect(serialized).not.toContain("PROMPT_OR_RESPONSE_SENTINEL");
     expect(serialized).not.toContain("Reply with the single word OK.");
     expectNoTaintedContent(result);
+  });
+
+  it("skips model_status and ask with probe_unsupported_by_gateway when require_resident is not advertised", async () => {
+    const { result, modelStatusCalls, askCalls } = await diagnoseWithResidency({
+      models: [MODEL],
+      residency: { [MODEL]: "resident" },
+      advertiseRequireResident: false,
+    });
+    expect(modelStatusCalls).toHaveLength(0);
+    expect(askCalls).toHaveLength(0);
+    expect(result).toMatchObject({
+      status: "mcp_reachable",
+      health_scope: "mcp_catalogue_only",
+      inference: { public: "not_checked", private: "not_checked" },
+      inference_probe: { status: "not_checked", route: "public", reason: "probe_unsupported_by_gateway" },
+    });
+  });
+
+  it("maps a server not_resident refusal from ask to not_checked no_resident_model", async () => {
+    const { result, askCalls } = await diagnoseWithResidency({
+      models: [MODEL],
+      residency: { [MODEL]: "resident" },
+      askResponse: () => rpcResult(1, {
+        isError: true,
+        content: [{ type: "text", text: "The requested model is not currently resident." }],
+        _meta: { m5_code: "not_resident", retryable: false },
+      }),
+    });
+    expect(askCalls).toHaveLength(1);
+    expect(askCalls[0].args.require_resident).toBe(true);
+    expect(result).toMatchObject({
+      status: "mcp_reachable",
+      health_scope: "mcp_catalogue_only",
+      inference: { public: "not_checked", private: "not_checked" },
+      inference_probe: { status: "not_checked", route: "public", reason: "no_resident_model" },
+    });
+    expect(result).not.toHaveProperty("diagnostic_code");
   });
 
   it.each([502, 503])("reports a single bounded backend HTTP %i failure with a distinct diagnostic code", async (httpStatus) => {
@@ -1136,7 +1187,45 @@ describe("m5 doctor default resident-model inference probe (INFER-648)", () => {
     });
   });
 
-  it("reports residency_unavailable without calling ask when model_status cannot observe residency", async () => {
+  it("reports degraded residency_unavailable when all checked models report unknown residency or IDs are invalid", async () => {
+    const allUnknown = await diagnoseWithResidency({
+      models: ["unk-a", "unk-b"],
+      residency: { "unk-a": "unknown", "unk-b": "unknown" },
+    });
+    expect(allUnknown.askCalls).toHaveLength(0);
+    expect(allUnknown.result).toMatchObject({
+      status: "degraded",
+      diagnostic_code: "residency_unavailable",
+      health_scope: "mcp_catalogue_only",
+      inference: { public: "not_checked", private: "not_checked" },
+      inference_probe: { status: "not_checked", route: "public", reason: "residency_unavailable" },
+    });
+
+    const invalidOnly = await diagnoseWithResidency({ models: ["bad model id!"] });
+    expect(invalidOnly.modelStatusCalls).toHaveLength(0);
+    expect(invalidOnly.askCalls).toHaveLength(0);
+    expect(invalidOnly.result).toMatchObject({
+      status: "degraded",
+      diagnostic_code: "residency_unavailable",
+      inference_probe: { status: "not_checked", route: "public", reason: "residency_unavailable" },
+    });
+  });
+
+  it("reports residency_scan_truncated when more than 16 models exist and none checked is resident", async () => {
+    const models = Array.from({ length: 17 }, (_, index) => `model-${String(index + 1).padStart(2, "0")}`);
+    const residency = Object.fromEntries(models.map((id, index) => [id, index === 16 ? "resident" : "not_resident"])) as Record<string, "resident" | "not_resident">;
+    const { result, modelStatusCalls, askCalls } = await diagnoseWithResidency({ models, residency });
+    expect(modelStatusCalls).toHaveLength(16);
+    expect(askCalls).toHaveLength(0);
+    expect(result).toMatchObject({
+      status: "mcp_reachable",
+      health_scope: "mcp_catalogue_only",
+      inference: { public: "not_checked", private: "not_checked" },
+      inference_probe: { status: "not_checked", route: "public", reason: "residency_scan_truncated" },
+    });
+  });
+
+  it("reports degraded residency_unavailable without calling ask when model_status cannot observe residency", async () => {
     const httpFailure = await diagnoseWithResidency({
       models: [MODEL, "second-model"],
       residency: { [MODEL]: "http_503", "second-model": "resident" },
@@ -1144,7 +1233,8 @@ describe("m5 doctor default resident-model inference probe (INFER-648)", () => {
     expect(httpFailure.modelStatusCalls).toHaveLength(1);
     expect(httpFailure.askCalls).toHaveLength(0);
     expect(httpFailure.result).toMatchObject({
-      status: "mcp_reachable",
+      status: "degraded",
+      diagnostic_code: "residency_unavailable",
       health_scope: "mcp_catalogue_only",
       inference: { public: "not_checked", private: "not_checked" },
       inference_probe: {
@@ -1163,7 +1253,8 @@ describe("m5 doctor default resident-model inference probe (INFER-648)", () => {
     });
     expect(snapshotUnavailable.askCalls).toHaveLength(0);
     expect(snapshotUnavailable.result).toMatchObject({
-      status: "mcp_reachable",
+      status: "degraded",
+      diagnostic_code: "residency_unavailable",
       health_scope: "mcp_catalogue_only",
       inference: { public: "not_checked", private: "not_checked" },
       inference_probe: {
@@ -1175,7 +1266,62 @@ describe("m5 doctor default resident-model inference probe (INFER-648)", () => {
     });
   });
 
-  it("skips a model rejected by model_status and prefers a non-backed-off resident model", async () => {
+  it("stops the residency loop on a route-level MCP tool error carrying m5_code", async () => {
+    const { result, modelStatusCalls, askCalls } = await diagnoseWithResidency({
+      models: ["first-model", "second-model"],
+      residency: { "first-model": "rate_limited", "second-model": "resident" },
+    });
+    expect(modelStatusCalls).toHaveLength(1);
+    expect(askCalls).toHaveLength(0);
+    expect(result).toMatchObject({
+      status: "degraded",
+      diagnostic_code: "residency_unavailable",
+      health_scope: "mcp_catalogue_only",
+      inference_probe: {
+        status: "not_checked",
+        route: "public",
+        reason: "residency_unavailable",
+        diagnostic_code: "rate_limited",
+      },
+    });
+    expectNoTaintedContent(result);
+  });
+
+  it("bounds each model_status call timeout to min(3500, remaining budget) and never probes a backed-off model after budget expiry", async () => {
+    let now = 100_000;
+    const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => now);
+    const timeoutSpy = vi.spyOn(globalThis, "setTimeout");
+    try {
+      const { result, modelStatusCalls, askCalls } = await diagnoseWithResidency({
+        models: ["backed-off-model", "second-model", "third-model"],
+        residency: { "backed-off-model": "resident", "second-model": "not_resident", "third-model": "resident" },
+        backoff: { "backed-off-model": true },
+        onModelStatus: ({ index }) => {
+          now += index === 0 ? 4_200 : 1_000;
+        },
+      });
+      expect(modelStatusCalls.map((call) => call.model)).toEqual(["backed-off-model", "second-model"]);
+      expect(askCalls).toHaveLength(0);
+      expect(result).toMatchObject({
+        status: "degraded",
+        diagnostic_code: "residency_unavailable",
+        inference_probe: {
+          status: "not_checked",
+          route: "public",
+          reason: "residency_unavailable",
+          diagnostic_code: "timeout",
+        },
+      });
+      const delays = timeoutSpy.mock.calls.map(([, delay]) => Number(delay));
+      expect(delays).toContain(3_500);
+      expect(delays).toContain(800);
+    } finally {
+      timeoutSpy.mockRestore();
+      nowSpy.mockRestore();
+    }
+  });
+
+  it("skips a model rejected by model_status, never probes a backed-off resident model, and prefers a ready resident model", async () => {
     const { result, modelStatusCalls, askCalls } = await diagnoseWithResidency({
       models: ["excluded-model", "backed-off-model", "ready-model"],
       residency: {
@@ -1197,6 +1343,54 @@ describe("m5 doctor default resident-model inference probe (INFER-648)", () => {
       health_scope: "mcp_catalogue_and_inference_probe",
       inference: { public: "succeeded", private: "not_checked" },
     });
+
+    const onlyBackedOff = await diagnoseWithResidency({
+      models: ["backed-off-model"],
+      residency: { "backed-off-model": "resident" },
+      backoff: { "backed-off-model": true },
+    });
+    expect(onlyBackedOff.askCalls).toHaveLength(0);
+    expect(onlyBackedOff.result).toMatchObject({
+      status: "mcp_reachable",
+      health_scope: "mcp_catalogue_only",
+      inference: { public: "not_checked", private: "not_checked" },
+      inference_probe: { status: "not_checked", route: "public", reason: "no_resident_model" },
+    });
+  });
+
+  it("reports ask-phase throws and credential rejections as inference probe failures, not residency_unavailable", async () => {
+    const unexpectedThrow = await diagnoseWithResidency({
+      models: [MODEL],
+      residency: { [MODEL]: "resident" },
+      askResponse: () => {
+        throw new TypeError(`unexpected ask boom ${SECRET}`);
+      },
+    });
+    expect(unexpectedThrow.askCalls).toHaveLength(1);
+    expect(unexpectedThrow.result).toMatchObject({
+      status: "degraded",
+      diagnostic_code: "inference_probe_failed",
+      health_scope: "mcp_catalogue_and_inference_probe",
+      inference: { public: "failed", private: "not_checked" },
+      inference_probe: { status: "failed", route: "public" },
+    });
+    expect(unexpectedThrow.result.inference_probe.reason).toBeUndefined();
+    expectNoTaintedContent(unexpectedThrow.result);
+
+    const rejectedAtAsk = await diagnoseWithResidency({
+      models: [MODEL],
+      residency: { [MODEL]: "resident" },
+      askResponse: () => new Response(`unauthorized ${SECRET}`, { status: 401 }),
+    });
+    expect(rejectedAtAsk.askCalls).toHaveLength(1);
+    expect(rejectedAtAsk.result).toMatchObject({
+      status: "degraded",
+      diagnostic_code: "inference_probe_failed",
+      health_scope: "mcp_catalogue_and_inference_probe",
+      inference: { public: "failed", private: "not_checked" },
+      inference_probe: { status: "failed", route: "public", diagnostic_code: "rejected_credential" },
+    });
+    expectNoTaintedContent(rejectedAtAsk.result);
   });
 
   it("skips model_status and ask when noInference opt-out is set", async () => {
@@ -1241,7 +1435,7 @@ describe("m5 doctor default resident-model inference probe (INFER-648)", () => {
     }
   });
 
-  it("does not probe public when private route is selected but unconfigured", async () => {
+  it("does not probe public when private route is selected but unconfigured and exits degraded", async () => {
     const { result, modelStatusCalls, askCalls } = await diagnoseWithResidency({
       models: [MODEL],
       residency: { [MODEL]: "resident" },
@@ -1251,7 +1445,8 @@ describe("m5 doctor default resident-model inference probe (INFER-648)", () => {
     expect(modelStatusCalls).toHaveLength(0);
     expect(askCalls).toHaveLength(0);
     expect(result).toMatchObject({
-      status: "mcp_reachable",
+      status: "degraded",
+      diagnostic_code: "route_not_configured",
       health_scope: "mcp_catalogue_only",
       inference: { public: "not_checked", private: "not_checked" },
       inference_probe: { status: "not_checked", route: "private", reason: "route_not_configured" },

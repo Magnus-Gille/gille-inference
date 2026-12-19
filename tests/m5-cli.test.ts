@@ -546,7 +546,7 @@ describe("m5 command surface", () => {
       "list_models", "model_status", "ask", "code_loop_start",
       "code_loop_status", "code_loop_result", "record_adoption_evidence",
     ];
-    const makeFetch = (askStatus: number) => {
+    const makeFetch = (askStatus: number, residency = "resident") => {
       const seen: string[] = [];
       const fetchFn: typeof fetch = async (input, init) => {
         const url = new URL(String(input));
@@ -559,7 +559,12 @@ describe("m5 command surface", () => {
         };
         if (request.method === "tools/list") {
           return new Response(JSON.stringify({ jsonrpc: "2.0", id: request.id, result: {
-            tools: TOOLS.map((name) => ({ name, inputSchema: { type: "object" } })),
+            tools: TOOLS.map((name) => ({
+              name,
+              inputSchema: name === "ask"
+                ? { type: "object", properties: { require_resident: { type: "boolean" } } }
+                : { type: "object" },
+            })),
           } }));
         }
         const name = request.params?.name ?? "";
@@ -573,10 +578,11 @@ describe("m5 command surface", () => {
         if (name === "model_status") {
           return new Response(JSON.stringify({ jsonrpc: "2.0", id: request.id, result: {
             isError: false,
-            structuredContent: { model: "mellum", residency: "resident", backoff: null },
+            structuredContent: { model: "mellum", residency, backoff: null },
           } }));
         }
         if (name === "ask") {
+          expect(request.params?.arguments?.require_resident).toBe(true);
           if (askStatus !== 200) return new Response(`boom ${SECRET}`, { status: askStatus });
           return new Response(JSON.stringify({ jsonrpc: "2.0", id: request.id, result: {
             isError: false,
@@ -646,6 +652,43 @@ describe("m5 command surface", () => {
       inference_probe: { status: "not_checked", route: "public", reason: "opted_out" },
     });
     expect(optOutTransport.seen.some((entry) => entry.endsWith(":model_status") || entry.endsWith(":ask"))).toBe(false);
+
+    const noResidentOut = sink();
+    const noResidentErr = sink();
+    expect(await main(["--profile", "codex", "doctor"], {
+      input: Readable.from([]), output: noResidentOut.stream, error: noResidentErr.stream,
+      configLoader: () => config, credentialStore: { resolve: async () => SECRET }, fetch: makeFetch(200, "not_resident").fetchFn,
+    })).toBe(0);
+    expect(JSON.parse(noResidentOut.text())).toMatchObject({
+      status: "mcp_reachable",
+      inference_probe: { status: "not_checked", route: "public", reason: "no_resident_model" },
+    });
+
+    const unavailableOut = sink();
+    const unavailableErr = sink();
+    expect(await main(["--profile", "codex", "doctor"], {
+      input: Readable.from([]), output: unavailableOut.stream, error: unavailableErr.stream,
+      configLoader: () => config, credentialStore: { resolve: async () => SECRET }, fetch: makeFetch(200, "unavailable").fetchFn,
+    })).toBe(1);
+    expect(JSON.parse(unavailableOut.text())).toMatchObject({
+      status: "degraded",
+      diagnostic_code: "residency_unavailable",
+      inference_probe: { status: "not_checked", route: "public", reason: "residency_unavailable" },
+    });
+
+    const unconfiguredOut = sink();
+    const unconfiguredErr = sink();
+    expect(await main(["--profile", "codex", "--private", "doctor"], {
+      input: Readable.from([]), output: unconfiguredOut.stream, error: unconfiguredErr.stream,
+      configLoader: () => ({ version: 1, profiles: { codex: { publicGatewayUrl: PUBLIC_URL } } }),
+      credentialStore: { resolve: async () => SECRET },
+      fetch: makeFetch(200).fetchFn,
+    })).toBe(1);
+    expect(JSON.parse(unconfiguredOut.text())).toMatchObject({
+      status: "degraded",
+      diagnostic_code: "route_not_configured",
+      inference_probe: { status: "not_checked", route: "private", reason: "route_not_configured" },
+    });
   });
 
   it("rejects invalid --no-inference usage before config, credential, or network access", async () => {

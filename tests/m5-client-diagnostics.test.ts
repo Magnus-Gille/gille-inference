@@ -178,6 +178,19 @@ describe("gateway-supplied cause in _meta is preferred over the sentence (#357)"
     expect(error).not.toHaveProperty("retryAfterSeconds");
   });
 
+  it("classifies not_resident as a non-retryable ask refusal", async () => {
+    const error = await askWith("The requested model is not currently resident.", {
+      m5_code: "not_resident",
+      retryable: false,
+      request_id: "00000000-0000-4000-8000-000000000648",
+    });
+    expect(error).toMatchObject({
+      code: "not_resident",
+      retryable: false,
+      requestId: "00000000-0000-4000-8000-000000000648",
+    });
+  });
+
   it("keeps unknown or malformed backend metadata generic without exposing backend details", async () => {
     const raw = "backend https://model.internal/v1 leaked detail";
     for (const meta of [

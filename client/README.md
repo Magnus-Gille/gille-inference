@@ -108,17 +108,24 @@ persistence. External dispatch-to-terminal timing and proved cleanup are require
 Omitting the field preserves the separate engine/check limits.
 
 The default `m5 --profile <name> [--public|--private] doctor` runs one minimal synthetic `ask`
-(16-token cap, 10-second bound, single attempt, no retries) on the selected route (default `public`)
-only after `model_status` confirms a model is already `resident`, so it never triggers a cold load
-or swap on the serial GPU. On success, `health_scope` widens to `mcp_catalogue_and_inference_probe`
-and `inference.<route>` is `succeeded`; on failure, top-level `status` is `degraded` with
+(16-token cap, 10-second bound, single attempt, no retries) with `require_resident: true` on the
+selected route (default `public`) only when the gateway advertises `require_resident` in the `ask`
+input schema and `model_status` confirms a non-backed-off model is already `resident`, so the
+gateway re-checks residency after admission and never triggers a cold load or swap on the serial
+GPU. A server `not_resident` refusal maps to `not_checked` with `reason: "no_resident_model"`. On
+success, `health_scope` widens to `mcp_catalogue_and_inference_probe` and `inference.<route>` is
+`succeeded`; on failure, top-level `status` is `degraded` with
 `diagnostic_code: "inference_probe_failed"`, `inference.<route>` is `failed`, and
 `inference_probe.diagnostic_code` (plus `http_status` when present) records the safe cause. The
-auto-selected model ID, prompt, and answer text are never echoed. If no model is resident,
-`model_status` is not advertised, residency cannot be observed, or `--no-inference` is passed,
-`health_scope` stays `mcp_catalogue_only`, `inference.<route>` stays `not_checked`, and
-`inference_probe.reason` reports `no_resident_model`, `model_status_not_advertised`,
-`residency_unavailable`, or `opted_out`. Its historical inference timestamp remains global past
+auto-selected model ID, prompt, and answer text are never echoed. If no model is resident, the
+gateway does not advertise `require_resident`, `model_status` is not advertised, residency cannot
+be observed, the catalogue scan hits its 16-model cap, the selected route is unconfigured, or
+`--no-inference` is passed, `health_scope` stays `mcp_catalogue_only`, `inference.<route>` stays
+`not_checked`, and `inference_probe.reason` reports `no_resident_model`,
+`probe_unsupported_by_gateway`, `model_status_not_advertised`, `residency_unavailable`,
+`residency_scan_truncated`, `route_not_configured`, or `opted_out`. `residency_unavailable` and
+`route_not_configured` set `status: "degraded"` (exit 1); `no_resident_model` and `opted_out` stay
+`mcp_reachable` (exit 0). Its historical inference timestamp remains global past
 activity, not current route readiness. To target a specific model explicitly, choose `--public` or
 `--private` and pass `--probe-inference MODEL`; this makes one fixed 16-token `ask` on that route
 with a 30-second bound. Normal admission, quotas, and credits apply, and answer text is not

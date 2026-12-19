@@ -337,19 +337,22 @@ profile that ran the execution.
 5. a content-free `list_models` call for **model discovery only**;
 6. identity, tool, and discovery parity between configured public and private paths; and
 7. unless `--no-inference` is passed, one bounded synthetic `ask` (16-token cap, 10-second timeout,
-   single attempt, no retries) on the selected route (default `public`, or `private` with
-   `--private`) targeting the first model `model_status` confirms is already `resident`.
+   single attempt, no retries, `require_resident: true`) on the selected route (default `public`,
+   or `private` with `--private`) when the gateway advertises `ask.inputSchema.properties.require_resident`
+   and `model_status` confirms a non-backed-off model is already `resident`.
 
 Scope and required-tool validation are reported independently of model discovery. For example, a
 route with the wrong scope or an incomplete tool surface remains `wrong_scope` or `missing_tools`
 even when its `list_models` call is unavailable; `model_discovery` still records that catalogue
 failure.
 
-The default inference probe never loads or swaps a model: it runs only when `model_status` is
-advertised and reports a model as `resident` (preferring one without active backoff), and skips
-both `model_status` and `ask` when `--no-inference` is passed. It uses the normal authenticated
-`/mcp` `ask` path with `traffic_purpose: "synthetic"`; normal authorization, admission, quotas, and
-credits apply. Prompt, answer text, credentials, and the auto-selected model ID are never printed.
+The default inference probe never loads or swaps a model: it requires the gateway to advertise
+`require_resident` (boolean) on `ask`, sends `require_resident: true` so the gateway re-checks
+residency after admission, never selects a model in active backoff, and skips both `model_status`
+and `ask` when `--no-inference` is passed. A server `not_resident` refusal maps to `not_checked`
+with `reason: "no_resident_model"`. It uses the normal authenticated `/mcp` `ask` path with
+`traffic_purpose: "synthetic"`; normal authorization, admission, quotas, and credits apply.
+Prompt, answer text, credentials, and the auto-selected model ID are never printed.
 
 When the probe executes:
 
@@ -371,8 +374,10 @@ When the probe fails, `status` is `degraded`, top-level `diagnostic_code` is
 an allowlisted `diagnostic_code` (and numeric `http_status` when available, e.g. 502/503). When the
 probe does not run, `health_scope` stays `mcp_catalogue_only`, `inference.<route>` stays
 `not_checked`, and `inference_probe.reason` is `no_resident_model`,
-`model_status_not_advertised`, `residency_unavailable`, `route_not_configured`, or `opted_out`.
-Neither `no_resident_model` nor `opted_out` is a failure.
+`probe_unsupported_by_gateway`, `model_status_not_advertised`, `residency_unavailable`,
+`residency_scan_truncated`, `route_not_configured`, or `opted_out`. `residency_unavailable` and
+`route_not_configured` set `status: "degraded"` (with matching `diagnostic_code` when unset) and
+exit `1`; `no_resident_model` and `opted_out` remain `mcp_reachable` and exit `0`.
 
 `model_discovery` is `available`, `unavailable`, `not_advertised`, or `not_checked`; it describes
 only the catalogue route. Public/private parity compares a SHA-256 digest of each route's sorted
