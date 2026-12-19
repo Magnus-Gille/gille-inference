@@ -799,7 +799,7 @@ exec "$(dirname "$0")/m5-job.real" "$@"
       GPU: "on", GPU_NODE: NODE, GPU_PDEV: PDEV, GPU_JOB_CGROUP: "/m5jobs.slice/m5jobs-krrender.slice",
       GPU_WINDOW: join(T, "run/gpu-window"), GPU_LOG: join(T, "state/gpu-windows.log"), GPU_JOB_MAX: "300",
       GPU_MIN_LEFT: "60", GPU_JOB_MAX_MIB: "8192", GPU_FOREIGN_MAX_MIB: "256", GPU_IDLE_MAX_MIB: "2048",
-      GPU_WINDOW_MAX_MIN: "60", GPU_WINDOWS_PER_DAY: "3", GPU_HOURS: "0-24", BOOT_ID: join(T, "boot_id"),
+      GPU_WINDOW_MAX_MIN: "60", GPU_WINDOWS_PER_DAY: "3", GPU_HOURS: "0-24", GPU_TZ: Intl.DateTimeFormat().resolvedOptions().timeZone, BOOT_ID: join(T, "boot_id"),
       GPU_WINDOW_UID: String(process.getuid?.() ?? 0), GPU_LEASE_DIR: join(T, "gpu/lease"), GPU_LEASE_EXTRA_GIB: "8", GPU_GATE_ROOT: join(T, "gate"),
       GPU_GATEWAY_HEALTH: "http://127.0.0.1:9/healthz", GPU_LOCK_FILE: join(T, "gpu/lock/gpu.flock"), ...extra,
     });
@@ -1070,6 +1070,18 @@ exec "$(dirname "$0")/m5-job.real" "$@"
       expect(() => sh("krutrok-render gpu-window open 5")).toThrow(/3 windows were opened today/);
       conf();
       expect(() => sh("krutrok-render gpu-window status")).toThrow(/GPU rendering is off/);
+    });
+
+    it.skipIf(process.getuid?.() !== 0)("counts the window hours in the owner's time zone, not the host's", () => {
+      const hourIn = (tz: string) => Number(new Intl.DateTimeFormat("en-GB", { hour: "2-digit", hourCycle: "h23", timeZone: tz }).format(new Date()));
+      const h = hourIn("Asia/Tokyo");
+      const hours = `${h}-${h + 1}`;
+      // New York is 13 or 14 hours behind Tokyo: the same hours are closed there now.
+      gpuConf({ GPU_WINDOW_UID: "0", GPU_HOURS: hours, GPU_TZ: "America/New_York" });
+      expect(() => sh("krutrok-render gpu-window open 5")).toThrow(/daytime only/);
+      gpuConf({ GPU_WINDOW_UID: "0", GPU_HOURS: hours, GPU_TZ: "Asia/Tokyo" });
+      expect(sh("krutrok-render gpu-window open 5")).toMatch(/^art session window open until/);
+      sh("krutrok-render gpu-window close");
     });
 
     describe("gpu-guard.py", () => {

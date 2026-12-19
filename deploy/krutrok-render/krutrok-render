@@ -27,6 +27,9 @@ if [ "$cmd" = gpu-window ]; then
   [ "$(id -u)" = 0 ] || die "only root (the owner) opens, closes or reads the art session window"
   case ${GPU:-off} in probe|on) ;; *) die "GPU rendering is off in render.conf (install with GPU=on)" ;; esac
   wdir=$(dirname "$GPU_WINDOW")
+  # GPU_HOURS, the day's count and the times shown are the owner's local time, not the host's
+  # (the M5 runs on UTC). A render.conf from before GPU_TZ means Stockholm.
+  export TZ=${GPU_TZ:-Europe/Stockholm}
   hhmm() { date -d "@$1" +%H:%M; }
   current() {  # the open window's end, as the dispatcher reads it
     local until boot
