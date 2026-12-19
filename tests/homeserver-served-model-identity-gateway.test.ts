@@ -36,6 +36,8 @@ let ssePlan: ((model: unknown) => string[]) | null = null;
 let dropConnection = false;
 let reportedModel: unknown = SERVED_PATH;
 let omitModel = false;
+let responseTimings: Record<string, unknown> | undefined = undefined;
+let responseDelayMs = 0;
 let upstream: Server;
 let upstreamPort = 0;
 
@@ -76,6 +78,7 @@ function startUpstream(): Promise<void> {
         return;
       }
       const body = JSON.parse(Buffer.concat(chunks).toString("utf8")) as { stream?: boolean };
+      const timingsField = responseTimings !== undefined ? { timings: responseTimings } : {};
       if (body.stream === true && ssePlan !== null) {
         res.writeHead(200, { "content-type": "text/event-stream" });
         const parts = ssePlan(reportedModel);
@@ -90,7 +93,7 @@ function startUpstream(): Promise<void> {
         res.writeHead(200, { "content-type": "text/event-stream" });
         const f1 = `data: ${JSON.stringify(withModel({ id: "c1", choices: [{ delta: { role: "assistant", content: "hel" } }] }))}\n\n`;
         const f2 = `data: ${JSON.stringify(withModel({ id: "c1", choices: [{ delta: { content: "lo" }, finish_reason: "stop" }] }))}\n\n`;
-        const f3 = `data: ${JSON.stringify(withModel({ id: "c1", choices: [], usage: { prompt_tokens: 3, completion_tokens: 2, total_tokens: 5 } }))}\n\n`;
+        const f3 = `data: ${JSON.stringify(withModel({ id: "c1", choices: [], usage: { prompt_tokens: 3, completion_tokens: 2, total_tokens: 5 }, ...timingsField }))}\n\n`;
         // Split the second frame mid-JSON across two writes to exercise reassembly.
         res.write(f1);
         setTimeout(() => res.write(f2.slice(0, 30)), 10);
@@ -102,16 +105,21 @@ function startUpstream(): Promise<void> {
         }, 30);
         return;
       }
-      res.writeHead(200, { "content-type": "application/json" });
-      res.end(
-        JSON.stringify(
-          withModel({
-            id: "cmpl-1",
-            choices: [{ index: 0, message: { role: "assistant", content: "{\"ok\":true}" }, finish_reason: "stop" }],
-            usage: { prompt_tokens: 5, completion_tokens: 5, total_tokens: 10 },
-          }),
-        ),
-      );
+      const sendNonStream = (): void => {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify(
+            withModel({
+              id: "cmpl-1",
+              choices: [{ index: 0, message: { role: "assistant", content: "{\"ok\":true}" }, finish_reason: "stop" }],
+              usage: { prompt_tokens: 5, completion_tokens: 5, total_tokens: 10 },
+              ...timingsField,
+            }),
+          ),
+        );
+      };
+      if (responseDelayMs > 0) setTimeout(sendNonStream, responseDelayMs);
+      else sendNonStream();
     });
   });
   return new Promise((resolve) =>
@@ -191,6 +199,8 @@ beforeEach(() => {
   omitModel = false;
   ssePlan = null;
   dropConnection = false;
+  responseTimings = undefined;
+  responseDelayMs = 0;
   resetQuotaWindows();
 });
 
@@ -749,5 +759,144 @@ describe("INFER-343 client-supplied model strings never become labels or log fie
     for (const line of metrics.split("\n").filter((l) => l.startsWith(SHADOW_METRIC + "{"))) {
       expect(line).toMatch(new RegExp(`^${SHADOW_METRIC}\\{model="[A-Za-z0-9._:-]+"\\} \\d+$`));
     }
+  });
+});
+
+describe("INFER-648 per-request timings and X-Served-Model header", () => {
+  it("populates prefill/decode timings and token counts for non-streaming chat completions", async () => {
+    responseTimings = { prompt_n: 120, prompt_ms: 456.7, predicted_n: 34, predicted_ms: 890.2 };
+    const k = mintKey({ alias: "t-ns-ok", tier: "guest" }, DEFAULTS);
+    const res = await chat(k.plaintextKey);
+    expect(res.status).toBe(200);
+    expect(res.headers.get("x-served-model")).toBe(ROSTER);
+    const entry = getRequestLog(50).find((r) => r.alias === "t-ns-ok");
+    expect(entry?.prefillTokens).toBe(120);
+    expect(entry?.prefillMs).toBe(456.7);
+    expect(entry?.decodeTokens).toBe(34);
+    expect(entry?.decodeMs).toBe(890.2);
+  });
+
+  it("populates prefill/decode timings and token counts for streaming chat completions and sets X-Served-Model before first byte", async () => {
+    responseTimings = { prompt_n: 210, prompt_ms: 1500.5, predicted_n: 18, predicted_ms: 320.25 };
+    const k = mintKey({ alias: "t-st-ok", tier: "guest" }, DEFAULTS);
+    const res = await chat(k.plaintextKey, { stream: true });
+    expect(res.status).toBe(200);
+    // Header is present on the initial HTTP response before the stream body is consumed.
+    expect(res.headers.get("x-served-model")).toBe(ROSTER);
+    const text = await res.text();
+    expect(text).toContain('"content":"hel"');
+    const entry = getRequestLog(50).find((r) => r.alias === "t-st-ok");
+    expect(entry?.prefillTokens).toBe(210);
+    expect(entry?.prefillMs).toBe(1500.5);
+    expect(entry?.decodeTokens).toBe(18);
+    expect(entry?.decodeMs).toBe(320.25);
+  });
+
+  it("extracts timings from an earlier SSE frame when the trailing usage frame omits timings", async () => {
+    ssePlan = (m) => [
+      `data: ${JSON.stringify({ id: "c1", model: m, choices: [{ delta: { content: "ok" }, finish_reason: "stop" }], timings: { prompt_n: 11, prompt_ms: 22.5, predicted_n: 3, predicted_ms: 44.5 } })}\n\n`,
+      `data: ${JSON.stringify({ id: "c1", model: m, choices: [], usage: { prompt_tokens: 11, completion_tokens: 3, total_tokens: 14 } })}\n\n`,
+      "data: [DONE]\n\n",
+    ];
+    const k = mintKey({ alias: "t-st-split-timings", tier: "guest" }, DEFAULTS);
+    const res = await chat(k.plaintextKey, { stream: true });
+    expect(res.status).toBe(200);
+    await res.text();
+    const entry = getRequestLog(50).find((r) => r.alias === "t-st-split-timings");
+    expect(entry?.prefillTokens).toBe(11);
+    expect(entry?.prefillMs).toBe(22.5);
+    expect(entry?.decodeTokens).toBe(3);
+    expect(entry?.decodeMs).toBe(44.5);
+  });
+
+  it("leaves timing columns NULL when upstream omits timings (non-streaming and streaming) or returns invalid values", async () => {
+    const k = mintKey({ alias: "t-ns-null", tier: "guest" }, DEFAULTS);
+    await chat(k.plaintextKey);
+    const ns = getRequestLog(50).find((r) => r.alias === "t-ns-null");
+    expect(ns?.prefillMs).toBeNull();
+    expect(ns?.decodeMs).toBeNull();
+    expect(ns?.prefillTokens).toBeNull();
+    expect(ns?.decodeTokens).toBeNull();
+
+    const ks = mintKey({ alias: "t-st-null", tier: "guest" }, DEFAULTS);
+    const sr = await chat(ks.plaintextKey, { stream: true });
+    await sr.text();
+    const st = getRequestLog(50).find((r) => r.alias === "t-st-null");
+    expect(st?.prefillMs).toBeNull();
+    expect(st?.decodeMs).toBeNull();
+    expect(st?.prefillTokens).toBeNull();
+    expect(st?.decodeTokens).toBeNull();
+
+    responseTimings = { prompt_n: 1.5, prompt_ms: -10, predicted_n: "bad", predicted_ms: null };
+    const kb = mintKey({ alias: "t-ns-bad", tier: "guest" }, DEFAULTS);
+    await chat(kb.plaintextKey);
+    const bad = getRequestLog(50).find((r) => r.alias === "t-ns-bad");
+    expect(bad?.prefillMs).toBeNull();
+    expect(bad?.decodeMs).toBeNull();
+    expect(bad?.prefillTokens).toBeNull();
+    expect(bad?.decodeTokens).toBeNull();
+  });
+
+  it("records queue_wait_ms when an owner request queues behind busy slots", async () => {
+    responseDelayMs = 60;
+    const owner = mintKey({ alias: "t-queue-owner", tier: "owner", maxParallel: 4 }, { ...DEFAULTS, maxParallel: 4 });
+    // HOMESERVER_MAX_INFLIGHT=2: 3 concurrent owner requests force at least one to wait in the owner queue.
+    const responses = await Promise.all([
+      chat(owner.plaintextKey),
+      chat(owner.plaintextKey),
+      chat(owner.plaintextKey),
+    ]);
+    expect(responses.every((r) => r.status === 200)).toBe(true);
+    const entries = getRequestLog(50).filter((r) => r.alias === "t-queue-owner");
+    expect(entries.length).toBe(3);
+    expect(entries.some((r) => typeof r.queueWaitMs === "number" && r.queueWaitMs > 5)).toBe(true);
+  });
+
+  it("omits X-Served-Model for untrusted client model strings, non-streaming shadow mismatches, off mode, and 502 mismatches", async () => {
+    const SPELLING = "Qwen3-30B-Instruct";
+    const HOSTILE = 'evil"} injected_header';
+    const k = mintKey({ alias: "h-untrusted", tier: "guest" }, DEFAULTS);
+
+    // enforce: untrusted client spelling echoed by backend is never echoed in X-Served-Model.
+    reportedModel = SPELLING;
+    const r1 = await chat(k.plaintextKey, { model: SPELLING }, gatewayPort);
+    expect(r1.status).toBe(200);
+    expect(r1.headers.get("x-served-model")).toBeNull();
+
+    // enforce: hostile client string echoed by backend is never echoed in X-Served-Model.
+    reportedModel = HOSTILE;
+    const r2 = await chat(k.plaintextKey, { model: HOSTILE, stream: true }, gatewayPort);
+    expect(r2.status).toBe(200);
+    expect(r2.headers.get("x-served-model")).toBeNull();
+    await r2.text();
+
+    // shadow: unresolved client spelling omits X-Served-Model.
+    reportedModel = ROSTER;
+    const r3 = await chat(k.plaintextKey, { model: SPELLING }, shadowPort);
+    expect(r3.status).toBe(200);
+    expect(r3.headers.get("x-served-model")).toBeNull();
+
+    // shadow: non-streaming mismatch omits X-Served-Model rather than contradicting the backend.
+    reportedModel = UNKNOWN_PATH;
+    const r4 = await chat(k.plaintextKey, {}, shadowPort);
+    expect(r4.status).toBe(200);
+    expect(r4.headers.get("x-served-model")).toBeNull();
+
+    // enforce: non-streaming mismatch (502) omits X-Served-Model.
+    const r5 = await chat(k.plaintextKey, {}, gatewayPort);
+    expect(r5.status).toBe(502);
+    expect(r5.headers.get("x-served-model")).toBeNull();
+
+    // off: identity checking is disabled, so X-Served-Model is omitted.
+    reportedModel = ROSTER;
+    const r6 = await chat(k.plaintextKey, {}, offPort);
+    expect(r6.status).toBe(200);
+    expect(r6.headers.get("x-served-model")).toBeNull();
+
+    // shadow: verified alias sets canonical roster ID in X-Served-Model (not the raw served path).
+    reportedModel = SERVED_PATH;
+    const r7 = await chat(k.plaintextKey, {}, shadowPort);
+    expect(r7.status).toBe(200);
+    expect(r7.headers.get("x-served-model")).toBe(ROSTER);
   });
 });

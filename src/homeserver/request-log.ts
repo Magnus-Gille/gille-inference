@@ -60,6 +60,14 @@ export interface RequestLogRow {
   queueWaitMs: number | null;
   /** Time-to-first-token in ms (streaming only); null for non-streaming requests. */
   ttftMs: number | null;
+  /** Prefill duration in ms (llama.cpp timings.prompt_ms); null when unavailable. */
+  prefillMs?: number | null;
+  /** Decode duration in ms (llama.cpp timings.predicted_ms); null when unavailable. */
+  decodeMs?: number | null;
+  /** Newly evaluated prompt tokens (llama.cpp timings.prompt_n); null when unavailable. */
+  prefillTokens?: number | null;
+  /** Predicted/generated tokens (llama.cpp timings.predicted_n); null when unavailable. */
+  decodeTokens?: number | null;
   /** Total wall-clock ms from request entry to response send. */
   totalMs: number;
   /** Admission outcome: "admitted" | "busy" | "n/a". */
@@ -84,6 +92,10 @@ const COLUMNS = [
   "total_tokens",
   "queue_wait_ms",
   "ttft_ms",
+  "prefill_ms",
+  "decode_ms",
+  "prefill_tokens",
+  "decode_tokens",
   "total_ms",
   "admission",
   "compute_filter_epoch",
@@ -124,6 +136,10 @@ function ensureSchema(db: Database.Database): void {
       total_tokens      INTEGER,
       queue_wait_ms     INTEGER,
       ttft_ms           INTEGER,
+      prefill_ms        REAL,
+      decode_ms         REAL,
+      prefill_tokens    INTEGER,
+      decode_tokens     INTEGER,
       total_ms          INTEGER NOT NULL,
       admission         TEXT,
       compute_filter_epoch TEXT
@@ -134,6 +150,21 @@ function ensureSchema(db: Database.Database): void {
   `);
   const cols = db.prepare(`PRAGMA table_info(request_log)`).all() as Array<{ name: string }>;
   if (!cols.some((c) => c.name === "node")) db.exec(`ALTER TABLE request_log ADD COLUMN node TEXT NOT NULL DEFAULT 'm5'`);
+  if (!cols.some((c) => c.name === "queue_wait_ms")) {
+    db.exec("ALTER TABLE request_log ADD COLUMN queue_wait_ms INTEGER");
+  }
+  if (!cols.some((c) => c.name === "prefill_ms")) {
+    db.exec("ALTER TABLE request_log ADD COLUMN prefill_ms REAL");
+  }
+  if (!cols.some((c) => c.name === "decode_ms")) {
+    db.exec("ALTER TABLE request_log ADD COLUMN decode_ms REAL");
+  }
+  if (!cols.some((c) => c.name === "prefill_tokens")) {
+    db.exec("ALTER TABLE request_log ADD COLUMN prefill_tokens INTEGER");
+  }
+  if (!cols.some((c) => c.name === "decode_tokens")) {
+    db.exec("ALTER TABLE request_log ADD COLUMN decode_tokens INTEGER");
+  }
   // Never backfill historical rows: the current code cannot attest which filter semantics
   // produced them. Only recordRequestLog stamps newly observed requests.
   if (!cols.some((c) => c.name === "compute_filter_epoch")) {
@@ -170,11 +201,13 @@ export function recordRequestLog(row: RequestLogRow): void {
       .prepare(
         `INSERT INTO request_log
            (id, ts, alias, tier, key_hash, model, node, route, status, outcome, error_class,
-            prompt_tokens, completion_tokens, total_tokens, queue_wait_ms, ttft_ms, total_ms, admission,
+            prompt_tokens, completion_tokens, total_tokens, queue_wait_ms, ttft_ms,
+            prefill_ms, decode_ms, prefill_tokens, decode_tokens, total_ms, admission,
             compute_filter_epoch)
          VALUES
            (@id, @ts, @alias, @tier, @keyHash, @model, @node, @route, @status, @outcome, @errorClass,
-            @promptTokens, @completionTokens, @totalTokens, @queueWaitMs, @ttftMs, @totalMs, @admission,
+            @promptTokens, @completionTokens, @totalTokens, @queueWaitMs, @ttftMs,
+            @prefillMs, @decodeMs, @prefillTokens, @decodeTokens, @totalMs, @admission,
             @computeFilterEpoch)`
       )
       .run({
@@ -194,6 +227,10 @@ export function recordRequestLog(row: RequestLogRow): void {
         totalTokens: row.totalTokens,
         queueWaitMs: row.queueWaitMs,
         ttftMs: row.ttftMs,
+        prefillMs: row.prefillMs ?? null,
+        decodeMs: row.decodeMs ?? null,
+        prefillTokens: row.prefillTokens ?? null,
+        decodeTokens: row.decodeTokens ?? null,
         totalMs: row.totalMs,
         admission: row.admission,
         computeFilterEpoch: COMPUTE_REQUEST_FILTER_EPOCH,
@@ -228,6 +265,10 @@ interface RequestLogDbRow {
   total_tokens: number | null;
   queue_wait_ms: number | null;
   ttft_ms: number | null;
+  prefill_ms: number | null;
+  decode_ms: number | null;
+  prefill_tokens: number | null;
+  decode_tokens: number | null;
   total_ms: number;
   admission: string | null;
 }
@@ -379,6 +420,10 @@ export function getRequestLog(limit = 100): RequestLogEntry[] {
     totalTokens: r.total_tokens,
     queueWaitMs: r.queue_wait_ms,
     ttftMs: r.ttft_ms,
+    prefillMs: r.prefill_ms ?? null,
+    decodeMs: r.decode_ms ?? null,
+    prefillTokens: r.prefill_tokens ?? null,
+    decodeTokens: r.decode_tokens ?? null,
     totalMs: r.total_ms,
     admission: r.admission,
   }));
