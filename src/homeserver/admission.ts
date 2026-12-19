@@ -179,7 +179,7 @@ export const MAINTENANCE_RETRY_AFTER_DEFAULT = 30;
  *  0. Maintenance mode + guest → reject 503, Retry-After = maintenanceRetryAfterSeconds
  *     (issue #108: a heavy job has reserved the box; owners are unaffected and fall through).
  *  1. Per-key cap: keyInflight >= keyMaxParallel → queue for owner when keyMaxParallel > 0
- *     and keyId is set (maxWaitMs = ownerQueueMaxMs); otherwise reject 503
+ *     and keyId is non-empty (maxWaitMs = ownerQueueMaxMs); otherwise reject 503
  *     (Retry-After = ownerQueueMaxMs/1000 for owner, 1 for guest).
  *  2. Free slot (inflight < maxInflight) → admit.
  *  3. At cap + guest → reject 503, Retry-After = retryAfterAtCapSeconds.
@@ -213,10 +213,10 @@ export function admit(
 
   // Rule 1 — per-key cap.
   if (req.keyInflight >= req.keyMaxParallel) {
-    // Owners with a positive cap and a tracked keyId wait in the bounded owner queue
+    // Owners with a positive cap and a tracked non-empty keyId wait in the bounded owner queue
     // (re-checked in drainQueue) instead of failing immediately with 503. Guests, zero/negative
-    // caps, and untracked requests (no keyId) still reject immediately.
-    if (req.lane === "owner" && req.keyMaxParallel > 0 && req.keyId !== undefined) {
+    // caps, and untracked requests (missing or empty keyId) still reject immediately.
+    if (req.lane === "owner" && req.keyMaxParallel > 0 && req.keyId !== undefined && req.keyId !== "") {
       return { decision: "queue", maxWaitMs: cfg.ownerQueueMaxMs, wouldSwapModel };
     }
     const retryAfterSeconds =
@@ -480,8 +480,9 @@ export class AdmissionController {
     // INFER-528: the caller's per-key count is incremented only after its own async work (host
     // memory admission) completes, so it can lag behind slots this controller already granted.
     // Decide on the larger of the two, as queued admission already does via drainQueue.
+    const hasKeyId = req.keyId !== undefined && req.keyId !== "";
     const ownKeyInflight = req.keyId !== undefined ? (this.keyInflight.get(req.keyId) ?? 0) : 0;
-    const decision = admit(
+    const baseDecision = admit(
       this.state(),
       { ...req, keyMaxParallel: liveKeyMaxParallel, keyInflight: Math.max(req.keyInflight, ownKeyInflight) },
       {
@@ -490,6 +491,15 @@ export class AdmissionController {
         maintenanceRetryAfterSeconds: this.maintenanceRetryAfterSeconds,
       }
     );
+    // Preserve per-key FIFO: when this key already has queued owner waiters, do not let a new
+    // owner request bypass them on the fast path after a live cap increase.
+    const decision =
+      baseDecision.decision === "admit" &&
+      req.lane === "owner" &&
+      hasKeyId &&
+      this.ownerWaiters.some((w) => w.keyId === req.keyId)
+        ? { decision: "queue" as const, maxWaitMs: this.ownerQueueMaxMs, wouldSwapModel: baseDecision.wouldSwapModel }
+        : baseDecision;
 
     if (decision.decision === "admit") {
       this.inflight++;

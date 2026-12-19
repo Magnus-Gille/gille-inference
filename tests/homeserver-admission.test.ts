@@ -96,7 +96,22 @@ describe("admit() pure decision", () => {
       decision: "reject",
       status: 503,
       reason: "key_parallel_cap",
+      retryAfterSeconds: 5,
     });
+
+    for (const keyId of [undefined, ""] as const) {
+      const untracked = admit(
+        state({ inflight: 0 }),
+        reqFor("owner", { keyId, keyMaxParallel: 1, keyInflight: 1 }),
+        CFG
+      );
+      expect(untracked).toMatchObject({
+        decision: "reject",
+        status: 503,
+        reason: "key_parallel_cap",
+        retryAfterSeconds: 5,
+      });
+    }
   });
 
   it("wouldSwapModel reflects requestedModel vs activeModel", () => {
@@ -371,6 +386,156 @@ describe("AdmissionController", () => {
     expect(Date.now() - start).toBeLessThan(200);
     expect(err).toBeInstanceOf(AdmissionRejected);
     expect(err).toMatchObject({ reason: "key_parallel_cap", retryAfterSeconds: 5 });
+  });
+
+  it("owner with undefined or empty keyId at cap rejects immediately with key_parallel_cap", async () => {
+    const ctrl = new AdmissionController({
+      maxInflight: 4,
+      ownerQueueMaxMs: 5000,
+      retryAfterAtCapSeconds: 2,
+    });
+    for (const keyId of [undefined, ""] as const) {
+      const start = Date.now();
+      const err = await ctrl.acquire(reqFor("owner", { keyId, keyMaxParallel: 1, keyInflight: 1 })).then(
+        (rel) => { rel(); return null; },
+        (e: unknown) => e,
+      );
+      expect(Date.now() - start).toBeLessThan(200);
+      expect(err).toBeInstanceOf(AdmissionRejected);
+      expect(err).toMatchObject({ reason: "key_parallel_cap", retryAfterSeconds: 5 });
+    }
+    expect(ctrl.snapshot()).toMatchObject({ inflight: 0, ownerQueued: 0 });
+    expect(ctrl.occupancy().rejections.byReason.key_parallel_cap).toBe(2);
+  });
+
+  it("live cap raised while A2 waits does not let arriving A3 bypass per-key FIFO", async () => {
+    const ctrl = new AdmissionController({
+      maxInflight: 4,
+      ownerQueueMaxMs: 1000,
+      retryAfterAtCapSeconds: 2,
+    });
+    let liveCap = 1;
+    const resolveKeyMaxParallel = () => liveCap;
+    const events: string[] = [];
+
+    const rel1 = await ctrl.acquire(
+      reqFor("owner", { keyId: "alice", keyMaxParallel: 1, keyInflight: 0, resolveKeyMaxParallel })
+    );
+    const a2P = ctrl.acquire(
+      reqFor("owner", { keyId: "alice", keyMaxParallel: 1, keyInflight: 1, resolveKeyMaxParallel })
+    ).then((rel) => { events.push("A2"); return rel; });
+
+    expect(ctrl.snapshot()).toMatchObject({ inflight: 1, ownerQueued: 1 });
+
+    // Raise the live cap while A2 is queued (before kickQueue runs).
+    liveCap = 2;
+    const a3P = ctrl.acquire(
+      reqFor("owner", { keyId: "alice", keyMaxParallel: 1, keyInflight: 1, resolveKeyMaxParallel })
+    ).then((rel) => { events.push("A3"); return rel; });
+
+    await new Promise((r) => setTimeout(r, 20));
+    expect(events).toEqual([]);
+    expect(ctrl.snapshot()).toMatchObject({ inflight: 1, ownerQueued: 2 });
+
+    // Another key can still take the fast path while alice's waiters stay FIFO.
+    const bobRel = await ctrl.acquire(reqFor("owner", { keyId: "bob", keyMaxParallel: 1, keyInflight: 0 }));
+    bobRel();
+
+    rel1();
+    const [rel2, rel3] = await Promise.all([a2P, a3P]);
+    expect(events).toEqual(["A2", "A3"]);
+    rel2();
+    rel3();
+    expect(ctrl.snapshot()).toMatchObject({ inflight: 0, ownerQueued: 0 });
+  });
+
+  it("live cap lowered while queued enforces the lowered cap on drain (including rejection at 0 and undefined fallback)", async () => {
+    const ctrl = new AdmissionController({
+      maxInflight: 2,
+      ownerQueueMaxMs: 1000,
+      retryAfterAtCapSeconds: 2,
+    });
+    let liveCap: number | undefined = 2;
+    const resolveKeyMaxParallel = () => liveCap;
+    const events: string[] = [];
+
+    const b1 = await ctrl.acquire(reqFor("owner", { keyId: "blocker", keyMaxParallel: 4, keyInflight: 0 }));
+    const b2 = await ctrl.acquire(reqFor("owner", { keyId: "blocker", keyMaxParallel: 4, keyInflight: 1 }));
+    const a1P = ctrl.acquire(
+      reqFor("owner", { keyId: "alice", keyMaxParallel: 2, keyInflight: 0, resolveKeyMaxParallel })
+    ).then((rel) => { events.push("A1"); return rel; });
+    const a2P = ctrl.acquire(
+      reqFor("owner", { keyId: "alice", keyMaxParallel: 2, keyInflight: 0, resolveKeyMaxParallel })
+    ).then((rel) => { events.push("A2"); return rel; });
+
+    // Lower live cap from 2 to 1 while both alice requests are queued.
+    liveCap = 1;
+    b1();
+    b2();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(events).toEqual(["A1"]);
+    expect(ctrl.snapshot()).toMatchObject({ inflight: 1, ownerQueued: 1 });
+
+    // Lower live cap to 0 and drain: A2 must reject immediately as key_parallel_cap.
+    const a2ErrP = a2P.then(
+      (rel) => { rel(); return null; },
+      (e: unknown) => e,
+    );
+    liveCap = 0;
+    const relA1 = await a1P;
+    relA1();
+    const a2Err = await a2ErrP;
+    expect(a2Err).toBeInstanceOf(AdmissionRejected);
+    expect(a2Err).toMatchObject({ reason: "key_parallel_cap", retryAfterSeconds: 2 });
+    expect(ctrl.snapshot()).toMatchObject({ inflight: 0, ownerQueued: 0 });
+
+    // Snapshot fallback: when lookup returns 1 at enqueue and undefined at drain, the enqueue-time
+    // live cap (1) is kept instead of falling back to the stale req.keyMaxParallel (2).
+    const c1 = await ctrl.acquire(reqFor("owner", { keyId: "blocker", keyMaxParallel: 4, keyInflight: 0 }));
+    const c2 = await ctrl.acquire(reqFor("owner", { keyId: "blocker", keyMaxParallel: 4, keyInflight: 1 }));
+    let fallbackCap: number | undefined = 1;
+    const fallbackEvents: string[] = [];
+    const f1P = ctrl.acquire(
+      reqFor("owner", { keyId: "carol", keyMaxParallel: 2, keyInflight: 0, resolveKeyMaxParallel: () => fallbackCap })
+    ).then((rel) => { fallbackEvents.push("F1"); return rel; });
+    const f2P = ctrl.acquire(
+      reqFor("owner", { keyId: "carol", keyMaxParallel: 2, keyInflight: 0, resolveKeyMaxParallel: () => fallbackCap })
+    ).then((rel) => { fallbackEvents.push("F2"); return rel; });
+    fallbackCap = undefined;
+    c1();
+    c2();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(fallbackEvents).toEqual(["F1"]);
+    const relF1 = await f1P;
+    relF1();
+    const relF2 = await f2P;
+    relF2();
+    expect(ctrl.snapshot()).toMatchObject({ inflight: 0, ownerQueued: 0 });
+  });
+
+  it("live cap lookup failure rejects immediately with key_parallel_cap", async () => {
+    const ctrl = new AdmissionController({
+      maxInflight: 4,
+      ownerQueueMaxMs: 5000,
+      retryAfterAtCapSeconds: 2,
+    });
+    const start = Date.now();
+    const err = await ctrl.acquire(
+      reqFor("owner", {
+        keyId: "alice",
+        keyMaxParallel: 2,
+        keyInflight: 0,
+        resolveKeyMaxParallel: () => { throw new Error("lookup failed"); },
+      })
+    ).then(
+      (rel) => { rel(); return null; },
+      (e: unknown) => e,
+    );
+    expect(Date.now() - start).toBeLessThan(200);
+    expect(err).toBeInstanceOf(AdmissionRejected);
+    expect(err).toMatchObject({ reason: "key_parallel_cap", retryAfterSeconds: 2 });
+    expect(ctrl.snapshot()).toMatchObject({ inflight: 0, ownerQueued: 0 });
+    expect(ctrl.occupancy().rejections.byReason.key_parallel_cap).toBe(1);
   });
 
   it("removes a disconnected owner waiting on its per-key cap without leaking waiters or slots", async () => {
