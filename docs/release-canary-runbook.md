@@ -87,14 +87,12 @@ answers stay on the box.
 
 ## Current config
 
-`deploy/canary/current.json` is INFER-637 (NemoChonk Nano 95B-A7B, own GGUF converted from the
-official MXFP4 checkpoint, runtime llama.cpp `87a9305`, start floor 72 GiB, optional speed arms
-`nomtp` and `mtp2` that differ only by `--spec-type draft-mtp --spec-draft-n-max 2`). The INFER-583 LFM3 config is kept as a test fixture in
-`tests/fixtures/canary-lfm3.json`.
-
-Staged next config: `deploy/canary/infer-647-glimmer15.json` (INFER-647, Meta's QAD INT4 Q4_K of
-Muse Glimmer 1.5 plus its DFlash-2 drafter). It becomes `current.json` in a separate PR only after
-the INFER-637 canary has run, because the procedure reads one config at a time.
+`deploy/canary/current.json` is INFER-647 (Meta's QAD INT4 Q4_K of Muse Glimmer 1.5 with its
+DFlash-2 drafter pinned as `draftGguf`, revision `916bf4e6`, runtime llama.cpp `87a9305`, start
+floor 40 GiB). Its arms are matched: required `int4` (control) and `dflash15`, optional `dflash8`,
+which differ only by `--spec-type draft-dflash --spec-draft-n-max N -ngld 999`. The INFER-637
+NemoChonk config (ran 2026-12-19) and the INFER-583 LFM3 config are kept as test fixtures in
+`tests/fixtures/canary-nemochonk.json` and `tests/fixtures/canary-lfm3.json`.
 
 ## Adding the next model
 

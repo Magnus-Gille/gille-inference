@@ -92,8 +92,8 @@ describe("canary config", () => {
     expect(() => parseCanaryConfig(mutate(fn))).toThrow(/canary config/);
   });
 
-  it("accepts the reviewed live config (INFER-637 NemoChonk Nano)", () => {
-    const c = parseCanaryConfig(readFileSync(new URL("../deploy/canary/current.json", import.meta.url), "utf8"));
+  it("accepts the reviewed INFER-637 NemoChonk Nano config (kept as a fixture)", () => {
+    const c = parseCanaryConfig(readFileSync(new URL("./fixtures/canary-nemochonk.json", import.meta.url), "utf8"));
     expect(c.ticket).toBe("INFER-637");
     expect(c.ggufSha256).toBe("53b0abb97ec5ca6525bcfe12ff88abf8aa6dee3ea8633bfe5a3e615c3260a514");
     expect(c.runtimeBin).toBe("/home/magnus/llama.cpp/releases/87a9305f08205364d0b1c3fcee77ef72f6477501/bin/llama-server");
@@ -146,8 +146,8 @@ describe("canary config", () => {
     expect(startFloorViolation(base, 8 * 1024 ** 3)).toBeNull();
   });
 
-  it("accepts the staged INFER-647 Glimmer 1.5 INT4 + DFlash-2 config", () => {
-    const c = parseCanaryConfig(readFileSync(new URL("../deploy/canary/infer-647-glimmer15.json", import.meta.url), "utf8"));
+  it("accepts the reviewed live config (INFER-647 Glimmer 1.5 INT4 + DFlash-2)", () => {
+    const c = parseCanaryConfig(readFileSync(new URL("../deploy/canary/current.json", import.meta.url), "utf8"));
     expect(c.ticket).toBe("INFER-647");
     expect(c.ggufSha256).toBe("ded20b3bb3e98b9872a53e6e4c59b4b2e4c77d793c9559ac5c534d415addeb91");
     expect(c.draftGgufSha256).toBe("f60ab6dee1087d830cea161e8b9aa0190fe4e1dd857a78caa892aa2664f461d2");
