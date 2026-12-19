@@ -1,0 +1,90 @@
+# Qwen4-35B-A3B Parallel GPU Batching (`-np`) & Context Dimensioning Spike
+
+Status: **proposed spike**. Nothing in this document changes production serving, the gateway, or
+`llama-swap`. Execution on M5 requires an `INFER` ticket and an owner-approved
+controlled-evaluation envelope (or owner-run exclusive maintenance window).
+
+## Why this spike exists
+
+Live agentic workloads (e.g. `mariefred-lidar` in `INFER-640`) run multiple parallel subagents
+against `qwen4-35b-a3b`. Today:
+
+- `llama-server` serves every model with `-np 1` (`--parallel 1`).
+- The gateway sets `HOMESERVER_MAX_INFLIGHT=2` and `HOMESERVER_OWNER_QUEUE_MAX_MS=5000` (and
+  per-key `maxParallel` defaults to `1`), so >2 concurrent callers time out or reject with
+  `503 server_busy`.
+
+Continuous batching (`--parallel` / `-np > 1`) was previously measured at **~2x aggregate
+throughput** on Strix Halo (`docs/m5-serving-optimization-2026-06-20.md`), but `llama-server`
+splits `-c` across `-np` slots (`per_slot_ctx = c / np`). This spike dimensions `-np` and `-c`
+specifically for `qwen4-35b-a3b` before any production roster or gateway change.
+
+## Baseline (`deploy/specs/qwen4-35b-a3b.yaml`)
+
+- **Model:** `Qwen4-35B-A3B-Q4_K_M.gguf` (36.0 GB on disk, ~22 GiB resident; 20B lazy n-gram
+  table) + `mmproj-Qwen4-35B-A3B-BF16.gguf` (902 MB).
+- **Runtime:** `llama.cpp` `74e7f44650e264c311e777cd894e24f9847dc050` (Vulkan, `fa: on`,
+  `ctk: q8_0`, `ctv: q8_0`, `ubatch: 512`, `cache_ram_mib: 2048`, no MTP).
+- **Current production serving:** `-c 131072 -np 1` (131K/slot). Measured release canary peak:
+  **~43 GiB host memory in use**, **~25 GiB peak GTT** (on 128 GiB unified RAM / 100 GiB dynamic
+  TTM).
+
+## Test matrix
+
+Run with `scripts/strix-server-benchmark.ts` at concurrency `N = 1, 2, 4` against a transient
+isolated `llama-server` unit inside an owner-approved controlled-evaluation envelope:
+
+| Arm | `-np` | `-c` (total) | Context / slot | Expected KV delta vs baseline | Question answered |
+|---|---|---|---|---|---|
+| **A (baseline)** | `1` | `131072` | 131,072 | `1x` (~43 GiB RSS, ~25 GiB GTT) | Single-slot TTFT, PP, TG baseline |
+| **B** | `2` | `131072` | 65,536 | `~1x` (same total KV pool) | Free 2x concurrency? Per-slot speed at N=2 vs N=1 |
+| **C** | `2` | `262144` | 131,072 | `~2x` KV pool | Does 2x128K fit safely in RAM/GTT without swap/OOM? |
+| **D** | `4` | `131072` | 32,768 | `~1x` (same total KV pool) | 4-slot aggregate gain vs 32K coherence/degeneration |
+| **E (optional)** | `4` | `262144` | 65,536 | `~2x` KV pool | Only if Arm C fits with >=20 GiB memory headroom |
+
+### Measurements per arm
+
+1. **Memory & thermal headroom:** peak RSS, peak GTT, swap activity, and any OOM/protected-service
+   impact (compare against the 128 GiB host / 100 GiB TTM ceiling and co-resident services).
+2. **Throughput & latency (`scripts/strix-server-benchmark.ts`):**
+   - Single-request (`N=1`) PP (`tok/s`), TG (`tok/s`), and TTFT (at ~100, 4K, 16K prompt tokens).
+   - Concurrent (`N=2`, `N=4`) per-slot TG (`tok/s`), aggregate TG (`tok/s`), and p50/p95 TTFT.
+   - Example invocation against the transient loopback server (after capturing provenance with
+     `scripts/capture-strix-provenance.ts`):
+     ```bash
+     npx tsx scripts/strix-server-benchmark.ts \
+       --base-url http://127.0.0.1:<port>/v1 \
+       --metrics-url http://127.0.0.1:<port>/metrics \
+       --model qwen4-35b-a3b \
+       --fixtures docs/experiments/qwen4-parallel-batching-fixtures.json \
+       --provenance <arm-provenance.json> \
+       --out <arm-out-prefix> \
+       --concurrency 1,2,4 \
+       --repetitions 3
+     ```
+3. **Agentic coherence at slot context cap (`scripts/release-canary-suite.py`):**
+   - Verify 32K-slot arms (Arm D) vs 64K-slot arms (Arms B/E) near the slot ceiling so we do not
+     re-introduce the 32K degeneration seen on `qwen3-coder-next-80b`
+     (`docs/m5-serving-optimization-2026-06-20.md`):
+     ```bash
+     python3 scripts/release-canary-suite.py \
+       --base-url http://127.0.0.1:<port>/v1 \
+       --model qwen4-35b-a3b \
+       --only long --long-k 24,48 \
+       --out-dir <arm-canary-dir>
+     ```
+
+## Decision criteria (GO / HOLD)
+
+- **Minimum viable:** Arm B (`-np 2 -c 131072`, 64K/slot) or Arm C (`-np 2 -c 262144`, 128K/slot)
+  achieves >= 1.5x aggregate throughput at `N=2`, single-user TG >= 85% of baseline at `N=1`,
+  and >= 20 GiB host memory headroom.
+- **Stretch (4-worker OpenCode):** Arm D (`-np 4 -c 131072`, 32K/slot) or Arm E (`-np 4 -c 262144`,
+  64K/slot) achieves >= 1.8x aggregate throughput at `N=4`, passes near-ceiling coherence checks,
+  and leaves >= 20 GiB host memory headroom.
+- **Paired gateway change (only after spike GO):**
+  - Update `m5:/etc/llama-swap/config.yaml` (mirror to `deploy/llama-swap-config.yaml`) via
+    `INFER-607` / exclusive maintenance window.
+  - Raise `HOMESERVER_MAX_INFLIGHT` to match the validated `-np`, raise `HOMESERVER_OWNER_QUEUE_MAX_MS`
+    (e.g. `30000`–`60000`) so bursts above `-np` queue instead of failing at 5s, and set the
+    agent key's `maxParallel` via `keys limits` (`INFER-641`).

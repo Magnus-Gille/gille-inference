@@ -855,6 +855,8 @@ export function recordMessageTaskExposuresBestEffort(input: {
   return recorded;
 }
 
+const OWNER_BACKFILL_ID_PAGE = 1024;
+
 function backfillOwnerRequests(db: Database.Database): {
   scanned: number;
   imported: number;
@@ -863,39 +865,56 @@ function backfillOwnerRequests(db: Database.Database): {
 } {
   if (!tableExists(db, "owner_request_log")) return { scanned: 0, imported: 0, from: null, through: null };
   // #487: metadata-only rows carry no task text to fingerprint.
-  const rows = db.prepare(
-    `SELECT id, ts, route, messages_json
+  // INFER-646: page only integer ids, then load one messages_json at a time. A single unbounded
+  // .all() (and even a row-count batch) can hold arbitrarily many large payloads on the V8 heap.
+  const eligible = `route IN ('chat', 'mcp') ${ownerLogContentRowsPredicate(db)}`;
+  const idPage = db.prepare(
+    `SELECT id
      FROM owner_request_log
-     WHERE route IN ('chat', 'mcp') ${ownerLogContentRowsPredicate(db)}
-     ORDER BY id`
-  ).all() as OwnerRequestDbRow[];
+     WHERE ${eligible} AND id > ?
+     ORDER BY id
+     LIMIT ${OWNER_BACKFILL_ID_PAGE}`
+  ).pluck();
+  const rowById = db.prepare(
+    `SELECT id, ts, route, messages_json FROM owner_request_log WHERE id = ? AND ${eligible}`
+  );
+  let scanned = 0;
   let imported = 0;
   let from: string | null = null;
   let through: string | null = null;
-  for (const row of rows) {
-    let messages: unknown;
-    try {
-      messages = JSON.parse(row.messages_json);
-    } catch {
-      continue;
+  let afterId = Number.MIN_SAFE_INTEGER;
+  for (;;) {
+    const ids = idPage.all(afterId) as number[];
+    if (ids.length === 0) break;
+    afterId = ids[ids.length - 1]!;
+    for (const id of ids) {
+      const row = rowById.get(id) as OwnerRequestDbRow | undefined;
+      if (row === undefined) continue;
+      scanned++;
+      let messages: unknown;
+      try {
+        messages = JSON.parse(row.messages_json);
+      } catch {
+        continue;
+      }
+      const texts = taskTextsFromMessages(messages);
+      for (let i = 0; i < texts.length; i++) {
+        if (insertExposure(db, {
+          taskText: texts[i]!,
+          lane: row.route === "mcp" ? "mcp-ask" : "chat",
+          // Historical owner-log model labels were user supplied; omit rather than return a secret
+          // or invented id. Live capture uses the trusted canonical model label.
+          modelId: null,
+          harnessId: row.route === "mcp" ? "mcp-ask" : "openai-chat",
+        }, `backfill:owner-request:${row.id}:user:${i}:${TASK_FINGERPRINT_VERSION}`, row.ts, "legacy-inexact")) imported++;
+      }
+      if (from === null) from = row.ts;
+      else if (row.ts.localeCompare(from) < 0) from = row.ts;
+      if (through === null) through = row.ts;
+      else if (row.ts.localeCompare(through) > 0) through = row.ts;
     }
-    const texts = taskTextsFromMessages(messages);
-    for (let i = 0; i < texts.length; i++) {
-      if (insertExposure(db, {
-        taskText: texts[i]!,
-        lane: row.route === "mcp" ? "mcp-ask" : "chat",
-        // Historical owner-log model labels were user supplied; omit rather than return a secret
-        // or invented id. Live capture uses the trusted canonical model label.
-        modelId: null,
-        harnessId: row.route === "mcp" ? "mcp-ask" : "openai-chat",
-      }, `backfill:owner-request:${row.id}:user:${i}:${TASK_FINGERPRINT_VERSION}`, row.ts, "legacy-inexact")) imported++;
-    }
-    if (from === null) from = row.ts;
-    else if (row.ts.localeCompare(from) < 0) from = row.ts;
-    if (through === null) through = row.ts;
-    else if (row.ts.localeCompare(through) > 0) through = row.ts;
   }
-  return { scanned: rows.length, imported, from, through };
+  return { scanned, imported, from, through };
 }
 
 function laneForDelegationSource(source: string | null): {

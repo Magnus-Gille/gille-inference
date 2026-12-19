@@ -14,6 +14,7 @@ const servedModelIds = [
   "gpt-oss-120b",
   "qwen35-122b-a10b",
   "muse-glimmer-30b",
+  "muse-glimmer-1.5-30b",
   "nemotron-3.5-lightning-30b-a3b",
   "qwen38-27b",
   "qwen4-35b-a3b",
@@ -21,13 +22,13 @@ const servedModelIds = [
 ] as const;
 
 describe("production roster documentation", () => {
-  it("advertises the 13 chat and 3 decision models in both operator-facing truth surfaces", () => {
+  it("advertises the 14 chat and 3 decision models in both operator-facing truth surfaces", () => {
     const portalRoster = portal.match(/WHAT'S RUNNING[\s\S]*?NEW MODEL EVALUATIONS/)?.[0] ?? "";
     const readmeRoster = readme.match(/### Production text roster[\s\S]*?## Coordinating heavy GPU jobs/)?.[0] ?? "";
 
     expect(portalRoster).not.toBe("");
     expect(readmeRoster).not.toBe("");
-    expect(readmeRoster).toContain("16 entries: the thirteen chat models");
+    expect(readmeRoster).toContain("17 entries: the fourteen chat models");
     for (const modelId of servedModelIds) {
       expect(portalRoster, `portal roster is missing ${modelId}`).toContain(modelId);
       expect(readmeRoster, `homeserver README roster is missing ${modelId}`).toContain(modelId);
