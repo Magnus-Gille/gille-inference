@@ -170,7 +170,8 @@ export const DRAFT_PROBLEM_PREFIX = "the draft GGUF ";
 export async function pinnedFileProblem(path: string, sha256: string, what: string): Promise<string | null> {
   let fd: number;
   try {
-    fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+    // O_NONBLOCK: a FIFO swapped in must not block the event loop (sampler, SIGTERM, window).
+    fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   } catch (err) {
     return (err as NodeJS.ErrnoException).code === "ELOOP" ? `the ${what} is not a regular file` : `the ${what} cannot be read`;
   }

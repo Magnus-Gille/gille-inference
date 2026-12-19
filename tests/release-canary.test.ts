@@ -1,4 +1,5 @@
 import { chmodSync, existsSync, mkdtempSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
@@ -344,7 +345,11 @@ describe("canary runner helpers", () => {
     const link = join(dir, "link.gguf");
     symlinkSync(file, link);
     expect(await pinnedFileProblem(link, sha, "draft GGUF")).toBe("the draft GGUF is not a regular file");
-  });
+    // A FIFO without a writer must be refused at once, not block the event loop on open.
+    const fifo = join(dir, "fifo.gguf");
+    execFileSync("mkfifo", [fifo]);
+    expect(await pinnedFileProblem(fifo, sha, "draft GGUF")).toBe("the draft GGUF is not a regular file");
+  }, 10_000);
 
   it("sees whether a port is closed", async () => {
     const server = createServer();
