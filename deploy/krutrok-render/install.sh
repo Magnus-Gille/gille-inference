@@ -292,7 +292,8 @@ check_gpu() {  # sets GPU_PDEV; only the configured render node of one AMD GPU, 
   [ "$GPU_WINDOW_MAX_MIN" -ge 1 ] && [ "$GPU_WINDOW_MAX_MIN" -le 120 ] || die "GPU_WINDOW_MAX_MIN must be 1 to 120"
   [[ $GPU_HOURS =~ ^([0-9]{1,2})-([0-9]{1,2})$ ]] && [ "${BASH_REMATCH[1]}" -lt "${BASH_REMATCH[2]}" ] \
     && [ "${BASH_REMATCH[2]}" -le 24 ] || die "GPU_HOURS must be FROM-TO hours, for example 7-22"
-  [[ $GPU_TZ =~ ^[A-Za-z_]+(/[A-Za-z_+-]+)*$ ]] && [ -f "/usr/share/zoneinfo/$GPU_TZ" ] \
+  [[ $GPU_TZ =~ ^[A-Za-z_]+(/[A-Za-z_+-]+)*$ ]] && [[ $GPU_TZ != right/* && $GPU_TZ != posix/* ]] \
+    && [ -f "/usr/share/zoneinfo/$GPU_TZ" ] \
     && [ "$(head -c 4 "/usr/share/zoneinfo/$GPU_TZ")" = TZif ] \
     || die "GPU_TZ must be a time zone in /usr/share/zoneinfo, for example Europe/Stockholm"
   name=$(basename "$GPU_NODE")

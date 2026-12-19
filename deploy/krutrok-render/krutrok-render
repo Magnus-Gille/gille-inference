@@ -16,6 +16,7 @@
 set -euo pipefail
 export LC_ALL=C
 CONF=${KRUTROK_RENDER_CONF:-/etc/krutrok-render/render.conf}
+unset TZDIR GPU_TZ  # the zone comes from render.conf only, read from the system's zoneinfo
 # shellcheck source=/dev/null
 . "$CONF"
 die() { echo "krutrok-render: $*" >&2; exit 1; }
@@ -32,7 +33,7 @@ if [ "$cmd" = gpu-window ]; then
   export TZ=${GPU_TZ:-Europe/Stockholm}
   hhmm() { date -d "@$1" +'%H:%M %Z'; }
   tz_ok() {  # date silently falls back to UTC for an unknown zone: a window must not open then
-    [[ $TZ =~ ^[A-Za-z_]+(/[A-Za-z_+-]+)*$ ]] && [ -f "/usr/share/zoneinfo/$TZ" ] \
+    [[ $TZ =~ ^[A-Za-z_]+(/[A-Za-z_+-]+)*$ ]] && [[ $TZ != right/* && $TZ != posix/* ]] && [ -f "/usr/share/zoneinfo/$TZ" ] \
       && [ "$(head -c 4 "/usr/share/zoneinfo/$TZ")" = TZif ]
   }
   current() {  # the open window's end, as the dispatcher reads it
