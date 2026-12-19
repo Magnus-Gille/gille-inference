@@ -322,6 +322,16 @@ describe("op canary", () => {
     expect(text).toContain("senast 60 min efter start");
   });
 
+  it("refuses a run below the config's start floor before sudo or a key", async () => {
+    const host = new CanaryM5();
+    host.files.set(`${REPO}/deploy/canary/current.json`, { text: CONFIG.replace('"windowSeconds": 5400,', '"windowSeconds": 5400,\n  "minStartUsableGiB": 120,'), mode: 0o644 });
+    expect(await act(host, "run")).not.toBe(0);
+    const text = host.out.join("\n");
+    expect(text).toContain("startgolv 120 GiB");
+    expect(host.sudoValidations).toBe(0);
+    expect([...host.units.keys()]).toEqual([]);
+  });
+
   it("plan discloses the GPU group grant of the start step (ADR-011 plan contract)", async () => {
     const host = new CanaryM5();
     expect(await act(host, "plan")).toBe(0);

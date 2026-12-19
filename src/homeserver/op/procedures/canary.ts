@@ -17,7 +17,7 @@
 import { join } from "node:path";
 
 import { GATE_B_LIMITS, gatewayOriginFromEnv, parseHostSample } from "../../gate-b-calibration.js";
-import { CANARY_LIMITS, parseCanaryConfig, type CanaryConfig } from "../../release-canary.js";
+import { CANARY_LIMITS, parseCanaryConfig, startFloorViolation, type CanaryConfig } from "../../release-canary.js";
 import type { ErrorEntry } from "../errors.js";
 import { OpError } from "../errors.js";
 import type { CommandResult } from "../host.js";
@@ -51,7 +51,7 @@ export const KEY_TTL_SECONDS = 9000;
 export const CANARY_ERRORS: Record<string, ErrorEntry> = {
   CONFIG_INVALID: { meaning: "deploy/canary/current.json saknas eller är ogiltig.", next: "Stanna och lämna felet till en agent; configen granskas i en PR." },
   PROTECTED_UNIT_DOWN: { meaning: "En skyddad tjänst (home-gateway, llama-swap, cloudflared) är inte aktiv.", next: "Canaryn körs bara på en frisk box. Kontrollera tjänsten och kör `run` igen." },
-  MEMORY_LOW: { meaning: "Mindre än 8 GiB användbart minne just nu.", next: "Vänta tills minnet är ledigt och kör `run` igen." },
+  MEMORY_LOW: { meaning: "Mindre användbart minne än configens startgolv (minst 8 GiB) just nu.", next: "Vänta tills minnet är ledigt (t.ex. tills llama-swap har laddat ur modeller efter sin TTL) och kör `run` igen." },
   OOM_UNREADABLE: { meaning: "oom_kill i /proc/vmstat går inte att läsa; stoppregeln kan inte bevakas.", next: "Stanna och lämna felet till en agent." },
   OTHER_CANARY_UNIT: { meaning: "En annan canary- eller gate-b-enhet är aktiv.", next: "Kör `status`; stoppa den gamla med `abort` om den är vår." },
   SNAPSHOT_FAILED: { meaning: "Gatewayens adress kunde inte läsas ut med sudo.", next: "Kontrollera att gateway.env finns och kör `run` igen." },
@@ -172,14 +172,16 @@ export function createCanaryProcedure(paths: CanaryPaths = DEFAULT_CANARY_PATHS)
     planSteps: (ctx) => {
       let what = "modellen i deploy/canary/current.json";
       let win: number = WINDOW_SECONDS;
+      let floor: number = CANARY_LIMITS.minStartUsableGiB;
       try {
         const c = readConfig(ctx);
         what = `${c.model} (${c.ticket}), armar ${c.arms.map((a) => a.label).join(", ")}, port ${c.port}`;
         win = c.windowSeconds;
+        floor = c.minStartUsableGiB;
       } catch { /* shown by run */ }
       return [
         { title: "Kontrollera checkouten (ren, mergad på origin/main, node_modules = lockfil). Ändrar inget.", why: "Enheten kör koden härifrån; fel kod ska stoppas innan något händer." },
-        { title: `Läsande kontroller utan sudo: config (${what}), skyddade tjänster, minne ≥ 8 GiB, oom_kill, inga andra canary- eller gate-b-enheter.`, why: "Canaryn får bara starta på en frisk box." },
+        { title: `Läsande kontroller utan sudo: config (${what}), skyddade tjänster, minne ≥ ${floor} GiB (configens startgolv), oom_kill, inga andra canary- eller gate-b-enheter.`, why: "Canaryn får bara starta på en frisk box." },
         {
           title: "Gatewayens adress och GPU-adress till ~/canary (0700/0600) och lyssnarkontroll.",
           why: "Runnern får bara tre gateway-inställningar, aldrig hemligheter; nyckeln får bara gå till gatewayens egen lyssnare.",
@@ -231,6 +233,11 @@ export function createCanaryProcedure(paths: CanaryPaths = DEFAULT_CANARY_PATHS)
       if (sample.oomKill === null) throw new OpError("OOM_UNREADABLE");
       const gib = Math.round((sample.usableBytes / 1024 ** 3) * 10) / 10;
       if (sample.usableBytes < GATE_B_LIMITS.minUsableBytes) throw new OpError("MEMORY_LOW", [`användbart: ${gib} GiB`]);
+      // The config's start floor, read-only and before sudo or a key (ADR-011); the runner checks
+      // it again before every model load because memory can change meanwhile.
+      if (startFloorViolation(config, sample.usableBytes) !== null) {
+        throw new OpError("MEMORY_LOW", [`användbart: ${gib} GiB, startgolv ${config.minStartUsableGiB} GiB`]);
+      }
       out.push(`Användbart minne: ${gib} GiB, oom_kill: ${sample.oomKill}`);
       // A gate B run also holds the exclusive window and the GPU: neither may overlap.
       const busy: string[] = [];
