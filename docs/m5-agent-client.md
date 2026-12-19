@@ -359,7 +359,7 @@ When the probe executes:
 ```json
 {
   "status": "mcp_reachable",
-  "client_version": "1.6.0",
+  "client_version": "1.6.1",
   "health_scope": "mcp_catalogue_and_inference_probe",
   "model_discovery": { "public": "available", "private": "available" },
   "inference": { "public": "succeeded", "private": "not_checked" },

@@ -6,7 +6,7 @@ import { homedir } from "node:os";
 import { isAbsolute, join, resolve as resolvePath } from "node:path";
 import { getBackendFailureDescriptor } from "./backend-failure-contract.mjs";
 
-export const M5_CLIENT_VERSION = "1.6.0";
+export const M5_CLIENT_VERSION = "1.6.1";
 // A retry delay above one day is treated as not given: no caller should park itself that long on
 // the word of a remote peer.
 const MAX_RETRY_AFTER_SECONDS = 86_400;
