@@ -343,6 +343,7 @@ describe("op canary", () => {
       expect(await engine(host, { agentApproval: { ref: "cmsg_res", expect: approved, notAfter: NOT_AFTER, residents: "qwen3-30b-instruct,gpt-oss-120b" }, noWait: true }).dispatch("run")).toBe(0);
       const live = [...host.units.entries()].find(([n]) => !n.endsWith("-dryrun.service"))![1].argv;
       expect(live).toContain("Environment=CANARY_APPROVED_RESIDENTS=qwen3-30b-instruct,gpt-oss-120b");
+      expect(live).toContain(`Environment=CANARY_APPROVED_GATEWAY=${LIVE}`);
     });
 
     it("refuses before sudo when the window could not end before the approved end time", async () => {
@@ -360,7 +361,7 @@ describe("op canary", () => {
       host.answer = "canary";
       finishOnWait(host);
       expect(await act(host, "run")).toBe(0);
-      for (const [, unit] of host.units) expect(unit.argv.join(" ")).not.toContain("CANARY_APPROVED_RESIDENTS");
+      for (const [, unit] of host.units) expect(unit.argv.join(" ")).not.toMatch(/CANARY_APPROVED_(RESIDENTS|GATEWAY)/);
     });
 
     it("pins the dry run's commit and config into the unit environment", async () => {

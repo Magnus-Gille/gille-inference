@@ -28,6 +28,7 @@ import {
   toolChoiceNoneModeProblem,
   pinnedInputsProblems,
   residentDriftProblem,
+  gatewayRevisionProblem,
   startToolChoiceNoneCheck,
   toolcallVerdict,
   type ArmResult,
@@ -558,4 +559,16 @@ describe("residentDriftProblem (INFER-655)", () => {
     expect(residentDriftProblem("a b", running())).toMatch(/invalid/);
     expect(residentDriftProblem("", running())).toMatch(/invalid/);
   });
+});
+
+describe("gatewayRevisionProblem (INFER-655)", () => {
+  const a = "a".repeat(40);
+  it("a typed start fixes no commit", () => expect(gatewayRevisionProblem(undefined, null)).toBeNull());
+  it("passes on the approved commit", () => expect(gatewayRevisionProblem(a, `${a}\n`)).toBeNull());
+  it("stops on another commit", () => expect(gatewayRevisionProblem(a, "b".repeat(40))).toMatch(/redeployed/));
+  it("stops when the marker is missing (deploy in progress)", () => {
+    expect(gatewayRevisionProblem(a, null)).toMatch(/missing/);
+    expect(gatewayRevisionProblem(a, "")).toMatch(/missing/);
+  });
+  it("refuses an invalid approval", () => expect(gatewayRevisionProblem("abc", `${a}\n`)).toMatch(/invalid/));
 });

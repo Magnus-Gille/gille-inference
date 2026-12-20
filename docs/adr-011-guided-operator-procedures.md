@@ -79,7 +79,9 @@ The framework's contract:
    (`occupiedUntil`, for the canary the exclusive window end) would end after it is refused
    (`APPROVAL_EXPIRED`) as an estimate before sudo and again before the key, and exactly at start.
    It carries the approved resident set (`--residents`), which the canary unit checks after the
-   drain: a model outside it stops the run before any server starts (fewer is allowed).
+   drain: a model outside it stops the run before any server starts (fewer is allowed). The
+   unit also re-reads the live gateway commit after the window opens and stops on a different or
+   missing `.deployed-commit` (`CANARY_APPROVED_GATEWAY`).
    Cleanup of the staged copy never blocks key revocation; a failure is a warning and is retried.
    **Immutable release (INFER-656).** The canary's `prepare` stages the verified commit with
    `git archive` plus the lock-verified `node_modules` into `~/m5-op/stage/<run-id>/`, writes

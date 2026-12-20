@@ -331,6 +331,22 @@ export function residentDriftProblem(approved: string | undefined, running: Read
   return extra.length === 0 ? null : `resident models changed since the owner's approval: ${extra.join(", ")} not in the approved set`;
 }
 
+/** Where the gateway deploy records its live commit (removed first and rewritten last by a deploy). */
+export const GATEWAY_DEPLOYED_COMMIT_PATH = "/home/magnus/home-server-eval/.deployed-commit";
+
+/**
+ * INFER-655: an agent start fixes the live gateway commit the owner approved. Read right after the
+ * window opens: a different or missing marker (a deploy in progress removes it first) stops the run
+ * before any canary server starts. Undefined approval = a typed start (no commit fixed).
+ */
+export function gatewayRevisionProblem(approved: string | undefined, deployedText: string | null): string | null {
+  if (approved === undefined) return null;
+  if (!/^[0-9a-f]{40}$/.test(approved)) return "the approved gateway commit (CANARY_APPROVED_GATEWAY) is invalid";
+  const live = (deployedText ?? "").trim();
+  if (!/^[0-9a-f]{40}$/.test(live)) return "the gateway's .deployed-commit is missing or unreadable (a deploy may be in progress)";
+  return live === approved ? null : `the gateway was redeployed since the owner's approval (${approved.slice(0, 12)} → ${live.slice(0, 12)})`;
+}
+
 /** The mode the owner confirmed from the dry run must equal the live one at start (INFER-608). */
 export function toolChoiceNoneModeProblem(confirmed: string | undefined, live: boolean): string | null {
   if (confirmed !== "gateway" && confirmed !== "raw") return "the confirmed tool_choice none mode (CANARY_TOOL_CHOICE_NONE) is missing or invalid";

@@ -220,7 +220,11 @@ export function createCanaryProcedure(paths: CanaryPaths = DEFAULT_CANARY_PATHS)
     environment["CANARY_APPROVED_RUNNER"] = ctx.state.sha;
     // An agent start fixes the resident set the owner approved; the runner stops on a model outside it.
     const residents = ctx.state.data["approvedResidents"];
-    if (typeof residents === "string" && mode === "start") environment["CANARY_APPROVED_RESIDENTS"] = residents;
+    if (typeof residents === "string" && mode === "start") {
+      environment["CANARY_APPROVED_RESIDENTS"] = residents;
+      const gatewayCommit = ctx.state.data["approvedGateway"];
+      if (typeof gatewayCommit === "string" && /^[0-9a-f]{40}$/.test(gatewayCommit)) environment["CANARY_APPROVED_GATEWAY"] = gatewayCommit;
+    }
     const base = [ctx.node, "--import", "tsx", "scripts/release-canary.ts", "--config", paths.config];
     const windowEnd = typeof ctx.state.data["windowEnd"] === "string" ? ctx.state.data["windowEnd"] : "";
     return {
@@ -358,6 +362,9 @@ export function createCanaryProcedure(paths: CanaryPaths = DEFAULT_CANARY_PATHS)
       // changes it and the start is refused; a missing file gives "" and is refused too.
       const deployed = (ctx.host.readText(join(paths.liveTree, ".deployed-commit")) ?? "").trim();
       const gateway = /^[0-9a-f]{40}$/.test(deployed) ? deployed.slice(0, 12) : "";
+      // The full commit goes to the unit, which checks it again once the window is open.
+      if (gateway !== "") ctx.state.data["approvedGateway"] = deployed;
+      else delete ctx.state.data["approvedGateway"];
       return { model: s("model"), config: s("configSha12"), toolChoiceNone: s("toolChoiceNone"), gateway };
     },
 

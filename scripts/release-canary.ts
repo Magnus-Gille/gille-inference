@@ -70,6 +70,8 @@ import {
   startToolChoiceNoneCheck,
   pinnedInputsProblems,
   residentDriftProblem,
+  gatewayRevisionProblem,
+  GATEWAY_DEPLOYED_COMMIT_PATH,
   toolcallSummarizeArgv,
   toolcallVerdict,
   usesDraftModel,
@@ -598,6 +600,8 @@ async function main(): Promise<void> {
   }
   const residentsFormat = residentDriftProblem(process.env["CANARY_APPROVED_RESIDENTS"], []);
   if (residentsFormat !== null) pre.problems.push(residentsFormat);
+  const approvedGateway = process.env["CANARY_APPROVED_GATEWAY"];
+  if (approvedGateway !== undefined && !/^[0-9a-f]{40}$/.test(approvedGateway)) pre.problems.push("the approved gateway commit (CANARY_APPROVED_GATEWAY) is invalid");
   pre.problems.push(...pinnedInputsProblems(process.env["CANARY_APPROVED_CONFIG_SHA12"], process.env["CANARY_APPROVED_RUNNER"], inputs.configSha256, inputs.runnerRelease, worktreeClean));
   // The TTL is computed once, after the (slow) GGUF hash; too little time left is a preflight
   // problem with a receipt, never an uncaught throw.
@@ -720,6 +724,13 @@ async function main(): Promise<void> {
             // The resident set the owner approved (agent start): drift stops before any server.
             const drift = residentDriftProblem(process.env["CANARY_APPROVED_RESIDENTS"], opened.runningModels);
             if (drift !== null) trip(drift);
+            // And the gateway commit the owner approved, read now that the window is ours.
+            let deployedText: string | null = null;
+            try {
+              deployedText = readFileSync(GATEWAY_DEPLOYED_COMMIT_PATH, "utf8");
+            } catch { /* missing: refused below */ }
+            const gatewayDrift = gatewayRevisionProblem(process.env["CANARY_APPROVED_GATEWAY"], deployedText);
+            if (gatewayDrift !== null) trip(gatewayDrift);
             await tick();
             await checkWindow(signal).catch((err: unknown) => trip(errorText(err)));
             for (const arm of config.arms) {
