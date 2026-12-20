@@ -271,6 +271,7 @@ describe("startup budget config lines (INFER-582)", () => {
       latestBudgets: 3,
       latestMode: "shadow",
       latestJobEnforce: false,
+      anyActiveZeroBudgets: false,
     });
     const md = renderShadowReport(r);
     expect(md).toContain("Declared budgets at startup: 3 (min 3, max 3 across 1 startup(s))");
@@ -295,6 +296,7 @@ describe("startup budget config lines (INFER-582)", () => {
       latestBudgets: 0,
       latestMode: "shadow",
       latestJobEnforce: false,
+      anyActiveZeroBudgets: true,
     });
     const md = renderShadowReport(drift);
     expect(md).toContain("Declared budgets at startup: 0 (min 0, max 15 across 3 startup(s))");
@@ -317,6 +319,7 @@ describe("startup budget config lines (INFER-582)", () => {
       latestBudgets: 3,
       latestMode: "shadow",
       latestJobEnforce: false,
+      anyActiveZeroBudgets: false,
     });
     expect(renderShadowReport(r)).toContain("Declared budgets at startup: 3 (baseline active at window start; 0 in-window startup(s))");
 
@@ -333,6 +336,7 @@ describe("startup budget config lines (INFER-582)", () => {
       latestBudgets: 3,
       latestMode: "shadow",
       latestJobEnforce: false,
+      anyActiveZeroBudgets: false,
     });
     const driftMd = renderShadowReport(drift);
     expect(driftMd).toContain("baseline 15, min 3, max 15 across 1 in-window startup(s)");
@@ -350,6 +354,7 @@ describe("startup budget config lines (INFER-582)", () => {
       latestBudgets: null,
       latestMode: null,
       latestJobEnforce: null,
+      anyActiveZeroBudgets: false,
     });
     expect(renderShadowReport(empty)).toContain("Declared budgets at startup: unavailable");
 
@@ -359,6 +364,22 @@ describe("startup budget config lines (INFER-582)", () => {
 
     const jobOnly = buildShadowReportFromText(configLine({ mode: "off", jobEnforce: true, budgetCount: 0, reclaimCount: 0 }));
     expect(renderShadowReport(jobOnly)).toContain("WARNING: 0 declared budgets");
+  });
+
+  it("warns when any active startup or baseline had 0 budgets even if a later restart turned admission off", () => {
+    const inWindowMasked = buildShadowReportFromText([
+      configLine({ ts: "2026-12-20T01:00:00.000Z", mode: "shadow", jobEnforce: false, budgetCount: 0, reclaimCount: 0 }),
+      configLine({ ts: "2026-12-20T02:00:00.000Z", mode: "off", jobEnforce: false, budgetCount: 0, reclaimCount: 0 }),
+    ].join("\n"), { since: "2026-12-20T00:00:00Z" });
+    expect(inWindowMasked.startupConfigs.anyActiveZeroBudgets).toBe(true);
+    expect(renderShadowReport(inWindowMasked)).toContain("WARNING: 0 declared budgets");
+
+    const baselineMasked = buildShadowReportFromText([
+      configLine({ ts: "2026-12-19T23:00:00.000Z", mode: "enforce", jobEnforce: false, budgetCount: 0, reclaimCount: 0 }),
+      configLine({ ts: "2026-12-20T02:00:00.000Z", mode: "off", jobEnforce: false, budgetCount: 0, reclaimCount: 0 }),
+    ].join("\n"), { since: "2026-12-20T00:00:00Z" });
+    expect(baselineMasked.startupConfigs.anyActiveZeroBudgets).toBe(true);
+    expect(renderShadowReport(baselineMasked)).toContain("WARNING: 0 declared budgets");
   });
 
   it("counts malformed and overlong startup config lines separately from malformed decisions", () => {
@@ -377,6 +398,7 @@ describe("startup budget config lines (INFER-582)", () => {
       latestBudgets: null,
       latestMode: null,
       latestJobEnforce: null,
+      anyActiveZeroBudgets: false,
     });
     expect(renderShadowReport(r)).toContain("Declared budgets at startup: unavailable (2 malformed startup config line(s) skipped)");
   });

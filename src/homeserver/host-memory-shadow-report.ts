@@ -56,6 +56,7 @@ export interface StartupConfigSummary {
   latestBudgets: number | null;
   latestMode: string | null;
   latestJobEnforce: boolean | null;
+  anyActiveZeroBudgets: boolean;
 }
 
 export interface AdmissionRecord {
@@ -86,6 +87,10 @@ function num(value: unknown): number | null {
 
 function nonNegInt(value: unknown): number | null {
   return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : null;
+}
+
+function isActiveZeroBudget(c: AdmissionConfigSnapshot): boolean {
+  return c.budgetCount === 0 && (c.mode !== "off" || c.jobEnforce === true);
 }
 
 /**
@@ -284,6 +289,7 @@ export class ShadowReportBuilder {
   private startupConfigCount = 0;
   private startupConfigMalformed = 0;
   private baselineConfig: AdmissionConfigSnapshot | null = null;
+  private inWindowActiveZeroBudgets = false;
   private minBudgets = Number.POSITIVE_INFINITY;
   private maxBudgets = Number.NEGATIVE_INFINITY;
   private latestConfigTs = Number.NEGATIVE_INFINITY;
@@ -324,6 +330,7 @@ export class ShadowReportBuilder {
       return;
     }
     this.startupConfigCount += 1;
+    if (isActiveZeroBudget(c)) this.inWindowActiveZeroBudgets = true;
     this.minBudgets = Math.min(this.minBudgets, c.budgetCount);
     this.maxBudgets = Math.max(this.maxBudgets, c.budgetCount);
     if (c.ts >= this.latestConfigTs) {
@@ -453,6 +460,7 @@ export class ShadowReportBuilder {
             latestBudgets: null,
             latestMode: null,
             latestJobEnforce: null,
+            anyActiveZeroBudgets: false,
           };
         }
         const minBudgets = hasInWindow
@@ -470,6 +478,7 @@ export class ShadowReportBuilder {
           latestBudgets: hasInWindow ? this.latestBudgets : baseline!.budgetCount,
           latestMode: hasInWindow ? this.latestMode : baseline!.mode,
           latestJobEnforce: hasInWindow ? this.latestJobEnforce : baseline!.jobEnforce,
+          anyActiveZeroBudgets: this.inWindowActiveZeroBudgets || (baseline !== null && isActiveZeroBudget(baseline)),
         };
       })(),
       oomKillDelta,
@@ -556,8 +565,7 @@ export function renderShadowReport(report: ShadowReport): string {
       lines.push(`- Declared budgets at startup: unavailable${malformedSuffix}`);
     } else {
       const warnings: string[] = [];
-      const activeAdmission = sc.latestMode !== "off" || sc.latestJobEnforce === true;
-      if (sc.latestBudgets === 0 && activeAdmission) warnings.push("WARNING: 0 declared budgets");
+      if (sc.anyActiveZeroBudgets) warnings.push("WARNING: 0 declared budgets");
       if (sc.minBudgets !== sc.maxBudgets) warnings.push("WARNING: budget count changed across restarts");
       const suffix = warnings.length > 0 ? ` — ${warnings.join("; ")}` : "";
       const scope = sc.count === 0
