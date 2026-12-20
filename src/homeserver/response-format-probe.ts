@@ -159,6 +159,7 @@ function extractMessageContent(envelopeText: string): { ok: true; content: strin
   const first = choices[0];
   if (!isPlainObject(first)) return { ok: false, reason: "malformed_response_envelope" };
   if (first["finish_reason"] === "length") return { ok: false, reason: "truncated_length" };
+  if (first["finish_reason"] !== "stop") return { ok: false, reason: "unfinished_completion" };
   const message = first["message"];
   if (!isPlainObject(message)) return { ok: false, reason: "malformed_response_envelope" };
   const content = message["content"];
@@ -274,7 +275,9 @@ async function sendChatCall(
   }
 
   const httpStatus = response.status;
-  if (httpStatus !== 200) {
+  // Redirects and auth rejections happen before inference; check capture suppression on every
+  // other response (including non-200 errors) before branching on HTTP status.
+  if ((httpStatus >= 300 && httpStatus < 400) || httpStatus === 401 || httpStatus === 403) {
     await response.body?.cancel().catch(() => undefined);
     return { ok: false, httpStatus, reason: classifyHttpFailure(httpStatus) };
   }
@@ -283,6 +286,21 @@ async function sendChatCall(
   if (captureEcho !== "suppressed") {
     await response.body?.cancel().catch(() => undefined);
     return { ok: false, httpStatus, reason: "content_capture_not_suppressed" };
+  }
+
+  if (httpStatus !== 200) {
+    await response.body?.cancel().catch(() => undefined);
+    return { ok: false, httpStatus, reason: classifyHttpFailure(httpStatus) };
+  }
+
+  const servedModel = response.headers.get("x-served-model")?.trim() ?? "";
+  if (!servedModel) {
+    await response.body?.cancel().catch(() => undefined);
+    return { ok: false, httpStatus, reason: "served_model_unverified" };
+  }
+  if (servedModel !== model) {
+    await response.body?.cancel().catch(() => undefined);
+    return { ok: false, httpStatus, reason: "served_model_mismatch" };
   }
 
   let text: string | null;

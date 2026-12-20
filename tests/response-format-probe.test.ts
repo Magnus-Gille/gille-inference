@@ -17,15 +17,27 @@ const TSX_BIN = resolve("node_modules/.bin/tsx");
 
 function chatResponse(
   content: unknown,
-  opts: { status?: number; finishReason?: string; captureHeader?: string | null } = {},
+  opts: {
+    status?: number;
+    finishReason?: string | null;
+    captureHeader?: string | null;
+    servedModel?: string | null;
+  } = {},
 ): Response {
   const status = opts.status ?? 200;
   const headers: Record<string, string> = { "content-type": "application/json" };
   if (opts.captureHeader !== null) {
     headers["x-content-capture"] = opts.captureHeader ?? "suppressed";
   }
+  if (opts.servedModel !== null && opts.servedModel !== undefined) {
+    headers["x-served-model"] = opts.servedModel;
+  }
+  const choice: Record<string, unknown> = { message: { content } };
+  if (opts.finishReason !== null) {
+    choice["finish_reason"] = opts.finishReason ?? "stop";
+  }
   return new Response(
-    JSON.stringify({ choices: [{ finish_reason: opts.finishReason ?? "stop", message: { content } }] }),
+    JSON.stringify({ choices: [choice] }),
     { status, headers },
   );
 }
@@ -35,12 +47,13 @@ function makeSequenceFetch(responses: Array<Response | Error>) {
   let idx = 0;
   const fetchImpl = (async (input: URL | string, init?: RequestInit) => {
     const rawHeaders = (init?.headers ?? {}) as Record<string, string>;
+    const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
     seen.push({
       url: String(input),
       method: init?.method,
       redirect: init?.redirect,
       headers: rawHeaders,
-      body: JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>,
+      body,
     });
     const next = responses[idx++];
     if (!next) throw new Error("unexpected extra fetch");
@@ -48,6 +61,14 @@ function makeSequenceFetch(responses: Array<Response | Error>) {
     return next;
   }) as unknown as typeof fetch;
   return { fetchImpl, seen };
+}
+
+function modelChatResponse(
+  model: string,
+  content: unknown,
+  opts: { status?: number; finishReason?: string | null; captureHeader?: string | null; servedModel?: string | null } = {},
+): Response {
+  return chatResponse(content, { ...opts, servedModel: opts.servedModel === undefined ? model : opts.servedModel });
 }
 
 describe("evaluateResponseFormatContent", () => {
@@ -73,10 +94,10 @@ describe("evaluateResponseFormatContent", () => {
 describe("runResponseFormatProbe", () => {
   it("reports conformed (grammar not proven) only when control violates format and formatted conforms", async () => {
     const { fetchImpl, seen } = makeSequenceFetch([
-      chatResponse("one two three"), // json_object control (plain text)
-      chatResponse('{"words":"ignored"}'), // json_object formatted (JSON object)
-      chatResponse('{"verdict":"neutral","count":1,"notes":"extra"}'), // json_schema control
-      chatResponse('{"verdict":"pass","count":1}'), // json_schema formatted
+      modelChatResponse("qwen4-35b-a3b", "one two three"), // json_object control (plain text)
+      modelChatResponse("qwen4-35b-a3b", '{"words":"ignored"}'), // json_object formatted (JSON object)
+      modelChatResponse("qwen4-35b-a3b", '{"verdict":"neutral","count":1,"notes":"extra"}'), // json_schema control
+      modelChatResponse("qwen4-35b-a3b", '{"verdict":"pass","count":1}'), // json_schema formatted
     ]);
     const report = await runResponseFormatProbe(["qwen4-35b-a3b"], {
       baseUrl: "https://gateway.test",
@@ -114,10 +135,10 @@ describe("runResponseFormatProbe", () => {
 
   it("reports inconclusive when the control also conforms or is inconclusive", async () => {
     const { fetchImpl } = makeSequenceFetch([
-      chatResponse('{"already":"json"}'), // control conforms
-      chatResponse('{"formatted":"json"}'), // formatted conforms
-      new Response("upstream down", { status: 503 }), // control fails
-      chatResponse('{"formatted":"json"}'), // formatted conforms
+      modelChatResponse("m1", '{"already":"json"}'), // control conforms
+      modelChatResponse("m1", '{"formatted":"json"}'), // formatted conforms
+      new Response("upstream down", { status: 503, headers: { "x-content-capture": "suppressed" } }), // control fails
+      modelChatResponse("m2", '{"formatted":"json"}'), // formatted conforms
     ]);
     const report = await runResponseFormatProbe(["m1", "m2"], {
       baseUrl: "https://gateway.test",
@@ -144,7 +165,7 @@ describe("runResponseFormatProbe", () => {
 
   it("aborts the entire multi-model, multi-check probe on the first missing capture-suppression header", async () => {
     const { fetchImpl, seen } = makeSequenceFetch([
-      chatResponse("plain text", { captureHeader: null }),
+      modelChatResponse("m1", "plain text", { captureHeader: null }),
     ]);
     const report = await runResponseFormatProbe(["m1", "m2"], {
       baseUrl: "https://gateway.test",
@@ -165,12 +186,36 @@ describe("runResponseFormatProbe", () => {
     }]);
   });
 
-  it("classifies finish_reason=length truncation as inconclusive rather than ignored", async () => {
-    const { fetchImpl } = makeSequenceFetch([
-      chatResponse("plain text"),
-      chatResponse('{"truncated":', { finishReason: "length" }),
+  it("aborts the entire probe when a non-200 error response lacks capture-suppression acknowledgment", async () => {
+    const { fetchImpl, seen } = makeSequenceFetch([
+      new Response("bad gateway", { status: 502 }),
     ]);
-    const report = await runResponseFormatProbe(["m1"], {
+    const report = await runResponseFormatProbe(["m1", "m2"], {
+      baseUrl: "https://gateway.test",
+      apiKey: FAKE_KEY,
+      mode: "both",
+      fetchImpl,
+    });
+    expect(seen).toHaveLength(1);
+    expect(report.allConformed).toBe(false);
+    expect(report.abortedCaptureUnsuppressed).toBe(true);
+    expect(report.results[0]!.checks).toEqual([{
+      check: "json_object",
+      verdict: "inconclusive",
+      httpStatus: null,
+      controlHttpStatus: 502,
+      reasons: ["content_capture_not_suppressed"],
+    }]);
+  });
+
+  it("rejects missing or mismatched X-Served-Model on HTTP 200 as inconclusive", async () => {
+    const { fetchImpl } = makeSequenceFetch([
+      modelChatResponse("m1", "plain text", { servedModel: null }),
+      modelChatResponse("m1", '{"ok":true}'),
+      modelChatResponse("m2", "plain text"),
+      modelChatResponse("m2", '{"ok":true}', { servedModel: "other-model" }),
+    ]);
+    const report = await runResponseFormatProbe(["m1", "m2"], {
       baseUrl: "https://gateway.test",
       apiKey: FAKE_KEY,
       mode: "json_object",
@@ -182,17 +227,47 @@ describe("runResponseFormatProbe", () => {
       verdict: "inconclusive",
       httpStatus: 200,
       controlHttpStatus: 200,
-      reasons: ["truncated_length"],
+      reasons: ["control_inconclusive", "served_model_unverified"],
     });
+    expect(report.results[1]!.checks[0]).toEqual({
+      check: "json_object",
+      verdict: "inconclusive",
+      httpStatus: 200,
+      controlHttpStatus: 200,
+      reasons: ["served_model_mismatch"],
+    });
+  });
+
+  it("classifies finish_reason=length truncation and non-stop completions as inconclusive", async () => {
+    const { fetchImpl } = makeSequenceFetch([
+      modelChatResponse("m1", "plain text"),
+      modelChatResponse("m1", '{"truncated":', { finishReason: "length" }),
+      modelChatResponse("m2", "partial", { finishReason: "content_filter" }),
+      modelChatResponse("m2", '{"ok":true}'),
+      modelChatResponse("m3", "plain text", { finishReason: null }),
+      modelChatResponse("m3", '{"ok":true}'),
+    ]);
+    const report = await runResponseFormatProbe(["m1", "m2", "m3"], {
+      baseUrl: "https://gateway.test",
+      apiKey: FAKE_KEY,
+      mode: "json_object",
+      fetchImpl,
+    });
+    expect(report.allConformed).toBe(false);
+    expect(report.results.map((r) => r.checks[0])).toEqual([
+      { check: "json_object", verdict: "inconclusive", httpStatus: 200, controlHttpStatus: 200, reasons: ["truncated_length"] },
+      { check: "json_object", verdict: "inconclusive", httpStatus: 200, controlHttpStatus: 200, reasons: ["control_inconclusive", "unfinished_completion"] },
+      { check: "json_object", verdict: "inconclusive", httpStatus: 200, controlHttpStatus: 200, reasons: ["control_inconclusive", "unfinished_completion"] },
+    ]);
   });
 
   it("reports ignored verdicts and never leaks prompt, model output, or secret key", async () => {
     const leakedOutput = "SUPER_UNIQUE_MODEL_BODY_LEAK_12345";
     const { fetchImpl } = makeSequenceFetch([
-      chatResponse("plain text"),
-      chatResponse(leakedOutput),
-      chatResponse('{"verdict":"neutral","count":1,"notes":"extra"}'),
-      chatResponse('{"verdict":"neutral","count":1,"notes":"' + leakedOutput + '"}'),
+      modelChatResponse("mellum", "plain text"),
+      modelChatResponse("mellum", leakedOutput),
+      modelChatResponse("mellum", '{"verdict":"neutral","count":1,"notes":"extra"}'),
+      modelChatResponse("mellum", '{"verdict":"neutral","count":1,"notes":"' + leakedOutput + '"}'),
     ]);
     const report = await runResponseFormatProbe(["mellum"], {
       baseUrl: "https://gateway.test",
@@ -224,14 +299,15 @@ describe("runResponseFormatProbe", () => {
   it("maps HTTP errors, redirects, empty content, timeouts, and network throws to inconclusive", async () => {
     const timeoutErr = new Error("timed out");
     timeoutErr.name = "TimeoutError";
+    const suppressed = { "x-content-capture": "suppressed" };
     const { fetchImpl } = makeSequenceFetch([
-      chatResponse("plain"), new Response("bad gateway body", { status: 502 }),
-      chatResponse("plain"), new Response("service unavailable", { status: 503 }),
-      chatResponse("plain"), new Response("unauthorized", { status: 401 }),
-      chatResponse("plain"), new Response(null, { status: 302, headers: { location: "https://evil.test" } }),
-      chatResponse("plain"), chatResponse(""),
-      chatResponse("plain"), timeoutErr,
-      chatResponse("plain"), new Error("socket hang up"),
+      modelChatResponse("m1", "plain"), new Response("bad gateway body", { status: 502, headers: suppressed }),
+      modelChatResponse("m2", "plain"), new Response("service unavailable", { status: 503, headers: suppressed }),
+      modelChatResponse("m3", "plain"), new Response("unauthorized", { status: 401 }),
+      modelChatResponse("m4", "plain"), new Response(null, { status: 302, headers: { location: "https://evil.test" } }),
+      modelChatResponse("m5", "plain"), modelChatResponse("m5", ""),
+      modelChatResponse("m6", "plain"), timeoutErr,
+      modelChatResponse("m7", "plain"), new Error("socket hang up"),
     ]);
     const report = await runResponseFormatProbe(
       ["m1", "m2", "m3", "m4", "m5", "m6", "m7"],
@@ -304,7 +380,11 @@ describe("scripts/response-format-probe.ts CLI", () => {
 
   it("exits 1 loudly when the backend ignores response_format or is inconclusive", async () => {
     const server = createServer((_req, res) => {
-      res.writeHead(200, { "content-type": "application/json", "x-content-capture": "suppressed" });
+      res.writeHead(200, {
+        "content-type": "application/json",
+        "x-content-capture": "suppressed",
+        "x-served-model": "mellum",
+      });
       res.end(JSON.stringify({ choices: [{ finish_reason: "stop", message: { content: "hello plain text" } }] }));
     });
     await new Promise<void>((resolveListen) => server.listen(0, "127.0.0.1", () => resolveListen()));
