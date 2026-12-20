@@ -125,8 +125,9 @@ gpuprobe)
   # Output goes to files, not pipes, so a helper that outlives Godot (an alert dialog, Xvfb) cannot
   # hold a reader open. Everything runs in its own session and process group, which is killed
   # afterwards. The evidence is read from the whole log; only the diagnostic LOG lines are a tail.
-  # No ulimit -f: it also applies to Mesa's and Godot's cache files, and Godot on Vulkan dies of it
-  # (SIGXFSZ, or SIGBUS through a mapped file: the 2026-12-20 afternoon window). The log sizes are
+  # No ulimit -f: it also applies to Mesa's and Godot's cache files. Off the M5, Godot on Vulkan
+  # (lavapipe) died of it with SIGXFSZ, and ran with it removed; it is the likely cause of the
+  # SIGBUS in the 2026-12-20 afternoon window, not confirmed on the M5. The log sizes are
   # bounded by the 90 s timeout and the job's disk guard.
   setsid bash -c 'exec timeout -k 5 90 xvfb-run -a -e "$1/xvfb.log" "$2/godot" --path "$1" \
     --rendering-driver vulkan --audio-driver Dummy --quit-after 600 >"$1/godot.log" 2>&1' gpuprobe "$p" "$bin" </dev/null &

@@ -165,7 +165,20 @@ describe("sandbox.sh gpuprobe (INFER-633)", () => {
     expect(pre).toContain('cmp -s "$HERE/sandbox.sh" "$LIB/sandbox.sh"');
   });
 
-  it("does not lower the file-size limit Godot runs under (Vulkan died of ulimit -f on the M5)", () => {
+  it("step.py passes MESA_VK_WSI_DEBUG=sw on to the step's tool, and no other value", () => {
+    // The GPU unit sets it; step.py builds a fresh environment, so it must carry it over explicitly.
+    const stepFile = join(T, "step.json"), tools = join(T, "tools.json"), work = join(T, "w");
+    mkdirSync(join(work, "src"), { recursive: true });
+    writeFileSync(stepFile, JSON.stringify({ argv: ["sh", "-c", "echo wsi=${MESA_VK_WSI_DEBUG-unset}"] }));
+    writeFileSync(tools, JSON.stringify({ sh: "/bin/sh" }));
+    const run = (v?: string) => spawnSync("python3", ["-I", join(DIR, "step.py"), stepFile, tools, work, join(T, "h"), join(T, "bin")],
+      { encoding: "utf8", env: v === undefined ? { PATH: "/usr/bin:/bin" } : { PATH: "/usr/bin:/bin", MESA_VK_WSI_DEBUG: v } }).stdout.trim();
+    expect(run("sw")).toBe("wsi=sw");
+    expect(run()).toBe("wsi=unset");
+    expect(run("sw,foo")).toBe("wsi=unset");
+  });
+
+  it("does not lower the file-size limit Godot runs under (likely cause of the M5's SIGBUS; ulimit -f killed Godot on Vulkan off the M5)", () => {
     const src = readFileSync(join(DIR, "sandbox.sh"), "utf8");
     const probe = src.slice(src.indexOf("\ngpuprobe)"));
     expect(probe.split("\n").filter((l) => !l.trimStart().startsWith("#") && /\bulimit\b/.test(l))).toEqual([]);
