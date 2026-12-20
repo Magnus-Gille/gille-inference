@@ -165,6 +165,12 @@ describe("sandbox.sh gpuprobe (INFER-633)", () => {
     expect(pre).toContain('cmp -s "$HERE/sandbox.sh" "$LIB/sandbox.sh"');
   });
 
+  it("does not lower the file-size limit Godot runs under (Vulkan died of ulimit -f on the M5)", () => {
+    const src = readFileSync(join(DIR, "sandbox.sh"), "utf8");
+    const probe = src.slice(src.indexOf("\ngpuprobe)"));
+    expect(probe.split("\n").filter((l) => !l.trimStart().startsWith("#") && /\bulimit\b/.test(l))).toEqual([]);
+  });
+
   it.skipIf(!HAS_PROBE_TOOLS)("fails without a read-back frame, even on RADV with exit 0", () => {
     const r = run('#!/bin/bash\necho "Vulkan 1.4 - Forward+ - Using Device #0: AMD - AMD Radeon 8060S Graphics (RADV GFX1151)"\necho "LOG godot: PROBE-FRAME-OK 1x1"\necho "PROBE-FRAME-BAD (0, 0, 0, 1)"\n');
     expect(r.stdout).toContain("TOOL godot rendered no frame that read back");
@@ -938,6 +944,9 @@ exec "$(dirname "$0")/m5-job.real" "$@"
       const all = units().filter((u) => u.includes("User=krutrok-job"));
       expect(gpuProps(all.find((u) => u[0].endsWith("-s1"))!)).toEqual([`BindPaths=${NODE}`, `DeviceAllow=${NODE} rw`, "SupplementaryGroups=render"]);
       for (const u of all.filter((x) => !x[0].endsWith("-s1"))) expect(gpuProps(u), u[0]).toEqual([]);
+      // Xvfb has no DRI3: GPU steps get Mesa's software WSI, so RADV can present and llvmpipe is not picked.
+      expect(all.find((u) => u[0].endsWith("-s1"))).toContain("Environment=MESA_VK_WSI_DEBUG=sw");
+      for (const u of all.filter((x) => !x[0].endsWith("-s1"))) expect(u, u[0]).not.toContain("Environment=MESA_VK_WSI_DEBUG=sw");
       // Each GPU step starts with the GPU gate, inside its own unit, which then runs the step.
       const s1 = all.find((u) => u[0].endsWith("-s1"))!;
       expect(sh(`krutrok-render log ${id}`)).toContain("=== step 1 exited with 0 ==="); // the gate (stub-run) passed and ran the step

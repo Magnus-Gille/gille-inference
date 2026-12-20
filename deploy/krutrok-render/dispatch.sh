@@ -429,7 +429,11 @@ gpu_start() {  # give the next job units the render node, under the GPU guard; f
              -p "BindReadOnlyPaths=$(dirname "$GPU_WINDOW"):$GPU_GATE_ROOT/window"
              -p "Environment=KRUTROK_GPU_GATE_ROOT=$GPU_GATE_ROOT" -p "Environment=KRUTROK_GPU_GUARD_LOCK=$SPEC_MNT/gpu-stop.lock"
              -p "Environment=KRUTROK_GPU_WINDOW=$gpu_until:$gpu_window_id" -p "Environment=KRUTROK_GPU_STOP=$SPEC_MNT/gpu-stop"
-             -p "Environment=KRUTROK_GPU_FLOCK_ID=$gpu_flock_id")
+             -p "Environment=KRUTROK_GPU_FLOCK_ID=$gpu_flock_id"
+             -p "Environment=MESA_VK_WSI_DEBUG=sw")
+  # MESA_VK_WSI_DEBUG=sw: Xvfb has no DRI3, without which RADV offers no X11 presentation, and
+  # Vulkan apps (Godot) then pick llvmpipe on the CPU (the 2026-12-20 afternoon window). The
+  # software WSI copies finished frames through the CPU; the rendering stays on the GPU.
 }
 quiesce() {  # no unit of ours runs or is still being started: the launcher has ended, the slice stopped
   # The launcher of a running phase (systemd-run --wait) ends once its unit is stopped; until it

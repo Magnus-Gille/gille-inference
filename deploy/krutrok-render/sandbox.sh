@@ -123,10 +123,12 @@ gpuprobe)
     '\telse:' '\t\tprint("PROBE-FRAME-BAD ", c)' '\tget_tree().quit()' | sed 's/\\t/\t/g' >"$p/main.gd"
   rc=0
   # Output goes to files, not pipes, so a helper that outlives Godot (an alert dialog, Xvfb) cannot
-  # hold a reader open; ulimit -f caps each file at 64 MiB. Everything runs in its own session and
-  # process group, which is killed afterwards. The evidence is read from the whole log; only the
-  # diagnostic LOG lines are a tail.
-  setsid bash -c 'ulimit -f 65536; exec timeout -k 5 90 xvfb-run -a -e "$1/xvfb.log" "$2/godot" --path "$1" \
+  # hold a reader open. Everything runs in its own session and process group, which is killed
+  # afterwards. The evidence is read from the whole log; only the diagnostic LOG lines are a tail.
+  # No ulimit -f: it also applies to Mesa's and Godot's cache files, and Godot on Vulkan dies of it
+  # (SIGXFSZ, or SIGBUS through a mapped file: the 2026-12-20 afternoon window). The log sizes are
+  # bounded by the 90 s timeout and the job's disk guard.
+  setsid bash -c 'exec timeout -k 5 90 xvfb-run -a -e "$1/xvfb.log" "$2/godot" --path "$1" \
     --rendering-driver vulkan --audio-driver Dummy --quit-after 600 >"$1/godot.log" 2>&1' gpuprobe "$p" "$bin" </dev/null &
   sid=$!
   wait "$sid" || rc=$?
