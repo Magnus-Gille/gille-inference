@@ -267,6 +267,7 @@ describe("startup budget config lines (INFER-582)", () => {
       count: 1,
       baselineBudgets: null,
       malformedLines: 0,
+      coverageComplete: true,
       minBudgets: 3,
       maxBudgets: 3,
       latestBudgets: 3,
@@ -293,6 +294,7 @@ describe("startup budget config lines (INFER-582)", () => {
       count: 3,
       baselineBudgets: null,
       malformedLines: 0,
+      coverageComplete: true,
       minBudgets: 0,
       maxBudgets: 15,
       latestBudgets: 0,
@@ -317,6 +319,7 @@ describe("startup budget config lines (INFER-582)", () => {
       count: 0,
       baselineBudgets: 3,
       malformedLines: 0,
+      coverageComplete: true,
       minBudgets: 3,
       maxBudgets: 3,
       latestBudgets: 3,
@@ -335,6 +338,7 @@ describe("startup budget config lines (INFER-582)", () => {
       count: 1,
       baselineBudgets: 15,
       malformedLines: 0,
+      coverageComplete: true,
       minBudgets: 3,
       maxBudgets: 15,
       latestBudgets: 3,
@@ -357,6 +361,7 @@ describe("startup budget config lines (INFER-582)", () => {
       count: 1,
       baselineBudgets: null,
       malformedLines: 0,
+      coverageComplete: true,
       minBudgets: 15,
       maxBudgets: 15,
       latestBudgets: 15,
@@ -376,6 +381,7 @@ describe("startup budget config lines (INFER-582)", () => {
       count: 0,
       baselineBudgets: null,
       malformedLines: 0,
+      coverageComplete: false,
       minBudgets: null,
       maxBudgets: null,
       latestBudgets: null,
@@ -421,6 +427,7 @@ describe("startup budget config lines (INFER-582)", () => {
       count: 0,
       baselineBudgets: null,
       malformedLines: 2,
+      coverageComplete: false,
       minBudgets: null,
       maxBudgets: null,
       latestBudgets: null,
@@ -428,6 +435,37 @@ describe("startup budget config lines (INFER-582)", () => {
       latestJobEnforce: null,
       anyActiveZeroBudgets: false,
     });
-    expect(renderShadowReport(r)).toContain("Declared budgets at startup (all input): unavailable (2 malformed startup config line(s) skipped)");
+    expect(renderShadowReport(r)).toContain("Declared budgets at startup (all input): unavailable (2 malformed startup config line(s) skipped) — WARNING: startup config coverage incomplete");
+  });
+
+  it("marks startup config coverage incomplete when a malformed snapshot follows a valid baseline", () => {
+    const r = buildShadowReportFromText([
+      configLine({ ts: "2026-12-19T23:00:00.000Z", mode: "shadow", budgetCount: 15, reclaimCount: 15 }),
+      '{"event":"host_memory_admission_config","ts":"2026-12-20T01:00:00Z","mode":"shadow","budgetCount":',
+    ].join("\n"), { since: "2026-12-20T00:00:00Z" });
+    expect(r.startupConfigs.coverageComplete).toBe(false);
+    expect(r.startupConfigs.malformedLines).toBe(1);
+    const md = renderShadowReport(r);
+    expect(md).toContain("incomplete (last parsed 15; baseline active at range start; 0 startup(s) in range)");
+    expect(md).toContain("WARNING: startup config coverage incomplete");
+  });
+
+  it("does not carry a pre-window baseline into an empty or reversed window", () => {
+    for (const opts of [
+      { since: "2026-12-20T00:00:00Z", until: "2026-12-20T00:00:00Z" },
+      { since: "2026-12-20T01:00:00Z", until: "2026-12-20T00:00:00Z" },
+    ]) {
+      const r = buildShadowReportFromText(
+        configLine({ ts: "2026-12-19T23:00:00.000Z", mode: "shadow", budgetCount: 0, reclaimCount: 0 }),
+        opts,
+      );
+      expect(r.startupConfigs).toMatchObject({
+        count: 0,
+        baselineBudgets: null,
+        coverageComplete: false,
+        anyActiveZeroBudgets: false,
+      });
+      expect(renderShadowReport(r)).not.toContain("WARNING: 0 declared budgets");
+    }
   });
 });

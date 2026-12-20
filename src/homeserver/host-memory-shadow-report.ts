@@ -52,6 +52,7 @@ export interface StartupConfigSummary {
   count: number;
   baselineBudgets: number | null;
   malformedLines: number;
+  coverageComplete: boolean;
   minBudgets: number | null;
   maxBudgets: number | null;
   latestBudgets: number | null;
@@ -455,6 +456,22 @@ export class ShadowReportBuilder {
           since: this.sinceMs === null ? null : new Date(this.sinceMs).toISOString(),
           until: this.untilMs === null ? null : new Date(this.untilMs).toISOString(),
         };
+        const emptyRange = this.sinceMs !== null && this.untilMs !== null && this.untilMs <= this.sinceMs;
+        if (emptyRange) {
+          return {
+            bounds,
+            count: 0,
+            baselineBudgets: null,
+            malformedLines: this.startupConfigMalformed,
+            coverageComplete: false,
+            minBudgets: null,
+            maxBudgets: null,
+            latestBudgets: null,
+            latestMode: null,
+            latestJobEnforce: null,
+            anyActiveZeroBudgets: false,
+          };
+        }
         const baseline = this.baselineConfig !== null && (this.sinceMs === null || this.earliestConfigTs !== this.sinceMs)
           ? this.baselineConfig
           : null;
@@ -465,6 +482,7 @@ export class ShadowReportBuilder {
             count: 0,
             baselineBudgets: null,
             malformedLines: this.startupConfigMalformed,
+            coverageComplete: false,
             minBudgets: null,
             maxBudgets: null,
             latestBudgets: null,
@@ -484,6 +502,7 @@ export class ShadowReportBuilder {
           count: this.startupConfigCount,
           baselineBudgets: baseline === null ? null : baseline.budgetCount,
           malformedLines: this.startupConfigMalformed,
+          coverageComplete: this.startupConfigMalformed === 0,
           minBudgets,
           maxBudgets,
           latestBudgets: hasInWindow ? this.latestBudgets : baseline!.budgetCount,
@@ -580,9 +599,11 @@ export function renderShadowReport(report: ShadowReport): string {
           : "all input";
     const malformedSuffix = sc.malformedLines > 0 ? ` (${sc.malformedLines} malformed startup config line(s) skipped)` : "";
     if (sc.count === 0 && sc.baselineBudgets === null) {
-      lines.push(`- Declared budgets at startup (${boundsLabel}): unavailable${malformedSuffix}`);
+      const incompleteWarning = sc.malformedLines > 0 ? " — WARNING: startup config coverage incomplete" : "";
+      lines.push(`- Declared budgets at startup (${boundsLabel}): unavailable${malformedSuffix}${incompleteWarning}`);
     } else {
       const warnings: string[] = [];
+      if (sc.malformedLines > 0) warnings.push("WARNING: startup config coverage incomplete");
       if (sc.anyActiveZeroBudgets) warnings.push("WARNING: 0 declared budgets");
       if (sc.minBudgets !== sc.maxBudgets) warnings.push("WARNING: budget count changed across restarts");
       const suffix = warnings.length > 0 ? ` — ${warnings.join("; ")}` : "";
@@ -591,7 +612,10 @@ export function renderShadowReport(report: ShadowReport): string {
         : sc.baselineBudgets === null
           ? `min ${sc.minBudgets}, max ${sc.maxBudgets} across ${sc.count} startup(s) in range`
           : `baseline ${sc.baselineBudgets}, min ${sc.minBudgets}, max ${sc.maxBudgets} across ${sc.count} startup(s) in range`;
-      lines.push(`- Declared budgets at startup (${boundsLabel}): ${sc.latestBudgets} (${scope})${malformedSuffix}${suffix}`);
+      const summary = sc.malformedLines > 0
+        ? `incomplete (last parsed ${sc.latestBudgets}; ${scope})`
+        : `${sc.latestBudgets} (${scope})`;
+      lines.push(`- Declared budgets at startup (${boundsLabel}): ${summary}${malformedSuffix}${suffix}`);
     }
   }
   lines.push(`- oom_kill delta: ${report.oomKillDelta ?? "not available"}`);
