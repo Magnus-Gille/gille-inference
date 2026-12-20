@@ -12,8 +12,9 @@
 #   sandbox.sh clean ROOT                 remove work/
 #   sandbox.sh probe ROOT BIN STATE       self-test: print LEAK/TOOL lines for anything the sandbox
 #                                         should not allow or a tool that does not start
-#   sandbox.sh gpuprobe ROOT BIN          GPU probe (INFER-633): only the render node is visible, and
-#                                         Godot renders through RADV; prints GPU/LEAK/TOOL lines
+#   sandbox.sh gpuprobe ROOT BIN          GPU probe (INFER-633): only the render node is visible, fresh
+#                                         GPU memory reads as zeros (gpu-residue.py), and Godot renders
+#                                         through RADV; prints GPU/RESIDUE/LEAK/TOOL lines
 set -euo pipefail
 export LC_ALL=C GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_CEILING_DIRECTORIES=/
 cmd=$1 root=$2
@@ -106,6 +107,16 @@ gpuprobe)
   for d in /dev/kfd /dev/mem; do [ ! -e "$d" ] || echo "LEAK device $d"; done
   dri=$({ ls -A /dev/dri 2>/dev/null || true; } | tr '\n' ' ')
   [[ $dri =~ ^renderD[0-9]+\ $ ]] || echo "LEAK /dev/dri holds more than one render node: ${dri:-nothing}"
+  # Residue (INFER-633): right after the gateway's model unload, freshly allocated GPU memory must
+  # read as zeros; then a marker written by one process must not be visible to the next. Run before
+  # Godot touches the GPU, and kept below the guard's GPU_JOB_MAX_MIB (8 GiB by default).
+  res=$(dirname "$0")/gpu-residue.py
+  for op in scan write scan; do
+    r=0
+    o=$(timeout -k 5 60 /usr/bin/python3 -I "$res" "$op" 384 5120 2>&1) || r=$?
+    printf '%s\n' "$o" | tr -cd '[:print:]\n' | cut -c1-200 | head -n 10
+    [ "$r" = 0 ] || echo "TOOL the residue $op exited with $r"
+  done
   # A main scene is required. Without one Godot raises an alert, and where zenity, kdialog or
   # xmessage is installed that alert is a dialog on the Xvfb display that nobody closes, so Godot
   # waits until the timeout. That is the likely cause of the 2026-12-20 window's rc 124 (reproduced

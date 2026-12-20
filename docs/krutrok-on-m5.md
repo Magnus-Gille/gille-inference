@@ -541,11 +541,17 @@ guard stops the running GPU job.
    likely cause of the first window's rc 124 (2026-12-20; reproduced off the M5, not confirmed on it).
    When the probe fails, `LOG godot:` and `LOG xvfb:` lines carry the end of their output.
    `install.sh gpu-probe` refuses to run unless the installed `sandbox.sh` matches the checkout, so
-   install the release first. Also in this window:
-   the residue test (no pattern an owner process left in GPU memory, and nothing from a real model
-   unload, readable by a fresh `krutrok-job` allocation), the guard test (a job that allocates
-   fast is stopped near `GPU_JOB_MAX_MIB`), and the window's overhead (model unload and reload
-   times). Results go in INFER-633. Any residue hit is a no-go until the kernel is fixed.
+   install the release first.
+   The probe also runs the residue test (`gpu-residue.py`, before Godot): right after the model
+   unload it allocates fresh VRAM (384 MiB) and GTT (5 GiB) straight from the amdgpu driver
+   (libdrm, without `VRAM_CLEARED`), never writes them, and requires every byte to read as zero.
+   Then one process fills the same amount with a marker and exits, and a second scan must find
+   neither the marker nor anything else. `RESIDUE` lines report what was covered; a `LEAK GPU
+   memory residue` line fails the probe, and is a no-go until the kernel is fixed. It samples freed
+   memory (what it can allocate under the guard's limit); it does not prove all of it clean.
+   Still separate: the guard test (a job that allocates fast is stopped near `GPU_JOB_MAX_MIB`;
+   it needs `GPU=on`, so it is the first art session's first job, run by the owner) and the
+   window's overhead (model unload and reload times). Results go in INFER-633.
 3. Only after step 2 passed: `sudo GPU=on bash deploy/krutrok-render/install.sh install`, tell
    Krutrök (TMRTS-17), and run the first art session with them.
 

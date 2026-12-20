@@ -136,14 +136,20 @@ describe("sandbox.sh gpuprobe (INFER-633)", () => {
   beforeEach(() => { T = mkdtempSync(join(tmpdir(), "gpuprobe-")); });
   afterEach(() => { rmSync(T, { recursive: true, force: true }); });
 
-  function run(godot: string) {
-    const bin = join(T, "bin");
+  // gpu-residue.py stand-in next to a copy of sandbox.sh (the real one needs an amdgpu render node;
+  // its logic is tested below with a fake libdrm backend).
+  const RESIDUE_OK = '#!/usr/bin/python3\nimport sys\nprint(f"RESIDUE gtt {sys.argv[1]} mib={sys.argv[3]} nonzero=0 marker=0")\nopen(sys.argv[0] + ".log", "a").write(" ".join(sys.argv[1:]) + "\\n")\n';
+  function run(godot: string, residue = RESIDUE_OK) {
+    const bin = join(T, "bin"), lib = join(T, "lib");
     mkdirSync(bin);
+    mkdirSync(lib);
+    writeFileSync(join(lib, "sandbox.sh"), readFileSync(join(DIR, "sandbox.sh")));
+    writeFileSync(join(lib, "gpu-residue.py"), residue);
     // xvfb-run stand-in: drops its own options and runs the command.
     writeFileSync(join(bin, "xvfb-run"), '#!/bin/bash\nwhile [[ $1 == -* ]]; do [ "$1" = -e ] && { echo "xvfb says hi" >"$2"; shift; }; shift; done\nexec "$@"\n');
     writeFileSync(join(bin, "godot"), godot);
     for (const f of ["xvfb-run", "godot"]) chmodSync(join(bin, f), 0o755);
-    return spawnSync("bash", [join(DIR, "sandbox.sh"), "gpuprobe", join(T, "root"), bin], { encoding: "utf8", timeout: 60_000 });
+    return spawnSync("bash", [join(lib, "sandbox.sh"), "gpuprobe", join(T, "root"), bin], { encoding: "utf8", timeout: 60_000 });
   }
 
   it.skipIf(!HAS_PROBE_TOOLS)("gives Godot a main scene, so it renders and quits instead of raising an alert", () => {
@@ -182,6 +188,59 @@ describe("sandbox.sh gpuprobe (INFER-633)", () => {
     const src = readFileSync(join(DIR, "sandbox.sh"), "utf8");
     const probe = src.slice(src.indexOf("\ngpuprobe)"));
     expect(probe.split("\n").filter((l) => !l.trimStart().startsWith("#") && /\bulimit\b/.test(l))).toEqual([]);
+  });
+
+  it.skipIf(!HAS_PROBE_TOOLS)("runs the residue check as scan, write, scan before Godot, and passes its LEAK and TOOL lines on", () => {
+    const godot = '#!/bin/bash\necho "Vulkan 1.4 - Forward+ - Using Device #0: AMD - AMD Radeon 8060S Graphics (RADV GFX1151)"\necho "PROBE-FRAME-OK 1152x648"\n';
+    let r = run(godot);
+    expect(readFileSync(join(T, "lib/gpu-residue.py.log"), "utf8")).toBe("scan 384 5120\nwrite 384 5120\nscan 384 5120\n");
+    expect(r.stdout.indexOf("RESIDUE gtt scan")).toBeLessThan(r.stdout.indexOf("GPU Vulkan"));
+    expect(r.stdout).not.toMatch(/^(TOOL |LEAK GPU)/m); // no /dev/dri here gives its own LEAK line
+    rmSync(T, { recursive: true, force: true }); mkdirSync(T);
+    r = run(godot, '#!/usr/bin/python3\nprint("LEAK GPU memory residue: 7 bytes not zero in 64 MiB of fresh gtt (1 marker hits)")\n');
+    expect(r.stdout).toContain("LEAK GPU memory residue: 7 bytes not zero");
+    rmSync(T, { recursive: true, force: true }); mkdirSync(T);
+    r = run(godot, '#!/usr/bin/python3\nimport sys\nsys.exit(3)\n');
+    expect(r.stdout).toContain("TOOL the residue scan exited with 3");
+  });
+
+  it("gpu-residue.py counts bytes that are not zero and marker hits in fresh memory, and frees what it took", () => {
+    const py = `
+import importlib.util, json
+spec = importlib.util.spec_from_file_location("res", ${JSON.stringify(join(DIR, "gpu-residue.py"))})
+res = importlib.util.module_from_spec(spec); spec.loader.exec_module(res)
+res.CHUNK = 1 << 18  # four chunks per MiB
+class Fake:
+    def __init__(self, dirty=b"", cap=10**9):
+        self.mem, self.freed, self.dirty, self.cap = {}, [], dirty, cap
+    def alloc(self, size, heap, flags):
+        if len(self.mem) >= self.cap: return None
+        n = len(self.mem) + 1
+        buf = bytearray(size)
+        buf[:len(self.dirty)] = self.dirty
+        self.mem[n] = buf
+        return n, n
+    def read(self, addr, size): return bytes(self.mem[addr][:size])
+    def fill(self, addr, size, pattern): self.mem[addr][:size] = pattern[:size]
+    def free(self, bo): self.freed.append(bo)
+out = {}
+f = Fake(); out["clean"] = res.run("scan", (1, 2048), f); out["freed"] = sorted(f.freed) == sorted(f.mem)
+out["dirty"] = res.run("scan", (0, 1024), Fake(res.MARKER * 2 + b"x"))
+out["short"] = res.run("scan", (0, 2048), Fake(cap=8))
+f = Fake(); out["write"] = res.run("write", (0, 1024), f)
+out["written"] = all(bytes(m[:64]) == res.MARKER * 2 for m in f.mem.values())
+print(json.dumps(out))
+`;
+    const r = spawnSync("python3", ["-I", "-c", py], { encoding: "utf8" });
+    expect(r.status, r.stderr).toBe(0);
+    const o = JSON.parse(r.stdout);
+    expect(o.clean).toEqual(["RESIDUE vram scan mib=1 nonzero=0 marker=0", "RESIDUE gtt scan mib=2048 nonzero=0 marker=0"]);
+    expect(o.freed).toBe(true);
+    // 4096 chunks, each starting with two markers and an "x": 65 bytes not zero, 2 hits per chunk.
+    expect(o.dirty).toContain("LEAK GPU memory residue: 266240 bytes not zero in 1024 MiB of fresh gtt (8192 marker hits)");
+    expect(o.short).toEqual(["RESIDUE vram scan mib=0 nonzero=0 marker=0", "RESIDUE gtt scan mib=2 nonzero=0 marker=0", "TOOL the residue scan covered only 2 MiB of GTT"]);
+    expect(o.write).toEqual(["RESIDUE vram write mib=0 nonzero=0 marker=0", "RESIDUE gtt write mib=1024 nonzero=0 marker=0"]);
+    expect(o.written).toBe(true);
   });
 
   it.skipIf(!HAS_PROBE_TOOLS)("fails without a read-back frame, even on RADV with exit 0", () => {
