@@ -47,6 +47,9 @@ export class FakeM5 implements OpHost {
   locks = new Set<string>();
   sudo = false;
   sudoValidations = 0;
+  /** After this many `git rev-parse` calls the checkout reports another commit (null = never). */
+  headMovesAfter: number | null = null;
+  revParses = 0;
   answer: string | null = "gate-b";
   gatewayPid = 100;
   mintMode: "ok" | "chdir" | "fail" | "invalid" | "agent-scope" = "ok";
@@ -214,7 +217,10 @@ export class FakeM5 implements OpHost {
     if (command === "git") {
       const sub = args[2];
       if (sub === "status") return ok("");
-      if (sub === "rev-parse") return ok(`${SHA}\n`);
+      if (sub === "rev-parse") {
+        this.revParses += 1;
+        return ok(`${this.headMovesAfter !== null && this.revParses > this.headMovesAfter ? "b".repeat(40) : SHA}\n`);
+      }
       return ok("");
     }
     if (command === "systemctl") return this.systemctl(args, options);

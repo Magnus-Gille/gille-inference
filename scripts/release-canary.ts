@@ -560,7 +560,12 @@ async function main(): Promise<void> {
 
   const pre = await staticProblems(inputs, outRootArg);
   pre.problems.unshift(...timingProblems);
-  pre.problems.push(...pinnedInputsProblems(process.env["CANARY_APPROVED_CONFIG_SHA12"], process.env["CANARY_APPROVED_RUNNER"], inputs.configSha256, inputs.runnerRelease));
+  // INFER-655: the unit runs only the commit and config the dry run saw, from a clean worktree.
+  let worktreeClean = false;
+  try {
+    worktreeClean = (await run("git", ["status", "--porcelain", "--untracked-files=normal"], { env: childEnv(), timeout: 10_000 })).stdout.trim() === "";
+  } catch { /* stays false */ }
+  pre.problems.push(...pinnedInputsProblems(process.env["CANARY_APPROVED_CONFIG_SHA12"], process.env["CANARY_APPROVED_RUNNER"], inputs.configSha256, inputs.runnerRelease, worktreeClean));
   // The TTL is computed once, after the (slow) GGUF hash; too little time left is a preflight
   // problem with a receipt, never an uncaught throw.
   let ttlSeconds = 0;

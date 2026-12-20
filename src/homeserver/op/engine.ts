@@ -327,11 +327,7 @@ export class Engine {
         this.journal.event("agent-approval-mismatch", { approvalRef: fingerprint });
         throw new OpError("APPROVAL_MISMATCH", mismatch.map((m) => v(m)));
       }
-      // One yes, one started run: bind it to this run under the lock, before the start intent. A run
-      // that stops before its start does not consume it (abort clears nothing started).
       this.assertApprovalUnused(fingerprint, state.runId);
-      state.data["approvalRefSha256"] = fingerprint;
-      saveState(this.host, state);
       this.journal.event("agent-approved", { approvalRef: fingerprint, approvedFacts: Object.entries(facts).map(([k, x]) => `${k}=${x}`).join(",") });
       this.say(`5. Start godkänd av ägaren i chatten (referens sha256 ${v(fingerprint.slice(0, 12))}); värdena stämmer: ${Object.entries(facts).map(([k, x]) => `${k}=${v(x)}`).join(", ")}.`);
     } else {
@@ -343,11 +339,25 @@ export class Engine {
       const remaining = state.keyExpiresAt === null ? -1 : (Date.parse(state.keyExpiresAt) - this.host.now()) / 1000;
       if (remaining < this.proc.keyMinRemainingAtStartSeconds) throw new OpError("KEY_EXPIRING");
     }
+    // INFER-655: the checkout the dry run (and any approval) saw must still be the one that starts:
+    // clean and at the same commit. The unit's own preflight checks the pins again.
+    const again = await verifyCheckout(this.host, this.options.repo);
+    if (again.sha !== state.sha) throw new OpError("CHECKOUT_CHANGED", [`${v(state.sha.slice(0, 12))} → ${v(again.sha.slice(0, 12))}`]);
     this.proc.beforeStart(ctx);
-    state.startIntentAt = new Date(this.host.now()).toISOString();
-    recordIntent(this.host, state, "start");
     const spec = this.proc.unit(ctx, "start");
     const argv = startArgv(spec);
+    // One yes, one started run: the approval is bound in the same state write as the start intent,
+    // and a manual (typed) start clears any binding left by an earlier, unstarted agent attempt.
+    if (approval !== undefined) {
+      const fingerprint = approvalFingerprint(approval.ref);
+      this.assertApprovalUnused(fingerprint, state.runId);
+      state.data["approvalRefSha256"] = fingerprint;
+    } else {
+      delete state.data["approvalRefSha256"];
+    }
+    state.startIntentAt = new Date(this.host.now()).toISOString();
+    recordIntent(this.host, state, "start");
+    this.journal.event("start-intent", { unit: spec.name, launcher: argv.slice(0, 3).join(" ") });
     const res = await this.host.run(argv[0]!, argv.slice(1), { root: true, timeoutMs: 60_000 });
     if (res.code !== 0) throw new OpError("UNIT_START_FAILED");
     let unit = await showUnit(this.host, `${spec.name}.service`);

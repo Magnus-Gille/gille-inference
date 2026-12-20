@@ -279,6 +279,27 @@ describe("op canary", () => {
       expect(await engine(host, { agentApproval: { ref: "cmsg_retry", expect: approved } }).dispatch("run")).toBe(0);
     });
 
+    it("refuses to start when the checkout moved after the dry run", async () => {
+      const host = new CanaryM5();
+      host.answer = null;
+      host.dryRun = { configSha256: CONFIG_SHA };
+      host.headMovesAfter = 1;
+      expect(await engine(host, { agentApproval: { ref: "cmsg_moved", expect: approved } }).dispatch("run")).toBe(1);
+      expect(errorCode(host)).toBe("CHECKOUT_CHANGED");
+      expect(host.activeUnits()).toEqual([]);
+      expect(listRuns(host, "canary").every((r) => r.startIntentAt === null && r.data["approvalRefSha256"] === undefined)).toBe(true);
+    });
+
+    it("binds the approval with the start intent and journals the unit first", async () => {
+      const host = new CanaryM5();
+      host.answer = null;
+      host.dryRun = { configSha256: CONFIG_SHA };
+      expect(await engine(host, { agentApproval: { ref: "cmsg_bind", expect: approved }, noWait: true }).dispatch("run")).toBe(0);
+      const run = listRuns(host, "canary").find((r) => r.startIntentAt !== null)!;
+      expect(run.data["approvalRefSha256"]).toBe(approvalFingerprint("cmsg_bind"));
+      expect(journalText(host)).toMatch(/"event":"start-intent".*"unit":"[^"]+"/);
+    });
+
     it("pins the dry run's commit and config into the unit environment", async () => {
       const host = new CanaryM5();
       host.answer = null;

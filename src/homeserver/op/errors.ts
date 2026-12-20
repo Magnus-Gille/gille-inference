@@ -13,6 +13,7 @@ export interface ErrorEntry {
 export const COMMON_ERRORS = {
   LOCKED: { meaning: "En annan op-körning pågår på den här maskinen.", next: "Vänta tills den är klar, eller avsluta den i det andra fönstret." },
   NOT_ON_M5: { meaning: "Verktyget körs inte som den förväntade användaren på M5.", next: "Logga in på M5 som magnus och kör kommandot därifrån." },
+  CHECKOUT_CHANGED: { meaning: "Checkouten bytte commit mellan torrkörningen och starten; inget startades.", next: "Kör om från början (torrkörningen och godkännandet gäller en commit)." },
   CHECKOUT_DIRTY: { meaning: "Checkouten har ändringar som inte är incheckade.", next: "Kör kommandona nedan i ~/repos/gille-inference och försök igen." },
   CHECKOUT_NOT_MERGED: { meaning: "HEAD är inte en commit på origin/main.", next: "Kör kommandona nedan i ~/repos/gille-inference och försök igen." },
   CHECKOUT_FETCH_FAILED: { meaning: "Kunde inte hämta origin/main för att kontrollera HEAD.", next: "Kontrollera nätet på M5 och försök igen." },

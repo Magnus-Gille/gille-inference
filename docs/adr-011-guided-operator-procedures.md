@@ -66,11 +66,16 @@ The framework's contract:
    the facts found after the dry run with `--expect` exactly (same keys, same values) and refuses
    with `APPROVAL_MISMATCH`, starting nothing, on any difference. It journals `agent-approved` with
    a sha256 fingerprint of the reference and the facts. One reference starts at most one run: the
-   fingerprint is bound to the run before its start intent, and a second run with the same
+   fingerprint is bound to the run in the same state write as its start intent, and a second run with the same
    reference is refused with `APPROVAL_USED` (a run refused before its start does not consume it).
    The unit gets the approved commit and config digest (`CANARY_APPROVED_RUNNER`,
    `CANARY_APPROVED_CONFIG_SHA12`) and its preflight stops if the checkout or config it runs
-   differs. A procedure without `approvalFacts` is refused (`AGENT_START_NOT_ALLOWED`) before any
+   differs; it also refuses a dirty worktree, and `op` re-verifies the checkout (clean, same
+   commit) right before the start intent (`CHECKOUT_CHANGED`) and journals the unit name and
+   launcher before starting it. Known gap: the unit still runs from the shared checkout, so a
+   checkout swapped to an older runner in the seconds between that re-check and the unit's own
+   preflight would not check the pins; a run-specific immutable copy closes it (INFER-656).
+   A procedure without `approvalFacts` is refused (`AGENT_START_NOT_ALLOWED`) before any
    state, sudo or key. Every other check (checkout, preflight, key, dry run, lock, finish
    verification) is unchanged. The agent never types the confirmation word into a terminal.
    `--no-wait` returns after a verified start; the agent runs `finish` later.

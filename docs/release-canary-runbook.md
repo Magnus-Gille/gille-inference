@@ -17,8 +17,21 @@ npm run op -- canary run
 ```
 
 **Agent start (INFER-655, default since 2026-12-20).** The owner does not have to run it. This
-project's agent posts the facts in the thread (model, first 12 hex of the config's sha256,
-tool_choice none mode `gateway` or `raw`, runner commit), and after the owner's yes for that run it
+project's agent asks the owner in the thread for one run, and the ask is the evaluation envelope
+(AGENTS.md "Controlled-evaluation envelope"). It states:
+
+- the goal and the model; the arms (labels) and what the config measures;
+- the four `--expect` facts: model, first 12 hex of the config's sha256, tool_choice none mode
+  (`gateway` or `raw`), runner commit (12 hex);
+- the time window and longest runtime (config `windowSeconds`, unit `RuntimeMaxSec`), and that the
+  gateway is exclusive (other projects get "not available") for that long;
+- the prior-resident set read just before the ask (gateway `/admin/maintenance/window` or
+  host snapshot) and that the canary restores it;
+- the stopping conditions (preflight problems, OOM, protected-service change, start floor, window
+  end) and that `finish` verifies restoration, revokes the key and nothing is promoted;
+- the write lock from the project coordinator.
+
+Only a yes from the owner to that ask counts; its message id is `<message-id>`. Then the agent
 runs, from the owner's Mac Remote Control session:
 
 ```bash
@@ -30,8 +43,9 @@ ssh m5 'cd ~/repos/gille-inference && git checkout -q main && git pull -q --ff-o
 and `npm run op -- canary finish` once the unit has exited. Any fact that differs from what the
 dry run finds stops the run with `APPROVAL_MISMATCH` before anything starts; then the agent asks
 again with the new facts. Each yes starts one run: reusing the same message id is refused with
-`APPROVAL_USED`, and the unit itself stops in preflight if the checkout or config changed after the
-dry run. Sudo needs no password on the M5 (`sudo -n` first, ADR-011).
+`APPROVAL_USED`. `op` re-checks the checkout right before start (`CHECKOUT_CHANGED`) and journals
+the unit name first, and the unit itself stops in preflight if the checkout is dirty or its commit
+or config changed after the dry run. Do not touch the M5 checkout while a canary is being started. Sudo needs no password on the M5 (`sudo -n` first, ADR-011).
 
 **tool_choice "none" (INFER-608).** The runner reads the serving gateway's
 `GET /admin/maintenance/window` (the key check it already makes; gateway-local, no backend request).

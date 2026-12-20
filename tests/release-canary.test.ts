@@ -519,7 +519,10 @@ describe("pinnedInputsProblems (INFER-655)", () => {
   const cfg = "c".repeat(64);
   const runner = "a".repeat(40);
   it("passes when the unit runs the dry run's commit and config", () => {
-    expect(pinnedInputsProblems(cfg.slice(0, 12), runner, cfg, runner)).toEqual([]);
+    expect(pinnedInputsProblems(cfg.slice(0, 12), runner, cfg, runner, true)).toEqual([]);
+  });
+  it("refuses a dirty worktree", () => {
+    expect(pinnedInputsProblems(cfg.slice(0, 12), runner, cfg, runner, false)).toEqual([expect.stringMatching(/uncommitted/)]);
   });
   it.each([
     ["missing config pin", undefined, runner, cfg, runner, /CANARY_APPROVED_CONFIG_SHA12/],
@@ -530,7 +533,7 @@ describe("pinnedInputsProblems (INFER-655)", () => {
     ["changed checkout", cfg.slice(0, 12), runner, cfg, "b".repeat(40), /runner checkout changed/],
     ["unreadable checkout", cfg.slice(0, 12), runner, cfg, null, /runner checkout changed/],
   ])("refuses a %s", (_n, c12, r, sha, live, re) => {
-    const out = pinnedInputsProblems(c12 as string | undefined, r as string | undefined, sha as string, live as string | null);
+    const out = pinnedInputsProblems(c12 as string | undefined, r as string | undefined, sha as string, live as string | null, true);
     expect(out.length).toBe(1);
     expect(out[0]).toMatch(re as RegExp);
   });
