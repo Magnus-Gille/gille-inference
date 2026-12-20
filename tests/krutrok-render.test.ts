@@ -125,6 +125,9 @@ describe("krutrok render scripts and the uutils install on Ubuntu 26.04", () => 
   });
 });
 
+// The probe's PATH is $bin:/usr/bin:/bin, so setsid and timeout must be there (Linux util-linux/coreutils).
+const HAS_PROBE_TOOLS = process.platform === "linux" && ["setsid", "timeout", "tail", "tr"].every((t) => existsSync(`/usr/bin/${t}`) || existsSync(`/bin/${t}`));
+
 describe("sandbox.sh gpuprobe (INFER-633)", () => {
   // The 2026-12-20 window failed with rc 124. Likely cause (reproduced with Godot 4.7.2 and a zenity
   // stand-in, not confirmed on the M5): the probe project had no main scene, so Godot raised an alert,
@@ -143,7 +146,7 @@ describe("sandbox.sh gpuprobe (INFER-633)", () => {
     return spawnSync("bash", [join(DIR, "sandbox.sh"), "gpuprobe", join(T, "root"), bin], { encoding: "utf8", timeout: 60_000 });
   }
 
-  it("gives Godot a main scene, so it renders and quits instead of raising an alert", () => {
+  it.skipIf(!HAS_PROBE_TOOLS)("gives Godot a main scene, so it renders and quits instead of raising an alert", () => {
     const r = run('#!/bin/bash\nwhile [ "$1" != --path ]; do shift; done\np=$2\n' +
       'grep -q \'^run/main_scene="res://main.tscn"$\' "$p/project.godot" && grep -q "type=\\"Camera3D\\"" "$p/main.tscn" || { echo "Error: Can\'t run project: no main scene defined in the project."; exit 1; }\n' +
       'grep -q "get_image()" "$p/main.gd" && grep -q \'^environment/defaults/default_clear_color=Color(1, 0, 1, 1)$\' "$p/project.godot" || exit 2\n' +
@@ -162,14 +165,14 @@ describe("sandbox.sh gpuprobe (INFER-633)", () => {
     expect(pre).toContain('cmp -s "$HERE/sandbox.sh" "$LIB/sandbox.sh"');
   });
 
-  it("fails without a read-back frame, even on RADV with exit 0", () => {
+  it.skipIf(!HAS_PROBE_TOOLS)("fails without a read-back frame, even on RADV with exit 0", () => {
     const r = run('#!/bin/bash\necho "Vulkan 1.4 - Forward+ - Using Device #0: AMD - AMD Radeon 8060S Graphics (RADV GFX1151)"\necho "LOG godot: PROBE-FRAME-OK 1x1"\necho "PROBE-FRAME-BAD (0, 0, 0, 1)"\n');
     expect(r.stdout).toContain("TOOL godot rendered no frame that read back");
     expect(r.stdout).not.toMatch(/^GPU /m);
     expect(r.stdout).toContain("LOG godot: PROBE-FRAME-BAD (0, 0, 0, 1)");
   });
 
-  it("does not wait for a helper that outlives Godot and holds its output open, and stops it", () => {
+  it.skipIf(!HAS_PROBE_TOOLS)("does not wait for a helper that outlives Godot and holds its output open, and stops it", () => {
     // An alert helper (xmessage on the M5) is a separate process that can outlive Godot and keep its
     // stdout open; the probe must still report, well inside the unit's 120 s, and leave nothing behind.
     const pidFile = join(T, "helper.pid");
@@ -181,18 +184,21 @@ describe("sandbox.sh gpuprobe (INFER-633)", () => {
     expect(r.stdout.trim().split("\n").at(-1)).toBe("probe-done");
     const pid = Number(readFileSync(pidFile, "utf8"));
     // Killed with the probe's process group: gone, or a zombie where nothing reaps orphans.
-    const state = existsSync(`/proc/${pid}/stat`) ? readFileSync(`/proc/${pid}/stat`, "utf8").replace(/^.*\) /, "")[0] : "gone";
-    expect(["gone", "Z"]).toContain(state);
+    // SIGKILL is asynchronous, so poll briefly; a vanished /proc entry counts as gone.
+    const state = () => { try { return readFileSync(`/proc/${pid}/stat`, "utf8").replace(/^.*\) /, "")[0]; } catch { return "gone"; } };
+    const until = Date.now() + 5_000;
+    while (!["gone", "Z"].includes(state()) && Date.now() < until) spawnSync("sleep", ["0.05"]);
+    expect(["gone", "Z"]).toContain(state());
   });
 
-  it("finds the device line and the frame marker anywhere in Godot's output, not only in its tail", () => {
+  it.skipIf(!HAS_PROBE_TOOLS)("finds the device line and the frame marker anywhere in Godot's output, not only in its tail", () => {
     const r = run('#!/bin/bash\necho "Vulkan 1.4 - Forward+ - Using Device #0: AMD - AMD Radeon 8060S Graphics (RADV GFX1151)"\necho "PROBE-FRAME-OK 1152x648"\n' +
       'for i in $(seq 1 3000); do echo "WARNING: shutdown noise $i ................................"; done\n');
     expect(r.stdout).toContain("GPU Vulkan 1.4 - Forward+ - Using Device #0: AMD - AMD Radeon 8060S Graphics (RADV GFX1151)");
     expect(r.stdout).not.toMatch(/^(TOOL|LOG) /m);
   });
 
-  it("prints the end of Godot's and Xvfb's output, as printable text, when Godot fails", () => {
+  it.skipIf(!HAS_PROBE_TOOLS)("prints the end of Godot's and Xvfb's output, as printable text, when Godot fails", () => {
     const r = run('#!/bin/bash\nfor i in $(seq 1 40); do echo "line $i"; done\nprintf "bad\\033[31mcolour\\n"\nexit 3\n');
     expect(r.status).toBe(0);
     expect(r.stdout).toContain("TOOL godot exited with 3");
