@@ -160,14 +160,14 @@ answers stay on the box.
 
 ## Current config
 
-`deploy/canary/current.json` is INFER-647 (Meta's QAD INT4 Q4_K of Muse Glimmer 1.5 with its
-DFlash-2 drafter pinned as `draftGguf`, revision `916bf4e6`, runtime llama.cpp `87a9305`, start
-floor 40 GiB). Its arms are matched: required `int4` (control) and `dflash15`, optional `dflash8`,
-which differ only by `--spec-type draft-dflash --spec-draft-n-max N -ngld 999`. The INFER-637
-NemoChonk config (ran 2026-12-19) and the INFER-583 LFM3 config are kept as test fixtures in
-`tests/fixtures/canary-nemochonk.json` and `tests/fixtures/canary-lfm3.json`. The NemoChonk canary 2
-config (needle budget 2048, `mtp2` before `nomtp`, INFER-608 gateway mode) is
-`tests/fixtures/canary-nemochonk-rerun.json`.
+`deploy/canary/current.json` is INFER-637 NemoChonk Nano canary 2 (own MXFP4+MTP GGUF, runtime
+llama.cpp `87a9305`, start floor 72 GiB): required `bf16-mxfp4` (text, long 32K/64K/120K with a
+2048-token needle budget because the template always thinks, speed, tool-call gate), then optional
+`mtp2` and its matched control `nomtp`, which differ only by `--spec-type draft-mtp
+--spec-draft-n-max 2`. Run it only after the INFER-608 gateway is live, so the dry run shows the
+gateway tool_choice none mode. Earlier configs are kept as test fixtures: INFER-647 Glimmer 1.5
+(`tests/fixtures/canary-glimmer15.json`), NemoChonk canary 1 from 2026-12-19
+(`tests/fixtures/canary-nemochonk.json`) and INFER-583 LFM3 (`tests/fixtures/canary-lfm3.json`).
 
 ## Adding the next model
 
