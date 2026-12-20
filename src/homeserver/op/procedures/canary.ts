@@ -17,6 +17,8 @@
  */
 import { join } from "node:path";
 
+import { lockMismatches } from "../checkout.js";
+import { listRuns, opRoot } from "../state.js";
 import { GATE_B_LIMITS, gatewayOriginFromEnv, parseHostSample } from "../../gate-b-calibration.js";
 import { CANARY_LIMITS, CANARY_STOP_TIMEOUT_SECONDS, parseCanaryConfig, startFloorViolation, unitRuntimeMaxSeconds, type CanaryConfig } from "../../release-canary.js";
 import type { ErrorEntry } from "../errors.js";
@@ -29,12 +31,15 @@ import { listenerPids, PROTECTED_UNITS } from "./gate-b.js";
 
 export interface CanaryPaths {
   gatewayEnv: string;
+  /** The gateway's live tree; its `.deployed-commit` is an approval fact (INFER-655). */
+  liveTree: string;
   proc: string;
   config: string;
 }
 
 export const DEFAULT_CANARY_PATHS: CanaryPaths = {
   gatewayEnv: "/etc/gille-inference/gateway/gateway.env",
+  liveTree: "/home/magnus/home-server-eval",
   proc: "/proc",
   config: "deploy/canary/current.json",
 };
@@ -59,6 +64,7 @@ export const CANARY_ERRORS: Record<string, ErrorEntry> = {
   SNAPSHOT_FAILED: { meaning: "Gatewayens adress kunde inte läsas ut med sudo.", next: "Kontrollera att gateway.env finns och kör `run` igen." },
   SNAPSHOT_MODE: { meaning: "~/canary eller snapshotfilen har fel rättigheter efter skrivning.", next: "Kör `run` igen; upprepas felet, lämna kvittot till en agent." },
   LISTENER_MISMATCH: { meaning: "Lyssnaren på gatewayens adress (eller llama-swaps 8091) tillhör inte rätt tjänst.", next: "Stanna. Lämna kvittot till en agent; nyckeln får bara gå till gatewayens egen lyssnare." },
+  STAGE_FAILED: { meaning: "Den låsta kopian av den godkända commiten kunde inte skapas eller kontrolleras; inget startades.", next: "Kör `abort` och sedan `run` igen; upprepas felet, lämna det till en agent." },
   RECEIPT_MISSING: { meaning: "Runnerns receipt.json saknas eller går inte att läsa.", next: "Kör `status` och läs journalen; kör sedan `abort` och lämna kvittot till en agent." },
 };
 
@@ -108,6 +114,74 @@ function snapshotDir(ctx: { host: { home: string } }): string {
   return join(ctx.host.home, "canary");
 }
 
+/**
+ * INFER-656: the run's own read-only copy of the verified commit (git archive) plus the verified
+ * node_modules. Both the dry run and the live unit run from it, so a later change to the shared
+ * checkout cannot change the runner or the helper scripts its arms load.
+ */
+export function stageDir(ctx: { host: ProcedureContext["host"]; state: { runId: string } }): string {
+  return join(opRoot(ctx.host), "stage", ctx.state.runId);
+}
+
+export const STAGE_RELEASE_FILE = ".op-release";
+
+async function removeStage(ctx: ProcedureContext): Promise<void> {
+  const dir = stageDir(ctx);
+  ctx.host.remove(`${dir}.tar`);
+  if (ctx.host.mode(dir) === null) return;
+  await ctx.host.run("chmod", ["-R", "u+w", dir], { timeoutMs: 120_000 });
+  ctx.host.remove(dir);
+}
+
+/**
+ * Cleanup that never blocks what must follow (key revocation, the finish report): a failure is a
+ * warning line, and the next finish/abort/run tries again.
+ */
+async function removeStageSafely(ctx: ProcedureContext): Promise<string[]> {
+  try {
+    await removeStage(ctx);
+    return [];
+  } catch {
+    return [`Varning: den låsta kopian ${v(stageDir(ctx))} kunde inte tas bort och ligger kvar; nästa canary run tar bort kopior från avslutade körningar.`];
+  }
+}
+
+/** Copies (and tarballs) left by canary runs that are no longer open: removed on the next run. */
+async function sweepClosedStages(ctx: ProcedureContext): Promise<void> {
+  const root = join(opRoot(ctx.host), "stage");
+  // Allow-list: only runs whose readable state says finished or aborted; unknown stages stay.
+  const closed = new Set(listRuns(ctx.host, "canary").filter((r) => r.phase === "finished" || r.phase === "aborted").map((r) => r.runId));
+  for (const name of ctx.host.list(root)) {
+    const runId = name.replace(/\.tar$/, "");
+    if (runId === ctx.state.runId || !closed.has(runId)) continue;
+    try {
+      await removeStage({ ...ctx, state: { ...ctx.state, runId } });
+    } catch { /* tried again by the next run; never blocks this one */ }
+  }
+}
+
+async function stageRelease(ctx: ProcedureContext): Promise<string> {
+  const dir = stageDir(ctx);
+  await sweepClosedStages(ctx);
+  await removeStage(ctx);
+  ctx.host.ensurePrivateDir(join(opRoot(ctx.host), "stage"));
+  ctx.host.ensurePrivateDir(dir);
+  const tar = `${dir}.tar`;
+  const step = async (label: string, command: string, args: string[]): Promise<void> => {
+    const res = await ctx.host.run(command, args, { timeoutMs: 10 * 60_000 });
+    if (res.code !== 0) throw new OpError("STAGE_FAILED", [label]);
+  };
+  await step("git archive", "git", ["-C", ctx.repo, "archive", "--format=tar", "-o", tar, ctx.state.sha]);
+  await step("tar", "tar", ["-xf", tar, "-C", dir]);
+  ctx.host.remove(tar);
+  await step("node_modules", "cp", ["-a", join(ctx.repo, "node_modules"), join(dir, "node_modules")]);
+  ctx.host.writePrivate(join(dir, STAGE_RELEASE_FILE), `${ctx.state.sha}\n`);
+  const mismatch = lockMismatches(ctx.host, dir, 3);
+  if (mismatch.length > 0) throw new OpError("STAGE_FAILED", mismatch.map((m) => v(m)));
+  await step("chmod", "chmod", ["-R", "a-w", dir]);
+  return dir;
+}
+
 function outRoot(ctx: ProcedureContext): string {
   return join(ctx.host.home, "eval-runs", "canary", ctx.state.runId);
 }
@@ -140,12 +214,23 @@ export function createCanaryProcedure(paths: CanaryPaths = DEFAULT_CANARY_PATHS)
     // The tool_choice none mode the owner saw in the dry run; the runner stops if it changed (INFER-608).
     const toolChoiceNone = ctx.state.data["toolChoiceNone"];
     if (toolChoiceNone === "gateway" || toolChoiceNone === "raw") environment["CANARY_TOOL_CHOICE_NONE"] = toolChoiceNone;
+    // INFER-655: the unit must run exactly the commit and config the dry run (and an approval) saw.
+    const configSha12 = ctx.state.data["configSha12"];
+    if (typeof configSha12 === "string" && /^[0-9a-f]{12}$/.test(configSha12)) environment["CANARY_APPROVED_CONFIG_SHA12"] = configSha12;
+    environment["CANARY_APPROVED_RUNNER"] = ctx.state.sha;
+    // An agent start fixes the resident set the owner approved; the runner stops on a model outside it.
+    const residents = ctx.state.data["approvedResidents"];
+    if (typeof residents === "string" && mode === "start") {
+      environment["CANARY_APPROVED_RESIDENTS"] = residents;
+      const gatewayCommit = ctx.state.data["approvedGateway"];
+      if (typeof gatewayCommit === "string" && /^[0-9a-f]{40}$/.test(gatewayCommit)) environment["CANARY_APPROVED_GATEWAY"] = gatewayCommit;
+    }
     const base = [ctx.node, "--import", "tsx", "scripts/release-canary.ts", "--config", paths.config];
     const windowEnd = typeof ctx.state.data["windowEnd"] === "string" ? ctx.state.data["windowEnd"] : "";
     return {
       name: ctx.state.runId,
       uid: ctx.host.user,
-      workingDirectory: ctx.repo,
+      workingDirectory: stageDir(ctx),
       environment,
       properties: [
         `RuntimeMaxSec=${unitRuntimeMaxSeconds(windowSeconds())}`,
@@ -185,10 +270,10 @@ export function createCanaryProcedure(paths: CanaryPaths = DEFAULT_CANARY_PATHS)
         floor = c.minStartUsableGiB;
       } catch { /* shown by run */ }
       return [
-        { title: "Kontrollera checkouten (ren, mergad på origin/main, node_modules = lockfil). Ändrar inget.", why: "Enheten kör koden härifrån; fel kod ska stoppas innan något händer." },
+        { title: "Kontrollera checkouten (ren, mergad på origin/main, node_modules = lockfil). Ändrar inget.", why: "Den låsta kopian som enheten kör görs härifrån; fel kod ska stoppas innan något händer." },
         { title: `Läsande kontroller utan sudo: config (${what}), skyddade tjänster, minne ≥ ${floor} GiB (configens startgolv), oom_kill, inga andra canary- eller gate-b-enheter.`, why: "Canaryn får bara starta på en frisk box." },
         {
-          title: "Gatewayens adress och GPU-adress till ~/canary (0700/0600) och lyssnarkontroll.",
+          title: "Gatewayens adress och GPU-adress till ~/canary (0700/0600) och lyssnarkontroll. Låst kopia av den verifierade commiten (git archive + node_modules, skrivskyddad) i ~/m5-op/stage/<körning>.",
           why: "Runnern får bara tre gateway-inställningar, aldrig hemligheter; nyckeln får bara gå till gatewayens egen lyssnare.",
           root: [`grep -E '${CANARY_INPUTS_PATTERN}' ${paths.gatewayEnv}`, "ss -ltnpH", "cat /proc/<lyssnar-pid>/cgroup"],
         },
@@ -257,7 +342,11 @@ export function createCanaryProcedure(paths: CanaryPaths = DEFAULT_CANARY_PATHS)
 
     async prepare(ctx) {
       origin = await snapshotGatewayInputs(ctx, paths, snapshotDir(ctx));
-      return [`Gatewayens lyssnare: ${v(origin)} (home-gateway), llama-swap: 127.0.0.1:8091`];
+      const staged = await stageRelease(ctx);
+      return [
+        `Gatewayens lyssnare: ${v(origin)} (home-gateway), llama-swap: 127.0.0.1:8091`,
+        `Låst kopia av ${v(ctx.state.sha.slice(0, 12))} (git archive + node_modules, skrivskyddad): ${v(staged)}; torrkörning och enhet körs därifrån.`,
+      ];
     },
 
     beforeStart(ctx) {
@@ -265,6 +354,25 @@ export function createCanaryProcedure(paths: CanaryPaths = DEFAULT_CANARY_PATHS)
     },
 
     unit: unitFor,
+
+    // INFER-655: the owner's chat yes covers this model, this exact config and this grading mode.
+    approvalFacts(ctx) {
+      const s = (k: string): string => (typeof ctx.state.data[k] === "string" ? ctx.state.data[k] as string : "");
+      // The live gateway commit, read fresh here (right before start): a redeploy since the ask
+      // changes it and the start is refused; a missing file gives "" and is refused too.
+      const deployed = (ctx.host.readText(join(paths.liveTree, ".deployed-commit")) ?? "").trim();
+      const gateway = /^[0-9a-f]{40}$/.test(deployed) ? deployed.slice(0, 12) : "";
+      // The full commit goes to the unit, which checks it again once the window is open.
+      if (gateway !== "") ctx.state.data["approvedGateway"] = deployed;
+      else delete ctx.state.data["approvedGateway"];
+      return { model: s("model"), config: s("configSha12"), toolChoiceNone: s("toolChoiceNone"), gateway };
+    },
+
+    // Before beforeStart (preflight, staging, key) this is the earliest possible end if started now.
+    occupiedUntil(ctx, estimate) {
+      if (estimate) return config === null ? null : new Date(ctx.host.now() + windowSeconds() * 1000).toISOString();
+      return typeof ctx.state.data["windowEnd"] === "string" ? ctx.state.data["windowEnd"] : null;
+    },
 
     readDryRun(ctx, result: CommandResult): DryRunReport {
       const problems: string[] = [];
@@ -285,6 +393,8 @@ export function createCanaryProcedure(paths: CanaryPaths = DEFAULT_CANARY_PATHS)
       if (r["backendRequests"] !== 0) problems.push("backendRequests är inte 0");
       if (r["gatewayRequests"] !== 1) problems.push("fel antal gateway-anrop i torrkörningen");
       ctx.state.data["toolChoiceNone"] = r["gatewayToolChoiceNone"] === true ? "gateway" : "raw";
+      ctx.state.data["configSha12"] = typeof r["configSha256"] === "string" ? r["configSha256"].slice(0, 12) : "";
+      ctx.state.data["model"] = typeof r["model"] === "string" ? r["model"] : "";
       if (r["ready"] !== true) problems.push("runnern säger inte ready");
       for (const p of Array.isArray(r["problems"]) ? r["problems"] : []) problems.push(`runnern: ${v(p)}`);
       if (origin === null || r["gatewayOrigin"] !== origin) problems.push(`gatewayOrigin ${v(r["gatewayOrigin"])} matchar inte lyssnaren`);
@@ -353,6 +463,7 @@ export function createCanaryProcedure(paths: CanaryPaths = DEFAULT_CANARY_PATHS)
       out.push(`Runnern återkallade sin nyckel själv: ${v(receipt.keySelfRevoked === true)}`);
       out.push(`Resultat: ${v(receipt.verdict)}`);
       const summary = ctx.host.readText(join(latest, "summary.md")) ?? "";
+      if (!unit.exists || unit.activeState === "inactive" || unit.activeState === "failed") out.push(...await removeStageSafely(ctx));
       return {
         ok: checks.every(([ok]) => ok),
         lines: out,
@@ -361,11 +472,12 @@ export function createCanaryProcedure(paths: CanaryPaths = DEFAULT_CANARY_PATHS)
     },
 
     async afterAbort(ctx) {
+      const cleanup = await removeStageSafely(ctx);
       const root = outRoot(ctx);
       const runs = ctx.host.list(root);
       const windowEnd = typeof ctx.state.data["windowEnd"] === "string" ? ctx.state.data["windowEnd"] : null;
       if (runs.length === 0) {
-        return [ctx.state.startIntentAt === null ? "Inget startades; inget fönster öppnades." : "Runnern skrev inget kvitto; den hann troligen inte öppna fönstret."];
+        return [...cleanup, ctx.state.startIntentAt === null ? "Inget startades; inget fönster öppnades." : "Runnern skrev inget kvitto; den hann troligen inte öppna fönstret."];
       }
       const text = ctx.host.readText(join(root, runs[runs.length - 1]!, "receipt.json"));
       let receipt: { windowClosed?: unknown; windowOpened?: unknown; serversStopped?: unknown } = {};
@@ -374,7 +486,7 @@ export function createCanaryProcedure(paths: CanaryPaths = DEFAULT_CANARY_PATHS)
       } catch {
         receipt = {};
       }
-      const out: string[] = [];
+      const out: string[] = [...cleanup];
       // Only the gateway's own answer at the end of the run counts; "never opened" is not proof.
       if (receipt.windowClosed === true) out.push("Gatewayen bekräftade att inget fönster är aktivt.");
       else out.push(`Fönstret är inte bevisat släppt. Servern släpper det själv vid sin TTL, senast ${v(windowEnd === null ? "90 min efter start" : swedishTime(Date.parse(windowEnd) - 120_000))}.`);

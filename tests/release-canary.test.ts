@@ -26,6 +26,9 @@ import {
   toolcallRunArgv,
   gatewayStripsToolChoiceNone,
   toolChoiceNoneModeProblem,
+  pinnedInputsProblems,
+  residentDriftProblem,
+  gatewayRevisionProblem,
   startToolChoiceNoneCheck,
   toolcallVerdict,
   type ArmResult,
@@ -512,4 +515,60 @@ describe("canary arm against a stand-in server", () => {
     expect(result.serverReady).toBe(false);
     expect(existsSync(join(dir, "f16-nothink", "server.log"))).toBe(false);
   });
+});
+
+describe("pinnedInputsProblems (INFER-655)", () => {
+  const cfg = "c".repeat(64);
+  const runner = "a".repeat(40);
+  it("passes when the unit runs the dry run's commit and config", () => {
+    expect(pinnedInputsProblems(cfg.slice(0, 12), runner, cfg, runner, true)).toEqual([]);
+  });
+  it("refuses a dirty worktree", () => {
+    expect(pinnedInputsProblems(cfg.slice(0, 12), runner, cfg, runner, false)).toEqual([expect.stringMatching(/uncommitted/)]);
+  });
+  it.each([
+    ["missing config pin", undefined, runner, cfg, runner, /CANARY_APPROVED_CONFIG_SHA12/],
+    ["invalid config pin", "XYZ", runner, cfg, runner, /CANARY_APPROVED_CONFIG_SHA12/],
+    ["changed config", "d".repeat(12), runner, cfg, runner, /config changed/],
+    ["missing runner pin", cfg.slice(0, 12), undefined, cfg, runner, /CANARY_APPROVED_RUNNER/],
+    ["short runner pin", cfg.slice(0, 12), runner.slice(0, 12), cfg, runner, /CANARY_APPROVED_RUNNER/],
+    ["changed checkout", cfg.slice(0, 12), runner, cfg, "b".repeat(40), /runner checkout changed/],
+    ["unreadable checkout", cfg.slice(0, 12), runner, cfg, null, /runner checkout changed/],
+  ])("refuses a %s", (_n, c12, r, sha, live, re) => {
+    const out = pinnedInputsProblems(c12 as string | undefined, r as string | undefined, sha as string, live as string | null, true);
+    expect(out.length).toBe(1);
+    expect(out[0]).toMatch(re as RegExp);
+  });
+});
+
+describe("residentDriftProblem (INFER-655)", () => {
+  const running = (...m: string[]) => m.map((model) => ({ model }));
+  it("a typed start fixes no set", () => {
+    expect(residentDriftProblem(undefined, running("x"))).toBeNull();
+  });
+  it("allows the approved set or fewer", () => {
+    expect(residentDriftProblem("a,b", running("a", "b"))).toBeNull();
+    expect(residentDriftProblem("a,b", running("b"))).toBeNull();
+    expect(residentDriftProblem("-", running())).toBeNull();
+  });
+  it("stops on a model outside the approved set", () => {
+    expect(residentDriftProblem("a", running("a", "c"))).toMatch(/c not in the approved set/);
+    expect(residentDriftProblem("-", running("a"))).toMatch(/a not in the approved set/);
+  });
+  it("refuses an invalid set", () => {
+    expect(residentDriftProblem("a b", running())).toMatch(/invalid/);
+    expect(residentDriftProblem("", running())).toMatch(/invalid/);
+  });
+});
+
+describe("gatewayRevisionProblem (INFER-655)", () => {
+  const a = "a".repeat(40);
+  it("a typed start fixes no commit", () => expect(gatewayRevisionProblem(undefined, null)).toBeNull());
+  it("passes on the approved commit", () => expect(gatewayRevisionProblem(a, `${a}\n`)).toBeNull());
+  it("stops on another commit", () => expect(gatewayRevisionProblem(a, "b".repeat(40))).toMatch(/redeployed/));
+  it("stops when the marker is missing (deploy in progress)", () => {
+    expect(gatewayRevisionProblem(a, null)).toMatch(/missing/);
+    expect(gatewayRevisionProblem(a, "")).toMatch(/missing/);
+  });
+  it("refuses an invalid approval", () => expect(gatewayRevisionProblem("abc", `${a}\n`)).toMatch(/invalid/));
 });

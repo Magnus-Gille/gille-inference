@@ -304,6 +304,49 @@ export function startToolChoiceNoneCheck(statusProblems: string[], status: unkno
   return { problems: problem === null ? [] : [problem], mode };
 }
 
+/**
+ * INFER-655: the live runner must run the commit and config the dry run saw (and an owner's chat
+ * approval named). Missing pins are a problem, never a pass.
+ */
+export function pinnedInputsProblems(approvedConfig12: string | undefined, approvedRunner: string | undefined, configSha256: string, runnerRelease: string | null, worktreeClean: boolean): string[] {
+  const out: string[] = [];
+  if (!worktreeClean) out.push("the runner checkout has uncommitted changes (or git status failed)");
+  if (approvedConfig12 === undefined || !/^[0-9a-f]{12}$/.test(approvedConfig12)) out.push("the approved config digest (CANARY_APPROVED_CONFIG_SHA12) is missing or invalid");
+  else if (!configSha256.startsWith(approvedConfig12)) out.push("the config changed since the dry run");
+  if (approvedRunner === undefined || !/^[0-9a-f]{40}$/.test(approvedRunner)) out.push("the approved runner commit (CANARY_APPROVED_RUNNER) is missing or invalid");
+  else if (runnerRelease !== approvedRunner) out.push("the runner checkout changed since the dry run");
+  return out;
+}
+
+/**
+ * INFER-655: an agent start fixes the llama-swap models the owner saw loaded ("-" = none). After the
+ * drain, a resident outside that set stops the run before any canary server starts; fewer is fine
+ * (a model may have unloaded by its TTL). Undefined = a typed start at the terminal (no set fixed).
+ */
+export function residentDriftProblem(approved: string | undefined, running: ReadonlyArray<{ model: string }>): string | null {
+  if (approved === undefined) return null;
+  if (!/^(-|[A-Za-z0-9_.:-]{1,80}(,[A-Za-z0-9_.:-]{1,80}){0,15})$/.test(approved)) return "the approved resident set (CANARY_APPROVED_RESIDENTS) is invalid";
+  const allowed = new Set(approved === "-" ? [] : approved.split(","));
+  const extra = [...new Set(running.map((r) => r.model))].filter((m) => !allowed.has(m)).sort();
+  return extra.length === 0 ? null : `resident models changed since the owner's approval: ${extra.join(", ")} not in the approved set`;
+}
+
+/** Where the gateway deploy records its live commit (removed first and rewritten last by a deploy). */
+export const GATEWAY_DEPLOYED_COMMIT_PATH = "/home/magnus/home-server-eval/.deployed-commit";
+
+/**
+ * INFER-655: an agent start fixes the live gateway commit the owner approved. Read right after the
+ * window opens: a different or missing marker (a deploy in progress removes it first) stops the run
+ * before any canary server starts. Undefined approval = a typed start (no commit fixed).
+ */
+export function gatewayRevisionProblem(approved: string | undefined, deployedText: string | null): string | null {
+  if (approved === undefined) return null;
+  if (!/^[0-9a-f]{40}$/.test(approved)) return "the approved gateway commit (CANARY_APPROVED_GATEWAY) is invalid";
+  const live = (deployedText ?? "").trim();
+  if (!/^[0-9a-f]{40}$/.test(live)) return "the gateway's .deployed-commit is missing or unreadable (a deploy may be in progress)";
+  return live === approved ? null : `the gateway was redeployed since the owner's approval (${approved.slice(0, 12)} → ${live.slice(0, 12)})`;
+}
+
 /** The mode the owner confirmed from the dry run must equal the live one at start (INFER-608). */
 export function toolChoiceNoneModeProblem(confirmed: string | undefined, live: boolean): string | null {
   if (confirmed !== "gateway" && confirmed !== "raw") return "the confirmed tool_choice none mode (CANARY_TOOL_CHOICE_NONE) is missing or invalid";

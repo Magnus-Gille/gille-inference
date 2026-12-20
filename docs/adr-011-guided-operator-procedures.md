@@ -40,8 +40,10 @@ The framework's contract:
 1. **Verify, do not mutate, the checkout.** HEAD clean, an ancestor of `origin/main`, and
    `node_modules` at the lockfile's versions. Otherwise it refuses and prints the two commands. The
    SHA is stored in the run, and a run never resumes on another SHA.
-2. **Read-only checks first, sudo after them.** One interactive `sudo -v`, then `sudo -n` per
-   command and `sudo -k` at the end. As root only system binaries run (`systemctl`, `systemd-run`,
+2. **Read-only checks first, sudo after them.** `sudo -n true` first; only if that fails one
+   interactive `sudo -v` (INFER-655: on a host whose owner account is NOPASSWD, `sudo -v` still
+   prompts because of the default `(ALL) ALL` rule). Then `sudo -n` per command and `sudo -k` at
+   the end. As root only system binaries run (`systemctl`, `systemd-run`,
    `nsenter`, `install`, `grep`, `sha256sum`, `ss`, `cat`, `rm` and `/bin/sh` with the pinned root
    script); node/tsx never run as root. `plan` prints every root command with its reason. Because
    the owner already has full sudo, the pinned argv is transparency, not a security boundary.
@@ -55,6 +57,45 @@ The framework's contract:
    are kept for `finish`/`abort`, and expiry is the backstop. A revoked alias is never reused.
 4. **Dry run in the unit's exact identity and environment**, with the same credential, before the
    one typed confirmation. The procedure parses the dry run and checks each field.
+   **Agent start (INFER-655, owner decision 2026-12-20).** A procedure that defines
+   `approvalFacts` (today only `canary`) may instead be started by this project's agent, from the
+   owner's Mac Remote Control session over `ssh m5` as the owner, with
+   `run --approved-by-chat <ref> --expect runner=<sha12> --expect <fact>=<value> … [--no-wait]`.
+   The owner approves one run in chat after seeing the facts (for `canary`: model, config hash,
+   tool_choice none grading mode, runner commit, live gateway commit re-read at start); `<ref>`
+   names that message. The engine compares
+   the facts found after the dry run with `--expect` exactly (same keys, same values) and refuses
+   with `APPROVAL_MISMATCH`, starting nothing, on any difference. It journals `agent-approved` with
+   a sha256 fingerprint of the reference and the facts. One reference starts at most one run: the
+   fingerprint is bound to the run in the same state write as its start intent, and a second run with the same
+   reference is refused with `APPROVAL_USED` (a run refused before its start does not consume it).
+   The unit gets the approved commit and config digest (`CANARY_APPROVED_RUNNER`,
+   `CANARY_APPROVED_CONFIG_SHA12`) and its preflight stops if the checkout or config it runs
+   differs; it also refuses a dirty worktree, and `op` re-verifies the checkout (clean, same
+   commit) right before the start intent (`CHECKOUT_CHANGED`) and journals the unit name and
+   full launch spec of the dry run and of the start (`launch[-dryrun]-<sha12>.json` in the run
+   directory, sha256 in the journal) before starting
+   it. The approval also carries an absolute end, `--not-after <UTC>`: a run whose occupation
+   (`occupiedUntil`, for the canary the exclusive window end) would end after it is refused
+   (`APPROVAL_EXPIRED`) as an estimate before sudo and again before the key, and exactly at start.
+   It carries the approved resident set (`--residents`), which the canary unit checks after the
+   drain: a model outside it stops the run before any server starts (fewer is allowed). The
+   unit also re-reads the live gateway commit after the window opens and stops on a different or
+   missing `.deployed-commit` (`CANARY_APPROVED_GATEWAY`).
+   Cleanup of the staged copy never blocks key revocation; a failure is a warning and is retried.
+   **Immutable release (INFER-656).** The canary's `prepare` stages the verified commit with
+   `git archive` plus the lock-verified `node_modules` into `~/m5-op/stage/<run-id>/`, writes
+   `.op-release`, and makes it read-only; the dry run and the live unit both run from there
+   (`WorkingDirectory`), so the runner and every helper script its arms load are the approved
+   commit whatever happens to the shared checkout. The runner refuses a staged tree that is
+   writable or whose release differs. `finish`/`abort` remove the copy.
+   A procedure without `approvalFacts` is refused (`AGENT_START_NOT_ALLOWED`) before any
+   state, sudo or key. Every other check (checkout, preflight, key, dry run, lock, finish
+   verification) is unchanged. The agent never types the confirmation word into a terminal.
+   `--no-wait` returns after a verified start; the agent runs `finish` later.
+   **Limit:** the tool cannot verify that `<ref>` is really the owner's yes; it trusts the caller.
+   The agent passes only the id of a message the owner wrote himself (or one the chat server copied
+   from him verbatim) that approves this run after the facts were shown, never an agent's message.
 5. **Resumption from reality.** Run state lives in `~/m5-op/runs/<run-id>/` (0700/0600), but each
    command re-derives the situation from systemd, the key inventory and the key file. An intent is
    written before every action. A key is reused only when its alias is active, its file exists and
@@ -93,7 +134,8 @@ anything is printed.
 
 - **A better runbook or a shell script:** still blind, without state or checks between steps.
 - **An agent running on the M5:** ADR-010 forbids agent sessions with sudo or outside supervised
-  units.
+  units. (The INFER-655 agent start runs on the owner's Mac and invokes the tool over ssh as the
+  owner, like the existing deploy path; no agent session runs on the box.)
 - **Ansible/just/make:** no typed checks, a new package on the box, and no reuse of the TS modules.
 - **A long-lived admin key in a file in `$HOME`:** admin must be explicit and exceptional, and the
   file outlives the run.

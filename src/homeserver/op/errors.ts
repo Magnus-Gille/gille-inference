@@ -13,6 +13,7 @@ export interface ErrorEntry {
 export const COMMON_ERRORS = {
   LOCKED: { meaning: "En annan op-körning pågår på den här maskinen.", next: "Vänta tills den är klar, eller avsluta den i det andra fönstret." },
   NOT_ON_M5: { meaning: "Verktyget körs inte som den förväntade användaren på M5.", next: "Logga in på M5 som magnus och kör kommandot därifrån." },
+  CHECKOUT_CHANGED: { meaning: "Checkouten bytte commit mellan torrkörningen och starten; inget startades.", next: "Kör om från början (torrkörningen och godkännandet gäller en commit)." },
   CHECKOUT_DIRTY: { meaning: "Checkouten har ändringar som inte är incheckade.", next: "Kör kommandona nedan i ~/repos/gille-inference och försök igen." },
   CHECKOUT_NOT_MERGED: { meaning: "HEAD är inte en commit på origin/main.", next: "Kör kommandona nedan i ~/repos/gille-inference och försök igen." },
   CHECKOUT_FETCH_FAILED: { meaning: "Kunde inte hämta origin/main för att kontrollera HEAD.", next: "Kontrollera nätet på M5 och försök igen." },
@@ -33,6 +34,10 @@ export const COMMON_ERRORS = {
   WINDOW_ACTIVE: { meaning: "Ett underhållsfönster är redan aktivt på gatewayen.", next: "Vänta tills det är släppt (`status`), eller kör `abort` om det är vår egen körning." },
   DRY_RUN_FAILED: { meaning: "Torrkörningen i enhetens miljö misslyckades eller visade problem.", next: "Läs punkterna ovan, åtgärda och kör `run` igen. Inget startades." },
   CONFIRM_REQUIRED: { meaning: "Starten kräver att du skriver bekräftelseordet i en terminal.", next: "Kör `run` igen i en interaktiv terminal och skriv ordet när det efterfrågas." },
+  AGENT_START_NOT_ALLOWED: { meaning: "Den här uppgiften kan bara startas med det skrivna bekräftelseordet.", next: "Kör `run` utan --approved-by-chat i en interaktiv terminal." },
+  APPROVAL_EXPIRED: { meaning: "Ägarens ja gäller inte längre, eller körningen skulle hålla M5:an efter den godkända sluttiden; inget startades.", next: "Be ägaren om ett nytt ja med en ny sluttid." },
+  APPROVAL_USED: { meaning: "Det här godkännandet i chatten har redan startat en körning; ett ja gäller en körning.", next: "Be ägaren om ett nytt ja för en ny körning." },
+  APPROVAL_MISMATCH: { meaning: "Det som skulle startas är inte exakt det som godkändes i chatten; inget startades.", next: "Visa ägaren de nya värdena och be om ett nytt ja, eller kör `abort` för att städa." },
   NOT_CONFIRMED: { meaning: "Du skrev inte bekräftelseordet; inget startades.", next: "Kör `run` igen när du vill starta, eller `abort` för att städa." },
   UNIT_EXISTS: { meaning: "Körningens enhet finns redan eller har startats; den startas aldrig två gånger.", next: "Använd `status`, `stop`, `finish` eller `abort`." },
   UNIT_START_FAILED: { meaning: "Enheten startade inte.", next: "Kör `status` och sedan `abort`. Lämna kvittot till en agent." },

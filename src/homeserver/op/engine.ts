@@ -12,6 +12,7 @@
  * Resumption derives the situation from systemd, the key inventory and the key file; preflight,
  * dry run and confirmation always run again. A unit that was ever started is never started again.
  */
+import { createHash } from "node:crypto";
 import { join } from "node:path";
 
 import { verifyCheckout } from "./checkout.js";
@@ -42,6 +43,30 @@ export interface EngineOptions {
   pollMs?: number;
   /** Progress line interval while waiting in `finish` (ms). */
   progressMs?: number;
+  /**
+   * INFER-655: start without the typed word, on the owner's yes in chat for exactly this run. `ref`
+   * names that approval (e.g. the chat message id); `expect` holds the approved facts, all of which
+   * must match what the dry run found. Recorded in the journal.
+   */
+  agentApproval?: { ref: string; expect: Record<string, string>; notAfter: string; residents: string };
+  /** `run` returns after a verified start instead of waiting to finish (run `finish` later). */
+  noWait?: boolean;
+}
+
+/** The journal and run state keep only this fingerprint of the chat approval reference. */
+export function approvalFingerprint(ref: string): string {
+  return createHash("sha256").update(ref).digest("hex");
+}
+
+/** Facts must match exactly: same keys, same values. Returns the mismatch lines (empty = match). */
+export function approvalMismatch(facts: Record<string, string>, expect: Record<string, string>): string[] {
+  const out: string[] = [];
+  for (const [k, value] of Object.entries(facts)) {
+    if (!(k in expect)) out.push(`${k}: godkänt värde saknas (nu ${value})`);
+    else if (expect[k] !== value) out.push(`${k}: godkänt ${expect[k]}, nu ${value}`);
+  }
+  for (const k of Object.keys(expect)) if (!(k in facts)) out.push(`${k}: okänt i den här körningen`);
+  return out;
 }
 
 export const ACTIONS = ["plan", "run", "status", "stop", "finish", "abort"] as const;
@@ -99,7 +124,10 @@ export class Engine {
         case "run":
           await this.locked(() => this.run());
           // The wait runs without the lock, so stop and abort stay available from another terminal.
-          if (this.proc.finishAfterStart === true && this.startedNow) {
+          if (this.proc.finishAfterStart === true && this.startedNow && this.options.noWait === true) {
+            this.say("");
+            this.say(`Startad utan att vänta. Avsluta när enheten är klar:  npm run op -- ${this.proc.name} finish`);
+          } else if (this.proc.finishAfterStart === true && this.startedNow) {
             this.say("");
             this.say("Verktyget väntar nu tills körningen är klar och avslutar sedan själv (samma som finish).");
             this.say(`Du kan stänga terminalen; körningen fortsätter. Kör då senare:  npm run op -- ${this.proc.name} finish`);
@@ -171,7 +199,20 @@ export class Engine {
   // ── run ─────────────────────────────────────────────────────────────────────────────────
 
   async run(): Promise<void> {
+    const approval = this.options.agentApproval;
+    // INFER-655: refuse an agent start this procedure cannot honour before any state, sudo or key.
+    if (approval !== undefined && this.proc.approvalFacts === undefined) throw new OpError("AGENT_START_NOT_ALLOWED");
     const { sha } = await verifyCheckout(this.host, this.options.repo);
+    if (approval !== undefined) {
+      // The owner's yes covers a period: nothing may start once it has passed.
+      const notAfterMs = Date.parse(approval.notAfter);
+      if (!/Z$/.test(approval.notAfter) || !Number.isFinite(notAfterMs) || notAfterMs <= this.host.now()) {
+        throw new OpError("APPROVAL_EXPIRED", [`godkänt till ${v(approval.notAfter)}`]);
+      }
+      const early = approvalMismatch({ runner: sha.slice(0, 12) }, { runner: approval.expect["runner"] ?? "" });
+      if (early.length > 0) throw new OpError("APPROVAL_MISMATCH", early.map((m) => v(m)));
+      this.assertApprovalUnused(approvalFingerprint(approval.ref), null);
+    }
     let state = openRun(this.host, this.proc.name);
     if (state === null) {
       state = {
@@ -206,10 +247,12 @@ export class Engine {
     this.say("2. Kontroller utan sudo:");
     if (this.proc.key !== null) await requireTransientCredentials(this.host);
     for (const line of await this.proc.preflight(ctx)) this.say(`   ${line}`);
+    this.assertApprovalTime(ctx, true);
 
     await this.withSudo(async () => {
       this.say("3. Förberedelser med sudo:");
       for (const line of await this.proc.prepare(ctx)) this.say(`   ${line}`);
+      this.assertApprovalTime(ctx, true);
       if (this.proc.key !== null) await this.ensureKey(state!);
       this.say("4. Torrkörning i exakt samma miljö som enheten:");
       await this.dryRun(ctx);
@@ -256,8 +299,14 @@ export class Engine {
 
   private async dryRun(ctx: ProcedureContext): Promise<void> {
     const spec = this.proc.unit(ctx, "dry-run");
-    recordIntent(this.host, ctx.state, "dry-run");
     const argv = dryRunArgv(spec);
+    // Like the live start: the exact dry-run launch (paths only, never a key) before it happens.
+    const launchText = `${JSON.stringify({ unit: `${spec.name}-dryrun`, release: ctx.state.sha, argv }, null, 2)}\n`;
+    const dryHash = createHash("sha256").update(launchText).digest("hex");
+    // Content-addressed: a retried dry run (e.g. with a re-minted key alias) never overwrites a record.
+    this.host.writePrivate(join(runDir(this.host, ctx.state.runId), `launch-dryrun-${dryHash.slice(0, 12)}.json`), launchText);
+    recordIntent(this.host, ctx.state, "dry-run");
+    this.journal.event("dry-run-intent", { unit: `${spec.name}-dryrun`, sha: ctx.state.sha, launcher: dryHash });
     const res = await this.host.run(argv[0]!, argv.slice(1), { root: true, timeoutMs: 5 * 60_000 });
     const report = this.proc.readDryRun(ctx, res);
     this.journal.event("dry-run", { status: report.problems.length === 0 && report.keyCode === undefined ? "ok" : "problem", code: report.keyCode ?? null });
@@ -270,21 +319,80 @@ export class Engine {
     if (report.problems.length > 0) throw new OpError("DRY_RUN_FAILED", report.problems);
   }
 
+  /**
+   * The whole occupation (for the canary: the exclusive window) must end within the approved period.
+   * Checked as an estimate before sudo and before the key, and exactly after `beforeStart`.
+   */
+  private assertApprovalTime(ctx: ProcedureContext, estimate: boolean): void {
+    const approval = this.options.agentApproval;
+    if (approval === undefined) return;
+    const until = this.proc.occupiedUntil?.(ctx, estimate) ?? null;
+    const untilMs = until === null ? NaN : Date.parse(until);
+    if (!Number.isFinite(untilMs) || untilMs > Date.parse(approval.notAfter)) {
+      throw new OpError("APPROVAL_EXPIRED", [`körningen håller till ${v(until ?? "okänt")}`, `godkänt till ${v(approval.notAfter)}`]);
+    }
+  }
+
+  /** A chat approval starts at most one run: refuse when another run that started already holds it. */
+  private assertApprovalUnused(fingerprint: string, currentRunId: string | null): void {
+    const used = listRuns(this.host, this.proc.name).some((r) =>
+      r.runId !== currentRunId && r.data["approvalRefSha256"] === fingerprint && r.startIntentAt !== null);
+    if (used) throw new OpError("APPROVAL_USED");
+  }
+
   private async confirmAndStart(ctx: ProcedureContext): Promise<void> {
     const state = ctx.state;
     this.say("");
-    const answer = await this.host.ask(`5. Skriv ${this.proc.confirmWord} för att starta (allt annat avbryter): `);
-    if (answer === null) throw new OpError("CONFIRM_REQUIRED");
-    if (answer !== this.proc.confirmWord) throw new OpError("NOT_CONFIRMED");
+    const approval = this.options.agentApproval;
+    if (approval !== undefined) {
+      // INFER-655: the owner approved this exact run in chat; the facts bind that yes to what starts.
+      if (this.proc.approvalFacts === undefined) throw new OpError("AGENT_START_NOT_ALLOWED");
+      const fingerprint = approvalFingerprint(approval.ref);
+      const facts = { runner: state.sha.slice(0, 12), ...this.proc.approvalFacts(ctx) };
+      const mismatch = approvalMismatch(facts, approval.expect);
+      if (mismatch.length > 0) {
+        this.journal.event("agent-approval-mismatch", { approvalRef: fingerprint });
+        throw new OpError("APPROVAL_MISMATCH", mismatch.map((m) => v(m)));
+      }
+      this.assertApprovalUnused(fingerprint, state.runId);
+      this.journal.event("agent-approved", { approvalRef: fingerprint, approvedFacts: Object.entries(facts).map(([k, x]) => `${k}=${x}`).join(",") });
+      this.say(`5. Start godkänd av ägaren i chatten (referens sha256 ${v(fingerprint.slice(0, 12))}); värdena stämmer: ${Object.entries(facts).map(([k, x]) => `${k}=${v(x)}`).join(", ")}.`);
+    } else {
+      const answer = await this.host.ask(`5. Skriv ${this.proc.confirmWord} för att starta (allt annat avbryter): `);
+      if (answer === null) throw new OpError("CONFIRM_REQUIRED");
+      if (answer !== this.proc.confirmWord) throw new OpError("NOT_CONFIRMED");
+    }
     if (this.proc.key !== null) {
       const remaining = state.keyExpiresAt === null ? -1 : (Date.parse(state.keyExpiresAt) - this.host.now()) / 1000;
       if (remaining < this.proc.keyMinRemainingAtStartSeconds) throw new OpError("KEY_EXPIRING");
     }
+    // INFER-655: the checkout the dry run (and any approval) saw must still be the one that starts:
+    // clean and at the same commit. The unit's own preflight checks the pins again.
+    const again = await verifyCheckout(this.host, this.options.repo);
+    if (again.sha !== state.sha) throw new OpError("CHECKOUT_CHANGED", [`${v(state.sha.slice(0, 12))} → ${v(again.sha.slice(0, 12))}`]);
     this.proc.beforeStart(ctx);
-    state.startIntentAt = new Date(this.host.now()).toISOString();
-    recordIntent(this.host, state, "start");
+    this.assertApprovalTime(ctx, false);
+    if (approval !== undefined) state.data["approvedResidents"] = approval.residents;
+    else delete state.data["approvedResidents"];
     const spec = this.proc.unit(ctx, "start");
     const argv = startArgv(spec);
+    // The exact launch, before it happens: the full argv (paths only, never a key) in the run's
+    // private directory, its sha256 in the journal.
+    const launchText = `${JSON.stringify({ unit: spec.name, release: state.sha, argv }, null, 2)}\n`;
+    const launchHash = createHash("sha256").update(launchText).digest("hex");
+    this.host.writePrivate(join(runDir(this.host, state.runId), `launch-${launchHash.slice(0, 12)}.json`), launchText);
+    // One yes, one started run: the approval is bound in the same state write as the start intent,
+    // and a manual (typed) start clears any binding left by an earlier, unstarted agent attempt.
+    if (approval !== undefined) {
+      const fingerprint = approvalFingerprint(approval.ref);
+      this.assertApprovalUnused(fingerprint, state.runId);
+      state.data["approvalRefSha256"] = fingerprint;
+    } else {
+      delete state.data["approvalRefSha256"];
+    }
+    state.startIntentAt = new Date(this.host.now()).toISOString();
+    recordIntent(this.host, state, "start");
+    this.journal.event("start-intent", { unit: spec.name, launcher: launchHash });
     const res = await this.host.run(argv[0]!, argv.slice(1), { root: true, timeoutMs: 60_000 });
     if (res.code !== 0) throw new OpError("UNIT_START_FAILED");
     let unit = await showUnit(this.host, `${spec.name}.service`);

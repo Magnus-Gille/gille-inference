@@ -247,8 +247,10 @@ export function realHost(): OpHost {
     now: () => Date.now(),
     sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
     run: capture,
-    sudoValidate: () =>
-      new Promise((resolve) => {
+    // A host that grants NOPASSWD needs no prompt (`sudo -v` still asks when any rule needs a
+    // password); otherwise ask interactively as before (INFER-655).
+    sudoValidate: async () => (await capture("sudo", ["-n", "true"], { timeoutMs: 10_000 })).code === 0 || await
+      new Promise<boolean>((resolve) => {
         const child = spawn("sudo", ["-v", "-p", "sudo-lösenord för %u: "], { env, stdio: "inherit" });
         child.on("error", () => resolve(false));
         child.on("close", (code) => resolve(code === 0));

@@ -68,6 +68,10 @@ import {
   toolcallRunArgv,
   gatewayStripsToolChoiceNone,
   startToolChoiceNoneCheck,
+  pinnedInputsProblems,
+  residentDriftProblem,
+  gatewayRevisionProblem,
+  GATEWAY_DEPLOYED_COMMIT_PATH,
   toolcallSummarizeArgv,
   toolcallVerdict,
   usesDraftModel,
@@ -297,9 +301,14 @@ async function staticProblems(inputs: Inputs, outRoot: string): Promise<{ proble
   const disk = diskFreeBytes(outRoot);
   if (disk === null || disk < CANARY_LIMITS.minDiskFreeBytes) problems.push("less than 30 GB free disk");
   let runnerRelease: string | null = null;
-  try {
-    runnerRelease = (await run("git", ["rev-parse", "HEAD"], { env: childEnv(), timeout: 10_000 })).stdout.trim();
-  } catch { /* recorded as null */ }
+  const staged = stagedRelease(inputs.repo);
+  if (staged !== undefined) {
+    runnerRelease = staged; // INFER-656: op's read-only copy of one commit (no .git)
+  } else {
+    try {
+      runnerRelease = (await run("git", ["rev-parse", "HEAD"], { env: childEnv(), timeout: 10_000 })).stdout.trim();
+    } catch { /* recorded as null */ }
+  }
   inputs.runnerRelease = runnerRelease;
   return {
     problems,
@@ -373,6 +382,26 @@ async function stopProc(proc: Proc, graceMs: number): Promise<void> {
 }
 
 /** Run a child to completion; abort kills its group. */
+/** The commit of op's staged copy (INFER-656), or undefined when running from a git checkout. */
+function stagedRelease(repo: string): string | undefined {
+  if (existsSync(join(repo, ".git"))) return undefined;
+  try {
+    const text = readFileSync(join(repo, ".op-release"), "utf8").trim();
+    return /^[0-9a-f]{40}$/.test(text) ? text : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function writable(path: string): boolean {
+  try {
+    accessSync(path, constants.W_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 async function runToEnd(argv: string[], logPath: string, signal: AbortSignal): Promise<number> {
   // An already-aborted signal never fires "abort" again: never spawn after a stop.
   if (signal.aborted) return 130;
@@ -559,6 +588,21 @@ async function main(): Promise<void> {
 
   const pre = await staticProblems(inputs, outRootArg);
   pre.problems.unshift(...timingProblems);
+  // INFER-655/656: the unit runs only the commit and config the dry run saw: from op's read-only
+  // staged copy (not writable by this user), or else from a clean git worktree.
+  let worktreeClean = false;
+  if (stagedRelease(inputs.repo) !== undefined) {
+    worktreeClean = !writable(inputs.repo) && !writable(join(inputs.repo, "scripts")) && !writable(join(inputs.repo, "node_modules"));
+  } else {
+    try {
+      worktreeClean = (await run("git", ["status", "--porcelain", "--untracked-files=normal"], { env: childEnv(), timeout: 10_000 })).stdout.trim() === "";
+    } catch { /* stays false */ }
+  }
+  const residentsFormat = residentDriftProblem(process.env["CANARY_APPROVED_RESIDENTS"], []);
+  if (residentsFormat !== null) pre.problems.push(residentsFormat);
+  const approvedGateway = process.env["CANARY_APPROVED_GATEWAY"];
+  if (approvedGateway !== undefined && !/^[0-9a-f]{40}$/.test(approvedGateway)) pre.problems.push("the approved gateway commit (CANARY_APPROVED_GATEWAY) is invalid");
+  pre.problems.push(...pinnedInputsProblems(process.env["CANARY_APPROVED_CONFIG_SHA12"], process.env["CANARY_APPROVED_RUNNER"], inputs.configSha256, inputs.runnerRelease, worktreeClean));
   // The TTL is computed once, after the (slow) GGUF hash; too little time left is a preflight
   // problem with a receipt, never an uncaught throw.
   let ttlSeconds = 0;
@@ -677,6 +721,16 @@ async function main(): Promise<void> {
           try {
             // A fresh check after the drain and before any server starts.
             if (shortFence !== null) trip(shortFence);
+            // The resident set the owner approved (agent start): drift stops before any server.
+            const drift = residentDriftProblem(process.env["CANARY_APPROVED_RESIDENTS"], opened.runningModels);
+            if (drift !== null) trip(drift);
+            // And the gateway commit the owner approved, read now that the window is ours.
+            let deployedText: string | null = null;
+            try {
+              deployedText = readFileSync(GATEWAY_DEPLOYED_COMMIT_PATH, "utf8");
+            } catch { /* missing: refused below */ }
+            const gatewayDrift = gatewayRevisionProblem(process.env["CANARY_APPROVED_GATEWAY"], deployedText);
+            if (gatewayDrift !== null) trip(gatewayDrift);
             await tick();
             await checkWindow(signal).catch((err: unknown) => trip(errorText(err)));
             for (const arm of config.arms) {

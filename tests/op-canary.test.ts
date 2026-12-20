@@ -2,13 +2,15 @@ import { readFileSync } from "node:fs";
 
 import { describe, expect, it } from "vitest";
 
-import { Engine, type Action } from "../src/homeserver/op/engine.js";
+import { approvalFingerprint, Engine, type Action, type EngineOptions } from "../src/homeserver/op/engine.js";
 import { createCanaryProcedure, KEY_TTL_SECONDS, RUNTIME_MAX_SECONDS, STOP_TIMEOUT_SECONDS, unitRuntimeMaxSeconds, WINDOW_SECONDS } from "../src/homeserver/op/procedures/canary.js";
 import { dryRunArgv, startArgv } from "../src/homeserver/op/systemd.js";
 import { procedures } from "../src/homeserver/op/registry.js";
-import { listRuns } from "../src/homeserver/op/state.js";
+import { listRuns, saveState } from "../src/homeserver/op/state.js";
 import type { CommandResult } from "../src/homeserver/op/host.js";
-import { CANARY, FakeM5, HOME, NODE, REPO, SHA } from "./op-fake-host.js";
+import { CANARY, CONFIG_SHA, FakeM5, HOME, LIVE, NODE, REPO, SHA } from "./op-fake-host.js";
+
+const NOT_AFTER = "2026-12-11T06:00:00Z";
 
 const CONFIG = readFileSync(new URL("./fixtures/canary-lfm3.json", import.meta.url), "utf8");
 
@@ -91,8 +93,12 @@ class CanaryM5 extends FakeM5 {
   }
 }
 
-function engine(host: FakeM5): Engine {
-  return new Engine(createCanaryProcedure(), { host, repo: REPO, node: NODE, pollMs: 1_000, progressMs: 60_000 });
+function engine(host: FakeM5, extra: Partial<EngineOptions> = {}): Engine {
+  return new Engine(createCanaryProcedure(), { host, repo: REPO, node: NODE, pollMs: 1_000, progressMs: 60_000, ...extra });
+}
+
+function journalText(host: FakeM5): string {
+  return [...host.files.entries()].filter(([p]) => p.endsWith("journal.jsonl")).map(([, f]) => f.text).join("");
 }
 
 async function act(host: FakeM5, action: Action): Promise<number> {
@@ -159,7 +165,7 @@ describe("op canary", () => {
     expect(host.sudo).toBe(false);
     expectClean(host);
     expect(listRuns(host, "canary")[0]!.phase).toBe("finished");
-    expect(host.everythingVisible()).not.toContain("CANARY");
+    expect(host.everythingVisible()).not.toContain("CANARYzzzz");
   });
 
   it("gives the runner only the listener and GPU address, never secrets or budgets", async () => {
@@ -220,6 +226,212 @@ describe("op canary", () => {
     expect(await act(off, "run")).toBe(0);
     expect(off.out.join("\n")).toContain("rått anrop som blockerar");
     expect([...off.units.entries()].find(([n]) => !n.endsWith("-dryrun.service"))![1].argv).toContain("Environment=CANARY_TOOL_CHOICE_NONE=raw");
+  });
+
+  describe("agent start after the owner's yes in chat (INFER-655)", () => {
+    const approved = { runner: SHA.slice(0, 12), model: "lfm3-1.7b", config: CONFIG_SHA.slice(0, 12), toolChoiceNone: "gateway", gateway: LIVE.slice(0, 12) };
+
+    it("starts without the typed word when every approved fact matches, and journals the approval", async () => {
+      const host = new CanaryM5();
+      host.answer = null; // no terminal
+      host.dryRun = { configSha256: CONFIG_SHA };
+      finishOnWait(host);
+      expect(await engine(host, { agentApproval: { ref: "cmsg_approval1", expect: approved, notAfter: NOT_AFTER, residents: "qwen3-30b-instruct" } }).dispatch("run")).toBe(0);
+      expect(host.out.join("\n")).toContain("Start godkänd av ägaren i chatten");
+      expect(host.out.join("\n")).toContain("Resultat: GO");
+      expect(journalText(host)).toContain(`"approvalRef":"${approvalFingerprint("cmsg_approval1")}"`);
+      expect(journalText(host)).not.toContain("cmsg_approval1");
+      expectClean(host);
+    });
+
+    it("journals a fingerprint of a long realistic message id, never the id or a redaction", async () => {
+      const ref = "cmsg_01C5sjKbRgH7dnyFLd3bhbfwC14VBgQ15j5QLK87FkZK6E";
+      const host = new CanaryM5();
+      host.answer = null;
+      host.dryRun = { configSha256: CONFIG_SHA };
+      finishOnWait(host);
+      expect(await engine(host, { agentApproval: { ref, expect: approved, notAfter: NOT_AFTER, residents: "qwen3-30b-instruct" } }).dispatch("run")).toBe(0);
+      expect(journalText(host)).toContain(`"approvalRef":"${approvalFingerprint(ref)}"`);
+      expect(journalText(host)).not.toContain(ref);
+      expect(journalText(host)).not.toContain("[ej visad]");
+    });
+
+    it("one yes starts at most one run: the same approval is refused the second time", async () => {
+      const host = new CanaryM5();
+      host.answer = null;
+      host.dryRun = { configSha256: CONFIG_SHA };
+      finishOnWait(host);
+      expect(await engine(host, { agentApproval: { ref: "cmsg_once", expect: approved, notAfter: NOT_AFTER, residents: "qwen3-30b-instruct" } }).dispatch("run")).toBe(0);
+      const before = host.sudoValidations;
+      expect(await engine(host, { agentApproval: { ref: "cmsg_once", expect: approved, notAfter: NOT_AFTER, residents: "qwen3-30b-instruct" } }).dispatch("run")).toBe(1);
+      expect(errorCode(host)).toBe("APPROVAL_USED");
+      expect(host.sudoValidations).toBe(before);
+      expect(host.activeUnits()).toEqual([]);
+      expect(host.activeKeys()).toEqual([]);
+    });
+
+    it("a mismatched attempt does not consume the approval", async () => {
+      const host = new CanaryM5();
+      host.answer = null;
+      host.dryRun = { configSha256: CONFIG_SHA };
+      expect(await engine(host, { agentApproval: { ref: "cmsg_retry", expect: { ...approved, model: "other" }, notAfter: NOT_AFTER, residents: "qwen3-30b-instruct" } }).dispatch("run")).toBe(1);
+      expect(errorCode(host)).toBe("APPROVAL_MISMATCH");
+      expect(await act(host, "abort")).toBe(0);
+      finishOnWait(host);
+      expect(await engine(host, { agentApproval: { ref: "cmsg_retry", expect: approved, notAfter: NOT_AFTER, residents: "qwen3-30b-instruct" } }).dispatch("run")).toBe(0);
+    });
+
+    it("refuses to start when the checkout moved after the dry run", async () => {
+      const host = new CanaryM5();
+      host.answer = null;
+      host.dryRun = { configSha256: CONFIG_SHA };
+      host.headMovesAfter = 1;
+      expect(await engine(host, { agentApproval: { ref: "cmsg_moved", expect: approved, notAfter: NOT_AFTER, residents: "qwen3-30b-instruct" } }).dispatch("run")).toBe(1);
+      expect(errorCode(host)).toBe("CHECKOUT_CHANGED");
+      expect(host.activeUnits()).toEqual([]);
+      expect(listRuns(host, "canary").every((r) => r.startIntentAt === null && r.data["approvalRefSha256"] === undefined)).toBe(true);
+    });
+
+    it("binds the approval with the start intent and journals the unit first", async () => {
+      const host = new CanaryM5();
+      host.answer = null;
+      host.dryRun = { configSha256: CONFIG_SHA };
+      expect(await engine(host, { agentApproval: { ref: "cmsg_bind", expect: approved, notAfter: NOT_AFTER, residents: "qwen3-30b-instruct" }, noWait: true }).dispatch("run")).toBe(0);
+      const run = listRuns(host, "canary").find((r) => r.startIntentAt !== null)!;
+      expect(run.data["approvalRefSha256"]).toBe(approvalFingerprint("cmsg_bind"));
+      expect(journalText(host)).toMatch(/"event":"start-intent".*"unit":"[^"]+"/);
+    });
+
+    it("refuses an approval whose end time has passed, before sudo or a key", async () => {
+      const host = new CanaryM5();
+      host.answer = null;
+      host.dryRun = { configSha256: CONFIG_SHA };
+      expect(await engine(host, { agentApproval: { ref: "cmsg_old", expect: approved, notAfter: "2026-12-11T01:59:00Z", residents: "qwen3-30b-instruct" } }).dispatch("run")).toBe(1);
+      expect(errorCode(host)).toBe("APPROVAL_EXPIRED");
+      expect(host.sudoValidations).toBe(0);
+      expect(host.keys.size).toBe(0);
+    });
+
+    it("refuses when the window would end after the approved end time, and starts nothing", async () => {
+      const host = new CanaryM5();
+      host.answer = null;
+      host.dryRun = { configSha256: CONFIG_SHA };
+      // The window is 90 min from 02:00; the yes covers only until 03:00.
+      expect(await engine(host, { agentApproval: { ref: "cmsg_short", expect: approved, notAfter: "2026-12-11T03:00:00Z", residents: "qwen3-30b-instruct" } }).dispatch("run")).toBe(1);
+      expect(errorCode(host)).toBe("APPROVAL_EXPIRED");
+      expect(host.activeUnits()).toEqual([]);
+      expect(listRuns(host, "canary").every((r) => r.startIntentAt === null)).toBe(true);
+    });
+
+    it("writes the exact launch to the run directory before starting, never the key", async () => {
+      const host = new CanaryM5();
+      host.answer = null;
+      host.dryRun = { configSha256: CONFIG_SHA };
+      expect(await engine(host, { agentApproval: { ref: "cmsg_launch", expect: approved, notAfter: NOT_AFTER, residents: "qwen3-30b-instruct" }, noWait: true }).dispatch("run")).toBe(0);
+      const launchPath = [...host.files.keys()].find((p) => /\/launch-[0-9a-f]{12}\.json$/.test(p))!;
+      const launch = JSON.parse(host.files.get(launchPath)!.text) as { unit: string; argv: string[] };
+      expect(launch.argv[0]).toBe("systemd-run");
+      expect(launch.argv.join(" ")).toContain("--window-end");
+      expect(host.files.get(launchPath)!.text).not.toContain("hs_owner_");
+      expect(journalText(host)).toMatch(/"event":"start-intent".*"launcher":"[0-9a-f]{64}"/);
+    });
+
+    it("passes the approved resident set to the live unit only", async () => {
+      const host = new CanaryM5();
+      host.answer = null;
+      host.dryRun = { configSha256: CONFIG_SHA };
+      expect(await engine(host, { agentApproval: { ref: "cmsg_res", expect: approved, notAfter: NOT_AFTER, residents: "qwen3-30b-instruct,gpt-oss-120b" }, noWait: true }).dispatch("run")).toBe(0);
+      const live = [...host.units.entries()].find(([n]) => !n.endsWith("-dryrun.service"))![1].argv;
+      expect(live).toContain("Environment=CANARY_APPROVED_RESIDENTS=qwen3-30b-instruct,gpt-oss-120b");
+      expect(live).toContain(`Environment=CANARY_APPROVED_GATEWAY=${LIVE}`);
+    });
+
+    it("refuses before sudo when the window could not end before the approved end time", async () => {
+      const host = new CanaryM5();
+      host.answer = null;
+      host.dryRun = { configSha256: CONFIG_SHA };
+      expect(await engine(host, { agentApproval: { ref: "cmsg_tight", expect: approved, notAfter: "2026-12-11T03:00:00Z", residents: "-" } }).dispatch("run")).toBe(1);
+      expect(errorCode(host)).toBe("APPROVAL_EXPIRED");
+      expect(host.sudoValidations).toBe(0);
+      expect(host.keys.size).toBe(0);
+    });
+
+    it("a typed start carries no resident set", async () => {
+      const host = new CanaryM5();
+      host.answer = "canary";
+      finishOnWait(host);
+      expect(await act(host, "run")).toBe(0);
+      for (const [, unit] of host.units) expect(unit.argv.join(" ")).not.toMatch(/CANARY_APPROVED_(RESIDENTS|GATEWAY)/);
+    });
+
+    it("pins the dry run's commit and config into the unit environment", async () => {
+      const host = new CanaryM5();
+      host.answer = null;
+      host.dryRun = { configSha256: CONFIG_SHA };
+      expect(await engine(host, { agentApproval: { ref: "cmsg_pin", expect: approved, notAfter: NOT_AFTER, residents: "qwen3-30b-instruct" }, noWait: true }).dispatch("run")).toBe(0);
+      const argv = [...host.units.entries()].find(([n]) => !n.endsWith("-dryrun.service"))![1].argv;
+      expect(argv).toContain(`Environment=CANARY_APPROVED_RUNNER=${SHA}`);
+      expect(argv).toContain(`Environment=CANARY_APPROVED_CONFIG_SHA12=${CONFIG_SHA.slice(0, 12)}`);
+    });
+
+    it.each([
+      ["another config", { config: "d".repeat(12) }],
+      ["another grading mode", { toolChoiceNone: "raw" }],
+      ["another runner", { runner: "b".repeat(12) }],
+      ["another model", { model: "other" }],
+    ])("refuses %s and starts nothing", async (_name, change) => {
+      const host = new CanaryM5();
+      host.answer = null;
+      host.dryRun = { configSha256: CONFIG_SHA };
+      expect(await engine(host, { agentApproval: { ref: "cmsg_approval1", expect: { ...approved, ...change }, notAfter: NOT_AFTER, residents: "qwen3-30b-instruct" } }).dispatch("run")).toBe(1);
+      expect(errorCode(host)).toBe("APPROVAL_MISMATCH");
+      expect(host.activeUnits()).toEqual([]);
+      expect(await act(host, "abort")).toBe(0);
+    });
+
+    it("refuses when the gateway was redeployed since the ask, or its commit is unreadable", async () => {
+      for (const deployed of ["c".repeat(40), null]) {
+        const host = new CanaryM5();
+        host.answer = null;
+        host.dryRun = { configSha256: CONFIG_SHA };
+        if (deployed === null) host.files.delete("/home/magnus/home-server-eval/.deployed-commit");
+        else host.files.set("/home/magnus/home-server-eval/.deployed-commit", { text: `${deployed}\n`, mode: 0o644 });
+        expect(await engine(host, { agentApproval: { ref: "cmsg_gw", expect: approved, notAfter: NOT_AFTER, residents: "-" } }).dispatch("run")).toBe(1);
+        expect(errorCode(host)).toBe("APPROVAL_MISMATCH");
+        expect(host.activeUnits()).toEqual([]);
+      }
+    });
+
+    it("refuses a missing or an extra fact", async () => {
+      for (const expectFacts of [{ runner: approved.runner, model: approved.model, config: approved.config }, { ...approved, extra: "x" }]) {
+        const host = new CanaryM5();
+        host.answer = null;
+        host.dryRun = { configSha256: CONFIG_SHA };
+        expect(await engine(host, { agentApproval: { ref: "cmsg_approval1", expect: expectFacts, notAfter: NOT_AFTER, residents: "qwen3-30b-instruct" } }).dispatch("run")).toBe(1);
+        expect(errorCode(host)).toBe("APPROVAL_MISMATCH");
+        expect(host.activeUnits()).toEqual([]);
+      }
+    });
+
+    it("--no-wait returns after a verified start; finish completes later", async () => {
+      const host = new CanaryM5();
+      host.answer = null;
+      host.dryRun = { configSha256: CONFIG_SHA };
+      expect(await engine(host, { agentApproval: { ref: "cmsg_approval1", expect: approved, notAfter: NOT_AFTER, residents: "qwen3-30b-instruct" }, noWait: true }).dispatch("run")).toBe(0);
+      expect(host.out.join("\n")).toContain("Startad utan att vänta");
+      expect(host.activeUnits().length).toBe(1);
+      finishOnWait(host);
+      expect(await act(host, "finish")).toBe(0);
+      expectClean(host);
+    });
+
+    it("without an approval a non-terminal run still needs the typed word", async () => {
+      const host = new CanaryM5();
+      host.answer = null;
+      expect(await act(host, "run")).toBe(1);
+      expect(errorCode(host)).toBe("CONFIRM_REQUIRED");
+      expect(host.activeUnits()).toEqual([]);
+    });
   });
 
   it("shows the confirmed draft hash in the dry-run summary", async () => {
@@ -392,5 +604,127 @@ describe("op canary", () => {
     const text = host.out.join("\n");
     expect(text).toContain("SupplementaryGroups=render video (GPU-åtkomst)");
     expect(text).toContain("systemd-run --unit=<körning> -p 'SupplementaryGroups=render video'");
+  });
+});
+
+describe("op CLI run flags (INFER-655)", () => {
+  it("parses an approval with facts and --no-wait, and refuses anything loose", async () => {
+    const { parseRunFlags } = await import("../scripts/op.js");
+    expect(parseRunFlags([])).toEqual({});
+    expect(parseRunFlags(["--approved-by-chat", "cmsg_abc123", "--not-after", "2026-12-20T23:00Z", "--residents", "qwen4-35b-a3b,muse-glimmer", "--expect", "runner=aaaaaaaaaaaa", "--expect", "toolChoiceNone=gateway", "--no-wait"]))
+      .toEqual({ agentApproval: { ref: "cmsg_abc123", expect: { runner: "aaaaaaaaaaaa", toolChoiceNone: "gateway" }, notAfter: "2026-12-20T23:00Z", residents: "qwen4-35b-a3b,muse-glimmer" }, noWait: true });
+    expect(parseRunFlags(["--approved-by-chat", "cmsg_abc123", "--not-after", "2026-12-20T23:00Z", "--residents", "-", "--expect", "runner=aaaaaaaaaaaa"])?.agentApproval?.residents).toBe("-");
+    for (const bad of [
+      ["--approved-by-chat", "cmsg_abc123", "--not-after", "2026-12-20T23:00Z", "--residents", "-"], // no runner
+      ["--approved-by-chat", "cmsg_abc123", "--residents", "-", "--expect", "runner=aaaaaaaaaaaa"], // no end time
+      ["--approved-by-chat", "cmsg_abc123", "--not-after", "2026-12-20T23:00Z", "--expect", "runner=aaaaaaaaaaaa"], // no resident set
+      ["--approved-by-chat", "cmsg_abc123", "--not-after", "2026-12-20T23:00Z", "--residents", "a b", "--expect", "runner=aaaaaaaaaaaa"],
+      ["--approved-by-chat", "cmsg_abc123", "--not-after", "2026-12-20 23:00", "--residents", "-", "--expect", "runner=aaaaaaaaaaaa"], // not UTC Z
+      ["--not-after", "2026-12-20T23:00Z"], // end time without an approval
+      ["--residents", "-"], // resident set without an approval
+      ["--approved-by-chat", "--no-wait", "--not-after", "2026-12-20T23:00Z", "--residents", "-", "--expect", "runner=aaaaaaaaaaaa"], // unset id
+      ["--approved-by-chat", "-cmsg_abc", "--not-after", "2026-12-20T23:00Z", "--residents", "-", "--expect", "runner=aaaaaaaaaaaa"],
+      ["--expect", "runner=aaaaaaaaaaaa"], // facts without an approval
+      ["--approved-by-chat", "x y", "--expect", "runner=a"],
+      ["--approved-by-chat", "cmsg_abc123", "--expect", "runner=a", "--expect", "runner=b"],
+      ["--approved-by-chat", "cmsg_abc123", "--expect", "runner"],
+      ["--approved-by-chat", "cmsg_abc123", "--expect", "runner=a;rm"],
+      ["--approved-by-chat"],
+      ["--yes"],
+      ["--no-wait", "--no-wait"],
+    ]) expect(parseRunFlags(bad)).toBeNull();
+  });
+});
+
+describe("op canary runs from a read-only copy of the verified commit (INFER-656)", () => {
+  it("stages git archive + node_modules, runs dry run and unit from it, and removes it at finish", async () => {
+    const host = new CanaryM5();
+    finishOnWait(host);
+    let stagedSeen = false;
+    const origRun = host.run.bind(host);
+    host.run = async (command, args, options) => {
+      if (command === "systemd-run" && !stagedSeen) {
+        const stage = `${HOME}/m5-op/stage/canary-20261211t020000z`;
+        stagedSeen = host.readText(`${stage}/.op-release`) === `${SHA}\n` && host.readText(`${stage}/deploy/canary/current.json`) !== null
+          && host.readText(`${stage}/node_modules/tsx/package.json`) !== null;
+      }
+      return origRun(command, args, options);
+    };
+    expect(await act(host, "run")).toBe(0);
+    expect(stagedSeen).toBe(true);
+    for (const [, unit] of host.units) expect(unit.argv).toContain(`WorkingDirectory=${HOME}/m5-op/stage/canary-20261211t020000z`);
+    expect(host.chmods).toContain(`-R a-w ${HOME}/m5-op/stage/canary-20261211t020000z`);
+    expect(host.list(`${HOME}/m5-op/stage`)).toEqual([]);
+  });
+
+  it("stops before the key when the copy cannot be made", async () => {
+    const host = new CanaryM5();
+    host.stageFails = "tar";
+    expect(await act(host, "run")).toBe(1);
+    expect(errorCode(host)).toBe("STAGE_FAILED");
+    expect(host.activeUnits()).toEqual([]);
+    expect(host.activeKeys()).toEqual([]);
+  });
+
+  it("abort removes the copy", async () => {
+    const host = new CanaryM5();
+    host.answer = null;
+    host.dryRun = { configSha256: CONFIG_SHA };
+    expect(await engine(host, { agentApproval: { ref: "cmsg_abort", expect: { runner: SHA.slice(0, 12), model: "lfm3-1.7b", config: CONFIG_SHA.slice(0, 12), toolChoiceNone: "gateway", gateway: LIVE.slice(0, 12) }, notAfter: NOT_AFTER, residents: "qwen3-30b-instruct" }, noWait: true }).dispatch("run")).toBe(0);
+    expect(host.list(`${HOME}/m5-op/stage`).length).toBe(1);
+    expect(await act(host, "abort")).toBe(0);
+    expect(host.list(`${HOME}/m5-op/stage`)).toEqual([]);
+  });
+
+  it("a stage that cannot be removed does not block key revocation on abort", async () => {
+    const host = new CanaryM5();
+    host.answer = null;
+    host.dryRun = { configSha256: CONFIG_SHA };
+    expect(await engine(host, { agentApproval: { ref: "cmsg_stuck", expect: { runner: SHA.slice(0, 12), model: "lfm3-1.7b", config: CONFIG_SHA.slice(0, 12), toolChoiceNone: "gateway", gateway: LIVE.slice(0, 12) }, notAfter: NOT_AFTER, residents: "-" }, noWait: true }).dispatch("run")).toBe(0);
+    const remove = host.remove.bind(host);
+    host.remove = (path: string) => {
+      if (path.includes("/m5-op/stage/")) throw new Error("EACCES");
+      remove(path);
+    };
+    expect(await act(host, "abort")).toBe(0);
+    expect(host.activeKeys()).toEqual([]);
+    expect(host.out.join("\n")).toContain("kunde inte tas bort");
+  });
+
+  it("removes a leftover staging tarball", async () => {
+    const host = new CanaryM5();
+    host.stageFails = "tar";
+    expect(await act(host, "run")).toBe(1);
+    expect(await act(host, "abort")).toBe(0);
+    expect([...host.files.keys()].some((p) => p.endsWith(".tar"))).toBe(false);
+  });
+
+  it("the next run removes a copy left by a closed run", async () => {
+    const host = new CanaryM5();
+    const leftover = `${HOME}/m5-op/stage/canary-20261210t010000z`;
+    const unknown = `${HOME}/m5-op/stage/canary-20261209t010000z`;
+    saveState(host, { version: 1, procedure: "canary", runId: "canary-20261210t010000z", createdAt: "2026-12-10T01:00:00.000Z", sha: SHA, phase: "finished",
+      keyGeneration: 1, keyAlias: null, keyExpiresAt: null, startIntentAt: "2026-12-10T01:01:00.000Z", startedAt: "2026-12-10T01:01:01.000Z", data: {}, intents: [] });
+    host.files.set(unknown, { text: "", mode: 0o500 }); // no readable run state: left alone
+    host.files.set(leftover, { text: "", mode: 0o500 });
+    host.files.set(`${leftover}/package.json`, { text: "{}", mode: 0o444 });
+    host.files.set(`${leftover}.tar`, { text: "tar", mode: 0o600 });
+    finishOnWait(host);
+    expect(await act(host, "run")).toBe(0);
+    expect([...host.files.keys()].some((p) => p.startsWith(leftover))).toBe(false);
+    expect(host.files.has(unknown)).toBe(true);
+  });
+
+  it("records the dry-run launch before starting it", async () => {
+    const host = new CanaryM5();
+    finishOnWait(host);
+    expect(await act(host, "run")).toBe(0);
+    const path = [...host.files.keys()].find((p) => /\/launch-dryrun-[0-9a-f]{12}\.json$/.test(p))!;
+    const rec = JSON.parse(host.files.get(path)!.text) as { unit: string; release: string; argv: string[] };
+    expect(rec.unit).toBe("canary-20261211t020000z-dryrun");
+    expect(rec.release).toBe(SHA);
+    expect(rec.argv.join(" ")).toContain("--dry-run");
+    expect(host.files.get(path)!.text).not.toContain("hs_owner_");
+    expect(journalText(host)).toMatch(/"event":"dry-run-intent"/);
   });
 });

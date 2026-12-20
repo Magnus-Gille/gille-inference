@@ -47,6 +47,11 @@ export class FakeM5 implements OpHost {
   locks = new Set<string>();
   sudo = false;
   sudoValidations = 0;
+  /** After this many `git rev-parse` calls the checkout reports another commit (null = never). */
+  headMovesAfter: number | null = null;
+  revParses = 0;
+  stageFails: "tar" | null = null;
+  chmods: string[] = [];
   answer: string | null = "gate-b";
   gatewayPid = 100;
   mintMode: "ok" | "chdir" | "fail" | "invalid" | "agent-scope" = "ok";
@@ -214,7 +219,10 @@ export class FakeM5 implements OpHost {
     if (command === "git") {
       const sub = args[2];
       if (sub === "status") return ok("");
-      if (sub === "rev-parse") return ok(`${SHA}\n`);
+      if (sub === "rev-parse") {
+        this.revParses += 1;
+        return ok(`${this.headMovesAfter !== null && this.revParses > this.headMovesAfter ? "b".repeat(40) : SHA}\n`);
+      }
       return ok("");
     }
     if (command === "systemctl") return this.systemctl(args, options);
@@ -234,6 +242,24 @@ export class FakeM5 implements OpHost {
       if (args[0] === `/proc/${this.gatewayPid + 1}/cgroup`) return ok("0::/system.slice/home-gateway.service\n");
       if (args[0] === "/proc/200/cgroup") return ok("0::/system.slice/llama-swap.service\n");
       return { code: 1, stdout: "", stderr: "" };
+    }
+    // INFER-656 staging: git archive + tar copy the checkout's tracked files, cp -a copies a tree.
+    if (command === "tar" && args[0] === "-xf" && args[2] === "-C") {
+      if (this.stageFails === "tar") return { code: 2, stdout: "", stderr: "tar: error" };
+      for (const [path, f] of [...this.files.entries()]) {
+        if (path.startsWith(`${REPO}/`) && !path.startsWith(`${REPO}/node_modules/`)) this.files.set(`${args[3]}${path.slice(REPO.length)}`, { ...f });
+      }
+      return ok("");
+    }
+    if (command === "cp" && args[0] === "-a") {
+      for (const [path, f] of [...this.files.entries()]) {
+        if (path.startsWith(`${args[1]}/`)) this.files.set(`${args[2]}${path.slice(args[1]!.length)}`, { ...f });
+      }
+      return ok("");
+    }
+    if (command === "chmod") {
+      this.chmods.push(args.join(" "));
+      return ok("");
     }
     if (command === "/bin/sh") return this.rootScript(args.slice(2));
     if (command === "systemd-run") return this.systemdRun(args);
