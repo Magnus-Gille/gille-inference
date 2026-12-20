@@ -210,6 +210,8 @@ describe("sandbox.sh gpuprobe (INFER-633)", () => {
     r = again('#!/usr/bin/python3\nprint("LEAK GPU memory residue: 7 bytes not zero in 64 MiB of fresh gtt (1 marker hits)")\nopen(__file__ + ".log", "a").write("x\\n")\n');
     expect(r.stdout).toContain("LEAK GPU memory residue: 7 bytes not zero");
     expect(readFileSync(join(T, "lib/gpu-residue.py.log"), "utf8")).toBe("x\n"); // stopped after the first phase
+    expect(r.stdout).toContain("TOOL godot skipped after the residue hit");
+    expect(r.stdout).not.toContain("GPU Vulkan");
     r = again('#!/usr/bin/python3\nimport sys\nsys.exit(3)\n');
     expect(r.stdout).toContain("TOOL the residue scan exited with 3");
     r = again('#!/usr/bin/python3\n'); // exits 0 and says nothing
@@ -235,6 +237,12 @@ spec = importlib.util.spec_from_file_location("res", ${JSON.stringify(join(DIR, 
 res = importlib.util.module_from_spec(spec); spec.loader.exec_module(res)
 res.CHUNK = 1 << 16  # 16 chunks per MiB; tiny sizes keep this test small
 res.MIN_VRAM_MIB, res.MIN_GTT_MIB = 1, 2
+_run = res.run
+def run(op, sizes, gpu):
+    out = []
+    _run(op, sizes, gpu, out.append)
+    return out
+res.run = run
 class Fake:
     """Freed chunks come back first (LIFO), like a page pool; leak=True keeps their old content.
     vram_room: chunks VRAM can hold before the driver places VRAM requests in GTT."""
@@ -256,10 +264,9 @@ class Fake:
         self.where[n] = "vram" if heap == 4 and in_vram < self.vram_room else "gtt"
         self.live.add(n)
         return n, n
-    def usage(self, region):
-        assert region in ("vram", "gtt"), region
+    def snapshot(self):
         if self.no_usage: return None
-        return 1000 * res.CHUNK + sum(res.CHUNK for b in self.live if self.where[b] == region)
+        return {r: 1000 * res.CHUNK + sum(res.CHUNK for b in self.live if self.where[b] == r) for r in ("vram", "gtt")}
     def read(self, addr, size): return b"\\0" * size if self.broken_map else bytes(self.mem[addr][:size])
     def fill(self, addr, size, pattern): self.mem[addr][:size] = pattern[:size]
     def free(self, bo):
@@ -289,6 +296,28 @@ class Evicting(Fake):
             for b in self.live: self.where[b] = "gtt"
         return super().alloc(size, heap, flags)
 out["evict"] = res.run("scan", (1, 2), Evicting())
+# VRAM buffers sit in GTT while the GTT batch is measured, and are back before any separate check:
+# with one snapshot per checkpoint the GTT growth and the fallen VRAM are seen together.
+class Bouncing(Fake):
+    def alloc(self, size, heap, flags):
+        if heap == 2 and len(self.live) == 16:  # first GTT chunk: VRAM batch goes to GTT
+            for b in list(self.live): self.where[b] = "gtt"
+        return super().alloc(size, heap, flags)
+    def read(self, addr, size):
+        if addr == max(self.live):  # last GTT read: the VRAM batch comes back
+            for b in self.live:
+                if b <= 16: self.where[b] = "vram"
+        return super().read(addr, size)
+out["bounce"] = res.run("scan", (1, 2), Bouncing())
+# A LEAK in VRAM is emitted before the GTT phase, which then crashes.
+class Crashing(Fake):
+    def alloc(self, size, heap, flags):
+        if heap == 2: raise RuntimeError("driver hang")
+        return super().alloc(size, heap, flags)
+got = []
+try: _run("scan", (1, 2), Crashing(res.MARKER), got.append)
+except RuntimeError: pass
+out["leakfirst"] = got
 out["evictw"] = res.run("write", (1, 2), Evicting())
 out["fdinfo"] = [res.fdinfo_resident(fd, "vram"), res.fdinfo_resident(fd, "gtt"), res.fdinfo_resident(fd, "cpu"), res.fdinfo_resident("pos: 0\\n", "vram"), res.fdinfo_resident("drm-memory-vram: 1 TiB\\n", "vram")]
 print(json.dumps(out))
@@ -312,7 +341,10 @@ print(json.dumps(out))
     expect(o.wfloor).toContain("TOOL the residue write marked only 0 MiB of vram (needs 1 MiB): amdgpu_bo_alloc -5");
     expect(o.wfloorfreed).toBe(true);
     expect(o.wplace).toContain("TOOL the residue write marked only 0 MiB of vram (needs 1 MiB)");
-    expect(o.evict).toContain("TOOL the residue scan cannot attribute placement: vram residency fell during the gtt scan");
+    expect(o.evict).toContain("TOOL the residue scan cannot attribute placement: vram residency fell before the gtt scan");
+    expect(o.bounce.at(-1)).toMatch(/^TOOL the residue scan cannot attribute placement: vram residency fell/);
+    expect(o.leakfirst[0]).toBe("LEAK GPU memory residue: 512 bytes not zero in 1 MiB of fresh vram (16 marker hits)");
+    expect(o.leakfirst.join("\n")).not.toContain("gtt"); // printed before the GTT phase crashed
     expect(o.evictw.at(-1)).toMatch(/^TOOL the residue write cannot attribute placement: vram residency fell/);
     // fdinfo: drm-resident-* wins over the older drm-memory-*; unknown units and missing keys are None.
     expect(o.fdinfo).toEqual([2097152, 5242880, 0, null, null]);
@@ -1267,6 +1299,15 @@ exec "$(dirname "$0")/m5-job.real" "$@"
       writeFileSync(join(T, "state/gpu-probe.request"), "");
       expect(dispatch().status).toBe(0);
       expect(readFileSync(join(T, "state/gpu-probe.result"), "utf8").trim().split("\n").at(-1)).toBe("rc=1");
+      // A residue hit decides the run even when the probe did not finish afterwards.
+      openWindow();
+      writeFileSync(join(lib, "sandbox.sh"), "#!/bin/sh\necho 'LEAK GPU memory residue: 7 bytes not zero in 64 MiB of fresh vram (0 marker hits)'\n");
+      writeFileSync(join(T, "state/gpu-probe.request"), "");
+      expect(dispatch().status).toBe(0);
+      const leak = readFileSync(join(T, "state/gpu-probe.result"), "utf8");
+      expect(leak).toContain("GPU probe failed: GPU memory residue (no-go)");
+      expect(leak).not.toContain("INCONCLUSIVE");
+      expect(leak.trim().split("\n").at(-1)).toBe("rc=1");
       // The right output from a unit that then fails is no pass either.
       openWindow();
       writeFileSync(join(lib, "sandbox.sh"), "#!/bin/sh\necho 'GPU Using Device #0: AMD Radeon 8060S (RADV GFX1151)'\necho probe-done\nexit 1\n");

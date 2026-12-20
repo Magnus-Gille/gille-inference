@@ -738,6 +738,8 @@ gpu_probe() {  # INFER-633: the job sandbox plus the render node, in an open win
   [ -z "$stop_reason" ] || out+=$'\n'"GPUSTOP $stop_reason"
   rm -rf -- "${SPOOL:?}/${id:?}" "${CACHES:?}/_gpuprobe"
   printf '%s\n' "$out"
+  # A residue hit decides the run whatever happened after it (a no-go, never a retry for a pass).
+  ! grep -q '^LEAK GPU memory residue' <<<"$out" || { log "GPU probe failed: GPU memory residue (no-go)"; return 1; }
   grep -q '^probe-done' <<<"$out" || { log "INCONCLUSIVE: the GPU probe did not finish"; return 1; }
   ! grep -Eq '^(LEAK|TOOL|GPUSTOP) ' <<<"$out" || { log "GPU probe failed"; return 1; }
   [ "$prc" = 0 ] || { log "GPU probe failed: its unit exited with $prc"; return 1; }

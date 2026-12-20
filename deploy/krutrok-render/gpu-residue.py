@@ -23,9 +23,12 @@ sampled was cleared; it does not show that all freed memory is. What it can esta
     mapped, actually resident there, and (for write) marked, else the result is inconclusive.
     Residency is this process's own DRM client memory per region, from the driver's fdinfo for
     the opened render node (drm-resident-vram/gtt, or the older drm-memory-*): it grows only with
-    this process's buffers, and is read after filling (write), after allocating and after the
-    scan has touched every page; the smallest growth counts, so a buffer evicted mid-scan does
-    not count. If the driver does not report it, the result is inconclusive.
+    this process's buffers. Each checkpoint (after filling for write, after allocating, after the
+    scan has touched every page, after the final marking) reads both regions in one snapshot;
+    the smallest growth counts, and a finished region's residency must never fall below its last
+    checked value (a buffer moving between regions would be credited to the wrong batch). If the
+    driver does not report it, the result is inconclusive.
+A LEAK line is printed (and flushed) as soon as a scan finds it, before any further GPU work.
 Output, one line per domain, then any verdict lines:
   RESIDUE <domain> <op> mib=<n> resident=<n> marked=<n> nonzero=<bytes> marker=<hits> control=ok|failed errors=<n>
   LEAK GPU memory residue: ...      (a scan found bytes that are not zero)
@@ -90,14 +93,16 @@ class Amdgpu:
             return f"amdgpu_bo_cpu_map {r}"
         return bo, ptr.value
 
-    def usage(self, region):
-        """This process's resident memory in a region (vram, gtt), in bytes, from the DRM fdinfo of
-        the render node it opened; None if the driver does not report it."""
+    def snapshot(self):
+        """This process's resident memory per region ({"vram": bytes, "gtt": bytes}) from one read of
+        the DRM fdinfo of the render node it opened; None if the driver does not report both."""
         try:
             with open(f"/proc/self/fdinfo/{self.fd}") as f:
-                return fdinfo_resident(f.read(), region)
+                text = f.read()
         except OSError:
             return None
+        snap = {r: fdinfo_resident(text, r) for r in ("vram", "gtt")}
+        return None if None in snap.values() else snap
 
     def read(self, addr, size):
         return ctypes.string_at(addr, size)
@@ -137,30 +142,28 @@ def scan(gpu, bufs):
     return nonzero, hits, control
 
 
-def grew(gpu, name, base):
-    """MiB this process's resident memory in NAME grew since BASE, or None if unknown."""
-    now = gpu.usage(name)
-    return None if base is None or now is None else max(0, now - base) >> 20
-
-
-def run(op, sizes, gpu):
+def run(op, sizes, gpu, emit):
+    """Emits RESIDUE/LEAK/TOOL lines through EMIT (a LEAK at once, before any further GPU work)."""
     pattern = MARKER * (CHUNK // len(MARKER))
-    held, lines, verdicts = [], [], []
-    # The client's residency per region once a domain's phase is done. Each later reading checks
-    # that none of it shrank: a buffer that moved between regions would otherwise be credited to
-    # the wrong batch (VRAM evicted into GTT counts as GTT growth).
-    settled, moved = {}, []
+    held, verdicts = [], []
+    settled, moved = {}, []  # region -> last checked residency of a finished domain
 
-    def check_settled(when):
+    def checkpoint(name, base, when):
+        """One snapshot: MiB NAME grew since BASE (None if unknown); finished regions must not fall."""
+        snap = gpu.snapshot()
+        if snap is None:
+            moved.append(f"residency unknown {when}")
+            return None
         for region, value in settled.items():
-            now = gpu.usage(region)
-            if now is None or now < value:
+            if snap[region] < value:
                 moved.append(f"{region} residency fell {when}")
+        return None if base is None else max(0, snap[name] - base) >> 20
 
     try:
         for (name, heap, flags), mib in zip(DOMAINS, sizes):
             floor = max(1, min(MIN_VRAM_MIB if name == "vram" else MIN_GTT_MIB, mib))
-            base = gpu.usage(name)
+            first = gpu.snapshot()
+            base = None if first is None else first[name]
             bufs, err = take(gpu, heap, flags, mib)
             held += [b for b, _ in bufs]
             errors = 1 if err else 0
@@ -169,8 +172,7 @@ def run(op, sizes, gpu):
             if op == "write":
                 for _, addr in bufs:
                     gpu.fill(addr, CHUNK, pattern)
-                marked = min(len(bufs) * CHUNK >> 20, grew(gpu, name, base) or 0)  # marked where asked
-                check_settled(f"while {name} was marked")
+                marked = min(len(bufs) * CHUNK >> 20, checkpoint(name, base, f"while {name} was marked") or 0)
                 for bo, _ in bufs:
                     gpu.free(bo)
                     held.remove(bo)
@@ -178,20 +180,20 @@ def run(op, sizes, gpu):
                 held += [b for b, _ in bufs]
                 errors += 1 if err2 else 0
                 err = err or err2
-            seen.append(grew(gpu, name, base))
+            seen.append(checkpoint(name, base, f"before the {name} scan"))
             nonzero, hits, control = scan(gpu, bufs)
-            seen.append(grew(gpu, name, base))  # after every page was touched
-            check_settled(f"during the {name} scan")
+            done = len(bufs) * CHUNK >> 20
+            if nonzero:
+                emit(f"LEAK GPU memory residue: {nonzero} bytes not zero in {done} MiB of fresh {name} ({hits} marker hits)")
+            seen.append(checkpoint(name, base, f"during the {name} scan"))  # after every page was touched
             if op == "write" and not nonzero:
                 for _, addr in bufs:  # left marked and held: the process exit frees them
                     gpu.fill(addr, CHUNK, pattern)
-                seen.append(grew(gpu, name, base))  # still resident once marked for exit
+                seen.append(checkpoint(name, base, f"once {name} was marked for exit"))
             resident = None if None in seen else min(seen)
-            done = len(bufs) * CHUNK >> 20
-            settled[name] = gpu.usage(name)
-            lines.append(f"RESIDUE {name} {op} mib={done} resident={resident if resident is not None else 0} marked={marked} nonzero={nonzero} marker={hits} control={control} errors={errors}")
-            if nonzero:
-                verdicts.append(f"LEAK GPU memory residue: {nonzero} bytes not zero in {done} MiB of fresh {name} ({hits} marker hits)")
+            if resident is not None and base is not None:
+                settled[name] = base + (resident << 20)  # the checked value, never a fresh reading
+            emit(f"RESIDUE {name} {op} mib={done} resident={resident if resident is not None else 0} marked={marked} nonzero={nonzero} marker={hits} control={control} errors={errors}")
             why = ""
             if done < floor:
                 why = f"mapped only {done} MiB"
@@ -205,7 +207,7 @@ def run(op, sizes, gpu):
                 verdicts.append(f"TOOL the residue {op} {why} of {name} (needs {floor} MiB){': ' + err if err else ''}")
             elif control != "ok":
                 verdicts.append(f"TOOL the residue {op} positive control failed on {name}")
-        check_settled("before exit")
+        checkpoint("vram", None, "before exit")
         if moved:
             verdicts.append(f"TOOL the residue {op} cannot attribute placement: {moved[0]}")
         if op == "write" and not verdicts:
@@ -213,7 +215,8 @@ def run(op, sizes, gpu):
     finally:
         for bo in held:
             gpu.free(bo)
-    return lines + verdicts
+    for v in verdicts:
+        emit(v)
 
 
 def main(argv):
@@ -225,8 +228,7 @@ def main(argv):
     except OSError as e:
         print(f"TOOL the residue check cannot open the GPU: {str(e)[:150]}")
         return 0
-    for line in run(argv[1], (int(argv[2]), int(argv[3])), gpu):
-        print(line)
+    run(argv[1], (int(argv[2]), int(argv[3])), gpu, lambda line: print(line, flush=True))
     return 0
 
 
