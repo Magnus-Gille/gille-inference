@@ -49,6 +49,7 @@ export interface AdmissionConfigSnapshot {
 
 export interface StartupConfigSummary {
   count: number;
+  malformedLines: number;
   minBudgets: number | null;
   maxBudgets: number | null;
   latestBudgets: number | null;
@@ -279,6 +280,7 @@ export class ShadowReportBuilder {
   private readonly generationStatus = new Map<string, number>();
   private unprovenDecisions = 0;
   private startupConfigCount = 0;
+  private startupConfigMalformed = 0;
   private minBudgets = Number.POSITIVE_INFINITY;
   private maxBudgets = Number.NEGATIVE_INFINITY;
   private latestConfigTs = Number.NEGATIVE_INFINITY;
@@ -298,7 +300,7 @@ export class ShadowReportBuilder {
   addLine(line: string): void {
     const configParsed = parseAdmissionConfigLine(line);
     if (configParsed !== "skip") {
-      if (configParsed === "malformed") { this.malformed += 1; return; }
+      if (configParsed === "malformed") { this.startupConfigMalformed += 1; return; }
       this.addConfig(configParsed);
       return;
     }
@@ -324,10 +326,11 @@ export class ShadowReportBuilder {
 
   /**
    * A line cut at MAX_LINE_CHARS by a bounded reader: counted as malformed only if its kept prefix
-   * shows it is an admission decision; any other overlong line is ignored like any unrelated line.
+   * shows it is an admission decision or startup config line; unrelated overlong lines are ignored.
    */
   addOverlongLine(prefix: string): void {
-    if (prefix.includes("host_memory_admission")) this.malformed += 1;
+    if (prefix.includes("host_memory_admission_config")) this.startupConfigMalformed += 1;
+    else if (prefix.includes("host_memory_admission")) this.malformed += 1;
   }
 
   add(r: AdmissionRecord): void {
@@ -430,12 +433,20 @@ export class ShadowReportBuilder {
       startupConfigs: this.startupConfigCount > 0
         ? {
           count: this.startupConfigCount,
+          malformedLines: this.startupConfigMalformed,
           minBudgets: this.minBudgets,
           maxBudgets: this.maxBudgets,
           latestBudgets: this.latestBudgets,
           latestMode: this.latestMode,
         }
-        : { count: 0, minBudgets: null, maxBudgets: null, latestBudgets: null, latestMode: null },
+        : {
+          count: 0,
+          malformedLines: this.startupConfigMalformed,
+          minBudgets: null,
+          maxBudgets: null,
+          latestBudgets: null,
+          latestMode: null,
+        },
       oomKillDelta,
       perModel,
       caveats,
@@ -513,13 +524,18 @@ export function renderShadowReport(report: ShadowReport): string {
   lines.push(`- Observation failures: residency ${report.observationFailures.residency}, memory ${report.observationFailures.memory}, revalidation ${report.observationFailures.revalidationFailed}`);
   const generation = Object.entries(report.residencyGeneration.byStatus).map(([k, v]) => `${k} ${v}`).join(", ");
   lines.push(`- Residency generation: ${generation || "not logged"}; decisions with unproven residents: ${report.residencyGeneration.decisionsWithUnprovenResidents}`);
-  if (report.startupConfigs.count > 0) {
+  if (report.startupConfigs.count > 0 || report.startupConfigs.malformedLines > 0) {
     const sc = report.startupConfigs;
-    const warnings: string[] = [];
-    if (sc.latestBudgets === 0) warnings.push("WARNING: 0 declared budgets");
-    if (sc.minBudgets !== sc.maxBudgets) warnings.push("WARNING: budget count changed across restarts");
-    const suffix = warnings.length > 0 ? ` — ${warnings.join("; ")}` : "";
-    lines.push(`- Declared budgets at startup: ${sc.latestBudgets} (min ${sc.minBudgets}, max ${sc.maxBudgets} across ${sc.count} startup(s))${suffix}`);
+    const malformedSuffix = sc.malformedLines > 0 ? ` (${sc.malformedLines} malformed startup config line(s) skipped)` : "";
+    if (sc.count === 0) {
+      lines.push(`- Declared budgets at startup: unavailable${malformedSuffix}`);
+    } else {
+      const warnings: string[] = [];
+      if (sc.latestBudgets === 0) warnings.push("WARNING: 0 declared budgets");
+      if (sc.minBudgets !== sc.maxBudgets) warnings.push("WARNING: budget count changed across restarts");
+      const suffix = warnings.length > 0 ? ` — ${warnings.join("; ")}` : "";
+      lines.push(`- Declared budgets at startup: ${sc.latestBudgets} (min ${sc.minBudgets}, max ${sc.maxBudgets} across ${sc.count} startup(s))${malformedSuffix}${suffix}`);
+    }
   }
   lines.push(`- oom_kill delta: ${report.oomKillDelta ?? "not available"}`);
   lines.push("");

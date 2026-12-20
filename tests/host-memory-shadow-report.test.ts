@@ -264,6 +264,7 @@ describe("startup budget config lines (INFER-582)", () => {
     expect(r.malformedLines).toBe(0);
     expect(r.startupConfigs).toEqual({
       count: 1,
+      malformedLines: 0,
       minBudgets: 3,
       maxBudgets: 3,
       latestBudgets: 3,
@@ -285,6 +286,7 @@ describe("startup budget config lines (INFER-582)", () => {
     });
     expect(drift.startupConfigs).toEqual({
       count: 3,
+      malformedLines: 0,
       minBudgets: 0,
       maxBudgets: 15,
       latestBudgets: 0,
@@ -303,11 +305,30 @@ describe("startup budget config lines (INFER-582)", () => {
     );
     expect(r.startupConfigs).toEqual({
       count: 0,
+      malformedLines: 0,
       minBudgets: null,
       maxBudgets: null,
       latestBudgets: null,
       latestMode: null,
     });
     expect(renderShadowReport(r)).not.toContain("Declared budgets at startup");
+  });
+
+  it("counts malformed and overlong startup config lines separately from malformed decisions", () => {
+    const b = new ShadowReportBuilder();
+    b.addLine("m5 node[1]: host_memory_admission_config {not json");
+    b.addOverlongLine('{"event":"host_memory_admission_config","pad":"xxx');
+    b.addOverlongLine('{"event":"host_memory_admission","pad":"xxx');
+    const r = b.build();
+    expect(r.malformedLines).toBe(1);
+    expect(r.startupConfigs).toEqual({
+      count: 0,
+      malformedLines: 2,
+      minBudgets: null,
+      maxBudgets: null,
+      latestBudgets: null,
+      latestMode: null,
+    });
+    expect(renderShadowReport(r)).toContain("Declared budgets at startup: unavailable (2 malformed startup config line(s) skipped)");
   });
 });

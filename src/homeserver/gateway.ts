@@ -4814,17 +4814,6 @@ export function startGateway(
   if (cfg.hostMemoryAdmission.mode === "enforce" && cfg.hostMemoryAdmission.residencyGeneration !== "procfs") {
     console.warn("[host-memory-admission] enforce without a residency generation keeps the same-id reload gap (ADR-008, INFER-557)");
   }
-  // INFER-582: emit one content-free startup summary so shadow reports and operators immediately
-  // notice if a later EnvironmentFile wiped or shrank HOMESERVER_HOST_MEMORY_MODEL_BUDGETS_GIB.
-  console.log(JSON.stringify({
-    event: "host_memory_admission_config",
-    ts: new Date().toISOString(),
-    mode: cfg.hostMemoryAdmission.mode,
-    budgetCount: cfg.hostMemoryAdmission.modelBudgetBytes.size,
-    reclaimCount: cfg.hostMemoryAdmission.modelReclaimBytes.size,
-    reserveGiB: Math.round((cfg.hostMemoryAdmission.reserveBytes / 1024 ** 3) * 100) / 100,
-    jobEnforce: cfg.hostMemoryAdmission.jobEnforce === true,
-  }));
   const controller = new AdmissionController({
     maxInflight: cfg.maxInflight,
     ownerQueueMaxMs: cfg.ownerQueueMaxMs,
@@ -4971,6 +4960,17 @@ export function startGateway(
           "⚠  No API keys configured (loopback only). Protected routes still require a bearer; mint the first key with the local CLI."
         );
       console.log(`   proxying inference upstream at ${cfg.lmStudioBaseUrl}`);
+      // INFER-582: emit only after bind succeeds so a failed launch never overwrites the latest
+      // serving gateway's startup config summary in shadow reports.
+      console.log(JSON.stringify({
+        event: "host_memory_admission_config",
+        ts: new Date().toISOString(),
+        mode: cfg.hostMemoryAdmission.mode,
+        budgetCount: cfg.hostMemoryAdmission.modelBudgetBytes.size,
+        reclaimCount: cfg.hostMemoryAdmission.modelReclaimBytes.size,
+        reserveGiB: Math.round((cfg.hostMemoryAdmission.reserveBytes / 1024 ** 3) * 100) / 100,
+        jobEnforce: cfg.hostMemoryAdmission.jobEnforce === true,
+      }));
       const backfillAbort = new AbortController();
       const backfillTask = runTaskExposureBackfillChunked(taskExposureDb, undefined, {
         signal: backfillAbort.signal,

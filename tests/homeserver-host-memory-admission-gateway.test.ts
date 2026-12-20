@@ -548,8 +548,18 @@ describe("remaining gateway model-start admission (#353)", () => {
           HOMESERVER_HOST_MEMORY_RESERVE_GIB: "18",
         },
         async () => {
-          // Wait briefly for the background warmCatalogue() promise to emit its warning.
-          await new Promise((resolve) => setTimeout(resolve, 100));
+          // Wait for the background warmCatalogue() promise to emit its warning instead of using a fixed sleep.
+          const deadline = Date.now() + 2000;
+          const hasWarning = () => warnSpy.mock.calls.some((c) => {
+            const w = c.map(String).join(" ");
+            return w.includes("[host-memory-admission]")
+              && w.includes("undeclared-model")
+              && w.includes("if memory admission enforces");
+          });
+          while (!hasWarning() && Date.now() < deadline) {
+            await new Promise((resolve) => setTimeout(resolve, 10));
+          }
+          expect(hasWarning()).toBe(true);
         },
       );
       const configLines = logSpy.mock.calls
