@@ -725,6 +725,10 @@ gpu_probe() {  # INFER-633: the job sandbox plus the render node, in an open win
   gpu_decide probe
   if [ "$use_gpu" = 1 ] && ! gpu_start; then use_gpu=0; fi
   [ "$use_gpu" = 1 ] || { lease_drop; log "INCONCLUSIVE: $gpu_why"; return 1; }
+  # The probe needs more than a job's GPU_MIN_LEFT: its unit may run 150 s (residue test, Godot).
+  if [ $((gpu_until - $(date +%s))) -lt 240 ]; then
+    gpu_end; lease_drop; log "INCONCLUSIVE: less than 4 minutes left in the art session window"; return 1
+  fi
   # Under the same live checks as a job's step: window, guard and its liveness, memory, disk.
   local prc=0
   guarded probe_phase || prc=$?

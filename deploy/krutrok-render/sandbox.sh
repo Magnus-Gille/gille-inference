@@ -123,12 +123,15 @@ gpuprobe)
       r=0 left=$(( rend - $(date +%s) ))
       [ "$left" -gt 0 ] || { echo "TOOL the residue test ran out of time before its $op"; break; }
       o=$(timeout -k 5 "$left" /usr/bin/python3 -I "$res" "$op" "$vram" "$gtt" 2>&1) || r=$?
-      o=$(printf '%s\n' "$o" | tr -cd '[:print:]\n' | cut -c1-200 | head -n 10)
-      printf '%s\n' "$o"
+      o=$(printf '%s\n' "$o" | tr -cd '[:print:]\n' | cut -c1-200)
+      # Verdict lines in full (the script prints a handful), other output clipped; the checks
+      # below read the whole output, not what is printed.
+      grep -E '^(RESIDUE|LEAK|TOOL) ' <<<"$o" | head -n 20 || true
+      grep -Ev '^(RESIDUE|LEAK|TOOL) ' <<<"$o" | head -n 5 | sed 's/^/LOG residue: /' || true
       if [ "$r" != 0 ]; then echo "TOOL the residue $op exited with $r"; break; fi
       grep -q '^\(LEAK\|TOOL\) ' <<<"$o" && break
       for d in vram gtt; do
-        grep -Eq "^RESIDUE $d $op mib=[1-9][0-9]* nonzero=0 marker=0 control=ok errors=[0-9]+\$" <<<"$o" \
+        grep -Eq "^RESIDUE $d $op mib=[1-9][0-9]* resident=[1-9][0-9]* marked=[0-9]+ nonzero=0 marker=0 control=ok errors=[0-9]+\$" <<<"$o" \
           || { echo "TOOL the residue $op gave no clean $d result"; break 2; }
       done
     done

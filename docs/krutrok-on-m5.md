@@ -546,10 +546,12 @@ guard stops the running GPU job.
    unload it allocates fresh VRAM and GTT straight from the amdgpu driver (libdrm, without
    `VRAM_CLEARED`; sized from `GPU_JOB_MAX_MIB`: 384 MiB VRAM and 5,248 MiB GTT at the default
    8,192), never writes them, and requires every byte to read as zero. Then one process fills the
-   same amount with a marker, frees it and scans what it gets back, and a second process scans
-   again. Each phase needs a clean `RESIDUE` line for both domains with coverage (at least 128 MiB
-   VRAM and 1 GiB GTT) and a passing positive control (a marker written and read back through the
-   same mapping), else the probe is inconclusive. A `LEAK GPU memory residue` line fails it and is
+   same amount with a marker, frees it and scans what it gets back, marks that too and exits
+   holding it, and a second process scans again. Each phase needs a clean `RESIDUE` line for both
+   domains with coverage (at least 128 MiB VRAM and 1 GiB GTT mapped, resident in that domain by
+   the driver's own usage counters, and for the writer marked) and a passing positive control (a
+   marker written and read back through the same mapping), else the probe is inconclusive. The
+   probe needs at least 4 minutes left in the window. A `LEAK GPU memory residue` line fails it and is
    a no-go until the kernel is fixed. **A clean result is necessary, not sufficient:** it samples
    the pages the kernel hands back, and nothing forces those to be the ones an earlier owner used.
    Before `GPU=on`, also record in INFER-633 how the deployed kernel clears memory for user

@@ -5,8 +5,9 @@ sandbox, in an art session window, after the gateway has unloaded its models.
   gpu-residue.py scan  VRAM_MIB GTT_MIB   allocate fresh buffers, never write them, and count bytes
                                           that are not zero (and the marker below)
   gpu-residue.py write VRAM_MIB GTT_MIB   fill fresh buffers with the marker, free them, allocate the
-                                          same amount again in this process and scan it; the
-                                          kernel frees the rest at exit, for the next scan process
+                                          same amount again in this process and scan it, then fill
+                                          those with the marker too and exit holding them, so the
+                                          next scan process meets memory freed by process exit
 
 Freshly allocated GPU memory must read as zeros: anything else is what an earlier owner of the
 memory left (a model's weights, KV cache, another job). The buffers come straight from the
@@ -19,10 +20,12 @@ sampled was cleared; it does not show that all freed memory is. What it can esta
   - a positive control: the first buffer of each domain, once scanned, gets the marker written
     and read back through the same mapping (the read path sees real memory, not a zero page);
   - coverage: at least MIN_VRAM_MIB and MIN_GTT_MIB (or all that was asked for) in each domain,
-    else the result is inconclusive. The domain is the one requested; the kernel may place a
-    VRAM request elsewhere (that is not visible through libdrm).
+    mapped, actually resident there, and (for write) marked, else the result is inconclusive.
+    Residency is the growth of the driver's own VRAM/GTT usage counters (AMDGPU_INFO_VRAM_USAGE,
+    AMDGPU_INFO_GTT_USAGE) while the buffers are held: device-wide, so it assumes nothing else
+    allocates meanwhile (the art session window has the GPU to itself, models unloaded).
 Output, one line per domain, then any verdict lines:
-  RESIDUE <domain> <op> mib=<n> nonzero=<bytes> marker=<hits> control=ok|failed errors=<n>
+  RESIDUE <domain> <op> mib=<n> resident=<n> marked=<n> nonzero=<bytes> marker=<hits> control=ok|failed errors=<n>
   LEAK GPU memory residue: ...      (a scan found bytes that are not zero)
   TOOL ...                          (the check could not run, covered too little, or the control failed)
 """
@@ -33,7 +36,8 @@ import sys
 
 CHUNK = 64 << 20
 MARKER = b"KRUTROK-RESIDUE-MARKER-INFER633\n"
-DOMAINS = (("vram", 0x4, 0x1), ("gtt", 0x2, 0x0))  # name, AMDGPU_GEM_DOMAIN_*, AMDGPU_GEM_CREATE_CPU_ACCESS_REQUIRED for VRAM
+# name, AMDGPU_GEM_DOMAIN_*, AMDGPU_GEM_CREATE_CPU_ACCESS_REQUIRED for VRAM, AMDGPU_INFO_*_USAGE
+DOMAINS = (("vram", 0x4, 0x1, 0x10), ("gtt", 0x2, 0x0, 0x1f))
 MIN_VRAM_MIB = 128
 MIN_GTT_MIB = 1024
 
@@ -70,6 +74,13 @@ class Amdgpu:
             self.lib.amdgpu_bo_free(bo)
             return f"amdgpu_bo_cpu_map {r}"
         return bo, ptr.value
+
+    def usage(self, info_id):
+        """The driver's usage counter for a domain, in bytes, or None if the query fails."""
+        v = ctypes.c_uint64()
+        if self.lib.amdgpu_query_info(self.dev, ctypes.c_uint(info_id), ctypes.c_uint(8), ctypes.byref(v)) != 0:
+            return None
+        return v.value
 
     def read(self, addr, size):
         return ctypes.string_at(addr, size)
@@ -113,13 +124,16 @@ def run(op, sizes, gpu):
     pattern = MARKER * (CHUNK // len(MARKER))
     held, lines, verdicts = [], [], []
     try:
-        for (name, heap, flags), mib in zip(DOMAINS, sizes):
+        for (name, heap, flags, info), mib in zip(DOMAINS, sizes):
+            base = gpu.usage(info)
             bufs, err = take(gpu, heap, flags, mib)
             held += [b for b, _ in bufs]
             errors = 1 if err else 0
+            marked = 0
             if op == "write":
                 for _, addr in bufs:
                     gpu.fill(addr, CHUNK, pattern)
+                marked = len(bufs) * CHUNK >> 20
                 for bo, _ in bufs:
                     gpu.free(bo)
                     held.remove(bo)
@@ -127,16 +141,30 @@ def run(op, sizes, gpu):
                 held += [b for b, _ in bufs]
                 errors += 1 if err2 else 0
                 err = err or err2
+            now = gpu.usage(info)
+            resident = 0 if base is None or now is None else max(0, now - base) >> 20
             nonzero, hits, control = scan(gpu, bufs)
             done = len(bufs) * CHUNK >> 20
-            lines.append(f"RESIDUE {name} {op} mib={done} nonzero={nonzero} marker={hits} control={control} errors={errors}")
+            floor = max(1, min(MIN_VRAM_MIB if name == "vram" else MIN_GTT_MIB, mib))
+            if op == "write" and not nonzero:
+                for _, addr in bufs:  # left marked and held: the process exit frees them
+                    gpu.fill(addr, CHUNK, pattern)
+            lines.append(f"RESIDUE {name} {op} mib={done} resident={resident} marked={marked} nonzero={nonzero} marker={hits} control={control} errors={errors}")
             if nonzero:
                 verdicts.append(f"LEAK GPU memory residue: {nonzero} bytes not zero in {done} MiB of fresh {name} ({hits} marker hits)")
-            floor = min(MIN_VRAM_MIB if name == "vram" else MIN_GTT_MIB, mib)
-            if done < floor or done == 0:
-                verdicts.append(f"TOOL the residue {op} covered only {done} MiB of {name} (needs {floor}){': ' + err if err else ''}")
+            why = ""
+            if done < floor:
+                why = f"mapped only {done} MiB"
+            elif resident < floor:
+                why = f"only {resident} MiB resident" if base is not None and now is not None else "residency unknown"
+            elif op == "write" and marked < floor:
+                why = f"marked only {marked} MiB"
+            if why:
+                verdicts.append(f"TOOL the residue {op} {why} of {name} (needs {floor} MiB){': ' + err if err else ''}")
             elif control != "ok":
                 verdicts.append(f"TOOL the residue {op} positive control failed on {name}")
+        if op == "write" and not verdicts:
+            held = []  # the marked buffers stay live until exit
     finally:
         for bo in held:
             gpu.free(bo)

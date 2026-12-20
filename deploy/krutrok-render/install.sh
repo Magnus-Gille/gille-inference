@@ -757,12 +757,14 @@ gpu-probe)
   put_file 0600 "$STATE/gpu-probe.request" </dev/null
   # The probe's own result, not the whole dispatcher run (which then drains queued renders).
   systemctl start --no-block krutrok-render-dispatch.service || die "cannot start the dispatcher"
-  for _ in $(seq 1 300); do
+  # Queue wait (120 s, status calls up to 20 s) + guard start + probe deadline (180 s) + fence and
+  # lease release, with room to spare.
+  for _ in $(seq 1 600); do
     [ ! -f "$STATE/gpu-probe.result" ] || break
     sleep 1
   done
   rm -f -- "$STATE/gpu-probe.request"
-  [ -f "$STATE/gpu-probe.result" ] || die "the dispatcher did not run the probe within 5 minutes (see journalctl -u krutrok-render-dispatch)"
+  [ -f "$STATE/gpu-probe.result" ] || die "the dispatcher did not run the probe within 10 minutes (see journalctl -u krutrok-render-dispatch)"
   cat "$STATE/gpu-probe.result"
   # Only the dispatcher's own last line counts: probe output above it cannot stand in for it.
   [ "$(tail -n 1 "$STATE/gpu-probe.result")" = rc=0 ] || die "the GPU probe failed (or was inconclusive)"

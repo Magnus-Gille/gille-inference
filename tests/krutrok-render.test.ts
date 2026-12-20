@@ -138,7 +138,7 @@ describe("sandbox.sh gpuprobe (INFER-633)", () => {
 
   // gpu-residue.py stand-in next to a copy of sandbox.sh (the real one needs an amdgpu render node;
   // its logic is tested below with a fake libdrm backend).
-  const RESIDUE_OK = '#!/usr/bin/python3\nimport sys\nfor d in ("vram", "gtt"): print(f"RESIDUE {d} {sys.argv[1]} mib={sys.argv[2 if d == \'vram\' else 3]} nonzero=0 marker=0 control=ok errors=0")\nopen(sys.argv[0] + ".log", "a").write(" ".join(sys.argv[1:]) + "\\n")\n';
+  const RESIDUE_OK = '#!/usr/bin/python3\nimport sys\nfor d in ("vram", "gtt"):\n    m = sys.argv[2 if d == "vram" else 3]\n    print(f"RESIDUE {d} {sys.argv[1]} mib={m} resident={m} marked={m if sys.argv[1] == \'write\' else 0} nonzero=0 marker=0 control=ok errors=0")\nopen(sys.argv[0] + ".log", "a").write(" ".join(sys.argv[1:]) + "\\n")\n';
   function run(godot: string, residue = RESIDUE_OK, mib = "8192") {
     const bin = join(T, "bin"), lib = join(T, "lib");
     mkdirSync(bin);
@@ -214,15 +214,21 @@ describe("sandbox.sh gpuprobe (INFER-633)", () => {
     expect(r.stdout).toContain("TOOL the residue scan exited with 3");
     r = again('#!/usr/bin/python3\n'); // exits 0 and says nothing
     expect(r.stdout).toContain("TOOL the residue scan gave no clean vram result");
-    r = again('#!/usr/bin/python3\nprint("RESIDUE vram scan mib=384 nonzero=0 marker=0 control=ok errors=0")\n'); // no GTT line
+    r = again('#!/usr/bin/python3\nprint("RESIDUE vram scan mib=384 resident=384 marked=0 nonzero=0 marker=0 control=ok errors=0")\n'); // no GTT line
     expect(r.stdout).toContain("TOOL the residue scan gave no clean gtt result");
-    r = again('#!/usr/bin/python3\nfor d in ("vram", "gtt"): print(f"RESIDUE {d} scan mib=0 nonzero=0 marker=0 control=ok errors=1")\n');
+    r = again('#!/usr/bin/python3\nfor d in ("vram", "gtt"): print(f"RESIDUE {d} scan mib=0 resident=0 marked=0 nonzero=0 marker=0 control=ok errors=1")\n');
     expect(r.stdout).toContain("TOOL the residue scan gave no clean vram result"); // no coverage is no result
-    r = again('#!/usr/bin/python3\nfor d in ("vram", "gtt"): print(f"RESIDUE {d} scan mib=64 nonzero=0 marker=0 control=failed errors=0")\n');
+    r = again('#!/usr/bin/python3\nfor d in ("vram", "gtt"): print(f"RESIDUE {d} scan mib=64 resident=64 marked=0 nonzero=0 marker=0 control=failed errors=0")\n');
     expect(r.stdout).toContain("TOOL the residue scan gave no clean vram result");
+    // A verdict after many lines of library noise is still seen (and printed).
+    r = again('#!/usr/bin/python3\nfor i in range(12): print(f"libdrm noise {i}")\nfor d in ("vram", "gtt"): print(f"RESIDUE {d} scan mib=64 resident=64 marked=0 nonzero=0 marker=0 control=ok errors=0")\nprint("TOOL the residue scan only 64 MiB resident of vram (needs 128 MiB)")\nopen(__file__ + ".log", "a").write("x\\n")\n');
+    expect(r.stdout).toContain("TOOL the residue scan only 64 MiB resident of vram (needs 128 MiB)");
+    expect(r.stdout).toContain("LOG residue: libdrm noise 0");
+    expect(r.stdout).not.toContain("libdrm noise 5");
+    expect(readFileSync(join(T, "lib/gpu-residue.py.log"), "utf8")).toBe("x\n"); // and it stopped there
   });
 
-  it("gpu-residue.py: counts, coverage floors in both domains, positive control, write-free-rescan, and frees what it took", () => {
+  it("gpu-residue.py: counts, coverage and residency floors, positive control, marked write left to process exit", () => {
     const py = `
 import importlib.util, json
 spec = importlib.util.spec_from_file_location("res", ${JSON.stringify(join(DIR, "gpu-residue.py"))})
@@ -230,22 +236,30 @@ res = importlib.util.module_from_spec(spec); spec.loader.exec_module(res)
 res.CHUNK = 1 << 16  # 16 chunks per MiB; tiny sizes keep this test small
 res.MIN_VRAM_MIB, res.MIN_GTT_MIB = 1, 2
 class Fake:
-    """Freed chunks come back first (LIFO), like a page pool; leak=True keeps their old content."""
-    def __init__(self, dirty=b"", cap=10**9, leak=False, broken_map=False, vram_cap=10**9):
-        self.mem, self.pool, self.live, self.n = {}, [], set(), 0
-        self.dirty, self.cap, self.leak, self.broken_map, self.vram_cap = dirty, cap, leak, broken_map, vram_cap
-        self.vram_live = 0
+    """Freed chunks come back first (LIFO), like a page pool; leak=True keeps their old content.
+    vram_room: chunks VRAM can hold before the driver places VRAM requests in GTT."""
+    def __init__(self, dirty=b"", cap=10**9, leak=False, broken_map=False, vram_room=10**9, no_usage=False, fail_first=0):
+        self.mem, self.pool, self.live, self.n, self.where = {}, [], set(), 0, {}
+        self.dirty, self.cap, self.leak, self.broken_map, self.vram_room = dirty, cap, leak, broken_map, vram_room
+        self.no_usage, self.fail_first, self.calls = no_usage, fail_first, 0
     def alloc(self, size, heap, flags):
+        self.calls += 1
+        if self.calls == self.fail_first + 1 and self.fail_first: return "amdgpu_bo_alloc -5"
         if len(self.live) >= self.cap: return "amdgpu_bo_alloc -12"
-        if heap == 4 and self.vram_live >= self.vram_cap: return "amdgpu_bo_alloc -12"
         if self.pool:
             n = self.pool.pop()
             if not self.leak: self.mem[n] = bytearray(size)
         else:
             self.n += 1; n = self.n
             self.mem[n] = bytearray(size); self.mem[n][:len(self.dirty)] = self.dirty
-        self.live.add(n); self.vram_live += heap == 4
+        in_vram = sum(1 for b in self.live if self.where[b] == "vram")
+        self.where[n] = "vram" if heap == 4 and in_vram < self.vram_room else "gtt"
+        self.live.add(n)
         return n, n
+    def usage(self, info):
+        if self.no_usage: return None
+        dom = "vram" if info == 0x10 else "gtt"
+        return 1000 * res.CHUNK + sum(res.CHUNK for b in self.live if self.where[b] == dom)
     def read(self, addr, size): return b"\\0" * size if self.broken_map else bytes(self.mem[addr][:size])
     def fill(self, addr, size, pattern): self.mem[addr][:size] = pattern[:size]
     def free(self, bo):
@@ -254,26 +268,33 @@ out = {}
 f = Fake(); out["clean"] = res.run("scan", (1, 2), f); out["freed"] = not f.live
 out["dirty"] = res.run("scan", (1, 2), Fake(res.MARKER * 2 + b"x"))
 out["short"] = res.run("scan", (1, 4), Fake(cap=20))
-out["novram"] = res.run("scan", (1, 2), Fake(vram_cap=0))
+out["fallback"] = res.run("scan", (1, 2), Fake(vram_room=8))
+out["nousage"] = res.run("scan", (1, 2), Fake(no_usage=True))
 out["control"] = res.run("scan", (1, 2), Fake(broken_map=True))
-f = Fake(); out["write"] = res.run("write", (1, 2), f); out["wfreed"] = not f.live
+f = Fake(); out["write"] = res.run("write", (1, 2), f)
+out["wlive"] = len(f.live) == 48 and all(bytes(f.mem[b][:64]) == res.MARKER * 2 for b in f.live)
 out["writeleak"] = res.run("write", (1, 2), Fake(leak=True))
+f = Fake(fail_first=4); out["wfloor"] = res.run("write", (1, 2), f); out["wfloorfreed"] = not f.live
 print(json.dumps(out))
 `;
     const r = spawnSync("python3", ["-I", "-c", py], { encoding: "utf8" });
     expect(r.status, r.stderr).toBe(0);
     const o = JSON.parse(r.stdout);
-    expect(o.clean).toEqual(["RESIDUE vram scan mib=1 nonzero=0 marker=0 control=ok errors=0", "RESIDUE gtt scan mib=2 nonzero=0 marker=0 control=ok errors=0"]);
+    expect(o.clean).toEqual(["RESIDUE vram scan mib=1 resident=1 marked=0 nonzero=0 marker=0 control=ok errors=0", "RESIDUE gtt scan mib=2 resident=2 marked=0 nonzero=0 marker=0 control=ok errors=0"]);
     expect(o.freed).toBe(true);
     // 16 VRAM chunks, each starting with two markers and an "x": 65 bytes not zero, 2 hits per chunk.
     expect(o.dirty).toContain("LEAK GPU memory residue: 1040 bytes not zero in 1 MiB of fresh vram (32 marker hits)");
-    expect(o.short).toContain("TOOL the residue scan covered only 0 MiB of gtt (needs 2): amdgpu_bo_alloc -12");
-    expect(o.novram).toContain("TOOL the residue scan covered only 0 MiB of vram (needs 1): amdgpu_bo_alloc -12");
+    expect(o.short).toContain("TOOL the residue scan mapped only 0 MiB of gtt (needs 2 MiB): amdgpu_bo_alloc -12");
+    // The driver put half the VRAM request in GTT: mapped 1 MiB, but only 0.5 MiB resident in VRAM.
+    expect(o.fallback).toContain("TOOL the residue scan only 0 MiB resident of vram (needs 1 MiB)");
+    expect(o.nousage).toContain("TOOL the residue scan residency unknown of vram (needs 1 MiB)");
     expect(o.control).toContain("TOOL the residue scan positive control failed on vram");
-    expect(o.write).toEqual(["RESIDUE vram write mib=1 nonzero=0 marker=0 control=ok errors=0", "RESIDUE gtt write mib=2 nonzero=0 marker=0 control=ok errors=0"]);
-    expect(o.wfreed).toBe(true);
-    // A pool that hands freed pages back uncleared: the same-process rescan finds the marker.
+    expect(o.write).toEqual(["RESIDUE vram write mib=1 resident=1 marked=1 nonzero=0 marker=0 control=ok errors=0", "RESIDUE gtt write mib=2 resident=2 marked=2 nonzero=0 marker=0 control=ok errors=0"]);
+    expect(o.wlive).toBe(true); // marked buffers left live for the process exit to free
     expect(o.writeleak.find((l: string) => l.startsWith("LEAK GPU memory residue:") && l.includes("of fresh vram"))).toBeTruthy();
+    // The first batch failed after 4 chunks: the rescan reached 1 MiB, but only 0 MiB was marked.
+    expect(o.wfloor).toContain("TOOL the residue write marked only 0 MiB of vram (needs 1 MiB): amdgpu_bo_alloc -5");
+    expect(o.wfloorfreed).toBe(true);
   });
 
   it.skipIf(!HAS_PROBE_TOOLS)("fails without a read-back frame, even on RADV with exit 0", () => {
