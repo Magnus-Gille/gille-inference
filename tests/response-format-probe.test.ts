@@ -52,7 +52,7 @@ function makeSequenceFetch(responses: Array<Response | Error>) {
 
 describe("evaluateResponseFormatContent", () => {
   it("evaluates json_object strictly as a plain JSON object", () => {
-    expect(evaluateResponseFormatContent("json_object", '{"ok":true}')).toEqual({ verdict: "enforced", reasons: [] });
+    expect(evaluateResponseFormatContent("json_object", '{"ok":true}')).toEqual({ verdict: "conformed", reasons: [] });
     expect(evaluateResponseFormatContent("json_object", "hello plain text")).toEqual({ verdict: "ignored", reasons: ["non_json_output"] });
     expect(evaluateResponseFormatContent("json_object", '["a","b"]')).toEqual({ verdict: "ignored", reasons: ["non_object_json"] });
     expect(evaluateResponseFormatContent("json_object", "42")).toEqual({ verdict: "ignored", reasons: ["non_object_json"] });
@@ -60,7 +60,7 @@ describe("evaluateResponseFormatContent", () => {
   });
 
   it("evaluates strict json_schema keys, enum, and types", () => {
-    expect(evaluateResponseFormatContent("json_schema", '{"verdict":"pass","count":1}')).toEqual({ verdict: "enforced", reasons: [] });
+    expect(evaluateResponseFormatContent("json_schema", '{"verdict":"pass","count":1}')).toEqual({ verdict: "conformed", reasons: [] });
     expect(evaluateResponseFormatContent("json_schema", "not json")).toEqual({ verdict: "ignored", reasons: ["non_json_output"] });
     expect(evaluateResponseFormatContent("json_schema", '{"verdict":"neutral","count":1}')).toEqual({ verdict: "ignored", reasons: ["schema_enum_violation"] });
     expect(evaluateResponseFormatContent("json_schema", '{"verdict":"pass","count":1,"notes":"extra"}')).toEqual({ verdict: "ignored", reasons: ["schema_extra_key"] });
@@ -71,7 +71,7 @@ describe("evaluateResponseFormatContent", () => {
 });
 
 describe("runResponseFormatProbe", () => {
-  it("passes only when the control violates format and the formatted call conforms", async () => {
+  it("reports conformed (grammar not proven) only when control violates format and formatted conforms", async () => {
     const { fetchImpl, seen } = makeSequenceFetch([
       chatResponse("one two three"), // json_object control (plain text)
       chatResponse('{"words":"ignored"}'), // json_object formatted (JSON object)
@@ -81,17 +81,19 @@ describe("runResponseFormatProbe", () => {
     const report = await runResponseFormatProbe(["qwen4-35b-a3b"], {
       baseUrl: "https://gateway.test",
       apiKey: FAKE_KEY,
+      maxTokens: 512,
       fetchImpl,
     });
     expect(report).toEqual({
       source: "response-format-probe-v1",
-      allEnforced: true,
+      allConformed: true,
+      abortedCaptureUnsuppressed: false,
       results: [{
         model: "qwen4-35b-a3b",
-        allEnforced: true,
+        allConformed: true,
         checks: [
-          { check: "json_object", verdict: "enforced", httpStatus: 200, controlHttpStatus: 200, reasons: [] },
-          { check: "json_schema", verdict: "enforced", httpStatus: 200, controlHttpStatus: 200, reasons: [] },
+          { check: "json_object", verdict: "conformed", httpStatus: 200, controlHttpStatus: 200, reasons: ["grammar_not_proven"] },
+          { check: "json_schema", verdict: "conformed", httpStatus: 200, controlHttpStatus: 200, reasons: ["grammar_not_proven"] },
         ],
       }],
     });
@@ -102,6 +104,7 @@ describe("runResponseFormatProbe", () => {
       expect(call.headers["x-content-capture"]).toBe("none");
       expect(call.headers["x-traffic-purpose"]).toBe("synthetic");
       expect(call.headers["authorization"]).toBe(`Bearer ${FAKE_KEY}`);
+      expect(call.body["max_tokens"]).toBe(512);
     }
     expect(seen[0]!.body["response_format"]).toBeUndefined();
     expect(seen[1]!.body["response_format"]).toEqual({ type: "json_object" });
@@ -122,7 +125,7 @@ describe("runResponseFormatProbe", () => {
       mode: "json_object",
       fetchImpl,
     });
-    expect(report.allEnforced).toBe(false);
+    expect(report.allConformed).toBe(false);
     expect(report.results[0]!.checks[0]).toEqual({
       check: "json_object",
       verdict: "inconclusive",
@@ -139,25 +142,27 @@ describe("runResponseFormatProbe", () => {
     });
   });
 
-  it("fails closed when the gateway omits X-Content-Capture: suppressed without sending a second call", async () => {
+  it("aborts the entire multi-model, multi-check probe on the first missing capture-suppression header", async () => {
     const { fetchImpl, seen } = makeSequenceFetch([
       chatResponse("plain text", { captureHeader: null }),
     ]);
-    const report = await runResponseFormatProbe(["m1"], {
+    const report = await runResponseFormatProbe(["m1", "m2"], {
       baseUrl: "https://gateway.test",
       apiKey: FAKE_KEY,
-      mode: "json_object",
+      mode: "both",
       fetchImpl,
     });
     expect(seen).toHaveLength(1);
-    expect(report.allEnforced).toBe(false);
-    expect(report.results[0]!.checks[0]).toEqual({
+    expect(report.allConformed).toBe(false);
+    expect(report.abortedCaptureUnsuppressed).toBe(true);
+    expect(report.results).toHaveLength(1);
+    expect(report.results[0]!.checks).toEqual([{
       check: "json_object",
       verdict: "inconclusive",
       httpStatus: null,
       controlHttpStatus: 200,
       reasons: ["content_capture_not_suppressed"],
-    });
+    }]);
   });
 
   it("classifies finish_reason=length truncation as inconclusive rather than ignored", async () => {
@@ -171,7 +176,7 @@ describe("runResponseFormatProbe", () => {
       mode: "json_object",
       fetchImpl,
     });
-    expect(report.allEnforced).toBe(false);
+    expect(report.allConformed).toBe(false);
     expect(report.results[0]!.checks[0]).toEqual({
       check: "json_object",
       verdict: "inconclusive",
@@ -194,7 +199,7 @@ describe("runResponseFormatProbe", () => {
       apiKey: FAKE_KEY,
       fetchImpl,
     });
-    expect(report.allEnforced).toBe(false);
+    expect(report.allConformed).toBe(false);
     expect(report.results[0]!.checks[0]).toEqual({
       check: "json_object",
       verdict: "ignored",
@@ -232,7 +237,7 @@ describe("runResponseFormatProbe", () => {
       ["m1", "m2", "m3", "m4", "m5", "m6", "m7"],
       { baseUrl: "https://gateway.test", apiKey: FAKE_KEY, mode: "json_object", fetchImpl },
     );
-    expect(report.allEnforced).toBe(false);
+    expect(report.allConformed).toBe(false);
     expect(report.results.map((r) => r.checks[0])).toEqual([
       { check: "json_object", verdict: "inconclusive", httpStatus: 502, controlHttpStatus: 200, reasons: ["upstream_unavailable"] },
       { check: "json_object", verdict: "inconclusive", httpStatus: 503, controlHttpStatus: 200, reasons: ["upstream_unavailable"] },
@@ -248,16 +253,22 @@ describe("runResponseFormatProbe", () => {
 });
 
 describe("scripts/response-format-probe.ts CLI", () => {
-  it("supports --dry-run without an API key and exits 0", async () => {
+  it("supports --dry-run with --max-tokens without an API key and exits 0", async () => {
     const env = { ...process.env };
     delete env["M5_API_KEY"];
     delete env["HOMESERVER_API_KEY"];
     const { stdout } = await execFileAsync(TSX_BIN, [
-      CLI_PATH, "--base-url", "https://gateway.test", "--model", "qwen4-35b-a3b", "--mode", "both", "--dry-run", "--json",
+      CLI_PATH, "--base-url", "https://gateway.test", "--model", "qwen4-35b-a3b", "--mode", "both", "--max-tokens", "2048", "--dry-run", "--json",
     ], { env });
-    const parsed = JSON.parse(stdout) as { dryRun: boolean; targets: Array<{ model: string; requestCount: number }> };
+    const parsed = JSON.parse(stdout) as { dryRun: boolean; maxTokens: number; targets: Array<{ model: string; maxTokensByCheck: Record<string, number>; requestCount: number }> };
     expect(parsed.dryRun).toBe(true);
-    expect(parsed.targets).toEqual([{ model: "qwen4-35b-a3b", checks: ["json_object", "json_schema"], requestCount: 4 }]);
+    expect(parsed.maxTokens).toBe(2048);
+    expect(parsed.targets).toEqual([{
+      model: "qwen4-35b-a3b",
+      checks: ["json_object", "json_schema"],
+      maxTokensByCheck: { json_object: 2048, json_schema: 2048 },
+      requestCount: 4,
+    }]);
   });
 
   it("drains large piped stdout completely on dry-run without truncating JSON", async () => {
@@ -313,8 +324,8 @@ describe("scripts/response-format-probe.ts CLI", () => {
         stdout = e.stdout ?? "";
       }
       expect(exitCode).toBe(1);
-      const parsed = JSON.parse(stdout) as { allEnforced: boolean; results: Array<{ checks: Array<{ verdict: string; reasons: string[] }> }> };
-      expect(parsed.allEnforced).toBe(false);
+      const parsed = JSON.parse(stdout) as { allConformed: boolean; results: Array<{ checks: Array<{ verdict: string; reasons: string[] }> }> };
+      expect(parsed.allConformed).toBe(false);
       expect(parsed.results[0]!.checks[0]).toMatchObject({ verdict: "ignored", reasons: ["non_json_output"] });
       expect(stdout).not.toContain(FAKE_KEY);
       expect(stdout).not.toContain("hello plain text");

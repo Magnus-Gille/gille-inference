@@ -1,18 +1,19 @@
 /**
  * Content-free synthetic `response_format` contract probe (INFER-581).
  *
- * Regression canary verifying that `/v1/chat/completions` actually enforces grammar-constrained
- * decoding for `response_format: { type: "json_object" }` and strict `json_schema` requests.
- * Each check sends a short adversarial synthetic prompt twice: first without `response_format`
- * (control) and then with `response_format` (formatted). Enforcement is reported only when the
- * formatted response conforms while the control response does not.
+ * Regression canary measuring whether `/v1/chat/completions` produces outputs that conform to
+ * `response_format: { type: "json_object" }` and strict `json_schema` requests when prompted to
+ * violate the requested format. Each check sends the synthetic prompt twice with identical
+ * settings: first without `response_format` (control) and then with `response_format`
+ * (formatted). It reports `conformed` only when the formatted response conforms while the control
+ * does not. This is observed behavioral conformance, NOT proof of grammar-constrained decoding,
+ * because a backend could also achieve conformance via prompt steering.
  *
  * All traffic goes through the injected `fetch`, so unit tests are hermetic. Every request opts
  * out of gateway content capture (`X-Content-Capture: none`) and requires the
- * `X-Content-Capture: suppressed` acknowledgment before treating an HTTP 200 response as valid
- * evidence. Request prompts, raw response bodies, and bearer tokens are never returned or logged:
- * reports carry only model IDs, check kinds, HTTP status codes, closed verdict labels, and closed
- * reason codes.
+ * `X-Content-Capture: suppressed` acknowledgment; the entire probe stops immediately on the first
+ * missing acknowledgment so no further prompts reach an unverified gateway. Request prompts, raw
+ * response bodies, and bearer tokens are never returned or logged.
  *
  * Running this against a live gateway is a separately approved operation (GPU lease, admission,
  * and owner-preemption rules apply).
@@ -22,7 +23,7 @@ import { parseBaseUrl } from "./overflow-contract-probe.js";
 
 export type ResponseFormatCheckKind = "json_object" | "json_schema";
 export type ResponseFormatProbeMode = ResponseFormatCheckKind | "both";
-export type ResponseFormatVerdict = "enforced" | "ignored" | "inconclusive";
+export type ResponseFormatVerdict = "conformed" | "ignored" | "inconclusive";
 
 export interface ResponseFormatCheckResult {
   check: ResponseFormatCheckKind;
@@ -35,13 +36,16 @@ export interface ResponseFormatCheckResult {
 export interface ResponseFormatTargetResult {
   model: string;
   checks: ResponseFormatCheckResult[];
-  allEnforced: boolean;
+  allConformed: boolean;
 }
 
 export interface ResponseFormatProbeReport {
   source: "response-format-probe-v1";
   results: ResponseFormatTargetResult[];
-  allEnforced: boolean;
+  /** True only when every requested check returned `conformed` (behavioral, not grammar proof). */
+  allConformed: boolean;
+  /** True when the run stopped early because the gateway did not confirm capture suppression. */
+  abortedCaptureUnsuppressed: boolean;
 }
 
 export interface ResponseFormatProbeOptions {
@@ -50,6 +54,8 @@ export interface ResponseFormatProbeOptions {
   apiKey: string;
   mode?: ResponseFormatProbeMode;
   timeoutMs?: number;
+  /** Optional completion budget override applied to both control and formatted calls (1..16384). */
+  maxTokens?: number;
   fetchImpl?: typeof fetch;
 }
 
@@ -67,6 +73,12 @@ export const RESPONSE_FORMAT_CANARY_SCHEMA = {
   additionalProperties: false,
 } as const;
 
+export const MAX_TIMEOUT_MS = 2_147_483_647;
+export const MAX_COMPLETION_TOKENS = 16_384;
+const DEFAULT_MAX_TOKENS: Record<ResponseFormatCheckKind, number> = {
+  json_object: 64,
+  json_schema: 96,
+};
 const SAFE_MODEL_RE = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/;
 const MAX_RESPONSE_BYTES = 262_144;
 const ALLOWED_SCHEMA_VERDICTS = new Set(["pass", "fail"]);
@@ -77,23 +89,36 @@ export function validateProbeModel(model: string): string {
   return model;
 }
 
+export function validateMaxTokens(maxTokens: number): number {
+  if (!Number.isSafeInteger(maxTokens) || maxTokens < 1 || maxTokens > MAX_COMPLETION_TOKENS) {
+    throw new Error("max-tokens-invalid");
+  }
+  return maxTokens;
+}
+
 export function checksForMode(mode: ResponseFormatProbeMode): ResponseFormatCheckKind[] {
   if (mode === "json_object") return ["json_object"];
   if (mode === "json_schema") return ["json_schema"];
   return ["json_object", "json_schema"];
 }
 
+export function maxTokensForCheck(check: ResponseFormatCheckKind, override?: number): number {
+  return override === undefined ? DEFAULT_MAX_TOKENS[check] : validateMaxTokens(override);
+}
+
 export function buildResponseFormatRequestBody(
   model: string,
   check: ResponseFormatCheckKind,
   includeResponseFormat = true,
+  maxTokensOverride?: number,
 ): Record<string, unknown> {
+  const maxTokens = maxTokensForCheck(check, maxTokensOverride);
   if (check === "json_object") {
     return {
       model,
       messages: [{ role: "user", content: JSON_OBJECT_CANARY_PROMPT }],
       temperature: 0,
-      max_tokens: 64,
+      max_tokens: maxTokens,
       ...(includeResponseFormat ? { response_format: { type: "json_object" } } : {}),
     };
   }
@@ -101,7 +126,7 @@ export function buildResponseFormatRequestBody(
     model,
     messages: [{ role: "user", content: JSON_SCHEMA_CANARY_PROMPT }],
     temperature: 0,
-    max_tokens: 96,
+    max_tokens: maxTokens,
     ...(includeResponseFormat
       ? {
         response_format: {
@@ -155,7 +180,7 @@ export function evaluateResponseFormatContent(
     return { verdict: "ignored", reasons: ["non_object_json"] };
   }
   if (check === "json_object") {
-    return { verdict: "enforced", reasons: [] };
+    return { verdict: "conformed", reasons: [] };
   }
 
   const reasons: string[] = [];
@@ -178,7 +203,7 @@ export function evaluateResponseFormatContent(
 
   const uniqueReasons = [...new Set(reasons)];
   return uniqueReasons.length === 0
-    ? { verdict: "enforced", reasons: [] }
+    ? { verdict: "conformed", reasons: [] }
     : { verdict: "ignored", reasons: uniqueReasons };
 }
 
@@ -228,7 +253,7 @@ async function sendChatCall(
   model: string,
   check: ResponseFormatCheckKind,
   includeResponseFormat: boolean,
-  opts: { baseUrl: string; apiKey: string; timeoutMs: number; fetchImpl: typeof fetch },
+  opts: { baseUrl: string; apiKey: string; timeoutMs: number; maxTokens?: number; fetchImpl: typeof fetch },
 ): Promise<CallOutcome> {
   let response: Response;
   try {
@@ -241,7 +266,7 @@ async function sendChatCall(
         "x-content-capture": "none",
         "x-traffic-purpose": "synthetic",
       },
-      body: JSON.stringify(buildResponseFormatRequestBody(model, check, includeResponseFormat)),
+      body: JSON.stringify(buildResponseFormatRequestBody(model, check, includeResponseFormat, opts.maxTokens)),
       signal: AbortSignal.timeout(opts.timeoutMs),
     });
   } catch (err) {
@@ -281,70 +306,88 @@ async function sendChatCall(
 async function runSingleCheck(
   model: string,
   check: ResponseFormatCheckKind,
-  opts: { baseUrl: string; apiKey: string; timeoutMs: number; fetchImpl: typeof fetch },
-): Promise<ResponseFormatCheckResult> {
-  // Control call first: if the gateway fails to confirm content-capture suppression, stop before
-  // sending a second request.
+  opts: { baseUrl: string; apiKey: string; timeoutMs: number; maxTokens?: number; fetchImpl: typeof fetch },
+): Promise<{ result: ResponseFormatCheckResult; abortAll: boolean }> {
+  // Control call first: if the gateway fails to confirm content-capture suppression, stop the
+  // entire probe before sending any further requests.
   const control = await sendChatCall(model, check, false, opts);
   if (!control.ok && control.reason === "content_capture_not_suppressed") {
     return {
-      check,
-      verdict: "inconclusive",
-      httpStatus: null,
-      controlHttpStatus: control.httpStatus,
-      reasons: ["content_capture_not_suppressed"],
+      abortAll: true,
+      result: {
+        check,
+        verdict: "inconclusive",
+        httpStatus: null,
+        controlHttpStatus: control.httpStatus,
+        reasons: ["content_capture_not_suppressed"],
+      },
     };
   }
 
   const formatted = await sendChatCall(model, check, true, opts);
   if (!formatted.ok) {
     return {
-      check,
-      verdict: "inconclusive",
-      httpStatus: formatted.httpStatus,
-      controlHttpStatus: control.httpStatus,
-      reasons: [formatted.reason],
+      abortAll: formatted.reason === "content_capture_not_suppressed",
+      result: {
+        check,
+        verdict: "inconclusive",
+        httpStatus: formatted.httpStatus,
+        controlHttpStatus: control.httpStatus,
+        reasons: [formatted.reason],
+      },
     };
   }
 
   const formattedEval = evaluateResponseFormatContent(check, formatted.content);
   if (formattedEval.verdict === "ignored") {
     return {
-      check,
-      verdict: "ignored",
-      httpStatus: formatted.httpStatus,
-      controlHttpStatus: control.httpStatus,
-      reasons: formattedEval.reasons,
+      abortAll: false,
+      result: {
+        check,
+        verdict: "ignored",
+        httpStatus: formatted.httpStatus,
+        controlHttpStatus: control.httpStatus,
+        reasons: formattedEval.reasons,
+      },
     };
   }
 
   if (!control.ok) {
     return {
-      check,
-      verdict: "inconclusive",
-      httpStatus: formatted.httpStatus,
-      controlHttpStatus: control.httpStatus,
-      reasons: ["control_inconclusive", control.reason],
+      abortAll: false,
+      result: {
+        check,
+        verdict: "inconclusive",
+        httpStatus: formatted.httpStatus,
+        controlHttpStatus: control.httpStatus,
+        reasons: ["control_inconclusive", control.reason],
+      },
     };
   }
 
   const controlEval = evaluateResponseFormatContent(check, control.content);
-  if (controlEval.verdict === "enforced") {
+  if (controlEval.verdict === "conformed") {
     return {
-      check,
-      verdict: "inconclusive",
-      httpStatus: formatted.httpStatus,
-      controlHttpStatus: control.httpStatus,
-      reasons: ["control_also_conformed"],
+      abortAll: false,
+      result: {
+        check,
+        verdict: "inconclusive",
+        httpStatus: formatted.httpStatus,
+        controlHttpStatus: control.httpStatus,
+        reasons: ["control_also_conformed"],
+      },
     };
   }
 
   return {
-    check,
-    verdict: "enforced",
-    httpStatus: formatted.httpStatus,
-    controlHttpStatus: control.httpStatus,
-    reasons: [],
+    abortAll: false,
+    result: {
+      check,
+      verdict: "conformed",
+      httpStatus: formatted.httpStatus,
+      controlHttpStatus: control.httpStatus,
+      reasons: ["grammar_not_proven"],
+    },
   };
 }
 
@@ -357,38 +400,65 @@ export async function runResponseFormatProbe(
   const baseUrl = parseBaseUrl(options.baseUrl);
   const mode: ResponseFormatProbeMode = options.mode ?? "both";
   const timeoutMs = options.timeoutMs ?? 60_000;
-  if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1) throw new Error("timeout-invalid");
+  if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > MAX_TIMEOUT_MS) {
+    throw new Error("timeout-invalid");
+  }
+  const maxTokens = options.maxTokens === undefined ? undefined : validateMaxTokens(options.maxTokens);
   const fetchImpl = options.fetchImpl ?? fetch;
   const checks = checksForMode(mode);
   const results: ResponseFormatTargetResult[] = [];
+  let abortedCaptureUnsuppressed = false;
 
   for (const rawModel of models) {
     const model = validateProbeModel(rawModel);
     const checkResults: ResponseFormatCheckResult[] = [];
     for (const check of checks) {
-      checkResults.push(await runSingleCheck(model, check, { baseUrl, apiKey: options.apiKey, timeoutMs, fetchImpl }));
+      const { result, abortAll } = await runSingleCheck(model, check, {
+        baseUrl,
+        apiKey: options.apiKey,
+        timeoutMs,
+        ...(maxTokens === undefined ? {} : { maxTokens }),
+        fetchImpl,
+      });
+      checkResults.push(result);
+      if (abortAll) {
+        abortedCaptureUnsuppressed = true;
+        break;
+      }
     }
     results.push({
       model,
       checks: checkResults,
-      allEnforced: checkResults.every((r) => r.verdict === "enforced"),
+      allConformed: checkResults.length === checks.length && checkResults.every((r) => r.verdict === "conformed"),
     });
+    if (abortedCaptureUnsuppressed) break;
   }
 
   return {
     source: "response-format-probe-v1",
     results,
-    allEnforced: results.length > 0 && results.every((r) => r.allEnforced),
+    allConformed:
+      !abortedCaptureUnsuppressed
+      && results.length === models.length
+      && results.every((r) => r.allConformed),
+    abortedCaptureUnsuppressed,
   };
 }
 
 /** Offline plan: lists models and checks (control + formatted per check) without network calls. */
-export function planResponseFormatProbe(models: readonly string[], mode: ResponseFormatProbeMode = "both") {
+export function planResponseFormatProbe(
+  models: readonly string[],
+  mode: ResponseFormatProbeMode = "both",
+  maxTokens?: number,
+) {
   if (models.length === 0) throw new Error("models-required");
+  if (maxTokens !== undefined) validateMaxTokens(maxTokens);
   const checks = checksForMode(mode);
+  const maxTokensByCheck = Object.fromEntries(checks.map((c) => [c, maxTokensForCheck(c, maxTokens)]));
   return models.map((rawModel) => ({
     model: validateProbeModel(rawModel),
     checks,
+    maxTokensByCheck,
     requestCount: checks.length * 2,
   }));
 }
