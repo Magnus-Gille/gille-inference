@@ -106,23 +106,38 @@ gpuprobe)
   for d in /dev/kfd /dev/mem; do [ ! -e "$d" ] || echo "LEAK device $d"; done
   dri=$({ ls -A /dev/dri 2>/dev/null || true; } | tr '\n' ' ')
   [[ $dri =~ ^renderD[0-9]+\ $ ]] || echo "LEAK /dev/dri holds more than one render node: ${dri:-nothing}"
-  # A main scene is required: without one Godot raises an alert, and where zenity, kdialog or
-  # xmessage is installed that alert is a dialog on the Xvfb display that nobody
-  # closes, so Godot waits until the timeout (the 2026-12-20 window failed that way, rc 124).
+  # A main scene is required. Without one Godot raises an alert, and where zenity, kdialog or
+  # xmessage is installed that alert is a dialog on the Xvfb display that nobody closes, so Godot
+  # waits until the timeout. That is the likely cause of the 2026-12-20 window's rc 124 (reproduced
+  # with a zenity stand-in; the live run kept no output, so it is not confirmed on the M5).
+  # The scene proves a frame: after a few frames main.gd reads the viewport back and prints
+  # PROBE-FRAME-OK only if the centre pixel has the clear colour (magenta), then quits.
   p=$root/work/gpuprobe
-  printf 'config_version=5\n\n[application]\nconfig/name="gpuprobe"\nrun/main_scene="res://main.tscn"\n' >"$p/project.godot"
-  printf '[gd_scene format=3]\n\n[node name="Main" type="Node3D"]\n\n[node name="Camera" type="Camera3D" parent="."]\n' >"$p/main.tscn"
+  printf '%s\n' 'config_version=5' '' '[application]' 'config/name="gpuprobe"' 'run/main_scene="res://main.tscn"' \
+    '' '[rendering]' 'environment/defaults/default_clear_color=Color(1, 0, 1, 1)' >"$p/project.godot"
+  printf '%s\n' '[gd_scene load_steps=2 format=3]' '' '[ext_resource type="Script" path="res://main.gd" id="1"]' '' \
+    '[node name="Main" type="Node3D"]' 'script = ExtResource("1")' '' '[node name="Camera" type="Camera3D" parent="."]' >"$p/main.tscn"
+  printf '%s\n' 'extends Node3D' 'var frames := 0' 'func _process(_delta):' '\tframes += 1' '\tif frames < 5:' '\t\treturn' \
+    '\tvar img := get_viewport().get_texture().get_image()' '\tvar c := img.get_pixel(img.get_width() / 2, img.get_height() / 2)' \
+    '\tif c.r > 0.9 and c.g < 0.1 and c.b > 0.9:' '\t\tprint("PROBE-FRAME-OK %dx%d" % [img.get_width(), img.get_height()])' \
+    '\telse:' '\t\tprint("PROBE-FRAME-BAD ", c)' '\tget_tree().quit()' | sed 's/\\t/\t/g' >"$p/main.gd"
   rc=0
-  out=$(timeout -k 5 90 xvfb-run -a -e "$p/xvfb.log" "$bin/godot" --path "$p" --rendering-driver vulkan --audio-driver Dummy --quit-after 3 2>&1) || rc=$?
-  dev=$(grep -m1 'Using Device' <<<"$out" || true)
-  # Rendering must also finish: a crash or timeout after the device line fails the probe.
+  # Output is bounded while it runs: Godot's last 64 KiB in memory, Xvfb's last 4 KiB on disk.
+  out=$({ r=0; timeout -k 5 90 xvfb-run -a -e >(tail -c 4096 >"$p/xvfb.log") "$bin/godot" --path "$p" \
+    --rendering-driver vulkan --audio-driver Dummy --quit-after 600 || r=$?; wait "$!" 2>/dev/null || true; exit "$r"; } 2>&1 \
+    | tail -c 65536; exit "${PIPESTATUS[0]}") || rc=$?
+  clean() { tr -cd '[:print:]\n' | cut -c1-200; }
+  dev=$(grep -m1 'Using Device' <<<"$out" | clean || true)
+  # Rendering must also finish: a crash or timeout after the device line fails the probe, and so
+  # does a run without a read-back frame.
   if [ "$rc" != 0 ]; then echo "TOOL godot exited with $rc"
-  elif [[ $dev == *RADV* ]]; then echo "GPU ${dev:0:200}"
-  else echo "TOOL godot did not render through RADV: ${dev:-no Vulkan device line}"; fi
+  elif [[ $dev != *RADV* ]]; then echo "TOOL godot did not render through RADV: ${dev:-no Vulkan device line}"
+  elif ! grep -q '^PROBE-FRAME-OK [0-9]*x[0-9]*$' <<<"$out"; then echo "TOOL godot rendered no frame that read back"
+  else echo "GPU $dev"; fi
   # On failure the end of Godot's and Xvfb's output, as printable text, so a failed window says why.
-  if [ "$rc" != 0 ] || [[ $dev != *RADV* ]]; then
-    tail -n 30 <<<"$out" | tr -cd '[:print:]\n' | cut -c1-200 | sed 's/^/LOG godot: /' || true
-    tail -n 10 "$p/xvfb.log" 2>/dev/null | tr -cd '[:print:]\n' | cut -c1-200 | sed 's/^/LOG xvfb: /' || true
+  if [ "$rc" != 0 ] || [[ $dev != *RADV* ]] || ! grep -q '^PROBE-FRAME-OK [0-9]*x[0-9]*$' <<<"$out"; then
+    tail -n 30 <<<"$out" | clean | sed 's/^/LOG godot: /' || true
+    tail -n 10 "$p/xvfb.log" 2>/dev/null | clean | sed 's/^/LOG xvfb: /' || true
   fi
   rm -rf "${root:?}/work/gpuprobe"
   echo probe-done

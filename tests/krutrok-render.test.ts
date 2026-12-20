@@ -126,8 +126,9 @@ describe("krutrok render scripts and the uutils install on Ubuntu 26.04", () => 
 });
 
 describe("sandbox.sh gpuprobe (INFER-633)", () => {
-  // The 2026-12-20 window failed with rc 124: the probe project had no main scene, so Godot raised an
-  // alert, which zenity showed as a dialog on the Xvfb display that nobody closed.
+  // The 2026-12-20 window failed with rc 124. Likely cause (reproduced with Godot 4.7.2 and a zenity
+  // stand-in, not confirmed on the M5): the probe project had no main scene, so Godot raised an alert,
+  // which zenity shows as a dialog on the Xvfb display that nobody closes.
   let T: string;
   beforeEach(() => { T = mkdtempSync(join(tmpdir(), "gpuprobe-")); });
   afterEach(() => { rmSync(T, { recursive: true, force: true }); });
@@ -145,12 +146,27 @@ describe("sandbox.sh gpuprobe (INFER-633)", () => {
   it("gives Godot a main scene, so it renders and quits instead of raising an alert", () => {
     const r = run('#!/bin/bash\nwhile [ "$1" != --path ]; do shift; done\np=$2\n' +
       'grep -q \'^run/main_scene="res://main.tscn"$\' "$p/project.godot" && grep -q "type=\\"Camera3D\\"" "$p/main.tscn" || { echo "Error: Can\'t run project: no main scene defined in the project."; exit 1; }\n' +
-      'echo "Vulkan 1.4 - Forward+ - Using Device #0: AMD - AMD Radeon 8060S Graphics (RADV GFX1151)"\n');
+      'grep -q "get_image()" "$p/main.gd" && grep -q \'^environment/defaults/default_clear_color=Color(1, 0, 1, 1)$\' "$p/project.godot" || exit 2\n' +
+      'echo "Vulkan 1.4 - Forward+ - Using Device #0: AMD - AMD Radeon 8060S Graphics (RADV GFX1151)"\necho "PROBE-FRAME-OK 1152x648"\n');
     expect(r.status).toBe(0);
     expect(r.stdout).toContain("GPU Vulkan 1.4 - Forward+ - Using Device #0: AMD - AMD Radeon 8060S Graphics (RADV GFX1151)");
     expect(r.stdout).not.toMatch(/^(TOOL|LOG) /m);
     expect(r.stdout.trim().split("\n").at(-1)).toBe("probe-done");
     expect(existsSync(join(T, "root/work/gpuprobe"))).toBe(false);
+  });
+
+  it("install.sh gpu-probe refuses to run when the installed sandbox.sh is not this checkout's", () => {
+    // The dispatcher runs the installed sandbox.sh gpuprobe, so an older copy would rerun the old probe.
+    const src = readFileSync(join(DIR, "install.sh"), "utf8");
+    const pre = src.slice(src.indexOf("\ngpu-probe)"), src.indexOf("the installed runner is not this checkout's"));
+    expect(pre).toContain('cmp -s "$HERE/sandbox.sh" "$LIB/sandbox.sh"');
+  });
+
+  it("fails without a read-back frame, even on RADV with exit 0", () => {
+    const r = run('#!/bin/bash\necho "Vulkan 1.4 - Forward+ - Using Device #0: AMD - AMD Radeon 8060S Graphics (RADV GFX1151)"\necho "LOG godot: PROBE-FRAME-OK 1x1"\necho "PROBE-FRAME-BAD (0, 0, 0, 1)"\n');
+    expect(r.stdout).toContain("TOOL godot rendered no frame that read back");
+    expect(r.stdout).not.toMatch(/^GPU /m);
+    expect(r.stdout).toContain("LOG godot: PROBE-FRAME-BAD (0, 0, 0, 1)");
   });
 
   it("prints the end of Godot's and Xvfb's output, as printable text, when Godot fails", () => {
