@@ -2,9 +2,9 @@
 """GPU memory residue check for the GPU probe (INFER-633). Runs as krutrok-job inside the GPU
 sandbox, in an art session window, after the gateway has unloaded its models.
 
-  gpu-residue.py scan  VRAM_MIB GTT_MIB   allocate fresh buffers, never write them, and count bytes
+  gpu-residue.py scan  VRAM_MIB GTT_MIB [CAPTURE]   allocate fresh buffers, never write them, and count bytes
                                           that are not zero (and the marker below)
-  gpu-residue.py write VRAM_MIB GTT_MIB   fill fresh buffers with the marker, free them, allocate the
+  gpu-residue.py write VRAM_MIB GTT_MIB [CAPTURE]   fill fresh buffers with the marker, free them, allocate the
                                           same amount again in this process and scan it, then fill
                                           those with the marker too and exit holding them, so the
                                           next scan process meets memory freed by process exit
@@ -29,6 +29,8 @@ sampled was cleared; it does not show that all freed memory is. What it can esta
     checked value (a buffer moving between regions would be credited to the wrong batch). If the
     driver does not report it, the result is inconclusive.
 A LEAK line is printed (and flushed) as soon as a scan finds it, before any further GPU work.
+Verdict lines go to stdout (the probe's result stream, no relay in between) and, when CAPTURE is
+given, are appended to that file too, which the caller parses: the same lines for both.
 Output, one line per domain, then any verdict lines:
   RESIDUE <domain> <op> mib=<n> resident=<n> marked=<n> nonzero=<bytes> marker=<hits> control=ok|failed errors=<n>
   LEAK GPU memory residue: ...      (a scan found bytes that are not zero)
@@ -212,10 +214,10 @@ def run(op, sizes, gpu, emit):
                 why = f"only {resident} MiB resident"
             elif op == "write" and marked < floor:
                 why = f"marked only {marked} MiB"
+            if bufs and control != "ok":  # attempted and failed: a tool failure, whatever the coverage
+                verdicts.append(f"TOOL the residue {op} positive control failed on {name}")
             if why:  # the host may be healthy and just short of room: inconclusive, not a tool failure
                 verdicts.append(f"INCONCLUSIVE the residue {op} {why} of {name} (needs {floor} MiB){': ' + err if err else ''}")
-            elif control != "ok":
-                verdicts.append(f"TOOL the residue {op} positive control failed on {name}")
         checkpoint("vram", None, "before exit")
         if moved:
             verdicts.append(f"INCONCLUSIVE the residue {op} cannot attribute placement: {moved[0]}")
@@ -229,15 +231,23 @@ def run(op, sizes, gpu, emit):
 
 
 def main(argv):
-    if len(argv) != 4 or argv[1] not in ("scan", "write"):
-        print("usage: gpu-residue.py scan|write VRAM_MIB GTT_MIB", file=sys.stderr)
+    if len(argv) not in (4, 5) or argv[1] not in ("scan", "write"):
+        print("usage: gpu-residue.py scan|write VRAM_MIB GTT_MIB [CAPTURE]", file=sys.stderr)
         return 2
+    capture = open(argv[4], "a") if len(argv) == 5 else None
+
+    def emit(line):
+        print(line, flush=True)
+        if capture:
+            capture.write(line + "\n")
+            capture.flush()
+
     try:
         gpu = Amdgpu()
     except OSError as e:
-        print(f"TOOL the residue check cannot open the GPU: {str(e)[:150]}")
+        emit(f"TOOL the residue check cannot open the GPU: {str(e)[:150]}")
         return 0
-    run(argv[1], (int(argv[2]), int(argv[3])), gpu, lambda line: print(line, flush=True))
+    run(argv[1], (int(argv[2]), int(argv[3])), gpu, emit)
     return 0
 
 

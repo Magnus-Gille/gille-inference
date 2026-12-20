@@ -554,7 +554,8 @@ guard stops the running GPU job.
    marker written and read back through the same mapping). Too little coverage or unattributable
    residency gives an `INCONCLUSIVE` line and an inconclusive probe (no pass, but not a fault of
    the host); a failed control is a `TOOL` failure. A `LEAK` line is printed the moment it is
-   found, Godot is skipped after it, and it decides the run whatever happens next. The
+   found, Godot is skipped after it, and it decides the run whatever happens next. A pass needs the
+   positive `RESIDUE-OK` line (all three phases clean), so a lost line never passes. The
    probe needs at least 4 minutes left in the window. A `LEAK GPU memory residue` line fails it and is
    a no-go until the kernel is fixed. **A clean result is necessary, not sufficient:** it samples
    the pages the kernel hands back, and nothing forces those to be the ones an earlier owner used.

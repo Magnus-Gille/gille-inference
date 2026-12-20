@@ -138,13 +138,16 @@ describe("sandbox.sh gpuprobe (INFER-633)", () => {
 
   // gpu-residue.py stand-in next to a copy of sandbox.sh (the real one needs an amdgpu render node;
   // its logic is tested below with a fake libdrm backend).
-  const RESIDUE_OK = '#!/usr/bin/python3\nimport sys\nfor d in ("vram", "gtt"):\n    m = sys.argv[2 if d == "vram" else 3]\n    print(f"RESIDUE {d} {sys.argv[1]} mib={m} resident={m} marked={m if sys.argv[1] == \'write\' else 0} nonzero=0 marker=0 control=ok errors=0")\nopen(sys.argv[0] + ".log", "a").write(" ".join(sys.argv[1:]) + "\\n")\n';
+  const RESIDUE_OK = '#!/usr/bin/python3\nimport sys\nfor d in ("vram", "gtt"):\n    m = sys.argv[2 if d == "vram" else 3]\n    print(f"RESIDUE {d} {sys.argv[1]} mib={m} resident={m} marked={m if sys.argv[1] == \'write\' else 0} nonzero=0 marker=0 control=ok errors=0")\nopen(sys.argv[0] + ".log", "a").write(" ".join(sys.argv[1:4]) + "\\n")\n';
   function run(godot: string, residue = RESIDUE_OK, mib = "8192") {
     const bin = join(T, "bin"), lib = join(T, "lib");
     mkdirSync(bin);
     mkdirSync(lib);
     writeFileSync(join(lib, "sandbox.sh"), readFileSync(join(DIR, "sandbox.sh")));
-    writeFileSync(join(lib, "gpu-residue.py"), residue);
+    // The real helper writes its verdicts to stdout and to the capture file (argv[4]); stand-ins'
+    // print() does both through this prelude (output to stderr is not captured).
+    const prelude = 'import sys as _s, builtins as _b\n_p = _b.print\ndef _cp(*a, **k):\n    if k.get("file") is None and len(_s.argv) > 4: open(_s.argv[4], "a").write(" ".join(map(str, a)) + "\\n")\n    _p(*a, **k)\n_b.print = _cp\n';
+    writeFileSync(join(lib, "gpu-residue.py"), residue.replace(/^#!\/usr\/bin\/python3\n/, "#!/usr/bin/python3\n" + prelude));
     // xvfb-run stand-in: drops its own options and runs the command.
     writeFileSync(join(bin, "xvfb-run"), '#!/bin/bash\nwhile [[ $1 == -* ]]; do [ "$1" = -e ] && { echo "xvfb says hi" >"$2"; shift; }; shift; done\nexec "$@"\n');
     writeFileSync(join(bin, "godot"), godot);
@@ -202,7 +205,8 @@ describe("sandbox.sh gpuprobe (INFER-633)", () => {
     // 8192 MiB budget: 3/4 less 512 = 5632 MiB, of which 384 MiB VRAM.
     expect(readFileSync(join(T, "lib/gpu-residue.py.log"), "utf8")).toBe("scan 384 5248\nwrite 384 5248\nscan 384 5248\n");
     expect(r.stdout.indexOf("RESIDUE gtt scan")).toBeLessThan(r.stdout.indexOf("GPU Vulkan"));
-    expect(r.stdout).not.toMatch(/^(TOOL |LEAK GPU)/m); // no /dev/dri here gives its own LEAK line
+    expect(r.stdout).not.toMatch(/^(TOOL |LEAK GPU|INCONCLUSIVE )/m); // no /dev/dri here gives its own LEAK line
+    expect(r.stdout).toContain("RESIDUE-OK vram=384MiB gtt=5248MiB");
     r = again(RESIDUE_OK, "4096"); // 2560 MiB: 320 VRAM, 2240 GTT
     expect(readFileSync(join(T, "lib/gpu-residue.py.log"), "utf8").split("\n")[0]).toBe("scan 320 2240");
     r = again(RESIDUE_OK, "2048");
@@ -220,7 +224,7 @@ describe("sandbox.sh gpuprobe (INFER-633)", () => {
     expect(r.stdout).toContain("TOOL godot skipped after the residue hit");
     // A hit is in the output at once, before the helper ends: a unit stopped mid-phase keeps it.
     const probe = spawn("bash", ["-c", `rm -rf ${T}; mkdir -p ${T}/bin ${T}/lib; cp ${join(DIR, "sandbox.sh")} ${T}/lib/; ` +
-      `printf '%s\\n' '#!/usr/bin/python3' 'import time' 'print("LEAK GPU memory residue: 5 bytes not zero in chunk 0 of fresh vram (first hit; totals follow)", flush=True)' 'time.sleep(30)' >${T}/lib/gpu-residue.py; ` +
+      `printf '%s\\n' '#!/usr/bin/python3' 'import time, sys' 'l = "LEAK GPU memory residue: 5 bytes not zero in chunk 0 of fresh vram (first hit; totals follow)"' 'print(l, flush=True); open(sys.argv[4], "a").write(l + "\\n")' 'time.sleep(30)' >${T}/lib/gpu-residue.py; ` +
       `exec bash ${T}/lib/sandbox.sh gpuprobe ${T}/root ${T}/bin 8192`]);
     let seen = "";
     probe.stdout.on("data", (d) => { seen += d; });
@@ -239,10 +243,11 @@ describe("sandbox.sh gpuprobe (INFER-633)", () => {
     expect(r.stdout).toContain("TOOL the residue scan gave no clean gtt result");
     r = again('#!/usr/bin/python3\nfor d in ("vram", "gtt"): print(f"RESIDUE {d} scan mib=0 resident=0 marked=0 nonzero=0 marker=0 control=ok errors=1")\n');
     expect(r.stdout).toContain("TOOL the residue scan gave no clean vram result"); // no coverage is no result
+    expect(r.stdout).not.toContain("RESIDUE-OK");
     r = again('#!/usr/bin/python3\nfor d in ("vram", "gtt"): print(f"RESIDUE {d} scan mib=64 resident=64 marked=0 nonzero=0 marker=0 control=failed errors=0")\n');
     expect(r.stdout).toContain("TOOL the residue scan gave no clean vram result");
     // A verdict after many lines of library noise is still seen (and printed).
-    r = again('#!/usr/bin/python3\nfor i in range(12): print(f"libdrm noise {i}")\nfor d in ("vram", "gtt"): print(f"RESIDUE {d} scan mib=64 resident=64 marked=0 nonzero=0 marker=0 control=ok errors=0")\nprint("TOOL the residue scan only 64 MiB resident of vram (needs 128 MiB)")\nopen(__file__ + ".log", "a").write("x\\n")\n');
+    r = again('#!/usr/bin/python3\nimport sys\nfor i in range(12): print(f"libdrm noise {i}", file=sys.stderr)\nfor d in ("vram", "gtt"): print(f"RESIDUE {d} scan mib=64 resident=64 marked=0 nonzero=0 marker=0 control=ok errors=0")\nprint("TOOL the residue scan only 64 MiB resident of vram (needs 128 MiB)")\nopen(__file__ + ".log", "a").write("x\\n")\n');
     expect(r.stdout).toContain("TOOL the residue scan only 64 MiB resident of vram (needs 128 MiB)"); // a stand-in's own wording
     expect(r.stdout).toContain("LOG residue: libdrm noise 0");
     expect(r.stdout).not.toContain("libdrm noise 5");
@@ -297,6 +302,7 @@ out["short"] = res.run("scan", (1, 4), Fake(cap=20))
 out["fallback"] = res.run("scan", (1, 2), Fake(vram_room=8))
 out["nousage"] = res.run("scan", (1, 2), Fake(no_usage=True))
 out["control"] = res.run("scan", (1, 2), Fake(broken_map=True))
+out["controlshort"] = res.run("scan", (1, 4), Fake(broken_map=True, cap=20))
 f = Fake(); out["write"] = res.run("write", (1, 2), f)
 out["wlive"] = len(f.live) == 48 and all(bytes(f.mem[b][:64]) == res.MARKER * 2 for b in f.live)
 out["writeleak"] = res.run("write", (1, 2), Fake(leak=True))
@@ -363,6 +369,8 @@ print(json.dumps(out))
     expect(o.fallback).toContain("INCONCLUSIVE the residue scan only 0 MiB resident of vram (needs 1 MiB)");
     expect(o.nousage).toContain("INCONCLUSIVE the residue scan residency unknown of vram (needs 1 MiB)");
     expect(o.control).toContain("TOOL the residue scan positive control failed on vram");
+    expect(o.controlshort).toContain("TOOL the residue scan positive control failed on gtt"); // not hidden by the shortfall
+    expect(o.controlshort).toContain("INCONCLUSIVE the residue scan mapped only 0 MiB of gtt (needs 2 MiB): amdgpu_bo_alloc -12");
     expect(o.write).toEqual(["RESIDUE vram write mib=1 resident=1 marked=1 nonzero=0 marker=0 control=ok errors=0", "RESIDUE gtt write mib=2 resident=2 marked=2 nonzero=0 marker=0 control=ok errors=0"]);
     expect(o.wlive).toBe(true); // marked buffers left live for the process exit to free
     expect(o.writeleak.find((l: string) => l.startsWith("LEAK GPU memory residue:") && l.includes("of fresh vram"))).toBeTruthy();
@@ -1308,7 +1316,7 @@ exec "$(dirname "$0")/m5-job.real" "$@"
       const lib = join(T, "lib");
       mkdirSync(lib);
       for (const f of ["job.py", "step.py", "gpu-guard.py", "gpu-gate.py"]) writeFileSync(join(lib, f), readFileSync(join(DIR, f)));
-      writeFileSync(join(lib, "sandbox.sh"), "#!/bin/sh\necho 'GPU Using Device #0: AMD Radeon 8060S (RADV GFX1151)'\necho probe-done\n");
+      writeFileSync(join(lib, "sandbox.sh"), "#!/bin/sh\necho 'RESIDUE-OK vram=384MiB gtt=5248MiB'\necho 'GPU Using Device #0: AMD Radeon 8060S (RADV GFX1151)'\necho probe-done\n");
       chmodSync(join(lib, "sandbox.sh"), 0o755);
       gpuConf({ GPU: "probe", LIB: lib });
       openWindow();
@@ -1338,6 +1346,14 @@ exec "$(dirname "$0")/m5-job.real" "$@"
       expect(leak).toContain("GPU probe failed: GPU memory residue (no-go)");
       expect(leak).not.toContain("INCONCLUSIVE");
       expect(leak.trim().split("\n").at(-1)).toBe("rc=1");
+      // No positive residue verdict (a lost line): never a pass.
+      openWindow();
+      writeFileSync(join(lib, "sandbox.sh"), "#!/bin/sh\necho 'GPU Using Device #0: AMD Radeon 8060S (RADV GFX1151)'\necho probe-done\n");
+      writeFileSync(join(T, "state/gpu-probe.request"), "");
+      expect(dispatch().status).toBe(0);
+      const nores = readFileSync(join(T, "state/gpu-probe.result"), "utf8");
+      expect(nores).toContain("INCONCLUSIVE: no clean residue result");
+      expect(nores.trim().split("\n").at(-1)).toBe("rc=1");
       // Too little residue coverage: inconclusive, not a failure of the host.
       openWindow();
       writeFileSync(join(lib, "sandbox.sh"), "#!/bin/sh\necho 'INCONCLUSIVE the residue scan mapped only 64 MiB of vram (needs 128 MiB)'\necho 'GPU Using Device #0: AMD Radeon 8060S (RADV GFX1151)'\necho probe-done\n");
