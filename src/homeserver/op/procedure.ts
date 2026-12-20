@@ -85,6 +85,11 @@ export interface Procedure {
    * typed confirmation can start this procedure.
    */
   approvalFacts?(ctx: ProcedureContext): Record<string, string>;
+  /**
+   * With `approvalFacts`: the ISO time (Z) by which everything the run occupies is released, read
+   * after `beforeStart`. An agent start is refused when it is later than the approval's `--not-after`.
+   */
+  occupiedUntil?(ctx: ProcedureContext): string | null;
   /** Journal lines that may be shown by `status` (allow-list). */
   journalAllow(line: string): boolean;
   verifyFinish(ctx: ProcedureContext): Promise<FinishReport>;

@@ -72,9 +72,16 @@ The framework's contract:
    `CANARY_APPROVED_CONFIG_SHA12`) and its preflight stops if the checkout or config it runs
    differs; it also refuses a dirty worktree, and `op` re-verifies the checkout (clean, same
    commit) right before the start intent (`CHECKOUT_CHANGED`) and journals the unit name and
-   launcher before starting it. Known gap: the unit still runs from the shared checkout, so a
-   checkout swapped to an older runner in the seconds between that re-check and the unit's own
-   preflight would not check the pins; a run-specific immutable copy closes it (INFER-656).
+   full launch spec (`launch.json` in the run directory, sha256 in the journal) before starting
+   it. The approval also carries an absolute end, `--not-after <UTC>`: an expired approval is
+   refused before sudo or a key, and so is a start whose occupation (`occupiedUntil`, for the
+   canary the exclusive window end) would end after it (`APPROVAL_EXPIRED`).
+   **Immutable release (INFER-656).** The canary's `prepare` stages the verified commit with
+   `git archive` plus the lock-verified `node_modules` into `~/m5-op/stage/<run-id>/`, writes
+   `.op-release`, and makes it read-only; the dry run and the live unit both run from there
+   (`WorkingDirectory`), so the runner and every helper script its arms load are the approved
+   commit whatever happens to the shared checkout. The runner refuses a staged tree that is
+   writable or whose release differs. `finish`/`abort` remove the copy.
    A procedure without `approvalFacts` is refused (`AGENT_START_NOT_ALLOWED`) before any
    state, sudo or key. Every other check (checkout, preflight, key, dry run, lock, finish
    verification) is unchanged. The agent never types the confirmation word into a terminal.

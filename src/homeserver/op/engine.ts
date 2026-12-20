@@ -48,7 +48,7 @@ export interface EngineOptions {
    * names that approval (e.g. the chat message id); `expect` holds the approved facts, all of which
    * must match what the dry run found. Recorded in the journal.
    */
-  agentApproval?: { ref: string; expect: Record<string, string> };
+  agentApproval?: { ref: string; expect: Record<string, string>; notAfter: string };
   /** `run` returns after a verified start instead of waiting to finish (run `finish` later). */
   noWait?: boolean;
 }
@@ -204,6 +204,11 @@ export class Engine {
     if (approval !== undefined && this.proc.approvalFacts === undefined) throw new OpError("AGENT_START_NOT_ALLOWED");
     const { sha } = await verifyCheckout(this.host, this.options.repo);
     if (approval !== undefined) {
+      // The owner's yes covers a period: nothing may start once it has passed.
+      const notAfterMs = Date.parse(approval.notAfter);
+      if (!/Z$/.test(approval.notAfter) || !Number.isFinite(notAfterMs) || notAfterMs <= this.host.now()) {
+        throw new OpError("APPROVAL_EXPIRED", [`godkänt till ${v(approval.notAfter)}`]);
+      }
       const early = approvalMismatch({ runner: sha.slice(0, 12) }, { runner: approval.expect["runner"] ?? "" });
       if (early.length > 0) throw new OpError("APPROVAL_MISMATCH", early.map((m) => v(m)));
       this.assertApprovalUnused(approvalFingerprint(approval.ref), null);
@@ -344,8 +349,20 @@ export class Engine {
     const again = await verifyCheckout(this.host, this.options.repo);
     if (again.sha !== state.sha) throw new OpError("CHECKOUT_CHANGED", [`${v(state.sha.slice(0, 12))} → ${v(again.sha.slice(0, 12))}`]);
     this.proc.beforeStart(ctx);
+    if (approval !== undefined) {
+      // The whole occupation (for the canary: the exclusive window) must end within the approved period.
+      const until = this.proc.occupiedUntil?.(ctx) ?? null;
+      const untilMs = until === null ? NaN : Date.parse(until);
+      if (!Number.isFinite(untilMs) || untilMs > Date.parse(approval.notAfter)) {
+        throw new OpError("APPROVAL_EXPIRED", [`körningen håller till ${v(until ?? "okänt")}`, `godkänt till ${v(approval.notAfter)}`]);
+      }
+    }
     const spec = this.proc.unit(ctx, "start");
     const argv = startArgv(spec);
+    // The exact launch, before it happens: the full argv (paths only, never a key) in the run's
+    // private directory, its sha256 in the journal.
+    const launchText = `${JSON.stringify({ unit: spec.name, argv }, null, 2)}\n`;
+    this.host.writePrivate(join(runDir(this.host, state.runId), "launch.json"), launchText);
     // One yes, one started run: the approval is bound in the same state write as the start intent,
     // and a manual (typed) start clears any binding left by an earlier, unstarted agent attempt.
     if (approval !== undefined) {
@@ -357,7 +374,7 @@ export class Engine {
     }
     state.startIntentAt = new Date(this.host.now()).toISOString();
     recordIntent(this.host, state, "start");
-    this.journal.event("start-intent", { unit: spec.name, launcher: argv.slice(0, 3).join(" ") });
+    this.journal.event("start-intent", { unit: spec.name, launcher: createHash("sha256").update(launchText).digest("hex") });
     const res = await this.host.run(argv[0]!, argv.slice(1), { root: true, timeoutMs: 60_000 });
     if (res.code !== 0) throw new OpError("UNIT_START_FAILED");
     let unit = await showUnit(this.host, `${spec.name}.service`);

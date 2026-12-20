@@ -9,6 +9,8 @@ import { listRuns } from "../src/homeserver/op/state.js";
 import { startArgv } from "../src/homeserver/op/systemd.js";
 import { CANARY, FakeM5, InjectedCrash, NODE, REPO } from "./op-fake-host.js";
 
+const NOT_AFTER = "2026-12-11T06:00:00Z";
+
 function engine(host: FakeM5, extra: Partial<EngineOptions> = {}): Engine {
   return new Engine(createGateBProcedure(), { host, repo: REPO, node: NODE, pollMs: 1_000, progressMs: 60_000, ...extra });
 }
@@ -343,7 +345,7 @@ describe("op building blocks", () => {
   it("refuses an agent start (INFER-655) before any sudo, state or key", async () => {
     const host = new FakeM5();
     host.answer = null;
-    expect(await engine(host, { agentApproval: { ref: "cmsg_approval1", expect: { runner: "a".repeat(12) } } }).dispatch("run")).toBe(1);
+    expect(await engine(host, { agentApproval: { ref: "cmsg_approval1", expect: { runner: "a".repeat(12) }, notAfter: NOT_AFTER } }).dispatch("run")).toBe(1);
     expect(errorCode(host)).toBe("AGENT_START_NOT_ALLOWED");
     expect(host.sudoValidations).toBe(0);
     expect(host.calls).toBe(0);
