@@ -184,7 +184,7 @@ sys.exit(0 if d.get("ok") and "lease-holder-kept" in (d.get("features") or []) e
 # admits jobs on its own outside the job queue.
 check_installed_release() {
   local f
-  for f in dispatch.sh:"$DISPATCH" job.py:"$LIB/job.py" sandbox.sh:"$LIB/sandbox.sh" mirror.sh:"$LIB/mirror.sh" step.py:"$LIB/step.py" gpu-guard.py:"$LIB/gpu-guard.py" gpu-gate.py:"$LIB/gpu-gate.py"; do
+  for f in dispatch.sh:"$DISPATCH" job.py:"$LIB/job.py" sandbox.sh:"$LIB/sandbox.sh" mirror.sh:"$LIB/mirror.sh" step.py:"$LIB/step.py" gpu-guard.py:"$LIB/gpu-guard.py" gpu-gate.py:"$LIB/gpu-gate.py" gpu-residue.py:"$LIB/gpu-residue.py"; do
     cmp -s "$HERE/${f%%:*}" "${f#*:}" || die "the installed ${f%%:*} is not this checkout's; run install from it"
   done
   grep -qx "SLICE=$SLICE" "$ETC/render.conf" 2>/dev/null && grep -qx "LEASE_NAME=$LEASE_NAME" "$ETC/render.conf" \
@@ -595,7 +595,7 @@ write_files() {
     chmod 0640 "$ETC/mirror/deploy_key"
   fi
   local f
-  for f in job.py step.py sandbox.sh mirror.sh gpu-guard.py gpu-gate.py; do install -o root -g root -m 0755 "$HERE/$f" "$LIB/$f"; done
+  for f in job.py step.py sandbox.sh mirror.sh gpu-guard.py gpu-gate.py gpu-residue.py; do install -o root -g root -m 0755 "$HERE/$f" "$LIB/$f"; done
   install -o root -g root -m 0755 "$HERE/dispatch.sh" "$DISPATCH"
   install -o root -g root -m 0755 "$HERE/krutrok-render" "$CLIENT"
   install -d -o root -g root -m 0711 "$STATE" "$STATE/cache"
@@ -743,7 +743,8 @@ gpu-probe)
   [ -f "$ETC/verified" ] || die "the runner is not installed and verified; run install or verify first"
   # sandbox.sh too: the dispatcher runs the installed copy's gpuprobe, not this checkout's.
   cmp -s "$HERE/gpu-guard.py" "$LIB/gpu-guard.py" && cmp -s "$HERE/gpu-gate.py" "$LIB/gpu-gate.py" && cmp -s "$HERE/dispatch.sh" "$DISPATCH" \
-    && cmp -s "$HERE/sandbox.sh" "$LIB/sandbox.sh" \
+    && cmp -s "$HERE/sandbox.sh" "$LIB/sandbox.sh" && cmp -s "$HERE/gpu-residue.py" "$LIB/gpu-residue.py" \
+    && cmp -s "$HERE/step.py" "$LIB/step.py" \
     || die "the installed runner is not this checkout's; run install from it first"
   # The probe runs inside the dispatcher service: m5-jobd grants the krrender lease only to a
   # live invocation of it, and its units go to the job slice that lease covers.
@@ -756,14 +757,17 @@ gpu-probe)
   put_file 0600 "$STATE/gpu-probe.request" </dev/null
   # The probe's own result, not the whole dispatcher run (which then drains queued renders).
   systemctl start --no-block krutrok-render-dispatch.service || die "cannot start the dispatcher"
-  for _ in $(seq 1 300); do
+  # Queue wait (120 s, status calls up to 20 s) + guard start + probe deadline (180 s) + fence and
+  # lease release, with room to spare.
+  for _ in $(seq 1 600); do
     [ ! -f "$STATE/gpu-probe.result" ] || break
     sleep 1
   done
   rm -f -- "$STATE/gpu-probe.request"
-  [ -f "$STATE/gpu-probe.result" ] || die "the dispatcher did not run the probe within 5 minutes (see journalctl -u krutrok-render-dispatch)"
+  [ -f "$STATE/gpu-probe.result" ] || die "the dispatcher did not run the probe within 10 minutes (see journalctl -u krutrok-render-dispatch)"
   cat "$STATE/gpu-probe.result"
-  grep -qx 'rc=0' "$STATE/gpu-probe.result" || die "the GPU probe failed (or was inconclusive)"
+  # Only the dispatcher's own last line counts: probe output above it cannot stand in for it.
+  [ "$(tail -n 1 "$STATE/gpu-probe.result")" = rc=0 ] || die "the GPU probe failed (or was inconclusive)"
   echo "GPU probe passed"
   ;;
 gateway-lane)
@@ -774,7 +778,7 @@ gateway-lane)
     [ "$(systemctl show -p User --value home-gateway.service)" = gille-gateway ] \
       || die "the gateway does not run isolated as gille-gateway; the render lane is not allowed"
     # Remote submitters need this release's dispatcher (journal without submitter content).
-    for f in dispatch.sh:"$DISPATCH" job.py:"$LIB/job.py" sandbox.sh:"$LIB/sandbox.sh" mirror.sh:"$LIB/mirror.sh" step.py:"$LIB/step.py" gpu-guard.py:"$LIB/gpu-guard.py" gpu-gate.py:"$LIB/gpu-gate.py"; do
+    for f in dispatch.sh:"$DISPATCH" job.py:"$LIB/job.py" sandbox.sh:"$LIB/sandbox.sh" mirror.sh:"$LIB/mirror.sh" step.py:"$LIB/step.py" gpu-guard.py:"$LIB/gpu-guard.py" gpu-gate.py:"$LIB/gpu-gate.py" gpu-residue.py:"$LIB/gpu-residue.py"; do
       cmp -s "$HERE/${f%%:*}" "${f#*:}" || die "the installed ${f%%:*} is not this checkout's; run install from it first"
     done
     check_submission_group

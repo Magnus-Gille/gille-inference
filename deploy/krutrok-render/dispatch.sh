@@ -721,10 +721,14 @@ gpu_probe() {  # INFER-633: the job sandbox plus the render node, in an open win
     sleep 2
   done
   [ "$st" = granted ] || { lease_drop; log "INCONCLUSIVE: no slot in the M5 job queue within two minutes"; return 1; }
-  deadline=$(($(date +%s) + 150))  # the probe's own run time starts once it has its slot
+  deadline=$(($(date +%s) + 180))  # the probe's own run time starts once it has its slot
   gpu_decide probe
   if [ "$use_gpu" = 1 ] && ! gpu_start; then use_gpu=0; fi
   [ "$use_gpu" = 1 ] || { lease_drop; log "INCONCLUSIVE: $gpu_why"; return 1; }
+  # The probe needs more than a job's GPU_MIN_LEFT: its unit may run 150 s (residue test, Godot).
+  if [ $((gpu_until - $(date +%s))) -lt 240 ]; then
+    gpu_end; lease_drop; log "INCONCLUSIVE: less than 4 minutes left in the art session window"; return 1
+  fi
   # Under the same live checks as a job's step: window, guard and its liveness, memory, disk.
   local prc=0
   guarded probe_phase || prc=$?
@@ -734,14 +738,20 @@ gpu_probe() {  # INFER-633: the job sandbox plus the render node, in an open win
   [ -z "$stop_reason" ] || out+=$'\n'"GPUSTOP $stop_reason"
   rm -rf -- "${SPOOL:?}/${id:?}" "${CACHES:?}/_gpuprobe"
   printf '%s\n' "$out"
+  # A residue hit decides the run whatever happened after it (a no-go, never a retry for a pass).
+  ! grep -q '^LEAK GPU memory residue' <<<"$out" || { log "GPU probe failed: GPU memory residue (no-go)"; return 1; }
   grep -q '^probe-done' <<<"$out" || { log "INCONCLUSIVE: the GPU probe did not finish"; return 1; }
   ! grep -Eq '^(LEAK|TOOL|GPUSTOP) ' <<<"$out" || { log "GPU probe failed"; return 1; }
   [ "$prc" = 0 ] || { log "GPU probe failed: its unit exited with $prc"; return 1; }
+  # Too little residue coverage on a healthy host: no pass, but no failure of the host either.
+  ! grep -q '^INCONCLUSIVE ' <<<"$out" || { log "INCONCLUSIVE: the residue test did not cover enough GPU memory"; return 1; }
+  grep -Eq '^RESIDUE-OK vram=[0-9]+MiB gtt=[0-9]+MiB$' <<<"$out" || { log "INCONCLUSIVE: no clean residue result"; return 1; }
   grep -q '^GPU ' <<<"$out" || { log "GPU probe failed: no GPU device line"; return 1; }
   log "GPU probe passed"
 }
 probe_phase() {
-  job_unit s1 120 -- "$LIB/sandbox.sh" gpuprobe "$MNT" "$BIN" </dev/null >"$SPOOL/$id/probe.out" 2>&1
+  # Residue test (60 s budget) plus Godot (60 s) plus slack, inside the 180 s deadline above.
+  job_unit s1 150 -- "$LIB/sandbox.sh" gpuprobe "$MNT" "$BIN" "$GPU_JOB_MAX_MIB" </dev/null >"$SPOOL/$id/probe.out" 2>&1
 }
 
 POLL=${POLL:-1}

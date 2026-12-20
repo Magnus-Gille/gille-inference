@@ -541,11 +541,30 @@ guard stops the running GPU job.
    likely cause of the first window's rc 124 (2026-12-20; reproduced off the M5, not confirmed on it).
    When the probe fails, `LOG godot:` and `LOG xvfb:` lines carry the end of their output.
    `install.sh gpu-probe` refuses to run unless the installed `sandbox.sh` matches the checkout, so
-   install the release first. Also in this window:
-   the residue test (no pattern an owner process left in GPU memory, and nothing from a real model
-   unload, readable by a fresh `krutrok-job` allocation), the guard test (a job that allocates
-   fast is stopped near `GPU_JOB_MAX_MIB`), and the window's overhead (model unload and reload
-   times). Results go in INFER-633. Any residue hit is a no-go until the kernel is fixed.
+   install the release first.
+   The probe also runs the residue test (`gpu-residue.py`, before Godot): right after the model
+   unload it allocates fresh VRAM and GTT straight from the amdgpu driver (libdrm, without
+   `VRAM_CLEARED`; sized from `GPU_JOB_MAX_MIB`: 384 MiB VRAM and 5,248 MiB GTT at the default
+   8,192), never writes them, and requires every byte to read as zero. Then one process fills the
+   same amount with a marker, frees it and scans what it gets back, marks that too and exits
+   holding it, and a second process scans again. Each phase needs a clean `RESIDUE` line for both
+   domains with coverage (at least 128 MiB VRAM and 1 GiB GTT mapped, resident in that domain as
+   the process's own DRM fdinfo shows it, before and after the scan, and for the writer marked
+   where asked) and a passing positive control (a
+   marker written and read back through the same mapping). Too little coverage or unattributable
+   residency gives an `INCONCLUSIVE` line and an inconclusive probe (no pass, but not a fault of
+   the host); a failed control is a `TOOL` failure. A `LEAK` line is printed the moment it is
+   found, Godot is skipped after it, and it decides the run whatever happens next. A pass needs the
+   positive `RESIDUE-OK` line (all three phases clean), so a lost line never passes. The
+   probe needs at least 4 minutes left in the window. A `LEAK GPU memory residue` line fails it and is
+   a no-go until the kernel is fixed. **A clean result is necessary, not sufficient:** it samples
+   the pages the kernel hands back, and nothing forces those to be the ones an earlier owner used.
+   Before `GPU=on`, also record in INFER-633 how the deployed kernel clears memory for user
+   buffers (amdgpu VRAM clearing, TTM zeroed page allocation for GTT) and that no known CVE in that
+   path is open. Only the dispatcher's last line `rc=0` in the result counts as a pass.
+   Still separate: the guard test (a job that allocates fast is stopped near `GPU_JOB_MAX_MIB`;
+   it needs `GPU=on`, so it is the first art session's first job, run by the owner) and the
+   window's overhead (model unload and reload times). Results go in INFER-633.
 3. Only after step 2 passed: `sudo GPU=on bash deploy/krutrok-render/install.sh install`, tell
    Krutrök (TMRTS-17), and run the first art session with them.
 
