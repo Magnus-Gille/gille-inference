@@ -87,7 +87,7 @@ const SERVER_FLAGS = new Set([
 /** Spec types that need the config's pinned draft model; the runner adds `-md` for them. */
 export const DRAFT_MODEL_SPEC_TYPES: ReadonlySet<string> = new Set(["draft-dflash", "draft-dflash2"]);
 const SUITE_FLAGS = new Set([
-  "--only", "--long-k", "--long-tolerance", "--thinking-control", "--suite-deadline", "--speed-prompts",
+  "--only", "--long-k", "--long-tolerance", "--long-max-tokens", "--thinking-control", "--suite-deadline", "--speed-prompts",
   "--speed-reps", "--max-tokens", "--timeout", "--request-deadline",
 ]);
 

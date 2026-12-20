@@ -1,3 +1,4 @@
+import { stripToolsForToolChoiceNone } from "./tool-choice-none.js";
 import { createServer, type Server, type IncomingMessage, type ServerResponse } from "node:http";
 import { attributeGpuMemory, type GpuAttribution } from "./gpu-attribution.js";
 import { timingSafeEqual, createHash, randomUUID } from "node:crypto";
@@ -6537,6 +6538,9 @@ export async function handleRequest(
       if (parsed.obj["n"] !== undefined && parsed.obj["n"] !== 1) {
         parsed.obj["n"] = 1;
       }
+      // INFER-608: llama.cpp still renders tools for tool_choice "none", so call markup leaks into
+      // content; remove them so the template never sees them.
+      stripToolsForToolChoiceNone(parsed.obj);
       // A non-positive max_tokens (0 / negative) would collapse the quota reservation — reject
       // it outright rather than silently clamp it to the cap.
       if (parsed.requestedMax !== null && parsed.requestedMax <= 0) {

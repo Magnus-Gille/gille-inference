@@ -25,6 +25,7 @@ import { grantOnlyDenied } from "./grant-only-models.js";
 import { isEmbeddingModel } from "./embedding-request.js";
 import { checkQuota, recordUsage, type QuotaDecision } from "./quota.js";
 import { classifyUpstreamError, type ErrorCode } from "./errors.js";
+import { stripToolsForToolChoiceNone } from "./tool-choice-none.js";
 
 export type PromptUtility = "apply-template" | "tokenize";
 export const PROMPT_UTILITY_MAX_RESPONSE_BYTES = 16 * 1024 * 1024;
@@ -70,6 +71,8 @@ export function promptUtilityPayload(kind: PromptUtility, body: unknown, urlMode
     }
     const payload: Record<string, unknown> = { ...obj };
     for (const field of GATEWAY_ONLY_CHAT_FIELDS) delete payload[field];
+    // INFER-608: count the prompt /v1/chat/completions would send, which drops tools for "none".
+    stripToolsForToolChoiceNone(payload);
     return { ok: true, payload };
   }
   const unknownKey = Object.keys(obj).find((k) => k !== "content" && !(TOKENIZE_FLAGS as readonly string[]).includes(k));

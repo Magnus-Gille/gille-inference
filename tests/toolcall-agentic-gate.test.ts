@@ -24,7 +24,7 @@ afterAll(() => {
 // Independent of build_cases(): a renamed or dropped case must fail this test.
 const EXPECTED_CASES = [
   "single_call", "no_call_needed", "selection_distractors", "nested_args", "special_chars", "answer_from_tool_result",
-  "chain_after_result", "tool_choice_required", "tool_choice_none", "stream_single_call", "long_context_call",
+  "chain_after_result", "tool_choice_required", "tool_choice_none", "tool_choice_none_gateway", "stream_single_call", "long_context_call",
   "reasoning_high_call", "tool_choice_named", "parallel_calls",
 ];
 const EXPECTED_TASKS = ["agent_fix_bug", "agent_edit_config", "agent_rename_across_files"];
@@ -442,6 +442,17 @@ describe("end to end against a scripted stub", () => {
     if (mode === "oracle:escaped_leak") {
       expect(rows.find((r) => r.case === "tool_choice_required")).toMatchObject({ gradeOk: true, passed: false, leaks: ["<tool_call>"] });
     }
+  }, 30_000);
+
+  it("INFER-608: a raw tool_choice none leak is information; a call without tools still fails", async () => {
+    const leak = await runGate("oracle:none_leak");
+    expect(leak.summary.verdict).toBe("QUALIFIED");
+    expect(leak.rows.find((r) => r.case === "tool_choice_none")).toMatchObject({ passed: false });
+    expect(leak.rows.find((r) => r.case === "tool_choice_none_gateway")).toMatchObject({ passed: true });
+    server?.kill();
+    const call = await runGate("oracle:gateway_none_call");
+    expect(call.summary.verdict).toBe("NOT_QUALIFIED");
+    expect(call.rows.find((r) => r.case === "tool_choice_none_gateway")).toMatchObject({ passed: false });
   }, 30_000);
 
   it("summarize recomputes the verdict and refuses tampered, truncated or appended evidence", async () => {

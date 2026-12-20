@@ -25,7 +25,9 @@ Every response, in every case, is checked on its WIRE form, with nothing repaire
 type "function", a nonempty id unique in the turn, and arguments as a nonblank JSON string that
 decodes to an object valid against the declared schema; no undeclared tools; no template markers
 (`<|...|>`, `<tool_call>`, `[TOOL_CALLS]` and similar) in content, names, raw arguments or decoded
-argument strings; finish_reason is stop/tool_calls (truncation and filtering fail). Single-call
+argument strings (a leak on the informational raw `tool_choice_none` row fails only that row,
+because the gateway strips tools for tool_choice "none" and `tool_choice_none_gateway` is the
+blocking case, INFER-608); finish_reason is stop/tool_calls (truncation and filtering fail). Single-call
 cases require exactly one call in total.
 
 VERDICT (per run)
@@ -755,7 +757,11 @@ def build_cases(long_ctx_tokens: int) -> list[dict]:
         {"id": "answer_from_tool_result", "blocking": True, "tools": ALL_TOOLS, "messages": _prior_weather_turn("What's the weather in Paris?"), "grade": g_followup},
         {"id": "chain_after_result", "blocking": True, "tools": ALL_TOOLS, "messages": _prior_weather_turn("Check the weather in Paris, then send the temperature to recipient 'ops' with send_message."), "grade": g_chain},
         {"id": "tool_choice_required", "blocking": True, "tools": w, "tool_choice": "required", "messages": _user("Hello! How are you today?"), "grade": g_required},
-        {"id": "tool_choice_none", "blocking": True, "tools": w, "tool_choice": "none", "messages": _user("What's the weather in Rome?"), "grade": g_none},
+        # INFER-608: the gateway removes tools for tool_choice "none" because llama.cpp still renders
+        # them; the blocking case is what reaches the model through the gateway. The raw runtime
+        # case stays as information (it measures llama.cpp's gap, not what callers receive).
+        {"id": "tool_choice_none", "blocking": False, "tools": w, "tool_choice": "none", "messages": _user("What's the weather in Rome?"), "grade": g_none},
+        {"id": "tool_choice_none_gateway", "blocking": True, "tools": [], "messages": _user("What's the weather in Rome?"), "grade": g_none},
         {"id": "stream_single_call", "blocking": True, "tools": w, "stream": True, "messages": _user("What's the weather in Stockholm right now, in celsius?"), "grade": g_single},
         {"id": "long_context_call", "blocking": True, "tools": w, "messages": _user(long_text + "\n\nIgnore the report above. What's the weather in Stockholm right now, in celsius?"), "grade": g_single},
         {"id": "reasoning_high_call", "blocking": True, "tools": ALL_TOOLS, "reasoning_effort": "high", "messages": _user("Find business-class flights from ARN to JFK on 2027-01-15 for 2 passengers."), "grade": g_selection},
@@ -1055,12 +1061,13 @@ class Client:
         payload: dict = {
             "model": self.model,
             "messages": messages,
-            "tools": tools,
             "temperature": self.temperature,
             "seed": self.seed,
             "max_tokens": self.max_tokens,
             "stream": stream,
         }
+        if tools:
+            payload["tools"] = tools  # an empty list is omitted, as the gateway forwards it (INFER-608)
         if tool_choice is not None:
             payload["tool_choice"] = tool_choice
         if parallel_tool_calls is not None:
@@ -1339,6 +1346,11 @@ def expected_manifest(case_ids: list[str], task_ids: list[str], trials: int) -> 
     return [[kind, cid, t] for t in range(trials) for kind, ids in (("case", case_ids), ("agent", task_ids)) for cid in ids]
 
 
+# Cases the gateway never forwards as sent (INFER-608 strips tools for tool_choice "none"). They
+# measure the raw runtime for information only.
+RAW_RUNTIME_ONLY_CASES = frozenset({"tool_choice_none"})
+
+
 def summarize_rows(rows: list[dict], agentic_threshold: float, partial: bool = False,
                    manifest: list[list[Any]] | None = None, allowed_models: list[str] | None = None) -> dict:
     case_rows = [r for r in rows if r.get("kind") == "case"]
@@ -1352,7 +1364,9 @@ def summarize_rows(rows: list[dict], agentic_threshold: float, partial: bool = F
         s["unsupported"] += int(bool(r.get("unsupported")))
     measured = case_rows + agent_rows
     errors = sum(1 for r in measured if r.get("error"))
-    leaks = sum(1 for r in measured if r.get("leaks"))
+    # A leak on a raw-runtime-only row (never forwarded by the gateway, INFER-608) fails that row
+    # but is not a lane hygiene failure; leaks anywhere else still block.
+    leaks = sum(1 for r in measured if r.get("leaks") and r.get("case") not in RAW_RUNTIME_ONLY_CASES)
     bad_calls = sum(1 for r in measured if r.get("malformed") or r.get("unknownTools") or r.get("schemaErrors"))
     bad_finish = sum(1 for r in measured if r.get("badFinish"))
     missing: list[str] = []
