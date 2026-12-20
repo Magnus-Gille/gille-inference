@@ -318,6 +318,19 @@ export function pinnedInputsProblems(approvedConfig12: string | undefined, appro
   return out;
 }
 
+/**
+ * INFER-655: an agent start fixes the llama-swap models the owner saw loaded ("-" = none). After the
+ * drain, a resident outside that set stops the run before any canary server starts; fewer is fine
+ * (a model may have unloaded by its TTL). Undefined = a typed start at the terminal (no set fixed).
+ */
+export function residentDriftProblem(approved: string | undefined, running: ReadonlyArray<{ model: string }>): string | null {
+  if (approved === undefined) return null;
+  if (!/^(-|[A-Za-z0-9_.:-]{1,80}(,[A-Za-z0-9_.:-]{1,80}){0,15})$/.test(approved)) return "the approved resident set (CANARY_APPROVED_RESIDENTS) is invalid";
+  const allowed = new Set(approved === "-" ? [] : approved.split(","));
+  const extra = [...new Set(running.map((r) => r.model))].filter((m) => !allowed.has(m)).sort();
+  return extra.length === 0 ? null : `resident models changed since the owner's approval: ${extra.join(", ")} not in the approved set`;
+}
+
 /** The mode the owner confirmed from the dry run must equal the live one at start (INFER-608). */
 export function toolChoiceNoneModeProblem(confirmed: string | undefined, live: boolean): string | null {
   if (confirmed !== "gateway" && confirmed !== "raw") return "the confirmed tool_choice none mode (CANARY_TOOL_CHOICE_NONE) is missing or invalid";

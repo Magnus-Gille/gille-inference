@@ -27,6 +27,7 @@ import {
   gatewayStripsToolChoiceNone,
   toolChoiceNoneModeProblem,
   pinnedInputsProblems,
+  residentDriftProblem,
   startToolChoiceNoneCheck,
   toolcallVerdict,
   type ArmResult,
@@ -536,5 +537,25 @@ describe("pinnedInputsProblems (INFER-655)", () => {
     const out = pinnedInputsProblems(c12 as string | undefined, r as string | undefined, sha as string, live as string | null, true);
     expect(out.length).toBe(1);
     expect(out[0]).toMatch(re as RegExp);
+  });
+});
+
+describe("residentDriftProblem (INFER-655)", () => {
+  const running = (...m: string[]) => m.map((model) => ({ model }));
+  it("a typed start fixes no set", () => {
+    expect(residentDriftProblem(undefined, running("x"))).toBeNull();
+  });
+  it("allows the approved set or fewer", () => {
+    expect(residentDriftProblem("a,b", running("a", "b"))).toBeNull();
+    expect(residentDriftProblem("a,b", running("b"))).toBeNull();
+    expect(residentDriftProblem("-", running())).toBeNull();
+  });
+  it("stops on a model outside the approved set", () => {
+    expect(residentDriftProblem("a", running("a", "c"))).toMatch(/c not in the approved set/);
+    expect(residentDriftProblem("-", running("a"))).toMatch(/a not in the approved set/);
+  });
+  it("refuses an invalid set", () => {
+    expect(residentDriftProblem("a b", running())).toMatch(/invalid/);
+    expect(residentDriftProblem("", running())).toMatch(/invalid/);
   });
 });

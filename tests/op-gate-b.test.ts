@@ -345,7 +345,7 @@ describe("op building blocks", () => {
   it("refuses an agent start (INFER-655) before any sudo, state or key", async () => {
     const host = new FakeM5();
     host.answer = null;
-    expect(await engine(host, { agentApproval: { ref: "cmsg_approval1", expect: { runner: "a".repeat(12) }, notAfter: NOT_AFTER } }).dispatch("run")).toBe(1);
+    expect(await engine(host, { agentApproval: { ref: "cmsg_approval1", expect: { runner: "a".repeat(12) }, notAfter: NOT_AFTER, residents: "qwen3-30b-instruct" } }).dispatch("run")).toBe(1);
     expect(errorCode(host)).toBe("AGENT_START_NOT_ALLOWED");
     expect(host.sudoValidations).toBe(0);
     expect(host.calls).toBe(0);

@@ -48,7 +48,7 @@ export interface EngineOptions {
    * names that approval (e.g. the chat message id); `expect` holds the approved facts, all of which
    * must match what the dry run found. Recorded in the journal.
    */
-  agentApproval?: { ref: string; expect: Record<string, string>; notAfter: string };
+  agentApproval?: { ref: string; expect: Record<string, string>; notAfter: string; residents: string };
   /** `run` returns after a verified start instead of waiting to finish (run `finish` later). */
   noWait?: boolean;
 }
@@ -247,10 +247,12 @@ export class Engine {
     this.say("2. Kontroller utan sudo:");
     if (this.proc.key !== null) await requireTransientCredentials(this.host);
     for (const line of await this.proc.preflight(ctx)) this.say(`   ${line}`);
+    this.assertApprovalTime(ctx, true);
 
     await this.withSudo(async () => {
       this.say("3. Förberedelser med sudo:");
       for (const line of await this.proc.prepare(ctx)) this.say(`   ${line}`);
+      this.assertApprovalTime(ctx, true);
       if (this.proc.key !== null) await this.ensureKey(state!);
       this.say("4. Torrkörning i exakt samma miljö som enheten:");
       await this.dryRun(ctx);
@@ -311,6 +313,20 @@ export class Engine {
     if (report.problems.length > 0) throw new OpError("DRY_RUN_FAILED", report.problems);
   }
 
+  /**
+   * The whole occupation (for the canary: the exclusive window) must end within the approved period.
+   * Checked as an estimate before sudo and before the key, and exactly after `beforeStart`.
+   */
+  private assertApprovalTime(ctx: ProcedureContext, estimate: boolean): void {
+    const approval = this.options.agentApproval;
+    if (approval === undefined) return;
+    const until = this.proc.occupiedUntil?.(ctx, estimate) ?? null;
+    const untilMs = until === null ? NaN : Date.parse(until);
+    if (!Number.isFinite(untilMs) || untilMs > Date.parse(approval.notAfter)) {
+      throw new OpError("APPROVAL_EXPIRED", [`körningen håller till ${v(until ?? "okänt")}`, `godkänt till ${v(approval.notAfter)}`]);
+    }
+  }
+
   /** A chat approval starts at most one run: refuse when another run that started already holds it. */
   private assertApprovalUnused(fingerprint: string, currentRunId: string | null): void {
     const used = listRuns(this.host, this.proc.name).some((r) =>
@@ -349,14 +365,9 @@ export class Engine {
     const again = await verifyCheckout(this.host, this.options.repo);
     if (again.sha !== state.sha) throw new OpError("CHECKOUT_CHANGED", [`${v(state.sha.slice(0, 12))} → ${v(again.sha.slice(0, 12))}`]);
     this.proc.beforeStart(ctx);
-    if (approval !== undefined) {
-      // The whole occupation (for the canary: the exclusive window) must end within the approved period.
-      const until = this.proc.occupiedUntil?.(ctx) ?? null;
-      const untilMs = until === null ? NaN : Date.parse(until);
-      if (!Number.isFinite(untilMs) || untilMs > Date.parse(approval.notAfter)) {
-        throw new OpError("APPROVAL_EXPIRED", [`körningen håller till ${v(until ?? "okänt")}`, `godkänt till ${v(approval.notAfter)}`]);
-      }
-    }
+    this.assertApprovalTime(ctx, false);
+    if (approval !== undefined) state.data["approvedResidents"] = approval.residents;
+    else delete state.data["approvedResidents"];
     const spec = this.proc.unit(ctx, "start");
     const argv = startArgv(spec);
     // The exact launch, before it happens: the full argv (paths only, never a key) in the run's

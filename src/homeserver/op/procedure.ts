@@ -86,10 +86,11 @@ export interface Procedure {
    */
   approvalFacts?(ctx: ProcedureContext): Record<string, string>;
   /**
-   * With `approvalFacts`: the ISO time (Z) by which everything the run occupies is released, read
-   * after `beforeStart`. An agent start is refused when it is later than the approval's `--not-after`.
+   * With `approvalFacts`: the ISO time (Z) by which everything the run occupies is released, after
+   * `beforeStart` (`estimate` false), or if it started now (`estimate` true, before sudo and before
+   * the key). An agent start is refused when it is later than the approval's `--not-after`.
    */
-  occupiedUntil?(ctx: ProcedureContext): string | null;
+  occupiedUntil?(ctx: ProcedureContext, estimate: boolean): string | null;
   /** Journal lines that may be shown by `status` (allow-list). */
   journalAllow(line: string): boolean;
   verifyFinish(ctx: ProcedureContext): Promise<FinishReport>;

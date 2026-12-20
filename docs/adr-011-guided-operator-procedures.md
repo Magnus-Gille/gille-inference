@@ -73,9 +73,12 @@ The framework's contract:
    differs; it also refuses a dirty worktree, and `op` re-verifies the checkout (clean, same
    commit) right before the start intent (`CHECKOUT_CHANGED`) and journals the unit name and
    full launch spec (`launch.json` in the run directory, sha256 in the journal) before starting
-   it. The approval also carries an absolute end, `--not-after <UTC>`: an expired approval is
-   refused before sudo or a key, and so is a start whose occupation (`occupiedUntil`, for the
-   canary the exclusive window end) would end after it (`APPROVAL_EXPIRED`).
+   it. The approval also carries an absolute end, `--not-after <UTC>`: a run whose occupation
+   (`occupiedUntil`, for the canary the exclusive window end) would end after it is refused
+   (`APPROVAL_EXPIRED`) as an estimate before sudo and again before the key, and exactly at start.
+   It carries the approved resident set (`--residents`), which the canary unit checks after the
+   drain: a model outside it stops the run before any server starts (fewer is allowed).
+   Cleanup of the staged copy never blocks key revocation; a failure is a warning and is retried.
    **Immutable release (INFER-656).** The canary's `prepare` stages the verified commit with
    `git archive` plus the lock-verified `node_modules` into `~/m5-op/stage/<run-id>/`, writes
    `.op-release`, and makes it read-only; the dry run and the live unit both run from there

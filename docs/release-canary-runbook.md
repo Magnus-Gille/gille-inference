@@ -25,10 +25,12 @@ project's agent asks the owner in the thread for one run, and the ask is the eva
   (`gateway` or `raw`), runner commit (12 hex);
 - the time window and longest runtime (config `windowSeconds`, unit `RuntimeMaxSec`), and that the
   gateway is exclusive (other projects get "not available") for that long;
-- the models loaded in llama-swap just before the ask (host snapshot). Say it as it is: the
-  models loaded when the window opens are the baseline; the canary never loads or unloads a model
-  in llama-swap and `finish` requires that nothing new was loaded, but a model may unload by its
-  normal TTL during the run and reload on its next request (the canary does not reload it);
+- the models loaded in llama-swap just before the ask (host snapshot): the approved resident set,
+  passed as `--residents <m1,m2>` (`-` = none). After the drain the runner compares the window's
+  resident list with it: fewer is fine (a model may have unloaded by its TTL), but any model
+  outside the set stops the run before a canary server starts and the window is released; then
+  the agent asks again. The canary never loads or unloads a model in llama-swap and `finish`
+  requires that nothing new was loaded; it does not reload a model that unloaded by its TTL;
 - the absolute end time the yes covers (`--not-after`, UTC); the run is refused if its window
   would end later, and an unused yes expires then;
 - the stopping conditions (preflight problems, OOM, protected-service change, start floor, window
@@ -40,14 +42,15 @@ runs, from the owner's Mac Remote Control session:
 
 ```bash
 ssh m5 'cd ~/repos/gille-inference && git checkout -q main && git pull -q --ff-only && npm ci --silent && \
-  npm run op -- canary run --approved-by-chat <message-id> --not-after <YYYY-MM-DDTHH:MMZ> --expect runner=<sha12> \
+  npm run op -- canary run --approved-by-chat <message-id> --not-after <YYYY-MM-DDTHH:MMZ> --residents <m1,m2|-> --expect runner=<sha12> \
   --expect model=<model> --expect config=<sha12> --expect toolChoiceNone=<gateway|raw> --no-wait'
 ```
 
 and `npm run op -- canary finish` once the unit has exited. Any fact that differs from what the
 dry run finds stops the run with `APPROVAL_MISMATCH` before anything starts; then the agent asks
 again with the new facts. Each yes starts one run: reusing the same message id is refused with
-`APPROVAL_USED`; a yes past its end time with `APPROVAL_EXPIRED`. The dry run and the unit run
+`APPROVAL_USED`; a yes whose end time has passed, or would pass before the window ends, with
+`APPROVAL_EXPIRED` (checked before sudo, before the key and at start). The dry run and the unit run
 from a read-only copy of the verified commit (`~/m5-op/stage/<run-id>/`, INFER-656), so later
 changes to the M5 checkout do not reach the run; `op` also re-checks the checkout right before
 start (`CHECKOUT_CHANGED`) and writes the exact launch to `launch.json` first. Sudo needs no password on the M5 (`sudo -n` first, ADR-011).

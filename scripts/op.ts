@@ -35,19 +35,22 @@ function usage(host: OpHost): void {
   host.print("  npm run op -- <uppgift> abort            städa från vilket läge som helst");
   host.print("  npm run op -- keys [sweep]               visa (eller städa) kortlivade op-nycklar");
   host.print("Agentstart efter ägarens ja i chatten (INFER-655, bara uppgifter som tillåter det):");
-  host.print("  npm run op -- <uppgift> run --approved-by-chat <ref> --not-after <UTC> --expect runner=<sha12> --expect k=v ... [--no-wait]");
+  host.print("  npm run op -- <uppgift> run --approved-by-chat <ref> --not-after <UTC> --residents <m1,m2|-> --expect runner=<sha12> --expect k=v ... [--no-wait]");
 }
 
 const REF = /^[A-Za-z0-9_.:-]{6,120}$/;
 const FACT = /^([a-zA-Z][a-zA-Z0-9]{0,31})=([A-Za-z0-9_.:-]{1,80})$/;
+/** The approved prior-resident llama-swap models: comma-separated ids, or "-" for none. */
+const RESIDENTS = /^(-|[A-Za-z0-9_.:-]{1,80}(,[A-Za-z0-9_.:-]{1,80}){0,15})$/;
 
 /**
  * `run` flags for an agent start (INFER-655). `--expect` is only meaningful with
- * `--approved-by-chat`, which needs `--not-after` and at least `runner`; null = invalid.
+ * `--approved-by-chat`, which needs `--not-after`, `--residents` and at least `runner`; null = invalid.
  */
-export function parseRunFlags(flags: readonly string[]): { agentApproval?: { ref: string; expect: Record<string, string>; notAfter: string }; noWait?: boolean } | null {
+export function parseRunFlags(flags: readonly string[]): { agentApproval?: { ref: string; expect: Record<string, string>; notAfter: string; residents: string }; noWait?: boolean } | null {
   let ref: string | undefined;
   let notAfter: string | undefined;
+  let residents: string | undefined;
   const expect: Record<string, string> = {};
   let noWait = false;
   for (let i = 0; i < flags.length; i += 1) {
@@ -58,6 +61,9 @@ export function parseRunFlags(flags: readonly string[]): { agentApproval?: { ref
     if (f === "--approved-by-chat") {
       if (ref !== undefined || !REF.test(value)) return null;
       ref = value;
+    } else if (f === "--residents") {
+      if (residents !== undefined || !RESIDENTS.test(value)) return null;
+      residents = value;
     } else if (f === "--not-after") {
       if (notAfter !== undefined || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2})?Z$/.test(value) || !Number.isFinite(Date.parse(value))) return null;
       notAfter = value;
@@ -70,9 +76,12 @@ export function parseRunFlags(flags: readonly string[]): { agentApproval?: { ref
     }
     i += 1;
   }
-  if (ref === undefined && (Object.keys(expect).length > 0 || notAfter !== undefined)) return null;
-  if (ref !== undefined && (expect["runner"] === undefined || notAfter === undefined)) return null;
-  return { ...(ref === undefined || notAfter === undefined ? {} : { agentApproval: { ref, expect, notAfter } }), ...(noWait ? { noWait } : {}) };
+  if (ref === undefined && (Object.keys(expect).length > 0 || notAfter !== undefined || residents !== undefined)) return null;
+  if (ref !== undefined && (expect["runner"] === undefined || notAfter === undefined || residents === undefined)) return null;
+  return {
+    ...(ref === undefined || notAfter === undefined || residents === undefined ? {} : { agentApproval: { ref, expect, notAfter, residents } }),
+    ...(noWait ? { noWait } : {}),
+  };
 }
 
 export async function main(argv: string[], host: OpHost = realHost()): Promise<number> {

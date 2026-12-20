@@ -124,9 +124,23 @@ export const STAGE_RELEASE_FILE = ".op-release";
 
 async function removeStage(ctx: ProcedureContext): Promise<void> {
   const dir = stageDir(ctx);
+  ctx.host.remove(`${dir}.tar`);
   if (ctx.host.mode(dir) === null) return;
   await ctx.host.run("chmod", ["-R", "u+w", dir], { timeoutMs: 120_000 });
   ctx.host.remove(dir);
+}
+
+/**
+ * Cleanup that never blocks what must follow (key revocation, the finish report): a failure is a
+ * warning line, and the next finish/abort/run tries again.
+ */
+async function removeStageSafely(ctx: ProcedureContext): Promise<string[]> {
+  try {
+    await removeStage(ctx);
+    return [];
+  } catch {
+    return [`Varning: den låsta kopian ${v(stageDir(ctx))} kunde inte tas bort; den tas bort vid nästa run, finish eller abort.`];
+  }
 }
 
 async function stageRelease(ctx: ProcedureContext): Promise<string> {
@@ -186,6 +200,9 @@ export function createCanaryProcedure(paths: CanaryPaths = DEFAULT_CANARY_PATHS)
     const configSha12 = ctx.state.data["configSha12"];
     if (typeof configSha12 === "string" && /^[0-9a-f]{12}$/.test(configSha12)) environment["CANARY_APPROVED_CONFIG_SHA12"] = configSha12;
     environment["CANARY_APPROVED_RUNNER"] = ctx.state.sha;
+    // An agent start fixes the resident set the owner approved; the runner stops on a model outside it.
+    const residents = ctx.state.data["approvedResidents"];
+    if (typeof residents === "string" && mode === "start") environment["CANARY_APPROVED_RESIDENTS"] = residents;
     const base = [ctx.node, "--import", "tsx", "scripts/release-canary.ts", "--config", paths.config];
     const windowEnd = typeof ctx.state.data["windowEnd"] === "string" ? ctx.state.data["windowEnd"] : "";
     return {
@@ -322,7 +339,9 @@ export function createCanaryProcedure(paths: CanaryPaths = DEFAULT_CANARY_PATHS)
       return { model: s("model"), config: s("configSha12"), toolChoiceNone: s("toolChoiceNone") };
     },
 
-    occupiedUntil(ctx) {
+    // Before beforeStart (preflight, staging, key) this is the earliest possible end if started now.
+    occupiedUntil(ctx, estimate) {
+      if (estimate) return config === null ? null : new Date(ctx.host.now() + windowSeconds() * 1000).toISOString();
       return typeof ctx.state.data["windowEnd"] === "string" ? ctx.state.data["windowEnd"] : null;
     },
 
@@ -415,7 +434,7 @@ export function createCanaryProcedure(paths: CanaryPaths = DEFAULT_CANARY_PATHS)
       out.push(`Runnern återkallade sin nyckel själv: ${v(receipt.keySelfRevoked === true)}`);
       out.push(`Resultat: ${v(receipt.verdict)}`);
       const summary = ctx.host.readText(join(latest, "summary.md")) ?? "";
-      if (!unit.exists || unit.activeState === "inactive" || unit.activeState === "failed") await removeStage(ctx);
+      if (!unit.exists || unit.activeState === "inactive" || unit.activeState === "failed") out.push(...await removeStageSafely(ctx));
       return {
         ok: checks.every(([ok]) => ok),
         lines: out,
@@ -424,12 +443,12 @@ export function createCanaryProcedure(paths: CanaryPaths = DEFAULT_CANARY_PATHS)
     },
 
     async afterAbort(ctx) {
-      await removeStage(ctx);
+      const cleanup = await removeStageSafely(ctx);
       const root = outRoot(ctx);
       const runs = ctx.host.list(root);
       const windowEnd = typeof ctx.state.data["windowEnd"] === "string" ? ctx.state.data["windowEnd"] : null;
       if (runs.length === 0) {
-        return [ctx.state.startIntentAt === null ? "Inget startades; inget fönster öppnades." : "Runnern skrev inget kvitto; den hann troligen inte öppna fönstret."];
+        return [...cleanup, ctx.state.startIntentAt === null ? "Inget startades; inget fönster öppnades." : "Runnern skrev inget kvitto; den hann troligen inte öppna fönstret."];
       }
       const text = ctx.host.readText(join(root, runs[runs.length - 1]!, "receipt.json"));
       let receipt: { windowClosed?: unknown; windowOpened?: unknown; serversStopped?: unknown } = {};
@@ -438,7 +457,7 @@ export function createCanaryProcedure(paths: CanaryPaths = DEFAULT_CANARY_PATHS)
       } catch {
         receipt = {};
       }
-      const out: string[] = [];
+      const out: string[] = [...cleanup];
       // Only the gateway's own answer at the end of the run counts; "never opened" is not proof.
       if (receipt.windowClosed === true) out.push("Gatewayen bekräftade att inget fönster är aktivt.");
       else out.push(`Fönstret är inte bevisat släppt. Servern släpper det själv vid sin TTL, senast ${v(windowEnd === null ? "90 min efter start" : swedishTime(Date.parse(windowEnd) - 120_000))}.`);

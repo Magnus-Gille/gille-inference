@@ -69,6 +69,7 @@ import {
   gatewayStripsToolChoiceNone,
   startToolChoiceNoneCheck,
   pinnedInputsProblems,
+  residentDriftProblem,
   toolcallSummarizeArgv,
   toolcallVerdict,
   usesDraftModel,
@@ -595,6 +596,8 @@ async function main(): Promise<void> {
       worktreeClean = (await run("git", ["status", "--porcelain", "--untracked-files=normal"], { env: childEnv(), timeout: 10_000 })).stdout.trim() === "";
     } catch { /* stays false */ }
   }
+  const residentsFormat = residentDriftProblem(process.env["CANARY_APPROVED_RESIDENTS"], []);
+  if (residentsFormat !== null) pre.problems.push(residentsFormat);
   pre.problems.push(...pinnedInputsProblems(process.env["CANARY_APPROVED_CONFIG_SHA12"], process.env["CANARY_APPROVED_RUNNER"], inputs.configSha256, inputs.runnerRelease, worktreeClean));
   // The TTL is computed once, after the (slow) GGUF hash; too little time left is a preflight
   // problem with a receipt, never an uncaught throw.
@@ -714,6 +717,9 @@ async function main(): Promise<void> {
           try {
             // A fresh check after the drain and before any server starts.
             if (shortFence !== null) trip(shortFence);
+            // The resident set the owner approved (agent start): drift stops before any server.
+            const drift = residentDriftProblem(process.env["CANARY_APPROVED_RESIDENTS"], opened.runningModels);
+            if (drift !== null) trip(drift);
             await tick();
             await checkWindow(signal).catch((err: unknown) => trip(errorText(err)));
             for (const arm of config.arms) {
