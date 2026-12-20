@@ -38,6 +38,29 @@ const REASONS = new Set([
 const GENERATION_STATUSES = new Set(["proven", "changed", "unavailable", "not_checked"]);
 const MODEL_LABEL = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$/;
 
+export interface AdmissionConfigSnapshot {
+  ts: number;
+  mode: string;
+  budgetCount: number;
+  reclaimCount: number;
+  reserveGiB: number | null;
+  jobEnforce: boolean | null;
+}
+
+export interface StartupConfigSummary {
+  bounds: { since: string | null; until: string | null };
+  count: number;
+  baselineBudgets: number | null;
+  malformedLines: number;
+  coverageComplete: boolean;
+  minBudgets: number | null;
+  maxBudgets: number | null;
+  latestBudgets: number | null;
+  latestMode: string | null;
+  latestJobEnforce: boolean | null;
+  anyActiveZeroBudgets: boolean;
+}
+
 export interface AdmissionRecord {
   ts: number;
   mode: string;
@@ -62,6 +85,50 @@ export interface AdmissionRecord {
 
 function num(value: unknown): number | null {
   return typeof value === "number" && Number.isFinite(value) ? value : null;
+}
+
+function nonNegInt(value: unknown): number | null {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : null;
+}
+
+function isActiveZeroBudget(c: AdmissionConfigSnapshot): boolean {
+  return c.budgetCount === 0 && (c.mode !== "off" || c.jobEnforce === true);
+}
+
+/**
+ * Parse one content-free startup configuration line emitted by the gateway (INFER-582).
+ * `skip` = not a config line; `malformed` = looks like one but fails validation.
+ */
+export function parseAdmissionConfigLine(line: string): AdmissionConfigSnapshot | "skip" | "malformed" {
+  if (!line.includes("host_memory_admission_config")) return "skip";
+  if (line.length > MAX_LINE_CHARS) return "malformed";
+  const start = line.indexOf("{");
+  if (start < 0) return "malformed";
+  let value: unknown;
+  try {
+    value = JSON.parse(line.slice(start));
+  } catch {
+    return "malformed";
+  }
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return "malformed";
+  const v = value as Record<string, unknown>;
+  if (v["event"] !== "host_memory_admission_config") return "skip";
+  const ts = typeof v["ts"] === "string" ? Date.parse(v["ts"]) : Number.NaN;
+  const mode = v["mode"];
+  const budgetCount = nonNegInt(v["budgetCount"]);
+  const reclaimCount = nonNegInt(v["reclaimCount"]);
+  if (Number.isNaN(ts)) return "malformed";
+  if (typeof mode !== "string" || !MODES.has(mode)) return "malformed";
+  if (budgetCount === null || reclaimCount === null) return "malformed";
+  const rawReserve = num(v["reserveGiB"]);
+  return {
+    ts,
+    mode,
+    budgetCount,
+    reclaimCount,
+    reserveGiB: rawReserve !== null && rawReserve >= 0 ? rawReserve : null,
+    jobEnforce: typeof v["jobEnforce"] === "boolean" ? v["jobEnforce"] : null,
+  };
 }
 
 /**
@@ -164,6 +231,8 @@ export interface ShadowReport {
    * resident unproven (identity unavailable), counted even when the status reads `changed`.
    */
   residencyGeneration: { byStatus: Record<string, number>; decisionsWithUnprovenResidents: number };
+  /** INFER-582: bounded summary of declared-budget counts observed at gateway startups. */
+  startupConfigs: StartupConfigSummary;
   oomKillDelta: number | null;
   perModel: Record<string, ModelSummary>;
   caveats: string[];
@@ -219,6 +288,17 @@ export class ShadowReportBuilder {
   private readonly failures = { residency: 0, memory: 0, revalidationFailed: 0 };
   private readonly generationStatus = new Map<string, number>();
   private unprovenDecisions = 0;
+  private startupConfigCount = 0;
+  private startupConfigMalformed = 0;
+  private baselineConfig: AdmissionConfigSnapshot | null = null;
+  private inWindowActiveZeroBudgets = false;
+  private minBudgets = Number.POSITIVE_INFINITY;
+  private maxBudgets = Number.NEGATIVE_INFINITY;
+  private earliestConfigTs = Number.POSITIVE_INFINITY;
+  private latestConfigTs = Number.NEGATIVE_INFINITY;
+  private latestBudgets: number | null = null;
+  private latestMode: string | null = null;
+  private latestJobEnforce: boolean | null = null;
 
   constructor(private readonly options: ReportOptions = {}) {
     this.sinceMs = options.since === undefined ? null : Date.parse(options.since);
@@ -231,6 +311,12 @@ export class ShadowReportBuilder {
   }
 
   addLine(line: string): void {
+    const configParsed = parseAdmissionConfigLine(line);
+    if (configParsed !== "skip") {
+      if (configParsed === "malformed") { this.startupConfigMalformed += 1; return; }
+      this.addConfig(configParsed);
+      return;
+    }
     const parsed = parseAdmissionLine(line);
     if (parsed === "skip") return;
     if (parsed === "malformed") { this.malformed += 1; return; }
@@ -238,12 +324,34 @@ export class ShadowReportBuilder {
     this.add(parsed);
   }
 
+  addConfig(c: AdmissionConfigSnapshot): void {
+    if (this.untilMs !== null && c.ts >= this.untilMs) return;
+    if (this.sinceMs !== null && c.ts < this.sinceMs) {
+      if (this.baselineConfig === null || c.ts >= this.baselineConfig.ts) {
+        this.baselineConfig = c;
+      }
+      return;
+    }
+    this.startupConfigCount += 1;
+    if (isActiveZeroBudget(c)) this.inWindowActiveZeroBudgets = true;
+    this.minBudgets = Math.min(this.minBudgets, c.budgetCount);
+    this.maxBudgets = Math.max(this.maxBudgets, c.budgetCount);
+    this.earliestConfigTs = Math.min(this.earliestConfigTs, c.ts);
+    if (c.ts >= this.latestConfigTs) {
+      this.latestConfigTs = c.ts;
+      this.latestBudgets = c.budgetCount;
+      this.latestMode = c.mode;
+      this.latestJobEnforce = c.jobEnforce;
+    }
+  }
+
   /**
    * A line cut at MAX_LINE_CHARS by a bounded reader: counted as malformed only if its kept prefix
-   * shows it is an admission decision; any other overlong line is ignored like any unrelated line.
+   * shows it is an admission decision or startup config line; unrelated overlong lines are ignored.
    */
   addOverlongLine(prefix: string): void {
-    if (prefix.includes("host_memory_admission")) this.malformed += 1;
+    if (prefix.includes("host_memory_admission_config")) this.startupConfigMalformed += 1;
+    else if (prefix.includes("host_memory_admission")) this.malformed += 1;
   }
 
   add(r: AdmissionRecord): void {
@@ -343,6 +451,66 @@ export class ShadowReportBuilder {
       wouldBlock: this.wouldBlock,
       observationFailures: { ...this.failures },
       residencyGeneration: { byStatus: sorted(this.generationStatus), decisionsWithUnprovenResidents: this.unprovenDecisions },
+      startupConfigs: (() => {
+        const bounds = {
+          since: this.sinceMs === null ? null : new Date(this.sinceMs).toISOString(),
+          until: this.untilMs === null ? null : new Date(this.untilMs).toISOString(),
+        };
+        const emptyRange = this.sinceMs !== null && this.untilMs !== null && this.untilMs <= this.sinceMs;
+        if (emptyRange) {
+          return {
+            bounds,
+            count: 0,
+            baselineBudgets: null,
+            malformedLines: this.startupConfigMalformed,
+            coverageComplete: false,
+            minBudgets: null,
+            maxBudgets: null,
+            latestBudgets: null,
+            latestMode: null,
+            latestJobEnforce: null,
+            anyActiveZeroBudgets: false,
+          };
+        }
+        const baseline = this.baselineConfig !== null && (this.sinceMs === null || this.earliestConfigTs !== this.sinceMs)
+          ? this.baselineConfig
+          : null;
+        const hasInWindow = this.startupConfigCount > 0;
+        if (!hasInWindow && baseline === null) {
+          return {
+            bounds,
+            count: 0,
+            baselineBudgets: null,
+            malformedLines: this.startupConfigMalformed,
+            coverageComplete: false,
+            minBudgets: null,
+            maxBudgets: null,
+            latestBudgets: null,
+            latestMode: null,
+            latestJobEnforce: null,
+            anyActiveZeroBudgets: false,
+          };
+        }
+        const minBudgets = hasInWindow
+          ? (baseline === null ? this.minBudgets : Math.min(baseline.budgetCount, this.minBudgets))
+          : baseline!.budgetCount;
+        const maxBudgets = hasInWindow
+          ? (baseline === null ? this.maxBudgets : Math.max(baseline.budgetCount, this.maxBudgets))
+          : baseline!.budgetCount;
+        return {
+          bounds,
+          count: this.startupConfigCount,
+          baselineBudgets: baseline === null ? null : baseline.budgetCount,
+          malformedLines: this.startupConfigMalformed,
+          coverageComplete: this.startupConfigMalformed === 0,
+          minBudgets,
+          maxBudgets,
+          latestBudgets: hasInWindow ? this.latestBudgets : baseline!.budgetCount,
+          latestMode: hasInWindow ? this.latestMode : baseline!.mode,
+          latestJobEnforce: hasInWindow ? this.latestJobEnforce : baseline!.jobEnforce,
+          anyActiveZeroBudgets: this.inWindowActiveZeroBudgets || (baseline !== null && isActiveZeroBudget(baseline)),
+        };
+      })(),
       oomKillDelta,
       perModel,
       caveats,
@@ -420,6 +588,36 @@ export function renderShadowReport(report: ShadowReport): string {
   lines.push(`- Observation failures: residency ${report.observationFailures.residency}, memory ${report.observationFailures.memory}, revalidation ${report.observationFailures.revalidationFailed}`);
   const generation = Object.entries(report.residencyGeneration.byStatus).map(([k, v]) => `${k} ${v}`).join(", ");
   lines.push(`- Residency generation: ${generation || "not logged"}; decisions with unproven residents: ${report.residencyGeneration.decisionsWithUnprovenResidents}`);
+  {
+    const sc = report.startupConfigs;
+    const boundsLabel = sc.bounds.since !== null && sc.bounds.until !== null
+      ? `${sc.bounds.since}..${sc.bounds.until}`
+      : sc.bounds.since !== null
+        ? `since ${sc.bounds.since}`
+        : sc.bounds.until !== null
+          ? `before ${sc.bounds.until}`
+          : "all input";
+    const malformedSuffix = sc.malformedLines > 0 ? ` (${sc.malformedLines} malformed startup config line(s) skipped)` : "";
+    if (sc.count === 0 && sc.baselineBudgets === null) {
+      const incompleteWarning = sc.malformedLines > 0 ? " — WARNING: startup config coverage incomplete" : "";
+      lines.push(`- Declared budgets at startup (${boundsLabel}): unavailable${malformedSuffix}${incompleteWarning}`);
+    } else {
+      const warnings: string[] = [];
+      if (sc.malformedLines > 0) warnings.push("WARNING: startup config coverage incomplete");
+      if (sc.anyActiveZeroBudgets) warnings.push("WARNING: 0 declared budgets");
+      if (sc.minBudgets !== sc.maxBudgets) warnings.push("WARNING: budget count changed across restarts");
+      const suffix = warnings.length > 0 ? ` — ${warnings.join("; ")}` : "";
+      const scope = sc.count === 0
+        ? "baseline active at range start; 0 startup(s) in range"
+        : sc.baselineBudgets === null
+          ? `min ${sc.minBudgets}, max ${sc.maxBudgets} across ${sc.count} startup(s) in range`
+          : `baseline ${sc.baselineBudgets}, min ${sc.minBudgets}, max ${sc.maxBudgets} across ${sc.count} startup(s) in range`;
+      const summary = sc.malformedLines > 0
+        ? `incomplete (last parsed ${sc.latestBudgets}; ${scope})`
+        : `${sc.latestBudgets} (${scope})`;
+      lines.push(`- Declared budgets at startup (${boundsLabel}): ${summary}${malformedSuffix}${suffix}`);
+    }
+  }
   lines.push(`- oom_kill delta: ${report.oomKillDelta ?? "not available"}`);
   lines.push("");
   lines.push(`| Model | Decisions | Checked allows | Would block | Credit-dependent | Suppression-dependent | Residency-dependent | Min allow margin (GiB) | Reasons |`);

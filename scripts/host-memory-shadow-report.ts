@@ -5,7 +5,8 @@
  * at a time (memory stays bounded however long the journal is). Run it on the box against the
  * journal, or anywhere against an exported log file:
  *
- *   journalctl -u home-gateway.service -o cat --since "2026-12-08 21:34:00 UTC" \
+ *   # Include the last gateway start before --since so the pre-window baseline config is preserved:
+ *   journalctl -u home-gateway.service -o cat \
  *     | npx tsx scripts/host-memory-shadow-report.ts --since 2026-12-08T21:34:00Z
  *   npx tsx scripts/host-memory-shadow-report.ts --json decisions.log
  *

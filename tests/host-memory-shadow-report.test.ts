@@ -4,6 +4,7 @@ import {
   MAX_LINE_CHARS,
   ShadowReportBuilder,
   buildShadowReportFromText,
+  parseAdmissionConfigLine,
   parseAdmissionLine,
   renderShadowReport,
 } from "../src/homeserver/host-memory-shadow-report.js";
@@ -214,5 +215,257 @@ describe("BoundedLineSplitter", () => {
     b.addOverlongLine("unrelated text");
     b.addOverlongLine('{"event":"host_memory_admission","pad":"xxx');
     expect(b.build().malformedLines).toBe(1);
+  });
+});
+
+describe("startup budget config lines (INFER-582)", () => {
+  function configLine(fields: Record<string, unknown>, prefix = "Dec 20 21:00:00 m5 node[1]: "): string {
+    return prefix + JSON.stringify({
+      event: "host_memory_admission_config",
+      ts: "2026-12-20T21:00:00.000Z",
+      mode: "shadow",
+      budgetCount: 15,
+      reclaimCount: 15,
+      reserveGiB: 20,
+      jobEnforce: false,
+      ...fields,
+    });
+  }
+
+  it("is skipped by parseAdmissionLine so it never counts as a malformed decision", () => {
+    expect(parseAdmissionLine(configLine({}))).toBe("skip");
+    expect(parseAdmissionLine(configLine({}, ""))).toBe("skip");
+  });
+
+  it("parses valid config lines, skips unrelated lines and rejects malformed counts", () => {
+    expect(parseAdmissionConfigLine(configLine({ budgetCount: 3, reclaimCount: 2 }))).toMatchObject({
+      mode: "shadow",
+      budgetCount: 3,
+      reclaimCount: 2,
+      reserveGiB: 20,
+      jobEnforce: false,
+    });
+    expect(parseAdmissionConfigLine("unrelated log line")).toBe("skip");
+    expect(parseAdmissionConfigLine('{"event":"host_memory_admission","ts":"2026-12-20T21:00:00.000Z"}')).toBe("skip");
+    expect(parseAdmissionConfigLine("m5 node[1]: host_memory_admission_config {not json")).toBe("malformed");
+    expect(parseAdmissionConfigLine(configLine({ budgetCount: -1 }))).toBe("malformed");
+    expect(parseAdmissionConfigLine(configLine({ budgetCount: 1.5 }))).toBe("malformed");
+    expect(parseAdmissionConfigLine(configLine({ reclaimCount: "3" }))).toBe("malformed");
+    expect(parseAdmissionConfigLine(configLine({ mode: "UNKNOWN" }))).toBe("malformed");
+    expect(parseAdmissionConfigLine(configLine({ ts: "bad" }))).toBe("malformed");
+  });
+
+  it("surfaces a single startup config without inflating decision counts", () => {
+    const r = buildShadowReportFromText([
+      configLine({ budgetCount: 3, reclaimCount: 3 }),
+      line({ ts: "2026-12-20T21:05:00.000Z" }),
+    ].join("\n"));
+    expect(r.records).toBe(1);
+    expect(r.malformedLines).toBe(0);
+    expect(r.startupConfigs).toEqual({
+      bounds: { since: null, until: null },
+      count: 1,
+      baselineBudgets: null,
+      malformedLines: 0,
+      coverageComplete: true,
+      minBudgets: 3,
+      maxBudgets: 3,
+      latestBudgets: 3,
+      latestMode: "shadow",
+      latestJobEnforce: false,
+      anyActiveZeroBudgets: false,
+    });
+    const md = renderShadowReport(r);
+    expect(md).toContain("Declared budgets at startup (all input): 3 (min 3, max 3 across 1 startup(s) in range)");
+    expect(md).not.toContain("WARNING:");
+  });
+
+  it("flags drift across restarts and zero budgets in the rendered report", () => {
+    const drift = buildShadowReportFromText([
+      configLine({ ts: "2026-12-20T10:00:00.000Z", budgetCount: 15, reclaimCount: 15 }),
+      configLine({ ts: "2026-12-20T12:00:00.000Z", budgetCount: 3, reclaimCount: 3 }),
+      configLine({ ts: "2026-12-20T14:00:00.000Z", budgetCount: 0, reclaimCount: 0 }),
+    ].join("\n"), {
+      since: "2026-12-20T09:00:00Z",
+      until: "2026-12-20T15:00:00Z",
+    });
+    expect(drift.startupConfigs).toEqual({
+      bounds: { since: "2026-12-20T09:00:00.000Z", until: "2026-12-20T15:00:00.000Z" },
+      count: 3,
+      baselineBudgets: null,
+      malformedLines: 0,
+      coverageComplete: true,
+      minBudgets: 0,
+      maxBudgets: 15,
+      latestBudgets: 0,
+      latestMode: "shadow",
+      latestJobEnforce: false,
+      anyActiveZeroBudgets: true,
+    });
+    const md = renderShadowReport(drift);
+    expect(md).toContain("Declared budgets at startup (2026-12-20T09:00:00.000Z..2026-12-20T15:00:00.000Z): 0 (min 0, max 15 across 3 startup(s) in range)");
+    expect(md).toContain("WARNING: 0 declared budgets");
+    expect(md).toContain("WARNING: budget count changed across restarts");
+  });
+
+  it("retains the latest pre-window startup as baseline without counting it as an in-window restart", () => {
+    const r = buildShadowReportFromText([
+      configLine({ ts: "2026-12-18T00:00:00.000Z", budgetCount: 15 }),
+      configLine({ ts: "2026-12-19T00:00:00.000Z", budgetCount: 3 }),
+      line({ ts: "2026-12-20T01:00:00.000Z" }),
+    ].join("\n"), { since: "2026-12-20T00:00:00Z" });
+    expect(r.startupConfigs).toEqual({
+      bounds: { since: "2026-12-20T00:00:00.000Z", until: null },
+      count: 0,
+      baselineBudgets: 3,
+      malformedLines: 0,
+      coverageComplete: true,
+      minBudgets: 3,
+      maxBudgets: 3,
+      latestBudgets: 3,
+      latestMode: "shadow",
+      latestJobEnforce: false,
+      anyActiveZeroBudgets: false,
+    });
+    expect(renderShadowReport(r)).toContain("Declared budgets at startup (since 2026-12-20T00:00:00.000Z): 3 (baseline active at range start; 0 startup(s) in range)");
+
+    const drift = buildShadowReportFromText([
+      configLine({ ts: "2026-12-19T00:00:00.000Z", budgetCount: 15 }),
+      configLine({ ts: "2026-12-20T02:00:00.000Z", budgetCount: 3 }),
+    ].join("\n"), { since: "2026-12-20T00:00:00Z" });
+    expect(drift.startupConfigs).toEqual({
+      bounds: { since: "2026-12-20T00:00:00.000Z", until: null },
+      count: 1,
+      baselineBudgets: 15,
+      malformedLines: 0,
+      coverageComplete: true,
+      minBudgets: 3,
+      maxBudgets: 15,
+      latestBudgets: 3,
+      latestMode: "shadow",
+      latestJobEnforce: false,
+      anyActiveZeroBudgets: false,
+    });
+    const driftMd = renderShadowReport(drift);
+    expect(driftMd).toContain("baseline 15, min 3, max 15 across 1 startup(s) in range");
+    expect(driftMd).toContain("WARNING: budget count changed across restarts");
+  });
+
+  it("excludes a superseded pre-window baseline when a startup lands exactly on --since", () => {
+    const r = buildShadowReportFromText([
+      configLine({ ts: "2026-12-19T23:59:00.000Z", mode: "shadow", jobEnforce: false, budgetCount: 0, reclaimCount: 0 }),
+      configLine({ ts: "2026-12-20T00:00:00.000Z", mode: "shadow", jobEnforce: false, budgetCount: 15, reclaimCount: 15 }),
+    ].join("\n"), { since: "2026-12-20T00:00:00Z" });
+    expect(r.startupConfigs).toEqual({
+      bounds: { since: "2026-12-20T00:00:00.000Z", until: null },
+      count: 1,
+      baselineBudgets: null,
+      malformedLines: 0,
+      coverageComplete: true,
+      minBudgets: 15,
+      maxBudgets: 15,
+      latestBudgets: 15,
+      latestMode: "shadow",
+      latestJobEnforce: false,
+      anyActiveZeroBudgets: false,
+    });
+    const md = renderShadowReport(r);
+    expect(md).toContain("Declared budgets at startup (since 2026-12-20T00:00:00.000Z): 15 (min 15, max 15 across 1 startup(s) in range)");
+    expect(md).not.toContain("WARNING:");
+  });
+
+  it("reports unavailable when neither baseline nor in-window startup exists, and suppresses 0-budget warning when admission is off", () => {
+    const empty = buildShadowReportFromText("");
+    expect(empty.startupConfigs).toEqual({
+      bounds: { since: null, until: null },
+      count: 0,
+      baselineBudgets: null,
+      malformedLines: 0,
+      coverageComplete: false,
+      minBudgets: null,
+      maxBudgets: null,
+      latestBudgets: null,
+      latestMode: null,
+      latestJobEnforce: null,
+      anyActiveZeroBudgets: false,
+    });
+    expect(renderShadowReport(empty)).toContain("Declared budgets at startup (all input): unavailable");
+
+    const disabled = buildShadowReportFromText(configLine({ mode: "off", jobEnforce: false, budgetCount: 0, reclaimCount: 0 }));
+    expect(renderShadowReport(disabled)).toContain("Declared budgets at startup (all input): 0");
+    expect(renderShadowReport(disabled)).not.toContain("WARNING: 0 declared budgets");
+
+    const jobOnly = buildShadowReportFromText(configLine({ mode: "off", jobEnforce: true, budgetCount: 0, reclaimCount: 0 }));
+    expect(renderShadowReport(jobOnly)).toContain("WARNING: 0 declared budgets");
+  });
+
+  it("warns when any active startup or baseline had 0 budgets even if a later restart turned admission off", () => {
+    const inWindowMasked = buildShadowReportFromText([
+      configLine({ ts: "2026-12-20T01:00:00.000Z", mode: "shadow", jobEnforce: false, budgetCount: 0, reclaimCount: 0 }),
+      configLine({ ts: "2026-12-20T02:00:00.000Z", mode: "off", jobEnforce: false, budgetCount: 0, reclaimCount: 0 }),
+    ].join("\n"), { since: "2026-12-20T00:00:00Z" });
+    expect(inWindowMasked.startupConfigs.anyActiveZeroBudgets).toBe(true);
+    expect(renderShadowReport(inWindowMasked)).toContain("WARNING: 0 declared budgets");
+
+    const baselineMasked = buildShadowReportFromText([
+      configLine({ ts: "2026-12-19T23:00:00.000Z", mode: "enforce", jobEnforce: false, budgetCount: 0, reclaimCount: 0 }),
+      configLine({ ts: "2026-12-20T02:00:00.000Z", mode: "off", jobEnforce: false, budgetCount: 0, reclaimCount: 0 }),
+    ].join("\n"), { since: "2026-12-20T00:00:00Z" });
+    expect(baselineMasked.startupConfigs.anyActiveZeroBudgets).toBe(true);
+    expect(renderShadowReport(baselineMasked)).toContain("WARNING: 0 declared budgets");
+  });
+
+  it("counts malformed and overlong startup config lines separately from malformed decisions", () => {
+    const b = new ShadowReportBuilder();
+    b.addLine("m5 node[1]: host_memory_admission_config {not json");
+    b.addOverlongLine('{"event":"host_memory_admission_config","pad":"xxx');
+    b.addOverlongLine('{"event":"host_memory_admission","pad":"xxx');
+    const r = b.build();
+    expect(r.malformedLines).toBe(1);
+    expect(r.startupConfigs).toEqual({
+      bounds: { since: null, until: null },
+      count: 0,
+      baselineBudgets: null,
+      malformedLines: 2,
+      coverageComplete: false,
+      minBudgets: null,
+      maxBudgets: null,
+      latestBudgets: null,
+      latestMode: null,
+      latestJobEnforce: null,
+      anyActiveZeroBudgets: false,
+    });
+    expect(renderShadowReport(r)).toContain("Declared budgets at startup (all input): unavailable (2 malformed startup config line(s) skipped) — WARNING: startup config coverage incomplete");
+  });
+
+  it("marks startup config coverage incomplete when a malformed snapshot follows a valid baseline", () => {
+    const r = buildShadowReportFromText([
+      configLine({ ts: "2026-12-19T23:00:00.000Z", mode: "shadow", budgetCount: 15, reclaimCount: 15 }),
+      '{"event":"host_memory_admission_config","ts":"2026-12-20T01:00:00Z","mode":"shadow","budgetCount":',
+    ].join("\n"), { since: "2026-12-20T00:00:00Z" });
+    expect(r.startupConfigs.coverageComplete).toBe(false);
+    expect(r.startupConfigs.malformedLines).toBe(1);
+    const md = renderShadowReport(r);
+    expect(md).toContain("incomplete (last parsed 15; baseline active at range start; 0 startup(s) in range)");
+    expect(md).toContain("WARNING: startup config coverage incomplete");
+  });
+
+  it("does not carry a pre-window baseline into an empty or reversed window", () => {
+    for (const opts of [
+      { since: "2026-12-20T00:00:00Z", until: "2026-12-20T00:00:00Z" },
+      { since: "2026-12-20T01:00:00Z", until: "2026-12-20T00:00:00Z" },
+    ]) {
+      const r = buildShadowReportFromText(
+        configLine({ ts: "2026-12-19T23:00:00.000Z", mode: "shadow", budgetCount: 0, reclaimCount: 0 }),
+        opts,
+      );
+      expect(r.startupConfigs).toMatchObject({
+        count: 0,
+        baselineBudgets: null,
+        coverageComplete: false,
+        anyActiveZeroBudgets: false,
+      });
+      expect(renderShadowReport(r)).not.toContain("WARNING: 0 declared budgets");
+    }
   });
 });

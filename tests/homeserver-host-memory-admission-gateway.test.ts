@@ -27,6 +27,7 @@ let firstChatForwarded: Promise<void> = Promise.resolve();
 let signalFirstChatForwarded: (() => void) | null = null;
 let memory: HostMemoryReadResult = { ok: true, memory: snapshot(100, 10) };
 let logs: Record<string, unknown>[] = [];
+let upstreamModels: Array<{ id: string }> = [];
 let ownerKey = "";
 let adminKey = "";
 
@@ -51,7 +52,7 @@ function startUpstream(): Promise<void> {
     }
     if (path === "/v1/models" && req.method === "GET") {
       res.writeHead(200, { "content-type": "application/json" });
-      res.end(JSON.stringify({ data: [] }));
+      res.end(JSON.stringify({ data: upstreamModels }));
       return;
     }
     req.resume();
@@ -168,6 +169,7 @@ beforeEach(() => {
   });
   memory = { ok: true, memory: snapshot(100, 10) };
   logs = [];
+  upstreamModels = [];
 });
 
 const BUDGETS = { HOMESERVER_HOST_MEMORY_MODEL_BUDGETS_GIB: "big=60,other=40" };
@@ -531,5 +533,60 @@ describe("remaining gateway model-start admission (#353)", () => {
     expect(chatCalls).toBe(1);
     expect(logs).toHaveLength(1);
     expect(logs[0]).toMatchObject({ outcome: "refuse", enforced: false });
+  });
+
+  it("emits content-free startup budget counts and warns in shadow mode for uncovered models (INFER-582)", async () => {
+    const { vi } = await import("vitest");
+    const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    upstreamModels = [{ id: "big" }, { id: "undeclared-model" }];
+    try {
+      await withGateway(
+        {
+          HOMESERVER_HOST_MEMORY_ADMISSION: "shadow",
+          HOMESERVER_HOST_MEMORY_MODEL_BUDGETS_GIB: "big=60:40,other=40",
+          HOMESERVER_HOST_MEMORY_RESERVE_GIB: "18",
+        },
+        async () => {
+          // Wait for the background warmCatalogue() promise to emit its warning instead of using a fixed sleep.
+          const deadline = Date.now() + 2000;
+          const hasWarning = () => warnSpy.mock.calls.some((c) => {
+            const w = c.map(String).join(" ");
+            return w.includes("[host-memory-admission]")
+              && w.includes("undeclared-model")
+              && w.includes("new starts will be refused if memory admission enforces");
+          });
+          while (!hasWarning() && Date.now() < deadline) {
+            await new Promise((resolve) => setTimeout(resolve, 10));
+          }
+          expect(hasWarning()).toBe(true);
+        },
+      );
+      const configLines = logSpy.mock.calls
+        .map((c) => String(c[0]))
+        .filter((s) => s.includes("host_memory_admission_config"));
+      expect(configLines).toHaveLength(1);
+      expect(JSON.parse(configLines[0]!)).toMatchObject({
+        event: "host_memory_admission_config",
+        mode: "shadow",
+        budgetCount: 2,
+        reclaimCount: 1,
+        reserveGiB: 18,
+        jobEnforce: false,
+      });
+      expect(configLines[0]).not.toContain("big=60:40");
+      expect(configLines[0]).not.toContain("other=40");
+
+      const warns = warnSpy.mock.calls.map((c) => c.map(String).join(" "));
+      expect(warns.some((w) =>
+        w.includes("[host-memory-admission]")
+        && w.includes("undeclared-model")
+        && w.includes("new starts will be refused if memory admission enforces"),
+      )).toBe(true);
+      expect(warns.every((w) => !w.includes("big=60:40"))).toBe(true);
+    } finally {
+      logSpy.mockRestore();
+      warnSpy.mockRestore();
+    }
   });
 });

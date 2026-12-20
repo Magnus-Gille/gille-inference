@@ -4872,13 +4872,19 @@ export function startGateway(
     if (unnamed > 0) {
       console.warn(`[served-model-identity] HOMESERVER_SERVED_MODEL_ALIASES has ${unnamed} key(s) that are not roster IDs (not shown)`);
     }
-    // INFER-604: with job enforcement (or enforce mode) a served model without a declared budget is
-    // refused while jobs run, so name the uncovered roster IDs at startup (roster IDs only).
-    if (cfg.hostMemoryAdmission.jobEnforce === true || cfg.hostMemoryAdmission.mode === "enforce") {
+    // INFER-604 / INFER-582: in enforce, jobEnforce, or shadow mode, warn at startup when served
+    // models lack a declared budget (roster IDs only, never raw env values).
+    if (
+      cfg.hostMemoryAdmission.jobEnforce === true
+      || cfg.hostMemoryAdmission.mode === "enforce"
+      || cfg.hostMemoryAdmission.mode === "shadow"
+    ) {
       const uncovered = [...roster].filter((id) => !cfg.hostMemoryAdmission.modelBudgetBytes.has(id));
       const named = uncovered.filter((id) => safe.test(id));
       if (uncovered.length > 0) {
-        console.warn(`[host-memory-admission] ${uncovered.length} served model(s) have no HOMESERVER_HOST_MEMORY_MODEL_BUDGETS_GIB entry and will be refused while memory admission enforces: ${named.join(", ")}${named.length < uncovered.length ? ` (+${uncovered.length - named.length} not shown)` : ""}`);
+        const enforcing = cfg.hostMemoryAdmission.jobEnforce === true || cfg.hostMemoryAdmission.mode === "enforce";
+        const verb = enforcing ? "new starts will be refused while memory admission enforces" : "new starts will be refused if memory admission enforces";
+        console.warn(`[host-memory-admission] ${uncovered.length} served model(s) have no HOMESERVER_HOST_MEMORY_MODEL_BUDGETS_GIB entry and ${verb}: ${named.join(", ")}${named.length < uncovered.length ? ` (+${uncovered.length - named.length} not shown)` : ""}`);
       }
     }
   }).catch(() => {
@@ -4954,6 +4960,17 @@ export function startGateway(
           "⚠  No API keys configured (loopback only). Protected routes still require a bearer; mint the first key with the local CLI."
         );
       console.log(`   proxying inference upstream at ${cfg.lmStudioBaseUrl}`);
+      // INFER-582: emit only after bind succeeds so a failed launch never overwrites the latest
+      // serving gateway's startup config summary in shadow reports.
+      console.log(JSON.stringify({
+        event: "host_memory_admission_config",
+        ts: new Date().toISOString(),
+        mode: cfg.hostMemoryAdmission.mode,
+        budgetCount: cfg.hostMemoryAdmission.modelBudgetBytes.size,
+        reclaimCount: cfg.hostMemoryAdmission.modelReclaimBytes.size,
+        reserveGiB: Math.round((cfg.hostMemoryAdmission.reserveBytes / 1024 ** 3) * 100) / 100,
+        jobEnforce: cfg.hostMemoryAdmission.jobEnforce === true,
+      }));
       const backfillAbort = new AbortController();
       const backfillTask = runTaskExposureBackfillChunked(taskExposureDb, undefined, {
         signal: backfillAbort.signal,
