@@ -18,7 +18,7 @@
 import { join } from "node:path";
 
 import { lockMismatches } from "../checkout.js";
-import { opRoot } from "../state.js";
+import { listRuns, opRoot } from "../state.js";
 import { GATE_B_LIMITS, gatewayOriginFromEnv, parseHostSample } from "../../gate-b-calibration.js";
 import { CANARY_LIMITS, CANARY_STOP_TIMEOUT_SECONDS, parseCanaryConfig, startFloorViolation, unitRuntimeMaxSeconds, type CanaryConfig } from "../../release-canary.js";
 import type { ErrorEntry } from "../errors.js";
@@ -139,12 +139,26 @@ async function removeStageSafely(ctx: ProcedureContext): Promise<string[]> {
     await removeStage(ctx);
     return [];
   } catch {
-    return [`Varning: den låsta kopian ${v(stageDir(ctx))} kunde inte tas bort; den tas bort vid nästa run, finish eller abort.`];
+    return [`Varning: den låsta kopian ${v(stageDir(ctx))} kunde inte tas bort och ligger kvar; nästa canary run tar bort kopior från avslutade körningar.`];
+  }
+}
+
+/** Copies (and tarballs) left by canary runs that are no longer open: removed on the next run. */
+async function sweepClosedStages(ctx: ProcedureContext): Promise<void> {
+  const root = join(opRoot(ctx.host), "stage");
+  const open = new Set(listRuns(ctx.host, "canary").filter((r) => r.phase === "created" || r.phase === "started").map((r) => r.runId));
+  for (const name of ctx.host.list(root)) {
+    const runId = name.replace(/\.tar$/, "");
+    if (runId === ctx.state.runId || open.has(runId) || !/^canary-[a-z0-9-]+$/.test(runId)) continue;
+    try {
+      await removeStage({ ...ctx, state: { ...ctx.state, runId } });
+    } catch { /* tried again by the next run; never blocks this one */ }
   }
 }
 
 async function stageRelease(ctx: ProcedureContext): Promise<string> {
   const dir = stageDir(ctx);
+  await sweepClosedStages(ctx);
   await removeStage(ctx);
   ctx.host.ensurePrivateDir(join(opRoot(ctx.host), "stage"));
   ctx.host.ensurePrivateDir(dir);

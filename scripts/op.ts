@@ -38,7 +38,8 @@ function usage(host: OpHost): void {
   host.print("  npm run op -- <uppgift> run --approved-by-chat <ref> --not-after <UTC> --residents <m1,m2|-> --expect runner=<sha12> --expect k=v ... [--no-wait]");
 }
 
-const REF = /^[A-Za-z0-9_.:-]{6,120}$/;
+/** A chat message id: never option-shaped (an unset shell variable must not turn `--no-wait` into a yes). */
+const REF = /^[A-Za-z0-9_][A-Za-z0-9_.:-]{5,119}$/;
 const FACT = /^([a-zA-Z][a-zA-Z0-9]{0,31})=([A-Za-z0-9_.:-]{1,80})$/;
 /** The approved prior-resident llama-swap models: comma-separated ids, or "-" for none. */
 const RESIDENTS = /^(-|[A-Za-z0-9_.:-]{1,80}(,[A-Za-z0-9_.:-]{1,80}){0,15})$/;

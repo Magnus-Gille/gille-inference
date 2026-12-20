@@ -608,6 +608,8 @@ describe("op CLI run flags (INFER-655)", () => {
       ["--approved-by-chat", "cmsg_abc123", "--not-after", "2026-12-20 23:00", "--residents", "-", "--expect", "runner=aaaaaaaaaaaa"], // not UTC Z
       ["--not-after", "2026-12-20T23:00Z"], // end time without an approval
       ["--residents", "-"], // resident set without an approval
+      ["--approved-by-chat", "--no-wait", "--not-after", "2026-12-20T23:00Z", "--residents", "-", "--expect", "runner=aaaaaaaaaaaa"], // unset id
+      ["--approved-by-chat", "-cmsg_abc", "--not-after", "2026-12-20T23:00Z", "--residents", "-", "--expect", "runner=aaaaaaaaaaaa"],
       ["--expect", "runner=aaaaaaaaaaaa"], // facts without an approval
       ["--approved-by-chat", "x y", "--expect", "runner=a"],
       ["--approved-by-chat", "cmsg_abc123", "--expect", "runner=a", "--expect", "runner=b"],
@@ -681,5 +683,29 @@ describe("op canary runs from a read-only copy of the verified commit (INFER-656
     expect(await act(host, "run")).toBe(1);
     expect(await act(host, "abort")).toBe(0);
     expect([...host.files.keys()].some((p) => p.endsWith(".tar"))).toBe(false);
+  });
+
+  it("the next run removes a copy left by a closed run", async () => {
+    const host = new CanaryM5();
+    const leftover = `${HOME}/m5-op/stage/canary-20261210t010000z`;
+    host.files.set(leftover, { text: "", mode: 0o500 });
+    host.files.set(`${leftover}/package.json`, { text: "{}", mode: 0o444 });
+    host.files.set(`${leftover}.tar`, { text: "tar", mode: 0o600 });
+    finishOnWait(host);
+    expect(await act(host, "run")).toBe(0);
+    expect([...host.files.keys()].some((p) => p.startsWith(leftover))).toBe(false);
+  });
+
+  it("records the dry-run launch before starting it", async () => {
+    const host = new CanaryM5();
+    finishOnWait(host);
+    expect(await act(host, "run")).toBe(0);
+    const path = [...host.files.keys()].find((p) => p.endsWith("/launch-dryrun.json"))!;
+    const rec = JSON.parse(host.files.get(path)!.text) as { unit: string; release: string; argv: string[] };
+    expect(rec.unit).toBe("canary-20261211t020000z-dryrun");
+    expect(rec.release).toBe(SHA);
+    expect(rec.argv.join(" ")).toContain("--dry-run");
+    expect(host.files.get(path)!.text).not.toContain("hs_owner_");
+    expect(journalText(host)).toMatch(/"event":"dry-run-intent"/);
   });
 });

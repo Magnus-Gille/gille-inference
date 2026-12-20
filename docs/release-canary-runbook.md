@@ -21,6 +21,18 @@ project's agent asks the owner in the thread for one run, and the ask is the eva
 (AGENTS.md "Controlled-evaluation envelope"). It states:
 
 - the goal and the model; the arms (labels) and what the config measures;
+- host M5; the llama.cpp runtime (config `runtimeBin` release) and the live gateway commit
+  (`.deployed-commit`); the GGUF (and draft) paths with their pinned sha256 prefixes;
+- what the run changes, and nothing else: units `canary-<run>-dryrun` and `canary-<run>`
+  (transient, as the owner, GPU groups only on the live unit); a short-lived admin key
+  `op-canary-<run>-k<n>` minted, held in `/run/m5-op/<run>/` and revoked at `finish`/`abort`; the
+  exclusive maintenance window opened and released by the runner; a transient loopback
+  llama-server on the config's port; files under `~/m5-op/` (run state, staged copy),
+  `~/canary/` (three gateway settings, no secrets) and `~/eval-runs/canary/<run>/` (results);
+- the ceilings: the config's start floor (usable memory), 30 GB free disk, the runtime limit and
+  window below, one run;
+- what it never changes: the llama-swap roster or residency, the gateway code or configuration,
+  production keys, other projects' units;
 - the four `--expect` facts: model, first 12 hex of the config's sha256, tool_choice none mode
   (`gateway` or `raw`), runner commit (12 hex);
 - the time window and longest runtime (config `windowSeconds`, unit `RuntimeMaxSec`), and that the
@@ -37,7 +49,8 @@ project's agent asks the owner in the thread for one run, and the ask is the eva
   end) and that `finish` verifies restoration, revokes the key and nothing is promoted;
 - the write lock from the project coordinator.
 
-Only a yes from the owner to that ask counts; its message id is `<message-id>`. Then the agent
+Keep the ask short and in plain Swedish, but leave none of these out: a yes to a narrower ask does
+not authorize the procedure. Only a yes from the owner to that ask counts; its message id is `<message-id>`. Then the agent
 runs, from the owner's Mac Remote Control session:
 
 ```bash

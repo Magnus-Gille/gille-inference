@@ -299,8 +299,12 @@ export class Engine {
 
   private async dryRun(ctx: ProcedureContext): Promise<void> {
     const spec = this.proc.unit(ctx, "dry-run");
-    recordIntent(this.host, ctx.state, "dry-run");
     const argv = dryRunArgv(spec);
+    // Like the live start: the exact dry-run launch (paths only, never a key) before it happens.
+    const launchText = `${JSON.stringify({ unit: `${spec.name}-dryrun`, release: ctx.state.sha, argv }, null, 2)}\n`;
+    this.host.writePrivate(join(runDir(this.host, ctx.state.runId), "launch-dryrun.json"), launchText);
+    recordIntent(this.host, ctx.state, "dry-run");
+    this.journal.event("dry-run-intent", { unit: `${spec.name}-dryrun`, sha: ctx.state.sha, launcher: createHash("sha256").update(launchText).digest("hex") });
     const res = await this.host.run(argv[0]!, argv.slice(1), { root: true, timeoutMs: 5 * 60_000 });
     const report = this.proc.readDryRun(ctx, res);
     this.journal.event("dry-run", { status: report.problems.length === 0 && report.keyCode === undefined ? "ok" : "problem", code: report.keyCode ?? null });
@@ -372,7 +376,7 @@ export class Engine {
     const argv = startArgv(spec);
     // The exact launch, before it happens: the full argv (paths only, never a key) in the run's
     // private directory, its sha256 in the journal.
-    const launchText = `${JSON.stringify({ unit: spec.name, argv }, null, 2)}\n`;
+    const launchText = `${JSON.stringify({ unit: spec.name, release: state.sha, argv }, null, 2)}\n`;
     this.host.writePrivate(join(runDir(this.host, state.runId), "launch.json"), launchText);
     // One yes, one started run: the approval is bound in the same state write as the start intent,
     // and a manual (typed) start clears any binding left by an earlier, unstarted agent attempt.
