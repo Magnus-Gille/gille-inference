@@ -33,7 +33,9 @@ The gate is lane-agnostic. Inkling 2 Mini motivated it, and the same command wit
 `--gateway-tool-choice-none` is for the release canary only. There the target is a bare loopback
 runtime that would serve behind the gateway, and the gateway removes `tools` and `tool_choice` for
 `"none"` because llama.cpp still renders the tools into the template with its parser off. In that
-mode a marker leak on the raw `tool_choice_none` row fails only that row. The flag is recorded in the
+mode a marker leak, malformed call or bad finish on the raw `tool_choice_none` row fails only that
+row (transport errors still block). The mode does not cover histories with `tool_reference` parts,
+which the gateway forwards with tools unchanged. The flag is recorded in the
 run's settings, and `summarize` recomputes each run with its own mode, so evidence from before the
 flag reads as it did. A run against the gateway itself leaves the flag off, so the unmodified
 request stays blocking and proves the strip.
