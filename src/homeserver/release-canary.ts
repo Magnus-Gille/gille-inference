@@ -290,6 +290,9 @@ export function toolcallRunArgv(python: string, repo: string, config: CanaryConf
     "--label", `${config.model}-${arm.label}`,
     "--out", outFile,
     "--trials", String(arm.toolcallTrials),
+    // The canary targets a bare loopback runtime that would serve behind the gateway, which strips
+    // tools for tool_choice "none" (INFER-608).
+    "--gateway-tool-choice-none",
   ];
 }
 

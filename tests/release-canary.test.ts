@@ -236,6 +236,7 @@ describe("canary config", () => {
     const suite = suiteArgv("/usr/bin/python3", "/repo", c, arm, "/out/suite");
     expect(suite.slice(0, 9)).toEqual(["/usr/bin/python3", "-I", "/repo/scripts/release-canary-suite.py", "--base-url", "http://127.0.0.1:5921", "--model", "lfm3-1.7b", "--out-dir", "/out/suite"]);
     expect(toolcallRunArgv("/usr/bin/python3", "/repo", c, arm, "/out/t.jsonl")).toContain("http://127.0.0.1:5921/v1");
+    expect(toolcallRunArgv("/usr/bin/python3", "/repo", c, arm, "/out/t.jsonl")).toContain("--gateway-tool-choice-none");
   });
 });
 

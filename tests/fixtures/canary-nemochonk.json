@@ -43,7 +43,7 @@
     {
       "label": "mtp2",
       "required": false,
-      "minChildSecondsLeft": 1200,
+      "minChildSecondsLeft": 900,
       "serverArgs": [
         "-c",
         "32768",
@@ -78,7 +78,7 @@
     {
       "label": "nomtp",
       "required": false,
-      "minChildSecondsLeft": 1200,
+      "minChildSecondsLeft": 900,
       "serverArgs": [
         "-c",
         "32768",

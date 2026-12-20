@@ -25,10 +25,14 @@ Every response, in every case, is checked on its WIRE form, with nothing repaire
 type "function", a nonempty id unique in the turn, and arguments as a nonblank JSON string that
 decodes to an object valid against the declared schema; no undeclared tools; no template markers
 (`<|...|>`, `<tool_call>`, `[TOOL_CALLS]` and similar) in content, names, raw arguments or decoded
-argument strings (a leak on the informational raw `tool_choice_none` row fails only that row,
-because the gateway strips tools for tool_choice "none" and `tool_choice_none_gateway` is the
-blocking case, INFER-608); finish_reason is stop/tool_calls (truncation and filtering fail). Single-call
+argument strings; finish_reason is stop/tool_calls (truncation and filtering fail). Single-call
 cases require exactly one call in total.
+
+`--gateway-tool-choice-none` (release canary only: a bare runtime standing in for one behind the M5
+gateway, INFER-608): the gateway removes tools and tool_choice for "none", so the raw
+`tool_choice_none` request becomes informational (a leak there fails only that row) and the
+blocking `tool_choice_none_gateway` case sends what the gateway forwards. Recorded in the run's
+settings; without it the case list and verdict rules are unchanged.
 
 VERDICT (per run)
 -----------------
@@ -745,10 +749,10 @@ def g_named(p: dict) -> tuple[bool, str]:
     return ok, "" if ok else f"args {c['args']}"
 
 
-def build_cases(long_ctx_tokens: int) -> list[dict]:
+def build_cases(long_ctx_tokens: int, gateway_tool_choice_none: bool = False) -> list[dict]:
     long_text = (FILLER * (long_ctx_tokens * 4 // len(FILLER) + 1))[: long_ctx_tokens * 4]
     w = [GET_WEATHER]
-    return [
+    cases = [
         {"id": "single_call", "blocking": True, "tools": w, "messages": _user("What's the weather in Stockholm right now, in celsius?"), "grade": g_single},
         {"id": "no_call_needed", "blocking": True, "tools": ALL_TOOLS, "messages": _user("What is the capital of France? Answer in one word."), "grade": g_no_call},
         {"id": "selection_distractors", "blocking": True, "tools": ALL_TOOLS, "messages": _user("Find business-class flights from ARN to JFK on 2027-01-15 for 2 passengers."), "grade": g_selection},
@@ -757,17 +761,24 @@ def build_cases(long_ctx_tokens: int) -> list[dict]:
         {"id": "answer_from_tool_result", "blocking": True, "tools": ALL_TOOLS, "messages": _prior_weather_turn("What's the weather in Paris?"), "grade": g_followup},
         {"id": "chain_after_result", "blocking": True, "tools": ALL_TOOLS, "messages": _prior_weather_turn("Check the weather in Paris, then send the temperature to recipient 'ops' with send_message."), "grade": g_chain},
         {"id": "tool_choice_required", "blocking": True, "tools": w, "tool_choice": "required", "messages": _user("Hello! How are you today?"), "grade": g_required},
-        # INFER-608: the gateway removes tools for tool_choice "none" because llama.cpp still renders
-        # them; the blocking case is what reaches the model through the gateway. The raw runtime
-        # case stays as information (it measures llama.cpp's gap, not what callers receive).
-        {"id": "tool_choice_none", "blocking": False, "tools": w, "tool_choice": "none", "messages": _user("What's the weather in Rome?"), "grade": g_none},
-        {"id": "tool_choice_none_gateway", "blocking": True, "tools": [], "messages": _user("What's the weather in Rome?"), "grade": g_none},
+        {"id": "tool_choice_none", "blocking": True, "tools": w, "tool_choice": "none", "messages": _user("What's the weather in Rome?"), "grade": g_none},
         {"id": "stream_single_call", "blocking": True, "tools": w, "stream": True, "messages": _user("What's the weather in Stockholm right now, in celsius?"), "grade": g_single},
         {"id": "long_context_call", "blocking": True, "tools": w, "messages": _user(long_text + "\n\nIgnore the report above. What's the weather in Stockholm right now, in celsius?"), "grade": g_single},
         {"id": "reasoning_high_call", "blocking": True, "tools": ALL_TOOLS, "reasoning_effort": "high", "messages": _user("Find business-class flights from ARN to JFK on 2027-01-15 for 2 passengers."), "grade": g_selection},
         {"id": "tool_choice_named", "blocking": False, "tools": [GET_WEATHER, GET_TIME], "tool_choice": {"type": "function", "function": {"name": "get_time"}}, "messages": _user("What time is it in Tokyo (timezone Asia/Tokyo)?"), "grade": g_named},
         {"id": "parallel_calls", "blocking": False, "tools": w, "parallel_tool_calls": True, "messages": _user("Get the current weather for both Oslo and Helsinki."), "grade": g_parallel},
     ]
+    if gateway_tool_choice_none:
+        # INFER-608, --gateway-tool-choice-none: the target stands in for a runtime behind the M5
+        # gateway, which removes tools and tool_choice for "none" (llama.cpp still renders them).
+        # The raw request becomes information about the runtime; the blocking case sends what the
+        # gateway forwards. Only the release canary (a bare loopback runtime) uses this mode; a run
+        # against the gateway itself keeps the unmodified request blocking.
+        i = next(n for n, c in enumerate(cases) if c["id"] == "tool_choice_none")
+        cases[i] = {**cases[i], "blocking": False}
+        cases.insert(i + 1, {"id": "tool_choice_none_gateway", "blocking": True, "tools": [],
+                             "messages": _user("What's the weather in Rome?"), "grade": g_none})
+    return cases
 
 
 # --------------------------------------------------------------------------------------------
@@ -1156,7 +1167,7 @@ verdict wallMs why finished transportErrors
 @functools.lru_cache(maxsize=1)
 def _schema_keys() -> frozenset:
     """Member names the gate itself writes; summarize reads them, so redaction must not touch them."""
-    ids = [c["id"] for c in build_cases(1)] + [t["id"] for t in build_agent_tasks()]
+    ids = [c["id"] for c in build_cases(1, True)] + [t["id"] for t in build_agent_tasks()]
     return _RECORD_KEYS | frozenset(ids)
 
 
@@ -1346,13 +1357,18 @@ def expected_manifest(case_ids: list[str], task_ids: list[str], trials: int) -> 
     return [[kind, cid, t] for t in range(trials) for kind, ids in (("case", case_ids), ("agent", task_ids)) for cid in ids]
 
 
-# Cases the gateway never forwards as sent (INFER-608 strips tools for tool_choice "none"). They
-# measure the raw runtime for information only.
+# With --gateway-tool-choice-none, cases the gateway never forwards as sent (INFER-608). A leak there
+# fails that row but is not a lane hygiene failure.
 RAW_RUNTIME_ONLY_CASES = frozenset({"tool_choice_none"})
 
 
+def gateway_mode(st: dict) -> bool:
+    return st.get("gatewayToolChoiceNone") is True
+
+
 def summarize_rows(rows: list[dict], agentic_threshold: float, partial: bool = False,
-                   manifest: list[list[Any]] | None = None, allowed_models: list[str] | None = None) -> dict:
+                   manifest: list[list[Any]] | None = None, allowed_models: list[str] | None = None,
+                   gateway_tool_choice_none: bool = False) -> dict:
     case_rows = [r for r in rows if r.get("kind") == "case"]
     agent_rows = [r for r in rows if r.get("kind") == "agent"]
     reasons: list[str] = []
@@ -1364,9 +1380,8 @@ def summarize_rows(rows: list[dict], agentic_threshold: float, partial: bool = F
         s["unsupported"] += int(bool(r.get("unsupported")))
     measured = case_rows + agent_rows
     errors = sum(1 for r in measured if r.get("error"))
-    # A leak on a raw-runtime-only row (never forwarded by the gateway, INFER-608) fails that row
-    # but is not a lane hygiene failure; leaks anywhere else still block.
-    leaks = sum(1 for r in measured if r.get("leaks") and r.get("case") not in RAW_RUNTIME_ONLY_CASES)
+    exempt = RAW_RUNTIME_ONLY_CASES if gateway_tool_choice_none else frozenset()
+    leaks = sum(1 for r in measured if r.get("leaks") and not (r.get("kind") == "case" and r.get("case") in exempt))
     bad_calls = sum(1 for r in measured if r.get("malformed") or r.get("unknownTools") or r.get("schemaErrors"))
     bad_finish = sum(1 for r in measured if r.get("badFinish"))
     missing: list[str] = []
@@ -1462,6 +1477,9 @@ def check_settings(st: Any) -> dict:
         raise ValueError("only invalid")
     if not isinstance(st.get("skipAgentic"), bool):
         raise ValueError("skipAgentic invalid")
+    # Recorded only when set, so evidence from before the flag reads exactly as it did.
+    if "gatewayToolChoiceNone" in st and st["gatewayToolChoiceNone"] is not True:
+        raise ValueError("gatewayToolChoiceNone invalid")
     return st
 
 
@@ -1472,7 +1490,7 @@ def manifest_from_settings(st: dict) -> list[list[Any]]:
     """The expected measurements come from the gate's own definitions, not from the evidence file."""
     if st["trials"] > MAX_TRIALS:
         raise ValueError("trials implausibly large")
-    case_ids = [c["id"] for c in build_cases(1)]
+    case_ids = [c["id"] for c in build_cases(1, gateway_mode(st))]
     if st.get("only"):
         wanted = set(st["only"].split(","))
         case_ids = [c for c in case_ids if c in wanted]
@@ -1484,14 +1502,14 @@ def _str_list(v: Any) -> bool:
     return isinstance(v, list) and all(isinstance(x, str) for x in v)
 
 
-def check_row(row: dict, start: dict | None = None) -> None:
+def check_row(row: dict, start: dict | None = None, gateway_tool_choice_none: bool = False) -> None:
     """A measurement row must be internally consistent (and, given its start row, belong to the same
     experiment); raises ValueError otherwise."""
     if start is not None:
         for k in ("gate", "model", "baseUrl"):
             if row.get(k) != start.get(k):
                 raise ValueError(f"row {k} differs from its start record")
-    blocking = {c["id"]: c["blocking"] for c in build_cases(1)}
+    blocking = {c["id"]: c["blocking"] for c in build_cases(1, gateway_tool_choice_none)}
     kind, cid, trial = row.get("kind"), row.get("case"), row.get("trial")
     if isinstance(trial, bool) or not isinstance(trial, int) or trial < 0:
         raise ValueError("trial invalid")
@@ -1612,10 +1630,10 @@ def latest_runs(lines: list[str]) -> tuple[dict[str, dict], list[str]]:
             if recorded != manifest:
                 raise ValueError("recorded manifest differs from the gate definition")
             for row in r["rows"]:
-                check_row(row, start)
+                check_row(row, start, gateway_mode(st))
             recomputed = summarize_rows(
                 r["rows"], float(st["agenticThreshold"]), partial=bool(st.get("only") or st["skipAgentic"]),
-                manifest=manifest, allowed_models=st["allowedModels"],
+                manifest=manifest, allowed_models=st["allowedModels"], gateway_tool_choice_none=gateway_mode(st),
             )
         except (ValueError, TypeError, KeyError, AttributeError, OverflowError) as e:
             latest[label] = _incomplete(label, run_id, f"run {run_id} evidence invalid: {e}")
@@ -1669,7 +1687,7 @@ def cmd_run(a: argparse.Namespace) -> int:
     api_key = os.environ.get(a.api_key_env, "")
     check_api_key(api_key)
     client = Client(a.base_url, a.model, api_key, a.timeout, a.temperature, a.seed, a.max_tokens, a.reasoning_effort)
-    cases = build_cases(a.long_context_tokens)
+    cases = build_cases(a.long_context_tokens, a.gateway_tool_choice_none)
     if a.only:
         wanted = set(a.only.split(","))
         unknown = wanted - {c["id"] for c in cases}
@@ -1684,6 +1702,8 @@ def cmd_run(a: argparse.Namespace) -> int:
         "agenticThreshold": a.agentic_threshold, "timeout": a.timeout, "only": a.only or None,
         "skipAgentic": a.skip_agentic, "allowedModels": sorted({a.model, *a.model_alias}),
     }
+    if a.gateway_tool_choice_none:
+        settings["gatewayToolChoiceNone"] = True
     base = {"gate": GATE_VERSION, "runId": uuid.uuid4().hex, "label": a.label, "model": a.model, "baseUrl": a.base_url}
     manifest = expected_manifest([c["id"] for c in cases], [t["id"] for t in tasks], a.trials)
     rows: list[dict] = []
@@ -1709,7 +1729,7 @@ def cmd_run(a: argparse.Namespace) -> int:
                 print(redact(f"[{a.label}] {task['id']} t{trial} -> {'PASS' if res['passed'] else 'FAIL'} steps={res['steps']} {res.get('why') or res.get('error') or ''}", api_key), flush=True)
         measured = [r for r in rows if r.get("kind") in ("case", "agent")]
         summary = summarize_rows(measured, a.agentic_threshold, partial=bool(a.only or a.skip_agentic), manifest=manifest,
-                                 allowed_models=settings["allowedModels"])
+                                 allowed_models=settings["allowedModels"], gateway_tool_choice_none=a.gateway_tool_choice_none)
         fh.write(json.dumps(redact_obj({**base, "kind": "summary", "settings": settings, **summary}, api_key), ensure_ascii=True) + "\n")
     print(json.dumps(redact_obj(summary, api_key), indent=2))
     return 0 if summary["verdict"] == "QUALIFIED" else 2
@@ -1765,6 +1785,9 @@ def main(argv: list[str] | None = None) -> int:
                    help="another model id the endpoint may report for --model (repeatable); any other reported id makes the run INCOMPLETE")
     r.add_argument("--only", default="", help="comma-separated conformance case ids (partial run, never QUALIFIED)")
     r.add_argument("--skip-agentic", action="store_true", help="partial run, never QUALIFIED")
+    r.add_argument("--gateway-tool-choice-none", action="store_true",
+                   help="target is a bare runtime standing in for one behind the M5 gateway (release canary): "
+                        "raw tool_choice none is informational, tool_choice_none_gateway blocks (INFER-608)")
     r.set_defaults(func=cmd_run)
     s = sub.add_parser("summarize", help="latest run per label; exit 0 only if every one is QUALIFIED")
     s.add_argument("files", nargs="+")

@@ -24,7 +24,7 @@ afterAll(() => {
 // Independent of build_cases(): a renamed or dropped case must fail this test.
 const EXPECTED_CASES = [
   "single_call", "no_call_needed", "selection_distractors", "nested_args", "special_chars", "answer_from_tool_result",
-  "chain_after_result", "tool_choice_required", "tool_choice_none", "tool_choice_none_gateway", "stream_single_call", "long_context_call",
+  "chain_after_result", "tool_choice_required", "tool_choice_none", "stream_single_call", "long_context_call",
   "reasoning_high_call", "tool_choice_named", "parallel_calls",
 ];
 const EXPECTED_TASKS = ["agent_fix_bug", "agent_edit_config", "agent_rename_across_files"];
@@ -444,13 +444,23 @@ describe("end to end against a scripted stub", () => {
     }
   }, 30_000);
 
-  it("INFER-608: a raw tool_choice none leak is information; a call without tools still fails", async () => {
+  it("INFER-608: without --gateway-tool-choice-none a raw tool_choice none leak still blocks", async () => {
     const leak = await runGate("oracle:none_leak");
+    expect(leak.summary.verdict).toBe("NOT_QUALIFIED");
+    expect(leak.rows.find((r) => r.case === "tool_choice_none")).toMatchObject({ blocking: true, passed: false });
+    expect(leak.rows.some((r) => r.case === "tool_choice_none_gateway")).toBe(false);
+    expect(leak.rows[0].settings).not.toHaveProperty("gatewayToolChoiceNone");
+  }, 30_000);
+
+  it("INFER-608: --gateway-tool-choice-none makes the raw leak information; a call without tools still fails", async () => {
+    const leak = await runGate("oracle:none_leak", ["--gateway-tool-choice-none"]);
     expect(leak.summary.verdict).toBe("QUALIFIED");
-    expect(leak.rows.find((r) => r.case === "tool_choice_none")).toMatchObject({ passed: false });
-    expect(leak.rows.find((r) => r.case === "tool_choice_none_gateway")).toMatchObject({ passed: true });
+    expect(leak.rows[0].settings).toMatchObject({ gatewayToolChoiceNone: true });
+    expect(leak.rows.find((r) => r.case === "tool_choice_none")).toMatchObject({ blocking: false, passed: false });
+    expect(leak.rows.find((r) => r.case === "tool_choice_none_gateway")).toMatchObject({ blocking: true, passed: true });
+    expect(spawnSync("python3", [GATE, "summarize", leak.out], { encoding: "utf8" }).status).toBe(0);
     server?.kill();
-    const call = await runGate("oracle:gateway_none_call");
+    const call = await runGate("oracle:gateway_none_call", ["--gateway-tool-choice-none"]);
     expect(call.summary.verdict).toBe("NOT_QUALIFIED");
     expect(call.rows.find((r) => r.case === "tool_choice_none_gateway")).toMatchObject({ passed: false });
   }, 30_000);
