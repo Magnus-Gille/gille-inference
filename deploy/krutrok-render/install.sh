@@ -764,7 +764,8 @@ gpu-probe)
   rm -f -- "$STATE/gpu-probe.request"
   [ -f "$STATE/gpu-probe.result" ] || die "the dispatcher did not run the probe within 5 minutes (see journalctl -u krutrok-render-dispatch)"
   cat "$STATE/gpu-probe.result"
-  grep -qx 'rc=0' "$STATE/gpu-probe.result" || die "the GPU probe failed (or was inconclusive)"
+  # Only the dispatcher's own last line counts: probe output above it cannot stand in for it.
+  [ "$(tail -n 1 "$STATE/gpu-probe.result")" = rc=0 ] || die "the GPU probe failed (or was inconclusive)"
   echo "GPU probe passed"
   ;;
 gateway-lane)

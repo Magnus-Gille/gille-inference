@@ -12,7 +12,7 @@
 #   sandbox.sh clean ROOT                 remove work/
 #   sandbox.sh probe ROOT BIN STATE       self-test: print LEAK/TOOL lines for anything the sandbox
 #                                         should not allow or a tool that does not start
-#   sandbox.sh gpuprobe ROOT BIN          GPU probe (INFER-633): only the render node is visible, fresh
+#   sandbox.sh gpuprobe ROOT BIN MIB      GPU probe (INFER-633): only the render node is visible, fresh
 #                                         GPU memory reads as zeros (gpu-residue.py), and Godot renders
 #                                         through RADV; prints GPU/RESIDUE/LEAK/TOOL lines
 set -euo pipefail
@@ -100,23 +100,39 @@ for fam, kind in ((socket.AF_INET, socket.SOCK_STREAM), (socket.AF_INET6, socket
   echo probe-done
   ;;
 gpuprobe)
-  bin=$3
+  bin=$3  # $4: the installed GPU_JOB_MAX_MIB, which sizes the residue test
   export HOME=$root/home TMPDIR=/tmp PATH=$bin:/usr/bin:/bin
   mkdir -p "$HOME" "$root/work/gpuprobe"
   # Exactly one entry in /dev/dri, the render node: no card* (display, KMS) and no /dev/kfd (ROCm).
   for d in /dev/kfd /dev/mem; do [ ! -e "$d" ] || echo "LEAK device $d"; done
   dri=$({ ls -A /dev/dri 2>/dev/null || true; } | tr '\n' ' ')
   [[ $dri =~ ^renderD[0-9]+\ $ ]] || echo "LEAK /dev/dri holds more than one render node: ${dri:-nothing}"
-  # Residue (INFER-633): right after the gateway's model unload, freshly allocated GPU memory must
-  # read as zeros; then a marker written by one process must not be visible to the next. Run before
-  # Godot touches the GPU, and kept below the guard's GPU_JOB_MAX_MIB (8 GiB by default).
-  res=$(dirname "$0")/gpu-residue.py
-  for op in scan write scan; do
-    r=0
-    o=$(timeout -k 5 60 /usr/bin/python3 -I "$res" "$op" 384 5120 2>&1) || r=$?
-    printf '%s\n' "$o" | tr -cd '[:print:]\n' | cut -c1-200 | head -n 10
-    [ "$r" = 0 ] || echo "TOOL the residue $op exited with $r"
-  done
+  # Residue (INFER-633, gpu-residue.py): right after the gateway's model unload, freshly allocated
+  # GPU memory must read as zeros; then a marker written and freed must not come back, in the same
+  # process or the next. A smoke test that samples freed memory, not a proof (see the script). Run
+  # before Godot touches the GPU, sized from the installed GPU_JOB_MAX_MIB (three quarters of it,
+  # less 512 MiB for accounting slack), within one 60 s budget, stopping at the first failure.
+  budget=$(( ${4:-0} * 3 / 4 - 512 ))
+  vram=$(( budget / 8 < 384 ? budget / 8 : 384 ))
+  gtt=$(( budget - vram ))
+  res=$(dirname "$0")/gpu-residue.py rend=$(( $(date +%s) + 60 ))
+  if [ "$gtt" -lt 1024 ]; then
+    echo "TOOL the GPU budget (GPU_JOB_MAX_MIB=${4:-unset}) leaves too little for the residue test"
+  else
+    for op in scan write scan; do
+      r=0 left=$(( rend - $(date +%s) ))
+      [ "$left" -gt 0 ] || { echo "TOOL the residue test ran out of time before its $op"; break; }
+      o=$(timeout -k 5 "$left" /usr/bin/python3 -I "$res" "$op" "$vram" "$gtt" 2>&1) || r=$?
+      o=$(printf '%s\n' "$o" | tr -cd '[:print:]\n' | cut -c1-200 | head -n 10)
+      printf '%s\n' "$o"
+      if [ "$r" != 0 ]; then echo "TOOL the residue $op exited with $r"; break; fi
+      grep -q '^\(LEAK\|TOOL\) ' <<<"$o" && break
+      for d in vram gtt; do
+        grep -Eq "^RESIDUE $d $op mib=[1-9][0-9]* nonzero=0 marker=0 control=ok errors=[0-9]+\$" <<<"$o" \
+          || { echo "TOOL the residue $op gave no clean $d result"; break 2; }
+      done
+    done
+  fi
   # A main scene is required. Without one Godot raises an alert, and where zenity, kdialog or
   # xmessage is installed that alert is a dialog on the Xvfb display that nobody closes, so Godot
   # waits until the timeout. That is the likely cause of the 2026-12-20 window's rc 124 (reproduced
@@ -140,7 +156,7 @@ gpuprobe)
   # (lavapipe) died of it with SIGXFSZ, and ran with it removed; it is the likely cause of the
   # SIGBUS in the 2026-12-20 afternoon window, not confirmed on the M5. The log sizes are
   # bounded by the 90 s timeout and the job's disk guard.
-  setsid bash -c 'exec timeout -k 5 90 xvfb-run -a -e "$1/xvfb.log" "$2/godot" --path "$1" \
+  setsid bash -c 'exec timeout -k 5 60 xvfb-run -a -e "$1/xvfb.log" "$2/godot" --path "$1" \
     --rendering-driver vulkan --audio-driver Dummy --quit-after 600 >"$1/godot.log" 2>&1' gpuprobe "$p" "$bin" </dev/null &
   sid=$!
   wait "$sid" || rc=$?

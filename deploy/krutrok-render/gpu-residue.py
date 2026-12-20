@@ -2,21 +2,29 @@
 """GPU memory residue check for the GPU probe (INFER-633). Runs as krutrok-job inside the GPU
 sandbox, in an art session window, after the gateway has unloaded its models.
 
-  gpu-residue.py scan  VRAM_MIB GTT_MIB   allocate fresh buffers, never write them, and count
-                                          bytes that are not zero (and the marker below)
-  gpu-residue.py write VRAM_MIB GTT_MIB   fill fresh buffers with the marker, then exit (the
-                                          kernel frees them), so the next scan looks for it
+  gpu-residue.py scan  VRAM_MIB GTT_MIB   allocate fresh buffers, never write them, and count bytes
+                                          that are not zero (and the marker below)
+  gpu-residue.py write VRAM_MIB GTT_MIB   fill fresh buffers with the marker, free them, allocate the
+                                          same amount again in this process and scan it; the
+                                          kernel frees the rest at exit, for the next scan process
 
 Freshly allocated GPU memory must read as zeros: anything else is what an earlier owner of the
 memory left (a model's weights, KV cache, another job). The buffers come straight from the
 amdgpu kernel driver through libdrm_amdgpu (amdgpu_bo_alloc without AMDGPU_GEM_CREATE_VRAM_CLEARED),
 the path a job's own code can take too, not through Vulkan or Godot, which may clear on their own.
-All buffers are held until the end so each chunk is different memory. Output, one line each:
-  RESIDUE <domain> <op> mib=<n> nonzero=<bytes> marker=<hits>
-  LEAK GPU memory residue: ...      (scan found bytes that are not zero)
-  TOOL ...                          (the check could not run or covered too little memory)
-Limits: it covers only what it can allocate (VRAM_MIB + GTT_MIB, kept below the guard's
-GPU_JOB_MAX_MIB), so it samples freed memory rather than proving all of it clean.
+
+This is a smoke test, not a proof of isolation: it only sees the pages it is given, and nothing
+forces the kernel to hand back the pages an earlier owner used. A clean result shows that what it
+sampled was cleared; it does not show that all freed memory is. What it can establish:
+  - a positive control: the first buffer of each domain, once scanned, gets the marker written
+    and read back through the same mapping (the read path sees real memory, not a zero page);
+  - coverage: at least MIN_VRAM_MIB and MIN_GTT_MIB (or all that was asked for) in each domain,
+    else the result is inconclusive. The domain is the one requested; the kernel may place a
+    VRAM request elsewhere (that is not visible through libdrm).
+Output, one line per domain, then any verdict lines:
+  RESIDUE <domain> <op> mib=<n> nonzero=<bytes> marker=<hits> control=ok|failed errors=<n>
+  LEAK GPU memory residue: ...      (a scan found bytes that are not zero)
+  TOOL ...                          (the check could not run, covered too little, or the control failed)
 """
 import ctypes
 import glob
@@ -26,7 +34,8 @@ import sys
 CHUNK = 64 << 20
 MARKER = b"KRUTROK-RESIDUE-MARKER-INFER633\n"
 DOMAINS = (("vram", 0x4, 0x1), ("gtt", 0x2, 0x0))  # name, AMDGPU_GEM_DOMAIN_*, AMDGPU_GEM_CREATE_CPU_ACCESS_REQUIRED for VRAM
-MIN_COVER_MIB = 1024  # at least this much GTT, or the check says nothing
+MIN_VRAM_MIB = 128
+MIN_GTT_MIB = 1024
 
 
 class AllocRequest(ctypes.Structure):
@@ -50,14 +59,16 @@ class Amdgpu:
             raise OSError(f"amdgpu_device_initialize returned {r}")
 
     def alloc(self, size, heap, flags):
-        """Returns (handle, address) or None when the domain is full."""
+        """Returns (handle, address), or the error as a string when the domain is full or the map fails."""
         req = AllocRequest(size, 4096, heap, flags)
         bo, ptr = ctypes.c_void_p(), ctypes.c_void_p()
-        if self.lib.amdgpu_bo_alloc(self.dev, ctypes.byref(req), ctypes.byref(bo)) != 0:
-            return None
-        if self.lib.amdgpu_bo_cpu_map(bo, ctypes.byref(ptr)) != 0:
+        r = self.lib.amdgpu_bo_alloc(self.dev, ctypes.byref(req), ctypes.byref(bo))
+        if r != 0:
+            return f"amdgpu_bo_alloc {r}"
+        r = self.lib.amdgpu_bo_cpu_map(bo, ctypes.byref(ptr))
+        if r != 0:
             self.lib.amdgpu_bo_free(bo)
-            return None
+            return f"amdgpu_bo_cpu_map {r}"
         return bo, ptr.value
 
     def read(self, addr, size):
@@ -71,37 +82,65 @@ class Amdgpu:
         self.lib.amdgpu_bo_free(bo)
 
 
+def take(gpu, heap, flags, mib):
+    """Allocates up to MIB in chunks: returns the buffers and the first error, if any."""
+    got, err = [], ""
+    while (len(got) + 1) * CHUNK <= mib << 20:
+        r = gpu.alloc(CHUNK, heap, flags)
+        if isinstance(r, str):
+            err = r
+            break
+        got.append(r)
+    return got, err
+
+
+def scan(gpu, bufs):
+    """Counts non-zero bytes and marker hits; then the positive control on the first buffer."""
+    nonzero = hits = 0
+    for _, addr in bufs:
+        data = gpu.read(addr, CHUNK)
+        nonzero += CHUNK - data.count(0)
+        hits += data.count(MARKER)
+    control = "failed"
+    if bufs:
+        gpu.fill(bufs[0][1], len(MARKER) * 4, MARKER * 4)
+        if gpu.read(bufs[0][1], len(MARKER) * 4) == MARKER * 4:
+            control = "ok"
+    return nonzero, hits, control
+
+
 def run(op, sizes, gpu):
     pattern = MARKER * (CHUNK // len(MARKER))
-    held, results = [], []
+    held, lines, verdicts = [], [], []
     try:
         for (name, heap, flags), mib in zip(DOMAINS, sizes):
-            done = nonzero = hits = 0
-            while done + CHUNK <= mib << 20:
-                got = gpu.alloc(CHUNK, heap, flags)
-                if got is None:
-                    break
-                held.append(got[0])
-                if op == "write":
-                    gpu.fill(got[1], CHUNK, pattern)
-                else:
-                    data = gpu.read(got[1], CHUNK)
-                    nonzero += CHUNK - data.count(0)
-                    hits += data.count(MARKER)
-                done += CHUNK
-            results.append((name, done >> 20, nonzero, hits))
+            bufs, err = take(gpu, heap, flags, mib)
+            held += [b for b, _ in bufs]
+            errors = 1 if err else 0
+            if op == "write":
+                for _, addr in bufs:
+                    gpu.fill(addr, CHUNK, pattern)
+                for bo, _ in bufs:
+                    gpu.free(bo)
+                    held.remove(bo)
+                bufs, err2 = take(gpu, heap, flags, mib)  # the freshly freed pages are the likeliest to come back
+                held += [b for b, _ in bufs]
+                errors += 1 if err2 else 0
+                err = err or err2
+            nonzero, hits, control = scan(gpu, bufs)
+            done = len(bufs) * CHUNK >> 20
+            lines.append(f"RESIDUE {name} {op} mib={done} nonzero={nonzero} marker={hits} control={control} errors={errors}")
+            if nonzero:
+                verdicts.append(f"LEAK GPU memory residue: {nonzero} bytes not zero in {done} MiB of fresh {name} ({hits} marker hits)")
+            floor = min(MIN_VRAM_MIB if name == "vram" else MIN_GTT_MIB, mib)
+            if done < floor or done == 0:
+                verdicts.append(f"TOOL the residue {op} covered only {done} MiB of {name} (needs {floor}){': ' + err if err else ''}")
+            elif control != "ok":
+                verdicts.append(f"TOOL the residue {op} positive control failed on {name}")
     finally:
         for bo in held:
             gpu.free(bo)
-    lines = []
-    for name, done, nonzero, hits in results:
-        lines.append(f"RESIDUE {name} {op} mib={done} nonzero={nonzero} marker={hits}")
-        if op == "scan" and nonzero:
-            lines.append(f"LEAK GPU memory residue: {nonzero} bytes not zero in {done} MiB of fresh {name} ({hits} marker hits)")
-    gtt = dict((r[0], r[1]) for r in results).get("gtt", 0)
-    if gtt < min(MIN_COVER_MIB, sizes[1]):
-        lines.append(f"TOOL the residue {op} covered only {gtt} MiB of GTT")
-    return lines
+    return lines + verdicts
 
 
 def main(argv):

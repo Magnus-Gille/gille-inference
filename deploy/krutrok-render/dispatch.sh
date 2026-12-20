@@ -721,7 +721,7 @@ gpu_probe() {  # INFER-633: the job sandbox plus the render node, in an open win
     sleep 2
   done
   [ "$st" = granted ] || { lease_drop; log "INCONCLUSIVE: no slot in the M5 job queue within two minutes"; return 1; }
-  deadline=$(($(date +%s) + 150))  # the probe's own run time starts once it has its slot
+  deadline=$(($(date +%s) + 180))  # the probe's own run time starts once it has its slot
   gpu_decide probe
   if [ "$use_gpu" = 1 ] && ! gpu_start; then use_gpu=0; fi
   [ "$use_gpu" = 1 ] || { lease_drop; log "INCONCLUSIVE: $gpu_why"; return 1; }
@@ -741,7 +741,8 @@ gpu_probe() {  # INFER-633: the job sandbox plus the render node, in an open win
   log "GPU probe passed"
 }
 probe_phase() {
-  job_unit s1 120 -- "$LIB/sandbox.sh" gpuprobe "$MNT" "$BIN" </dev/null >"$SPOOL/$id/probe.out" 2>&1
+  # Residue test (60 s budget) plus Godot (60 s) plus slack, inside the 180 s deadline above.
+  job_unit s1 150 -- "$LIB/sandbox.sh" gpuprobe "$MNT" "$BIN" "$GPU_JOB_MAX_MIB" </dev/null >"$SPOOL/$id/probe.out" 2>&1
 }
 
 POLL=${POLL:-1}

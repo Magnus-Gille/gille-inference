@@ -543,12 +543,18 @@ guard stops the running GPU job.
    `install.sh gpu-probe` refuses to run unless the installed `sandbox.sh` matches the checkout, so
    install the release first.
    The probe also runs the residue test (`gpu-residue.py`, before Godot): right after the model
-   unload it allocates fresh VRAM (384 MiB) and GTT (5 GiB) straight from the amdgpu driver
-   (libdrm, without `VRAM_CLEARED`), never writes them, and requires every byte to read as zero.
-   Then one process fills the same amount with a marker and exits, and a second scan must find
-   neither the marker nor anything else. `RESIDUE` lines report what was covered; a `LEAK GPU
-   memory residue` line fails the probe, and is a no-go until the kernel is fixed. It samples freed
-   memory (what it can allocate under the guard's limit); it does not prove all of it clean.
+   unload it allocates fresh VRAM and GTT straight from the amdgpu driver (libdrm, without
+   `VRAM_CLEARED`; sized from `GPU_JOB_MAX_MIB`: 384 MiB VRAM and 5,248 MiB GTT at the default
+   8,192), never writes them, and requires every byte to read as zero. Then one process fills the
+   same amount with a marker, frees it and scans what it gets back, and a second process scans
+   again. Each phase needs a clean `RESIDUE` line for both domains with coverage (at least 128 MiB
+   VRAM and 1 GiB GTT) and a passing positive control (a marker written and read back through the
+   same mapping), else the probe is inconclusive. A `LEAK GPU memory residue` line fails it and is
+   a no-go until the kernel is fixed. **A clean result is necessary, not sufficient:** it samples
+   the pages the kernel hands back, and nothing forces those to be the ones an earlier owner used.
+   Before `GPU=on`, also record in INFER-633 how the deployed kernel clears memory for user
+   buffers (amdgpu VRAM clearing, TTM zeroed page allocation for GTT) and that no known CVE in that
+   path is open. Only the dispatcher's last line `rc=0` in the result counts as a pass.
    Still separate: the guard test (a job that allocates fast is stopped near `GPU_JOB_MAX_MIB`;
    it needs `GPU=on`, so it is the first art session's first job, run by the owner) and the
    window's overhead (model unload and reload times). Results go in INFER-633.
