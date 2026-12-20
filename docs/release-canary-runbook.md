@@ -36,10 +36,13 @@ project's agent asks the owner in the thread for one run, and the ask is the eva
   production keys, other projects' units;
 - the five `--expect` facts: model, first 12 hex of the config's sha256, tool_choice none mode
   (`gateway` or `raw`), runner commit (12 hex), live gateway commit (`gateway=`, first 12 hex of
-  `.deployed-commit`, re-read right before start, and by the unit again right after the window
-  opens; a redeploy or a missing file (a deploy removes it first) refuses the start or stops the
-  run before any canary server; a deploy after that restarts the gateway, which drops the window,
-  and the runner's window check stops the run);
+  `.deployed-commit`, re-read right before start, right after the window opens, and before every
+  arm's model start — revalidating the exclusive window and re-checking `.deployed-commit`
+  synchronously right before spawning `llama-server`; a redeploy or a missing file (a deploy
+  removes it first) refuses the start or stops the run before the next canary server; a deploy
+  after a server starts restarts the gateway, which drops the window, and the runner's window
+  check stops the run, so operators still avoid deploying the gateway while a canary is active
+  until host-side deploy-lock serialization lands);
 - the time window and longest runtime (config `windowSeconds`, unit `RuntimeMaxSec`), and that the
   gateway is exclusive (other projects get "not available") for that long;
 - the models loaded in llama-swap just before the ask (host snapshot): the approved resident set,
