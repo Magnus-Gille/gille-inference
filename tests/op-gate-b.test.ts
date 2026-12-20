@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { Engine, type Action } from "../src/homeserver/op/engine.js";
+import { Engine, type Action, type EngineOptions } from "../src/homeserver/op/engine.js";
 import { childEnvironment } from "../src/homeserver/op/host.js";
 import { safeValue } from "../src/homeserver/op/journal.js";
 import { keysCommand } from "../src/homeserver/op/keys-command.js";
@@ -9,8 +9,8 @@ import { listRuns } from "../src/homeserver/op/state.js";
 import { startArgv } from "../src/homeserver/op/systemd.js";
 import { CANARY, FakeM5, InjectedCrash, NODE, REPO } from "./op-fake-host.js";
 
-function engine(host: FakeM5): Engine {
-  return new Engine(createGateBProcedure(), { host, repo: REPO, node: NODE, pollMs: 1_000, progressMs: 60_000 });
+function engine(host: FakeM5, extra: Partial<EngineOptions> = {}): Engine {
+  return new Engine(createGateBProcedure(), { host, repo: REPO, node: NODE, pollMs: 1_000, progressMs: 60_000, ...extra });
 }
 
 async function act(host: FakeM5, action: Action): Promise<number> {
@@ -338,5 +338,16 @@ describe("op building blocks", () => {
     expect(host.activeKeys()).toHaveLength(1);
     expect(host.runDirs.has("gate-b-20261201t000000z")).toBe(false);
     expectNoCanary(host);
+  });
+
+  it("refuses an agent start (INFER-655) before any sudo, state or key", async () => {
+    const host = new FakeM5();
+    host.answer = null;
+    expect(await engine(host, { agentApproval: { ref: "cmsg_approval1", expect: { runner: "a".repeat(12) } } }).dispatch("run")).toBe(1);
+    expect(errorCode(host)).toBe("AGENT_START_NOT_ALLOWED");
+    expect(host.sudoValidations).toBe(0);
+    expect(host.calls).toBe(0);
+    expect(host.keys.size).toBe(0);
+    expect(listRuns(host, "gate-b")).toEqual([]);
   });
 });

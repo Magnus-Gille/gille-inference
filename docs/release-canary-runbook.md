@@ -29,7 +29,9 @@ ssh m5 'cd ~/repos/gille-inference && git checkout -q main && git pull -q --ff-o
 
 and `npm run op -- canary finish` once the unit has exited. Any fact that differs from what the
 dry run finds stops the run with `APPROVAL_MISMATCH` before anything starts; then the agent asks
-again with the new facts. Sudo needs no password on the M5 (`sudo -n` first, ADR-011).
+again with the new facts. Each yes starts one run: reusing the same message id is refused with
+`APPROVAL_USED`, and the unit itself stops in preflight if the checkout or config changed after the
+dry run. Sudo needs no password on the M5 (`sudo -n` first, ADR-011).
 
 **tool_choice "none" (INFER-608).** The runner reads the serving gateway's
 `GET /admin/maintenance/window` (the key check it already makes; gateway-local, no backend request).

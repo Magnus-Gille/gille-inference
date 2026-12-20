@@ -12,6 +12,7 @@
  * Resumption derives the situation from systemd, the key inventory and the key file; preflight,
  * dry run and confirmation always run again. A unit that was ever started is never started again.
  */
+import { createHash } from "node:crypto";
 import { join } from "node:path";
 
 import { verifyCheckout } from "./checkout.js";
@@ -50,6 +51,11 @@ export interface EngineOptions {
   agentApproval?: { ref: string; expect: Record<string, string> };
   /** `run` returns after a verified start instead of waiting to finish (run `finish` later). */
   noWait?: boolean;
+}
+
+/** The journal and run state keep only this fingerprint of the chat approval reference. */
+export function approvalFingerprint(ref: string): string {
+  return createHash("sha256").update(ref).digest("hex");
 }
 
 /** Facts must match exactly: same keys, same values. Returns the mismatch lines (empty = match). */
@@ -193,7 +199,15 @@ export class Engine {
   // ── run ─────────────────────────────────────────────────────────────────────────────────
 
   async run(): Promise<void> {
+    const approval = this.options.agentApproval;
+    // INFER-655: refuse an agent start this procedure cannot honour before any state, sudo or key.
+    if (approval !== undefined && this.proc.approvalFacts === undefined) throw new OpError("AGENT_START_NOT_ALLOWED");
     const { sha } = await verifyCheckout(this.host, this.options.repo);
+    if (approval !== undefined) {
+      const early = approvalMismatch({ runner: sha.slice(0, 12) }, { runner: approval.expect["runner"] ?? "" });
+      if (early.length > 0) throw new OpError("APPROVAL_MISMATCH", early.map((m) => v(m)));
+      this.assertApprovalUnused(approvalFingerprint(approval.ref), null);
+    }
     let state = openRun(this.host, this.proc.name);
     if (state === null) {
       state = {
@@ -292,6 +306,13 @@ export class Engine {
     if (report.problems.length > 0) throw new OpError("DRY_RUN_FAILED", report.problems);
   }
 
+  /** A chat approval starts at most one run: refuse when another run that started already holds it. */
+  private assertApprovalUnused(fingerprint: string, currentRunId: string | null): void {
+    const used = listRuns(this.host, this.proc.name).some((r) =>
+      r.runId !== currentRunId && r.data["approvalRefSha256"] === fingerprint && r.startIntentAt !== null);
+    if (used) throw new OpError("APPROVAL_USED");
+  }
+
   private async confirmAndStart(ctx: ProcedureContext): Promise<void> {
     const state = ctx.state;
     this.say("");
@@ -299,14 +320,20 @@ export class Engine {
     if (approval !== undefined) {
       // INFER-655: the owner approved this exact run in chat; the facts bind that yes to what starts.
       if (this.proc.approvalFacts === undefined) throw new OpError("AGENT_START_NOT_ALLOWED");
+      const fingerprint = approvalFingerprint(approval.ref);
       const facts = { runner: state.sha.slice(0, 12), ...this.proc.approvalFacts(ctx) };
       const mismatch = approvalMismatch(facts, approval.expect);
       if (mismatch.length > 0) {
-        this.journal.event("agent-approval-mismatch", { approvalRef: approval.ref });
+        this.journal.event("agent-approval-mismatch", { approvalRef: fingerprint });
         throw new OpError("APPROVAL_MISMATCH", mismatch.map((m) => v(m)));
       }
-      this.journal.event("agent-approved", { approvalRef: approval.ref, approvedFacts: Object.entries(facts).map(([k, x]) => `${k}=${x}`).join(",") });
-      this.say(`5. Start godkänd av ägaren i chatten (${v(approval.ref)}); värdena stämmer: ${Object.entries(facts).map(([k, x]) => `${k}=${v(x)}`).join(", ")}.`);
+      // One yes, one started run: bind it to this run under the lock, before the start intent. A run
+      // that stops before its start does not consume it (abort clears nothing started).
+      this.assertApprovalUnused(fingerprint, state.runId);
+      state.data["approvalRefSha256"] = fingerprint;
+      saveState(this.host, state);
+      this.journal.event("agent-approved", { approvalRef: fingerprint, approvedFacts: Object.entries(facts).map(([k, x]) => `${k}=${x}`).join(",") });
+      this.say(`5. Start godkänd av ägaren i chatten (referens sha256 ${v(fingerprint.slice(0, 12))}); värdena stämmer: ${Object.entries(facts).map(([k, x]) => `${k}=${v(x)}`).join(", ")}.`);
     } else {
       const answer = await this.host.ask(`5. Skriv ${this.proc.confirmWord} för att starta (allt annat avbryter): `);
       if (answer === null) throw new OpError("CONFIRM_REQUIRED");

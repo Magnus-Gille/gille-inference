@@ -26,6 +26,7 @@ import {
   toolcallRunArgv,
   gatewayStripsToolChoiceNone,
   toolChoiceNoneModeProblem,
+  pinnedInputsProblems,
   startToolChoiceNoneCheck,
   toolcallVerdict,
   type ArmResult,
@@ -511,5 +512,26 @@ describe("canary arm against a stand-in server", () => {
     expect(result.error).toBe("stopped");
     expect(result.serverReady).toBe(false);
     expect(existsSync(join(dir, "f16-nothink", "server.log"))).toBe(false);
+  });
+});
+
+describe("pinnedInputsProblems (INFER-655)", () => {
+  const cfg = "c".repeat(64);
+  const runner = "a".repeat(40);
+  it("passes when the unit runs the dry run's commit and config", () => {
+    expect(pinnedInputsProblems(cfg.slice(0, 12), runner, cfg, runner)).toEqual([]);
+  });
+  it.each([
+    ["missing config pin", undefined, runner, cfg, runner, /CANARY_APPROVED_CONFIG_SHA12/],
+    ["invalid config pin", "XYZ", runner, cfg, runner, /CANARY_APPROVED_CONFIG_SHA12/],
+    ["changed config", "d".repeat(12), runner, cfg, runner, /config changed/],
+    ["missing runner pin", cfg.slice(0, 12), undefined, cfg, runner, /CANARY_APPROVED_RUNNER/],
+    ["short runner pin", cfg.slice(0, 12), runner.slice(0, 12), cfg, runner, /CANARY_APPROVED_RUNNER/],
+    ["changed checkout", cfg.slice(0, 12), runner, cfg, "b".repeat(40), /runner checkout changed/],
+    ["unreadable checkout", cfg.slice(0, 12), runner, cfg, null, /runner checkout changed/],
+  ])("refuses a %s", (_n, c12, r, sha, live, re) => {
+    const out = pinnedInputsProblems(c12 as string | undefined, r as string | undefined, sha as string, live as string | null);
+    expect(out.length).toBe(1);
+    expect(out[0]).toMatch(re as RegExp);
   });
 });

@@ -140,6 +140,10 @@ export function createCanaryProcedure(paths: CanaryPaths = DEFAULT_CANARY_PATHS)
     // The tool_choice none mode the owner saw in the dry run; the runner stops if it changed (INFER-608).
     const toolChoiceNone = ctx.state.data["toolChoiceNone"];
     if (toolChoiceNone === "gateway" || toolChoiceNone === "raw") environment["CANARY_TOOL_CHOICE_NONE"] = toolChoiceNone;
+    // INFER-655: the unit must run exactly the commit and config the dry run (and an approval) saw.
+    const configSha12 = ctx.state.data["configSha12"];
+    if (typeof configSha12 === "string" && /^[0-9a-f]{12}$/.test(configSha12)) environment["CANARY_APPROVED_CONFIG_SHA12"] = configSha12;
+    environment["CANARY_APPROVED_RUNNER"] = ctx.state.sha;
     const base = [ctx.node, "--import", "tsx", "scripts/release-canary.ts", "--config", paths.config];
     const windowEnd = typeof ctx.state.data["windowEnd"] === "string" ? ctx.state.data["windowEnd"] : "";
     return {

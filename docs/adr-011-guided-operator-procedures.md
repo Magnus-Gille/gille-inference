@@ -65,10 +65,18 @@ The framework's contract:
    tool_choice none grading mode, runner commit); `<ref>` names that message. The engine compares
    the facts found after the dry run with `--expect` exactly (same keys, same values) and refuses
    with `APPROVAL_MISMATCH`, starting nothing, on any difference. It journals `agent-approved` with
-   the reference and facts. Every other check (checkout, preflight, key, dry run, lock, finish
-   verification) is unchanged. The agent never types the confirmation word into a terminal, and a
-   procedure without `approvalFacts` cannot be agent-started. `--no-wait` returns after a verified
-   start; the agent runs `finish` later.
+   a sha256 fingerprint of the reference and the facts. One reference starts at most one run: the
+   fingerprint is bound to the run before its start intent, and a second run with the same
+   reference is refused with `APPROVAL_USED` (a run refused before its start does not consume it).
+   The unit gets the approved commit and config digest (`CANARY_APPROVED_RUNNER`,
+   `CANARY_APPROVED_CONFIG_SHA12`) and its preflight stops if the checkout or config it runs
+   differs. A procedure without `approvalFacts` is refused (`AGENT_START_NOT_ALLOWED`) before any
+   state, sudo or key. Every other check (checkout, preflight, key, dry run, lock, finish
+   verification) is unchanged. The agent never types the confirmation word into a terminal.
+   `--no-wait` returns after a verified start; the agent runs `finish` later.
+   **Limit:** the tool cannot verify that `<ref>` is really the owner's yes; it trusts the caller.
+   The agent passes only the id of a message the owner wrote himself (or one the chat server copied
+   from him verbatim) that approves this run after the facts were shown, never an agent's message.
 5. **Resumption from reality.** Run state lives in `~/m5-op/runs/<run-id>/` (0700/0600), but each
    command re-derives the situation from systemd, the key inventory and the key file. An intent is
    written before every action. A key is reused only when its alias is active, its file exists and

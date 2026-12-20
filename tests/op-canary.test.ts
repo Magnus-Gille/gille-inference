@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs";
 
 import { describe, expect, it } from "vitest";
 
-import { Engine, type Action, type EngineOptions } from "../src/homeserver/op/engine.js";
+import { approvalFingerprint, Engine, type Action, type EngineOptions } from "../src/homeserver/op/engine.js";
 import { createCanaryProcedure, KEY_TTL_SECONDS, RUNTIME_MAX_SECONDS, STOP_TIMEOUT_SECONDS, unitRuntimeMaxSeconds, WINDOW_SECONDS } from "../src/homeserver/op/procedures/canary.js";
 import { dryRunArgv, startArgv } from "../src/homeserver/op/systemd.js";
 import { procedures } from "../src/homeserver/op/registry.js";
@@ -237,8 +237,56 @@ describe("op canary", () => {
       expect(await engine(host, { agentApproval: { ref: "cmsg_approval1", expect: approved } }).dispatch("run")).toBe(0);
       expect(host.out.join("\n")).toContain("Start godkänd av ägaren i chatten");
       expect(host.out.join("\n")).toContain("Resultat: GO");
-      expect(journalText(host)).toContain('"approvalRef":"cmsg_approval1"');
+      expect(journalText(host)).toContain(`"approvalRef":"${approvalFingerprint("cmsg_approval1")}"`);
+      expect(journalText(host)).not.toContain("cmsg_approval1");
       expectClean(host);
+    });
+
+    it("journals a fingerprint of a long realistic message id, never the id or a redaction", async () => {
+      const ref = "cmsg_01C5sjKbRgH7dnyFLd3bhbfwC14VBgQ15j5QLK87FkZK6E";
+      const host = new CanaryM5();
+      host.answer = null;
+      host.dryRun = { configSha256: CONFIG_SHA };
+      finishOnWait(host);
+      expect(await engine(host, { agentApproval: { ref, expect: approved } }).dispatch("run")).toBe(0);
+      expect(journalText(host)).toContain(`"approvalRef":"${approvalFingerprint(ref)}"`);
+      expect(journalText(host)).not.toContain(ref);
+      expect(journalText(host)).not.toContain("[ej visad]");
+    });
+
+    it("one yes starts at most one run: the same approval is refused the second time", async () => {
+      const host = new CanaryM5();
+      host.answer = null;
+      host.dryRun = { configSha256: CONFIG_SHA };
+      finishOnWait(host);
+      expect(await engine(host, { agentApproval: { ref: "cmsg_once", expect: approved } }).dispatch("run")).toBe(0);
+      const before = host.sudoValidations;
+      expect(await engine(host, { agentApproval: { ref: "cmsg_once", expect: approved } }).dispatch("run")).toBe(1);
+      expect(errorCode(host)).toBe("APPROVAL_USED");
+      expect(host.sudoValidations).toBe(before);
+      expect(host.activeUnits()).toEqual([]);
+      expect(host.activeKeys()).toEqual([]);
+    });
+
+    it("a mismatched attempt does not consume the approval", async () => {
+      const host = new CanaryM5();
+      host.answer = null;
+      host.dryRun = { configSha256: CONFIG_SHA };
+      expect(await engine(host, { agentApproval: { ref: "cmsg_retry", expect: { ...approved, model: "other" } } }).dispatch("run")).toBe(1);
+      expect(errorCode(host)).toBe("APPROVAL_MISMATCH");
+      expect(await act(host, "abort")).toBe(0);
+      finishOnWait(host);
+      expect(await engine(host, { agentApproval: { ref: "cmsg_retry", expect: approved } }).dispatch("run")).toBe(0);
+    });
+
+    it("pins the dry run's commit and config into the unit environment", async () => {
+      const host = new CanaryM5();
+      host.answer = null;
+      host.dryRun = { configSha256: CONFIG_SHA };
+      expect(await engine(host, { agentApproval: { ref: "cmsg_pin", expect: approved }, noWait: true }).dispatch("run")).toBe(0);
+      const argv = [...host.units.entries()].find(([n]) => !n.endsWith("-dryrun.service"))![1].argv;
+      expect(argv).toContain(`Environment=CANARY_APPROVED_RUNNER=${SHA}`);
+      expect(argv).toContain(`Environment=CANARY_APPROVED_CONFIG_SHA12=${CONFIG_SHA.slice(0, 12)}`);
     });
 
     it.each([

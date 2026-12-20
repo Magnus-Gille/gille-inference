@@ -34,6 +34,7 @@ export const COMMON_ERRORS = {
   DRY_RUN_FAILED: { meaning: "Torrkörningen i enhetens miljö misslyckades eller visade problem.", next: "Läs punkterna ovan, åtgärda och kör `run` igen. Inget startades." },
   CONFIRM_REQUIRED: { meaning: "Starten kräver att du skriver bekräftelseordet i en terminal.", next: "Kör `run` igen i en interaktiv terminal och skriv ordet när det efterfrågas." },
   AGENT_START_NOT_ALLOWED: { meaning: "Den här uppgiften kan bara startas med det skrivna bekräftelseordet.", next: "Kör `run` utan --approved-by-chat i en interaktiv terminal." },
+  APPROVAL_USED: { meaning: "Det här godkännandet i chatten har redan startat en körning; ett ja gäller en körning.", next: "Be ägaren om ett nytt ja för en ny körning." },
   APPROVAL_MISMATCH: { meaning: "Det som skulle startas är inte exakt det som godkändes i chatten; inget startades.", next: "Visa ägaren de nya värdena och be om ett nytt ja, eller kör `abort` för att städa." },
   NOT_CONFIRMED: { meaning: "Du skrev inte bekräftelseordet; inget startades.", next: "Kör `run` igen när du vill starta, eller `abort` för att städa." },
   UNIT_EXISTS: { meaning: "Körningens enhet finns redan eller har startats; den startas aldrig två gånger.", next: "Använd `status`, `stop`, `finish` eller `abort`." },

@@ -304,6 +304,19 @@ export function startToolChoiceNoneCheck(statusProblems: string[], status: unkno
   return { problems: problem === null ? [] : [problem], mode };
 }
 
+/**
+ * INFER-655: the live runner must run the commit and config the dry run saw (and an owner's chat
+ * approval named). Missing pins are a problem, never a pass.
+ */
+export function pinnedInputsProblems(approvedConfig12: string | undefined, approvedRunner: string | undefined, configSha256: string, runnerRelease: string | null): string[] {
+  const out: string[] = [];
+  if (approvedConfig12 === undefined || !/^[0-9a-f]{12}$/.test(approvedConfig12)) out.push("the approved config digest (CANARY_APPROVED_CONFIG_SHA12) is missing or invalid");
+  else if (!configSha256.startsWith(approvedConfig12)) out.push("the config changed since the dry run");
+  if (approvedRunner === undefined || !/^[0-9a-f]{40}$/.test(approvedRunner)) out.push("the approved runner commit (CANARY_APPROVED_RUNNER) is missing or invalid");
+  else if (runnerRelease !== approvedRunner) out.push("the runner checkout changed since the dry run");
+  return out;
+}
+
 /** The mode the owner confirmed from the dry run must equal the live one at start (INFER-608). */
 export function toolChoiceNoneModeProblem(confirmed: string | undefined, live: boolean): string | null {
   if (confirmed !== "gateway" && confirmed !== "raw") return "the confirmed tool_choice none mode (CANARY_TOOL_CHOICE_NONE) is missing or invalid";
