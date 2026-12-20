@@ -742,6 +742,8 @@ gpu_probe() {  # INFER-633: the job sandbox plus the render node, in an open win
   ! grep -q '^LEAK GPU memory residue' <<<"$out" || { log "GPU probe failed: GPU memory residue (no-go)"; return 1; }
   grep -q '^probe-done' <<<"$out" || { log "INCONCLUSIVE: the GPU probe did not finish"; return 1; }
   ! grep -Eq '^(LEAK|TOOL|GPUSTOP) ' <<<"$out" || { log "GPU probe failed"; return 1; }
+  # Too little residue coverage on a healthy host: no pass, but no failure of the host either.
+  ! grep -q '^INCONCLUSIVE ' <<<"$out" || { log "INCONCLUSIVE: the residue test did not cover enough GPU memory"; return 1; }
   [ "$prc" = 0 ] || { log "GPU probe failed: its unit exited with $prc"; return 1; }
   grep -q '^GPU ' <<<"$out" || { log "GPU probe failed: no GPU device line"; return 1; }
   log "GPU probe passed"

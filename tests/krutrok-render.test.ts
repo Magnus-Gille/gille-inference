@@ -195,7 +195,7 @@ describe("sandbox.sh gpuprobe (INFER-633)", () => {
     expect(probe.split("\n").filter((l) => !l.trimStart().startsWith("#") && /\bulimit\b/.test(l))).toEqual([]);
   });
 
-  it.skipIf(!HAS_PROBE_TOOLS)("runs the residue check as scan, write, scan before Godot, sized from GPU_JOB_MAX_MIB, and fails on anything but clean results", () => {
+  it.skipIf(!HAS_PROBE_TOOLS)("runs the residue check as scan, write, scan before Godot, sized from GPU_JOB_MAX_MIB, and fails on anything but clean results", async () => {
     const godot = '#!/bin/bash\necho "Vulkan 1.4 - Forward+ - Using Device #0: AMD - AMD Radeon 8060S Graphics (RADV GFX1151)"\necho "PROBE-FRAME-OK 1152x648"\n';
     const again = (residue: string, mib = "8192") => { rmSync(T, { recursive: true, force: true }); mkdirSync(T); return run(godot, residue, mib); };
     let r = run(godot);
@@ -214,6 +214,25 @@ describe("sandbox.sh gpuprobe (INFER-633)", () => {
     expect(r.stdout).not.toContain("GPU Vulkan");
     r = again('#!/usr/bin/python3\nimport sys\nsys.exit(3)\n');
     expect(r.stdout).toContain("TOOL the residue scan exited with 3");
+    // A hit followed by a crash is still a hit, and Godot does not start.
+    r = again('#!/usr/bin/python3\nimport sys\nprint("LEAK GPU memory residue: 9 bytes not zero in chunk 0 of fresh vram (first hit; totals follow)", flush=True)\nsys.exit(139)\n');
+    expect(r.stdout).toContain("LEAK GPU memory residue: 9 bytes");
+    expect(r.stdout).toContain("TOOL godot skipped after the residue hit");
+    // A hit is in the output at once, before the helper ends: a unit stopped mid-phase keeps it.
+    const probe = spawn("bash", ["-c", `rm -rf ${T}; mkdir -p ${T}/bin ${T}/lib; cp ${join(DIR, "sandbox.sh")} ${T}/lib/; ` +
+      `printf '%s\\n' '#!/usr/bin/python3' 'import time' 'print("LEAK GPU memory residue: 5 bytes not zero in chunk 0 of fresh vram (first hit; totals follow)", flush=True)' 'time.sleep(30)' >${T}/lib/gpu-residue.py; ` +
+      `exec bash ${T}/lib/sandbox.sh gpuprobe ${T}/root ${T}/bin 8192`]);
+    let seen = "";
+    probe.stdout.on("data", (d) => { seen += d; });
+    const t0 = Date.now();
+    while (!seen.includes("LEAK GPU memory residue: 5 bytes") && Date.now() - t0 < 10_000) await new Promise((res) => setTimeout(res, 50));
+    probe.kill("SIGKILL");
+    spawnSync("pkill", ["-9", "-f", `${T}/lib/gpu-residue.py`]);
+    expect(seen).toContain("LEAK GPU memory residue: 5 bytes");
+    r = again('#!/usr/bin/python3\nprint("INCONCLUSIVE the residue scan mapped only 64 MiB of vram (needs 128 MiB)")\nopen(__file__ + ".log", "a").write("x\\n")\n');
+    expect(r.stdout).toContain("INCONCLUSIVE the residue scan mapped only 64 MiB of vram (needs 128 MiB)");
+    expect(r.stdout).not.toContain("TOOL the residue scan gave no clean"); // its own verdict, not a tool failure
+    expect(r.stdout).toContain("GPU Vulkan"); // Godot still runs and is judged on its own
     r = again('#!/usr/bin/python3\n'); // exits 0 and says nothing
     expect(r.stdout).toContain("TOOL the residue scan gave no clean vram result");
     r = again('#!/usr/bin/python3\nprint("RESIDUE vram scan mib=384 resident=384 marked=0 nonzero=0 marker=0 control=ok errors=0")\n'); // no GTT line
@@ -224,7 +243,7 @@ describe("sandbox.sh gpuprobe (INFER-633)", () => {
     expect(r.stdout).toContain("TOOL the residue scan gave no clean vram result");
     // A verdict after many lines of library noise is still seen (and printed).
     r = again('#!/usr/bin/python3\nfor i in range(12): print(f"libdrm noise {i}")\nfor d in ("vram", "gtt"): print(f"RESIDUE {d} scan mib=64 resident=64 marked=0 nonzero=0 marker=0 control=ok errors=0")\nprint("TOOL the residue scan only 64 MiB resident of vram (needs 128 MiB)")\nopen(__file__ + ".log", "a").write("x\\n")\n');
-    expect(r.stdout).toContain("TOOL the residue scan only 64 MiB resident of vram (needs 128 MiB)");
+    expect(r.stdout).toContain("TOOL the residue scan only 64 MiB resident of vram (needs 128 MiB)"); // a stand-in's own wording
     expect(r.stdout).toContain("LOG residue: libdrm noise 0");
     expect(r.stdout).not.toContain("libdrm noise 5");
     expect(readFileSync(join(T, "lib/gpu-residue.py.log"), "utf8")).toBe("x\n"); // and it stopped there
@@ -318,6 +337,15 @@ got = []
 try: _run("scan", (1, 2), Crashing(res.MARKER), got.append)
 except RuntimeError: pass
 out["leakfirst"] = got
+# The first read finds residue and the next GPU access hangs: the LEAK is already out.
+class ReadCrash(Fake):
+    def read(self, addr, size):
+        if addr > 1: raise RuntimeError("fault")
+        return super().read(addr, size)
+got = []
+try: _run("scan", (1, 2), ReadCrash(res.MARKER), got.append)
+except RuntimeError: pass
+out["readcrash"] = got
 out["evictw"] = res.run("write", (1, 2), Evicting())
 out["fdinfo"] = [res.fdinfo_resident(fd, "vram"), res.fdinfo_resident(fd, "gtt"), res.fdinfo_resident(fd, "cpu"), res.fdinfo_resident("pos: 0\\n", "vram"), res.fdinfo_resident("drm-memory-vram: 1 TiB\\n", "vram")]
 print(json.dumps(out))
@@ -328,24 +356,26 @@ print(json.dumps(out))
     expect(o.clean).toEqual(["RESIDUE vram scan mib=1 resident=1 marked=0 nonzero=0 marker=0 control=ok errors=0", "RESIDUE gtt scan mib=2 resident=2 marked=0 nonzero=0 marker=0 control=ok errors=0"]);
     expect(o.freed).toBe(true);
     // 16 VRAM chunks, each starting with two markers and an "x": 65 bytes not zero, 2 hits per chunk.
+    expect(o.dirty[0]).toBe("LEAK GPU memory residue: 65 bytes not zero in chunk 0 of fresh vram (first hit; totals follow)");
     expect(o.dirty).toContain("LEAK GPU memory residue: 1040 bytes not zero in 1 MiB of fresh vram (32 marker hits)");
-    expect(o.short).toContain("TOOL the residue scan mapped only 0 MiB of gtt (needs 2 MiB): amdgpu_bo_alloc -12");
+    expect(o.short).toContain("INCONCLUSIVE the residue scan mapped only 0 MiB of gtt (needs 2 MiB): amdgpu_bo_alloc -12");
     // The driver put half the VRAM request in GTT: mapped 1 MiB, but only 0.5 MiB resident in VRAM.
-    expect(o.fallback).toContain("TOOL the residue scan only 0 MiB resident of vram (needs 1 MiB)");
-    expect(o.nousage).toContain("TOOL the residue scan residency unknown of vram (needs 1 MiB)");
+    expect(o.fallback).toContain("INCONCLUSIVE the residue scan only 0 MiB resident of vram (needs 1 MiB)");
+    expect(o.nousage).toContain("INCONCLUSIVE the residue scan residency unknown of vram (needs 1 MiB)");
     expect(o.control).toContain("TOOL the residue scan positive control failed on vram");
     expect(o.write).toEqual(["RESIDUE vram write mib=1 resident=1 marked=1 nonzero=0 marker=0 control=ok errors=0", "RESIDUE gtt write mib=2 resident=2 marked=2 nonzero=0 marker=0 control=ok errors=0"]);
     expect(o.wlive).toBe(true); // marked buffers left live for the process exit to free
     expect(o.writeleak.find((l: string) => l.startsWith("LEAK GPU memory residue:") && l.includes("of fresh vram"))).toBeTruthy();
     // The first batch failed after 4 chunks: the rescan reached 1 MiB, but only 0 MiB was marked.
-    expect(o.wfloor).toContain("TOOL the residue write marked only 0 MiB of vram (needs 1 MiB): amdgpu_bo_alloc -5");
+    expect(o.wfloor).toContain("INCONCLUSIVE the residue write marked only 0 MiB of vram (needs 1 MiB): amdgpu_bo_alloc -5");
     expect(o.wfloorfreed).toBe(true);
-    expect(o.wplace).toContain("TOOL the residue write marked only 0 MiB of vram (needs 1 MiB)");
-    expect(o.evict).toContain("TOOL the residue scan cannot attribute placement: vram residency fell before the gtt scan");
-    expect(o.bounce.at(-1)).toMatch(/^TOOL the residue scan cannot attribute placement: vram residency fell/);
-    expect(o.leakfirst[0]).toBe("LEAK GPU memory residue: 512 bytes not zero in 1 MiB of fresh vram (16 marker hits)");
+    expect(o.wplace).toContain("INCONCLUSIVE the residue write marked only 0 MiB of vram (needs 1 MiB)");
+    expect(o.evict).toContain("INCONCLUSIVE the residue scan cannot attribute placement: vram residency fell before the gtt scan");
+    expect(o.bounce.at(-1)).toMatch(/^INCONCLUSIVE the residue scan cannot attribute placement: vram residency fell/);
+    expect(o.leakfirst[0]).toBe("LEAK GPU memory residue: 32 bytes not zero in chunk 0 of fresh vram (first hit; totals follow)");
+    expect(o.readcrash).toEqual(["LEAK GPU memory residue: 32 bytes not zero in chunk 0 of fresh vram (first hit; totals follow)"]);
     expect(o.leakfirst.join("\n")).not.toContain("gtt"); // printed before the GTT phase crashed
-    expect(o.evictw.at(-1)).toMatch(/^TOOL the residue write cannot attribute placement: vram residency fell/);
+    expect(o.evictw.at(-1)).toMatch(/^INCONCLUSIVE the residue write cannot attribute placement: vram residency fell/);
     // fdinfo: drm-resident-* wins over the older drm-memory-*; unknown units and missing keys are None.
     expect(o.fdinfo).toEqual([2097152, 5242880, 0, null, null]);
   });
@@ -1308,6 +1338,15 @@ exec "$(dirname "$0")/m5-job.real" "$@"
       expect(leak).toContain("GPU probe failed: GPU memory residue (no-go)");
       expect(leak).not.toContain("INCONCLUSIVE");
       expect(leak.trim().split("\n").at(-1)).toBe("rc=1");
+      // Too little residue coverage: inconclusive, not a failure of the host.
+      openWindow();
+      writeFileSync(join(lib, "sandbox.sh"), "#!/bin/sh\necho 'INCONCLUSIVE the residue scan mapped only 64 MiB of vram (needs 128 MiB)'\necho 'GPU Using Device #0: AMD Radeon 8060S (RADV GFX1151)'\necho probe-done\n");
+      writeFileSync(join(T, "state/gpu-probe.request"), "");
+      expect(dispatch().status).toBe(0);
+      const inc = readFileSync(join(T, "state/gpu-probe.result"), "utf8");
+      expect(inc).toContain("INCONCLUSIVE: the residue test did not cover enough GPU memory");
+      expect(inc).not.toContain("GPU probe passed");
+      expect(inc.trim().split("\n").at(-1)).toBe("rc=1");
       // The right output from a unit that then fails is no pass either.
       openWindow();
       writeFileSync(join(lib, "sandbox.sh"), "#!/bin/sh\necho 'GPU Using Device #0: AMD Radeon 8060S (RADV GFX1151)'\necho probe-done\nexit 1\n");

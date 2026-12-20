@@ -32,7 +32,8 @@ A LEAK line is printed (and flushed) as soon as a scan finds it, before any furt
 Output, one line per domain, then any verdict lines:
   RESIDUE <domain> <op> mib=<n> resident=<n> marked=<n> nonzero=<bytes> marker=<hits> control=ok|failed errors=<n>
   LEAK GPU memory residue: ...      (a scan found bytes that are not zero)
-  TOOL ...                          (the check could not run, covered too little, or the control failed)
+  INCONCLUSIVE ...                  (covered too little, or residency unknown or unattributable)
+  TOOL ...                          (the check could not run, or the positive control failed)
 """
 import ctypes
 import glob
@@ -127,12 +128,16 @@ def take(gpu, heap, flags, mib):
     return got, err
 
 
-def scan(gpu, bufs):
-    """Counts non-zero bytes and marker hits; then the positive control on the first buffer."""
+def scan(gpu, bufs, on_dirty):
+    """Counts non-zero bytes and marker hits (ON_DIRTY is called at the first dirty chunk, before
+    any further GPU access); then the positive control on the first buffer."""
     nonzero = hits = 0
-    for _, addr in bufs:
+    for i, (_, addr) in enumerate(bufs):
         data = gpu.read(addr, CHUNK)
-        nonzero += CHUNK - data.count(0)
+        dirty = CHUNK - data.count(0)
+        if dirty and not nonzero:
+            on_dirty(i, dirty)
+        nonzero += dirty
         hits += data.count(MARKER)
     control = "failed"
     if bufs:
@@ -148,9 +153,12 @@ def run(op, sizes, gpu, emit):
     held, verdicts = [], []
     settled, moved = {}, []  # region -> last checked residency of a finished domain
 
+    last = {}
+
     def checkpoint(name, base, when):
         """One snapshot: MiB NAME grew since BASE (None if unknown); finished regions must not fall."""
         snap = gpu.snapshot()
+        last["snap"] = snap
         if snap is None:
             moved.append(f"residency unknown {when}")
             return None
@@ -181,7 +189,8 @@ def run(op, sizes, gpu, emit):
                 errors += 1 if err2 else 0
                 err = err or err2
             seen.append(checkpoint(name, base, f"before the {name} scan"))
-            nonzero, hits, control = scan(gpu, bufs)
+            nonzero, hits, control = scan(gpu, bufs, lambda i, n: emit(
+                f"LEAK GPU memory residue: {n} bytes not zero in chunk {i} of fresh {name} (first hit; totals follow)"))
             done = len(bufs) * CHUNK >> 20
             if nonzero:
                 emit(f"LEAK GPU memory residue: {nonzero} bytes not zero in {done} MiB of fresh {name} ({hits} marker hits)")
@@ -191,8 +200,8 @@ def run(op, sizes, gpu, emit):
                     gpu.fill(addr, CHUNK, pattern)
                 seen.append(checkpoint(name, base, f"once {name} was marked for exit"))
             resident = None if None in seen else min(seen)
-            if resident is not None and base is not None:
-                settled[name] = base + (resident << 20)  # the checked value, never a fresh reading
+            if resident is not None and last.get("snap"):
+                settled[name] = last["snap"][name]  # the last checked reading, never a fresh one
             emit(f"RESIDUE {name} {op} mib={done} resident={resident if resident is not None else 0} marked={marked} nonzero={nonzero} marker={hits} control={control} errors={errors}")
             why = ""
             if done < floor:
@@ -203,13 +212,13 @@ def run(op, sizes, gpu, emit):
                 why = f"only {resident} MiB resident"
             elif op == "write" and marked < floor:
                 why = f"marked only {marked} MiB"
-            if why:
-                verdicts.append(f"TOOL the residue {op} {why} of {name} (needs {floor} MiB){': ' + err if err else ''}")
+            if why:  # the host may be healthy and just short of room: inconclusive, not a tool failure
+                verdicts.append(f"INCONCLUSIVE the residue {op} {why} of {name} (needs {floor} MiB){': ' + err if err else ''}")
             elif control != "ok":
                 verdicts.append(f"TOOL the residue {op} positive control failed on {name}")
         checkpoint("vram", None, "before exit")
         if moved:
-            verdicts.append(f"TOOL the residue {op} cannot attribute placement: {moved[0]}")
+            verdicts.append(f"INCONCLUSIVE the residue {op} cannot attribute placement: {moved[0]}")
         if op == "write" and not verdicts:
             held = []  # the marked buffers stay live until exit
     finally:

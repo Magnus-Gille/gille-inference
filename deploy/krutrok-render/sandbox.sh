@@ -103,6 +103,7 @@ gpuprobe)
   bin=$3  # $4: the installed GPU_JOB_MAX_MIB, which sizes the residue test
   export HOME=$root/home TMPDIR=/tmp PATH=$bin:/usr/bin:/bin
   mkdir -p "$HOME" "$root/work/gpuprobe"
+  p=$root/work/gpuprobe
   # Exactly one entry in /dev/dri, the render node: no card* (display, KMS) and no /dev/kfd (ROCm).
   for d in /dev/kfd /dev/mem; do [ ! -e "$d" ] || echo "LEAK device $d"; done
   dri=$({ ls -A /dev/dri 2>/dev/null || true; } | tr '\n' ' ')
@@ -122,15 +123,18 @@ gpuprobe)
     for op in scan write scan; do
       r=0 left=$(( rend - $(date +%s) ))
       [ "$left" -gt 0 ] || { echo "TOOL the residue test ran out of time before its $op"; break; }
-      o=$(timeout -k 5 "$left" /usr/bin/python3 -I "$res" "$op" "$vram" "$gtt" 2>&1) || r=$?
-      o=$(printf '%s\n' "$o" | tr -cd '[:print:]\n' | cut -c1-200)
-      # Verdict lines in full (the script prints a handful), other output clipped; the checks
-      # below read the whole output, not what is printed.
-      grep -E '^(RESIDUE|LEAK|TOOL) ' <<<"$o" | head -n 20 || true
-      grep -Ev '^(RESIDUE|LEAK|TOOL) ' <<<"$o" | head -n 5 | sed 's/^/LOG residue: /' || true
-      if [ "$r" != 0 ]; then echo "TOOL the residue $op exited with $r"; break; fi
+      # Verdict lines go straight to the probe's output as they come (a LEAK survives a stop of
+      # the unit mid-phase); everything is kept in a file for the checks below.
+      set +e
+      timeout -k 5 "$left" /usr/bin/python3 -I -u "$res" "$op" "$vram" "$gtt" 2>&1 | tee "$p/residue.out" \
+        | grep --line-buffered -E '^(RESIDUE|LEAK|INCONCLUSIVE|TOOL) [[:print:]]{1,200}$'
+      r=${PIPESTATUS[0]}
+      set -e
+      o=$(tr -cd '[:print:]\n' <"$p/residue.out" | cut -c1-200)
+      grep -Ev '^(RESIDUE|LEAK|INCONCLUSIVE|TOOL) ' <<<"$o" | head -n 5 | sed 's/^/LOG residue: /' || true
       if grep -q '^LEAK ' <<<"$o"; then residue_leak=1; break; fi
-      grep -q '^TOOL ' <<<"$o" && break
+      grep -q '^\(TOOL\|INCONCLUSIVE\) ' <<<"$o" && break
+      if [ "$r" != 0 ]; then echo "TOOL the residue $op exited with $r"; break; fi
       for d in vram gtt; do
         grep -Eq "^RESIDUE $d $op mib=[1-9][0-9]* resident=[1-9][0-9]* marked=[0-9]+ nonzero=0 marker=0 control=ok errors=[0-9]+\$" <<<"$o" \
           || { echo "TOOL the residue $op gave no clean $d result"; break 2; }
