@@ -104,16 +104,26 @@ gpuprobe)
   mkdir -p "$HOME" "$root/work/gpuprobe"
   # Exactly one entry in /dev/dri, the render node: no card* (display, KMS) and no /dev/kfd (ROCm).
   for d in /dev/kfd /dev/mem; do [ ! -e "$d" ] || echo "LEAK device $d"; done
-  dri=$(ls -A /dev/dri 2>/dev/null | tr '\n' ' ')
+  dri=$({ ls -A /dev/dri 2>/dev/null || true; } | tr '\n' ' ')
   [[ $dri =~ ^renderD[0-9]+\ $ ]] || echo "LEAK /dev/dri holds more than one render node: ${dri:-nothing}"
-  printf 'config_version=5\n\n[application]\nconfig/name="gpuprobe"\n' >"$root/work/gpuprobe/project.godot"
+  # A main scene is required: without one Godot raises an alert, and where zenity, kdialog or
+  # xmessage is installed that alert is a dialog on the Xvfb display that nobody
+  # closes, so Godot waits until the timeout (the 2026-12-20 window failed that way, rc 124).
+  p=$root/work/gpuprobe
+  printf 'config_version=5\n\n[application]\nconfig/name="gpuprobe"\nrun/main_scene="res://main.tscn"\n' >"$p/project.godot"
+  printf '[gd_scene format=3]\n\n[node name="Main" type="Node3D"]\n\n[node name="Camera" type="Camera3D" parent="."]\n' >"$p/main.tscn"
   rc=0
-  out=$(timeout 90 xvfb-run -a "$bin/godot" --path "$root/work/gpuprobe" --rendering-driver vulkan --quit-after 3 2>&1) || rc=$?
+  out=$(timeout -k 5 90 xvfb-run -a -e "$p/xvfb.log" "$bin/godot" --path "$p" --rendering-driver vulkan --audio-driver Dummy --quit-after 3 2>&1) || rc=$?
   dev=$(grep -m1 'Using Device' <<<"$out" || true)
   # Rendering must also finish: a crash or timeout after the device line fails the probe.
   if [ "$rc" != 0 ]; then echo "TOOL godot exited with $rc"
   elif [[ $dev == *RADV* ]]; then echo "GPU ${dev:0:200}"
   else echo "TOOL godot did not render through RADV: ${dev:-no Vulkan device line}"; fi
+  # On failure the end of Godot's and Xvfb's output, as printable text, so a failed window says why.
+  if [ "$rc" != 0 ] || [[ $dev != *RADV* ]]; then
+    tail -n 30 <<<"$out" | tr -cd '[:print:]\n' | cut -c1-200 | sed 's/^/LOG godot: /' || true
+    tail -n 10 "$p/xvfb.log" 2>/dev/null | tr -cd '[:print:]\n' | cut -c1-200 | sed 's/^/LOG xvfb: /' || true
+  fi
   rm -rf "${root:?}/work/gpuprobe"
   echo probe-done
   ;;

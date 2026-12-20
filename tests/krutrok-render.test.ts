@@ -125,6 +125,47 @@ describe("krutrok render scripts and the uutils install on Ubuntu 26.04", () => 
   });
 });
 
+describe("sandbox.sh gpuprobe (INFER-633)", () => {
+  // The 2026-12-20 window failed with rc 124: the probe project had no main scene, so Godot raised an
+  // alert, which zenity showed as a dialog on the Xvfb display that nobody closed.
+  let T: string;
+  beforeEach(() => { T = mkdtempSync(join(tmpdir(), "gpuprobe-")); });
+  afterEach(() => { rmSync(T, { recursive: true, force: true }); });
+
+  function run(godot: string) {
+    const bin = join(T, "bin");
+    mkdirSync(bin);
+    // xvfb-run stand-in: drops its own options and runs the command.
+    writeFileSync(join(bin, "xvfb-run"), '#!/bin/bash\nwhile [[ $1 == -* ]]; do [ "$1" = -e ] && { echo "xvfb says hi" >"$2"; shift; }; shift; done\nexec "$@"\n');
+    writeFileSync(join(bin, "godot"), godot);
+    for (const f of ["xvfb-run", "godot"]) chmodSync(join(bin, f), 0o755);
+    return spawnSync("bash", [join(DIR, "sandbox.sh"), "gpuprobe", join(T, "root"), bin], { encoding: "utf8", timeout: 60_000 });
+  }
+
+  it("gives Godot a main scene, so it renders and quits instead of raising an alert", () => {
+    const r = run('#!/bin/bash\nwhile [ "$1" != --path ]; do shift; done\np=$2\n' +
+      'grep -q \'^run/main_scene="res://main.tscn"$\' "$p/project.godot" && grep -q "type=\\"Camera3D\\"" "$p/main.tscn" || { echo "Error: Can\'t run project: no main scene defined in the project."; exit 1; }\n' +
+      'echo "Vulkan 1.4 - Forward+ - Using Device #0: AMD - AMD Radeon 8060S Graphics (RADV GFX1151)"\n');
+    expect(r.status).toBe(0);
+    expect(r.stdout).toContain("GPU Vulkan 1.4 - Forward+ - Using Device #0: AMD - AMD Radeon 8060S Graphics (RADV GFX1151)");
+    expect(r.stdout).not.toMatch(/^(TOOL|LOG) /m);
+    expect(r.stdout.trim().split("\n").at(-1)).toBe("probe-done");
+    expect(existsSync(join(T, "root/work/gpuprobe"))).toBe(false);
+  });
+
+  it("prints the end of Godot's and Xvfb's output, as printable text, when Godot fails", () => {
+    const r = run('#!/bin/bash\nfor i in $(seq 1 40); do echo "line $i"; done\nprintf "bad\\033[31mcolour\\n"\nexit 3\n');
+    expect(r.status).toBe(0);
+    expect(r.stdout).toContain("TOOL godot exited with 3");
+    expect(r.stdout).toContain("LOG godot: bad[31mcolour"); // the escape character is dropped
+    expect(r.stdout).not.toContain("\x1b");
+    expect(r.stdout).toContain("LOG godot: line 40");
+    expect(r.stdout).not.toContain("LOG godot: line 10\n"); // only the last 30 lines
+    expect(r.stdout).toContain("LOG xvfb: xvfb says hi");
+    expect(r.stdout.trim().split("\n").at(-1)).toBe("probe-done");
+  });
+});
+
 describe("krutrok mirror route preflight", () => {
   function checkRoute(route: string) {
     const root = mkdtempSync(join(tmpdir(), "krutrok-mirror-route-"));

@@ -534,7 +534,10 @@ guard stops the running GPU job.
    queue grants `krrender` slots: like a job it holds a slot (with the GPU reservation), and runs
    under the guard, the GPU gate (kernel lock) and the live window check. The result is printed, and must end
    in `rc=0`. It runs the GPU sandbox once:
-   exactly one render node visible, no `/dev/kfd`, and Godot renders through RADV and exits 0. Also in this window:
+   exactly one render node visible, no `/dev/kfd`, and Godot renders through RADV and exits 0.
+   The probe project has a main scene: without one Godot raises an alert, which zenity shows as a
+   dialog on the Xvfb display, and the probe hangs until its timeout (the first window, 2026-12-20).
+   When Godot fails, `LOG godot:` and `LOG xvfb:` lines carry the end of their output. Also in this window:
    the residue test (no pattern an owner process left in GPU memory, and nothing from a real model
    unload, readable by a fresh `krutrok-job` allocation), the guard test (a job that allocates
    fast is stopped near `GPU_JOB_MAX_MIB`), and the window's overhead (model unload and reload
