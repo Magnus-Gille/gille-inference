@@ -27,14 +27,16 @@ project's agent asks the owner in the thread for one run, and the ask is the eva
   (transient, as the owner, GPU groups only on the live unit); a short-lived admin key
   `op-canary-<run>-k<n>` minted, held in `/run/m5-op/<run>/` and revoked at `finish`/`abort`; the
   exclusive maintenance window opened and released by the runner; a transient loopback
-  llama-server on the config's port; files under `~/m5-op/` (run state, staged copy),
+  llama-server on the config's port; files under `~/m5-op/` (run state, launch records, staged
+  copy; the staged copies of earlier runs whose state says finished or aborted are removed),
   `~/canary/` (three gateway settings, no secrets) and `~/eval-runs/canary/<run>/` (results);
 - the ceilings: the config's start floor (usable memory), 30 GB free disk, the runtime limit and
   window below, one run;
 - what it never changes: the llama-swap roster or residency, the gateway code or configuration,
   production keys, other projects' units;
-- the four `--expect` facts: model, first 12 hex of the config's sha256, tool_choice none mode
-  (`gateway` or `raw`), runner commit (12 hex);
+- the five `--expect` facts: model, first 12 hex of the config's sha256, tool_choice none mode
+  (`gateway` or `raw`), runner commit (12 hex), live gateway commit (`gateway=`, first 12 hex of
+  `.deployed-commit`, re-read right before start; a redeploy or a missing file refuses the start);
 - the time window and longest runtime (config `windowSeconds`, unit `RuntimeMaxSec`), and that the
   gateway is exclusive (other projects get "not available") for that long;
 - the models loaded in llama-swap just before the ask (host snapshot): the approved resident set,
@@ -56,7 +58,8 @@ runs, from the owner's Mac Remote Control session:
 ```bash
 ssh m5 'cd ~/repos/gille-inference && git checkout -q main && git pull -q --ff-only && npm ci --silent && \
   npm run op -- canary run --approved-by-chat <message-id> --not-after <YYYY-MM-DDTHH:MMZ> --residents <m1,m2|-> --expect runner=<sha12> \
-  --expect model=<model> --expect config=<sha12> --expect toolChoiceNone=<gateway|raw> --no-wait'
+  --expect model=<model> --expect config=<sha12> --expect toolChoiceNone=<gateway|raw> \
+  --expect gateway=<sha12> --no-wait'
 ```
 
 and `npm run op -- canary finish` once the unit has exited. Any fact that differs from what the
@@ -66,7 +69,8 @@ again with the new facts. Each yes starts one run: reusing the same message id i
 `APPROVAL_EXPIRED` (checked before sudo, before the key and at start). The dry run and the unit run
 from a read-only copy of the verified commit (`~/m5-op/stage/<run-id>/`, INFER-656), so later
 changes to the M5 checkout do not reach the run; `op` also re-checks the checkout right before
-start (`CHECKOUT_CHANGED`) and writes the exact launch to `launch.json` first. Sudo needs no password on the M5 (`sudo -n` first, ADR-011).
+start (`CHECKOUT_CHANGED`) and writes each exact launch (dry run and start) to a content-addressed
+`launch[-dryrun]-<sha12>.json` first. Sudo needs no password on the M5 (`sudo -n` first, ADR-011).
 
 **tool_choice "none" (INFER-608).** The runner reads the serving gateway's
 `GET /admin/maintenance/window` (the key check it already makes; gateway-local, no backend request).

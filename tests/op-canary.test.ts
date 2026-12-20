@@ -6,9 +6,9 @@ import { approvalFingerprint, Engine, type Action, type EngineOptions } from "..
 import { createCanaryProcedure, KEY_TTL_SECONDS, RUNTIME_MAX_SECONDS, STOP_TIMEOUT_SECONDS, unitRuntimeMaxSeconds, WINDOW_SECONDS } from "../src/homeserver/op/procedures/canary.js";
 import { dryRunArgv, startArgv } from "../src/homeserver/op/systemd.js";
 import { procedures } from "../src/homeserver/op/registry.js";
-import { listRuns } from "../src/homeserver/op/state.js";
+import { listRuns, saveState } from "../src/homeserver/op/state.js";
 import type { CommandResult } from "../src/homeserver/op/host.js";
-import { CANARY, CONFIG_SHA, FakeM5, HOME, NODE, REPO, SHA } from "./op-fake-host.js";
+import { CANARY, CONFIG_SHA, FakeM5, HOME, LIVE, NODE, REPO, SHA } from "./op-fake-host.js";
 
 const NOT_AFTER = "2026-12-11T06:00:00Z";
 
@@ -229,7 +229,7 @@ describe("op canary", () => {
   });
 
   describe("agent start after the owner's yes in chat (INFER-655)", () => {
-    const approved = { runner: SHA.slice(0, 12), model: "lfm3-1.7b", config: CONFIG_SHA.slice(0, 12), toolChoiceNone: "gateway" };
+    const approved = { runner: SHA.slice(0, 12), model: "lfm3-1.7b", config: CONFIG_SHA.slice(0, 12), toolChoiceNone: "gateway", gateway: LIVE.slice(0, 12) };
 
     it("starts without the typed word when every approved fact matches, and journals the approval", async () => {
       const host = new CanaryM5();
@@ -328,7 +328,7 @@ describe("op canary", () => {
       host.answer = null;
       host.dryRun = { configSha256: CONFIG_SHA };
       expect(await engine(host, { agentApproval: { ref: "cmsg_launch", expect: approved, notAfter: NOT_AFTER, residents: "qwen3-30b-instruct" }, noWait: true }).dispatch("run")).toBe(0);
-      const launchPath = [...host.files.keys()].find((p) => p.endsWith("/launch.json"))!;
+      const launchPath = [...host.files.keys()].find((p) => /\/launch-[0-9a-f]{12}\.json$/.test(p))!;
       const launch = JSON.parse(host.files.get(launchPath)!.text) as { unit: string; argv: string[] };
       expect(launch.argv[0]).toBe("systemd-run");
       expect(launch.argv.join(" ")).toContain("--window-end");
@@ -386,6 +386,19 @@ describe("op canary", () => {
       expect(errorCode(host)).toBe("APPROVAL_MISMATCH");
       expect(host.activeUnits()).toEqual([]);
       expect(await act(host, "abort")).toBe(0);
+    });
+
+    it("refuses when the gateway was redeployed since the ask, or its commit is unreadable", async () => {
+      for (const deployed of ["c".repeat(40), null]) {
+        const host = new CanaryM5();
+        host.answer = null;
+        host.dryRun = { configSha256: CONFIG_SHA };
+        if (deployed === null) host.files.delete("/home/magnus/home-server-eval/.deployed-commit");
+        else host.files.set("/home/magnus/home-server-eval/.deployed-commit", { text: `${deployed}\n`, mode: 0o644 });
+        expect(await engine(host, { agentApproval: { ref: "cmsg_gw", expect: approved, notAfter: NOT_AFTER, residents: "-" } }).dispatch("run")).toBe(1);
+        expect(errorCode(host)).toBe("APPROVAL_MISMATCH");
+        expect(host.activeUnits()).toEqual([]);
+      }
     });
 
     it("refuses a missing or an extra fact", async () => {
@@ -656,7 +669,7 @@ describe("op canary runs from a read-only copy of the verified commit (INFER-656
     const host = new CanaryM5();
     host.answer = null;
     host.dryRun = { configSha256: CONFIG_SHA };
-    expect(await engine(host, { agentApproval: { ref: "cmsg_abort", expect: { runner: SHA.slice(0, 12), model: "lfm3-1.7b", config: CONFIG_SHA.slice(0, 12), toolChoiceNone: "gateway" }, notAfter: NOT_AFTER, residents: "qwen3-30b-instruct" }, noWait: true }).dispatch("run")).toBe(0);
+    expect(await engine(host, { agentApproval: { ref: "cmsg_abort", expect: { runner: SHA.slice(0, 12), model: "lfm3-1.7b", config: CONFIG_SHA.slice(0, 12), toolChoiceNone: "gateway", gateway: LIVE.slice(0, 12) }, notAfter: NOT_AFTER, residents: "qwen3-30b-instruct" }, noWait: true }).dispatch("run")).toBe(0);
     expect(host.list(`${HOME}/m5-op/stage`).length).toBe(1);
     expect(await act(host, "abort")).toBe(0);
     expect(host.list(`${HOME}/m5-op/stage`)).toEqual([]);
@@ -666,7 +679,7 @@ describe("op canary runs from a read-only copy of the verified commit (INFER-656
     const host = new CanaryM5();
     host.answer = null;
     host.dryRun = { configSha256: CONFIG_SHA };
-    expect(await engine(host, { agentApproval: { ref: "cmsg_stuck", expect: { runner: SHA.slice(0, 12), model: "lfm3-1.7b", config: CONFIG_SHA.slice(0, 12), toolChoiceNone: "gateway" }, notAfter: NOT_AFTER, residents: "-" }, noWait: true }).dispatch("run")).toBe(0);
+    expect(await engine(host, { agentApproval: { ref: "cmsg_stuck", expect: { runner: SHA.slice(0, 12), model: "lfm3-1.7b", config: CONFIG_SHA.slice(0, 12), toolChoiceNone: "gateway", gateway: LIVE.slice(0, 12) }, notAfter: NOT_AFTER, residents: "-" }, noWait: true }).dispatch("run")).toBe(0);
     const remove = host.remove.bind(host);
     host.remove = (path: string) => {
       if (path.includes("/m5-op/stage/")) throw new Error("EACCES");
@@ -688,19 +701,24 @@ describe("op canary runs from a read-only copy of the verified commit (INFER-656
   it("the next run removes a copy left by a closed run", async () => {
     const host = new CanaryM5();
     const leftover = `${HOME}/m5-op/stage/canary-20261210t010000z`;
+    const unknown = `${HOME}/m5-op/stage/canary-20261209t010000z`;
+    saveState(host, { version: 1, procedure: "canary", runId: "canary-20261210t010000z", createdAt: "2026-12-10T01:00:00.000Z", sha: SHA, phase: "finished",
+      keyGeneration: 1, keyAlias: null, keyExpiresAt: null, startIntentAt: "2026-12-10T01:01:00.000Z", startedAt: "2026-12-10T01:01:01.000Z", data: {}, intents: [] });
+    host.files.set(unknown, { text: "", mode: 0o500 }); // no readable run state: left alone
     host.files.set(leftover, { text: "", mode: 0o500 });
     host.files.set(`${leftover}/package.json`, { text: "{}", mode: 0o444 });
     host.files.set(`${leftover}.tar`, { text: "tar", mode: 0o600 });
     finishOnWait(host);
     expect(await act(host, "run")).toBe(0);
     expect([...host.files.keys()].some((p) => p.startsWith(leftover))).toBe(false);
+    expect(host.files.has(unknown)).toBe(true);
   });
 
   it("records the dry-run launch before starting it", async () => {
     const host = new CanaryM5();
     finishOnWait(host);
     expect(await act(host, "run")).toBe(0);
-    const path = [...host.files.keys()].find((p) => p.endsWith("/launch-dryrun.json"))!;
+    const path = [...host.files.keys()].find((p) => /\/launch-dryrun-[0-9a-f]{12}\.json$/.test(p))!;
     const rec = JSON.parse(host.files.get(path)!.text) as { unit: string; release: string; argv: string[] };
     expect(rec.unit).toBe("canary-20261211t020000z-dryrun");
     expect(rec.release).toBe(SHA);

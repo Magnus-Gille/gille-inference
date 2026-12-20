@@ -31,12 +31,15 @@ import { listenerPids, PROTECTED_UNITS } from "./gate-b.js";
 
 export interface CanaryPaths {
   gatewayEnv: string;
+  /** The gateway's live tree; its `.deployed-commit` is an approval fact (INFER-655). */
+  liveTree: string;
   proc: string;
   config: string;
 }
 
 export const DEFAULT_CANARY_PATHS: CanaryPaths = {
   gatewayEnv: "/etc/gille-inference/gateway/gateway.env",
+  liveTree: "/home/magnus/home-server-eval",
   proc: "/proc",
   config: "deploy/canary/current.json",
 };
@@ -146,10 +149,11 @@ async function removeStageSafely(ctx: ProcedureContext): Promise<string[]> {
 /** Copies (and tarballs) left by canary runs that are no longer open: removed on the next run. */
 async function sweepClosedStages(ctx: ProcedureContext): Promise<void> {
   const root = join(opRoot(ctx.host), "stage");
-  const open = new Set(listRuns(ctx.host, "canary").filter((r) => r.phase === "created" || r.phase === "started").map((r) => r.runId));
+  // Allow-list: only runs whose readable state says finished or aborted; unknown stages stay.
+  const closed = new Set(listRuns(ctx.host, "canary").filter((r) => r.phase === "finished" || r.phase === "aborted").map((r) => r.runId));
   for (const name of ctx.host.list(root)) {
     const runId = name.replace(/\.tar$/, "");
-    if (runId === ctx.state.runId || open.has(runId) || !/^canary-[a-z0-9-]+$/.test(runId)) continue;
+    if (runId === ctx.state.runId || !closed.has(runId)) continue;
     try {
       await removeStage({ ...ctx, state: { ...ctx.state, runId } });
     } catch { /* tried again by the next run; never blocks this one */ }
@@ -350,7 +354,11 @@ export function createCanaryProcedure(paths: CanaryPaths = DEFAULT_CANARY_PATHS)
     // INFER-655: the owner's chat yes covers this model, this exact config and this grading mode.
     approvalFacts(ctx) {
       const s = (k: string): string => (typeof ctx.state.data[k] === "string" ? ctx.state.data[k] as string : "");
-      return { model: s("model"), config: s("configSha12"), toolChoiceNone: s("toolChoiceNone") };
+      // The live gateway commit, read fresh here (right before start): a redeploy since the ask
+      // changes it and the start is refused; a missing file gives "" and is refused too.
+      const deployed = (ctx.host.readText(join(paths.liveTree, ".deployed-commit")) ?? "").trim();
+      const gateway = /^[0-9a-f]{40}$/.test(deployed) ? deployed.slice(0, 12) : "";
+      return { model: s("model"), config: s("configSha12"), toolChoiceNone: s("toolChoiceNone"), gateway };
     },
 
     // Before beforeStart (preflight, staging, key) this is the earliest possible end if started now.

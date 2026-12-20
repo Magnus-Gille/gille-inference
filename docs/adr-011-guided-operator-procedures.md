@@ -62,7 +62,8 @@ The framework's contract:
    owner's Mac Remote Control session over `ssh m5` as the owner, with
    `run --approved-by-chat <ref> --expect runner=<sha12> --expect <fact>=<value> … [--no-wait]`.
    The owner approves one run in chat after seeing the facts (for `canary`: model, config hash,
-   tool_choice none grading mode, runner commit); `<ref>` names that message. The engine compares
+   tool_choice none grading mode, runner commit, live gateway commit re-read at start); `<ref>`
+   names that message. The engine compares
    the facts found after the dry run with `--expect` exactly (same keys, same values) and refuses
    with `APPROVAL_MISMATCH`, starting nothing, on any difference. It journals `agent-approved` with
    a sha256 fingerprint of the reference and the facts. One reference starts at most one run: the
@@ -72,7 +73,8 @@ The framework's contract:
    `CANARY_APPROVED_CONFIG_SHA12`) and its preflight stops if the checkout or config it runs
    differs; it also refuses a dirty worktree, and `op` re-verifies the checkout (clean, same
    commit) right before the start intent (`CHECKOUT_CHANGED`) and journals the unit name and
-   full launch spec (`launch.json` in the run directory, sha256 in the journal) before starting
+   full launch spec of the dry run and of the start (`launch[-dryrun]-<sha12>.json` in the run
+   directory, sha256 in the journal) before starting
    it. The approval also carries an absolute end, `--not-after <UTC>`: a run whose occupation
    (`occupiedUntil`, for the canary the exclusive window end) would end after it is refused
    (`APPROVAL_EXPIRED`) as an estimate before sudo and again before the key, and exactly at start.

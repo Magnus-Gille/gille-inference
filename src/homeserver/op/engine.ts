@@ -302,9 +302,11 @@ export class Engine {
     const argv = dryRunArgv(spec);
     // Like the live start: the exact dry-run launch (paths only, never a key) before it happens.
     const launchText = `${JSON.stringify({ unit: `${spec.name}-dryrun`, release: ctx.state.sha, argv }, null, 2)}\n`;
-    this.host.writePrivate(join(runDir(this.host, ctx.state.runId), "launch-dryrun.json"), launchText);
+    const dryHash = createHash("sha256").update(launchText).digest("hex");
+    // Content-addressed: a retried dry run (e.g. with a re-minted key alias) never overwrites a record.
+    this.host.writePrivate(join(runDir(this.host, ctx.state.runId), `launch-dryrun-${dryHash.slice(0, 12)}.json`), launchText);
     recordIntent(this.host, ctx.state, "dry-run");
-    this.journal.event("dry-run-intent", { unit: `${spec.name}-dryrun`, sha: ctx.state.sha, launcher: createHash("sha256").update(launchText).digest("hex") });
+    this.journal.event("dry-run-intent", { unit: `${spec.name}-dryrun`, sha: ctx.state.sha, launcher: dryHash });
     const res = await this.host.run(argv[0]!, argv.slice(1), { root: true, timeoutMs: 5 * 60_000 });
     const report = this.proc.readDryRun(ctx, res);
     this.journal.event("dry-run", { status: report.problems.length === 0 && report.keyCode === undefined ? "ok" : "problem", code: report.keyCode ?? null });
@@ -377,7 +379,8 @@ export class Engine {
     // The exact launch, before it happens: the full argv (paths only, never a key) in the run's
     // private directory, its sha256 in the journal.
     const launchText = `${JSON.stringify({ unit: spec.name, release: state.sha, argv }, null, 2)}\n`;
-    this.host.writePrivate(join(runDir(this.host, state.runId), "launch.json"), launchText);
+    const launchHash = createHash("sha256").update(launchText).digest("hex");
+    this.host.writePrivate(join(runDir(this.host, state.runId), `launch-${launchHash.slice(0, 12)}.json`), launchText);
     // One yes, one started run: the approval is bound in the same state write as the start intent,
     // and a manual (typed) start clears any binding left by an earlier, unstarted agent attempt.
     if (approval !== undefined) {
@@ -389,7 +392,7 @@ export class Engine {
     }
     state.startIntentAt = new Date(this.host.now()).toISOString();
     recordIntent(this.host, state, "start");
-    this.journal.event("start-intent", { unit: spec.name, launcher: createHash("sha256").update(launchText).digest("hex") });
+    this.journal.event("start-intent", { unit: spec.name, launcher: launchHash });
     const res = await this.host.run(argv[0]!, argv.slice(1), { root: true, timeoutMs: 60_000 });
     if (res.code !== 0) throw new OpError("UNIT_START_FAILED");
     let unit = await showUnit(this.host, `${spec.name}.service`);
