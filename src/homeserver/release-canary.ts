@@ -446,7 +446,7 @@ export function renderCanarySummary(input: {
   if (failed.length > 0) lines.push(`Failed checks: ${failed.join(", ")}`, "");
   lines.push(`Window released and verified closed: ${input.windowClosed && input.closeError === null ? "yes" : `NO${input.closeError === null ? "" : ` (${input.closeError})`}`}`);
   lines.push(`llama-swap residency: ${input.residency.length === 0 ? "unchanged (nothing new loaded)" : input.residency.join("; ")}`);
-  lines.push(`Tool-call gate, tool_choice none: ${input.gatewayToolChoiceNone ? "as the serving gateway forwards it (strip verified on /healthz, INFER-608); valid only behind a gateway that strips" : "raw request (blocking)"}`);
+  lines.push(`Tool-call gate, tool_choice none: ${input.gatewayToolChoiceNone ? "as the serving gateway forwards it (strip verified on /healthz, INFER-608); valid only behind a gateway that strips, and not for tool_reference histories" : "raw request (blocking)"}`);
   lines.push("");
   return `${lines.join("\n")}\n`;
 }

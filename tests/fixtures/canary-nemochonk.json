@@ -29,16 +29,45 @@
         "text,long,speed",
         "--long-k",
         "32,64,120",
-        "--long-max-tokens",
-        "2048",
         "--thinking-control",
         "none",
         "--max-tokens",
-        "1024",
+        "6144",
         "--suite-deadline",
         "2700"
       ],
       "toolcallTrials": 3
+    },
+    {
+      "label": "nomtp",
+      "required": false,
+      "minChildSecondsLeft": 900,
+      "serverArgs": [
+        "-c",
+        "32768",
+        "-ngl",
+        "999",
+        "-ub",
+        "512",
+        "-np",
+        "1",
+        "--jinja",
+        "-fa",
+        "on"
+      ],
+      "suiteArgs": [
+        "--only",
+        "speed",
+        "--speed-prompts",
+        "100,4000",
+        "--thinking-control",
+        "none",
+        "--max-tokens",
+        "2048",
+        "--suite-deadline",
+        "450"
+      ],
+      "toolcallTrials": 0
     },
     {
       "label": "mtp2",
@@ -69,40 +98,9 @@
         "--thinking-control",
         "none",
         "--max-tokens",
-        "512",
+        "2048",
         "--suite-deadline",
-        "600"
-      ],
-      "toolcallTrials": 0
-    },
-    {
-      "label": "nomtp",
-      "required": false,
-      "minChildSecondsLeft": 900,
-      "serverArgs": [
-        "-c",
-        "32768",
-        "-ngl",
-        "999",
-        "-ub",
-        "512",
-        "-np",
-        "1",
-        "--jinja",
-        "-fa",
-        "on"
-      ],
-      "suiteArgs": [
-        "--only",
-        "speed",
-        "--speed-prompts",
-        "100,4000",
-        "--thinking-control",
-        "none",
-        "--max-tokens",
-        "512",
-        "--suite-deadline",
-        "600"
+        "450"
       ],
       "toolcallTrials": 0
     }

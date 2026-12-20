@@ -462,6 +462,15 @@ describe("end to end against a scripted stub", () => {
     expect(raw.summary.verdict).not.toBe("QUALIFIED");
   }, 30_000);
 
+  it("INFER-608: a raw none leak that also hits max_tokens fails only its row in gateway mode", async () => {
+    const gw = await runGate("oracle:none_leak_len", ["--gateway-tool-choice-none"]);
+    expect(gw.summary.verdict).toBe("QUALIFIED");
+    expect(gw.rows.find((r) => r.case === "tool_choice_none")).toMatchObject({ passed: false });
+    expect(spawnSync("python3", [GATE, "summarize", gw.out], { encoding: "utf8" }).status).toBe(0);
+    server?.kill();
+    expect((await runGate("oracle:none_leak_len")).summary.verdict).toBe("NOT_QUALIFIED");
+  }, 30_000);
+
   it("INFER-608: --gateway-tool-choice-none makes the raw leak information; a call without tools still fails", async () => {
     const leak = await runGate("oracle:none_leak", ["--gateway-tool-choice-none"]);
     expect(leak.summary.verdict).toBe("QUALIFIED");

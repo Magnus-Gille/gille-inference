@@ -1,0 +1,110 @@
+{
+  "ticket": "INFER-637",
+  "model": "nemochonk-nano-95b-a7b",
+  "gguf": "/home/magnus/models/staging/infer-625-nemochonk-nano-mxfp4/gguf/nemochonk-nano-95b-a7b-mxfp4-mtp.gguf",
+  "ggufSha256": "53b0abb97ec5ca6525bcfe12ff88abf8aa6dee3ea8633bfe5a3e615c3260a514",
+  "runtimeBin": "/home/magnus/llama.cpp/releases/87a9305f08205364d0b1c3fcee77ef72f6477501/bin/llama-server",
+  "port": 5922,
+  "windowSeconds": 5400,
+  "minStartUsableGiB": 72,
+  "arms": [
+    {
+      "label": "bf16-mxfp4",
+      "required": true,
+      "serverArgs": [
+        "-c",
+        "131072",
+        "-ngl",
+        "999",
+        "-ub",
+        "512",
+        "-np",
+        "1",
+        "--jinja",
+        "-fa",
+        "on"
+      ],
+      "suiteArgs": [
+        "--only",
+        "text,long,speed",
+        "--long-k",
+        "32,64,120",
+        "--long-max-tokens",
+        "2048",
+        "--thinking-control",
+        "none",
+        "--max-tokens",
+        "1024",
+        "--suite-deadline",
+        "2700"
+      ],
+      "toolcallTrials": 3
+    },
+    {
+      "label": "mtp2",
+      "required": false,
+      "minChildSecondsLeft": 900,
+      "serverArgs": [
+        "-c",
+        "32768",
+        "-ngl",
+        "999",
+        "-ub",
+        "512",
+        "-np",
+        "1",
+        "--jinja",
+        "-fa",
+        "on",
+        "--spec-type",
+        "draft-mtp",
+        "--spec-draft-n-max",
+        "2"
+      ],
+      "suiteArgs": [
+        "--only",
+        "speed",
+        "--speed-prompts",
+        "100,4000",
+        "--thinking-control",
+        "none",
+        "--max-tokens",
+        "512",
+        "--suite-deadline",
+        "600"
+      ],
+      "toolcallTrials": 0
+    },
+    {
+      "label": "nomtp",
+      "required": false,
+      "minChildSecondsLeft": 900,
+      "serverArgs": [
+        "-c",
+        "32768",
+        "-ngl",
+        "999",
+        "-ub",
+        "512",
+        "-np",
+        "1",
+        "--jinja",
+        "-fa",
+        "on"
+      ],
+      "suiteArgs": [
+        "--only",
+        "speed",
+        "--speed-prompts",
+        "100,4000",
+        "--thinking-control",
+        "none",
+        "--max-tokens",
+        "512",
+        "--suite-deadline",
+        "600"
+      ],
+      "toolcallTrials": 0
+    }
+  ]
+}

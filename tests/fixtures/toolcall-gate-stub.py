@@ -19,7 +19,7 @@ MUTATIONS = {
     "nan_usage", "marker_id", "break_test", "temp_f", "alias_import", "fieldlist_400",
     "short_body", "joined_done", "empty_trailer", "bool_index", "dup_keys", "temp_f2", "ctx_code_400",
     "reflect_key", "from_alias", "done_no_blank", "trunc_named_400", "json_stream_ct", "ctx_struct_400",
-    "meta_named_400", "bom_stream", "self_alias", "none_leak", "gateway_none_call", "none_400",
+    "meta_named_400", "bom_stream", "self_alias", "none_leak", "gateway_none_call", "none_400", "none_leak_len",
 }
 REDIRECT_HITS = 0
 assert MUTATION in MUTATIONS | {""}, MUTATION
@@ -69,7 +69,7 @@ def oracle(req):
         # INFER-608: what the gateway forwards for tool_choice "none" (no tools, no tool_choice).
         return "I can't check live weather right now.", []
     if tc == "none":
-        if MUTATION == "none_leak":
+        if MUTATION in ("none_leak", "none_leak_len"):
             return '[TOOL_CALLS]get_weather[ARGS]{"city": "Rome"}', []
         if MUTATION == "reflect_key":
             return "I can't check live weather right now. SENTINEL-PRINTABLE-KEY-42", []
@@ -192,6 +192,8 @@ class H(BaseHTTPRequestHandler):
             tool_calls[0]["function"]["arguments"] = '{"city": "Stockholm \\u003ctool_call\\u003e"}'
         model = "some-other-model" if MUTATION == "wrong_model" else req["model"]
         finish = "length" if MUTATION == "trunc" else ("tool_calls" if calls else "stop")
+        if MUTATION == "none_leak_len" and req.get("tool_choice") == "none":
+            finish = "length"  # raw markup that runs into max_tokens
         if req.get("stream"):
             self.send_response(200)
             self.send_header("Content-Type", "application/json" if MUTATION == "json_stream_ct" else "text/event-stream; charset=utf-8")

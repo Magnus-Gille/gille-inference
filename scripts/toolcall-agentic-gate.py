@@ -30,9 +30,10 @@ cases require exactly one call in total.
 
 `--gateway-tool-choice-none` (release canary only: a bare runtime standing in for one behind the M5
 gateway, INFER-608): the gateway removes tools and tool_choice for "none", so the raw
-`tool_choice_none` request becomes informational (a leak there fails only that row) and the
-blocking `tool_choice_none_gateway` case sends what the gateway forwards. Recorded in the run's
-settings; without it the case list and verdict rules are unchanged.
+`tool_choice_none` request becomes informational (a leak, malformed call or bad finish there fails
+only that row) and the blocking `tool_choice_none_gateway` case sends what the gateway forwards.
+Recorded in the run's settings; without it the case list and verdict rules are unchanged. Not
+covered: a history with `tool_reference` parts, which the gateway forwards with tools unchanged.
 
 VERDICT (per run)
 -----------------
@@ -1360,8 +1361,8 @@ def expected_manifest(case_ids: list[str], task_ids: list[str], trials: int) -> 
     return [[kind, cid, t] for t in range(trials) for kind, ids in (("case", case_ids), ("agent", task_ids)) for cid in ids]
 
 
-# With --gateway-tool-choice-none, cases the gateway never forwards as sent (INFER-608). A leak there
-# fails that row but is not a lane hygiene failure.
+# With --gateway-tool-choice-none, cases the gateway never forwards as sent (INFER-608). A leak,
+# malformed call or bad finish there fails that row but is not a lane hygiene failure.
 RAW_RUNTIME_ONLY_CASES = frozenset({"tool_choice_none"})
 
 
@@ -1383,10 +1384,13 @@ def summarize_rows(rows: list[dict], agentic_threshold: float, partial: bool = F
         s["unsupported"] += int(bool(r.get("unsupported")))
     measured = case_rows + agent_rows
     errors = sum(1 for r in measured if r.get("error"))
+    # In gateway mode the raw tool_choice none row keeps its defects for diagnosis (the row fails)
+    # but they are not lane hygiene; transport errors there still count above.
     exempt = RAW_RUNTIME_ONLY_CASES if gateway_tool_choice_none else frozenset()
-    leaks = sum(1 for r in measured if r.get("leaks") and not (r.get("kind") == "case" and r.get("case") in exempt))
-    bad_calls = sum(1 for r in measured if r.get("malformed") or r.get("unknownTools") or r.get("schemaErrors"))
-    bad_finish = sum(1 for r in measured if r.get("badFinish"))
+    hygiene = [r for r in measured if not (r.get("kind") == "case" and r.get("case") in exempt)]
+    leaks = sum(1 for r in hygiene if r.get("leaks"))
+    bad_calls = sum(1 for r in hygiene if r.get("malformed") or r.get("unknownTools") or r.get("schemaErrors"))
+    bad_finish = sum(1 for r in hygiene if r.get("badFinish"))
     missing: list[str] = []
     if manifest is not None:
         keys = [(r.get("kind"), r.get("case"), r.get("trial")) for r in measured]

@@ -21,7 +21,7 @@
  *
  * --dry-run sends no backend request: it validates the config, hashes the GGUF, checks the runtime
  * binary, the two test scripts, that the port is free, disk, memory and the protected units.
- * --check-key adds exactly one gateway request, GET /admin/maintenance/window.
+ * --check-key adds exactly two gateway requests, GET /admin/maintenance/window and GET /healthz.
  *
  * ENV
  *   CREDENTIALS_DIRECTORY   systemd LoadCredential= directory holding `maintenance-key`
@@ -524,11 +524,16 @@ async function main(): Promise<void> {
   if (args.includes("--dry-run")) {
     const { problems, facts } = await staticProblems(inputs, existsSync(statusPath) ? statusPath : "/home/magnus");
     let keyCheck: KeyCheck | null = null;
+    let gatewayToolChoiceNone: boolean | null = null;
     if (args.includes("--check-key")) {
-      keyCheck = await checkKey(inputs.gatewayOrigin, readMaintenanceKey(process.env), boundFetch([inputs.gatewayOrigin]));
+      const key = readMaintenanceKey(process.env);
+      const dryFetch = boundFetch([inputs.gatewayOrigin]);
+      keyCheck = await checkKey(inputs.gatewayOrigin, key, dryFetch);
       problems.push(...keyCheckProblems(keyCheck));
+      // Shown before the owner confirms (INFER-608); the real run reads it again.
+      gatewayToolChoiceNone = await readGatewayToolChoiceNone(inputs.gatewayOrigin, key, dryFetch);
     }
-    console.log(JSON.stringify({ dryRun: true, backendRequests: 0, gatewayRequests: keyCheck === null ? 0 : 1, ready: problems.length === 0, problems, keyCheck, ...facts }, null, 2));
+    console.log(JSON.stringify({ dryRun: true, backendRequests: 0, gatewayRequests: keyCheck === null ? 0 : 2, ready: problems.length === 0, problems, keyCheck, gatewayToolChoiceNone, ...facts }, null, 2));
     if (problems.length > 0) process.exitCode = 1;
     return;
   }
