@@ -1154,6 +1154,7 @@ def check_api_key(key: str) -> None:
 
 
 _RECORD_KEYS = frozenset("""
+gatewayToolChoiceNone
 agenticSuccessRate agenticThreshold agenticTrials allowedModels args badFinish baseUrl blocking
 blockingCasePassRate calls case completionTokens contentHead error finishReason gate gradeOk
 informationalCasePassRate kind label leaks longContextTokens malformed manifest maxSteps maxTokens
@@ -1197,7 +1198,9 @@ def redact(text: str, secret: str) -> str:
 # capability measurement (the feature is missing), not a broken run. The status alone is not
 # enough: the error body must name the feature, and must not be a context/size rejection.
 UNSUPPORTED_STATUSES = {400, 422, 501}
-_FEATURE = {"tool_choice_named": r"tool_choice", "parallel_calls": r"parallel_tool_calls"}
+# tool_choice_none is informational only with --gateway-tool-choice-none; blocking cases never
+# reach this check.
+_FEATURE = {"tool_choice_named": r"tool_choice", "parallel_calls": r"parallel_tool_calls", "tool_choice_none": r"tool_choice"}
 _REJECT = r"(?:is\s+|are\s+)?(?:not\s+(?:yet\s+)?supported|unsupported|not\s+implemented)"
 _AMBIGUOUS = re.compile(
     r"context|too\s+long|max(?:imum)?_?\s*tokens|auth|unauthori|forbidden|rate.?limit|quota|busy|overload|"

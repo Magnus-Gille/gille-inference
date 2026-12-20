@@ -19,7 +19,7 @@ MUTATIONS = {
     "nan_usage", "marker_id", "break_test", "temp_f", "alias_import", "fieldlist_400",
     "short_body", "joined_done", "empty_trailer", "bool_index", "dup_keys", "temp_f2", "ctx_code_400",
     "reflect_key", "from_alias", "done_no_blank", "trunc_named_400", "json_stream_ct", "ctx_struct_400",
-    "meta_named_400", "bom_stream", "self_alias", "none_leak", "gateway_none_call",
+    "meta_named_400", "bom_stream", "self_alias", "none_leak", "gateway_none_call", "none_400",
 }
 REDIRECT_HITS = 0
 assert MUTATION in MUTATIONS | {""}, MUTATION
@@ -128,6 +128,13 @@ class H(BaseHTTPRequestHandler):
             self.send_response(302)
             self.send_header("Location", f"http://127.0.0.1:{self.server.server_address[1]}/landing")
             self.end_headers()
+            return
+        if MUTATION == "none_400" and req.get("tool_choice") == "none":
+            out = json.dumps({"error": {"code": 400, "message": "tool_choice value none is not supported"}}).encode()
+            self.send_response(400)
+            self.send_header("Content-Length", str(len(out)))
+            self.end_headers()
+            self.wfile.write(out)
             return
         if MUTATION in ("named_400", "ctx_400", "fieldlist_400", "ctx_code_400", "trunc_named_400", "ctx_struct_400",
                         "meta_named_400") and isinstance(req.get("tool_choice"), dict):

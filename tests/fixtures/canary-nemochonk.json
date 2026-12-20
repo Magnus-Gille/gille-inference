@@ -71,7 +71,7 @@
         "--max-tokens",
         "512",
         "--suite-deadline",
-        "900"
+        "600"
       ],
       "toolcallTrials": 0
     },
@@ -102,7 +102,7 @@
         "--max-tokens",
         "512",
         "--suite-deadline",
-        "900"
+        "600"
       ],
       "toolcallTrials": 0
     }

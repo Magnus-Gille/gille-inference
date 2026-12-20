@@ -105,6 +105,9 @@ describe("canary config", () => {
     expect(mtp.serverArgs).toEqual([...control.serverArgs, "--spec-type", "draft-mtp", "--spec-draft-n-max", "2"]);
     expect(mtp.suiteArgs).toEqual(control.suiteArgs);
     expect(mtp.minChildSecondsLeft).toBe(control.minChildSecondsLeft);
+    // Startup must fit between the start floor and the suite deadline.
+    expect(mtp.suiteArgs[mtp.suiteArgs.indexOf("--suite-deadline") + 1]).toBe("600");
+    expect(mtp.minChildSecondsLeft).toBe(900);
     // The template always thinks: the needle answers need room (canary 1 capped them at 50 tokens).
     const bf16 = c.arms[0]!.suiteArgs;
     expect(bf16[bf16.indexOf("--long-max-tokens") + 1]).toBe("2048");

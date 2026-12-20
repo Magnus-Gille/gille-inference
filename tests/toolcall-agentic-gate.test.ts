@@ -452,6 +452,16 @@ describe("end to end against a scripted stub", () => {
     expect(leak.rows[0].settings).not.toHaveProperty("gatewayToolChoiceNone");
   }, 30_000);
 
+  it("INFER-608: an explicit unsupported answer to raw tool_choice none is information only in gateway mode", async () => {
+    const gw = await runGate("oracle:none_400", ["--gateway-tool-choice-none"]);
+    expect(gw.summary.verdict).toBe("QUALIFIED");
+    expect(gw.rows.find((r) => r.case === "tool_choice_none")).toMatchObject({ blocking: false, passed: false, unsupported: true });
+    expect(spawnSync("python3", [GATE, "summarize", gw.out], { encoding: "utf8" }).status).toBe(0);
+    server?.kill();
+    const raw = await runGate("oracle:none_400");
+    expect(raw.summary.verdict).not.toBe("QUALIFIED");
+  }, 30_000);
+
   it("INFER-608: --gateway-tool-choice-none makes the raw leak information; a call without tools still fails", async () => {
     const leak = await runGate("oracle:none_leak", ["--gateway-tool-choice-none"]);
     expect(leak.summary.verdict).toBe("QUALIFIED");
