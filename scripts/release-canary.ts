@@ -66,6 +66,7 @@ import {
   serverArgv,
   suiteArgv,
   toolcallRunArgv,
+  gatewayStripsToolChoiceNone,
   toolcallSummarizeArgv,
   toolcallVerdict,
   usesDraftModel,
@@ -233,6 +234,8 @@ export interface Inputs {
   gpuPci: string | null;
   runnerRelease: string | null;
   repo: string;
+  /** Set once per run from the serving gateway's /healthz (INFER-608). */
+  gatewayToolChoiceNone: boolean;
 }
 
 function readInputs(args: string[]): Inputs {
@@ -248,6 +251,7 @@ function readInputs(args: string[]): Inputs {
     gpuPci: envFileValue(envText, "HOMESERVER_GPU_SERVING_PCI_ADDRESS") ?? null,
     runnerRelease: null,
     repo,
+    gatewayToolChoiceNone: false,
   };
 }
 
@@ -490,7 +494,7 @@ export async function runArm(
     log(`arm ${arm.label}: suite exit ${result.suiteExit}${suite === null ? "" : `, ${suite.passed}/${suite.total} passed`}`);
     if (arm.toolcallTrials > 0 && !signal.aborted) {
       const file = join(dir, "toolcall.jsonl");
-      await runToEnd(toolcallRunArgv(PYTHON, repo, config, arm, file), join(dir, "toolcall.log"), signal);
+      await runToEnd(toolcallRunArgv(PYTHON, repo, config, arm, file, inputs.gatewayToolChoiceNone), join(dir, "toolcall.log"), signal);
       const summary = signal.aborted ? null : await capture(toolcallSummarizeArgv(PYTHON, repo, file), signal);
       result.toolcallVerdict = summary === null ? "INCOMPLETE" : toolcallVerdict(summary.stdout, summary.code);
       log(`arm ${arm.label}: tool-call gate ${result.toolcallVerdict}`);
@@ -561,9 +565,10 @@ async function main(): Promise<void> {
       pre.problems.unshift(errorText(err));
     }
   }
-  const summary = { ...pre.facts, windowEnd: windowEndRaw };
-  writeFileSync(join(outDir, "plan.json"), `${JSON.stringify(summary, null, 2)}\n`, { mode: 0o600 });
   const fetchImpl = boundFetch([inputs.gatewayOrigin, LLAMASWAP_ORIGIN, canaryOrigin(config)]);
+  inputs.gatewayToolChoiceNone = await readGatewayToolChoiceNone(inputs.gatewayOrigin, apiKey, fetchImpl);
+  const summary = { ...pre.facts, windowEnd: windowEndRaw, gatewayToolChoiceNone: inputs.gatewayToolChoiceNone };
+  writeFileSync(join(outDir, "plan.json"), `${JSON.stringify(summary, null, 2)}\n`, { mode: 0o600 });
   if (pre.problems.length > 0) {
     const inactive = await windowInactive(inputs.gatewayOrigin, apiKey, fetchImpl);
     // Nothing started and the gateway confirms no window: the key is no longer needed.
@@ -752,13 +757,23 @@ async function main(): Promise<void> {
     ...summary, ttlSeconds, verdict, stopReason, anomaly, startError, closeError, windowOpened, windowClosed,
     serversStopped, residency, residencyRead, keySelfRevoked, arms,
   }, null, 2)}\n`, { mode: 0o600 });
-  writeFileSync(join(outDir, "summary.md"), renderCanarySummary({ config, verdict, arms, stopReason, windowClosed, closeError, residency }), { mode: 0o600 });
+  writeFileSync(join(outDir, "summary.md"), renderCanarySummary({ config, verdict, arms, stopReason, windowClosed, closeError, residency, gatewayToolChoiceNone: inputs.gatewayToolChoiceNone }), { mode: 0o600 });
   log(`${verdict}. Window ${windowClosed ? "not active" : "STILL ACTIVE"}. Receipt in ${outDir}`);
   for (const s of ["SIGINT", "SIGTERM", "SIGHUP"] as const) process.removeListener(s, onSignal);
   if (!endStateVerified) process.exitCode = 1;
 }
 
 /** True only when the gateway answers that no maintenance window is active. */
+/** False unless the serving gateway's /healthz advertises the INFER-608 strip contract. */
+async function readGatewayToolChoiceNone(gatewayOrigin: string, apiKey: string, fetchImpl: typeof fetch): Promise<boolean> {
+  try {
+    const res = await fetchImpl(`${gatewayOrigin}/healthz`, { headers: { authorization: `Bearer ${apiKey}` }, signal: AbortSignal.timeout(5_000) });
+    return res.ok && gatewayStripsToolChoiceNone(await res.json().catch(() => null));
+  } catch {
+    return false;
+  }
+}
+
 async function windowInactive(gatewayOrigin: string, apiKey: string, fetchImpl: typeof fetch): Promise<boolean> {
   const check = await checkKey(gatewayOrigin, apiKey, fetchImpl);
   return check.httpStatus === 200 && check.windowActive === false;

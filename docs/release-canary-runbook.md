@@ -16,6 +16,14 @@ cd ~/repos/gille-inference && git checkout main && git pull --ff-only && npm ci
 npm run op -- canary run
 ```
 
+**tool_choice "none" (INFER-608).** Before the window the runner reads the serving gateway's
+`/healthz`. Only when it advertises `toolChoiceNone: "strip-tools-v1"` (the gateway removes tools for
+`tool_choice: "none"`) does the tool-call gate run with `--gateway-tool-choice-none`, so the raw
+request is informational and the gateway-forwarded one blocks. Otherwise the raw request blocks.
+`plan.json`, `receipt.json` (`gatewayToolChoiceNone`) and `summary.md` record which mode was used.
+So deploy a gateway with the strip before a canary whose model leaks call markup under raw
+`tool_choice: "none"`, and promote such a model only behind such a gateway.
+
 The tool checks the checkout and the box, asks for the sudo password, mints a short-lived admin
 key `op-canary-<run>-k<n>` (2.5 h) that nobody sees, dry-runs the runner in the unit's exact
 identity, and asks the owner to type `canary`. It then starts the transient system unit and waits

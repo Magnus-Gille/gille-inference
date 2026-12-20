@@ -1,4 +1,4 @@
-import { stripToolsForToolChoiceNone } from "./tool-choice-none.js";
+import { stripToolsForToolChoiceNone, TOOL_CHOICE_NONE_CONTRACT } from "./tool-choice-none.js";
 import { createServer, type Server, type IncomingMessage, type ServerResponse } from "node:http";
 import { attributeGpuMemory, type GpuAttribution } from "./gpu-attribution.js";
 import { timingSafeEqual, createHash, randomUUID } from "node:crypto";
@@ -5533,7 +5533,7 @@ export async function handleRequest(
       const codeLoopTransport = cfg.codeLoop === "on"
         ? await codeLoopTransportProbe().then((ready) => ready ? "available" : "unavailable", () => "unavailable")
         : "disabled";
-      sendJson(res, 200, { ok: true, nodes: [{ id: "m5", ok: true }, orin], codeLoopTransport, gpuLease: gpuLeaseHealth(cfg.gpuLeaseDir) });
+      sendJson(res, 200, { ok: true, nodes: [{ id: "m5", ok: true }, orin], codeLoopTransport, gpuLease: gpuLeaseHealth(cfg.gpuLeaseDir), toolChoiceNone: TOOL_CHOICE_NONE_CONTRACT });
       lctx.status = 200;
       lctx.outcome = "ok";
       lctx.admission = "n/a";

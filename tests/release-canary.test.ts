@@ -24,6 +24,7 @@ import {
   serverArgv,
   suiteArgv,
   toolcallRunArgv,
+  gatewayStripsToolChoiceNone,
   toolcallVerdict,
   type ArmResult,
   type GuardBaseline,
@@ -238,8 +239,14 @@ describe("canary config", () => {
     expect(server).toContain("262144");
     const suite = suiteArgv("/usr/bin/python3", "/repo", c, arm, "/out/suite");
     expect(suite.slice(0, 9)).toEqual(["/usr/bin/python3", "-I", "/repo/scripts/release-canary-suite.py", "--base-url", "http://127.0.0.1:5921", "--model", "lfm3-1.7b", "--out-dir", "/out/suite"]);
-    expect(toolcallRunArgv("/usr/bin/python3", "/repo", c, arm, "/out/t.jsonl")).toContain("http://127.0.0.1:5921/v1");
-    expect(toolcallRunArgv("/usr/bin/python3", "/repo", c, arm, "/out/t.jsonl")).toContain("--gateway-tool-choice-none");
+    expect(toolcallRunArgv("/usr/bin/python3", "/repo", c, arm, "/out/t.jsonl", false)).toContain("http://127.0.0.1:5921/v1");
+    // INFER-608: the gateway-forwarded tool_choice none mode only when the serving gateway strips.
+    expect(toolcallRunArgv("/usr/bin/python3", "/repo", c, arm, "/out/t.jsonl", false)).not.toContain("--gateway-tool-choice-none");
+    expect(toolcallRunArgv("/usr/bin/python3", "/repo", c, arm, "/out/t.jsonl", true)).toContain("--gateway-tool-choice-none");
+    expect(gatewayStripsToolChoiceNone({ ok: true, toolChoiceNone: "strip-tools-v1" })).toBe(true);
+    for (const h of [null, {}, { ok: true }, { toolChoiceNone: "strip-tools-v0" }, { toolChoiceNone: true }, "strip-tools-v1"]) {
+      expect(gatewayStripsToolChoiceNone(h)).toBe(false);
+    }
   });
 });
 
@@ -318,6 +325,9 @@ describe("canary verdict", () => {
 
   it("renders a summary table", () => {
     const md = renderCanarySummary({ config: parseCanaryConfig(TEXT), verdict: "GO", arms: [arm(), arm({ label: "q8kv", required: false, skipped: "only 5 min left" })], stopReason: null, windowClosed: true, closeError: null, residency: [] });
+    expect(md).toContain("tool_choice none: raw request (blocking)");
+    expect(renderCanarySummary({ config: parseCanaryConfig(TEXT), verdict: "GO", arms: [arm()], stopReason: null, windowClosed: true, closeError: null, residency: [], gatewayToolChoiceNone: true }))
+      .toContain("strip verified on /healthz");
     expect(md).toContain("Verdict: **GO**");
     expect(md).toContain("| f16 | yes | 12 | 9/9 | QUALIFIED | 6.0 GiB | 50.0 GiB | yes |");
     expect(md).toContain("| q8kv (optional) | no: only 5 min left |");

@@ -10,6 +10,7 @@
 import { posix } from "node:path";
 
 import type { HostSample, ProtectedUnitState } from "./gate-b-calibration.js";
+import { TOOL_CHOICE_NONE_CONTRACT } from "./tool-choice-none.js";
 
 export interface CanaryArm {
   label: string;
@@ -282,7 +283,15 @@ export function suiteArgv(python: string, repo: string, config: CanaryConfig, ar
   ];
 }
 
-export function toolcallRunArgv(python: string, repo: string, config: CanaryConfig, arm: CanaryArm, outFile: string): string[] {
+/**
+ * INFER-608: the canary may judge tool_choice "none" as the gateway forwards it only when the
+ * serving gateway advertises the strip contract on /healthz; otherwise the raw request blocks.
+ */
+export function gatewayStripsToolChoiceNone(healthz: unknown): boolean {
+  return healthz !== null && typeof healthz === "object" && (healthz as Record<string, unknown>)["toolChoiceNone"] === TOOL_CHOICE_NONE_CONTRACT;
+}
+
+export function toolcallRunArgv(python: string, repo: string, config: CanaryConfig, arm: CanaryArm, outFile: string, gatewayToolChoiceNone: boolean): string[] {
   return [
     python, "-I", `${repo}/scripts/toolcall-agentic-gate.py`, "run",
     "--base-url", `${canaryOrigin(config)}/v1`,
@@ -290,9 +299,7 @@ export function toolcallRunArgv(python: string, repo: string, config: CanaryConf
     "--label", `${config.model}-${arm.label}`,
     "--out", outFile,
     "--trials", String(arm.toolcallTrials),
-    // The canary targets a bare loopback runtime that would serve behind the gateway, which strips
-    // tools for tool_choice "none" (INFER-608).
-    "--gateway-tool-choice-none",
+    ...(gatewayToolChoiceNone ? ["--gateway-tool-choice-none"] : []),
   ];
 }
 
@@ -423,6 +430,7 @@ export function renderCanarySummary(input: {
   windowClosed: boolean;
   closeError: string | null;
   residency: string[];
+  gatewayToolChoiceNone?: boolean;
 }): string {
   const lines = [
     `## Release canary ${input.config.model} (${input.config.ticket})`,
@@ -438,6 +446,7 @@ export function renderCanarySummary(input: {
   if (failed.length > 0) lines.push(`Failed checks: ${failed.join(", ")}`, "");
   lines.push(`Window released and verified closed: ${input.windowClosed && input.closeError === null ? "yes" : `NO${input.closeError === null ? "" : ` (${input.closeError})`}`}`);
   lines.push(`llama-swap residency: ${input.residency.length === 0 ? "unchanged (nothing new loaded)" : input.residency.join("; ")}`);
+  lines.push(`Tool-call gate, tool_choice none: ${input.gatewayToolChoiceNone ? "as the serving gateway forwards it (strip verified on /healthz, INFER-608); valid only behind a gateway that strips" : "raw request (blocking)"}`);
   lines.push("");
   return `${lines.join("\n")}\n`;
 }
