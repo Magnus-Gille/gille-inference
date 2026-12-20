@@ -292,6 +292,18 @@ export function gatewayStripsToolChoiceNone(windowStatus: unknown): boolean {
   return windowStatus !== null && typeof windowStatus === "object" && (windowStatus as Record<string, unknown>)["toolChoiceNone"] === TOOL_CHOICE_NONE_CONTRACT;
 }
 
+/**
+ * Start-time mode check (INFER-608). `statusProblems` are keyCheckProblems of the window status read
+ * just before the window would open. An unreadable or unusable status stops preflight and leaves the
+ * mode unknown (null); only a valid status is compared with the mode the owner confirmed.
+ */
+export function startToolChoiceNoneCheck(statusProblems: string[], status: unknown, confirmed: string | undefined): { problems: string[]; mode: boolean | null } {
+  if (statusProblems.length > 0) return { problems: statusProblems.map((p) => `gateway status at start: ${p}`), mode: null };
+  const mode = gatewayStripsToolChoiceNone(status);
+  const problem = toolChoiceNoneModeProblem(confirmed, mode);
+  return { problems: problem === null ? [] : [problem], mode };
+}
+
 /** The mode the owner confirmed from the dry run must equal the live one at start (INFER-608). */
 export function toolChoiceNoneModeProblem(confirmed: string | undefined, live: boolean): string | null {
   if (confirmed !== "gateway" && confirmed !== "raw") return "the confirmed tool_choice none mode (CANARY_TOOL_CHOICE_NONE) is missing or invalid";

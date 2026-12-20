@@ -26,6 +26,7 @@ import {
   toolcallRunArgv,
   gatewayStripsToolChoiceNone,
   toolChoiceNoneModeProblem,
+  startToolChoiceNoneCheck,
   toolcallVerdict,
   type ArmResult,
   type GuardBaseline,
@@ -265,6 +266,17 @@ describe("canary config", () => {
     expect(toolChoiceNoneModeProblem("gateway", false)).toMatch(/changed since the dry run/);
     expect(toolChoiceNoneModeProblem(undefined, true)).toMatch(/missing or invalid/);
     expect(toolChoiceNoneModeProblem("yes", false)).toMatch(/missing or invalid/);
+    // At start, an unusable status stops preflight with the mode unknown, whatever was confirmed.
+    const ok = { active: false, toolChoiceNone: "strip-tools-v1" };
+    expect(startToolChoiceNoneCheck([], ok, "gateway")).toEqual({ problems: [], mode: true });
+    expect(startToolChoiceNoneCheck([], { active: false }, "raw")).toEqual({ problems: [], mode: false });
+    for (const statusProblem of ["the key check failed: timeout", "the key check returned HTTP 502", "the window status is malformed", "a maintenance window is already active"]) {
+      for (const confirmed of ["raw", "gateway"]) {
+        const r = startToolChoiceNoneCheck([statusProblem], ok, confirmed);
+        expect(r.mode).toBeNull();
+        expect(r.problems).toEqual([`gateway status at start: ${statusProblem}`]);
+      }
+    }
     for (const h of [null, {}, { ok: true }, { toolChoiceNone: "strip-tools-v0" }, { toolChoiceNone: true }, "strip-tools-v1"]) {
       expect(gatewayStripsToolChoiceNone(h)).toBe(false);
     }
