@@ -3,13 +3,14 @@ import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 
 import { Engine, type Action } from "../src/homeserver/op/engine.js";
-import { createCanaryProcedure, KEY_TTL_SECONDS, RUNTIME_MAX_SECONDS, STOP_TIMEOUT_SECONDS, WINDOW_SECONDS } from "../src/homeserver/op/procedures/canary.js";
+import { createCanaryProcedure, KEY_TTL_SECONDS, RUNTIME_MAX_SECONDS, STOP_TIMEOUT_SECONDS, unitRuntimeMaxSeconds, WINDOW_SECONDS } from "../src/homeserver/op/procedures/canary.js";
+import { dryRunArgv, startArgv } from "../src/homeserver/op/systemd.js";
 import { procedures } from "../src/homeserver/op/registry.js";
 import { listRuns } from "../src/homeserver/op/state.js";
 import type { CommandResult } from "../src/homeserver/op/host.js";
 import { CANARY, FakeM5, HOME, NODE, REPO, SHA } from "./op-fake-host.js";
 
-const CONFIG = readFileSync(new URL("../deploy/canary/current.json", import.meta.url), "utf8");
+const CONFIG = readFileSync(new URL("./fixtures/canary-lfm3.json", import.meta.url), "utf8");
 
 /** The fake M5 with the canary runner's dry run and receipt instead of gate B's. */
 class CanaryM5 extends FakeM5 {
@@ -141,8 +142,12 @@ describe("op canary", () => {
     ]);
     expect(argv).toContain(`RuntimeMaxSec=${RUNTIME_MAX_SECONDS}`);
     expect(argv).toContain(`TimeoutStopSec=${STOP_TIMEOUT_SECONDS}`);
-    // Lifetimes: unit runtime < window end < key expiry, with the stop grace in between.
-    expect(RUNTIME_MAX_SECONDS).toBeLessThan(WINDOW_SECONDS);
+    // The host guard (INFER-595) took render/video from the owner; the unit grants them itself.
+    expect(argv).toContain("SupplementaryGroups=render video");
+    // Lifetimes: unit runtime + stop grace end before the gateway fence (window end - 180 s), with
+    // the allowed start delay; the key outlives the window.
+    expect(RUNTIME_MAX_SECONDS + STOP_TIMEOUT_SECONDS + 60).toBeLessThanOrEqual(WINDOW_SECONDS - 180);
+    expect(unitRuntimeMaxSeconds(2400) + STOP_TIMEOUT_SECONDS + 60).toBeLessThanOrEqual(2400 - 180);
     expect(KEY_TTL_SECONDS).toBeGreaterThan(WINDOW_SECONDS + STOP_TIMEOUT_SECONDS);
     const text = host.out.join("\n");
     expect(text).toContain("Resultat: GO");
@@ -183,6 +188,36 @@ describe("op canary", () => {
     expect(await act(host, "run")).toBe(1);
     expect(errorCode(host)).toBe("DRY_RUN_FAILED");
     expect(host.out.join("\n")).toContain("modell eller port skiljer sig från configen");
+  });
+
+  it("refuses a dry run whose pinned draft model hash is not confirmed", async () => {
+    const host = new CanaryM5();
+    const withDraft = JSON.parse(CONFIG) as Record<string, unknown> & { arms: Array<Record<string, unknown>> };
+    withDraft["draftGguf"] = "/home/magnus/models/d.gguf";
+    withDraft["draftGgufSha256"] = "a".repeat(64);
+    withDraft.arms[0]!["serverArgs"] = ["-c", "8192", "--spec-type", "draft-dflash", "--spec-draft-n-max", "15"];
+    host.files.set(`${REPO}/deploy/canary/current.json`, { text: JSON.stringify(withDraft), mode: 0o644 });
+    for (const reported of [null, false]) {
+      host.dryRun = { draftGgufSha256Ok: reported };
+      expect(await act(host, "run")).toBe(1);
+      expect(errorCode(host)).toBe("DRY_RUN_FAILED");
+      expect(host.out.join("\n")).toContain("draft-GGUF-hashen stämmer inte");
+      expect(host.activeUnits()).toEqual([]);
+      expect(await act(host, "abort")).toBe(0);
+    }
+  });
+
+  it("shows the confirmed draft hash in the dry-run summary", async () => {
+    const host = new CanaryM5();
+    const withDraft = JSON.parse(CONFIG) as Record<string, unknown> & { arms: Array<Record<string, unknown>> };
+    withDraft["draftGguf"] = "/home/magnus/models/d.gguf";
+    withDraft["draftGgufSha256"] = "a".repeat(64);
+    withDraft.arms[0]!["serverArgs"] = ["-c", "8192", "--spec-type", "draft-dflash", "--spec-draft-n-max", "15"];
+    host.files.set(`${REPO}/deploy/canary/current.json`, { text: JSON.stringify(withDraft), mode: 0o644 });
+    host.dryRun = { draftGgufSha256Ok: true };
+    finishOnWait(host);
+    expect(await act(host, "run")).toBe(0);
+    expect(host.out.join("\n")).toContain("draft-GGUF-hash OK: ja");
   });
 
   it("keeps the key and reports when the end state is not verified, and abort cleans up", async () => {
@@ -316,7 +351,31 @@ describe("op canary", () => {
     host.files.set(`${REPO}/deploy/canary/current.json`, { text: CONFIG.replace('"windowSeconds": 5400', '"windowSeconds": 3600'), mode: 0o644 });
     expect(await act(host, "plan")).toBe(0);
     const text = host.out.join("\n");
-    expect(text).toContain("RuntimeMaxSec=3480s");
+    expect(text).toContain("RuntimeMaxSec=2990s");
     expect(text).toContain("senast 60 min efter start");
+  });
+
+  it("refuses a run below the config's start floor before sudo or a key", async () => {
+    const host = new CanaryM5();
+    host.files.set(`${REPO}/deploy/canary/current.json`, { text: CONFIG.replace('"windowSeconds": 5400,', '"windowSeconds": 5400,\n  "minStartUsableGiB": 120,'), mode: 0o644 });
+    expect(await act(host, "run")).not.toBe(0);
+    const text = host.out.join("\n");
+    expect(text).toContain("startgolv 120 GiB");
+    expect(host.sudoValidations).toBe(0);
+    expect([...host.units.keys()]).toEqual([]);
+  });
+
+  it("never gives the dry-run unit the GPU groups", () => {
+    const spec = { name: "canary-x", uid: "magnus", workingDirectory: "/r", environment: {}, properties: ["SupplementaryGroups=render video"], credentials: [], command: ["node"] };
+    expect(dryRunArgv(spec)).not.toContain("SupplementaryGroups=render video");
+    expect(startArgv(spec)).toContain("SupplementaryGroups=render video");
+  });
+
+  it("plan discloses the GPU group grant of the start step (ADR-011 plan contract)", async () => {
+    const host = new CanaryM5();
+    expect(await act(host, "plan")).toBe(0);
+    const text = host.out.join("\n");
+    expect(text).toContain("SupplementaryGroups=render video (GPU-åtkomst)");
+    expect(text).toContain("systemd-run --unit=<körning> -p 'SupplementaryGroups=render video'");
   });
 });

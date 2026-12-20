@@ -200,7 +200,7 @@ A few **protocol/admin** endpoints intentionally keep their own structured shape
 | 429 | `rate_limit_exceeded` | RPM/TPM/daily budget exceeded. The message names whether the limit is per-key or shared static-tier and gives a plain-language rate/window plus retry or UTC-day reset delay. TPM/daily messages use the route's metered units: tokens for chat/MCP, worst-case audio-seconds for transcription, and requested image units for image generation. `error.quota.requested` is the corresponding pre-admission estimate/count; machine quota values, header limits, resets, and accounting retain the existing quota behavior. Shared static-tier buckets keep their existing shared accounting. A zero-RPM allowance requires the gateway operator to restore capacity; waiting does not restore it. `error.quota` carries `{reason,scope,window,limit,requested,counted:false,retry_after_seconds}`; isolated keys also carry `used_before`, while shared buckets omit it. `X-RateLimit-Limit` is the rejected dimension's limit (including the daily limit for daily failures). `Retry-After` and `X-RateLimit-Reset` retain the quota engine's relative retry delay: next rolling-window event expiry for RPM/TPM, UTC midnight for daily, or the existing one-second delay for an empty zero-RPM bucket. `X-RateLimit-Remaining` is emitted only for isolated key buckets; it is omitted for shared static-tier buckets to avoid exposing other consumers' usage. |
 | 502 | `upstream_unavailable` | Model backend refused/reset the connection, OR returned a **non-404 error** (its status + body are normalized, never echoed — they can carry internal detail) |
 | 502 | `upstream_model_mismatch` | (`HOMESERVER_SERVED_MODEL_IDENTITY=enforce` only) The backend answered, but its reported `model` is neither the requested roster ID nor an operator-declared alias of it (INFER-343). Response withheld, billed `0`; `param:"model"`; the served identity is never echoed (it can be a private path). Retrying will not help until the operator fixes the served identity. See "Served model identity". |
-| 503 | `server_busy` (admission) | Owner preempted the serial GPU; client should retry after `Retry-After` seconds |
+| 503 | `server_busy` (admission) | Guest rejected because the serial GPU is at capacity (e.g. owner preemption) or its per-key `max_parallel` is full, maintenance fence is engaged, owner hit immediate `key_parallel_cap` (`max_parallel <= 0`, failed live lookup, or missing/empty `keyId`), or the owner queue timed out on global capacity or per-key `max_parallel`; client should retry after `Retry-After` seconds |
 | 503 | `model_temporarily_unavailable` | Three eligible backend failures for one minted key/known model within 60s opened a fixed 30s cooldown. `Retry-After` and `error.backoff {scope:"key_model", retry_after_seconds, unavailable_until}` identify the refusal; no new quota/credit reservation or backend call. Other keys/models and legacy static policy are unaffected; underlying cause remains unknown. |
 | 503 | `insufficient_memory` | Whole-host memory admission (opt-in, `enforce` mode only): the host cannot afford starting the requested non-resident model now, or another model start of undeclared size is in progress, or admission was busy deciding other starts and could not decide this one within its 750 ms deadline (no memory was measured; the message says so, and the log reason is `admission_busy`); carries `Retry-After`; nothing reached the backend and nothing was billed |
 | 503 | `m5_memory_busy` | Whole-host memory admission while batch jobs from the M5 job queue (`m5-jobd`, INFER-604) are running or their state is unknown, with `HOMESERVER_HOST_MEMORY_JOB_ENFORCE=on`: any refusal of a model start is enforced, even in `shadow`. `Retry-After` is the earliest job deadline clamped to 5–600 s (else the configured retry); `Cache-Control: no-store`; `param:null`. Resident models are unaffected. Nothing reached the backend and nothing was billed. Retryable. |
@@ -209,6 +209,13 @@ A few **protocol/admin** endpoints intentionally keep their own structured shape
 | 500 | `internal_error` | Uniform envelope; raw detail (SQLite/stack) is logged server-side, never leaked |
 
 Mid-stream failures (`stream:true`) cannot change the already-sent `200`; the gateway emits a terminal `data: {"error":{…,"code":"upstream_error"}}` frame then `data: [DONE]` so clients detect truncation. A **client disconnect** mid-call aborts the upstream generation (the GPU is freed) and is billed `0` — recorded as the content-blind `client_closed` outcome. See `docs/errors.md` for the full user-facing table.
+
+### Admission queue and `503 server_busy`
+
+- **Queueing:** Owner-lane requests that hit global capacity (`HOMESERVER_MAX_INFLIGHT`) or their own positive, tracked per-key `max_parallel` cap wait in a bounded queue (FIFO within each key) up to `HOMESERVER_OWNER_QUEUE_MAX_MS` (code default `5000` ms). While one key is capped, other keys proceed immediately whenever global slots are free. Guest requests never queue and receive an immediate `503 server_busy`. Owners with `max_parallel <= 0`, a missing/empty `keyId`, or a failed live cap lookup also reject immediately as `key_parallel_cap`. Disconnecting while queued removes the waiter without consuming a slot or counting a refusal.
+- **Timeout and `Retry-After`:** When a queued owner exceeds `HOMESERVER_OWNER_QUEUE_MAX_MS` (waiting on either a global slot or its per-key `max_parallel` cap), the gateway removes the waiter, records `owner_queue_timeout`, and returns `503 server_busy` with `Retry-After: max(1, ceil(HOMESERVER_OWNER_QUEUE_MAX_MS / 1000))`. Other rejections return `Retry-After: HOMESERVER_BUSY_RETRY_AFTER_S` (guest at capacity, failed live cap lookup, or an already-queued owner evicted at drain time because its live cap dropped to `<= 0`), `Retry-After: max(1, ceil(HOMESERVER_OWNER_QUEUE_MAX_MS / 1000))` (owner `max_parallel <= 0` or missing/empty `keyId` at cap), `Retry-After: 1` (guest per-key cap), or `Retry-After: HOMESERVER_MAINTENANCE_RETRY_AFTER_S` (maintenance).
+- **Machine-readable fields:** HTTP clients receive the OpenAI error envelope (`error.code: "server_busy"`) and the `Retry-After` header; the finer-grained admission reason (`owner_queue_timeout`, `key_parallel_cap`, `at_capacity`, `maintenance`) is exposed only on admin `GET /admin/admission` (`rejections.byReason`), and Prometheus `homeserver_admission_rejections_total{lane}` counts refusals by lane. MCP `ask` returns `code: "server_busy"`, `_meta.retryable: true`, and `_meta.retry_after_seconds`.
+- **Recommended client retry:** Treat `503 server_busy` as retryable backpressure (nothing ran and nothing was billed). Use a bounded retry budget with backoff starting at `Retry-After`, jitter, and an overall caller deadline; if a key repeatedly hits `owner_queue_timeout`, reduce client concurrency or raise `max_parallel` via `keys limits` / `POST /admin/keys/limits`. Never blindly retry `402` or unknown post-dispatch/streaming outcomes.
 
 ---
 
@@ -278,6 +285,7 @@ Behaviour by path (mismatch handling per mode above):
   forwarded and the upstream is aborted (a recurrent model is poison-cleared like other gateway aborts);
   content from earlier events may already have been delivered when the mismatch appears on a later frame.
   The request log records status `200`, outcome `upstream_model_mismatch`, billed `0`.
+
   Events are assembled per the SSE spec (`data:` with or without a following space, any whitespace, CRLF,
   multi-line `data` joined with `\n`, event/id lines preserved). In enforce, a JSON-looking event that
   mentions `model` but cannot be parsed, or one whose pending size exceeds 1 MiB, is **unverifiable** and fails
@@ -297,6 +305,29 @@ Behaviour by path (mismatch handling per mode above):
   credentials or content.
 - Out of scope: other relays (`/v1/systemone`, embeddings, `/delegate`, the Orin adapter, which sets its own model).
 
+**`X-Served-Model` response header (INFER-648).** Successful `2xx` responses from
+`POST /v1/chat/completions` carry `X-Served-Model`: on M5 it is the canonical trusted roster ID
+(`rosterIdentityOf(lctx.model)`); on Orin (out of scope for INFER-343 identity) it is the configured
+`cfg.orin.model` directly (trimmed, not routed through M5's `rosterIdentityOf`), emitted only when
+non-empty and not `"unknown"` or `"none"`. It never echoes an untrusted client-supplied `model`
+string, never emits `"unknown"` or `"none"`, and is omitted on errors, when the identity is
+unknown/unresolved (e.g. cold catalogue or unrecognised spelling), when
+`HOMESERVER_SERVED_MODEL_IDENTITY=off`, or on a non-streaming `shadow` mismatch. On streaming
+responses the header is written before the first SSE byte, so a streaming `shadow` mismatch keeps
+the header (it is the gateway's routed roster identity) and if a later frame triggers an `enforce`
+mismatch, the terminal `upstream_model_mismatch` error frame controls. Unlike the JSON body's
+`model` field, this header communicates the gateway's trusted roster identity up front rather than
+mirroring backend omission.
+
+**Per-request timing metadata (INFER-648).** `request_log` records nullable metadata-only timing
+columns for `POST /v1/chat/completions` (streaming and non-streaming): `queue_wait_ms` (admission
+queue wait when >5 ms), `prefill_ms` (`timings.prompt_ms`), `decode_ms` (`timings.predicted_ms`),
+`prefill_tokens` (`timings.prompt_n`, newly evaluated prompt tokens — which may be smaller than
+`prompt_tokens` on a prefix-cache hit), and `decode_tokens` (`timings.predicted_n`). For streaming
+responses, `timings` are extracted best-effort from the final SSE frames. Invalid, negative,
+non-finite, unsafe-integer (for token counts), or absent values are stored as `NULL`; `-0` is
+normalized to `0`. No content is logged.
+
 ## Caller reliability observations
 
 MCP `model_status` accepts exactly `{model:string}` for one granted ordinary model. It performs
@@ -310,6 +341,14 @@ backend failures count toward RPM; quota refusals do not; token usage is reconci
 caller usage, alias or key hash is returned. `list_models` retains its existing output schema.
 
 Validated MCP `ask` inference attempts include their correlation UUID in `_meta.request_id`, including failures.
+Optional `require_resident: true` (boolean; advertised in `ask.inputSchema.properties`) re-checks the
+backend running snapshot after admission (holding the slot) immediately before forwarding to
+`/chat/completions`: if the model is not `ready`, it fails closed unbilled with
+`isError: true`, `_meta.m5_code: "not_resident"`, `retryable: false`, and no backend chat request
+(a failed running-snapshot observation fails closed unbilled with `_meta.m5_code: "upstream_error"`
+and `reason: "upstream_connection_failed"`). When `hostMemoryAdmission` is active, residency is
+checked before memory admission as well so a cold model never allocates a start lease. Omission
+preserves existing behaviour.
 A temporary refusal adds `m5_code:model_temporarily_unavailable`, `retryable:true`,
 `retry_after_seconds:1..30`, and `backoff {scope:key_model, retry_after_seconds, unavailable_until}`.
 The UUID identifies the distinct `/mcp/ask` request-log row, not the outer `/mcp` transport row.
@@ -1097,9 +1136,11 @@ interface AdmissionView {
 }
 ```
 
-Reason classes: `maintenance` (fence engaged), `key_parallel_cap` (the key's `max_parallel`),
-`at_capacity` (guest with every slot taken), `owner_queue_timeout` (owner waited the full queue
-bound), `memory_admission` (host-memory admission refused a model start; answered as
+Reason classes: `maintenance` (fence engaged), `key_parallel_cap` (guest hit its `max_parallel`,
+an owner key has `max_parallel <= 0`, an owner at cap lacks a non-empty `keyId`, or live cap
+lookup failed), `at_capacity` (guest with every
+slot taken), `owner_queue_timeout` (owner waited the full queue bound on a global slot or its
+per-key `max_parallel` cap), `memory_admission` (host-memory admission refused a model start; answered as
 `m5_memory_busy`; counted for HTTP, MCP `ask`, tokenize and prompt-utility refusals), `lane_busy`
 (single-flight audio-upload or embedding lane occupied), `upstream_busy` (an admitted SystemOne
 request whose backend answered 503, returned as `server_busy`), `gpu_lease` (a code_loop start could

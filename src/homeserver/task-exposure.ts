@@ -361,7 +361,7 @@ export interface ExternalProducerSurfaceHeartbeatStatus {
 }
 
 interface OwnerRequestDbRow {
-  id: number;
+  id: number | bigint;
   ts: string;
   route: string;
   messages_json: string;
@@ -373,6 +373,18 @@ interface DelegationDbRow {
   source: string | null;
   model_id: string;
   prompt_excerpt: string | null;
+}
+
+interface DelegationCursor {
+  ts: string;
+  id: string;
+}
+
+interface BackfillUpperBounds {
+  maxOwnerId: bigint | null;
+  hasOwnerCeiling: boolean;
+  maxDelegation: DelegationCursor | null;
+  hasDelegationCeiling: boolean;
 }
 
 /**
@@ -855,47 +867,162 @@ export function recordMessageTaskExposuresBestEffort(input: {
   return recorded;
 }
 
-function backfillOwnerRequests(db: Database.Database): {
-  scanned: number;
-  imported: number;
-  from: string | null;
-  through: string | null;
-} {
-  if (!tableExists(db, "owner_request_log")) return { scanned: 0, imported: 0, from: null, through: null };
-  // #487: metadata-only rows carry no task text to fingerprint.
-  const rows = db.prepare(
-    `SELECT id, ts, route, messages_json
-     FROM owner_request_log
-     WHERE route IN ('chat', 'mcp') ${ownerLogContentRowsPredicate(db)}
-     ORDER BY id`
-  ).all() as OwnerRequestDbRow[];
-  let imported = 0;
-  let from: string | null = null;
-  let through: string | null = null;
-  for (const row of rows) {
-    let messages: unknown;
-    try {
-      messages = JSON.parse(row.messages_json);
-    } catch {
-      continue;
-    }
-    const texts = taskTextsFromMessages(messages);
-    for (let i = 0; i < texts.length; i++) {
-      if (insertExposure(db, {
-        taskText: texts[i]!,
-        lane: row.route === "mcp" ? "mcp-ask" : "chat",
-        // Historical owner-log model labels were user supplied; omit rather than return a secret
-        // or invented id. Live capture uses the trusted canonical model label.
-        modelId: null,
-        harnessId: row.route === "mcp" ? "mcp-ask" : "openai-chat",
-      }, `backfill:owner-request:${row.id}:user:${i}:${TASK_FINGERPRINT_VERSION}`, row.ts, "legacy-inexact")) imported++;
-    }
-    if (from === null) from = row.ts;
-    else if (row.ts.localeCompare(from) < 0) from = row.ts;
-    if (through === null) through = row.ts;
-    else if (row.ts.localeCompare(through) > 0) through = row.ts;
+const OWNER_BACKFILL_CHUNK_SIZE = 256;
+const DELEGATION_BACKFILL_CHUNK_SIZE = 256;
+const OWNER_BACKFILL_CURSOR_KEY = `backfill_owner_cursor:${TASK_FINGERPRINT_VERSION}`;
+const DELEGATION_BACKFILL_CURSOR_KEY = `backfill_delegation_cursor:${TASK_FINGERPRINT_VERSION}`;
+const DELEGATION_SKIPPED_STAGING_KEY = `backfill_delegation_skipped_staging:${TASK_FINGERPRINT_VERSION}`;
+const BACKFILL_PENDING_FINALIZE_KEY = `backfill_pending_finalize:${TASK_FINGERPRINT_VERSION}`;
+const deferredUpperBounds = new WeakMap<Database.Database, BackfillUpperBounds>();
+
+export interface InitializeTaskExposureRegistryOptions {
+  /** Skip historical backfill during startup so the caller can run it cooperatively after bind. */
+  deferBackfill?: boolean;
+}
+
+export interface RunTaskExposureBackfillOptions {
+  signal?: AbortSignal;
+}
+
+function emptyBackfillSummary(): TaskExposureBackfillSummary {
+  return {
+    ownerRowsScanned: 0,
+    delegationRowsScanned: 0,
+    eventsImported: 0,
+    rowsSkippedInexact: 0,
+    sourceFrom: null,
+    sourceThrough: null,
+  };
+}
+
+function parseOwnerCursor(raw: string | null): bigint | null {
+  if (raw === null || raw === "") return null;
+  try {
+    return BigInt(raw);
+  } catch {
+    return null;
   }
-  return { scanned: rows.length, imported, from, through };
+}
+
+function parseDelegationCursor(raw: string | null): DelegationCursor | null {
+  if (raw === null || raw === "") return null;
+  try {
+    const parsed = JSON.parse(raw) as { ts?: unknown; id?: unknown };
+    if (typeof parsed?.ts === "string" && typeof parsed?.id === "string") {
+      return { ts: parsed.ts, id: parsed.id };
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+function readNonNegativeIntMeta(db: Database.Database, key: string): number {
+  const raw = metaGet(db, key);
+  if (raw === null || raw === "") return 0;
+  const parsed = Number(raw);
+  return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : 0;
+}
+
+function captureBackfillUpperBounds(db: Database.Database): BackfillUpperBounds {
+  const ownerRow = tableExists(db, "owner_request_log")
+    ? (db.prepare(`SELECT MAX(id) AS maxId FROM owner_request_log`).safeIntegers(true).get() as { maxId: bigint | number | null } | undefined)
+    : undefined;
+  const maxOwnerId = ownerRow?.maxId !== null && ownerRow?.maxId !== undefined
+    ? BigInt(ownerRow.maxId)
+    : null;
+  const delegRow = tableExists(db, "delegations")
+    ? (db.prepare(`SELECT ts, id FROM delegations ORDER BY ts DESC, id DESC LIMIT 1`).get() as DelegationCursor | undefined)
+    : undefined;
+  const maxDelegation = delegRow && typeof delegRow.ts === "string" && typeof delegRow.id === "string"
+    ? { ts: delegRow.ts, id: delegRow.id }
+    : null;
+  return {
+    maxOwnerId,
+    hasOwnerCeiling: true,
+    maxDelegation,
+    hasDelegationCeiling: true,
+  };
+}
+
+function updateBackfillMetaIncremental(
+  db: Database.Database,
+  delta: {
+    importedDelta: number;
+    skippedInexactDelta: number;
+    stageSkippedOnly: boolean;
+    commitSkippedInexactNow: boolean;
+    from: string | null;
+    through: string | null;
+  }
+): void {
+  const prevImportedRaw = metaGet(db, "historical_events_imported");
+  if (delta.importedDelta > 0 || prevImportedRaw === null) {
+    metaSet(
+      db,
+      "historical_events_imported",
+      String(readNonNegativeIntMeta(db, "historical_events_imported") + delta.importedDelta)
+    );
+  }
+  if (delta.stageSkippedOnly) {
+    // Multi-chunk pre-cursor upgrade: accumulate into a staging key so lookups never see a transient
+    // drop in historical_rows_skipped_inexact before the final delegation chunk commits.
+    const staged = readNonNegativeIntMeta(db, DELEGATION_SKIPPED_STAGING_KEY) + delta.skippedInexactDelta;
+    metaSet(db, DELEGATION_SKIPPED_STAGING_KEY, String(staged));
+    if (delta.commitSkippedInexactNow) {
+      metaSet(db, "historical_rows_skipped_inexact", String(staged));
+      db.prepare(`DELETE FROM task_exposure_meta WHERE key = ?`).run(DELEGATION_SKIPPED_STAGING_KEY);
+    }
+  } else {
+    const prevSkippedRaw = metaGet(db, "historical_rows_skipped_inexact");
+    if (delta.skippedInexactDelta > 0 || prevSkippedRaw === null) {
+      metaSet(
+        db,
+        "historical_rows_skipped_inexact",
+        String(readNonNegativeIntMeta(db, "historical_rows_skipped_inexact") + delta.skippedInexactDelta)
+      );
+    }
+  }
+  const prevFrom = metaGet(db, "historical_backfill_from") || null;
+  const nextFrom = minIso([prevFrom, delta.from]);
+  if (nextFrom !== null && nextFrom !== prevFrom) {
+    metaSet(db, "historical_backfill_from", nextFrom);
+  }
+  const prevThrough = metaGet(db, "historical_backfill_through") || null;
+  const nextThrough = maxIso([prevThrough, delta.through]);
+  if (nextThrough !== null && nextThrough !== prevThrough) {
+    metaSet(db, "historical_backfill_through", nextThrough);
+  }
+  metaSet(db, BACKFILL_PENDING_FINALIZE_KEY, "1");
+}
+
+function finalizeBackfillMeta(db: Database.Database, nowIso: string, didWork: boolean): void {
+  const pendingFinalize = metaGet(db, BACKFILL_PENDING_FINALIZE_KEY) === "1";
+  const stagedSkipped = metaGet(db, DELEGATION_SKIPPED_STAGING_KEY);
+  db.transaction(() => {
+    if (stagedSkipped !== null) {
+      metaSet(db, "historical_rows_skipped_inexact", String(readNonNegativeIntMeta(db, DELEGATION_SKIPPED_STAGING_KEY)));
+      db.prepare(`DELETE FROM task_exposure_meta WHERE key = ?`).run(DELEGATION_SKIPPED_STAGING_KEY);
+    }
+    if (didWork || pendingFinalize || metaGet(db, "historical_backfill_completed_at") === null) {
+      metaSet(db, "historical_backfill_completed_at", nowIso);
+    }
+    if (pendingFinalize) {
+      db.prepare(`DELETE FROM task_exposure_meta WHERE key = ?`).run(BACKFILL_PENDING_FINALIZE_KEY);
+    }
+    if (metaGet(db, "historical_events_imported") === null) {
+      metaSet(db, "historical_events_imported", "0");
+    }
+    if (metaGet(db, "historical_rows_skipped_inexact") === null) {
+      metaSet(db, "historical_rows_skipped_inexact", "0");
+    }
+    if (metaGet(db, "historical_backfill_from") === null) {
+      metaSet(db, "historical_backfill_from", "");
+    }
+    if (metaGet(db, "historical_backfill_through") === null) {
+      metaSet(db, "historical_backfill_through", "");
+    }
+  })();
 }
 
 function laneForDelegationSource(source: string | null): {
@@ -908,47 +1035,6 @@ function laneForDelegationSource(source: string | null): {
   return { lane: "delegate", harnessId: source ? `delegate:${source}` : "delegate" };
 }
 
-function backfillDelegations(db: Database.Database): {
-  scanned: number;
-  imported: number;
-  skippedInexact: number;
-  from: string | null;
-  through: string | null;
-} {
-  if (!tableExists(db, "delegations")) {
-    return { scanned: 0, imported: 0, skippedInexact: 0, from: null, through: null };
-  }
-  const rows = db.prepare(
-    `SELECT id, ts, source, model_id, prompt_excerpt
-     FROM delegations
-     ORDER BY ts, id`
-  ).all() as DelegationDbRow[];
-  let imported = 0;
-  let skippedInexact = 0;
-  let from: string | null = null;
-  let through: string | null = null;
-  for (const row of rows) {
-    if (from === null) from = row.ts;
-    else if (row.ts.localeCompare(from) < 0) from = row.ts;
-    if (through === null) through = row.ts;
-    else if (row.ts.localeCompare(through) > 0) through = row.ts;
-    // recordDelegation stores prompt.slice(0, 280). A shorter excerpt is provably complete;
-    // exactly 280 characters is ambiguous and must never manufacture a false full-task hash.
-    if (row.prompt_excerpt === null || row.prompt_excerpt.length >= 280) {
-      skippedInexact++;
-      continue;
-    }
-    const mapped = laneForDelegationSource(row.source);
-    if (insertExposure(db, {
-      taskText: row.prompt_excerpt,
-      lane: mapped.lane,
-      modelId: row.model_id,
-      harnessId: mapped.harnessId,
-    }, `backfill:delegation:${row.id}:${TASK_FINGERPRINT_VERSION}`, row.ts, "legacy-inexact")) imported++;
-  }
-  return { scanned: rows.length, imported, skippedInexact, from, through };
-}
-
 function minIso(values: Array<string | null>): string | null {
   return values.filter((v): v is string => v !== null).sort()[0] ?? null;
 }
@@ -957,39 +1043,290 @@ function maxIso(values: Array<string | null>): string | null {
   return values.filter((v): v is string => v !== null).sort().at(-1) ?? null;
 }
 
+interface BackfillStepper {
+  /** Execute at most one bounded chunk (committing its cursor + metadata). Returns true when done. */
+  step: () => boolean;
+  summary: TaskExposureBackfillSummary;
+  didWork: () => boolean;
+}
+
+function createBackfillStepper(db: Database.Database, bounds?: BackfillUpperBounds): BackfillStepper {
+  const summary = emptyBackfillSummary();
+  let didWork = false;
+  let ownerDone = !tableExists(db, "owner_request_log") || (bounds?.hasOwnerCeiling === true && bounds.maxOwnerId === null);
+  let delegationDone = !tableExists(db, "delegations") || (bounds?.hasDelegationCeiling === true && bounds.maxDelegation === null);
+
+  // #487: metadata-only rows carry no task text to fingerprint.
+  // INFER-646: page only integer ids, then load one messages_json at a time. A single unbounded
+  // .all() (and even a row-count batch) can hold arbitrarily many large payloads on the V8 heap.
+  const eligible = ownerDone ? "" : `route IN ('chat', 'mcp') ${ownerLogContentRowsPredicate(db)}`;
+  const ownerCeilingClause = bounds?.hasOwnerCeiling && bounds.maxOwnerId !== null ? ` AND id <= @maxId` : "";
+  const ownerFirstPage = ownerDone
+    ? null
+    : db.prepare(
+        `SELECT id
+         FROM owner_request_log
+         WHERE ${eligible}${ownerCeilingClause}
+         ORDER BY id
+         LIMIT ${OWNER_BACKFILL_CHUNK_SIZE}`
+      ).pluck().safeIntegers(true);
+  const ownerNextPage = ownerDone
+    ? null
+    : db.prepare(
+        `SELECT id
+         FROM owner_request_log
+         WHERE ${eligible} AND id > @cursor${ownerCeilingClause}
+         ORDER BY id
+         LIMIT ${OWNER_BACKFILL_CHUNK_SIZE}`
+      ).pluck().safeIntegers(true);
+  const ownerRowById = ownerDone
+    ? null
+    : db.prepare(
+        `SELECT id, ts, route, messages_json FROM owner_request_log WHERE id = ? AND ${eligible}`
+      ).safeIntegers(true);
+
+  // INFER-649: keyset-page delegations on (ts, id) rather than implicit rowid so DELETE+VACUUM
+  // cannot renumber rows past the cursor.
+  const delegCeilingClause = bounds?.hasDelegationCeiling && bounds.maxDelegation !== null
+    ? ` AND (ts, id) <= (@maxTs, @maxId)`
+    : "";
+  const delegFirstPage = delegationDone
+    ? null
+    : db.prepare(
+        `SELECT id, ts, source, model_id, prompt_excerpt
+         FROM delegations
+         WHERE 1=1${delegCeilingClause}
+         ORDER BY ts, id
+         LIMIT ${DELEGATION_BACKFILL_CHUNK_SIZE}`
+      );
+  const delegNextPage = delegationDone
+    ? null
+    : db.prepare(
+        `SELECT id, ts, source, model_id, prompt_excerpt
+         FROM delegations
+         WHERE (ts, id) > (@cTs, @cId)${delegCeilingClause}
+         ORDER BY ts, id
+         LIMIT ${DELEGATION_BACKFILL_CHUNK_SIZE}`
+      );
+
+  const stepOwnerChunk = (): boolean => {
+    const cursor = parseOwnerCursor(metaGet(db, OWNER_BACKFILL_CURSOR_KEY));
+    const maxId = bounds?.maxOwnerId ?? undefined;
+    const ids = (cursor === null
+      ? ownerFirstPage!.all(maxId === undefined ? {} : { maxId })
+      : ownerNextPage!.all(maxId === undefined ? { cursor } : { cursor, maxId })) as Array<number | bigint>;
+    if (ids.length === 0) return true;
+    const chunk = db.transaction(() => {
+      let scanned = 0;
+      let imported = 0;
+      let from: string | null = null;
+      let through: string | null = null;
+      for (const id of ids) {
+        const row = ownerRowById!.get(id) as OwnerRequestDbRow | undefined;
+        if (row === undefined) continue;
+        scanned++;
+        let messages: unknown;
+        try {
+          messages = JSON.parse(row.messages_json);
+        } catch {
+          continue;
+        }
+        const texts = taskTextsFromMessages(messages);
+        for (let i = 0; i < texts.length; i++) {
+          if (insertExposure(db, {
+            taskText: texts[i]!,
+            lane: row.route === "mcp" ? "mcp-ask" : "chat",
+            // Historical owner-log model labels were user supplied; omit rather than return a secret
+            // or invented id. Live capture uses the trusted canonical model label.
+            modelId: null,
+            harnessId: row.route === "mcp" ? "mcp-ask" : "openai-chat",
+          }, `backfill:owner-request:${row.id}:user:${i}:${TASK_FINGERPRINT_VERSION}`, row.ts, "legacy-inexact")) imported++;
+        }
+        if (from === null || row.ts < from) from = row.ts;
+        if (through === null || row.ts > through) through = row.ts;
+      }
+      metaSet(db, OWNER_BACKFILL_CURSOR_KEY, String(ids[ids.length - 1]!));
+      updateBackfillMetaIncremental(db, {
+        importedDelta: imported,
+        skippedInexactDelta: 0,
+        stageSkippedOnly: false,
+        commitSkippedInexactNow: false,
+        from,
+        through,
+      });
+      return { scanned, imported, from, through };
+    })();
+    didWork = true;
+    summary.ownerRowsScanned += chunk.scanned;
+    summary.eventsImported += chunk.imported;
+    summary.sourceFrom = minIso([summary.sourceFrom, chunk.from]);
+    summary.sourceThrough = maxIso([summary.sourceThrough, chunk.through]);
+    return ids.length < OWNER_BACKFILL_CHUNK_SIZE;
+  };
+
+  const upgradingPreCursorDelegations =
+    !delegationDone &&
+    (metaGet(db, DELEGATION_SKIPPED_STAGING_KEY) !== null ||
+      (parseDelegationCursor(metaGet(db, DELEGATION_BACKFILL_CURSOR_KEY)) === null &&
+        metaGet(db, "historical_backfill_completed_at") !== null &&
+        metaGet(db, "historical_rows_skipped_inexact") !== null));
+  const stepDelegationChunk = (): boolean => {
+    const cursor = parseDelegationCursor(metaGet(db, DELEGATION_BACKFILL_CURSOR_KEY));
+    const maxArgs = bounds?.maxDelegation ? { maxTs: bounds.maxDelegation.ts, maxId: bounds.maxDelegation.id } : {};
+    const rows = (cursor === null
+      ? delegFirstPage!.all(maxArgs)
+      : delegNextPage!.all({ cTs: cursor.ts, cId: cursor.id, ...maxArgs })) as DelegationDbRow[];
+    if (rows.length === 0) return true;
+    const isFinalChunk = rows.length < DELEGATION_BACKFILL_CHUNK_SIZE;
+    const chunk = db.transaction(() => {
+      let imported = 0;
+      let skippedInexact = 0;
+      let from: string | null = null;
+      let through: string | null = null;
+      for (const row of rows) {
+        if (from === null || row.ts < from) from = row.ts;
+        if (through === null || row.ts > through) through = row.ts;
+        // recordDelegation stores prompt.slice(0, 280). A shorter excerpt is provably complete;
+        // exactly 280 characters is ambiguous and must never manufacture a false full-task hash.
+        if (row.prompt_excerpt === null || row.prompt_excerpt.length >= 280) {
+          skippedInexact++;
+          continue;
+        }
+        const mapped = laneForDelegationSource(row.source);
+        if (insertExposure(db, {
+          taskText: row.prompt_excerpt,
+          lane: mapped.lane,
+          modelId: row.model_id,
+          harnessId: mapped.harnessId,
+        }, `backfill:delegation:${row.id}:${TASK_FINGERPRINT_VERSION}`, row.ts, "legacy-inexact")) imported++;
+      }
+      const last = rows[rows.length - 1]!;
+      metaSet(db, DELEGATION_BACKFILL_CURSOR_KEY, JSON.stringify({ ts: last.ts, id: last.id }));
+      updateBackfillMetaIncremental(db, {
+        importedDelta: imported,
+        skippedInexactDelta: skippedInexact,
+        stageSkippedOnly: upgradingPreCursorDelegations === true,
+        commitSkippedInexactNow: upgradingPreCursorDelegations === true && isFinalChunk,
+        from,
+        through,
+      });
+      return { scanned: rows.length, imported, skippedInexact, from, through };
+    })();
+    didWork = true;
+    summary.delegationRowsScanned += chunk.scanned;
+    summary.eventsImported += chunk.imported;
+    summary.rowsSkippedInexact += chunk.skippedInexact;
+    summary.sourceFrom = minIso([summary.sourceFrom, chunk.from]);
+    summary.sourceThrough = maxIso([summary.sourceThrough, chunk.through]);
+    return isFinalChunk;
+  };
+
+  return {
+    summary,
+    didWork: () => didWork,
+    step: () => {
+      if (!ownerDone) {
+        ownerDone = stepOwnerChunk();
+        return ownerDone && delegationDone;
+      }
+      if (!delegationDone) {
+        delegationDone = stepDelegationChunk();
+        return delegationDone;
+      }
+      return true;
+    },
+  };
+}
+
 /** Idempotent historical import. It deliberately never claims full pre-capture history. */
 export function backfillTaskExposures(
   db: Database.Database = getDb(),
   nowIso = new Date().toISOString()
 ): TaskExposureBackfillSummary {
   ensureTaskExposureSchema(db, nowIso);
-  const summary = db.transaction(() => {
-    const owner = backfillOwnerRequests(db);
-    const delegations = backfillDelegations(db);
-    const out: TaskExposureBackfillSummary = {
-      ownerRowsScanned: owner.scanned,
-      delegationRowsScanned: delegations.scanned,
-      eventsImported: owner.imported + delegations.imported,
-      rowsSkippedInexact: delegations.skippedInexact,
-      sourceFrom: minIso([owner.from, delegations.from]),
-      sourceThrough: maxIso([owner.through, delegations.through]),
-    };
-    metaSet(db, "historical_backfill_completed_at", nowIso);
-    metaSet(db, "historical_backfill_from", out.sourceFrom ?? "");
-    metaSet(db, "historical_backfill_through", out.sourceThrough ?? "");
-    metaSet(db, "historical_events_imported", String(
-      (db.prepare(`SELECT COUNT(*) AS n FROM task_exposure_events WHERE event_key LIKE 'backfill:%'`).get() as { n: number }).n
-    ));
-    metaSet(db, "historical_rows_skipped_inexact", String(out.rowsSkippedInexact));
-    return out;
-  })();
-  return summary;
+  const stepper = createBackfillStepper(db);
+  while (!stepper.step()) {
+    // Each step commits its own bounded chunk transaction and advances its high-water mark.
+  }
+  finalizeBackfillMeta(db, nowIso, stepper.didWork());
+  deferredUpperBounds.delete(db);
+  return stepper.summary;
 }
 
-/** Startup composition root: migrations + idempotent backfill before the port opens. */
+function isClosedDbError(db: Database.Database, err: unknown): boolean {
+  if (!db.open) return true;
+  return err instanceof TypeError && /database connection is not open/i.test(err.message);
+}
+
+function yieldToEventLoop(signal?: AbortSignal): Promise<boolean> {
+  if (signal?.aborted) return Promise.resolve(false);
+  return new Promise((resolve) => {
+    const onAbort = () => {
+      clearImmediate(immediate);
+      resolve(false);
+    };
+    const immediate = setImmediate(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve(true);
+    });
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+/**
+ * Cooperative async historical backfill (INFER-649). Yields with `setImmediate` before the first
+ * chunk and between chunks so the gateway accepts traffic immediately after `server.listen()`.
+ * When paired with `initializeTaskExposureRegistry(..., { deferBackfill: true })`, bounds the run
+ * to the boot-time high-water snapshot so post-listen live traffic is never double-recorded.
+ */
+export async function runTaskExposureBackfillChunked(
+  db?: Database.Database,
+  nowIso?: string,
+  options: RunTaskExposureBackfillOptions = {}
+): Promise<TaskExposureBackfillSummary> {
+  const signal = options.signal;
+  if (signal?.aborted) return emptyBackfillSummary();
+  let targetDb: Database.Database;
+  try {
+    targetDb = db ?? getDb();
+  } catch {
+    return emptyBackfillSummary();
+  }
+  if (!targetDb.open) return emptyBackfillSummary();
+
+  const bounds = deferredUpperBounds.get(targetDb);
+  let stepper: BackfillStepper | null = null;
+  try {
+    for (;;) {
+      if (!(await yieldToEventLoop(signal))) break;
+      if (!targetDb.open) break;
+      if (stepper === null) {
+        ensureTaskExposureSchema(targetDb, nowIso ?? new Date().toISOString());
+        stepper = createBackfillStepper(targetDb, bounds);
+      }
+      const done = stepper.step();
+      if (done) {
+        if (!signal?.aborted && targetDb.open) {
+          finalizeBackfillMeta(targetDb, nowIso ?? new Date().toISOString(), stepper.didWork());
+          deferredUpperBounds.delete(targetDb);
+        }
+        break;
+      }
+    }
+  } catch (err) {
+    if (isClosedDbError(targetDb, err)) {
+      return stepper?.summary ?? emptyBackfillSummary();
+    }
+    throw err;
+  }
+  return stepper?.summary ?? emptyBackfillSummary();
+}
+
+/** Startup composition root: migrations + epoch rotation; optional deferred historical backfill. */
 export function initializeTaskExposureRegistry(
   db: Database.Database = getDb(),
-  nowIso = new Date().toISOString()
+  nowIso = new Date().toISOString(),
+  options: InitializeTaskExposureRegistryOptions = {}
 ): TaskExposureBackfillSummary {
   // Detected BEFORE ensureTaskExposureSchema (which would otherwise lazily set this on a truly
   // fresh DB): a value already present means this is a genuine restart, not the first-ever boot,
@@ -1007,6 +1344,10 @@ export function initializeTaskExposureRegistry(
   })();
   unhealthyDbs.delete(db);
   unboundCaptureFailure = false;
+  if (options.deferBackfill === true) {
+    deferredUpperBounds.set(db, captureBackfillUpperBounds(db));
+    return emptyBackfillSummary();
+  }
   return backfillTaskExposures(db, nowIso);
 }
 

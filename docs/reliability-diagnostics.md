@@ -7,14 +7,30 @@ task.
 
 ## Owner client checks
 
-`m5` client 1.5.5 is distributed as a local tarball; it is not an npm release. The default
-`m5 --profile codex doctor` checks the configured route's MCP catalogue and transport, plus
-content-blind historical evidence when available. It does not call `ask`. Its global
-`inference_observation` timestamp means that some owner inference succeeded at that time; it is
-not current or route-specific readiness. Missing or disabled history is explicitly unavailable
-and does not prove that inference has never succeeded.
+`m5` client 1.6.1 is distributed as a local tarball; it is not an npm release. By default,
+`m5 --profile codex [--public|--private] doctor` checks the configured route's MCP catalogue,
+transport, and content-blind historical evidence, then (when the gateway advertises boolean
+`ask.inputSchema.properties.require_resident`) calls `model_status` on the selected route
+(default `public`) and sends one bounded synthetic `ask` (16-token cap, 10-second timeout, single
+attempt, no retries, `require_resident: true`) against the first already-`resident` model not in
+active backoff. The gateway re-checks residency after admission before forwarding, so it never
+triggers a cold load or swap; a `not_resident` refusal maps to `not_checked` with
+`reason: "no_resident_model"`. If no model is resident, `require_resident` or `model_status` is not
+advertised, residency cannot be observed, the scan hits its 16-model cap, the selected route is
+unconfigured, or `--no-inference` is passed, `ask` is skipped, `health_scope` stays
+`mcp_catalogue_only`, `inference.<route>` stays `not_checked`, and `inference_probe.reason` names
+`no_resident_model`, `probe_unsupported_by_gateway`, `model_status_not_advertised`,
+`residency_unavailable`, `residency_scan_truncated`, `route_not_configured`, or `opted_out`.
+`residency_unavailable` and `route_not_configured` set `status: "degraded"` (exit 1);
+`no_resident_model`, `opted_out`, `probe_unsupported_by_gateway`, `model_status_not_advertised`
+and `residency_scan_truncated` remain `mcp_reachable` (exit 0). When the probe runs,
+`health_scope` widens to `mcp_catalogue_and_inference_probe`; failures set `status: "degraded"`,
+top-level `diagnostic_code: "inference_probe_failed"`, and an allowlisted `diagnostic_code` (plus
+`http_status` when present) inside `inference_probe`. The auto-selected model ID, prompt, and
+answer text are never echoed. Its global `inference_observation` timestamp still means only that
+some owner inference succeeded at that time; it is not current or route-specific readiness.
 
-To make one live check, explicitly select a route and a model:
+To target a specific model explicitly (up to a 30-second bound), select a route and a model:
 
 ```sh
 m5 --profile codex --public doctor --probe-inference MODEL

@@ -121,3 +121,22 @@ condition = "AND"
 regexTarget = "match"
 paths = ['''^deploy/specs/qwen4-35b-a3b-q8-swarm\.yaml$''']
 regexes = ['''^key: qwen4-35b-a3b-q8-swarm$''']
+
+# Stale unmerged branch commits (INFER-652): bin entry in client/package.json (a26d5031, PR #598)
+# and synthetic test sentinel in retired tests/operator-gate-b.test.ts (2efd2c90, closed PR #590).
+# Both are pinned to their exact rule, file path and literal match so no other branch/file passes.
+[[allowlists]]
+description = "historical m5-keyvault bin entry in client/package.json (a26d5031)"
+targetRules = ["generic-api-key"]
+condition = "AND"
+regexTarget = "match"
+paths = ['''^client/package\.json$''']
+regexes = ['''m5-keyvault": "m5-keyvault\.mjs"''']
+
+[[allowlists]]
+description = "synthetic gate-b test sentinel in retired test file (2efd2c90)"
+targetRules = ["generic-api-key"]
+condition = "AND"
+regexTarget = "match"
+paths = ['''^tests/operator-gate-b\.test\.ts$''']
+regexes = ['''hs_owner_SECRETSECRETSECRET123''']

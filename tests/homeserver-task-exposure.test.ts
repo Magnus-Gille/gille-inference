@@ -16,6 +16,7 @@ import {
   lookupTaskExposures,
   parseTaskExposureLookupRequest,
   recordTaskExposure,
+  runTaskExposureBackfillChunked,
   taskTextFingerprint,
   taskTextsFromMessages,
   type TaskExposureLookupRequest,
@@ -167,6 +168,102 @@ describe("task exposure storage and lookup", () => {
 });
 
 describe("historical exposure backfill", () => {
+  it("never holds more than a few owner-log payloads in memory per read (INFER-646)", () => {
+    const db = makeDb();
+    db.exec(`
+      CREATE TABLE owner_request_log (
+        id INTEGER PRIMARY KEY, ts TEXT NOT NULL, route TEXT NOT NULL, messages_json TEXT NOT NULL,
+        content_capture TEXT
+      );
+    `);
+    const insert = db.prepare(`INSERT INTO owner_request_log VALUES (?, ?, ?, ?, ?)`);
+    // Sparse ids (gaps, including id <= 0), filtered routes, suppressed rows, and corrupt JSON exactly
+    // on the 1024-id page boundaries. Excluded and corrupt rows carry out-of-range timestamps, so
+    // from/through would expose them if they were aggregated.
+    let expectedScanned = 0;
+    let expectedImported = 0;
+    let eligibleSeen = 0;
+    db.transaction(() => {
+      insert.run(-5, "2026-07-11T10:00:00.000Z", "chat", JSON.stringify([{ role: "user", content: "negative id task" }]), null);
+      insert.run(0, "2026-07-11T10:00:00.000Z", "mcp", JSON.stringify([{ role: "user", content: "zero id task" }]), null);
+      expectedScanned += 2;
+      expectedImported += 2;
+      eligibleSeen += 2;
+      for (let n = 1; n <= 2600; n++) {
+        const id = n * 3;
+        const ts = `2026-07-${String(10 + (n % 5)).padStart(2, "0")}T10:00:00.000Z`;
+        if (n % 97 === 0) {
+          insert.run(id, "2026-01-01T00:00:00.000Z", "embeddings", JSON.stringify([{ role: "user", content: `skip ${n}` }]), null);
+          continue;
+        }
+        if (n % 89 === 0) {
+          insert.run(id, "2026-12-31T00:00:00.000Z", "chat", JSON.stringify([{ role: "user", content: `hidden ${n}` }]), "suppressed");
+          continue;
+        }
+        eligibleSeen++;
+        expectedScanned++;
+        if ([1024, 1025, 2048, 2049].includes(eligibleSeen)) {
+          insert.run(id, "2026-01-02T00:00:00.000Z", "mcp", "{not json", null);
+        } else {
+          insert.run(id, ts, n % 2 === 0 ? "mcp" : "chat",
+            JSON.stringify([{ role: "user", content: `owner task ${n}` }]), null);
+          expectedImported++;
+        }
+      }
+    })();
+    expect(eligibleSeen).toBeGreaterThan(2049);
+
+    let maxPayloadsPerRead = 0;
+    const realPrepare = db.prepare.bind(db);
+    (db as unknown as { prepare: typeof db.prepare }).prepare = ((sql: string) => {
+      const stmt = realPrepare(sql);
+      if (!/FROM\s+owner_request_log/i.test(sql) || !/messages_json/i.test(sql)) return stmt;
+      const track = (rows: number) => { maxPayloadsPerRead = Math.max(maxPayloadsPerRead, rows); };
+      const realAll = stmt.all.bind(stmt);
+      const realGet = stmt.get.bind(stmt);
+      (stmt as unknown as { all: typeof stmt.all }).all = ((...args: unknown[]) => {
+        const rows = (realAll as (...a: unknown[]) => unknown[])(...args);
+        track(rows.length);
+        return rows;
+      }) as typeof stmt.all;
+      (stmt as unknown as { get: typeof stmt.get }).get = ((...args: unknown[]) => {
+        const row = (realGet as (...a: unknown[]) => unknown)(...args);
+        track(row === undefined ? 0 : 1);
+        return row;
+      }) as typeof stmt.get;
+      // An open read cursor while the backfill inserts in the same transaction is not allowed here;
+      // payload reads must complete per call so the bound above is observable.
+      (stmt as unknown as { iterate: unknown }).iterate = () => {
+        throw new Error("owner_request_log payloads must be read with bounded all()/get() calls");
+      };
+      return stmt;
+    }) as typeof db.prepare;
+
+    const first = backfillTaskExposures(db, "2026-07-14T20:04:00.000Z");
+    expect(first).toMatchObject({
+      ownerRowsScanned: expectedScanned,
+      eventsImported: expectedImported,
+      sourceFrom: "2026-07-10T10:00:00.000Z",
+      sourceThrough: "2026-07-14T10:00:00.000Z",
+    });
+    expect(maxPayloadsPerRead).toBeGreaterThan(0);
+    expect(maxPayloadsPerRead).toBe(1);
+    expect(backfillTaskExposures(db, "2026-07-14T20:05:00.000Z").eventsImported).toBe(0);
+
+    const response = lookupTaskExposures({
+      fingerprint_version: TASK_FINGERPRINT_VERSION,
+      fingerprints: [
+        taskTextFingerprint("owner task 2").sha256,
+        taskTextFingerprint("owner task 2599").sha256,
+        taskTextFingerprint("negative id task").sha256,
+        taskTextFingerprint("zero id task").sha256,
+        taskTextFingerprint("hidden 89").sha256,
+        taskTextFingerprint("skip 97").sha256,
+      ],
+    }, db, "2026-07-14T20:06:00.000Z");
+    expect(response.results.map((row) => row.seen)).toEqual([true, true, true, true, false, false]);
+  });
+
   it("imports full owner messages and provably-complete excerpts idempotently, skipping truncation", () => {
     const db = makeDb();
     db.exec(`
@@ -227,6 +324,488 @@ describe("historical exposure backfill", () => {
       historical_backfill_from: "2026-07-10T10:00:00.000Z",
       historical_backfill_through: "2026-07-12T10:00:00.000Z",
     });
+  });
+
+  it("persists per-version high-water marks and scans only the delta on subsequent calls (INFER-649)", () => {
+    const db = makeDb();
+    db.exec(`
+      CREATE TABLE owner_request_log (
+        id INTEGER PRIMARY KEY, ts TEXT NOT NULL, route TEXT NOT NULL, messages_json TEXT NOT NULL
+      );
+      CREATE TABLE delegations (
+        id TEXT PRIMARY KEY, ts TEXT NOT NULL, source TEXT, model_id TEXT NOT NULL, prompt_excerpt TEXT
+      );
+    `);
+    const insertOwner = db.prepare(`INSERT INTO owner_request_log VALUES (?, ?, ?, ?)`);
+    const insertDeleg = db.prepare(`INSERT INTO delegations VALUES (?, ?, ?, ?, ?)`);
+    db.transaction(() => {
+      for (let i = 1; i <= 550; i++) {
+        const ts = `2026-07-10T${String(Math.floor(i / 60)).padStart(2, "0")}:${String(i % 60).padStart(2, "0")}:00.000Z`;
+        insertOwner.run(i, ts, "chat", JSON.stringify([{ role: "user", content: `owner hwm ${i}` }]));
+        const excerpt = i % 100 === 0 ? "x".repeat(280) : `deleg hwm ${i}`;
+        insertDeleg.run(`d-${i}`, ts, "gateway", "mellum", excerpt);
+      }
+    })();
+
+    let ownerPayloadReads = 0;
+    let ownerIdProbes = 0;
+    let delegationPageReads = 0;
+    let maxDelegationRowsPerRead = 0;
+    const realPrepare = db.prepare.bind(db);
+    (db as unknown as { prepare: typeof db.prepare }).prepare = ((sql: string) => {
+      const stmt = realPrepare(sql);
+      if (/FROM\s+owner_request_log/i.test(sql) && /messages_json/i.test(sql)) {
+        const realGet = stmt.get.bind(stmt);
+        (stmt as unknown as { get: typeof stmt.get }).get = ((...args: unknown[]) => {
+          ownerPayloadReads++;
+          return (realGet as (...a: unknown[]) => unknown)(...args);
+        }) as typeof stmt.get;
+      } else if (/FROM\s+owner_request_log/i.test(sql)) {
+        const realAll = stmt.all.bind(stmt);
+        (stmt as unknown as { all: typeof stmt.all }).all = ((...args: unknown[]) => {
+          ownerIdProbes++;
+          return (realAll as (...a: unknown[]) => unknown[])(...args);
+        }) as typeof stmt.all;
+      }
+      if (/FROM\s+delegations/i.test(sql)) {
+        expect(sql).toMatch(/LIMIT/i);
+        if (!/ORDER BY ts DESC, id DESC LIMIT 1/i.test(sql)) expect(sql).not.toMatch(/\browid\b/i);
+        const realAll = stmt.all.bind(stmt);
+        (stmt as unknown as { all: typeof stmt.all }).all = ((...args: unknown[]) => {
+          delegationPageReads++;
+          const rows = (realAll as (...a: unknown[]) => unknown[])(...args);
+          maxDelegationRowsPerRead = Math.max(maxDelegationRowsPerRead, rows.length);
+          return rows;
+        }) as typeof stmt.all;
+      }
+      return stmt;
+    }) as typeof db.prepare;
+
+    const first = backfillTaskExposures(db, "2026-07-14T20:04:00.000Z");
+    expect(first).toMatchObject({
+      ownerRowsScanned: 550,
+      delegationRowsScanned: 550,
+      eventsImported: 550 + 545,
+      rowsSkippedInexact: 5,
+    });
+    expect(maxDelegationRowsPerRead).toBeGreaterThan(0);
+    expect(maxDelegationRowsPerRead).toBeLessThanOrEqual(256);
+
+    const getMeta = (key: string) =>
+      (db.prepare(`SELECT value FROM task_exposure_meta WHERE key = ?`).get(key) as { value: string } | undefined)?.value;
+    expect(getMeta(`backfill_owner_cursor:${TASK_FINGERPRINT_VERSION}`)).toBe("550");
+    expect(JSON.parse(getMeta(`backfill_delegation_cursor:${TASK_FINGERPRINT_VERSION}`)!)).toEqual({ ts: "2026-07-10T09:10:00.000Z", id: "d-550" });
+    expect(getMeta("historical_backfill_completed_at")).toBe("2026-07-14T20:04:00.000Z");
+
+    // Second call with no new rows: 1 keyset probe per table returning 0 rows, 0 payload reads.
+    ownerPayloadReads = 0;
+    ownerIdProbes = 0;
+    delegationPageReads = 0;
+    const idle = backfillTaskExposures(db, "2026-07-14T20:05:00.000Z");
+    expect(idle).toEqual({
+      ownerRowsScanned: 0,
+      delegationRowsScanned: 0,
+      eventsImported: 0,
+      rowsSkippedInexact: 0,
+      sourceFrom: null,
+      sourceThrough: null,
+    });
+    expect(ownerIdProbes).toBe(1);
+    expect(ownerPayloadReads).toBe(0);
+    expect(delegationPageReads).toBe(1);
+
+    // Append new rows after the cursor and verify only the delta is scanned and imported.
+    insertOwner.run(551, "2026-07-14T19:00:00.000Z", "mcp", JSON.stringify([{ role: "user", content: "owner delta 551" }]));
+    insertDeleg.run("d-551", "2026-07-14T18:00:00.000Z", "gateway", "mellum", "deleg delta 551");
+    insertDeleg.run("d-552", "2026-07-14T19:30:00.000Z", "gateway", "mellum", "y".repeat(280));
+    ownerPayloadReads = 0;
+    ownerIdProbes = 0;
+    delegationPageReads = 0;
+
+    const delta = backfillTaskExposures(db, "2026-07-14T20:06:00.000Z");
+    expect(delta).toEqual({
+      ownerRowsScanned: 1,
+      delegationRowsScanned: 2,
+      eventsImported: 2,
+      rowsSkippedInexact: 1,
+      sourceFrom: "2026-07-14T18:00:00.000Z",
+      sourceThrough: "2026-07-14T19:30:00.000Z",
+    });
+    expect(ownerIdProbes).toBe(1);
+    expect(ownerPayloadReads).toBe(1);
+    expect(delegationPageReads).toBe(1);
+    expect(getMeta(`backfill_owner_cursor:${TASK_FINGERPRINT_VERSION}`)).toBe("551");
+    expect(JSON.parse(getMeta(`backfill_delegation_cursor:${TASK_FINGERPRINT_VERSION}`)!)).toEqual({ ts: "2026-07-14T19:30:00.000Z", id: "d-552" });
+
+    const response = lookupTaskExposures({
+      fingerprint_version: TASK_FINGERPRINT_VERSION,
+      fingerprints: [
+        taskTextFingerprint("owner delta 551").sha256,
+        taskTextFingerprint("deleg delta 551").sha256,
+      ],
+    }, db, "2026-07-14T20:07:00.000Z");
+    expect(response.results.map((r) => r.seen)).toEqual([true, true]);
+    expect(response.coverage).toMatchObject({
+      historical_events_imported: 550 + 545 + 2,
+      historical_rows_skipped_inexact: 6,
+      historical_backfill_from: "2026-07-10T00:01:00.000Z",
+      historical_backfill_through: "2026-07-14T19:30:00.000Z",
+    });
+  });
+
+  it("commits per bounded chunk so a mid-backfill crash resumes with exact metadata and zero duplicates (INFER-649)", () => {
+    const db = makeDb();
+    db.exec(`
+      CREATE TABLE owner_request_log (
+        id INTEGER PRIMARY KEY, ts TEXT NOT NULL, route TEXT NOT NULL, messages_json TEXT NOT NULL
+      );
+      CREATE TABLE delegations (
+        id TEXT PRIMARY KEY, ts TEXT NOT NULL, source TEXT, model_id TEXT NOT NULL, prompt_excerpt TEXT
+      );
+    `);
+    const insertOwner = db.prepare(`INSERT INTO owner_request_log VALUES (?, ?, ?, ?)`);
+    const insertDeleg = db.prepare(`INSERT INTO delegations VALUES (?, ?, ?, ?, ?)`);
+    db.transaction(() => {
+      for (let i = 1; i <= 520; i++) {
+        const ts = `2026-07-10T${String(Math.floor(i / 60)).padStart(2, "0")}:${String(i % 60).padStart(2, "0")}:00.000Z`;
+        insertOwner.run(i, ts, "chat", JSON.stringify([{ role: "user", content: `crash owner ${i}` }]));
+      }
+      for (let i = 1; i <= 520; i++) {
+        const ts = `2026-07-11T${String(Math.floor(i / 60)).padStart(2, "0")}:${String(i % 60).padStart(2, "0")}:00.000Z`;
+        const excerpt = i === 10 || i === 300 ? "z".repeat(280) : `crash deleg ${i}`;
+        insertDeleg.run(`cd-${i}`, ts, "gateway", "mellum", excerpt);
+      }
+    })();
+
+    const realPrepare = db.prepare.bind(db);
+    let failOnOwnerPayload = 260;
+    let ownerPayloadSeen = 0;
+    let failOnDelegPage = 0;
+    let delegPageSeen = 0;
+    (db as unknown as { prepare: typeof db.prepare }).prepare = ((sql: string) => {
+      const stmt = realPrepare(sql);
+      if (/FROM\s+owner_request_log/i.test(sql) && /messages_json/i.test(sql)) {
+        const realGet = stmt.get.bind(stmt);
+        (stmt as unknown as { get: typeof stmt.get }).get = ((...args: unknown[]) => {
+          ownerPayloadSeen++;
+          if (failOnOwnerPayload > 0 && ownerPayloadSeen === failOnOwnerPayload) {
+            throw new Error("simulated crash in owner chunk 2");
+          }
+          return (realGet as (...a: unknown[]) => unknown)(...args);
+        }) as typeof stmt.get;
+      }
+      if (/FROM\s+delegations/i.test(sql)) {
+        const realAll = stmt.all.bind(stmt);
+        (stmt as unknown as { all: typeof stmt.all }).all = ((...args: unknown[]) => {
+          delegPageSeen++;
+          if (failOnDelegPage > 0 && delegPageSeen === failOnDelegPage) {
+            throw new Error("simulated crash in delegation chunk 2");
+          }
+          return (realAll as (...a: unknown[]) => unknown[])(...args);
+        }) as typeof stmt.all;
+      }
+      return stmt;
+    }) as typeof db.prepare;
+
+    const getMeta = (key: string) =>
+      (db.prepare(`SELECT value FROM task_exposure_meta WHERE key = ?`).get(key) as { value: string } | undefined)?.value;
+    const countEvents = () =>
+      (db.prepare(`SELECT COUNT(*) AS n FROM task_exposure_events WHERE event_key LIKE 'backfill:%'`).get() as { n: number }).n;
+
+    // Crash inside owner chunk 2: chunk 1 (256 rows) must remain committed.
+    expect(() => backfillTaskExposures(db, "2026-07-14T20:04:00.000Z")).toThrow("simulated crash in owner chunk 2");
+    expect(getMeta(`backfill_owner_cursor:${TASK_FINGERPRINT_VERSION}`)).toBe("256");
+    expect(getMeta(`backfill_delegation_cursor:${TASK_FINGERPRINT_VERSION}`)).toBeUndefined();
+    expect(getMeta("historical_events_imported")).toBe("256");
+    expect(getMeta("historical_backfill_from")).toBe("2026-07-10T00:01:00.000Z");
+    expect(getMeta("historical_backfill_through")).toBe("2026-07-10T04:16:00.000Z");
+    expect(getMeta("historical_backfill_completed_at")).toBeUndefined();
+    expect(countEvents()).toBe(256);
+
+    // Resume, then crash before delegation chunk 2: all 520 owner rows + delegation chunk 1 (256 rows) committed.
+    failOnOwnerPayload = 0;
+    failOnDelegPage = 2;
+    ownerPayloadSeen = 0;
+    delegPageSeen = 0;
+    expect(() => backfillTaskExposures(db, "2026-07-14T20:05:00.000Z")).toThrow("simulated crash in delegation chunk 2");
+    expect(ownerPayloadSeen).toBe(264);
+    expect(getMeta(`backfill_owner_cursor:${TASK_FINGERPRINT_VERSION}`)).toBe("520");
+    expect(JSON.parse(getMeta(`backfill_delegation_cursor:${TASK_FINGERPRINT_VERSION}`)!)).toEqual({ ts: "2026-07-11T04:16:00.000Z", id: "cd-256" });
+    expect(getMeta("historical_events_imported")).toBe(String(520 + 255));
+    expect(getMeta("historical_rows_skipped_inexact")).toBe("1");
+    expect(getMeta("historical_backfill_completed_at")).toBeUndefined();
+    expect(countEvents()).toBe(520 + 255);
+
+    // Final resume completes only remaining delegation rows with zero duplicates.
+    failOnDelegPage = 0;
+    ownerPayloadSeen = 0;
+    const resumed = backfillTaskExposures(db, "2026-07-14T20:06:00.000Z");
+    expect(ownerPayloadSeen).toBe(0);
+    expect(resumed).toEqual({
+      ownerRowsScanned: 0,
+      delegationRowsScanned: 264,
+      eventsImported: 263,
+      rowsSkippedInexact: 1,
+      sourceFrom: "2026-07-11T04:17:00.000Z",
+      sourceThrough: "2026-07-11T08:40:00.000Z",
+    });
+    expect(JSON.parse(getMeta(`backfill_delegation_cursor:${TASK_FINGERPRINT_VERSION}`)!)).toEqual({ ts: "2026-07-11T08:40:00.000Z", id: "cd-520" });
+    expect(getMeta("historical_events_imported")).toBe(String(520 + 518));
+    expect(getMeta("historical_rows_skipped_inexact")).toBe("2");
+    expect(getMeta("historical_backfill_from")).toBe("2026-07-10T00:01:00.000Z");
+    expect(getMeta("historical_backfill_through")).toBe("2026-07-11T08:40:00.000Z");
+    expect(getMeta("historical_backfill_completed_at")).toBe("2026-07-14T20:06:00.000Z");
+    expect(countEvents()).toBe(520 + 518);
+  });
+
+  it("does not double-count or transiently drop historical_rows_skipped_inexact across multi-chunk pre-cursor upgrades (INFER-649)", () => {
+    const db = makeDb();
+    db.exec(`
+      CREATE TABLE owner_request_log (
+        id INTEGER PRIMARY KEY, ts TEXT NOT NULL, route TEXT NOT NULL, messages_json TEXT NOT NULL
+      );
+      CREATE TABLE delegations (
+        id TEXT PRIMARY KEY, ts TEXT NOT NULL, source TEXT, model_id TEXT NOT NULL, prompt_excerpt TEXT
+      );
+    `);
+    db.transaction(() => {
+      db.prepare(`INSERT INTO owner_request_log VALUES (?, ?, ?, ?)`).run(
+        Number.MIN_SAFE_INTEGER, "2026-07-10T00:00:00.000Z", "chat",
+        JSON.stringify([{ role: "user", content: "min safe integer id task" }])
+      );
+      const ins = db.prepare(`INSERT INTO delegations VALUES (?, ?, ?, ?, ?)`);
+      for (let i = 1; i <= 300; i++) {
+        const ts = `2026-07-10T${String(Math.floor(i / 60)).padStart(2, "0")}:${String(i % 60).padStart(2, "0")}:00.000Z`;
+        ins.run(`pre-${i}`, ts, "gateway", "mellum", i <= 260 ? "q".repeat(280) : `short ${i}`);
+      }
+    })();
+    // Pre-INFER-649 DB with prior metadata + an unrelated prior fingerprint version cursor.
+    db.prepare(`INSERT INTO task_exposure_meta (key, value) VALUES ('historical_rows_skipped_inexact', '260')`).run();
+    db.prepare(`INSERT INTO task_exposure_meta (key, value) VALUES ('historical_events_imported', '40')`).run();
+    db.prepare(`INSERT INTO task_exposure_meta (key, value) VALUES ('historical_backfill_completed_at', '2026-07-14T20:00:00.000Z')`).run();
+    db.prepare(`INSERT INTO task_exposure_meta (key, value) VALUES ('backfill_owner_cursor:legacy-v0', '999999')`).run();
+
+    // Crash after delegation chunk 1: visible historical_rows_skipped_inexact stays 260 (no transient drop to 256).
+    const realPrepare = db.prepare.bind(db);
+    let delegCalls = 0;
+    (db as unknown as { prepare: typeof db.prepare }).prepare = ((sql: string) => {
+      const stmt = realPrepare(sql);
+      if (/FROM\s+delegations/i.test(sql) && /LIMIT\s+256/i.test(sql)) {
+        const realAll = stmt.all.bind(stmt);
+        (stmt as unknown as { all: typeof stmt.all }).all = ((...args: unknown[]) => {
+          delegCalls++;
+          if (delegCalls === 2) throw new Error("interrupt after deleg chunk 1");
+          return (realAll as (...a: unknown[]) => unknown[])(...args);
+        }) as typeof stmt.all;
+      }
+      return stmt;
+    }) as typeof db.prepare;
+
+    expect(() => backfillTaskExposures(db, "2026-07-14T20:04:00.000Z")).toThrow("interrupt after deleg chunk 1");
+    expect((db.prepare(`SELECT value FROM task_exposure_meta WHERE key = 'historical_rows_skipped_inexact'`).get() as { value: string }).value).toBe("260");
+
+    // Finish upgrade + confirm MIN_SAFE_INTEGER id was imported in chunk 1 despite legacy-v0 cursor.
+    (db as unknown as { prepare: typeof db.prepare }).prepare = realPrepare;
+    const done = backfillTaskExposures(db, "2026-07-14T20:05:00.000Z");
+    expect(done.ownerRowsScanned).toBe(0);
+    expect((db.prepare(`SELECT value FROM task_exposure_meta WHERE key = 'historical_rows_skipped_inexact'`).get() as { value: string }).value).toBe("260");
+    const lookup = lookupTaskExposures({
+      fingerprint_version: TASK_FINGERPRINT_VERSION,
+      fingerprints: [taskTextFingerprint("min safe integer id task").sha256],
+    }, db, "2026-07-14T20:06:00.000Z");
+    expect(lookup.results[0]?.seen).toBe(true);
+  });
+
+  it("supports deferBackfill: true and cooperative abortable chunked backfill (INFER-649)", async () => {
+    const db = makeDb("2026-07-14T20:00:00.000Z");
+    db.exec(`
+      CREATE TABLE owner_request_log (
+        id INTEGER PRIMARY KEY, ts TEXT NOT NULL, route TEXT NOT NULL, messages_json TEXT NOT NULL
+      );
+      CREATE TABLE delegations (
+        id TEXT PRIMARY KEY, ts TEXT NOT NULL, source TEXT, model_id TEXT NOT NULL, prompt_excerpt TEXT
+      );
+    `);
+    db.transaction(() => {
+      const insertOwner = db.prepare(`INSERT INTO owner_request_log VALUES (?, ?, ?, ?)`);
+      const insertDeleg = db.prepare(`INSERT INTO delegations VALUES (?, ?, ?, ?, ?)`);
+      for (let i = 1; i <= 300; i++) {
+        const ts = `2026-07-12T${String(Math.floor(i / 60)).padStart(2, "0")}:${String(i % 60).padStart(2, "0")}:00.000Z`;
+        insertOwner.run(i, ts, "chat", JSON.stringify([{ role: "user", content: `deferred owner ${i}` }]));
+        insertDeleg.run(`dd-${i}`, ts, "gateway", "mellum", `deferred deleg ${i}`);
+      }
+    })();
+    db.prepare(`INSERT INTO task_exposure_meta (key, value) VALUES ('first_live_capture_gap_at', '2026-07-14T20:05:00.000Z')`).run();
+
+    const realPrepare = db.prepare.bind(db);
+    let sourcePayloadOrScanReads = 0;
+    (db as unknown as { prepare: typeof db.prepare }).prepare = ((sql: string) => {
+      if (/FROM\s+(owner_request_log|delegations)/i.test(sql) && /messages_json|prompt_excerpt/i.test(sql)) {
+        sourcePayloadOrScanReads++;
+      }
+      return realPrepare(sql);
+    }) as typeof db.prepare;
+
+    const initSummary = initializeTaskExposureRegistry(db, "2026-07-14T21:00:00.000Z", { deferBackfill: true });
+    expect(sourcePayloadOrScanReads).toBe(0);
+    // Live post-listen traffic inserted after init must not be double-backfilled as legacy-inexact.
+    db.prepare(`INSERT INTO owner_request_log VALUES (?, ?, ?, ?)`).run(
+      301, "2026-07-14T21:00:00.500Z", "chat", JSON.stringify([{ role: "user", content: "live post-listen task" }])
+    );
+    db.prepare(`INSERT INTO delegations VALUES (?, ?, ?, ?, ?)`).run(
+      "dd-301", "2026-07-14T21:00:00.500Z", "gateway", "mellum", "live post-listen deleg"
+    );
+    expect(initSummary).toEqual({
+      ownerRowsScanned: 0,
+      delegationRowsScanned: 0,
+      eventsImported: 0,
+      rowsSkippedInexact: 0,
+      sourceFrom: null,
+      sourceThrough: null,
+    });
+    expect(listTaskExposureCoverageEpochs(db)).toHaveLength(2);
+    expect(lookupTaskExposures({
+      fingerprint_version: TASK_FINGERPRINT_VERSION,
+      fingerprints: [sha256("after restart")],
+    }, db, "2026-07-14T21:00:01.000Z").coverage).toMatchObject({
+      coverage_complete: true,
+      from: "2026-07-14T21:00:00.000Z",
+      historical_events_imported: 0,
+    });
+
+    // Abort immediately after chunk 1 completes by aborting inside a payload read in chunk 1.
+    const abortController = new AbortController();
+    let payloadReads = 0;
+    (db as unknown as { prepare: typeof db.prepare }).prepare = ((sql: string) => {
+      const stmt = realPrepare(sql);
+      if (/FROM\s+owner_request_log/i.test(sql) && /messages_json/i.test(sql)) {
+        const realGet = stmt.get.bind(stmt);
+        (stmt as unknown as { get: typeof stmt.get }).get = ((...args: unknown[]) => {
+          payloadReads++;
+          if (payloadReads === 10) abortController.abort();
+          return (realGet as (...a: unknown[]) => unknown)(...args);
+        }) as typeof stmt.get;
+      }
+      return stmt;
+    }) as typeof db.prepare;
+
+    const partial = await runTaskExposureBackfillChunked(db, "2026-07-14T21:00:02.000Z", {
+      signal: abortController.signal,
+    });
+    expect(partial.ownerRowsScanned).toBe(256);
+    expect(partial.delegationRowsScanned).toBe(0);
+    expect(partial.eventsImported).toBe(256);
+
+    // Finish remaining chunks cooperatively and observe yielding *between* chunks (not only before chunk 1).
+    let chunkSteps = 0;
+    let yieldsBetweenChunks = 0;
+    (db as unknown as { prepare: typeof db.prepare }).prepare = ((sql: string) => {
+      const stmt = realPrepare(sql);
+      if (/FROM\s+delegations/i.test(sql) && /LIMIT\s+256/i.test(sql)) {
+        const realAll = stmt.all.bind(stmt);
+        (stmt as unknown as { all: typeof stmt.all }).all = ((...args: unknown[]) => {
+          chunkSteps++;
+          if (chunkSteps === 1) {
+            setImmediate(() => { yieldsBetweenChunks++; });
+          }
+          return (realAll as (...a: unknown[]) => unknown[])(...args);
+        }) as typeof stmt.all;
+      }
+      return stmt;
+    }) as typeof db.prepare;
+    const rest = await runTaskExposureBackfillChunked(db, "2026-07-14T21:00:03.000Z");
+    expect(yieldsBetweenChunks).toBe(1);
+    const liveTaskLookup = lookupTaskExposures({
+      fingerprint_version: TASK_FINGERPRINT_VERSION,
+      fingerprints: [
+        taskTextFingerprint("live post-listen task").sha256,
+        taskTextFingerprint("live post-listen deleg").sha256,
+      ],
+    }, db, "2026-07-14T21:00:03.500Z");
+    expect(liveTaskLookup.results.map((r) => r.seen)).toEqual([false, false]);
+    expect(rest).toMatchObject({
+      ownerRowsScanned: 44,
+      delegationRowsScanned: 300,
+      eventsImported: 344,
+      rowsSkippedInexact: 0,
+    });
+
+    // Closed DB exits cleanly instead of rejecting.
+    db.close();
+    await expect(runTaskExposureBackfillChunked(db, "2026-07-14T21:00:04.000Z")).resolves.toEqual({
+      ownerRowsScanned: 0,
+      delegationRowsScanned: 0,
+      eventsImported: 0,
+      rowsSkippedInexact: 0,
+      sourceFrom: null,
+      sourceThrough: null,
+    });
+  });
+  it("handles 64-bit owner ids > MAX_SAFE_INTEGER, equal-ts delegation boundaries, DELETE+VACUUM, and exact-256 finalize (INFER-649)", async () => {
+    const db = makeDb("2026-07-14T20:00:00.000Z");
+    db.exec(`
+      CREATE TABLE owner_request_log (
+        id INTEGER PRIMARY KEY, ts TEXT NOT NULL, route TEXT NOT NULL, messages_json TEXT NOT NULL
+      );
+      CREATE TABLE delegations (
+        id TEXT PRIMARY KEY, ts TEXT NOT NULL, source TEXT, model_id TEXT NOT NULL, prompt_excerpt TEXT
+      );
+    `);
+    const insOwner = db.prepare(`INSERT INTO owner_request_log VALUES (?, ?, ?, ?)`);
+    const insDeleg = db.prepare(`INSERT INTO delegations VALUES (?, ?, ?, ?, ?)`);
+    db.transaction(() => {
+      // Exact 256 owner rows ending above Number.MAX_SAFE_INTEGER with consecutive odd 64-bit integers.
+      for (let i = 1; i <= 254; i++) {
+        insOwner.run(i, "2026-07-10T01:00:00.000Z", "chat", JSON.stringify([{ role: "user", content: `safe owner ${i}` }]));
+      }
+      insOwner.run(9007199254740993n, "2026-07-10T02:00:00.000Z", "chat", JSON.stringify([{ role: "user", content: "big odd 1" }]));
+      insOwner.run(9007199254740995n, "2026-07-10T03:00:00.000Z", "mcp", JSON.stringify([{ role: "user", content: "big odd 2" }]));
+      // 260 delegations sharing the same timestamp (tie-broken by id across chunk boundary).
+      for (let i = 1; i <= 260; i++) {
+        insDeleg.run(`eq-${String(i).padStart(3, "0")}`, "2026-07-11T00:00:00.000Z", "gateway", "mellum", `equal ts ${i}`);
+      }
+    })();
+
+    db.prepare(`INSERT INTO task_exposure_meta (key, value) VALUES ('historical_backfill_completed_at', '2026-07-14T19:00:00.000Z')`).run();
+    // Defer boot, abort after exact-256 owner chunk (before empty probe), then verify pending_finalize updates completed_at on resume.
+    initializeTaskExposureRegistry(db, "2026-07-14T20:01:00.000Z", { deferBackfill: true });
+    const ac = new AbortController();
+    let idPages = 0;
+    const realPrepare = db.prepare.bind(db);
+    (db as unknown as { prepare: typeof db.prepare }).prepare = ((sql: string) => {
+      const stmt = realPrepare(sql);
+      if (/SELECT id\s+FROM owner_request_log/i.test(sql)) {
+        const realAll = stmt.all.bind(stmt);
+        (stmt as unknown as { all: typeof stmt.all }).all = ((...args: unknown[]) => {
+          idPages++;
+          if (idPages === 2) ac.abort();
+          return (realAll as (...a: unknown[]) => unknown[])(...args);
+        }) as typeof stmt.all;
+      }
+      return stmt;
+    }) as typeof db.prepare;
+    await runTaskExposureBackfillChunked(db, "2026-07-14T20:01:05.000Z", { signal: ac.signal });
+    (db as unknown as { prepare: typeof db.prepare }).prepare = realPrepare;
+
+    // Delete earlier delegations + VACUUM (which renumbers rowids) before resuming; (ts, id) cursor must still finish eq-001..eq-260.
+    db.prepare(`DELETE FROM delegations WHERE id IN ('eq-001', 'eq-002')`).run();
+    db.exec(`VACUUM`);
+
+    // A full backfillTaskExposures clears any stale deferred ceiling and completes cleanly.
+    const resumed = backfillTaskExposures(db, "2026-07-14T20:02:00.000Z");
+    expect(resumed).toMatchObject({ ownerRowsScanned: 0, delegationRowsScanned: 258, eventsImported: 258 });
+    expect((db.prepare(`SELECT value FROM task_exposure_meta WHERE key = 'historical_backfill_completed_at'`).get() as { value: string }).value).toBe("2026-07-14T20:02:00.000Z");
+
+    const lookup = lookupTaskExposures({
+      fingerprint_version: TASK_FINGERPRINT_VERSION,
+      fingerprints: [
+        taskTextFingerprint("big odd 1").sha256,
+        taskTextFingerprint("big odd 2").sha256,
+        taskTextFingerprint("equal ts 256").sha256,
+        taskTextFingerprint("equal ts 260").sha256,
+      ],
+    }, db, "2026-07-14T20:03:00.000Z");
+    expect(lookup.results.map((r) => r.seen)).toEqual([true, true, true, true]);
   });
 });
 

@@ -7,6 +7,8 @@
  * exclusive maintenance window, so the transient server never competes with gateway traffic, and it
  * never touches llama-swap, the roster or the gateway configuration.
  */
+import { posix } from "node:path";
+
 import type { HostSample, ProtectedUnitState } from "./gate-b-calibration.js";
 
 export interface CanaryArm {
@@ -26,9 +28,22 @@ export interface CanaryConfig {
   model: string;
   gguf: string;
   ggufSha256: string;
+  /**
+   * Optional separate draft model for block speculation (DFlash/DFlash2, INFER-647). Pinned by
+   * sha256 like the main GGUF and passed as `-md` only to arms that select a draft-model spec type,
+   * so control arms never load it. Both fields are present together or absent together.
+   */
+  draftGguf: string | null;
+  draftGgufSha256: string | null;
   runtimeBin: string;
   port: number;
   windowSeconds: number;
+  /**
+   * Usable host memory the canary needs before every server launch (GiB), also checked by
+   * `op canary` before sudo. Below it a required arm stops the run and an optional arm is skipped,
+   * so a large model never squeezes resident production models. Defaults to the 8 GiB floor.
+   */
+  minStartUsableGiB: number;
   arms: CanaryArm[];
 }
 
@@ -44,6 +59,9 @@ export const CANARY_LIMITS = {
   /** Port range reserved for transient canary servers (5920 was qwen4, 5921 LFM3). */
   minPort: 5920,
   maxPort: 5929,
+  /** Bounds for minStartUsableGiB: never below the running floor, never above the host. */
+  minStartUsableGiB: 8,
+  maxStartUsableGiB: 120,
 } as const;
 
 /** A plain token for argv: no shell is ever used, but odd bytes are still refused. */
@@ -61,7 +79,13 @@ const SERVER_FLAGS = new Set([
   "-c", "-ngl", "-ub", "-b", "-np", "--jinja", "-fa", "-ctk", "-ctv", "--cache-ram", "-t", "--no-mmap",
   // Thinking control for templates that think by default (LFM3: enable_thinking=true).
   "--reasoning", "--reasoning-budget",
+  // Speculation: built-in MTP from the same GGUF (NemoChonk, llama.cpp #35052), or a DFlash/DFlash2
+  // draft model whose path comes only from the config's pinned draftGguf (INFER-647), never argv.
+  "--spec-type", "--spec-draft-n-max", "-ngld",
 ]);
+
+/** Spec types that need the config's pinned draft model; the runner adds `-md` for them. */
+export const DRAFT_MODEL_SPEC_TYPES: ReadonlySet<string> = new Set(["draft-dflash", "draft-dflash2"]);
 const SUITE_FLAGS = new Set([
   "--only", "--long-k", "--long-tolerance", "--thinking-control", "--suite-deadline", "--speed-prompts",
   "--speed-reps", "--max-tokens", "--timeout", "--request-deadline",
@@ -72,13 +96,35 @@ function fail(message: string): never {
 }
 
 /** Every token that starts with "-" must be an allowed flag; values may not start with "-". */
-function stringArray(value: unknown, what: string, allowed: Set<string>): string[] {
+function stringArray(value: unknown, what: string, allowed: Set<string>, hasDraftModel = false): string[] {
   if (!Array.isArray(value) || value.length > 40) fail(`${what} must be an array of at most 40 strings`);
-  return value.map((a) => {
+  const out = value.map((a) => {
     if (typeof a !== "string" || !ARG.test(a)) fail(`${what} has an unsafe argument`);
     if (a.startsWith("-") && !allowed.has(a)) fail(`${what} may not set ${a}`);
     return a;
   });
+  // Value-restricted flags: built-in MTP, or DFlash/DFlash2 only when the config pins a draft
+  // model (never n-gram or a draft path in argv); the draft length is a small integer and the
+  // draft's GPU layer count a plain integer.
+  out.forEach((a, i) => {
+    const next = out[i + 1] ?? "";
+    if (a === "--spec-type" && next !== "draft-mtp" && !(hasDraftModel && DRAFT_MODEL_SPEC_TYPES.has(next))) {
+      fail(`${what} --spec-type must be draft-mtp${hasDraftModel ? ", draft-dflash or draft-dflash2" : " (DFlash needs draftGguf)"}`);
+    }
+    if (a === "--spec-draft-n-max" && !/^(?:[1-9]|1[0-6])$/.test(next)) fail(`${what} --spec-draft-n-max must be 1–16`);
+    if (a === "-ngld" && !/^(?:0|[1-9][0-9]{0,2})$/.test(next)) fail(`${what} -ngld must be 0–999`);
+  });
+  for (const once of ["--spec-type", "--spec-draft-n-max", "-ngld"]) {
+    if (out.filter((a) => a === once).length > 1) fail(`${what} may set ${once} once`);
+  }
+  if (out.includes("-ngld") && !usesDraftModel(out)) fail(`${what} -ngld needs a draft-model --spec-type`);
+  return out;
+}
+
+/** True when these server args select a spec type that needs the separate draft model. */
+export function usesDraftModel(serverArgs: readonly string[]): boolean {
+  const i = serverArgs.indexOf("--spec-type");
+  return i >= 0 && DRAFT_MODEL_SPEC_TYPES.has(serverArgs[i + 1] ?? "");
 }
 
 /** Parse and validate the reviewed canary config. Every field is required and checked. */
@@ -90,15 +136,33 @@ export function parseCanaryConfig(text: string): CanaryConfig {
     fail("not valid JSON");
   }
   if (typeof raw !== "object" || raw === null || Array.isArray(raw)) fail("must be an object");
-  const known = new Set(["ticket", "model", "gguf", "ggufSha256", "runtimeBin", "port", "windowSeconds", "arms"]);
+  const known = new Set(["ticket", "model", "gguf", "ggufSha256", "draftGguf", "draftGgufSha256", "runtimeBin", "port", "windowSeconds", "minStartUsableGiB", "arms"]);
   for (const key of Object.keys(raw)) if (!known.has(key)) fail(`unknown field ${key}`);
   const { ticket, model, gguf, ggufSha256, runtimeBin, port, windowSeconds, arms } = raw;
+  // Default only when the field is absent: an explicit null is invalid, never a lower floor.
+  const minStartUsableGiB = Object.hasOwn(raw, "minStartUsableGiB") ? raw["minStartUsableGiB"] : CANARY_LIMITS.minStartUsableGiB;
+  if (typeof minStartUsableGiB !== "number" || !Number.isInteger(minStartUsableGiB) || minStartUsableGiB < CANARY_LIMITS.minStartUsableGiB || minStartUsableGiB > CANARY_LIMITS.maxStartUsableGiB) {
+    fail(`minStartUsableGiB must be an integer ${CANARY_LIMITS.minStartUsableGiB}–${CANARY_LIMITS.maxStartUsableGiB}`);
+  }
   if (typeof ticket !== "string" || !/^INFER-\d{1,5}$/.test(ticket)) fail("ticket must be INFER-<n>");
   if (typeof model !== "string" || !MODEL.test(model)) fail("model must be a lowercase model id");
   for (const [name, p] of [["gguf", gguf], ["runtimeBin", runtimeBin]] as const) {
     if (typeof p !== "string" || !ABS_PATH.test(p) || p.split("/").includes("..")) fail(`${name} must be an absolute path under /home/magnus`);
+    if (posix.normalize(p) !== p || p.endsWith("/")) fail(`${name} must be a canonical path`);
   }
   if (typeof ggufSha256 !== "string" || !/^[0-9a-f]{64}$/.test(ggufSha256)) fail("ggufSha256 must be 64 lowercase hex");
+  const hasDraftPath = Object.hasOwn(raw, "draftGguf");
+  if (hasDraftPath !== Object.hasOwn(raw, "draftGgufSha256")) fail("draftGguf and draftGgufSha256 must be set together");
+  const draftGguf = hasDraftPath ? raw["draftGguf"] : null;
+  const draftGgufSha256 = hasDraftPath ? raw["draftGgufSha256"] : null;
+  if (hasDraftPath) {
+    if (typeof draftGguf !== "string" || !ABS_PATH.test(draftGguf) || draftGguf.split("/").includes("..")) fail("draftGguf must be an absolute path under /home/magnus");
+    // A canonical path only (no "//", "/./" or trailing "/"), so the string comparison with gguf
+    // means what it says; the runner also refuses a symlink before every launch.
+    if (posix.normalize(draftGguf) !== draftGguf || draftGguf.endsWith("/")) fail("draftGguf must be a canonical path");
+    if (draftGguf === gguf) fail("draftGguf must differ from gguf");
+    if (typeof draftGgufSha256 !== "string" || !/^[0-9a-f]{64}$/.test(draftGgufSha256)) fail("draftGgufSha256 must be 64 lowercase hex");
+  }
   if (typeof port !== "number" || !Number.isInteger(port) || port < CANARY_LIMITS.minPort || port > CANARY_LIMITS.maxPort) {
     fail(`port must be ${CANARY_LIMITS.minPort}–${CANARY_LIMITS.maxPort}`);
   }
@@ -123,27 +187,83 @@ export function parseCanaryConfig(text: string): CanaryConfig {
       label: arm["label"],
       required: arm["required"],
       minChildSecondsLeft: left,
-      serverArgs: stringArray(arm["serverArgs"], `arm ${i} serverArgs`, SERVER_FLAGS),
+      serverArgs: stringArray(arm["serverArgs"], `arm ${i} serverArgs`, SERVER_FLAGS, hasDraftPath),
       suiteArgs: stringArray(arm["suiteArgs"], `arm ${i} suiteArgs`, SUITE_FLAGS),
       toolcallTrials: trials,
     };
   });
   if (!parsed.some((a) => a.required)) fail("at least one arm must be required");
+  if (hasDraftPath && !parsed.some((a) => usesDraftModel(a.serverArgs))) fail("draftGguf is set but no arm uses a draft-model --spec-type");
   if (parsed.some((a, i) => a.required && parsed.slice(0, i).some((b) => !b.required))) {
     fail("required arms must come before optional ones");
   }
-  return { ticket, model, gguf: gguf as string, ggufSha256, runtimeBin: runtimeBin as string, port, windowSeconds, arms: parsed };
+  return {
+    ticket, model, gguf: gguf as string, ggufSha256,
+    draftGguf: draftGguf as string | null, draftGgufSha256: draftGgufSha256 as string | null,
+    runtimeBin: runtimeBin as string, port, windowSeconds, minStartUsableGiB, arms: parsed,
+  };
+}
+
+/** Why the first server may not start, or null: usable memory below the config's start floor. */
+export function startFloorViolation(config: Pick<CanaryConfig, "minStartUsableGiB">, usableBytes: number): string | null {
+  const floor = config.minStartUsableGiB * 1024 ** 3;
+  if (usableBytes >= floor) return null;
+  return `usable memory ${(usableBytes / 1024 ** 3).toFixed(1)} GiB is below the start floor of ${config.minStartUsableGiB} GiB`;
+}
+
+/** The unit may start at most this long after the planned start (its RuntimeMaxSec assumes it). */
+export const MAX_START_DELAY_MS = 60_000;
+
+/** systemd stop grace for the canary unit (KillMode=mixed, then SIGKILL). */
+export const CANARY_STOP_TIMEOUT_SECONDS = 5 * 60;
+/**
+ * The unit, including its stop grace, must be gone before the gateway fence ends. The runner asks
+ * for a fence ending at most 180 s before the approved window end (60 s drain + 120 s end margin);
+ * 60 s cover the allowed late start, another 60 s are slack for GPU teardown after SIGKILL, and
+ * 10 s absorb the runner's whole-second TTL and the open request's own latency.
+ */
+export const CANARY_UNIT_FENCE_MARGIN_SECONDS = 180 + 60 + 60 + 10;
+/** Slack the granted fence must leave after the unit's worst-case end. */
+const FENCE_SLACK_MS = 60_000;
+
+export function unitRuntimeMaxSeconds(windowSeconds: number): number {
+  return windowSeconds - CANARY_STOP_TIMEOUT_SECONDS - CANARY_UNIT_FENCE_MARGIN_SECONDS;
+}
+
+/** Latest moment the unit can still exist: latest allowed start + RuntimeMaxSec + stop grace. */
+export function unitLatestEndMs(windowEndMs: number, windowSeconds: number): number {
+  const latestStart = windowEndMs - windowSeconds * 1000 + MAX_START_DELAY_MS;
+  return latestStart + (unitRuntimeMaxSeconds(windowSeconds) + CANARY_STOP_TIMEOUT_SECONDS) * 1000;
+}
+
+/** Why no server may start under this granted fence, or null (fence covers the unit plus slack). */
+export function fenceTooShortProblem(fenceExpiresAtMs: number, windowEndMs: number, windowSeconds: number): string | null {
+  const needed = unitLatestEndMs(windowEndMs, windowSeconds) + FENCE_SLACK_MS;
+  if (Number.isFinite(fenceExpiresAtMs) && fenceExpiresAtMs >= needed) return null;
+  return `the granted fence ends ${Number.isFinite(fenceExpiresAtMs) ? new Date(fenceExpiresAtMs).toISOString() : "at an unreadable time"}, before the unit's latest end plus slack (${new Date(needed).toISOString()})`;
+}
+
+/** Why the runner may not start this late, or null. windowEnd = planned start + windowSeconds. */
+export function lateStartProblem(nowMs: number, windowEndMs: number, windowSeconds: number): string | null {
+  const delay = nowMs - (windowEndMs - windowSeconds * 1000);
+  if (delay <= MAX_START_DELAY_MS) return null;
+  return `the unit started ${Math.round(delay / 1000)} s after the planned start (at most ${MAX_START_DELAY_MS / 1000} s); its lifetime would outlast the fence`;
 }
 
 export function canaryOrigin(config: CanaryConfig): string {
   return `http://127.0.0.1:${config.port}`;
 }
 
-/** argv of the transient llama-server: loopback only, the model's own alias, no API surface extras. */
+/**
+ * argv of the transient llama-server: loopback only, the model's own alias, no API surface extras.
+ * The pinned draft model is added only for an arm that selects a draft-model spec type.
+ */
 export function serverArgv(config: CanaryConfig, arm: CanaryArm): string[] {
+  const draft = config.draftGguf !== null && usesDraftModel(arm.serverArgs) ? ["-md", config.draftGguf] : [];
   return [
     config.runtimeBin,
     "-m", config.gguf,
+    ...draft,
     "--alias", config.model,
     "--host", "127.0.0.1",
     "--port", String(config.port),

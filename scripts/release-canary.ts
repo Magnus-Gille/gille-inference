@@ -32,7 +32,7 @@
  */
 import { spawn, execFile, type ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
-import { accessSync, closeSync, constants, createReadStream, existsSync, mkdirSync, openSync, readFileSync, statfsSync, writeFileSync, appendFileSync } from "node:fs";
+import { accessSync, closeSync, constants, createReadStream, existsSync, fstatSync, mkdirSync, openSync, readFileSync, statfsSync, writeFileSync, appendFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { connect } from "node:net";
 import { join, resolve } from "node:path";
@@ -59,12 +59,16 @@ import {
   parseCanaryConfig,
   readSuiteResults,
   renderCanarySummary,
+  fenceTooShortProblem,
+  lateStartProblem,
   residencyProblems,
+  startFloorViolation,
   serverArgv,
   suiteArgv,
   toolcallRunArgv,
   toolcallSummarizeArgv,
   toolcallVerdict,
+  usesDraftModel,
   type ArmResult,
   type CanaryArm,
   type CanaryConfig,
@@ -152,6 +156,37 @@ async function sha256File(path: string): Promise<string> {
   return hash.digest("hex");
 }
 
+/** Prefix of every draft-file problem; the arm loop turns one into a stop of the whole run. */
+export const DRAFT_PROBLEM_PREFIX = "the draft GGUF ";
+
+/**
+ * Why a pinned file may not be used, or null: it must be a regular file (not a symlink) whose
+ * sha256 matches. The leaf is opened once with O_NOFOLLOW and both the type check (fstat) and the
+ * hash use that descriptor, so they see the same inode. llama-server still reopens the path by
+ * name afterwards; that residual gap needs write access to the owner's model directory and is
+ * documented in the runbook. Used for the draft in preflight and right before every arm that
+ * loads it.
+ */
+export async function pinnedFileProblem(path: string, sha256: string, what: string): Promise<string | null> {
+  let fd: number;
+  try {
+    // O_NONBLOCK: a FIFO swapped in must not block the event loop (sampler, SIGTERM, window).
+    fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === "ELOOP" ? `the ${what} is not a regular file` : `the ${what} cannot be read`;
+  }
+  try {
+    if (!fstatSync(fd).isFile()) return `the ${what} is not a regular file`;
+    const hash = createHash("sha256");
+    for await (const chunk of createReadStream("", { fd, autoClose: false, start: 0 })) hash.update(chunk as Buffer);
+    return hash.digest("hex") === sha256 ? null : `the ${what} sha256 does not match the config`;
+  } catch {
+    return `the ${what} cannot be read`;
+  } finally {
+    closeSync(fd);
+  }
+}
+
 function diskFreeBytes(path: string): number | null {
   try {
     const s = statfsSync(path);
@@ -227,6 +262,12 @@ async function staticProblems(inputs: Inputs, outRoot: string): Promise<{ proble
   } catch {
     problems.push("the GGUF cannot be read");
   }
+  let draftOk: boolean | null = null;
+  if (config.draftGguf !== null && config.draftGgufSha256 !== null) {
+    const problem = await pinnedFileProblem(config.draftGguf, config.draftGgufSha256, "draft GGUF");
+    draftOk = problem === null;
+    if (problem !== null) problems.push(problem);
+  }
   try {
     accessSync(config.runtimeBin, constants.X_OK);
   } catch {
@@ -246,6 +287,8 @@ async function staticProblems(inputs: Inputs, outRoot: string): Promise<{ proble
   const sample = await readSample(inputs.gpuPci);
   if (sample.oomKill === null) problems.push("oom_kill unreadable");
   if (sample.usableBytes < CANARY_LIMITS.minUsableBytes) problems.push("usable memory below 8 GiB");
+  const startFloor = startFloorViolation(config, sample.usableBytes);
+  if (startFloor !== null) problems.push(startFloor);
   const disk = diskFreeBytes(outRoot);
   if (disk === null || disk < CANARY_LIMITS.minDiskFreeBytes) problems.push("less than 30 GB free disk");
   let runnerRelease: string | null = null;
@@ -264,6 +307,7 @@ async function staticProblems(inputs: Inputs, outRoot: string): Promise<{ proble
       arms: config.arms.map((a) => a.label),
       configSha256: inputs.configSha256,
       ggufSha256Ok: ggufOk,
+      draftGgufSha256Ok: draftOk,
       gatewayOrigin: inputs.gatewayOrigin,
       gpuPci: inputs.gpuPci,
       runnerRelease,
@@ -406,6 +450,20 @@ export async function runArm(
     result.serverStopped = true;
     return result;
   }
+  if (config.draftGguf !== null && config.draftGgufSha256 !== null && usesDraftModel(arm.serverArgs)) {
+    const problem = await pinnedFileProblem(config.draftGguf, config.draftGgufSha256, "draft GGUF");
+    if (problem !== null) {
+      result.error = problem;
+      result.serverStopped = true;
+      return result;
+    }
+    // Hashing takes seconds: a stop rule that fired meanwhile must still prevent the launch.
+    if (signal.aborted) {
+      result.error = "stopped";
+      result.serverStopped = true;
+      return result;
+    }
+  }
   log(`arm ${arm.label}: starting llama-server on ${canaryOrigin(config)}`);
   const t0 = Date.now();
   const server = start(serverArgv(config, arm), join(dir, "server.log"));
@@ -475,7 +533,16 @@ async function main(): Promise<void> {
   const windowEnd = windowEndRaw === undefined ? NaN : Date.parse(windowEndRaw);
   if (!windowEndRaw || !/Z$/.test(windowEndRaw) || !Number.isFinite(windowEnd)) throw new Error("--window-end <ISO-8601 UTC, ending in Z> is required");
   if (outRootArg === undefined) throw new Error("--out-root is required");
-  windowTtlSeconds(Date.now(), windowEnd, config.windowSeconds);
+  // Timing problems at unit start are recorded in the receipt like any preflight problem, so
+  // `finish` can verify the end state and revoke the key instead of stopping at a missing receipt.
+  const timingProblems: string[] = [];
+  try {
+    windowTtlSeconds(Date.now(), windowEnd, config.windowSeconds);
+  } catch (err) {
+    timingProblems.push(errorText(err));
+  }
+  const late = lateStartProblem(Date.now(), windowEnd, config.windowSeconds);
+  if (late !== null) timingProblems.push(late);
   const apiKey = readMaintenanceKey(process.env);
   assertKeyShape(apiKey);
   mkdirSync(outRootArg, { recursive: true, mode: 0o700 });
@@ -483,12 +550,26 @@ async function main(): Promise<void> {
   mkdirSync(outDir, { mode: 0o700 });
 
   const pre = await staticProblems(inputs, outRootArg);
+  pre.problems.unshift(...timingProblems);
+  // The TTL is computed once, after the (slow) GGUF hash; too little time left is a preflight
+  // problem with a receipt, never an uncaught throw.
+  let ttlSeconds = 0;
+  if (timingProblems.length === 0) {
+    try {
+      ttlSeconds = windowTtlSeconds(Date.now(), windowEnd, config.windowSeconds);
+    } catch (err) {
+      pre.problems.unshift(errorText(err));
+    }
+  }
   const summary = { ...pre.facts, windowEnd: windowEndRaw };
   writeFileSync(join(outDir, "plan.json"), `${JSON.stringify(summary, null, 2)}\n`, { mode: 0o600 });
   const fetchImpl = boundFetch([inputs.gatewayOrigin, LLAMASWAP_ORIGIN, canaryOrigin(config)]);
   if (pre.problems.length > 0) {
     const inactive = await windowInactive(inputs.gatewayOrigin, apiKey, fetchImpl);
-    writeFileSync(join(outDir, "receipt.json"), `${JSON.stringify({ ...summary, verdict: "NO-GO", stopReason: null, anomaly: null, startError: `preflight failed: ${pre.problems.join("; ")}`, closeError: null, windowOpened: false, windowClosed: inactive, serversStopped: true, residency: [], residencyRead: true, keySelfRevoked: false, arms: [] }, null, 2)}\n`, { mode: 0o600 });
+    // Nothing started and the gateway confirms no window: the key is no longer needed.
+    const keySelfRevoked = inactive ? await selfRevoke(inputs.gatewayOrigin, apiKey, process.env["CANARY_KEY_ALIAS"], fetchImpl) : false;
+    writeFileSync(join(outDir, "receipt.json"), `${JSON.stringify({ ...summary, verdict: "NO-GO", stopReason: null, anomaly: null, startError: `preflight failed: ${pre.problems.join("; ")}`, closeError: null, windowOpened: false, windowClosed: inactive, serversStopped: true, residency: [], residencyRead: true, keySelfRevoked, arms: [] }, null, 2)}\n`, { mode: 0o600 });
+    log(`preflight failed: ${pre.problems.join("; ")}`);
     throw new Error(`preflight failed: ${pre.problems.join("; ")}`);
   }
   const baseline: GuardBaseline = { oomKill: pre.sample.oomKill!, protectedUnits: pre.units };
@@ -509,7 +590,6 @@ async function main(): Promise<void> {
   let windowOpened = false;
   let residency: string[] = [];
   let residencyRead = false;
-  const ttlSeconds = windowTtlSeconds(Date.now(), windowEnd, config.windowSeconds);
   // The window is released only when every server is proven stopped, llama-swap gained nothing,
   // and no host anomaly (OOM kill, protected unit change) fired; otherwise the gateway keeps the
   // fence until its TTL and the owner looks at the box first (AGENTS.md envelope rule).
@@ -526,6 +606,9 @@ async function main(): Promise<void> {
         runChild: async (_command, opened, windowSignal, childDeadlineAt) => {
           windowOpened = true;
           log(`window open (exclusive) until ${new Date(childDeadlineAt).toISOString()} for the arms`);
+          // The unit's worst-case end (late start + RuntimeMaxSec + stop grace + slack) must fall
+          // inside the fence the gateway actually granted; otherwise no server starts.
+          const shortFence = fenceTooShortProblem(Date.parse(opened.expiresAt), windowEnd, config.windowSeconds);
           const guard = new AbortController();
           const signal = AbortSignal.any([windowSignal, termination.signal, guard.signal]);
           const checkWindow = windowChecker(inputs.gatewayOrigin, apiKey, opened.startedAt, fetchImpl);
@@ -579,6 +662,7 @@ async function main(): Promise<void> {
           }, SAMPLE_MS);
           try {
             // A fresh check after the drain and before any server starts.
+            if (shortFence !== null) trip(shortFence);
             await tick();
             await checkWindow(signal).catch((err: unknown) => trip(errorText(err)));
             for (const arm of config.arms) {
@@ -591,7 +675,35 @@ async function main(): Promise<void> {
                 arms.push(skipped(arm, `only ${Math.floor(left / 60)} min left`));
                 continue;
               }
-              arms.push(await runArm(inputs, arm, outDir, fetchImpl, signal, tracker, servers));
+              // Every model load re-checks that the window is still ours (not only every ~30 s).
+              await checkWindow(signal).catch((err: unknown) => trip(errorText(err)));
+              if (signal.aborted) {
+                arms.push(skipped(arm, stopReason ?? "stopped"));
+                continue;
+              }
+              // Every model load re-checks the start floor (the drain or an earlier arm may have left
+              // less memory). Below it a required arm stops the run and an optional arm is skipped; a
+              // failed read stops the run. Neither throws, so the end-state checks below still run.
+              let floor: string | null;
+              try {
+                floor = startFloorViolation(config, (await readSample(inputs.gpuPci)).usableBytes);
+              } catch (err) {
+                floor = `start floor unreadable: ${errorText(err)}`;
+                trip(floor);
+              }
+              if (floor !== null) {
+                if (arm.required) trip(floor);
+                arms.push(skipped(arm, floor));
+                continue;
+              }
+              const ran = await runArm(inputs, arm, outDir, fetchImpl, signal, tracker, servers);
+              arms.push(ran);
+              // A draft that changed after preflight stops the run, even on an optional arm: the
+              // verdict must not stay GO when pinned bytes moved during the window.
+              if (ran.error !== null && ran.error.startsWith(DRAFT_PROBLEM_PREFIX)) {
+                trip(ran.error);
+                continue;
+              }
               if (servers.size > 0) {
                 trip("a canary server could not be proven stopped");
                 break;

@@ -6,7 +6,7 @@ import { homedir } from "node:os";
 import { isAbsolute, join, resolve as resolvePath } from "node:path";
 import { getBackendFailureDescriptor } from "./backend-failure-contract.mjs";
 
-export const M5_CLIENT_VERSION = "1.6.0";
+export const M5_CLIENT_VERSION = "1.6.1";
 // A retry delay above one day is treated as not given: no caller should park itself that long on
 // the word of a remote peer.
 const MAX_RETRY_AFTER_SECONDS = 86_400;
@@ -114,11 +114,21 @@ const FAILURE_LAYERS = new Set([
 
 const DOCTOR_INFERENCE_PROBE_ERROR_CODES = new Set([
   "invalid_input", "malformed_mcp", "tool_error", "timeout", "network_failure",
-  "upstream_error", "upstream_connection_failed", "upstream_timeout", "rate_limited",
-  "quota_exhausted", "model_not_allowed", "model_unavailable", "model_temporarily_unavailable",
-  "budget_exceeded", "token_limit_reached", "completion_unconfirmed", "server_busy",
+  "upstream_error", "upstream_http_error", "upstream_connection_failed", "upstream_timeout",
+  "rate_limited", "quota_exhausted", "model_not_allowed", "model_unavailable",
+  "model_temporarily_unavailable", "insufficient_memory", "memory_admission_unavailable",
+  "empty_response", "rejected_credential", "budget_exceeded", "token_limit_reached",
+  "completion_unconfirmed", "server_busy",
+]);
+const DOCTOR_DEGRADED_NOT_CHECKED_REASONS = new Set([
+  "residency_unavailable",
+  "route_not_configured",
 ]);
 const DOCTOR_INFERENCE_PROBE_MODEL = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/;
+const DOCTOR_DEFAULT_INFERENCE_PROBE_TIMEOUT_MS = 10_000;
+const DOCTOR_MODEL_STATUS_TIMEOUT_MS = 3_500;
+const DOCTOR_MODEL_STATUS_BUDGET_MS = 5_000;
+const MAX_DOCTOR_MODEL_STATUS_CHECKS = 16;
 
 /** The standalone client cannot inspect an interactive host connector session. */
 const UNSUPPORTED_CONNECTOR_DIAGNOSTIC = Object.freeze({
@@ -1282,6 +1292,7 @@ const ASK_REFUSAL_RETRYABLE = new Map([
   ["insufficient_memory", true],
   ["memory_admission_unavailable", false],
   ["server_busy", true],
+  ["not_resident", false],
 ]);
 /**
  * The gateway's own machine-readable cause, when it sends one in the result's `_meta` (newer
@@ -2661,12 +2672,16 @@ async function endpointDoctor({
     .map((tool) => tool?.name)
     .filter((name) => typeof name === "string")
     .sort();
+  const askTool = response.result.tools.find((tool) => tool?.name === "ask");
+  const askRequireResident = askTool?.inputSchema?.properties?.require_resident?.type === "boolean";
   // list_models is a content-free catalogue/discovery check. It does not exercise the model
-  // backend: default doctor never submits inference; explicit probes are added after all gates.
+  // backend; doctor uses the returned IDs internally only to inspect residency via model_status.
   let modelDiscovery = { status: "not_advertised", model_count: null };
+  let modelIds;
   if (tools.includes("list_models")) {
     try {
       const models = await client.models();
+      modelIds = models.models.map((model) => model.id);
       modelDiscovery = {
         status: "available",
         model_count: models.models.length,
@@ -2698,7 +2713,9 @@ async function endpointDoctor({
     inference_observation: sanitizeInferenceObservation(identity),
     gateway_compatibility: classifyGatewayCompatibility(identity),
     tools,
+    ask_require_resident: askRequireResident,
     model_discovery: modelDiscovery,
+    ...(modelIds === undefined ? {} : { model_ids: modelIds }),
     code_loop_transport: await doctorCodeLoopTransport(baseUrl, fetchImpl, timeoutMs),
     client,
   };
@@ -3053,18 +3070,46 @@ function validateDoctorInferenceProbe(value) {
   return { route: value.route, model: value.model };
 }
 
+function validateDoctorNoInference(value, inferenceProbe) {
+  if (value === undefined) return false;
+  if (typeof value !== "boolean") {
+    throw new M5ClientError("invalid_args", "noInference must be a boolean.");
+  }
+  if (value && inferenceProbe !== undefined) {
+    throw new M5ClientError("invalid_args", "noInference cannot be combined with inferenceProbe.");
+  }
+  return value;
+}
+
+function validateDoctorInferenceRoute(value) {
+  if (value === undefined) return undefined;
+  if (value !== "public" && value !== "private") {
+    throw new M5ClientError("invalid_args", "inferenceRoute must be 'public' or 'private'.");
+  }
+  return value;
+}
+
 function finalizeDoctorInferenceProbe(result, request, outcome) {
   if (request === undefined) return result;
   const inferenceProbe = outcome ?? doctorProbeNotChecked(request);
   if (inferenceProbe.status === "not_checked") {
+    const degraded = DOCTOR_DEGRADED_NOT_CHECKED_REASONS.has(inferenceProbe.reason);
     return safeDoctorResult({
       ...result,
+      ...(degraded ? { status: "degraded" } : {}),
+      ...(degraded && result.diagnostic_code === undefined
+        ? { diagnostic_code: inferenceProbe.reason }
+        : {}),
       inference_probe: inferenceProbe,
     });
   }
+  const failed = inferenceProbe.status === "failed";
   return safeDoctorResult({
     ...result,
-    status: inferenceProbe.status === "failed" ? "degraded" : result.status,
+    status: failed ? "degraded" : result.status,
+    ...(failed && result.diagnostic_code === undefined
+      ? { diagnostic_code: "inference_probe_failed" }
+      : {}),
     health_scope: "mcp_catalogue_and_inference_probe",
     inference: { ...result.inference, [request.route]: inferenceProbe.status },
     inference_probe: inferenceProbe,
@@ -3233,7 +3278,307 @@ async function diagnoseExplicitInferenceProbe({
   }
 }
 
-async function runDoctorInferenceProbe(client, request) {
+function parseModelStatusResidency(payload, expectedModel) {
+  let value = payload;
+  if (typeof value === "string") {
+    try {
+      value = JSON.parse(value);
+    } catch {
+      return { residency: "unavailable" };
+    }
+  }
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    return { residency: "unavailable" };
+  }
+  if (Object.prototype.hasOwnProperty.call(value, "model") && value.model !== expectedModel) {
+    return { residency: "unavailable" };
+  }
+  if (value.residency === "resident") {
+    return {
+      residency: "resident",
+      backedOff: value.backoff !== null && value.backoff !== undefined,
+    };
+  }
+  if (value.residency === "not_resident" || value.residency === "unknown") {
+    return { residency: value.residency };
+  }
+  if (value.residency === "unavailable") {
+    return {
+      residency: "unavailable",
+      ...(value.diagnostic_code === "backend_observation_unavailable"
+        ? { diagnosticCode: "backend_observation_unavailable" }
+        : {}),
+    };
+  }
+  return { residency: "unavailable" };
+}
+
+async function findResidentModelForDoctor({
+  baseUrl,
+  route,
+  profile,
+  token,
+  fetchImpl,
+  timeoutMs,
+  localProbes,
+  modelIds,
+}) {
+  const uniqueModelIds = [...new Set(
+    (Array.isArray(modelIds) ? modelIds : [])
+      .filter((id) => typeof id === "string"),
+  )];
+  const validCandidates = uniqueModelIds.filter((id) => DOCTOR_INFERENCE_PROBE_MODEL.test(id));
+  const skippedInvalid = validCandidates.length < uniqueModelIds.length;
+  const truncated = validCandidates.length > MAX_DOCTOR_MODEL_STATUS_CHECKS;
+  const candidates = validCandidates.slice(0, MAX_DOCTOR_MODEL_STATUS_CHECKS);
+  if (candidates.length === 0) {
+    return { model: null, reason: skippedInvalid ? "residency_unavailable" : "no_resident_model" };
+  }
+
+  const budgetMs = Math.min(timeoutMs, DOCTOR_MODEL_STATUS_BUDGET_MS);
+  const deadline = Date.now() + budgetMs;
+  const clientTimeoutMs = Math.min(
+    DOCTOR_MODEL_STATUS_TIMEOUT_MS,
+    Math.max(M5_ASK_TIMEOUT_MS_MIN, budgetMs),
+  );
+  let activeSignal;
+  const statusClient = await createM5Client({
+    gatewayUrl: baseUrl,
+    endpoint: route,
+    profile,
+    credentialStore: { resolve: async () => token },
+    fetch: (url, init) => {
+      const signal = activeSignal && init?.signal
+        ? (typeof AbortSignal.any === "function" ? AbortSignal.any([init.signal, activeSignal]) : activeSignal)
+        : (activeSignal ?? init?.signal);
+      return fetchImpl(url, { ...init, signal });
+    },
+    timeoutMs: clientTimeoutMs,
+    localProbes,
+  });
+
+  let observedDefinitive = false;
+  let unavailable = null;
+  for (let index = 0; index < candidates.length; index += 1) {
+    const remainingMs = deadline - Date.now();
+    if (remainingMs <= 0) {
+      return { model: null, reason: "residency_unavailable", diagnosticCode: "timeout" };
+    }
+    const callTimeoutMs = Math.min(DOCTOR_MODEL_STATUS_TIMEOUT_MS, remainingMs);
+    const callController = new AbortController();
+    activeSignal = callController.signal;
+    const callTimer = setTimeout(() => callController.abort(), callTimeoutMs);
+    const model = candidates[index];
+    let response;
+    try {
+      response = await statusClient.rpc({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: { name: "model_status", arguments: { model } },
+      });
+    } catch (error) {
+      if (error instanceof M5ClientError && CREDENTIAL_FAILURE_CODES.has(error.code)) throw error;
+      if (callController.signal.aborted) {
+        return { model: null, reason: "residency_unavailable", diagnosticCode: "timeout" };
+      }
+      // Stop on route-level failures so doctor stays bounded to one attempt without retries.
+      return {
+        model: null,
+        reason: "residency_unavailable",
+        ...(error instanceof M5ClientError && DOCTOR_INFERENCE_PROBE_ERROR_CODES.has(error.code)
+          ? { diagnosticCode: error.code }
+          : {}),
+        ...(error instanceof M5ClientError && Number.isInteger(error.httpStatus) &&
+            error.httpStatus >= 100 && error.httpStatus <= 599
+          ? { httpStatus: error.httpStatus }
+          : {}),
+      };
+    } finally {
+      clearTimeout(callTimer);
+      activeSignal = undefined;
+    }
+    if (response?.error) {
+      return { model: null, reason: "residency_unavailable" };
+    }
+    if (!response?.result || typeof response.result !== "object") {
+      return { model: null, reason: "residency_unavailable", diagnosticCode: "malformed_mcp" };
+    }
+    if (response.result.isError === true) {
+      const m5Code = typeof response.result._meta?.m5_code === "string"
+        ? response.result._meta.m5_code
+        : undefined;
+      if (m5Code === "model_not_allowed") continue;
+      if (m5Code !== undefined) {
+        return {
+          model: null,
+          reason: "residency_unavailable",
+          diagnosticCode: DOCTOR_INFERENCE_PROBE_ERROR_CODES.has(m5Code) ? m5Code : "tool_error",
+        };
+      }
+      continue;
+    }
+    let payload;
+    try {
+      payload = toolPayload(response.result);
+    } catch (error) {
+      return {
+        model: null,
+        reason: "residency_unavailable",
+        ...(error instanceof M5ClientError && DOCTOR_INFERENCE_PROBE_ERROR_CODES.has(error.code)
+          ? { diagnosticCode: error.code }
+          : {}),
+      };
+    }
+    const observed = parseModelStatusResidency(payload, model);
+    if (observed.residency === "resident") {
+      observedDefinitive = true;
+      // Never probe a model already known to be in backoff.
+      if (!observed.backedOff) return { model };
+    } else if (observed.residency === "not_resident") {
+      observedDefinitive = true;
+    } else if (observed.residency === "unavailable") {
+      if (unavailable === null) unavailable = observed;
+    }
+  }
+  if (unavailable !== null) {
+    return {
+      model: null,
+      reason: "residency_unavailable",
+      ...(unavailable.diagnosticCode === undefined ? {} : { diagnosticCode: unavailable.diagnosticCode }),
+    };
+  }
+  if (!observedDefinitive) return { model: null, reason: "residency_unavailable" };
+  if (truncated) return { model: null, reason: "residency_scan_truncated" };
+  return { model: null, reason: "no_resident_model" };
+}
+
+async function selectResidentModelForDoctor({
+  route,
+  baseUrl,
+  probe,
+  profile,
+  token,
+  fetchImpl,
+  timeoutMs,
+  localProbes,
+  noInference,
+}) {
+  if (noInference) return { kind: "not_checked", outcome: { status: "not_checked", route, reason: "opted_out" } };
+  if (!baseUrl) return { kind: "not_checked", outcome: { status: "not_checked", route, reason: "route_not_configured" } };
+  if (probe?.ask_require_resident !== true) {
+    return { kind: "not_checked", outcome: { status: "not_checked", route, reason: "probe_unsupported_by_gateway" } };
+  }
+  if (!probe?.tools?.includes("model_status")) {
+    return { kind: "not_checked", outcome: { status: "not_checked", route, reason: "model_status_not_advertised" } };
+  }
+  if (probe.model_discovery?.status !== "available" || !Array.isArray(probe.model_ids) || probe.model_ids.length === 0) {
+    return { kind: "not_checked", outcome: { status: "not_checked", route, reason: "no_resident_model" } };
+  }
+  const found = await findResidentModelForDoctor({
+    baseUrl,
+    route,
+    profile,
+    token,
+    fetchImpl,
+    timeoutMs,
+    localProbes,
+    modelIds: probe.model_ids,
+  });
+  if (found.model === null) {
+    return {
+      kind: "not_checked",
+      outcome: {
+        status: "not_checked",
+        route,
+        reason: found.reason,
+        ...(found.diagnosticCode === undefined ? {} : { diagnostic_code: found.diagnosticCode }),
+        ...(found.httpStatus === undefined ? {} : { http_status: found.httpStatus }),
+      },
+    };
+  }
+  return { kind: "ready", model: found.model };
+}
+
+async function runAndFinalizeDefaultDoctorProbe({
+  result,
+  selectedRoute,
+  baseUrl,
+  probe,
+  profile,
+  token,
+  fetchImpl,
+  timeoutMs,
+  localProbes,
+  noInference,
+  capabilityFields,
+  routeEndpoints,
+}) {
+  let selection;
+  try {
+    selection = await selectResidentModelForDoctor({
+      route: selectedRoute,
+      baseUrl,
+      probe,
+      profile,
+      token,
+      fetchImpl,
+      timeoutMs,
+      localProbes,
+      noInference,
+    });
+  } catch (error) {
+    const failure = doctorEndpointFailure(error, profile, [token]);
+    return safeDoctorResult({
+      status: failure.status,
+      profile,
+      credential: "present",
+      ...(failure.status === "rejected_credential"
+        ? { auth_layer: "gateway_credential", remediation: credentialRemediation(profile) }
+        : { diagnostic_code: failure.safe.diagnosticCode ?? failure.safe.code }),
+      ...(failure.http_status === undefined ? {} : { http_status: failure.http_status }),
+      ...capabilityFields,
+      endpoints: routeEndpoints(failure.status),
+      inference_probe: { status: "not_checked", route: selectedRoute, reason: "residency_unavailable" },
+    });
+  }
+  if (selection.kind === "not_checked") {
+    return finalizeDoctorInferenceProbe(result, { route: selectedRoute }, selection.outcome);
+  }
+  const probeStartedAt = Date.now();
+  try {
+    const probeClient = await createM5Client({
+      gatewayUrl: baseUrl,
+      endpoint: selectedRoute,
+      profile,
+      credentialStore: { resolve: async () => token },
+      fetch: fetchImpl,
+      timeoutMs: Math.min(timeoutMs, DOCTOR_DEFAULT_INFERENCE_PROBE_TIMEOUT_MS),
+      localProbes,
+    });
+    const outcome = await runDoctorInferenceProbe(
+      probeClient,
+      { route: selectedRoute, model: selection.model },
+      { includeModel: false, requireResident: true },
+    );
+    return finalizeDoctorInferenceProbe(result, { route: selectedRoute }, outcome);
+  } catch (error) {
+    const failure = doctorEndpointFailure(error, profile, [token]);
+    const outcome = {
+      status: "failed",
+      route: selectedRoute,
+      checked_at: new Date(probeStartedAt).toISOString(),
+      elapsed_ms: Math.max(0, Math.min(Number.MAX_SAFE_INTEGER, Date.now() - probeStartedAt)),
+      ...(DOCTOR_INFERENCE_PROBE_ERROR_CODES.has(failure.safe.code)
+        ? { diagnostic_code: failure.safe.code }
+        : {}),
+      ...(failure.http_status === undefined ? {} : { http_status: failure.http_status }),
+    };
+    return finalizeDoctorInferenceProbe(result, { route: selectedRoute }, outcome);
+  }
+}
+
+async function runDoctorInferenceProbe(client, request, { includeModel = true, requireResident = false } = {}) {
   const startedAt = Date.now();
   const checkedAt = new Date(startedAt).toISOString();
   try {
@@ -3245,6 +3590,7 @@ async function runDoctorInferenceProbe(client, request) {
       max_tokens: 16,
       temperature: 0,
       traffic_purpose: "synthetic",
+      ...(requireResident ? { require_resident: true } : {}),
     });
     if (result?.truncated === true) {
       throw new M5ClientError("token_limit_reached", "The inference probe reached its token limit.");
@@ -3256,19 +3602,25 @@ async function runDoctorInferenceProbe(client, request) {
       status: "succeeded",
       route: request.route,
       checked_at: checkedAt,
-      model: request.model,
+      ...(includeModel ? { model: request.model } : {}),
       elapsed_ms: Math.max(0, Math.min(Number.MAX_SAFE_INTEGER, Date.now() - startedAt)),
     };
   } catch (error) {
+    if (requireResident && error instanceof M5ClientError && error.code === "not_resident") {
+      return { status: "not_checked", route: request.route, reason: "no_resident_model" };
+    }
     if (!(error instanceof M5ClientError)) throw error;
     return {
       status: "failed",
       route: request.route,
       checked_at: checkedAt,
-      model: request.model,
+      ...(includeModel ? { model: request.model } : {}),
       elapsed_ms: Math.max(0, Math.min(Number.MAX_SAFE_INTEGER, Date.now() - startedAt)),
-      ...(error instanceof M5ClientError && DOCTOR_INFERENCE_PROBE_ERROR_CODES.has(error.code)
+      ...(DOCTOR_INFERENCE_PROBE_ERROR_CODES.has(error.code)
         ? { diagnostic_code: error.code }
+        : {}),
+      ...(Number.isInteger(error.httpStatus) && error.httpStatus >= 100 && error.httpStatus <= 599
+        ? { http_status: error.httpStatus }
         : {}),
     };
   }
@@ -3321,8 +3673,10 @@ function doctorProbeFailure(profile, publicProbe, privateProbe = null) {
 
 export async function diagnoseProfile(options) {
   const inferenceProbe = validateDoctorInferenceProbe(options.inferenceProbe);
+  const noInference = validateDoctorNoInference(options.noInference, inferenceProbe);
+  const inferenceRoute = validateDoctorInferenceRoute(options.inferenceRoute);
   const fetchImpl = options.fetch ?? globalThis.fetch;
-  const result = await diagnoseProfileCore({ ...options, inferenceProbe });
+  const result = await diagnoseProfileCore({ ...options, inferenceProbe, noInference, inferenceRoute });
   return appendLatestCheck(result, fetchImpl, options.checkLatest === true);
 }
 
@@ -3334,6 +3688,8 @@ async function diagnoseProfileCore({
   timeoutMs = 10_000,
   localProbes,
   inferenceProbe,
+  noInference = false,
+  inferenceRoute,
 }) {
   const config = validateProfileConfig(profileConfig);
   let token;
@@ -3447,7 +3803,21 @@ async function diagnoseProfileCore({
       ...(recommendation === undefined ? {} : { recommendation }),
       endpoints: { public: "healthy", private: "not_configured" },
     });
-    return result;
+    const selectedRoute = inferenceRoute ?? "public";
+    return runAndFinalizeDefaultDoctorProbe({
+      result,
+      selectedRoute,
+      baseUrl: selectedRoute === "public" ? config.publicGatewayUrl : undefined,
+      probe: selectedRoute === "public" ? publicProbe : null,
+      profile,
+      token,
+      fetchImpl,
+      timeoutMs,
+      localProbes,
+      noInference,
+      capabilityFields: doctorCapabilityFields(publicProbe, null, { privateStatus: "not_configured" }),
+      routeEndpoints: (status) => ({ public: status, private: "not_configured" }),
+    });
   }
 
   let privateProbe;
@@ -3528,5 +3898,21 @@ async function diagnoseProfileCore({
     ...(recommendation === undefined ? {} : { recommendation }),
     endpoints: { public: "healthy", private: "healthy" },
   });
-  return result;
+  const selectedRoute = inferenceRoute ?? "public";
+  return runAndFinalizeDefaultDoctorProbe({
+    result,
+    selectedRoute,
+    baseUrl: selectedRoute === "private" ? config.privateGatewayUrl : config.publicGatewayUrl,
+    probe: selectedRoute === "private" ? privateProbe : publicProbe,
+    profile,
+    token,
+    fetchImpl,
+    timeoutMs,
+    localProbes,
+    noInference,
+    capabilityFields: doctorCapabilityFields(publicProbe, privateProbe),
+    routeEndpoints: (status) => selectedRoute === "private"
+      ? { public: "healthy", private: status }
+      : { public: status, private: "healthy" },
+  });
 }

@@ -53,6 +53,31 @@ It never loads or unloads a model in llama-swap, and never changes the roster, t
 configuration, firewall or any key other than its own. Promotion is a separate step with its own
 owner confirmation (INFER-563).
 
+## GPU access after the host guard (INFER-595, INFER-637)
+
+The INFER-595 host guard removed human accounts from `render`/`video` and narrowed `/dev/kfd` and
+`/dev/dri/renderD*` to group `render`. The canary unit runs as the owner in the system slice, so it
+sets `SupplementaryGroups=render video` itself; the plan shows this in the start step. The dry-run
+unit does not get the groups: it starts no server.
+
+**Prerequisite for this launcher (owner decision 2026-12-19, INFER-637):** this procedure may run
+after the host guard without INFER-599, because the one unit that holds the GPU groups is also the
+unit that opens the verified exclusive window, is gone before the gateway fence ends
+(`RuntimeMaxSec` = window − 300 s stop grace − 310 s; the runner refuses to start more than 60 s
+late, starts no server unless the fence the gateway granted covers the unit's latest end plus 60 s,
+and re-checks the window before every server launch),
+starts servers only inside it on loopback, and releases it only after every server is proven
+stopped; if the runner dies, the gateway keeps the fence until its TTL. Every **other** GPU
+envelope launcher (for example `systemd-run --user` children) stays blocked until INFER-599.
+
+## Start floor
+
+`minStartUsableGiB` (optional, integer 8–120, default 8; an explicit `null` is refused) is checked
+read-only by `op canary` before sudo or a key, in the runner's preflight, and again before **every**
+server launch. Below it a required arm stops the run (NO-GO) and an optional arm is skipped; a
+failed memory read stops the run but still goes through the final host and residency checks. The
+8 GiB floor during the arms is unchanged.
+
 ## Verdict
 
 `GO` only when every required arm ran, its server became healthy and stopped cleanly, the suite
@@ -60,16 +85,42 @@ exited 0, the tool-call gate (if configured) is `QUALIFIED`, no stop rule fired,
 released and llama-swap residency is unchanged. Only the summary table goes to the ticket; raw
 answers stay on the box.
 
+## Current config
+
+`deploy/canary/current.json` is INFER-647 (Meta's QAD INT4 Q4_K of Muse Glimmer 1.5 with its
+DFlash-2 drafter pinned as `draftGguf`, revision `916bf4e6`, runtime llama.cpp `87a9305`, start
+floor 40 GiB). Its arms are matched: required `int4` (control) and `dflash15`, optional `dflash8`,
+which differ only by `--spec-type draft-dflash --spec-draft-n-max N -ngld 999`. The INFER-637
+NemoChonk config (ran 2026-12-19) and the INFER-583 LFM3 config are kept as test fixtures in
+`tests/fixtures/canary-nemochonk.json` and `tests/fixtures/canary-lfm3.json`.
+
 ## Adding the next model
 
 Change `deploy/canary/current.json` in a PR: model id, GGUF path and sha256, runtime binary, port
-(5920–5929), window (≤ 5400 s) and arms. The parser refuses flags the runner sets itself
+(5920–5929), window (≤ 5400 s), optional start floor (`minStartUsableGiB`) and arms. The parser refuses flags the runner sets itself
 (`--host`, `--port`, `--alias`, `-m`, API keys, …) by allowing only a fixed list of server and
 suite flags (so an argparse abbreviation such as `--base` cannot slip through), shell
 metacharacters, paths outside `/home/magnus` and windows shorter than 40 minutes.
 
+Speculation: `--spec-type draft-mtp` uses the GGUF's built-in MTP head. A separate block drafter
+(DFlash/DFlash2) is allowed only through the pinned `draftGguf` + `draftGgufSha256` pair; the
+runner verifies its sha256 in preflight and adds `-md <draftGguf>` only to arms whose
+`--spec-type` is `draft-dflash` or `draft-dflash2` (with optional `-ngld 0–999`), so control arms
+never load it. The draft path must be canonical, and the runner re-checks that it is a regular file
+(the leaf is not a symlink or FIFO; parent directories are trusted) with the pinned sha256 right
+before every arm that loads it. A draft path in argv,
+n-gram speculation, a repeated speculative flag and a pinned draft that no arm uses are refused.
+`draft-dflash` runs whatever head the draft carries (DFlash2 included) on llama.cpp `87a9305`;
+`draft-dflash2` requires the DFlash2 candidate selector and silently skips speculation on a
+mismatch, so prefer `draft-dflash` and read the per-arm `draft_acceptance` and `draft_coverage` in each arm's
+`suite/results.json` (summary.md does not carry them, and REPORT.md truncates the details). A draft that fails the
+re-check stops the whole run (NO-GO), even on an optional arm. The check opens the file with
+`O_NOFOLLOW` and hashes that descriptor; llama-server then reopens the path by name, a residual
+gap that needs write access to the owner's model directory (keep staged files `0444`). Keep the
+speed arms matched: same context, suite flags and output budget, differing only by the
+speculative flags.
+
 ## Host guard (INFER-595)
 
-The unit runs as `magnus` in the system slice and needs the GPU render node. Once the host guard
-removes human accounts from `render`/`video`, this procedure needs the window-bound GPU launcher
-from INFER-599 before it can run again.
+See "GPU access after the host guard" above: this procedure grants itself the GPU groups inside its
+window-holding unit (owner decision 2026-12-19). Other launchers remain blocked until INFER-599.

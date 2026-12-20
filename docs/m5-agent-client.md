@@ -334,37 +334,58 @@ profile that ran the execution.
 3. `owner` plus `agent|admin|ask` route scope;
 4. visibility of `list_models`, `ask`, all three `code_loop_*` tools, and `record_adoption_evidence`
    (for an `ask`-scope key: only `list_models`, `ask`, `model_status`, and `tokenize`);
-5. a content-free `list_models` call for **model discovery only**; and
-6. identity, tool, and discovery parity between configured public and private paths.
+5. a content-free `list_models` call for **model discovery only**;
+6. identity, tool, and discovery parity between configured public and private paths; and
+7. unless `--no-inference` is passed, one bounded synthetic `ask` (16-token cap, 10-second timeout,
+   single attempt, no retries, `require_resident: true`) on the selected route (default `public`,
+   or `private` with `--private`) when the gateway advertises `ask.inputSchema.properties.require_resident`
+   and `model_status` confirms a non-backed-off model is already `resident`.
 
 Scope and required-tool validation are reported independently of model discovery. For example, a
 route with the wrong scope or an incomplete tool surface remains `wrong_scope` or `missing_tools`
 even when its `list_models` call is unavailable; `model_discovery` still records that catalogue
 failure.
 
-The discovery call does not run `ask`, load a model, or establish inference readiness. `ask` is a
-metered inference operation, so doctor never issues a paid probe. A successful doctor result
-establishes authenticated MCP catalogue reachability at the instant of the checks. It does not
-establish that a subsequent inference request will succeed.
+The default inference probe never loads or swaps a model: it requires the gateway to advertise
+`require_resident` (boolean) on `ask`, sends `require_resident: true` so the gateway re-checks
+residency after admission, never selects a model in active backoff, and skips both `model_status`
+and `ask` when `--no-inference` is passed. A server `not_resident` refusal maps to `not_checked`
+with `reason: "no_resident_model"`. It uses the normal authenticated `/mcp` `ask` path with
+`traffic_purpose: "synthetic"`; normal authorization, admission, quotas, and credits apply.
+Prompt, answer text, credentials, and the auto-selected model ID are never printed.
 
-The result makes that boundary explicit:
+When the probe executes:
 
 ```json
 {
   "status": "mcp_reachable",
-  "client_version": "1.5.3",
-  "health_scope": "mcp_catalogue_only",
+  "client_version": "1.6.1",
+  "health_scope": "mcp_catalogue_and_inference_probe",
   "model_discovery": { "public": "available", "private": "available" },
-  "inference": { "public": "not_checked", "private": "not_checked" },
+  "inference": { "public": "succeeded", "private": "not_checked" },
+  "inference_probe": { "status": "succeeded", "route": "public", "checked_at": "...", "elapsed_ms": 120 },
   "endpoints": { "public": "healthy", "private": "healthy" }
 }
 ```
 
+When the probe fails, `status` is `degraded`, top-level `diagnostic_code` is
+`inference_probe_failed` (when no earlier diagnostic code is set), `health_scope` is
+`mcp_catalogue_and_inference_probe`, `inference.<route>` is `failed`, and `inference_probe` carries
+an allowlisted `diagnostic_code` (and numeric `http_status` when available, e.g. 502/503). When the
+probe does not run, `health_scope` stays `mcp_catalogue_only`, `inference.<route>` stays
+`not_checked`, and `inference_probe.reason` is `no_resident_model`,
+`probe_unsupported_by_gateway`, `model_status_not_advertised`, `residency_unavailable`,
+`residency_scan_truncated`, `route_not_configured`, or `opted_out`. `residency_unavailable` and
+`route_not_configured` set `status: "degraded"` (with matching `diagnostic_code` when unset) and
+exit `1`; `no_resident_model`, `opted_out`, `probe_unsupported_by_gateway`,
+`model_status_not_advertised` and `residency_scan_truncated` remain `mcp_reachable` and exit `0`
+(inference was not verified either way).
+
 `model_discovery` is `available`, `unavailable`, `not_advertised`, or `not_checked`; it describes
 only the catalogue route. Public/private parity compares a SHA-256 digest of each route's sorted
-allowed model IDs internally; the IDs and digest are not returned by doctor. `inference` is
-deliberately `not_checked` in every doctor result. A `model_discovery_unavailable` status identifies
-a failed catalogue check and must not be read as a failed or successful inference result.
+allowed model IDs internally; the IDs and digest are not returned by doctor. A
+`model_discovery_unavailable` status identifies a failed catalogue check and must not be read as a
+failed or successful inference result.
 
 When `list_models` fails, the profile doctor keeps top-level `status` and
 `diagnostic_code` as `model_discovery_unavailable`. An additive `discovery_failure`

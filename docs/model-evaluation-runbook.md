@@ -85,7 +85,7 @@ paths only:
 | Another project needs a pinned model (fixed build and file hash) | a grant-only roster entry served by the gateway, with attestation in `GET /v1/models` and a scoped key (INFER-574/607/608, `docs/roster-change-runbook.md`) |
 | A small CPU decision model several projects evaluate through the gateway | the CPU eval lane: `gille-eval-cpu@<id>` sidecar, gateway-key only, loaded by `deploy/eval-cpu/install.sh add` inside the exclusive window (INFER-597) |
 | A CPU-only model for a project's own agent | inside that project's capped unit, on a UNIX socket only (`docs/m5-onbox-remote-control.md`, INFER-596) |
-| A bounded GPU experiment that cannot run through the gateway | an owner-approved controlled-evaluation envelope (AGENTS.md) under a supervised unit and the INFER-563 window rules; GPU envelope launches are blocked until INFER-599 |
+| A bounded GPU experiment that cannot run through the gateway | an owner-approved controlled-evaluation envelope (AGENTS.md) under a supervised unit and the INFER-563 window rules; GPU envelope launches are blocked until INFER-599, except the release canary (`npm run op -- canary`, INFER-637, `docs/release-canary-runbook.md`) |
 | Ordinary inference | the gateway, with your own key |
 
 Never do the following, whoever asks and whatever an experiment protocol says:

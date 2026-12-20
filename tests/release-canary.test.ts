@@ -1,4 +1,6 @@
-import { chmodSync, existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -14,7 +16,11 @@ import {
   parseCanaryConfig,
   readSuiteResults,
   renderCanarySummary,
+  fenceTooShortProblem,
+  lateStartProblem,
   residencyProblems,
+  unitLatestEndMs,
+  startFloorViolation,
   serverArgv,
   suiteArgv,
   toolcallRunArgv,
@@ -23,9 +29,9 @@ import {
   type GuardBaseline,
 } from "../src/homeserver/release-canary.js";
 import type { HostSample, ProtectedUnitState } from "../src/homeserver/gate-b-calibration.js";
-import { boundFetch, portClosed, runArm, SELF_REVOKE_ALIAS, windowTtlSeconds } from "../scripts/release-canary.js";
+import { boundFetch, DRAFT_PROBLEM_PREFIX, pinnedFileProblem, portClosed, runArm, SELF_REVOKE_ALIAS, windowTtlSeconds } from "../scripts/release-canary.js";
 
-const TEXT = readFileSync(new URL("../deploy/canary/current.json", import.meta.url), "utf8");
+const TEXT = readFileSync(new URL("./fixtures/canary-lfm3.json", import.meta.url), "utf8");
 
 function mutate(fn: (c: Record<string, unknown>) => void): string {
   const c = JSON.parse(TEXT) as Record<string, unknown>;
@@ -72,8 +78,142 @@ describe("canary config", () => {
     ["a flag=value form", (c: Record<string, unknown>) => { arms(c)[0]!["serverArgs"] = ["--reasoning-budget=0"]; }],
     ["a negative value", (c: Record<string, unknown>) => { arms(c)[0]!["serverArgs"] = ["--reasoning-budget", "-1"]; }],
     ["a bad sha256", (c: Record<string, unknown>) => { c["ggufSha256"] = "abc"; }],
+    ["a draft model path (only built-in MTP is allowed)", (c: Record<string, unknown>) => { arms(c)[0]!["serverArgs"] = ["--spec-draft-model", "/home/magnus/x.gguf"]; }],
+    ["a draft model download", (c: Record<string, unknown>) => { arms(c)[0]!["serverArgs"] = ["--spec-draft-hf", "x/y"]; }],
+    ["a start floor below the running floor", (c: Record<string, unknown>) => { c["minStartUsableGiB"] = 4; }],
+    ["a start floor above the host", (c: Record<string, unknown>) => { c["minStartUsableGiB"] = 200; }],
+    ["an explicit null start floor", (c: Record<string, unknown>) => { c["minStartUsableGiB"] = null; }],
+    ["a speculative type other than built-in MTP", (c: Record<string, unknown>) => { arms(c)[0]!["serverArgs"] = ["--spec-type", "ngram-mod"]; }],
+    ["a non-numeric draft length", (c: Record<string, unknown>) => { arms(c)[0]!["serverArgs"] = ["--spec-draft-n-max", "--jinja"]; }],
+    ["a draft length over 16", (c: Record<string, unknown>) => { arms(c)[0]!["serverArgs"] = ["--spec-draft-n-max", "64"]; }],
+    ["--spec-type without a value", (c: Record<string, unknown>) => { arms(c)[0]!["serverArgs"] = ["--spec-type"]; }],
+    ["a fractional start floor", (c: Record<string, unknown>) => { c["minStartUsableGiB"] = 60.5; }],
   ])("refuses %s", (_name, fn) => {
     expect(() => parseCanaryConfig(mutate(fn))).toThrow(/canary config/);
+  });
+
+  it("accepts the reviewed INFER-637 NemoChonk Nano config (kept as a fixture)", () => {
+    const c = parseCanaryConfig(readFileSync(new URL("./fixtures/canary-nemochonk.json", import.meta.url), "utf8"));
+    expect(c.ticket).toBe("INFER-637");
+    expect(c.ggufSha256).toBe("53b0abb97ec5ca6525bcfe12ff88abf8aa6dee3ea8633bfe5a3e615c3260a514");
+    expect(c.runtimeBin).toBe("/home/magnus/llama.cpp/releases/87a9305f08205364d0b1c3fcee77ef72f6477501/bin/llama-server");
+    expect(c.minStartUsableGiB).toBe(72);
+    expect(c.arms.map((a) => [a.label, a.required])).toEqual([["bf16-mxfp4", true], ["nomtp", false], ["mtp2", false]]);
+    // The MTP arm differs from its control only by the speculative flags.
+    const [control, mtp] = [c.arms[1]!, c.arms[2]!];
+    expect(mtp.serverArgs).toEqual([...control.serverArgs, "--spec-type", "draft-mtp", "--spec-draft-n-max", "2"]);
+    expect(mtp.suiteArgs).toEqual(control.suiteArgs);
+  });
+
+  it("refuses a unit that starts more than 60 s after the planned start", () => {
+    const end = Date.parse("2026-12-21T01:30:00Z");
+    expect(lateStartProblem(end - 5400_000 + 30_000, end, 5400)).toBeNull();
+    expect(lateStartProblem(end - 5400_000 + 61_000, end, 5400)).toMatch(/61 s after the planned start/);
+  });
+
+  it("starts no server unless the granted fence outlives the unit's latest end", () => {
+    const end = Date.parse("2026-12-21T01:30:00Z");
+    for (const win of [2400, 5400]) {
+      // The runner requests a fence ending 180 s before the window end: that must suffice.
+      expect(fenceTooShortProblem(end - 180_000, end, win)).toBeNull();
+      expect(unitLatestEndMs(end, win) + 60_000).toBeLessThanOrEqual(end - 180_000);
+      // A gateway that grants less is refused.
+      expect(fenceTooShortProblem(end - 600_000, end, win)).toMatch(/granted fence ends/);
+    }
+    expect(fenceTooShortProblem(Number.NaN, end, 5400)).toMatch(/unreadable/);
+    // Realistic grants: the runner asks for a whole-second TTL at any millisecond of the unit's
+    // allowed start delay, and the gateway opens the fence some time after the request.
+    for (const win of [2400, 5400]) {
+      const plannedStart = end - win * 1000;
+      for (const startDelayMs of [0, 123, 999, 30_500, 60_000]) {
+        for (const openLatencyMs of [0, 250, 2_000]) {
+          const requestAt = plannedStart + startDelayMs;
+          const ttl = windowTtlSeconds(requestAt, end, win);
+          const expiresAt = requestAt + openLatencyMs + ttl * 1000;
+          expect(fenceTooShortProblem(expiresAt, end, win)).toBeNull();
+        }
+      }
+    }
+  });
+
+  it("defaults the start floor to the running floor and enforces a configured one", () => {
+    const base = parseCanaryConfig(TEXT);
+    expect(base.minStartUsableGiB).toBe(CANARY_LIMITS.minStartUsableGiB);
+    const big = parseCanaryConfig(mutate((c) => { c["minStartUsableGiB"] = 72; }));
+    expect(big.minStartUsableGiB).toBe(72);
+    expect(startFloorViolation(big, 80 * 1024 ** 3)).toBeNull();
+    expect(startFloorViolation(big, 71.5 * 1024 ** 3)).toBe("usable memory 71.5 GiB is below the start floor of 72 GiB");
+    expect(startFloorViolation(base, 8 * 1024 ** 3)).toBeNull();
+  });
+
+  it("accepts the reviewed live config (INFER-647 Glimmer 1.5 INT4 + DFlash-2)", () => {
+    const c = parseCanaryConfig(readFileSync(new URL("../deploy/canary/current.json", import.meta.url), "utf8"));
+    expect(c.ticket).toBe("INFER-647");
+    expect(c.ggufSha256).toBe("ded20b3bb3e98b9872a53e6e4c59b4b2e4c77d793c9559ac5c534d415addeb91");
+    expect(c.draftGgufSha256).toBe("f60ab6dee1087d830cea161e8b9aa0190fe4e1dd857a78caa892aa2664f461d2");
+    expect(c.arms.map((a) => [a.label, a.required])).toEqual([["int4", true], ["dflash15", true], ["dflash8", false]]);
+    // Matched arms: each DFlash arm differs from the control only by the speculative flags, and the
+    // shared suite settings (prompt sizes, output budget, thinking control) are identical.
+    const [control, d15, d8] = c.arms as [typeof c.arms[0], typeof c.arms[0], typeof c.arms[0]];
+    expect(d15.serverArgs).toEqual([...control.serverArgs, "--spec-type", "draft-dflash", "--spec-draft-n-max", "15", "-ngld", "999"]);
+    expect(d8.serverArgs).toEqual([...control.serverArgs, "--spec-type", "draft-dflash", "--spec-draft-n-max", "8", "-ngld", "999"]);
+    expect(d15.suiteArgs).toEqual(control.suiteArgs);
+    expect(d8.suiteArgs.slice(2, -2)).toEqual(control.suiteArgs.slice(2, -2));
+    // The control arm never loads the drafter; every DFlash arm gets it once, right after -m.
+    expect(serverArgv(c, control)).not.toContain("-md");
+    for (const arm of c.arms.slice(1)) {
+      const argv = serverArgv(c, arm);
+      expect(argv.slice(1, 5)).toEqual(["-m", c.gguf, "-md", c.draftGguf]);
+      expect(argv.filter((a) => a === "-md")).toHaveLength(1);
+    }
+  });
+
+  describe("separate draft model (DFlash)", () => {
+    const DRAFT = "/home/magnus/models/d.gguf";
+    const SHA = "a".repeat(64);
+    const withDraft = (c: Record<string, unknown>, serverArgs: string[]): void => {
+      c["draftGguf"] = DRAFT;
+      c["draftGgufSha256"] = SHA;
+      arms(c)[0]!["serverArgs"] = serverArgs;
+    };
+
+    it("accepts DFlash and DFlash2 with a pinned draft and adds -md only to those arms", () => {
+      for (const type of ["draft-dflash", "draft-dflash2"]) {
+        const c = parseCanaryConfig(mutate((x) => withDraft(x, ["-c", "8192", "--spec-type", type, "--spec-draft-n-max", "15", "-ngld", "999"])));
+        expect(c.draftGguf).toBe(DRAFT);
+        expect(serverArgv(c, c.arms[0]!).slice(1, 5)).toEqual(["-m", c.gguf, "-md", DRAFT]);
+      }
+      const mtp = parseCanaryConfig(mutate((x) => withDraft(x, ["-c", "8192", "--spec-type", "draft-mtp"]) || arms(x).push({ ...arms(x)[0]!, label: "d", required: false, serverArgs: ["--spec-type", "draft-dflash"] })));
+      expect(serverArgv(mtp, mtp.arms[0]!)).not.toContain("-md");
+      const plain = parseCanaryConfig(TEXT);
+      expect(plain.draftGguf).toBeNull();
+      expect(serverArgv(plain, plain.arms[0]!)).not.toContain("-md");
+    });
+
+    it.each([
+      ["DFlash without a pinned draft", (c: Record<string, unknown>) => { arms(c)[0]!["serverArgs"] = ["--spec-type", "draft-dflash"]; }],
+      ["a draft path without its sha256", (c: Record<string, unknown>) => { c["draftGguf"] = DRAFT; }],
+      ["a draft sha256 without its path", (c: Record<string, unknown>) => { c["draftGgufSha256"] = SHA; }],
+      ["a draft outside /home/magnus", (c: Record<string, unknown>) => { withDraft(c, ["--spec-type", "draft-dflash"]); c["draftGguf"] = "/tmp/d.gguf"; }],
+      ["a draft path with ..", (c: Record<string, unknown>) => { withDraft(c, ["--spec-type", "draft-dflash"]); c["draftGguf"] = "/home/magnus/../root/d.gguf"; }],
+      ["a draft equal to the main GGUF", (c: Record<string, unknown>) => { withDraft(c, ["--spec-type", "draft-dflash"]); c["draftGguf"] = c["gguf"]; }],
+      ["a bad draft sha256", (c: Record<string, unknown>) => { withDraft(c, ["--spec-type", "draft-dflash"]); c["draftGgufSha256"] = "abc"; }],
+      ["a null draft", (c: Record<string, unknown>) => { withDraft(c, ["--spec-type", "draft-dflash"]); c["draftGguf"] = null; }],
+      ["a pinned draft no arm uses", (c: Record<string, unknown>) => { withDraft(c, ["-c", "8192"]); }],
+      ["a draft path in argv", (c: Record<string, unknown>) => { withDraft(c, ["--spec-type", "draft-dflash", "-md", DRAFT]); }],
+      ["n-gram speculation even with a draft", (c: Record<string, unknown>) => { withDraft(c, ["--spec-type", "ngram-mod"]); }],
+      ["two spec types", (c: Record<string, unknown>) => { withDraft(c, ["--spec-type", "draft-dflash", "--spec-type", "draft-mtp"]); }],
+      ["-ngld without DFlash", (c: Record<string, unknown>) => { withDraft(c, ["-ngld", "999"]); arms(c).push({ ...arms(c)[0]!, label: "d", required: false, serverArgs: ["--spec-type", "draft-dflash"] }); }],
+      ["a non-numeric -ngld", (c: Record<string, unknown>) => { withDraft(c, ["--spec-type", "draft-dflash", "-ngld", "all"]); }],
+      ["an -ngld over 999", (c: Record<string, unknown>) => { withDraft(c, ["--spec-type", "draft-dflash", "-ngld", "1000"]); }],
+      ["a duplicate -ngld", (c: Record<string, unknown>) => { withDraft(c, ["--spec-type", "draft-dflash", "-ngld", "999", "-ngld", "0"]); }],
+      ["a duplicate draft length", (c: Record<string, unknown>) => { withDraft(c, ["--spec-type", "draft-dflash", "--spec-draft-n-max", "15", "--spec-draft-n-max", "4"]); }],
+      ["a non-canonical draft path (//)", (c: Record<string, unknown>) => { withDraft(c, ["--spec-type", "draft-dflash"]); c["draftGguf"] = "/home/magnus//models/d.gguf"; }],
+      ["a non-canonical draft path (/./)", (c: Record<string, unknown>) => { withDraft(c, ["--spec-type", "draft-dflash"]); c["draftGguf"] = "/home/magnus/./models/d.gguf"; }],
+      ["a non-canonical gguf that names the draft", (c: Record<string, unknown>) => { withDraft(c, ["--spec-type", "draft-dflash"]); c["gguf"] = "/home/magnus/models//d.gguf"; }],
+    ])("refuses %s", (_name, fn) => {
+      expect(() => parseCanaryConfig(mutate(fn))).toThrow(/canary config/);
+    });
   });
 
   it("accepts the thinking controls", () => {
@@ -194,6 +334,23 @@ describe("canary runner helpers", () => {
     await expect(boundFetch(["http://127.0.0.1:8080"])("http://127.0.0.1:9999/x")).rejects.toThrow(/approved origins/);
   });
 
+  it("accepts a pinned draft only as a matching regular file", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "canary-draft-"));
+    const file = join(dir, "d.gguf");
+    writeFileSync(file, "draft bytes");
+    const sha = createHash("sha256").update("draft bytes").digest("hex");
+    expect(await pinnedFileProblem(file, sha, "draft GGUF")).toBeNull();
+    expect(await pinnedFileProblem(file, "0".repeat(64), "draft GGUF")).toBe("the draft GGUF sha256 does not match the config");
+    expect(await pinnedFileProblem(join(dir, "missing.gguf"), sha, "draft GGUF")).toBe("the draft GGUF cannot be read");
+    const link = join(dir, "link.gguf");
+    symlinkSync(file, link);
+    expect(await pinnedFileProblem(link, sha, "draft GGUF")).toBe("the draft GGUF is not a regular file");
+    // A FIFO without a writer must be refused at once, not block the event loop on open.
+    const fifo = join(dir, "fifo.gguf");
+    execFileSync("mkfifo", [fifo]);
+    expect(await pinnedFileProblem(fifo, sha, "draft GGUF")).toBe("the draft GGUF is not a regular file");
+  }, 10_000);
+
   it("sees whether a port is closed", async () => {
     const server = createServer();
     await new Promise<void>((r) => server.listen(0, "127.0.0.1", () => r()));
@@ -247,6 +404,48 @@ describe("canary arm against a stand-in server", () => {
     expect(result.serverStopped).toBe(true);
     expect(await portClosed(5928)).toBe(true);
   }, 60_000);
+
+  it("refuses a changed or symlinked draft before a DFlash arm starts any server", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "canary-draftarm-"));
+    const draft = join(dir, "d.gguf");
+    writeFileSync(draft, "draft bytes");
+    const sha = createHash("sha256").update("draft bytes").digest("hex");
+    const base = { ...parseCanaryConfig(TEXT), runtimeBin: join(dir, "does-not-exist"), gguf: join(dir, "x.gguf"), port: 5926 };
+    const arm = { ...base.arms[0]!, serverArgs: ["--spec-type", "draft-dflash"] };
+    const inputsFor = (config: typeof base): Parameters<typeof runArm>[0] => ({ config, configSha256: "x", gatewayOrigin: "http://127.0.0.1:8080", gpuPci: null, runnerRelease: null, repo: process.cwd() });
+    const link = join(dir, "link.gguf");
+    symlinkSync(draft, link);
+    for (const [path, pinned, expected] of [[draft, "0".repeat(64), "the draft GGUF sha256 does not match the config"], [link, sha, "the draft GGUF is not a regular file"]] as const) {
+      const servers = new Set<never>();
+      const result = await runArm(inputsFor({ ...base, draftGguf: path, draftGgufSha256: pinned }), arm, dir, boundFetch(["http://127.0.0.1:5926"]), new AbortController().signal, { peakGtt: null, minUsable: null }, servers);
+      expect(result.error).toBe(expected);
+      expect(result.error!.startsWith(DRAFT_PROBLEM_PREFIX)).toBe(true);
+      expect(result.serverReady).toBe(false);
+      expect(servers.size).toBe(0);
+      expect(existsSync(join(dir, arm.label, "server.log"))).toBe(false);
+    }
+  });
+
+  it("does not launch when a stop rule fires while the draft is being hashed", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "canary-hashabort-"));
+    const draft = join(dir, "d.gguf");
+    writeFileSync(draft, "draft bytes");
+    const sha = createHash("sha256").update("draft bytes").digest("hex");
+    const config = { ...parseCanaryConfig(TEXT), runtimeBin: join(dir, "does-not-exist"), gguf: join(dir, "x.gguf"), port: 5925, draftGguf: draft, draftGgufSha256: sha };
+    const arm = { ...config.arms[0]!, serverArgs: ["--spec-type", "draft-dflash"] };
+    const stop = new AbortController();
+    const servers = new Set<never>();
+    // runArm passes its first abort check synchronously, then awaits the hash; the abort lands then.
+    const pending = runArm(
+      { config, configSha256: "x", gatewayOrigin: "http://127.0.0.1:8080", gpuPci: null, runnerRelease: null, repo: process.cwd() },
+      arm, dir, boundFetch(["http://127.0.0.1:5925"]), stop.signal, { peakGtt: null, minUsable: null }, servers,
+    );
+    stop.abort(new Error("oom_kill rose"));
+    const result = await pending;
+    expect(result.error).toBe("stopped");
+    expect(servers.size).toBe(0);
+    expect(existsSync(join(dir, arm.label, "server.log"))).toBe(false);
+  });
 
   it("never starts a server for an arm whose signal is already aborted", async () => {
     const dir = mkdtempSync(join(tmpdir(), "canary-preabort-"));

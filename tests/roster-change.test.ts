@@ -22,13 +22,26 @@ import {
 } from "../src/homeserver/roster-change.js";
 import { evidenceDir, writableByOthers } from "../scripts/roster-change.js";
 
-const CONFIG_TEXT = readFileSync(new URL("../deploy/roster/current.json", import.meta.url), "utf8");
+// Procedure tests pin the first reviewed config (INFER-574, grant-only add); the live
+// deploy/roster/current.json changes per roster change and is checked separately below.
+const CONFIG_TEXT = readFileSync(new URL("./fixtures/roster-infer-574.json", import.meta.url), "utf8");
+const CURRENT_TEXT = readFileSync(new URL("../deploy/roster/current.json", import.meta.url), "utf8");
 const CONFIG = parseRosterConfig(CONFIG_TEXT);
 const SPEC_TEXT = readFileSync(new URL(`../${CONFIG.spec}`, import.meta.url), "utf8");
 const COMMIT = "74e7f44650e264c311e777cd894e24f9847dc050";
 
 describe("roster config", () => {
-  it("parses the reviewed current config", () => {
+  it("parses the reviewed live config and resolves its spec", () => {
+    const current = parseRosterConfig(CURRENT_TEXT);
+    const spec = readFileSync(new URL(`../${current.spec}`, import.meta.url), "utf8");
+    const resolved = resolvedLlamaSpec(spec, current);
+    expect(resolved.gguf.startsWith("/home/magnus/models/")).toBe(true);
+    // INFER-648 step A: the live config replaces qwen4-35b-a3b with the larger prompt cache.
+    expect(current).toMatchObject({ ticket: "INFER-648", action: "replace", grantOnly: false });
+    expect(resolved).toMatchObject({ key: "qwen4-35b-a3b", cacheRamMib: 16384 });
+  });
+
+  it("parses the INFER-574 fixture config", () => {
     expect(CONFIG.action).toBe("add");
     expect(CONFIG.windowSeconds).toBe(1800);
     expect(CONFIG.runtimeCommit).toBe(COMMIT);

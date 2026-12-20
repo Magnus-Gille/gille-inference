@@ -177,7 +177,7 @@ NODE_OPTIONS=--no-deprecation tsx src/homeserver/cli.ts \
 | `GET /portal/stats` | none | **PUBLIC, content-blind grand aggregate** powering the portal's "Served so far" card → `200 {total_tokens, total_requests, since}` (`Cache-Control: public, max-age=30`). Summed from the **durable** `request_log` (survives restarts — the honest "served so far"), NOT the in-memory Prometheus counters. Exposes ONLY fleet-wide totals — never any per-user / per-key / per-alias / per-model / content dimension. Per-IP throttled (shares the redeem window). Deliberately distinct from authed `/metrics`. |
 | `GET /portal/model-evals.json` | none | **PUBLIC, content-blind** feed powering the portal's "New model evaluations" card → `200 {generatedAt, count, models: [{id, quant, sizeGB, passRate, tokPerSec, verdict, served, evaluatedAt}]}` (`Cache-Control: public, max-age=300`). Reads the historical manual model-evaluation registry (`model-registry.ts`) — no prompts, no request content, just per-model benchmark verdicts. A read failure degrades to an empty `{count:0, models:[]}` rather than an error. Per-IP throttled (shares the redeem window). |
 | `POST /v1/models/{model}/apply-template`, `POST /v1/models/{model}/tokenize` | user | **Exact prompt-token counting** (INFER-627). Native llama-server utilities on the same llama-swap upstream that serves the model's chat completions, so the template and tokenizer are that server's own. `apply-template` takes a chat-completions body (`messages`, `tools`, `tool_choice`, `chat_template_kwargs`, …; `model`, `node`, `stream`, `stream_options`, `id_slot` and `n_cache_reuse` are dropped as in a completion) and returns `{prompt}`. `tokenize` takes exactly `{content, add_special?, parse_special?, with_pieces?}` and returns `{tokens}`; to count what a chat completion will see, send the `prompt` from `apply-template` with `"add_special": true, "parse_special": true` (llama-server's own `/tokenize` defaults are `false`). A body `model` must equal the path model and `node`, if given, must be `m5`. Same model allow-list and grant-only rule as chat (`403 model_not_allowed`), key RPM and concurrency, GPU and host-memory admission (may cold-load the model; `HOMESERVER_CALL_TIMEOUT_MS`). One request against RPM each, no tokens or credits. llama-swap text models only. Replies are bounded to 16 MiB and must be the native shape; an unsupported model or malformed reply is an error, never an estimate. Nothing is content-logged. |
-| `POST /v1/chat/completions` | user | OpenAI-compatible proxy to LM Studio/llama.cpp. `temperature`, `top_p`, and llama.cpp extensions `top_k`/`min_p` pass through. Prompt caching is server-owned and forced on for the ordinary exact-common-prefix path; client-supplied `id_slot` and `n_cache_reuse` are stripped so one principal cannot select a shared slot or alter the reviewed cache policy. A changed message/file prefix naturally diverges and its suffix is re-evaluated; the gateway stores no repository path or prompt cache. `max_tokens` uses the fleet cap unless an exact model has a higher configured ceiling. Before admission, TPM, daily budget and credits reserve a prompt estimate plus the capped completion allowance (`max_tokens`). The prompt estimate is raw body characters / 4, except that each `image_url` part counts a fixed 4,096 tokens and the raw length of its `data:image/*;base64,` field is not counted as text (INFER-548). The charge is reconciled to reported usage afterwards. Without a usage frame, a successful stream is billed the prompt estimate plus the capped completion allowance (the ordinary ceiling, never an owner's uplift), and a successful non-streaming response the prompt estimate alone. Refused with `402 credits_exhausted` when the key's lifetime credit budget is spent. |
+| `POST /v1/chat/completions` | user | OpenAI-compatible proxy to LM Studio/llama.cpp. `temperature`, `top_p`, and llama.cpp extensions `top_k`/`min_p` pass through. Prompt caching is server-owned and forced on for the ordinary exact-common-prefix path; client-supplied `id_slot` and `n_cache_reuse` are stripped so one principal cannot select a shared slot or alter the reviewed cache policy. A changed message/file prefix naturally diverges and its suffix is re-evaluated; the gateway stores no repository path or prompt cache. `max_tokens` uses the fleet cap unless an exact model has a higher configured ceiling. Before admission, TPM, daily budget and credits reserve a prompt estimate plus the capped completion allowance (`max_tokens`). The prompt estimate is raw body characters / 4, except that each `image_url` part counts a fixed 4,096 tokens and the raw length of its `data:image/*;base64,` field is not counted as text (INFER-548). The charge is reconciled to reported usage afterwards. Without a usage frame, a successful stream is billed the prompt estimate plus the capped completion allowance (the ordinary ceiling, never an owner's uplift), and a successful non-streaming response the prompt estimate alone. Refused with `402 credits_exhausted` when the key's lifetime credit budget is spent. Successful `2xx` responses carry `X-Served-Model` with the canonical trusted roster ID on M5 or configured `cfg.orin.model` on Orin (omitted when identity inspection is `off`, when empty/`"unknown"`/`"none"`/unresolved, or on a non-streaming `shadow` mismatch; never echoes a raw client model string; sent before the first SSE byte on streams, so a streaming `shadow` mismatch keeps it). For M5 chat completions, `request_log` records nullable `queue_wait_ms` (when admission waited >5 ms) plus llama.cpp `timings` metadata (`prefill_ms`, `decode_ms`, `prefill_tokens`, `decode_tokens`, best-effort from the final SSE frames when streaming) when present, and `NULL` otherwise. |
 | `POST /v1/systemone` | user | Typed `noul`/`choice`/`score` decisions for explicitly configured llama-swap models (`HOMESERVER_SYSTEMONE_MODELS`); text or JSON-object state, 1–16 schema-valid questions, 256 KiB UTF-8 JSON body cap (262,144 bytes, including state, questions and formatting), no images/streaming/keep-alive. Nimble checks every complete prompt against its input bound before scoring. The default input bound is 8,192 tokens: Clef reserves one shared prompt, while Nimble and Decider reserve one bound per question. Nimble alone accepts optional `input_token_limit` from 1–8,192 (default 8,192). Eight default Nimble questions reserve 65,536 tokens and may receive `400 request_exceeds_quota` under a 60,000-token TPM limit; a smaller bound such as 2,048 can fit if prompts fit. Actual temporary TPM/daily quota hits return `429 rate_limit_exceeded`. Native context rejection is sanitized as `400 context_length_exceeded`; temporary backend busy is `503 server_busy` with `Retry-After`, and timeout is `504 upstream_timeout`. Native Nimble shared-prefix metadata changes billed input accounting only; legacy metadata omission and Decider use raw input billing. Failed calls charge zero. Do not automatically replay unknown outcomes or retry `402`. Decision models cannot be called through chat or MCP `ask`. See [customer contract](../../docs/systemone-customer-access.md). |
 | `POST /v1/embeddings` | user | OpenAI-shaped EmbeddingGemma 2 vectors for explicitly enabled `embeddinggemma-2` (`HOMESERVER_EMBEDDING_MODELS`). Text accepts one string or 1–16 strings and at most 32 KiB JSON. When `HOMESERVER_EMBEDDING_MEDIA_ENABLED=true` is activated with a verified projector, bounded wrapped text/image/audio/video inputs are also accepted (8 MiB JSON cap; contract below). `encoding_format` is `float` or `base64`; optional `user` and `dimensions` 128/256/512/768. Vectors are validated and L2-normalized after truncation. Guest keys require an explicit embedding grant or exact ID in their restricted ordinary allow-list. Shares admission, quotas and ordinary credits with chat; successful `usage.prompt_tokens` is charged, failures zero. Embedding models are excluded from chat, MCP `ask`, and automatic delegation. |
 | `GET /v1/capabilities/learning-task` | user | **LearningTaskContract v1 preflight.** Returns the closed four-feature capability advertisement, `service:gille-inference` identity, exact observation/expiry clocks, and an opaque advertisement ID bound to the current process/configuration epoch (`Cache-Control: private, max-age=900`). Hugin must carry this exact fresh response for every new stamped `/delegate` or `code_loop_start` claim; stale, downgraded, cross-principal, or cross-epoch new claims fail closed. Exact authenticated durable admission recovery remains available after expiry/restart without executing new work. |
@@ -538,6 +538,13 @@ the gateway, so the same **credit metering** (`reserveCredits`/`reconcileCredits
   backend's running snapshot plus the caller's configured limits. This is read-only: it does not
   load or infer with the model. Unknown snapshot facts stay `unknown`; see the
   [reliability diagnostics guide](../../docs/reliability-diagnostics.md).
+
+- `ask` optional `require_resident` (`boolean`) — when `true`, re-checks the backend running
+  snapshot after admission (holding the slot) immediately before forwarding to `/chat/completions`,
+  failing closed unbilled with `_meta.m5_code: "not_resident"` (`retryable: false`) and no backend
+  chat call unless the model is currently `ready`. If the running snapshot cannot be observed, it
+  fails closed unbilled with `_meta.m5_code: "upstream_error"`. Omission preserves existing
+  behaviour.
 
 - `list_models` — lists the model ids THIS key may use, each with a one-line strength hint. For
   structured-capable callers it returns `structuredContent.ask_capabilities`, the **live
@@ -1076,10 +1083,21 @@ and never persisted); lookup is timing-safe. Each request then passes the spine:
    retry delay for an empty zero-RPM bucket. `X-RateLimit-Remaining` is omitted for shared buckets to avoid
    disclosing other consumers' usage.
 4. **Admission (two lanes)** — a single GPU-slot budget (`HOMESERVER_MAX_INFLIGHT`) is
-   shared. When the box is at capacity: **guest** requests get an immediate, honest
-   `503 server_busy`; **owner** requests *queue* up to `HOMESERVER_OWNER_QUEUE_MAX_MS`
-   for a slot to free (owner preempts guest under contention). A per-key `maxParallel`
-   in-flight cap stops one key monopolizing the box.
+   shared. **Guest** requests get an immediate `503 server_busy` when global slots are full
+   (`Retry-After: HOMESERVER_BUSY_RETRY_AFTER_S`) or their per-key `maxParallel` is hit
+   (`Retry-After: 1`). **Owner** requests *queue* up to `HOMESERVER_OWNER_QUEUE_MAX_MS`
+   (code default `5000` ms) when global slots are full or their own positive, tracked per-key
+   `maxParallel` cap is reached (owner preempts guest under contention; other keys are not
+   blocked while global slots are free; `maxParallel <= 0` rejects immediately as
+   `key_parallel_cap`). Disconnecting while queued removes the waiter without consuming a
+   slot or counting a refusal. If the queue deadline expires on either global capacity or
+   per-key `maxParallel`, the gateway records `owner_queue_timeout` in `GET /admin/admission`
+   and returns `503 server_busy` with `Retry-After: max(1, ceil(HOMESERVER_OWNER_QUEUE_MAX_MS / 1000))`.
+   HTTP clients receive `error.code: "server_busy"` plus `Retry-After` (MCP `ask` also sets
+   `_meta.retryable: true` and `_meta.retry_after_seconds`); retry with bounded attempts,
+   `Retry-After` backoff with jitter, and a caller deadline, and do not blindly retry `402`
+   or unknown post-dispatch/streaming outcomes. See `docs/gateway-api-contract.md` for the
+   full client contract.
 5. **Bench / maintenance mode (#108, TTL safety net #105)** — `POST /admin/maintenance {on:true}`
    (or boot with `HOMESERVER_MAINTENANCE_MODE=on`) makes the gateway refuse **guest** admission
    with `503` + `Retry-After: HOMESERVER_MAINTENANCE_RETRY_AFTER_S` while a heavy batch /
@@ -1242,9 +1260,9 @@ profile configuration, diagnostics, and transport behavior.
 
 llama-swap serves one model at a time. The production roster, including `qwen4-35b-a3b` once its authenticated `GET /v1/models`
 readback confirms it (approved for serving 2026-12-04), has
-16 entries: the thirteen chat models below plus three separately gated System One entries. The chat roster IDs are `mellum`,
+17 entries: the fourteen chat models below plus three separately gated System One entries. The chat roster IDs are `mellum`,
 `qwen3-30b-instruct`, `gemma4`, `qwen36-a3b`, `vibethinker-3b`,
-`qwen3-coder-next-80b`, `gpt-oss-120b`, `qwen35-122b-a10b`, `muse-glimmer-30b`,
+`qwen3-coder-next-80b`, `gpt-oss-120b`, `qwen35-122b-a10b`, `muse-glimmer-30b`, `muse-glimmer-1.5-30b`,
 `nemotron-3.5-lightning-30b-a3b`, `qwen38-27b`, `qwen4-35b-a3b`, and `ornith-1.5-35b`.
 The additional ordinary chat entry `flint` uses the official
 Recursive Flint 40B-A2.5B INT4/Q4_1 model at revision
@@ -1333,8 +1351,18 @@ visible reasoning; llama.cpp reports no reasoning-token count to verify it). Rel
 runtime (the INFER-538 gate fails on `tool_choice` handling, as for other llama.cpp lanes).
 `muse-glimmer-30b` and `nemotron-3.5-lightning-30b-a3b` remain reversible canaries;
 Glimmer delegation requires a grounded task plus an explicit deterministic verifier, and Nemotron
-is served reasoning-off. A model being present in this roster does not make it a default or an
-enforced route.
+is served reasoning-off. `muse-glimmer-1.5-30b` (`ggml-org/Muse-Glimmer-1.5-30B-GGUF`,
+`Muse-Glimmer-1.5-30B-Q8_0.gguf` SHA-256
+`96a42f913739867535d7d8ee2037ac74f7d2d8d858f08da9afb511af79459af5` plus
+`mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf` SHA-256
+`c4710bf65bd1434e801932207a8912944b0b00153c748949fd76b266f7e5eb48`, staged under
+`/home/magnus/models/muse-glimmer-1.5-30b/` per `INFER-642`; spec
+[`deploy/specs/muse-glimmer-1.5-30b.yaml`](../../deploy/specs/muse-glimmer-1.5-30b.yaml)) is served
+**text-only** on llama.cpp `87a9305f` at 131,072 context, one slot. The projector is staged but not
+loaded: that runtime rejects it (`unknown projector type: muse-glimmer-1.5`), so image input waits for
+a runtime that supports it. First smoke test (2026-12-19, one short prompt): ~7.6 tok/s decode,
+~120 tok/s prefill, ~30 GiB additional host memory once resident. This is a single observation, not a
+benchmark. A model being present in this roster does not make it a default or an enforced route.
 `inkling-2-mini` (Thinking Machines Inkling 2 Mini, 26B-A3.4B looped MoE, Unsloth UD-Q4_K_XL plus
 BF16 projector; spec [`deploy/specs/inkling-2-mini.yaml`](../../deploy/specs/inkling-2-mini.yaml)) runs on the
 Gufo engine (INFER-545), not llama.cpp: a digest-pinned, read-only Nix closure under `/nix/store`, started

@@ -2,22 +2,23 @@
  * Release canary as a guided operator procedure (INFER-592; first use INFER-583, LFM3-1.7B).
  *
  * One command for the owner: `npm run op -- canary run`. The engine verifies the checkout, mints a
- * short-lived admin key, dry-runs the runner in the unit's exact identity, asks for one typed
+ * short-lived admin key, dry-runs the runner as the unit's user and environment (without the GPU groups), asks for one typed
  * confirmation, starts the unit, waits for it and finishes (verify, revoke) in the same command.
  * The runner (scripts/release-canary.ts) opens the exclusive maintenance window itself, runs the
  * arms of the reviewed config deploy/canary/current.json against a transient loopback llama-server,
  * stops it, and releases the window only once the server is proven gone. The tool never loads a
  * model in llama-swap and never changes the roster, the gateway configuration or production keys.
  *
- * Lifetimes (start = moment of confirmation):
- *   RuntimeMaxSec 1h28m  <  window end start+90min  <  key expiry (≥ 1h48m left at start, 2.5h at mint)
- * The runner's window TTL ends 2 minutes before the window end and leaves the last 15 minutes for
- * cleanup; TimeoutStopSec=5min covers a graceful stop (server SIGTERM 30 s, then close).
+ * Lifetimes (start = moment of confirmation, 90-minute window):
+ *   RuntimeMaxSec 1h20m + TimeoutStopSec 5min (+ ≤ 60 s late start)  <  gateway fence (ends ≤ 3 min
+ *   before the window end, verified against the granted expiresAt)  <  window end  <  key expiry.
+ * The runner leaves the last 15 minutes of the fence for cleanup; unitRuntimeMaxSeconds() in
+ * release-canary.ts holds the arithmetic.
  */
 import { join } from "node:path";
 
 import { GATE_B_LIMITS, gatewayOriginFromEnv, parseHostSample } from "../../gate-b-calibration.js";
-import { CANARY_LIMITS, parseCanaryConfig, type CanaryConfig } from "../../release-canary.js";
+import { CANARY_LIMITS, CANARY_STOP_TIMEOUT_SECONDS, parseCanaryConfig, startFloorViolation, unitRuntimeMaxSeconds, type CanaryConfig } from "../../release-canary.js";
 import type { ErrorEntry } from "../errors.js";
 import { OpError } from "../errors.js";
 import type { CommandResult } from "../host.js";
@@ -43,15 +44,16 @@ export const CANARY_INPUTS_PATTERN = "^(HOMESERVER_GPU_SERVING_PCI_ADDRESS|HOMES
 
 /** The longest window a config may ask for; the unit's lifetimes follow the config's own window. */
 export const WINDOW_SECONDS = CANARY_LIMITS.maxWindowSeconds;
-export const RUNTIME_MAX_SECONDS = WINDOW_SECONDS - 120;
-export const STOP_TIMEOUT_SECONDS = 5 * 60;
+export const STOP_TIMEOUT_SECONDS = CANARY_STOP_TIMEOUT_SECONDS;
+export { unitRuntimeMaxSeconds };
+export const RUNTIME_MAX_SECONDS = unitRuntimeMaxSeconds(WINDOW_SECONDS);
 export const KEY_MARGIN_SECONDS = 15 * 60;
 export const KEY_TTL_SECONDS = 9000;
 
 export const CANARY_ERRORS: Record<string, ErrorEntry> = {
   CONFIG_INVALID: { meaning: "deploy/canary/current.json saknas eller är ogiltig.", next: "Stanna och lämna felet till en agent; configen granskas i en PR." },
   PROTECTED_UNIT_DOWN: { meaning: "En skyddad tjänst (home-gateway, llama-swap, cloudflared) är inte aktiv.", next: "Canaryn körs bara på en frisk box. Kontrollera tjänsten och kör `run` igen." },
-  MEMORY_LOW: { meaning: "Mindre än 8 GiB användbart minne just nu.", next: "Vänta tills minnet är ledigt och kör `run` igen." },
+  MEMORY_LOW: { meaning: "Mindre användbart minne än configens startgolv (minst 8 GiB) just nu.", next: "Vänta tills minnet är ledigt (t.ex. tills llama-swap har laddat ur modeller efter sin TTL) och kör `run` igen." },
   OOM_UNREADABLE: { meaning: "oom_kill i /proc/vmstat går inte att läsa; stoppregeln kan inte bevakas.", next: "Stanna och lämna felet till en agent." },
   OTHER_CANARY_UNIT: { meaning: "En annan canary- eller gate-b-enhet är aktiv.", next: "Kör `status`; stoppa den gamla med `abort` om den är vår." },
   SNAPSHOT_FAILED: { meaning: "Gatewayens adress kunde inte läsas ut med sudo.", next: "Kontrollera att gateway.env finns och kör `run` igen." },
@@ -143,9 +145,14 @@ export function createCanaryProcedure(paths: CanaryPaths = DEFAULT_CANARY_PATHS)
       workingDirectory: ctx.repo,
       environment,
       properties: [
-        `RuntimeMaxSec=${windowSeconds() - 120}`,
+        `RuntimeMaxSec=${unitRuntimeMaxSeconds(windowSeconds())}`,
         `TimeoutStopSec=${STOP_TIMEOUT_SECONDS}`,
         "KillMode=mixed",
+        // The INFER-595 host guard removed human accounts from render/video; this unit runs as
+        // the owner and its transient llama-server needs the GPU nodes (narrowed to group render).
+        // The unit itself holds the verified exclusive window and proves every server stopped
+        // before releasing it, which is what INFER-599 requires of a GPU envelope launcher.
+        "SupplementaryGroups=render video",
       ],
       credentials: ctx.credentialPath === null ? [] : [{ name: "maintenance-key", path: ctx.credentialPath }],
       command: mode === "dry-run"
@@ -167,14 +174,16 @@ export function createCanaryProcedure(paths: CanaryPaths = DEFAULT_CANARY_PATHS)
     planSteps: (ctx) => {
       let what = "modellen i deploy/canary/current.json";
       let win: number = WINDOW_SECONDS;
+      let floor: number = CANARY_LIMITS.minStartUsableGiB;
       try {
         const c = readConfig(ctx);
         what = `${c.model} (${c.ticket}), armar ${c.arms.map((a) => a.label).join(", ")}, port ${c.port}`;
         win = c.windowSeconds;
+        floor = c.minStartUsableGiB;
       } catch { /* shown by run */ }
       return [
         { title: "Kontrollera checkouten (ren, mergad på origin/main, node_modules = lockfil). Ändrar inget.", why: "Enheten kör koden härifrån; fel kod ska stoppas innan något händer." },
-        { title: `Läsande kontroller utan sudo: config (${what}), skyddade tjänster, minne ≥ 8 GiB, oom_kill, inga andra canary- eller gate-b-enheter.`, why: "Canaryn får bara starta på en frisk box." },
+        { title: `Läsande kontroller utan sudo: config (${what}), skyddade tjänster, minne ≥ ${floor} GiB (configens startgolv), oom_kill, inga andra canary- eller gate-b-enheter.`, why: "Canaryn får bara starta på en frisk box." },
         {
           title: "Gatewayens adress och GPU-adress till ~/canary (0700/0600) och lyssnarkontroll.",
           why: "Runnern får bara tre gateway-inställningar, aldrig hemligheter; nyckeln får bara gå till gatewayens egen lyssnare.",
@@ -186,15 +195,15 @@ export function createCanaryProcedure(paths: CanaryPaths = DEFAULT_CANARY_PATHS)
           root: [`/bin/sh -s -- mint <körning> <alias> admin ${KEY_TTL_SECONDS} maintenance-key   (rotskriptet)`],
         },
         {
-          title: "Torrkörning i enhetens exakta identitet och miljö, med --check-key (en GET /admin/maintenance/window).",
+          title: "Torrkörning som samma användare och med samma miljö som enheten, men utan GPU-grupperna (den startar ingen server), med --check-key (en GET /admin/maintenance/window).",
           why: "Bevisar admin-scope, att inget fönster är aktivt, GGUF-hashen, runtime-binären, att porten är ledig, disk och minne innan något startas.",
           root: ["systemd-run --unit=<körning>-dryrun --pipe --wait --collect --uid=magnus -p LoadCredential=maintenance-key:… node --import tsx scripts/release-canary.ts --dry-run --check-key"],
         },
         { title: "Du skriver canary för att starta.", why: "En enda medveten bekräftelse." },
         {
-          title: `Start av <körning>.service: RuntimeMaxSec=${win - 120}s, TimeoutStopSec=${STOP_TIMEOUT_SECONDS / 60}min, KillMode=mixed, NoNewPrivileges, nyckeln via LoadCredential; källfilen tas bort när enheten är aktiv.`,
-          why: `Runnern öppnar fönstret, kör testerna mot en tillfällig llama-server på loopback, stoppar den och släpper fönstret; fönstret slutar senast ${win / 60} min efter start.`,
-          root: [`systemd-run --unit=<körning> … --window-end <start+${win / 60}min> --out-root ~/eval-runs/canary/<körning>`, "/bin/sh -s -- remove-key <körning> maintenance-key"],
+          title: `Start av <körning>.service: RuntimeMaxSec=${unitRuntimeMaxSeconds(win)}s, TimeoutStopSec=${STOP_TIMEOUT_SECONDS / 60}min, KillMode=mixed, NoNewPrivileges, SupplementaryGroups=render video (GPU-åtkomst), nyckeln via LoadCredential; källfilen tas bort när enheten är aktiv.`,
+          why: `Runnern öppnar fönstret, kör testerna mot en tillfällig llama-server på loopback, stoppar den och släpper fönstret; fönstret slutar senast ${win / 60} min efter start, och enheten inklusive stopptid är borta innan gatewayens spärr släpps. Host guard (INFER-595) har tagit bort dig ur render/video, så enheten får GPU-grupperna själv; torrkörningen får dem inte eftersom den inte startar någon server.`,
+          root: [`systemd-run --unit=<körning> -p 'SupplementaryGroups=render video' … --window-end <start+${win / 60}min> --out-root ~/eval-runs/canary/<körning>`, "/bin/sh -s -- remove-key <körning> maintenance-key"],
         },
         {
           title: "Samma kommando väntar sedan, kontrollerar receipt.json (fönster släppt, servern stoppad, port stängd, llama-swap orörd), återkallar nyckeln och skriver ut resultatet.",
@@ -226,6 +235,11 @@ export function createCanaryProcedure(paths: CanaryPaths = DEFAULT_CANARY_PATHS)
       if (sample.oomKill === null) throw new OpError("OOM_UNREADABLE");
       const gib = Math.round((sample.usableBytes / 1024 ** 3) * 10) / 10;
       if (sample.usableBytes < GATE_B_LIMITS.minUsableBytes) throw new OpError("MEMORY_LOW", [`användbart: ${gib} GiB`]);
+      // The config's start floor, read-only and before sudo or a key (ADR-011); the runner checks
+      // it again before every model load because memory can change meanwhile.
+      if (startFloorViolation(config, sample.usableBytes) !== null) {
+        throw new OpError("MEMORY_LOW", [`användbart: ${gib} GiB, startgolv ${config.minStartUsableGiB} GiB`]);
+      }
       out.push(`Användbart minne: ${gib} GiB, oom_kill: ${sample.oomKill}`);
       // A gate B run also holds the exclusive window and the GPU: neither may overlap.
       const busy: string[] = [];
@@ -272,6 +286,7 @@ export function createCanaryProcedure(paths: CanaryPaths = DEFAULT_CANARY_PATHS)
       if (origin === null || r["gatewayOrigin"] !== origin) problems.push(`gatewayOrigin ${v(r["gatewayOrigin"])} matchar inte lyssnaren`);
       if (config === null || r["model"] !== config.model || r["port"] !== config.port) problems.push("modell eller port skiljer sig från configen");
       if (r["ggufSha256Ok"] !== true) problems.push("GGUF-hashen stämmer inte");
+      if (config !== null && config.draftGguf !== null && r["draftGgufSha256Ok"] !== true) problems.push("draft-GGUF-hashen stämmer inte");
       for (const unit of PROTECTED_UNITS) {
         if (!protectedUnits.some((u) => u.unit === unit && u.activeState === "active")) problems.push(`${unit} inte aktiv`);
       }
@@ -282,7 +297,7 @@ export function createCanaryProcedure(paths: CanaryPaths = DEFAULT_CANARY_PATHS)
       const startMs = ctx.host.now();
       const out = [
         "Nyckel: admin bekräftad, inget fönster aktivt.",
-        `Modell: ${v(r["model"])}, GGUF-hash OK: ${v(r["ggufSha256Ok"] === true)}, port ${v(r["port"])} ledig, disk ${v(r["diskFreeGB"])} GB ledigt.`,
+        `Modell: ${v(r["model"])}, GGUF-hash OK: ${v(r["ggufSha256Ok"] === true)}${config !== null && config.draftGguf !== null ? `, draft-GGUF-hash OK: ${v(r["draftGgufSha256Ok"] === true)}` : ""}, port ${v(r["port"])} ledig, disk ${v(r["diskFreeGB"])} GB ledigt.`,
         `Användbart minne: ${v(r["usableGiB"])} GiB. Runner ${v(ctx.state.sha.slice(0, 12))}.`,
         `Om du startar nu: M5:ans modeller är upptagna för alla andra från ca ${v(swedishTime(startMs))} till senast ${v(swedishTime(startMs + (windowSeconds() - 120) * 1000))} (svensk tid). Nyckeln gäller till ${v(ctx.state.keyExpiresAt === null ? "-" : swedishTime(ctx.state.keyExpiresAt))}.`,
       ];

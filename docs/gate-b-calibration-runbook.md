@@ -15,8 +15,8 @@ decision on INFER-352.
    (budgets and serving GPU PCI address), the live release (`.deployed-commit`) and the protected
    units (`home-gateway`, `llama-swap`, `cloudflared` by default) with `systemctl show`.
 2. Plans: every roster model without a budget once, five cycles of each big model
-   (qwen3-coder-next-80b, gpt-oss-120b, qwen35-122b-a10b), then up to six pairwise swaps (three
-   by default). The plan fails closed above 39 loads; the 40th is reserved for restoration.
+   (qwen3-coder-next-80b, gpt-oss-120b, qwen35-122b-a10b), then up to six pairwise swaps chosen
+   with `--pair a:b` (none by default while a pair counts both budgets; see "Memory headroom"). The plan fails closed above 39 loads; the 40th is reserved for restoration.
 3. Talks only to the gateway's own configured listener (`HOMESERVER_HOST`/`HOMESERVER_PORT` from
    the snapshot, loopback or a Tailscale address only; default `127.0.0.1:8080`) and llama-swap at
    `http://127.0.0.1:8091`, and refuses redirects; URL overrides are rejected. Errors are logged
@@ -59,7 +59,10 @@ reclaim of any model, covers the plan's largest budgeted load plus the
 the running llama-swap evicts before it loads, so the larger-of-two rule stays off until eviction is
 verified against the running backend (INFER-624). The dry run prints the rule as `pairBudgetRule`
 and whether the file itself shows no `groups:` as `configFileShowsNoGroups`; `--pair a:b` /
-`--no-pairs` choose the pairs. Inside the window,
+`--no-pairs` choose the pairs. While the rule is the sum, a run without `--pair` measures no pairs
+(2026-12-19): every default pair joins two big models whose summed budgets exceed the host, so the
+headroom check refused every default plan ("needs 176 GiB") and gate B could not start. The default
+pairs return once eviction is verified (INFER-624). Inside the window,
 after the opening residency and window are proven, the run takes a fresh host sample and checks
 the same need, raised to the opening resident's own peak plus the floor (its restoration is part of
 the run), against usable memory plus that resident's declared reclaim. If it falls short the run
