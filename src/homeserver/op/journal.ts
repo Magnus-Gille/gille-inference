@@ -31,7 +31,7 @@ export function safeValue(value: unknown): string {
 
 export const JOURNAL_FIELDS = [
   "procedure", "runId", "step", "status", "code", "unit", "alias", "scope", "expiresAt", "sha",
-  "count", "model", "state", "path", "detail", "ttlSeconds", "at",
+  "count", "model", "state", "path", "detail", "ttlSeconds", "at", "approvalRef", "approvedFacts",
 ] as const;
 export type JournalField = (typeof JOURNAL_FIELDS)[number];
 export type JournalFields = Partial<Record<JournalField, string | number | boolean | null>>;

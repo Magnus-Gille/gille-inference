@@ -2,13 +2,13 @@ import { readFileSync } from "node:fs";
 
 import { describe, expect, it } from "vitest";
 
-import { Engine, type Action } from "../src/homeserver/op/engine.js";
+import { Engine, type Action, type EngineOptions } from "../src/homeserver/op/engine.js";
 import { createCanaryProcedure, KEY_TTL_SECONDS, RUNTIME_MAX_SECONDS, STOP_TIMEOUT_SECONDS, unitRuntimeMaxSeconds, WINDOW_SECONDS } from "../src/homeserver/op/procedures/canary.js";
 import { dryRunArgv, startArgv } from "../src/homeserver/op/systemd.js";
 import { procedures } from "../src/homeserver/op/registry.js";
 import { listRuns } from "../src/homeserver/op/state.js";
 import type { CommandResult } from "../src/homeserver/op/host.js";
-import { CANARY, FakeM5, HOME, NODE, REPO, SHA } from "./op-fake-host.js";
+import { CANARY, CONFIG_SHA, FakeM5, HOME, NODE, REPO, SHA } from "./op-fake-host.js";
 
 const CONFIG = readFileSync(new URL("./fixtures/canary-lfm3.json", import.meta.url), "utf8");
 
@@ -91,8 +91,12 @@ class CanaryM5 extends FakeM5 {
   }
 }
 
-function engine(host: FakeM5): Engine {
-  return new Engine(createCanaryProcedure(), { host, repo: REPO, node: NODE, pollMs: 1_000, progressMs: 60_000 });
+function engine(host: FakeM5, extra: Partial<EngineOptions> = {}): Engine {
+  return new Engine(createCanaryProcedure(), { host, repo: REPO, node: NODE, pollMs: 1_000, progressMs: 60_000, ...extra });
+}
+
+function journalText(host: FakeM5): string {
+  return [...host.files.entries()].filter(([p]) => p.endsWith("journal.jsonl")).map(([, f]) => f.text).join("");
 }
 
 async function act(host: FakeM5, action: Action): Promise<number> {
@@ -220,6 +224,68 @@ describe("op canary", () => {
     expect(await act(off, "run")).toBe(0);
     expect(off.out.join("\n")).toContain("rått anrop som blockerar");
     expect([...off.units.entries()].find(([n]) => !n.endsWith("-dryrun.service"))![1].argv).toContain("Environment=CANARY_TOOL_CHOICE_NONE=raw");
+  });
+
+  describe("agent start after the owner's yes in chat (INFER-655)", () => {
+    const approved = { runner: SHA.slice(0, 12), model: "lfm3-1.7b", config: CONFIG_SHA.slice(0, 12), toolChoiceNone: "gateway" };
+
+    it("starts without the typed word when every approved fact matches, and journals the approval", async () => {
+      const host = new CanaryM5();
+      host.answer = null; // no terminal
+      host.dryRun = { configSha256: CONFIG_SHA };
+      finishOnWait(host);
+      expect(await engine(host, { agentApproval: { ref: "cmsg_approval1", expect: approved } }).dispatch("run")).toBe(0);
+      expect(host.out.join("\n")).toContain("Start godkänd av ägaren i chatten");
+      expect(host.out.join("\n")).toContain("Resultat: GO");
+      expect(journalText(host)).toContain('"approvalRef":"cmsg_approval1"');
+      expectClean(host);
+    });
+
+    it.each([
+      ["another config", { config: "d".repeat(12) }],
+      ["another grading mode", { toolChoiceNone: "raw" }],
+      ["another runner", { runner: "b".repeat(12) }],
+      ["another model", { model: "other" }],
+    ])("refuses %s and starts nothing", async (_name, change) => {
+      const host = new CanaryM5();
+      host.answer = null;
+      host.dryRun = { configSha256: CONFIG_SHA };
+      expect(await engine(host, { agentApproval: { ref: "cmsg_approval1", expect: { ...approved, ...change } } }).dispatch("run")).toBe(1);
+      expect(errorCode(host)).toBe("APPROVAL_MISMATCH");
+      expect(host.activeUnits()).toEqual([]);
+      expect(await act(host, "abort")).toBe(0);
+    });
+
+    it("refuses a missing or an extra fact", async () => {
+      for (const expectFacts of [{ runner: approved.runner, model: approved.model, config: approved.config }, { ...approved, extra: "x" }]) {
+        const host = new CanaryM5();
+        host.answer = null;
+        host.dryRun = { configSha256: CONFIG_SHA };
+        expect(await engine(host, { agentApproval: { ref: "cmsg_approval1", expect: expectFacts } }).dispatch("run")).toBe(1);
+        expect(errorCode(host)).toBe("APPROVAL_MISMATCH");
+        expect(host.activeUnits()).toEqual([]);
+      }
+    });
+
+    it("--no-wait returns after a verified start; finish completes later", async () => {
+      const host = new CanaryM5();
+      host.answer = null;
+      host.dryRun = { configSha256: CONFIG_SHA };
+      expect(await engine(host, { agentApproval: { ref: "cmsg_approval1", expect: approved }, noWait: true }).dispatch("run")).toBe(0);
+      expect(host.out.join("\n")).toContain("Startad utan att vänta");
+      expect(host.activeUnits().length).toBe(1);
+      finishOnWait(host);
+      expect(await act(host, "finish")).toBe(0);
+      expectClean(host);
+    });
+
+    it("without an approval a non-terminal run still needs the typed word", async () => {
+      const host = new CanaryM5();
+      host.answer = null;
+      expect(await act(host, "run")).toBe(1);
+      expect(errorCode(host)).toBe("CONFIRM_REQUIRED");
+      expect(host.activeUnits()).toEqual([]);
+    });
   });
 
   it("shows the confirmed draft hash in the dry-run summary", async () => {
@@ -392,5 +458,25 @@ describe("op canary", () => {
     const text = host.out.join("\n");
     expect(text).toContain("SupplementaryGroups=render video (GPU-åtkomst)");
     expect(text).toContain("systemd-run --unit=<körning> -p 'SupplementaryGroups=render video'");
+  });
+});
+
+describe("op CLI run flags (INFER-655)", () => {
+  it("parses an approval with facts and --no-wait, and refuses anything loose", async () => {
+    const { parseRunFlags } = await import("../scripts/op.js");
+    expect(parseRunFlags([])).toEqual({});
+    expect(parseRunFlags(["--approved-by-chat", "cmsg_abc123", "--expect", "runner=aaaaaaaaaaaa", "--expect", "toolChoiceNone=gateway", "--no-wait"]))
+      .toEqual({ agentApproval: { ref: "cmsg_abc123", expect: { runner: "aaaaaaaaaaaa", toolChoiceNone: "gateway" } }, noWait: true });
+    for (const bad of [
+      ["--approved-by-chat", "cmsg_abc123"], // no runner
+      ["--expect", "runner=aaaaaaaaaaaa"], // facts without an approval
+      ["--approved-by-chat", "x y", "--expect", "runner=a"],
+      ["--approved-by-chat", "cmsg_abc123", "--expect", "runner=a", "--expect", "runner=b"],
+      ["--approved-by-chat", "cmsg_abc123", "--expect", "runner"],
+      ["--approved-by-chat", "cmsg_abc123", "--expect", "runner=a;rm"],
+      ["--approved-by-chat"],
+      ["--yes"],
+      ["--no-wait", "--no-wait"],
+    ]) expect(parseRunFlags(bad)).toBeNull();
   });
 });

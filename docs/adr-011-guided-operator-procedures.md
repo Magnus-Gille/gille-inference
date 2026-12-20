@@ -40,8 +40,10 @@ The framework's contract:
 1. **Verify, do not mutate, the checkout.** HEAD clean, an ancestor of `origin/main`, and
    `node_modules` at the lockfile's versions. Otherwise it refuses and prints the two commands. The
    SHA is stored in the run, and a run never resumes on another SHA.
-2. **Read-only checks first, sudo after them.** One interactive `sudo -v`, then `sudo -n` per
-   command and `sudo -k` at the end. As root only system binaries run (`systemctl`, `systemd-run`,
+2. **Read-only checks first, sudo after them.** `sudo -n true` first; only if that fails one
+   interactive `sudo -v` (INFER-655: on a host whose owner account is NOPASSWD, `sudo -v` still
+   prompts because of the default `(ALL) ALL` rule). Then `sudo -n` per command and `sudo -k` at
+   the end. As root only system binaries run (`systemctl`, `systemd-run`,
    `nsenter`, `install`, `grep`, `sha256sum`, `ss`, `cat`, `rm` and `/bin/sh` with the pinned root
    script); node/tsx never run as root. `plan` prints every root command with its reason. Because
    the owner already has full sudo, the pinned argv is transparency, not a security boundary.
@@ -55,6 +57,18 @@ The framework's contract:
    are kept for `finish`/`abort`, and expiry is the backstop. A revoked alias is never reused.
 4. **Dry run in the unit's exact identity and environment**, with the same credential, before the
    one typed confirmation. The procedure parses the dry run and checks each field.
+   **Agent start (INFER-655, owner decision 2026-12-20).** A procedure that defines
+   `approvalFacts` (today only `canary`) may instead be started by this project's agent, from the
+   owner's Mac Remote Control session over `ssh m5` as the owner, with
+   `run --approved-by-chat <ref> --expect runner=<sha12> --expect <fact>=<value> … [--no-wait]`.
+   The owner approves one run in chat after seeing the facts (for `canary`: model, config hash,
+   tool_choice none grading mode, runner commit); `<ref>` names that message. The engine compares
+   the facts found after the dry run with `--expect` exactly (same keys, same values) and refuses
+   with `APPROVAL_MISMATCH`, starting nothing, on any difference. It journals `agent-approved` with
+   the reference and facts. Every other check (checkout, preflight, key, dry run, lock, finish
+   verification) is unchanged. The agent never types the confirmation word into a terminal, and a
+   procedure without `approvalFacts` cannot be agent-started. `--no-wait` returns after a verified
+   start; the agent runs `finish` later.
 5. **Resumption from reality.** Run state lives in `~/m5-op/runs/<run-id>/` (0700/0600), but each
    command re-derives the situation from systemd, the key inventory and the key file. An intent is
    written before every action. A key is reused only when its alias is active, its file exists and
@@ -93,7 +107,8 @@ anything is printed.
 
 - **A better runbook or a shell script:** still blind, without state or checks between steps.
 - **An agent running on the M5:** ADR-010 forbids agent sessions with sudo or outside supervised
-  units.
+  units. (The INFER-655 agent start runs on the owner's Mac and invokes the tool over ssh as the
+  owner, like the existing deploy path; no agent session runs on the box.)
 - **Ansible/just/make:** no typed checks, a new package on the box, and no reuse of the TS modules.
 - **A long-lived admin key in a file in `$HOME`:** admin must be explicit and exceptional, and the
   file outlives the run.

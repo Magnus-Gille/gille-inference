@@ -16,6 +16,21 @@ cd ~/repos/gille-inference && git checkout main && git pull --ff-only && npm ci
 npm run op -- canary run
 ```
 
+**Agent start (INFER-655, default since 2026-12-20).** The owner does not have to run it. This
+project's agent posts the facts in the thread (model, first 12 hex of the config's sha256,
+tool_choice none mode `gateway` or `raw`, runner commit), and after the owner's yes for that run it
+runs, from the owner's Mac Remote Control session:
+
+```bash
+ssh m5 'cd ~/repos/gille-inference && git checkout -q main && git pull -q --ff-only && npm ci --silent && \
+  npm run op -- canary run --approved-by-chat <message-id> --expect runner=<sha12> \
+  --expect model=<model> --expect config=<sha12> --expect toolChoiceNone=<gateway|raw> --no-wait'
+```
+
+and `npm run op -- canary finish` once the unit has exited. Any fact that differs from what the
+dry run finds stops the run with `APPROVAL_MISMATCH` before anything starts; then the agent asks
+again with the new facts. Sudo needs no password on the M5 (`sudo -n` first, ADR-011).
+
 **tool_choice "none" (INFER-608).** The runner reads the serving gateway's
 `GET /admin/maintenance/window` (the key check it already makes; gateway-local, no backend request).
 Only when it advertises `toolChoiceNone: "strip-tools-v1"` (the gateway removes tools for

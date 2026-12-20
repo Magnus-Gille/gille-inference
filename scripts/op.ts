@@ -34,10 +34,46 @@ function usage(host: OpHost): void {
   host.print("  npm run op -- <uppgift> finish           vänta, verifiera, återkalla nyckeln, visa resultatet");
   host.print("  npm run op -- <uppgift> abort            städa från vilket läge som helst");
   host.print("  npm run op -- keys [sweep]               visa (eller städa) kortlivade op-nycklar");
+  host.print("Agentstart efter ägarens ja i chatten (INFER-655, bara uppgifter som tillåter det):");
+  host.print("  npm run op -- <uppgift> run --approved-by-chat <ref> --expect runner=<sha12> --expect k=v ... [--no-wait]");
+}
+
+const REF = /^[A-Za-z0-9_.:-]{6,120}$/;
+const FACT = /^([a-zA-Z][a-zA-Z0-9]{0,31})=([A-Za-z0-9_.:-]{1,80})$/;
+
+/**
+ * `run` flags for an agent start (INFER-655). `--expect` is only meaningful with
+ * `--approved-by-chat`, which needs at least `runner`; null = invalid.
+ */
+export function parseRunFlags(flags: readonly string[]): { agentApproval?: { ref: string; expect: Record<string, string> }; noWait?: boolean } | null {
+  let ref: string | undefined;
+  const expect: Record<string, string> = {};
+  let noWait = false;
+  for (let i = 0; i < flags.length; i += 1) {
+    const f = flags[i]!;
+    if (f === "--no-wait") { if (noWait) return null; noWait = true; continue; }
+    const value = flags[i + 1];
+    if (value === undefined) return null;
+    if (f === "--approved-by-chat") {
+      if (ref !== undefined || !REF.test(value)) return null;
+      ref = value;
+    } else if (f === "--expect") {
+      const m = FACT.exec(value);
+      if (m === null || m[1]! in expect) return null;
+      expect[m[1]!] = m[2]!;
+    } else {
+      return null;
+    }
+    i += 1;
+  }
+  if (ref === undefined && Object.keys(expect).length > 0) return null;
+  if (ref !== undefined && expect["runner"] === undefined) return null;
+  return { ...(ref === undefined ? {} : { agentApproval: { ref, expect } }), ...(noWait ? { noWait } : {}) };
 }
 
 export async function main(argv: string[], host: OpHost = realHost()): Promise<number> {
-  const [first, second, ...rest] = argv;
+  const [first, second, ...flags] = argv;
+  const parsed = parseRunFlags(flags);
   const all = procedures();
   if (first === undefined || first === "help" || first === "--help" || first === "-h") {
     usage(host);
@@ -51,11 +87,12 @@ export async function main(argv: string[], host: OpHost = realHost()): Promise<n
     return keysCommand(host, all, second === "sweep");
   }
   const proc = all.find((p) => p.name === first);
-  if (proc === undefined || second === undefined || !(ACTIONS as readonly string[]).includes(second) || rest.length > 0) {
+  const flagsOk = parsed !== null && (flags.length === 0 || second === "run");
+  if (proc === undefined || second === undefined || !(ACTIONS as readonly string[]).includes(second) || !flagsOk) {
     for (const line of describeError(COMMON_ERRORS, new OpError(proc === undefined ? "UNKNOWN_PROCEDURE" : "USAGE"))) host.print(line);
     return 2;
   }
-  return new Engine(proc, { host, repo: REPO, node: process.execPath }).dispatch(second as Action);
+  return new Engine(proc, { host, repo: REPO, node: process.execPath, ...parsed }).dispatch(second as Action);
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

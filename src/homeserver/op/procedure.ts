@@ -78,6 +78,13 @@ export interface Procedure {
   beforeStart(ctx: ProcedureContext): void;
   unit(ctx: ProcedureContext, mode: "dry-run" | "start"): UnitSpec;
   readDryRun(ctx: ProcedureContext, result: CommandResult): DryRunReport;
+  /**
+   * Opt-in for an agent start (`run --approved-by-chat`, INFER-655): the facts the owner approved in
+   * chat, read after a clean dry run (e.g. config hash, grading mode). The engine adds `runner` (the
+   * verified checkout) and requires every fact to equal the caller's `--expect`. Absent = only the
+   * typed confirmation can start this procedure.
+   */
+  approvalFacts?(ctx: ProcedureContext): Record<string, string>;
   /** Journal lines that may be shown by `status` (allow-list). */
   journalAllow(line: string): boolean;
   verifyFinish(ctx: ProcedureContext): Promise<FinishReport>;

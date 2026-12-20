@@ -42,6 +42,25 @@ export interface EngineOptions {
   pollMs?: number;
   /** Progress line interval while waiting in `finish` (ms). */
   progressMs?: number;
+  /**
+   * INFER-655: start without the typed word, on the owner's yes in chat for exactly this run. `ref`
+   * names that approval (e.g. the chat message id); `expect` holds the approved facts, all of which
+   * must match what the dry run found. Recorded in the journal.
+   */
+  agentApproval?: { ref: string; expect: Record<string, string> };
+  /** `run` returns after a verified start instead of waiting to finish (run `finish` later). */
+  noWait?: boolean;
+}
+
+/** Facts must match exactly: same keys, same values. Returns the mismatch lines (empty = match). */
+export function approvalMismatch(facts: Record<string, string>, expect: Record<string, string>): string[] {
+  const out: string[] = [];
+  for (const [k, value] of Object.entries(facts)) {
+    if (!(k in expect)) out.push(`${k}: godkänt värde saknas (nu ${value})`);
+    else if (expect[k] !== value) out.push(`${k}: godkänt ${expect[k]}, nu ${value}`);
+  }
+  for (const k of Object.keys(expect)) if (!(k in facts)) out.push(`${k}: okänt i den här körningen`);
+  return out;
 }
 
 export const ACTIONS = ["plan", "run", "status", "stop", "finish", "abort"] as const;
@@ -99,7 +118,10 @@ export class Engine {
         case "run":
           await this.locked(() => this.run());
           // The wait runs without the lock, so stop and abort stay available from another terminal.
-          if (this.proc.finishAfterStart === true && this.startedNow) {
+          if (this.proc.finishAfterStart === true && this.startedNow && this.options.noWait === true) {
+            this.say("");
+            this.say(`Startad utan att vänta. Avsluta när enheten är klar:  npm run op -- ${this.proc.name} finish`);
+          } else if (this.proc.finishAfterStart === true && this.startedNow) {
             this.say("");
             this.say("Verktyget väntar nu tills körningen är klar och avslutar sedan själv (samma som finish).");
             this.say(`Du kan stänga terminalen; körningen fortsätter. Kör då senare:  npm run op -- ${this.proc.name} finish`);
@@ -273,9 +295,23 @@ export class Engine {
   private async confirmAndStart(ctx: ProcedureContext): Promise<void> {
     const state = ctx.state;
     this.say("");
-    const answer = await this.host.ask(`5. Skriv ${this.proc.confirmWord} för att starta (allt annat avbryter): `);
-    if (answer === null) throw new OpError("CONFIRM_REQUIRED");
-    if (answer !== this.proc.confirmWord) throw new OpError("NOT_CONFIRMED");
+    const approval = this.options.agentApproval;
+    if (approval !== undefined) {
+      // INFER-655: the owner approved this exact run in chat; the facts bind that yes to what starts.
+      if (this.proc.approvalFacts === undefined) throw new OpError("AGENT_START_NOT_ALLOWED");
+      const facts = { runner: state.sha.slice(0, 12), ...this.proc.approvalFacts(ctx) };
+      const mismatch = approvalMismatch(facts, approval.expect);
+      if (mismatch.length > 0) {
+        this.journal.event("agent-approval-mismatch", { approvalRef: approval.ref });
+        throw new OpError("APPROVAL_MISMATCH", mismatch.map((m) => v(m)));
+      }
+      this.journal.event("agent-approved", { approvalRef: approval.ref, approvedFacts: Object.entries(facts).map(([k, x]) => `${k}=${x}`).join(",") });
+      this.say(`5. Start godkänd av ägaren i chatten (${v(approval.ref)}); värdena stämmer: ${Object.entries(facts).map(([k, x]) => `${k}=${v(x)}`).join(", ")}.`);
+    } else {
+      const answer = await this.host.ask(`5. Skriv ${this.proc.confirmWord} för att starta (allt annat avbryter): `);
+      if (answer === null) throw new OpError("CONFIRM_REQUIRED");
+      if (answer !== this.proc.confirmWord) throw new OpError("NOT_CONFIRMED");
+    }
     if (this.proc.key !== null) {
       const remaining = state.keyExpiresAt === null ? -1 : (Date.parse(state.keyExpiresAt) - this.host.now()) / 1000;
       if (remaining < this.proc.keyMinRemainingAtStartSeconds) throw new OpError("KEY_EXPIRING");

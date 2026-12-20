@@ -266,6 +266,12 @@ export function createCanaryProcedure(paths: CanaryPaths = DEFAULT_CANARY_PATHS)
 
     unit: unitFor,
 
+    // INFER-655: the owner's chat yes covers this model, this exact config and this grading mode.
+    approvalFacts(ctx) {
+      const s = (k: string): string => (typeof ctx.state.data[k] === "string" ? ctx.state.data[k] as string : "");
+      return { model: s("model"), config: s("configSha12"), toolChoiceNone: s("toolChoiceNone") };
+    },
+
     readDryRun(ctx, result: CommandResult): DryRunReport {
       const problems: string[] = [];
       let r: Record<string, unknown>;
@@ -285,6 +291,8 @@ export function createCanaryProcedure(paths: CanaryPaths = DEFAULT_CANARY_PATHS)
       if (r["backendRequests"] !== 0) problems.push("backendRequests är inte 0");
       if (r["gatewayRequests"] !== 1) problems.push("fel antal gateway-anrop i torrkörningen");
       ctx.state.data["toolChoiceNone"] = r["gatewayToolChoiceNone"] === true ? "gateway" : "raw";
+      ctx.state.data["configSha12"] = typeof r["configSha256"] === "string" ? r["configSha256"].slice(0, 12) : "";
+      ctx.state.data["model"] = typeof r["model"] === "string" ? r["model"] : "";
       if (r["ready"] !== true) problems.push("runnern säger inte ready");
       for (const p of Array.isArray(r["problems"]) ? r["problems"] : []) problems.push(`runnern: ${v(p)}`);
       if (origin === null || r["gatewayOrigin"] !== origin) problems.push(`gatewayOrigin ${v(r["gatewayOrigin"])} matchar inte lyssnaren`);
