@@ -282,6 +282,14 @@ class Shifting(Fake):
         return super().alloc(size, heap, flags)
 out["wplace"] = res.run("write", (1, 2), Shifting())
 fd = "pos:\\t0\\ndrm-driver:\\tamdgpu\\ndrm-memory-vram:\\t2048 KiB\\ndrm-memory-gtt:\\t3 MiB\\ndrm-resident-gtt:\\t5 MiB\\ndrm-memory-cpu:\\t0 KiB\\n"
+# Allocating GTT evicts the earlier VRAM buffers into GTT: their growth must not count as GTT coverage.
+class Evicting(Fake):
+    def alloc(self, size, heap, flags):
+        if heap == 2:
+            for b in self.live: self.where[b] = "gtt"
+        return super().alloc(size, heap, flags)
+out["evict"] = res.run("scan", (1, 2), Evicting())
+out["evictw"] = res.run("write", (1, 2), Evicting())
 out["fdinfo"] = [res.fdinfo_resident(fd, "vram"), res.fdinfo_resident(fd, "gtt"), res.fdinfo_resident(fd, "cpu"), res.fdinfo_resident("pos: 0\\n", "vram"), res.fdinfo_resident("drm-memory-vram: 1 TiB\\n", "vram")]
 print(json.dumps(out))
 `;
@@ -304,6 +312,8 @@ print(json.dumps(out))
     expect(o.wfloor).toContain("TOOL the residue write marked only 0 MiB of vram (needs 1 MiB): amdgpu_bo_alloc -5");
     expect(o.wfloorfreed).toBe(true);
     expect(o.wplace).toContain("TOOL the residue write marked only 0 MiB of vram (needs 1 MiB)");
+    expect(o.evict).toContain("TOOL the residue scan cannot attribute placement: vram residency fell during the gtt scan");
+    expect(o.evictw.at(-1)).toMatch(/^TOOL the residue write cannot attribute placement: vram residency fell/);
     // fdinfo: drm-resident-* wins over the older drm-memory-*; unknown units and missing keys are None.
     expect(o.fdinfo).toEqual([2097152, 5242880, 0, null, null]);
   });

@@ -146,6 +146,17 @@ def grew(gpu, name, base):
 def run(op, sizes, gpu):
     pattern = MARKER * (CHUNK // len(MARKER))
     held, lines, verdicts = [], [], []
+    # The client's residency per region once a domain's phase is done. Each later reading checks
+    # that none of it shrank: a buffer that moved between regions would otherwise be credited to
+    # the wrong batch (VRAM evicted into GTT counts as GTT growth).
+    settled, moved = {}, []
+
+    def check_settled(when):
+        for region, value in settled.items():
+            now = gpu.usage(region)
+            if now is None or now < value:
+                moved.append(f"{region} residency fell {when}")
+
     try:
         for (name, heap, flags), mib in zip(DOMAINS, sizes):
             floor = max(1, min(MIN_VRAM_MIB if name == "vram" else MIN_GTT_MIB, mib))
@@ -159,6 +170,7 @@ def run(op, sizes, gpu):
                 for _, addr in bufs:
                     gpu.fill(addr, CHUNK, pattern)
                 marked = min(len(bufs) * CHUNK >> 20, grew(gpu, name, base) or 0)  # marked where asked
+                check_settled(f"while {name} was marked")
                 for bo, _ in bufs:
                     gpu.free(bo)
                     held.remove(bo)
@@ -169,11 +181,14 @@ def run(op, sizes, gpu):
             seen.append(grew(gpu, name, base))
             nonzero, hits, control = scan(gpu, bufs)
             seen.append(grew(gpu, name, base))  # after every page was touched
-            resident = None if None in seen else min(seen)
-            done = len(bufs) * CHUNK >> 20
+            check_settled(f"during the {name} scan")
             if op == "write" and not nonzero:
                 for _, addr in bufs:  # left marked and held: the process exit frees them
                     gpu.fill(addr, CHUNK, pattern)
+                seen.append(grew(gpu, name, base))  # still resident once marked for exit
+            resident = None if None in seen else min(seen)
+            done = len(bufs) * CHUNK >> 20
+            settled[name] = gpu.usage(name)
             lines.append(f"RESIDUE {name} {op} mib={done} resident={resident if resident is not None else 0} marked={marked} nonzero={nonzero} marker={hits} control={control} errors={errors}")
             if nonzero:
                 verdicts.append(f"LEAK GPU memory residue: {nonzero} bytes not zero in {done} MiB of fresh {name} ({hits} marker hits)")
@@ -190,6 +205,9 @@ def run(op, sizes, gpu):
                 verdicts.append(f"TOOL the residue {op} {why} of {name} (needs {floor} MiB){': ' + err if err else ''}")
             elif control != "ok":
                 verdicts.append(f"TOOL the residue {op} positive control failed on {name}")
+        check_settled("before exit")
+        if moved:
+            verdicts.append(f"TOOL the residue {op} cannot attribute placement: {moved[0]}")
         if op == "write" and not verdicts:
             held = []  # the marked buffers stay live until exit
     finally:
