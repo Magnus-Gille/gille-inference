@@ -924,6 +924,10 @@ window and held through cleanup and restoration (AGENTS.md, INFER-563); no envel
 that. The one exception (owner decision 2026-12-19, INFER-637) is `npm run op -- canary`: its
 system unit holds the window itself and sets `SupplementaryGroups=render video`
 (`docs/release-canary-runbook.md`).
+`maintenance:run` closes the window when its child exits, without checking units the child started.
+A crashed child can therefore leave a unit on the GPU after the gateway fence is released. The
+INFER-599 launcher must verify that the unit is inactive before release, or keep the fence until
+expiry.
 Apply refuses while a login session holds the GPU. Verify exits 3 ("GPU barrier INCOMPLETE")
 while login processes still carry the render group (log out / restart tmux) or a device stays
 world-accessible.
