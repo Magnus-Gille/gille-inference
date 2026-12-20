@@ -256,10 +256,10 @@ class Fake:
         self.where[n] = "vram" if heap == 4 and in_vram < self.vram_room else "gtt"
         self.live.add(n)
         return n, n
-    def usage(self, info):
+    def usage(self, region):
+        assert region in ("vram", "gtt"), region
         if self.no_usage: return None
-        dom = "vram" if info == 0x10 else "gtt"
-        return 1000 * res.CHUNK + sum(res.CHUNK for b in self.live if self.where[b] == dom)
+        return 1000 * res.CHUNK + sum(res.CHUNK for b in self.live if self.where[b] == region)
     def read(self, addr, size): return b"\\0" * size if self.broken_map else bytes(self.mem[addr][:size])
     def fill(self, addr, size, pattern): self.mem[addr][:size] = pattern[:size]
     def free(self, bo):
@@ -275,6 +275,14 @@ f = Fake(); out["write"] = res.run("write", (1, 2), f)
 out["wlive"] = len(f.live) == 48 and all(bytes(f.mem[b][:64]) == res.MARKER * 2 for b in f.live)
 out["writeleak"] = res.run("write", (1, 2), Fake(leak=True))
 f = Fake(fail_first=4); out["wfloor"] = res.run("write", (1, 2), f); out["wfloorfreed"] = not f.live
+# First (marked) batch half in GTT, the rescan all in VRAM: marked VRAM is below the floor.
+class Shifting(Fake):
+    def alloc(self, size, heap, flags):
+        self.vram_room = 8 if self.calls < 16 else 10**9
+        return super().alloc(size, heap, flags)
+out["wplace"] = res.run("write", (1, 2), Shifting())
+fd = "pos:\\t0\\ndrm-driver:\\tamdgpu\\ndrm-memory-vram:\\t2048 KiB\\ndrm-memory-gtt:\\t3 MiB\\ndrm-resident-gtt:\\t5 MiB\\ndrm-memory-cpu:\\t0 KiB\\n"
+out["fdinfo"] = [res.fdinfo_resident(fd, "vram"), res.fdinfo_resident(fd, "gtt"), res.fdinfo_resident(fd, "cpu"), res.fdinfo_resident("pos: 0\\n", "vram"), res.fdinfo_resident("drm-memory-vram: 1 TiB\\n", "vram")]
 print(json.dumps(out))
 `;
     const r = spawnSync("python3", ["-I", "-c", py], { encoding: "utf8" });
@@ -295,6 +303,9 @@ print(json.dumps(out))
     // The first batch failed after 4 chunks: the rescan reached 1 MiB, but only 0 MiB was marked.
     expect(o.wfloor).toContain("TOOL the residue write marked only 0 MiB of vram (needs 1 MiB): amdgpu_bo_alloc -5");
     expect(o.wfloorfreed).toBe(true);
+    expect(o.wplace).toContain("TOOL the residue write marked only 0 MiB of vram (needs 1 MiB)");
+    // fdinfo: drm-resident-* wins over the older drm-memory-*; unknown units and missing keys are None.
+    expect(o.fdinfo).toEqual([2097152, 5242880, 0, null, null]);
   });
 
   it.skipIf(!HAS_PROBE_TOOLS)("fails without a read-back frame, even on RADV with exit 0", () => {

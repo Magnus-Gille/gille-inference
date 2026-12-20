@@ -21,9 +21,11 @@ sampled was cleared; it does not show that all freed memory is. What it can esta
     and read back through the same mapping (the read path sees real memory, not a zero page);
   - coverage: at least MIN_VRAM_MIB and MIN_GTT_MIB (or all that was asked for) in each domain,
     mapped, actually resident there, and (for write) marked, else the result is inconclusive.
-    Residency is the growth of the driver's own VRAM/GTT usage counters (AMDGPU_INFO_VRAM_USAGE,
-    AMDGPU_INFO_GTT_USAGE) while the buffers are held: device-wide, so it assumes nothing else
-    allocates meanwhile (the art session window has the GPU to itself, models unloaded).
+    Residency is this process's own DRM client memory per region, from the driver's fdinfo for
+    the opened render node (drm-resident-vram/gtt, or the older drm-memory-*): it grows only with
+    this process's buffers, and is read after filling (write), after allocating and after the
+    scan has touched every page; the smallest growth counts, so a buffer evicted mid-scan does
+    not count. If the driver does not report it, the result is inconclusive.
 Output, one line per domain, then any verdict lines:
   RESIDUE <domain> <op> mib=<n> resident=<n> marked=<n> nonzero=<bytes> marker=<hits> control=ok|failed errors=<n>
   LEAK GPU memory residue: ...      (a scan found bytes that are not zero)
@@ -36,10 +38,23 @@ import sys
 
 CHUNK = 64 << 20
 MARKER = b"KRUTROK-RESIDUE-MARKER-INFER633\n"
-# name, AMDGPU_GEM_DOMAIN_*, AMDGPU_GEM_CREATE_CPU_ACCESS_REQUIRED for VRAM, AMDGPU_INFO_*_USAGE
-DOMAINS = (("vram", 0x4, 0x1, 0x10), ("gtt", 0x2, 0x0, 0x1f))
+# name (also the fdinfo region), AMDGPU_GEM_DOMAIN_*, AMDGPU_GEM_CREATE_CPU_ACCESS_REQUIRED for VRAM
+DOMAINS = (("vram", 0x4, 0x1), ("gtt", 0x2, 0x0))
 MIN_VRAM_MIB = 128
 MIN_GTT_MIB = 1024
+
+
+def fdinfo_resident(text, region):
+    """drm-resident-REGION (or the older drm-memory-REGION) from DRM fdinfo text, in bytes."""
+    units = {"": 1, "KiB": 1 << 10, "MiB": 1 << 20, "GiB": 1 << 30}
+    found = {}
+    for line in text.splitlines():
+        key, _, val = line.partition(":")
+        parts = val.split()
+        if key in (f"drm-resident-{region}", f"drm-memory-{region}") and parts and parts[0].isdigit() \
+                and (len(parts) == 1 or parts[1] in units):
+            found[key] = int(parts[0]) * units[parts[1] if len(parts) > 1 else ""]
+    return found.get(f"drm-resident-{region}", found.get(f"drm-memory-{region}"))
 
 
 class AllocRequest(ctypes.Structure):
@@ -75,12 +90,14 @@ class Amdgpu:
             return f"amdgpu_bo_cpu_map {r}"
         return bo, ptr.value
 
-    def usage(self, info_id):
-        """The driver's usage counter for a domain, in bytes, or None if the query fails."""
-        v = ctypes.c_uint64()
-        if self.lib.amdgpu_query_info(self.dev, ctypes.c_uint(info_id), ctypes.c_uint(8), ctypes.byref(v)) != 0:
+    def usage(self, region):
+        """This process's resident memory in a region (vram, gtt), in bytes, from the DRM fdinfo of
+        the render node it opened; None if the driver does not report it."""
+        try:
+            with open(f"/proc/self/fdinfo/{self.fd}") as f:
+                return fdinfo_resident(f.read(), region)
+        except OSError:
             return None
-        return v.value
 
     def read(self, addr, size):
         return ctypes.string_at(addr, size)
@@ -120,20 +137,28 @@ def scan(gpu, bufs):
     return nonzero, hits, control
 
 
+def grew(gpu, name, base):
+    """MiB this process's resident memory in NAME grew since BASE, or None if unknown."""
+    now = gpu.usage(name)
+    return None if base is None or now is None else max(0, now - base) >> 20
+
+
 def run(op, sizes, gpu):
     pattern = MARKER * (CHUNK // len(MARKER))
     held, lines, verdicts = [], [], []
     try:
-        for (name, heap, flags, info), mib in zip(DOMAINS, sizes):
-            base = gpu.usage(info)
+        for (name, heap, flags), mib in zip(DOMAINS, sizes):
+            floor = max(1, min(MIN_VRAM_MIB if name == "vram" else MIN_GTT_MIB, mib))
+            base = gpu.usage(name)
             bufs, err = take(gpu, heap, flags, mib)
             held += [b for b, _ in bufs]
             errors = 1 if err else 0
             marked = 0
+            seen = []  # residency readings; the smallest counts
             if op == "write":
                 for _, addr in bufs:
                     gpu.fill(addr, CHUNK, pattern)
-                marked = len(bufs) * CHUNK >> 20
+                marked = min(len(bufs) * CHUNK >> 20, grew(gpu, name, base) or 0)  # marked where asked
                 for bo, _ in bufs:
                     gpu.free(bo)
                     held.remove(bo)
@@ -141,22 +166,24 @@ def run(op, sizes, gpu):
                 held += [b for b, _ in bufs]
                 errors += 1 if err2 else 0
                 err = err or err2
-            now = gpu.usage(info)
-            resident = 0 if base is None or now is None else max(0, now - base) >> 20
+            seen.append(grew(gpu, name, base))
             nonzero, hits, control = scan(gpu, bufs)
+            seen.append(grew(gpu, name, base))  # after every page was touched
+            resident = None if None in seen else min(seen)
             done = len(bufs) * CHUNK >> 20
-            floor = max(1, min(MIN_VRAM_MIB if name == "vram" else MIN_GTT_MIB, mib))
             if op == "write" and not nonzero:
                 for _, addr in bufs:  # left marked and held: the process exit frees them
                     gpu.fill(addr, CHUNK, pattern)
-            lines.append(f"RESIDUE {name} {op} mib={done} resident={resident} marked={marked} nonzero={nonzero} marker={hits} control={control} errors={errors}")
+            lines.append(f"RESIDUE {name} {op} mib={done} resident={resident if resident is not None else 0} marked={marked} nonzero={nonzero} marker={hits} control={control} errors={errors}")
             if nonzero:
                 verdicts.append(f"LEAK GPU memory residue: {nonzero} bytes not zero in {done} MiB of fresh {name} ({hits} marker hits)")
             why = ""
             if done < floor:
                 why = f"mapped only {done} MiB"
+            elif resident is None:
+                why = "residency unknown"
             elif resident < floor:
-                why = f"only {resident} MiB resident" if base is not None and now is not None else "residency unknown"
+                why = f"only {resident} MiB resident"
             elif op == "write" and marked < floor:
                 why = f"marked only {marked} MiB"
             if why:

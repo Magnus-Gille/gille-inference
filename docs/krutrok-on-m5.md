@@ -548,8 +548,9 @@ guard stops the running GPU job.
    8,192), never writes them, and requires every byte to read as zero. Then one process fills the
    same amount with a marker, frees it and scans what it gets back, marks that too and exits
    holding it, and a second process scans again. Each phase needs a clean `RESIDUE` line for both
-   domains with coverage (at least 128 MiB VRAM and 1 GiB GTT mapped, resident in that domain by
-   the driver's own usage counters, and for the writer marked) and a passing positive control (a
+   domains with coverage (at least 128 MiB VRAM and 1 GiB GTT mapped, resident in that domain as
+   the process's own DRM fdinfo shows it, before and after the scan, and for the writer marked
+   where asked) and a passing positive control (a
    marker written and read back through the same mapping), else the probe is inconclusive. The
    probe needs at least 4 minutes left in the window. A `LEAK GPU memory residue` line fails it and is
    a no-go until the kernel is fixed. **A clean result is necessary, not sufficient:** it samples
