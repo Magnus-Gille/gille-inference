@@ -554,7 +554,7 @@ describe("remaining gateway model-start admission (#353)", () => {
             const w = c.map(String).join(" ");
             return w.includes("[host-memory-admission]")
               && w.includes("undeclared-model")
-              && w.includes("if memory admission enforces");
+              && w.includes("new starts will be refused if memory admission enforces");
           });
           while (!hasWarning() && Date.now() < deadline) {
             await new Promise((resolve) => setTimeout(resolve, 10));
@@ -581,7 +581,7 @@ describe("remaining gateway model-start admission (#353)", () => {
       expect(warns.some((w) =>
         w.includes("[host-memory-admission]")
         && w.includes("undeclared-model")
-        && w.includes("if memory admission enforces"),
+        && w.includes("new starts will be refused if memory admission enforces"),
       )).toBe(true);
       expect(warns.every((w) => !w.includes("big=60:40"))).toBe(true);
     } finally {

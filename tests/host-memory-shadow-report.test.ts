@@ -263,6 +263,7 @@ describe("startup budget config lines (INFER-582)", () => {
     expect(r.records).toBe(1);
     expect(r.malformedLines).toBe(0);
     expect(r.startupConfigs).toEqual({
+      bounds: { since: null, until: null },
       count: 1,
       baselineBudgets: null,
       malformedLines: 0,
@@ -274,7 +275,7 @@ describe("startup budget config lines (INFER-582)", () => {
       anyActiveZeroBudgets: false,
     });
     const md = renderShadowReport(r);
-    expect(md).toContain("Declared budgets at startup: 3 (min 3, max 3 across 1 startup(s))");
+    expect(md).toContain("Declared budgets at startup (all input): 3 (min 3, max 3 across 1 startup(s) in range)");
     expect(md).not.toContain("WARNING:");
   });
 
@@ -288,6 +289,7 @@ describe("startup budget config lines (INFER-582)", () => {
       until: "2026-12-20T15:00:00Z",
     });
     expect(drift.startupConfigs).toEqual({
+      bounds: { since: "2026-12-20T09:00:00.000Z", until: "2026-12-20T15:00:00.000Z" },
       count: 3,
       baselineBudgets: null,
       malformedLines: 0,
@@ -299,7 +301,7 @@ describe("startup budget config lines (INFER-582)", () => {
       anyActiveZeroBudgets: true,
     });
     const md = renderShadowReport(drift);
-    expect(md).toContain("Declared budgets at startup: 0 (min 0, max 15 across 3 startup(s))");
+    expect(md).toContain("Declared budgets at startup (2026-12-20T09:00:00.000Z..2026-12-20T15:00:00.000Z): 0 (min 0, max 15 across 3 startup(s) in range)");
     expect(md).toContain("WARNING: 0 declared budgets");
     expect(md).toContain("WARNING: budget count changed across restarts");
   });
@@ -311,6 +313,7 @@ describe("startup budget config lines (INFER-582)", () => {
       line({ ts: "2026-12-20T01:00:00.000Z" }),
     ].join("\n"), { since: "2026-12-20T00:00:00Z" });
     expect(r.startupConfigs).toEqual({
+      bounds: { since: "2026-12-20T00:00:00.000Z", until: null },
       count: 0,
       baselineBudgets: 3,
       malformedLines: 0,
@@ -321,13 +324,14 @@ describe("startup budget config lines (INFER-582)", () => {
       latestJobEnforce: false,
       anyActiveZeroBudgets: false,
     });
-    expect(renderShadowReport(r)).toContain("Declared budgets at startup: 3 (baseline active at window start; 0 in-window startup(s))");
+    expect(renderShadowReport(r)).toContain("Declared budgets at startup (since 2026-12-20T00:00:00.000Z): 3 (baseline active at range start; 0 startup(s) in range)");
 
     const drift = buildShadowReportFromText([
       configLine({ ts: "2026-12-19T00:00:00.000Z", budgetCount: 15 }),
       configLine({ ts: "2026-12-20T02:00:00.000Z", budgetCount: 3 }),
     ].join("\n"), { since: "2026-12-20T00:00:00Z" });
     expect(drift.startupConfigs).toEqual({
+      bounds: { since: "2026-12-20T00:00:00.000Z", until: null },
       count: 1,
       baselineBudgets: 15,
       malformedLines: 0,
@@ -339,13 +343,36 @@ describe("startup budget config lines (INFER-582)", () => {
       anyActiveZeroBudgets: false,
     });
     const driftMd = renderShadowReport(drift);
-    expect(driftMd).toContain("baseline 15, min 3, max 15 across 1 in-window startup(s)");
+    expect(driftMd).toContain("baseline 15, min 3, max 15 across 1 startup(s) in range");
     expect(driftMd).toContain("WARNING: budget count changed across restarts");
+  });
+
+  it("excludes a superseded pre-window baseline when a startup lands exactly on --since", () => {
+    const r = buildShadowReportFromText([
+      configLine({ ts: "2026-12-19T23:59:00.000Z", mode: "shadow", jobEnforce: false, budgetCount: 0, reclaimCount: 0 }),
+      configLine({ ts: "2026-12-20T00:00:00.000Z", mode: "shadow", jobEnforce: false, budgetCount: 15, reclaimCount: 15 }),
+    ].join("\n"), { since: "2026-12-20T00:00:00Z" });
+    expect(r.startupConfigs).toEqual({
+      bounds: { since: "2026-12-20T00:00:00.000Z", until: null },
+      count: 1,
+      baselineBudgets: null,
+      malformedLines: 0,
+      minBudgets: 15,
+      maxBudgets: 15,
+      latestBudgets: 15,
+      latestMode: "shadow",
+      latestJobEnforce: false,
+      anyActiveZeroBudgets: false,
+    });
+    const md = renderShadowReport(r);
+    expect(md).toContain("Declared budgets at startup (since 2026-12-20T00:00:00.000Z): 15 (min 15, max 15 across 1 startup(s) in range)");
+    expect(md).not.toContain("WARNING:");
   });
 
   it("reports unavailable when neither baseline nor in-window startup exists, and suppresses 0-budget warning when admission is off", () => {
     const empty = buildShadowReportFromText("");
     expect(empty.startupConfigs).toEqual({
+      bounds: { since: null, until: null },
       count: 0,
       baselineBudgets: null,
       malformedLines: 0,
@@ -356,10 +383,10 @@ describe("startup budget config lines (INFER-582)", () => {
       latestJobEnforce: null,
       anyActiveZeroBudgets: false,
     });
-    expect(renderShadowReport(empty)).toContain("Declared budgets at startup: unavailable");
+    expect(renderShadowReport(empty)).toContain("Declared budgets at startup (all input): unavailable");
 
     const disabled = buildShadowReportFromText(configLine({ mode: "off", jobEnforce: false, budgetCount: 0, reclaimCount: 0 }));
-    expect(renderShadowReport(disabled)).toContain("Declared budgets at startup: 0");
+    expect(renderShadowReport(disabled)).toContain("Declared budgets at startup (all input): 0");
     expect(renderShadowReport(disabled)).not.toContain("WARNING: 0 declared budgets");
 
     const jobOnly = buildShadowReportFromText(configLine({ mode: "off", jobEnforce: true, budgetCount: 0, reclaimCount: 0 }));
@@ -390,6 +417,7 @@ describe("startup budget config lines (INFER-582)", () => {
     const r = b.build();
     expect(r.malformedLines).toBe(1);
     expect(r.startupConfigs).toEqual({
+      bounds: { since: null, until: null },
       count: 0,
       baselineBudgets: null,
       malformedLines: 2,
@@ -400,6 +428,6 @@ describe("startup budget config lines (INFER-582)", () => {
       latestJobEnforce: null,
       anyActiveZeroBudgets: false,
     });
-    expect(renderShadowReport(r)).toContain("Declared budgets at startup: unavailable (2 malformed startup config line(s) skipped)");
+    expect(renderShadowReport(r)).toContain("Declared budgets at startup (all input): unavailable (2 malformed startup config line(s) skipped)");
   });
 });

@@ -48,6 +48,7 @@ export interface AdmissionConfigSnapshot {
 }
 
 export interface StartupConfigSummary {
+  bounds: { since: string | null; until: string | null };
   count: number;
   baselineBudgets: number | null;
   malformedLines: number;
@@ -292,6 +293,7 @@ export class ShadowReportBuilder {
   private inWindowActiveZeroBudgets = false;
   private minBudgets = Number.POSITIVE_INFINITY;
   private maxBudgets = Number.NEGATIVE_INFINITY;
+  private earliestConfigTs = Number.POSITIVE_INFINITY;
   private latestConfigTs = Number.NEGATIVE_INFINITY;
   private latestBudgets: number | null = null;
   private latestMode: string | null = null;
@@ -333,6 +335,7 @@ export class ShadowReportBuilder {
     if (isActiveZeroBudget(c)) this.inWindowActiveZeroBudgets = true;
     this.minBudgets = Math.min(this.minBudgets, c.budgetCount);
     this.maxBudgets = Math.max(this.maxBudgets, c.budgetCount);
+    this.earliestConfigTs = Math.min(this.earliestConfigTs, c.ts);
     if (c.ts >= this.latestConfigTs) {
       this.latestConfigTs = c.ts;
       this.latestBudgets = c.budgetCount;
@@ -448,10 +451,17 @@ export class ShadowReportBuilder {
       observationFailures: { ...this.failures },
       residencyGeneration: { byStatus: sorted(this.generationStatus), decisionsWithUnprovenResidents: this.unprovenDecisions },
       startupConfigs: (() => {
-        const baseline = this.baselineConfig;
+        const bounds = {
+          since: this.sinceMs === null ? null : new Date(this.sinceMs).toISOString(),
+          until: this.untilMs === null ? null : new Date(this.untilMs).toISOString(),
+        };
+        const baseline = this.baselineConfig !== null && (this.sinceMs === null || this.earliestConfigTs !== this.sinceMs)
+          ? this.baselineConfig
+          : null;
         const hasInWindow = this.startupConfigCount > 0;
         if (!hasInWindow && baseline === null) {
           return {
+            bounds,
             count: 0,
             baselineBudgets: null,
             malformedLines: this.startupConfigMalformed,
@@ -470,6 +480,7 @@ export class ShadowReportBuilder {
           ? (baseline === null ? this.maxBudgets : Math.max(baseline.budgetCount, this.maxBudgets))
           : baseline!.budgetCount;
         return {
+          bounds,
           count: this.startupConfigCount,
           baselineBudgets: baseline === null ? null : baseline.budgetCount,
           malformedLines: this.startupConfigMalformed,
@@ -560,20 +571,27 @@ export function renderShadowReport(report: ShadowReport): string {
   lines.push(`- Residency generation: ${generation || "not logged"}; decisions with unproven residents: ${report.residencyGeneration.decisionsWithUnprovenResidents}`);
   {
     const sc = report.startupConfigs;
+    const boundsLabel = sc.bounds.since !== null && sc.bounds.until !== null
+      ? `${sc.bounds.since}..${sc.bounds.until}`
+      : sc.bounds.since !== null
+        ? `since ${sc.bounds.since}`
+        : sc.bounds.until !== null
+          ? `before ${sc.bounds.until}`
+          : "all input";
     const malformedSuffix = sc.malformedLines > 0 ? ` (${sc.malformedLines} malformed startup config line(s) skipped)` : "";
     if (sc.count === 0 && sc.baselineBudgets === null) {
-      lines.push(`- Declared budgets at startup: unavailable${malformedSuffix}`);
+      lines.push(`- Declared budgets at startup (${boundsLabel}): unavailable${malformedSuffix}`);
     } else {
       const warnings: string[] = [];
       if (sc.anyActiveZeroBudgets) warnings.push("WARNING: 0 declared budgets");
       if (sc.minBudgets !== sc.maxBudgets) warnings.push("WARNING: budget count changed across restarts");
       const suffix = warnings.length > 0 ? ` — ${warnings.join("; ")}` : "";
       const scope = sc.count === 0
-        ? "baseline active at window start; 0 in-window startup(s)"
+        ? "baseline active at range start; 0 startup(s) in range"
         : sc.baselineBudgets === null
-          ? `min ${sc.minBudgets}, max ${sc.maxBudgets} across ${sc.count} startup(s)`
-          : `baseline ${sc.baselineBudgets}, min ${sc.minBudgets}, max ${sc.maxBudgets} across ${sc.count} in-window startup(s)`;
-      lines.push(`- Declared budgets at startup: ${sc.latestBudgets} (${scope})${malformedSuffix}${suffix}`);
+          ? `min ${sc.minBudgets}, max ${sc.maxBudgets} across ${sc.count} startup(s) in range`
+          : `baseline ${sc.baselineBudgets}, min ${sc.minBudgets}, max ${sc.maxBudgets} across ${sc.count} startup(s) in range`;
+      lines.push(`- Declared budgets at startup (${boundsLabel}): ${sc.latestBudgets} (${scope})${malformedSuffix}${suffix}`);
     }
   }
   lines.push(`- oom_kill delta: ${report.oomKillDelta ?? "not available"}`);

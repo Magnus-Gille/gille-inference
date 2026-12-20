@@ -4883,7 +4883,7 @@ export function startGateway(
       const named = uncovered.filter((id) => safe.test(id));
       if (uncovered.length > 0) {
         const enforcing = cfg.hostMemoryAdmission.jobEnforce === true || cfg.hostMemoryAdmission.mode === "enforce";
-        const verb = enforcing ? "will be refused while memory admission enforces" : "will be refused if memory admission enforces";
+        const verb = enforcing ? "new starts will be refused while memory admission enforces" : "new starts will be refused if memory admission enforces";
         console.warn(`[host-memory-admission] ${uncovered.length} served model(s) have no HOMESERVER_HOST_MEMORY_MODEL_BUDGETS_GIB entry and ${verb}: ${named.join(", ")}${named.length < uncovered.length ? ` (+${uncovered.length - named.length} not shown)` : ""}`);
       }
     }
