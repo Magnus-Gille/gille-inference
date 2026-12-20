@@ -922,10 +922,10 @@ GPU evaluation envelopes that launch their model with `systemd-run --user` (for 
 login cap after apply. They are blocked until INFER-599 ships a launcher bound to the verified
 exclusive maintenance window and held through cleanup and restoration (AGENTS.md, INFER-563); no
 envelope plan replaces that.
-A one-time owner exception for the INFER-552 envelope v2 (decided 2026-12-19) was used on the night
-of 2026-12-20 and is spent; it does not carry over. Its launcher could not prove that the window
-stays fenced if the child driver crashes while its unit runs (`maintenance:run` closes the window
-without checking the unit), which is exactly what INFER-599 must close.
+`maintenance:run` closes the window when its child exits, without checking units the child started.
+A crashed child can therefore leave a unit on the GPU after the gateway fence is released. The
+INFER-599 launcher must verify that the unit is inactive before release, or keep the fence until
+expiry.
 Apply refuses while a login session holds the GPU. Verify exits 3 ("GPU barrier INCOMPLETE")
 while login processes still carry the render group (log out / restart tmux) or a device stays
 world-accessible.
