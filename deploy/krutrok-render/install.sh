@@ -741,7 +741,9 @@ verify)
 gpu-probe)
   # Read-only for the installation: the GPU sandbox in an open art session window, on a free GPU.
   [ -f "$ETC/verified" ] || die "the runner is not installed and verified; run install or verify first"
+  # sandbox.sh too: the dispatcher runs the installed copy's gpuprobe, not this checkout's.
   cmp -s "$HERE/gpu-guard.py" "$LIB/gpu-guard.py" && cmp -s "$HERE/gpu-gate.py" "$LIB/gpu-gate.py" && cmp -s "$HERE/dispatch.sh" "$DISPATCH" \
+    && cmp -s "$HERE/sandbox.sh" "$LIB/sandbox.sh" \
     || die "the installed runner is not this checkout's; run install from it first"
   # The probe runs inside the dispatcher service: m5-jobd grants the krrender lease only to a
   # live invocation of it, and its units go to the job slice that lease covers.

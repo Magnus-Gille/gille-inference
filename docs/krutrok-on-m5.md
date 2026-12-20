@@ -534,7 +534,14 @@ guard stops the running GPU job.
    queue grants `krrender` slots: like a job it holds a slot (with the GPU reservation), and runs
    under the guard, the GPU gate (kernel lock) and the live window check. The result is printed, and must end
    in `rc=0`. It runs the GPU sandbox once:
-   exactly one render node visible, no `/dev/kfd`, and Godot renders through RADV and exits 0. Also in this window:
+   exactly one render node visible, no `/dev/kfd`, Godot selects a RADV device, exits 0, and reads
+   back a rendered frame (`PROBE-FRAME-OK`: the centre pixel has the project's magenta clear colour).
+   The probe project has a main scene: without one Godot raises an alert, which zenity, kdialog or
+   xmessage shows as a dialog on the Xvfb display, and the probe waits until its timeout. That is the
+   likely cause of the first window's rc 124 (2026-12-20; reproduced off the M5, not confirmed on it).
+   When the probe fails, `LOG godot:` and `LOG xvfb:` lines carry the end of their output.
+   `install.sh gpu-probe` refuses to run unless the installed `sandbox.sh` matches the checkout, so
+   install the release first. Also in this window:
    the residue test (no pattern an owner process left in GPU memory, and nothing from a real model
    unload, readable by a fresh `krutrok-job` allocation), the guard test (a job that allocates
    fast is stopped near `GPU_JOB_MAX_MIB`), and the window's overhead (model unload and reload
