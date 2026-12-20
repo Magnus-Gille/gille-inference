@@ -12,7 +12,7 @@
  * tool definitions in the template; such a request is forwarded unchanged.
  */
 
-/** Advertised on GET /healthz so a release canary can verify the serving gateway strips. */
+/** Advertised on GET /admin/maintenance/window so a release canary can verify the serving gateway strips. */
 export const TOOL_CHOICE_NONE_CONTRACT = "strip-tools-v1";
 
 function hasToolReference(messages: unknown): boolean {

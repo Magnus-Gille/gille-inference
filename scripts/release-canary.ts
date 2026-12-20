@@ -21,7 +21,7 @@
  *
  * --dry-run sends no backend request: it validates the config, hashes the GGUF, checks the runtime
  * binary, the two test scripts, that the port is free, disk, memory and the protected units.
- * --check-key adds exactly two gateway requests, GET /admin/maintenance/window and GET /healthz.
+ * --check-key adds exactly one gateway request, GET /admin/maintenance/window.
  *
  * ENV
  *   CREDENTIALS_DIRECTORY   systemd LoadCredential= directory holding `maintenance-key`
@@ -67,6 +67,7 @@ import {
   suiteArgv,
   toolcallRunArgv,
   gatewayStripsToolChoiceNone,
+  toolChoiceNoneModeProblem,
   toolcallSummarizeArgv,
   toolcallVerdict,
   usesDraftModel,
@@ -234,7 +235,7 @@ export interface Inputs {
   gpuPci: string | null;
   runnerRelease: string | null;
   repo: string;
-  /** Set once per run from the serving gateway's /healthz (INFER-608). */
+  /** Set once per run from the serving gateway's GET /admin/maintenance/window (INFER-608). */
   gatewayToolChoiceNone: boolean;
 }
 
@@ -526,14 +527,12 @@ async function main(): Promise<void> {
     let keyCheck: KeyCheck | null = null;
     let gatewayToolChoiceNone: boolean | null = null;
     if (args.includes("--check-key")) {
-      const key = readMaintenanceKey(process.env);
-      const dryFetch = boundFetch([inputs.gatewayOrigin]);
-      keyCheck = await checkKey(inputs.gatewayOrigin, key, dryFetch);
+      keyCheck = await checkKey(inputs.gatewayOrigin, readMaintenanceKey(process.env), boundFetch([inputs.gatewayOrigin]));
       problems.push(...keyCheckProblems(keyCheck));
-      // Shown before the owner confirms (INFER-608); the real run reads it again.
-      gatewayToolChoiceNone = await readGatewayToolChoiceNone(inputs.gatewayOrigin, key, dryFetch);
+      // Shown before the owner confirms; the run must find the same mode (INFER-608).
+      gatewayToolChoiceNone = gatewayStripsToolChoiceNone(keyCheck);
     }
-    console.log(JSON.stringify({ dryRun: true, backendRequests: 0, gatewayRequests: keyCheck === null ? 0 : 2, ready: problems.length === 0, problems, keyCheck, gatewayToolChoiceNone, ...facts }, null, 2));
+    console.log(JSON.stringify({ dryRun: true, backendRequests: 0, gatewayRequests: keyCheck === null ? 0 : 1, ready: problems.length === 0, problems, keyCheck, gatewayToolChoiceNone, ...facts }, null, 2));
     if (problems.length > 0) process.exitCode = 1;
     return;
   }
@@ -571,7 +570,9 @@ async function main(): Promise<void> {
     }
   }
   const fetchImpl = boundFetch([inputs.gatewayOrigin, LLAMASWAP_ORIGIN, canaryOrigin(config)]);
-  inputs.gatewayToolChoiceNone = await readGatewayToolChoiceNone(inputs.gatewayOrigin, apiKey, fetchImpl);
+  inputs.gatewayToolChoiceNone = gatewayStripsToolChoiceNone(await checkKey(inputs.gatewayOrigin, apiKey, fetchImpl));
+  const modeProblem = toolChoiceNoneModeProblem(process.env["CANARY_TOOL_CHOICE_NONE"], inputs.gatewayToolChoiceNone);
+  if (modeProblem !== null) pre.problems.push(modeProblem);
   const summary = { ...pre.facts, windowEnd: windowEndRaw, gatewayToolChoiceNone: inputs.gatewayToolChoiceNone };
   writeFileSync(join(outDir, "plan.json"), `${JSON.stringify(summary, null, 2)}\n`, { mode: 0o600 });
   if (pre.problems.length > 0) {
@@ -769,16 +770,6 @@ async function main(): Promise<void> {
 }
 
 /** True only when the gateway answers that no maintenance window is active. */
-/** False unless the serving gateway's /healthz advertises the INFER-608 strip contract. */
-async function readGatewayToolChoiceNone(gatewayOrigin: string, apiKey: string, fetchImpl: typeof fetch): Promise<boolean> {
-  try {
-    const res = await fetchImpl(`${gatewayOrigin}/healthz`, { headers: { authorization: `Bearer ${apiKey}` }, signal: AbortSignal.timeout(5_000) });
-    return res.ok && gatewayStripsToolChoiceNone(await res.json().catch(() => null));
-  } catch {
-    return false;
-  }
-}
-
 async function windowInactive(gatewayOrigin: string, apiKey: string, fetchImpl: typeof fetch): Promise<boolean> {
   const check = await checkKey(gatewayOrigin, apiKey, fetchImpl);
   return check.httpStatus === 200 && check.windowActive === false;

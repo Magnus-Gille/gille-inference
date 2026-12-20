@@ -137,6 +137,9 @@ export function createCanaryProcedure(paths: CanaryPaths = DEFAULT_CANARY_PATHS)
       CANARY_GATEWAY_ENV: join(snapshotDir(ctx), "gateway-inputs.env"),
     };
     if (ctx.state.keyAlias !== null) environment["CANARY_KEY_ALIAS"] = ctx.state.keyAlias;
+    // The tool_choice none mode the owner saw in the dry run; the runner stops if it changed (INFER-608).
+    const toolChoiceNone = ctx.state.data["toolChoiceNone"];
+    if (toolChoiceNone === "gateway" || toolChoiceNone === "raw") environment["CANARY_TOOL_CHOICE_NONE"] = toolChoiceNone;
     const base = [ctx.node, "--import", "tsx", "scripts/release-canary.ts", "--config", paths.config];
     const windowEnd = typeof ctx.state.data["windowEnd"] === "string" ? ctx.state.data["windowEnd"] : "";
     return {
@@ -280,7 +283,8 @@ export function createCanaryProcedure(paths: CanaryPaths = DEFAULT_CANARY_PATHS)
       const protectedUnits = Array.isArray(r["protected"]) ? (r["protected"] as Array<{ unit?: unknown; activeState?: unknown }>) : [];
       if (r["dryRun"] !== true) problems.push("dryRun saknas");
       if (r["backendRequests"] !== 0) problems.push("backendRequests är inte 0");
-      if (r["gatewayRequests"] !== 2) problems.push("fel antal gateway-anrop i torrkörningen");
+      if (r["gatewayRequests"] !== 1) problems.push("fel antal gateway-anrop i torrkörningen");
+      ctx.state.data["toolChoiceNone"] = r["gatewayToolChoiceNone"] === true ? "gateway" : "raw";
       if (r["ready"] !== true) problems.push("runnern säger inte ready");
       for (const p of Array.isArray(r["problems"]) ? r["problems"] : []) problems.push(`runnern: ${v(p)}`);
       if (origin === null || r["gatewayOrigin"] !== origin) problems.push(`gatewayOrigin ${v(r["gatewayOrigin"])} matchar inte lyssnaren`);

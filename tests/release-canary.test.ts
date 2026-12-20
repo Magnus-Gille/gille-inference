@@ -25,6 +25,7 @@ import {
   suiteArgv,
   toolcallRunArgv,
   gatewayStripsToolChoiceNone,
+  toolChoiceNoneModeProblem,
   toolcallVerdict,
   type ArmResult,
   type GuardBaseline,
@@ -256,7 +257,14 @@ describe("canary config", () => {
     // INFER-608: the gateway-forwarded tool_choice none mode only when the serving gateway strips.
     expect(toolcallRunArgv("/usr/bin/python3", "/repo", c, arm, "/out/t.jsonl", false)).not.toContain("--gateway-tool-choice-none");
     expect(toolcallRunArgv("/usr/bin/python3", "/repo", c, arm, "/out/t.jsonl", true)).toContain("--gateway-tool-choice-none");
-    expect(gatewayStripsToolChoiceNone({ ok: true, toolChoiceNone: "strip-tools-v1" })).toBe(true);
+    expect(gatewayStripsToolChoiceNone({ active: false, toolChoiceNone: "strip-tools-v1" })).toBe(true);
+    // The confirmed mode from the dry run must match the live one at start.
+    expect(toolChoiceNoneModeProblem("gateway", true)).toBeNull();
+    expect(toolChoiceNoneModeProblem("raw", false)).toBeNull();
+    expect(toolChoiceNoneModeProblem("raw", true)).toMatch(/changed since the dry run/);
+    expect(toolChoiceNoneModeProblem("gateway", false)).toMatch(/changed since the dry run/);
+    expect(toolChoiceNoneModeProblem(undefined, true)).toMatch(/missing or invalid/);
+    expect(toolChoiceNoneModeProblem("yes", false)).toMatch(/missing or invalid/);
     for (const h of [null, {}, { ok: true }, { toolChoiceNone: "strip-tools-v0" }, { toolChoiceNone: true }, "strip-tools-v1"]) {
       expect(gatewayStripsToolChoiceNone(h)).toBe(false);
     }
@@ -340,7 +348,7 @@ describe("canary verdict", () => {
     const md = renderCanarySummary({ config: parseCanaryConfig(TEXT), verdict: "GO", arms: [arm(), arm({ label: "q8kv", required: false, skipped: "only 5 min left" })], stopReason: null, windowClosed: true, closeError: null, residency: [] });
     expect(md).toContain("tool_choice none: raw request (blocking)");
     expect(renderCanarySummary({ config: parseCanaryConfig(TEXT), verdict: "GO", arms: [arm()], stopReason: null, windowClosed: true, closeError: null, residency: [], gatewayToolChoiceNone: true }))
-      .toContain("strip verified on /healthz");
+      .toContain("strip verified on the gateway");
     expect(md).toContain("Verdict: **GO**");
     expect(md).toContain("| f16 | yes | 12 | 9/9 | QUALIFIED | 6.0 GiB | 50.0 GiB | yes |");
     expect(md).toContain("| q8kv (optional) | no: only 5 min left |");

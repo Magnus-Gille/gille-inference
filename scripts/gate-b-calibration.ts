@@ -134,6 +134,8 @@ export interface KeyCheck {
   admin: boolean;
   windowActive: boolean | null;
   error: string | null;
+  /** The gateway's advertised tool_choice "none" contract (INFER-608), or null. */
+  toolChoiceNone?: string | null;
 }
 
 /** One read-only GET /admin/maintenance/window: proves admin scope and that no window is active. */
@@ -148,9 +150,10 @@ export async function checkKey(gatewayOrigin: string, apiKey: string, fetchImpl:
       headers: { authorization: `Bearer ${apiKey}` },
       signal: AbortSignal.timeout(5_000),
     });
-    const body = await res.json().catch(() => null) as { active?: unknown } | null;
+    const body = await res.json().catch(() => null) as { active?: unknown; toolChoiceNone?: unknown } | null;
     const windowActive = res.ok && typeof body?.active === "boolean" ? body.active : null;
-    return { httpStatus: res.status, admin: res.status === 200, windowActive, error: res.ok && windowActive === null ? "malformed window status" : null };
+    const toolChoiceNone = res.ok && typeof body?.toolChoiceNone === "string" ? body.toolChoiceNone : null;
+    return { httpStatus: res.status, admin: res.status === 200, windowActive, error: res.ok && windowActive === null ? "malformed window status" : null, toolChoiceNone };
   } catch (err) {
     return { httpStatus: null, admin: false, windowActive: null, error: errorText(err) };
   }

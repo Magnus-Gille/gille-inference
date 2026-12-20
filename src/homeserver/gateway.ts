@@ -5533,7 +5533,7 @@ export async function handleRequest(
       const codeLoopTransport = cfg.codeLoop === "on"
         ? await codeLoopTransportProbe().then((ready) => ready ? "available" : "unavailable", () => "unavailable")
         : "disabled";
-      sendJson(res, 200, { ok: true, nodes: [{ id: "m5", ok: true }, orin], codeLoopTransport, gpuLease: gpuLeaseHealth(cfg.gpuLeaseDir), toolChoiceNone: TOOL_CHOICE_NONE_CONTRACT });
+      sendJson(res, 200, { ok: true, nodes: [{ id: "m5", ok: true }, orin], codeLoopTransport, gpuLease: gpuLeaseHealth(cfg.gpuLeaseDir) });
       lctx.status = 200;
       lctx.outcome = "ok";
       lctx.admission = "n/a";
@@ -7464,7 +7464,8 @@ export async function handleRequest(
     if (path === "/admin/maintenance/window" && method === "GET") {
       if (!requireAdmin()) return;
       const evidence = maintenanceWindow?.status() ?? null;
-      sendJson(res, 200, { active: maintenanceWindow?.isBusy() ?? false, evidence });
+      // toolChoiceNone: gateway-local capability read by the release canary (INFER-608).
+      sendJson(res, 200, { active: maintenanceWindow?.isBusy() ?? false, evidence, toolChoiceNone: TOOL_CHOICE_NONE_CONTRACT });
       lctx.status = 200;
       lctx.outcome = "ok";
       lctx.admission = "n/a";

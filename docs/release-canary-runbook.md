@@ -16,11 +16,14 @@ cd ~/repos/gille-inference && git checkout main && git pull --ff-only && npm ci
 npm run op -- canary run
 ```
 
-**tool_choice "none" (INFER-608).** Before the window the runner reads the serving gateway's
-`/healthz`. Only when it advertises `toolChoiceNone: "strip-tools-v1"` (the gateway removes tools for
+**tool_choice "none" (INFER-608).** The runner reads the serving gateway's
+`GET /admin/maintenance/window` (the key check it already makes; gateway-local, no backend request).
+Only when it advertises `toolChoiceNone: "strip-tools-v1"` (the gateway removes tools for
 `tool_choice: "none"`) does the tool-call gate run with `--gateway-tool-choice-none`, so the raw
 request is informational and the gateway-forwarded one blocks. Otherwise the raw request blocks.
-The dry run shows the mode before the owner types `canary`; `plan.json`, `receipt.json`
+The dry run shows the mode before the owner types `canary`, and `op canary` passes the confirmed
+mode to the unit (`CANARY_TOOL_CHOICE_NONE`); if the live mode differs at start, the run stops in
+preflight with a receipt and a revoked key, before any window. `plan.json`, `receipt.json`
 (`gatewayToolChoiceNone`) and `summary.md` record it. So deploy a gateway with the strip before a
 canary whose model leaks call markup under raw `tool_choice: "none"`, and promote such a model only
 behind such a gateway. Not covered by the gateway mode: histories with `tool_reference` parts

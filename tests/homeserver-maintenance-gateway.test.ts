@@ -258,6 +258,8 @@ describe("repository-owned exclusive window API couples the fence to the GPU lea
     });
     const statusBody = await status.json() as Record<string, unknown>;
     expect(statusBody.active).toBe(true);
+    // INFER-608: the release canary reads the strip contract here (gateway-local, no backend call).
+    expect(statusBody.toolChoiceNone).toBe("strip-tools-v1");
     expect(JSON.stringify(statusBody)).not.toContain(body.token);
 
     const closed = await fetch(url("/admin/maintenance/window"), {

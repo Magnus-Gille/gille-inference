@@ -24,8 +24,6 @@ describe("content-free code-loop transport on healthz", () => {
     const response = await gateway.invoke({ method: "GET", path: "/healthz" });
     expect(response.status).toBe(200);
     expect(response.json).toMatchObject({ ok: true, codeLoopTransport: "unavailable" });
-    // INFER-608: the release canary reads this to decide how it grades tool_choice "none".
-    expect(response.json).toMatchObject({ toolChoiceNone: "strip-tools-v1" });
   });
 
   it("reports a reachable bus as available and a disabled code-loop as disabled", async () => {

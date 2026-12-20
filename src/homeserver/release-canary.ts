@@ -285,10 +285,18 @@ export function suiteArgv(python: string, repo: string, config: CanaryConfig, ar
 
 /**
  * INFER-608: the canary may judge tool_choice "none" as the gateway forwards it only when the
- * serving gateway advertises the strip contract on /healthz; otherwise the raw request blocks.
+ * serving gateway advertises the strip contract on GET /admin/maintenance/window (gateway-local, no
+ * backend request); otherwise the raw request blocks.
  */
-export function gatewayStripsToolChoiceNone(healthz: unknown): boolean {
-  return healthz !== null && typeof healthz === "object" && (healthz as Record<string, unknown>)["toolChoiceNone"] === TOOL_CHOICE_NONE_CONTRACT;
+export function gatewayStripsToolChoiceNone(windowStatus: unknown): boolean {
+  return windowStatus !== null && typeof windowStatus === "object" && (windowStatus as Record<string, unknown>)["toolChoiceNone"] === TOOL_CHOICE_NONE_CONTRACT;
+}
+
+/** The mode the owner confirmed from the dry run must equal the live one at start (INFER-608). */
+export function toolChoiceNoneModeProblem(confirmed: string | undefined, live: boolean): string | null {
+  if (confirmed !== "gateway" && confirmed !== "raw") return "the confirmed tool_choice none mode (CANARY_TOOL_CHOICE_NONE) is missing or invalid";
+  const want = live ? "gateway" : "raw";
+  return confirmed === want ? null : `the gateway's tool_choice none mode changed since the dry run (confirmed ${confirmed}, now ${want})`;
 }
 
 export function toolcallRunArgv(python: string, repo: string, config: CanaryConfig, arm: CanaryArm, outFile: string, gatewayToolChoiceNone: boolean): string[] {
@@ -446,7 +454,7 @@ export function renderCanarySummary(input: {
   if (failed.length > 0) lines.push(`Failed checks: ${failed.join(", ")}`, "");
   lines.push(`Window released and verified closed: ${input.windowClosed && input.closeError === null ? "yes" : `NO${input.closeError === null ? "" : ` (${input.closeError})`}`}`);
   lines.push(`llama-swap residency: ${input.residency.length === 0 ? "unchanged (nothing new loaded)" : input.residency.join("; ")}`);
-  lines.push(`Tool-call gate, tool_choice none: ${input.gatewayToolChoiceNone ? "as the serving gateway forwards it (strip verified on /healthz, INFER-608); valid only behind a gateway that strips, and not for tool_reference histories" : "raw request (blocking)"}`);
+  lines.push(`Tool-call gate, tool_choice none: ${input.gatewayToolChoiceNone ? "as the serving gateway forwards it (strip verified on the gateway, INFER-608); valid only behind a gateway that strips, and not for tool_reference histories" : "raw request (blocking)"}`);
   lines.push("");
   return `${lines.join("\n")}\n`;
 }
