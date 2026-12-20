@@ -9,7 +9,8 @@
  * Both reach the same llama-swap upstream (`/upstream/{model}/…`) that serves the model's chat
  * completions, so the template and tokenizer are the attested server's own. The gateway forwards
  * chat bodies to that server with their template fields untouched (messages, tools, tool_choice,
- * chat_template_kwargs, reasoning…), so apply-template on the same body yields the prompt the
+ * chat_template_kwargs, reasoning…), except that tool_choice "none" drops tools and tool_choice
+ * (INFER-608, applied here too), so apply-template on the same body yields the prompt the
  * completion will see. No generation, no estimate, no content logging; each call counts as one
  * request against the key's rate limit and charges no tokens or credits.
  */

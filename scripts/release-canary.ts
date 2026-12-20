@@ -570,8 +570,13 @@ async function main(): Promise<void> {
     }
   }
   const fetchImpl = boundFetch([inputs.gatewayOrigin, LLAMASWAP_ORIGIN, canaryOrigin(config)]);
-  inputs.gatewayToolChoiceNone = gatewayStripsToolChoiceNone(await checkKey(inputs.gatewayOrigin, apiKey, fetchImpl));
-  const modeProblem = toolChoiceNoneModeProblem(process.env["CANARY_TOOL_CHOICE_NONE"], inputs.gatewayToolChoiceNone);
+  // The mode is compared only on a complete, admin, no-window status: an unreadable status stops
+  // preflight instead of silently meaning "raw" (INFER-608, runbook).
+  const startCheck = await checkKey(inputs.gatewayOrigin, apiKey, fetchImpl);
+  const startCheckProblems = keyCheckProblems(startCheck);
+  pre.problems.push(...startCheckProblems.map((p) => `gateway status at start: ${p}`));
+  inputs.gatewayToolChoiceNone = startCheckProblems.length === 0 && gatewayStripsToolChoiceNone(startCheck);
+  const modeProblem = startCheckProblems.length === 0 ? toolChoiceNoneModeProblem(process.env["CANARY_TOOL_CHOICE_NONE"], inputs.gatewayToolChoiceNone) : null;
   if (modeProblem !== null) pre.problems.push(modeProblem);
   const summary = { ...pre.facts, windowEnd: windowEndRaw, gatewayToolChoiceNone: inputs.gatewayToolChoiceNone };
   writeFileSync(join(outDir, "plan.json"), `${JSON.stringify(summary, null, 2)}\n`, { mode: 0o600 });
