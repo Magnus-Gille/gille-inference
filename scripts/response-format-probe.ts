@@ -119,7 +119,8 @@ async function main(): Promise<void> {
         process.stdout.write(`- ${item.model}: ${item.checks.join(", ")} (${item.requestCount} request(s))\n`);
       }
     }
-    process.exit(0);
+    process.exitCode = 0;
+    return;
   }
 
   const apiKey = process.env["M5_API_KEY"] ?? process.env["HOMESERVER_API_KEY"];
@@ -134,7 +135,7 @@ async function main(): Promise<void> {
     timeoutMs: args.timeoutMs,
   });
   process.stdout.write(args.json ? `${JSON.stringify(report, null, 2)}\n` : renderReportText(report));
-  process.exit(report.allEnforced ? 0 : 1);
+  process.exitCode = report.allEnforced ? 0 : 1;
 }
 
 main().catch((err: unknown) => {
@@ -144,5 +145,5 @@ main().catch((err: unknown) => {
       ? err.message
       : "failed";
   process.stderr.write(`response-format-probe: ${message}\n`);
-  process.exit(2);
+  process.exitCode = 2;
 });

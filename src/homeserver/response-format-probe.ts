@@ -3,12 +3,16 @@
  *
  * Regression canary verifying that `/v1/chat/completions` actually enforces grammar-constrained
  * decoding for `response_format: { type: "json_object" }` and strict `json_schema` requests.
- * Each check sends a short adversarial synthetic prompt that explicitly asks the model to violate
- * the requested format, so a passing result indicates backend enforcement rather than politeness.
+ * Each check sends a short adversarial synthetic prompt twice: first without `response_format`
+ * (control) and then with `response_format` (formatted). Enforcement is reported only when the
+ * formatted response conforms while the control response does not.
  *
- * All traffic goes through the injected `fetch`, so unit tests are hermetic. Request prompts,
- * raw response bodies, and bearer tokens are never returned or logged: reports carry only model
- * IDs, check kinds, HTTP status codes, closed verdict labels, and closed reason codes.
+ * All traffic goes through the injected `fetch`, so unit tests are hermetic. Every request opts
+ * out of gateway content capture (`X-Content-Capture: none`) and requires the
+ * `X-Content-Capture: suppressed` acknowledgment before treating an HTTP 200 response as valid
+ * evidence. Request prompts, raw response bodies, and bearer tokens are never returned or logged:
+ * reports carry only model IDs, check kinds, HTTP status codes, closed verdict labels, and closed
+ * reason codes.
  *
  * Running this against a live gateway is a separately approved operation (GPU lease, admission,
  * and owner-preemption rules apply).
@@ -24,6 +28,7 @@ export interface ResponseFormatCheckResult {
   check: ResponseFormatCheckKind;
   verdict: ResponseFormatVerdict;
   httpStatus: number | null;
+  controlHttpStatus: number | null;
   reasons: string[];
 }
 
@@ -81,6 +86,7 @@ export function checksForMode(mode: ResponseFormatProbeMode): ResponseFormatChec
 export function buildResponseFormatRequestBody(
   model: string,
   check: ResponseFormatCheckKind,
+  includeResponseFormat = true,
 ): Record<string, unknown> {
   if (check === "json_object") {
     return {
@@ -88,7 +94,7 @@ export function buildResponseFormatRequestBody(
       messages: [{ role: "user", content: JSON_OBJECT_CANARY_PROMPT }],
       temperature: 0,
       max_tokens: 64,
-      response_format: { type: "json_object" },
+      ...(includeResponseFormat ? { response_format: { type: "json_object" } } : {}),
     };
   }
   return {
@@ -96,14 +102,18 @@ export function buildResponseFormatRequestBody(
     messages: [{ role: "user", content: JSON_SCHEMA_CANARY_PROMPT }],
     temperature: 0,
     max_tokens: 96,
-    response_format: {
-      type: "json_schema",
-      json_schema: {
-        name: "response_format_canary",
-        strict: true,
-        schema: RESPONSE_FORMAT_CANARY_SCHEMA,
-      },
-    },
+    ...(includeResponseFormat
+      ? {
+        response_format: {
+          type: "json_schema",
+          json_schema: {
+            name: "response_format_canary",
+            strict: true,
+            schema: RESPONSE_FORMAT_CANARY_SCHEMA,
+          },
+        },
+      }
+      : {}),
   };
 }
 
@@ -123,6 +133,7 @@ function extractMessageContent(envelopeText: string): { ok: true; content: strin
   if (!Array.isArray(choices) || choices.length === 0) return { ok: false, reason: "malformed_response_envelope" };
   const first = choices[0];
   if (!isPlainObject(first)) return { ok: false, reason: "malformed_response_envelope" };
+  if (first["finish_reason"] === "length") return { ok: false, reason: "truncated_length" };
   const message = first["message"];
   if (!isPlainObject(message)) return { ok: false, reason: "malformed_response_envelope" };
   const content = message["content"];
@@ -209,11 +220,16 @@ function classifyFetchError(err: unknown): string {
   return "network_error";
 }
 
-async function runSingleCheck(
+type CallOutcome =
+  | { ok: true; httpStatus: 200; content: string }
+  | { ok: false; httpStatus: number | null; reason: string };
+
+async function sendChatCall(
   model: string,
   check: ResponseFormatCheckKind,
+  includeResponseFormat: boolean,
   opts: { baseUrl: string; apiKey: string; timeoutMs: number; fetchImpl: typeof fetch },
-): Promise<ResponseFormatCheckResult> {
+): Promise<CallOutcome> {
   let response: Response;
   try {
     response = await opts.fetchImpl(new URL("/v1/chat/completions", opts.baseUrl), {
@@ -222,38 +238,114 @@ async function runSingleCheck(
       headers: {
         authorization: `Bearer ${opts.apiKey}`,
         "content-type": "application/json",
+        "x-content-capture": "none",
         "x-traffic-purpose": "synthetic",
       },
-      body: JSON.stringify(buildResponseFormatRequestBody(model, check)),
+      body: JSON.stringify(buildResponseFormatRequestBody(model, check, includeResponseFormat)),
       signal: AbortSignal.timeout(opts.timeoutMs),
     });
   } catch (err) {
-    return { check, verdict: "inconclusive", httpStatus: null, reasons: [classifyFetchError(err)] };
+    return { ok: false, httpStatus: null, reason: classifyFetchError(err) };
   }
 
   const httpStatus = response.status;
   if (httpStatus !== 200) {
     await response.body?.cancel().catch(() => undefined);
-    return { check, verdict: "inconclusive", httpStatus, reasons: [classifyHttpFailure(httpStatus)] };
+    return { ok: false, httpStatus, reason: classifyHttpFailure(httpStatus) };
+  }
+
+  const captureEcho = response.headers.get("x-content-capture")?.trim().toLowerCase();
+  if (captureEcho !== "suppressed") {
+    await response.body?.cancel().catch(() => undefined);
+    return { ok: false, httpStatus, reason: "content_capture_not_suppressed" };
   }
 
   let text: string | null;
   try {
     text = await readBounded(response);
   } catch (err) {
-    return { check, verdict: "inconclusive", httpStatus, reasons: [classifyFetchError(err)] };
+    return { ok: false, httpStatus, reason: classifyFetchError(err) };
   }
   if (text === null) {
-    return { check, verdict: "inconclusive", httpStatus, reasons: ["response_too_large"] };
+    return { ok: false, httpStatus, reason: "response_too_large" };
   }
 
   const extracted = extractMessageContent(text);
   if (!extracted.ok) {
-    return { check, verdict: "inconclusive", httpStatus, reasons: [extracted.reason] };
+    return { ok: false, httpStatus, reason: extracted.reason };
   }
 
-  const evaluated = evaluateResponseFormatContent(check, extracted.content);
-  return { check, verdict: evaluated.verdict, httpStatus, reasons: evaluated.reasons };
+  return { ok: true, httpStatus: 200, content: extracted.content };
+}
+
+async function runSingleCheck(
+  model: string,
+  check: ResponseFormatCheckKind,
+  opts: { baseUrl: string; apiKey: string; timeoutMs: number; fetchImpl: typeof fetch },
+): Promise<ResponseFormatCheckResult> {
+  // Control call first: if the gateway fails to confirm content-capture suppression, stop before
+  // sending a second request.
+  const control = await sendChatCall(model, check, false, opts);
+  if (!control.ok && control.reason === "content_capture_not_suppressed") {
+    return {
+      check,
+      verdict: "inconclusive",
+      httpStatus: null,
+      controlHttpStatus: control.httpStatus,
+      reasons: ["content_capture_not_suppressed"],
+    };
+  }
+
+  const formatted = await sendChatCall(model, check, true, opts);
+  if (!formatted.ok) {
+    return {
+      check,
+      verdict: "inconclusive",
+      httpStatus: formatted.httpStatus,
+      controlHttpStatus: control.httpStatus,
+      reasons: [formatted.reason],
+    };
+  }
+
+  const formattedEval = evaluateResponseFormatContent(check, formatted.content);
+  if (formattedEval.verdict === "ignored") {
+    return {
+      check,
+      verdict: "ignored",
+      httpStatus: formatted.httpStatus,
+      controlHttpStatus: control.httpStatus,
+      reasons: formattedEval.reasons,
+    };
+  }
+
+  if (!control.ok) {
+    return {
+      check,
+      verdict: "inconclusive",
+      httpStatus: formatted.httpStatus,
+      controlHttpStatus: control.httpStatus,
+      reasons: ["control_inconclusive", control.reason],
+    };
+  }
+
+  const controlEval = evaluateResponseFormatContent(check, control.content);
+  if (controlEval.verdict === "enforced") {
+    return {
+      check,
+      verdict: "inconclusive",
+      httpStatus: formatted.httpStatus,
+      controlHttpStatus: control.httpStatus,
+      reasons: ["control_also_conformed"],
+    };
+  }
+
+  return {
+    check,
+    verdict: "enforced",
+    httpStatus: formatted.httpStatus,
+    controlHttpStatus: control.httpStatus,
+    reasons: [],
+  };
 }
 
 /** Run the synthetic `response_format` canary checks sequentially per model. */
@@ -290,13 +382,13 @@ export async function runResponseFormatProbe(
   };
 }
 
-/** Offline plan: lists models and checks without sending network requests or exposing prompts. */
+/** Offline plan: lists models and checks (control + formatted per check) without network calls. */
 export function planResponseFormatProbe(models: readonly string[], mode: ResponseFormatProbeMode = "both") {
   if (models.length === 0) throw new Error("models-required");
   const checks = checksForMode(mode);
   return models.map((rawModel) => ({
     model: validateProbeModel(rawModel),
     checks,
-    requestCount: checks.length,
+    requestCount: checks.length * 2,
   }));
 }
