@@ -39,7 +39,7 @@ loopback or IP endpoint inside a GPU window still avoids the lookup entirely.
 Usage:
   release-canary-suite.py --base-url http://127.0.0.1:5920 --model qwen4-35b-a3b --out-dir DIR
     [--only text,reasoning,image,long,speed,creative] [--long-k 32,128] [--long-tolerance 0.15]
-    [--speed-prompts 100,4000,16000] [--speed-reps 3] [--max-tokens 256] [--timeout 900]
+    [--speed-prompts 100,4000,16000] [--speed-reps 3] [--max-tokens 256] [--long-max-tokens 50] [--timeout 900]
     [--request-deadline S] [--max-response-bytes N] [--max-line-bytes N]
     [--creative-out FILE]
 """
@@ -652,7 +652,8 @@ def long_checks(args, results):
                 half = filler(reps // 2)
                 prompt = (half + f"\nImportant: the secret code is {code}.\n" + half +
                           "\nWhat is the secret code? Reply with the code only.")
-                data = chat(args, [{"role": "user", "content": prompt}], **thinking_fields(args, False), max_tokens=50)
+                data = chat(args, [{"role": "user", "content": prompt}], **thinking_fields(args, False),
+                            max_tokens=args.long_max_tokens)
                 measured = (data.get("usage") or {}).get("prompt_tokens")
                 answer = content_of(data)
                 attempts.append({"reps": reps, "prompt_tokens": measured, "answer": answer, "found": whole(answer, code),
@@ -1038,6 +1039,8 @@ def parse_args(argv=None):
     ap.add_argument("--only", default=None, help="default: every group (creative only with --creative-out)")
     ap.add_argument("--long-k", default="32,128")
     ap.add_argument("--long-tolerance", type=float, default=0.15)
+    ap.add_argument("--long-max-tokens", type=int, default=50,
+                    help="answer budget for the needle checks; raise it for models that always think (INFER-637)")
     ap.add_argument("--speed-prompts", default="100,4000,16000")
     ap.add_argument("--speed-reps", type=int, default=3)
     ap.add_argument("--max-tokens", type=int, default=256)
@@ -1067,6 +1070,8 @@ def parse_args(argv=None):
             raise SystemExit("--only creative requires --creative-out")
     if args.speed_reps < 1 or args.max_tokens < 2 or args.timeout <= 0:
         raise SystemExit("--speed-reps must be >= 1, --max-tokens >= 2, --timeout > 0")
+    if not 8 <= args.long_max_tokens <= 8192:
+        raise SystemExit("--long-max-tokens must be between 8 and 8192")
     if args.request_deadline is None:
         args.request_deadline = args.timeout
     for flag, value in (("--timeout", args.timeout), ("--suite-deadline", args.suite_deadline),

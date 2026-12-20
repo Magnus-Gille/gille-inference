@@ -22,12 +22,23 @@ The gate is lane-agnostic. Inkling 2 Mini motivated it, and the same command wit
 | `answer_from_tool_result` | yes | answers from a supplied tool result without calling again |
 | `chain_after_result` | yes | makes the next call using a tool result |
 | `tool_choice_required` | yes | calls a tool when forced |
-| `tool_choice_none` | yes | does not call when forbidden |
+| `tool_choice_none` | yes (no with `--gateway-tool-choice-none`) | does not call when forbidden |
+| `tool_choice_none_gateway` | yes, only with `--gateway-tool-choice-none` | the same question without tools, as the M5 gateway forwards `tool_choice: "none"` (INFER-608) |
 | `stream_single_call` | yes | streamed tool-call deltas reassemble correctly |
 | `long_context_call` | yes | correct call after about 8K tokens of filler |
 | `reasoning_high_call` | yes | correct call with `reasoning_effort: high` |
 | `tool_choice_named` | no | named function choice (upstream #31564, newer than some pins) |
 | `parallel_calls` | no | two calls in one turn |
+
+`--gateway-tool-choice-none` is for the release canary only. There the target is a bare loopback
+runtime that would serve behind the gateway, and the gateway removes `tools` and `tool_choice` for
+`"none"` because llama.cpp still renders the tools into the template with its parser off. In that
+mode a marker leak, malformed call or bad finish on the raw `tool_choice_none` row fails only that
+row (transport errors still block). The mode does not cover histories with `tool_reference` parts,
+which the gateway forwards with tools unchanged. The flag is recorded in the
+run's settings, and `summarize` recomputes each run with its own mode, so evidence from before the
+flag reads as it did. A run against the gateway itself leaves the flag off, so the unmodified
+request stays blocking and proves the strip.
 
 **Agentic tasks**: three multi-step tasks against a simulated workspace (`list_files`,
 `read_file`, `write_file`, `run_tests`): fix a bug, edit a JSON config without dropping keys, and

@@ -66,6 +66,8 @@ import {
   serverArgv,
   suiteArgv,
   toolcallRunArgv,
+  gatewayStripsToolChoiceNone,
+  startToolChoiceNoneCheck,
   toolcallSummarizeArgv,
   toolcallVerdict,
   usesDraftModel,
@@ -233,6 +235,8 @@ export interface Inputs {
   gpuPci: string | null;
   runnerRelease: string | null;
   repo: string;
+  /** Set once per run from the serving gateway's GET /admin/maintenance/window (INFER-608); null = unknown. */
+  gatewayToolChoiceNone: boolean | null;
 }
 
 function readInputs(args: string[]): Inputs {
@@ -248,6 +252,7 @@ function readInputs(args: string[]): Inputs {
     gpuPci: envFileValue(envText, "HOMESERVER_GPU_SERVING_PCI_ADDRESS") ?? null,
     runnerRelease: null,
     repo,
+    gatewayToolChoiceNone: false,
   };
 }
 
@@ -490,7 +495,7 @@ export async function runArm(
     log(`arm ${arm.label}: suite exit ${result.suiteExit}${suite === null ? "" : `, ${suite.passed}/${suite.total} passed`}`);
     if (arm.toolcallTrials > 0 && !signal.aborted) {
       const file = join(dir, "toolcall.jsonl");
-      await runToEnd(toolcallRunArgv(PYTHON, repo, config, arm, file), join(dir, "toolcall.log"), signal);
+      await runToEnd(toolcallRunArgv(PYTHON, repo, config, arm, file, inputs.gatewayToolChoiceNone === true), join(dir, "toolcall.log"), signal);
       const summary = signal.aborted ? null : await capture(toolcallSummarizeArgv(PYTHON, repo, file), signal);
       result.toolcallVerdict = summary === null ? "INCOMPLETE" : toolcallVerdict(summary.stdout, summary.code);
       log(`arm ${arm.label}: tool-call gate ${result.toolcallVerdict}`);
@@ -520,11 +525,14 @@ async function main(): Promise<void> {
   if (args.includes("--dry-run")) {
     const { problems, facts } = await staticProblems(inputs, existsSync(statusPath) ? statusPath : "/home/magnus");
     let keyCheck: KeyCheck | null = null;
+    let gatewayToolChoiceNone: boolean | null = null;
     if (args.includes("--check-key")) {
       keyCheck = await checkKey(inputs.gatewayOrigin, readMaintenanceKey(process.env), boundFetch([inputs.gatewayOrigin]));
       problems.push(...keyCheckProblems(keyCheck));
+      // Shown before the owner confirms; the run must find the same mode (INFER-608).
+      gatewayToolChoiceNone = gatewayStripsToolChoiceNone(keyCheck);
     }
-    console.log(JSON.stringify({ dryRun: true, backendRequests: 0, gatewayRequests: keyCheck === null ? 0 : 1, ready: problems.length === 0, problems, keyCheck, ...facts }, null, 2));
+    console.log(JSON.stringify({ dryRun: true, backendRequests: 0, gatewayRequests: keyCheck === null ? 0 : 1, ready: problems.length === 0, problems, keyCheck, gatewayToolChoiceNone, ...facts }, null, 2));
     if (problems.length > 0) process.exitCode = 1;
     return;
   }
@@ -561,9 +569,15 @@ async function main(): Promise<void> {
       pre.problems.unshift(errorText(err));
     }
   }
-  const summary = { ...pre.facts, windowEnd: windowEndRaw };
-  writeFileSync(join(outDir, "plan.json"), `${JSON.stringify(summary, null, 2)}\n`, { mode: 0o600 });
   const fetchImpl = boundFetch([inputs.gatewayOrigin, LLAMASWAP_ORIGIN, canaryOrigin(config)]);
+  // The mode is compared only on a complete, admin, no-window status: an unreadable status stops
+  // preflight instead of silently meaning "raw" (INFER-608, runbook).
+  const startCheck = await checkKey(inputs.gatewayOrigin, apiKey, fetchImpl);
+  const modeCheck = startToolChoiceNoneCheck(keyCheckProblems(startCheck), startCheck, process.env["CANARY_TOOL_CHOICE_NONE"]);
+  pre.problems.push(...modeCheck.problems);
+  inputs.gatewayToolChoiceNone = modeCheck.mode;
+  const summary = { ...pre.facts, windowEnd: windowEndRaw, gatewayToolChoiceNone: inputs.gatewayToolChoiceNone };
+  writeFileSync(join(outDir, "plan.json"), `${JSON.stringify(summary, null, 2)}\n`, { mode: 0o600 });
   if (pre.problems.length > 0) {
     const inactive = await windowInactive(inputs.gatewayOrigin, apiKey, fetchImpl);
     // Nothing started and the gateway confirms no window: the key is no longer needed.
@@ -752,7 +766,7 @@ async function main(): Promise<void> {
     ...summary, ttlSeconds, verdict, stopReason, anomaly, startError, closeError, windowOpened, windowClosed,
     serversStopped, residency, residencyRead, keySelfRevoked, arms,
   }, null, 2)}\n`, { mode: 0o600 });
-  writeFileSync(join(outDir, "summary.md"), renderCanarySummary({ config, verdict, arms, stopReason, windowClosed, closeError, residency }), { mode: 0o600 });
+  writeFileSync(join(outDir, "summary.md"), renderCanarySummary({ config, verdict, arms, stopReason, windowClosed, closeError, residency, gatewayToolChoiceNone: inputs.gatewayToolChoiceNone === true }), { mode: 0o600 });
   log(`${verdict}. Window ${windowClosed ? "not active" : "STILL ACTIVE"}. Receipt in ${outDir}`);
   for (const s of ["SIGINT", "SIGTERM", "SIGHUP"] as const) process.removeListener(s, onSignal);
   if (!endStateVerified) process.exitCode = 1;

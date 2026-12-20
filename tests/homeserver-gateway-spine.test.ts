@@ -857,6 +857,28 @@ describe("gateway spine — HTTP integration", () => {
     }
   });
 
+  it("removes tools before the backend when tool_choice is none (INFER-608)", async () => {
+    mockMode = "ok";
+    const key = mintKey({ alias: `toolnone-${randomUUID()}`, tier: "guest", modelAllowList: ["m1"], creditLimit: 1000000, tpm: 60000 }, DEFAULTS);
+    const tools = [{ type: "function", function: { name: "get_weather", parameters: { type: "object", properties: {} } } }];
+    const none = await chat(key.plaintextKey, { tools, tool_choice: "none" });
+    expect(none.status).toBe(200);
+    const forwarded = JSON.parse(lastUpstreamBody) as Record<string, unknown>;
+    expect(forwarded["tools"]).toBeUndefined();
+    expect(forwarded["tool_choice"]).toBeUndefined();
+
+    // Other tool_choice values keep their tools.
+    const auto = await chat(key.plaintextKey, { tools, tool_choice: "auto" });
+    expect(auto.status).toBe(200);
+    expect((JSON.parse(lastUpstreamBody) as Record<string, unknown>)["tools"]).toEqual(tools);
+
+    // Deferred tools (tool_reference parts) need the definitions in the template: unchanged.
+    const deferred = await chat(key.plaintextKey, { tools, tool_choice: "none",
+      messages: [{ role: "user", content: [{ type: "tool_reference", name: "get_weather" }, { type: "text", text: "hi" }] }] });
+    expect(deferred.status).toBe(200);
+    expect((JSON.parse(lastUpstreamBody) as Record<string, unknown>)["tool_choice"]).toBe("none");
+  });
+
   it("hides embedding models from open guest discovery and when disabled", async () => {
     mockMode = "embedding-list";
     const open = mintKey({ alias: `embedding-list-open-${randomUUID()}`, tier: "guest" }, DEFAULTS);

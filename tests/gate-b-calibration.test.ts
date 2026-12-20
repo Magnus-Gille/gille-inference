@@ -849,6 +849,8 @@ describe("gate B key delivery (INFER-577)", () => {
     expect(keyCheckProblems(await checkKey(origin, KEY, respond(401, { error: {} })))).toEqual(["the key was rejected (HTTP 401)"]);
     expect(keyCheckProblems(await checkKey(origin, KEY, respond(200, { active: true })))).toEqual(["a maintenance window is already active"]);
     expect(keyCheckProblems(await checkKey(origin, KEY, respond(200, { active: false, evidence: null })))).toEqual([]);
+    expect(await checkKey(origin, KEY, respond(200, { active: false, toolChoiceNone: "strip-tools-v1" }))).toMatchObject({ toolChoiceNone: "strip-tools-v1" });
+    expect(await checkKey(origin, KEY, respond(200, { active: false, toolChoiceNone: 1 }))).toMatchObject({ toolChoiceNone: null });
     const empty = await checkKey(origin, "", respond(200, { active: false }));
     expect(empty.httpStatus).toBeNull();
     expect(keyCheckProblems(empty)[0]).toMatch(/key missing or malformed/);

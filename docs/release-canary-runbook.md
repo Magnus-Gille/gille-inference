@@ -16,6 +16,20 @@ cd ~/repos/gille-inference && git checkout main && git pull --ff-only && npm ci
 npm run op -- canary run
 ```
 
+**tool_choice "none" (INFER-608).** The runner reads the serving gateway's
+`GET /admin/maintenance/window` (the key check it already makes; gateway-local, no backend request).
+Only when it advertises `toolChoiceNone: "strip-tools-v1"` (the gateway removes tools for
+`tool_choice: "none"`) does the tool-call gate run with `--gateway-tool-choice-none`, so the raw
+request is informational and the gateway-forwarded one blocks. Otherwise the raw request blocks.
+The dry run shows the mode before the owner types `canary`, and `op canary` passes the confirmed
+mode to the unit (`CANARY_TOOL_CHOICE_NONE`); if the live mode differs at start, the run stops in
+preflight with a receipt and a revoked key, before any window. `plan.json`, `receipt.json`
+(`gatewayToolChoiceNone`) and `summary.md` record it. So deploy a gateway with the strip before a
+canary whose model leaks call markup under raw `tool_choice: "none"`, and promote such a model only
+behind such a gateway. Not covered by the gateway mode: histories with `tool_reference` parts
+(deferred tools), which the gateway forwards with tools unchanged; a model that needs that path
+gets its own blocking case first.
+
 The tool checks the checkout and the box, asks for the sudo password, mints a short-lived admin
 key `op-canary-<run>-k<n>` (2.5 h) that nobody sees, dry-runs the runner in the unit's exact
 identity, and asks the owner to type `canary`. It then starts the transient system unit and waits
@@ -92,7 +106,9 @@ DFlash-2 drafter pinned as `draftGguf`, revision `916bf4e6`, runtime llama.cpp `
 floor 40 GiB). Its arms are matched: required `int4` (control) and `dflash15`, optional `dflash8`,
 which differ only by `--spec-type draft-dflash --spec-draft-n-max N -ngld 999`. The INFER-637
 NemoChonk config (ran 2026-12-19) and the INFER-583 LFM3 config are kept as test fixtures in
-`tests/fixtures/canary-nemochonk.json` and `tests/fixtures/canary-lfm3.json`.
+`tests/fixtures/canary-nemochonk.json` and `tests/fixtures/canary-lfm3.json`. The NemoChonk canary 2
+config (needle budget 2048, `mtp2` before `nomtp`, INFER-608 gateway mode) is
+`tests/fixtures/canary-nemochonk-rerun.json`.
 
 ## Adding the next model
 

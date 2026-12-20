@@ -268,6 +268,13 @@ describe("release-canary-suite", () => {
     expect(JSON.stringify(run.byName)).not.toContain("Let me look");
   });
 
+  it("--long-max-tokens gives an always-thinking model room to answer the needle (INFER-637)", async () => {
+    const url = await startStub("thinking_budget");
+    const run = runSuite(url, ["--only", "text,long", "--thinking-control", "none", "--long-max-tokens", "1024"]);
+    expect(run.byName["long-2k"]?.passed).toBe(true);
+    expect((run.byName["long-2k"]?.attempts as Array<Record<string, unknown>>)[0]).toMatchObject({ found: true, finish_reason: "stop" });
+  });
+
   it("records a normal stop on a good endpoint", async () => {
     const url = await startStub("good");
     const run = runSuite(url, ["--only", "text,long"]);
@@ -319,6 +326,8 @@ describe("release-canary-suite", () => {
     [["--only", "creative"]],
     [["--only", "text,reasoning,image,long,speed,creative"]],
     [["--long-k", "0"]],
+    [["--long-max-tokens", "4"]],
+    [["--long-max-tokens", "9000"]],
   ])("rejects invalid arguments %j", async (args) => {
     const url = await startStub("good");
     const run = runSuite(url, args);

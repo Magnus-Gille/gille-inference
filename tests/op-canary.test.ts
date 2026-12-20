@@ -33,6 +33,7 @@ class CanaryM5 extends FakeM5 {
       dryRun: true,
       backendRequests: 0,
       gatewayRequests: 1,
+      gatewayToolChoiceNone: true,
       ready: status === 200 && !this.windowActive,
       problems: status === 200 ? [] : [`the key is not admin scope (HTTP ${status})`],
       keyCheck: { httpStatus: status, admin: status === 200, windowActive: status === 200 ? this.windowActive : null, error: null },
@@ -205,6 +206,20 @@ describe("op canary", () => {
       expect(host.activeUnits()).toEqual([]);
       expect(await act(host, "abort")).toBe(0);
     }
+  });
+
+  it("shows before confirmation how tool_choice none will be graded (INFER-608)", async () => {
+    const on = new CanaryM5();
+    finishOnWait(on);
+    expect(await act(on, "run")).toBe(0);
+    expect(on.out.join("\n")).toContain("som gatewayen skickar det");
+    expect([...on.units.entries()].find(([n]) => !n.endsWith("-dryrun.service"))![1].argv).toContain("Environment=CANARY_TOOL_CHOICE_NONE=gateway");
+    const off = new CanaryM5();
+    off.dryRun = { gatewayToolChoiceNone: false };
+    finishOnWait(off);
+    expect(await act(off, "run")).toBe(0);
+    expect(off.out.join("\n")).toContain("rått anrop som blockerar");
+    expect([...off.units.entries()].find(([n]) => !n.endsWith("-dryrun.service"))![1].argv).toContain("Environment=CANARY_TOOL_CHOICE_NONE=raw");
   });
 
   it("shows the confirmed draft hash in the dry-run summary", async () => {

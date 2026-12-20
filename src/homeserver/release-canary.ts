@@ -10,6 +10,7 @@
 import { posix } from "node:path";
 
 import type { HostSample, ProtectedUnitState } from "./gate-b-calibration.js";
+import { TOOL_CHOICE_NONE_CONTRACT } from "./tool-choice-none.js";
 
 export interface CanaryArm {
   label: string;
@@ -87,7 +88,7 @@ const SERVER_FLAGS = new Set([
 /** Spec types that need the config's pinned draft model; the runner adds `-md` for them. */
 export const DRAFT_MODEL_SPEC_TYPES: ReadonlySet<string> = new Set(["draft-dflash", "draft-dflash2"]);
 const SUITE_FLAGS = new Set([
-  "--only", "--long-k", "--long-tolerance", "--thinking-control", "--suite-deadline", "--speed-prompts",
+  "--only", "--long-k", "--long-tolerance", "--long-max-tokens", "--thinking-control", "--suite-deadline", "--speed-prompts",
   "--speed-reps", "--max-tokens", "--timeout", "--request-deadline",
 ]);
 
@@ -282,7 +283,35 @@ export function suiteArgv(python: string, repo: string, config: CanaryConfig, ar
   ];
 }
 
-export function toolcallRunArgv(python: string, repo: string, config: CanaryConfig, arm: CanaryArm, outFile: string): string[] {
+/**
+ * INFER-608: the canary may judge tool_choice "none" as the gateway forwards it only when the
+ * serving gateway advertises the strip contract on GET /admin/maintenance/window (gateway-local, no
+ * backend request); otherwise the raw request blocks.
+ */
+export function gatewayStripsToolChoiceNone(windowStatus: unknown): boolean {
+  return windowStatus !== null && typeof windowStatus === "object" && (windowStatus as Record<string, unknown>)["toolChoiceNone"] === TOOL_CHOICE_NONE_CONTRACT;
+}
+
+/**
+ * Start-time mode check (INFER-608). `statusProblems` are keyCheckProblems of the window status read
+ * just before the window would open. An unreadable or unusable status stops preflight and leaves the
+ * mode unknown (null); only a valid status is compared with the mode the owner confirmed.
+ */
+export function startToolChoiceNoneCheck(statusProblems: string[], status: unknown, confirmed: string | undefined): { problems: string[]; mode: boolean | null } {
+  if (statusProblems.length > 0) return { problems: statusProblems.map((p) => `gateway status at start: ${p}`), mode: null };
+  const mode = gatewayStripsToolChoiceNone(status);
+  const problem = toolChoiceNoneModeProblem(confirmed, mode);
+  return { problems: problem === null ? [] : [problem], mode };
+}
+
+/** The mode the owner confirmed from the dry run must equal the live one at start (INFER-608). */
+export function toolChoiceNoneModeProblem(confirmed: string | undefined, live: boolean): string | null {
+  if (confirmed !== "gateway" && confirmed !== "raw") return "the confirmed tool_choice none mode (CANARY_TOOL_CHOICE_NONE) is missing or invalid";
+  const want = live ? "gateway" : "raw";
+  return confirmed === want ? null : `the gateway's tool_choice none mode changed since the dry run (confirmed ${confirmed}, now ${want})`;
+}
+
+export function toolcallRunArgv(python: string, repo: string, config: CanaryConfig, arm: CanaryArm, outFile: string, gatewayToolChoiceNone: boolean): string[] {
   return [
     python, "-I", `${repo}/scripts/toolcall-agentic-gate.py`, "run",
     "--base-url", `${canaryOrigin(config)}/v1`,
@@ -290,6 +319,7 @@ export function toolcallRunArgv(python: string, repo: string, config: CanaryConf
     "--label", `${config.model}-${arm.label}`,
     "--out", outFile,
     "--trials", String(arm.toolcallTrials),
+    ...(gatewayToolChoiceNone ? ["--gateway-tool-choice-none"] : []),
   ];
 }
 
@@ -420,6 +450,7 @@ export function renderCanarySummary(input: {
   windowClosed: boolean;
   closeError: string | null;
   residency: string[];
+  gatewayToolChoiceNone?: boolean;
 }): string {
   const lines = [
     `## Release canary ${input.config.model} (${input.config.ticket})`,
@@ -435,6 +466,7 @@ export function renderCanarySummary(input: {
   if (failed.length > 0) lines.push(`Failed checks: ${failed.join(", ")}`, "");
   lines.push(`Window released and verified closed: ${input.windowClosed && input.closeError === null ? "yes" : `NO${input.closeError === null ? "" : ` (${input.closeError})`}`}`);
   lines.push(`llama-swap residency: ${input.residency.length === 0 ? "unchanged (nothing new loaded)" : input.residency.join("; ")}`);
+  lines.push(`Tool-call gate, tool_choice none: ${input.gatewayToolChoiceNone ? "as the serving gateway forwards it (strip verified on the gateway, INFER-608); valid only behind a gateway that strips, and not for tool_reference histories" : "raw request (blocking)"}`);
   lines.push("");
   return `${lines.join("\n")}\n`;
 }

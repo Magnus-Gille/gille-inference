@@ -9,7 +9,8 @@
  * Both reach the same llama-swap upstream (`/upstream/{model}/…`) that serves the model's chat
  * completions, so the template and tokenizer are the attested server's own. The gateway forwards
  * chat bodies to that server with their template fields untouched (messages, tools, tool_choice,
- * chat_template_kwargs, reasoning…), so apply-template on the same body yields the prompt the
+ * chat_template_kwargs, reasoning…), except that tool_choice "none" drops tools and tool_choice
+ * (INFER-608, applied here too), so apply-template on the same body yields the prompt the
  * completion will see. No generation, no estimate, no content logging; each call counts as one
  * request against the key's rate limit and charges no tokens or credits.
  */
@@ -25,6 +26,7 @@ import { grantOnlyDenied } from "./grant-only-models.js";
 import { isEmbeddingModel } from "./embedding-request.js";
 import { checkQuota, recordUsage, type QuotaDecision } from "./quota.js";
 import { classifyUpstreamError, type ErrorCode } from "./errors.js";
+import { stripToolsForToolChoiceNone } from "./tool-choice-none.js";
 
 export type PromptUtility = "apply-template" | "tokenize";
 export const PROMPT_UTILITY_MAX_RESPONSE_BYTES = 16 * 1024 * 1024;
@@ -70,6 +72,8 @@ export function promptUtilityPayload(kind: PromptUtility, body: unknown, urlMode
     }
     const payload: Record<string, unknown> = { ...obj };
     for (const field of GATEWAY_ONLY_CHAT_FIELDS) delete payload[field];
+    // INFER-608: count the prompt /v1/chat/completions would send, which drops tools for "none".
+    stripToolsForToolChoiceNone(payload);
     return { ok: true, payload };
   }
   const unknownKey = Object.keys(obj).find((k) => k !== "content" && !(TOKENIZE_FLAGS as readonly string[]).includes(k));

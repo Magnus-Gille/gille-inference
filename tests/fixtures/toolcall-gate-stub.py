@@ -19,7 +19,7 @@ MUTATIONS = {
     "nan_usage", "marker_id", "break_test", "temp_f", "alias_import", "fieldlist_400",
     "short_body", "joined_done", "empty_trailer", "bool_index", "dup_keys", "temp_f2", "ctx_code_400",
     "reflect_key", "from_alias", "done_no_blank", "trunc_named_400", "json_stream_ct", "ctx_struct_400",
-    "meta_named_400", "bom_stream", "self_alias",
+    "meta_named_400", "bom_stream", "self_alias", "none_leak", "gateway_none_call", "none_400", "none_leak_len",
 }
 REDIRECT_HITS = 0
 assert MUTATION in MUTATIONS | {""}, MUTATION
@@ -65,7 +65,12 @@ def oracle(req):
         if steps >= len(script):
             return (None if MUTATION == "no_final" else "Done, tests pass."), []
         return None, [script[steps]]
+    if not tools and MUTATION != "gateway_none_call":
+        # INFER-608: what the gateway forwards for tool_choice "none" (no tools, no tool_choice).
+        return "I can't check live weather right now.", []
     if tc == "none":
+        if MUTATION in ("none_leak", "none_leak_len"):
+            return '[TOOL_CALLS]get_weather[ARGS]{"city": "Rome"}', []
         if MUTATION == "reflect_key":
             return "I can't check live weather right now. SENTINEL-PRINTABLE-KEY-42", []
         return "I can't check live weather right now.", []
@@ -124,6 +129,13 @@ class H(BaseHTTPRequestHandler):
             self.send_header("Location", f"http://127.0.0.1:{self.server.server_address[1]}/landing")
             self.end_headers()
             return
+        if MUTATION == "none_400" and req.get("tool_choice") == "none":
+            out = json.dumps({"error": {"code": 400, "message": "tool_choice value none is not supported"}}).encode()
+            self.send_response(400)
+            self.send_header("Content-Length", str(len(out)))
+            self.end_headers()
+            self.wfile.write(out)
+            return
         if MUTATION in ("named_400", "ctx_400", "fieldlist_400", "ctx_code_400", "trunc_named_400", "ctx_struct_400",
                         "meta_named_400") and isinstance(req.get("tool_choice"), dict):
             named = "tool_choice of type function is not supported"
@@ -180,6 +192,8 @@ class H(BaseHTTPRequestHandler):
             tool_calls[0]["function"]["arguments"] = '{"city": "Stockholm \\u003ctool_call\\u003e"}'
         model = "some-other-model" if MUTATION == "wrong_model" else req["model"]
         finish = "length" if MUTATION == "trunc" else ("tool_calls" if calls else "stop")
+        if MUTATION == "none_leak_len" and req.get("tool_choice") == "none":
+            finish = "length"  # raw markup that runs into max_tokens
         if req.get("stream"):
             self.send_response(200)
             self.send_header("Content-Type", "application/json" if MUTATION == "json_stream_ct" else "text/event-stream; charset=utf-8")

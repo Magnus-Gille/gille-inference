@@ -1,3 +1,4 @@
+import { stripToolsForToolChoiceNone, TOOL_CHOICE_NONE_CONTRACT } from "./tool-choice-none.js";
 import { createServer, type Server, type IncomingMessage, type ServerResponse } from "node:http";
 import { attributeGpuMemory, type GpuAttribution } from "./gpu-attribution.js";
 import { timingSafeEqual, createHash, randomUUID } from "node:crypto";
@@ -6537,6 +6538,9 @@ export async function handleRequest(
       if (parsed.obj["n"] !== undefined && parsed.obj["n"] !== 1) {
         parsed.obj["n"] = 1;
       }
+      // INFER-608: llama.cpp still renders tools for tool_choice "none", so call markup leaks into
+      // content; remove them so the template never sees them.
+      stripToolsForToolChoiceNone(parsed.obj);
       // A non-positive max_tokens (0 / negative) would collapse the quota reservation — reject
       // it outright rather than silently clamp it to the cap.
       if (parsed.requestedMax !== null && parsed.requestedMax <= 0) {
@@ -7460,7 +7464,8 @@ export async function handleRequest(
     if (path === "/admin/maintenance/window" && method === "GET") {
       if (!requireAdmin()) return;
       const evidence = maintenanceWindow?.status() ?? null;
-      sendJson(res, 200, { active: maintenanceWindow?.isBusy() ?? false, evidence });
+      // toolChoiceNone: gateway-local capability read by the release canary (INFER-608).
+      sendJson(res, 200, { active: maintenanceWindow?.isBusy() ?? false, evidence, toolChoiceNone: TOOL_CHOICE_NONE_CONTRACT });
       lctx.status = 200;
       lctx.outcome = "ok";
       lctx.admission = "n/a";

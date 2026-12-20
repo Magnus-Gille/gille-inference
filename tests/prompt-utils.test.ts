@@ -67,6 +67,12 @@ describe("payloads", () => {
     expect(promptUtilityPayload("apply-template", [1], MODEL).ok).toBe(false);
   });
 
+  it("counts what chat completions sends: tool_choice none drops the tools (INFER-608)", () => {
+    const msgs = [{ role: "user", content: "hi" }];
+    expect(promptUtilityPayload("apply-template", { messages: msgs, tools: [{ type: "function" }], tool_choice: "none" }, MODEL))
+      .toEqual({ ok: true, payload: { messages: msgs } });
+  });
+
   it("refuses a chat body for another model or runtime", () => {
     const msgs = [{ role: "user", content: "hi" }];
     expect(promptUtilityPayload("apply-template", { model: "other", messages: msgs }, MODEL).ok).toBe(false);

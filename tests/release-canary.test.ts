@@ -24,6 +24,9 @@ import {
   serverArgv,
   suiteArgv,
   toolcallRunArgv,
+  gatewayStripsToolChoiceNone,
+  toolChoiceNoneModeProblem,
+  startToolChoiceNoneCheck,
   toolcallVerdict,
   type ArmResult,
   type GuardBaseline,
@@ -103,6 +106,27 @@ describe("canary config", () => {
     const [control, mtp] = [c.arms[1]!, c.arms[2]!];
     expect(mtp.serverArgs).toEqual([...control.serverArgs, "--spec-type", "draft-mtp", "--spec-draft-n-max", "2"]);
     expect(mtp.suiteArgs).toEqual(control.suiteArgs);
+  });
+
+  it("accepts the INFER-637 NemoChonk canary 2 config (rerun fixture)", () => {
+    const c = parseCanaryConfig(readFileSync(new URL("./fixtures/canary-nemochonk-rerun.json", import.meta.url), "utf8"));
+    expect(c.ticket).toBe("INFER-637");
+    expect(c.ggufSha256).toBe("53b0abb97ec5ca6525bcfe12ff88abf8aa6dee3ea8633bfe5a3e615c3260a514");
+    expect(c.runtimeBin).toBe("/home/magnus/llama.cpp/releases/87a9305f08205364d0b1c3fcee77ef72f6477501/bin/llama-server");
+    expect(c.minStartUsableGiB).toBe(72);
+    // mtp2 runs before its control so the MTP measurement is the one a short window keeps.
+    expect(c.arms.map((a) => [a.label, a.required])).toEqual([["bf16-mxfp4", true], ["mtp2", false], ["nomtp", false]]);
+    // The MTP arm differs from its control only by the speculative flags.
+    const [mtp, control] = [c.arms[1]!, c.arms[2]!];
+    expect(mtp.serverArgs).toEqual([...control.serverArgs, "--spec-type", "draft-mtp", "--spec-draft-n-max", "2"]);
+    expect(mtp.suiteArgs).toEqual(control.suiteArgs);
+    expect(mtp.minChildSecondsLeft).toBe(control.minChildSecondsLeft);
+    // Startup must fit between the start floor and the suite deadline.
+    expect(mtp.suiteArgs[mtp.suiteArgs.indexOf("--suite-deadline") + 1]).toBe("600");
+    expect(mtp.minChildSecondsLeft).toBe(900);
+    // The template always thinks: the needle answers need room (canary 1 capped them at 50 tokens).
+    const bf16 = c.arms[0]!.suiteArgs;
+    expect(bf16[bf16.indexOf("--long-max-tokens") + 1]).toBe("2048");
   });
 
   it("refuses a unit that starts more than 60 s after the planned start", () => {
@@ -230,7 +254,32 @@ describe("canary config", () => {
     expect(server).toContain("262144");
     const suite = suiteArgv("/usr/bin/python3", "/repo", c, arm, "/out/suite");
     expect(suite.slice(0, 9)).toEqual(["/usr/bin/python3", "-I", "/repo/scripts/release-canary-suite.py", "--base-url", "http://127.0.0.1:5921", "--model", "lfm3-1.7b", "--out-dir", "/out/suite"]);
-    expect(toolcallRunArgv("/usr/bin/python3", "/repo", c, arm, "/out/t.jsonl")).toContain("http://127.0.0.1:5921/v1");
+    expect(toolcallRunArgv("/usr/bin/python3", "/repo", c, arm, "/out/t.jsonl", false)).toContain("http://127.0.0.1:5921/v1");
+    // INFER-608: the gateway-forwarded tool_choice none mode only when the serving gateway strips.
+    expect(toolcallRunArgv("/usr/bin/python3", "/repo", c, arm, "/out/t.jsonl", false)).not.toContain("--gateway-tool-choice-none");
+    expect(toolcallRunArgv("/usr/bin/python3", "/repo", c, arm, "/out/t.jsonl", true)).toContain("--gateway-tool-choice-none");
+    expect(gatewayStripsToolChoiceNone({ active: false, toolChoiceNone: "strip-tools-v1" })).toBe(true);
+    // The confirmed mode from the dry run must match the live one at start.
+    expect(toolChoiceNoneModeProblem("gateway", true)).toBeNull();
+    expect(toolChoiceNoneModeProblem("raw", false)).toBeNull();
+    expect(toolChoiceNoneModeProblem("raw", true)).toMatch(/changed since the dry run/);
+    expect(toolChoiceNoneModeProblem("gateway", false)).toMatch(/changed since the dry run/);
+    expect(toolChoiceNoneModeProblem(undefined, true)).toMatch(/missing or invalid/);
+    expect(toolChoiceNoneModeProblem("yes", false)).toMatch(/missing or invalid/);
+    // At start, an unusable status stops preflight with the mode unknown, whatever was confirmed.
+    const ok = { active: false, toolChoiceNone: "strip-tools-v1" };
+    expect(startToolChoiceNoneCheck([], ok, "gateway")).toEqual({ problems: [], mode: true });
+    expect(startToolChoiceNoneCheck([], { active: false }, "raw")).toEqual({ problems: [], mode: false });
+    for (const statusProblem of ["the key check failed: timeout", "the key check returned HTTP 502", "the window status is malformed", "a maintenance window is already active"]) {
+      for (const confirmed of ["raw", "gateway"]) {
+        const r = startToolChoiceNoneCheck([statusProblem], ok, confirmed);
+        expect(r.mode).toBeNull();
+        expect(r.problems).toEqual([`gateway status at start: ${statusProblem}`]);
+      }
+    }
+    for (const h of [null, {}, { ok: true }, { toolChoiceNone: "strip-tools-v0" }, { toolChoiceNone: true }, "strip-tools-v1"]) {
+      expect(gatewayStripsToolChoiceNone(h)).toBe(false);
+    }
   });
 });
 
@@ -309,6 +358,9 @@ describe("canary verdict", () => {
 
   it("renders a summary table", () => {
     const md = renderCanarySummary({ config: parseCanaryConfig(TEXT), verdict: "GO", arms: [arm(), arm({ label: "q8kv", required: false, skipped: "only 5 min left" })], stopReason: null, windowClosed: true, closeError: null, residency: [] });
+    expect(md).toContain("tool_choice none: raw request (blocking)");
+    expect(renderCanarySummary({ config: parseCanaryConfig(TEXT), verdict: "GO", arms: [arm()], stopReason: null, windowClosed: true, closeError: null, residency: [], gatewayToolChoiceNone: true }))
+      .toContain("strip verified on the gateway");
     expect(md).toContain("Verdict: **GO**");
     expect(md).toContain("| f16 | yes | 12 | 9/9 | QUALIFIED | 6.0 GiB | 50.0 GiB | yes |");
     expect(md).toContain("| q8kv (optional) | no: only 5 min left |");

@@ -137,6 +137,9 @@ export function createCanaryProcedure(paths: CanaryPaths = DEFAULT_CANARY_PATHS)
       CANARY_GATEWAY_ENV: join(snapshotDir(ctx), "gateway-inputs.env"),
     };
     if (ctx.state.keyAlias !== null) environment["CANARY_KEY_ALIAS"] = ctx.state.keyAlias;
+    // The tool_choice none mode the owner saw in the dry run; the runner stops if it changed (INFER-608).
+    const toolChoiceNone = ctx.state.data["toolChoiceNone"];
+    if (toolChoiceNone === "gateway" || toolChoiceNone === "raw") environment["CANARY_TOOL_CHOICE_NONE"] = toolChoiceNone;
     const base = [ctx.node, "--import", "tsx", "scripts/release-canary.ts", "--config", paths.config];
     const windowEnd = typeof ctx.state.data["windowEnd"] === "string" ? ctx.state.data["windowEnd"] : "";
     return {
@@ -281,6 +284,7 @@ export function createCanaryProcedure(paths: CanaryPaths = DEFAULT_CANARY_PATHS)
       if (r["dryRun"] !== true) problems.push("dryRun saknas");
       if (r["backendRequests"] !== 0) problems.push("backendRequests är inte 0");
       if (r["gatewayRequests"] !== 1) problems.push("fel antal gateway-anrop i torrkörningen");
+      ctx.state.data["toolChoiceNone"] = r["gatewayToolChoiceNone"] === true ? "gateway" : "raw";
       if (r["ready"] !== true) problems.push("runnern säger inte ready");
       for (const p of Array.isArray(r["problems"]) ? r["problems"] : []) problems.push(`runnern: ${v(p)}`);
       if (origin === null || r["gatewayOrigin"] !== origin) problems.push(`gatewayOrigin ${v(r["gatewayOrigin"])} matchar inte lyssnaren`);
@@ -299,6 +303,9 @@ export function createCanaryProcedure(paths: CanaryPaths = DEFAULT_CANARY_PATHS)
         "Nyckel: admin bekräftad, inget fönster aktivt.",
         `Modell: ${v(r["model"])}, GGUF-hash OK: ${v(r["ggufSha256Ok"] === true)}${config !== null && config.draftGguf !== null ? `, draft-GGUF-hash OK: ${v(r["draftGgufSha256Ok"] === true)}` : ""}, port ${v(r["port"])} ledig, disk ${v(r["diskFreeGB"])} GB ledigt.`,
         `Användbart minne: ${v(r["usableGiB"])} GiB. Runner ${v(ctx.state.sha.slice(0, 12))}.`,
+        r["gatewayToolChoiceNone"] === true
+          ? "Verktygstest, tool_choice none: som gatewayen skickar det (gatewayen tar bort verktygen, INFER-608)."
+          : "Verktygstest, tool_choice none: rått anrop som blockerar (gatewayen saknar INFER-608-rättningen; driftsätt den först om modellen läcker anropsmarkering).",
         `Om du startar nu: M5:ans modeller är upptagna för alla andra från ca ${v(swedishTime(startMs))} till senast ${v(swedishTime(startMs + (windowSeconds() - 120) * 1000))} (svensk tid). Nyckeln gäller till ${v(ctx.state.keyExpiresAt === null ? "-" : swedishTime(ctx.state.keyExpiresAt))}.`,
       ];
       if (problems.length > 0) out.push(`Problem: ${problems.length}`);

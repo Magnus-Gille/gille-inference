@@ -444,6 +444,46 @@ describe("end to end against a scripted stub", () => {
     }
   }, 30_000);
 
+  it("INFER-608: without --gateway-tool-choice-none a raw tool_choice none leak still blocks", async () => {
+    const leak = await runGate("oracle:none_leak");
+    expect(leak.summary.verdict).toBe("NOT_QUALIFIED");
+    expect(leak.rows.find((r) => r.case === "tool_choice_none")).toMatchObject({ blocking: true, passed: false });
+    expect(leak.rows.some((r) => r.case === "tool_choice_none_gateway")).toBe(false);
+    expect(leak.rows[0].settings).not.toHaveProperty("gatewayToolChoiceNone");
+  }, 30_000);
+
+  it("INFER-608: an explicit unsupported answer to raw tool_choice none is information only in gateway mode", async () => {
+    const gw = await runGate("oracle:none_400", ["--gateway-tool-choice-none"]);
+    expect(gw.summary.verdict).toBe("QUALIFIED");
+    expect(gw.rows.find((r) => r.case === "tool_choice_none")).toMatchObject({ blocking: false, passed: false, unsupported: true });
+    expect(spawnSync("python3", [GATE, "summarize", gw.out], { encoding: "utf8" }).status).toBe(0);
+    server?.kill();
+    const raw = await runGate("oracle:none_400");
+    expect(raw.summary.verdict).not.toBe("QUALIFIED");
+  }, 30_000);
+
+  it("INFER-608: a raw none leak that also hits max_tokens fails only its row in gateway mode", async () => {
+    const gw = await runGate("oracle:none_leak_len", ["--gateway-tool-choice-none"]);
+    expect(gw.summary.verdict).toBe("QUALIFIED");
+    expect(gw.rows.find((r) => r.case === "tool_choice_none")).toMatchObject({ passed: false });
+    expect(spawnSync("python3", [GATE, "summarize", gw.out], { encoding: "utf8" }).status).toBe(0);
+    server?.kill();
+    expect((await runGate("oracle:none_leak_len")).summary.verdict).toBe("NOT_QUALIFIED");
+  }, 30_000);
+
+  it("INFER-608: --gateway-tool-choice-none makes the raw leak information; a call without tools still fails", async () => {
+    const leak = await runGate("oracle:none_leak", ["--gateway-tool-choice-none"]);
+    expect(leak.summary.verdict).toBe("QUALIFIED");
+    expect(leak.rows[0].settings).toMatchObject({ gatewayToolChoiceNone: true });
+    expect(leak.rows.find((r) => r.case === "tool_choice_none")).toMatchObject({ blocking: false, passed: false });
+    expect(leak.rows.find((r) => r.case === "tool_choice_none_gateway")).toMatchObject({ blocking: true, passed: true });
+    expect(spawnSync("python3", [GATE, "summarize", leak.out], { encoding: "utf8" }).status).toBe(0);
+    server?.kill();
+    const call = await runGate("oracle:gateway_none_call", ["--gateway-tool-choice-none"]);
+    expect(call.summary.verdict).toBe("NOT_QUALIFIED");
+    expect(call.rows.find((r) => r.case === "tool_choice_none_gateway")).toMatchObject({ passed: false });
+  }, 30_000);
+
   it("summarize recomputes the verdict and refuses tampered, truncated or appended evidence", async () => {
     const { out } = await runGate("oracle");
     const lines = readFileSync(out, "utf8").trim().split("\n");
