@@ -169,6 +169,29 @@ describe("sandbox.sh gpuprobe (INFER-633)", () => {
     expect(r.stdout).toContain("LOG godot: PROBE-FRAME-BAD (0, 0, 0, 1)");
   });
 
+  it("does not wait for a helper that outlives Godot and holds its output open, and stops it", () => {
+    // An alert helper (xmessage on the M5) is a separate process that can outlive Godot and keep its
+    // stdout open; the probe must still report, well inside the unit's 120 s, and leave nothing behind.
+    const pidFile = join(T, "helper.pid");
+    const t0 = Date.now();
+    const r = run(`#!/bin/bash\nsleep 300 &\necho $! >${pidFile}\necho "Error: Can't run project: no main scene defined in the project."\nexit 1\n`);
+    expect(Date.now() - t0).toBeLessThan(30_000);
+    expect(r.stdout).toContain("TOOL godot exited with 1");
+    expect(r.stdout).toContain("LOG godot: Error: Can't run project: no main scene defined in the project.");
+    expect(r.stdout.trim().split("\n").at(-1)).toBe("probe-done");
+    const pid = Number(readFileSync(pidFile, "utf8"));
+    // Killed with the probe's process group: gone, or a zombie where nothing reaps orphans.
+    const state = existsSync(`/proc/${pid}/stat`) ? readFileSync(`/proc/${pid}/stat`, "utf8").replace(/^.*\) /, "")[0] : "gone";
+    expect(["gone", "Z"]).toContain(state);
+  });
+
+  it("finds the device line and the frame marker anywhere in Godot's output, not only in its tail", () => {
+    const r = run('#!/bin/bash\necho "Vulkan 1.4 - Forward+ - Using Device #0: AMD - AMD Radeon 8060S Graphics (RADV GFX1151)"\necho "PROBE-FRAME-OK 1152x648"\n' +
+      'for i in $(seq 1 3000); do echo "WARNING: shutdown noise $i ................................"; done\n');
+    expect(r.stdout).toContain("GPU Vulkan 1.4 - Forward+ - Using Device #0: AMD - AMD Radeon 8060S Graphics (RADV GFX1151)");
+    expect(r.stdout).not.toMatch(/^(TOOL|LOG) /m);
+  });
+
   it("prints the end of Godot's and Xvfb's output, as printable text, when Godot fails", () => {
     const r = run('#!/bin/bash\nfor i in $(seq 1 40); do echo "line $i"; done\nprintf "bad\\033[31mcolour\\n"\nexit 3\n');
     expect(r.status).toBe(0);

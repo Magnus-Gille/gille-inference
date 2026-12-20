@@ -122,21 +122,28 @@ gpuprobe)
     '\tif c.r > 0.9 and c.g < 0.1 and c.b > 0.9:' '\t\tprint("PROBE-FRAME-OK %dx%d" % [img.get_width(), img.get_height()])' \
     '\telse:' '\t\tprint("PROBE-FRAME-BAD ", c)' '\tget_tree().quit()' | sed 's/\\t/\t/g' >"$p/main.gd"
   rc=0
-  # Output is bounded while it runs: Godot's last 64 KiB in memory, Xvfb's last 4 KiB on disk.
-  out=$({ r=0; timeout -k 5 90 xvfb-run -a -e >(tail -c 4096 >"$p/xvfb.log") "$bin/godot" --path "$p" \
-    --rendering-driver vulkan --audio-driver Dummy --quit-after 600 || r=$?; wait "$!" 2>/dev/null || true; exit "$r"; } 2>&1 \
-    | tail -c 65536; exit "${PIPESTATUS[0]}") || rc=$?
+  # Output goes to files, not pipes, so a helper that outlives Godot (an alert dialog, Xvfb) cannot
+  # hold a reader open; ulimit -f caps each file at 64 MiB. Everything runs in its own session and
+  # process group, which is killed afterwards. The evidence is read from the whole log; only the
+  # diagnostic LOG lines are a tail.
+  setsid bash -c 'ulimit -f 65536; exec timeout -k 5 90 xvfb-run -a -e "$1/xvfb.log" "$2/godot" --path "$1" \
+    --rendering-driver vulkan --audio-driver Dummy --quit-after 600 >"$1/godot.log" 2>&1' gpuprobe "$p" "$bin" </dev/null &
+  sid=$!
+  wait "$sid" || rc=$?
+  kill -KILL -- "-$sid" 2>/dev/null || true
   clean() { tr -cd '[:print:]\n' | cut -c1-200; }
-  dev=$(grep -m1 'Using Device' <<<"$out" | clean || true)
+  dev=$(grep -a -m1 'Using Device' "$p/godot.log" 2>/dev/null | clean || true)
+  frame=0
+  grep -a -q '^PROBE-FRAME-OK [0-9]*x[0-9]*$' "$p/godot.log" 2>/dev/null && frame=1
   # Rendering must also finish: a crash or timeout after the device line fails the probe, and so
   # does a run without a read-back frame.
   if [ "$rc" != 0 ]; then echo "TOOL godot exited with $rc"
   elif [[ $dev != *RADV* ]]; then echo "TOOL godot did not render through RADV: ${dev:-no Vulkan device line}"
-  elif ! grep -q '^PROBE-FRAME-OK [0-9]*x[0-9]*$' <<<"$out"; then echo "TOOL godot rendered no frame that read back"
+  elif [ "$frame" != 1 ]; then echo "TOOL godot rendered no frame that read back"
   else echo "GPU $dev"; fi
   # On failure the end of Godot's and Xvfb's output, as printable text, so a failed window says why.
-  if [ "$rc" != 0 ] || [[ $dev != *RADV* ]] || ! grep -q '^PROBE-FRAME-OK [0-9]*x[0-9]*$' <<<"$out"; then
-    tail -n 30 <<<"$out" | clean | sed 's/^/LOG godot: /' || true
+  if [ "$rc" != 0 ] || [[ $dev != *RADV* ]] || [ "$frame" != 1 ]; then
+    tail -n 30 "$p/godot.log" 2>/dev/null | clean | sed 's/^/LOG godot: /' || true
     tail -n 10 "$p/xvfb.log" 2>/dev/null | clean | sed 's/^/LOG xvfb: /' || true
   fi
   rm -rf "${root:?}/work/gpuprobe"
