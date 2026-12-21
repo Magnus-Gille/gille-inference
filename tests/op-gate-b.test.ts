@@ -407,7 +407,7 @@ describe("op building blocks", () => {
     drifted.run = async (cmd, args, opts) => {
       if (cmd === "sha256sum") {
         sums += 1;
-        if (sums >= 3) return { code: 0, stdout: `${"f".repeat(64)}  /etc/gille-inference/llama-swap/config.yaml\n`, stderr: "" };
+        if (sums >= 1) return { code: 0, stdout: `${"f".repeat(64)}  /etc/gille-inference/llama-swap/config.yaml\n`, stderr: "" };
       }
       return origRun(cmd, args, opts);
     };
@@ -415,20 +415,18 @@ describe("op building blocks", () => {
     expect(errorCode(drifted)).toBe("APPROVAL_MISMATCH");
     expect(drifted.activeUnits()).toEqual([]);
 
-    // Live llama-swap config changing mid-prepare() fails with SNAPSHOT_FAILED.
-    const midRead = new FakeM5();
-    midRead.answer = null;
-    const origMidRun = midRead.run.bind(midRead);
-    let midSums = 0;
-    midRead.run = async (cmd, args, opts) => {
-      if (cmd === "sha256sum") {
-        midSums += 1;
-        if (midSums === 2) return { code: 0, stdout: `${"f".repeat(64)}  /etc/gille-inference/llama-swap/config.yaml\n`, stderr: "" };
+    // Failed single-read snapshot-config in prepare() fails closed with SNAPSHOT_FAILED.
+    const snapFail = new FakeM5();
+    snapFail.answer = null;
+    const origSnapRun = snapFail.run.bind(snapFail);
+    snapFail.run = async (cmd, args, opts) => {
+      if (cmd === "/bin/sh" && args[2] === "snapshot-config") {
+        return { code: 0, stdout: "OP_RESULT=SNAPSHOT_FAILED\n", stderr: "" };
       }
-      return origMidRun(cmd, args, opts);
+      return origSnapRun(cmd, args, opts);
     };
-    expect(await engine(midRead, { agentApproval: { ref: "cmsg_mid", expect: approved, notAfter: NOT_AFTER, residents: "qwen3-30b-instruct" } }).dispatch("run")).toBe(1);
-    expect(errorCode(midRead)).toBe("SNAPSHOT_FAILED");
-    expect(midRead.activeUnits()).toEqual([]);
+    expect(await engine(snapFail, { agentApproval: { ref: "cmsg_snap_fail", expect: approved, notAfter: NOT_AFTER, residents: "qwen3-30b-instruct" } }).dispatch("run")).toBe(1);
+    expect(errorCode(snapFail)).toBe("SNAPSHOT_FAILED");
+    expect(snapFail.activeUnits()).toEqual([]);
   });
 });

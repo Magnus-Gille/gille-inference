@@ -29,6 +29,7 @@ import { OpError } from "../errors.js";
 import type { CommandResult } from "../host.js";
 import { swedishTime, v } from "../journal.js";
 import type { DryRunReport, FinishReport, PlanStep, Procedure, ProcedureContext } from "../procedure.js";
+import { GATE_B_ROSTER_PATTERN, rootResult, rootScript } from "../root-script.js";
 import { showUnit, type UnitSpec } from "../systemd.js";
 
 export interface GateBPaths {
@@ -48,7 +49,7 @@ export const DEFAULT_GATE_B_PATHS: GateBPaths = {
 };
 
 export const PROTECTED_UNITS = ["home-gateway.service", "llama-swap.service", "cloudflared.service"] as const;
-export const ROSTER_PATTERN = '^  "[^"]+":[[:space:]]*$';
+export const ROSTER_PATTERN = GATE_B_ROSTER_PATTERN;
 export const GATEWAY_INPUTS_PATTERN = "^(HOMESERVER_HOST_MEMORY_MODEL_BUDGETS_GIB|HOMESERVER_GPU_SERVING_PCI_ADDRESS|HOMESERVER_HOST|HOMESERVER_PORT)=";
 
 export const KEY_TTL_SECONDS = 4 * 3600;
@@ -181,9 +182,8 @@ export function createGateBProcedure(paths: GateBPaths = DEFAULT_GATE_B_PATHS): 
         title: "Sanerad snapshot till ~/gate-b (0700/0600) och lyssnarkontroll.",
         why: "Runnern får bara roster-id:n och fyra gateway-inställningar, aldrig hemligheter; nyckeln får bara gå till gatewayens egen lyssnare.",
         root: [
-          `grep -E '${ROSTER_PATTERN}' ${paths.liveConfig}`,
+          `/bin/sh -s -- snapshot-config ${paths.liveConfig}   (rotskriptet: engångsläsning → sha256sum + grep -E '${ROSTER_PATTERN}')`,
           `grep -E '${GATEWAY_INPUTS_PATTERN}' ${paths.gatewayEnv}`,
-          `sha256sum ${paths.liveConfig}`,
           "ss -ltnpH",
           "cat /proc/<lyssnar-pid>/cgroup",
         ],
@@ -249,16 +249,15 @@ export function createGateBProcedure(paths: GateBPaths = DEFAULT_GATE_B_PATHS): 
       const out: string[] = [];
       const dir = snapshotDir(ctx);
       ctx.host.ensurePrivateDir(dir);
-      const sumBefore = await ctx.host.run("sha256sum", [paths.liveConfig], { root: true });
-      const roster = await ctx.host.run("grep", ["-E", ROSTER_PATTERN, paths.liveConfig], { root: true });
+      const snap = await ctx.host.run("/bin/sh", ["-s", "--", "snapshot-config", paths.liveConfig], { root: true, input: rootScript() });
       const inputs = await ctx.host.run("grep", ["-E", GATEWAY_INPUTS_PATTERN, paths.gatewayEnv], { root: true });
-      const sumAfter = await ctx.host.run("sha256sum", [paths.liveConfig], { root: true });
-      if (roster.code > 1 || inputs.code > 1 || sumBefore.code !== 0 || sumAfter.code !== 0) throw new OpError("SNAPSHOT_FAILED");
-      const shaBefore = /^([0-9a-f]{64})\s/.exec(sumBefore.stdout)?.[1];
-      const sha256 = /^([0-9a-f]{64})\s/.exec(sumAfter.stdout)?.[1];
-      if (shaBefore === undefined || sha256 === undefined || shaBefore !== sha256) throw new OpError("SNAPSHOT_FAILED");
-      const ids = [...existingKeys(roster.stdout)];
-      // Only lines matching the fixed patterns are kept, whatever grep returned.
+      if (snap.code !== 0 || rootResult(snap.stdout) !== "OK" || inputs.code > 1) throw new OpError("SNAPSHOT_FAILED");
+      const sha256 = /^OP_SHA256=([0-9a-f]{64})$/m.exec(snap.stdout)?.[1];
+      if (sha256 === undefined) throw new OpError("SNAPSHOT_FAILED");
+      // Only lines matching the fixed patterns are kept, whatever the command returned.
+      // POSIX [[:space:]] in ROSTER_PATTERN is for grep -E, so validate with the JS equivalent here.
+      const rosterLines = snap.stdout.split("\n").filter((l) => /^  "[^"]+":[ \t]*$/.test(l)).join("\n");
+      const ids = [...existingKeys(rosterLines)];
       const envLines = lines(inputs.stdout).filter((l) => new RegExp(GATEWAY_INPUTS_PATTERN).test(l));
       if (sha256 === undefined || ids.length === 0 || !envLines.some((l) => l.startsWith("HOMESERVER_HOST_MEMORY_MODEL_BUDGETS_GIB="))) {
         throw new OpError("SNAPSHOT_EMPTY");

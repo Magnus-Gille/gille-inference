@@ -1,5 +1,6 @@
 import { spawnSync } from "node:child_process";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -25,6 +26,8 @@ function setup(): { bin: string; runRoot: string } {
   write("systemctl", 'echo "${FAKE_PID:-4242}"');
   // install -d -m 0700 -o root -g root <dir>
   write("install", 'for last; do :; done; mkdir -p "$last" && chmod 700 "$last"');
+  // macOS puts sha256sum in /sbin (outside /usr/bin:/bin); wrap shasum when needed.
+  write("sha256sum", 'if [ -x /sbin/sha256sum ]; then exec /sbin/sha256sum "$@"; fi; exec /usr/bin/shasum -a 256 "$@"');
   // nsenter -t pid -m -- sh -c <inner> sh <alias> <keys args...>
   // The op inventory form is: nsenter -t pid -m -- sh -c <inner> sh <snippet>.
   write("nsenter", String.raw`shift 4; shift 3
@@ -115,5 +118,32 @@ describe("op root script", () => {
     const env = setup();
     expect(rootResult(runRoot(env, "ok", ["revoke", "op-gate-b-x-k1"]).stdout)).toBe("REVOKED");
     expect(rootResult(runRoot(env, "absent", ["revoke", "op-gate-b-x-k1"]).stdout)).toBe("ABSENT");
+  });
+
+  it("snapshot-config hashes one captured copy, leaks no secrets, cleans up temp files, and rejects bad paths", () => {
+    const env = setup();
+    const cfg = join(env.runRoot, "..", "config.yaml");
+    const content = `env:\n  SECRET=${KEY}\nmodels:\n  "qwen3-30b-instruct":\n    cmd: x\n  "gpt-oss-120b":\n    cmd: y\n`;
+    writeFileSync(cfg, content);
+    const expectedSha = createHash("sha256").update(content).digest("hex");
+
+    const ok = runRoot(env, "ok", ["snapshot-config", cfg]);
+    expect(ok.code).toBe(0);
+    expect(rootResult(ok.stdout)).toBe("OK");
+    expect(ok.stdout).toContain(`OP_SHA256=${expectedSha}`);
+    expect(ok.stdout).toContain('  "qwen3-30b-instruct":');
+    expect(ok.stdout).toContain('  "gpt-oss-120b":');
+    expect(ok.stdout).not.toContain("hs_owner_");
+    expect(ok.stdout).not.toContain("SECRET");
+    if (existsSync(env.runRoot)) {
+      expect(readdirSync(env.runRoot).filter((f) => f.startsWith(".snapshot-"))).toEqual([]);
+    }
+
+    expect(rootResult(runRoot(env, "ok", ["snapshot-config"]).stdout)).toBe("BAD_ARGS");
+    expect(rootResult(runRoot(env, "ok", ["snapshot-config", cfg, "extra"]).stdout)).toBe("BAD_ARGS");
+    expect(rootResult(runRoot(env, "ok", ["snapshot-config", "relative/config.yaml"]).stdout)).toBe("BAD_ARGS");
+    expect(rootResult(runRoot(env, "ok", ["snapshot-config", "/etc/../etc/config.yaml"]).stdout)).toBe("BAD_ARGS");
+    expect(rootResult(runRoot(env, "ok", ["snapshot-config", "/etc/config.yaml;id"]).stdout)).toBe("BAD_ARGS");
+    expect(rootResult(runRoot(env, "ok", ["snapshot-config", join(env.runRoot, "..", "missing.yaml")]).stdout)).toBe("SNAPSHOT_FAILED");
   });
 });

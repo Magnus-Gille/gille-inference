@@ -385,6 +385,7 @@ export class FakeM5 implements OpHost {
       return ok("OP_RESULT=OK");
     }
     if (op === "list-runs") return ok([...this.runDirs, "OP_RESULT=OK"].join("\n"));
+    if (op === "snapshot-config") return ok(`OP_SHA256=${CONFIG_SHA}\n  "qwen3-30b-instruct":\n  "gpt-oss-120b":\nOP_RESULT=OK`);
     return ok("OP_RESULT=BAD_ARGS");
   }
 
