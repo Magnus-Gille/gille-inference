@@ -1,14 +1,15 @@
 {
-  "ticket": "INFER-642",
-  "action": "replace",
-  "spec": "deploy/specs/muse-glimmer-1.5-30b.yaml",
+  "ticket": "INFER-637",
+  "action": "add",
+  "spec": "deploy/specs/nemochonk-nano-95b-a7b.yaml",
   "resolve": {
     "/operator-resolve/models/": "/home/magnus/models/",
     "/operator-resolve/llama-runtime/": "/home/magnus/llama.cpp/"
   },
-  "ggufSha256": "96a42f913739867535d7d8ee2037ac74f7d2d8d858f08da9afb511af79459af5",
-  "runtimeCommit": "055a5ff6dc75d2d1bd8b98ea808ee3dac367a904",
+  "ggufSha256": "53b0abb97ec5ca6525bcfe12ff88abf8aa6dee3ea8633bfe5a3e615c3260a514",
+  "runtimeCommit": "87a9305f08205364d0b1c3fcee77ef72f6477501",
   "windowSeconds": 1800,
-  "maxServed": 20,
-  "grantOnly": false
+  "maxServed": 21,
+  "grantOnly": false,
+  "requireToolChoiceNoneStrip": true
 }

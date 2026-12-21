@@ -37,6 +37,11 @@ export interface RosterConfig {
    * HOMESERVER_GRANT_ONLY_MODELS already lists the key, so it is never offered to every key.
    */
   grantOnly: boolean;
+  /**
+   * The entry's tool-call qualification requires the gateway's INFER-608 tool_choice="none"
+   * stripping mode (`strip-tools-v1`); refuse promotion if the running gateway does not advertise it.
+   */
+  requireToolChoiceNoneStrip?: boolean;
 }
 
 /**
@@ -71,6 +76,27 @@ export function lastEnvValue(text: string, key: string): string | undefined {
 export function grantOnlyPolicyLists(body: unknown, key: string): boolean {
   const list = (body as { grantOnlyModels?: unknown } | null)?.grantOnlyModels;
   return Array.isArray(list) && list.every((m) => typeof m === "string") && list.includes(key);
+}
+
+/** True only when the running gateway advertises INFER-608 tool_choice="none" stripping. */
+export function gatewayToolChoiceNoneStripped(toolChoiceNone: unknown): boolean {
+  return toolChoiceNone === "strip-tools-v1";
+}
+
+/** True only when a GET /admin/maintenance/window body still confirms the exact opened exclusive window. */
+export function sameActiveExclusiveWindow(
+  body: unknown,
+  opened: { startedAt?: unknown; expiresAt?: unknown; holdModel?: unknown },
+): boolean {
+  if (typeof body !== "object" || body === null) return false;
+  const r = body as { active?: unknown; evidence?: unknown };
+  if (r.active !== true || typeof r.evidence !== "object" || r.evidence === null) return false;
+  const ev = r.evidence as { mode?: unknown; startedAt?: unknown; expiresAt?: unknown; holdModel?: unknown };
+  return ev.mode === "exclusive"
+    && ev.holdModel === "single"
+    && typeof opened.startedAt === "string" && ev.startedAt === opened.startedAt
+    && typeof opened.expiresAt === "string" && ev.expiresAt === opened.expiresAt
+    && ev.holdModel === opened.holdModel;
 }
 
 /**
@@ -130,9 +156,9 @@ export function parseRosterConfig(text: string): RosterConfig {
     fail("not valid JSON");
   }
   if (typeof raw !== "object" || raw === null || Array.isArray(raw)) fail("must be an object");
-  const known = new Set(["ticket", "action", "spec", "resolve", "ggufSha256", "runtimeCommit", "windowSeconds", "maxServed", "grantOnly"]);
+  const known = new Set(["ticket", "action", "spec", "resolve", "ggufSha256", "runtimeCommit", "windowSeconds", "maxServed", "grantOnly", "requireToolChoiceNoneStrip"]);
   for (const key of Object.keys(raw)) if (!known.has(key)) fail(`unknown field ${key}`);
-  const { ticket, action, spec, resolve, ggufSha256, runtimeCommit, windowSeconds, maxServed, grantOnly } = raw;
+  const { ticket, action, spec, resolve, ggufSha256, runtimeCommit, windowSeconds, maxServed, grantOnly, requireToolChoiceNoneStrip } = raw;
   if (typeof ticket !== "string" || !/^INFER-\d{1,5}$/.test(ticket)) fail("ticket must be INFER-<n>");
   if (action !== "add" && action !== "replace") fail("action must be add or replace");
   if (typeof spec !== "string" || !SPEC_PATH.test(spec)) fail("spec must be deploy/specs/<name>.yaml");
@@ -156,7 +182,21 @@ export function parseRosterConfig(text: string): RosterConfig {
     fail(`maxServed must be 1–${ROSTER_LIMITS.maxServedCeiling}`);
   }
   if (typeof grantOnly !== "boolean") fail("grantOnly must be true or false");
-  return { ticket, action, spec, resolve: map, ggufSha256, runtimeCommit, windowSeconds, maxServed, grantOnly };
+  if (requireToolChoiceNoneStrip !== undefined && typeof requireToolChoiceNoneStrip !== "boolean") {
+    fail("requireToolChoiceNoneStrip must be true or false");
+  }
+  return {
+    ticket,
+    action,
+    spec,
+    resolve: map,
+    ggufSha256,
+    runtimeCommit,
+    windowSeconds,
+    maxServed,
+    grantOnly,
+    ...(requireToolChoiceNoneStrip === undefined ? {} : { requireToolChoiceNoneStrip }),
+  };
 }
 
 /**

@@ -815,6 +815,7 @@ describe("portal page content", () => {
     expect(body).toContain("muse-glimmer-1.5-30b");
     expect(body).toContain("nemotron-3.5-lightning-30b-a3b");
     expect(body).toContain("qwen38-27b");
+    expect(body).toContain("nemochonk-nano-95b-a7b");
     expect(body).toContain("ornith-1.5-35b");
     // Quant and context facts
     expect(body).toContain("Q4_K_M");

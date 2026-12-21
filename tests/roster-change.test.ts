@@ -6,7 +6,9 @@ import { describe, expect, it } from "vitest";
 
 import {
   attestationFor,
+  gatewayToolChoiceNoneStripped,
   grantOnlyPolicyLists,
+  sameActiveExclusiveWindow,
   grantOnlyListed,
   lastEnvValue,
   parseRosterConfig,
@@ -36,9 +38,13 @@ describe("roster config", () => {
     const spec = readFileSync(new URL(`../${current.spec}`, import.meta.url), "utf8");
     const resolved = resolvedLlamaSpec(spec, current);
     expect(resolved.gguf.startsWith("/home/magnus/models/")).toBe(true);
-    // INFER-642: the live config replaces muse-glimmer-1.5-30b onto 055a5ff6 with mmproj vision enabled.
-    expect(current).toMatchObject({ ticket: "INFER-642", action: "replace", grantOnly: false, runtimeCommit: "055a5ff6dc75d2d1bd8b98ea808ee3dac367a904" });
-    expect(resolved).toMatchObject({ key: "muse-glimmer-1.5-30b", mmproj: "/home/magnus/models/muse-glimmer-1.5-30b/mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf" });
+    // INFER-637: the live config adds nemochonk-nano-95b-a7b on 87a9305f (text-only, no MTP).
+    expect(current).toMatchObject({ ticket: "INFER-637", action: "add", grantOnly: false, requireToolChoiceNoneStrip: true, maxServed: 21, runtimeCommit: "87a9305f08205364d0b1c3fcee77ef72f6477501" });
+    expect(resolved).toMatchObject({
+      key: "nemochonk-nano-95b-a7b",
+      gguf: "/home/magnus/models/nemochonk-nano-95b-a7b/nemochonk-nano-95b-a7b-mxfp4-mtp.gguf",
+      mmproj: null,
+    });
   });
 
   it("parses the INFER-574 fixture config", () => {
@@ -61,6 +67,29 @@ describe("roster config", () => {
     expect(() => parseRosterConfig(bad({ maxServed: undefined }))).toThrow(/maxServed/);
     expect(() => parseRosterConfig(bad({ grantOnly: undefined }))).toThrow(/grantOnly/);
     expect(() => parseRosterConfig(bad({ grantOnly: "yes" }))).toThrow(/grantOnly/);
+    expect(() => parseRosterConfig(bad({ requireToolChoiceNoneStrip: "yes" }))).toThrow(/requireToolChoiceNoneStrip/);
+    expect(parseRosterConfig(bad({ requireToolChoiceNoneStrip: true })).requireToolChoiceNoneStrip).toBe(true);
+    expect(parseRosterConfig(bad({ requireToolChoiceNoneStrip: false })).requireToolChoiceNoneStrip).toBe(false);
+    expect(parseRosterConfig(bad({ requireToolChoiceNoneStrip: undefined })).requireToolChoiceNoneStrip).toBeUndefined();
+  });
+
+  it("requires the exact strip-tools-v1 gateway capability when gated", () => {
+    expect(gatewayToolChoiceNoneStripped("strip-tools-v1")).toBe(true);
+    expect(gatewayToolChoiceNoneStripped("raw")).toBe(false);
+    expect(gatewayToolChoiceNoneStripped(null)).toBe(false);
+    expect(gatewayToolChoiceNoneStripped(undefined)).toBe(false);
+  });
+
+  it("confirms the exact opened exclusive maintenance window before mutation", () => {
+    const opened = { startedAt: "2026-12-21T18:00:00.000Z", expiresAt: "2026-12-21T18:27:00.000Z", holdModel: "single" };
+    const good = { active: true, evidence: { mode: "exclusive", ...opened }, toolChoiceNone: "strip-tools-v1" };
+    expect(sameActiveExclusiveWindow(good, opened)).toBe(true);
+    expect(sameActiveExclusiveWindow({ ...good, active: false }, opened)).toBe(false);
+    expect(sameActiveExclusiveWindow({ ...good, evidence: { ...good.evidence, startedAt: "2026-12-21T18:01:00.000Z" } }, opened)).toBe(false);
+    expect(sameActiveExclusiveWindow({ ...good, evidence: { ...good.evidence, expiresAt: "2026-12-21T18:28:00.000Z" } }, opened)).toBe(false);
+    expect(sameActiveExclusiveWindow({ ...good, evidence: { ...good.evidence, holdModel: "renew" } }, opened)).toBe(false);
+    expect(sameActiveExclusiveWindow({ ...good, evidence: null }, opened)).toBe(false);
+    expect(sameActiveExclusiveWindow(null, opened)).toBe(false);
   });
 
   it("checks the gateway's grant-only list exactly, as config.ts splits it", () => {

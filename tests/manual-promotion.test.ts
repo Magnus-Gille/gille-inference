@@ -284,6 +284,33 @@ describe("manual-promotion spec contract (#217)", () => {
     expect(entry).not.toMatch(/--spec-|-md |--draft/);
   });
 
+  it("serves NemoChonk Nano 95B-A7B MXFP4 on 87a9305f: 128K, F16 KV, text-only, no MTP (INFER-637)", () => {
+    const fixture = readFileSync(new URL("../deploy/specs/nemochonk-nano-95b-a7b.yaml", import.meta.url), "utf8");
+    const spec = parseManualSpec(fixture);
+    expect(spec).toMatchObject({
+      key: "nemochonk-nano-95b-a7b",
+      api: "chat",
+      gguf: "/operator-resolve/models/nemochonk-nano-95b-a7b/nemochonk-nano-95b-a7b-mxfp4-mtp.gguf",
+      mmproj: null,
+      runtimeBin: "/operator-resolve/llama-runtime/releases/87a9305f08205364d0b1c3fcee77ef72f6477501/bin/llama-server",
+      ctx: 131072,
+      np: 1,
+      ctk: "f16",
+      ctv: "f16",
+      cacheRamMib: 2048,
+      specType: null,
+      specDraftNMax: null,
+    });
+    const entry = renderManualEntry(spec);
+    expect(entry).toContain("      --alias nemochonk-nano-95b-a7b\n");
+    expect(entry).toContain(" -c 131072 -np 1 ");
+    expect(entry).toContain("-ctk f16 -ctv f16");
+    expect(entry).toContain("--cache-ram 2048");
+    expect(entry).not.toContain(" -mm ");
+    expect(entry).not.toMatch(/--spec-|-md |--draft/);
+    expect(manualWarmupRequest(spec, spec.key).path).toBe("/v1/chat/completions");
+  });
+
   it("keeps the Inkling 2 Mini llama.cpp contract as the INFER-545 rollback spec", () => {
     const fixture = readFileSync(new URL("../deploy/specs/inkling-2-mini-llama.yaml", import.meta.url), "utf8");
     const spec = parseManualSpec(fixture);

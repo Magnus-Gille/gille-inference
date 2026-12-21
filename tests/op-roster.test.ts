@@ -275,4 +275,23 @@ describe("op roster", () => {
     expect(errorCode(host)).toBe("CONFIG_INVALID");
     expect(host.sudoValidations).toBe(0);
   });
+
+  it("refuses dry run when requireToolChoiceNoneStrip is set and gateway lacks strip-tools-v1", async () => {
+    const gated = JSON.stringify({ ...JSON.parse(CONFIG), requireToolChoiceNoneStrip: true });
+    const host = new RosterM5();
+    host.files.set(`${REPO}/deploy/roster/current.json`, { text: gated, mode: 0o644 });
+    host.dryRun = { gatewayToolChoiceNone: false };
+    expect(await act(host, "run")).toBe(1);
+    expect(host.out.join("\n")).toContain("strip-tools-v1");
+  });
+
+  it("allows dry run when requireToolChoiceNoneStrip is set and gateway advertises strip-tools-v1", async () => {
+    const gated = JSON.stringify({ ...JSON.parse(CONFIG), requireToolChoiceNoneStrip: true });
+    const host = new RosterM5();
+    host.files.set(`${REPO}/deploy/roster/current.json`, { text: gated, mode: 0o644 });
+    host.dryRun = { gatewayToolChoiceNone: true };
+    finishOnWait(host);
+    expect(await act(host, "run")).toBe(0);
+    expect(host.out.join("\n")).toContain("Resultat: GO");
+  });
 });

@@ -1258,12 +1258,12 @@ profile configuration, diagnostics, and transport behavior.
 
 ### Production text roster
 
-llama-swap serves one model at a time. The production roster, including `qwen4-35b-a3b` once its authenticated `GET /v1/models`
-readback confirms it (approved for serving 2026-12-04), has
-17 entries: the fourteen chat models below plus three separately gated System One entries. The chat roster IDs are `mellum`,
+llama-swap serves one model at a time. The production roster, including `qwen4-35b-a3b` and `nemochonk-nano-95b-a7b` once authenticated `GET /v1/models`
+readback confirms each entry (`qwen4-35b-a3b` approved 2026-12-04; `nemochonk-nano-95b-a7b` rollout pending `op roster`), has
+18 entries: the fifteen chat models below plus three separately gated System One entries. The chat roster IDs are `mellum`,
 `qwen3-30b-instruct`, `gemma4`, `qwen36-a3b`, `vibethinker-3b`,
 `qwen3-coder-next-80b`, `gpt-oss-120b`, `qwen35-122b-a10b`, `muse-glimmer-30b`, `muse-glimmer-1.5-30b`,
-`nemotron-3.5-lightning-30b-a3b`, `qwen38-27b`, `qwen4-35b-a3b`, and `ornith-1.5-35b`.
+`nemotron-3.5-lightning-30b-a3b`, `qwen38-27b`, `qwen4-35b-a3b`, `nemochonk-nano-95b-a7b`, and `ornith-1.5-35b`.
 The additional ordinary chat entry `flint` uses the official
 Recursive Flint 40B-A2.5B INT4/Q4_1 model at revision
 `9c47151036bc2c34331142dda04488bceab2bc9f` with GGUF SHA-256
@@ -1363,7 +1363,26 @@ on llama.cpp `055a5ff6` at 131,072 context, one slot, with the Q8_0 `mmproj` pro
 test (2026-12-21, 32×32 solid red PNG with `reasoning_effort: "low"`): HTTP 200, `"red"` in 8.3 s,
 `finish_reason: "stop"`, `oomKillCount` unchanged. Earlier text-only smoke test (2026-12-19,
 `87a9305f`, one short prompt): ~7.6 tok/s decode, ~120 tok/s prefill, ~30 GiB additional host memory
-once resident. These are single observations, not a benchmark. A model being present in this roster
+once resident. These are single observations, not a benchmark.
+`nemochonk-nano-95b-a7b` (Mistral x NVIDIA NemoChonk Nano 95B-A7B MXFP4, released 2026-12-17 under
+the Mistral 5 Ecosystem Open-Weight License / MEOW — free for personal and general commercial use;
+excludes commercial MaaS API resale and >$1B annual enterprise revenue without a separate agreement;
+official torrent infohash `2300356313d680587c85537f8f58f04e8ef73f67` per `INFER-625`, converted to
+`nemochonk-nano-95b-a7b-mxfp4-mtp.gguf` SHA-256
+`53b0abb97ec5ca6525bcfe12ff88abf8aa6dee3ea8633bfe5a3e615c3260a514`, 55.8 GiB; spec
+[`deploy/specs/nemochonk-nano-95b-a7b.yaml`](../../deploy/specs/nemochonk-nano-95b-a7b.yaml)) targets
+llama.cpp `87a9305f` at 131,072 context, one slot, F16 KV, Flash Attention, 2 GiB prompt cache,
+text-only (vision `mmproj` out of scope for `INFER-637`), and no MTP (`mtp2` A/B at 32K showed
+17.59/17.49 vs `nomtp` 16.17/18.04 tok/s — no clear gain). Release Canary 2
+(`canary-20261221t170211z`, **GO**): `bf16-mxfp4` passed 10/10 suite checks (text, Swedish, JSON,
+32K/64K/120K needle retrieval at 379/355/321 tok/s prefill, `speed-100/4000/16000` at
+20.31/20.04/19.76 tok/s decode and 0.71/10.60/42.40 s TTFT, `model-identity` 20/20), peak GTT
+58.6 GiB, min usable 49.7 GiB, `oomKill` unchanged. The tool-call gate is **QUALIFIED**
+(`blockingCasePassRate` 1.0, `informationalCasePassRate` 0.667, `agenticSuccessRate` 1.0 across 9
+trials, median 5.0 steps, `parallel_calls` 3/3) behind the gateway's `strip-tools-v1` mode
+(`INFER-608`; not valid for `tool_reference` histories). It is an explicit authenticated choice, not a
+default or enforced route; availability is conditional on live `GET /v1/models` readback after
+`npm run op -- roster run`. A model being present in this roster
 does not make it a default or an enforced route.
 `inkling-2-mini` (Thinking Machines Inkling 2 Mini, 26B-A3.4B looped MoE, Unsloth UD-Q4_K_XL plus
 BF16 projector; spec [`deploy/specs/inkling-2-mini.yaml`](../../deploy/specs/inkling-2-mini.yaml)) runs on the

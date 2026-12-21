@@ -71,7 +71,9 @@ import { hostAnomaly, type GuardBaseline } from "../src/homeserver/release-canar
 import {
   artifactPaths,
   attestationFor,
+  gatewayToolChoiceNoneStripped,
   grantOnlyPolicyLists,
+  sameActiveExclusiveWindow,
   windowHoldCovers,
   grantOnlyListed,
   lastEnvValue,
@@ -433,17 +435,22 @@ async function main(): Promise<void> {
     const { problems, facts } = await staticProblems(inputs);
     let keyCheck: KeyCheck | null = null;
     let grantOnlyLive: boolean | null = null;
+    let gatewayToolChoiceNone: boolean | null = null;
     if (args.includes("--check-key")) {
       const key = readMaintenanceKey(process.env);
       keyCheck = await checkKey(inputs.gatewayOrigin, key, boundFetch([inputs.gatewayOrigin]));
       problems.push(...keyCheckProblems(keyCheck));
+      gatewayToolChoiceNone = gatewayToolChoiceNoneStripped(keyCheck.toolChoiceNone);
+      if (config.requireToolChoiceNoneStrip === true && !gatewayToolChoiceNone) {
+        problems.push(`the running gateway does not advertise toolChoiceNone="strip-tools-v1" required by ${spec.key} (deploy the INFER-608 gateway first)`);
+      }
       if (config.grantOnly) {
         grantOnlyLive = await probeGrantOnly(inputs.gatewayOrigin, key, spec.key, boundFetch([inputs.gatewayOrigin]));
         if (!grantOnlyLive) problems.push(`the running gateway does not refuse ${spec.key} to keys that do not name it (deploy and restart the grant-only gateway first)`);
       }
     }
     const gatewayRequests = keyCheck === null ? 0 : config.grantOnly ? 2 : 1;
-    console.log(JSON.stringify({ dryRun: true, backendRequests: 0, gatewayRequests, ready: problems.length === 0, problems, keyCheck, grantOnlyLive, ...facts }, null, 2));
+    console.log(JSON.stringify({ dryRun: true, backendRequests: 0, gatewayRequests, ready: problems.length === 0, problems, keyCheck, grantOnlyLive, gatewayToolChoiceNone, ...facts }, null, 2));
     if (problems.length > 0) process.exitCode = 1;
     return;
   }
@@ -470,6 +477,12 @@ async function main(): Promise<void> {
   }
   if (config.grantOnly && pre.problems.length === 0 && !(await probeGrantOnly(inputs.gatewayOrigin, apiKey, spec.key, fetchImpl))) {
     pre.problems.push(`the running gateway does not refuse ${spec.key} to keys that do not name it`);
+  }
+  if (config.requireToolChoiceNoneStrip === true && pre.problems.length === 0) {
+    const stripCheck = await checkKey(inputs.gatewayOrigin, apiKey, fetchImpl);
+    if (stripCheck.httpStatus !== 200 || !gatewayToolChoiceNoneStripped(stripCheck.toolChoiceNone)) {
+      pre.problems.push(`the running gateway does not advertise toolChoiceNone="strip-tools-v1" required by ${spec.key}`);
+    }
   }
   if (pre.problems.length > 0) {
     const inactive = await windowInactive(inputs.gatewayOrigin, apiKey, fetchImpl);
@@ -532,6 +545,22 @@ async function main(): Promise<void> {
     residencyRead = true;
     residency = residencyMatches(before, target);
     if (residency.length > 0) throw new Error(`residency differs from the window's evidence: ${residency.join("; ")}`);
+    if (config.requireToolChoiceNoneStrip === true) {
+      const res = await fetchImpl(`${inputs.gatewayOrigin}/admin/maintenance/window`, {
+        headers: { authorization: `Bearer ${apiKey}` },
+        signal: AbortSignal.any([AbortSignal.timeout(5_000), termination.signal]),
+      });
+      if (res.status !== 200) {
+        throw new Error(`the running gateway window/capability re-check returned HTTP ${res.status}`);
+      }
+      const liveBody = await res.json().catch(() => null) as { toolChoiceNone?: unknown } | null;
+      if (!sameActiveExclusiveWindow(liveBody, opened)) {
+        throw new Error("the original exclusive maintenance window is no longer active on the gateway; aborting before mutation");
+      }
+      if (!gatewayToolChoiceNoneStripped(liveBody?.toolChoiceNone)) {
+        throw new Error(`the running gateway no longer advertises toolChoiceNone="strip-tools-v1" required by ${spec.key}`);
+      }
+    }
     termination.signal.throwIfAborted();
     // Every step after this point is bounded; together they fit the mutation budget.
     const leftSeconds = Math.floor((deadlineAt - Date.now()) / 1000);

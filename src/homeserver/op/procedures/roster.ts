@@ -251,6 +251,9 @@ export function createRosterProcedure(paths: RosterPaths = DEFAULT_ROSTER_PATHS)
       const wantRequests = config?.grantOnly === true ? 2 : 1;
       if (r["gatewayRequests"] !== wantRequests) problems.push("fel antal gateway-anrop i torrkörningen");
       if (config?.grantOnly === true && r["grantOnlyLive"] !== true) problems.push("gatewayen döljer inte modellen för nycklar som inte nämner den");
+      if (config?.requireToolChoiceNoneStrip === true && r["gatewayToolChoiceNone"] !== true) {
+        problems.push("gatewayen annonserar inte toolChoiceNone=strip-tools-v1 (INFER-608)");
+      }
       if (r["ready"] !== true) problems.push("runnern säger inte ready");
       for (const p of Array.isArray(r["problems"]) ? r["problems"] : []) problems.push(`runnern: ${v(p)}`);
       if (config === null || spec === null || r["model"] !== spec.key || r["action"] !== config.action) problems.push("modell eller åtgärd skiljer sig från configen");
