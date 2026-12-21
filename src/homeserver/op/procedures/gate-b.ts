@@ -128,6 +128,17 @@ export function createGateBProcedure(paths: GateBPaths = DEFAULT_GATE_B_PATHS): 
       GATE_B_LIVE_TREE: paths.liveTree,
     };
     if (ctx.state.keyAlias !== null) environment["GATE_B_KEY_ALIAS"] = ctx.state.keyAlias;
+    // INFER-655: the unit must run exactly the commit and config the dry run (and an approval) saw.
+    const configSha12 = ctx.state.data["configSha12"];
+    if (typeof configSha12 === "string" && /^[0-9a-f]{12}$/.test(configSha12)) environment["GATE_B_APPROVED_CONFIG_SHA12"] = configSha12;
+    environment["GATE_B_APPROVED_RUNNER"] = ctx.state.sha;
+    // An agent start fixes the resident set and live gateway commit the owner approved.
+    const residents = ctx.state.data["approvedResidents"];
+    if (typeof residents === "string" && mode === "start") {
+      environment["GATE_B_APPROVED_RESIDENTS"] = residents;
+      const gatewayCommit = ctx.state.data["approvedGateway"];
+      if (typeof gatewayCommit === "string" && /^[0-9a-f]{40}$/.test(gatewayCommit)) environment["GATE_B_APPROVED_GATEWAY"] = gatewayCommit;
+    }
     const base = [ctx.node, "--import", "tsx", "scripts/gate-b-calibration.ts"];
     const windowEnd = typeof ctx.state.data["windowEnd"] === "string" ? ctx.state.data["windowEnd"] : "";
     return {
@@ -283,6 +294,22 @@ export function createGateBProcedure(paths: GateBPaths = DEFAULT_GATE_B_PATHS): 
 
     unit: unitFor,
 
+    // INFER-655: the owner's chat yes covers this live config, load count, runner and gateway commit.
+    approvalFacts(ctx) {
+      const s = (k: string): string => (typeof ctx.state.data[k] === "string" ? ctx.state.data[k] as string : "");
+      const deployed = (ctx.host.readText(join(paths.liveTree, ".deployed-commit")) ?? "").trim();
+      const gateway = /^[0-9a-f]{40}$/.test(deployed) ? deployed.slice(0, 12) : "";
+      if (gateway !== "") ctx.state.data["approvedGateway"] = deployed;
+      else delete ctx.state.data["approvedGateway"];
+      return { config: s("configSha12"), loads: s("loads"), gateway };
+    },
+
+    // Before beforeStart this is the earliest possible end if started now.
+    occupiedUntil(ctx, estimate) {
+      if (estimate) return new Date(ctx.host.now() + WINDOW_SECONDS * 1000).toISOString();
+      return typeof ctx.state.data["windowEnd"] === "string" ? ctx.state.data["windowEnd"] : null;
+    },
+
     readDryRun(ctx, result: CommandResult): DryRunReport {
       const problems: string[] = [];
       let r: Record<string, unknown>;
@@ -318,6 +345,10 @@ export function createGateBProcedure(paths: GateBPaths = DEFAULT_GATE_B_PATHS): 
       if (want === null || r["liveConfigSha256"] !== want.sha256) problems.push("config-hashen i snapshoten stämmer inte");
       if (r["uid"] !== ctx.host.uid) problems.push("torrkörningen körde inte som du");
       if (typeof r["oomKill"] !== "number") problems.push("oom_kill oläsbar i enheten");
+      if (want !== null && /^[0-9a-f]{64}$/.test(want.sha256)) ctx.state.data["configSha12"] = want.sha256.slice(0, 12);
+      else delete ctx.state.data["configSha12"];
+      if (Number.isInteger(loads) && loads >= 1) ctx.state.data["loads"] = String(loads);
+      else delete ctx.state.data["loads"];
 
       const startMs = ctx.host.now();
       const out = [

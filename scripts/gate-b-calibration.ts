@@ -65,6 +65,7 @@ import { envFileValue, gatewayOriginFromEnv, parseRunning } from "../src/homeser
 import { parseHostMemoryBudgets, readPciDeviceGttUsed } from "../src/homeserver/host-memory-admission.js";
 import { existingKeys } from "../src/homeserver/manual-promotion.js";
 import { isSystemOneDecisionModel } from "../src/homeserver/systemone-request.js";
+import { gatewayRevisionProblem, pinnedInputsProblems, residentDriftProblem } from "../src/homeserver/release-canary.js";
 import {
   childEnvironmentWithoutMaintenanceKey,
   runMaintenanceWindowCommand,
@@ -547,6 +548,23 @@ async function main(): Promise<void> {
   const windowEnd = windowEndRaw === undefined ? NaN : Date.parse(windowEndRaw);
   if (!windowEndRaw || !/Z$/.test(windowEndRaw) || !Number.isFinite(windowEnd)) throw new Error("--window-end <ISO-8601 UTC, ending in Z> is required");
   windowTtlSeconds(Date.now(), windowEnd); // fail early when too little of the window is left
+  // INFER-655: when the operator tool pins the approved commit/config/residents/gateway, fail closed before opening the window.
+  const pinProblems: string[] = [];
+  if (process.env["GATE_B_APPROVED_RUNNER"] !== undefined || process.env["GATE_B_APPROVED_CONFIG_SHA12"] !== undefined) {
+    let worktreeClean = false;
+    try {
+      worktreeClean = (await run("git", ["status", "--porcelain", "--untracked-files=normal"], { env: childEnvironmentWithoutMaintenanceKey(process.env), timeout: 10_000 })).stdout.trim() === "";
+    } catch { /* stays false */ }
+    for (const p of pinnedInputsProblems(process.env["GATE_B_APPROVED_CONFIG_SHA12"], process.env["GATE_B_APPROVED_RUNNER"], inputs.liveConfigSha256 ?? "", inputs.runnerRelease, worktreeClean)) {
+      pinProblems.push(p.replaceAll("CANARY_", "GATE_B_"));
+    }
+  }
+  const residentsFormat = residentDriftProblem(process.env["GATE_B_APPROVED_RESIDENTS"], []);
+  if (residentsFormat !== null) pinProblems.push(residentsFormat.replaceAll("CANARY_", "GATE_B_"));
+  const approvedGateway = process.env["GATE_B_APPROVED_GATEWAY"];
+  if (approvedGateway !== undefined && !/^[0-9a-f]{40}$/.test(approvedGateway)) pinProblems.push("the approved gateway commit (GATE_B_APPROVED_GATEWAY) is invalid");
+  if (pinProblems.length > 0) throw new Error(`approval pin check failed: ${pinProblems.join("; ")}`);
+  const liveTree = process.env["GATE_B_LIVE_TREE"] ?? "/home/magnus/home-server-eval";
   const apiKey = readMaintenanceKey(process.env);
   assertKeyShape(apiKey);
   const fetchImpl = boundFetch(inputs.gatewayOrigin);
@@ -585,6 +603,12 @@ async function main(): Promise<void> {
         runChild: async (_command, opened, windowSignal, childDeadlineAt) => {
           try {
             restored = residentToRestore(opened);
+            const drift = residentDriftProblem(process.env["GATE_B_APPROVED_RESIDENTS"], opened.runningModels);
+            if (drift !== null) throw new GateBAbort(drift.replaceAll("CANARY_", "GATE_B_"));
+            let deployedNow: string | null = null;
+            try { deployedNow = readFileSync(join(liveTree, ".deployed-commit"), "utf8"); } catch { deployedNow = null; }
+            const gatewayDrift = gatewayRevisionProblem(process.env["GATE_B_APPROVED_GATEWAY"], deployedNow);
+            if (gatewayDrift !== null) throw new GateBAbort(gatewayDrift.replaceAll("CANARY_", "GATE_B_"));
           } catch (err) {
             startError = err instanceof Error ? err.message : String(err);
             return 1;
