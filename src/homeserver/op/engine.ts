@@ -370,7 +370,7 @@ export class Engine {
     // clean and at the same commit. The unit's own preflight checks the pins again.
     const again = await verifyCheckout(this.host, this.options.repo);
     if (again.sha !== state.sha) throw new OpError("CHECKOUT_CHANGED", [`${v(state.sha.slice(0, 12))} → ${v(again.sha.slice(0, 12))}`]);
-    this.proc.beforeStart(ctx);
+    await this.proc.beforeStart(ctx);
     this.assertApprovalTime(ctx, false);
     if (approval !== undefined) state.data["approvedResidents"] = approval.residents;
     else delete state.data["approvedResidents"];

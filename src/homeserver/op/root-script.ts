@@ -50,6 +50,9 @@ export const GATEWAY_OP_INVENTORY_COMMAND = String.raw`exec nsenter -t "$pid" -m
     /home/magnus/home-server-eval/node_modules/.bin/tsx -e "$1"
 ' sh "$snippet"`;
 
+/** Model-header regex shared between gate-b and the single-read root snapshot helper. */
+export const GATE_B_ROSTER_PATTERN = '^  "[^"]+":[[:space:]]*$';
+
 /** The script with its tmpfs root; tests pass a scratch directory, production uses the default. */
 export function rootScript(runRoot = "/run/m5-op"): string {
   if (!/^\/[A-Za-z0-9._/-]+$/.test(runRoot)) throw new Error("bad run root");
@@ -158,6 +161,33 @@ case "$op" in
     if [ -d /run/m5-op ]; then ls -1 /run/m5-op; fi
     echo "OP_RESULT=OK"
     ;;
+  snapshot-config)
+    # snapshot-config <file>: capture once into root-only tmpfs, print sha256 and sanitized roster keys
+    if [ "$#" -ne 1 ]; then echo "OP_RESULT=BAD_ARGS"; exit 0; fi
+    cfg="$1"
+    case "$cfg" in
+      /*) ;;
+      *) echo "OP_RESULT=BAD_ARGS"; exit 0 ;;
+    esac
+    case "$cfg" in
+      *[!A-Za-z0-9._/-]*|*/../*|*/..) echo "OP_RESULT=BAD_ARGS"; exit 0 ;;
+    esac
+    [ -f "$cfg" ] || { echo "OP_RESULT=SNAPSHOT_FAILED"; exit 0; }
+    install -d -m 0700 -o root -g root /run/m5-op
+    tmp=$(mktemp /run/m5-op/.snapshot-XXXXXX) || { echo "OP_RESULT=SNAPSHOT_FAILED"; exit 0; }
+    trap 'rm -f "$tmp"' EXIT
+    cat -- "$cfg" >"$tmp" 2>/dev/null || { echo "OP_RESULT=SNAPSHOT_FAILED"; exit 0; }
+    sum=$(sha256sum "$tmp" 2>/dev/null | awk '{print $1}') || { echo "OP_RESULT=SNAPSHOT_FAILED"; exit 0; }
+    case "$sum" in
+      *[!0-9a-f]*|"") echo "OP_RESULT=SNAPSHOT_FAILED"; exit 0 ;;
+    esac
+    [ "$(printf '%s' "$sum" | wc -c | tr -d ' ')" -eq 64 ] || { echo "OP_RESULT=SNAPSHOT_FAILED"; exit 0; }
+    echo "OP_SHA256=$sum"
+    rc=0
+    grep -E '${GATE_B_ROSTER_PATTERN}' "$tmp" || rc=$?
+    if [ "$rc" -gt 1 ]; then echo "OP_RESULT=SNAPSHOT_FAILED"; exit 0; fi
+    echo "OP_RESULT=OK"
+    ;;
   *)
     echo "OP_RESULT=BAD_ARGS"
     ;;
@@ -173,6 +203,7 @@ export const ROOT_COMMAND_DISPLAY: readonly string[] = [
   "remove-key <körning> <namn>: ta bort nyckelfilen när systemd har sin kopia",
   "remove-run <körning>: ta bort /run/m5-op/<körning>",
   "list-runs: lista kataloger i /run/m5-op",
+  "snapshot-config <fil>: läs filen en gång till root-ägd tmpfs, skriv ut sha256 och sanerade roster-nycklar",
 ];
 
 /** Last `OP_RESULT=` code in the script's stdout, or null. */

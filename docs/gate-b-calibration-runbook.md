@@ -118,6 +118,27 @@ expires 2 minutes before that), `RuntimeMaxSec` is 2 h 57 min, `TimeoutStopSec=1
 recovery after a stop, and the key is valid for at least 3 h 28 min more, so it outlives the window
 and every recovery path. The dry run shows the exact Swedish times.
 
+### Agent start after the owner's yes in chat (INFER-655)
+
+After the owner approves one Gate B run in chat (seeing the live config hash, planned load count,
+runner commit, live gateway commit, approved resident set and absolute end time), the agent can
+start it from the Mac over `ssh m5` without typing `gate-b`:
+
+```bash
+npm run op -- gate-b run --approved-by-chat <msg-ref> --not-after <UTC> --residents <models|-> \
+  --expect runner=<sha12> --expect config=<sha12> --expect loads=<n> --expect gateway=<sha12>
+```
+
+Every fact must match what the dry run and live `.deployed-commit` report, or nothing starts
+(`APPROVAL_MISMATCH`). Before launch, `op` re-hashes the root-owned live llama-swap config, and the
+unit receives `GATE_B_APPROVED_RUNNER`, `GATE_B_APPROVED_CONFIG_SHA12`,
+`GATE_B_APPROVED_ROSTER_SHA12`, `GATE_B_APPROVED_INPUTS_SHA12`, `GATE_B_APPROVED_LOADS`,
+`GATE_B_APPROVED_RESIDENTS` and `GATE_B_APPROVED_GATEWAY`. Before opening the window the runner
+re-verifies the checkout, live config digest, sanitized snapshot digests and recomputed load count.
+Immediately after opening the window (before any model operation), it re-checks the resident set
+and live `.deployed-commit`; on drift it refuses with zero model mutations and closes and verifies
+the unused window.
+
 ## Manual fallback
 
 The runner still accepts `M5_MAINTENANCE_KEY` in its environment and can be started by hand with

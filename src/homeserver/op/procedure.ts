@@ -74,8 +74,8 @@ export interface Procedure {
   preflight(ctx: ProcedureContext): Promise<string[]>;
   /** Root-side preparation (snapshots, listener checks). Returns summary lines; throws OpError. */
   prepare(ctx: ProcedureContext): Promise<string[]>;
-  /** Called once just before the start intent; may set `ctx.state.data`. */
-  beforeStart(ctx: ProcedureContext): void;
+  /** Called once just before the start intent; may set `ctx.state.data` or re-check live inputs. */
+  beforeStart(ctx: ProcedureContext): void | Promise<void>;
   unit(ctx: ProcedureContext, mode: "dry-run" | "start"): UnitSpec;
   readDryRun(ctx: ProcedureContext, result: CommandResult): DryRunReport;
   /**

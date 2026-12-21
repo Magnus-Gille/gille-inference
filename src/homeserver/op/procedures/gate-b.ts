@@ -14,6 +14,7 @@
  * TimeoutStopSec=16min covers a graceful stop's recovery. Hence the key always outlives the window
  * and every recovery path, and the server TTL stays the window's backstop.
  */
+import { createHash } from "node:crypto";
 import { join } from "node:path";
 
 import {
@@ -28,6 +29,7 @@ import { OpError } from "../errors.js";
 import type { CommandResult } from "../host.js";
 import { swedishTime, v } from "../journal.js";
 import type { DryRunReport, FinishReport, PlanStep, Procedure, ProcedureContext } from "../procedure.js";
+import { GATE_B_ROSTER_PATTERN, rootResult, rootScript } from "../root-script.js";
 import { showUnit, type UnitSpec } from "../systemd.js";
 
 export interface GateBPaths {
@@ -47,7 +49,7 @@ export const DEFAULT_GATE_B_PATHS: GateBPaths = {
 };
 
 export const PROTECTED_UNITS = ["home-gateway.service", "llama-swap.service", "cloudflared.service"] as const;
-export const ROSTER_PATTERN = '^  "[^"]+":[[:space:]]*$';
+export const ROSTER_PATTERN = GATE_B_ROSTER_PATTERN;
 export const GATEWAY_INPUTS_PATTERN = "^(HOMESERVER_HOST_MEMORY_MODEL_BUDGETS_GIB|HOMESERVER_GPU_SERVING_PCI_ADDRESS|HOMESERVER_HOST|HOMESERVER_PORT)=";
 
 export const KEY_TTL_SECONDS = 4 * 3600;
@@ -128,6 +130,23 @@ export function createGateBProcedure(paths: GateBPaths = DEFAULT_GATE_B_PATHS): 
       GATE_B_LIVE_TREE: paths.liveTree,
     };
     if (ctx.state.keyAlias !== null) environment["GATE_B_KEY_ALIAS"] = ctx.state.keyAlias;
+    // INFER-655: the unit must run exactly the commit and config the dry run (and an approval) saw.
+    const configSha12 = ctx.state.data["configSha12"];
+    if (typeof configSha12 === "string" && /^[0-9a-f]{12}$/.test(configSha12)) environment["GATE_B_APPROVED_CONFIG_SHA12"] = configSha12;
+    const rosterSha12 = ctx.state.data["rosterSha12"];
+    if (typeof rosterSha12 === "string" && /^[0-9a-f]{12}$/.test(rosterSha12)) environment["GATE_B_APPROVED_ROSTER_SHA12"] = rosterSha12;
+    const inputsSha12 = ctx.state.data["inputsSha12"];
+    if (typeof inputsSha12 === "string" && /^[0-9a-f]{12}$/.test(inputsSha12)) environment["GATE_B_APPROVED_INPUTS_SHA12"] = inputsSha12;
+    const loads = ctx.state.data["loads"];
+    if (typeof loads === "string" && /^\d+$/.test(loads)) environment["GATE_B_APPROVED_LOADS"] = loads;
+    environment["GATE_B_APPROVED_RUNNER"] = ctx.state.sha;
+    // An agent start fixes the resident set and live gateway commit the owner approved.
+    const residents = ctx.state.data["approvedResidents"];
+    if (typeof residents === "string" && mode === "start") {
+      environment["GATE_B_APPROVED_RESIDENTS"] = residents;
+      const gatewayCommit = ctx.state.data["approvedGateway"];
+      if (typeof gatewayCommit === "string" && /^[0-9a-f]{40}$/.test(gatewayCommit)) environment["GATE_B_APPROVED_GATEWAY"] = gatewayCommit;
+    }
     const base = [ctx.node, "--import", "tsx", "scripts/gate-b-calibration.ts"];
     const windowEnd = typeof ctx.state.data["windowEnd"] === "string" ? ctx.state.data["windowEnd"] : "";
     return {
@@ -163,9 +182,8 @@ export function createGateBProcedure(paths: GateBPaths = DEFAULT_GATE_B_PATHS): 
         title: "Sanerad snapshot till ~/gate-b (0700/0600) och lyssnarkontroll.",
         why: "Runnern får bara roster-id:n och fyra gateway-inställningar, aldrig hemligheter; nyckeln får bara gå till gatewayens egen lyssnare.",
         root: [
-          `grep -E '${ROSTER_PATTERN}' ${paths.liveConfig}`,
+          `/bin/sh -s -- snapshot-config ${paths.liveConfig}   (rotskriptet: engångsläsning → sha256sum + grep -E '${ROSTER_PATTERN}')`,
           `grep -E '${GATEWAY_INPUTS_PATTERN}' ${paths.gatewayEnv}`,
-          `sha256sum ${paths.liveConfig}`,
           "ss -ltnpH",
           "cat /proc/<lyssnar-pid>/cgroup",
         ],
@@ -231,21 +249,26 @@ export function createGateBProcedure(paths: GateBPaths = DEFAULT_GATE_B_PATHS): 
       const out: string[] = [];
       const dir = snapshotDir(ctx);
       ctx.host.ensurePrivateDir(dir);
-      const roster = await ctx.host.run("grep", ["-E", ROSTER_PATTERN, paths.liveConfig], { root: true });
+      const snap = await ctx.host.run("/bin/sh", ["-s", "--", "snapshot-config", paths.liveConfig], { root: true, input: rootScript() });
       const inputs = await ctx.host.run("grep", ["-E", GATEWAY_INPUTS_PATTERN, paths.gatewayEnv], { root: true });
-      const sum = await ctx.host.run("sha256sum", [paths.liveConfig], { root: true });
-      if (roster.code > 1 || inputs.code > 1 || sum.code !== 0) throw new OpError("SNAPSHOT_FAILED");
-      const sha256 = /^([0-9a-f]{64})\s/.exec(sum.stdout)?.[1];
-      const ids = [...existingKeys(roster.stdout)];
-      // Only lines matching the fixed patterns are kept, whatever grep returned.
+      if (snap.code !== 0 || rootResult(snap.stdout) !== "OK" || inputs.code > 1) throw new OpError("SNAPSHOT_FAILED");
+      const sha256 = /^OP_SHA256=([0-9a-f]{64})$/m.exec(snap.stdout)?.[1];
+      if (sha256 === undefined) throw new OpError("SNAPSHOT_FAILED");
+      // Only lines matching the fixed patterns are kept, whatever the command returned.
+      // POSIX [[:space:]] in ROSTER_PATTERN is for grep -E; match the same horizontal/CR whitespace (excluding \n) in JS.
+      const rosterLines = snap.stdout.split("\n").filter((l) => /^  "[^"]+":[ \t\r\f\v]*$/.test(l)).join("\n");
+      const ids = [...existingKeys(rosterLines)];
       const envLines = lines(inputs.stdout).filter((l) => new RegExp(GATEWAY_INPUTS_PATTERN).test(l));
       if (sha256 === undefined || ids.length === 0 || !envLines.some((l) => l.startsWith("HOMESERVER_HOST_MEMORY_MODEL_BUDGETS_GIB="))) {
         throw new OpError("SNAPSHOT_EMPTY");
       }
+      const rosterText = ids.map((id) => `  "${id}":\n`).join("");
       const envText = `${envLines.join("\n")}\n`;
-      ctx.host.writePrivate(join(dir, "roster.yaml"), ids.map((id) => `  "${id}":\n`).join(""));
+      ctx.host.writePrivate(join(dir, "roster.yaml"), rosterText);
       ctx.host.writePrivate(join(dir, "gateway-inputs.env"), envText);
       ctx.host.writePrivate(join(dir, "roster.sha256"), `${sha256}  ${paths.liveConfig}\n`);
+      ctx.state.data["rosterSha12"] = createHash("sha256").update(rosterText).digest("hex").slice(0, 12);
+      ctx.state.data["inputsSha12"] = createHash("sha256").update(envText).digest("hex").slice(0, 12);
       for (const [path, want] of [[dir, 0o700], [join(dir, "roster.yaml"), 0o600], [join(dir, "gateway-inputs.env"), 0o600], [join(dir, "roster.sha256"), 0o600]] as const) {
         if (ctx.host.mode(path) !== want) throw new OpError("SNAPSHOT_MODE", [v(path)]);
       }
@@ -277,11 +300,34 @@ export function createGateBProcedure(paths: GateBPaths = DEFAULT_GATE_B_PATHS): 
       return out;
     },
 
-    beforeStart(ctx) {
+    async beforeStart(ctx) {
+      // Re-hash the root-owned live llama-swap config right before launch so drift after prepare() fails closed.
+      const prev = ctx.state.data["configSha256"];
+      if (typeof prev === "string" && /^[0-9a-f]{64}$/.test(prev)) {
+        const sum = await ctx.host.run("sha256sum", [paths.liveConfig], { root: true });
+        const nowSha = sum.code === 0 ? /^([0-9a-f]{64})\s/.exec(sum.stdout)?.[1] : undefined;
+        if (nowSha !== prev) throw new OpError("APPROVAL_MISMATCH", ["llama-swap-configen ändrades efter torrkörningen"]);
+      }
       ctx.state.data["windowEnd"] = new Date(Math.floor(ctx.host.now() / 1000) * 1000 + WINDOW_SECONDS * 1000).toISOString().replace(/\.\d{3}Z$/, "Z");
     },
 
     unit: unitFor,
+
+    // INFER-655: the owner's chat yes covers this live config, load count, runner and gateway commit.
+    approvalFacts(ctx) {
+      const s = (k: string): string => (typeof ctx.state.data[k] === "string" ? ctx.state.data[k] as string : "");
+      const deployed = (ctx.host.readText(join(paths.liveTree, ".deployed-commit")) ?? "").trim();
+      const gateway = /^[0-9a-f]{40}$/.test(deployed) ? deployed.slice(0, 12) : "";
+      if (gateway !== "") ctx.state.data["approvedGateway"] = deployed;
+      else delete ctx.state.data["approvedGateway"];
+      return { config: s("configSha12"), loads: s("loads"), gateway };
+    },
+
+    // Before beforeStart this is the earliest possible end if started now.
+    occupiedUntil(ctx, estimate) {
+      if (estimate) return new Date(ctx.host.now() + WINDOW_SECONDS * 1000).toISOString();
+      return typeof ctx.state.data["windowEnd"] === "string" ? ctx.state.data["windowEnd"] : null;
+    },
 
     readDryRun(ctx, result: CommandResult): DryRunReport {
       const problems: string[] = [];
@@ -318,6 +364,10 @@ export function createGateBProcedure(paths: GateBPaths = DEFAULT_GATE_B_PATHS): 
       if (want === null || r["liveConfigSha256"] !== want.sha256) problems.push("config-hashen i snapshoten stämmer inte");
       if (r["uid"] !== ctx.host.uid) problems.push("torrkörningen körde inte som du");
       if (typeof r["oomKill"] !== "number") problems.push("oom_kill oläsbar i enheten");
+      if (want !== null && /^[0-9a-f]{64}$/.test(want.sha256)) ctx.state.data["configSha12"] = want.sha256.slice(0, 12);
+      else delete ctx.state.data["configSha12"];
+      if (Number.isInteger(loads) && loads >= 1) ctx.state.data["loads"] = String(loads);
+      else delete ctx.state.data["loads"];
 
       const startMs = ctx.host.now();
       const out = [

@@ -1,13 +1,13 @@
 import { describe, expect, it } from "vitest";
 
-import { Engine, type Action, type EngineOptions } from "../src/homeserver/op/engine.js";
+import { approvalFingerprint, Engine, type Action, type EngineOptions } from "../src/homeserver/op/engine.js";
 import { childEnvironment } from "../src/homeserver/op/host.js";
 import { safeValue } from "../src/homeserver/op/journal.js";
 import { keysCommand } from "../src/homeserver/op/keys-command.js";
 import { createGateBProcedure, KEY_TTL_SECONDS, listenerPids, RUNTIME_MAX_SECONDS, WINDOW_SECONDS } from "../src/homeserver/op/procedures/gate-b.js";
 import { listRuns } from "../src/homeserver/op/state.js";
 import { startArgv } from "../src/homeserver/op/systemd.js";
-import { CANARY, FakeM5, InjectedCrash, NODE, REPO } from "./op-fake-host.js";
+import { CANARY, CONFIG_SHA, FakeM5, InjectedCrash, LIVE, NODE, REPO, SHA } from "./op-fake-host.js";
 
 const NOT_AFTER = "2026-12-11T06:00:00Z";
 
@@ -342,14 +342,104 @@ describe("op building blocks", () => {
     expectNoCanary(host);
   });
 
-  it("refuses an agent start (INFER-655) before any sudo, state or key", async () => {
+  it("starts without the typed word when every approved fact matches (INFER-655), then finishes and revokes", async () => {
+    const approved = { runner: SHA.slice(0, 12), config: CONFIG_SHA.slice(0, 12), loads: "19", gateway: LIVE.slice(0, 12) };
     const host = new FakeM5();
     host.answer = null;
-    expect(await engine(host, { agentApproval: { ref: "cmsg_approval1", expect: { runner: "a".repeat(12) }, notAfter: NOT_AFTER, residents: "qwen3-30b-instruct" } }).dispatch("run")).toBe(1);
-    expect(errorCode(host)).toBe("AGENT_START_NOT_ALLOWED");
-    expect(host.sudoValidations).toBe(0);
-    expect(host.calls).toBe(0);
-    expect(host.keys.size).toBe(0);
-    expect(listRuns(host, "gate-b")).toEqual([]);
+    expect(await engine(host, { agentApproval: { ref: "cmsg_gateb1", expect: approved, notAfter: NOT_AFTER, residents: "qwen3-30b-instruct" } }).dispatch("run")).toBe(0);
+    const unit = startedUnit(host);
+    const argv = host.units.get(unit)!.argv;
+    expect(argv).toContain(`Environment=GATE_B_APPROVED_RUNNER=${SHA}`);
+    expect(argv).toContain(`Environment=GATE_B_APPROVED_CONFIG_SHA12=${CONFIG_SHA.slice(0, 12)}`);
+    expect(argv).toContain("Environment=GATE_B_APPROVED_LOADS=19");
+    expect(argv.some((a) => /^Environment=GATE_B_APPROVED_ROSTER_SHA12=[0-9a-f]{12}$/.test(a))).toBe(true);
+    expect(argv.some((a) => /^Environment=GATE_B_APPROVED_INPUTS_SHA12=[0-9a-f]{12}$/.test(a))).toBe(true);
+    expect(argv).toContain("Environment=GATE_B_APPROVED_RESIDENTS=qwen3-30b-instruct");
+    expect(argv).toContain(`Environment=GATE_B_APPROVED_GATEWAY=${LIVE}`);
+    const run = listRuns(host, "gate-b")[0]!;
+    expect(run.data["approvalRefSha256"]).toBe(approvalFingerprint("cmsg_gateb1"));
+    const journal = [...host.files.entries()].filter(([p]) => p.endsWith("journal.jsonl")).map(([, f]) => f.text).join("\n");
+    expect(journal).toContain(`"approvalRef":"${approvalFingerprint("cmsg_gateb1")}"`);
+    expect(journal).not.toContain("cmsg_gateb1");
+    host.completeRunner(unit);
+    expect(await act(host, "finish")).toBe(0);
+    expectClean(host);
+  });
+
+  it("refuses agent start when any approved fact differs, the approval expired, or the ref was already used", async () => {
+    const approved = { runner: SHA.slice(0, 12), config: CONFIG_SHA.slice(0, 12), loads: "19", gateway: LIVE.slice(0, 12) };
+    for (const bad of [
+      { ...approved, config: "d".repeat(12) },
+      { ...approved, loads: "20" },
+      { ...approved, gateway: "e".repeat(12) },
+    ]) {
+      const host = new FakeM5();
+      host.answer = null;
+      expect(await engine(host, { agentApproval: { ref: "cmsg_mismatch", expect: bad, notAfter: NOT_AFTER, residents: "qwen3-30b-instruct" } }).dispatch("run")).toBe(1);
+      expect(errorCode(host)).toBe("APPROVAL_MISMATCH");
+      expect(host.activeUnits()).toEqual([]);
+      expect(await act(host, "abort")).toBe(0);
+      expectClean(host);
+    }
+
+    const expired = new FakeM5();
+    expired.answer = null;
+    expect(await engine(expired, { agentApproval: { ref: "cmsg_expired", expect: approved, notAfter: "2026-12-11T04:00:00Z", residents: "qwen3-30b-instruct" } }).dispatch("run")).toBe(1);
+    expect(errorCode(expired)).toBe("APPROVAL_EXPIRED");
+    expect(expired.sudoValidations).toBe(0);
+
+    const once = new FakeM5();
+    once.answer = null;
+    expect(await engine(once, { agentApproval: { ref: "cmsg_once", expect: approved, notAfter: NOT_AFTER, residents: "qwen3-30b-instruct" } }).dispatch("run")).toBe(0);
+    expect(await engine(once, { agentApproval: { ref: "cmsg_once", expect: approved, notAfter: NOT_AFTER, residents: "qwen3-30b-instruct" } }).dispatch("run")).toBe(1);
+    expect(errorCode(once)).toBe("APPROVAL_USED");
+
+    const manual = new FakeM5();
+    manual.answer = null;
+    expect(await act(manual, "run")).toBe(1);
+    expect(errorCode(manual)).toBe("CONFIRM_REQUIRED");
+
+    // Live llama-swap config drift right before launch fails closed before start intent.
+    const drifted = new FakeM5();
+    drifted.answer = null;
+    const origRun = drifted.run.bind(drifted);
+    let sums = 0;
+    drifted.run = async (cmd, args, opts) => {
+      if (cmd === "sha256sum") {
+        sums += 1;
+        if (sums >= 1) return { code: 0, stdout: `${"f".repeat(64)}  /etc/gille-inference/llama-swap/config.yaml\n`, stderr: "" };
+      }
+      return origRun(cmd, args, opts);
+    };
+    expect(await engine(drifted, { agentApproval: { ref: "cmsg_drift", expect: approved, notAfter: NOT_AFTER, residents: "qwen3-30b-instruct" } }).dispatch("run")).toBe(1);
+    expect(errorCode(drifted)).toBe("APPROVAL_MISMATCH");
+    expect(drifted.activeUnits()).toEqual([]);
+
+    // Failed single-read snapshot-config in prepare() fails closed with SNAPSHOT_FAILED.
+    const snapFail = new FakeM5();
+    snapFail.answer = null;
+    const origSnapRun = snapFail.run.bind(snapFail);
+    snapFail.run = async (cmd, args, opts) => {
+      if (cmd === "/bin/sh" && args[2] === "snapshot-config") {
+        return { code: 0, stdout: "OP_RESULT=SNAPSHOT_FAILED\n", stderr: "" };
+      }
+      return origSnapRun(cmd, args, opts);
+    };
+    expect(await engine(snapFail, { agentApproval: { ref: "cmsg_snap_fail", expect: approved, notAfter: NOT_AFTER, residents: "qwen3-30b-instruct" } }).dispatch("run")).toBe(1);
+    expect(errorCode(snapFail)).toBe("SNAPSHOT_FAILED");
+    expect(snapFail.activeUnits()).toEqual([]);
+
+    // Mixed CRLF/LF model headers from snapshot-config are both preserved (POSIX [[:space:]] parity).
+    const mixedCrlf = new FakeM5();
+    mixedCrlf.answer = null;
+    const origMixedRun = mixedCrlf.run.bind(mixedCrlf);
+    mixedCrlf.run = async (cmd, args, opts) => {
+      if (cmd === "/bin/sh" && args[2] === "snapshot-config") {
+        return { code: 0, stdout: `OP_SHA256=${CONFIG_SHA}\n  "qwen3-30b-instruct":\r\n  "gpt-oss-120b":\nOP_RESULT=OK\n`, stderr: "" };
+      }
+      return origMixedRun(cmd, args, opts);
+    };
+    expect(await engine(mixedCrlf, { agentApproval: { ref: "cmsg_crlf", expect: approved, notAfter: NOT_AFTER, residents: "qwen3-30b-instruct" } }).dispatch("run")).toBe(0);
+    expect(mixedCrlf.files.get("/home/magnus/gate-b/roster.yaml")?.text).toBe('  "qwen3-30b-instruct":\n  "gpt-oss-120b":\n');
   });
 });
