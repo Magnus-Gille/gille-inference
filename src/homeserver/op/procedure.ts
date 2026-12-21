@@ -66,6 +66,10 @@ export interface Procedure {
    * starts the whole procedure with one command. `finish` still works if the wait is interrupted.
    */
   finishAfterStart?: boolean;
+  /** Optional extra args appended to `npm run op -- <name> run` in `plan` output (e.g. `--config <name>`). */
+  readonly planRunArgs?: readonly string[];
+  /** Optional non-secret initial `state.data` entries persisted when creating a new run. */
+  readonly initialData?: Readonly<Record<string, string | number | boolean | null>>;
   /** TimeoutStopSec the unit must have before `stop`/`abort` may stop it. */
   minStopTimeoutSeconds: number;
   errors: Readonly<Record<string, ErrorEntry>>;

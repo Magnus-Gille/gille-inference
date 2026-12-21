@@ -10,10 +10,15 @@ import { describe, expect, it } from "vitest";
 import {
   CANARY_LIMITS,
   armPassed,
+  buildCanaryArmProvenance,
   canaryVerdict,
   floorViolation,
   hostAnomaly,
   parseCanaryConfig,
+  parseProcStatusRssBytes,
+  parseVmstatSwapPages,
+  readBenchmarkReport,
+  readBenchmarkSummary,
   readSuiteResults,
   renderCanarySummary,
   fenceTooShortProblem,
@@ -35,7 +40,9 @@ import {
   type GuardBaseline,
 } from "../src/homeserver/release-canary.js";
 import type { HostSample, ProtectedUnitState } from "../src/homeserver/gate-b-calibration.js";
-import { boundFetch, DRAFT_PROBLEM_PREFIX, GATEWAY_DRIFT_PREFIX, pinnedFileProblem, portClosed, runArm, runCanaryArmLoop, SELF_REVOKE_ALIAS, windowTtlSeconds } from "../scripts/release-canary.js";
+import { benchmarkArgv, boundFetch, DRAFT_PROBLEM_PREFIX, GATEWAY_DRIFT_PREFIX, hashRuntimeBundleNoFollow, MODEL_PROBLEM_PREFIX, pinnedFileProblem, portClosed, runArm, runCanaryArmLoop, RUNTIME_PROBLEM_PREFIX, SELF_REVOKE_ALIAS, windowTtlSeconds } from "../scripts/release-canary.js";
+import { validateServerFixtures, validateServerProvenance } from "../src/homeserver/strix-server-benchmark.js";
+import { compareStrixServerReports } from "../src/homeserver/strix-benchmark-comparison.js";
 
 const TEXT = readFileSync(new URL("./fixtures/canary-lfm3.json", import.meta.url), "utf8");
 
@@ -357,6 +364,8 @@ describe("canary verdict", () => {
     expect(residencyProblems([{ model: "a" }, { model: "b" }], [{ model: "a" }], "lfm3-1.7b")).toEqual([]);
     expect(residencyProblems([{ model: "a" }], [{ model: "a" }, { model: "c" }], "lfm3-1.7b")).toEqual(["c became resident during the window"]);
     expect(residencyProblems([], [{ model: "lfm3-1.7b" }], "lfm3-1.7b")).toEqual(["lfm3-1.7b is resident in llama-swap"]);
+    expect(residencyProblems([{ model: "qwen4-35b-a3b" }], [{ model: "qwen4-35b-a3b" }], "qwen4-35b-a3b", true)).toEqual([]);
+    expect(residencyProblems([{ model: "a" }], [{ model: "qwen4-35b-a3b" }], "qwen4-35b-a3b", true)).toEqual(["qwen4-35b-a3b is resident in llama-swap"]);
   });
 
   it("renders a summary table", () => {
@@ -1071,5 +1080,319 @@ describe("runCanaryArmLoop per-arm gateway revision check (INFER-657)", () => {
     expect(stopReason).toMatch(/missing/);
     expect(results[0]?.skipped).toMatch(/missing/);
     expect(canaryVerdict(results, stopReason)).toBe("NO-GO");
+  });
+});
+
+describe("INFER-645 benchmark config, provenance, and summary", () => {
+  const spikeText = readFileSync(new URL("../deploy/canary/infer-645-qwen4-parallel.json", import.meta.url), "utf8");
+  const baseBench = {
+    fixtures: "docs/experiments/qwen4-parallel-batching-fixtures.json",
+    concurrency: [1, 2, 4],
+    repetitions: 3,
+    quant: "Q4_K_M",
+    runtimeCommit: "74e7f44650e264c311e777cd894e24f9847dc050",
+  };
+
+  it("accepts deploy/canary/infer-645-qwen4-parallel.json (4 arms A-D) with valid provenance and calibrated fixtures", () => {
+    const config = parseCanaryConfig(spikeText);
+    expect(config.ticket).toBe("INFER-645");
+    expect(config.model).toBe("qwen4-35b-a3b");
+    expect(config.arms).toHaveLength(4);
+    expect(config.arms.map((a) => a.label)).toEqual([
+      "arm-a-np1-128k",
+      "arm-b-np2-128k",
+      "arm-c-np2-256k",
+      "arm-d-np4-128k",
+    ]);
+    const fixtures = validateServerFixtures(JSON.parse(readFileSync(new URL("../docs/experiments/qwen4-parallel-batching-fixtures.json", import.meta.url), "utf8")));
+    expect(fixtures.map((f) => f.id)).toContain("long-4k-needle");
+    expect(fixtures.map((f) => f.id)).toContain("long-16k-needle");
+    const binSha = "b".repeat(64);
+    for (const arm of config.arms) {
+      const prov = buildCanaryArmProvenance({ config, arm, runtimeBinarySha256: binSha, kernel: "6.12.0" });
+      expect(() => validateServerProvenance(prov)).not.toThrow();
+      expect(prov.quant).toBe("Q4_K_M");
+      expect(prov.kvTypeK).toBe("q8_0");
+      expect(prov.kvTypeV).toBe("q8_0");
+      expect(prov.cacheRamMiB).toBe(16384);
+      expect(prov.contextCheckpoints).toBe(32);
+      expect(prov.checkpointMinStep).toBe(8192);
+      expect(prov.cacheIdleSlots).toBe("on");
+      expect(prov.serverArgsInvariantSha256).toMatch(/^[0-9a-f]{64}$/);
+      expect(prov.speculationThresholdsSha256).toMatch(/^[0-9a-f]{64}$/);
+      expect(prov.runtimeBundleSha256).toBeUndefined();
+      const argv = benchmarkArgv("/usr/bin/node", "/repo", config, arm, "/tmp/prov.json", "/tmp/bench");
+      expect(argv).toContain("--metrics-url");
+      expect(argv).toContain(`http://127.0.0.1:${config.port}/metrics`);
+      expect(argv).toContain("1,2,4");
+      expect(argv).toContain("--cache-prompt");
+      expect(argv).toContain("false");
+    }
+    const bundleSha = "e".repeat(64);
+    const provA = buildCanaryArmProvenance({ config, arm: config.arms[0]!, runtimeBinarySha256: binSha, runtimeBundleSha256: bundleSha, kernel: "6.12.0" });
+    const provB = buildCanaryArmProvenance({ config, arm: config.arms[1]!, runtimeBinarySha256: binSha, runtimeBundleSha256: bundleSha, kernel: "6.12.0" });
+    expect(provA.parallelism).toBe(1);
+    expect(provB.parallelism).toBe(2);
+    expect(buildCanaryArmProvenance({ config, arm: config.arms[3]!, runtimeBinarySha256: binSha, kernel: "6.12.0" }).parallelism).toBe(4);
+    expect(buildCanaryArmProvenance({ config, arm: config.arms[2]!, runtimeBinarySha256: binSha, kernel: "6.12.0" }).contextSize).toBe(262144);
+    const dummySummary = {
+      fixtureId: "f1", taskType: "reasoning" as const, concurrency: 2, batches: 1, requests: 2, successfulRequests: 2, oraclePasses: 2,
+      successRate: 1, oraclePassRate: 1, p50TtftMs: 1000, p95TtftMs: 1200, p50TotalMs: 2000, p95TotalMs: 2200,
+      aggregateTokensPerSecond: 50, usefulCompletionsPerMinute: 30, promptTokensPerSecond: 1000, predictedTokensPerSecond: 40,
+      cacheHitRate: 0, acceptanceRate: null,
+    };
+    const cmp = compareStrixServerReports(
+      { schemaVersion: 1, model: config.model, fixtureSha256: "f".repeat(64), provenance: provA, configuration: { cachePrompt: false }, summaries: [dummySummary] },
+      { schemaVersion: 1, model: config.model, fixtureSha256: "f".repeat(64), provenance: provB, configuration: { cachePrompt: false }, summaries: [{ ...dummySummary, aggregateTokensPerSecond: 80 }] },
+      "parallelism",
+    );
+    expect(provA.serverArgsAxisInvariants?.parallelism).toMatch(/^[0-9a-f]{64}$/);
+    expect(provA.serverArgsAxisInvariants?.parallelism).toBe(provB.serverArgsAxisInvariants?.parallelism);
+    expect(cmp.rows[0]?.aggregateThroughputRatio).toBeCloseTo(1.6);
+    expect(() => compareStrixServerReports(
+      { schemaVersion: 1, model: config.model, fixtureSha256: "f".repeat(64), provenance: provA, configuration: { cachePrompt: false }, summaries: [dummySummary] },
+      { schemaVersion: 1, model: config.model, fixtureSha256: "f".repeat(64), provenance: provB, configuration: { cachePrompt: true }, summaries: [dummySummary] },
+      "parallelism",
+    )).toThrow(/cachePrompt/);
+    // Different runtimeBundleSha256 fails on parallelism axis.
+    expect(() => compareStrixServerReports(
+      { schemaVersion: 1, model: config.model, fixtureSha256: "f".repeat(64), provenance: provA, configuration: { cachePrompt: false }, summaries: [dummySummary] },
+      { schemaVersion: 1, model: config.model, fixtureSha256: "f".repeat(64), provenance: { ...provB, runtimeBundleSha256: "1".repeat(64) }, configuration: { cachePrompt: false }, summaries: [dummySummary] },
+      "parallelism",
+    )).toThrow(/runtimeBundleSha256/);
+    // cachePrompt change counts as a valid change on the cache axis.
+    const cacheCmp = compareStrixServerReports(
+      { schemaVersion: 1, model: config.model, fixtureSha256: "f".repeat(64), provenance: provA, configuration: { cachePrompt: false }, summaries: [dummySummary] },
+      { schemaVersion: 1, model: config.model, fixtureSha256: "f".repeat(64), provenance: provA, configuration: { cachePrompt: true }, summaries: [dummySummary] },
+      "cache",
+    );
+    expect(cacheCmp.rows).toHaveLength(1);
+  });
+
+  it("refuses invalid benchmark configs, missing explicit cache flags, and keeps empty suiteArgs valid for non-benchmark arms", () => {
+    const withBench = (b: unknown, extraArgs: string[] = ["--cache-ram", "16384", "--ctx-checkpoints", "32", "--checkpoint-min-step", "8192", "--cache-idle-slots"]) => mutate((c) => {
+      const arm = (c["arms"] as Array<Record<string, unknown>>)[0]!;
+      arm["suiteArgs"] = [];
+      arm["serverArgs"] = [...(arm["serverArgs"] as string[]), ...extraArgs];
+      arm["benchmark"] = b;
+    });
+    expect(() => parseCanaryConfig(withBench({ ...baseBench, fixtures: "../etc/passwd.json" }))).toThrow(/fixtures/);
+    expect(() => parseCanaryConfig(withBench({ ...baseBench, fixtures: "docs/experiments/../secret.json" }))).toThrow(/fixtures/);
+    expect(() => parseCanaryConfig(withBench({ ...baseBench, concurrency: [2, 2] }))).toThrow(/concurrency/);
+    expect(() => parseCanaryConfig(withBench({ ...baseBench, concurrency: [9] }))).toThrow(/concurrency/);
+    expect(() => parseCanaryConfig(withBench({ ...baseBench, repetitions: 0 }))).toThrow(/repetitions/);
+    expect(() => parseCanaryConfig(withBench({ ...baseBench, runtimeCommit: "short" }))).toThrow(/runtimeCommit/);
+    expect(() => parseCanaryConfig(withBench({ ...baseBench, extra: true }))).toThrow(/unknown field/);
+    expect(() => parseCanaryConfig(withBench(baseBench, []))).toThrow(/--cache-ram/);
+    expect(() => parseCanaryConfig(mutate((c) => {
+      const arm = (c["arms"] as Array<Record<string, unknown>>)[0]!;
+      arm["suiteArgs"] = [];
+      arm["serverArgs"] = ["-c", "4096", "--cache-ram", "16384", "--ctx-checkpoints", "32", "--checkpoint-min-step", "8192", "--cache-idle-slots"];
+      arm["benchmark"] = baseBench;
+    }))).toThrow(/-np/);
+    expect(() => parseCanaryConfig(withBench(baseBench, ["--cache-ram", "16384"]))).toThrow(/--ctx-checkpoints/);
+    expect(() => parseCanaryConfig(withBench(baseBench, ["--cache-ram", "-1", "--ctx-checkpoints", "32", "--checkpoint-min-step", "8192", "--cache-idle-slots"]))).not.toThrow();
+    expect(() => parseCanaryConfig(withBench(baseBench, ["--cache-ram", "16384", "--ctx-checkpoints", "-1", "--checkpoint-min-step", "8192", "--cache-idle-slots"]))).toThrow(/may not set -1/);
+    expect(() => parseCanaryConfig(withBench(baseBench, ["--cache-ram", "16384", "--ctx-checkpoints", "abc", "--checkpoint-min-step", "8192", "--cache-idle-slots"]))).toThrow(/--ctx-checkpoints/);
+    expect(() => parseCanaryConfig(withBench(baseBench, ["--cache-ram", "16384", "--ctx-checkpoints", "32", "--checkpoint-min-step", "8192", "--ctx-checkpoints", "16", "--cache-idle-slots"]))).toThrow(/--ctx-checkpoints/);
+    expect(() => parseCanaryConfig(withBench(baseBench, ["--cache-ram", "16384", "--ctx-checkpoints", "32", "--checkpoint-min-step", "8192"]))).toThrow(/--cache-idle-slots/);
+    expect(() => parseCanaryConfig(withBench(baseBench, ["--cache-ram", "16384", "--ctx-checkpoints", "32", "--checkpoint-min-step", "8192", "--cache-idle-slots", "--no-cache-idle-slots"]))).toThrow(/--cache-idle-slots/);
+    expect(() => parseCanaryConfig(mutate((c) => {
+      const arm = (c["arms"] as Array<Record<string, unknown>>)[0]!;
+      arm["suiteArgs"] = [];
+    }))).not.toThrow();
+  });
+
+  it("parses content-free benchmark summaries using raw request samples for throughput and percentiles", () => {
+    const summary = readBenchmarkSummary(JSON.stringify({
+      summaries: [
+        { fixtureId: "short", concurrency: 1, requests: 3, successfulRequests: 3, oraclePasses: 3, aggregateTokensPerSecond: 40.2, p50TtftMs: 100, p95TtftMs: 120 },
+        { fixtureId: "long", concurrency: 1, requests: 1, successfulRequests: 1, oraclePasses: 1, aggregateTokensPerSecond: 20.0, p50TtftMs: 5000, p95TtftMs: 5000 },
+        { fixtureId: "short", concurrency: 2, requests: 6, successfulRequests: 6, oraclePasses: 5, aggregateTokensPerSecond: 72.4, p50TtftMs: 1800, p95TtftMs: 2400 },
+      ],
+      batches: [
+        {
+          concurrency: 1,
+          wallMs: 4000,
+          requests: [
+            { ok: true, ttftMs: 100, completionTokens: 20 },
+            { ok: true, ttftMs: 110, completionTokens: 20 },
+            { ok: true, ttftMs: 120, completionTokens: 20 },
+            { ok: true, ttftMs: 5000, completionTokens: 100 },
+          ],
+        },
+      ],
+    }));
+    // N=1 uses total tokens / total wallMs (160 / 4.0 = 40.0 tok/s) and raw TTFTs [100, 110, 120, 5000]; N=2 omits both.
+    expect(summary).toBe("N=1: 4/4 ok 40.0 tok/s ttft=110/5000ms; N=2: 5/6 ok");
+    expect(readBenchmarkSummary("{broken")).toBeNull();
+    expect(readBenchmarkSummary(JSON.stringify({ summaries: [] }))).toBeNull();
+  });
+
+  it("evaluates armPassed and canaryVerdict accurately for benchmark arms", () => {
+    const base: ArmResult = {
+      label: "a", required: true, skipped: null, serverReady: true, loadSeconds: 10,
+      suiteExit: null, suitePassed: null, suiteTotal: null, failedChecks: [], toolcallVerdict: null,
+      benchmarkExit: null, benchmarkSummary: null, benchmarkOraclesPassed: null,
+      peakGttBytes: null, minUsableBytes: null, serverStopped: true, error: null,
+    };
+    expect(armPassed(base)).toBe(false);
+    expect(armPassed({ ...base, suiteExit: 0 })).toBe(true);
+    expect(canaryVerdict([{ ...base, suiteExit: 0 }], null)).toBe("GO");
+    expect(armPassed({ ...base, benchmarkExit: 0, benchmarkOraclesPassed: true })).toBe(true);
+    expect(canaryVerdict([{ ...base, benchmarkExit: 0, benchmarkOraclesPassed: true }], null)).toBe("EVIDENCE_ONLY");
+    expect(armPassed({ ...base, benchmarkExit: 0, benchmarkOraclesPassed: false })).toBe(false);
+    expect(armPassed({ ...base, benchmarkExit: 0, benchmarkOraclesPassed: null })).toBe(false);
+    expect(canaryVerdict([{ ...base, benchmarkExit: 0, benchmarkOraclesPassed: false }], null)).toBe("NO-GO");
+    expect(canaryVerdict([{ ...base, suiteExit: 0 }], null, true)).toBe("EVIDENCE_ONLY");
+    expect(armPassed({ ...base, benchmarkExit: 2 })).toBe(false);
+    expect(armPassed({ ...base, suiteExit: 0, benchmarkExit: 0, benchmarkOraclesPassed: true })).toBe(true);
+    expect(armPassed({ ...base, suiteRequired: true, suiteExit: null, benchmarkRequired: true, benchmarkExit: 0, benchmarkOraclesPassed: true })).toBe(false);
+    expect(armPassed({ ...base, benchmarkRequired: true, benchmarkExit: null, suiteRequired: true, suiteExit: 0 })).toBe(false);
+    expect(armPassed({ ...base, toolcallRequired: true, toolcallVerdict: null, suiteExit: 0 })).toBe(false);
+    expect(armPassed({ ...base, toolcallRequired: true, toolcallVerdict: "QUALIFIED", suiteExit: 0 })).toBe(true);
+    expect(canaryVerdict([{ ...base, suiteRequired: true, suiteExit: null, benchmarkRequired: true, benchmarkExit: 0, benchmarkOraclesPassed: true }], null, true)).toBe("NO-GO");
+    expect(armPassed({ ...base, suiteExit: 0, benchmarkExit: 1 })).toBe(false);
+    expect(armPassed({ ...base, suiteExit: 1, benchmarkExit: 0 })).toBe(false);
+    expect(readBenchmarkReport(JSON.stringify({ summaries: [{ concurrency: 1, requests: 3, successfulRequests: 3, oraclePasses: 2 }] }))?.allOraclesPassed).toBe(false);
+    expect(readBenchmarkReport(JSON.stringify({ summaries: [{ concurrency: 1, requests: 3, successfulRequests: 3, oraclePasses: 3 }] }))?.allOraclesPassed).toBe(true);
+  });
+
+  it("includes benchmark column and EVIDENCE_ONLY wording in renderCanarySummary", () => {
+    const config = parseCanaryConfig(spikeText);
+    const md = renderCanarySummary({
+      config,
+      verdict: "EVIDENCE_ONLY",
+      arms: [{
+        label: "arm-a-np1-128k", required: true, skipped: null, serverReady: true, loadSeconds: 12,
+        suiteExit: null, suitePassed: null, suiteTotal: null, failedChecks: [], toolcallVerdict: null,
+        benchmarkExit: 0, benchmarkSummary: "N=1: 3/3 ok 40.2 tok/s",
+        peakGttBytes: 25 * 1024 ** 3, minUsableBytes: 70 * 1024 ** 3, serverStopped: true, error: null,
+      }],
+      stopReason: null,
+      windowClosed: true,
+      closeError: null,
+      residency: [],
+    });
+    expect(md).toContain("Verdict: **EVIDENCE_ONLY**");
+    expect(md).toContain("evaluate spike thresholds from benchmark.json");
+    expect(md).toContain("| Benchmark |");
+    expect(md).toContain("| Peak RSS |");
+    expect(md).toContain("| Swap in/out |");
+    expect(md).toContain("N=1: 3/3 ok 40.2 tok/s");
+  });
+
+  it("parses server RSS and vmstat swap counters for spike headroom reporting", () => {
+    expect(parseProcStatusRssBytes("Name:\tllama-server\nVmHWM:\t44040192 kB\nVmRSS:\t41943040 kB\n")).toBe(44040192 * 1024);
+    expect(parseProcStatusRssBytes("Name:\tllama-server\nVmRSS:\t1024 kB\n")).toBe(1024 * 1024);
+    expect(parseProcStatusRssBytes("Name:\tllama-server\n")).toBeNull();
+    expect(parseVmstatSwapPages("nr_free_pages 123\npswpin 42\npswpout 9\n")).toEqual({ pswpin: 42, pswpout: 9 });
+    expect(parseVmstatSwapPages("nr_free_pages 123\n")).toBeNull();
+
+    const config = parseCanaryConfig(spikeText);
+    const md = renderCanarySummary({
+      config,
+      verdict: "EVIDENCE_ONLY",
+      arms: [{
+        label: "arm-c-np2-256k", required: true, skipped: null, serverReady: true, loadSeconds: 18,
+        suiteExit: null, suitePassed: null, suiteTotal: null, failedChecks: [], toolcallVerdict: null,
+        benchmarkExit: 0, benchmarkSummary: "N=2: 7/7 ok 61.2 tok/s",
+        peakGttBytes: 38 * 1024 ** 3, peakServerRssBytes: 52 * 1024 ** 3,
+        swapInPagesDelta: 0, swapOutPagesDelta: 0,
+        minUsableBytes: 42 * 1024 ** 3, serverStopped: true, error: null,
+      }],
+      stopReason: null,
+      windowClosed: true,
+      closeError: null,
+      residency: [],
+    });
+    expect(md).toContain("52.0 GiB");
+    expect(md).toContain("| 0/0 |");
+  });
+
+  it("fails closed when a benchmark arm runs without runtime digests or after bundled lib drift", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "canary-bench-bin-"));
+    const binDir = join(dir, "bin");
+    const spawned = join(dir, "SPAWNED");
+    const bin = join(binDir, "fake-llama-server");
+    const lib = join(binDir, "libggml.so.1");
+    const gguf = join(dir, "x.gguf");
+    execFileSync("mkdir", ["-p", binDir]);
+    const binBytes = `#!/bin/sh\ntouch '${spawned}'\n`;
+    writeFileSync(bin, binBytes);
+    writeFileSync(lib, "original-lib");
+    writeFileSync(gguf, "original-model");
+    chmodSync(bin, 0o755);
+    const binSha = createHash("sha256").update(binBytes).digest("hex");
+    const ggufSha = createHash("sha256").update("original-model").digest("hex");
+    const bundleSha = (await hashRuntimeBundleNoFollow(bin)).bundleSha256;
+    const config = {
+      ...parseCanaryConfig(TEXT),
+      runtimeBin: bin,
+      gguf,
+      ggufSha256: ggufSha,
+      port: 5926,
+      arms: [{ label: "bench", required: true, minChildSecondsLeft: 0, serverArgs: ["-c", "4096", "-np", "1", "--cache-ram", "16384", "--ctx-checkpoints", "32", "--checkpoint-min-step", "8192", "--cache-idle-slots", "--metrics"], suiteArgs: [], toolcallTrials: 0, benchmark: baseBench }],
+    };
+    const missing = await runArm(
+      { config, configSha256: "x", gatewayOrigin: "http://127.0.0.1:8080", gpuPci: null, runnerRelease: null, repo: process.cwd(), gatewayToolChoiceNone: false, runtimeBinarySha256: null, runtimeBundleSha256: null },
+      config.arms[0]!, dir, boundFetch(["http://127.0.0.1:5926"]), new AbortController().signal, { peakGtt: null, minUsable: null }, new Set(),
+    );
+    expect(missing.error).toMatch(new RegExp(`^${RUNTIME_PROBLEM_PREFIX}sha256 missing`));
+    expect(missing.serverStopped).toBe(true);
+    expect(existsSync(spawned)).toBe(false);
+
+    const mismatch = await runArm(
+      { config, configSha256: "x", gatewayOrigin: "http://127.0.0.1:8080", gpuPci: null, runnerRelease: null, repo: process.cwd(), gatewayToolChoiceNone: false, runtimeBinarySha256: "0".repeat(64), runtimeBundleSha256: bundleSha },
+      config.arms[0]!, dir, boundFetch(["http://127.0.0.1:5926"]), new AbortController().signal, { peakGtt: null, minUsable: null }, new Set(),
+    );
+    expect(mismatch.error).toMatch(new RegExp(`^${RUNTIME_PROBLEM_PREFIX}sha256 changed`));
+    expect(mismatch.serverStopped).toBe(true);
+    expect(existsSync(spawned)).toBe(false);
+
+    const swapDuringWindow = await runArm(
+      { config, configSha256: "x", gatewayOrigin: "http://127.0.0.1:8080", gpuPci: null, runnerRelease: null, repo: process.cwd(), gatewayToolChoiceNone: false, runtimeBinarySha256: binSha, runtimeBundleSha256: bundleSha },
+      config.arms[0]!, dir, boundFetch(["http://127.0.0.1:5926"]), new AbortController().signal, { peakGtt: null, minUsable: null }, new Set(),
+      undefined,
+      async () => {
+        writeFileSync(lib, "tampered-lib");
+        return null;
+      },
+    );
+    expect(swapDuringWindow.error).toMatch(new RegExp(`^${RUNTIME_PROBLEM_PREFIX}bundle changed while revalidating`));
+    expect(swapDuringWindow.serverStopped).toBe(true);
+    expect(existsSync(spawned)).toBe(false);
+
+    // Model GGUF swapped during window revalidation fails closed without spawning.
+    writeFileSync(lib, "original-lib");
+    const restoredBundleSha = (await hashRuntimeBundleNoFollow(bin)).bundleSha256;
+    const modelSwapDuringWindow = await runArm(
+      { config, configSha256: "x", gatewayOrigin: "http://127.0.0.1:8080", gpuPci: null, runnerRelease: null, repo: process.cwd(), gatewayToolChoiceNone: false, runtimeBinarySha256: binSha, runtimeBundleSha256: restoredBundleSha },
+      config.arms[0]!, dir, boundFetch(["http://127.0.0.1:5926"]), new AbortController().signal, { peakGtt: null, minUsable: null }, new Set(),
+      undefined,
+      async () => {
+        writeFileSync(gguf, "tampered-model");
+        return null;
+      },
+    );
+    expect(modelSwapDuringWindow.error).toMatch(new RegExp(`^${MODEL_PROBLEM_PREFIX}changed while revalidating`));
+    expect(modelSwapDuringWindow.serverStopped).toBe(true);
+    expect(existsSync(spawned)).toBe(false);
+
+    // Suite-only arm in a mixed config still enforces the run's runtime pin before launch.
+    const suiteOnlyArm = { label: "suite-only", required: false, minChildSecondsLeft: 0, serverArgs: ["-c", "4096", "-np", "1"], suiteArgs: ["--only", "text"], toolcallTrials: 0 };
+    const mixedConfig = { ...config, arms: [config.arms[0]!, suiteOnlyArm] };
+    const mixedDrift = await runArm(
+      { config: mixedConfig, configSha256: "x", gatewayOrigin: "http://127.0.0.1:8080", gpuPci: null, runnerRelease: null, repo: process.cwd(), gatewayToolChoiceNone: false, runtimeBinarySha256: binSha, runtimeBundleSha256: "f".repeat(64) },
+      suiteOnlyArm, dir, boundFetch(["http://127.0.0.1:5926"]), new AbortController().signal, { peakGtt: null, minUsable: null }, new Set(),
+    );
+    expect(mixedDrift.error).toMatch(new RegExp(`^${RUNTIME_PROBLEM_PREFIX}bundle sha256 changed`));
+    expect(existsSync(spawned)).toBe(false);
+
+    // A symlink escaping bin/ is rejected by hashRuntimeBundleNoFollow.
+    const outside = join(dir, "outside.so");
+    writeFileSync(outside, "evil");
+    symlinkSync(outside, join(binDir, "libescape.so"));
+    await expect(hashRuntimeBundleNoFollow(bin)).rejects.toThrow(/escapes bin\/|unreadable/);
   });
 });

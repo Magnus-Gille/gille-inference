@@ -2,6 +2,7 @@ import { readFileSync } from "node:fs";
 
 import { describe, expect, it } from "vitest";
 
+import { main as opMain, parseRunFlags } from "../scripts/op.js";
 import { approvalFingerprint, Engine, type Action, type EngineOptions } from "../src/homeserver/op/engine.js";
 import { createCanaryProcedure, KEY_TTL_SECONDS, RUNTIME_MAX_SECONDS, STOP_TIMEOUT_SECONDS, unitRuntimeMaxSeconds, WINDOW_SECONDS } from "../src/homeserver/op/procedures/canary.js";
 import { dryRunArgv, startArgv } from "../src/homeserver/op/systemd.js";
@@ -726,5 +727,142 @@ describe("op canary runs from a read-only copy of the verified commit (INFER-656
     expect(rec.argv.join(" ")).toContain("--dry-run");
     expect(host.files.get(path)!.text).not.toContain("hs_owner_");
     expect(journalText(host)).toMatch(/"event":"dry-run-intent"/);
+  });
+
+  it("supports --config <name> strictly for canary plan|run (INFER-645)", async () => {
+    expect(parseRunFlags(["--config", "infer-645-qwen4-parallel"])).toEqual({ configName: "infer-645-qwen4-parallel" });
+    expect(parseRunFlags(["--config", "../secret"])).toBeNull();
+    expect(parseRunFlags(["--config", "current.json"])).toBeNull();
+    expect(parseRunFlags(["--config", "a/b"])).toBeNull();
+    expect(parseRunFlags(["--config", "foo", "--config", "bar"])).toBeNull();
+
+    const host = new CanaryM5();
+    expect(await opMain(["canary", "plan", "--config", "infer-645-qwen4-parallel"], host)).toBe(0);
+    expect(host.out.join("\n")).toContain("deploy/canary/infer-645-qwen4-parallel.json");
+    expect(host.out.join("\n")).toContain("Nästa steg: npm run op -- canary run --config infer-645-qwen4-parallel");
+
+    const badProc = new CanaryM5();
+    expect(await opMain(["gate-b", "plan", "--config", "infer-645-qwen4-parallel"], badProc)).toBe(2);
+
+    const badAction = new CanaryM5();
+    expect(await opMain(["canary", "status", "--config", "infer-645-qwen4-parallel"], badAction)).toBe(2);
+  });
+
+  it("pins runtimeBinarySha256 from dry run into the live unit env (INFER-645)", async () => {
+    const host = new CanaryM5();
+    const binSha = "c".repeat(64);
+    host.dryRun = { runtimeBinarySha256: binSha };
+    finishOnWait(host);
+    expect(await act(host, "run")).toBe(0);
+    const liveUnit = [...host.units.entries()].find(([name]) => !name.endsWith("-dryrun.service"))![1];
+    expect(liveUnit.argv).toContain(`Environment=CANARY_APPROVED_RUNTIME_SHA256=${binSha}`);
+  });
+
+  it("binds chat approval to runtime digest for benchmark configs (INFER-645)", async () => {
+    const spikeObj = JSON.parse(readFileSync(new URL("../deploy/canary/infer-645-qwen4-parallel.json", import.meta.url), "utf8")) as Record<string, unknown>;
+    spikeObj["minStartUsableGiB"] = 40;
+    const spikeConfig = JSON.stringify(spikeObj);
+    const binSha = "d".repeat(64);
+    const spikeSha = "e".repeat(64);
+    const host = new CanaryM5();
+    host.files.set(`${REPO}/deploy/canary/current.json`, { text: spikeConfig, mode: 0o644 });
+    host.answer = null;
+    host.dryRun = { model: "qwen4-35b-a3b", port: 5920, configSha256: spikeSha, runtimeBinarySha256: binSha };
+    const mismatch = await engine(host, {
+      agentApproval: {
+        ref: "cmsg_bad_rt",
+        expect: { runner: SHA.slice(0, 12), model: "qwen4-35b-a3b", config: spikeSha.slice(0, 12), toolChoiceNone: "gateway", gateway: LIVE.slice(0, 12), runtime: "0".repeat(12) },
+        notAfter: NOT_AFTER,
+        residents: "-",
+      },
+      noWait: true,
+    }).dispatch("run");
+    expect(mismatch).toBe(1);
+    expect(errorCode(host)).toBe("APPROVAL_MISMATCH");
+
+    const host2 = new CanaryM5();
+    host2.files.set(`${REPO}/deploy/canary/current.json`, { text: spikeConfig, mode: 0o644 });
+    host2.answer = null;
+    host2.dryRun = { model: "qwen4-35b-a3b", port: 5920, configSha256: spikeSha, runtimeBinarySha256: binSha };
+    const ok = await engine(host2, {
+      agentApproval: {
+        ref: "cmsg_ok_rt",
+        expect: { runner: SHA.slice(0, 12), model: "qwen4-35b-a3b", config: spikeSha.slice(0, 12), toolChoiceNone: "gateway", gateway: LIVE.slice(0, 12), runtime: binSha.slice(0, 12) },
+        notAfter: NOT_AFTER,
+        residents: "-",
+      },
+      noWait: true,
+    }).dispatch("run");
+    expect(ok).toBe(0);
+    expect(host2.out.join("\n")).toContain(`Runtime-bunt SHA-256: ${binSha.slice(0, 12)}`);
+  });
+
+  it("preserves the selected --config on bare resume and rejects conflicting explicit --config (INFER-645)", async () => {
+    const spikeObj = JSON.parse(readFileSync(new URL("../deploy/canary/infer-645-qwen4-parallel.json", import.meta.url), "utf8")) as Record<string, unknown>;
+    spikeObj["minStartUsableGiB"] = 40;
+    const spikeConfig = JSON.stringify(spikeObj);
+    const namedPath = `${REPO}/deploy/canary/infer-645-qwen4-parallel.json`;
+    // Test with registry directly so explicitConfig=true is set as op.ts does.
+    const hostNamed = new CanaryM5();
+    hostNamed.files.set(namedPath, { text: spikeConfig, mode: 0o644 });
+    hostNamed.stageFails = "tar";
+    const namedProc = procedures({ canaryConfigPath: "deploy/canary/infer-645-qwen4-parallel.json" }).find((p) => p.name === "canary")!;
+    expect(await new Engine(namedProc, { host: hostNamed, repo: REPO, node: NODE }).dispatch("run")).toBe(1);
+    const saved = listRuns(hostNamed, "canary")[0]!;
+    expect(saved.data["configPath"]).toBe("deploy/canary/infer-645-qwen4-parallel.json");
+
+    // Bare canary plan also previews the saved named configuration (and explicit conflict fails with CONFIG_MISMATCH).
+    hostNamed.out = [];
+    const barePlanProc = procedures().find((p) => p.name === "canary")!;
+    expect(await new Engine(barePlanProc, { host: hostNamed, repo: REPO, node: NODE }).dispatch("plan")).toBe(0);
+    expect(hostNamed.out.join("\n")).toContain("qwen4-35b-a3b (INFER-645)");
+    hostNamed.out = [];
+    const conflictPlanProc = procedures({ canaryConfigPath: "deploy/canary/current.json" }).find((p) => p.name === "canary")!;
+    expect(await new Engine(conflictPlanProc, { host: hostNamed, repo: REPO, node: NODE }).dispatch("plan")).toBe(1);
+    expect(errorCode(hostNamed)).toBe("CONFIG_MISMATCH");
+
+    // Resume with bare op canary run (no --config) MUST keep the named config, not fall back to current.json.
+    hostNamed.stageFails = null;
+    hostNamed.out = [];
+    const defaultProc = procedures().find((p) => p.name === "canary")!;
+    expect(await new Engine(defaultProc, { host: hostNamed, repo: REPO, node: NODE }).dispatch("run")).toBe(1);
+    expect(hostNamed.out.join("\n")).toContain("Config: qwen4-35b-a3b (INFER-645)");
+    expect(hostNamed.out.join("\n")).toContain("modell eller port skiljer sig från configen");
+    const dryRunPath = [...hostNamed.files.keys()].find((p) => /\/launch-dryrun-[0-9a-f]{12}\.json$/.test(p))!;
+    expect(hostNamed.files.get(dryRunPath)!.text).toContain("deploy/canary/infer-645-qwen4-parallel.json");
+
+    // Resume with a different explicit --config MUST fail with CONFIG_MISMATCH before sudo/start.
+    hostNamed.out = [];
+    const beforeSudo = hostNamed.sudoValidations;
+    const otherProc = procedures({ canaryConfigPath: "deploy/canary/current.json" }).find((p) => p.name === "canary")!;
+    expect(await new Engine(otherProc, { host: hostNamed, repo: REPO, node: NODE }).dispatch("run")).toBe(1);
+    expect(errorCode(hostNamed)).toBe("CONFIG_MISMATCH");
+    expect(hostNamed.sudoValidations).toBe(beforeSudo);
+
+    // Default run (current.json) also rejects resuming with a different explicit --config.
+    const hostDefault = new CanaryM5();
+    hostDefault.files.set(namedPath, { text: spikeConfig, mode: 0o644 });
+    hostDefault.stageFails = "tar";
+    expect(await engine(hostDefault).dispatch("run")).toBe(1);
+    expect(listRuns(hostDefault, "canary")[0]!.data["configPath"]).toBe("deploy/canary/current.json");
+    hostDefault.out = [];
+    const beforeDefaultSudo = hostDefault.sudoValidations;
+    const conflictProc = procedures({ canaryConfigPath: "deploy/canary/infer-645-qwen4-parallel.json" }).find((p) => p.name === "canary")!;
+    expect(await new Engine(conflictProc, { host: hostDefault, repo: REPO, node: NODE }).dispatch("run")).toBe(1);
+    expect(errorCode(hostDefault)).toBe("CONFIG_MISMATCH");
+    expect(hostDefault.sudoValidations).toBe(beforeDefaultSudo);
+
+    // Legacy open run saved without configPath is implicitly bound to deploy/canary/current.json.
+    const hostLegacy = new CanaryM5();
+    hostLegacy.files.set(namedPath, { text: spikeConfig, mode: 0o644 });
+    saveState(hostLegacy, {
+      version: 1, procedure: "canary", runId: "canary-20261211t010000z", createdAt: "2026-12-11T01:00:00.000Z", sha: SHA,
+      phase: "created", keyGeneration: 1, keyAlias: null, keyExpiresAt: null, startIntentAt: null, startedAt: null,
+      data: { configSha12: CONFIG_SHA.slice(0, 12) }, intents: [{ at: "2026-12-11T01:00:01.000Z", action: "prepare" }],
+    });
+    hostLegacy.out = [];
+    const legacyConflict = procedures({ canaryConfigPath: "deploy/canary/infer-645-qwen4-parallel.json" }).find((p) => p.name === "canary")!;
+    expect(await new Engine(legacyConflict, { host: hostLegacy, repo: REPO, node: NODE }).dispatch("run")).toBe(1);
+    expect(errorCode(hostLegacy)).toBe("CONFIG_MISMATCH");
   });
 });

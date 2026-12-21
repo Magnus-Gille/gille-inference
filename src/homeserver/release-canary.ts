@@ -7,10 +7,32 @@
  * exclusive maintenance window, so the transient server never competes with gateway traffic, and it
  * never touches llama-swap, the roster or the gateway configuration.
  */
+import { createHash } from "node:crypto";
 import { posix } from "node:path";
 
 import type { HostSample, ProtectedUnitState } from "./gate-b-calibration.js";
+import { hashDraftSettings, hashServerArgsForAxis, STRIX_COMPARISON_AXES, validateServerProvenance, type StrixComparisonAxis, type StrixServerProvenance, type StrixServerSummary } from "./strix-server-benchmark.js";
 import { TOOL_CHOICE_NONE_CONTRACT } from "./tool-choice-none.js";
+
+/** Optional concurrent benchmark run inside a canary arm via scripts/strix-server-benchmark.ts (INFER-645). */
+export interface CanaryBenchmark {
+  /** Reviewed fixture file under docs/experiments/, relative canonical path ending in .json. */
+  fixtures: string;
+  /** 1–4 unique concurrency levels, each integer 1–8. */
+  concurrency: number[];
+  /** Repetitions per fixture/concurrency (integer 1–5). */
+  repetitions: number;
+  /** Optional maxTokens (integer 16–4096). */
+  maxTokens?: number;
+  /** Optional timeoutMs (integer 10000–600000). */
+  timeoutMs?: number;
+  /** Quantization label for StrixServerProvenance (safe token, e.g. "Q4_K_M"). */
+  quant: string;
+  /** 40-char lowercase hex runtime commit for StrixServerProvenance. */
+  runtimeCommit: string;
+  /** Optional explicit cache_prompt value forwarded to llama-server (false = cold prompt timing). */
+  cachePrompt?: boolean;
+}
 
 export interface CanaryArm {
   label: string;
@@ -22,6 +44,8 @@ export interface CanaryArm {
   suiteArgs: string[];
   /** 0 skips the tool-call gate for this arm. */
   toolcallTrials: number;
+  /** Optional concurrent benchmark executed against the arm's loopback llama-server. */
+  benchmark?: CanaryBenchmark;
 }
 
 export interface CanaryConfig {
@@ -77,7 +101,8 @@ const ABS_PATH = /^\/home\/magnus\/[A-Za-z0-9._/-]{1,200}$/;
  * flags (`--base` for `--base-url`) are refused because only exact allowed flags pass.
  */
 const SERVER_FLAGS = new Set([
-  "-c", "-ngl", "-ub", "-b", "-np", "--jinja", "-fa", "-ctk", "-ctv", "--cache-ram", "-t", "--no-mmap",
+  "-c", "-ngl", "-ub", "-b", "-np", "--jinja", "-fa", "-ctk", "-ctv", "--cache-ram", "-t", "--no-mmap", "--metrics",
+  "--ctx-checkpoints", "--checkpoint-min-step", "--cache-idle-slots", "--no-cache-idle-slots",
   // Thinking control for templates that think by default (LFM3: enable_thinking=true).
   "--reasoning", "--reasoning-budget",
   // Speculation: built-in MTP from the same GGUF (NemoChonk, llama.cpp #35052), or a DFlash/DFlash2
@@ -96,12 +121,13 @@ function fail(message: string): never {
   throw new Error(`canary config: ${message}`);
 }
 
-/** Every token that starts with "-" must be an allowed flag; values may not start with "-". */
+/** Every token that starts with "-" must be an allowed flag; values may not start with "-" except `--cache-ram -1`. */
 function stringArray(value: unknown, what: string, allowed: Set<string>, hasDraftModel = false): string[] {
   if (!Array.isArray(value) || value.length > 40) fail(`${what} must be an array of at most 40 strings`);
-  const out = value.map((a) => {
+  const out = value.map((a, i) => {
     if (typeof a !== "string" || !ARG.test(a)) fail(`${what} has an unsafe argument`);
-    if (a.startsWith("-") && !allowed.has(a)) fail(`${what} may not set ${a}`);
+    const isUnlimitedCacheRam = a === "-1" && i > 0 && value[i - 1] === "--cache-ram" && allowed.has("--cache-ram");
+    if (a.startsWith("-") && !allowed.has(a) && !isUnlimitedCacheRam) fail(`${what} may not set ${a}`);
     return a;
   });
   // Value-restricted flags: built-in MTP, or DFlash/DFlash2 only when the config pins a draft
@@ -119,6 +145,63 @@ function stringArray(value: unknown, what: string, allowed: Set<string>, hasDraf
     if (out.filter((a) => a === once).length > 1) fail(`${what} may set ${once} once`);
   }
   if (out.includes("-ngld") && !usesDraftModel(out)) fail(`${what} -ngld needs a draft-model --spec-type`);
+  return out;
+}
+
+const BENCHMARK_FIXTURES_RE = /^docs\/experiments\/[A-Za-z0-9._-]{1,100}\.json$/;
+const BENCHMARK_QUANT_RE = /^[A-Za-z0-9._-]{1,32}$/;
+
+function parseCanaryBenchmark(value: unknown, what: string): CanaryBenchmark {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) fail(`${what} must be an object`);
+  const raw = value as Record<string, unknown>;
+  const known = new Set(["fixtures", "concurrency", "repetitions", "maxTokens", "timeoutMs", "quant", "runtimeCommit", "cachePrompt"]);
+  for (const key of Object.keys(raw)) if (!known.has(key)) fail(`${what} has unknown field ${key}`);
+  const fixtures = raw["fixtures"];
+  if (typeof fixtures !== "string" || !BENCHMARK_FIXTURES_RE.test(fixtures) || fixtures.includes("..") || posix.normalize(fixtures) !== fixtures) {
+    fail(`${what}.fixtures must be a canonical docs/experiments/<name>.json path`);
+  }
+  const concurrency = raw["concurrency"];
+  if (!Array.isArray(concurrency) || concurrency.length < 1 || concurrency.length > 4) {
+    fail(`${what}.concurrency must hold 1–4 entries`);
+  }
+  const seen = new Set<number>();
+  for (const n of concurrency) {
+    if (typeof n !== "number" || !Number.isInteger(n) || n < 1 || n > 8 || seen.has(n)) {
+      fail(`${what}.concurrency entries must be unique integers 1–8`);
+    }
+    seen.add(n);
+  }
+  const repetitions = raw["repetitions"];
+  if (typeof repetitions !== "number" || !Number.isInteger(repetitions) || repetitions < 1 || repetitions > 5) {
+    fail(`${what}.repetitions must be an integer 1–5`);
+  }
+  const quant = raw["quant"];
+  if (typeof quant !== "string" || !BENCHMARK_QUANT_RE.test(quant)) {
+    fail(`${what}.quant must be a safe token`);
+  }
+  const runtimeCommit = raw["runtimeCommit"];
+  if (typeof runtimeCommit !== "string" || !/^[0-9a-f]{40}$/.test(runtimeCommit)) {
+    fail(`${what}.runtimeCommit must be 40 lowercase hex`);
+  }
+  const out: CanaryBenchmark = { fixtures, concurrency: [...(concurrency as number[])], repetitions, quant, runtimeCommit };
+  if (Object.hasOwn(raw, "maxTokens")) {
+    const maxTokens = raw["maxTokens"];
+    if (typeof maxTokens !== "number" || !Number.isInteger(maxTokens) || maxTokens < 16 || maxTokens > 4096) {
+      fail(`${what}.maxTokens must be an integer 16–4096`);
+    }
+    out.maxTokens = maxTokens;
+  }
+  if (Object.hasOwn(raw, "timeoutMs")) {
+    const timeoutMs = raw["timeoutMs"];
+    if (typeof timeoutMs !== "number" || !Number.isInteger(timeoutMs) || timeoutMs < 10_000 || timeoutMs > 600_000) {
+      fail(`${what}.timeoutMs must be an integer 10000–600000`);
+    }
+    out.timeoutMs = timeoutMs;
+  }
+  if (Object.hasOwn(raw, "cachePrompt")) {
+    if (typeof raw["cachePrompt"] !== "boolean") fail(`${what}.cachePrompt must be a boolean`);
+    out.cachePrompt = raw["cachePrompt"];
+  }
   return out;
 }
 
@@ -170,12 +253,12 @@ export function parseCanaryConfig(text: string): CanaryConfig {
   if (typeof windowSeconds !== "number" || !Number.isInteger(windowSeconds) || windowSeconds < CANARY_LIMITS.minWindowSeconds || windowSeconds > CANARY_LIMITS.maxWindowSeconds) {
     fail(`windowSeconds must be ${CANARY_LIMITS.minWindowSeconds}–${CANARY_LIMITS.maxWindowSeconds}`);
   }
-  if (!Array.isArray(arms) || arms.length === 0 || arms.length > 4) fail("arms must hold 1–4 arms");
+  if (!Array.isArray(arms) || arms.length === 0 || arms.length > 6) fail("arms must hold 1–6 arms");
   const labels = new Set<string>();
   const parsed = arms.map((a: unknown, i): CanaryArm => {
     if (typeof a !== "object" || a === null || Array.isArray(a)) fail(`arm ${i} must be an object`);
     const arm = a as Record<string, unknown>;
-    const armKnown = new Set(["label", "required", "minChildSecondsLeft", "serverArgs", "suiteArgs", "toolcallTrials"]);
+    const armKnown = new Set(["label", "required", "minChildSecondsLeft", "serverArgs", "suiteArgs", "toolcallTrials", "benchmark"]);
     for (const key of Object.keys(arm)) if (!armKnown.has(key)) fail(`arm ${i} has unknown field ${key}`);
     if (typeof arm["label"] !== "string" || !LABEL.test(arm["label"]) || labels.has(arm["label"])) fail(`arm ${i} needs a unique lowercase label`);
     labels.add(arm["label"]);
@@ -184,13 +267,37 @@ export function parseCanaryConfig(text: string): CanaryConfig {
     if (typeof left !== "number" || !Number.isInteger(left) || left < 0 || left > windowSeconds) fail(`arm ${i} minChildSecondsLeft is out of range`);
     const trials = arm["toolcallTrials"];
     if (typeof trials !== "number" || !Number.isInteger(trials) || trials < 0 || trials > 5) fail(`arm ${i} toolcallTrials must be 0–5`);
+    const suiteArgs = stringArray(arm["suiteArgs"], `arm ${i} suiteArgs`, SUITE_FLAGS);
+    const serverArgs = stringArray(arm["serverArgs"], `arm ${i} serverArgs`, SERVER_FLAGS, hasDraftPath);
+    const benchmark = Object.hasOwn(arm, "benchmark") ? parseCanaryBenchmark(arm["benchmark"], `arm ${i} benchmark`) : undefined;
+    if (benchmark !== undefined) {
+      const parseExplicitInt = (flag: string, min: number): void => {
+        const hits = serverArgs.reduce<number[]>((acc, tok, idx) => (tok === flag ? [...acc, idx] : acc), []);
+        if (hits.length !== 1) fail(`arm ${i} benchmark requires exactly one explicit ${flag}`);
+        const raw = serverArgs[hits[0]! + 1];
+        if (raw === undefined || !/^-?\d+$/.test(raw) || Number(raw) < min || !Number.isSafeInteger(Number(raw))) {
+          fail(`arm ${i} benchmark ${flag} requires an integer >= ${min}`);
+        }
+      };
+      parseExplicitInt("-c", 1);
+      parseExplicitInt("-np", 1);
+      parseExplicitInt("--cache-ram", -1);
+      parseExplicitInt("--ctx-checkpoints", 0);
+      parseExplicitInt("--checkpoint-min-step", 0);
+      const idleOnCount = serverArgs.filter((tok) => tok === "--cache-idle-slots").length;
+      const idleOffCount = serverArgs.filter((tok) => tok === "--no-cache-idle-slots").length;
+      if (idleOnCount + idleOffCount !== 1) {
+        fail(`arm ${i} benchmark requires exactly one of --cache-idle-slots or --no-cache-idle-slots`);
+      }
+    }
     return {
       label: arm["label"],
       required: arm["required"],
       minChildSecondsLeft: left,
-      serverArgs: stringArray(arm["serverArgs"], `arm ${i} serverArgs`, SERVER_FLAGS, hasDraftPath),
-      suiteArgs: stringArray(arm["suiteArgs"], `arm ${i} suiteArgs`, SUITE_FLAGS),
+      serverArgs,
+      suiteArgs,
       toolcallTrials: trials,
+      ...(benchmark === undefined ? {} : { benchmark }),
     };
   });
   if (!parsed.some((a) => a.required)) fail("at least one arm must be required");
@@ -409,20 +516,181 @@ export function floorViolation(sample: HostSample, diskFreeBytes: number | null)
 
 /**
  * llama-swap residency after the arms may only have lost models (a TTL can expire during the
- * window); a model that appeared, or the canary's own model in llama-swap, means something
- * loaded around the fence.
+ * window); a model that appeared, or the canary's own model in llama-swap (unless this is a
+ * same-model benchmark spike and that model was already resident before the window opened), means
+ * something loaded around the fence.
  */
-export function residencyProblems(before: Array<{ model: string }>, after: Array<{ model: string }>, canaryModel: string): string[] {
+export function residencyProblems(
+  before: Array<{ model: string }>,
+  after: Array<{ model: string }>,
+  canaryModel: string,
+  allowPreResident = false,
+): string[] {
   const had = new Set(before.map((r) => r.model));
   const out: string[] = [];
   for (const row of after) {
-    if (row.model === canaryModel) out.push(`${row.model} is resident in llama-swap`);
-    else if (!had.has(row.model)) out.push(`${row.model} became resident during the window`);
+    if (row.model === canaryModel && (!allowPreResident || !had.has(row.model))) {
+      out.push(`${row.model} is resident in llama-swap`);
+    } else if (!had.has(row.model)) {
+      out.push(`${row.model} became resident during the window`);
+    }
   }
   return out;
 }
 
 // ─── Summary ─────────────────────────────────────────────────────────────────────────────
+
+function flagValue(args: readonly string[], flag: string): string | null {
+  const i = args.lastIndexOf(flag);
+  return i >= 0 && i + 1 < args.length ? args[i + 1]! : null;
+}
+
+function positiveFlagInt(args: readonly string[], flag: string, fallback: number): number {
+  const raw = flagValue(args, flag);
+  if (raw === null) return fallback;
+  const n = Number(raw);
+  return Number.isInteger(n) && n > 0 ? n : fallback;
+}
+
+function nonNegativeFlagInt(args: readonly string[], flag: string, fallback: number): number {
+  const raw = flagValue(args, flag);
+  if (raw === null) return fallback;
+  const n = Number(raw);
+  return Number.isInteger(n) && n >= 0 ? n : fallback;
+}
+
+/**
+ * Construct and validate a StrixServerProvenance document for a canary arm with `benchmark`
+ * configured, bound to the exact argv passed to llama-server.
+ */
+export function buildCanaryArmProvenance(input: {
+  config: CanaryConfig;
+  arm: CanaryArm;
+  runtimeBinarySha256: string;
+  runtimeBundleSha256?: string | null;
+  kernel: string;
+  mesaVersion?: string | null;
+}): StrixServerProvenance {
+  const { config, arm } = input;
+  if (arm.benchmark === undefined) fail(`arm ${arm.label} has no benchmark config`);
+  const argv = serverArgv(config, arm);
+  const specFlags = new Set(["--spec-type", "--spec-draft-n-max", "-md", "-ngld"]);
+  const invariantArgv: string[] = [];
+  for (let i = 0; i < argv.length; i += 1) {
+    if (specFlags.has(argv[i]!)) { i += 1; continue; }
+    invariantArgv.push(argv[i]!);
+  }
+  const faRaw = flagValue(arm.serverArgs, "-fa");
+  const flashAttention: "on" | "off" | "auto" = faRaw === "on" || faRaw === "off" ? faRaw : "auto";
+  const speculation = flagValue(arm.serverArgs, "--spec-type") ?? "none";
+  const depthRaw = flagValue(arm.serverArgs, "--spec-draft-n-max");
+  const draftDepth = depthRaw === null ? null : Number(depthRaw);
+  const cacheRamRaw = flagValue(arm.serverArgs, "--cache-ram");
+  const cacheRamMiB = cacheRamRaw === null ? 0 : Number(cacheRamRaw);
+  const hasExternalDrafter = usesDraftModel(arm.serverArgs) && config.draftGgufSha256 !== null;
+  const ngldRaw = flagValue(arm.serverArgs, "-ngld");
+  const draftSettings = ngldRaw === null ? [] : ([["-ngld", ngldRaw]] as const);
+  const cacheIdleSlots: "on" | "off" = arm.serverArgs.includes("--cache-idle-slots") ? "on" : "off";
+  const raw: StrixServerProvenance = {
+    schemaVersion: 1,
+    modelArtifactSha256: config.ggufSha256,
+    runtimeCommit: arm.benchmark.runtimeCommit,
+    runtimeBinarySha256: input.runtimeBinarySha256,
+    ...(typeof input.runtimeBundleSha256 === "string" && /^[0-9a-f]{64}$/.test(input.runtimeBundleSha256)
+      ? { runtimeBundleSha256: input.runtimeBundleSha256 }
+      : {}),
+    serverArgsSha256: createHash("sha256").update(JSON.stringify(argv)).digest("hex"),
+    serverArgsInvariantSha256: createHash("sha256").update(JSON.stringify(invariantArgv)).digest("hex"),
+    serverArgsAxisInvariants: Object.fromEntries(
+      STRIX_COMPARISON_AXES.map((axis) => [axis, hashServerArgsForAxis(argv, axis)]),
+    ) as Record<StrixComparisonAxis, string>,
+    backend: "vulkan",
+    quant: arm.benchmark.quant,
+    kernel: input.kernel,
+    mesaVersion: input.mesaVersion ?? null,
+    rocmVersion: null,
+    contextSize: positiveFlagInt(arm.serverArgs, "-c", 4096),
+    kvTypeK: flagValue(arm.serverArgs, "-ctk") ?? "f16",
+    kvTypeV: flagValue(arm.serverArgs, "-ctv") ?? "f16",
+    flashAttention,
+    batch: positiveFlagInt(arm.serverArgs, "-b", 2048),
+    ubatch: positiveFlagInt(arm.serverArgs, "-ub", 512),
+    parallelism: positiveFlagInt(arm.serverArgs, "-np", 1),
+    speculation,
+    draftDepth: draftDepth !== null && Number.isInteger(draftDepth) && draftDepth > 0 ? draftDepth : null,
+    ...(hasExternalDrafter ? {
+      draftArtifactSha256: config.draftGgufSha256!,
+      draftSettingsSha256: hashDraftSettings(draftSettings),
+    } : {}),
+    speculationThresholdsSha256: hashDraftSettings([]),
+    cacheRamMiB: Number.isInteger(cacheRamMiB) && cacheRamMiB >= -1 ? cacheRamMiB : 0,
+    contextCheckpoints: nonNegativeFlagInt(arm.serverArgs, "--ctx-checkpoints", 0),
+    checkpointMinStep: nonNegativeFlagInt(arm.serverArgs, "--checkpoint-min-step", 0),
+    cacheIdleSlots,
+  };
+  return validateServerProvenance(raw);
+}
+
+/**
+ * Parse a content-free summary and aggregate oracle outcome from scripts/strix-server-benchmark.ts
+ * JSON output (never prompts, responses, or output hashes). Percentiles are computed only from
+ * underlying request samples in `batches`, never by averaging per-fixture percentiles.
+ */
+export function readBenchmarkReport(text: string | null): { summary: string; allOraclesPassed: boolean } | null {
+  if (text === null) return null;
+  try {
+    const parsed = JSON.parse(text) as { summaries?: unknown; batches?: unknown };
+    if (!Array.isArray(parsed.summaries) || parsed.summaries.length === 0) return null;
+    const byN = new Map<number, { req: number; ok: number; pass: number; tokens: number; wallMs: number; ttfts: number[] }>();
+    let totalReq = 0;
+    let totalPass = 0;
+    for (const row of parsed.summaries as Partial<StrixServerSummary>[]) {
+      if (typeof row !== "object" || row === null || typeof row.concurrency !== "number" || !Number.isInteger(row.concurrency)) return null;
+      const bucket = byN.get(row.concurrency) ?? { req: 0, ok: 0, pass: 0, tokens: 0, wallMs: 0, ttfts: [] };
+      const req = typeof row.requests === "number" && Number.isFinite(row.requests) ? row.requests : 0;
+      const ok = typeof row.successfulRequests === "number" && Number.isFinite(row.successfulRequests) ? row.successfulRequests : 0;
+      const pass = typeof row.oraclePasses === "number" && Number.isFinite(row.oraclePasses) ? row.oraclePasses : 0;
+      bucket.req += req;
+      bucket.ok += ok;
+      bucket.pass += pass;
+      totalReq += req;
+      totalPass += pass;
+      byN.set(row.concurrency, bucket);
+    }
+    if (Array.isArray(parsed.batches)) {
+      for (const batch of parsed.batches as Array<{ concurrency?: unknown; wallMs?: unknown; requests?: unknown }>) {
+        if (typeof batch !== "object" || batch === null || typeof batch.concurrency !== "number" || !Array.isArray(batch.requests)) continue;
+        const bucket = byN.get(batch.concurrency);
+        if (bucket === undefined) continue;
+        if (typeof batch.wallMs === "number" && Number.isFinite(batch.wallMs) && batch.wallMs > 0) bucket.wallMs += batch.wallMs;
+        for (const r of batch.requests as Array<{ ok?: unknown; ttftMs?: unknown; completionTokens?: unknown }>) {
+          if (typeof r !== "object" || r === null || r.ok !== true) continue;
+          if (typeof r.ttftMs === "number" && Number.isFinite(r.ttftMs)) bucket.ttfts.push(r.ttftMs);
+          if (typeof r.completionTokens === "number" && Number.isFinite(r.completionTokens)) bucket.tokens += r.completionTokens;
+        }
+      }
+    }
+    const pct = (xs: number[], f: number): number | null => {
+      if (xs.length === 0) return null;
+      const sorted = [...xs].sort((a, b) => a - b);
+      return sorted[Math.max(0, Math.ceil(f * sorted.length) - 1)]!;
+    };
+    const summary = [...byN.entries()].sort(([a], [b]) => a - b).map(([n, b]) => {
+      const tok = b.wallMs > 0 && b.tokens > 0 ? b.tokens / (b.wallMs / 1000) : null;
+      const p50 = pct(b.ttfts, 0.5);
+      const p95 = pct(b.ttfts, 0.95);
+      const ttft = p50 === null || p95 === null ? "" : ` ttft=${Math.round(p50)}/${Math.round(p95)}ms`;
+      return `N=${n}: ${b.pass}/${b.req} ok${b.ok === b.req ? "" : ` (${b.ok} http)`}${tok === null ? "" : ` ${tok.toFixed(1)} tok/s`}${ttft}`;
+    }).join("; ");
+    return { summary, allOraclesPassed: totalReq > 0 && totalPass === totalReq };
+  } catch {
+    return null;
+  }
+}
+
+export function readBenchmarkSummary(text: string | null): string | null {
+  return readBenchmarkReport(text)?.summary ?? null;
+}
 
 export interface ArmResult {
   label: string;
@@ -433,27 +701,66 @@ export interface ArmResult {
   /** Seconds from spawn to /health 200. */
   loadSeconds: number | null;
   suiteExit: number | null;
+  suiteRequired?: boolean;
   suitePassed: number | null;
   suiteTotal: number | null;
   failedChecks: string[];
   toolcallVerdict: string | null;
+  toolcallRequired?: boolean;
+  benchmarkExit?: number | null;
+  benchmarkRequired?: boolean;
+  benchmarkSummary?: string | null;
+  benchmarkOraclesPassed?: boolean | null;
   peakGttBytes: number | null;
+  peakServerRssBytes?: number | null;
+  swapInPagesDelta?: number | null;
+  swapOutPagesDelta?: number | null;
   minUsableBytes: number | null;
   serverStopped: boolean;
   error: string | null;
 }
 
-export function armPassed(r: ArmResult): boolean {
-  return r.skipped === null && r.error === null && r.serverReady && r.serverStopped && r.suiteExit === 0 &&
-    (r.toolcallVerdict === null || r.toolcallVerdict === "QUALIFIED");
+/** Parse peak resident memory from `/proc/<pid>/status` (prefers VmHWM, falls back to VmRSS). */
+export function parseProcStatusRssBytes(statusText: string): number | null {
+  const hwm = /^VmHWM:\s+(\d+)\s+kB$/m.exec(statusText);
+  if (hwm !== null) return Number(hwm[1]) * 1024;
+  const rss = /^VmRSS:\s+(\d+)\s+kB$/m.exec(statusText);
+  if (rss !== null) return Number(rss[1]) * 1024;
+  return null;
 }
 
-export type Verdict = "GO" | "NO-GO";
+/** Parse cumulative swap-in/out page counters from `/proc/vmstat`. */
+export function parseVmstatSwapPages(vmstatText: string): { pswpin: number; pswpout: number } | null {
+  const pin = /^pswpin\s+(\d+)$/m.exec(vmstatText);
+  const pout = /^pswpout\s+(\d+)$/m.exec(vmstatText);
+  if (pin === null || pout === null) return null;
+  return { pswpin: Number(pin[1]), pswpout: Number(pout[1]) };
+}
 
-export function canaryVerdict(arms: ArmResult[], stopReason: string | null): Verdict {
+export function armPassed(r: ArmResult): boolean {
+  if (r.skipped !== null || r.error !== null || !r.serverReady || !r.serverStopped) return false;
+  if (r.toolcallRequired === true && r.toolcallVerdict !== "QUALIFIED") return false;
+  if (r.toolcallVerdict !== null && r.toolcallVerdict !== "QUALIFIED") return false;
+  if (r.suiteRequired === true && r.suiteExit !== 0) return false;
+  if (r.benchmarkRequired === true && (r.benchmarkExit !== 0 || r.benchmarkOraclesPassed !== true)) return false;
+  const hasSuite = r.suiteExit !== null;
+  const hasBenchmark = r.benchmarkExit !== undefined && r.benchmarkExit !== null;
+  if (!hasSuite && !hasBenchmark) return false;
+  if (hasSuite && r.suiteExit !== 0) return false;
+  if (hasBenchmark && r.benchmarkExit !== 0) return false;
+  if (hasBenchmark && r.benchmarkOraclesPassed !== true) return false;
+  return true;
+}
+
+export type Verdict = "GO" | "NO-GO" | "EVIDENCE_ONLY";
+
+export function canaryVerdict(arms: ArmResult[], stopReason: string | null, hasBenchmark = false): Verdict {
   if (stopReason !== null) return "NO-GO";
   const required = arms.filter((a) => a.required);
-  return required.length > 0 && required.every(armPassed) ? "GO" : "NO-GO";
+  if (!(required.length > 0 && required.every(armPassed))) return "NO-GO";
+  // Benchmark configs collect throughput/headroom evidence without evaluating spike GO/HOLD thresholds.
+  if (hasBenchmark || arms.some((a) => a.benchmarkExit !== undefined && a.benchmarkExit !== null)) return "EVIDENCE_ONLY";
+  return "GO";
 }
 
 /** Suite results.json → counts and failed check names (names only, never answers). */
@@ -495,14 +802,28 @@ export function renderCanarySummary(input: {
   residency: string[];
   gatewayToolChoiceNone?: boolean;
 }): string {
+  const showBench = input.arms.some((a) => (a.benchmarkExit !== undefined && a.benchmarkExit !== null) || (a.benchmarkSummary !== undefined && a.benchmarkSummary !== null));
   const lines = [
     `## Release canary ${input.config.model} (${input.config.ticket})`,
     "",
-    `Verdict: **${input.verdict}**${input.stopReason === null ? "" : ` (stopped: ${input.stopReason})`}`,
+    `Verdict: **${input.verdict}**${input.verdict === "EVIDENCE_ONLY" ? " (evidence collected; evaluate spike thresholds from benchmark.json)" : ""}${input.stopReason === null ? "" : ` (stopped: ${input.stopReason})`}`,
     "",
-    "| Arm | Ran | Load s | Suite | Tool calls | Peak GTT | Min usable | Server stopped |",
-    "| --- | --- | --- | --- | --- | --- | --- | --- |",
-    ...input.arms.map((a) => `| ${a.label}${a.required ? "" : " (optional)"} | ${a.skipped === null ? (a.error === null ? "yes" : `error: ${a.error}`) : `no: ${a.skipped}`} | ${a.loadSeconds === null ? "-" : a.loadSeconds.toFixed(0)} | ${a.suiteTotal === null ? (a.suiteExit === null ? "-" : `exit ${a.suiteExit}`) : `${a.suitePassed}/${a.suiteTotal}`} | ${a.toolcallVerdict ?? "-"} | ${gib(a.peakGttBytes)} | ${gib(a.minUsableBytes)} | ${a.serverStopped ? "yes" : "NO"} |`),
+    showBench
+      ? "| Arm | Ran | Load s | Suite | Benchmark | Tool calls | Peak GTT | Peak RSS | Swap in/out | Min usable | Server stopped |"
+      : "| Arm | Ran | Load s | Suite | Tool calls | Peak GTT | Min usable | Server stopped |",
+    showBench
+      ? "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |"
+      : "| --- | --- | --- | --- | --- | --- | --- | --- |",
+    ...input.arms.map((a) => {
+      const bench = a.benchmarkSummary ?? (a.benchmarkExit === undefined || a.benchmarkExit === null ? "-" : `exit ${a.benchmarkExit}`);
+      const suite = a.suiteTotal === null ? (a.suiteExit === null ? "-" : `exit ${a.suiteExit}`) : `${a.suitePassed}/${a.suiteTotal}`;
+      const swap = (a.swapInPagesDelta === undefined || a.swapInPagesDelta === null) && (a.swapOutPagesDelta === undefined || a.swapOutPagesDelta === null)
+        ? "-"
+        : `${a.swapInPagesDelta ?? "?"}/${a.swapOutPagesDelta ?? "?"}`;
+      return showBench
+        ? `| ${a.label}${a.required ? "" : " (optional)"} | ${a.skipped === null ? (a.error === null ? "yes" : `error: ${a.error}`) : `no: ${a.skipped}`} | ${a.loadSeconds === null ? "-" : a.loadSeconds.toFixed(0)} | ${suite} | ${bench} | ${a.toolcallVerdict ?? "-"} | ${gib(a.peakGttBytes)} | ${gib(a.peakServerRssBytes ?? null)} | ${swap} | ${gib(a.minUsableBytes)} | ${a.serverStopped ? "yes" : "NO"} |`
+        : `| ${a.label}${a.required ? "" : " (optional)"} | ${a.skipped === null ? (a.error === null ? "yes" : `error: ${a.error}`) : `no: ${a.skipped}`} | ${a.loadSeconds === null ? "-" : a.loadSeconds.toFixed(0)} | ${suite} | ${a.toolcallVerdict ?? "-"} | ${gib(a.peakGttBytes)} | ${gib(a.minUsableBytes)} | ${a.serverStopped ? "yes" : "NO"} |`;
+    }),
     "",
   ];
   const failed = input.arms.flatMap((a) => a.failedChecks.map((c) => `${a.label}:${c}`));

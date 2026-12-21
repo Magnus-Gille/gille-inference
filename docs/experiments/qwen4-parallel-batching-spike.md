@@ -1,8 +1,12 @@
 # Qwen4-35B-A3B Parallel GPU Batching (`-np`) & Context Dimensioning Spike
 
-Status: **proposed spike**. Nothing in this document changes production serving, the gateway, or
-`llama-swap`. Execution on M5 requires an `INFER` ticket and an owner-approved
-controlled-evaluation envelope (or owner-run exclusive maintenance window).
+Status: **ready for owner-approved run via `op canary --config infer-645-qwen4-parallel`**.
+Nothing in this document changes production serving, the gateway, or `llama-swap`. Execution on M5
+uses the reviewed 4-arm config `deploy/canary/infer-645-qwen4-parallel.json` (Arms A–D; Arm E is
+deferred until Arm C measures ≥ 20 GiB headroom under load) inside the hardened `op canary` system
+unit (leaving `deploy/canary/current.json` untouched for `INFER-637`), with a full-envelope owner
+approval (`op agent start`). Benchmark runs report `EVIDENCE_ONLY` rather than `GO`; spike
+thresholds below are evaluated separately from saved `benchmark.json` and `samples.jsonl`.
 
 ## Why this spike exists
 

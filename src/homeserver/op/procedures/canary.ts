@@ -18,7 +18,7 @@
 import { join } from "node:path";
 
 import { lockMismatches } from "../checkout.js";
-import { listRuns, opRoot } from "../state.js";
+import { listRuns, openRun, opRoot, saveState } from "../state.js";
 import { GATE_B_LIMITS, gatewayOriginFromEnv, parseHostSample } from "../../gate-b-calibration.js";
 import { CANARY_LIMITS, CANARY_STOP_TIMEOUT_SECONDS, parseCanaryConfig, startFloorViolation, unitRuntimeMaxSeconds, type CanaryConfig } from "../../release-canary.js";
 import type { ErrorEntry } from "../errors.js";
@@ -35,6 +35,8 @@ export interface CanaryPaths {
   liveTree: string;
   proc: string;
   config: string;
+  /** True when the caller explicitly passed `--config <name>` (INFER-645). */
+  explicitConfig?: boolean;
 }
 
 export const DEFAULT_CANARY_PATHS: CanaryPaths = {
@@ -56,7 +58,8 @@ export const KEY_MARGIN_SECONDS = 15 * 60;
 export const KEY_TTL_SECONDS = 9000;
 
 export const CANARY_ERRORS: Record<string, ErrorEntry> = {
-  CONFIG_INVALID: { meaning: "deploy/canary/current.json saknas eller är ogiltig.", next: "Stanna och lämna felet till en agent; configen granskas i en PR." },
+  CONFIG_INVALID: { meaning: "Den valda canary-configen saknas eller är ogiltig.", next: "Stanna och lämna felet till en agent; configen granskas i en PR." },
+  CONFIG_MISMATCH: { meaning: "En pågående canary-körning är bunden till en annan config än den som angavs.", next: "Kör utan --config för att återuppta samma körning, eller avsluta/avbryt den först." },
   PROTECTED_UNIT_DOWN: { meaning: "En skyddad tjänst (home-gateway, llama-swap, cloudflared) är inte aktiv.", next: "Canaryn körs bara på en frisk box. Kontrollera tjänsten och kör `run` igen." },
   MEMORY_LOW: { meaning: "Mindre användbart minne än configens startgolv (minst 8 GiB) just nu.", next: "Vänta tills minnet är ledigt (t.ex. tills llama-swap har laddat ur modeller efter sin TTL) och kör `run` igen." },
   OOM_UNREADABLE: { meaning: "oom_kill i /proc/vmstat går inte att läsa; stoppregeln kan inte bevakas.", next: "Stanna och lämna felet till en agent." },
@@ -189,9 +192,27 @@ function outRoot(ctx: ProcedureContext): string {
 export function createCanaryProcedure(paths: CanaryPaths = DEFAULT_CANARY_PATHS): Procedure {
   let origin: string | null = null;
   let config: CanaryConfig | null = null;
+  let activeConfigPath: string | null = null;
 
-  const readConfig = (ctx: { host: ProcedureContext["host"]; repo: string }): CanaryConfig => {
-    const text = ctx.host.readText(join(ctx.repo, paths.config));
+  const configPathOf = (ctx: { state?: ProcedureContext["state"] }): string => {
+    const saved = ctx.state?.data["configPath"];
+    const isLegacyOpenRun = ctx.state !== undefined
+      && (ctx.state.intents.length > 0 || ctx.state.keyGeneration > 0 || Object.keys(ctx.state.data).length > 0);
+    const bound = typeof saved === "string" && saved !== ""
+      ? saved
+      : isLegacyOpenRun ? DEFAULT_CANARY_PATHS.config : null;
+    if (bound !== null) {
+      if (paths.explicitConfig === true && bound !== paths.config) {
+        throw new OpError("CONFIG_MISMATCH", [`körningen: ${v(bound)}`, `angiven: ${v(paths.config)}`]);
+      }
+      return bound;
+    }
+    return activeConfigPath ?? paths.config;
+  };
+
+  const readConfig = (ctx: { host: ProcedureContext["host"]; repo: string; state?: ProcedureContext["state"] }): CanaryConfig => {
+    const path = configPathOf(ctx);
+    const text = ctx.host.readText(join(ctx.repo, path));
     if (text === null) throw new OpError("CONFIG_INVALID", ["filen saknas"]);
     try {
       return parseCanaryConfig(text);
@@ -217,6 +238,8 @@ export function createCanaryProcedure(paths: CanaryPaths = DEFAULT_CANARY_PATHS)
     // INFER-655: the unit must run exactly the commit and config the dry run (and an approval) saw.
     const configSha12 = ctx.state.data["configSha12"];
     if (typeof configSha12 === "string" && /^[0-9a-f]{12}$/.test(configSha12)) environment["CANARY_APPROVED_CONFIG_SHA12"] = configSha12;
+    const runtimeSha256 = ctx.state.data["runtimeBundleSha256"] ?? ctx.state.data["runtimeBinarySha256"];
+    if (typeof runtimeSha256 === "string" && /^[0-9a-f]{64}$/.test(runtimeSha256)) environment["CANARY_APPROVED_RUNTIME_SHA256"] = runtimeSha256;
     environment["CANARY_APPROVED_RUNNER"] = ctx.state.sha;
     // An agent start fixes the resident set the owner approved; the runner stops on a model outside it.
     const residents = ctx.state.data["approvedResidents"];
@@ -225,7 +248,7 @@ export function createCanaryProcedure(paths: CanaryPaths = DEFAULT_CANARY_PATHS)
       const gatewayCommit = ctx.state.data["approvedGateway"];
       if (typeof gatewayCommit === "string" && /^[0-9a-f]{40}$/.test(gatewayCommit)) environment["CANARY_APPROVED_GATEWAY"] = gatewayCommit;
     }
-    const base = [ctx.node, "--import", "tsx", "scripts/release-canary.ts", "--config", paths.config];
+    const base = [ctx.node, "--import", "tsx", "scripts/release-canary.ts", "--config", configPathOf(ctx)];
     const windowEnd = typeof ctx.state.data["windowEnd"] === "string" ? ctx.state.data["windowEnd"] : "";
     return {
       name: ctx.state.runId,
@@ -249,6 +272,9 @@ export function createCanaryProcedure(paths: CanaryPaths = DEFAULT_CANARY_PATHS)
     };
   };
 
+  const explicitMatch = paths.explicitConfig === true ? /^deploy\/canary\/([a-z0-9][a-z0-9-]{0,63})\.json$/.exec(paths.config) : null;
+  const planRunArgs = explicitMatch === null ? undefined : (["--config", explicitMatch[1]!] as const);
+
   return {
     name: "canary",
     title: "Release-canary (ny modell i GPU-fönster, INFER-592)",
@@ -257,18 +283,27 @@ export function createCanaryProcedure(paths: CanaryPaths = DEFAULT_CANARY_PATHS)
     keyMinRemainingAtStartSeconds: RUNTIME_MAX_SECONDS + STOP_TIMEOUT_SECONDS + KEY_MARGIN_SECONDS,
     minStopTimeoutSeconds: STOP_TIMEOUT_SECONDS,
     finishAfterStart: true,
+    ...(planRunArgs === undefined ? {} : { planRunArgs }),
+    initialData: { configPath: paths.config },
     errors: CANARY_ERRORS,
 
     planSteps: (ctx) => {
-      let what = "modellen i deploy/canary/current.json";
+      const open = openRun(ctx.host, "canary");
+      let what = `modellen i ${paths.config}`;
       let win: number = WINDOW_SECONDS;
       let floor: number = CANARY_LIMITS.minStartUsableGiB;
+      // Resolve the effective config path (may throw CONFIG_MISMATCH when an open run conflicts with --config).
+      const resolvedPath = configPathOf(open === null ? {} : { state: open });
+      what = `modellen i ${resolvedPath}`;
       try {
-        const c = readConfig(ctx);
+        const c = readConfig({ ...ctx, ...(open === null ? {} : { state: open }) });
         what = `${c.model} (${c.ticket}), armar ${c.arms.map((a) => a.label).join(", ")}, port ${c.port}`;
         win = c.windowSeconds;
         floor = c.minStartUsableGiB;
-      } catch { /* shown by run */ }
+      } catch (err) {
+        if (err instanceof OpError && err.code === "CONFIG_MISMATCH") throw err;
+        /* otherwise shown by run */
+      }
       return [
         { title: "Kontrollera checkouten (ren, mergad på origin/main, node_modules = lockfil). Ändrar inget.", why: "Den låsta kopian som enheten kör görs härifrån; fel kod ska stoppas innan något händer." },
         { title: `Läsande kontroller utan sudo: config (${what}), skyddade tjänster, minne ≥ ${floor} GiB (configens startgolv), oom_kill, inga andra canary- eller gate-b-enheter.`, why: "Canaryn får bara starta på en frisk box." },
@@ -308,6 +343,12 @@ export function createCanaryProcedure(paths: CanaryPaths = DEFAULT_CANARY_PATHS)
 
     async preflight(ctx) {
       const out: string[] = [];
+      const effectivePath = configPathOf(ctx);
+      activeConfigPath = effectivePath;
+      if (typeof ctx.state.data["configPath"] !== "string" || ctx.state.data["configPath"] === "") {
+        ctx.state.data["configPath"] = effectivePath;
+        saveState(ctx.host, ctx.state);
+      }
       config = readConfig(ctx);
       out.push(`Config: ${v(config.model)} (${v(config.ticket)}), armar ${v(config.arms.map((a) => a.label).join(", "))}, port ${v(config.port)}`);
       for (const unit of PROTECTED_UNITS) {
@@ -365,7 +406,12 @@ export function createCanaryProcedure(paths: CanaryPaths = DEFAULT_CANARY_PATHS)
       // The full commit goes to the unit, which checks it again once the window is open.
       if (gateway !== "") ctx.state.data["approvedGateway"] = deployed;
       else delete ctx.state.data["approvedGateway"];
-      return { model: s("model"), config: s("configSha12"), toolChoiceNone: s("toolChoiceNone"), gateway };
+      const facts: Record<string, string> = { model: s("model"), config: s("configSha12"), toolChoiceNone: s("toolChoiceNone"), gateway };
+      if (config !== null && config.arms.some((a) => a.benchmark !== undefined)) {
+        const runtimeFull = s("runtimeBundleSha256") || s("runtimeBinarySha256");
+        facts["runtime"] = /^[0-9a-f]{64}$/.test(runtimeFull) ? runtimeFull.slice(0, 12) : "";
+      }
+      return facts;
     },
 
     // Before beforeStart (preflight, staging, key) this is the earliest possible end if started now.
@@ -394,6 +440,15 @@ export function createCanaryProcedure(paths: CanaryPaths = DEFAULT_CANARY_PATHS)
       if (r["gatewayRequests"] !== 1) problems.push("fel antal gateway-anrop i torrkörningen");
       ctx.state.data["toolChoiceNone"] = r["gatewayToolChoiceNone"] === true ? "gateway" : "raw";
       ctx.state.data["configSha12"] = typeof r["configSha256"] === "string" ? r["configSha256"].slice(0, 12) : "";
+      const bundleField = typeof r["runtimeBundleSha256"] === "string" ? r["runtimeBundleSha256"] : r["runtimeBinarySha256"];
+      if (typeof bundleField === "string" && /^[0-9a-f]{64}$/.test(bundleField)) {
+        ctx.state.data["runtimeBundleSha256"] = bundleField;
+      } else {
+        delete ctx.state.data["runtimeBundleSha256"];
+        if (config !== null && config.arms.some((a) => a.benchmark !== undefined)) {
+          problems.push("runtime-buntens sha256 saknas");
+        }
+      }
       ctx.state.data["model"] = typeof r["model"] === "string" ? r["model"] : "";
       if (r["ready"] !== true) problems.push("runnern säger inte ready");
       for (const p of Array.isArray(r["problems"]) ? r["problems"] : []) problems.push(`runnern: ${v(p)}`);
@@ -409,10 +464,14 @@ export function createCanaryProcedure(paths: CanaryPaths = DEFAULT_CANARY_PATHS)
       if (typeof r["oomKill"] !== "number") problems.push("oom_kill oläsbar i enheten");
 
       const startMs = ctx.host.now();
+      const runtimeLine = config !== null && config.arms.some((a) => a.benchmark !== undefined) && typeof bundleField === "string" && /^[0-9a-f]{64}$/.test(bundleField)
+        ? [`Runtime-bunt SHA-256: ${v(bundleField.slice(0, 12))} (${v(bundleField)})`]
+        : [];
       const out = [
         "Nyckel: admin bekräftad, inget fönster aktivt.",
         `Modell: ${v(r["model"])}, GGUF-hash OK: ${v(r["ggufSha256Ok"] === true)}${config !== null && config.draftGguf !== null ? `, draft-GGUF-hash OK: ${v(r["draftGgufSha256Ok"] === true)}` : ""}, port ${v(r["port"])} ledig, disk ${v(r["diskFreeGB"])} GB ledigt.`,
         `Användbart minne: ${v(r["usableGiB"])} GiB. Runner ${v(ctx.state.sha.slice(0, 12))}.`,
+        ...runtimeLine,
         r["gatewayToolChoiceNone"] === true
           ? "Verktygstest, tool_choice none: som gatewayen skickar det (gatewayen tar bort verktygen, INFER-608)."
           : "Verktygstest, tool_choice none: rått anrop som blockerar (gatewayen saknar INFER-608-rättningen; driftsätt den först om modellen läcker anropsmarkering).",

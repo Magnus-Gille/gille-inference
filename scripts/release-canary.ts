@@ -32,10 +32,11 @@
  */
 import { spawn, execFile, type ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
-import { accessSync, closeSync, constants, createReadStream, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, statfsSync, writeFileSync, appendFileSync } from "node:fs";
+import { accessSync, closeSync, constants, createReadStream, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readlinkSync, realpathSync, statfsSync, writeFileSync, appendFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
+import { release as kernelRelease } from "node:os";
 import { connect } from "node:net";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 
@@ -50,13 +51,19 @@ import {
 } from "../src/homeserver/gate-b-calibration.js";
 import { readPciDeviceGttUsed } from "../src/homeserver/host-memory-admission.js";
 import { runMaintenanceWindowCommand } from "../src/homeserver/maintenance-window-client.js";
+import { versionMatchesCommit } from "../src/homeserver/roster-change.js";
+import { runtimeVersionProvesCommit } from "../src/homeserver/strix-speculation-experiment.js";
 import {
   CANARY_LIMITS,
+  buildCanaryArmProvenance,
   canaryOrigin,
   canaryVerdict,
   floorViolation,
   hostAnomaly,
   parseCanaryConfig,
+  parseProcStatusRssBytes,
+  parseVmstatSwapPages,
+  readBenchmarkReport,
   readSuiteResults,
   renderCanarySummary,
   fenceTooShortProblem,
@@ -80,6 +87,7 @@ import {
   type CanaryConfig,
   type GuardBaseline,
 } from "../src/homeserver/release-canary.js";
+import { validateServerFixtures } from "../src/homeserver/strix-server-benchmark.js";
 import { assertKeyShape, checkKey, keyCheckProblems, readMaintenanceKey, windowChecker, type KeyCheck } from "./gate-b-calibration.js";
 
 const run = promisify(execFile);
@@ -164,6 +172,8 @@ async function sha256File(path: string): Promise<string> {
 
 /** Prefix of every draft-file problem; the arm loop turns one into a stop of the whole run. */
 export const DRAFT_PROBLEM_PREFIX = "the draft GGUF ";
+export const MODEL_PROBLEM_PREFIX = "the model GGUF ";
+export const RUNTIME_PROBLEM_PREFIX = "the runtime binary ";
 export const GATEWAY_DRIFT_PREFIX = "gateway revision changed: ";
 
 /**
@@ -242,6 +252,125 @@ export interface Inputs {
   repo: string;
   /** Set once per run from the serving gateway's GET /admin/maintenance/window (INFER-608); null = unknown. */
   gatewayToolChoiceNone: boolean | null;
+  /** SHA-256 of config.runtimeBin when any arm uses `benchmark` (INFER-645). */
+  runtimeBinarySha256?: string | null;
+  /** SHA-256 over the full runtime `bin/` directory (files + symlink targets) (INFER-645). */
+  runtimeBundleSha256?: string | null;
+}
+
+export function benchmarkArgv(
+  nodePath: string,
+  repo: string,
+  config: CanaryConfig,
+  arm: CanaryArm,
+  provenancePath: string,
+  outPrefix: string,
+): string[] {
+  const b = arm.benchmark;
+  if (b === undefined) throw new Error(`arm ${arm.label} has no benchmark config`);
+  const metrics = arm.serverArgs.includes("--metrics") ? `${canaryOrigin(config)}/metrics` : "none";
+  return [
+    nodePath, "--import", "tsx", `${repo}/scripts/strix-server-benchmark.ts`,
+    "--base-url", `${canaryOrigin(config)}/v1`,
+    "--metrics-url", metrics,
+    "--model", config.model,
+    "--fixtures", `${repo}/${b.fixtures}`,
+    "--provenance", provenancePath,
+    "--out", outPrefix,
+    "--concurrency", b.concurrency.join(","),
+    "--repetitions", String(b.repetitions),
+    ...(b.maxTokens === undefined ? [] : ["--max-tokens", String(b.maxTokens)]),
+    ...(b.timeoutMs === undefined ? [] : ["--timeout-ms", String(b.timeoutMs)]),
+    ...(b.cachePrompt === undefined ? [] : ["--cache-prompt", String(b.cachePrompt)]),
+  ];
+}
+
+function readRegularUtf8NoFollow(path: string, maxBytes: number): string {
+  const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const st = fstatSync(fd);
+    if (!st.isFile()) throw new Error("not a regular file");
+    if (st.size > maxBytes) throw new Error(`exceeds ${maxBytes} byte limit`);
+    return readFileSync(fd, "utf8");
+  } finally {
+    closeSync(fd);
+  }
+}
+
+async function sha256RegularNoFollow(path: string): Promise<string> {
+  const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    if (!fstatSync(fd).isFile()) throw new Error("not a regular file");
+    const hash = createHash("sha256");
+    for await (const chunk of createReadStream("", { fd, autoClose: false, start: 0 })) hash.update(chunk as Buffer);
+    return hash.digest("hex");
+  } finally {
+    closeSync(fd);
+  }
+}
+
+type BundleEntrySnap = string; // canonical stat/symlink fingerprint
+
+function snapshotRuntimeBundleSync(runtimeBin: string): string | null {
+  try {
+    const binDir = dirname(runtimeBin);
+    const realBinDir = realpathSync(binDir);
+    const entries = readdirSync(binDir).sort();
+    const lines: string[] = [];
+    for (const name of entries) {
+      const full = join(binDir, name);
+      const st = lstatSync(full, { bigint: true });
+      if (st.isFile()) {
+        lines.push(`file:${name}:${st.dev}:${st.ino}:${st.size}:${st.mtimeNs}:${st.ctimeNs}`);
+      } else if (st.isSymbolicLink()) {
+        const target = realpathSync(full);
+        if (dirname(target) !== realBinDir || !lstatSync(target).isFile()) return null;
+        const resolvedName = target.slice(realBinDir.length + 1);
+        lines.push(`link:${name}:${readlinkSync(full)}->${resolvedName}`);
+      } else {
+        return null;
+      }
+    }
+    return JSON.stringify(lines);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Deterministic SHA-256 over the runtime `bin/` bundle: hashes every regular file (no-follow)
+ * and verifies every symlink resolves to a regular file inside the same `bin/` directory.
+ */
+export async function hashRuntimeBundleNoFollow(runtimeBin: string): Promise<{ bundleSha256: string; snapshot: BundleEntrySnap }> {
+  const before = snapshotRuntimeBundleSync(runtimeBin);
+  if (before === null) throw new Error("runtime bundle unreadable, escapes bin/, or contains non-file entries");
+  const binDir = dirname(runtimeBin);
+  const realBinDir = realpathSync(binDir);
+  const entries = readdirSync(binDir).sort();
+  const records: string[] = [];
+  for (const name of entries) {
+    const full = join(binDir, name);
+    const st = lstatSync(full, { bigint: true });
+    if (st.isFile()) {
+      const digest = await sha256RegularNoFollow(full);
+      records.push(`file:${name}:${digest}`);
+    } else if (st.isSymbolicLink()) {
+      const target = realpathSync(full);
+      if (dirname(target) !== realBinDir || !lstatSync(target).isFile()) {
+        throw new Error(`runtime bundle symlink escapes bin/: ${name}`);
+      }
+      const resolvedName = target.slice(realBinDir.length + 1);
+      records.push(`link:${name}:${readlinkSync(full)}->${resolvedName}`);
+    } else {
+      throw new Error(`unexpected runtime bundle entry: ${name}`);
+    }
+  }
+  const after = snapshotRuntimeBundleSync(runtimeBin);
+  if (after !== before) throw new Error("runtime bundle changed during hashing");
+  return {
+    bundleSha256: createHash("sha256").update(JSON.stringify(records)).digest("hex"),
+    snapshot: after,
+  };
 }
 
 function readInputs(args: string[]): Inputs {
@@ -262,7 +391,11 @@ function readInputs(args: string[]): Inputs {
 }
 
 /** Read-only checks shared by the dry run and the start of a real run. */
-async function staticProblems(inputs: Inputs, outRoot: string): Promise<{ problems: string[]; facts: Record<string, unknown>; sample: HostSample; units: ProtectedUnitState[] }> {
+async function staticProblems(
+  inputs: Inputs,
+  outRoot: string,
+  opts: { requireApprovedRuntime?: boolean; approvedRuntimeBundleSha256?: string } = {},
+): Promise<{ problems: string[]; facts: Record<string, unknown>; sample: HostSample; units: ProtectedUnitState[] }> {
   const { config, repo } = inputs;
   const problems: string[] = [];
   let ggufOk = false;
@@ -283,6 +416,76 @@ async function staticProblems(inputs: Inputs, outRoot: string): Promise<{ proble
   } catch {
     problems.push("the runtime binary is missing or not executable");
   }
+  const hasBenchmark = config.arms.some((a) => a.benchmark !== undefined);
+  let runtimeBinarySha256: string | null = null;
+  let runtimeBundleSha256: string | null = null;
+  if (hasBenchmark) {
+    const benchScript = join(repo, "scripts/strix-server-benchmark.ts");
+    if (!existsSync(benchScript)) problems.push(`${benchScript} is missing`);
+    try {
+      runtimeBinarySha256 = await sha256RegularNoFollow(config.runtimeBin);
+    } catch {
+      problems.push("the runtime binary sha256 cannot be read as a regular file");
+    }
+    let bundleSnap: string | null = null;
+    try {
+      const hashed = await hashRuntimeBundleNoFollow(config.runtimeBin);
+      runtimeBundleSha256 = hashed.bundleSha256;
+      bundleSnap = hashed.snapshot;
+    } catch (err) {
+      problems.push(`the runtime bundle cannot be hashed: ${errorText(err)}`);
+    }
+    const approvalOk = opts.requireApprovedRuntime !== true
+      ? true
+      : (typeof opts.approvedRuntimeBundleSha256 === "string"
+        && /^[0-9a-f]{64}$/.test(opts.approvedRuntimeBundleSha256)
+        && runtimeBundleSha256 === opts.approvedRuntimeBundleSha256);
+    if (runtimeBundleSha256 !== null) {
+      try {
+        const entries = readdirSync(dirname(config.runtimeBin));
+        const hasVulkan = entries.some((n) => n === "libggml-vulkan.so" || n.startsWith("libggml-vulkan.so."));
+        const hasHip = entries.some((n) => /^libggml-(?:hip|rocm)\.so(?:\.|$)/.test(n));
+        if (!hasVulkan || hasHip) {
+          problems.push("the runtime bundle is not a Vulkan-only build (expected libggml-vulkan.so without HIP/ROCm)");
+        }
+      } catch (err) {
+        problems.push(`the runtime bundle backend cannot be inspected: ${errorText(err)}`);
+      }
+    }
+    const snapOk = bundleSnap !== null && (() => {
+      try {
+        return snapshotRuntimeBundleSync(config.runtimeBin) === bundleSnap;
+      } catch {
+        return false;
+      }
+    })();
+    if (opts.requireApprovedRuntime === true && !approvalOk) {
+      problems.push("the runtime bundle does not match CANARY_APPROVED_RUNTIME_SHA256");
+    } else if (runtimeBundleSha256 !== null && !snapOk) {
+      problems.push("the runtime bundle changed during preflight");
+    }
+    const checkedFixtures = new Set<string>();
+    for (const arm of config.arms) {
+      if (arm.benchmark === undefined) continue;
+      if (runtimeBinarySha256 !== null) {
+        try {
+          buildCanaryArmProvenance({ config, arm, runtimeBinarySha256, runtimeBundleSha256, kernel: kernelRelease() });
+        } catch (err) {
+          problems.push(`arm ${arm.label} provenance: ${errorText(err)}`);
+        }
+      }
+      if (checkedFixtures.has(arm.benchmark.fixtures)) continue;
+      checkedFixtures.add(arm.benchmark.fixtures);
+      try {
+        const text = readRegularUtf8NoFollow(join(repo, arm.benchmark.fixtures), 2 * 1024 * 1024);
+        validateServerFixtures(JSON.parse(text) as unknown);
+      } catch (err) {
+        problems.push(`benchmark fixtures ${arm.benchmark.fixtures}: ${errorText(err)}`);
+      }
+    }
+  }
+  inputs.runtimeBinarySha256 = runtimeBinarySha256;
+  inputs.runtimeBundleSha256 = runtimeBundleSha256;
   for (const p of [PYTHON, join(repo, "scripts/release-canary-suite.py"), join(repo, "scripts/toolcall-agentic-gate.py")]) {
     if (!existsSync(p)) problems.push(`${p} is missing`);
   }
@@ -323,6 +526,9 @@ async function staticProblems(inputs: Inputs, outRoot: string): Promise<{ proble
       configSha256: inputs.configSha256,
       ggufSha256Ok: ggufOk,
       draftGgufSha256Ok: draftOk,
+      runtimeBinarySha256Ok: hasBenchmark ? runtimeBinarySha256 !== null : null,
+      runtimeBinarySha256,
+      runtimeBundleSha256,
       gatewayOrigin: inputs.gatewayOrigin,
       gpuPci: inputs.gpuPci,
       runnerRelease,
@@ -459,6 +665,25 @@ async function waitHealthy(origin: string, server: Proc, fetchImpl: typeof fetch
 export interface Tracker {
   peakGtt: number | null;
   minUsable: number | null;
+  serverPid?: number | null;
+  peakServerRss?: number | null;
+}
+
+function readProcStatusRssBytes(pid: number | null | undefined): number | null {
+  if (typeof pid !== "number" || !Number.isInteger(pid) || pid <= 0) return null;
+  try {
+    return parseProcStatusRssBytes(readFileSync(`/proc/${pid}/status`, "utf8"));
+  } catch {
+    return null;
+  }
+}
+
+function readVmstatSwap(): { pswpin: number; pswpout: number } | null {
+  try {
+    return parseVmstatSwapPages(readFileSync("/proc/vmstat", "utf8"));
+  } catch {
+    return null;
+  }
 }
 
 export async function runArm(
@@ -479,18 +704,26 @@ export async function runArm(
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   const result: ArmResult = {
     label: arm.label, required: arm.required, skipped: null, serverReady: false, loadSeconds: null,
-    suiteExit: null, suitePassed: null, suiteTotal: null, failedChecks: [], toolcallVerdict: null,
-    peakGttBytes: null, minUsableBytes: null, serverStopped: false, error: null,
+    suiteExit: null, suiteRequired: arm.suiteArgs.length > 0 || arm.benchmark === undefined,
+    suitePassed: null, suiteTotal: null, failedChecks: [],
+    toolcallVerdict: null, toolcallRequired: arm.toolcallTrials > 0,
+    benchmarkExit: null, benchmarkRequired: arm.benchmark !== undefined,
+    benchmarkSummary: null, benchmarkOraclesPassed: null,
+    peakGttBytes: null, peakServerRssBytes: null, swapInPagesDelta: null, swapOutPagesDelta: null,
+    minUsableBytes: null, serverStopped: false, error: null,
   };
   tracker.peakGtt = null;
   tracker.minUsable = null;
+  tracker.serverPid = null;
+  tracker.peakServerRss = null;
   if (signal.aborted) {
     result.error = "stopped";
     result.serverStopped = true;
     return result;
   }
   let draftSnap: { dev: bigint; ino: bigint; size: bigint; mtimeNs: bigint; ctimeNs: bigint } | null = null;
-  const readDraftSnap = (path: string): typeof draftSnap => {
+  let modelSnap: typeof draftSnap = null;
+  const readFileSnap = (path: string): typeof draftSnap => {
     try {
       const st = lstatSync(path, { bigint: true });
       return st.isFile() ? { dev: st.dev, ino: st.ino, size: st.size, mtimeNs: st.mtimeNs, ctimeNs: st.ctimeNs } : null;
@@ -498,23 +731,88 @@ export async function runArm(
       return null;
     }
   };
-  const sameDraftSnap = (a: typeof draftSnap, b: typeof draftSnap): boolean =>
+  const sameFileSnap = (a: typeof draftSnap, b: typeof draftSnap): boolean =>
     a !== null && b !== null && a.dev === b.dev && a.ino === b.ino && a.size === b.size && a.mtimeNs === b.mtimeNs && a.ctimeNs === b.ctimeNs;
   if (config.draftGguf !== null && config.draftGgufSha256 !== null && usesDraftModel(arm.serverArgs)) {
-    const before = readDraftSnap(config.draftGguf);
+    const before = readFileSnap(config.draftGguf);
     const problem = await pinnedFileProblem(config.draftGguf, config.draftGgufSha256, "draft GGUF");
     if (problem !== null) {
       result.error = problem;
       result.serverStopped = true;
       return result;
     }
-    draftSnap = readDraftSnap(config.draftGguf);
-    if (!sameDraftSnap(before, draftSnap)) {
+    draftSnap = readFileSnap(config.draftGguf);
+    if (!sameFileSnap(before, draftSnap)) {
       result.error = `${DRAFT_PROBLEM_PREFIX}changed during verification`;
       result.serverStopped = true;
       return result;
     }
     // Hashing takes seconds: a stop rule that fired meanwhile must still prevent the launch.
+    if (signal.aborted) {
+      result.error = "stopped";
+      result.serverStopped = true;
+      return result;
+    }
+  }
+  let runtimeBundleSnap: string | null = null;
+  if (config.arms.some((a) => a.benchmark !== undefined)) {
+    const expectedBinSha = inputs.runtimeBinarySha256 ?? null;
+    const expectedBundleSha = inputs.runtimeBundleSha256 ?? null;
+    if (expectedBinSha === null || !/^[0-9a-f]{64}$/.test(expectedBinSha)) {
+      result.error = `${RUNTIME_PROBLEM_PREFIX}sha256 missing for benchmark arm`;
+      result.serverStopped = true;
+      return result;
+    }
+    if (expectedBundleSha === null || !/^[0-9a-f]{64}$/.test(expectedBundleSha)) {
+      result.error = `${RUNTIME_PROBLEM_PREFIX}bundle sha256 missing for benchmark arm`;
+      result.serverStopped = true;
+      return result;
+    }
+    let actualBinSha: string;
+    try {
+      actualBinSha = await sha256RegularNoFollow(config.runtimeBin);
+    } catch {
+      result.error = `${RUNTIME_PROBLEM_PREFIX}cannot be read as a regular file`;
+      result.serverStopped = true;
+      return result;
+    }
+    if (actualBinSha !== expectedBinSha) {
+      result.error = `${RUNTIME_PROBLEM_PREFIX}sha256 changed since preflight`;
+      result.serverStopped = true;
+      return result;
+    }
+    let bundle: { bundleSha256: string; snapshot: string };
+    try {
+      bundle = await hashRuntimeBundleNoFollow(config.runtimeBin);
+    } catch {
+      result.error = `${RUNTIME_PROBLEM_PREFIX}bundle changed or unreadable`;
+      result.serverStopped = true;
+      return result;
+    }
+    if (bundle.bundleSha256 !== expectedBundleSha) {
+      result.error = `${RUNTIME_PROBLEM_PREFIX}bundle sha256 changed since preflight`;
+      result.serverStopped = true;
+      return result;
+    }
+    runtimeBundleSnap = bundle.snapshot;
+    if (signal.aborted) {
+      result.error = "stopped";
+      result.serverStopped = true;
+      return result;
+    }
+    const modelBefore = readFileSnap(config.gguf);
+    const modelProblem = await pinnedFileProblem(config.gguf, config.ggufSha256, "model GGUF");
+    if (modelProblem !== null) {
+      result.error = modelProblem;
+      result.serverStopped = true;
+      return result;
+    }
+    modelSnap = readFileSnap(config.gguf);
+    if (!sameFileSnap(modelBefore, modelSnap)) {
+      result.error = `${MODEL_PROBLEM_PREFIX}changed during verification`;
+      result.serverStopped = true;
+      return result;
+    }
     if (signal.aborted) {
       result.error = "stopped";
       result.serverStopped = true;
@@ -537,9 +835,19 @@ export async function runArm(
       return result;
     }
   }
-  // Re-check draft metadata synchronously after the awaited window request (zero awaits before spawn).
-  if (draftSnap !== null && config.draftGguf !== null && !sameDraftSnap(draftSnap, readDraftSnap(config.draftGguf))) {
+  // Re-check draft, model GGUF, and runtime binary metadata synchronously after the awaited window request (zero awaits before spawn).
+  if (draftSnap !== null && config.draftGguf !== null && !sameFileSnap(draftSnap, readFileSnap(config.draftGguf))) {
     result.error = `${DRAFT_PROBLEM_PREFIX}changed while revalidating the maintenance window`;
+    result.serverStopped = true;
+    return result;
+  }
+  if (modelSnap !== null && !sameFileSnap(modelSnap, readFileSnap(config.gguf))) {
+    result.error = `${MODEL_PROBLEM_PREFIX}changed while revalidating the maintenance window`;
+    result.serverStopped = true;
+    return result;
+  }
+  if (runtimeBundleSnap !== null && snapshotRuntimeBundleSync(config.runtimeBin) !== runtimeBundleSnap) {
+    result.error = `${RUNTIME_PROBLEM_PREFIX}bundle changed while revalidating the maintenance window`;
     result.serverStopped = true;
     return result;
   }
@@ -566,8 +874,10 @@ export async function runArm(
     return result;
   }
   log(`arm ${arm.label}: starting llama-server on ${canaryOrigin(config)}`);
+  const swapBefore = readVmstatSwap();
   const t0 = Date.now();
   const server = start(serverArgv(config, arm), join(dir, "server.log"));
+  tracker.serverPid = server.child.pid ?? null;
   servers.add(server);
   try {
     result.serverReady = await waitHealthy(canaryOrigin(config), server, fetchImpl, signal);
@@ -580,15 +890,37 @@ export async function runArm(
       return result;
     }
     result.loadSeconds = (Date.now() - t0) / 1000;
-    log(`arm ${arm.label}: server healthy after ${result.loadSeconds.toFixed(0)} s; running the suite`);
-    result.suiteExit = await runToEnd(suiteArgv(PYTHON, repo, config, arm, join(dir, "suite")), join(dir, "suite.log"), signal);
-    const suite = readSuiteResults((() => { try { return readFileSync(join(dir, "suite", "results.json"), "utf8"); } catch { return null; } })());
-    if (suite !== null) {
-      result.suitePassed = suite.passed;
-      result.suiteTotal = suite.total;
-      result.failedChecks = suite.failed;
+    log(`arm ${arm.label}: server healthy after ${result.loadSeconds.toFixed(0)} s`);
+    if (arm.benchmark !== undefined && !signal.aborted) {
+      const provenancePath = join(dir, "provenance.json");
+      const provenance = buildCanaryArmProvenance({ config, arm, runtimeBinarySha256: inputs.runtimeBinarySha256!, runtimeBundleSha256: inputs.runtimeBundleSha256, kernel: kernelRelease() });
+      writeFileSync(provenancePath, `${JSON.stringify(provenance, null, 2)}\n`, { mode: 0o600 });
+      const outPrefix = join(dir, "benchmark");
+      log(`arm ${arm.label}: running strix-server-benchmark`);
+      result.benchmarkExit = await runToEnd(
+        benchmarkArgv(process.execPath, repo, config, arm, provenancePath, outPrefix),
+        join(dir, "benchmark.log"),
+        signal,
+      );
+      const report = readBenchmarkReport((() => { try { return readFileSync(`${outPrefix}.json`, "utf8"); } catch { return null; } })());
+      result.benchmarkSummary = report?.summary ?? null;
+      result.benchmarkOraclesPassed = report?.allOraclesPassed ?? null;
+      if (result.benchmarkExit === 0 && report === null) {
+        result.error = "benchmark report missing or unreadable";
+      }
+      log(`arm ${arm.label}: benchmark exit ${result.benchmarkExit}${result.benchmarkSummary === null ? "" : ` (${result.benchmarkSummary})`}`);
     }
-    log(`arm ${arm.label}: suite exit ${result.suiteExit}${suite === null ? "" : `, ${suite.passed}/${suite.total} passed`}`);
+    if ((arm.suiteArgs.length > 0 || arm.benchmark === undefined) && !signal.aborted) {
+      log(`arm ${arm.label}: running the suite`);
+      result.suiteExit = await runToEnd(suiteArgv(PYTHON, repo, config, arm, join(dir, "suite")), join(dir, "suite.log"), signal);
+      const suite = readSuiteResults((() => { try { return readFileSync(join(dir, "suite", "results.json"), "utf8"); } catch { return null; } })());
+      if (suite !== null) {
+        result.suitePassed = suite.passed;
+        result.suiteTotal = suite.total;
+        result.failedChecks = suite.failed;
+      }
+      log(`arm ${arm.label}: suite exit ${result.suiteExit}${suite === null ? "" : `, ${suite.passed}/${suite.total} passed`}`);
+    }
     if (arm.toolcallTrials > 0 && !signal.aborted) {
       const file = join(dir, "toolcall.jsonl");
       await runToEnd(toolcallRunArgv(PYTHON, repo, config, arm, file, inputs.gatewayToolChoiceNone === true), join(dir, "toolcall.log"), signal);
@@ -600,10 +932,19 @@ export async function runArm(
   } catch (err) {
     result.error = errorText(err);
   } finally {
+    const finalRss = readProcStatusRssBytes(tracker.serverPid);
+    if (finalRss !== null) tracker.peakServerRss = Math.max(tracker.peakServerRss ?? 0, finalRss);
+    tracker.serverPid = null;
     await stopProc(server, SERVER_STOP_GRACE_MS);
+    const swapAfter = readVmstatSwap();
     result.serverStopped = server.done && (await portClosed(config.port));
     if (result.serverStopped) servers.delete(server);
     result.peakGttBytes = tracker.peakGtt;
+    result.peakServerRssBytes = tracker.peakServerRss ?? null;
+    result.swapInPagesDelta = swapBefore !== null && swapAfter !== null && swapAfter.pswpin >= swapBefore.pswpin
+      ? swapAfter.pswpin - swapBefore.pswpin : null;
+    result.swapOutPagesDelta = swapBefore !== null && swapAfter !== null && swapAfter.pswpout >= swapBefore.pswpout
+      ? swapAfter.pswpout - swapBefore.pswpout : null;
     result.minUsableBytes = tracker.minUsable;
     log(`arm ${arm.label}: server ${result.serverStopped ? "stopped, port closed" : "NOT proven stopped"}`);
   }
@@ -687,7 +1028,7 @@ export async function runCanaryArmLoop(opts: {
     arms.push(ran);
     // A draft that changed after preflight stops the run, even on an optional arm: the
     // verdict must not stay GO when pinned bytes moved during the window.
-    if (ran.error !== null && ran.error.startsWith(DRAFT_PROBLEM_PREFIX)) {
+    if (ran.error !== null && (ran.error.startsWith(DRAFT_PROBLEM_PREFIX) || ran.error.startsWith(MODEL_PROBLEM_PREFIX) || ran.error.startsWith(RUNTIME_PROBLEM_PREFIX))) {
       opts.trip(ran.error);
       continue;
     }
@@ -716,7 +1057,7 @@ async function main(): Promise<void> {
   const outRootArg = flag("--out-root", args);
   const statusPath = outRootArg ?? process.env["HOME"] ?? "/home/magnus";
   if (args.includes("--dry-run")) {
-    const { problems, facts } = await staticProblems(inputs, existsSync(statusPath) ? statusPath : "/home/magnus");
+    const { problems, facts } = await staticProblems(inputs, existsSync(statusPath) ? statusPath : "/home/magnus", { requireApprovedRuntime: false });
     let keyCheck: KeyCheck | null = null;
     let gatewayToolChoiceNone: boolean | null = null;
     if (args.includes("--check-key")) {
@@ -750,7 +1091,10 @@ async function main(): Promise<void> {
   const outDir = join(outRootArg, new Date().toISOString().replace(/[:.]/g, "-"));
   mkdirSync(outDir, { mode: 0o700 });
 
-  const pre = await staticProblems(inputs, outRootArg);
+  const pre = await staticProblems(inputs, outRootArg, {
+    requireApprovedRuntime: true,
+    approvedRuntimeBundleSha256: process.env["CANARY_APPROVED_RUNTIME_SHA256"],
+  });
   pre.problems.unshift(...timingProblems);
   // INFER-655/656: the unit runs only the commit and config the dry run saw: from op's read-only
   // staged copy (not writable by this user), or else from a clean git worktree.
@@ -767,6 +1111,11 @@ async function main(): Promise<void> {
   const approvedGateway = process.env["CANARY_APPROVED_GATEWAY"];
   if (approvedGateway !== undefined && !/^[0-9a-f]{40}$/.test(approvedGateway)) pre.problems.push("the approved gateway commit (CANARY_APPROVED_GATEWAY) is invalid");
   pre.problems.push(...pinnedInputsProblems(process.env["CANARY_APPROVED_CONFIG_SHA12"], process.env["CANARY_APPROVED_RUNNER"], inputs.configSha256, inputs.runnerRelease, worktreeClean));
+  const approvedRuntime = process.env["CANARY_APPROVED_RUNTIME_SHA256"];
+  if (config.arms.some((a) => a.benchmark !== undefined)) {
+    if (approvedRuntime === undefined || !/^[0-9a-f]{64}$/.test(approvedRuntime)) pre.problems.push("the approved runtime digest (CANARY_APPROVED_RUNTIME_SHA256) is missing or invalid");
+    else if (inputs.runtimeBundleSha256 !== approvedRuntime) pre.problems.push("the runtime bundle changed since the dry run");
+  }
   // The TTL is computed once, after the (slow) GGUF hash; too little time left is a preflight
   // problem with a receipt, never an uncaught throw.
   let ttlSeconds = 0;
@@ -784,6 +1133,50 @@ async function main(): Promise<void> {
   const modeCheck = startToolChoiceNoneCheck(keyCheckProblems(startCheck), startCheck, process.env["CANARY_TOOL_CHOICE_NONE"]);
   pre.problems.push(...modeCheck.problems);
   inputs.gatewayToolChoiceNone = modeCheck.mode;
+  // Execute runtimeBin --version ONLY after every release, config, bundle, timing, and key check passed.
+  if (pre.problems.length === 0 && config.arms.some((a) => a.benchmark !== undefined)) {
+    const hashed = await hashRuntimeBundleNoFollow(config.runtimeBin).catch(() => null);
+    if (hashed === null || hashed.bundleSha256 !== approvedRuntime) {
+      pre.problems.push("the runtime bundle changed before version probe");
+    } else if (snapshotRuntimeBundleSync(config.runtimeBin) !== hashed.snapshot) {
+      pre.problems.push("the runtime bundle changed before version probe");
+    } else {
+      let versionText: string | null = null;
+      try {
+        const ver = await run(config.runtimeBin, ["--version"], { env: childEnv(), timeout: 15_000 });
+        versionText = `${ver.stdout}\n${ver.stderr}`;
+      } catch {
+        versionText = null;
+      }
+      if (versionText === null) {
+        pre.problems.push("the runtime binary --version failed");
+      } else {
+        const versionLines = versionText.split(/\r?\n/).filter((line) => /^\s*version\s*:/i.test(line));
+        for (const arm of config.arms) {
+          if (arm.benchmark === undefined) continue;
+          const matchesCommit = versionLines.length > 0
+            ? versionLines.every((line) =>
+              runtimeVersionProvesCommit(line, arm.benchmark!.runtimeCommit)
+              || (/^version:\s*\S+\s+\(build\s+\d+,\s*commit\s+[0-9a-f]{7,40}\)$/i.test(line.trim())
+                && versionMatchesCommit(line, arm.benchmark!.runtimeCommit)))
+            : (runtimeVersionProvesCommit(versionText, arm.benchmark.runtimeCommit)
+              || versionMatchesCommit(versionText, arm.benchmark.runtimeCommit));
+          if (!matchesCommit) {
+            pre.problems.push(`arm ${arm.label} runtimeCommit ${arm.benchmark.runtimeCommit} does not match runtime binary --version output`);
+          }
+        }
+      }
+    }
+  }
+  // Recompute TTL right before opening the window so time spent in the bundle re-hash and
+  // --version probe can never leave a retained fence past the approved end time.
+  if (pre.problems.length === 0) {
+    try {
+      ttlSeconds = windowTtlSeconds(Date.now(), windowEnd, config.windowSeconds);
+    } catch (err) {
+      pre.problems.push(errorText(err));
+    }
+  }
   const summary = { ...pre.facts, windowEnd: windowEndRaw, gatewayToolChoiceNone: inputs.gatewayToolChoiceNone };
   writeFileSync(join(outDir, "plan.json"), `${JSON.stringify(summary, null, 2)}\n`, { mode: 0o600 });
   if (pre.problems.length > 0) {
@@ -857,6 +1250,8 @@ async function main(): Promise<void> {
               const units = await readUnits();
               const disk = diskFreeBytes(outRootArg);
               if (sample.gttUsedBytes !== null) tracker.peakGtt = Math.max(tracker.peakGtt ?? 0, sample.gttUsedBytes);
+              const serverRss = readProcStatusRssBytes(tracker.serverPid);
+              if (serverRss !== null) tracker.peakServerRss = Math.max(tracker.peakServerRss ?? 0, serverRss);
               tracker.minUsable = Math.min(tracker.minUsable ?? Number.POSITIVE_INFINITY, sample.usableBytes);
               appendFileSync(samplesPath, `${JSON.stringify({ t: sample.t, usable: sample.usableBytes, gtt: sample.gttUsedBytes, psi: sample.psiFullAvg10, oom: sample.oomKill, disk })}\n`, { mode: 0o600 });
               readFailures = 0;
@@ -945,12 +1340,22 @@ async function main(): Promise<void> {
           try {
             const res = await fetchImpl(`${LLAMASWAP_ORIGIN}/running`, { signal: AbortSignal.timeout(5_000) });
             if (!res.ok) throw new Error(`llama-swap /running returned HTTP ${res.status}`);
-            residency = residencyProblems(opened.runningModels, parseRunning(await res.json()), config.model);
+            const approvedResidentsRaw = process.env["CANARY_APPROVED_RESIDENTS"];
+            const approvedIncludesModel = typeof approvedResidentsRaw === "string"
+              && approvedResidentsRaw !== "-"
+              && approvedResidentsRaw.split(",").map((entry) => entry.trim()).includes(config.model);
+            residency = residencyProblems(
+              opened.runningModels,
+              parseRunning(await res.json()),
+              config.model,
+              config.arms.some((a) => a.benchmark !== undefined) && approvedIncludesModel,
+            );
             residencyRead = true;
           } catch (err) {
             residency = [`residency unreadable: ${errorText(err)}`];
           }
-          return canaryVerdict(arms, stopReason) === "GO" && residency.length === 0 ? 0 : 1;
+          const hasBenchmarkConfig = config.arms.some((a) => a.benchmark !== undefined);
+          return (canaryVerdict(arms, stopReason, hasBenchmarkConfig) === "GO" || canaryVerdict(arms, stopReason, hasBenchmarkConfig) === "EVIDENCE_ONLY") && residency.length === 0 ? 0 : 1;
         },
       },
     );
@@ -970,8 +1375,9 @@ async function main(): Promise<void> {
   // The gateway's own word, whatever happened above: an open that timed out after the gateway
   // committed it, or a failed close, shows up here as an active window.
   const windowClosed = await windowInactive(inputs.gatewayOrigin, apiKey, fetchImpl);
+  const hasBenchmarkConfig = config.arms.some((a) => a.benchmark !== undefined);
   const verdict = residency.length === 0 && closeError === null && windowClosed && serversStopped && anomaly === null
-    ? canaryVerdict(arms, stopReason)
+    ? canaryVerdict(arms, stopReason, hasBenchmarkConfig)
     : "NO-GO";
   const endStateVerified = windowClosed && serversStopped && anomaly === null && (!windowOpened || (closeError === null && residencyRead && residency.length === 0));
   const keySelfRevoked = endStateVerified ? await selfRevoke(inputs.gatewayOrigin, apiKey, process.env["CANARY_KEY_ALIAS"], fetchImpl) : false;
@@ -994,8 +1400,9 @@ async function windowInactive(gatewayOrigin: string, apiKey: string, fetchImpl: 
 function skipped(arm: CanaryArm, why: string): ArmResult {
   return {
     label: arm.label, required: arm.required, skipped: why, serverReady: false, loadSeconds: null, suiteExit: null,
-    suitePassed: null, suiteTotal: null, failedChecks: [], toolcallVerdict: null, peakGttBytes: null, minUsableBytes: null,
-    serverStopped: true, error: null,
+    suitePassed: null, suiteTotal: null, failedChecks: [], toolcallVerdict: null, benchmarkExit: null, benchmarkSummary: null,
+    peakGttBytes: null, peakServerRssBytes: null, swapInPagesDelta: null, swapOutPagesDelta: null,
+    minUsableBytes: null, serverStopped: true, error: null,
   };
 }
 
