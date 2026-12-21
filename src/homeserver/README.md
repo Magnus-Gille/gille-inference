@@ -1358,9 +1358,10 @@ is served reasoning-off. `muse-glimmer-1.5-30b` (`ggml-org/Muse-Glimmer-1.5-30B-
 `c4710bf65bd1434e801932207a8912944b0b00153c748949fd76b266f7e5eb48`, staged under
 `/home/magnus/models/muse-glimmer-1.5-30b/` per `INFER-642`; spec
 [`deploy/specs/muse-glimmer-1.5-30b.yaml`](../../deploy/specs/muse-glimmer-1.5-30b.yaml)) is served
-**text-only** on llama.cpp `87a9305f` at 131,072 context, one slot. The projector is staged but not
-loaded: that runtime rejects it (`unknown projector type: muse-glimmer-1.5`), so image input waits for
-a runtime that supports it. First smoke test (2026-12-19, one short prompt): ~7.6 tok/s decode,
+**text-only** on llama.cpp `87a9305f` at 131,072 context, one slot (pending `op roster` promotion to
+`055a5ff6` with Q8_0 `mmproj` vision per `deploy/roster/current.json`, owner decision 2026-12-21).
+The projector is staged and awaiting that run plus an image request check through the gateway; `87a9305f`
+rejects it (`unknown projector type: muse-glimmer-1.5`). First smoke test (2026-12-19, one short prompt): ~7.6 tok/s decode,
 ~120 tok/s prefill, ~30 GiB additional host memory once resident. This is a single observation, not a
 benchmark. A model being present in this roster does not make it a default or an enforced route.
 `inkling-2-mini` (Thinking Machines Inkling 2 Mini, 26B-A3.4B looped MoE, Unsloth UD-Q4_K_XL plus
