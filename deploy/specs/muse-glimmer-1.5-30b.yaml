@@ -4,7 +4,8 @@
 #   mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf  c4710bf65bd1434e801932207a8912944b0b00153c748949fd76b266f7e5eb48
 # Runtime: llama.cpp 055a5ff6dc75d2d1bd8b98ea808ee3dac367a904 (1.2.0-dev build 3845), which adds
 #   mtmd_graph_muse_glimmer projector support so Q8_0 mmproj is enabled alongside the text model.
-#   Pending promotion via `npm run op -- roster run` (owner decision 2026-12-21 after INFER-647 INT4+DFlash-2 NO-GO).
+#   Live since 2026-12-21 via `npm run op -- roster run` (run roster-20261221t133709z, GO); gateway image smoke test
+#   verified (32x32 solid red PNG with reasoning_effort="low" -> "red" in 8.3 s, HTTP 200, oomKillCount unchanged).
 # First smoke test (on prior text-only 87a9305f): ~7.6 tok/s decode, ~120 tok/s prefill on a 157-token prompt; one observation only.
 # /operator-resolve/ paths are resolved by deploy/roster/current.json.
 key: muse-glimmer-1.5-30b

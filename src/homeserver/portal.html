@@ -328,7 +328,7 @@
       </tr>
       <tr>
         <td><span class="badge mono">muse-glimmer-1.5-30b</span></td>
-        <td>Meta Muse Glimmer 1.5 30B — Q8_0, 128K context, text-only live (image input via 055a5ff6 + Q8_0 mmproj queued in deploy/roster/current.json)</td>
+        <td>Meta Muse Glimmer 1.5 30B — Q8_0, 128K context, vision enabled (055a5ff6 + Q8_0 mmproj, live since 2026-12-21)</td>
         <td>Explicit authenticated choice; slow dense decode, so prefer it for short, quality-sensitive answers</td>
         <td>~8<br><span style="font-size:11px;color:var(--muted)">first smoke test</span></td>
       </tr>
@@ -865,7 +865,9 @@ EOF</pre>
         </p>
 
         <p>
-          <strong>Images:</strong> models that accept images take OpenAI-style
+          <strong>Images:</strong> models that accept images (for example
+          <span class="badge mono">muse-glimmer-1.5-30b</span>; pass
+          <span class="badge mono">reasoning_effort: "low"</span> for short answers) take OpenAI-style
           <span class="badge mono">image_url</span> content parts, including base64
           <span class="badge mono">data:image/…;base64,…</span> URLs. Before admission, each image
           part counts as 4,096 tokens against your TPM, daily and credit limits, not its base64 size,
