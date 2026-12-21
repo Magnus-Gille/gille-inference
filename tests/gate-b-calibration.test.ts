@@ -43,6 +43,7 @@ import {
   flags,
   gateBApprovalPinProblems,
   checkOpeningApprovalDrift,
+  evaluateOpening,
 } from "../scripts/gate-b-calibration.js";
 import { runMaintenanceWindowCommand } from "../src/homeserver/maintenance-window-client.js";
 import { manualWarmupRequest } from "../src/homeserver/manual-promotion.js";
@@ -1025,58 +1026,80 @@ describe("INFER-655 gate-b runner approval guards", () => {
     expect(gateBApprovalPinProblems({ ...baseEnv, GATE_B_APPROVED_GATEWAY: "bad" }, baseInputs, true).join(" ")).toContain("GATE_B_APPROVED_GATEWAY");
   });
 
-  it("closes and verifies the window on resident or gateway drift with zero model operations", async () => {
+  it("closes and verifies the window on multi-resident or gateway drift with zero model operations", async () => {
     expect(checkOpeningApprovalDrift(baseEnv, [{ model: "qwen3-30b-instruct" }], `${gatewaySha}\n`)).toBeNull();
     expect(checkOpeningApprovalDrift(baseEnv, [], `${gatewaySha}\n`)).toBeNull(); // TTL unload allowed
-    const resDrift = checkOpeningApprovalDrift(baseEnv, [{ model: "unexpected-model" }], `${gatewaySha}\n`);
-    expect(resDrift).toContain("unexpected-model");
-    const gwDrift = checkOpeningApprovalDrift(baseEnv, [{ model: "qwen3-30b-instruct" }], `${"1".repeat(40)}\n`);
-    expect(gwDrift).toContain("redeployed");
 
-    const calls: string[] = [];
-    let active = false;
-    const mockFetch: typeof fetch = async (_input, init) => {
-      const method = init?.method ?? "GET";
-      const body = typeof init?.body === "string" ? JSON.parse(init.body) as { action?: string } : null;
-      calls.push(`${method}:${body?.action ?? ""}`);
-      if (method === "POST" && body?.action === "open") {
-        active = true;
-        return new Response(JSON.stringify({
-          token: "tok-1",
-          evidence: { mode: "exclusive", startedAt: "2026-12-21T00:00:00Z", expiresAt: "2026-12-21T03:00:00Z", runningModels: [{ model: "unexpected-model", state: "ready" }] },
-        }), { status: 200 });
-      }
-      if (method === "POST" && body?.action === "close") {
-        active = false;
-        return new Response(JSON.stringify({ active: false }), { status: 200 });
-      }
-      return new Response(JSON.stringify({ active }), { status: 200 });
-    };
-
-    let refusedBeforeMutation = false;
-    let modelOps = 0;
-    const evidence = await runMaintenanceWindowCommand(
-      { baseUrl: "http://127.0.0.1:8080", ttlSeconds: 3600, drainTimeoutSeconds: 60, abortBeforeExpirySeconds: 900, command: ["gate-b-calibration"] },
+    for (const scenario of [
       {
-        fetch: mockFetch,
-        apiKey: "test-admin-key-12345",
-        now: () => Date.parse("2026-12-21T00:00:00Z"),
-        canReleaseWindow: () => refusedBeforeMutation,
-        runChild: async (_cmd, opened) => {
-          const drift = checkOpeningApprovalDrift(baseEnv, opened.runningModels, `${gatewaySha}\n`);
-          if (drift !== null) {
-            refusedBeforeMutation = true;
-            return 1;
-          }
-          modelOps += 1;
-          return 0;
-        },
+        name: "two residents with unapproved extra",
+        runningModels: [{ model: "qwen3-30b-instruct", state: "ready" }, { model: "unexpected-model", state: "ready" }],
+        deployed: `${gatewaySha}\n`,
+        expectText: "unexpected-model",
       },
+      {
+        name: "gateway redeployed after approval",
+        runningModels: [{ model: "qwen3-30b-instruct", state: "ready" }],
+        deployed: `${"1".repeat(40)}\n`,
+        expectText: "redeployed",
+      },
+    ]) {
+      const calls: string[] = [];
+      let active = false;
+      const mockFetch: typeof fetch = async (_input, init) => {
+        const method = init?.method ?? "GET";
+        const body = typeof init?.body === "string" ? JSON.parse(init.body) as { action?: string } : null;
+        calls.push(`${method}:${body?.action ?? ""}`);
+        if (method === "POST" && body?.action === "open") {
+          active = true;
+          return new Response(JSON.stringify({
+            token: "tok-1",
+            evidence: { mode: "exclusive", startedAt: "2026-12-21T00:00:00Z", expiresAt: "2026-12-21T03:00:00Z", runningModels: scenario.runningModels },
+          }), { status: 200 });
+        }
+        if (method === "POST" && body?.action === "close") {
+          active = false;
+          return new Response(JSON.stringify({ active: false }), { status: 200 });
+        }
+        return new Response(JSON.stringify({ active }), { status: 200 });
+      };
+
+      let refusedBeforeMutation = false;
+      let modelOps = 0;
+      let reason = "";
+      const evidence = await runMaintenanceWindowCommand(
+        { baseUrl: "http://127.0.0.1:8080", ttlSeconds: 3600, drainTimeoutSeconds: 60, abortBeforeExpirySeconds: 900, command: ["gate-b-calibration"] },
+        {
+          fetch: mockFetch,
+          apiKey: "test-admin-key-12345",
+          now: () => Date.parse("2026-12-21T00:00:00Z"),
+          canReleaseWindow: () => refusedBeforeMutation,
+          runChild: async (_cmd, opened) => {
+            const opening = evaluateOpening(baseEnv, opened, scenario.deployed);
+            if (!opening.ok) {
+              refusedBeforeMutation = opening.refusedBeforeMutation;
+              reason = opening.reason;
+              return 1;
+            }
+            modelOps += 1;
+            return 0;
+          },
+        },
+      );
+      expect(reason, scenario.name).toContain(scenario.expectText);
+      expect(refusedBeforeMutation, scenario.name).toBe(true);
+      expect(modelOps, scenario.name).toBe(0);
+      expect(evidence.restored, scenario.name).toBe(true);
+      expect(active, scenario.name).toBe(false);
+      expect(calls, scenario.name).toEqual(["POST:open", "POST:close", "GET:"]);
+    }
+
+    // Ambiguous approved residency still retains the window (refusedBeforeMutation === false).
+    const ambig = evaluateOpening(
+      { ...baseEnv, GATE_B_APPROVED_RESIDENTS: "qwen3-30b-instruct,other" },
+      { mode: "exclusive", startedAt: "2026-12-21T00:00:00Z", expiresAt: "2026-12-21T03:00:00Z", runningModels: [{ model: "qwen3-30b-instruct", state: "ready" }, { model: "other", state: "ready" }] },
+      `${gatewaySha}\n`,
     );
-    expect(refusedBeforeMutation).toBe(true);
-    expect(modelOps).toBe(0);
-    expect(evidence.restored).toBe(true);
-    expect(active).toBe(false);
-    expect(calls).toEqual(["POST:open", "POST:close", "GET:"]);
+    expect(ambig).toMatchObject({ ok: false, refusedBeforeMutation: false });
   });
 });

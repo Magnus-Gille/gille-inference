@@ -407,12 +407,28 @@ describe("op building blocks", () => {
     drifted.run = async (cmd, args, opts) => {
       if (cmd === "sha256sum") {
         sums += 1;
-        if (sums >= 2) return { code: 0, stdout: `${"f".repeat(64)}  /etc/gille-inference/llama-swap/config.yaml\n`, stderr: "" };
+        if (sums >= 3) return { code: 0, stdout: `${"f".repeat(64)}  /etc/gille-inference/llama-swap/config.yaml\n`, stderr: "" };
       }
       return origRun(cmd, args, opts);
     };
     expect(await engine(drifted, { agentApproval: { ref: "cmsg_drift", expect: approved, notAfter: NOT_AFTER, residents: "qwen3-30b-instruct" } }).dispatch("run")).toBe(1);
     expect(errorCode(drifted)).toBe("APPROVAL_MISMATCH");
     expect(drifted.activeUnits()).toEqual([]);
+
+    // Live llama-swap config changing mid-prepare() fails with SNAPSHOT_FAILED.
+    const midRead = new FakeM5();
+    midRead.answer = null;
+    const origMidRun = midRead.run.bind(midRead);
+    let midSums = 0;
+    midRead.run = async (cmd, args, opts) => {
+      if (cmd === "sha256sum") {
+        midSums += 1;
+        if (midSums === 2) return { code: 0, stdout: `${"f".repeat(64)}  /etc/gille-inference/llama-swap/config.yaml\n`, stderr: "" };
+      }
+      return origMidRun(cmd, args, opts);
+    };
+    expect(await engine(midRead, { agentApproval: { ref: "cmsg_mid", expect: approved, notAfter: NOT_AFTER, residents: "qwen3-30b-instruct" } }).dispatch("run")).toBe(1);
+    expect(errorCode(midRead)).toBe("SNAPSHOT_FAILED");
+    expect(midRead.activeUnits()).toEqual([]);
   });
 });

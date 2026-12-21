@@ -542,6 +542,24 @@ export function checkOpeningApprovalDrift(
   return null;
 }
 
+/**
+ * Shared production opening check (INFER-655): runs approval drift BEFORE residentToRestore()
+ * so an unapproved multi-resident snapshot refuses cleanly and releases the unused window.
+ */
+export function evaluateOpening(
+  env: NodeJS.ProcessEnv,
+  opened: MaintenanceWindowOpeningEvidence,
+  deployedText: string | null,
+): { ok: true; restored: string | null } | { ok: false; reason: string; refusedBeforeMutation: boolean } {
+  const approvalDrift = checkOpeningApprovalDrift(env, opened.runningModels, deployedText);
+  if (approvalDrift !== null) return { ok: false, reason: approvalDrift, refusedBeforeMutation: true };
+  try {
+    return { ok: true, restored: residentToRestore(opened) };
+  } catch (err) {
+    return { ok: false, reason: err instanceof Error ? err.message : String(err), refusedBeforeMutation: false };
+  }
+}
+
 function log(message: string): void {
   console.error(`[gate-b ${new Date().toISOString()}] ${message}`);
 }
@@ -646,20 +664,15 @@ async function main(): Promise<void> {
         // otherwise the server keeps the fence until its TTL and the owner checks the box.
         canReleaseWindow: () => refusedBeforeMutation || (outcome as GateBOutcome | null)?.safeToRelease === true,
         runChild: async (_command, opened, windowSignal, childDeadlineAt) => {
-          try {
-            restored = residentToRestore(opened);
-            let deployedNow: string | null = null;
-            try { deployedNow = readFileSync(join(liveTree, ".deployed-commit"), "utf8"); } catch { deployedNow = null; }
-            const approvalDrift = checkOpeningApprovalDrift(process.env, opened.runningModels, deployedNow);
-            if (approvalDrift !== null) {
-              refusedBeforeMutation = true;
-              startError = approvalDrift;
-              return 1;
-            }
-          } catch (err) {
-            startError = err instanceof Error ? err.message : String(err);
+          let deployedNow: string | null = null;
+          try { deployedNow = readFileSync(join(liveTree, ".deployed-commit"), "utf8"); } catch { deployedNow = null; }
+          const opening = evaluateOpening(process.env, opened, deployedNow);
+          if (!opening.ok) {
+            refusedBeforeMutation = opening.refusedBeforeMutation;
+            startError = opening.reason;
             return 1;
           }
+          restored = opening.restored;
           const deps: GateBDeps = {
             now: Date.now,
             sleep,

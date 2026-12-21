@@ -249,11 +249,14 @@ export function createGateBProcedure(paths: GateBPaths = DEFAULT_GATE_B_PATHS): 
       const out: string[] = [];
       const dir = snapshotDir(ctx);
       ctx.host.ensurePrivateDir(dir);
+      const sumBefore = await ctx.host.run("sha256sum", [paths.liveConfig], { root: true });
       const roster = await ctx.host.run("grep", ["-E", ROSTER_PATTERN, paths.liveConfig], { root: true });
       const inputs = await ctx.host.run("grep", ["-E", GATEWAY_INPUTS_PATTERN, paths.gatewayEnv], { root: true });
-      const sum = await ctx.host.run("sha256sum", [paths.liveConfig], { root: true });
-      if (roster.code > 1 || inputs.code > 1 || sum.code !== 0) throw new OpError("SNAPSHOT_FAILED");
-      const sha256 = /^([0-9a-f]{64})\s/.exec(sum.stdout)?.[1];
+      const sumAfter = await ctx.host.run("sha256sum", [paths.liveConfig], { root: true });
+      if (roster.code > 1 || inputs.code > 1 || sumBefore.code !== 0 || sumAfter.code !== 0) throw new OpError("SNAPSHOT_FAILED");
+      const shaBefore = /^([0-9a-f]{64})\s/.exec(sumBefore.stdout)?.[1];
+      const sha256 = /^([0-9a-f]{64})\s/.exec(sumAfter.stdout)?.[1];
+      if (shaBefore === undefined || sha256 === undefined || shaBefore !== sha256) throw new OpError("SNAPSHOT_FAILED");
       const ids = [...existingKeys(roster.stdout)];
       // Only lines matching the fixed patterns are kept, whatever grep returned.
       const envLines = lines(inputs.stdout).filter((l) => new RegExp(GATEWAY_INPUTS_PATTERN).test(l));
