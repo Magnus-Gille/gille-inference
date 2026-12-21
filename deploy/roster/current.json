@@ -10,5 +10,6 @@
   "runtimeCommit": "87a9305f08205364d0b1c3fcee77ef72f6477501",
   "windowSeconds": 1800,
   "maxServed": 21,
-  "grantOnly": false
+  "grantOnly": false,
+  "requireToolChoiceNoneStrip": true
 }
