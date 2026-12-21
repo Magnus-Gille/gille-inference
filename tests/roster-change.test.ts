@@ -36,9 +36,9 @@ describe("roster config", () => {
     const spec = readFileSync(new URL(`../${current.spec}`, import.meta.url), "utf8");
     const resolved = resolvedLlamaSpec(spec, current);
     expect(resolved.gguf.startsWith("/home/magnus/models/")).toBe(true);
-    // INFER-648 step A: the live config replaces qwen4-35b-a3b with the larger prompt cache.
-    expect(current).toMatchObject({ ticket: "INFER-648", action: "replace", grantOnly: false });
-    expect(resolved).toMatchObject({ key: "qwen4-35b-a3b", cacheRamMib: 16384 });
+    // INFER-642: the live config replaces muse-glimmer-1.5-30b onto 055a5ff6 with mmproj vision enabled.
+    expect(current).toMatchObject({ ticket: "INFER-642", action: "replace", grantOnly: false, runtimeCommit: "055a5ff6dc75d2d1bd8b98ea808ee3dac367a904" });
+    expect(resolved).toMatchObject({ key: "muse-glimmer-1.5-30b", mmproj: "/home/magnus/models/muse-glimmer-1.5-30b/mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf" });
   });
 
   it("parses the INFER-574 fixture config", () => {
