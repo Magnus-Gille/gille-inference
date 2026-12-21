@@ -1,0 +1,39 @@
+# Mistral x NVIDIA NemoChonk Nano 95B-A7B MXFP4 (INFER-637).
+# Release: NemoChonk.2026.Nano.95BA7B.MXFP4-MiSTRAL (2026-12-17).
+# License: Mistral 5 Ecosystem Open-Weight License (MEOW) — free for personal and general
+#   commercial use; excludes commercial MaaS API resale and >$1B annual enterprise revenue
+#   without a separate agreement with Mistral AI.
+# Provenance (INFER-625): official torrent infohash 2300356313d680587c85537f8f58f04e8ef73f67,
+#   converted with convert_hf_to_gguf.py on llama.cpp 87a9305f08205364d0b1c3fcee77ef72f6477501:
+#   nemochonk-nano-95b-a7b-mxfp4-mtp.gguf  59,897,383,040 B (55.8 GiB)
+#   SHA-256: 53b0abb97ec5ca6525bcfe12ff88abf8aa6dee3ea8633bfe5a3e615c3260a514
+# Runtime: llama.cpp 87a9305f08205364d0b1c3fcee77ef72f6477501 (Vulkan, relocatable;
+#   llama-server SHA-256: 2a01f84915336dc7fa1ecbda2309d7c9e7c336c94ce9716d5a126b499d19298f).
+# Serving contract: 128K context (131,072), 1 slot, F16 KV, Flash Attention, Jinja, 2 GiB prompt
+#   cache, text-only (vision mmproj is out of scope for INFER-637), no MTP (mtp2 A/B at 32K
+#   measured 17.59/17.49 vs nomtp 16.17/18.04 tok/s — no clear gain).
+# Evidence (Release Canary 2, canary-20261221t170211z, GO):
+#   bf16-mxfp4 (128K, no MTP): load 34.9 s; suite 10/10 PASS (text-arith/swedish/json;
+#   long-32k/64k/120k at 379/355/321 tok/s prefill; speed-100/4000/16000 at 20.31/20.04/19.76
+#   tok/s decode and 0.71/10.60/42.40 s TTFT; model-identity 20/20 matches).
+#   Tool-call gate: QUALIFIED (blockingCasePassRate 1.0, informationalCasePassRate 0.667,
+#   agenticSuccessRate 1.0 across 9 trials, median 5.0 steps, parallel_calls 3/3) behind
+#   gateway strip-tools-v1 (INFER-608); not valid for tool_reference histories.
+#   Memory: peak GTT 58.6 GiB, min usable 49.7 GiB, peak RSS ~7.5 GiB (swapIn/Out delta ~184k
+#   pages during 120K run), oomKill unchanged at 8.
+# Status: rollout pending `npm run op -- roster run` (do not claim live until /v1/models confirms it).
+# /operator-resolve/ paths are resolved by deploy/roster/current.json.
+key: nemochonk-nano-95b-a7b
+api: chat
+gguf: /operator-resolve/models/nemochonk-nano-95b-a7b/nemochonk-nano-95b-a7b-mxfp4-mtp.gguf
+runtime_bin: /operator-resolve/llama-runtime/releases/87a9305f08205364d0b1c3fcee77ef72f6477501/bin/llama-server
+ctx: 131072
+ngl: 999
+ubatch: 512
+np: 1
+jinja: true
+fa: on
+cache_ram_mib: 2048
+ctk: f16
+ctv: f16
+ttl: 1800
