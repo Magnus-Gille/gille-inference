@@ -193,7 +193,8 @@ export class Engine {
     this.say("");
     const open = openRun(this.host, this.proc.name);
     this.say(open === null ? "Ingen pågående körning." : `Pågående körning: ${v(open.runId)} (${v(open.phase)}).`);
-    this.say(`Nästa steg: npm run op -- ${this.proc.name} run`);
+    const extraArgs = this.proc.planRunArgs !== undefined && this.proc.planRunArgs.length > 0 ? ` ${this.proc.planRunArgs.join(" ")}` : "";
+    this.say(`Nästa steg: npm run op -- ${this.proc.name} run${extraArgs}`);
   }
 
   // ── run ─────────────────────────────────────────────────────────────────────────────────
@@ -227,7 +228,7 @@ export class Engine {
         keyExpiresAt: null,
         startIntentAt: null,
         startedAt: null,
-        data: {},
+        data: { ...(this.proc.initialData ?? {}) },
         intents: [],
       };
       saveState(this.host, state);

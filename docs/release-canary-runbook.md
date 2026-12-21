@@ -172,6 +172,34 @@ gateway tool_choice none mode. Earlier configs are kept as test fixtures: INFER-
 (`tests/fixtures/canary-glimmer15.json`), NemoChonk canary 1 from 2026-12-19
 (`tests/fixtures/canary-nemochonk.json`) and INFER-583 LFM3 (`tests/fixtures/canary-lfm3.json`).
 
+**Named configs (`--config <name>`, INFER-645).** Additional reviewed configs live alongside
+`current.json` under `deploy/canary/<name>.json` and are selected with
+`npm run op -- canary plan|run --config <name>` (strict allow-list `[a-z0-9][a-z0-9-]{0,63}`;
+`current.json` remains the default and `--expect config=<sha12>` pins the exact selected file).
+For example, `deploy/canary/infer-645-qwen4-parallel.json` holds the 4-arm `qwen4-35b-a3b`
+parallel GPU batching spike (Arms A–D: `-np 1/2/4`, `-c 128K/256K`; optional Arm E stays out of the
+automatic run until Arm C measures ≥ 20 GiB headroom under load). An arm may set an optional
+`benchmark` object (running `scripts/strix-server-benchmark.ts` against the loopback server with
+generated, schema-validated `provenance.json`, explicit `cachePrompt: false` for cold timing, the
+runtime bundle `bin/` directory re-verified before every launch, and `--metrics-url .../metrics`
+when `--metrics` is in `serverArgs`), with or without `suiteArgs`. Runs containing benchmark arms
+report `EVIDENCE_ONLY` rather than `GO`, so spike throughput and headroom thresholds are never
+conflated with a qualification verdict. For same-model benchmark spikes, a model already present in
+the approved prior resident set may stay resident unchanged; if it was absent before the window it
+still fails closed. Up to 6 arms are allowed.
+
+Benchmark configs require a **sixth** `--expect` fact in agent-start approvals:
+`--expect runtime=<sha12>` (first 12 hex of `runtimeBundleSha256` — the SHA-256 over the sorted
+file hashes and symlink targets of the runtime `bin/` directory, shown by `--dry-run`). Pass it
+alongside the other five facts:
+
+```bash
+npm run op -- canary run --config infer-645-qwen4-parallel --approved-by-chat <message-id> \
+  --not-after <YYYY-MM-DDTHH:MMZ> --residents <m1,m2|-> --expect runner=<sha12> \
+  --expect model=qwen4-35b-a3b --expect config=<sha12> --expect toolChoiceNone=gateway \
+  --expect gateway=<sha12> --expect runtime=<sha12> --no-wait
+```
+
 ## Adding the next model
 
 Change `deploy/canary/current.json` in a PR: model id, GGUF path and sha256, runtime binary, port

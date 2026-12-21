@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 
+import { runStrixServerBenchmark } from "../scripts/strix-server-benchmark.js";
 import {
   aggregateServerBatches,
   evaluateServerOutput,
@@ -43,6 +44,8 @@ describe("parseStrixServerBenchmarkArgs", () => {
     expect(() => parseStrixServerBenchmarkArgs([...base, "--api-key", "secret"])).toThrow(/unrecognized/);
     expect(() => parseStrixServerBenchmarkArgs([...base, "--concurrency", "1,0"])).toThrow(/positive/);
     expect(() => parseStrixServerBenchmarkArgs([...base, "--api-key-env", "BAD-NAME"])).toThrow(/environment/i);
+    expect(parseStrixServerBenchmarkArgs([...base, "--cache-prompt", "false"]).cachePrompt).toBe(false);
+    expect(() => parseStrixServerBenchmarkArgs([...base, "--cache-prompt", "maybe"])).toThrow(/cache-prompt/);
   });
 
   it("requires immutable runtime and model provenance", () => {
@@ -161,5 +164,78 @@ llamacpp:spec_decode_num_drafts_total 28
       cacheHitRate: 0.5,
     });
     expect(summary!.p95TtftMs).toBe(200);
+  });
+});
+
+describe("runStrixServerBenchmark reasoning separation", () => {
+  it("grades final content separately from reasoning_content while keeping TTFT on first token", async () => {
+    const fixtureFile = JSON.stringify([
+      {
+        id: "marker",
+        taskType: "reasoning",
+        request: { messages: [{ role: "user", content: "Return marker" }] },
+        oracle: { kind: "exact", value: "ALPHA-7429" },
+      },
+    ]);
+    const provFile = JSON.stringify({
+      schemaVersion: 1,
+      modelArtifactSha256: "a".repeat(64),
+      runtimeCommit: "b".repeat(40),
+      runtimeBinarySha256: "c".repeat(64),
+      serverArgsSha256: "d".repeat(64),
+      backend: "vulkan",
+      quant: "Q4_K_M",
+      kernel: "6.12.0",
+      mesaVersion: null,
+      rocmVersion: null,
+      contextSize: 131072,
+      kvTypeK: "q8_0",
+      kvTypeV: "q8_0",
+      flashAttention: "on",
+      batch: 2048,
+      ubatch: 512,
+      parallelism: 1,
+      speculation: "none",
+      draftDepth: null,
+      cacheRamMiB: 16384,
+      contextCheckpoints: 0,
+      checkpointMinStep: 0,
+      cacheIdleSlots: "off",
+    });
+    let writtenJson = "";
+    const sse = [
+      'data: {"choices":[{"delta":{"reasoning_content":"Let me find the marker..."}}]}',
+      'data: {"choices":[{"delta":{"content":"ALPHA-7429"}}]}',
+      'data: {"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":12}}',
+      "data: [DONE]",
+      "",
+    ].join("\n\n");
+    const code = await runStrixServerBenchmark(
+      [
+        "--base-url", "http://127.0.0.1:5920/v1",
+        "--metrics-url", "none",
+        "--model", "qwen4-35b-a3b",
+        "--fixtures", "f.json",
+        "--provenance", "p.json",
+        "--out", "out",
+        "--concurrency", "1",
+        "--repetitions", "1",
+      ],
+      {
+        fetchImpl: async () => new Response(sse, { status: 200, headers: { "content-type": "text/event-stream" } }),
+        now: () => "2026-12-21T13:00:00.000Z",
+        stdout: () => undefined,
+        stderr: () => undefined,
+        readFile: (p) => (p === "f.json" ? fixtureFile : provFile),
+        writePair: (prefix, json) => {
+          writtenJson = json;
+          return { jsonPath: `${prefix}.json`, markdownPath: `${prefix}.md` };
+        },
+      },
+    );
+    expect(code).toBe(0);
+    const report = JSON.parse(writtenJson) as { summaries: Array<{ oraclePasses: number; p50TtftMs: number | null }> };
+    expect(report.summaries[0]?.oraclePasses).toBe(1);
+    expect(report.summaries[0]?.p50TtftMs).not.toBeNull();
   });
 });

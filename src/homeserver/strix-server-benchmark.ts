@@ -4,6 +4,10 @@ type JsonObject = Record<string, unknown>;
 
 export type StrixServerTaskType = "code" | "prose" | "reasoning" | "json" | "tool";
 
+export const STRIX_COMPARISON_AXES = ["backend", "quant", "kv", "cache", "speculation", "runtime", "parallelism"] as const;
+export type StrixComparisonAxis = (typeof STRIX_COMPARISON_AXES)[number];
+const STRIX_COMPARISON_AXIS_SET: ReadonlySet<string> = new Set(STRIX_COMPARISON_AXES);
+
 export type StrixServerOracle =
   | { kind: "exact"; value: string }
   | { kind: "contains_all"; values: string[] }
@@ -34,6 +38,7 @@ export interface StrixServerBenchmarkPlan {
   maxTokens: number;
   timeoutMs: number;
   apiKeyEnv: string | null;
+  cachePrompt?: boolean;
 }
 
 export interface StrixServerProvenance {
@@ -41,8 +46,11 @@ export interface StrixServerProvenance {
   modelArtifactSha256: string;
   runtimeCommit: string;
   runtimeBinarySha256: string;
+  runtimeBundleSha256?: string;
   serverArgsSha256: string;
   serverArgsInvariantSha256?: string;
+  /** Per-axis SHA-256 of server argv with only that axis's permitted flags stripped. */
+  serverArgsAxisInvariants?: Partial<Record<StrixComparisonAxis, string>>;
   backend: "vulkan" | "hip";
   quant: string;
   kernel: string;
@@ -85,6 +93,50 @@ export const SPLIT_GGUF_RE = /-\d{5}-of-\d{5}\.gguf$/i;
 export function hashDraftSettings(settings: ReadonlyArray<readonly [string, string]>): string {
   const canonical = settings.map(([flag, value]) => `${flag}=${value}`).sort();
   return createHash("sha256").update(JSON.stringify(canonical)).digest("hex");
+}
+
+const AXIS_STRIP_VALUE_FLAGS: Record<StrixComparisonAxis, ReadonlySet<string>> = {
+  backend: new Set(["-dev", "--device"]),
+  quant: new Set(["-m", "--model"]),
+  kv: new Set(["-ctk", "--cache-type-k", "-ctv", "--cache-type-v"]),
+  cache: new Set(["--cache-ram", "--ctx-checkpoints", "--checkpoint-min-step"]),
+  speculation: new Set([
+    "--spec-type", "--spec-draft-n-max", "-md", "--model-draft",
+    "-ngld", "--n-gpu-layers-draft", "--draft-max", "--draft-min", "--draft-p-min",
+  ]),
+  runtime: new Set(),
+  parallelism: new Set(["-np", "--parallel"]),
+};
+
+const AXIS_STRIP_BOOL_FLAGS: Partial<Record<StrixComparisonAxis, ReadonlySet<string>>> = {
+  cache: new Set(["--cache-idle-slots", "--no-cache-idle-slots"]),
+};
+
+/**
+ * Hash a llama-server argv with only the flags permitted for `axis` removed, so unrelated flags
+ * (such as `-t` during a `parallelism` comparison) cannot change silently inside `serverArgsSha256`.
+ */
+export function hashServerArgsForAxis(argv: readonly string[], axis: StrixComparisonAxis): string {
+  const valueFlags = AXIS_STRIP_VALUE_FLAGS[axis];
+  const boolFlags = AXIS_STRIP_BOOL_FLAGS[axis];
+  const stripBinary = axis === "backend" || axis === "runtime";
+  const filtered: string[] = [];
+  for (let i = stripBinary ? 1 : 0; i < argv.length; i += 1) {
+    const token = argv[i]!;
+    const eq = token.indexOf("=");
+    const name = eq > 0 ? token.slice(0, eq) : token;
+    if (boolFlags?.has(name)) continue;
+    if (valueFlags.has(name)) {
+      if (eq < 0 && i + 1 < argv.length) i += 1;
+      continue;
+    }
+    if (axis === "speculation" && name.startsWith("--spec-ngram-")) {
+      if (eq < 0 && i + 1 < argv.length && !argv[i + 1]!.startsWith("-")) i += 1;
+      continue;
+    }
+    filtered.push(token);
+  }
+  return createHash("sha256").update(JSON.stringify(filtered)).digest("hex");
 }
 
 export interface SpeculationSnapshot {
@@ -193,6 +245,7 @@ export function parseStrixServerBenchmarkArgs(argv: string[]): StrixServerBenchm
   let maxTokens = 128;
   let timeoutMs = 300_000;
   let apiKeyEnv: string | null = null;
+  let cachePrompt: boolean | undefined;
 
   for (let index = 0; index < argv.length; index++) {
     const flag = argv[index]!;
@@ -215,6 +268,10 @@ export function parseStrixServerBenchmarkArgs(argv: string[]): StrixServerBenchm
     else if (flag === "--api-key-env") {
       apiKeyEnv = next();
       if (!ENV_RE.test(apiKeyEnv)) throw new Error("--api-key-env must name an uppercase environment variable");
+    } else if (flag === "--cache-prompt") {
+      const raw = next();
+      if (raw !== "true" && raw !== "false") throw new Error("--cache-prompt must be true or false");
+      cachePrompt = raw === "true";
     } else throw new Error(`unrecognized argument: ${flag}`);
   }
 
@@ -235,6 +292,7 @@ export function parseStrixServerBenchmarkArgs(argv: string[]): StrixServerBenchm
     maxTokens,
     timeoutMs,
     apiKeyEnv,
+    ...(cachePrompt === undefined ? {} : { cachePrompt }),
   };
 }
 
@@ -286,6 +344,26 @@ export function validateServerProvenance(value: unknown): StrixServerProvenance 
       (typeof serverArgsInvariantSha256 !== "string" || !/^[a-f0-9]{64}$/.test(serverArgsInvariantSha256))) {
     throw new Error("provenance.serverArgsInvariantSha256 must be a lowercase SHA-256 when present");
   }
+  const rawAxisInvariants = record["serverArgsAxisInvariants"];
+  let serverArgsAxisInvariants: Partial<Record<StrixComparisonAxis, string>> | undefined;
+  if (rawAxisInvariants !== undefined) {
+    const mapObj = object(rawAxisInvariants, "provenance.serverArgsAxisInvariants");
+    serverArgsAxisInvariants = {};
+    for (const [k, val] of Object.entries(mapObj)) {
+      if (!STRIX_COMPARISON_AXIS_SET.has(k)) {
+        throw new Error(`provenance.serverArgsAxisInvariants contains unknown axis: ${k}`);
+      }
+      if (typeof val !== "string" || !/^[a-f0-9]{64}$/.test(val)) {
+        throw new Error(`provenance.serverArgsAxisInvariants.${k} must be a lowercase SHA-256`);
+      }
+      serverArgsAxisInvariants[k as StrixComparisonAxis] = val;
+    }
+  }
+  const runtimeBundleSha256 = record["runtimeBundleSha256"];
+  if (runtimeBundleSha256 !== undefined &&
+      (typeof runtimeBundleSha256 !== "string" || !/^[a-f0-9]{64}$/.test(runtimeBundleSha256))) {
+    throw new Error("provenance.runtimeBundleSha256 must be a lowercase SHA-256 when present");
+  }
   if (!KNOWN_SPECULATION.has(String(record["speculation"]))) {
     throw new Error(`provenance.speculation must be one of ${[...KNOWN_SPECULATION].join(", ")}`);
   }
@@ -318,8 +396,10 @@ export function validateServerProvenance(value: unknown): StrixServerProvenance 
     modelArtifactSha256: requiredString(record, "modelArtifactSha256"),
     runtimeCommit,
     runtimeBinarySha256: requiredString(record, "runtimeBinarySha256"),
+    ...(runtimeBundleSha256 === undefined ? {} : { runtimeBundleSha256 }),
     serverArgsSha256: requiredString(record, "serverArgsSha256"),
     ...(serverArgsInvariantSha256 === undefined ? {} : { serverArgsInvariantSha256 }),
+    ...(serverArgsAxisInvariants === undefined ? {} : { serverArgsAxisInvariants }),
     backend,
     quant: requiredString(record, "quant"),
     kernel: requiredString(record, "kernel"),

@@ -5,7 +5,7 @@ import {
   parseStrixComparisonArgs,
   renderStrixComparisonMarkdown,
 } from "../src/homeserver/strix-benchmark-comparison.js";
-import { hashDraftSettings } from "../src/homeserver/strix-server-benchmark.js";
+import { hashDraftSettings, hashServerArgsForAxis } from "../src/homeserver/strix-server-benchmark.js";
 
 const provenance = {
   schemaVersion: 1 as const,
@@ -184,5 +184,109 @@ describe("Strix benchmark comparison", () => {
       summaries: [{ ...report().summaries[0], fixtureId: "other" }],
     });
     expect(() => compareStrixServerReports(report(), other, "backend")).toThrow(/cell set/);
+  });
+
+  it("enforces per-axis server argument invariants and preserves cachePrompt values in the report", () => {
+    const baseArgv = ["/bin/llama-server", "-m", "model.gguf", "-np", "1", "-c", "131072", "-t", "8"];
+    const np2Argv = ["/bin/llama-server", "-m", "model.gguf", "-np", "2", "-c", "131072", "-t", "8"];
+    const np2ThreadsArgv = ["/bin/llama-server", "-m", "model.gguf", "-np", "2", "-c", "131072", "-t", "4"];
+    const control = report({
+      configuration: { cachePrompt: false },
+      provenance: {
+        ...provenance,
+        parallelism: 1,
+        serverArgsSha256: "1".repeat(64),
+        serverArgsAxisInvariants: { parallelism: hashServerArgsForAxis(baseArgv, "parallelism") },
+      },
+    });
+    const np2Ok = report({
+      configuration: { cachePrompt: false },
+      provenance: {
+        ...provenance,
+        parallelism: 2,
+        serverArgsSha256: "2".repeat(64),
+        serverArgsAxisInvariants: { parallelism: hashServerArgsForAxis(np2Argv, "parallelism") },
+      },
+    });
+    expect(compareStrixServerReports(control, np2Ok, "parallelism").axis).toBe("parallelism");
+
+    const np2Confounded = report({
+      configuration: { cachePrompt: false },
+      provenance: {
+        ...provenance,
+        parallelism: 2,
+        serverArgsSha256: "3".repeat(64),
+        serverArgsAxisInvariants: { parallelism: hashServerArgsForAxis(np2ThreadsArgv, "parallelism") },
+      },
+    });
+    expect(() => compareStrixServerReports(control, np2Confounded, "parallelism"))
+      .toThrow(/server arguments changed outside the permitted parallelism flags/);
+
+    // Missing invariant on only one report fails closed.
+    const missingInv = report({
+      configuration: { cachePrompt: false },
+      provenance: { ...provenance, parallelism: 2, serverArgsSha256: "4".repeat(64) },
+    });
+    expect(() => compareStrixServerReports(control, missingInv, "parallelism"))
+      .toThrow(/serverArgsAxisInvariants coverage/);
+
+    // Legacy reports without per-axis hashes still reject a changed serverArgsInvariantSha256.
+    const legacyControl = report({
+      provenance: { ...provenance, parallelism: 1, serverArgsSha256: "5".repeat(64), serverArgsInvariantSha256: "a".repeat(64) },
+    });
+    const legacyConfounded = report({
+      provenance: { ...provenance, parallelism: 2, serverArgsSha256: "6".repeat(64), serverArgsInvariantSha256: "b".repeat(64) },
+    });
+    expect(() => compareStrixServerReports(legacyControl, legacyConfounded, "parallelism"))
+      .toThrow(/serverArgsInvariantSha256/);
+
+    // Mixed oracle grading modes are rejected even when provenance and fixtures match.
+    expect(() => compareStrixServerReports(
+      report({ configuration: { cachePrompt: false } }),
+      report({ configuration: { cachePrompt: false, oracleGradingMode: "final-content-only" } }),
+      "cache",
+    )).toThrow(/oracle grading mode changed/);
+
+    // Mixed maxTokens is rejected even when cachePrompt differs on the cache axis.
+    expect(() => compareStrixServerReports(
+      report({ configuration: { cachePrompt: false, maxTokens: 512 } }),
+      report({ configuration: { cachePrompt: true, maxTokens: 256 } }),
+      "cache",
+    )).toThrow(/maxTokens/);
+
+    // Mixed timeoutMs is rejected on single-axis comparisons just like maxTokens.
+    expect(() => compareStrixServerReports(
+      report({ configuration: { cachePrompt: false, timeoutMs: 300000 } }),
+      report({ configuration: { cachePrompt: true, timeoutMs: 120000 } }),
+      "cache",
+    )).toThrow(/timeoutMs/);
+
+    // Runtime axis keeps device selection fixed (strips only executable path).
+    expect(hashServerArgsForAxis(["/opt/v1/llama-server", "-dev", "Vulkan0", "-c", "4096"], "runtime"))
+      .toBe(hashServerArgsForAxis(["/opt/v2/llama-server", "-dev", "Vulkan0", "-c", "4096"], "runtime"));
+    expect(hashServerArgsForAxis(["/opt/v1/llama-server", "-dev", "Vulkan0", "-c", "4096"], "runtime"))
+      .not.toBe(hashServerArgsForAxis(["/opt/v2/llama-server", "-dev", "Vulkan1", "-c", "4096"], "runtime"));
+
+    // Asymmetric cachePrompt or runtimeBundleSha256 coverage fails closed instead of claiming a change.
+    expect(() => compareStrixServerReports(
+      report({ configuration: { cachePrompt: true } }),
+      report({}),
+      "cache",
+    )).toThrow(/cachePrompt coverage/);
+    expect(() => compareStrixServerReports(
+      report({ provenance: { ...provenance, runtimeBundleSha256: "7".repeat(64) } }),
+      report({ provenance }),
+      "runtime",
+    )).toThrow(/runtimeBundleSha256 coverage/);
+
+    // Cache-axis comparison records both sides' cachePrompt values in JSON and Markdown.
+    const cacheCmp = compareStrixServerReports(
+      report({ configuration: { cachePrompt: false } }),
+      report({ configuration: { cachePrompt: true } }),
+      "cache",
+    );
+    expect(cacheCmp.controlCachePrompt).toBe(false);
+    expect(cacheCmp.candidateCachePrompt).toBe(true);
+    expect(renderStrixComparisonMarkdown(cacheCmp)).toContain("Cache prompt: control **false**, candidate **true**");
   });
 });

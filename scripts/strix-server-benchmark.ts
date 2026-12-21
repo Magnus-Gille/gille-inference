@@ -40,6 +40,8 @@ interface CliDependencies {
 
 interface StreamState {
   content: string;
+  reasoningContent: string;
+  fullText: string;
   toolNames: string[];
   ttftMs: number | null;
   finishReason: string | null;
@@ -58,16 +60,15 @@ function finite(value: unknown): number | null {
   return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : null;
 }
 
-function meaningfulDelta(chunk: Record<string, unknown>): { content: string; toolNames: string[] } {
+function meaningfulDelta(chunk: Record<string, unknown>): { content: string; reasoning: string; toolNames: string[] } {
   const choices = Array.isArray(chunk["choices"]) ? chunk["choices"] : [];
   const choice = choices[0];
-  if (choice === null || typeof choice !== "object" || Array.isArray(choice)) return { content: "", toolNames: [] };
+  if (choice === null || typeof choice !== "object" || Array.isArray(choice)) return { content: "", reasoning: "", toolNames: [] };
   const delta = (choice as Record<string, unknown>)["delta"];
-  if (delta === null || typeof delta !== "object" || Array.isArray(delta)) return { content: "", toolNames: [] };
+  if (delta === null || typeof delta !== "object" || Array.isArray(delta)) return { content: "", reasoning: "", toolNames: [] };
   const deltaObject = delta as Record<string, unknown>;
-  const text = [deltaObject["reasoning_content"], deltaObject["content"]]
-    .filter((value): value is string => typeof value === "string")
-    .join("");
+  const content = typeof deltaObject["content"] === "string" ? deltaObject["content"] : "";
+  const reasoning = typeof deltaObject["reasoning_content"] === "string" ? deltaObject["reasoning_content"] : "";
   const toolNames = (Array.isArray(deltaObject["tool_calls"]) ? deltaObject["tool_calls"] : [])
     .flatMap((tool) => {
       if (tool === null || typeof tool !== "object" || Array.isArray(tool)) return [];
@@ -76,13 +77,15 @@ function meaningfulDelta(chunk: Record<string, unknown>): { content: string; too
       const name = (fn as Record<string, unknown>)["name"];
       return typeof name === "string" && name.length > 0 ? [name] : [];
     });
-  return { content: text, toolNames };
+  return { content, reasoning, toolNames };
 }
 
 function applyChunk(state: StreamState, chunk: Record<string, unknown>, elapsedMs: number): void {
   const delta = meaningfulDelta(chunk);
-  if ((delta.content.length > 0 || delta.toolNames.length > 0) && state.ttftMs === null) state.ttftMs = elapsedMs;
+  if ((delta.content.length > 0 || delta.reasoning.length > 0 || delta.toolNames.length > 0) && state.ttftMs === null) state.ttftMs = elapsedMs;
   state.content += delta.content;
+  state.reasoningContent += delta.reasoning;
+  state.fullText += delta.reasoning + delta.content;
   state.toolNames.push(...delta.toolNames.filter((name) => !state.toolNames.includes(name)));
   const choices = Array.isArray(chunk["choices"]) ? chunk["choices"] : [];
   const first = choices[0];
@@ -145,6 +148,7 @@ async function streamOne(input: {
     response = await input.fetchImpl(`${input.plan.baseUrl}/chat/completions`, {
       method: "POST",
       headers,
+      redirect: "error",
       signal: input.signal === undefined
         ? AbortSignal.timeout(input.plan.timeoutMs)
         : AbortSignal.any([AbortSignal.timeout(input.plan.timeoutMs), input.signal]),
@@ -156,6 +160,7 @@ async function streamOne(input: {
         seed: 1,
         stream: true,
         stream_options: { include_usage: true },
+        ...(input.plan.cachePrompt === undefined ? {} : { cache_prompt: input.plan.cachePrompt }),
       }),
     });
   } catch (error) {
@@ -185,7 +190,7 @@ async function streamOne(input: {
   }
 
   const state: StreamState = {
-    content: "", toolNames: [], ttftMs: null, finishReason: null, promptTokens: null,
+    content: "", reasoningContent: "", fullText: "", toolNames: [], ttftMs: null, finishReason: null, promptTokens: null,
     completionTokens: null, promptTokensPerSecond: null, predictedTokensPerSecond: null,
     cachedPromptTokens: null,
   };
@@ -220,11 +225,12 @@ async function streamOne(input: {
       }
     }
   }
-  const meaningful = state.content.length > 0 || state.toolNames.length > 0;
-  const ok = parseErrors === 0 && meaningful && state.finishReason !== null;
+  const hasFinalOutput = state.content.length > 0 || state.toolNames.length > 0;
+  const completedOutput = hasFinalOutput || state.reasoningContent.length > 0;
+  const ok = parseErrors === 0 && completedOutput && state.finishReason !== null;
   return {
     ok,
-    oraclePass: ok && evaluateServerOutput(input.fixture.oracle, state),
+    oraclePass: ok && hasFinalOutput && evaluateServerOutput(input.fixture.oracle, state),
     ttftMs: state.ttftMs,
     totalMs: performance.now() - started,
     promptTokens: state.promptTokens,
@@ -232,9 +238,9 @@ async function streamOne(input: {
     promptTokensPerSecond: state.promptTokensPerSecond,
     predictedTokensPerSecond: state.predictedTokensPerSecond,
     cachedPromptTokens: state.cachedPromptTokens,
-    outputSha256: meaningful ? outputSha256(state.content, state.toolNames) : null,
+    outputSha256: completedOutput ? outputSha256(state.fullText, state.toolNames) : null,
     finishReason: state.finishReason,
-    errorClass: ok ? null : parseErrors > 0 ? "invalid_sse" : meaningful ? "missing_finish_reason" : "empty_output",
+    errorClass: ok ? null : parseErrors > 0 ? "invalid_sse" : completedOutput ? "missing_finish_reason" : "empty_output",
   };
 }
 
@@ -251,6 +257,7 @@ async function metricsSnapshot(
   try {
     const response = await fetchImpl(url, {
       headers,
+      redirect: "error",
       signal: signal === undefined
         ? AbortSignal.timeout(timeoutMs)
         : AbortSignal.any([AbortSignal.timeout(timeoutMs), signal]),
@@ -359,6 +366,8 @@ export async function runStrixServerBenchmark(
         maxTokens: plan.maxTokens,
         timeoutMs: plan.timeoutMs,
         metricsEnabled: plan.metricsUrl !== null,
+        cachePrompt: plan.cachePrompt ?? null,
+        oracleGradingMode: "final-content-only",
       },
       batches,
       summaries,

@@ -28,6 +28,7 @@ function usage(host: OpHost): void {
   host.print("Användning (på M5, som magnus, i ~/repos/gille-inference):");
   host.print("  npm run op -- list                       visa uppgifterna");
   host.print("  npm run op -- <uppgift> plan             vad som kommer att hända (ändrar inget)");
+  host.print("  npm run op -- canary plan|run [--config <namn>]   välj deploy/canary/<namn>.json (standard: current)");
   host.print("  npm run op -- <uppgift> run              kontrollera, torrköra och starta (en bekräftelse)");
   host.print("  npm run op -- <uppgift> status           läge och journal");
   host.print("  npm run op -- <uppgift> stop             stoppa snällt");
@@ -44,14 +45,24 @@ const FACT = /^([a-zA-Z][a-zA-Z0-9]{0,31})=([A-Za-z0-9_.:-]{1,80})$/;
 /** The approved prior-resident llama-swap models: comma-separated ids, or "-" for none. */
 const RESIDENTS = /^(-|[A-Za-z0-9_.:-]{1,80}(,[A-Za-z0-9_.:-]{1,80}){0,15})$/;
 
+/** Reviewed canary config name (INFER-645): maps strictly to deploy/canary/<name>.json. */
+const CONFIG_NAME = /^[a-z0-9][a-z0-9-]{0,63}$/;
+
 /**
- * `run` flags for an agent start (INFER-655). `--expect` is only meaningful with
- * `--approved-by-chat`, which needs `--not-after`, `--residents` and at least `runner`; null = invalid.
+ * `plan`/`run` flags (INFER-655, INFER-645). `--expect` is only meaningful with
+ * `--approved-by-chat`, which needs `--not-after`, `--residents` and at least `runner`.
+ * `--config <name>` selects a reviewed file under deploy/canary/ (canary plan|run only).
+ * Returns null on any invalid or disallowed flag combination.
  */
-export function parseRunFlags(flags: readonly string[]): { agentApproval?: { ref: string; expect: Record<string, string>; notAfter: string; residents: string }; noWait?: boolean } | null {
+export function parseRunFlags(flags: readonly string[]): {
+  agentApproval?: { ref: string; expect: Record<string, string>; notAfter: string; residents: string };
+  noWait?: boolean;
+  configName?: string;
+} | null {
   let ref: string | undefined;
   let notAfter: string | undefined;
   let residents: string | undefined;
+  let configName: string | undefined;
   const expect: Record<string, string> = {};
   let noWait = false;
   for (let i = 0; i < flags.length; i += 1) {
@@ -59,7 +70,10 @@ export function parseRunFlags(flags: readonly string[]): { agentApproval?: { ref
     if (f === "--no-wait") { if (noWait) return null; noWait = true; continue; }
     const value = flags[i + 1];
     if (value === undefined) return null;
-    if (f === "--approved-by-chat") {
+    if (f === "--config") {
+      if (configName !== undefined || !CONFIG_NAME.test(value)) return null;
+      configName = value;
+    } else if (f === "--approved-by-chat") {
       if (ref !== undefined || !REF.test(value)) return null;
       ref = value;
     } else if (f === "--residents") {
@@ -82,13 +96,15 @@ export function parseRunFlags(flags: readonly string[]): { agentApproval?: { ref
   return {
     ...(ref === undefined || notAfter === undefined || residents === undefined ? {} : { agentApproval: { ref, expect, notAfter, residents } }),
     ...(noWait ? { noWait } : {}),
+    ...(configName === undefined ? {} : { configName }),
   };
 }
 
 export async function main(argv: string[], host: OpHost = realHost()): Promise<number> {
   const [first, second, ...flags] = argv;
   const parsed = parseRunFlags(flags);
-  const all = procedures();
+  const configPath = parsed?.configName === undefined ? undefined : `deploy/canary/${parsed.configName}.json`;
+  const all = procedures(configPath === undefined ? {} : { canaryConfigPath: configPath });
   if (first === undefined || first === "help" || first === "--help" || first === "-h") {
     usage(host);
     return first === undefined ? 1 : 0;
@@ -101,12 +117,20 @@ export async function main(argv: string[], host: OpHost = realHost()): Promise<n
     return keysCommand(host, all, second === "sweep");
   }
   const proc = all.find((p) => p.name === first);
-  const flagsOk = parsed !== null && (flags.length === 0 || second === "run");
+  const hasRunOnlyFlags = parsed !== null && (parsed.agentApproval !== undefined || parsed.noWait === true);
+  const hasConfigFlag = parsed !== null && parsed.configName !== undefined;
+  const flagsOk = parsed !== null
+    && (!hasRunOnlyFlags || second === "run")
+    && (!hasConfigFlag || (first === "canary" && (second === "plan" || second === "run")));
   if (proc === undefined || second === undefined || !(ACTIONS as readonly string[]).includes(second) || !flagsOk) {
     for (const line of describeError(COMMON_ERRORS, new OpError(proc === undefined ? "UNKNOWN_PROCEDURE" : "USAGE"))) host.print(line);
     return 2;
   }
-  return new Engine(proc, { host, repo: REPO, node: process.execPath, ...parsed }).dispatch(second as Action);
+  const engineOpts = parsed === null ? {} : {
+    ...(parsed.agentApproval === undefined ? {} : { agentApproval: parsed.agentApproval }),
+    ...(parsed.noWait ? { noWait: parsed.noWait } : {}),
+  };
+  return new Engine(proc, { host, repo: REPO, node: process.execPath, ...engineOpts }).dispatch(second as Action);
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
