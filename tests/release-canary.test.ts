@@ -35,7 +35,7 @@ import {
   type GuardBaseline,
 } from "../src/homeserver/release-canary.js";
 import type { HostSample, ProtectedUnitState } from "../src/homeserver/gate-b-calibration.js";
-import { boundFetch, DRAFT_PROBLEM_PREFIX, pinnedFileProblem, portClosed, runArm, SELF_REVOKE_ALIAS, windowTtlSeconds } from "../scripts/release-canary.js";
+import { boundFetch, DRAFT_PROBLEM_PREFIX, GATEWAY_DRIFT_PREFIX, pinnedFileProblem, portClosed, runArm, runCanaryArmLoop, SELF_REVOKE_ALIAS, windowTtlSeconds } from "../scripts/release-canary.js";
 
 const TEXT = readFileSync(new URL("./fixtures/canary-lfm3.json", import.meta.url), "utf8");
 
@@ -502,6 +502,231 @@ describe("canary arm against a stand-in server", () => {
     expect(existsSync(join(dir, arm.label, "server.log"))).toBe(false);
   });
 
+  it("does not launch when .deployed-commit drifts during draft hashing (INFER-657)", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "canary-hashdrift-"));
+    const draft = join(dir, "d.gguf");
+    writeFileSync(draft, "draft bytes");
+    const sha = createHash("sha256").update("draft bytes").digest("hex");
+    const spawned = join(dir, "SPAWNED");
+    const bin = join(dir, "fake-llama-server");
+    writeFileSync(bin, `#!/bin/sh\ntouch '${spawned}'\n`);
+    chmodSync(bin, 0o755);
+    const config = { ...parseCanaryConfig(TEXT), runtimeBin: bin, gguf: join(dir, "x.gguf"), port: 5924, draftGguf: draft, draftGgufSha256: sha };
+    const arm = { ...config.arms[0]!, serverArgs: ["--spec-type", "draft-dflash"] };
+    const approved = "a".repeat(40);
+    let live: string | null = `${approved}\n`;
+    const servers = new Set<never>();
+    // runArm awaits draft hashing before calling checkApprovedGateway synchronously right before spawn.
+    const pending = runArm(
+      { config, configSha256: "x", gatewayOrigin: "http://127.0.0.1:8080", gpuPci: null, runnerRelease: null, repo: process.cwd() },
+      arm, dir, boundFetch(["http://127.0.0.1:5924"]), new AbortController().signal, { peakGtt: null, minUsable: null }, servers,
+      () => gatewayRevisionProblem(approved, live),
+    );
+    live = null;
+    const result = await pending;
+    expect(result.error).toMatch(new RegExp(`^${GATEWAY_DRIFT_PREFIX}.*missing`));
+    expect(result.serverStopped).toBe(true);
+    expect(servers.size).toBe(0);
+    expect(existsSync(spawned)).toBe(false);
+    expect(existsSync(join(dir, arm.label, "server.log"))).toBe(false);
+  });
+
+  it("does not launch when the exclusive window is lost during draft hashing (INFER-657)", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "canary-windrift-"));
+    const draft = join(dir, "d.gguf");
+    writeFileSync(draft, "draft bytes");
+    const sha = createHash("sha256").update("draft bytes").digest("hex");
+    const spawned = join(dir, "SPAWNED");
+    const bin = join(dir, "fake-llama-server");
+    writeFileSync(bin, `#!/bin/sh\ntouch '${spawned}'\n`);
+    chmodSync(bin, 0o755);
+    const config = { ...parseCanaryConfig(TEXT), runtimeBin: bin, gguf: join(dir, "x.gguf"), port: 5923, draftGguf: draft, draftGgufSha256: sha };
+    const arm = { ...config.arms[0]!, serverArgs: ["--spec-type", "draft-dflash"] };
+    const approved = "a".repeat(40);
+    let rechecked = 0;
+    const servers = new Set<never>();
+    const result = await runArm(
+      { config, configSha256: "x", gatewayOrigin: "http://127.0.0.1:8080", gpuPci: null, runnerRelease: null, repo: process.cwd() },
+      arm, dir, boundFetch(["http://127.0.0.1:5923"]), new AbortController().signal, { peakGtt: null, minUsable: null }, servers,
+      () => gatewayRevisionProblem(approved, `${approved}\n`),
+      async () => {
+        rechecked += 1;
+        return "maintenance window changed (startedAt mismatch)";
+      },
+    );
+    expect(rechecked).toBe(1);
+    expect(result.error).toMatch(/maintenance window changed/);
+    expect(result.serverStopped).toBe(true);
+    expect(servers.size).toBe(0);
+    expect(existsSync(spawned)).toBe(false);
+    expect(existsSync(join(dir, arm.label, "server.log"))).toBe(false);
+  });
+
+  it("does not launch when the draft GGUF changes during window revalidation (INFER-657)", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "canary-draftswap-"));
+    const draft = join(dir, "d.gguf");
+    writeFileSync(draft, "draft bytes");
+    const sha = createHash("sha256").update("draft bytes").digest("hex");
+    const spawned = join(dir, "SPAWNED");
+    const bin = join(dir, "fake-llama-server");
+    writeFileSync(bin, `#!/bin/sh\ntouch '${spawned}'\n`);
+    chmodSync(bin, 0o755);
+    const config = { ...parseCanaryConfig(TEXT), runtimeBin: bin, gguf: join(dir, "x.gguf"), port: 5922, draftGguf: draft, draftGgufSha256: sha };
+    const arm = { ...config.arms[0]!, serverArgs: ["--spec-type", "draft-dflash"] };
+    const approved = "a".repeat(40);
+    const servers = new Set<never>();
+    const result = await runArm(
+      { config, configSha256: "x", gatewayOrigin: "http://127.0.0.1:8080", gpuPci: null, runnerRelease: null, repo: process.cwd() },
+      arm, dir, boundFetch(["http://127.0.0.1:5922"]), new AbortController().signal, { peakGtt: null, minUsable: null }, servers,
+      () => gatewayRevisionProblem(approved, `${approved}\n`),
+      async () => {
+        writeFileSync(draft, "tampered draft bytes");
+        return null;
+      },
+    );
+    expect(result.error).toMatch(new RegExp(`^${DRAFT_PROBLEM_PREFIX}changed while revalidating`));
+    expect(result.serverStopped).toBe(true);
+    expect(servers.size).toBe(0);
+    expect(existsSync(spawned)).toBe(false);
+    expect(existsSync(join(dir, arm.label, "server.log"))).toBe(false);
+  });
+
+  it("does not launch a non-draft arm when the exclusive window is lost before spawn (INFER-657)", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "canary-nondraft-win-"));
+    const spawned = join(dir, "SPAWNED");
+    const bin = join(dir, "fake-llama-server");
+    writeFileSync(bin, `#!/bin/sh\ntouch '${spawned}'\n`);
+    chmodSync(bin, 0o755);
+    const config = { ...parseCanaryConfig(TEXT), runtimeBin: bin, gguf: join(dir, "x.gguf"), port: 5921 };
+    const arm = config.arms[0]!;
+    const approved = "a".repeat(40);
+    let rechecked = 0;
+    const servers = new Set<never>();
+    const result = await runArm(
+      { config, configSha256: "x", gatewayOrigin: "http://127.0.0.1:8080", gpuPci: null, runnerRelease: null, repo: process.cwd() },
+      arm, dir, boundFetch(["http://127.0.0.1:5921"]), new AbortController().signal, { peakGtt: null, minUsable: null }, servers,
+      () => gatewayRevisionProblem(approved, `${approved}\n`),
+      async () => {
+        rechecked += 1;
+        return "maintenance window changed (startedAt mismatch)";
+      },
+    );
+    expect(rechecked).toBe(1);
+    expect(result.error).toMatch(/maintenance window changed/);
+    expect(result.serverStopped).toBe(true);
+    expect(servers.size).toBe(0);
+    expect(existsSync(spawned)).toBe(false);
+    expect(existsSync(join(dir, arm.label, "server.log"))).toBe(false);
+  });
+
+  it("does not launch when memory falls below the start floor during window revalidation (INFER-657)", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "canary-floorafterwin-"));
+    const spawned = join(dir, "SPAWNED");
+    const bin = join(dir, "fake-llama-server");
+    writeFileSync(bin, `#!/bin/sh\ntouch '${spawned}'\n`);
+    chmodSync(bin, 0o755);
+    const config = { ...parseCanaryConfig(TEXT), runtimeBin: bin, gguf: join(dir, "x.gguf"), port: 5920 };
+    const arm = config.arms[0]!;
+    const approved = "a".repeat(40);
+    let usableTooLow = false;
+    const servers = new Set<never>();
+    const result = await runArm(
+      { config, configSha256: "x", gatewayOrigin: "http://127.0.0.1:8080", gpuPci: null, runnerRelease: null, repo: process.cwd() },
+      arm, dir, boundFetch(["http://127.0.0.1:5920"]), new AbortController().signal, { peakGtt: null, minUsable: null }, servers,
+      () => gatewayRevisionProblem(approved, `${approved}\n`),
+      async () => {
+        usableTooLow = true;
+        return null;
+      },
+      () => usableTooLow ? { reason: "usable memory 6.0 GiB is below the start floor of 72 GiB", fatal: false } : null,
+    );
+    expect(result.skipped).toMatch(/below the start floor/);
+    expect(result.error).toBeNull();
+    expect(result.serverStopped).toBe(true);
+    expect(servers.size).toBe(0);
+    expect(existsSync(spawned)).toBe(false);
+    expect(existsSync(join(dir, arm.label, "server.log"))).toBe(false);
+  });
+
+  it("reports gateway drift instead of a floor skip when both occur before spawn (INFER-657)", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "canary-drift-over-floor-"));
+    const spawned = join(dir, "SPAWNED");
+    const bin = join(dir, "fake-llama-server");
+    writeFileSync(bin, `#!/bin/sh\ntouch '${spawned}'\n`);
+    chmodSync(bin, 0o755);
+    const config = { ...parseCanaryConfig(TEXT), runtimeBin: bin, gguf: join(dir, "x.gguf"), port: 5920 };
+    const arm = config.arms[0]!;
+    const approved = "a".repeat(40);
+    let live: string | null = `${approved}\n`;
+    const servers = new Set<never>();
+    const result = await runArm(
+      { config, configSha256: "x", gatewayOrigin: "http://127.0.0.1:8080", gpuPci: null, runnerRelease: null, repo: process.cwd() },
+      arm, dir, boundFetch(["http://127.0.0.1:5920"]), new AbortController().signal, { peakGtt: null, minUsable: null }, servers,
+      () => gatewayRevisionProblem(approved, live),
+      async () => {
+        live = null;
+        return null;
+      },
+      () => ({ reason: "usable memory 6.0 GiB is below the start floor of 72 GiB", fatal: false }),
+      () => "only 1 min left",
+    );
+    expect(result.error).toMatch(new RegExp(`^${GATEWAY_DRIFT_PREFIX}.*missing`));
+    expect(result.skipped).toBeNull();
+    expect(existsSync(spawned)).toBe(false);
+  });
+
+  it("skips an optional arm when time budget drops during window revalidation (INFER-657)", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "canary-timebudget-"));
+    const spawned = join(dir, "SPAWNED");
+    const bin = join(dir, "fake-llama-server");
+    writeFileSync(bin, `#!/bin/sh\ntouch '${spawned}'\n`);
+    chmodSync(bin, 0o755);
+    const config = { ...parseCanaryConfig(TEXT), runtimeBin: bin, gguf: join(dir, "x.gguf"), port: 5920 };
+    const arm = { ...config.arms[0]!, required: false };
+    const approved = "a".repeat(40);
+    let expired = false;
+    const servers = new Set<never>();
+    const result = await runArm(
+      { config, configSha256: "x", gatewayOrigin: "http://127.0.0.1:8080", gpuPci: null, runnerRelease: null, repo: process.cwd() },
+      arm, dir, boundFetch(["http://127.0.0.1:5920"]), new AbortController().signal, { peakGtt: null, minUsable: null }, servers,
+      () => gatewayRevisionProblem(approved, `${approved}\n`),
+      async () => {
+        expired = true;
+        return null;
+      },
+      () => null,
+      () => (expired ? "only 4 min left" : null),
+    );
+    expect(result.skipped).toBe("only 4 min left");
+    expect(result.error).toBeNull();
+    expect(result.serverStopped).toBe(true);
+    expect(existsSync(spawned)).toBe(false);
+  });
+
+  it("refuses to launch a required arm when the child deadline is reached before spawn (INFER-657)", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "canary-deadline-"));
+    const spawned = join(dir, "SPAWNED");
+    const bin = join(dir, "fake-llama-server");
+    writeFileSync(bin, `#!/bin/sh\ntouch '${spawned}'\n`);
+    chmodSync(bin, 0o755);
+    const config = { ...parseCanaryConfig(TEXT), runtimeBin: bin, gguf: join(dir, "x.gguf"), port: 5920 };
+    const arm = { ...config.arms[0]!, required: true };
+    const approved = "a".repeat(40);
+    const servers = new Set<never>();
+    const result = await runArm(
+      { config, configSha256: "x", gatewayOrigin: "http://127.0.0.1:8080", gpuPci: null, runnerRelease: null, repo: process.cwd() },
+      arm, dir, boundFetch(["http://127.0.0.1:5920"]), new AbortController().signal, { peakGtt: null, minUsable: null }, servers,
+      () => gatewayRevisionProblem(approved, `${approved}\n`),
+      async () => null,
+      () => null,
+      () => "deadline reached",
+    );
+    expect(result.skipped).toBe("deadline reached");
+    expect(result.serverStopped).toBe(true);
+    expect(servers.size).toBe(0);
+    expect(existsSync(spawned)).toBe(false);
+  });
+
   it("never starts a server for an arm whose signal is already aborted", async () => {
     const dir = mkdtempSync(join(tmpdir(), "canary-preabort-"));
     const config = { ...parseCanaryConfig(TEXT), runtimeBin: join(dir, "does-not-exist"), gguf: join(dir, "x.gguf"), port: 5927 };
@@ -571,4 +796,280 @@ describe("gatewayRevisionProblem (INFER-655)", () => {
     expect(gatewayRevisionProblem(a, "")).toMatch(/missing/);
   });
   it("refuses an invalid approval", () => expect(gatewayRevisionProblem("abc", `${a}\n`)).toMatch(/invalid/));
+});
+
+describe("runCanaryArmLoop per-arm gateway revision check (INFER-657)", () => {
+  const approved = "a".repeat(40);
+  const baseConfig = parseCanaryConfig(TEXT);
+  const templateArm = baseConfig.arms[0]!;
+  const twoArmConfig = {
+    ...baseConfig,
+    arms: [
+      { ...templateArm, label: "bf16-mxfp4", required: true },
+      { ...templateArm, label: "mtp2", required: false },
+      { ...templateArm, label: "nomtp", required: false },
+    ],
+  };
+  const skipped = (arm: { label: string; required: boolean }, reason: string): ArmResult => ({
+    label: arm.label,
+    required: arm.required,
+    skipped: reason,
+    serverReady: false,
+    loadSeconds: null,
+    suiteExit: null,
+    suitePassed: null,
+    suiteTotal: null,
+    failedChecks: [],
+    toolcallVerdict: null,
+    peakGttBytes: null,
+    minUsableBytes: null,
+    serverStopped: true,
+    error: null,
+  });
+  const okArm = (arm: { label: string; required: boolean }): ArmResult => ({
+    ...skipped(arm, ""),
+    skipped: null,
+    serverReady: true,
+    suiteExit: 0,
+    suitePassed: 10,
+    suiteTotal: 10,
+    toolcallVerdict: "QUALIFIED",
+  });
+
+  it("stops before arm 2 when .deployed-commit is removed between arm 1 and arm 2", async () => {
+    let live: string | null = `${approved}\n`;
+    let stopReason: string | null = null;
+    const ac = new AbortController();
+    const started: string[] = [];
+    const results = await runCanaryArmLoop({
+      config: twoArmConfig,
+      childDeadlineAt: Date.now() + 3600_000,
+      signal: ac.signal,
+      getStopReason: () => stopReason,
+      trip: (reason) => {
+        if (stopReason === null) stopReason = reason;
+        ac.abort(new Error(reason));
+      },
+      checkWindow: async () => undefined,
+      approvedGateway: approved,
+      readDeployedCommit: () => live,
+      readUsableBytes: async () => 100 * 1024 ** 3,
+      executeArm: async (arm) => {
+        started.push(arm.label);
+        live = null; // simulated deploy invalidating .deployed-commit before arm 2
+        return okArm(arm);
+      },
+      skippedArm: skipped,
+      activeServersCount: () => 0,
+    });
+
+    expect(started).toEqual(["bf16-mxfp4"]);
+    expect(stopReason).toMatch(/missing/);
+    expect(results[1]?.skipped).toMatch(/missing/);
+    expect(results[2]?.skipped).toMatch(/missing/);
+    expect(canaryVerdict(results, stopReason)).toBe("NO-GO");
+  });
+
+  it("stops before arm 2 when .deployed-commit changes to another SHA", async () => {
+    let live: string | null = `${approved}\n`;
+    let stopReason: string | null = null;
+    const ac = new AbortController();
+    const started: string[] = [];
+    const results = await runCanaryArmLoop({
+      config: twoArmConfig,
+      childDeadlineAt: Date.now() + 3600_000,
+      signal: ac.signal,
+      getStopReason: () => stopReason,
+      trip: (reason) => {
+        if (stopReason === null) stopReason = reason;
+        ac.abort(new Error(reason));
+      },
+      checkWindow: async () => undefined,
+      approvedGateway: approved,
+      readDeployedCommit: () => live,
+      readUsableBytes: async () => 100 * 1024 ** 3,
+      executeArm: async (arm) => {
+        started.push(arm.label);
+        live = `${"b".repeat(40)}\n`;
+        return okArm(arm);
+      },
+      skippedArm: skipped,
+      activeServersCount: () => 0,
+    });
+
+    expect(started).toEqual(["bf16-mxfp4"]);
+    expect(stopReason).toMatch(/redeployed/);
+    expect(results[1]?.skipped).toMatch(/redeployed/);
+    expect(canaryVerdict(results, stopReason)).toBe("NO-GO");
+  });
+
+  it("runs all arms when .deployed-commit stays unchanged", async () => {
+    let stopReason: string | null = null;
+    const ac = new AbortController();
+    const started: string[] = [];
+    const results = await runCanaryArmLoop({
+      config: twoArmConfig,
+      childDeadlineAt: Date.now() + 3600_000,
+      signal: ac.signal,
+      getStopReason: () => stopReason,
+      trip: (reason) => {
+        if (stopReason === null) stopReason = reason;
+        ac.abort(new Error(reason));
+      },
+      checkWindow: async () => undefined,
+      approvedGateway: approved,
+      readDeployedCommit: () => `${approved}\n`,
+      readUsableBytes: async () => 100 * 1024 ** 3,
+      executeArm: async (arm) => {
+        started.push(arm.label);
+        return okArm(arm);
+      },
+      skippedArm: skipped,
+      activeServersCount: () => 0,
+    });
+
+    expect(started).toEqual(["bf16-mxfp4", "mtp2", "nomtp"]);
+    expect(stopReason).toBeNull();
+    expect(canaryVerdict(results, stopReason)).toBe("GO");
+  });
+
+  it("stops before executeArm when .deployed-commit drifts during readUsableBytes()", async () => {
+    let live: string | null = `${approved}\n`;
+    let stopReason: string | null = null;
+    const ac = new AbortController();
+    const started: string[] = [];
+    const results = await runCanaryArmLoop({
+      config: twoArmConfig,
+      childDeadlineAt: Date.now() + 3600_000,
+      signal: ac.signal,
+      getStopReason: () => stopReason,
+      trip: (reason) => {
+        if (stopReason === null) stopReason = reason;
+        ac.abort(new Error(reason));
+      },
+      checkWindow: async () => undefined,
+      approvedGateway: approved,
+      readDeployedCommit: () => live,
+      readUsableBytes: async () => {
+        live = null; // simulated deploy starts while sampling memory before arm 1
+        return 100 * 1024 ** 3;
+      },
+      executeArm: async (arm) => {
+        started.push(arm.label);
+        return okArm(arm);
+      },
+      skippedArm: skipped,
+      activeServersCount: () => 0,
+    });
+
+    expect(started).toEqual([]);
+    expect(stopReason).toMatch(/missing/);
+    expect(results[0]?.skipped).toMatch(/missing/);
+    expect(canaryVerdict(results, stopReason)).toBe("NO-GO");
+  });
+
+  it("preserves completed arm results in caller's arms array when a later arm throws", async () => {
+    const arms: ArmResult[] = [];
+    const ac = new AbortController();
+    let stopReason: string | null = null;
+    await expect(runCanaryArmLoop({
+      config: twoArmConfig,
+      childDeadlineAt: Date.now() + 3600_000,
+      signal: ac.signal,
+      getStopReason: () => stopReason,
+      trip: (reason) => {
+        if (stopReason === null) stopReason = reason;
+        ac.abort(new Error(reason));
+      },
+      checkWindow: async () => undefined,
+      approvedGateway: approved,
+      readDeployedCommit: () => `${approved}\n`,
+      readUsableBytes: async () => 100 * 1024 ** 3,
+      executeArm: async (arm) => {
+        if (arm.label === "mtp2") throw new Error("log open failed");
+        return okArm(arm);
+      },
+      skippedArm: skipped,
+      activeServersCount: () => 0,
+      arms,
+    })).rejects.toThrow("log open failed");
+
+    expect(arms.map((a) => a.label)).toEqual(["bf16-mxfp4"]);
+    expect(arms[0]?.serverReady).toBe(true);
+  });
+
+  it("trips on required start-floor skip from executeArm, skips optional cleanly, and trips on fatal unreadable floor", async () => {
+    const runWith = async (armToSkip: string, fatal: boolean) => {
+      let stopReason: string | null = null;
+      const ac = new AbortController();
+      const results = await runCanaryArmLoop({
+        config: twoArmConfig,
+        childDeadlineAt: Date.now() + 3600_000,
+        signal: ac.signal,
+        getStopReason: () => stopReason,
+        trip: (reason) => {
+          if (stopReason === null) stopReason = reason;
+          ac.abort(new Error(reason));
+        },
+        checkWindow: async () => undefined,
+        approvedGateway: approved,
+        readDeployedCommit: () => `${approved}\n`,
+        readUsableBytes: async () => 100 * 1024 ** 3,
+        executeArm: async (arm) => {
+          if (arm.label === armToSkip) {
+            const reason = fatal ? "start floor unreadable: ENOENT" : "usable memory 60.0 GiB is below the start floor of 72 GiB";
+            return { ...skipped(arm, reason), error: fatal ? reason : null };
+          }
+          return okArm(arm);
+        },
+        skippedArm: skipped,
+        activeServersCount: () => 0,
+      });
+      return { stopReason, results };
+    };
+
+    const optSkip = await runWith("mtp2", false);
+    expect(optSkip.stopReason).toBeNull();
+    expect(optSkip.results[1]?.skipped).toMatch(/below the start floor/);
+    expect(optSkip.results[2]?.serverReady).toBe(true);
+    expect(canaryVerdict(optSkip.results, optSkip.stopReason)).toBe("GO");
+
+    const reqSkip = await runWith("bf16-mxfp4", false);
+    expect(reqSkip.stopReason).toMatch(/below the start floor/);
+    expect(canaryVerdict(reqSkip.results, reqSkip.stopReason)).toBe("NO-GO");
+
+    const optFatal = await runWith("mtp2", true);
+    expect(optFatal.stopReason).toMatch(/start floor unreadable/);
+    expect(canaryVerdict(optFatal.results, optFatal.stopReason)).toBe("NO-GO");
+  });
+
+  it("reports gateway drift instead of a floor skip when both occur during readUsableBytes()", async () => {
+    let live: string | null = `${approved}\n`;
+    let stopReason: string | null = null;
+    const ac = new AbortController();
+    const results = await runCanaryArmLoop({
+      config: twoArmConfig,
+      childDeadlineAt: Date.now() + 3600_000,
+      signal: ac.signal,
+      getStopReason: () => stopReason,
+      trip: (reason) => {
+        if (stopReason === null) stopReason = reason;
+        ac.abort(new Error(reason));
+      },
+      checkWindow: async () => undefined,
+      approvedGateway: approved,
+      readDeployedCommit: () => live,
+      readUsableBytes: async () => {
+        live = null;
+        return 1 * 1024 ** 3; // below start floor at the same time
+      },
+      executeArm: async (arm) => okArm(arm),
+      skippedArm: skipped,
+      activeServersCount: () => 0,
+    });
+
+    expect(stopReason).toMatch(/missing/);
+    expect(results[0]?.skipped).toMatch(/missing/);
+    expect(canaryVerdict(results, stopReason)).toBe("NO-GO");
+  });
 });

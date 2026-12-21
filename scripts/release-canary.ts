@@ -32,7 +32,7 @@
  */
 import { spawn, execFile, type ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
-import { accessSync, closeSync, constants, createReadStream, existsSync, fstatSync, mkdirSync, openSync, readFileSync, statfsSync, writeFileSync, appendFileSync } from "node:fs";
+import { accessSync, closeSync, constants, createReadStream, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, statfsSync, writeFileSync, appendFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { connect } from "node:net";
 import { join, resolve } from "node:path";
@@ -164,6 +164,7 @@ async function sha256File(path: string): Promise<string> {
 
 /** Prefix of every draft-file problem; the arm loop turns one into a stop of the whole run. */
 export const DRAFT_PROBLEM_PREFIX = "the draft GGUF ";
+export const GATEWAY_DRIFT_PREFIX = "gateway revision changed: ";
 
 /**
  * Why a pinned file may not be used, or null: it must be a regular file (not a symlink) whose
@@ -468,6 +469,10 @@ export async function runArm(
   signal: AbortSignal,
   tracker: Tracker,
   servers: Set<Proc>,
+  checkApprovedGateway?: () => string | null,
+  recheckWindow?: () => Promise<string | null>,
+  checkStartFloor?: () => { reason: string; fatal: boolean } | null,
+  checkTimeLeft?: () => string | null,
 ): Promise<ArmResult> {
   const { config, repo } = inputs;
   const dir = join(outDir, arm.label);
@@ -484,10 +489,28 @@ export async function runArm(
     result.serverStopped = true;
     return result;
   }
+  let draftSnap: { dev: bigint; ino: bigint; size: bigint; mtimeNs: bigint; ctimeNs: bigint } | null = null;
+  const readDraftSnap = (path: string): typeof draftSnap => {
+    try {
+      const st = lstatSync(path, { bigint: true });
+      return st.isFile() ? { dev: st.dev, ino: st.ino, size: st.size, mtimeNs: st.mtimeNs, ctimeNs: st.ctimeNs } : null;
+    } catch {
+      return null;
+    }
+  };
+  const sameDraftSnap = (a: typeof draftSnap, b: typeof draftSnap): boolean =>
+    a !== null && b !== null && a.dev === b.dev && a.ino === b.ino && a.size === b.size && a.mtimeNs === b.mtimeNs && a.ctimeNs === b.ctimeNs;
   if (config.draftGguf !== null && config.draftGgufSha256 !== null && usesDraftModel(arm.serverArgs)) {
+    const before = readDraftSnap(config.draftGguf);
     const problem = await pinnedFileProblem(config.draftGguf, config.draftGgufSha256, "draft GGUF");
     if (problem !== null) {
       result.error = problem;
+      result.serverStopped = true;
+      return result;
+    }
+    draftSnap = readDraftSnap(config.draftGguf);
+    if (!sameDraftSnap(before, draftSnap)) {
+      result.error = `${DRAFT_PROBLEM_PREFIX}changed during verification`;
       result.serverStopped = true;
       return result;
     }
@@ -497,6 +520,50 @@ export async function runArm(
       result.serverStopped = true;
       return result;
     }
+  }
+  // INFER-657: revalidate the exclusive window before every arm launch (draft or non-draft):
+  // a same-SHA redeploy can restart the gateway (dropping the window) and restore
+  // .deployed-commit while readUsableBytes() or draft hashing is pending.
+  if (recheckWindow !== undefined) {
+    const windowProblem = await recheckWindow();
+    if (windowProblem !== null) {
+      result.error = windowProblem;
+      result.serverStopped = true;
+      return result;
+    }
+    if (signal.aborted) {
+      result.error = "stopped";
+      result.serverStopped = true;
+      return result;
+    }
+  }
+  // Re-check draft metadata synchronously after the awaited window request (zero awaits before spawn).
+  if (draftSnap !== null && config.draftGguf !== null && !sameDraftSnap(draftSnap, readDraftSnap(config.draftGguf))) {
+    result.error = `${DRAFT_PROBLEM_PREFIX}changed while revalidating the maintenance window`;
+    result.serverStopped = true;
+    return result;
+  }
+  // INFER-657: synchronous launch-boundary checks (zero awaits before spawn). Fatal integrity
+  // checks (.deployed-commit, draft metadata) run before nonfatal optional-arm skips (start floor,
+  // time budget) so an invalidated approval can never be masked by a clean skip.
+  const gatewayDrift = checkApprovedGateway?.() ?? null;
+  if (gatewayDrift !== null) {
+    result.error = `${GATEWAY_DRIFT_PREFIX}${gatewayDrift}`;
+    result.serverStopped = true;
+    return result;
+  }
+  const floorProblem = checkStartFloor?.() ?? null;
+  if (floorProblem !== null) {
+    result.skipped = floorProblem.reason;
+    result.serverStopped = true;
+    if (floorProblem.fatal) result.error = floorProblem.reason;
+    return result;
+  }
+  const timeProblem = checkTimeLeft?.() ?? null;
+  if (timeProblem !== null) {
+    result.skipped = timeProblem;
+    result.serverStopped = true;
+    return result;
   }
   log(`arm ${arm.label}: starting llama-server on ${canaryOrigin(config)}`);
   const t0 = Date.now();
@@ -541,6 +608,103 @@ export async function runArm(
     log(`arm ${arm.label}: server ${result.serverStopped ? "stopped, port closed" : "NOT proven stopped"}`);
   }
   return result;
+}
+
+export function readGatewayDeployedCommit(path = GATEWAY_DEPLOYED_COMMIT_PATH): string | null {
+  try {
+    return readFileSync(path, "utf8");
+  } catch {
+    return null;
+  }
+}
+
+export async function runCanaryArmLoop(opts: {
+  config: CanaryConfig;
+  childDeadlineAt: number;
+  signal: AbortSignal;
+  getStopReason: () => string | null;
+  trip: (reason: string) => void;
+  checkWindow: (signal: AbortSignal) => Promise<unknown>;
+  approvedGateway: string | undefined;
+  readDeployedCommit?: () => string | null;
+  readUsableBytes: () => Promise<number>;
+  executeArm: (arm: CanaryArm) => Promise<ArmResult>;
+  skippedArm: (arm: CanaryArm, reason: string) => ArmResult;
+  activeServersCount: () => number;
+  now?: () => number;
+  arms?: ArmResult[];
+}): Promise<ArmResult[]> {
+  const arms = opts.arms ?? [];
+  const readCommit = opts.readDeployedCommit ?? (() => readGatewayDeployedCommit());
+  const now = opts.now ?? Date.now;
+  for (const arm of opts.config.arms) {
+    const left = (opts.childDeadlineAt - now()) / 1000;
+    if (opts.signal.aborted) {
+      arms.push(opts.skippedArm(arm, opts.getStopReason() ?? "stopped"));
+      continue;
+    }
+    if (!arm.required && left < arm.minChildSecondsLeft) {
+      arms.push(opts.skippedArm(arm, `only ${Math.floor(left / 60)} min left`));
+      continue;
+    }
+    // Every model load re-checks that the window is still ours (not only every ~30 s).
+    await opts.checkWindow(opts.signal).catch((err: unknown) => opts.trip(errorText(err)));
+    if (opts.signal.aborted) {
+      arms.push(opts.skippedArm(arm, opts.getStopReason() ?? "stopped"));
+      continue;
+    }
+    // INFER-657: re-read .deployed-commit before every model start (a deploy removes it first).
+    const gatewayDrift = gatewayRevisionProblem(opts.approvedGateway, readCommit());
+    if (gatewayDrift !== null) {
+      opts.trip(gatewayDrift);
+      arms.push(opts.skippedArm(arm, opts.getStopReason() ?? gatewayDrift));
+      continue;
+    }
+    // Every model load re-checks the start floor (the drain or an earlier arm may have left
+    // less memory). Below it a required arm stops the run and an optional arm is skipped; a
+    // failed read stops the run. Neither throws, so the end-state checks below still run.
+    let floor: string | null;
+    try {
+      floor = startFloorViolation(opts.config, await opts.readUsableBytes());
+    } catch (err) {
+      floor = `start floor unreadable: ${errorText(err)}`;
+      opts.trip(floor);
+    }
+    // INFER-657: check .deployed-commit after awaited readUsableBytes() BEFORE honoring a
+    // nonfatal floor skip so an invalidated approval cannot be masked by a clean optional skip.
+    const postFloorDrift = gatewayRevisionProblem(opts.approvedGateway, readCommit());
+    if (postFloorDrift !== null) {
+      opts.trip(postFloorDrift);
+      arms.push(opts.skippedArm(arm, opts.getStopReason() ?? postFloorDrift));
+      continue;
+    }
+    if (floor !== null) {
+      if (arm.required) opts.trip(floor);
+      arms.push(opts.skippedArm(arm, floor));
+      continue;
+    }
+    const ran = await opts.executeArm(arm);
+    arms.push(ran);
+    // A draft that changed after preflight stops the run, even on an optional arm: the
+    // verdict must not stay GO when pinned bytes moved during the window.
+    if (ran.error !== null && ran.error.startsWith(DRAFT_PROBLEM_PREFIX)) {
+      opts.trip(ran.error);
+      continue;
+    }
+    if (ran.error !== null && ran.error.startsWith(GATEWAY_DRIFT_PREFIX)) {
+      opts.trip(ran.error.slice(GATEWAY_DRIFT_PREFIX.length));
+      continue;
+    }
+    if (ran.skipped !== null && (arm.required || ran.error !== null)) {
+      opts.trip(ran.skipped);
+      continue;
+    }
+    if (opts.activeServersCount() > 0) {
+      opts.trip("a canary server could not be proven stopped");
+      break;
+    }
+  }
+  return arms;
 }
 
 // ─── Main ────────────────────────────────────────────────────────────────────────────────
@@ -725,58 +889,53 @@ async function main(): Promise<void> {
             const drift = residentDriftProblem(process.env["CANARY_APPROVED_RESIDENTS"], opened.runningModels);
             if (drift !== null) trip(drift);
             // And the gateway commit the owner approved, read now that the window is ours.
-            let deployedText: string | null = null;
-            try {
-              deployedText = readFileSync(GATEWAY_DEPLOYED_COMMIT_PATH, "utf8");
-            } catch { /* missing: refused below */ }
-            const gatewayDrift = gatewayRevisionProblem(process.env["CANARY_APPROVED_GATEWAY"], deployedText);
+            const gatewayDrift = gatewayRevisionProblem(process.env["CANARY_APPROVED_GATEWAY"], readGatewayDeployedCommit());
             if (gatewayDrift !== null) trip(gatewayDrift);
             await tick();
             await checkWindow(signal).catch((err: unknown) => trip(errorText(err)));
-            for (const arm of config.arms) {
-              const left = (childDeadlineAt - Date.now()) / 1000;
-              if (signal.aborted) {
-                arms.push(skipped(arm, stopReason ?? "stopped"));
-                continue;
-              }
-              if (!arm.required && left < arm.minChildSecondsLeft) {
-                arms.push(skipped(arm, `only ${Math.floor(left / 60)} min left`));
-                continue;
-              }
-              // Every model load re-checks that the window is still ours (not only every ~30 s).
-              await checkWindow(signal).catch((err: unknown) => trip(errorText(err)));
-              if (signal.aborted) {
-                arms.push(skipped(arm, stopReason ?? "stopped"));
-                continue;
-              }
-              // Every model load re-checks the start floor (the drain or an earlier arm may have left
-              // less memory). Below it a required arm stops the run and an optional arm is skipped; a
-              // failed read stops the run. Neither throws, so the end-state checks below still run.
-              let floor: string | null;
+            const checkApprovedGateway = (): string | null =>
+              gatewayRevisionProblem(process.env["CANARY_APPROVED_GATEWAY"], readGatewayDeployedCommit());
+            const recheckWindow = async (): Promise<string | null> => {
               try {
-                floor = startFloorViolation(config, (await readSample(inputs.gpuPci)).usableBytes);
+                await checkWindow(signal);
+                return null;
+              } catch (err: unknown) {
+                const reason = errorText(err);
+                trip(reason);
+                return reason;
+              }
+            };
+            const checkStartFloor = (): { reason: string; fatal: boolean } | null => {
+              try {
+                const meminfo = readFileSync("/proc/meminfo", "utf8");
+                const usableBytes = parseHostSample(Date.now(), meminfo, null, null, null).usableBytes;
+                const reason = startFloorViolation(config, usableBytes);
+                return reason === null ? null : { reason, fatal: false };
               } catch (err) {
-                floor = `start floor unreadable: ${errorText(err)}`;
-                trip(floor);
+                return { reason: `start floor unreadable: ${errorText(err)}`, fatal: true };
               }
-              if (floor !== null) {
-                if (arm.required) trip(floor);
-                arms.push(skipped(arm, floor));
-                continue;
-              }
-              const ran = await runArm(inputs, arm, outDir, fetchImpl, signal, tracker, servers);
-              arms.push(ran);
-              // A draft that changed after preflight stops the run, even on an optional arm: the
-              // verdict must not stay GO when pinned bytes moved during the window.
-              if (ran.error !== null && ran.error.startsWith(DRAFT_PROBLEM_PREFIX)) {
-                trip(ran.error);
-                continue;
-              }
-              if (servers.size > 0) {
-                trip("a canary server could not be proven stopped");
-                break;
-              }
-            }
+            };
+            await runCanaryArmLoop({
+              config,
+              childDeadlineAt,
+              signal,
+              getStopReason: () => stopReason,
+              trip,
+              checkWindow,
+              approvedGateway: process.env["CANARY_APPROVED_GATEWAY"],
+              readUsableBytes: async () => (await readSample(inputs.gpuPci)).usableBytes,
+              executeArm: (arm) => runArm(
+                inputs, arm, outDir, fetchImpl, signal, tracker, servers, checkApprovedGateway, recheckWindow, checkStartFloor,
+                () => {
+                  const leftSec = (childDeadlineAt - Date.now()) / 1000;
+                  if (leftSec <= 0) return "deadline reached";
+                  return !arm.required && leftSec < arm.minChildSecondsLeft ? `only ${Math.floor(leftSec / 60)} min left` : null;
+                },
+              ),
+              skippedArm: skipped,
+              activeServersCount: () => servers.size,
+              arms,
+            });
           } finally {
             clearInterval(sampler);
             await inflight;
