@@ -130,9 +130,14 @@ npm run op -- gate-b run --approved-by-chat <msg-ref> --not-after <UTC> --reside
 ```
 
 Every fact must match what the dry run and live `.deployed-commit` report, or nothing starts
-(`APPROVAL_MISMATCH`). The unit receives `GATE_B_APPROVED_RUNNER`, `GATE_B_APPROVED_CONFIG_SHA12`,
-`GATE_B_APPROVED_RESIDENTS` and `GATE_B_APPROVED_GATEWAY`, re-verifying the checkout/config before
-opening the window and the resident set and live gateway commit immediately after opening it.
+(`APPROVAL_MISMATCH`). Before launch, `op` re-hashes the root-owned live llama-swap config, and the
+unit receives `GATE_B_APPROVED_RUNNER`, `GATE_B_APPROVED_CONFIG_SHA12`,
+`GATE_B_APPROVED_ROSTER_SHA12`, `GATE_B_APPROVED_INPUTS_SHA12`, `GATE_B_APPROVED_LOADS`,
+`GATE_B_APPROVED_RESIDENTS` and `GATE_B_APPROVED_GATEWAY`. Before opening the window the runner
+re-verifies the checkout, live config digest, sanitized snapshot digests and recomputed load count.
+Immediately after opening the window (before any model operation), it re-checks the resident set
+and live `.deployed-commit`; on drift it refuses with zero model mutations and closes and verifies
+the unused window.
 
 ## Manual fallback
 

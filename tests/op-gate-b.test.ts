@@ -351,6 +351,9 @@ describe("op building blocks", () => {
     const argv = host.units.get(unit)!.argv;
     expect(argv).toContain(`Environment=GATE_B_APPROVED_RUNNER=${SHA}`);
     expect(argv).toContain(`Environment=GATE_B_APPROVED_CONFIG_SHA12=${CONFIG_SHA.slice(0, 12)}`);
+    expect(argv).toContain("Environment=GATE_B_APPROVED_LOADS=19");
+    expect(argv.some((a) => /^Environment=GATE_B_APPROVED_ROSTER_SHA12=[0-9a-f]{12}$/.test(a))).toBe(true);
+    expect(argv.some((a) => /^Environment=GATE_B_APPROVED_INPUTS_SHA12=[0-9a-f]{12}$/.test(a))).toBe(true);
     expect(argv).toContain("Environment=GATE_B_APPROVED_RESIDENTS=qwen3-30b-instruct");
     expect(argv).toContain(`Environment=GATE_B_APPROVED_GATEWAY=${LIVE}`);
     const run = listRuns(host, "gate-b")[0]!;
@@ -395,5 +398,21 @@ describe("op building blocks", () => {
     manual.answer = null;
     expect(await act(manual, "run")).toBe(1);
     expect(errorCode(manual)).toBe("CONFIRM_REQUIRED");
+
+    // Live llama-swap config drift right before launch fails closed before start intent.
+    const drifted = new FakeM5();
+    drifted.answer = null;
+    const origRun = drifted.run.bind(drifted);
+    let sums = 0;
+    drifted.run = async (cmd, args, opts) => {
+      if (cmd === "sha256sum") {
+        sums += 1;
+        if (sums >= 2) return { code: 0, stdout: `${"f".repeat(64)}  /etc/gille-inference/llama-swap/config.yaml\n`, stderr: "" };
+      }
+      return origRun(cmd, args, opts);
+    };
+    expect(await engine(drifted, { agentApproval: { ref: "cmsg_drift", expect: approved, notAfter: NOT_AFTER, residents: "qwen3-30b-instruct" } }).dispatch("run")).toBe(1);
+    expect(errorCode(drifted)).toBe("APPROVAL_MISMATCH");
+    expect(drifted.activeUnits()).toEqual([]);
   });
 });

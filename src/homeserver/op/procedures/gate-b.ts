@@ -14,6 +14,7 @@
  * TimeoutStopSec=16min covers a graceful stop's recovery. Hence the key always outlives the window
  * and every recovery path, and the server TTL stays the window's backstop.
  */
+import { createHash } from "node:crypto";
 import { join } from "node:path";
 
 import {
@@ -131,6 +132,12 @@ export function createGateBProcedure(paths: GateBPaths = DEFAULT_GATE_B_PATHS): 
     // INFER-655: the unit must run exactly the commit and config the dry run (and an approval) saw.
     const configSha12 = ctx.state.data["configSha12"];
     if (typeof configSha12 === "string" && /^[0-9a-f]{12}$/.test(configSha12)) environment["GATE_B_APPROVED_CONFIG_SHA12"] = configSha12;
+    const rosterSha12 = ctx.state.data["rosterSha12"];
+    if (typeof rosterSha12 === "string" && /^[0-9a-f]{12}$/.test(rosterSha12)) environment["GATE_B_APPROVED_ROSTER_SHA12"] = rosterSha12;
+    const inputsSha12 = ctx.state.data["inputsSha12"];
+    if (typeof inputsSha12 === "string" && /^[0-9a-f]{12}$/.test(inputsSha12)) environment["GATE_B_APPROVED_INPUTS_SHA12"] = inputsSha12;
+    const loads = ctx.state.data["loads"];
+    if (typeof loads === "string" && /^\d+$/.test(loads)) environment["GATE_B_APPROVED_LOADS"] = loads;
     environment["GATE_B_APPROVED_RUNNER"] = ctx.state.sha;
     // An agent start fixes the resident set and live gateway commit the owner approved.
     const residents = ctx.state.data["approvedResidents"];
@@ -253,10 +260,13 @@ export function createGateBProcedure(paths: GateBPaths = DEFAULT_GATE_B_PATHS): 
       if (sha256 === undefined || ids.length === 0 || !envLines.some((l) => l.startsWith("HOMESERVER_HOST_MEMORY_MODEL_BUDGETS_GIB="))) {
         throw new OpError("SNAPSHOT_EMPTY");
       }
+      const rosterText = ids.map((id) => `  "${id}":\n`).join("");
       const envText = `${envLines.join("\n")}\n`;
-      ctx.host.writePrivate(join(dir, "roster.yaml"), ids.map((id) => `  "${id}":\n`).join(""));
+      ctx.host.writePrivate(join(dir, "roster.yaml"), rosterText);
       ctx.host.writePrivate(join(dir, "gateway-inputs.env"), envText);
       ctx.host.writePrivate(join(dir, "roster.sha256"), `${sha256}  ${paths.liveConfig}\n`);
+      ctx.state.data["rosterSha12"] = createHash("sha256").update(rosterText).digest("hex").slice(0, 12);
+      ctx.state.data["inputsSha12"] = createHash("sha256").update(envText).digest("hex").slice(0, 12);
       for (const [path, want] of [[dir, 0o700], [join(dir, "roster.yaml"), 0o600], [join(dir, "gateway-inputs.env"), 0o600], [join(dir, "roster.sha256"), 0o600]] as const) {
         if (ctx.host.mode(path) !== want) throw new OpError("SNAPSHOT_MODE", [v(path)]);
       }
@@ -288,7 +298,14 @@ export function createGateBProcedure(paths: GateBPaths = DEFAULT_GATE_B_PATHS): 
       return out;
     },
 
-    beforeStart(ctx) {
+    async beforeStart(ctx) {
+      // Re-hash the root-owned live llama-swap config right before launch so drift after prepare() fails closed.
+      const prev = ctx.state.data["configSha256"];
+      if (typeof prev === "string" && /^[0-9a-f]{64}$/.test(prev)) {
+        const sum = await ctx.host.run("sha256sum", [paths.liveConfig], { root: true });
+        const nowSha = sum.code === 0 ? /^([0-9a-f]{64})\s/.exec(sum.stdout)?.[1] : undefined;
+        if (nowSha !== prev) throw new OpError("APPROVAL_MISMATCH", ["llama-swap-configen ändrades efter torrkörningen"]);
+      }
       ctx.state.data["windowEnd"] = new Date(Math.floor(ctx.host.now() / 1000) * 1000 + WINDOW_SECONDS * 1000).toISOString().replace(/\.\d{3}Z$/, "Z");
     },
 

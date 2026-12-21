@@ -41,7 +41,10 @@ import {
   DEFAULT_PAIRS,
   planFromSnapshot,
   flags,
+  gateBApprovalPinProblems,
+  checkOpeningApprovalDrift,
 } from "../scripts/gate-b-calibration.js";
+import { runMaintenanceWindowCommand } from "../src/homeserver/maintenance-window-client.js";
 import { manualWarmupRequest } from "../src/homeserver/manual-promotion.js";
 
 const GIB = 1024 ** 3;
@@ -984,5 +987,96 @@ describe("selectPairs (INFER-558, 2026-12-19)", () => {
   it("honours explicit choices either way", () => {
     expect(selectPairs(["--pair", "a:b"], false)).toEqual([["a", "b"]]);
     expect(selectPairs(["--no-pairs"], true)).toEqual([]);
+  });
+});
+
+describe("INFER-655 gate-b runner approval guards", () => {
+  const runnerSha = "a".repeat(40);
+  const liveSha = "b".repeat(64);
+  const rosterSha = "c".repeat(64);
+  const inputsSha = "d".repeat(64);
+  const gatewaySha = "e".repeat(40);
+  const baseEnv: NodeJS.ProcessEnv = {
+    GATE_B_APPROVED_RUNNER: runnerSha,
+    GATE_B_APPROVED_CONFIG_SHA12: liveSha.slice(0, 12),
+    GATE_B_APPROVED_ROSTER_SHA12: rosterSha.slice(0, 12),
+    GATE_B_APPROVED_INPUTS_SHA12: inputsSha.slice(0, 12),
+    GATE_B_APPROVED_LOADS: "19",
+    GATE_B_APPROVED_RESIDENTS: "qwen3-30b-instruct",
+    GATE_B_APPROVED_GATEWAY: gatewaySha,
+  };
+  const baseInputs = {
+    liveConfigSha256: liveSha,
+    configSha256: rosterSha,
+    inputsSha256: inputsSha,
+    runnerRelease: runnerSha,
+    plan: { steps: [], loads: 19, unbudgeted: [], roster: [], pairs: [] },
+  };
+
+  it("passes when every approval pin matches and rejects drift on any input", () => {
+    expect(gateBApprovalPinProblems(baseEnv, baseInputs, true)).toEqual([]);
+    expect(gateBApprovalPinProblems({}, baseInputs, false)).toEqual([]);
+    expect(gateBApprovalPinProblems(baseEnv, baseInputs, false).join(" ")).toContain("uncommitted");
+    expect(gateBApprovalPinProblems(baseEnv, { ...baseInputs, runnerRelease: "f".repeat(40) }, true).join(" ")).toContain("runner checkout");
+    expect(gateBApprovalPinProblems(baseEnv, { ...baseInputs, liveConfigSha256: "f".repeat(64) }, true).join(" ")).toContain("config changed");
+    expect(gateBApprovalPinProblems(baseEnv, { ...baseInputs, configSha256: "f".repeat(64) }, true).join(" ")).toContain("roster snapshot");
+    expect(gateBApprovalPinProblems(baseEnv, { ...baseInputs, inputsSha256: "f".repeat(64) }, true).join(" ")).toContain("gateway inputs snapshot");
+    expect(gateBApprovalPinProblems(baseEnv, { ...baseInputs, plan: { ...baseInputs.plan, loads: 20 } }, true).join(" ")).toContain("load count");
+    expect(gateBApprovalPinProblems({ ...baseEnv, GATE_B_APPROVED_GATEWAY: "bad" }, baseInputs, true).join(" ")).toContain("GATE_B_APPROVED_GATEWAY");
+  });
+
+  it("closes and verifies the window on resident or gateway drift with zero model operations", async () => {
+    expect(checkOpeningApprovalDrift(baseEnv, [{ model: "qwen3-30b-instruct" }], `${gatewaySha}\n`)).toBeNull();
+    expect(checkOpeningApprovalDrift(baseEnv, [], `${gatewaySha}\n`)).toBeNull(); // TTL unload allowed
+    const resDrift = checkOpeningApprovalDrift(baseEnv, [{ model: "unexpected-model" }], `${gatewaySha}\n`);
+    expect(resDrift).toContain("unexpected-model");
+    const gwDrift = checkOpeningApprovalDrift(baseEnv, [{ model: "qwen3-30b-instruct" }], `${"1".repeat(40)}\n`);
+    expect(gwDrift).toContain("redeployed");
+
+    const calls: string[] = [];
+    let active = false;
+    const mockFetch: typeof fetch = async (_input, init) => {
+      const method = init?.method ?? "GET";
+      const body = typeof init?.body === "string" ? JSON.parse(init.body) as { action?: string } : null;
+      calls.push(`${method}:${body?.action ?? ""}`);
+      if (method === "POST" && body?.action === "open") {
+        active = true;
+        return new Response(JSON.stringify({
+          token: "tok-1",
+          evidence: { mode: "exclusive", startedAt: "2026-12-21T00:00:00Z", expiresAt: "2026-12-21T03:00:00Z", runningModels: [{ model: "unexpected-model", state: "ready" }] },
+        }), { status: 200 });
+      }
+      if (method === "POST" && body?.action === "close") {
+        active = false;
+        return new Response(JSON.stringify({ active: false }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ active }), { status: 200 });
+    };
+
+    let refusedBeforeMutation = false;
+    let modelOps = 0;
+    const evidence = await runMaintenanceWindowCommand(
+      { baseUrl: "http://127.0.0.1:8080", ttlSeconds: 3600, drainTimeoutSeconds: 60, abortBeforeExpirySeconds: 900, command: ["gate-b-calibration"] },
+      {
+        fetch: mockFetch,
+        apiKey: "test-admin-key-12345",
+        now: () => Date.parse("2026-12-21T00:00:00Z"),
+        canReleaseWindow: () => refusedBeforeMutation,
+        runChild: async (_cmd, opened) => {
+          const drift = checkOpeningApprovalDrift(baseEnv, opened.runningModels, `${gatewaySha}\n`);
+          if (drift !== null) {
+            refusedBeforeMutation = true;
+            return 1;
+          }
+          modelOps += 1;
+          return 0;
+        },
+      },
+    );
+    expect(refusedBeforeMutation).toBe(true);
+    expect(modelOps).toBe(0);
+    expect(evidence.restored).toBe(true);
+    expect(active).toBe(false);
+    expect(calls).toEqual(["POST:open", "POST:close", "GET:"]);
   });
 });

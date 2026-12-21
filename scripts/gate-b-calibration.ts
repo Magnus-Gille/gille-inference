@@ -302,6 +302,8 @@ interface Inputs {
   /** Declared reclaim per model (a lower bound on what unloading it frees). */
   reclaim: ReadonlyMap<string, number>;
   configSha256: string;
+  /** sha256 of the gateway-inputs.env file actually read by this runner. */
+  inputsSha256: string;
   /** sha256sum line of the live config the owner snapshot came from, when present beside it. */
   liveConfigSha256: string | null;
   gpuPci: string | null;
@@ -362,6 +364,7 @@ async function readInputs(args: string[]): Promise<Inputs> {
     budgets: parsed.budgets,
     reclaim: parsed.reclaim,
     configSha256: createHash("sha256").update(config).digest("hex"),
+    inputsSha256: createHash("sha256").update(envText).digest("hex"),
     liveConfigSha256: (() => {
       try {
         return readFileSync(join(dirname(configPath), "roster.sha256"), "utf8").trim().split(/\s+/)[0] ?? null;
@@ -492,6 +495,53 @@ export function windowChecker(gatewayOrigin: string, apiKey: string, startedAt: 
   };
 }
 
+/**
+ * Validate INFER-655 approval pins before opening the exclusive window.
+ * When no pin env vars are set (manual fallback), returns [].
+ */
+export function gateBApprovalPinProblems(
+  env: NodeJS.ProcessEnv,
+  inputs: Pick<Inputs, "liveConfigSha256" | "configSha256" | "inputsSha256" | "runnerRelease" | "plan">,
+  worktreeClean: boolean,
+): string[] {
+  const problems: string[] = [];
+  if (env["GATE_B_APPROVED_RUNNER"] !== undefined || env["GATE_B_APPROVED_CONFIG_SHA12"] !== undefined) {
+    for (const p of pinnedInputsProblems(env["GATE_B_APPROVED_CONFIG_SHA12"], env["GATE_B_APPROVED_RUNNER"], inputs.liveConfigSha256 ?? "", inputs.runnerRelease, worktreeClean)) {
+      problems.push(p.replaceAll("CANARY_", "GATE_B_"));
+    }
+    const rosterSha12 = env["GATE_B_APPROVED_ROSTER_SHA12"];
+    if (rosterSha12 === undefined || !/^[0-9a-f]{12}$/.test(rosterSha12)) problems.push("the approved roster digest (GATE_B_APPROVED_ROSTER_SHA12) is missing or invalid");
+    else if (!inputs.configSha256.startsWith(rosterSha12)) problems.push("the roster snapshot changed since the dry run");
+    const inputsSha12 = env["GATE_B_APPROVED_INPUTS_SHA12"];
+    if (inputsSha12 === undefined || !/^[0-9a-f]{12}$/.test(inputsSha12)) problems.push("the approved gateway inputs digest (GATE_B_APPROVED_INPUTS_SHA12) is missing or invalid");
+    else if (!inputs.inputsSha256.startsWith(inputsSha12)) problems.push("the gateway inputs snapshot changed since the dry run");
+    const loads = env["GATE_B_APPROVED_LOADS"];
+    if (loads === undefined || !/^\d+$/.test(loads)) problems.push("the approved load count (GATE_B_APPROVED_LOADS) is missing or invalid");
+    else if (String(inputs.plan.loads) !== loads) problems.push(`the planned load count changed since the dry run (approved ${loads}, now ${inputs.plan.loads})`);
+  }
+  const residentsFormat = residentDriftProblem(env["GATE_B_APPROVED_RESIDENTS"], []);
+  if (residentsFormat !== null) problems.push(residentsFormat.replaceAll("CANARY_", "GATE_B_"));
+  const approvedGateway = env["GATE_B_APPROVED_GATEWAY"];
+  if (approvedGateway !== undefined && !/^[0-9a-f]{40}$/.test(approvedGateway)) problems.push("the approved gateway commit (GATE_B_APPROVED_GATEWAY) is invalid");
+  return problems;
+}
+
+/**
+ * Re-check approved resident set and live gateway commit immediately after opening the window,
+ * before any model load/unload runs. Returns null if OK or a reason string to refuse cleanly.
+ */
+export function checkOpeningApprovalDrift(
+  env: NodeJS.ProcessEnv,
+  openingModels: ReadonlyArray<{ model: string }>,
+  deployedText: string | null,
+): string | null {
+  const drift = residentDriftProblem(env["GATE_B_APPROVED_RESIDENTS"], openingModels);
+  if (drift !== null) return drift.replaceAll("CANARY_", "GATE_B_");
+  const gatewayDrift = gatewayRevisionProblem(env["GATE_B_APPROVED_GATEWAY"], deployedText);
+  if (gatewayDrift !== null) return gatewayDrift.replaceAll("CANARY_", "GATE_B_");
+  return null;
+}
+
 function log(message: string): void {
   console.error(`[gate-b ${new Date().toISOString()}] ${message}`);
 }
@@ -548,21 +598,14 @@ async function main(): Promise<void> {
   const windowEnd = windowEndRaw === undefined ? NaN : Date.parse(windowEndRaw);
   if (!windowEndRaw || !/Z$/.test(windowEndRaw) || !Number.isFinite(windowEnd)) throw new Error("--window-end <ISO-8601 UTC, ending in Z> is required");
   windowTtlSeconds(Date.now(), windowEnd); // fail early when too little of the window is left
-  // INFER-655: when the operator tool pins the approved commit/config/residents/gateway, fail closed before opening the window.
-  const pinProblems: string[] = [];
+  // INFER-655: when the operator tool pins the approved commit/config/roster/inputs/loads/residents/gateway, fail closed before opening the window.
+  let worktreeClean = false;
   if (process.env["GATE_B_APPROVED_RUNNER"] !== undefined || process.env["GATE_B_APPROVED_CONFIG_SHA12"] !== undefined) {
-    let worktreeClean = false;
     try {
       worktreeClean = (await run("git", ["status", "--porcelain", "--untracked-files=normal"], { env: childEnvironmentWithoutMaintenanceKey(process.env), timeout: 10_000 })).stdout.trim() === "";
     } catch { /* stays false */ }
-    for (const p of pinnedInputsProblems(process.env["GATE_B_APPROVED_CONFIG_SHA12"], process.env["GATE_B_APPROVED_RUNNER"], inputs.liveConfigSha256 ?? "", inputs.runnerRelease, worktreeClean)) {
-      pinProblems.push(p.replaceAll("CANARY_", "GATE_B_"));
-    }
   }
-  const residentsFormat = residentDriftProblem(process.env["GATE_B_APPROVED_RESIDENTS"], []);
-  if (residentsFormat !== null) pinProblems.push(residentsFormat.replaceAll("CANARY_", "GATE_B_"));
-  const approvedGateway = process.env["GATE_B_APPROVED_GATEWAY"];
-  if (approvedGateway !== undefined && !/^[0-9a-f]{40}$/.test(approvedGateway)) pinProblems.push("the approved gateway commit (GATE_B_APPROVED_GATEWAY) is invalid");
+  const pinProblems = gateBApprovalPinProblems(process.env, inputs, worktreeClean);
   if (pinProblems.length > 0) throw new Error(`approval pin check failed: ${pinProblems.join("; ")}`);
   const liveTree = process.env["GATE_B_LIVE_TREE"] ?? "/home/magnus/home-server-eval";
   const apiKey = readMaintenanceKey(process.env);
@@ -585,6 +628,7 @@ async function main(): Promise<void> {
   let closeError: string | null = null;
   let restored: string | null = null;
   let closed = false;
+  let refusedBeforeMutation = false;
   // Computed immediately before opening, so a slow start can never push the window past its end.
   const ttlSeconds = windowTtlSeconds(Date.now(), windowEnd);
   writeFileSync(join(outDir, "window-request.json"), `${JSON.stringify({ requestedAt: new Date().toISOString(), ttlSeconds, drainTimeoutSeconds: DRAIN_TIMEOUT_S, windowEnd: windowEndRaw }, null, 2)}\n`, { mode: 0o600 });
@@ -597,18 +641,21 @@ async function main(): Promise<void> {
         fetch: fetchImpl,
         apiKey,
         signal: termination.signal,
-        // Release only once the opening residency is proven again and no safety rule fired;
+        // Release only once the opening residency is proven again and no safety rule fired,
+        // or when an approval drift check refused before any model mutation;
         // otherwise the server keeps the fence until its TTL and the owner checks the box.
-        canReleaseWindow: () => (outcome as GateBOutcome | null)?.safeToRelease === true,
+        canReleaseWindow: () => refusedBeforeMutation || (outcome as GateBOutcome | null)?.safeToRelease === true,
         runChild: async (_command, opened, windowSignal, childDeadlineAt) => {
           try {
             restored = residentToRestore(opened);
-            const drift = residentDriftProblem(process.env["GATE_B_APPROVED_RESIDENTS"], opened.runningModels);
-            if (drift !== null) throw new GateBAbort(drift.replaceAll("CANARY_", "GATE_B_"));
             let deployedNow: string | null = null;
             try { deployedNow = readFileSync(join(liveTree, ".deployed-commit"), "utf8"); } catch { deployedNow = null; }
-            const gatewayDrift = gatewayRevisionProblem(process.env["GATE_B_APPROVED_GATEWAY"], deployedNow);
-            if (gatewayDrift !== null) throw new GateBAbort(gatewayDrift.replaceAll("CANARY_", "GATE_B_"));
+            const approvalDrift = checkOpeningApprovalDrift(process.env, opened.runningModels, deployedNow);
+            if (approvalDrift !== null) {
+              refusedBeforeMutation = true;
+              startError = approvalDrift;
+              return 1;
+            }
           } catch (err) {
             startError = err instanceof Error ? err.message : String(err);
             return 1;
