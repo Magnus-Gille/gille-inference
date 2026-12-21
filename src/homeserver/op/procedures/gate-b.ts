@@ -255,8 +255,8 @@ export function createGateBProcedure(paths: GateBPaths = DEFAULT_GATE_B_PATHS): 
       const sha256 = /^OP_SHA256=([0-9a-f]{64})$/m.exec(snap.stdout)?.[1];
       if (sha256 === undefined) throw new OpError("SNAPSHOT_FAILED");
       // Only lines matching the fixed patterns are kept, whatever the command returned.
-      // POSIX [[:space:]] in ROSTER_PATTERN is for grep -E, so validate with the JS equivalent here.
-      const rosterLines = snap.stdout.split("\n").filter((l) => /^  "[^"]+":[ \t]*$/.test(l)).join("\n");
+      // POSIX [[:space:]] in ROSTER_PATTERN is for grep -E; match the same horizontal/CR whitespace (excluding \n) in JS.
+      const rosterLines = snap.stdout.split("\n").filter((l) => /^  "[^"]+":[ \t\r\f\v]*$/.test(l)).join("\n");
       const ids = [...existingKeys(rosterLines)];
       const envLines = lines(inputs.stdout).filter((l) => new RegExp(GATEWAY_INPUTS_PATTERN).test(l));
       if (sha256 === undefined || ids.length === 0 || !envLines.some((l) => l.startsWith("HOMESERVER_HOST_MEMORY_MODEL_BUDGETS_GIB="))) {

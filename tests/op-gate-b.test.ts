@@ -428,5 +428,18 @@ describe("op building blocks", () => {
     expect(await engine(snapFail, { agentApproval: { ref: "cmsg_snap_fail", expect: approved, notAfter: NOT_AFTER, residents: "qwen3-30b-instruct" } }).dispatch("run")).toBe(1);
     expect(errorCode(snapFail)).toBe("SNAPSHOT_FAILED");
     expect(snapFail.activeUnits()).toEqual([]);
+
+    // Mixed CRLF/LF model headers from snapshot-config are both preserved (POSIX [[:space:]] parity).
+    const mixedCrlf = new FakeM5();
+    mixedCrlf.answer = null;
+    const origMixedRun = mixedCrlf.run.bind(mixedCrlf);
+    mixedCrlf.run = async (cmd, args, opts) => {
+      if (cmd === "/bin/sh" && args[2] === "snapshot-config") {
+        return { code: 0, stdout: `OP_SHA256=${CONFIG_SHA}\n  "qwen3-30b-instruct":\r\n  "gpt-oss-120b":\nOP_RESULT=OK\n`, stderr: "" };
+      }
+      return origMixedRun(cmd, args, opts);
+    };
+    expect(await engine(mixedCrlf, { agentApproval: { ref: "cmsg_crlf", expect: approved, notAfter: NOT_AFTER, residents: "qwen3-30b-instruct" } }).dispatch("run")).toBe(0);
+    expect(mixedCrlf.files.get("/home/magnus/gate-b/roster.yaml")?.text).toBe('  "qwen3-30b-instruct":\n  "gpt-oss-120b":\n');
   });
 });
