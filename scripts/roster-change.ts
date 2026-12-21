@@ -73,6 +73,7 @@ import {
   attestationFor,
   gatewayToolChoiceNoneStripped,
   grantOnlyPolicyLists,
+  sameActiveExclusiveWindow,
   windowHoldCovers,
   grantOnlyListed,
   lastEnvValue,
@@ -544,13 +545,23 @@ async function main(): Promise<void> {
     residencyRead = true;
     residency = residencyMatches(before, target);
     if (residency.length > 0) throw new Error(`residency differs from the window's evidence: ${residency.join("; ")}`);
-    termination.signal.throwIfAborted();
     if (config.requireToolChoiceNoneStrip === true) {
-      const liveStrip = await checkKey(inputs.gatewayOrigin, apiKey, fetchImpl);
-      if (liveStrip.httpStatus !== 200 || !gatewayToolChoiceNoneStripped(liveStrip.toolChoiceNone)) {
+      const res = await fetchImpl(`${inputs.gatewayOrigin}/admin/maintenance/window`, {
+        headers: { authorization: `Bearer ${apiKey}` },
+        signal: AbortSignal.any([AbortSignal.timeout(5_000), termination.signal]),
+      });
+      if (res.status !== 200) {
+        throw new Error(`the running gateway window/capability re-check returned HTTP ${res.status}`);
+      }
+      const liveBody = await res.json().catch(() => null) as { toolChoiceNone?: unknown } | null;
+      if (!sameActiveExclusiveWindow(liveBody, opened)) {
+        throw new Error("the original exclusive maintenance window is no longer active on the gateway; aborting before mutation");
+      }
+      if (!gatewayToolChoiceNoneStripped(liveBody?.toolChoiceNone)) {
         throw new Error(`the running gateway no longer advertises toolChoiceNone="strip-tools-v1" required by ${spec.key}`);
       }
     }
+    termination.signal.throwIfAborted();
     // Every step after this point is bounded; together they fit the mutation budget.
     const leftSeconds = Math.floor((deadlineAt - Date.now()) / 1000);
     if (leftSeconds < ROSTER_LIMITS.mutationBudgetSeconds) {

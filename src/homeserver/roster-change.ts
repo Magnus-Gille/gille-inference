@@ -83,6 +83,22 @@ export function gatewayToolChoiceNoneStripped(toolChoiceNone: unknown): boolean 
   return toolChoiceNone === "strip-tools-v1";
 }
 
+/** True only when a GET /admin/maintenance/window body still confirms the exact opened exclusive window. */
+export function sameActiveExclusiveWindow(
+  body: unknown,
+  opened: { startedAt?: unknown; expiresAt?: unknown; holdModel?: unknown },
+): boolean {
+  if (typeof body !== "object" || body === null) return false;
+  const r = body as { active?: unknown; evidence?: unknown };
+  if (r.active !== true || typeof r.evidence !== "object" || r.evidence === null) return false;
+  const ev = r.evidence as { mode?: unknown; startedAt?: unknown; expiresAt?: unknown; holdModel?: unknown };
+  return ev.mode === "exclusive"
+    && ev.holdModel === "single"
+    && typeof opened.startedAt === "string" && ev.startedAt === opened.startedAt
+    && typeof opened.expiresAt === "string" && ev.expiresAt === opened.expiresAt
+    && ev.holdModel === opened.holdModel;
+}
+
 /**
  * Null when the window's evidence proves one confirmed job-queue hold through the window's end
  * (INFER-604 `holdModel: "single"`; a null hold means no queue is installed, so nothing can end the

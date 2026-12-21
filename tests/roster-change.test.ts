@@ -8,6 +8,7 @@ import {
   attestationFor,
   gatewayToolChoiceNoneStripped,
   grantOnlyPolicyLists,
+  sameActiveExclusiveWindow,
   grantOnlyListed,
   lastEnvValue,
   parseRosterConfig,
@@ -77,6 +78,18 @@ describe("roster config", () => {
     expect(gatewayToolChoiceNoneStripped("raw")).toBe(false);
     expect(gatewayToolChoiceNoneStripped(null)).toBe(false);
     expect(gatewayToolChoiceNoneStripped(undefined)).toBe(false);
+  });
+
+  it("confirms the exact opened exclusive maintenance window before mutation", () => {
+    const opened = { startedAt: "2026-12-21T18:00:00.000Z", expiresAt: "2026-12-21T18:27:00.000Z", holdModel: "single" };
+    const good = { active: true, evidence: { mode: "exclusive", ...opened }, toolChoiceNone: "strip-tools-v1" };
+    expect(sameActiveExclusiveWindow(good, opened)).toBe(true);
+    expect(sameActiveExclusiveWindow({ ...good, active: false }, opened)).toBe(false);
+    expect(sameActiveExclusiveWindow({ ...good, evidence: { ...good.evidence, startedAt: "2026-12-21T18:01:00.000Z" } }, opened)).toBe(false);
+    expect(sameActiveExclusiveWindow({ ...good, evidence: { ...good.evidence, expiresAt: "2026-12-21T18:28:00.000Z" } }, opened)).toBe(false);
+    expect(sameActiveExclusiveWindow({ ...good, evidence: { ...good.evidence, holdModel: "renew" } }, opened)).toBe(false);
+    expect(sameActiveExclusiveWindow({ ...good, evidence: null }, opened)).toBe(false);
+    expect(sameActiveExclusiveWindow(null, opened)).toBe(false);
   });
 
   it("checks the gateway's grant-only list exactly, as config.ts splits it", () => {
