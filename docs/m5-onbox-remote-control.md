@@ -230,9 +230,63 @@ Apply for **mariefred** (owner, needs sudo; run from a checkout at the merged co
 URL, installing the accepted `claude` binary, logging in, and optionally installing
 `geotorget.cred` as `0400 root:root`):
 `ACCEPT_UNPROMPTED_PUSH=Magnus-Gille/mariefred-lidar ACCEPT_CLAUDE_SHA256=<accepted-sha256> bash deploy/claude-op/project-rc.sh add mariefred`.
-Stage 2 (`agy-rc-mariefred` on Linux) waits for a separate feasibility test of `agy` headless
-supervision (`--remote-control`, `agy server run`, `/etc/antigravity/admin_settings.json`,
-`RestrictNamespaces=yes`, `SocketBindDeny=any`, and keyring-free auth).
+
+**Mariefred-LiDAR Stage 2 (`agy-rc-mariefred`, INFER-664).** Live feasibility was verified on M5 on
+2026-12-22 with `agy 1.6.2` (`linux-x64`):
+
+- `agy login --no-browser` falls back cleanly from missing `org.freedesktop.secrets` to a `0600`
+  token file (`~/.gemini/antigravity-cli/antigravity-oauth-token-unified`) with no desktop keyring
+  or D-Bus session.
+- `agy --no-server -p "Svara bara OK"` passed in `4.3 s` (`279 MB`) and
+  `agy --no-server --remote-control` connected live (`antigravity.google.com/r/...`) under
+  `NoNewPrivileges=yes`, `PrivateDevices=yes`, `RestrictNamespaces=yes`, `SocketBindDeny=any`, and
+  `SocketBindAllow=ipv4:tcp`.
+- Even with `--no-server`, `agy` binds an internal listener on `127.0.0.1:0` (port `0` in cgroup
+  `SocketBind`), so `SocketBindAllow=ipv4:tcp` is required instead of `SocketBindDeny=any` alone.
+- Re-running with `IPAddressDeny=127.0.0.0/8` and `IPAddressAllow=127.0.0.53/32` passed in `4.9 s`
+  (`148 MB`), confirming `agy 1.6.2` still operates under that filter. Actual blocking of
+  `127.0.0.1:8091` (`llama-swap`) is proven on every start by the
+  `ExecStartPre=+$ETC/check-egress.sh unit` cgroup EPERM/timeout probe (while UID `egress.nft`
+  blocks local, private, and tailnet destinations, and `${TABLE}_in` blocks unsolicited inbound
+  connections).
+
+Implementation:
+
+- [`deploy/agy-op/project-rc.sh`](../deploy/agy-op/project-rc.sh) mirrors `claude-op/project-rc.sh`
+  for `agy-mariefred` (`agy-rc-mariefred.service`, guard, revive timer, confined `console`/`login`,
+  binary digest pinning via `ACCEPT_AGY_SHA256`, optional `LoadCredential=geotorget`, and `m5-jobs`
+  route **`mariefredagy`** — no hyphen, matching `m5-jobd` `NAME_RE` — sharing
+  [`deploy/m5-jobs/bin/mariefred-pilot`](../deploy/m5-jobs/bin/mariefred-pilot)).
+- [`deploy/agy-op/projects/mariefred.json`](../deploy/agy-op/projects/mariefred.json) is installed
+  root-owned at `/etc/agy-op/projects/mariefred/settings.json`, checked read-only/unwritable inside
+  the unit by `check-view.sh`, and passed via `--settings` (never `--dangerously-skip-permissions`,
+  `agentMode: ""`, `toolPermission: "request-review"`, `allowNonWorkspaceAccess: false`,
+  `sharedServer: "off"`). User `~/.gemini/antigravity-cli/settings.json` is reset to `{}` on every
+  start **as `User=$ACCT` inside `check-view.sh` (never as root)** so stale overrides do not
+  accumulate without exposing root to home-directory symlink attacks.
+- **Open follow-up (`/etc/antigravity/admin_settings.json`):** Linux `admin_settings.json` (which
+  fails closed on invalid schema) has not yet been live-tested on M5. Until it is verified and
+  adopted, treat `--settings` and `command(...)` allow/ask/deny rules as **defence-in-depth**
+  only (allowed wrappers such as `bash`/`env`/`timeout`/`nohup`/`python3` and writable `.git/`
+  hooks/config can bypass them); OS UID isolation, cgroup `IPAddressDeny`, `egress.nft`,
+  `${TABLE}_in`, `guard.sh`, scoped project tokens, and GitHub branch protection on `main` are
+  the hard boundaries.
+- **Binary pinning & helper check:** `$ETC/agy` is a root-owned `0755` copy pinned by SHA-256 on
+  every start (cannot be overwritten by `agy-mariefred`). Because `agy` has no documented
+  `DISABLE_AUTOUPDATER=1` equivalent, confirm during owner acceptance that `agy` does not download
+  and execute helper binaries from `$HOME`.
+- **Python 3.12 on M5 (host Python is 3.14):** `mariefred-lidar` requires `>=3.12,<3.13`. Install
+  `uv` at `/usr/local/bin/uv` and build the job venv inside the job sandbox using
+  `UV_PYTHON_INSTALL_DIR=/var/lib/m5-jobs/work/mariefredagy/.uv-python` (or `mariefred/.uv-python`
+  for Stage 1) and `UV_CACHE_DIR=.../.uv-cache` with `uv --directory .../repo sync --python 3.12`
+  so `ProtectHome=tmpfs` never hides the interpreter.
+- **Owner bootstrap for `agy-rc-mariefred` (needs sudo, ADR-010):** create `agy-mariefred` (`0750`
+  home), install `agy` to `/home/agy-mariefred/.local/bin/agy`, clone
+  `Magnus-Gille/mariefred-lidar` into `/home/agy-mariefred/work/mariefred` over an ssh push URL,
+  run `agy login --no-browser` once as `agy-mariefred` (no agent session outside the unit), install
+  `mariefred-pilot` + updated `/etc/m5-jobs/policy.json` via `deploy/m5-jobs/install.sh`, and run
+  `ACCEPT_UNPROMPTED_PUSH=Magnus-Gille/mariefred-lidar ACCEPT_AGY_SHA256=<sha256> bash deploy/agy-op/project-rc.sh add mariefred`.
+  Use `bash deploy/agy-op/project-rc.sh console mariefred` to read the Remote Control link.
 
 **Owner preparation (once per project, as the admin user; start no agent session here).**
 Example for `sagascript`; for `dronelab` replace every `sagascript` with `dronelab`:

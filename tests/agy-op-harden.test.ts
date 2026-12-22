@@ -1,0 +1,308 @@
+import { execFileSync, spawnSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { describe, expect, it } from "vitest";
+
+const SCRIPT_PATH = "deploy/agy-op/project-rc.sh";
+const SETTINGS_PATH = "deploy/agy-op/projects/mariefred.json";
+const PILOT_PATH = "deploy/m5-jobs/bin/mariefred-pilot";
+const POLICY_PATH = "deploy/m5-jobs/policy.json";
+
+const p = readFileSync(SCRIPT_PATH, "utf8");
+const settings = JSON.parse(readFileSync(SETTINGS_PATH, "utf8")) as Record<string, unknown>;
+const policyPy = (() => {
+  const start = p.indexOf("python3 -I - \"$sf\" \"$acct\" <<'PY'");
+  const bodyStart = p.indexOf("\n", start) + 1;
+  const end = p.indexOf("\nPY\n", bodyStart);
+  if (start < 0 || end < 0) throw new Error("policy validator python block not found");
+  return p.slice(bodyStart, end);
+})();
+
+function validateSettings(obj: unknown, acct = "agy-mariefred"): boolean {
+  const dir = mkdtempSync(join(tmpdir(), "agy-pol-"));
+  try {
+    const sf = join(dir, "settings.json");
+    writeFileSync(sf, JSON.stringify(obj));
+    const r = spawnSync("python3", ["-I", "-c", policyPy, sf, acct], { encoding: "utf8" });
+    return r.status === 0;
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+function extractHeredoc(marker: string): string {
+  const closing = marker.replace(/^'|'$/g, "");
+  const start = p.indexOf(`<<${marker}\n`);
+  const end = p.indexOf(`\n${closing}\n`, start);
+  if (start < 0 || end < 0) throw new Error(`heredoc ${marker} not found`);
+  return p.slice(start + marker.length + 3, end + 1);
+}
+
+describe("agy-op project-rc.sh (INFER-664 Stage 2)", () => {
+  it("parses project-rc.sh and generated policy/egress/guard/revive scripts cleanly", () => {
+    execFileSync("bash", ["-n", SCRIPT_PATH]);
+    execFileSync("bash", ["-n", PILOT_PATH]);
+    for (const marker of ["'POLICY'", "CHK", "VIEW", "GRD", "REV"]) {
+      const body = extractHeredoc(marker);
+      // Replace shell-expanded variables from project-rc.sh with safe tokens for syntax check.
+      const rendered = (marker === "'POLICY'" ? body : body.replace(/\\\$/g, "$").replace(/\\\\/g, "\\"))
+        .replace(/\$\(\([^)]*\)\)/g, "1")
+        .replaceAll("${CRED_CHECK_LINES}", "")
+        .replaceAll("$HOME_DIR", "/home/agy-mariefred")
+        .replaceAll("$SETTINGS_FILE", "/etc/agy-op/projects/mariefred/settings.json")
+        .replaceAll("$FOLDER", "/home/agy-mariefred/work/mariefred")
+        .replaceAll("$BACKEND_PORT", "8091")
+        .replaceAll("$CPU_QUOTA", "1600%")
+        .replaceAll("$UID_N", "999")
+        .replaceAll("$ACCT", "agy-mariefred")
+        .replaceAll("$UNIT", "agy-rc-mariefred")
+        .replaceAll("$CONSOLE", "agy-rc-mariefred-console")
+        .replaceAll("$TABLE", "agy_rc_mariefred")
+        .replaceAll("$STATE", "/var/lib/agy-rc-mariefred")
+        .replaceAll("$ETC", "/etc/agy-op/projects/mariefred")
+        .replaceAll("$NAME", "mariefred")
+        .replaceAll("$JOB_KEY", "mariefredagy")
+        .replaceAll("$MEM_MAX", "6G")
+        .replaceAll("$FLOOR", "8G");
+      const dir = mkdtempSync(join(tmpdir(), "agy-syn-"));
+      try {
+        const fp = join(dir, "script.sh");
+        writeFileSync(fp, rendered);
+        execFileSync(marker === "'POLICY'" || marker === "CHK" || marker === "VIEW" ? "sh" : "bash", ["-n", fp]);
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    }
+  });
+
+  it("enforces hardened systemd, network, binary-pinning and non-bypass settings invariants", () => {
+    // Allow-list strictly scoped to mariefred (add/login/console).
+    expect(p).toContain("  mariefred)");
+    expect(p).toContain("JOB_KEY=mariefredagy");
+    expect(p).toContain("ACCEPT_AGY_SHA256");
+    expect(p).toContain("ACCEPT_UNPROMPTED_PUSH");
+    expect(p).toContain("NoNewPrivileges=yes");
+    expect(p).toContain("RestrictSUIDSGID=yes");
+    expect(p).toContain("RestrictNamespaces=yes");
+    expect(p).toContain("PrivateDevices=yes");
+    expect(p).toContain("PrivateTmp=yes");
+    expect(p).toContain("ProtectProc=invisible");
+    expect(p).toContain("SocketBindDeny=any");
+    expect(p).toContain("SocketBindAllow=ipv4:tcp");
+    expect(p).toContain("IPAddressDeny=127.0.0.0/8 10.0.0.0/8 100.64.0.0/10 169.254.0.0/16 172.16.0.0/12 192.168.0.0/16 224.0.0.0/4 ::/0");
+    expect(p).toContain("IPAddressAllow=127.0.0.53 127.0.0.54");
+    expect(p).toContain("ExecStart=${START_CHECK}/usr/bin/tmux -S $SOCK new-session -d -s rc $ETC/agy --no-server --settings $SETTINGS_FILE --remote-control");
+    expect(p).toContain("$ETC/check-view.sh");
+    // Root-run check-egress.sh (CHK) must NEVER write or chown inside $HOME_DIR or $FOLDER.
+    const chk = extractHeredoc("CHK");
+    expect(chk).not.toContain("user_cfg");
+    expect(chk).not.toMatch(/chown.*(HOME_DIR|FOLDER)|install\s+-d.*(HOME_DIR|FOLDER)|tee.*(HOME_DIR|FOLDER)|mv\s+.*(HOME_DIR|FOLDER)|settings\.json\.tmp/);
+    const view = extractHeredoc("VIEW");
+    expect(view).toContain("os.replace(tmp, target)");
+    expect(view).toContain('for p in "\\$gem" "\\$cli" "\\$user_cfg"');
+    expect(view).toContain('test ! -L "\\$p"');
+    expect(p).not.toMatch(/ExecStartPre=.*check-view\.sh/);
+    expect(p).toContain('sudo -u "$ACCT" git -C "$FOLDER" rev-parse --show-toplevel');
+    expect(p).not.toContain("--dangerously-skip-permissions");
+    expect(p).toContain('"$ETC/agy" login --no-browser');
+    expect(p).toContain("OOMScoreAdjust=1000");
+    expect(p).toContain("ct state new socket cgroupv2 level 2");
+  });
+
+  it("accepts the reviewed mariefred agy settings and rejects unsafe overrides", () => {
+    expect(validateSettings(settings)).toBe(true);
+    const perms = settings.permissions as Record<string, string[]>;
+    expect(perms.allow.some((r) => /^command\((curl|wget|ss|hf|huggingface-cli|top|sudo)\b/.test(r))).toBe(false);
+    expect(perms.allow.some((r) => r.includes("llama"))).toBe(false);
+    expect(perms.allow).not.toContain("command(tix)");
+
+    // Reject unsafe mode/permission overrides, blanket regex allows, cross-account paths, and missing denies.
+    for (const bad of [
+      { ...settings, agentMode: "auto" },
+      { ...settings, toolPermission: "always-proceed" },
+      { ...settings, allowNonWorkspaceAccess: true },
+      { ...settings, sharedServer: "auto-start" },
+      { ...settings, permissions: { ...perms, allow: ["command(*)"] } },
+      { ...settings, permissions: { ...perms, allow: ["command(regex:.*)"] } },
+      { ...settings, permissions: { ...perms, allow: ["command(regex:git .*)"] } },
+      { ...settings, permissions: { ...perms, allow: ["command(regex:git .+)"] } },
+      { ...settings, permissions: { ...perms, allow: ["command(regex:git .+ .+)"] } },
+      { ...settings, permissions: { ...perms, allow: ["command(regex:git -.+)"] } },
+      { ...settings, permissions: { ...perms, allow: ["command(regex:tix .+)"] } },
+      { ...settings, permissions: { ...perms, allow: ["command(regex:git)"] } },
+      { ...settings, permissions: { ...perms, allow: ["command(regex:git push)"] } },
+      { ...settings, permissions: { ...perms, allow: ["command(regex:git   push)"] } },
+      { ...settings, permissions: { ...perms, allow: ["command(regex:.... -c)"] } },
+      { ...settings, permissions: { ...perms, allow: ["command(regex:git (.*))"] } },
+      { ...settings, permissions: { ...perms, allow: ["command(regex:git (?:.*))"] } },
+      { ...settings, permissions: { ...perms, allow: ["command(regex:git (.*|x))"] } },
+      { ...settings, permissions: { ...perms, allow: ["command(regex:git .{0,})"] } },
+      { ...settings, permissions: { ...perms, allow: ["command(regex:git push.*)"] } },
+      { ...settings, permissions: { ...perms, allow: ["command(git)"] } },
+      { ...settings, permissions: { ...perms, allow: ["command(git push)"] } },
+      { ...settings, permissions: { ...perms, allow: ["command(git  push)"] } },
+      { ...settings, permissions: { ...perms, allow: ["read_file(/etc/gille-inference)"] } },
+      { ...settings, permissions: { ...perms, allow: ["read_file(/home/agy-other/work)"] } },
+      { ...settings, permissions: { ...perms, allow: ["write_file(/home/agy-mariefred/../magnus)"] } },
+      { ...settings, permissions: { ...perms, allow: ["command(sudo)"] } },
+      { ...settings, permissions: { ...perms, deny: [] } },
+      { ...settings, permissions: { ...perms, deny: perms.deny.filter((r) => !r.includes("antigravity-oauth-token-unified")) } },
+      { ...settings, permissions: { ...perms, deny: perms.deny.filter((r) => r !== "command(git push origin main)") } },
+      { ...settings, permissions: { ...perms, deny: perms.deny.filter((r) => r !== "command(regex:git push .* main)") } },
+      { ...settings, permissions: { ...perms, deny: perms.deny.filter((r) => r !== "command(regex:tix (-f.*|--f|--f=.*))") } },
+      { ...settings, permissions: { ...perms, deny: perms.deny.filter((r) => r !== "command(regex:tix (comment|edit) -p.*)") } },
+    ]) {
+      expect(validateSettings(bad), JSON.stringify(bad).slice(0, 120)).toBe(false);
+    }
+  });
+
+  it("blocks tix --f/--p and git push overrides per documented token-by-token regex semantics", () => {
+    // Mirrors https://antigravity.google/docs/permissions.md:
+    // each whitespace-separated regex: token is anchored as ^(?:pattern)$, prefix-matched,
+    // precedence deny > ask > allow. Live agy behavioral verification accompanies ACCEPT_AGY_SHA256.
+    const perms = settings.permissions as Record<string, string[]>;
+    const toTokenRegexes = (rule: string): RegExp[] | null => {
+      const m = /^command\((.+)\)$/.exec(rule);
+      if (!m) return null;
+      const body = m[1]!;
+      if (body.startsWith("regex:")) {
+        return body
+          .slice("regex:".length)
+          .split(/\s+/)
+          .map((tok) => new RegExp(`^(?:${tok})$`));
+      }
+      return body
+        .split(/\s+/)
+        .map((tok) => new RegExp(`^${tok.replace(/[.+?^${}()|[\]\\]/g, "\\$&")}$`));
+    };
+    const matchesPrefix = (rule: string, tokens: string[]): boolean => {
+      const res = toTokenRegexes(rule);
+      if (!res || tokens.length < res.length) return false;
+      return res.every((re, i) => re.test(tokens[i]!));
+    };
+    const verdict = (cmd: string): "allowed" | "ask" | "denied" | "prompt" => {
+      const tokens = cmd.split(/\s+/);
+      if (perms.deny.some((r) => matchesPrefix(r, tokens))) return "denied";
+      if (perms.ask.some((r) => matchesPrefix(r, tokens))) return "ask";
+      if (perms.allow.some((r) => matchesPrefix(r, tokens))) return "allowed";
+      return "prompt";
+    };
+    for (const [cmd, expected] of [
+      ["tix -f x comment LIDAR-1", "denied"],
+      ["tix --f x comment LIDAR-1", "denied"],
+      ["tix --f=x comment LIDAR-1", "denied"],
+      ["tix comment LIDAR-1 -fx", "denied"],
+      ["tix comment LIDAR-1 --f x", "denied"],
+      ["tix comment LIDAR-1 --f=x", "denied"],
+      ["tix comment LIDAR-1 -b x -f /home/agy-mariefred/.gemini/antigravity-cli/antigravity-oauth-token-unified", "denied"],
+      ["tix edit LIDAR-1 -f x", "denied"],
+      ["tix edit LIDAR-1 -p INFER", "denied"],
+      ["tix --p INFER new -t t", "denied"],
+      ["tix --p=INFER new -t t", "denied"],
+      ["tix new -p LIDAR --p INFER -t t", "denied"],
+      ["tix new -p LIDAR --p=INFER -t t", "denied"],
+      ["tix new -p LIDAR -p INFER -t t", "denied"],
+      ["tix new -p LIDAR -t t --p INFER", "denied"],
+      ["tix new -p LIDAR -t t -f x", "denied"],
+      ["tix new -p LIDAR -t a -l a -l b -l c -l d -f x", "denied"],
+      ["tix new -p LIDAR -t a -b b -l c -p INFER", "denied"],
+      ["tix comment LIDAR-1 -b x -b x -b x -b x -b x -b x -b x -b x -f /home/agy-mariefred/.gemini/antigravity-cli/antigravity-oauth-token-unified", "ask"],
+      ["tix ls", "allowed"],
+      ["tix show LIDAR-1", "allowed"],
+      ["tix new -p LIDAR -t t --priority high --from mariefred", "ask"],
+      ["tix comment LIDAR-1 -b hello", "ask"],
+      ["git status", "allowed"],
+      ["git push origin main", "denied"],
+      ["git push origin +main", "denied"],
+      ["git push origin HEAD:main", "denied"],
+      ["git push -fu origin feat", "denied"],
+      ["git push -uf origin feat", "denied"],
+      ["git push -vf origin feat", "denied"],
+      ["git push -u -v origin feat --force", "denied"],
+      ["git push origin +feat", "denied"],
+      ["git push --force origin feat", "denied"],
+      ["git push --force-with-lease origin feat", "denied"],
+      ["git push origin feat", "ask"],
+      ["git push origin fix-123", "ask"],
+      ["git -C /tmp push origin main", "ask"],
+      ["git -c a=b push origin main", "prompt"],
+      ["git --git-dir=.git push --force origin main", "prompt"],
+    ] as const) {
+      expect(verdict(cmd), cmd).toBe(expected);
+    }
+  });
+
+  it("fails closed on mariefred's optional LoadCredential=geotorget", () => {
+    expect(p).toContain("CRED_SRC=$ETC/geotorget.cred");
+    expect(p).toContain('sudo test -f "$CRED_SRC" && ! sudo test -L "$CRED_SRC"');
+    expect(p).toContain('stat -c \'%u %g %a\' "$CRED_SRC")" = "0 0 400"');
+    expect(p).toContain("LoadCredential=geotorget:$CRED_SRC");
+    expect(p).toContain("Environment=MARIEFRED_GEOTORGET_CRED_FILE=%d/geotorget");
+    expect(p).toContain("${CRED_UNIT_LINES}ProtectProc=invisible");
+    expect(p).toContain('*"geotorget:$CRED_SRC"*) ;;');
+  });
+
+  it("registers mariefredagy in m5-jobs policy and allows both mariefred and mariefredagy in mariefred-pilot", () => {
+    const pol = JSON.parse(readFileSync(POLICY_PATH, "utf8")) as {
+      projects: Record<string, { account: string; class: string; workdir: string; commands: Record<string, { exe: string }> }>;
+    };
+    expect(pol.projects.mariefredagy).toMatchObject({
+      account: "agy-mariefred",
+      class: "project",
+      workdir: "/var/lib/m5-jobs/work/mariefredagy",
+      commands: { pilot: { exe: "/usr/local/lib/m5-jobs/bin/mariefred-pilot" } },
+    });
+
+    const raw = readFileSync(PILOT_PATH, "utf8");
+    const base = mkdtempSync(join(tmpdir(), "infer-664-dual-"));
+    try {
+      const realBase = execFileSync("python3", ["-I", "-c", "import os,sys; print(os.path.realpath(sys.argv[1]))", base], { encoding: "utf8" }).trim();
+      const claudeRoot = join(realBase, "mariefred");
+      const agyRoot = join(realBase, "mariefredagy");
+      for (const root of [claudeRoot, agyRoot]) {
+        mkdirSync(join(root, "repo", ".venv", "bin"), { recursive: true });
+        writeFileSync(
+          join(root, "repo", ".venv", "bin", "python"),
+          '#!/usr/bin/env bash\nprintf "CWD=%s\\nHOME=%s\\nTMPDIR=%s\\n" "$(pwd -P)" "$HOME" "$TMPDIR"\n',
+          { mode: 0o755 },
+        );
+      }
+      const rendered = join(realBase, "pilot");
+      writeFileSync(
+        rendered,
+        raw
+          .replace("WORK_ROOT=/var/lib/m5-jobs/work/mariefred", `WORK_ROOT=${claudeRoot}`)
+          .replace("WORK_ROOT_AGY=/var/lib/m5-jobs/work/mariefredagy", `WORK_ROOT_AGY=${agyRoot}`),
+        { mode: 0o755 },
+      );
+
+      const agyOut = execFileSync("bash", [rendered, "-m", "mariefred_lidar.pilot"], { cwd: agyRoot, encoding: "utf8" });
+      expect(agyOut).toContain(`CWD=${join(agyRoot, "repo")}`);
+      expect(agyOut).toContain(`HOME=${agyRoot}/.home`);
+      expect(agyOut).toContain(`TMPDIR=${agyRoot}/.tmp`);
+
+      const claudeOut = execFileSync("bash", [rendered, "-m", "mariefred_lidar.pilot"], { cwd: claudeRoot, encoding: "utf8" });
+      expect(claudeOut).toContain(`CWD=${join(claudeRoot, "repo")}`);
+
+      // Any other cwd is refused (exit 1).
+      const otherDir = join(realBase, "other");
+      mkdirSync(otherDir);
+      const bad = spawnSync("bash", [rendered, "-V"], { cwd: otherDir, encoding: "utf8" });
+      expect(bad.status).toBe(1);
+      expect(bad.stderr).toContain("must run from");
+
+      // Symlinked repo under agyRoot is refused even with a valid target venv.
+      const realRepo = join(agyRoot, "real-repo");
+      mkdirSync(join(realRepo, ".venv", "bin"), { recursive: true });
+      writeFileSync(join(realRepo, ".venv", "bin", "python"), "#!/usr/bin/env bash\necho ok\n", { mode: 0o755 });
+      rmSync(join(agyRoot, "repo"), { recursive: true, force: true });
+      symlinkSync(realRepo, join(agyRoot, "repo"));
+      const sym = spawnSync("bash", [rendered, "-V"], { cwd: agyRoot, encoding: "utf8" });
+      expect(sym.status).toBe(1);
+      expect(sym.stderr).toContain("must not be a symlink");
+    } finally {
+      rmSync(base, { recursive: true, force: true });
+    }
+  });
+});
