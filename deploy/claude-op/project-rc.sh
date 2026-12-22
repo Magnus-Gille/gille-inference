@@ -939,11 +939,10 @@ want BindsTo "$GUARD.service"
 want PrivateDevices yes
 want NoNewPrivileges yes
 if [ -n "$CRED_UNIT_LINES" ]; then
-  got_cred=$(systemctl show -p LoadCredential --value "$UNIT")
-  case "$got_cred" in
-    *"geotorget:$CRED_SRC"*) ;;
-    *) echo "MISMATCH LoadCredential: got '$got_cred', want 'geotorget:$CRED_SRC'"; fail=1 ;;
-  esac
+  systemctl cat "$UNIT" | grep -Fxq "LoadCredential=geotorget:$CRED_SRC" \
+    || { echo "MISMATCH LoadCredential: unit does not declare geotorget:$CRED_SRC"; fail=1; }
+  systemctl cat "$UNIT" | grep -Fxq "Environment=MARIEFRED_GEOTORGET_CRED_FILE=%d/geotorget" \
+    || { echo "MISMATCH Environment: unit does not declare MARIEFRED_GEOTORGET_CRED_FILE=%d/geotorget"; fail=1; }
 fi
 [ -n "$(systemctl show -p IPAddressDeny --value "$UNIT")" ] || { echo "MISMATCH: IPAddressDeny not applied"; fail=1; }
 systemctl is-active --quiet "$GUARD" || { echo "MISMATCH: $GUARD is not running"; fail=1; }
@@ -977,6 +976,13 @@ fi
 # allowlist (or, without one, the host's empty drop-in directory); on the host it stays empty.
 # Only a verified tmux server of this unit: never nsenter into an unverified process.
 if [ "$tmux_ok" = 1 ]; then
+  if [ -n "$CRED_UNIT_LINES" ]; then
+    sudo nsenter -t "$tmux_pid" -m -- setpriv --reuid="$UID_N" --regid="$(id -g "$ACCT")" --clear-groups -- \
+      test -r "/run/credentials/$UNIT.service/geotorget" \
+      || { echo "MISMATCH: /run/credentials/$UNIT.service/geotorget not readable by $ACCT inside $UNIT"; fail=1; }
+    sudo cat "/proc/$tmux_pid/environ" | tr '\0' '\n' | grep -Fxq "MARIEFRED_GEOTORGET_CRED_FILE=/run/credentials/$UNIT.service/geotorget" \
+      || { echo "MISMATCH: MARIEFRED_GEOTORGET_CRED_FILE not set inside $UNIT"; fail=1; }
+  fi
   if sudo test -f "$DROPIN"; then
     sudo nsenter -t "$tmux_pid" -m -- setpriv --reuid="$UID_N" --regid="$(id -g "$ACCT")" --clear-groups -- \
       cat /etc/claude-code/managed-settings.d/50-project.json >/dev/null 2>&1 \
