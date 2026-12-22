@@ -406,9 +406,49 @@ describe("claude-op project allowlist (INFER-621)", () => {
     expect(m.ask).toEqual(d.ask);
     expect(m.deny).toEqual(expect.arrayContaining(d.deny));
     expect(m.deny).toEqual(expect.arrayContaining([
-      "Bash(tix * -f*)", "Bash(tix *--f*)", "Bash(tix * -p *-p*)",
+      "Bash(tix -f*)", "Bash(tix --f)", "Bash(tix --f *)", "Bash(tix --f=*)",
+      "Bash(tix --p)", "Bash(tix --p *)", "Bash(tix --p=*)",
+      "Bash(tix * -f*)", "Bash(tix * --f)", "Bash(tix * --f *)", "Bash(tix * --f=*)",
+      "Bash(tix * -p * -p*)", "Bash(tix * --p)", "Bash(tix * --p *)", "Bash(tix * --p=*)",
       "Read(//run/credentials/**)", "Bash(cat /run/credentials*)",
     ]));
+    // Must not accidentally block flags like --priority or --from (INFER-664 review follow-up).
+    expect(m.deny).not.toContain("Bash(tix *--f*)");
+    expect(m.deny).not.toContain("Bash(tix * -p *-p*)");
+    expect(m.deny).not.toContain("Bash(tix * --file*)");
+    expect(m.deny).not.toContain("Bash(tix * --project*)");
+    // Evaluate Bash(*) glob rules against real tix strict parseArgs flags (-f/--f, -p/--p).
+    const globToRegex = (rule: string): RegExp => {
+      const inner = rule.slice("Bash(".length, -1);
+      const escaped = inner.replace(/[.+?^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*");
+      return new RegExp(`^${escaped}$`);
+    };
+    const tixAllow = m.allow.filter((r) => r.startsWith("Bash(tix ")).map(globToRegex);
+    const tixDeny = m.deny.filter((r) => r.startsWith("Bash(tix ")).map(globToRegex);
+    const verdict = (cmd: string): "allowed" | "denied" | "prompt" => {
+      if (tixDeny.some((re) => re.test(cmd))) return "denied";
+      if (tixAllow.some((re) => re.test(cmd))) return "allowed";
+      return "prompt";
+    };
+    for (const [cmd, expected] of [
+      ["tix comment LIDAR-1 --f x", "denied"],
+      ["tix comment LIDAR-1 --f=x", "denied"],
+      ["tix comment LIDAR-1 --f", "denied"],
+      ["tix comment LIDAR-1 -fx", "denied"],
+      ["tix -f x comment LIDAR-1", "denied"],
+      ["tix --f x comment LIDAR-1", "denied"],
+      ["tix --f=x comment LIDAR-1", "denied"],
+      ["tix new -p LIDAR --p INFER -t t", "denied"],
+      ["tix new -p LIDAR --p=INFER -t t", "denied"],
+      ["tix new -p LIDAR --p", "denied"],
+      ["tix new -p LIDAR -t t -pINFER", "denied"],
+      ["tix --p INFER new -t t", "denied"],
+      ["tix --p=INFER new -t t", "denied"],
+      ["tix new -p LIDAR -t t --priority high --from mariefred", "allowed"],
+      ["tix comment LIDAR-1 -b hello", "allowed"],
+    ] as const) {
+      expect(verdict(cmd), cmd).toBe(expected);
+    }
     expect(m.allow.filter((r) => r.startsWith("Edit("))).toEqual(["Edit(~/work/**)"]);
     expect(m.allow.filter((r) => r.startsWith("Read("))).toEqual(["Read(~/**)", "Read(//tmp/**)"]);
     expect(m.allow).toEqual(expect.arrayContaining([
@@ -469,6 +509,113 @@ describe("claude-op project allowlist (INFER-621)", () => {
       expect(runCheck(regFile, "1000 1000 400")).toBe(false);
       expect(runCheck(symLink, "0 0 400")).toBe(false);
       expect(runCheck(subDir, "0 0 400")).toBe(false);
+    } finally {
+      rmSync(testDir, { recursive: true, force: true });
+    }
+  });
+
+  it("validates the mariefred-pilot m5-jobs wrapper (INFER-664)", () => {
+    const wrapperPath = "deploy/m5-jobs/bin/mariefred-pilot";
+    execFileSync("bash", ["-n", wrapperPath]);
+    const raw = readFileSync(wrapperPath, "utf8");
+    const testDir = mkdtempSync(join(tmpdir(), "infer-664-pilot-"));
+    try {
+      const workRoot = execFileSync("python3", ["-I", "-c", "import os,sys; print(os.path.realpath(sys.argv[1]))", testDir], { encoding: "utf8" }).trim();
+      const rendered = join(workRoot, "mariefred-pilot-test");
+      writeFileSync(rendered, raw.replace("WORK_ROOT=/var/lib/m5-jobs/work/mariefred", `WORK_ROOT=${workRoot}`), { mode: 0o755 });
+      const repoDir = join(workRoot, "repo");
+      const venvBin = join(repoDir, ".venv", "bin");
+      mkdirSync(venvBin, { recursive: true });
+      const fakePyScript = `#!/usr/bin/env bash\nprintf 'CWD=%s\\nHOME=%s\\nTMPDIR=%s\\nMPL=%s\\nLC_ALL=%s\\nGDAL=%s\\nOMP=%s\\nARGS=%s\\n' "$(pwd -P)" "$HOME" "$TMPDIR" "$MPLCONFIGDIR" "$LC_ALL" "$GDAL_CACHEMAX" "$OMP_NUM_THREADS" "$*"\n`;
+      const fakePy = join(venvBin, "python");
+      writeFileSync(fakePy, fakePyScript, { mode: 0o755 });
+
+      const runPilot = (args: string[], cwd = workRoot): { status: number; stdout: string; stderr: string } => {
+        try {
+          const stdout = execFileSync("bash", [rendered, ...args], { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+          return { status: 0, stdout, stderr: "" };
+        } catch (err) {
+          const e = err as { status?: number; stdout?: string; stderr?: string };
+          return { status: e.status ?? -1, stdout: String(e.stdout ?? ""), stderr: String(e.stderr ?? "") };
+        }
+      };
+
+      // Happy path: forwards argv, sets cwd=repo and bounded offline UTF-8 env with disk TMPDIR.
+      const ok = runPilot(["-m", "mariefred_lidar.pilot", "--tile", "10km"]);
+      expect(ok.status).toBe(0);
+      expect(ok.stdout).toContain(`CWD=${repoDir}`);
+      expect(ok.stdout).toContain(`HOME=${workRoot}/.home`);
+      expect(ok.stdout).toContain(`TMPDIR=${workRoot}/.tmp`);
+      expect(ok.stdout).toContain(`MPL=${workRoot}/.tmp`);
+      expect(ok.stdout).toContain("LC_ALL=C.UTF-8");
+      expect(ok.stdout).toContain("GDAL=512");
+      expect(ok.stdout).toContain("OMP=8");
+      expect(ok.stdout).toContain("ARGS=-m mariefred_lidar.pilot --tile 10km");
+
+      // Empty args rejected (exit 2).
+      const emptyArgs = runPilot([]);
+      expect(emptyArgs.status).toBe(2);
+      expect(emptyArgs.stderr).toContain("usage: mariefred-pilot");
+
+      // Wrong cwd rejected (exit 1).
+      const wrongCwd = runPilot(["-V"], tmpdir());
+      expect(wrongCwd.status).toBe(1);
+      expect(wrongCwd.stderr).toContain("must run from");
+
+      // Symlinked .home rejected (exit 1).
+      rmSync(join(workRoot, ".home"), { recursive: true, force: true });
+      symlinkSync(tmpdir(), join(workRoot, ".home"));
+      const symHome = runPilot(["-V"]);
+      expect(symHome.status).toBe(1);
+      expect(symHome.stderr).toContain(".home must not be a symlink");
+      rmSync(join(workRoot, ".home"), { force: true });
+
+      // Broken bin/python symlink (e.g. uv Python hidden by ProtectHome=tmpfs) rejected with specific message.
+      rmSync(fakePy, { force: true });
+      symlinkSync("/nonexistent/uv/python3.12", fakePy);
+      const brokenSym = runPilot(["-V"]);
+      expect(brokenSym.status).toBe(1);
+      expect(brokenSym.stderr).toContain("not visible in the job sandbox");
+
+      // Escaping .venv directory rejected (exit 1).
+      const outsideVenv = mkdtempSync(join(tmpdir(), "infer-664-outside-venv-"));
+      try {
+        mkdirSync(join(outsideVenv, "bin"), { recursive: true });
+        writeFileSync(join(outsideVenv, "bin", "python"), fakePyScript, { mode: 0o755 });
+        rmSync(join(repoDir, ".venv"), { recursive: true, force: true });
+        symlinkSync(outsideVenv, join(repoDir, ".venv"));
+        const escaping = runPilot(["-V"]);
+        expect(escaping.status).toBe(1);
+        expect(escaping.stderr).toContain("escapes");
+      } finally {
+        rmSync(outsideVenv, { recursive: true, force: true });
+      }
+
+      // Symlinked repo rejected even when the target contains a valid venv (exit 1).
+      const realRepo = join(workRoot, "real-repo");
+      const realVenvBin = join(realRepo, ".venv", "bin");
+      mkdirSync(realVenvBin, { recursive: true });
+      writeFileSync(join(realVenvBin, "python"), fakePyScript, { mode: 0o755 });
+      rmSync(repoDir, { recursive: true, force: true });
+      symlinkSync(realRepo, repoDir);
+      const symRepo = runPilot(["-V"]);
+      expect(symRepo.status).toBe(1);
+      expect(symRepo.stderr).toContain("must not be a symlink");
+      rmSync(repoDir, { force: true });
+
+      // Fallback to $WORK_ROOT/.venv when repo/ does not exist.
+      const fallbackBin = join(workRoot, ".venv", "bin");
+      mkdirSync(fallbackBin, { recursive: true });
+      writeFileSync(join(fallbackBin, "python"), fakePyScript, { mode: 0o755 });
+      const fallback = runPilot(["-m", "mariefred_lidar.pilot"]);
+      expect(fallback.status).toBe(0);
+      expect(fallback.stdout).toContain(`CWD=${workRoot}`);
+
+      // No venv anywhere rejected (exit 1).
+      rmSync(join(workRoot, ".venv"), { recursive: true, force: true });
+      const noVenv = runPilot(["-V"]);
+      expect(noVenv.status).toBe(1);
+      expect(noVenv.stderr).toContain("no executable .venv/bin/python");
     } finally {
       rmSync(testDir, { recursive: true, force: true });
     }
