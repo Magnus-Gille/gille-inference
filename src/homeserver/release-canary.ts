@@ -321,6 +321,9 @@ export function parseCanaryConfig(text: string): CanaryConfig {
   });
   if (!parsed.some((a) => a.required)) fail("at least one arm must be required");
   if (hasDraftPath && !parsed.some((a) => usesDraftModel(a.serverArgs))) fail("draftGguf is set but no arm uses a draft-model --spec-type");
+  if (hasMmprojPath && parsed.some((a) => a.benchmark !== undefined)) {
+    fail("mmproj cannot be combined with benchmark arms until provenance records mmprojArtifactSha256");
+  }
   if (parsed.some((a, i) => a.required && parsed.slice(0, i).some((b) => !b.required))) {
     fail("required arms must come before optional ones");
   }

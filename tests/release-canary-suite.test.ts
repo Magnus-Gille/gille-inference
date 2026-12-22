@@ -539,6 +539,7 @@ describe("release-canary-suite internals (INFER-546)", () => {
     expect(check.passed).toBe(false);
     expect(check.size_verified).toBe(false);
     expect(check.last_measured_prompt_tokens).toBe(168);
+    expect(check.calibration).toHaveLength(3); // 2 probes showing no drop + floor entry
     expect(JSON.stringify(check.calibration)).toContain("floor: template + instruction exceeds target");
     expect(run.status).toBe(1);
   });
