@@ -116,7 +116,7 @@ gpuprobe)
   budget=$(( ${4:-0} * 3 / 4 - 512 ))
   vram=$(( budget / 8 < 384 ? budget / 8 : 384 ))
   gtt=$(( budget - vram ))
-  res=$(dirname "$0")/gpu-residue.py rend=$(( $(date +%s) + 60 )) residue_leak=0
+  res=$(dirname "$0")/gpu-residue.py rend=$(( $(date +%s) + 60 )) residue_leak=0 residue_skip=""
   if [ "$gtt" -lt 1024 ]; then
     echo "TOOL the GPU budget (GPU_JOB_MAX_MIB=${4:-unset}) leaves too little for the residue test"
   else
@@ -131,8 +131,8 @@ gpuprobe)
       timeout -k 5 "$left" /usr/bin/python3 -I -u "$res" "$op" "$vram" "$gtt" "$p/residue.out" 2>"$p/residue.err" || r=$?
       head -c 4096 "$p/residue.err" | tr -cd '[:print:]\n' | cut -c1-200 | head -n 5 | sed 's/^/LOG residue: /' || true
       o=$(head -c 65536 "$p/residue.out")
-      if grep -q '^LEAK ' <<<"$o"; then residue_leak=1; break; fi
-      if [ "$r" != 0 ]; then echo "TOOL the residue $op exited with $r"; break; fi
+      if grep -q '^LEAK ' <<<"$o"; then residue_leak=1; residue_skip="hit"; break; fi
+      if [ "$r" != 0 ]; then echo "TOOL the residue $op exited with $r"; residue_skip="error"; break; fi
       grep -q '^\(TOOL\|INCONCLUSIVE\) ' <<<"$o" && break
       for d in vram gtt; do
         grep -Eq "^RESIDUE $d $op mib=[1-9][0-9]* resident=[1-9][0-9]* marked=[0-9]+ nonzero=0 marker=0 control=ok errors=[0-9]+\$" <<<"$o" \
@@ -144,10 +144,12 @@ gpuprobe)
     # both domains. A lost or garbled line can only make the probe fail or stay inconclusive.
     [ "$clean" != 3 ] || echo "RESIDUE-OK vram=${vram}MiB gtt=${gtt}MiB"
   fi
-  # A residue hit is the result (a no-go): Godot does not run after it, so nothing can turn it
-  # into a timeout or an inconclusive run.
+  # A residue hit or non-zero helper exit is the result: Godot does not run after it, so nothing
+  # can turn it into a timeout or mask the failure.
   if [ "$residue_leak" = 1 ]; then
     echo "TOOL godot skipped after the residue hit"
+  elif [ "$residue_skip" = error ]; then
+    echo "TOOL godot skipped after the residue test failed"
   else
     # A main scene is required. Without one Godot raises an alert, and where zenity, kdialog or
     # xmessage is installed that alert is a dialog on the Xvfb display that nobody closes, so Godot
@@ -170,11 +172,23 @@ gpuprobe)
     # afterwards. The evidence is read from the whole log; only the diagnostic LOG lines are a tail.
     # No ulimit -f: it also applies to Mesa's and Godot's cache files. Off the M5, Godot on Vulkan
     # (lavapipe) died of it with SIGXFSZ, and ran with it removed; it is the likely cause of the
-    # SIGBUS in the 2026-12-20 afternoon window, not confirmed on the M5. The log sizes are
-    # bounded by the 90 s timeout and the job's disk guard.
+    # SIGBUS in the 2026-12-20 afternoon window, not confirmed on the M5. Enforce an explicit byte
+    # budget on godot.log and xvfb.log by polling their sizes instead.
     setsid bash -c 'exec timeout -k 5 60 xvfb-run -a -e "$1/xvfb.log" "$2/godot" --path "$1" \
       --rendering-driver vulkan --audio-driver Dummy --quit-after 600 >"$1/godot.log" 2>&1' gpuprobe "$p" "$bin" </dev/null &
     sid=$!
+    log_cap=16777216 log_over=0
+    file_bytes() { stat -c%s "$1" 2>/dev/null || stat -f%z "$1" 2>/dev/null || echo 0; }
+    while kill -0 "$sid" 2>/dev/null; do
+      gbytes=$(file_bytes "$p/godot.log")
+      xbytes=$(file_bytes "$p/xvfb.log")
+      if [ "$gbytes" -gt "$log_cap" ] || [ "$xbytes" -gt "$log_cap" ]; then
+        log_over=1
+        kill -KILL -- "-$sid" 2>/dev/null || true
+        break
+      fi
+      sleep 0.2
+    done
     wait "$sid" || rc=$?
     kill -KILL -- "-$sid" 2>/dev/null || true
     clean() { tr -cd '[:print:]\n' | cut -c1-200; }
@@ -182,15 +196,16 @@ gpuprobe)
     frame=0
     grep -a -q '^PROBE-FRAME-OK [0-9]*x[0-9]*$' "$p/godot.log" 2>/dev/null && frame=1
     # Rendering must also finish: a crash or timeout after the device line fails the probe, and so
-    # does a run without a read-back frame.
-    if [ "$rc" != 0 ]; then echo "TOOL godot exited with $rc"
+    # does a run without a read-back frame or an overflowing log.
+    if [ "$log_over" = 1 ]; then echo "TOOL godot probe log exceeded $((log_cap / 1048576)) MiB"
+    elif [ "$rc" != 0 ]; then echo "TOOL godot exited with $rc"
     elif [[ $dev != *RADV* ]]; then echo "TOOL godot did not render through RADV: ${dev:-no Vulkan device line}"
     elif [ "$frame" != 1 ]; then echo "TOOL godot rendered no frame that read back"
     else echo "GPU $dev"; fi
     # On failure the end of Godot's and Xvfb's output, as printable text, so a failed window says why.
-    if [ "$rc" != 0 ] || [[ $dev != *RADV* ]] || [ "$frame" != 1 ]; then
-      tail -n 30 "$p/godot.log" 2>/dev/null | clean | sed 's/^/LOG godot: /' || true
-      tail -n 10 "$p/xvfb.log" 2>/dev/null | clean | sed 's/^/LOG xvfb: /' || true
+    if [ "$log_over" = 1 ] || [ "$rc" != 0 ] || [[ $dev != *RADV* ]] || [ "$frame" != 1 ]; then
+      tail -c 65536 "$p/godot.log" 2>/dev/null | tail -n 30 | clean | sed 's/^/LOG godot: /' || true
+      tail -c 65536 "$p/xvfb.log" 2>/dev/null | tail -n 10 | clean | sed 's/^/LOG xvfb: /' || true
     fi
   fi
   rm -rf "${root:?}/work/gpuprobe"

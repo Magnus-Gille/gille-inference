@@ -130,8 +130,9 @@ class Fixtures(unittest.TestCase):
         self.assertEqual(self.entries(), [])
 
     def test_import_refuses_without_disk_headroom_before_writing(self):
-        usage = imp.shutil.disk_usage(self.base)
-        with mock.patch.object(imp, 'MIN_RESERVE_BYTES', usage.free + 1):
+        fake_usage = mock.Mock(total=1000, used=900, free=100)
+        with mock.patch.object(imp.shutil, 'disk_usage', return_value=fake_usage), \
+             mock.patch.object(imp, 'MIN_RESERVE_BYTES', 200):
             with self.assertRaisesRegex(imp.ImportRefused, 'reserve'):
                 self.imported()
         self.assertEqual(self.entries(), [])

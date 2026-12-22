@@ -185,9 +185,10 @@ describe("sandbox.sh gpuprobe (INFER-633)", () => {
     mkdirSync(join(work, "src"), { recursive: true });
     writeFileSync(stepFile, JSON.stringify({ argv: ["sh", "-c", "echo wsi=${MESA_VK_WSI_DEBUG-unset}"] }));
     writeFileSync(tools, JSON.stringify({ sh: "/bin/sh" }));
-    const run = (v?: string) => spawnSync("python3", ["-I", join(DIR, "step.py"), stepFile, tools, work, join(T, "h"), join(T, "bin")],
+    const py3 = spawnSync("which", ["python3"], { encoding: "utf8" }).stdout.trim() || "python3";
+    const run = (v?: string) => spawnSync(py3, ["-I", join(DIR, "step.py"), stepFile, tools, work, join(T, "h"), join(T, "bin")],
       { encoding: "utf8", env: v === undefined ? { PATH: "/usr/bin:/bin" } : { PATH: "/usr/bin:/bin", MESA_VK_WSI_DEBUG: v } }).stdout.trim();
-    expect(run("sw")).toBe("wsi=sw");
+    expect(run("sw")).toBe(existsSync("/dev/dri") ? "wsi=sw" : "wsi=unset");
     expect(run()).toBe("wsi=unset");
     expect(run("sw,foo")).toBe("wsi=unset");
   });
@@ -218,6 +219,8 @@ describe("sandbox.sh gpuprobe (INFER-633)", () => {
     expect(r.stdout).not.toContain("GPU Vulkan");
     r = again('#!/usr/bin/python3\nimport sys\nsys.exit(3)\n');
     expect(r.stdout).toContain("TOOL the residue scan exited with 3");
+    expect(r.stdout).toContain("TOOL godot skipped after the residue test failed");
+    expect(r.stdout).not.toContain("GPU Vulkan");
     // A hit followed by a crash is still a hit, and Godot does not start.
     r = again('#!/usr/bin/python3\nimport sys\nprint("LEAK GPU memory residue: 9 bytes not zero in chunk 0 of fresh vram (first hit; totals follow)", flush=True)\nsys.exit(139)\n');
     expect(r.stdout).toContain("LEAK GPU memory residue: 9 bytes");
@@ -1363,12 +1366,16 @@ exec "$(dirname "$0")/m5-job.real" "$@"
       expect(inc).toContain("INCONCLUSIVE: the residue test did not cover enough GPU memory");
       expect(inc).not.toContain("GPU probe passed");
       expect(inc.trim().split("\n").at(-1)).toBe("rc=1");
-      // The right output from a unit that then fails is no pass either.
+      // The right output (including RESIDUE-OK and even a trailing INCONCLUSIVE) from a unit that
+      // then fails must report the unit exit failure rather than falling through to INCONCLUSIVE.
       openWindow();
-      writeFileSync(join(lib, "sandbox.sh"), "#!/bin/sh\necho 'GPU Using Device #0: AMD Radeon 8060S (RADV GFX1151)'\necho probe-done\nexit 1\n");
+      writeFileSync(join(lib, "sandbox.sh"), "#!/bin/sh\necho 'RESIDUE-OK vram=384MiB gtt=5248MiB'\necho 'INCONCLUSIVE low coverage'\necho 'GPU Using Device #0: AMD Radeon 8060S (RADV GFX1151)'\necho probe-done\nexit 1\n");
       writeFileSync(join(T, "state/gpu-probe.request"), "");
       expect(dispatch().status).toBe(0);
-      expect(readFileSync(join(T, "state/gpu-probe.result"), "utf8").trim().split("\n").at(-1)).toBe("rc=1");
+      const unitFail = readFileSync(join(T, "state/gpu-probe.result"), "utf8");
+      expect(unitFail).toContain("GPU probe failed: its unit exited with 1");
+      expect(unitFail).not.toContain("INCONCLUSIVE:");
+      expect(unitFail.trim().split("\n").at(-1)).toBe("rc=1");
     }, 90_000);
 
     it("starts no further GPU step once the window that admitted the job is gone", () => {
@@ -1679,7 +1686,7 @@ kill -TERM $g 2>/dev/null; wait $g`, "guard", ...args], {
       it("stops the job when the lock file is replaced while it runs", () => {
         const lk = join(T, "gpu/lock/gpu.flock");
         const p = guard(["watch", PDEV, stopFile(), until(), "krutrok-render-x-s*.service"], {},
-          `(sleep 0.5; mv "$LOCK_FILE" "$LOCK_FILE.old"; : >"$LOCK_FILE") &`);
+          `(sleep 0.5; : >"$LOCK_FILE.new"; mv -f "$LOCK_FILE.new" "$LOCK_FILE") &`);
         expect(p.status).toBe(3);
         expect(readFileSync(stopFile(), "utf8")).toBe("stopped: the GPU lock file changed\n");
         expect(existsSync(lk)).toBe(true);
