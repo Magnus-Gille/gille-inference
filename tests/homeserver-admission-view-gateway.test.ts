@@ -161,11 +161,22 @@ describe("GET /admin/admission (INFER-638)", () => {
     expect(raw).not.toContain(guestKey);
     const body = JSON.parse(raw);
     expect(body.inflight).toBe(1);
+    expect(body.activity).toEqual({
+      ownerActive: false,
+      guestActive: true,
+      ownerInflight: 0,
+      guestInflight: 1,
+      backgroundInflight: 0,
+      ownerQueued: 0,
+      guestQueued: 0,
+      totalOwnerInflight: 0,
+      totalGuestInflight: 1,
+    });
     expect(body.slots).toEqual([
-      expect.objectContaining({ kind: "request", lane: "guest", key: "view-guest", model: "m1", route: "chat", queued: false }),
+      expect.objectContaining({ kind: "request", lane: "guest", key: "view-guest", client: null, model: "m1", route: "chat", queued: false }),
     ]);
     expect(Object.keys(body.slots[0]).sort()).toEqual(
-      ["admittedAt", "ageMs", "id", "key", "kind", "lane", "model", "queued", "route"],
+      ["admittedAt", "ageMs", "client", "id", "key", "kind", "lane", "model", "queued", "route"],
     );
 
     holdUpstream?.();
@@ -192,6 +203,51 @@ describe("GET /admin/admission (INFER-638)", () => {
     holdUpstream?.();
     holdUpstream = null;
     await pending;
+  });
+
+  it("attributes owner client via X-M5-Client or User-Agent token, drops malformed headers, and hides guest headers (INFER-663)", async () => {
+    const cases: Array<{ label: string; key: string; headers: Record<string, string>; expectedClient: string | null; expectedOwnerActive: boolean; expectedGuestActive: boolean }> = [
+      { label: "owner X-M5-Client", key: ownerInferenceKey, headers: { "x-m5-client": "opencode-session-1", "user-agent": "ignored/1.0" }, expectedClient: "opencode-session-1", expectedOwnerActive: true, expectedGuestActive: false },
+      { label: "owner User-Agent fallback", key: ownerInferenceKey, headers: { "user-agent": "hs-cli/1.0 (macOS)" }, expectedClient: "hs-cli/1.0", expectedOwnerActive: true, expectedGuestActive: false },
+      { label: "owner malformed X-M5-Client falls back to UA", key: ownerInferenceKey, headers: { "x-m5-client": "bad header with spaces", "user-agent": "curl/8.7.1" }, expectedClient: "curl/8.7.1", expectedOwnerActive: true, expectedGuestActive: false },
+      { label: "guest X-M5-Client never leaked", key: guestKey, headers: { "x-m5-client": "guest-secret-label", "user-agent": "guest-ua/1.0" }, expectedClient: null, expectedOwnerActive: false, expectedGuestActive: true },
+    ];
+    for (const c of cases) {
+      const entered = new Promise<void>((resolve) => { upstreamEntered = resolve; });
+      const pending = fetch(url("/v1/chat/completions"), {
+        method: "POST",
+        headers: { ...auth(c.key), ...c.headers },
+        body: JSON.stringify({ model: "m1", messages: [{ role: "user", content: PROMPT_MARKER }] }),
+      });
+      await entered;
+      const raw = await (await fetch(url("/admin/admission"), { headers: auth(adminKey) })).text();
+      const body = JSON.parse(raw);
+      expect(body.slots[0]?.client, c.label).toBe(c.expectedClient);
+      expect(body.activity.ownerActive, c.label).toBe(c.expectedOwnerActive);
+      expect(body.activity.guestActive, c.label).toBe(c.expectedGuestActive);
+      if (c.key === guestKey) {
+        expect(raw).not.toContain("guest-secret-label");
+        expect(raw).not.toContain("guest-ua/1.0");
+      }
+      holdUpstream?.();
+      holdUpstream = null;
+      expect((await pending).status).toBe(200);
+    }
+  });
+
+  it("extractOwnerClientLabel validates headers, falls back to UA token, and hides guests (INFER-663)", async () => {
+    const { extractOwnerClientLabel } = await import("../src/homeserver/gateway.js");
+    const max64 = "a".repeat(64);
+    const over65 = "a".repeat(65);
+    expect(extractOwnerClientLabel({ "x-m5-client": "" }, "owner")).toBeNull();
+    expect(extractOwnerClientLabel({ "x-m5-client": "   " }, "owner")).toBeNull();
+    expect(extractOwnerClientLabel({ "x-m5-client": max64 }, "owner")).toBe(max64);
+    expect(extractOwnerClientLabel({ "x-m5-client": over65 }, "owner")).toBeNull();
+    expect(extractOwnerClientLabel({ "x-m5-client": "one, two" }, "owner")).toBeNull();
+    expect(extractOwnerClientLabel({ "x-m5-client": ["first-client", "second-client"] }, "owner")).toBe("first-client");
+    expect(extractOwnerClientLabel({ "user-agent": "   opencode/1.2 (macOS arm64)" }, "owner")).toBe("opencode/1.2");
+    expect(extractOwnerClientLabel({ "x-m5-client": "bad space", "user-agent": "hs-cli/2.0 extra" }, "owner")).toBe("hs-cli/2.0");
+    expect(extractOwnerClientLabel({ "x-m5-client": "secret", "user-agent": "ua/1.0" }, "guest")).toBeNull();
   });
 
   it("never triggers a catalogue refresh (a backend call) while reading a stale catalogue (review P1, round 3)", async () => {

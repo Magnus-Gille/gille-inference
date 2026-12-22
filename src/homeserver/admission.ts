@@ -83,12 +83,24 @@ export type AdmissionResult =
 
 export interface AdmissionRequest {
   lane: Lane;
+  /**
+   * Optional true caller lane for activity reporting and client-label gating (INFER-663) when a
+   * shared worker schedules on a different admission lane (e.g. guest async image jobs scheduled
+   * via the owner-lane `image-worker`). Defaults to `lane`.
+   */
+  activityLane?: Lane;
   requestedModel: string | null;
   keyMaxParallel: number; // per-key in-flight cap
   keyInflight: number; // this key's current in-flight count (caller snapshot; controller also tracks internally)
   keyId?: string; // stable identity for this key; required for drainQueue per-key re-check
   /** Short fixed route label for the admin occupancy view (INFER-638), e.g. `chat`, `ask`. */
   route?: string;
+  /**
+   * Optional bounded client identifier for the admin occupancy view (INFER-663), e.g. from
+   * `X-M5-Client` or first `User-Agent` token. Strictly owner-only: forced to `null` for any
+   * non-owner lane.
+   */
+  client?: string | null;
   /** Live cap lookup for queued owner waiters when key limits change in place (INFER-641). */
   resolveKeyMaxParallel?: () => number | undefined;
   /** Occupancy-view attribution when `keyId`/`requestedModel` describe a worker, not the caller. */
@@ -107,6 +119,8 @@ export interface AdmissionSlotView {
   kind: "request" | "background";
   lane: Lane | null;
   key: string | null;
+  /** Owner-only bounded client label (INFER-663); always `null` for guest and background slots. */
+  client: string | null;
   model: string | null;
   route: string | null;
   admittedAt: string;
@@ -121,12 +135,31 @@ export interface AdmissionQueuedView {
   position: number;
   lane: Lane;
   key: string | null;
+  /** Owner-only bounded client label (INFER-663); always `null` for non-owner lanes. */
+  client: string | null;
   model: string | null;
   route: string | null;
   enqueuedAt: string;
   waitMs: number;
   /** True when this waiter is held back by its own key's parallel cap, not a global slot. */
   keyCapped: boolean;
+}
+
+/**
+ * Top-level owner-vs-guest summary on `GET /admin/admission` (INFER-663) so the owner can tell at
+ * a glance whether their own sessions/tools or guest traffic are using the box.
+ */
+export interface AdmissionActivitySummary {
+  ownerActive: boolean;
+  guestActive: boolean;
+  ownerInflight: number;
+  guestInflight: number;
+  backgroundInflight: number;
+  ownerQueued: number;
+  guestQueued: number;
+  /** GPU + linked lanes combined. */
+  totalOwnerInflight: number;
+  totalGuestInflight: number;
 }
 
 /** A linked lane controller (e.g. the CPU eval lane) shown beside the GPU slots. */
@@ -145,6 +178,8 @@ export interface AdmissionOccupancy {
   maxInflight: number;
   inflight: number;
   maintenance: MaintenanceScope | "off";
+  /** Owner-vs-guest live activity summary across GPU and linked lanes (INFER-663). */
+  activity: AdmissionActivitySummary;
   slots: AdmissionSlotView[];
   /** The oldest ADMISSION_QUEUE_VIEW_LIMIT waiters; `queuedTotal` is the full depth. */
   queued: AdmissionQueuedView[];
@@ -263,7 +298,9 @@ interface SlotMeta {
   id: number;
   kind: "request" | "background";
   lane: Lane | null;
+  activityLane: Lane | null;
   key: string | null;
+  client: string | null;
   model: string | null;
   route: string | null;
   admittedAtMs: number;
@@ -283,11 +320,16 @@ function displayModel(value: string | null, trusted: TrustedModelPredicate | und
 }
 
 function slotMeta(id: number, req: AdmissionRequest, admittedAtMs: number, queued: boolean): SlotMeta {
+  const activityLane = req.activityLane ?? req.lane;
   return {
     id,
     kind: "request",
     lane: req.lane,
+    activityLane,
     key: req.displayKey ?? req.keyId ?? null,
+    // Strictly owner-only: guest traffic stays label-blind even if scheduled on the owner lane
+    // or if a caller passes `client`.
+    client: activityLane === "owner" ? (req.client ?? null) : null,
     model: req.displayModel !== undefined ? req.displayModel : req.requestedModel,
     route: req.route ?? null,
     admittedAtMs,
@@ -557,7 +599,7 @@ export class AdmissionController {
     this.inflight++;
     const id = this.nextOccupancyId++;
     this.slots.set(id, {
-      id, kind: "background", lane: null, key: null, model: null, route: "background",
+      id, kind: "background", lane: null, activityLane: null, key: null, client: null, model: null, route: "background",
       admittedAtMs: this.now(), queued: false,
     });
     let released = false;
@@ -702,12 +744,58 @@ export class AdmissionController {
       if (bucket.startMs + REJECTION_BUCKET_MS <= cutoff) continue;
       for (const reason of ADMISSION_REJECTION_REASONS) byReason[reason] += bucket.counts[reason];
     }
+    const countSlots = (slots: Iterable<SlotMeta>) => {
+      let owner = 0;
+      let guest = 0;
+      let background = 0;
+      for (const s of slots) {
+        if (s.kind === "background") background++;
+        else if (s.activityLane === "owner") owner++;
+        else if (s.activityLane === "guest") guest++;
+      }
+      return { owner, guest, background };
+    };
+    const countQueued = (waiters: readonly Waiter[]) => {
+      let owner = 0;
+      let guest = 0;
+      for (const w of waiters) {
+        const activityLane = w.req.activityLane ?? w.req.lane;
+        if (activityLane === "owner") owner++;
+        else if (activityLane === "guest") guest++;
+      }
+      return { owner, guest };
+    };
+    const gpuSlots = countSlots(this.slots.values());
+    const gpuQueued = countQueued(this.ownerWaiters);
+    let totalOwnerInflight = gpuSlots.owner;
+    let totalGuestInflight = gpuSlots.guest;
+    let totalOwnerQueued = gpuQueued.owner;
+    let totalGuestQueued = gpuQueued.guest;
+    for (const lane of this.lanes) {
+      const ls = countSlots(lane.slots.values());
+      const lq = countQueued(lane.ownerWaiters);
+      totalOwnerInflight += ls.owner;
+      totalGuestInflight += ls.guest;
+      totalOwnerQueued += lq.owner;
+      totalGuestQueued += lq.guest;
+    }
     return {
       observedAt: new Date(nowMs).toISOString(),
       coverage: "gateway_admitted_only",
       maxInflight: this.maxInflight,
       inflight: this.inflight,
       maintenance: this.effectiveMaintenanceScope(),
+      activity: {
+        ownerActive: totalOwnerInflight > 0 || totalOwnerQueued > 0,
+        guestActive: totalGuestInflight > 0 || totalGuestQueued > 0,
+        ownerInflight: gpuSlots.owner,
+        guestInflight: gpuSlots.guest,
+        backgroundInflight: gpuSlots.background,
+        ownerQueued: gpuQueued.owner,
+        guestQueued: gpuQueued.guest,
+        totalOwnerInflight,
+        totalGuestInflight,
+      },
       slots: this.slotViews(nowMs, trustedModel),
       queued: this.queuedViews(nowMs, trustedModel),
       queuedTotal: this.ownerWaiters.length,
@@ -735,6 +823,7 @@ export class AdmissionController {
         kind: s.kind,
         lane: s.lane,
         key: s.key,
+        client: s.activityLane === "owner" ? s.client : null,
         model: displayModel(s.model, trustedModel),
         route: s.route,
         admittedAt: new Date(s.admittedAtMs).toISOString(),
@@ -759,6 +848,7 @@ export class AdmissionController {
         position: index,
         lane: w.req.lane,
         key: meta.key,
+        client: meta.activityLane === "owner" ? meta.client : null,
         model: displayModel(meta.model, trustedModel),
         route: meta.route,
         enqueuedAt: new Date(w.enqueuedAtMs).toISOString(),

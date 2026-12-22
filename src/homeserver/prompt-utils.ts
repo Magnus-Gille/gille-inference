@@ -123,6 +123,8 @@ export interface PromptUtilityContext {
   hostMemoryAdmission?: HostMemoryAdmissionDeps;
   inflight: { inc(alias: string): void; dec(alias: string): void; current(alias: string): number };
   clientClosed?: AbortSignal;
+  /** Owner-only bounded client label for `GET /admin/admission` (INFER-663). */
+  client?: string | null;
   /** Test seam; production uses the global fetch. */
   fetchImpl?: typeof fetch;
 }
@@ -186,6 +188,7 @@ export async function runPromptUtility(kind: PromptUtility, model: string, body:
   try {
     release = await ctx.controller.acquire({ lane: principal.tier, requestedModel: model, keyMaxParallel: principal.maxParallel,
       keyInflight: ctx.inflight.current(principal.alias), keyId: principal.alias, route: `prompt_${kind}`,
+      client: principal.tier === "owner" ? (ctx.client ?? null) : null,
       ...(principal.keyHash !== undefined && principal.keyHash !== null
         ? { resolveKeyMaxParallel: () => lookupActiveKeyByAlias(principal.alias)?.maxParallel }
         : {}) });

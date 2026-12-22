@@ -47,6 +47,8 @@ interface TokenizeContext {
   inflight: { inc(alias: string): void; dec(alias: string): void; current(alias: string): number };
   /** INFER-352: aborted when the client has gone; checked after memory admission. */
   clientClosed?: AbortSignal;
+  /** Owner-only bounded client label for `GET /admin/admission` (INFER-663). */
+  client?: string | null;
 }
 type ToolResult = { text: string; isError: boolean; structuredContent?: unknown; meta?: Record<string, unknown>; trace?: { traceOutcome: string; traceErrorClass?: string } };
 function failure(code: string, text: string, retryable = false, retryAfterSeconds?: number, traceOutcome = "error"): ToolResult {
@@ -104,6 +106,7 @@ export async function runTokenize(args: Record<string, unknown>, ctx: TokenizeCo
   try {
     release = await ctx.controller.acquire({ lane: principal.tier, requestedModel: model, keyMaxParallel: principal.maxParallel,
       keyInflight: ctx.inflight.current(principal.alias), keyId: principal.alias, route: "tokenize",
+      client: principal.tier === "owner" ? (ctx.client ?? null) : null,
       ...(principal.keyHash !== null
         ? { resolveKeyMaxParallel: () => lookupActiveKeyByAlias(principal.alias)?.maxParallel }
         : {}) });
