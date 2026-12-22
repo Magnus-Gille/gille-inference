@@ -28,6 +28,17 @@
       "commands": {
         "eval": {"exe": "/usr/local/lib/m5-jobs/bin/dronelab-eval"}
       }
+    },
+    "mariefred": {
+      "account": "claude-mariefred",
+      "class": "project",
+      "max_mem_gib": 24,
+      "max_runtime_hours": 12,
+      "shm_mib": 2048,
+      "workdir": "/var/lib/m5-jobs/work/mariefred",
+      "commands": {
+        "pilot": {"exe": "/usr/local/lib/m5-jobs/bin/mariefred-pilot"}
+      }
     }
   },
   "leases": {

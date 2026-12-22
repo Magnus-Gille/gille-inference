@@ -287,7 +287,7 @@ describe("claude-op project-rc.sh", () => {
   });
 
   it("gives interactive units 6G and lets the guard spare the project's own queued jobs (INFER-604)", () => {
-    for (const name of ["dronelab"]) {
+    for (const name of ["dronelab", "mariefred"]) {
       const line = p.slice(p.indexOf(`  ${name})`)).split("\n").find((l) => l.trimStart().startsWith("MEM_HIGH="))!;
       expect(line).toContain("MEM_HIGH=5G MEM_MAX=6G");
       expect(line).toContain("SHM=1G");
@@ -298,6 +298,10 @@ describe("claude-op project-rc.sh", () => {
     // The route check runs only after the unit and its guard are stopped.
     expect(p.indexOf('! queue_route dronelab')).toBeGreaterThan(p.indexOf('disable_all || { echo "ABORT: could not stop $UNIT"; exit 1; }\nsudo rm -f "$APPLIED"'));
     expect(p).toContain("MEM_HIGH=30G MEM_MAX=32G SHM=4G FLOOR=16G");
+    // Without a working queue route mariefred keeps 24G (INFER-664).
+    expect(p).toContain('! queue_route mariefred claude-mariefred /usr/local/lib/m5-jobs/bin/mariefred-pilot');
+    expect(p.indexOf('! queue_route mariefred')).toBeGreaterThan(p.indexOf('disable_all || { echo "ABORT: could not stop $UNIT"; exit 1; }\nsudo rm -f "$APPLIED"'));
+    expect(p).toContain("MEM_HIGH=22G MEM_MAX=24G SHM=2G FLOOR=16G");
     // Run the guard's own process-scan pattern against cgroup lines.
     const guard = block("GRD");
     const m = /job = re\.compile\((r"[^\n]*\n\s*\+ r"[^)]*)\)/.exec(guard);
@@ -392,6 +396,82 @@ describe("claude-op project allowlist (INFER-621)", () => {
     // No network clients, model servers or job-queue route beyond what the unit's sandbox needs.
     expect(s.allow.some((r) => /^Bash\((curl|wget|ss|hf|huggingface-cli|m5-job|\/usr\/local\/bin\/m5-job)\b/.test(r))).toBe(false);
     expect(s.allow.some((r) => r.includes("llama"))).toBe(false);
+  });
+
+  it("accepts the reviewed mariefred allowlist (INFER-664) and keeps its push rules equal to drone-lab's", () => {
+    const mariefred = JSON.parse(readFileSync("deploy/claude-op/projects/mariefred.json", "utf8"));
+    expect(validate(mariefred)).toBe(true);
+    const m = mariefred.permissions as Record<string, string[]>;
+    const d = dronelab.permissions as Record<string, string[]>;
+    expect(m.ask).toEqual(d.ask);
+    expect(m.deny).toEqual(expect.arrayContaining(d.deny));
+    expect(m.deny).toEqual(expect.arrayContaining([
+      "Bash(tix * -f*)", "Bash(tix *--f*)", "Bash(tix * -p *-p*)",
+      "Read(//run/credentials/**)", "Bash(cat /run/credentials*)",
+    ]));
+    expect(m.allow.filter((r) => r.startsWith("Edit("))).toEqual(["Edit(~/work/**)"]);
+    expect(m.allow.filter((r) => r.startsWith("Read("))).toEqual(["Read(~/**)", "Read(//tmp/**)"]);
+    expect(m.allow).toEqual(expect.arrayContaining([
+      "Bash(m5-job *)", "Bash(/usr/local/bin/m5-job *)", "Bash(ruff *)",
+      "Bash(gdalinfo *)", "Bash(gdalwarp *)", "Bash(gdal_translate *)", "Bash(ogrinfo *)", "Bash(pdal *)",
+      "Bash(tix ls *)", "Bash(tix show *)", "Bash(tix comment LIDAR-*)", "Bash(tix edit LIDAR-*)", "Bash(tix new -p LIDAR *)",
+    ]));
+    // No network clients, model servers, or blanket tix.
+    expect(m.allow.some((r) => /^Bash\((curl|wget|ss|hf|huggingface-cli|top)\b/.test(r))).toBe(false);
+    expect(m.allow.some((r) => r.includes("llama"))).toBe(false);
+    expect(m.allow).not.toContain("Bash(tix *)");
+  });
+
+  it("fails closed on mariefred's optional LoadCredential=geotorget (INFER-664)", () => {
+    expect(p).toContain('CRED_SRC=$ETC/geotorget.cred');
+    expect(p).toContain('sudo test -f "$CRED_SRC" && ! sudo test -L "$CRED_SRC"');
+    expect(p).toContain('stat -c \'%u %g %a\' "$CRED_SRC")" = "0 0 400"');
+    expect(p).toContain("LoadCredential=geotorget:$CRED_SRC");
+    expect(p).toContain("Environment=MARIEFRED_GEOTORGET_CRED_FILE=%d/geotorget");
+    expect(p).toContain("${CRED_UNIT_LINES}ProtectProc=invisible");
+    expect(p).toContain("${CRED_CHECK_LINES}if [ -e /run/tailscale ]; then");
+    expect(p).toContain('*"geotorget:$CRED_SRC"*) ;;');
+
+    // Render and execute the credential block against fake files/stat and verify non-mariefred is empty.
+    const blkStart = p.indexOf('CRED_UNIT_LINES=""');
+    const blkEnd = p.indexOf('\nsudo tee "$ETC/check-egress.sh"', blkStart);
+    expect(blkStart).toBeGreaterThan(0);
+    expect(blkEnd).toBeGreaterThan(blkStart);
+    const blk = p.slice(blkStart, blkEnd);
+    const testDir = mkdtempSync(join(tmpdir(), "infer-664-cred-"));
+    try {
+      const regFile = join(testDir, "geotorget.cred");
+      const subDir = join(testDir, "dir.cred");
+      const symLink = join(testDir, "link.cred");
+      writeFileSync(regFile, "dummy");
+      mkdirSync(subDir);
+      symlinkSync(regFile, symLink);
+
+      // Other projects get empty CRED_* lines.
+      const otherOut = execFileSync("bash", ["-c", `set -euo pipefail\nNAME=dronelab ETC="${testDir}"\n${blk}\nprintf '%s|%s' "$CRED_UNIT_LINES" "$CRED_CHECK_LINES"`], { encoding: "utf8" });
+      expect(otherOut).toBe("|");
+
+      // Render CRED_CHECK_LINES for mariefred with a passing stub, then run it under /bin/sh with real files + stubbed stat.
+      const renderScript = `set -euo pipefail\nNAME=mariefred ETC="${testDir}"\nsudo() { if [ "$1" = test ]; then shift; [ "$1" = -L ] && return 1; return 0; fi; if [ "$1" = stat ]; then echo "0 0 400"; return 0; fi; }\n{\n${blk}\n} >/dev/null\nprintf '%s' "$CRED_CHECK_LINES"`;
+      const checkLine = execFileSync("bash", ["-c", renderScript], { encoding: "utf8" });
+      const runCheck = (target: string, statOut: string): boolean => {
+        const line = checkLine.replaceAll(regFile, target);
+        const wrapper = `set -eu\nstat() { echo "${statOut}"; }\n${line}`;
+        try {
+          execFileSync("sh", ["-c", wrapper], { stdio: "pipe" });
+          return true;
+        } catch {
+          return false;
+        }
+      };
+      expect(runCheck(regFile, "0 0 400")).toBe(true);
+      expect(runCheck(regFile, "0 0 440")).toBe(false);
+      expect(runCheck(regFile, "1000 1000 400")).toBe(false);
+      expect(runCheck(symLink, "0 0 400")).toBe(false);
+      expect(runCheck(subDir, "0 0 400")).toBe(false);
+    } finally {
+      rmSync(testDir, { recursive: true, force: true });
+    }
   });
 
   it("refuses blanket, protected-path and mode-changing drop-ins", () => {
