@@ -43,7 +43,10 @@
       "Bash(git * push *:main)", "Bash(git * push *:main *)",
       "Bash(git * push *refs/heads/main*)",
       "Bash(git * push *--mirror*)", "Bash(git * push *--all*)",
-      "Bash(tix * -f*)", "Bash(tix * --file*)", "Bash(tix * -p * -p*)", "Bash(tix * --project*)",
+      "Bash(tix -f*)", "Bash(tix --f)", "Bash(tix --f *)", "Bash(tix --f=*)",
+      "Bash(tix --p)", "Bash(tix --p *)", "Bash(tix --p=*)",
+      "Bash(tix * -f*)", "Bash(tix * --f)", "Bash(tix * --f *)", "Bash(tix * --f=*)",
+      "Bash(tix * -p * -p*)", "Bash(tix * --p)", "Bash(tix * --p *)", "Bash(tix * --p=*)",
       "Read(//run/credentials/**)", "Bash(cat /run/credentials*)",
       "Read(~/.ssh/**)", "Edit(~/.ssh/**)", "Edit(~/.claude.json)",
       "Edit(~/.bashrc)", "Edit(~/.profile)", "Edit(~/.bash_profile)", "Edit(~/.local/bin/**)"

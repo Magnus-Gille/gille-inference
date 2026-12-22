@@ -185,8 +185,9 @@ model servers, `curl --unix-socket`, `hf`, `ss` or `top -bn1`, plus `ruff`, geos
 (`gdalinfo`, `gdalwarp`, `gdal_translate`, `ogrinfo`, `pdal`) and `tix` scoped to `LIDAR`
 (`tix ls`, `tix show`, `tix comment LIDAR-*`, `tix edit LIDAR-*`, `tix new -p LIDAR *`); `m5-job` is
 already shared with drone-lab. Same `ask` push rules as drone-lab; adds defence-in-depth denies
-blocking `tix` file uploads/project overrides (`tix * -f*`, `tix * --file*`, `tix * -p * -p*`,
-`tix * --project*`) and direct reads of `/run/credentials/**`.
+blocking `tix` file uploads/project overrides using `tix`'s real strict `parseArgs` flags (`-f`/`--f`
+and `-p`/`--p`, including `--f=...`, `--p=...`, repeated `-p`, and leading-flag forms, while avoiding
+false positives on `--from` and `--priority`) and direct reads of `/run/credentials/**`.
 
 - **Repo & data paths.** Clone `Magnus-Gille/mariefred-lidar` into **`~/work/mariefred`** (not
   `~/work/mariefred-lidar`: `project-rc.sh` uses `~/work/$NAME`). Read-only raw data under
@@ -207,16 +208,21 @@ blocking `tix` file uploads/project overrides (`tix * -f*`, `tix * --file*`, `ti
   the owner runs the printed `rm -rf $ETC`.
 - **Gateway, Munin and `tix` access.** Keep loopback and tailnet completely blocked; give the
   account only a dedicated project credential over public HTTPS (no new firewall holes). For `tix`,
-  the `LIDAR` project key is verified active; mint a limited token with `--project LIDAR --expires`.
+  the `LIDAR` project key is verified active (2026-12-22 via `tix projects`); mint a limited token with `--project LIDAR --expires`.
 - **Job-queue route.** `deploy/m5-jobs/policy.json` defines `mariefred` (`claude-mariefred`,
   `class: project`, 24 GiB, 12 h, `/dev/shm` 2 GiB, command `pilot` →
   `/usr/local/lib/m5-jobs/bin/mariefred-pilot`). The reviewed wrapper lives at
   [`deploy/m5-jobs/bin/mariefred-pilot`](../deploy/m5-jobs/bin/mariefred-pilot); install it
   root-owned (`sudo install -o root -g root -m 0755 deploy/m5-jobs/bin/mariefred-pilot /usr/local/lib/m5-jobs/bin/mariefred-pilot`),
-  update `/etc/m5-jobs/policy.json`, re-run `deploy/m5-jobs/install.sh` (`make_workdirs`) to create
-  `/var/lib/m5-jobs/work/mariefred` (`0750`), restart `m5-jobd`, and stage `repo/` (with `.venv/`)
-  and local data under `/var/lib/m5-jobs/work/mariefred/` (`m5-jobd` sets `ProtectHome=tmpfs` and
-  `PrivateNetwork=yes`). Until `m5-jobd` is reloaded with that policy and the wrapper is installed,
+  update `/etc/m5-jobs/policy.json`, re-run `deploy/m5-jobs/install.sh` (which runs `make_workdirs` to
+  create `/var/lib/m5-jobs/work/mariefred` with mode `0750` and restarts `m5-jobd`), and stage `repo/`
+  plus local data under `/var/lib/m5-jobs/work/mariefred/`. Build `.venv/` **in place** inside
+  `/var/lib/m5-jobs/work/mariefred/repo` against the system interpreter (e.g.
+  `UV_PYTHON_PREFERENCE=only-system uv sync`, or `uv venv --python /usr/bin/python3.12` after confirming
+  the host's system Python satisfies 3.12) — do **not** copy a `uv` venv from `~/work/mariefred`,
+  because `m5-jobd` sets `ProtectHome=tmpfs` (hiding `~/.local/share/uv/python/...`) and editable
+  `.pth` paths under `/home`. `m5-jobd` also sets `PrivateNetwork=yes`. Until `m5-jobd` is reloaded
+  with that policy and the wrapper is installed,
   `project-rc.sh add mariefred` warns and keeps the 24 GiB pre-queue unit caps.
 
 Apply for **mariefred** (owner, needs sudo; run from a checkout at the merged commit after creating
