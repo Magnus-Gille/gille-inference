@@ -119,6 +119,17 @@ describe("decideHostMemoryAdmission", () => {
     });
     expect(viaCreditRunning.evictionCreditBytes).toBe(25 * GIB);
     expect([viaCreditRunning.outcome, viaCreditRunning.reason]).toEqual(["refuse", "insufficient_memory"]);
+
+    const mixedStates = decideHostMemoryAdmission({
+      requestedModel: "big",
+      running: [
+        { model: "other", state: "stopping" },
+        { model: "other", state: "ready" },
+      ],
+      memory: mem(100, 20),
+      config,
+    });
+    expect(mixedStates.evictionCreditBytes).toBe(25 * GIB);
   });
 
   it("refuses an over-budget request", () => {
