@@ -286,6 +286,8 @@ import json, re, sys
 s = json.load(open(sys.argv[1]))
 acct = sys.argv[2]
 acct_home = f"/home/{acct}"
+name = acct[len("agy-"):]
+job_work = f"/var/lib/m5-jobs/work/{name}agy"
 if not isinstance(s, dict): sys.exit(1)
 if set(s) != {"agentMode", "toolPermission", "allowNonWorkspaceAccess", "sharedServer", "permissions"}: sys.exit(1)
 if s["agentMode"] != "" or s["toolPermission"] != "request-review": sys.exit(1)
@@ -296,12 +298,23 @@ rules = [r for k in ("allow", "ask", "deny") for r in (p.get(k) or [])]
 if not all(isinstance(p.get(k, []), list) for k in p) or not all(type(r) is str for r in rules): sys.exit(1)
 rule = re.compile(r"^(command|read_file|write_file|read_url|execute_url|download_url|mcp)\((.+)\)$")
 if not all(rule.match(r) for r in rules): sys.exit(1)
-bad = ("sudo", "127.", "localhost", "/etc/", "/home/magnus", "/var/lib/", "credentials", ".env", ".key")
+bad = ("sudo", "127.", "localhost", "/etc/", "/home/magnus", "credentials", ".env", ".key")
 lit_cmd = re.compile(r"^[A-Za-z0-9_/-]+$")
 safe_arg = re.compile(r"^[A-Za-z0-9_/:=-]+(?:\[[0-9A-Za-z_-]+\]\+)?$")
+job_cmd_re = re.compile(r"^" + re.escape(job_work) + r"/(?:[A-Za-z0-9._-]+/)*[A-Za-z0-9._-]+$")
 for r in (p.get("allow") or []):
     tool, arg = rule.match(r).groups()
     if arg.startswith("*") or any(b in arg for b in bad): sys.exit(1)
+    in_job = arg == job_work or arg.startswith(job_work + "/")
+    if "/var/lib/" in arg:
+        if ".." in arg: sys.exit(1)
+        if tool in ("read_file", "write_file"):
+            if not in_job: sys.exit(1)
+        elif tool == "command":
+            if arg.startswith("regex:") or len(arg.split()) != 1 or not job_cmd_re.match(arg):
+                sys.exit(1)
+        else:
+            sys.exit(1)
     if tool == "command":
         norm = " ".join(arg.split())
         if norm in ("git", "git push"): sys.exit(1)
@@ -314,7 +327,7 @@ for r in (p.get("allow") or []):
     if tool in ("read_file", "write_file"):
         in_home = arg == acct_home or arg.startswith(acct_home + "/")
         in_tmp = arg == "/tmp" or arg.startswith("/tmp/")
-        if not (in_home or in_tmp) or ".." in arg:
+        if not (in_home or in_tmp or in_job) or ".." in arg:
             sys.exit(1)
 need_deny = {
     "command(sudo)",
