@@ -433,6 +433,50 @@ PY
                  --log "$W/.arm.log" --summary "$W/.arm-telemetry.json" ) ) || status="arm-error"
       # The recorder runs from the checkout, not from $W: tsx reads ./tsconfig.json, and an arm that
       # replaces the work dir's tsconfig.json with a FIFO would otherwise hang it (Codex review).
+      # INFER-619: classify auth/HTTP 401/403/5xx or zero-assistant-turn failures as arm-infra-error
+      # instead of letting them be graded as model failure G2-no-edit.
+      pi_infra="$(python3 -I - "$W/.arm.log" "$W/.arm.stderr.log" <<'PY'
+import json, os, re, sys
+log_path, err_path = sys.argv[1], sys.argv[2]
+def read_text(path):
+    if not os.path.isfile(path) or os.path.islink(path): return ""
+    try: return open(path, encoding="utf-8", errors="replace").read(262144)
+    except OSError: return ""
+stdout_text = read_text(log_path)
+stderr_text = read_text(err_path)
+assistant_ok = False
+saw_infra = False
+err_pat = re.compile(r"\b(401|403|500|502|503|504)\b|invalid_api_key|authentication_error|unauthorized|upstream_unavailable|ECONNREFUSED", re.I)
+for line in stdout_text.splitlines():
+    s = line.strip()
+    if not s: continue
+    try: ev = json.loads(s)
+    except Exception:
+        if err_pat.search(s): saw_infra = True
+        continue
+    if not isinstance(ev, dict): continue
+    etype = str(ev.get("type") or "")
+    if etype == "message_end" and isinstance(ev.get("message"), dict) and ev["message"].get("role") == "assistant":
+        msg = ev["message"]
+        usage = msg.get("usage") if isinstance(msg.get("usage"), dict) else {}
+        out_tok = usage.get("output") if isinstance(usage.get("output"), (int, float)) else 0
+        content = msg.get("content")
+        has_content = (isinstance(content, str) and bool(content.strip())) or (isinstance(content, list) and len(content) > 0)
+        if out_tok > 0 or has_content:
+            assistant_ok = True
+        if msg.get("stopReason") == "error" and err_pat.search(str(msg.get("errorMessage") or "")):
+            saw_infra = True
+    elif etype == "tool_execution_start":
+        assistant_ok = True
+    elif "error" in etype.lower() or "error" in ev:
+        if err_pat.search(json.dumps(ev)):
+            saw_infra = True
+if stderr_text and err_pat.search(stderr_text):
+    saw_infra = True
+print("infra" if (not assistant_ok and saw_infra) else "ok")
+PY
+)" || pi_infra="ok"
+if [ "$pi_infra" = "infra" ]; then status="arm-infra-error"; fi
       ;;
     aider)
       ( cd "$W" \
@@ -640,6 +684,9 @@ PY
     # A scope check that could not run is a runner failure and wins over every model outcome.
     exitclass="grade-error"
     echo "  [warn] $id: the scope check could not run (exit $scope_rc); the row is a runner failure, not a model result" >&2
+  elif [ "$status" = "arm-infra-error" ]; then
+    # INFER-619: auth/HTTP 401/403/5xx or empty harness run — never score as G2-no-edit.
+    exitclass="arm-infra-error"
   elif [ -n "$special_file" ]; then
     if [ "$status" = "arm-error" ]; then exitclass="arm-error"; else exitclass="G0-files"; fi
   elif [ -n "$io_failed" ]; then

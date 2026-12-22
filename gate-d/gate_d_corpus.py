@@ -322,9 +322,25 @@ def verify_external_task(root: Path, manifest: dict[str, Any], task_id: str,
     if not isinstance(edit_targets, list) or not all(isinstance(e, str) for e in edit_targets):
         raise ExternalCorpusError(f"task {task_id} meta.json 'edit' must be a list of paths")
     # A hidden oracle's destination joins the allowlist as one path (Codex review of #552).
+    # INFER-527: reject absolute paths, '..' segments, control chars, or escaping paths.
+    def _validate_rel_oracle_path(val: Any, field: str) -> None:
+        if not isinstance(val, str) or not val.strip():
+            raise ExternalCorpusError(f"task {task_id} meta.json '{field}' must be a path")
+        if "\x00" in val or "\n" in val or "\r" in val or val.startswith("/") or val.startswith("\\"):
+            raise ExternalCorpusError(f"task {task_id} meta.json '{field}' must be a path inside the task")
+        parts = val.replace("\\", "/").split("/")
+        if any(p == ".." for p in parts):
+            raise ExternalCorpusError(f"task {task_id} meta.json '{field}' must be a path without '..'")
+
     oracle_cmd = meta.get("oracleCmd")
-    if meta.get("hiddenOracle") and (not isinstance(oracle_cmd, str) or not oracle_cmd.strip()):
-        raise ExternalCorpusError(f"task {task_id} meta.json 'oracleCmd' must be a path")
+    hidden_oracle = meta.get("hiddenOracle")
+    if isinstance(hidden_oracle, str):
+        _validate_rel_oracle_path(hidden_oracle, "hiddenOracle")
+    if hidden_oracle:
+        _validate_rel_oracle_path(oracle_cmd, "oracleCmd")
+        resolved_oracle = (task_dir / oracle_cmd).resolve()
+        if not resolved_oracle.is_relative_to(task_dir.resolve()):
+            raise ExternalCorpusError(f"task {task_id} meta.json 'oracleCmd' must be a path inside the task")
     if meta.get("corpusRevision") != manifest["corpusRevision"]:
         raise ExternalCorpusError(
             f"task {task_id} meta.json corpusRevision {meta.get('corpusRevision')!r} "

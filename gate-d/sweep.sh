@@ -100,7 +100,7 @@ for l in open(os.environ['GD_OUT']):
     rowrev=r.get('corpusRevision','gate-d-r1')
     variant=(r.get('promptVariant','none'), r.get('promptSha256'))
     if digest is not None and [r.get('taskRevision'),r.get('holdout'),r.get('sealedInRoot')]!=digest: continue
-    if r.get('exitClass') in ('R3-io-error','grade-error'): continue  # runner failure: a diagnostic row, not a seed
+    if r.get('exitClass') in ('R3-io-error','grade-error','arm-infra-error'): continue  # runner/infra failure: a diagnostic row, not a seed
     if rowrev==rev and r.get('arm')==a and r.get('model')==m and r.get('task')==t and variant==want: n+=1
 print(n)"
 }
@@ -109,10 +109,13 @@ try: print(json.load(sys.stdin).get('exitClass',''))
 except: print('')" 2>/dev/null || echo ""; }
 reset_model() {
   echo "    [reset] swap out + warm fresh 80b ($(date +%T))" | tee -a "$LOG"
-  curl -s -m 60  -H "Authorization: Bearer $GW_KEY" -H "Content-Type: application/json" "$GW/chat/completions" \
+  local warm_payload
+  warm_payload="$(python3 -I -c 'import json,sys; print(json.dumps({"model":sys.argv[1],"messages":[{"role":"user","content":"reply ok"}],"max_tokens":5}))' "$MODEL")" || return 0
+  # Never put GW_KEY in curl argv (/proc/*/cmdline is readable by other local users, INFER-619).
+  curl -s -m 60  -H @<(printf 'Authorization: Bearer %s\n' "$GW_KEY") -H "Content-Type: application/json" "$GW/chat/completions" \
     -d '{"model":"mellum","messages":[{"role":"user","content":"hi"}],"max_tokens":3}' >/dev/null 2>&1 || true
-  curl -s -m 120 -H "Authorization: Bearer $GW_KEY" -H "Content-Type: application/json" "$GW/chat/completions" \
-    -d '{"model":"'"$MODEL"'","messages":[{"role":"user","content":"reply ok"}],"max_tokens":5}' >/dev/null 2>&1 || true
+  curl -s -m 120 -H @<(printf 'Authorization: Bearer %s\n' "$GW_KEY") -H "Content-Type: application/json" "$GW/chat/completions" \
+    -d "$warm_payload" >/dev/null 2>&1 || true
 }
 
 echo "=== SWEEP start $(date) | corpus=$CORPUS_REVISION arms=[$ARMS] seeds=$SEEDS cap=${CAP_S}s model=$MODEL ===" | tee -a "$LOG"
@@ -142,7 +145,7 @@ for l in open(os.environ['GD_OUT']):
     except: continue
     if r.get('corpusRevision','gate-d-r1') != rev or r.get('task') not in allowed: continue
     if r.get('task') in digests and [r.get('taskRevision'),r.get('holdout'),r.get('sealedInRoot')] != digests[r.get('task')]: continue
-    if r.get('exitClass') in ('R3-io-error', 'grade-error'): continue
+    if r.get('exitClass') in ('R3-io-error', 'grade-error', 'arm-infra-error'): continue
     digest=r.get('promptSha256') or ''
     k=(r.get('arm') or '',r.get('model') or '',r.get('promptVariant','none') or 'none',digest)
     c[k]+=1; p[k]+= 1 if r.get('pass') else 0

@@ -666,8 +666,11 @@ function classifyInner(command: string, depth: number): Classification {
       mutates = textMayMutate(head.residual) || stages[0]!.redirects.some(redirectMutates);
     } else {
       const checkTool = head.argv.length > 0 && CHECK_TOOL.has(programName(head.argv[0]!)) && !programMutates(head.argv, depth);
-      // A checker's own redirects (`npm test > out.log`) are not source edits.
-      mutates = programMutates(head.argv, depth) || (!checkTool && stages[0]!.redirects.some(redirectMutates));
+      // A checker's own scratch log redirects (`npm test > out.log`) are not source edits,
+      // but redirecting into a workspace file (`node gen.js > src/value.ts`) is (INFER-527).
+      const redirectEdits = stages[0]!.redirects.some((r) =>
+        redirectMutates(r) && !(checkTool && r.target !== null && !r.target.expands && SCRATCH.test(r.target.text)));
+      mutates = programMutates(head.argv, depth) || redirectEdits;
     }
     // Later pipeline stages are separate programs: `npm test | tee src/a.ts` writes a source file.
     for (const stage of stages.slice(1)) {

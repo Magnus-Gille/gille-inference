@@ -178,6 +178,12 @@ test("a check's own log plumbing is not an edit", () => {
   assert.equal(classifyCommand("echo x > src/a.ts").mutates, true);
 });
 
+test("INFER-527 P3-4/P3-5: quoted semicolon, subshell negation, and arbitrary redirect into workspace", () => {
+  assert.deepEqual(classifyCommand('git log --grep="a; npm test"').kinds, []);
+  assert.equal(classifyCommand("( ! npm test )").attribution, "none");
+  assert.equal(classifyCommand("node gen.js > src/value.ts").mutates, true);
+});
+
 // Second Codex review of INFER-521.
 test("each check in one command is ordered against that command's edit", () => {
   const s = run(start("1", "bash", "npx tsc --noEmit && sed -i 's/x/y/' src/a.ts && npm test"), end("1", "bash", true));
