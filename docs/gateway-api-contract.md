@@ -1104,13 +1104,13 @@ interface AdmissionView {
   inflight: number;
   maintenance: "off" | "guest" | "exclusive";
   activity: {                       // owner-vs-guest summary across GPU + linked lanes (INFER-663)
-    ownerActive: boolean;           // totalOwnerInflight > 0 or any queued owner waiter
-    guestActive: boolean;           // totalGuestInflight > 0 or any queued guest waiter
-    ownerInflight: number;          // GPU lane
-    guestInflight: number;          // GPU lane
+    ownerActive: boolean;           // totalOwnerInflight > 0 or any queued owner waiter (incl. linked lanes)
+    guestActive: boolean;           // totalGuestInflight > 0 or any queued guest waiter (incl. linked lanes)
+    ownerInflight: number;          // GPU lane (attributed by submitting caller via activityLane)
+    guestInflight: number;          // GPU lane (includes guest async image jobs scheduled by image-worker)
     backgroundInflight: number;     // preemptible measurement lease
-    ownerQueued: number;            // GPU lane
-    guestQueued: number;            // GPU lane
+    ownerQueued: number;            // GPU lane queue depth
+    guestQueued: number;            // GPU lane queue depth (0 for direct HTTP; non-zero only for queued guest async image jobs)
     totalOwnerInflight: number;     // GPU + linked lanes combined
     totalGuestInflight: number;     // GPU + linked lanes combined
   };

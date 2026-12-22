@@ -1330,14 +1330,6 @@ function parseChatBody(raw: string): ParsedChatBody {
 
 // ─── Spine wrapper ─────────────────────────────────────────────────────────────────
 
-/**
- * Logging-aware spine wrapper: same semantics as admitAndMeter but also updates the
- * per-request LogCtx with admission outcome, quota/busy error class, token counts,
- * and status. The LogCtx is emitted by handleRequest's finally block.
- *
- * handleChatProxy and handleDelegate return the actual token count used; for admission
- * and quota rejections the token count remains null (no inference ran).
- */
 const OWNER_CLIENT_HEADER_RE = /^[A-Za-z0-9._:@/-]{1,64}$/;
 const OWNER_USER_AGENT_TOKEN_RE = /^[A-Za-z0-9._/-]{1,48}$/;
 
@@ -1362,6 +1354,14 @@ export function extractOwnerClientLabel(headers: IncomingHttpHeaders, tier: stri
   return null;
 }
 
+/**
+ * Logging-aware spine wrapper: same semantics as admitAndMeter but also updates the
+ * per-request LogCtx with admission outcome, quota/busy error class, token counts,
+ * and status. The LogCtx is emitted by handleRequest's finally block.
+ *
+ * handleChatProxy and handleDelegate return the actual token count used; for admission
+ * and quota rejections the token count remains null (no inference ran).
+ */
 async function admitAndMeterLogged(
   res: ServerResponse,
   controller: AdmissionController,
@@ -6499,6 +6499,7 @@ export async function handleRequest(
       res.on("close", () => { if (!res.writableEnded) clientGone.abort(); });
       const outcome = await runPromptUtility(promptUtility.kind, utilityModel, body, {
         cfg, principal, controller, hostMemoryAdmission: hostMemoryDeps, inflight: MCP_KEY_INFLIGHT, clientClosed: clientGone.signal,
+        client: extractOwnerClientLabel(req.headers, principal.tier),
       });
       if (outcome.ok) {
         lctx.model = canonicalizeModelTrusted(utilityModel, principal.modelAllowList);

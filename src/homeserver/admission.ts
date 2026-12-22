@@ -83,6 +83,12 @@ export type AdmissionResult =
 
 export interface AdmissionRequest {
   lane: Lane;
+  /**
+   * Optional true caller lane for activity reporting and client-label gating (INFER-663) when a
+   * shared worker schedules on a different admission lane (e.g. guest async image jobs scheduled
+   * via the owner-lane `image-worker`). Defaults to `lane`.
+   */
+  activityLane?: Lane;
   requestedModel: string | null;
   keyMaxParallel: number; // per-key in-flight cap
   keyInflight: number; // this key's current in-flight count (caller snapshot; controller also tracks internally)
@@ -292,6 +298,7 @@ interface SlotMeta {
   id: number;
   kind: "request" | "background";
   lane: Lane | null;
+  activityLane: Lane | null;
   key: string | null;
   client: string | null;
   model: string | null;
@@ -313,13 +320,16 @@ function displayModel(value: string | null, trusted: TrustedModelPredicate | und
 }
 
 function slotMeta(id: number, req: AdmissionRequest, admittedAtMs: number, queued: boolean): SlotMeta {
+  const activityLane = req.activityLane ?? req.lane;
   return {
     id,
     kind: "request",
     lane: req.lane,
+    activityLane,
     key: req.displayKey ?? req.keyId ?? null,
-    // Strictly owner-only: guest traffic stays label-blind even if a caller passes `client`.
-    client: req.lane === "owner" ? (req.client ?? null) : null,
+    // Strictly owner-only: guest traffic stays label-blind even if scheduled on the owner lane
+    // or if a caller passes `client`.
+    client: activityLane === "owner" ? (req.client ?? null) : null,
     model: req.displayModel !== undefined ? req.displayModel : req.requestedModel,
     route: req.route ?? null,
     admittedAtMs,
@@ -589,7 +599,7 @@ export class AdmissionController {
     this.inflight++;
     const id = this.nextOccupancyId++;
     this.slots.set(id, {
-      id, kind: "background", lane: null, key: null, client: null, model: null, route: "background",
+      id, kind: "background", lane: null, activityLane: null, key: null, client: null, model: null, route: "background",
       admittedAtMs: this.now(), queued: false,
     });
     let released = false;
@@ -740,8 +750,8 @@ export class AdmissionController {
       let background = 0;
       for (const s of slots) {
         if (s.kind === "background") background++;
-        else if (s.lane === "owner") owner++;
-        else if (s.lane === "guest") guest++;
+        else if (s.activityLane === "owner") owner++;
+        else if (s.activityLane === "guest") guest++;
       }
       return { owner, guest, background };
     };
@@ -749,8 +759,9 @@ export class AdmissionController {
       let owner = 0;
       let guest = 0;
       for (const w of waiters) {
-        if (w.req.lane === "owner") owner++;
-        else if (w.req.lane === "guest") guest++;
+        const activityLane = w.req.activityLane ?? w.req.lane;
+        if (activityLane === "owner") owner++;
+        else if (activityLane === "guest") guest++;
       }
       return { owner, guest };
     };
@@ -812,7 +823,7 @@ export class AdmissionController {
         kind: s.kind,
         lane: s.lane,
         key: s.key,
-        client: s.lane === "owner" ? s.client : null,
+        client: s.activityLane === "owner" ? s.client : null,
         model: displayModel(s.model, trustedModel),
         route: s.route,
         admittedAt: new Date(s.admittedAtMs).toISOString(),
@@ -837,7 +848,7 @@ export class AdmissionController {
         position: index,
         lane: w.req.lane,
         key: meta.key,
-        client: w.req.lane === "owner" ? meta.client : null,
+        client: meta.activityLane === "owner" ? meta.client : null,
         model: displayModel(meta.model, trustedModel),
         route: meta.route,
         enqueuedAt: new Date(w.enqueuedAtMs).toISOString(),

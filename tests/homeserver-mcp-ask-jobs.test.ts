@@ -584,7 +584,7 @@ describe("ask job service allow-list (Codex round 9)", () => {
     const requestOnly = { token: "Bearer secret-token" };
     const ctx = {
       principal: { alias: "x", revalidate: () => requestOnly },
-      cfg: {}, controller: {}, gatewayRequestId: "opaque:1", userAgent: "ua",
+      cfg: {}, controller: {}, gatewayRequestId: "opaque:1", userAgent: "ua", client: "owner-session-x",
       learningTaskCapabilityEpoch: {}, inflight: { inc() {}, dec() {}, current: () => 0 },
       clientClosed: new AbortController().signal, signal: new AbortController().signal,
       askJobs: {}, clientFeatures: ["ask-jobs"], jobStillAuthorized: () => requestOnly !== null,
@@ -595,7 +595,7 @@ describe("ask job service allow-list (Codex round 9)", () => {
       [...mcp.ASK_JOB_SERVICE_KEYS].filter((k) => k !== "hostMemoryAdmission" && k !== "contentCapture").sort());
     expect(picked.userAgent).toBeNull();
     expect(picked.gatewayRequestId).not.toBe("opaque:1");
-    for (const forbidden of ["principal", "clientClosed", "signal", "askJobs", "clientFeatures", "jobStillAuthorized", "somethingNew"]) {
+    for (const forbidden of ["principal", "client", "clientClosed", "signal", "askJobs", "clientFeatures", "jobStillAuthorized", "somethingNew"]) {
       expect(picked).not.toHaveProperty(forbidden);
     }
   });

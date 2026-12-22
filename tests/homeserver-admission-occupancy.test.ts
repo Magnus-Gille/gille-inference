@@ -244,6 +244,51 @@ describe("occupancy attribution and content-blindness (review findings)", () => 
     expect(ctrl.occupancy(TRUST).activity).toMatchObject({ ownerActive: false, guestActive: false, totalOwnerInflight: 0, totalGuestInflight: 0 });
   });
 
+  it("attributes guest async image jobs scheduled on the owner lane as guest activity and strips client labels (INFER-663)", async () => {
+    const ctrl = new AdmissionController({ maxInflight: 1, ownerQueueMaxMs: 60_000, retryAfterAtCapSeconds: 2 });
+    const releaseBlocker = await ctrl.acquire(ownerReq({ keyId: "alice", requestedModel: "m1", route: "chat", client: "alice-cli" }));
+
+    // Guest async image job queued behind alice on the owner-lane image-worker.
+    const guestJobPromise = ctrl.acquire(ownerReq({
+      keyId: "image-worker",
+      displayKey: "guest-img",
+      displayModel: "image-flux",
+      route: "image",
+      activityLane: "guest",
+      client: "should-be-dropped",
+      internalRetry: true,
+    }));
+    const whileQueued = ctrl.occupancy(TRUST);
+    expect(whileQueued.activity).toMatchObject({
+      ownerActive: true,
+      guestActive: true,
+      ownerInflight: 1,
+      guestInflight: 0,
+      ownerQueued: 0,
+      guestQueued: 1,
+    });
+    expect(whileQueued.queued[0]).toMatchObject({ lane: "owner", key: "guest-img", client: null });
+    expect(JSON.stringify(whileQueued)).not.toContain("should-be-dropped");
+
+    // Once alice finishes, only the guest image job holds the GPU.
+    releaseBlocker();
+    const releaseGuestJob = await guestJobPromise;
+    const whileRunning = ctrl.occupancy(TRUST);
+    expect(whileRunning.activity).toMatchObject({
+      ownerActive: false,
+      guestActive: true,
+      ownerInflight: 0,
+      guestInflight: 1,
+      ownerQueued: 0,
+      guestQueued: 0,
+      totalOwnerInflight: 0,
+      totalGuestInflight: 1,
+    });
+    expect(whileRunning.slots[0]).toMatchObject({ lane: "owner", key: "guest-img", client: null, model: "image-flux", route: "image" });
+    releaseGuestJob();
+    expect(ctrl.occupancy(TRUST).activity).toMatchObject({ ownerActive: false, guestActive: false, totalOwnerInflight: 0, totalGuestInflight: 0 });
+  });
+
   it("shows display attribution instead of the worker identity", async () => {
     const ctrl = new AdmissionController({ maxInflight: 1, ownerQueueMaxMs: 1000, retryAfterAtCapSeconds: 2 });
     const release = await ctrl.acquire(ownerReq({

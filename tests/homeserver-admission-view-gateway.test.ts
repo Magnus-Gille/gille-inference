@@ -235,6 +235,21 @@ describe("GET /admin/admission (INFER-638)", () => {
     }
   });
 
+  it("extractOwnerClientLabel validates headers, falls back to UA token, and hides guests (INFER-663)", async () => {
+    const { extractOwnerClientLabel } = await import("../src/homeserver/gateway.js");
+    const max64 = "a".repeat(64);
+    const over65 = "a".repeat(65);
+    expect(extractOwnerClientLabel({ "x-m5-client": "" }, "owner")).toBeNull();
+    expect(extractOwnerClientLabel({ "x-m5-client": "   " }, "owner")).toBeNull();
+    expect(extractOwnerClientLabel({ "x-m5-client": max64 }, "owner")).toBe(max64);
+    expect(extractOwnerClientLabel({ "x-m5-client": over65 }, "owner")).toBeNull();
+    expect(extractOwnerClientLabel({ "x-m5-client": "one, two" }, "owner")).toBeNull();
+    expect(extractOwnerClientLabel({ "x-m5-client": ["first-client", "second-client"] }, "owner")).toBe("first-client");
+    expect(extractOwnerClientLabel({ "user-agent": "   opencode/1.2 (macOS arm64)" }, "owner")).toBe("opencode/1.2");
+    expect(extractOwnerClientLabel({ "x-m5-client": "bad space", "user-agent": "hs-cli/2.0 extra" }, "owner")).toBe("hs-cli/2.0");
+    expect(extractOwnerClientLabel({ "x-m5-client": "secret", "user-agent": "ua/1.0" }, "guest")).toBeNull();
+  });
+
   it("never triggers a catalogue refresh (a backend call) while reading a stale catalogue (review P1, round 3)", async () => {
     const catalogue = await import("../src/homeserver/catalogue.js");
     const entered = new Promise<void>((resolve) => { upstreamEntered = resolve; });

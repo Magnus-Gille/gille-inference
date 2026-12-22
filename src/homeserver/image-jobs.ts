@@ -4,7 +4,7 @@ import { mkdirSync, writeFileSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { getDb } from "../db.js";
 import type { HomeserverConfig } from "./config.js";
-import { AdmissionCancelled, AdmissionController, AdmissionRejected } from "./admission.js";
+import { AdmissionCancelled, AdmissionController, AdmissionRejected, type Lane } from "./admission.js";
 import { reconcileCredits, recordUsage as recordCreditUsage } from "./keystore.js";
 import { recordUsage, dayKey, type QuotaReservation } from "./quota.js";
 import { generateImages, ImageSidecarError } from "./image-sidecar.js";
@@ -529,13 +529,15 @@ function delay(ms: number, signal: AbortSignal): Promise<void> {
 async function acquireSlot(
   ctx: WorkerCtx,
   signal: AbortSignal,
-  display: { key: string; model: string },
+  display: { key: string; model: string; lane: Lane },
 ): Promise<() => void> {
   for (;;) {
     if (signal.aborted) throw new ImageSidecarError("cancelled before dispatch", "upstream_unavailable");
     try {
       return await ctx.controller.acquire({
         lane: "owner",
+        // INFER-663: report activity under the submitting caller's true lane (guest stays guest).
+        activityLane: display.lane,
         requestedModel: null,
         keyMaxParallel: Math.max(1, ctx.cfg.imageGpuSlots),
         keyInflight: 0,
@@ -577,7 +579,7 @@ async function processJob(ctx: WorkerCtx, id: string): Promise<void> {
   let release: (() => void) | null = null;
   let held = false;
   try {
-    release = await acquireSlot(ctx, spec.abort.signal, { key: spec.submission.alias, model: spec.submission.parsed.model });
+    release = await acquireSlot(ctx, spec.abort.signal, { key: spec.submission.alias, model: spec.submission.parsed.model, lane: spec.submission.lane });
     inflightInc("owner");
     held = true;
     const b64 = await generateImages(
