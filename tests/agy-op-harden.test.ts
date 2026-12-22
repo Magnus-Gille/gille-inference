@@ -124,6 +124,9 @@ describe("agy-op project-rc.sh (INFER-664 Stage 2)", () => {
     expect(perms.allow).toContain("write_file(/var/lib/m5-jobs/work/mariefredagy)");
     expect(perms.allow).toContain("command(/var/lib/m5-jobs/work/mariefredagy/repo/.venv/bin/python)");
     expect(perms.allow).toContain("command(rsync)");
+    expect(perms.allow).not.toContain("mcp(m5/*)");
+    expect(perms.allow).toContain("mcp(m5/ask)");
+    expect(perms.allow).toContain("mcp(m5/list_models)");
 
     // Reject unsafe mode/permission overrides, blanket regex allows, cross-account paths, and missing denies.
     for (const bad of [
@@ -159,6 +162,10 @@ describe("agy-op project-rc.sh (INFER-664 Stage 2)", () => {
       { ...settings, permissions: { ...perms, allow: ["read_file(/home/agy-other/work)"] } },
       { ...settings, permissions: { ...perms, allow: ["write_file(/home/agy-mariefred/../magnus)"] } },
       { ...settings, permissions: { ...perms, allow: ["command(sudo)"] } },
+      { ...settings, permissions: { ...perms, allow: ["mcp(m5/*)"] } },
+      { ...settings, permissions: { ...perms, allow: ["mcp(other/ask)"] } },
+      { ...settings, permissions: { ...perms, allow: ["mcp(m5/job_cancel)"] } },
+      { ...settings, permissions: { ...perms, allow: ["mcp(m5/submit_batch)"] } },
       { ...settings, permissions: { ...perms, deny: [] } },
       { ...settings, permissions: { ...perms, deny: perms.deny.filter((r) => !r.includes("antigravity-oauth-token-unified")) } },
       { ...settings, permissions: { ...perms, deny: perms.deny.filter((r) => r !== "command(git push origin main)") } },
@@ -254,9 +261,12 @@ describe("agy-op project-rc.sh (INFER-664 Stage 2)", () => {
     expect(p).toContain("Environment=MARIEFRED_GEOTORGET_CRED_FILE=%d/geotorget");
     expect(p).toContain("${CRED_UNIT_LINES}ProtectProc=invisible");
     expect(p).not.toContain("systemctl show -p LoadCredential");
-    expect(p).toContain('systemctl cat "$UNIT" | grep -Fxq "LoadCredential=geotorget:$CRED_SRC"');
+    expect(p).toContain('if unit_txt=$(systemctl cat "$UNIT"); then');
+    expect(p).toContain('grep -Fxq "LoadCredential=geotorget:$CRED_SRC" <<<"$unit_txt"');
+    expect(p).toContain('grep -Fxq "Environment=MARIEFRED_GEOTORGET_CRED_FILE=%d/geotorget" <<<"$unit_txt"');
     expect(p).toContain('test -r "/run/credentials/$UNIT.service/geotorget"');
-    expect(p).toContain("MARIEFRED_GEOTORGET_CRED_FILE=/run/credentials/$UNIT.service/geotorget");
+    expect(p).toContain('if proc_env=$(sudo cat "/proc/$tmux_pid/environ" | tr \'\\0\' \'\\n\'); then');
+    expect(p).toContain('grep -Fxq "MARIEFRED_GEOTORGET_CRED_FILE=/run/credentials/$UNIT.service/geotorget" <<<"$proc_env"');
   });
 
   it("registers mariefredagy in m5-jobs policy and allows both mariefred and mariefredagy in mariefred-pilot", () => {

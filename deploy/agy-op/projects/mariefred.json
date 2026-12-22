@@ -128,7 +128,13 @@
       "command(ln)",
       "command(chmod)",
       "command(kill)",
-      "command(pkill)"
+      "command(pkill)",
+      "mcp(m5/ask)",
+      "mcp(m5/job_status)",
+      "mcp(m5/job_result)",
+      "mcp(m5/list_jobs)",
+      "mcp(m5/list_models)",
+      "mcp(m5/model_status)"
     ],
     "ask": [
       "command(git push)",

@@ -302,9 +302,11 @@ bad = ("sudo", "127.", "localhost", "/etc/", "/home/magnus", "credentials", ".en
 lit_cmd = re.compile(r"^[A-Za-z0-9_/-]+$")
 safe_arg = re.compile(r"^[A-Za-z0-9_/:=-]+(?:\[[0-9A-Za-z_-]+\]\+)?$")
 job_cmd_re = re.compile(r"^" + re.escape(job_work) + r"/(?:[A-Za-z0-9._-]+/)*[A-Za-z0-9._-]+$")
+mcp_allow_re = re.compile(r"^m5/(?:ask|job_status|job_result|list_jobs|list_models|model_status)$")
 for r in (p.get("allow") or []):
     tool, arg = rule.match(r).groups()
     if arg.startswith("*") or any(b in arg for b in bad): sys.exit(1)
+    if tool == "mcp" and not mcp_allow_re.match(arg): sys.exit(1)
     in_job = arg == job_work or arg.startswith(job_work + "/")
     if "/var/lib/" in arg:
         if ".." in arg: sys.exit(1)
@@ -841,10 +843,14 @@ want PrivateDevices yes
 want NoNewPrivileges yes
 want RestrictNamespaces yes
 if [ -n "$CRED_UNIT_LINES" ]; then
-  systemctl cat "$UNIT" | grep -Fxq "LoadCredential=geotorget:$CRED_SRC" \
-    || { echo "MISMATCH LoadCredential: unit does not declare geotorget:$CRED_SRC"; fail=1; }
-  systemctl cat "$UNIT" | grep -Fxq "Environment=MARIEFRED_GEOTORGET_CRED_FILE=%d/geotorget" \
-    || { echo "MISMATCH Environment: unit does not declare MARIEFRED_GEOTORGET_CRED_FILE=%d/geotorget"; fail=1; }
+  if unit_txt=$(systemctl cat "$UNIT"); then
+    grep -Fxq "LoadCredential=geotorget:$CRED_SRC" <<<"$unit_txt" \
+      || { echo "MISMATCH LoadCredential: unit does not declare geotorget:$CRED_SRC"; fail=1; }
+    grep -Fxq "Environment=MARIEFRED_GEOTORGET_CRED_FILE=%d/geotorget" <<<"$unit_txt" \
+      || { echo "MISMATCH Environment: unit does not declare MARIEFRED_GEOTORGET_CRED_FILE=%d/geotorget"; fail=1; }
+  else
+    echo "MISMATCH: systemctl cat failed for $UNIT"; fail=1
+  fi
 fi
 [ -n "$(systemctl show -p IPAddressDeny --value "$UNIT")" ] || { echo "MISMATCH: IPAddressDeny not applied"; fail=1; }
 systemctl is-active --quiet "$GUARD" || { echo "MISMATCH: $GUARD is not running"; fail=1; }
@@ -869,8 +875,12 @@ if [ "${tmux_pid:-0}" -gt 0 ] && [ "$(sudo readlink "/proc/$tmux_pid/exe" 2>/dev
     sudo nsenter -t "$tmux_pid" -m -- setpriv --reuid="$UID_N" --regid="$(id -g "$ACCT")" --clear-groups -- \
       test -r "/run/credentials/$UNIT.service/geotorget" \
       || { echo "MISMATCH: /run/credentials/$UNIT.service/geotorget not readable by $ACCT inside $UNIT"; fail=1; }
-    sudo cat "/proc/$tmux_pid/environ" | tr '\0' '\n' | grep -Fxq "MARIEFRED_GEOTORGET_CRED_FILE=/run/credentials/$UNIT.service/geotorget" \
-      || { echo "MISMATCH: MARIEFRED_GEOTORGET_CRED_FILE not set inside $UNIT"; fail=1; }
+    if proc_env=$(sudo cat "/proc/$tmux_pid/environ" | tr '\0' '\n'); then
+      grep -Fxq "MARIEFRED_GEOTORGET_CRED_FILE=/run/credentials/$UNIT.service/geotorget" <<<"$proc_env" \
+        || { echo "MISMATCH: MARIEFRED_GEOTORGET_CRED_FILE not set inside $UNIT"; fail=1; }
+    else
+      echo "MISMATCH: failed to read /proc/$tmux_pid/environ"; fail=1
+    fi
   fi
 else
   echo "MISMATCH: the main process of $UNIT is not its tmux server inside the unit"; fail=1
