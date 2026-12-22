@@ -446,7 +446,12 @@ stdout_text = read_text(log_path)
 stderr_text = read_text(err_path)
 assistant_ok = False
 saw_infra = False
-err_pat = re.compile(r"\b(401|403|500|502|503|504)\b|invalid_api_key|authentication_error|unauthorized|upstream_unavailable|ECONNREFUSED", re.I)
+err_pat = re.compile(
+    r"\b(401|402|403|429|500|502|503|504)\b|"
+    r"invalid_api_key|authentication_error|unauthorized|upstream_unavailable|ECONNREFUSED|"
+    r"rate_limit_exceeded|rate_limit_error|rate_limited|credits_exhausted|insufficient_quota|insufficient_credits",
+    re.I,
+)
 for line in stdout_text.splitlines():
     s = line.strip()
     if not s: continue
@@ -461,7 +466,20 @@ for line in stdout_text.splitlines():
         usage = msg.get("usage") if isinstance(msg.get("usage"), dict) else {}
         out_tok = usage.get("output") if isinstance(usage.get("output"), (int, float)) else 0
         content = msg.get("content")
-        has_content = (isinstance(content, str) and bool(content.strip())) or (isinstance(content, list) and len(content) > 0)
+        def _block_has_output(item):
+            if isinstance(item, str): return bool(item.strip())
+            if not isinstance(item, dict): return False
+            btype = str(item.get("type") or "")
+            if btype in ("toolCall", "tool_use", "toolUse") or bool(str(item.get("name") or "").strip()):
+                return True
+            if isinstance(item.get("text"), str) and item["text"].strip():
+                return True
+            if isinstance(item.get("thinking"), str) and item["thinking"].strip():
+                return True
+            return False
+        has_content = (isinstance(content, str) and bool(content.strip())) or (
+            isinstance(content, list) and any(_block_has_output(item) for item in content)
+        )
         if out_tok > 0 or has_content:
             assistant_ok = True
         if msg.get("stopReason") == "error" and err_pat.search(str(msg.get("errorMessage") or "")):
@@ -685,7 +703,7 @@ if [ "$pi_infra" = "infra" ]; then status="arm-infra-error"; fi
     exitclass="grade-error"
     echo "  [warn] $id: the scope check could not run (exit $scope_rc); the row is a runner failure, not a model result" >&2
   elif [ "$status" = "arm-infra-error" ]; then
-    # INFER-619: auth/HTTP 401/403/5xx or empty harness run — never score as G2-no-edit.
+    # INFER-619: auth/quota/rate-limit/HTTP 401/402/403/429/5xx with zero assistant turns — never score as G2-no-edit.
     exitclass="arm-infra-error"
   elif [ -n "$special_file" ]; then
     if [ "$status" = "arm-error" ]; then exitclass="arm-error"; else exitclass="G0-files"; fi

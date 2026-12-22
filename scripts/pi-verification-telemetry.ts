@@ -554,7 +554,12 @@ function gitSubcommand(args: string[]): string {
   }
   return "";
 }
-const SCRATCH = /^(?:\/dev\/(?:null|stdout|stderr)|\/tmp\/.*|.*\.(?:log|out))$/;
+function isScratchPath(target: string): boolean {
+  if (target === "/dev/null" || target === "/dev/stdout" || target === "/dev/stderr") return true;
+  if (target.split("/").includes("..")) return false;
+  if (target.startsWith("/tmp/")) return target.length > "/tmp/".length;
+  return !target.includes("/") && /\.(?:log|out)$/.test(target);
+}
 
 /** Conservative textual fallback for commands the tokenizer cannot trust. Linear: one regex over bounded text. */
 function textMayMutate(text: string): boolean {
@@ -586,7 +591,7 @@ function programMutates(argv: Word[], depth: number): boolean {
     case "sed": return flag(/^(?:-[A-Za-z]*i|--in-place)/);
     case "perl": case "ruby": return flag(/^-[A-Za-z]*i/) || flag(EVAL_FLAG);
     case "awk": return flag(/^(?:-i|inplace)/);
-    case "tee": return args.some((x) => !x.startsWith("-") && !SCRATCH.test(x));
+    case "tee": return args.some((x) => !x.startsWith("-") && !isScratchPath(x));
     case "dd": return flag(/^of=/);
     case "curl": return flag(/^(?:-o|-O|--output|--remote-name)/);
     case "wget": return flag(/^(?:-O|--output-document)/) || !flag(/^--spider/);
@@ -662,6 +667,8 @@ function classifyInner(command: string, depth: number): Classification {
     let mutates = false;
     if (kind !== null) {
       kinds.push(kind); checkSegments.push(i); lastCheck = i;
+      mutates = stages[0]!.redirects.some((r) =>
+        redirectMutates(r) && !(r.target !== null && !r.target.expands && isScratchPath(r.target.text)));
     } else if (head.unresolved) {
       mutates = textMayMutate(head.residual) || stages[0]!.redirects.some(redirectMutates);
     } else {
@@ -669,7 +676,7 @@ function classifyInner(command: string, depth: number): Classification {
       // A checker's own scratch log redirects (`npm test > out.log`) are not source edits,
       // but redirecting into a workspace file (`node gen.js > src/value.ts`) is (INFER-527).
       const redirectEdits = stages[0]!.redirects.some((r) =>
-        redirectMutates(r) && !(checkTool && r.target !== null && !r.target.expands && SCRATCH.test(r.target.text)));
+        redirectMutates(r) && !(checkTool && r.target !== null && !r.target.expands && isScratchPath(r.target.text)));
       mutates = programMutates(head.argv, depth) || redirectEdits;
     }
     // Later pipeline stages are separate programs: `npm test | tee src/a.ts` writes a source file.

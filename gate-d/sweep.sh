@@ -118,6 +118,8 @@ reset_model() {
     -d "$warm_payload" >/dev/null 2>&1 || true
 }
 
+MAX_CONSEC_INFRA="${GATE_D_MAX_CONSECUTIVE_INFRA:-3}"
+CONSEC_INFRA=0
 echo "=== SWEEP start $(date) | corpus=$CORPUS_REVISION arms=[$ARMS] seeds=$SEEDS cap=${CAP_S}s model=$MODEL ===" | tee -a "$LOG"
 for arm in $ARMS; do
   for t in $TASKS; do
@@ -131,8 +133,20 @@ for arm in $ARMS; do
       # stop before consulting it rather than acting on stale state.
       if [ "$rc" -ne 0 ]; then echo "=== SWEEP aborted: run.sh exited $rc on $arm/$MODEL/$t ===" | tee -a "$LOG"; exit "$rc"; fi
       # Runner-failure rows (R3-io-error, grade-error) can hide an arm-error (the grader failure wins
-      # in the row), so reset then too.
-      case "$(last_exit)" in arm-error|R3-io-error|grade-error) reset_model;; esac
+      # in the row), so reset then too. Consecutive arm-infra-error rows abort after the cap so a
+      # persistent 401/402/5xx does not spin over the whole corpus.
+      le="$(last_exit)"
+      if [ "$le" = "arm-infra-error" ]; then
+        CONSEC_INFRA=$((CONSEC_INFRA + 1))
+        if [ "$CONSEC_INFRA" -ge "$MAX_CONSEC_INFRA" ]; then
+          echo "=== SWEEP aborted: $CONSEC_INFRA consecutive arm-infra-error rows (last: $arm/$MODEL/$t) ===" | tee -a "$LOG"
+          exit 4
+        fi
+        reset_model
+      else
+        CONSEC_INFRA=0
+        case "$le" in arm-error|R3-io-error|grade-error) reset_model;; esac
+      fi
     done
   done
 done

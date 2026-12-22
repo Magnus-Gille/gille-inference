@@ -182,6 +182,10 @@ test("INFER-527 P3-4/P3-5: quoted semicolon, subshell negation, and arbitrary re
   assert.deepEqual(classifyCommand('git log --grep="a; npm test"').kinds, []);
   assert.equal(classifyCommand("( ! npm test )").attribution, "none");
   assert.equal(classifyCommand("node gen.js > src/value.ts").mutates, true);
+  assert.equal(classifyCommand("npm test > /tmp/../src/a.ts").mutates, true);
+  assert.equal(classifyCommand("npm test > src/expected.out").mutates, true);
+  assert.equal(classifyCommand("npm test > out.log").mutates, false);
+  assert.equal(classifyCommand("npm test > /tmp/out.log").mutates, false);
 });
 
 // Second Codex review of INFER-521.

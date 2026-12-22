@@ -1258,13 +1258,21 @@ s.serve_forever()
     const repo = fixtureRepo();
     const root = corpus();
     const meta = JSON.parse(readFileSync(join(root, TASK_A, "meta.json"), "utf8"));
-    for (const bad of ["../escape.ts", "/abs/oracle.ts", "a/../b.ts", "test/ok.ts\nrm"]) {
-      Object.assign(meta, { hiddenOracle: true, oracleCmd: bad });
+    for (const bad of ["../escape.ts", "/abs/oracle.ts", "a/../b.ts", "test/ok.ts\nrm", "node_modules/x/index.js", ".git/hooks/x", "./oracle.ts", ".arm.log"]) {
+      Object.assign(meta, { hiddenOracle: "oracle/hidden.ts", oracleCmd: bad });
       writeFileSync(join(root, TASK_A, "meta.json"), JSON.stringify(meta, null, 2) + "\n");
       writeManifest(root);
       const r = codeLoop(repo, ["--tasks-root", root, "--list-tasks"]);
       expect(r.status, `${JSON.stringify(bad)}: ${r.stderr}`).toBe(9);
-      expect(r.stderr).toContain("'oracleCmd' must be a path");
+      expect(r.stderr).toContain("'oracleCmd' must");
+    }
+    for (const badHidden of ["../secret.ts", "/abs/secret.ts", "./secret.ts", true, ["oracle/x.ts"]]) {
+      Object.assign(meta, { hiddenOracle: badHidden, oracleCmd: "test/sum.oracle.ts" });
+      writeFileSync(join(root, TASK_A, "meta.json"), JSON.stringify(meta, null, 2) + "\n");
+      writeManifest(root);
+      const r = codeLoop(repo, ["--tasks-root", root, "--list-tasks"]);
+      expect(r.status, `hiddenOracle=${JSON.stringify(badHidden)}: ${r.stderr}`).toBe(9);
+      expect(r.stderr).toContain("'hiddenOracle' must");
     }
   });
 

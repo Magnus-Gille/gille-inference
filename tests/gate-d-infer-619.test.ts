@@ -118,4 +118,120 @@ exit 0
     ).trim();
     expect(counted).toBe("0");
   });
+
+  it("classifies 429, 402, and empty-text assistant error blocks as arm-infra-error", () => {
+    const dir = tmp("gd-619-codes-");
+    const repo = join(dir, "repo");
+    const work = join(dir, "work");
+    const out = join(dir, "results.jsonl");
+    const bin = join(dir, "bin");
+    mkdirSync(join(repo, "gate-d"), { recursive: true });
+    mkdirSync(join(repo, "scripts"), { recursive: true });
+    mkdirSync(work, { recursive: true });
+    mkdirSync(bin, { recursive: true });
+
+    for (const f of ["package.json", "tsconfig.json"]) cpSync(join(REAL_ROOT, f), join(repo, f));
+    for (const f of ["run.sh", "sweep.sh", "check.sh", "gate_d_corpus.py", "prompt-identity.sh", "path-inside.py", "peek-scan.py", "corpus.json"]) {
+      cpSync(join(REAL_ROOT, "gate-d", f), join(repo, "gate-d", f));
+    }
+    cpSync(join(REAL_ROOT, "gate-d", "tasks"), join(repo, "gate-d", "tasks"), { recursive: true });
+    cpSync(join(REAL_ROOT, "scripts", "pi-benchmark-telemetry.ts"), join(repo, "scripts", "pi-benchmark-telemetry.ts"));
+    cpSync(join(REAL_ROOT, "scripts", "pi-verification-telemetry.ts"), join(repo, "scripts", "pi-verification-telemetry.ts"));
+    execFileSync("ln", ["-s", join(REAL_ROOT, "node_modules"), join(repo, "node_modules")]);
+
+    const cases = [
+      { type: "message_end", message: { role: "assistant", content: [], usage: { input: 0, output: 0 }, stopReason: "error", errorMessage: "HTTP 429 rate_limit_exceeded" } },
+      { type: "message_end", message: { role: "assistant", content: [], usage: { input: 0, output: 0 }, stopReason: "error", errorMessage: "HTTP 402 credits_exhausted" } },
+      { type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "" }], usage: { input: 0, output: 0 }, stopReason: "error", errorMessage: "HTTP 401 unauthorized" } },
+    ];
+    for (const ev of cases) {
+      writeFileSync(join(bin, "pi"), `#!/usr/bin/env bash\nprintf '%s\\n' '${JSON.stringify(ev)}'\nexit 0\n`);
+      chmodSync(join(bin, "pi"), 0o755);
+      execFileSync("bash", [join(repo, "gate-d", "run.sh"), "pi", "01-make-failing-test-pass"], {
+        env: {
+          ...process.env,
+          PATH: `${bin}:${process.env.PATH ?? ""}`,
+          GW: "https://example.invalid/v1",
+          GW_KEY: "dummy-619-key",
+          MODEL: "test-model",
+          GATE_D_WORKROOT: work,
+          GATE_D_OUT: out,
+        },
+        stdio: "pipe",
+      });
+    }
+
+    const rows = readFileSync(out, "utf8").trim().split("\n").map((l) => JSON.parse(l) as Record<string, unknown>);
+    expect(rows).toHaveLength(cases.length);
+    for (const r of rows) {
+      expect(r.exitClass).toBe("arm-infra-error");
+      expect(r.pass).toBe(false);
+    }
+  });
+
+  it("aborts sweep.sh after consecutive arm-infra-error rows", () => {
+    const dir = tmp("gd-619-abort-");
+    const repo = join(dir, "repo");
+    const work = join(dir, "work");
+    const out = join(dir, "results.jsonl");
+    const bin = join(dir, "bin");
+    mkdirSync(join(repo, "gate-d"), { recursive: true });
+    mkdirSync(join(repo, "scripts"), { recursive: true });
+    mkdirSync(work, { recursive: true });
+    mkdirSync(bin, { recursive: true });
+
+    for (const f of ["package.json", "tsconfig.json"]) cpSync(join(REAL_ROOT, f), join(repo, f));
+    for (const f of ["run.sh", "sweep.sh", "check.sh", "gate_d_corpus.py", "prompt-identity.sh", "path-inside.py", "peek-scan.py", "corpus.json"]) {
+      cpSync(join(REAL_ROOT, "gate-d", f), join(repo, "gate-d", f));
+    }
+    cpSync(join(REAL_ROOT, "gate-d", "tasks"), join(repo, "gate-d", "tasks"), { recursive: true });
+    cpSync(join(REAL_ROOT, "scripts", "pi-benchmark-telemetry.ts"), join(repo, "scripts", "pi-benchmark-telemetry.ts"));
+    cpSync(join(REAL_ROOT, "scripts", "pi-verification-telemetry.ts"), join(repo, "scripts", "pi-verification-telemetry.ts"));
+    execFileSync("ln", ["-s", join(REAL_ROOT, "node_modules"), join(repo, "node_modules")]);
+
+    const curlLog = join(dir, "curl.log");
+    writeFileSync(join(bin, "curl"), `#!/usr/bin/env bash\necho reset >> "${curlLog}"\n`);
+    chmodSync(join(bin, "curl"), 0o755);
+    writeFileSync(
+      join(bin, "pi"),
+      `#!/usr/bin/env bash
+printf '%s\\n' '{"type":"message_end","message":{"role":"assistant","content":[],"usage":{"input":0,"output":0},"stopReason":"error","errorMessage":"HTTP 401 invalid_api_key"}}'
+exit 0
+`,
+    );
+    chmodSync(join(bin, "pi"), 0o755);
+
+    let exitCode = 0;
+    let combined = "";
+    try {
+      execFileSync("bash", [join(repo, "gate-d", "sweep.sh")], {
+        env: {
+          ...process.env,
+          PATH: `${bin}:${process.env.PATH ?? ""}`,
+          GW: "https://example.invalid/v1",
+          GW_KEY: "dummy-619-key",
+          MODEL: "test-model",
+          ARMS: "pi",
+          SEEDS: "1",
+          GATE_D_WORKROOT: work,
+          GATE_D_OUT: out,
+          GATE_D_LOG: join(dir, "sweep.log"),
+          GATE_D_MAX_CONSECUTIVE_INFRA: "2",
+        },
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+    } catch (err) {
+      const e = err as { status?: number; stdout?: string; stderr?: string };
+      exitCode = e.status ?? -1;
+      combined = `${e.stdout ?? ""}${e.stderr ?? ""}`;
+    }
+
+    expect(exitCode).toBe(4);
+    expect(combined).toContain("2 consecutive arm-infra-error rows");
+    const rows = readFileSync(out, "utf8").trim().split("\n");
+    expect(rows).toHaveLength(2);
+    // First infra row triggered reset_model (2 curls); second aborted without resetting.
+    expect(readFileSync(curlLog, "utf8").trim().split("\n")).toHaveLength(2);
+  }, 30_000);
 });
