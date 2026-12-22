@@ -60,6 +60,13 @@ export interface CanaryConfig {
    */
   draftGguf: string | null;
   draftGgufSha256: string | null;
+  /**
+   * Optional multimodal projector (`-mm`) for vision-enabled release canaries (INFER-647). Pinned by
+   * sha256 like the main GGUF and passed as `-mm` on every arm so vision stays verified. Both fields
+   * are present together or absent together.
+   */
+  mmproj: string | null;
+  mmprojSha256: string | null;
   runtimeBin: string;
   port: number;
   windowSeconds: number;
@@ -113,7 +120,8 @@ const SERVER_FLAGS = new Set([
 /** Spec types that need the config's pinned draft model; the runner adds `-md` for them. */
 export const DRAFT_MODEL_SPEC_TYPES: ReadonlySet<string> = new Set(["draft-dflash", "draft-dflash2"]);
 const SUITE_FLAGS = new Set([
-  "--only", "--long-k", "--long-tolerance", "--long-max-tokens", "--thinking-control", "--suite-deadline", "--speed-prompts",
+  "--only", "--long-k", "--long-tolerance", "--long-max-tokens", "--text-max-tokens", "--image-max-tokens",
+  "--thinking-control", "--suite-deadline", "--speed-prompts",
   "--speed-reps", "--max-tokens", "--timeout", "--request-deadline",
 ]);
 
@@ -220,7 +228,7 @@ export function parseCanaryConfig(text: string): CanaryConfig {
     fail("not valid JSON");
   }
   if (typeof raw !== "object" || raw === null || Array.isArray(raw)) fail("must be an object");
-  const known = new Set(["ticket", "model", "gguf", "ggufSha256", "draftGguf", "draftGgufSha256", "runtimeBin", "port", "windowSeconds", "minStartUsableGiB", "arms"]);
+  const known = new Set(["ticket", "model", "gguf", "ggufSha256", "draftGguf", "draftGgufSha256", "mmproj", "mmprojSha256", "runtimeBin", "port", "windowSeconds", "minStartUsableGiB", "arms"]);
   for (const key of Object.keys(raw)) if (!known.has(key)) fail(`unknown field ${key}`);
   const { ticket, model, gguf, ggufSha256, runtimeBin, port, windowSeconds, arms } = raw;
   // Default only when the field is absent: an explicit null is invalid, never a lower floor.
@@ -246,6 +254,17 @@ export function parseCanaryConfig(text: string): CanaryConfig {
     if (posix.normalize(draftGguf) !== draftGguf || draftGguf.endsWith("/")) fail("draftGguf must be a canonical path");
     if (draftGguf === gguf) fail("draftGguf must differ from gguf");
     if (typeof draftGgufSha256 !== "string" || !/^[0-9a-f]{64}$/.test(draftGgufSha256)) fail("draftGgufSha256 must be 64 lowercase hex");
+  }
+  const hasMmprojPath = Object.hasOwn(raw, "mmproj");
+  if (hasMmprojPath !== Object.hasOwn(raw, "mmprojSha256")) fail("mmproj and mmprojSha256 must be set together");
+  const mmproj = hasMmprojPath ? raw["mmproj"] : null;
+  const mmprojSha256 = hasMmprojPath ? raw["mmprojSha256"] : null;
+  if (hasMmprojPath) {
+    if (typeof mmproj !== "string" || !ABS_PATH.test(mmproj) || mmproj.split("/").includes("..")) fail("mmproj must be an absolute path under /home/magnus");
+    if (posix.normalize(mmproj) !== mmproj || mmproj.endsWith("/")) fail("mmproj must be a canonical path");
+    if (mmproj === gguf) fail("mmproj must differ from gguf");
+    if (hasDraftPath && mmproj === draftGguf) fail("mmproj must differ from draftGguf");
+    if (typeof mmprojSha256 !== "string" || !/^[0-9a-f]{64}$/.test(mmprojSha256)) fail("mmprojSha256 must be 64 lowercase hex");
   }
   if (typeof port !== "number" || !Number.isInteger(port) || port < CANARY_LIMITS.minPort || port > CANARY_LIMITS.maxPort) {
     fail(`port must be ${CANARY_LIMITS.minPort}–${CANARY_LIMITS.maxPort}`);
@@ -302,12 +321,16 @@ export function parseCanaryConfig(text: string): CanaryConfig {
   });
   if (!parsed.some((a) => a.required)) fail("at least one arm must be required");
   if (hasDraftPath && !parsed.some((a) => usesDraftModel(a.serverArgs))) fail("draftGguf is set but no arm uses a draft-model --spec-type");
+  if (hasMmprojPath && parsed.some((a) => a.benchmark !== undefined)) {
+    fail("mmproj cannot be combined with benchmark arms until provenance records mmprojArtifactSha256");
+  }
   if (parsed.some((a, i) => a.required && parsed.slice(0, i).some((b) => !b.required))) {
     fail("required arms must come before optional ones");
   }
   return {
     ticket, model, gguf: gguf as string, ggufSha256,
     draftGguf: draftGguf as string | null, draftGgufSha256: draftGgufSha256 as string | null,
+    mmproj: mmproj as string | null, mmprojSha256: mmprojSha256 as string | null,
     runtimeBin: runtimeBin as string, port, windowSeconds, minStartUsableGiB, arms: parsed,
   };
 }
@@ -368,10 +391,12 @@ export function canaryOrigin(config: CanaryConfig): string {
  */
 export function serverArgv(config: CanaryConfig, arm: CanaryArm): string[] {
   const draft = config.draftGguf !== null && usesDraftModel(arm.serverArgs) ? ["-md", config.draftGguf] : [];
+  const mmproj = config.mmproj !== null ? ["-mm", config.mmproj] : [];
   return [
     config.runtimeBin,
     "-m", config.gguf,
     ...draft,
+    ...mmproj,
     "--alias", config.model,
     "--host", "127.0.0.1",
     "--port", String(config.port),

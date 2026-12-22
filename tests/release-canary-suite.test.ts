@@ -514,4 +514,33 @@ describe("release-canary-suite internals (INFER-546)", () => {
     expect(run.stderr).toBe("");
     expect(run.stdout.trim()).toBe("connected True");
   });
+
+  it("supports --thinking-control effort-low with raised text/image budgets while keeping reasoning-off unverified (INFER-647)", async () => {
+    const url = await startStub("effort_low_only");
+    const run = runSuite(url, [
+      "--only", "text,image,reasoning",
+      "--thinking-control", "effort-low",
+      "--text-max-tokens", "1024",
+      "--image-max-tokens", "1024",
+    ]);
+    expect(run.byName["text-arith"]?.passed).toBe(true);
+    expect(run.byName["text-swedish"]?.passed).toBe(true);
+    expect(run.byName["text-json"]?.passed).toBe(true);
+    expect(run.byName["image"]?.passed).toBe(true);
+    expect((run.byName["image"]?.answers as Array<Record<string, unknown>>)[0]?.finish_reason).toBe("stop");
+    expect(run.byName["reasoning-off"]?.passed).toBe(false);
+    expect(run.byName["reasoning-off"]?.mode).toBe("unverified");
+  });
+
+  it("stops speed calibration early when chars=0 exceeds the target bucket (INFER-647)", async () => {
+    const url = await startStub("floor_prompt");
+    const run = runSuite(url, ["--only", "speed", "--speed-prompts", "100"]);
+    const check = run.byName["speed-100"]!;
+    expect(check.passed).toBe(false);
+    expect(check.size_verified).toBe(false);
+    expect(check.last_measured_prompt_tokens).toBe(168);
+    expect(check.calibration).toHaveLength(3); // 2 probes showing no drop + floor entry
+    expect(JSON.stringify(check.calibration)).toContain("floor: template + instruction exceeds target");
+    expect(run.status).toBe(1);
+  });
 });

@@ -172,6 +172,7 @@ async function sha256File(path: string): Promise<string> {
 
 /** Prefix of every draft-file problem; the arm loop turns one into a stop of the whole run. */
 export const DRAFT_PROBLEM_PREFIX = "the draft GGUF ";
+export const MMPROJ_PROBLEM_PREFIX = "the mmproj ";
 export const MODEL_PROBLEM_PREFIX = "the model GGUF ";
 export const RUNTIME_PROBLEM_PREFIX = "the runtime binary ";
 export const GATEWAY_DRIFT_PREFIX = "gateway revision changed: ";
@@ -411,6 +412,12 @@ async function staticProblems(
     draftOk = problem === null;
     if (problem !== null) problems.push(problem);
   }
+  let mmprojOk: boolean | null = null;
+  if (config.mmproj !== null && config.mmprojSha256 !== null) {
+    const problem = await pinnedFileProblem(config.mmproj, config.mmprojSha256, "mmproj");
+    mmprojOk = problem === null;
+    if (problem !== null) problems.push(problem);
+  }
   try {
     accessSync(config.runtimeBin, constants.X_OK);
   } catch {
@@ -526,6 +533,7 @@ async function staticProblems(
       configSha256: inputs.configSha256,
       ggufSha256Ok: ggufOk,
       draftGgufSha256Ok: draftOk,
+      mmprojSha256Ok: mmprojOk,
       runtimeBinarySha256Ok: hasBenchmark ? runtimeBinarySha256 !== null : null,
       runtimeBinarySha256,
       runtimeBundleSha256,
@@ -723,6 +731,7 @@ export async function runArm(
   }
   let draftSnap: { dev: bigint; ino: bigint; size: bigint; mtimeNs: bigint; ctimeNs: bigint } | null = null;
   let modelSnap: typeof draftSnap = null;
+  let mmprojSnap: typeof draftSnap = null;
   const readFileSnap = (path: string): typeof draftSnap => {
     try {
       const st = lstatSync(path, { bigint: true });
@@ -748,6 +757,26 @@ export async function runArm(
       return result;
     }
     // Hashing takes seconds: a stop rule that fired meanwhile must still prevent the launch.
+    if (signal.aborted) {
+      result.error = "stopped";
+      result.serverStopped = true;
+      return result;
+    }
+  }
+  if (config.mmproj !== null && config.mmprojSha256 !== null) {
+    const before = readFileSnap(config.mmproj);
+    const problem = await pinnedFileProblem(config.mmproj, config.mmprojSha256, "mmproj");
+    if (problem !== null) {
+      result.error = problem;
+      result.serverStopped = true;
+      return result;
+    }
+    mmprojSnap = readFileSnap(config.mmproj);
+    if (!sameFileSnap(before, mmprojSnap)) {
+      result.error = `${MMPROJ_PROBLEM_PREFIX}changed during verification`;
+      result.serverStopped = true;
+      return result;
+    }
     if (signal.aborted) {
       result.error = "stopped";
       result.serverStopped = true;
@@ -838,6 +867,11 @@ export async function runArm(
   // Re-check draft, model GGUF, and runtime binary metadata synchronously after the awaited window request (zero awaits before spawn).
   if (draftSnap !== null && config.draftGguf !== null && !sameFileSnap(draftSnap, readFileSnap(config.draftGguf))) {
     result.error = `${DRAFT_PROBLEM_PREFIX}changed while revalidating the maintenance window`;
+    result.serverStopped = true;
+    return result;
+  }
+  if (mmprojSnap !== null && config.mmproj !== null && !sameFileSnap(mmprojSnap, readFileSnap(config.mmproj))) {
+    result.error = `${MMPROJ_PROBLEM_PREFIX}changed while revalidating the maintenance window`;
     result.serverStopped = true;
     return result;
   }
@@ -1028,7 +1062,7 @@ export async function runCanaryArmLoop(opts: {
     arms.push(ran);
     // A draft that changed after preflight stops the run, even on an optional arm: the
     // verdict must not stay GO when pinned bytes moved during the window.
-    if (ran.error !== null && (ran.error.startsWith(DRAFT_PROBLEM_PREFIX) || ran.error.startsWith(MODEL_PROBLEM_PREFIX) || ran.error.startsWith(RUNTIME_PROBLEM_PREFIX))) {
+    if (ran.error !== null && (ran.error.startsWith(DRAFT_PROBLEM_PREFIX) || ran.error.startsWith(MMPROJ_PROBLEM_PREFIX) || ran.error.startsWith(MODEL_PROBLEM_PREFIX) || ran.error.startsWith(RUNTIME_PROBLEM_PREFIX))) {
       opts.trip(ran.error);
       continue;
     }
