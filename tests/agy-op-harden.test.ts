@@ -116,6 +116,13 @@ describe("agy-op project-rc.sh (INFER-664 Stage 2)", () => {
     expect(perms.allow.some((r) => /^command\((curl|wget|ss|hf|huggingface-cli|top|sudo)\b/.test(r))).toBe(false);
     expect(perms.allow.some((r) => r.includes("llama"))).toBe(false);
     expect(perms.allow).not.toContain("command(tix)");
+    expect(perms.allow).not.toContain("command(.venv/bin/)");
+    expect(perms.allow).toContain("command(.venv/bin/python)");
+    expect(perms.allow).toContain("command(.venv/bin/pytest)");
+    expect(perms.allow).toContain("command(.venv/bin/ruff)");
+    expect(perms.allow).toContain("command(/home/agy-mariefred/.local/bin/uv)");
+    expect(perms.allow).toContain("write_file(/var/lib/m5-jobs/work/mariefredagy)");
+    expect(perms.allow).toContain("command(/var/lib/m5-jobs/work/mariefredagy/repo/.venv/bin/python)");
 
     // Reject unsafe mode/permission overrides, blanket regex allows, cross-account paths, and missing denies.
     for (const bad of [
@@ -143,6 +150,11 @@ describe("agy-op project-rc.sh (INFER-664 Stage 2)", () => {
       { ...settings, permissions: { ...perms, allow: ["command(git push)"] } },
       { ...settings, permissions: { ...perms, allow: ["command(git  push)"] } },
       { ...settings, permissions: { ...perms, allow: ["read_file(/etc/gille-inference)"] } },
+      { ...settings, permissions: { ...perms, allow: ["read_file(/var/lib/gille-inference)"] } },
+      { ...settings, permissions: { ...perms, allow: ["read_file(/var/lib/m5-jobs/work/dronelab)"] } },
+      { ...settings, permissions: { ...perms, allow: ["write_file(/var/lib/m5-jobs/work/mariefredagy/../owner)"] } },
+      { ...settings, permissions: { ...perms, allow: ["command(/var/lib/m5-jobs/work/mariefredagy/repo/.venv/bin/python /var/lib/gille-inference/x)"] } },
+      { ...settings, permissions: { ...perms, allow: ["command(cat /var/lib/gille-inference/x)"] } },
       { ...settings, permissions: { ...perms, allow: ["read_file(/home/agy-other/work)"] } },
       { ...settings, permissions: { ...perms, allow: ["write_file(/home/agy-mariefred/../magnus)"] } },
       { ...settings, permissions: { ...perms, allow: ["command(sudo)"] } },
