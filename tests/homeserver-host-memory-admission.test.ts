@@ -94,6 +94,33 @@ describe("decideHostMemoryAdmission", () => {
     expect(withCredit.requiredBytes).toBe(60 * GIB);
   });
 
+  it("INFER-569 credits each resident model once even if /running or creditRunning lists duplicates", () => {
+    const config = cfg({ big: 48, other: 40 }, 12, { other: 25 });
+    const dupes = [
+      { model: "other", state: "ready" },
+      { model: "other", state: "ready" },
+    ];
+    // 20 GiB free + 25 GiB (once) = 45 GiB < 60 GiB required (double count would give 70 GiB -> false allow).
+    const viaRunning = decideHostMemoryAdmission({
+      requestedModel: "big",
+      running: dupes,
+      memory: mem(100, 20),
+      config,
+    });
+    expect(viaRunning.evictionCreditBytes).toBe(25 * GIB);
+    expect([viaRunning.outcome, viaRunning.reason]).toEqual(["refuse", "insufficient_memory"]);
+
+    const viaCreditRunning = decideHostMemoryAdmission({
+      requestedModel: "big",
+      running: [{ model: "other", state: "ready" }],
+      creditRunning: dupes,
+      memory: mem(100, 20),
+      config,
+    });
+    expect(viaCreditRunning.evictionCreditBytes).toBe(25 * GIB);
+    expect([viaCreditRunning.outcome, viaCreditRunning.reason]).toEqual(["refuse", "insufficient_memory"]);
+  });
+
   it("refuses an over-budget request", () => {
     const d = decideHostMemoryAdmission({
       requestedModel: "big",
