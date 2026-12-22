@@ -60,6 +60,17 @@ describe("AdmissionController.occupancy(TRUST)", () => {
       maxInflight: 2,
       inflight: 0,
       maintenance: "off",
+      activity: {
+        ownerActive: false,
+        guestActive: false,
+        ownerInflight: 0,
+        guestInflight: 0,
+        backgroundInflight: 0,
+        ownerQueued: 0,
+        guestQueued: 0,
+        totalOwnerInflight: 0,
+        totalGuestInflight: 0,
+      },
       slots: [],
       queued: [],
       lanes: [],
@@ -190,6 +201,47 @@ describe("occupancy attribution and content-blindness (review findings)", () => 
     const before = (ctrl as unknown as { rejectionBuckets: unknown[] }).rejectionBuckets.length;
     expect(ctrl.occupancy().rejections.total).toBe(0);
     expect((ctrl as unknown as { rejectionBuckets: unknown[] }).rejectionBuckets.length).toBe(before);
+  });
+
+  it("summarises owner vs guest activity across GPU and linked lanes and strips guest client labels (INFER-663)", async () => {
+    const c = clock();
+    const ctrl = new AdmissionController({ maxInflight: 2, ownerQueueMaxMs: 60_000, retryAfterAtCapSeconds: 2, now: c.now });
+    const evalLane = new AdmissionController({ maxInflight: 1, ownerQueueMaxMs: 60_000, retryAfterAtCapSeconds: 2, now: c.now, maintenanceSource: ctrl, laneName: "eval_cpu" });
+
+    const releaseOwner = await ctrl.acquire(ownerReq({ keyId: "alice", requestedModel: "m1", route: "chat", client: "opencode-1" }));
+    const releaseGuest = await ctrl.acquire(guestReq({ keyId: "guest-1", requestedModel: "m2", route: "chat", client: "should-be-dropped" }));
+    const releaseEvalOwner = await evalLane.acquire(ownerReq({ keyId: "alice", requestedModel: "cpu-model", route: "systemone", client: "eval-runner" }));
+    const waitingOwner = ctrl.acquire(ownerReq({ keyId: "bob", requestedModel: "m3", route: "chat", client: "cli-bob" }));
+
+    const occ = ctrl.occupancy(TRUST);
+    expect(occ.activity).toEqual({
+      ownerActive: true,
+      guestActive: true,
+      ownerInflight: 1,
+      guestInflight: 1,
+      backgroundInflight: 0,
+      ownerQueued: 1,
+      guestQueued: 0,
+      totalOwnerInflight: 2,
+      totalGuestInflight: 1,
+    });
+    expect(occ.slots.find((s) => s.lane === "owner")?.client).toBe("opencode-1");
+    expect(occ.slots.find((s) => s.lane === "guest")?.client).toBeNull();
+    expect(JSON.stringify(occ)).not.toContain("should-be-dropped");
+    expect(occ.queued[0]?.client).toBe("cli-bob");
+
+    releaseGuest();
+    const occ2 = ctrl.occupancy(TRUST);
+    expect(occ2.activity.guestActive).toBe(false);
+    expect(occ2.activity.ownerActive).toBe(true);
+    expect(occ2.activity.totalGuestInflight).toBe(0);
+    expect(occ2.activity.ownerInflight).toBe(2);
+
+    releaseOwner();
+    const releaseBob = await waitingOwner;
+    releaseBob();
+    releaseEvalOwner();
+    expect(ctrl.occupancy(TRUST).activity).toMatchObject({ ownerActive: false, guestActive: false, totalOwnerInflight: 0, totalGuestInflight: 0 });
   });
 
   it("shows display attribution instead of the worker identity", async () => {

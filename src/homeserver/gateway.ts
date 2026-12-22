@@ -1,5 +1,5 @@
 import { stripToolsForToolChoiceNone, TOOL_CHOICE_NONE_CONTRACT } from "./tool-choice-none.js";
-import { createServer, type Server, type IncomingMessage, type ServerResponse } from "node:http";
+import { createServer, type Server, type IncomingHttpHeaders, type IncomingMessage, type ServerResponse } from "node:http";
 import { attributeGpuMemory, type GpuAttribution } from "./gpu-attribution.js";
 import { timingSafeEqual, createHash, randomUUID } from "node:crypto";
 import { pipeline, Readable } from "node:stream";
@@ -1338,6 +1338,30 @@ function parseChatBody(raw: string): ParsedChatBody {
  * handleChatProxy and handleDelegate return the actual token count used; for admission
  * and quota rejections the token count remains null (no inference ran).
  */
+const OWNER_CLIENT_HEADER_RE = /^[A-Za-z0-9._:@/-]{1,64}$/;
+const OWNER_USER_AGENT_TOKEN_RE = /^[A-Za-z0-9._/-]{1,48}$/;
+
+/**
+ * INFER-663: bounded, owner-only client label for `GET /admin/admission` so tools/sessions sharing
+ * an owner key (e.g. `gateway-owner-r6`) are distinguishable. Guest traffic always returns `null`.
+ */
+export function extractOwnerClientLabel(headers: IncomingHttpHeaders, tier: string): string | null {
+  if (tier !== "owner") return null;
+  const rawClient = headers["x-m5-client"];
+  const clientVal = Array.isArray(rawClient) ? rawClient[0] : rawClient;
+  if (typeof clientVal === "string") {
+    const trimmed = clientVal.trim();
+    if (OWNER_CLIENT_HEADER_RE.test(trimmed)) return trimmed;
+  }
+  const rawUa = headers["user-agent"];
+  const uaVal = Array.isArray(rawUa) ? rawUa[0] : rawUa;
+  if (typeof uaVal === "string") {
+    const firstToken = uaVal.trim().split(/\s+/)[0] ?? "";
+    if (OWNER_USER_AGENT_TOKEN_RE.test(firstToken)) return firstToken;
+  }
+  return null;
+}
+
 async function admitAndMeterLogged(
   res: ServerResponse,
   controller: AdmissionController,
@@ -1349,6 +1373,8 @@ async function admitAndMeterLogged(
   surface: "chat" | "systemone" | "embedding" = "chat",
   /** Occupancy-view route label when it differs from `surface` (INFER-638), e.g. `delegate`. */
   admissionRoute?: string,
+  /** Owner-only bounded client label for the occupancy view (INFER-663). */
+  client: string | null = null,
 ): Promise<void> {
   // Lifetime credit cap (non-resetting). Refuse BEFORE any inference if the key has spent
   // its budget. Distinct from the daily-resetting quota below: this never frees up on its own.
@@ -1518,6 +1544,7 @@ async function admitAndMeterLogged(
           keyInflight: keyInflight.get(principal.alias) ?? 0,
           keyId: principal.alias,
           route: admissionRoute ?? surface,
+          client,
           ...(principal.keyHash !== null
             ? { resolveKeyMaxParallel: () => lookupActiveKeyByAlias(principal.alias)?.maxParallel }
             : {}),
@@ -3891,6 +3918,7 @@ async function handleAudioTranscriptionAdmitted(
       keyInflight: keyInflight.get(principal.alias) ?? 0,
       keyId: principal.alias,
       route: "audio",
+      client: extractOwnerClientLabel(req.headers, principal.tier),
       ...(principal.keyHash !== null
         ? { resolveKeyMaxParallel: () => lookupActiveKeyByAlias(principal.alias)?.maxParallel }
         : {}),
@@ -4256,6 +4284,7 @@ async function handleImageGeneration(
       keyInflight: keyInflight.get(principal.alias) ?? 0,
       keyId: principal.alias,
       route: "image",
+      client: extractOwnerClientLabel(req.headers, principal.tier),
       ...(principal.keyHash !== null
         ? { resolveKeyMaxParallel: () => lookupActiveKeyByAlias(principal.alias)?.maxParallel }
         : {}),
@@ -4422,6 +4451,7 @@ async function handleAdminLoad(req: IncomingMessage, res: ServerResponse,
     // exclusion. Check memory only after the slot is held, immediately before backend start.
     release = await controller.acquire({ lane: principal.tier as Lane,
       requestedModel: body.modelKey, keyId: principal.alias, route: "admin_load",
+      client: extractOwnerClientLabel(req.headers, principal.tier),
       keyMaxParallel: principal.maxParallel, keyInflight: keyInflight.get(principal.alias) ?? 0,
       ...(principal.keyHash !== null
         ? { resolveKeyMaxParallel: () => lookupActiveKeyByAlias(principal.alias)?.maxParallel }
@@ -6310,6 +6340,7 @@ export async function handleRequest(
         controller,
         gatewayRequestId: `opaque:${lctx.requestId}`,
         userAgent: typeof req.headers["user-agent"] === "string" ? req.headers["user-agent"] : null,
+        client: extractOwnerClientLabel(req.headers, principal.tier),
         learningTaskCapabilityEpoch,
         hostMemoryAdmission: hostMemoryDeps,
         ...(askJobStore === undefined ? {} : { askJobs: askJobStore }),
@@ -6375,7 +6406,8 @@ export async function handleRequest(
       const laneController = evalCpuSocketPath(cfg.evalCpuModels ?? [], parsed.model) !== null
         ? evalLaneController(controller, cfg) : controller;
       await admitAndMeterLogged(res, laneController, principal, parsed.model, estimatedTokens, lctx,
-        () => handleSystemOneProxy(parsed, res, cfg, lctx, hostMemoryDeps), "systemone");
+        () => handleSystemOneProxy(parsed, res, cfg, lctx, hostMemoryDeps), "systemone", undefined,
+        extractOwnerClientLabel(req.headers, principal.tier));
       if (lctx.outcome === "upstream_unavailable") failureBackoff?.recordFailure(parsed.model, "upstream_unavailable");
       else if (lctx.outcome === "upstream_timeout") failureBackoff?.recordFailure(parsed.model, "upstream_timeout");
       else if (lctx.outcome === "ok") failureBackoff?.recordSuccess(parsed.model);
@@ -6438,7 +6470,8 @@ export async function handleRequest(
         lctx.model = cfg.embeddingModels.includes(parsed.model) ? parsed.model : "unknown";
         await admitAndMeterLogged(res, controller, principal, parsed.model,
           embeddingTokenReservation(parsed), lctx,
-          () => handleEmbeddingProxy(parsed, res, cfg, lctx), "embedding");
+          () => handleEmbeddingProxy(parsed, res, cfg, lctx), "embedding", undefined,
+          extractOwnerClientLabel(req.headers, principal.tier));
       } finally {
         embeddingInFlight.delete(controller);
       }
@@ -6608,7 +6641,7 @@ export async function handleRequest(
         traceOutcomeOverride = result.traceOutcome ?? null;
         traceErrorClassOverride = result.traceErrorClass ?? null;
         return result;
-      });
+      }, "chat", undefined, extractOwnerClientLabel(req.headers, principal.tier));
       if (lctx.status === 502 && ["upstream_error", "upstream_unavailable"].includes(lctx.errorClass ?? "")) {
         failureBackoff?.recordFailure(parsed.model, "upstream_unavailable");
       } else if (lctx.status === 504 && lctx.errorClass === "upstream_timeout") {
@@ -6790,6 +6823,7 @@ export async function handleRequest(
         ),
         "chat",
         "delegate",
+        extractOwnerClientLabel(req.headers, principal.tier),
       );
       return;
     }

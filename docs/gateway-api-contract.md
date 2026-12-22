@@ -1089,9 +1089,10 @@ explicitly ineligible for joined learning-task evidence.
 `costTrace.verifiedSavings*` is zero unless the local verifier returns `pass`; see
 `docs/delegation-cost-accounting.md` for the accounting rules and env knobs.
 
-### GET `/admin/admission` (admin scope only, INFER-638)
+### GET `/admin/admission` (admin scope only, INFER-638 / INFER-663)
 
-Answers "why is the gateway busy?" without exposing content. Admin scope only; every other key gets
+Answers "why is the gateway busy?" and "is it my own traffic or a guest?" without exposing content.
+Admin scope only; every other key gets
 the same `403 route_not_allowed` as `/admin/maintenance`. No inference, backend call, model load,
 maintenance change or admission-state mutation.
 
@@ -1102,11 +1103,23 @@ interface AdmissionView {
   maxInflight: number;
   inflight: number;
   maintenance: "off" | "guest" | "exclusive";
+  activity: {                       // owner-vs-guest summary across GPU + linked lanes (INFER-663)
+    ownerActive: boolean;           // totalOwnerInflight > 0 or any queued owner waiter
+    guestActive: boolean;           // totalGuestInflight > 0 or any queued guest waiter
+    ownerInflight: number;          // GPU lane
+    guestInflight: number;          // GPU lane
+    backgroundInflight: number;     // preemptible measurement lease
+    ownerQueued: number;            // GPU lane
+    guestQueued: number;            // GPU lane
+    totalOwnerInflight: number;     // GPU + linked lanes combined
+    totalGuestInflight: number;     // GPU + linked lanes combined
+  };
   slots: Array<{
     id: number;                     // opaque, process-local
     kind: "request" | "background"; // background = preemptible measurement lease
     lane: "owner" | "guest" | null;
     key: string | null;             // key alias (never the key or its hash); an image job shows its submitter
+    client: string | null;          // owner-only bounded label (X-M5-Client or first User-Agent token); always null for guests/background (INFER-663)
     model: string | null;           // server-owned ids only (cached catalogue, never refreshed by this read, or configured models); else "unknown"
     route: string | null;           // chat | systemone | embedding | delegate | ask | tokenize | prompt_<utility> | audio | image | admin_load | background
     admittedAt: string;
@@ -1115,6 +1128,7 @@ interface AdmissionView {
   }>;
   queued: Array<{
     id: number; position: number; lane: "owner" | "guest"; key: string | null;
+    client: string | null;          // owner-only bounded label; always null for guests
     model: string | null; route: string | null; enqueuedAt: string; waitMs: number;
     keyCapped: boolean;             // held back by its own key's parallel cap, not a global slot
   }>;                               // the oldest 50 waiters

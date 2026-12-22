@@ -800,6 +800,8 @@ export interface RunChatArgs {
   responseFormat?: ResponseFormat;
   /** Expose native reasoning only when true AND the authenticated caller is owner-tier. */
   includeReasoning?: boolean;
+  /** Owner-only bounded client label for `GET /admin/admission` (INFER-663). */
+  client?: string | null;
   /**
    * #33: an already-ADMITTED LearningTaskContract Hugin request stamp, when the caller has one —
    * threaded straight through to the ledger write's evidence-identity derivation (lane "mcp-ask"),
@@ -1192,6 +1194,7 @@ export async function runChatCompletion(
       keyInflight: inflight.current(principal.alias),
       keyId: principal.alias,
       route: "ask",
+      client: principal.tier === "owner" ? (args.client ?? null) : null,
       ...(principal.keyHash !== null
         ? { resolveKeyMaxParallel: () => lookupActiveKeyByAlias(principal.alias)?.maxParallel }
         : {}),
@@ -1806,6 +1809,8 @@ interface ToolCallContext {
   controller: AdmissionController;
   gatewayRequestId: string;
   userAgent: string | null;
+  /** Owner-only bounded client label for `GET /admin/admission` (INFER-663); never copied into async jobs. */
+  client?: string | null;
   learningTaskCapabilityEpoch: LearningTaskCapabilityEpoch;
   /** #350 whole-host memory admission readers; absent in tests that predate it (feature then inert). */
   hostMemoryAdmission?: HostMemoryAdmissionDeps;
@@ -2069,6 +2074,7 @@ async function callTool(
       topK,
       minP,
       ...(contentCapture === "suppressed" ? { contentCapture } : {}),
+      ...(ctx.client === undefined ? {} : { client: ctx.client }),
       ...(ctx.signal === undefined ? {} : { abortSignal: ctx.signal }),
       ...(ctx.clientClosed === undefined ? {} : { clientClosed: ctx.clientClosed }),
       // Only the async job runner sets jobStillAuthorized (see runAskJob's callTool).
