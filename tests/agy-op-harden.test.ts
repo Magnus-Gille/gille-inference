@@ -123,6 +123,7 @@ describe("agy-op project-rc.sh (INFER-664 Stage 2)", () => {
     expect(perms.allow).toContain("command(/home/agy-mariefred/.local/bin/uv)");
     expect(perms.allow).toContain("write_file(/var/lib/m5-jobs/work/mariefredagy)");
     expect(perms.allow).toContain("command(/var/lib/m5-jobs/work/mariefredagy/repo/.venv/bin/python)");
+    expect(perms.allow).toContain("command(rsync)");
 
     // Reject unsafe mode/permission overrides, blanket regex allows, cross-account paths, and missing denies.
     for (const bad of [
@@ -252,7 +253,10 @@ describe("agy-op project-rc.sh (INFER-664 Stage 2)", () => {
     expect(p).toContain("LoadCredential=geotorget:$CRED_SRC");
     expect(p).toContain("Environment=MARIEFRED_GEOTORGET_CRED_FILE=%d/geotorget");
     expect(p).toContain("${CRED_UNIT_LINES}ProtectProc=invisible");
-    expect(p).toContain('*"geotorget:$CRED_SRC"*) ;;');
+    expect(p).not.toContain("systemctl show -p LoadCredential");
+    expect(p).toContain('systemctl cat "$UNIT" | grep -Fxq "LoadCredential=geotorget:$CRED_SRC"');
+    expect(p).toContain('test -r "/run/credentials/$UNIT.service/geotorget"');
+    expect(p).toContain("MARIEFRED_GEOTORGET_CRED_FILE=/run/credentials/$UNIT.service/geotorget");
   });
 
   it("registers mariefredagy in m5-jobs policy and allows both mariefred and mariefredagy in mariefred-pilot", () => {

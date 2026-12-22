@@ -122,6 +122,7 @@
       "command(mkdir)",
       "command(cp)",
       "command(mv)",
+      "command(rsync)",
       "command(rm)",
       "command(touch)",
       "command(ln)",

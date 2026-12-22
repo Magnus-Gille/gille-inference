@@ -841,11 +841,10 @@ want PrivateDevices yes
 want NoNewPrivileges yes
 want RestrictNamespaces yes
 if [ -n "$CRED_UNIT_LINES" ]; then
-  got_cred=$(systemctl show -p LoadCredential --value "$UNIT")
-  case "$got_cred" in
-    *"geotorget:$CRED_SRC"*) ;;
-    *) echo "MISMATCH LoadCredential: got '$got_cred', want 'geotorget:$CRED_SRC'"; fail=1 ;;
-  esac
+  systemctl cat "$UNIT" | grep -Fxq "LoadCredential=geotorget:$CRED_SRC" \
+    || { echo "MISMATCH LoadCredential: unit does not declare geotorget:$CRED_SRC"; fail=1; }
+  systemctl cat "$UNIT" | grep -Fxq "Environment=MARIEFRED_GEOTORGET_CRED_FILE=%d/geotorget" \
+    || { echo "MISMATCH Environment: unit does not declare MARIEFRED_GEOTORGET_CRED_FILE=%d/geotorget"; fail=1; }
 fi
 [ -n "$(systemctl show -p IPAddressDeny --value "$UNIT")" ] || { echo "MISMATCH: IPAddressDeny not applied"; fail=1; }
 systemctl is-active --quiet "$GUARD" || { echo "MISMATCH: $GUARD is not running"; fail=1; }
@@ -866,6 +865,13 @@ done
 tmux_pid=$(systemctl show -p MainPID --value "$UNIT")
 if [ "${tmux_pid:-0}" -gt 0 ] && [ "$(sudo readlink "/proc/$tmux_pid/exe" 2>/dev/null)" = /usr/bin/tmux ] && sudo grep -Eq "^0::/system\.slice/$UNIT\.service\$" "/proc/$tmux_pid/cgroup"; then
   [ "$(sudo cat "/proc/$tmux_pid/oom_score_adj")" = 1000 ] || { echo "MISMATCH: tmux oom_score_adj"; fail=1; }
+  if [ -n "$CRED_UNIT_LINES" ]; then
+    sudo nsenter -t "$tmux_pid" -m -- setpriv --reuid="$UID_N" --regid="$(id -g "$ACCT")" --clear-groups -- \
+      test -r "/run/credentials/$UNIT.service/geotorget" \
+      || { echo "MISMATCH: /run/credentials/$UNIT.service/geotorget not readable by $ACCT inside $UNIT"; fail=1; }
+    sudo cat "/proc/$tmux_pid/environ" | tr '\0' '\n' | grep -Fxq "MARIEFRED_GEOTORGET_CRED_FILE=/run/credentials/$UNIT.service/geotorget" \
+      || { echo "MISMATCH: MARIEFRED_GEOTORGET_CRED_FILE not set inside $UNIT"; fail=1; }
+  fi
 else
   echo "MISMATCH: the main process of $UNIT is not its tmux server inside the unit"; fail=1
 fi
