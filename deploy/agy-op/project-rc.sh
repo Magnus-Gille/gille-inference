@@ -298,7 +298,7 @@ rule = re.compile(r"^(command|read_file|write_file|read_url|execute_url|download
 if not all(rule.match(r) for r in rules): sys.exit(1)
 bad = ("sudo", "127.", "localhost", "/etc/", "/home/magnus", "/var/lib/", "credentials", ".env", ".key")
 lit_cmd = re.compile(r"^[A-Za-z0-9_./-]+$")
-safe_arg = re.compile(r"^[A-Za-z0-9_./:=+-]+(\[[0-9A-Za-z_-]+\]\+?)?$")
+safe_arg = re.compile(r"^[A-Za-z0-9_/:=-]+(?:\[[0-9A-Za-z_-]+\]\+)?$")
 for r in (p.get("allow") or []):
     tool, arg = rule.match(r).groups()
     if arg.startswith("*") or any(b in arg for b in bad): sys.exit(1)
@@ -307,7 +307,9 @@ for r in (p.get("allow") or []):
         if norm in ("git", "git push"): sys.exit(1)
         if arg.startswith("regex:"):
             toks = arg[len("regex:"):].split()
-            if not toks or not lit_cmd.match(toks[0]) or not all(safe_arg.match(t) for t in toks[1:]):
+            if len(toks) < 2 or not lit_cmd.match(toks[0]) or " ".join(toks) in ("git", "git push"):
+                sys.exit(1)
+            if not all(safe_arg.match(t) for t in toks[1:]):
                 sys.exit(1)
     if tool in ("read_file", "write_file"):
         in_home = arg == acct_home or arg.startswith(acct_home + "/")
