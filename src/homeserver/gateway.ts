@@ -2122,6 +2122,12 @@ function isLlamaUbatchContextOverflow(error: { type?: unknown; message?: unknown
   return inputTokens > contractTokens && batchTokens >= contractTokens;
 }
 
+function isContextOverflowErrorBody(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false;
+  const err = error as { code?: unknown; type?: unknown };
+  return err.code === "context_length_exceeded" || err.type === "exceed_context_size_error";
+}
+
 async function isSystemOneContextError(response: Response, contractTokens: number): Promise<boolean> {
   if (!response.headers.get("content-type")?.toLowerCase().startsWith("application/json")) {
     await response.body?.cancel(); return false;
@@ -2139,7 +2145,7 @@ async function isSystemOneContextError(response: Response, contractTokens: numbe
     const body = JSON.parse(Buffer.concat(chunks).toString("utf8")) as { error?: { code?: unknown; type?: unknown; message?: unknown } };
     if (response.status === 500) return isLlamaUbatchContextOverflow(body?.error, contractTokens);
     // Pinned llama.cpp exposes the closed type for context overflows; native adapters use code.
-    return body?.error?.code === "context_length_exceeded" || body?.error?.type === "exceed_context_size_error";
+    return isContextOverflowErrorBody(body?.error);
   } catch (error) {
     if (error instanceof SyntaxError) return false;
     throw error;
@@ -2154,13 +2160,9 @@ function classifyChatUpstreamClientError(
   if (status !== 400) return null;
   if (text.length <= 16384) {
     try {
-      const body = JSON.parse(text) as { error?: { code?: unknown; type?: unknown } } | null;
-      if (body && typeof body === "object") {
-        const err = body.error;
-        if (err && typeof err === "object" &&
-          (err.code === "context_length_exceeded" || err.type === "exceed_context_size_error")) {
-          return "context_length_exceeded";
-        }
+      const body = JSON.parse(text) as { error?: unknown } | null;
+      if (body && typeof body === "object" && isContextOverflowErrorBody(body.error)) {
+        return "context_length_exceeded";
       }
     } catch (error) {
       if (!(error instanceof SyntaxError)) throw error;

@@ -35,6 +35,9 @@ let mockMode:
   | "sse-complete"
   | "error-leak"
   | "error-400-leak"
+  | "error-400-plain"
+  | "error-400-oversize-context"
+  | "error-400-model-missing"
   | "error-400-context"
   | "error-413-leak"
   | "sse-slow"
@@ -54,6 +57,16 @@ function startUpstream(): Promise<void> {
     const chunks: Buffer[] = [];
     req.on("data", (c: Buffer) => chunks.push(c));
     req.on("end", () => {
+      if (req.method === "GET" && req.url === "/v1/models") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ data: [{ id: "qwen-backoff-check", object: "model" }] }));
+        return;
+      }
+      if (req.method === "GET" && req.url === "/running") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ running: [] }));
+        return;
+      }
       if (mockMode === "hang") {
         // Never respond — the gateway's AbortSignal.timeout fires → upstream_timeout.
         return;
@@ -134,6 +147,21 @@ function startUpstream(): Promise<void> {
         res.end(JSON.stringify({ error: UPSTREAM_LEAK_MARKER }));
         return;
       }
+      if (mockMode === "error-400-plain") {
+        res.writeHead(400, { "content-type": "text/plain" });
+        res.end(`bad request: ${UPSTREAM_LEAK_MARKER}`);
+        return;
+      }
+      if (mockMode === "error-400-oversize-context") {
+        res.writeHead(400, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: { type: "exceed_context_size_error", message: "x".repeat(20_000) } }));
+        return;
+      }
+      if (mockMode === "error-400-model-missing") {
+        res.writeHead(400, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: { message: "model not found on backend" } }));
+        return;
+      }
       if (mockMode === "no-body") {
         // Return a 204 No Content — fetch() sets body:null for 204, triggering the !upstream.body
         // path in the gateway's streaming branch. Used to test the L2 billing fix.
@@ -175,6 +203,7 @@ let mintKey: typeof import("../src/homeserver/keystore.js").mintKey;
 let lookupKey: typeof import("../src/homeserver/keystore.js").lookupKey;
 let resetQuotaWindows: typeof import("../src/homeserver/quota.js").resetQuotaWindows;
 let setConfig: typeof import("../src/homeserver/config.js").setConfig;
+let warmCatalogue: typeof import("../src/homeserver/catalogue.js").warmCatalogue;
 let gatewayPort = 0;
 let stopGateway: (() => Promise<void>) | null = null;
 
@@ -227,11 +256,13 @@ beforeAll(async () => {
   const ks = await import("../src/homeserver/keystore.js");
   const q = await import("../src/homeserver/quota.js");
   const cfgMod = await import("../src/homeserver/config.js");
+  const catMod = await import("../src/homeserver/catalogue.js");
   startGateway = gw.startGateway;
   mintKey = ks.mintKey;
   lookupKey = ks.lookupKey;
   resetQuotaWindows = q.resetQuotaWindows;
   setConfig = cfgMod.setConfig;
+  warmCatalogue = catMod.warmCatalogue;
 
   const handle = await startGateway();
   gatewayPort = handle.port;
@@ -619,14 +650,69 @@ describe("R6 graceful degradation — upstream + streaming failures", () => {
     const j = JSON.parse(bodyText) as { error: { code: string } };
     expect(j.error.code).toBe("payload_too_large");
     expect(lookupKey(k.plaintextKey)!.creditsUsed).toBe(0);
+    expect(lastLog("err413-nostream")).toMatchObject({ status: 413, outcome: "bad_request", errorClass: "payload_too_large" });
   });
 
-  it("INFER-659 repeated upstream 400s do not trip failureBackoff", async () => {
-    mockMode = "error-400-leak";
+  it("INFER-659 streaming: upstream 413 → static 413 payload_too_large, sanitized, 0 credits", async () => {
+    mockMode = "error-413-leak";
+    const k = mintKey({ alias: "err413-stream", tier: "guest", creditLimit: 1_000_000 }, DEFAULTS);
+    const res = await chat(gatewayPort, k.plaintextKey, { stream: true });
+    expect(res.status).toBe(413);
+    const bodyText = await res.text();
+    expect(bodyText).not.toContain(UPSTREAM_LEAK_MARKER);
+    const j = JSON.parse(bodyText) as { error: { code: string } };
+    expect(j.error.code).toBe("payload_too_large");
+    expect(lookupKey(k.plaintextKey)!.creditsUsed).toBe(0);
+    expect(lastLog("err413-stream")).toMatchObject({ status: 413, outcome: "bad_request", errorClass: "payload_too_large" });
+  });
+
+  it("INFER-659 non-JSON 400 and >16KB 400 fall back to static invalid_request_error; model_not_found wins precedence", async () => {
+    const k = mintKey({ alias: "err400-edges", tier: "guest", creditLimit: 1_000_000 }, DEFAULTS);
+    mockMode = "error-400-plain";
+    const plain = await chat(gatewayPort, k.plaintextKey, {});
+    expect(plain.status).toBe(400);
+    const plainText = await plain.text();
+    expect(plainText).not.toContain(UPSTREAM_LEAK_MARKER);
+    expect((JSON.parse(plainText) as { error: { code: string } }).error.code).toBe("invalid_request_error");
+
+    mockMode = "error-400-oversize-context";
+    const big = await chat(gatewayPort, k.plaintextKey, {});
+    expect(big.status).toBe(400);
+    expect(((await big.json()) as { error: { code: string } }).error.code).toBe("invalid_request_error");
+
+    mockMode = "error-400-model-missing";
+    const missing = await chat(gatewayPort, k.plaintextKey, { model: "missing-model" });
+    expect(missing.status).toBe(400);
+    expect(((await missing.json()) as { error: { code: string } }).error.code).toBe("model_not_found");
+  });
+
+  it("INFER-659 repeated upstream 400/413 do not trip failureBackoff (with 502 positive control)", async () => {
+    // Warm the trusted catalogue so failureBackoff tracks qwen-backoff-check.
+    const catalogue = await warmCatalogue();
+    expect(catalogue.has("qwen-backoff-check")).toBe(true);
+    const kControl = mintKey({ alias: "err400-backoff-ctrl", tier: "guest", creditLimit: 1_000_000 }, DEFAULTS);
+
+    // Positive control: 3× upstream 502 trips failureBackoff → 4th call returns 503.
+    mockMode = "error-leak";
+    for (let i = 0; i < 3; i++) {
+      const res = await chat(gatewayPort, kControl.plaintextKey, { model: "qwen-backoff-check" });
+      expect(res.status).toBe(502);
+    }
+    const tripped = await chat(gatewayPort, kControl.plaintextKey, { model: "qwen-backoff-check" });
+    expect(tripped.status).toBe(503);
+    expect(((await tripped.json()) as { error: { code: string } }).error.code).toBe("model_temporarily_unavailable");
+
+    // Negative control: 5× upstream 400 + 2× upstream 413 on a fresh key never trip failureBackoff.
     const k = mintKey({ alias: "err400-nobackoff", tier: "guest", creditLimit: 1_000_000 }, DEFAULTS);
+    mockMode = "error-400-leak";
     for (let i = 0; i < 5; i++) {
       const res = await chat(gatewayPort, k.plaintextKey, { model: "qwen-backoff-check" });
       expect(res.status).toBe(400);
+    }
+    mockMode = "error-413-leak";
+    for (let i = 0; i < 2; i++) {
+      const res = await chat(gatewayPort, k.plaintextKey, { model: "qwen-backoff-check" });
+      expect(res.status).toBe(413);
     }
     mockMode = "ok";
     const okRes = await chat(gatewayPort, k.plaintextKey, { model: "qwen-backoff-check" });
