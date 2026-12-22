@@ -11,7 +11,8 @@
 # Runtime: upstream llama.cpp 74e7f44650e264c311e777cd894e24f9847dc050 (#33626 "model: qwen4",
 #   Vulkan, production flags, relocatable). It maps Qwen4* onto the qwen4exp runtime; MTP uses the
 #   arch-generic draft-mtp drafter. Proven by scripts/check-model-runtime-compatibility.ts (PR #548).
-# Serving: 128K context (131,072, as measured), one slot, Q8 KV, Flash Attention, no speculation.
+# Serving: 262,144 total context across 2 slots (131,072 per slot, INFER-645; replaces prior
+#   131,072 / 1 slot), Q8 KV, Flash Attention, no speculation.
 #   Thinking is on by default. chat_template_kwargs.enable_thinking=false requests a direct
 #   answer: in the canary it suppressed visible reasoning content, but llama.cpp reports no
 #   reasoning-token count, so the off mode is observed, not verified.
@@ -37,7 +38,11 @@
 #   +51-58% aggregate tok/s and -61% to -95% p95 TTFT (code 74.6 vs 48.2 tok/s, 565 vs 11,138 ms).
 #   N=4: +53-58% aggregate tok/s and -49% to -56% p95 TTFT. long-16k-needle: 100% oracle, p95 TTFT
 #   equal/slightly better (110.9 vs 116.1 s at N=4), per-stream TG splits (17.7 vs 44.1 tok/s at
-#   N=2). Rollout to llama-swap is pending `npm run op -- roster run`.
+#   N=2). Note: canary arms ran text-only (no -mm projector; BF16 mmproj is ~0.84 GiB) and with
+#   explicit --ctx-checkpoints 32 --checkpoint-min-step 8192 --cache-idle-slots --metrics; this
+#   spec loads -mm with --image-min-tokens 1024 and --reasoning-format/--reasoning auto, leaving
+#   checkpoint and idle-slot behaviour at llama.cpp defaults. Verify headroom with -mm loaded and
+#   live metrics after rollout.
 # /operator-resolve/ paths must be replaced with stable non-scratch operator paths kept in the
 # private operations tracker.
 key: qwen4-35b-a3b

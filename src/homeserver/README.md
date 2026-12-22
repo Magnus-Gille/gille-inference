@@ -1344,13 +1344,17 @@ MTP; thinking is on by default and can be disabled per request with
 specialist. `qwen4-35b-a3b` (Qwen4-35B-A3B, released 2026-12-04; spec
 [`deploy/specs/qwen4-35b-a3b.yaml`](../../deploy/specs/qwen4-35b-a3b.yaml)) is a multimodal
 Q4_K_M MoE on llama.cpp `74e7f446` with Q8 KV and no speculation (the vendor's MTP sidecar
-reached only ~25 % draft acceptance and slowed decode); its serving spec is configured for
-262,144 total context across 2 parallel slots (`-np 2`, 131,072 per slot, `INFER-645`; rollout to
-llama-swap pending `npm run op -- roster run`). In the `INFER-645` parallel-batching spike
-(`canary-20261221t215932z`, `arm-c-np2-256k`), N=1 showed no regression vs `-np 1` while N=2
-short/medium requests gained +51–58% aggregate tok/s and -61% to -95% p95 TTFT (peak GTT
-26.4 GiB, min usable 63.5 GiB standalone); long 16K prefill splits per-stream decode under
-concurrency. Thinking is on by default, and
+reached only ~25 % draft acceptance and slowed decode); its serving spec targets
+262,144 total context across 2 parallel slots (`-np 2`, 131,072 per slot, `INFER-645`). In the
+`INFER-645` parallel-batching spike (`canary-20261221t215932z`, `arm-c-np2-256k`), N=1 showed no
+regression vs `-np 1` while N=2 short/medium requests gained +51–58% aggregate tok/s and -61% to
+-95% p95 TTFT (peak GTT 26.4 GiB, min usable 63.5 GiB standalone); long 16K prefill splits
+per-stream decode under concurrency (17.7 vs 44.1 tok/s at N=2). Those canary numbers were
+measured text-only (without the ~0.84 GiB BF16 `mmproj`) and with explicit
+`--ctx-checkpoints 32 --checkpoint-min-step 8192 --cache-idle-slots --metrics`, whereas the
+serving spec keeps `-mm`, `--image-min-tokens 1024`, and `--reasoning-format`/`--reasoning auto`
+with llama.cpp default checkpoint/idle-slot settings; re-check memory headroom with `-mm` loaded
+at activation. Thinking is on by default, and
 `chat_template_kwargs.enable_thinking=false` requests a direct answer (observed to suppress
 visible reasoning; llama.cpp reports no reasoning-token count to verify it). Release canary: ~52 tok/s decode and 0.44 s TTFT on short prompts,
 ~48 tok/s at 16K; text, image and 100K needle checks pass. Tool calls are not qualified on this

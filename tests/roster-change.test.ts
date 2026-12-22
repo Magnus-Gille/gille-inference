@@ -4,6 +4,7 @@ import { join } from "node:path";
 
 import { describe, expect, it } from "vitest";
 
+import { renderManualEntry } from "../src/homeserver/manual-promotion.js";
 import {
   attestationFor,
   gatewayToolChoiceNoneStripped,
@@ -47,6 +48,9 @@ describe("roster config", () => {
       ctx: 262144,
       np: 2,
     });
+    const entry = renderManualEntry(resolved);
+    expect(entry).toContain(" -c 262144 -np 2 ");
+    expect(entry).toContain("-mm /home/magnus/models/qwen4-35b-a3b/mmproj-Qwen4-35B-A3B-BF16.gguf");
   });
 
   it("parses the INFER-574 fixture config", () => {
