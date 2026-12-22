@@ -133,6 +133,7 @@ describe("agy-op project-rc.sh (INFER-664 Stage 2)", () => {
       { ...settings, permissions: { ...perms, allow: ["command(regex:git)"] } },
       { ...settings, permissions: { ...perms, allow: ["command(regex:git push)"] } },
       { ...settings, permissions: { ...perms, allow: ["command(regex:git   push)"] } },
+      { ...settings, permissions: { ...perms, allow: ["command(regex:.... -c)"] } },
       { ...settings, permissions: { ...perms, allow: ["command(regex:git (.*))"] } },
       { ...settings, permissions: { ...perms, allow: ["command(regex:git (?:.*))"] } },
       { ...settings, permissions: { ...perms, allow: ["command(regex:git (.*|x))"] } },

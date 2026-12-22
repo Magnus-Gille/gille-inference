@@ -297,7 +297,7 @@ if not all(isinstance(p.get(k, []), list) for k in p) or not all(type(r) is str 
 rule = re.compile(r"^(command|read_file|write_file|read_url|execute_url|download_url|mcp)\((.+)\)$")
 if not all(rule.match(r) for r in rules): sys.exit(1)
 bad = ("sudo", "127.", "localhost", "/etc/", "/home/magnus", "/var/lib/", "credentials", ".env", ".key")
-lit_cmd = re.compile(r"^[A-Za-z0-9_./-]+$")
+lit_cmd = re.compile(r"^[A-Za-z0-9_/-]+$")
 safe_arg = re.compile(r"^[A-Za-z0-9_/:=-]+(?:\[[0-9A-Za-z_-]+\]\+)?$")
 for r in (p.get("allow") or []):
     tool, arg = rule.match(r).groups()
