@@ -746,10 +746,9 @@ gwcli() { sudo systemd-run --wait --pipe --collect --quiet --uid=gille-gateway -
 gwcli keys inventory --scope render
 ```
 
-For scripts that quote each wrapper word separately (such as `M5_GATEWAY_CLI_WRAPPER` in Hugin's
-`scripts/rotate-m5-gateway-key.sh`, INFER-598), use the single-command `nsenter` + `runuser` form
-that matches `LIVE_KEY_COMMAND` in `client/m5-provision.mjs` (kept in sync with
-`GATEWAY_KEYS_COMMAND` in `src/homeserver/op/root-script.ts`):
+For standalone operator calls outside `gwcli()` (matching `LIVE_KEY_COMMAND` in
+`client/m5-provision.mjs`, kept in sync with `GATEWAY_KEYS_COMMAND` in
+`src/homeserver/op/root-script.ts`, INFER-598):
 
 ```bash
 sudo -n sh -c 'set -eu
@@ -757,6 +756,14 @@ pid=$(systemctl show home-gateway.service -p MainPID --value)
 test "$pid" -gt 0
 exec nsenter -t "$pid" -m -- sh -c "set -a; . /etc/gille-inference/gateway/gateway.env; set +a; cd /home/magnus/home-server-eval; exec /usr/sbin/runuser -u gille-gateway -- /home/magnus/home-server-eval/node_modules/.bin/tsx src/homeserver/cli.ts keys \"\$@\"" sh "$@"' sh list --all
 ```
+
+**Note for `M5_GATEWAY_CLI_WRAPPER` (Hugin's `scripts/rotate-m5-gateway-key.sh`):** that script
+requires a **single-line** value, splits it on whitespace (ignoring quotes), and **appends
+`keys <action> ...` itself**. Do **not** paste the multi-line `sh -c '...'` block above into
+`M5_GATEWAY_CLI_WRAPPER` (it would be rejected or split into broken tokens and pass `keys keys`).
+Instead, point `M5_GATEWAY_CLI_WRAPPER` at a whitespace-free wrapper command such as
+`sudo -n /usr/local/sbin/gille-gateway-cli` where that root-owned helper runs the same
+`nsenter`/`runuser` sequence and forwards `src/homeserver/cli.ts "$@"` (without hardcoding `keys`).
 
 Before revoking, the dry-run must list the keys you know exist (for example `krutrok-render`); if
 it lists none, stop: you are on the wrong database. Run each command below through `gwcli` the same way.
