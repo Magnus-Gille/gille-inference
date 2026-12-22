@@ -1625,7 +1625,7 @@ async function admitAndMeterLogged(
     // status). Preserve that — do NOT clobber it with the generic ok/error derivation below.
     // HANDLER_OWNED_OUTCOMES is the small allow-list of outcomes the handler sets itself.
     const handlerOwned = HANDLER_OWNED_OUTCOMES.has(lctx.outcome) ||
-      (surface === "systemone" && lctx.outcome === "bad_request");
+      ((surface === "systemone" || surface === "chat") && lctx.outcome === "bad_request");
     // handler() (handleChatProxy or handleDelegate) writes its own status before returning.
     // Best-effort: read res.statusCode if it was set.
     if (!handlerOwned) {
@@ -2122,6 +2122,12 @@ function isLlamaUbatchContextOverflow(error: { type?: unknown; message?: unknown
   return inputTokens > contractTokens && batchTokens >= contractTokens;
 }
 
+function isContextOverflowErrorBody(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false;
+  const err = error as { code?: unknown; type?: unknown };
+  return err.code === "context_length_exceeded" || err.type === "exceed_context_size_error";
+}
+
 async function isSystemOneContextError(response: Response, contractTokens: number): Promise<boolean> {
   if (!response.headers.get("content-type")?.toLowerCase().startsWith("application/json")) {
     await response.body?.cancel(); return false;
@@ -2139,11 +2145,49 @@ async function isSystemOneContextError(response: Response, contractTokens: numbe
     const body = JSON.parse(Buffer.concat(chunks).toString("utf8")) as { error?: { code?: unknown; type?: unknown; message?: unknown } };
     if (response.status === 500) return isLlamaUbatchContextOverflow(body?.error, contractTokens);
     // Pinned llama.cpp exposes the closed type for context overflows; native adapters use code.
-    return body?.error?.code === "context_length_exceeded" || body?.error?.type === "exceed_context_size_error";
+    return isContextOverflowErrorBody(body?.error);
   } catch (error) {
     if (error instanceof SyntaxError) return false;
     throw error;
   } finally { reader.releaseLock(); }
+}
+
+function classifyChatUpstreamClientError(
+  status: number,
+  text: string,
+): "context_length_exceeded" | "payload_too_large" | "invalid_request_error" | null {
+  if (status === 413) return "payload_too_large";
+  if (status !== 400) return null;
+  if (text.length <= 16384) {
+    try {
+      const body = JSON.parse(text) as { error?: unknown } | null;
+      if (body && typeof body === "object" && isContextOverflowErrorBody(body.error)) {
+        return "context_length_exceeded";
+      }
+    } catch (error) {
+      if (!(error instanceof SyntaxError)) throw error;
+    }
+  }
+  return "invalid_request_error";
+}
+
+function makeChatUpstreamClientErrorEnvelope(
+  code: "context_length_exceeded" | "payload_too_large" | "invalid_request_error",
+) {
+  if (code === "context_length_exceeded") {
+    return makeError("context_length_exceeded", {
+      param: "messages",
+      message: "The request exceeds the model's context length. Reduce prompt size or max_tokens; no credits were charged.",
+    });
+  }
+  if (code === "payload_too_large") {
+    return makeError("payload_too_large", {
+      message: "The request payload is too large. Reduce prompt or attachment size; no credits were charged.",
+    });
+  }
+  return makeError("invalid_request_error", {
+    message: "The model backend rejected the request as invalid. Check request parameters or message history; no credits were charged.",
+  });
 }
 
 function modelNotFoundResult(): MeteredResult {
@@ -2517,6 +2561,17 @@ async function handleChatProxy(
         );
         return modelNotFoundResult();
       }
+      const clientError = classifyChatUpstreamClientError(upstream.status, text);
+      if (clientError !== null) {
+        const envelope = makeChatUpstreamClientErrorEnvelope(clientError);
+        lctx.status = envelope.status;
+        lctx.outcome = "bad_request";
+        lctx.errorClass = clientError;
+        emitInferenceTrace("bad_request");
+        emitResponseTrace("bad_request");
+        sendError(res, envelope);
+        return { ...ZERO_RESULT, traceOutcome: "bad_request", traceErrorClass: clientError };
+      }
       // #23: any other non-2xx upstream status — DO NOT echo the upstream body verbatim. An
       // LM Studio / llama-swap error body can carry internal detail (file/model paths, host:port,
       // stack-like text) that would leak to a friend-facing client. Normalize to a static
@@ -2883,6 +2938,17 @@ async function handleChatProxy(
         })
       );
       return modelNotFoundResult();
+    }
+    const clientError = classifyChatUpstreamClientError(upstream.status, text);
+    if (clientError !== null) {
+      const envelope = makeChatUpstreamClientErrorEnvelope(clientError);
+      lctx.status = envelope.status;
+      lctx.outcome = "bad_request";
+      lctx.errorClass = clientError;
+      emitInferenceTrace("bad_request");
+      emitResponseTrace("bad_request");
+      sendError(res, envelope);
+      return { ...ZERO_RESULT, traceOutcome: "bad_request", traceErrorClass: clientError };
     }
     lctx.status = 502;
     lctx.outcome = "upstream_unavailable";
