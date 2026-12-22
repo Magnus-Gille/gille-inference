@@ -8,10 +8,23 @@
 # authenticated tailnet-only owner notification endpoint.
 set -euo pipefail
 
-# System service migrations keep this secret file outside the owner home. The
-# legacy deploy leaves GILLE_AUTONOMY_ENV_FILE unset and retains the old default.
-ENV_FILE="@@REMOTE_DIR@@/.env"
-ENV_FILE="${GILLE_AUTONOMY_ENV_FILE:-$ENV_FILE}"
+# System service migrations keep this secret file outside the owner home. When
+# GILLE_AUTONOMY_ENV_FILE is unset, prefer @@REMOTE_DIR@@/.env for legacy deploys
+# and fall back to /etc/gille-inference/gateway/gateway.env (INFER-618).
+if [ -n "${GILLE_AUTONOMY_ENV_FILE:-}" ]; then
+  ENV_FILE="$GILLE_AUTONOMY_ENV_FILE"
+elif [ -r "@@REMOTE_DIR@@/.env" ]; then
+  ENV_FILE="@@REMOTE_DIR@@/.env"
+elif [ -r "/etc/gille-inference/gateway/gateway.env" ]; then
+  ENV_FILE="/etc/gille-inference/gateway/gateway.env"
+else
+  echo "autonomy-notify: no readable env file (tried @@REMOTE_DIR@@/.env and /etc/gille-inference/gateway/gateway.env)" >&2
+  exit 1
+fi
+if [ ! -r "$ENV_FILE" ]; then
+  echo "autonomy-notify: env file is not readable: $ENV_FILE" >&2
+  exit 1
+fi
 key=$(grep "^RATATOSKR_SEND_API_KEY=" "$ENV_FILE" | cut -d= -f2-)
 chat=$(grep "^RATATOSKR_OWNER_CHAT_ID=" "$ENV_FILE" | cut -d= -f2-)
 payload=$(head -c 3000)

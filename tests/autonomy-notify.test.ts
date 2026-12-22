@@ -63,4 +63,53 @@ describe("deploy/autonomy-notify.sh (INFER-543)", () => {
     const body = JSON.parse(readFileSync(join(dir, "body"), "utf8")) as { chat_id: number; text: string };
     expect(body).toEqual({ chat_id: 42, text: 'AUTONOMY[gille]: {"summary":"ok"}' });
   });
+
+  it("falls back to /etc/gille-inference/gateway/gateway.env when legacy .env is absent (INFER-618)", () => {
+    dir = mkdtempSync(join(tmpdir(), "autonomy-notify-fb-"));
+    const bin = join(dir, "bin");
+    execFileSync("mkdir", ["-p", bin]);
+    writeFileSync(join(bin, "curl"), STUB_CURL);
+    chmodSync(join(bin, "curl"), 0o755);
+    writeFileSync(join(bin, "jq"), STUB_JQ);
+    chmodSync(join(bin, "jq"), 0o755);
+    const fallbackEnv = join(dir, "gateway.env");
+    writeFileSync(fallbackEnv, `RATATOSKR_SEND_API_KEY=${SENTINEL}\nRATATOSKR_OWNER_CHAT_ID=7\n`);
+    const rendered = join(dir, "notify.sh");
+    const body = readFileSync(SCRIPT, "utf8")
+      .replaceAll("@@REMOTE_DIR@@", join(dir, "nonexistent"))
+      .replaceAll("/etc/gille-inference/gateway/gateway.env", fallbackEnv);
+    writeFileSync(rendered, body);
+
+    const env = { ...process.env, PATH: `${bin}:${process.env.PATH ?? ""}`, STUB_OUT: dir };
+    delete (env as Record<string, string | undefined>)["GILLE_AUTONOMY_ENV_FILE"];
+    execFileSync("bash", [rendered], { input: '{"summary":"fb"}', env });
+
+    const headers = readFileSync(join(dir, "headers"), "utf8");
+    expect(headers).toContain(`Authorization: Bearer ${SENTINEL}`);
+    expect(JSON.parse(readFileSync(join(dir, "body"), "utf8"))).toEqual({
+      chat_id: 7,
+      text: 'AUTONOMY[gille]: {"summary":"fb"}',
+    });
+  });
+
+  it("fails clearly when no env file is readable (INFER-618)", () => {
+    dir = mkdtempSync(join(tmpdir(), "autonomy-notify-miss-"));
+    const rendered = join(dir, "notify.sh");
+    const body = readFileSync(SCRIPT, "utf8")
+      .replaceAll("@@REMOTE_DIR@@", join(dir, "missing-remote"))
+      .replaceAll("/etc/gille-inference/gateway/gateway.env", join(dir, "missing-system.env"));
+    writeFileSync(rendered, body);
+
+    const env = { ...process.env };
+    delete (env as Record<string, string | undefined>)["GILLE_AUTONOMY_ENV_FILE"];
+    let stderr = "";
+    try {
+      execFileSync("bash", [rendered], { input: "{}", env, stdio: "pipe" });
+      throw new Error("expected failure");
+    } catch (err) {
+      stderr = String((err as { stderr?: Buffer }).stderr ?? "");
+    }
+    expect(stderr).toContain("no readable env file");
+    expect(stderr).toContain("missing-system.env");
+  });
 });

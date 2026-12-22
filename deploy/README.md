@@ -512,14 +512,17 @@ for the already-live `AUTONOMY_NOTIFY_CMD` behavior. During the final IaC phase,
 `deploy <accepted-full-sha>` mode renders its `@@REMOTE_DIR@@` placeholder against the same
 verified WorkingDirectory used by the timer, then atomically installs/updates it at
 `$HOME/bin/autonomy-notify.sh` with mode `0755`. The template contains no credentials and deploy
-never reads credential values; the installed hook reads them from the box-local `.env` only when a
-notification actually fires. It preserves the live behavior: read at most 3000 bytes of
+never reads credential values; the installed hook reads them from `GILLE_AUTONOMY_ENV_FILE`
+(set to `/etc/gille-inference/gateway/gateway.env` by isolated units), or when unset prefers
+`@@REMOTE_DIR@@/.env` and falls back to `/etc/gille-inference/gateway/gateway.env` (INFER-618), only
+when a notification actually fires. It preserves the live behavior: read at most 3000 bytes of
 content-blind summary JSON from stdin, prefix it with `AUTONOMY[gille]:`, and POST the owner message
 to Ratatoskr's authenticated tailnet-only `/api/send` endpoint via the resolvable `huginmunin`
 hostname. The bearer key reaches curl as a `-H @<fd>` header file from a bash builtin, never on a
 process command line (INFER-543).
 
-The box-local `.env` must set `AUTONOMY_NOTIFY_CMD` to the installed
+The box-local gateway env file (`/etc/gille-inference/gateway/gateway.env` on the isolated system
+service, or `.env` on legacy installs) must set `AUTONOMY_NOTIFY_CMD` to the installed
 `$HOME/bin/autonomy-notify.sh` path so the tick invokes the managed hook. It must also contain the
 following two Ratatoskr settings. Values remain box-local and must never be placed in this
 repository, deploy output, issues, or PRs:
@@ -533,8 +536,9 @@ repository, deploy output, issues, or PRs:
   (a missed run, e.g. the box was off, fires once at the next boot/wake instead of being dropped).
 - **What it runs:** `$REMOTE_DIR/node_modules/.bin/tsx scripts/autonomy-tick-cli.ts` (the Phase 4
   autonomy controller's one idempotent cron entrypoint — issue #49) as a `Type=oneshot` unit with
-  `WorkingDirectory=$REMOTE_DIR` (currently `/home/magnus/home-server-eval`, the same directory
-  that holds `.env`), rendered at install time — see step 1 above.
+  `WorkingDirectory=$REMOTE_DIR` (currently `/home/magnus/home-server-eval`; isolated units load
+  `/etc/gille-inference/gateway/gateway.env` via `EnvironmentFile` and `GILLE_AUTONOMY_ENV_FILE`),
+  rendered at install time — see step 1 above.
 - **Pause, not stop:** set `AUTONOMY_KILL_SWITCH=on` in that `.env`. The tick still runs, still
   evaluates and records everything (demotions still apply), but performs no adopt/promote — the
   same semantics `routing-lifecycle-cli.ts watch` and the adoption watchdog already use. This is
@@ -740,6 +744,18 @@ gwcli() { sudo systemd-run --wait --pipe --collect --quiet --uid=gille-gateway -
   /usr/bin/env EVAL_DB_PATH=/var/lib/gille-inference/gateway/data/eval.db HOME=/tmp \
   /home/magnus/home-server-eval/node_modules/.bin/tsx src/homeserver/cli.ts "$@"; }
 gwcli keys inventory --scope render
+```
+
+For scripts that quote each wrapper word separately (such as `M5_GATEWAY_CLI_WRAPPER` in Hugin's
+`scripts/rotate-m5-gateway-key.sh`, INFER-598), use the single-command `nsenter` + `runuser` form
+that matches `LIVE_KEY_COMMAND` in `client/m5-provision.mjs` (kept in sync with
+`GATEWAY_KEYS_COMMAND` in `src/homeserver/op/root-script.ts`):
+
+```bash
+sudo -n sh -c 'set -eu
+pid=$(systemctl show home-gateway.service -p MainPID --value)
+test "$pid" -gt 0
+exec nsenter -t "$pid" -m -- sh -c "set -a; . /etc/gille-inference/gateway/gateway.env; set +a; cd /home/magnus/home-server-eval; exec /usr/sbin/runuser -u gille-gateway -- /home/magnus/home-server-eval/node_modules/.bin/tsx src/homeserver/cli.ts keys \"\$@\"" sh "$@"' sh list --all
 ```
 
 Before revoking, the dry-run must list the keys you know exist (for example `krutrok-render`); if
@@ -1099,7 +1115,8 @@ fail-closed rollback with zero production impact** — issues #37 and #38 fixed 
      box and add whichever is missing:
      ```bash
      tsx src/homeserver/cli.ts keys mint --alias routing-lifecycle-cli --tier owner --scope admin
-     # add the printed key to /home/magnus/home-server-eval/.env as ROUTING_LIFECYCLE_ADMIN_KEY=<key>
+     # add the printed key to /etc/gille-inference/gateway/gateway.env as ROUTING_LIFECYCLE_ADMIN_KEY=<key>
+     # (legacy non-isolated installs used /home/magnus/home-server-eval/.env)
      # (or reuse an existing HOMESERVER_OWNER_KEY value already exported for deploy-gateway.sh)
      ```
      A missing key produces an actionable `reload-failed` error naming both env vars — never a
