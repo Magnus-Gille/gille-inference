@@ -152,7 +152,7 @@ fi
 
 # Refuse symlinks on any root-managed path touched below.
 for f in /etc/agy-op /etc/agy-op/projects "$ETC" "$APPLIED" "$SETTINGS_FILE" "$ETC/permissions.sha256" \
-  "$ETC/push-accepted" "$ETC/check-policy.sh" "$ETC/check-egress.sh" "$ETC/guard.sh" "$ETC/egress.nft" \
+  "$ETC/push-accepted" "$ETC/check-policy.sh" "$ETC/check-egress.sh" "$ETC/check-view.sh" "$ETC/guard.sh" "$ETC/egress.nft" \
   "$ETC/agy" "$ETC/agy.sha256" "$ETC/revive.sh" "$STATE" "$STATE/events.log" "$STATE/revive"; do
   ! sudo test -L "$f" || { echo "ABORT: $f is a symlink"; exit 1; }
 done
@@ -263,8 +263,14 @@ echo "project agy settings: $HEAD_SHA:$PERMS_REL ($src_sha); unprompted push acc
 sudo tee "$ETC/check-policy.sh" >/dev/null <<'POLICY'
 #!/bin/sh
 # Per-project Antigravity CLI policy check (INFER-664 Stage 2).
+# NOTE: --settings $SETTINGS_FILE is documented by Antigravity as session-scoped override of
+# settings.json keys, while /etc/antigravity/admin_settings.json is not yet live-verified on M5.
+# Tool-approval rules here are defence-in-depth; OS UID/cgroup IPAddressDeny, egress.nft,
+# inbound cgroup nft, guard.sh, scoped tokens, and GitHub branch protection are the hard boundaries.
 set -eu
 pe=$(dirname "$0")
+acct=$(basename "$pe")
+acct="agy-$acct"
 sf=$pe/settings.json
 fail() { echo "policy check: $*" >&2; exit 1; }
 for f in /etc/agy-op /etc/agy-op/projects "$pe" "$pe/permissions.sha256" "$sf"; do
@@ -275,9 +281,11 @@ done
 test -f "$sf" || fail "$sf missing"
 test "$(sha256sum "$sf" | cut -d' ' -f1)" = "$(cat "$pe/permissions.sha256")" \
   || fail "project settings differ from the digest add installed"
-python3 -I - "$sf" <<'PY' || fail "project settings break the agy-op safety contract"
+python3 -I - "$sf" "$acct" <<'PY' || fail "project settings break the agy-op safety contract"
 import json, re, sys
 s = json.load(open(sys.argv[1]))
+acct = sys.argv[2]
+acct_home = f"/home/{acct}"
 if not isinstance(s, dict): sys.exit(1)
 if set(s) != {"agentMode", "toolPermission", "allowNonWorkspaceAccess", "sharedServer", "permissions"}: sys.exit(1)
 if s["agentMode"] != "" or s["toolPermission"] != "request-review": sys.exit(1)
@@ -289,16 +297,30 @@ if not all(isinstance(p.get(k, []), list) for k in p) or not all(type(r) is str 
 rule = re.compile(r"^(command|read_file|write_file|read_url|execute_url|download_url|mcp)\((.+)\)$")
 if not all(rule.match(r) for r in rules): sys.exit(1)
 bad = ("sudo", "127.", "localhost", "/etc/", "/home/magnus", "/var/lib/", "credentials", ".env", ".key")
+lit_cmd = re.compile(r"^[A-Za-z0-9_./-]+$")
+wild_tok = {".*", ".+", r"\S*", r"\S+"}
 for r in (p.get("allow") or []):
     tool, arg = rule.match(r).groups()
     if arg.startswith("*") or any(b in arg for b in bad): sys.exit(1)
+    if tool == "command" and arg.startswith("regex:"):
+        toks = arg[len("regex:"):].split()
+        if not toks or not lit_cmd.match(toks[0]) or any(t in wild_tok for t in toks):
+            sys.exit(1)
     if tool in ("read_file", "write_file"):
-        if not (arg.startswith("/home/agy-") or arg == "/tmp" or arg.startswith("/tmp/")) or ".." in arg:
+        in_home = arg == acct_home or arg.startswith(acct_home + "/")
+        in_tmp = arg == "/tmp" or arg.startswith("/tmp/")
+        if not (in_home or in_tmp) or ".." in arg:
             sys.exit(1)
 need_deny = {
     "command(sudo)",
     "command(curl http://127.0.0.1)",
     "command(curl http://localhost)",
+    "command(git push origin main)",
+    "command(git push --force)",
+    "command(git push --mirror)",
+    "command(git push --all)",
+    "command(regex:tix (-f.*|--f|--f=.*))",
+    "command(regex:tix (--p|--p=.*))",
     "read_file(/etc/gille-inference)",
     "write_file(/etc/gille-inference)",
     "read_file(/var/lib/gille-inference)",
@@ -306,6 +328,10 @@ need_deny = {
     "read_file(/home/magnus)",
     "write_file(/home/magnus)",
     "read_file(/run/credentials)",
+    f"read_file({acct_home}/.ssh)",
+    f"write_file({acct_home}/.ssh)",
+    f"read_file({acct_home}/.gemini/antigravity-cli/antigravity-oauth-token-unified)",
+    f"write_file({acct_home}/.gemini)",
 }
 if not (need_deny <= set(p.get("deny") or [])): sys.exit(1)
 sys.exit(0)
@@ -463,6 +489,14 @@ avail=\$(awk '/^MemAvailable:/ {print \$2}' /proc/meminfo)
 need=\$(( $(numfmt --from=iec "$MEM_MAX") / 1024 + $(numfmt --from=iec "$FLOOR") / 1024 ))
 if [ "\$mode" = start ] || [ "\$mode" = unit ]; then
   [ "\$avail" -ge "\$need" ] || { echo "MemAvailable \$avail KiB < \$need KiB: not starting" >&2; exit 1; }
+  # Reset any user settings.json before start so stale interactive overrides do not accumulate.
+  user_cfg="$HOME_DIR/.gemini/antigravity-cli/settings.json"
+  test ! -L "\$user_cfg" || { echo "\$user_cfg must not be a symlink" >&2; exit 1; }
+  install -d -o "$ACCT" -g "$ACCT" -m 0700 "$HOME_DIR/.gemini/antigravity-cli"
+  printf '{}\n' >"\$user_cfg.tmp"
+  chown "$ACCT:$ACCT" "\$user_cfg.tmp"
+  chmod 0600 "\$user_cfg.tmp"
+  mv -f "\$user_cfg.tmp" "\$user_cfg"
 fi
 if [ "\$mode" = unit ]; then
   grep -qx '0::/system.slice/$UNIT.service' /proc/self/cgroup || { echo "precheck is not inside $UNIT" >&2; exit 1; }
@@ -670,6 +704,19 @@ WantedBy=timers.target
 RTIMER
 sudo chown root:root "$REVIVE_FILE" "$REVIVE_TIMER"; sudo chmod 0644 "$REVIVE_FILE" "$REVIVE_TIMER"
 
+sudo tee "$ETC/check-view.sh" >/dev/null <<VIEW
+#!/bin/sh
+set -eu
+sf=$SETTINGS_FILE
+want=\$(cat $ETC/permissions.sha256) && got=\$(sha256sum < \$sf) && got=\${got%% *} \\
+  || { echo "cannot read \$sf or its digest" >&2; exit 1; }
+[ \${#want} = 64 ] && [ "\$got" = "\$want" ] || { echo "unit does not see the reviewed settings.json" >&2; exit 1; }
+test -r "\$sf" || { echo "\$sf is not readable in the unit" >&2; exit 1; }
+! test -w "\$sf" || { echo "\$sf must not be writable by the project account" >&2; exit 1; }
+VIEW
+sudo chown root:root "$ETC/check-view.sh"; sudo chmod 0755 "$ETC/check-view.sh"
+START_CHECK="/bin/sh -c '$ETC/check-view.sh && exec \"\$\$@\"' check-view "
+
 sudo tee "$UNIT_FILE" >/dev/null <<UNIT
 [Unit]
 Description=Antigravity CLI remote-control (m5, project $NAME)
@@ -715,7 +762,7 @@ OOMScoreAdjust=1000
 OOMPolicy=continue
 TasksMax=4096
 TimeoutStopSec=10s
-ExecStart=/usr/bin/tmux -S $SOCK new-session -d -s rc $ETC/agy --no-server --settings $SETTINGS_FILE --remote-control
+ExecStart=${START_CHECK}/usr/bin/tmux -S $SOCK new-session -d -s rc $ETC/agy --no-server --settings $SETTINGS_FILE --remote-control
 ExecStop=/usr/bin/tmux -S $SOCK kill-server
 Restart=always
 RestartSec=30
@@ -724,7 +771,7 @@ WantedBy=multi-user.target
 UNIT
 sudo chown root:root "$UNIT_FILE" "$GUARD_FILE"; sudo chmod 0644 "$UNIT_FILE" "$GUARD_FILE"
 
-current=$(sudo sha256sum "$ETC/egress.nft" "$ETC/agy.sha256" "$ETC/check-policy.sh" "$ETC/check-egress.sh" "$ETC/guard.sh" "$ETC/revive.sh" "$UNIT_FILE" "$GUARD_FILE" "$REVIVE_FILE" "$REVIVE_TIMER" "$SETTINGS_FILE")
+current=$(sudo sha256sum "$ETC/egress.nft" "$ETC/agy.sha256" "$ETC/check-policy.sh" "$ETC/check-egress.sh" "$ETC/check-view.sh" "$ETC/guard.sh" "$ETC/revive.sh" "$UNIT_FILE" "$GUARD_FILE" "$REVIVE_FILE" "$REVIVE_TIMER" "$SETTINGS_FILE")
 sudo systemctl daemon-reload
 for u in "$UNIT" "$GUARD" "$REVIVE.service" "$REVIVE_TIMER"; do
   dropins=$(systemctl show -p DropInPaths --value "$u")

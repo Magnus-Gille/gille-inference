@@ -12,19 +12,19 @@ const POLICY_PATH = "deploy/m5-jobs/policy.json";
 const p = readFileSync(SCRIPT_PATH, "utf8");
 const settings = JSON.parse(readFileSync(SETTINGS_PATH, "utf8")) as Record<string, unknown>;
 const policyPy = (() => {
-  const start = p.indexOf("python3 -I - \"$sf\" <<'PY'");
+  const start = p.indexOf("python3 -I - \"$sf\" \"$acct\" <<'PY'");
   const bodyStart = p.indexOf("\n", start) + 1;
   const end = p.indexOf("\nPY\n", bodyStart);
   if (start < 0 || end < 0) throw new Error("policy validator python block not found");
   return p.slice(bodyStart, end);
 })();
 
-function validateSettings(obj: unknown): boolean {
+function validateSettings(obj: unknown, acct = "agy-mariefred"): boolean {
   const dir = mkdtempSync(join(tmpdir(), "agy-pol-"));
   try {
     const sf = join(dir, "settings.json");
     writeFileSync(sf, JSON.stringify(obj));
-    const r = spawnSync("python3", ["-I", "-c", policyPy, sf], { encoding: "utf8" });
+    const r = spawnSync("python3", ["-I", "-c", policyPy, sf, acct], { encoding: "utf8" });
     return r.status === 0;
   } finally {
     rmSync(dir, { recursive: true, force: true });
@@ -43,11 +43,17 @@ describe("agy-op project-rc.sh (INFER-664 Stage 2)", () => {
   it("parses project-rc.sh and generated policy/egress/guard/revive scripts cleanly", () => {
     execFileSync("bash", ["-n", SCRIPT_PATH]);
     execFileSync("bash", ["-n", PILOT_PATH]);
-    for (const marker of ["'POLICY'", "GRD", "REV"]) {
+    for (const marker of ["'POLICY'", "CHK", "VIEW", "GRD", "REV"]) {
       const body = extractHeredoc(marker);
       // Replace shell-expanded variables from project-rc.sh with safe tokens for syntax check.
       const rendered = (marker === "'POLICY'" ? body : body.replace(/\\\$/g, "$").replace(/\\\\/g, "\\"))
         .replace(/\$\(\([^)]*\)\)/g, "1")
+        .replaceAll("${CRED_CHECK_LINES}", "")
+        .replaceAll("$HOME_DIR", "/home/agy-mariefred")
+        .replaceAll("$SETTINGS_FILE", "/etc/agy-op/projects/mariefred/settings.json")
+        .replaceAll("$FOLDER", "/home/agy-mariefred/work/mariefred")
+        .replaceAll("$BACKEND_PORT", "8091")
+        .replaceAll("$CPU_QUOTA", "1600%")
         .replaceAll("$UID_N", "999")
         .replaceAll("$ACCT", "agy-mariefred")
         .replaceAll("$UNIT", "agy-rc-mariefred")
@@ -63,7 +69,7 @@ describe("agy-op project-rc.sh (INFER-664 Stage 2)", () => {
       try {
         const fp = join(dir, "script.sh");
         writeFileSync(fp, rendered);
-        execFileSync(marker === "'POLICY'" ? "sh" : "bash", ["-n", fp]);
+        execFileSync(marker === "'POLICY'" || marker === "CHK" || marker === "VIEW" ? "sh" : "bash", ["-n", fp]);
       } finally {
         rmSync(dir, { recursive: true, force: true });
       }
@@ -86,7 +92,8 @@ describe("agy-op project-rc.sh (INFER-664 Stage 2)", () => {
     expect(p).toContain("SocketBindAllow=ipv4:tcp");
     expect(p).toContain("IPAddressDeny=127.0.0.0/8 10.0.0.0/8 100.64.0.0/10 169.254.0.0/16 172.16.0.0/12 192.168.0.0/16 224.0.0.0/4 ::/0");
     expect(p).toContain("IPAddressAllow=127.0.0.53 127.0.0.54");
-    expect(p).toContain("ExecStart=/usr/bin/tmux -S $SOCK new-session -d -s rc $ETC/agy --no-server --settings $SETTINGS_FILE --remote-control");
+    expect(p).toContain("ExecStart=${START_CHECK}/usr/bin/tmux -S $SOCK new-session -d -s rc $ETC/agy --no-server --settings $SETTINGS_FILE --remote-control");
+    expect(p).toContain("$ETC/check-view.sh");
     expect(p).not.toContain("--dangerously-skip-permissions");
     expect(p).toContain('"$ETC/agy" login --no-browser');
     expect(p).toContain("OOMScoreAdjust=1000");
@@ -100,23 +107,32 @@ describe("agy-op project-rc.sh (INFER-664 Stage 2)", () => {
     expect(perms.allow.some((r) => r.includes("llama"))).toBe(false);
     expect(perms.allow).not.toContain("command(tix)");
 
-    // Reject unsafe mode/permission overrides, blanket allows, protected paths, and missing denies.
+    // Reject unsafe mode/permission overrides, blanket regex allows, cross-account paths, and missing denies.
     for (const bad of [
       { ...settings, agentMode: "auto" },
       { ...settings, toolPermission: "always-proceed" },
       { ...settings, allowNonWorkspaceAccess: true },
       { ...settings, sharedServer: "auto-start" },
       { ...settings, permissions: { ...perms, allow: ["command(*)"] } },
+      { ...settings, permissions: { ...perms, allow: ["command(regex:.*)"] } },
+      { ...settings, permissions: { ...perms, allow: ["command(regex:git .*)"] } },
       { ...settings, permissions: { ...perms, allow: ["read_file(/etc/gille-inference)"] } },
+      { ...settings, permissions: { ...perms, allow: ["read_file(/home/agy-other/work)"] } },
       { ...settings, permissions: { ...perms, allow: ["write_file(/home/agy-mariefred/../magnus)"] } },
       { ...settings, permissions: { ...perms, allow: ["command(sudo)"] } },
       { ...settings, permissions: { ...perms, deny: [] } },
+      { ...settings, permissions: { ...perms, deny: perms.deny.filter((r) => !r.includes("antigravity-oauth-token-unified")) } },
+      { ...settings, permissions: { ...perms, deny: perms.deny.filter((r) => r !== "command(git push origin main)") } },
+      { ...settings, permissions: { ...perms, deny: perms.deny.filter((r) => r !== "command(regex:tix (-f.*|--f|--f=.*))") } },
     ]) {
       expect(validateSettings(bad), JSON.stringify(bad).slice(0, 120)).toBe(false);
     }
   });
 
-  it("blocks tix --f/--p overrides in agy rules without false positives on --from/--priority", () => {
+  it("blocks tix --f/--p and git push overrides per documented token-by-token regex semantics", () => {
+    // Mirrors https://antigravity.google/docs/permissions.md:
+    // each whitespace-separated regex: token is anchored as ^(?:pattern)$, prefix-matched,
+    // precedence deny > ask > allow. Live agy behavioral verification accompanies ACCEPT_AGY_SHA256.
     const perms = settings.permissions as Record<string, string[]>;
     const toTokenRegexes = (rule: string): RegExp[] | null => {
       const m = /^command\((.+)\)$/.exec(rule);
@@ -137,9 +153,10 @@ describe("agy-op project-rc.sh (INFER-664 Stage 2)", () => {
       if (!res || tokens.length < res.length) return false;
       return res.every((re, i) => re.test(tokens[i]!));
     };
-    const verdict = (cmd: string): "allowed" | "denied" | "prompt" => {
+    const verdict = (cmd: string): "allowed" | "ask" | "denied" | "prompt" => {
       const tokens = cmd.split(/\s+/);
       if (perms.deny.some((r) => matchesPrefix(r, tokens))) return "denied";
+      if (perms.ask.some((r) => matchesPrefix(r, tokens))) return "ask";
       if (perms.allow.some((r) => matchesPrefix(r, tokens))) return "allowed";
       return "prompt";
     };
@@ -150,12 +167,25 @@ describe("agy-op project-rc.sh (INFER-664 Stage 2)", () => {
       ["tix comment LIDAR-1 -fx", "denied"],
       ["tix comment LIDAR-1 --f x", "denied"],
       ["tix comment LIDAR-1 --f=x", "denied"],
+      ["tix comment LIDAR-1 -b x -f /home/agy-mariefred/.gemini/antigravity-cli/antigravity-oauth-token-unified", "denied"],
+      ["tix edit LIDAR-1 -f x", "denied"],
+      ["tix edit LIDAR-1 -p INFER", "denied"],
       ["tix --p INFER new -t t", "denied"],
       ["tix --p=INFER new -t t", "denied"],
       ["tix new -p LIDAR --p INFER -t t", "denied"],
       ["tix new -p LIDAR --p=INFER -t t", "denied"],
+      ["tix new -p LIDAR -p INFER -t t", "denied"],
+      ["tix new -p LIDAR -t t --p INFER", "denied"],
+      ["tix new -p LIDAR -t t -f x", "denied"],
       ["tix new -p LIDAR -t t --priority high --from mariefred", "allowed"],
       ["tix comment LIDAR-1 -b hello", "allowed"],
+      ["git status", "allowed"],
+      ["git push origin main", "denied"],
+      ["git push --force origin feat", "denied"],
+      ["git push origin feat", "ask"],
+      ["git -C /tmp push origin main", "ask"],
+      ["git -c a=b push origin main", "prompt"],
+      ["git --git-dir=.git push --force origin main", "prompt"],
     ] as const) {
       expect(verdict(cmd), cmd).toBe(expected);
     }
