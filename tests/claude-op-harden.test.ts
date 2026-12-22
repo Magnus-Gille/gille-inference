@@ -406,9 +406,12 @@ describe("claude-op project allowlist (INFER-621)", () => {
     expect(m.ask).toEqual(d.ask);
     expect(m.deny).toEqual(expect.arrayContaining(d.deny));
     expect(m.deny).toEqual(expect.arrayContaining([
-      "Bash(tix * -f*)", "Bash(tix *--f*)", "Bash(tix * -p *-p*)",
+      "Bash(tix * -f*)", "Bash(tix * --file*)", "Bash(tix * -p * -p*)", "Bash(tix * --project*)",
       "Read(//run/credentials/**)", "Bash(cat /run/credentials*)",
     ]));
+    // Must not accidentally block flags like --priority or --format (INFER-664 review follow-up).
+    expect(m.deny).not.toContain("Bash(tix *--f*)");
+    expect(m.deny).not.toContain("Bash(tix * -p *-p*)");
     expect(m.allow.filter((r) => r.startsWith("Edit("))).toEqual(["Edit(~/work/**)"]);
     expect(m.allow.filter((r) => r.startsWith("Read("))).toEqual(["Read(~/**)", "Read(//tmp/**)"]);
     expect(m.allow).toEqual(expect.arrayContaining([
@@ -469,6 +472,46 @@ describe("claude-op project allowlist (INFER-621)", () => {
       expect(runCheck(regFile, "1000 1000 400")).toBe(false);
       expect(runCheck(symLink, "0 0 400")).toBe(false);
       expect(runCheck(subDir, "0 0 400")).toBe(false);
+    } finally {
+      rmSync(testDir, { recursive: true, force: true });
+    }
+  });
+
+  it("validates the mariefred-pilot m5-jobs wrapper (INFER-664)", () => {
+    const wrapperPath = "deploy/m5-jobs/bin/mariefred-pilot";
+    execFileSync("bash", ["-n", wrapperPath]);
+    const raw = readFileSync(wrapperPath, "utf8");
+    const testDir = mkdtempSync(join(tmpdir(), "infer-664-pilot-"));
+    try {
+      const workRoot = execFileSync("python3", ["-I", "-c", "import os,sys; print(os.path.realpath(sys.argv[1]))", testDir], { encoding: "utf8" }).trim();
+      const rendered = join(workRoot, "mariefred-pilot-test");
+      writeFileSync(rendered, raw.replace("WORK_ROOT=/var/lib/m5-jobs/work/mariefred", `WORK_ROOT=${workRoot}`), { mode: 0o755 });
+      const repoDir = join(workRoot, "repo");
+      const venvBin = join(repoDir, ".venv", "bin");
+      mkdirSync(venvBin, { recursive: true });
+      const fakePy = join(venvBin, "python");
+      writeFileSync(fakePy, `#!/usr/bin/env bash\nprintf 'CWD=%s\\nHOME=%s\\nGDAL=%s\\nOMP=%s\\nARGS=%s\\n' "$(pwd -P)" "$HOME" "$GDAL_CACHEMAX" "$OMP_NUM_THREADS" "$*"\n`, { mode: 0o755 });
+
+      // Happy path: forwards argv, sets cwd=repo and bounded offline env.
+      const out = execFileSync("bash", [rendered, "-m", "mariefred.pilot", "--tile", "10km"], { cwd: workRoot, encoding: "utf8" });
+      expect(out).toContain(`CWD=${repoDir}`);
+      expect(out).toContain(`HOME=${workRoot}/.home`);
+      expect(out).toContain("GDAL=512");
+      expect(out).toContain("OMP=8");
+      expect(out).toContain("ARGS=-m mariefred.pilot --tile 10km");
+
+      // Empty args rejected (exit 2).
+      expect(() => execFileSync("bash", [rendered], { cwd: workRoot, stdio: "pipe" })).toThrow();
+
+      // Wrong cwd rejected.
+      expect(() => execFileSync("bash", [rendered, "-V"], { cwd: tmpdir(), stdio: "pipe" })).toThrow();
+
+      // Symlinked repo rejected.
+      const realRepo = join(workRoot, "real-repo");
+      mkdirSync(realRepo);
+      rmSync(repoDir, { recursive: true, force: true });
+      symlinkSync(realRepo, repoDir);
+      expect(() => execFileSync("bash", [rendered, "-V"], { cwd: workRoot, stdio: "pipe" })).toThrow();
     } finally {
       rmSync(testDir, { recursive: true, force: true });
     }

@@ -1,0 +1,74 @@
+#!/usr/bin/env bash
+# Root-owned m5-jobs wrapper for mariefred-lidar pilot runs (INFER-664).
+# Installed at /usr/local/lib/m5-jobs/bin/mariefred-pilot (mode 0755 root:root).
+#
+# Runs inside m5-jobd's sandbox (ProtectHome=tmpfs, PrivateNetwork=yes,
+# PrivateDevices=yes, NoNewPrivileges=yes, WorkingDirectory=/var/lib/m5-jobs/work/mariefred).
+# No Geotorget credential is injected here; queued pilot jobs operate only on
+# local data staged under /var/lib/m5-jobs/work/mariefred.
+set -euo pipefail
+export LC_ALL=C
+
+WORK_ROOT=/var/lib/m5-jobs/work/mariefred
+
+if [ "$#" -lt 1 ]; then
+  echo "usage: mariefred-pilot <python-args...>" >&2
+  exit 2
+fi
+
+if [ "$(pwd -P)" != "$WORK_ROOT" ]; then
+  echo "mariefred-pilot: must run from $WORK_ROOT" >&2
+  exit 1
+fi
+
+if [ -L "$WORK_ROOT/repo" ]; then
+  echo "mariefred-pilot: $WORK_ROOT/repo must not be a symlink" >&2
+  exit 1
+fi
+
+RUN_DIR="$WORK_ROOT"
+PY=""
+if [ -d "$WORK_ROOT/repo" ]; then
+  RUN_DIR="$WORK_ROOT/repo"
+  if [ -x "$WORK_ROOT/repo/.venv/bin/python" ]; then
+    PY="$WORK_ROOT/repo/.venv/bin/python"
+  fi
+fi
+if [ -z "$PY" ] && [ -x "$WORK_ROOT/.venv/bin/python" ]; then
+  PY="$WORK_ROOT/.venv/bin/python"
+fi
+if [ -z "$PY" ]; then
+  echo "mariefred-pilot: no executable .venv/bin/python under $WORK_ROOT (or $WORK_ROOT/repo)" >&2
+  exit 1
+fi
+
+# Verify the venv directory itself stays inside WORK_ROOT while allowing
+# bin/python to be the standard venv symlink to the system interpreter.
+PY_DIR="$(cd "$(dirname "$PY")" 2>/dev/null && pwd -P)" || {
+  echo "mariefred-pilot: cannot resolve $(dirname "$PY")" >&2
+  exit 1
+}
+case "$PY_DIR" in
+  "$WORK_ROOT"/*) ;;
+  *)
+    echo "mariefred-pilot: venv directory escapes $WORK_ROOT: $PY_DIR" >&2
+    exit 1
+    ;;
+esac
+
+if [ -L "$WORK_ROOT/.home" ]; then
+  echo "mariefred-pilot: $WORK_ROOT/.home must not be a symlink" >&2
+  exit 1
+fi
+mkdir -p "$WORK_ROOT/.home"
+
+export HOME="$WORK_ROOT/.home"
+export TMPDIR=/tmp
+export MPLCONFIGDIR=/tmp
+export GDAL_CACHEMAX=512
+export OMP_NUM_THREADS=8
+export OPENBLAS_NUM_THREADS=8
+export PYTHONDONTWRITEBYTECODE=1
+
+cd "$RUN_DIR"
+exec "$PY" "$@"
