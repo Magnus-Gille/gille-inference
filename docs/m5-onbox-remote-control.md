@@ -230,9 +230,49 @@ Apply for **mariefred** (owner, needs sudo; run from a checkout at the merged co
 URL, installing the accepted `claude` binary, logging in, and optionally installing
 `geotorget.cred` as `0400 root:root`):
 `ACCEPT_UNPROMPTED_PUSH=Magnus-Gille/mariefred-lidar ACCEPT_CLAUDE_SHA256=<accepted-sha256> bash deploy/claude-op/project-rc.sh add mariefred`.
-Stage 2 (`agy-rc-mariefred` on Linux) waits for a separate feasibility test of `agy` headless
-supervision (`--remote-control`, `agy server run`, `/etc/antigravity/admin_settings.json`,
-`RestrictNamespaces=yes`, `SocketBindDeny=any`, and keyring-free auth).
+
+**Mariefred-LiDAR Stage 2 (`agy-rc-mariefred`, INFER-664).** Live feasibility was verified on M5 on
+2026-12-22 with `agy 1.6.2` (`linux-x64`):
+
+- `agy login --no-browser` falls back cleanly from missing `org.freedesktop.secrets` to a `0600`
+  token file (`~/.gemini/antigravity-cli/antigravity-oauth-token-unified`) with no desktop keyring
+  or D-Bus session.
+- `agy --no-server -p "Svara bara OK"` passed in `4.3 s` (`279 MB`) and
+  `agy --no-server --remote-control` connected live (`antigravity.google.com/r/...`) under
+  `NoNewPrivileges=yes`, `PrivateDevices=yes`, `RestrictNamespaces=yes`, `SocketBindDeny=any`, and
+  `SocketBindAllow=ipv4:tcp`.
+- Even with `--no-server`, `agy` binds an internal listener on `127.0.0.1:0` (port `0` in cgroup
+  `SocketBind`), so `SocketBindAllow=ipv4:tcp` is required instead of `SocketBindDeny=any` alone.
+- Re-running with `IPAddressDeny=127.0.0.0/8` and `IPAddressAllow=127.0.0.53/32` passed in `4.9 s`
+  (`148 MB`), confirming `127.0.0.1:8091` (`llama-swap`) and all local/tailnet services remain
+  blocked by both `IPAddressDeny` and UID `egress.nft` (plus `${TABLE}_in` blocking unsolicited
+  inbound connections).
+
+Implementation:
+
+- [`deploy/agy-op/project-rc.sh`](../deploy/agy-op/project-rc.sh) mirrors `claude-op/project-rc.sh`
+  for `agy-mariefred` (`agy-rc-mariefred.service`, guard, revive timer, confined `console`/`login`,
+  binary digest pinning via `ACCEPT_AGY_SHA256`, optional `LoadCredential=geotorget`, and `m5-jobs`
+  route **`mariefredagy`** — no hyphen, matching `m5-jobd` `NAME_RE` — sharing
+  [`deploy/m5-jobs/bin/mariefred-pilot`](../deploy/m5-jobs/bin/mariefred-pilot)).
+- [`deploy/agy-op/projects/mariefred.json`](../deploy/agy-op/projects/mariefred.json) is installed
+  root-owned at `/etc/agy-op/projects/mariefred/settings.json` and passed via `--settings` (never
+  `--dangerously-skip-permissions`, `agentMode: ""`, `toolPermission: "request-review"`,
+  `allowNonWorkspaceAccess: false`, `sharedServer: "off"`).
+- **Python 3.12 on M5 (host Python is 3.14):** `mariefred-lidar` requires `>=3.12,<3.13`. Install
+  `uv` at `/usr/local/bin/uv` and build the job venv inside the job sandbox using
+  `UV_PYTHON_INSTALL_DIR=/var/lib/m5-jobs/work/mariefredagy/.uv-python` (or `mariefred/.uv-python`
+  for Stage 1) and `UV_CACHE_DIR=.../.uv-cache` with `uv --directory .../repo sync --python 3.12`
+  so `ProtectHome=tmpfs` never hides the interpreter.
+- **Note on rule denies:** Antigravity `command(...)` denies are defence-in-depth; the server-side
+  `LIDAR`-scoped `tix` token and GitHub branch protection on `main` remain the hard boundaries.
+- **Owner bootstrap for `agy-rc-mariefred` (needs sudo, ADR-010):** create `agy-mariefred` (`0750`
+  home), install `agy` to `/home/agy-mariefred/.local/bin/agy`, clone
+  `Magnus-Gille/mariefred-lidar` into `/home/agy-mariefred/work/mariefred` over an ssh push URL,
+  run `agy login --no-browser` once as `agy-mariefred` (no agent session outside the unit), install
+  `mariefred-pilot` + updated `/etc/m5-jobs/policy.json` via `deploy/m5-jobs/install.sh`, and run
+  `ACCEPT_UNPROMPTED_PUSH=Magnus-Gille/mariefred-lidar ACCEPT_AGY_SHA256=<sha256> bash deploy/agy-op/project-rc.sh add mariefred`.
+  Use `bash deploy/agy-op/project-rc.sh console mariefred` to read the Remote Control link.
 
 **Owner preparation (once per project, as the admin user; start no agent session here).**
 Example for `sagascript`; for `dronelab` replace every `sagascript` with `dronelab`:

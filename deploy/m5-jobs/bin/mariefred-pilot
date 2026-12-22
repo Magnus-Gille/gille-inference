@@ -10,27 +10,33 @@ set -euo pipefail
 export LC_ALL=C.UTF-8
 
 WORK_ROOT=/var/lib/m5-jobs/work/mariefred
+WORK_ROOT_AGY=/var/lib/m5-jobs/work/mariefredagy
 
 if [ "$#" -lt 1 ]; then
   echo "usage: mariefred-pilot <python-args...>" >&2
   exit 2
 fi
 
-if [ "$(pwd -P)" != "$WORK_ROOT" ]; then
-  echo "mariefred-pilot: must run from $WORK_ROOT" >&2
+CUR_DIR="$(pwd -P)"
+if [ "$CUR_DIR" = "$WORK_ROOT" ]; then
+  ACTIVE_ROOT="$WORK_ROOT"
+elif [ "$CUR_DIR" = "$WORK_ROOT_AGY" ]; then
+  ACTIVE_ROOT="$WORK_ROOT_AGY"
+else
+  echo "mariefred-pilot: must run from $WORK_ROOT or $WORK_ROOT_AGY" >&2
   exit 1
 fi
 
-if [ -L "$WORK_ROOT/repo" ]; then
-  echo "mariefred-pilot: $WORK_ROOT/repo must not be a symlink" >&2
+if [ -L "$ACTIVE_ROOT/repo" ]; then
+  echo "mariefred-pilot: $ACTIVE_ROOT/repo must not be a symlink" >&2
   exit 1
 fi
 
-RUN_DIR="$WORK_ROOT"
+RUN_DIR="$ACTIVE_ROOT"
 PY=""
-if [ -d "$WORK_ROOT/repo" ]; then
-  RUN_DIR="$WORK_ROOT/repo"
-  CAND="$WORK_ROOT/repo/.venv/bin/python"
+if [ -d "$ACTIVE_ROOT/repo" ]; then
+  RUN_DIR="$ACTIVE_ROOT/repo"
+  CAND="$ACTIVE_ROOT/repo/.venv/bin/python"
   if [ -x "$CAND" ]; then
     PY="$CAND"
   elif [ -L "$CAND" ]; then
@@ -39,7 +45,7 @@ if [ -d "$WORK_ROOT/repo" ]; then
   fi
 fi
 if [ -z "$PY" ]; then
-  CAND="$WORK_ROOT/.venv/bin/python"
+  CAND="$ACTIVE_ROOT/.venv/bin/python"
   if [ -x "$CAND" ]; then
     PY="$CAND"
   elif [ -L "$CAND" ]; then
@@ -48,38 +54,38 @@ if [ -z "$PY" ]; then
   fi
 fi
 if [ -z "$PY" ]; then
-  echo "mariefred-pilot: no executable .venv/bin/python under $WORK_ROOT (or $WORK_ROOT/repo)" >&2
+  echo "mariefred-pilot: no executable .venv/bin/python under $ACTIVE_ROOT (or $ACTIVE_ROOT/repo)" >&2
   exit 1
 fi
 
 # Hygiene check only (not a security boundary — the job sandbox enforces isolation):
-# keep the venv directory itself inside WORK_ROOT while allowing bin/python to be
-# the standard venv symlink to the system interpreter.
+# keep the venv directory itself inside ACTIVE_ROOT while allowing bin/python to be
+# the standard venv symlink to the system interpreter or a venv-local uv Python.
 PY_DIR="$(cd "$(dirname "$PY")" 2>/dev/null && pwd -P)" || {
   echo "mariefred-pilot: cannot resolve $(dirname "$PY")" >&2
   exit 1
 }
 case "$PY_DIR" in
-  "$WORK_ROOT"/*) ;;
+  "$ACTIVE_ROOT"/*) ;;
   *)
-    echo "mariefred-pilot: venv directory escapes $WORK_ROOT: $PY_DIR" >&2
+    echo "mariefred-pilot: venv directory escapes $ACTIVE_ROOT: $PY_DIR" >&2
     exit 1
     ;;
 esac
 
-if [ -L "$WORK_ROOT/.home" ]; then
-  echo "mariefred-pilot: $WORK_ROOT/.home must not be a symlink" >&2
+if [ -L "$ACTIVE_ROOT/.home" ]; then
+  echo "mariefred-pilot: $ACTIVE_ROOT/.home must not be a symlink" >&2
   exit 1
 fi
-if [ -L "$WORK_ROOT/.tmp" ]; then
-  echo "mariefred-pilot: $WORK_ROOT/.tmp must not be a symlink" >&2
+if [ -L "$ACTIVE_ROOT/.tmp" ]; then
+  echo "mariefred-pilot: $ACTIVE_ROOT/.tmp must not be a symlink" >&2
   exit 1
 fi
-mkdir -p "$WORK_ROOT/.home" "$WORK_ROOT/.tmp"
+mkdir -p "$ACTIVE_ROOT/.home" "$ACTIVE_ROOT/.tmp"
 
-export HOME="$WORK_ROOT/.home"
-export TMPDIR="$WORK_ROOT/.tmp"
-export MPLCONFIGDIR="$WORK_ROOT/.tmp"
+export HOME="$ACTIVE_ROOT/.home"
+export TMPDIR="$ACTIVE_ROOT/.tmp"
+export MPLCONFIGDIR="$ACTIVE_ROOT/.tmp"
 export GDAL_CACHEMAX=512
 export OMP_NUM_THREADS=8
 export OPENBLAS_NUM_THREADS=8
