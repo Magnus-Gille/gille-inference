@@ -30,6 +30,14 @@
 #   -np 1 two concurrent sessions evict each other's slot state and the 2 GiB host-RAM prompt cache
 #   cannot hold a 60k+ token state, so turns fell back to full re-prefill (~45 s at ~1.5k tok/s).
 #   This is step A of the experiment; request_log.prefill_tokens measures the effect.
+# INFER-645 (2026-12-22): ctx 131072 -> 262144, np 1 -> 2 (2 parallel 128K full slots).
+#   Spike canary-20261221t215932z arm-c-np2-256k on 74e7f446: load 8.0 s, peak GTT 26.4 GiB,
+#   peak RSS 27.2 GiB, min usable 63.5 GiB (standalone), oom_kill unchanged (8). N=1 had no
+#   regression (TG 49.4-50.5 vs 49.1-50.0 tok/s, TTFT 294-476 vs 297-465 ms). N=2 short/medium:
+#   +51-58% aggregate tok/s and -61% to -95% p95 TTFT (code 74.6 vs 48.2 tok/s, 565 vs 11,138 ms).
+#   N=4: +53-58% aggregate tok/s and -49% to -56% p95 TTFT. long-16k-needle: 100% oracle, p95 TTFT
+#   equal/slightly better (110.9 vs 116.1 s at N=4), per-stream TG splits (17.7 vs 44.1 tok/s at
+#   N=2). Rollout to llama-swap is pending `npm run op -- roster run`.
 # /operator-resolve/ paths must be replaced with stable non-scratch operator paths kept in the
 # private operations tracker.
 key: qwen4-35b-a3b
@@ -38,10 +46,10 @@ gguf: /operator-resolve/models/qwen4-35b-a3b/Qwen4-35B-A3B-Q4_K_M.gguf
 mmproj: /operator-resolve/models/qwen4-35b-a3b/mmproj-Qwen4-35B-A3B-BF16.gguf
 image_min_tokens: 1024
 runtime_bin: /operator-resolve/llama-runtime/releases/74e7f44650e264c311e777cd894e24f9847dc050/bin/llama-server
-ctx: 131072
+ctx: 262144
 ngl: 999
 ubatch: 512
-np: 1
+np: 2
 jinja: true
 fa: on
 reasoning_format: auto

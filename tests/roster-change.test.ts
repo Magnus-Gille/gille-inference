@@ -38,12 +38,14 @@ describe("roster config", () => {
     const spec = readFileSync(new URL(`../${current.spec}`, import.meta.url), "utf8");
     const resolved = resolvedLlamaSpec(spec, current);
     expect(resolved.gguf.startsWith("/home/magnus/models/")).toBe(true);
-    // INFER-637: the live config adds nemochonk-nano-95b-a7b on 87a9305f (text-only, no MTP).
-    expect(current).toMatchObject({ ticket: "INFER-637", action: "add", grantOnly: false, requireToolChoiceNoneStrip: true, maxServed: 21, runtimeCommit: "87a9305f08205364d0b1c3fcee77ef72f6477501" });
+    // INFER-645: the live config replaces qwen4-35b-a3b on 74e7f446 with 2 parallel 128K slots (-c 262144 -np 2).
+    expect(current).toMatchObject({ ticket: "INFER-645", action: "replace", grantOnly: false, maxServed: 21, runtimeCommit: "74e7f44650e264c311e777cd894e24f9847dc050" });
     expect(resolved).toMatchObject({
-      key: "nemochonk-nano-95b-a7b",
-      gguf: "/home/magnus/models/nemochonk-nano-95b-a7b/nemochonk-nano-95b-a7b-mxfp4-mtp.gguf",
-      mmproj: null,
+      key: "qwen4-35b-a3b",
+      gguf: "/home/magnus/models/qwen4-35b-a3b/Qwen4-35B-A3B-Q4_K_M.gguf",
+      mmproj: "/home/magnus/models/qwen4-35b-a3b/mmproj-Qwen4-35B-A3B-BF16.gguf",
+      ctx: 262144,
+      np: 2,
     });
   });
 
