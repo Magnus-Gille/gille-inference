@@ -11,7 +11,8 @@
 # Runtime: upstream llama.cpp 74e7f44650e264c311e777cd894e24f9847dc050 (#33626 "model: qwen4",
 #   Vulkan, production flags, relocatable). It maps Qwen4* onto the qwen4exp runtime; MTP uses the
 #   arch-generic draft-mtp drafter. Proven by scripts/check-model-runtime-compatibility.ts (PR #548).
-# Serving: 128K context (131,072, as measured), one slot, Q8 KV, Flash Attention, no speculation.
+# Serving: 262,144 total context across 2 slots (131,072 per slot, INFER-645; replaces prior
+#   131,072 / 1 slot), Q8 KV, Flash Attention, no speculation.
 #   Thinking is on by default. chat_template_kwargs.enable_thinking=false requests a direct
 #   answer: in the canary it suppressed visible reasoning content, but llama.cpp reports no
 #   reasoning-token count, so the off mode is observed, not verified.
@@ -30,6 +31,18 @@
 #   -np 1 two concurrent sessions evict each other's slot state and the 2 GiB host-RAM prompt cache
 #   cannot hold a 60k+ token state, so turns fell back to full re-prefill (~45 s at ~1.5k tok/s).
 #   This is step A of the experiment; request_log.prefill_tokens measures the effect.
+# INFER-645 (2026-12-22): ctx 131072 -> 262144, np 1 -> 2 (2 parallel 128K full slots).
+#   Spike canary-20261221t215932z arm-c-np2-256k on 74e7f446: load 8.0 s, peak GTT 26.4 GiB,
+#   peak RSS 27.2 GiB, min usable 63.5 GiB (standalone), oom_kill unchanged (8). N=1 had no
+#   regression (TG 49.4-50.5 vs 49.1-50.0 tok/s, TTFT 294-476 vs 297-465 ms). N=2 short/medium:
+#   +51-58% aggregate tok/s and -61% to -95% p95 TTFT (code 74.6 vs 48.2 tok/s, 565 vs 11,138 ms).
+#   N=4: +53-58% aggregate tok/s and -49% to -56% p95 TTFT. long-16k-needle: 100% oracle, p95 TTFT
+#   equal/slightly better (110.9 vs 116.1 s at N=4), per-stream TG splits (17.7 vs 44.1 tok/s at
+#   N=2). Note: canary arms ran text-only (no -mm projector; BF16 mmproj is ~0.84 GiB) and with
+#   explicit --ctx-checkpoints 32 --checkpoint-min-step 8192 --cache-idle-slots --metrics; this
+#   spec loads -mm with --image-min-tokens 1024 and --reasoning-format/--reasoning auto, leaving
+#   checkpoint and idle-slot behaviour at llama.cpp defaults. Verify headroom with -mm loaded and
+#   live metrics after rollout.
 # /operator-resolve/ paths must be replaced with stable non-scratch operator paths kept in the
 # private operations tracker.
 key: qwen4-35b-a3b
@@ -38,10 +51,10 @@ gguf: /operator-resolve/models/qwen4-35b-a3b/Qwen4-35B-A3B-Q4_K_M.gguf
 mmproj: /operator-resolve/models/qwen4-35b-a3b/mmproj-Qwen4-35B-A3B-BF16.gguf
 image_min_tokens: 1024
 runtime_bin: /operator-resolve/llama-runtime/releases/74e7f44650e264c311e777cd894e24f9847dc050/bin/llama-server
-ctx: 131072
+ctx: 262144
 ngl: 999
 ubatch: 512
-np: 1
+np: 2
 jinja: true
 fa: on
 reasoning_format: auto

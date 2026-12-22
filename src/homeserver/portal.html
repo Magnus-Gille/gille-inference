@@ -346,9 +346,9 @@
       </tr>
       <tr>
         <td><span class="badge mono">qwen4-35b-a3b</span></td>
-        <td>Qwen 4 35B-A3B — newest Qwen generation (Dec 2026), Q4_K_M MoE with 3B active, multimodal, thinking-capable</td>
+        <td>Qwen 4 35B-A3B — newest Qwen generation (Dec 2026), Q4_K_M MoE with 3B active, multimodal, thinking-capable, 128K context per slot (up to 2 parallel slots once enabled)</td>
         <td>General chat, coding, reasoning and image understanding (tool calls not yet qualified); request a direct answer with <span class="badge mono">chat_template_kwargs.enable_thinking=false</span> (the canary showed no visible reasoning; reasoning-token usage was unverified)</td>
-        <td>~48&#8211;52<br><span style="font-size:11px;color:var(--muted)">served canary</span></td>
+        <td>~48&#8211;52<br><span style="font-size:11px;color:var(--muted)">single stream; lower per request when busy</span></td>
       </tr>
       <tr>
         <td><span class="badge mono">nemochonk-nano-95b-a7b</span></td>

@@ -1,15 +1,14 @@
 {
-  "ticket": "INFER-637",
-  "action": "add",
-  "spec": "deploy/specs/nemochonk-nano-95b-a7b.yaml",
+  "ticket": "INFER-645",
+  "action": "replace",
+  "spec": "deploy/specs/qwen4-35b-a3b.yaml",
   "resolve": {
     "/operator-resolve/models/": "/home/magnus/models/",
     "/operator-resolve/llama-runtime/": "/home/magnus/llama.cpp/"
   },
-  "ggufSha256": "53b0abb97ec5ca6525bcfe12ff88abf8aa6dee3ea8633bfe5a3e615c3260a514",
-  "runtimeCommit": "87a9305f08205364d0b1c3fcee77ef72f6477501",
+  "ggufSha256": "064e8f1ca0dd253ca8e6ee0120824aec43c005163654e69f7f770bf640197dea",
+  "runtimeCommit": "74e7f44650e264c311e777cd894e24f9847dc050",
   "windowSeconds": 1800,
   "maxServed": 21,
-  "grantOnly": false,
-  "requireToolChoiceNoneStrip": true
+  "grantOnly": false
 }

@@ -240,7 +240,7 @@ describe("manual-promotion spec contract (#217)", () => {
     expect(manualWarmupRequest(spec, spec.key).path).toBe("/v1/chat/completions");
   });
 
-  it("serves Qwen4-35B-A3B as measured: Q4_K_M + BF16 projector, 128K, one slot, Q8 KV, no draft", () => {
+  it("serves Qwen4-35B-A3B as measured: Q4_K_M + BF16 projector, 256K across 2 slots (128K each), Q8 KV, no draft (INFER-645)", () => {
     const fixture = readFileSync(new URL("../deploy/specs/qwen4-35b-a3b.yaml", import.meta.url), "utf8");
     const spec = parseManualSpec(fixture);
     expect(spec).toMatchObject({
@@ -249,8 +249,8 @@ describe("manual-promotion spec contract (#217)", () => {
       gguf: "/operator-resolve/models/qwen4-35b-a3b/Qwen4-35B-A3B-Q4_K_M.gguf",
       mmproj: "/operator-resolve/models/qwen4-35b-a3b/mmproj-Qwen4-35B-A3B-BF16.gguf",
       runtimeBin: "/operator-resolve/llama-runtime/releases/74e7f44650e264c311e777cd894e24f9847dc050/bin/llama-server",
-      ctx: 131072,
-      np: 1,
+      ctx: 262144,
+      np: 2,
       ctk: "q8_0",
       ctv: "q8_0",
       specType: null,
@@ -259,7 +259,7 @@ describe("manual-promotion spec contract (#217)", () => {
     });
     const entry = renderManualEntry(spec);
     expect(entry).toContain("      --alias qwen4-35b-a3b\n");
-    expect(entry).toContain(" -c 131072 -np 1 ");
+    expect(entry).toContain(" -c 262144 -np 2 ");
     expect(entry).not.toMatch(/--spec-|-md |--draft/);
     expect(manualWarmupRequest(spec, spec.key).path).toBe("/v1/chat/completions");
   });
