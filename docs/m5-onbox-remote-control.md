@@ -247,7 +247,8 @@ URL, installing the accepted `claude` binary, logging in, and optionally install
   (`148 MB`), confirming `agy 1.6.2` still operates under that filter. Actual blocking of
   `127.0.0.1:8091` (`llama-swap`) is proven on every start by the
   `ExecStartPre=+$ETC/check-egress.sh unit` cgroup EPERM/timeout probe (while UID `egress.nft`
-  blocks private/tailnet destinations and `${TABLE}_in` blocks unsolicited inbound connections).
+  blocks local, private, and tailnet destinations, and `${TABLE}_in` blocks unsolicited inbound
+  connections).
 
 Implementation:
 

@@ -94,11 +94,16 @@ describe("agy-op project-rc.sh (INFER-664 Stage 2)", () => {
     expect(p).toContain("IPAddressAllow=127.0.0.53 127.0.0.54");
     expect(p).toContain("ExecStart=${START_CHECK}/usr/bin/tmux -S $SOCK new-session -d -s rc $ETC/agy --no-server --settings $SETTINGS_FILE --remote-control");
     expect(p).toContain("$ETC/check-view.sh");
-    // Root-run check-egress.sh (CHK) must NEVER write or chown inside $HOME_DIR (prevents symlink root takeover).
+    // Root-run check-egress.sh (CHK) must NEVER write or chown inside $HOME_DIR or $FOLDER.
     const chk = extractHeredoc("CHK");
     expect(chk).not.toContain("user_cfg");
-    expect(chk).not.toMatch(/chown.*HOME_DIR|settings\.json\.tmp/);
-    expect(extractHeredoc("VIEW")).toContain("os.replace(tmp, target)");
+    expect(chk).not.toMatch(/chown.*(HOME_DIR|FOLDER)|install\s+-d.*(HOME_DIR|FOLDER)|tee.*(HOME_DIR|FOLDER)|mv\s+.*(HOME_DIR|FOLDER)|settings\.json\.tmp/);
+    const view = extractHeredoc("VIEW");
+    expect(view).toContain("os.replace(tmp, target)");
+    expect(view).toContain('for p in "\\$gem" "\\$cli" "\\$user_cfg"');
+    expect(view).toContain('test ! -L "\\$p"');
+    expect(p).not.toMatch(/ExecStartPre=.*check-view\.sh/);
+    expect(p).toContain('sudo -u "$ACCT" git -C "$FOLDER" rev-parse --show-toplevel');
     expect(p).not.toContain("--dangerously-skip-permissions");
     expect(p).toContain('"$ETC/agy" login --no-browser');
     expect(p).toContain("OOMScoreAdjust=1000");
@@ -122,8 +127,13 @@ describe("agy-op project-rc.sh (INFER-664 Stage 2)", () => {
       { ...settings, permissions: { ...perms, allow: ["command(regex:.*)"] } },
       { ...settings, permissions: { ...perms, allow: ["command(regex:git .*)"] } },
       { ...settings, permissions: { ...perms, allow: ["command(regex:git (.*))"] } },
+      { ...settings, permissions: { ...perms, allow: ["command(regex:git (?:.*))"] } },
+      { ...settings, permissions: { ...perms, allow: ["command(regex:git (.*|x))"] } },
+      { ...settings, permissions: { ...perms, allow: ["command(regex:git .{0,})"] } },
+      { ...settings, permissions: { ...perms, allow: ["command(regex:git push.*)"] } },
       { ...settings, permissions: { ...perms, allow: ["command(git)"] } },
       { ...settings, permissions: { ...perms, allow: ["command(git push)"] } },
+      { ...settings, permissions: { ...perms, allow: ["command(git  push)"] } },
       { ...settings, permissions: { ...perms, allow: ["read_file(/etc/gille-inference)"] } },
       { ...settings, permissions: { ...perms, allow: ["read_file(/home/agy-other/work)"] } },
       { ...settings, permissions: { ...perms, allow: ["write_file(/home/agy-mariefred/../magnus)"] } },
@@ -189,10 +199,17 @@ describe("agy-op project-rc.sh (INFER-664 Stage 2)", () => {
       ["tix new -p LIDAR -t t -f x", "denied"],
       ["tix new -p LIDAR -t a -l a -l b -l c -l d -f x", "denied"],
       ["tix new -p LIDAR -t a -b b -l c -p INFER", "denied"],
-      ["tix new -p LIDAR -t t --priority high --from mariefred", "allowed"],
-      ["tix comment LIDAR-1 -b hello", "allowed"],
+      ["tix comment LIDAR-1 -b x -b x -b x -b x -b x -b x -b x -b x -f /home/agy-mariefred/.gemini/antigravity-cli/antigravity-oauth-token-unified", "ask"],
+      ["tix ls", "allowed"],
+      ["tix show LIDAR-1", "allowed"],
+      ["tix new -p LIDAR -t t --priority high --from mariefred", "ask"],
+      ["tix comment LIDAR-1 -b hello", "ask"],
       ["git status", "allowed"],
       ["git push origin main", "denied"],
+      ["git push origin +main", "denied"],
+      ["git push origin HEAD:main", "denied"],
+      ["git push -fu origin feat", "denied"],
+      ["git push origin +feat", "denied"],
       ["git push --force origin feat", "denied"],
       ["git push --force-with-lease origin feat", "denied"],
       ["git push origin feat", "ask"],

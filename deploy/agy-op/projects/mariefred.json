@@ -55,9 +55,6 @@
       "command(pdal)",
       "command(tix ls)",
       "command(tix show)",
-      "command(regex:tix comment LIDAR-[0-9]+)",
-      "command(regex:tix edit LIDAR-[0-9]+)",
-      "command(tix new -p LIDAR)",
       "command(ls)",
       "command(cat)",
       "command(head)",
@@ -116,7 +113,10 @@
     ],
     "ask": [
       "command(git push)",
-      "command(regex:git -C \\S+ push)"
+      "command(regex:git -C \\S+ push)",
+      "command(regex:tix comment LIDAR-[0-9]+)",
+      "command(regex:tix edit LIDAR-[0-9]+)",
+      "command(tix new -p LIDAR)"
     ],
     "deny": [
       "command(git push origin main)",
@@ -126,11 +126,13 @@
       "command(git push --all)",
       "command(regex:git push .* main)",
       "command(regex:git push .* .* main)",
+      "command(regex:git push .* (\\+.*|.*:main|-f.*|--force.*|--mirror|--all))",
+      "command(regex:git push .* .* (\\+.*|.*:main|-f.*|--force.*|--mirror|--all))",
       "command(regex:git push .* :main)",
       "command(regex:git push .* .* :main)",
       "command(regex:git push .* refs/heads/main.*)",
       "command(regex:git push .* .* refs/heads/main.*)",
-      "command(regex:git push (-f|--force.*|--mirror|--all))",
+      "command(regex:git push (-f.*|--force.*|--mirror|--all))",
       "command(regex:git push .* (-f|--force.*|--mirror|--all))",
       "command(regex:git push .* .* (-f|--force.*|--mirror|--all))",
       "command(sudo)",

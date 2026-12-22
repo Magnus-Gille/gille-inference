@@ -298,19 +298,17 @@ rule = re.compile(r"^(command|read_file|write_file|read_url|execute_url|download
 if not all(rule.match(r) for r in rules): sys.exit(1)
 bad = ("sudo", "127.", "localhost", "/etc/", "/home/magnus", "/var/lib/", "credentials", ".env", ".key")
 lit_cmd = re.compile(r"^[A-Za-z0-9_./-]+$")
-wild_tok = {".*", ".+", r"\S*", r"\S+"}
-def _unwrap_group(tok):
-    while tok.startswith("(") and tok.endswith(")"):
-        tok = tok[1:-1]
-    return tok[3:] if tok.startswith("?:") else tok
+safe_arg = re.compile(r"^[A-Za-z0-9_./:=+-]+(\[[0-9A-Za-z_-]+\]\+?)?$")
 for r in (p.get("allow") or []):
     tool, arg = rule.match(r).groups()
     if arg.startswith("*") or any(b in arg for b in bad): sys.exit(1)
-    if tool == "command" and arg in ("git", "git push"): sys.exit(1)
-    if tool == "command" and arg.startswith("regex:"):
-        toks = arg[len("regex:"):].split()
-        if not toks or not lit_cmd.match(toks[0]) or any(_unwrap_group(t) in wild_tok for t in toks):
-            sys.exit(1)
+    if tool == "command":
+        norm = " ".join(arg.split())
+        if norm in ("git", "git push"): sys.exit(1)
+        if arg.startswith("regex:"):
+            toks = arg[len("regex:"):].split()
+            if not toks or not lit_cmd.match(toks[0]) or not all(safe_arg.match(t) for t in toks[1:]):
+                sys.exit(1)
     if tool in ("read_file", "write_file"):
         in_home = arg == acct_home or arg.startswith(acct_home + "/")
         in_tmp = arg == "/tmp" or arg.startswith("/tmp/")
@@ -636,7 +634,7 @@ echo "egress OK (backend, gateway, tailnet and local ports refused; internet rea
 
 echo "== 4. Folder and memory precheck"
 sudo "$ETC/check-egress.sh" start || { echo "ABORT: $FOLDER must be a real directory owned by $ACCT, and MemAvailable >= $MEM_MAX + $FLOOR"; exit 1; }
-[ "$(sudo git -c safe.directory="$FOLDER" -C "$FOLDER" rev-parse --show-toplevel 2>/dev/null)" = "$FOLDER" ] \
+[ "$(sudo -u "$ACCT" git -C "$FOLDER" rev-parse --show-toplevel 2>/dev/null)" = "$FOLDER" ] \
   || { echo "ABORT: $FOLDER is not the top of a git work tree"; exit 1; }
 echo "folder OK"
 
