@@ -471,11 +471,11 @@ describe("claude-op project allowlist (INFER-621)", () => {
     expect(p).toContain("${CRED_UNIT_LINES}ProtectProc=invisible");
     expect(p).toContain("${CRED_CHECK_LINES}if [ -e /run/tailscale ]; then");
     expect(p).not.toContain("systemctl show -p LoadCredential");
-    expect(p).toContain('unit_txt=$(systemctl cat "$UNIT")');
+    expect(p).toContain('if unit_txt=$(systemctl cat "$UNIT"); then');
     expect(p).toContain('grep -Fxq "LoadCredential=geotorget:$CRED_SRC" <<<"$unit_txt"');
     expect(p).toContain('grep -Fxq "Environment=MARIEFRED_GEOTORGET_CRED_FILE=%d/geotorget" <<<"$unit_txt"');
     expect(p).toContain('test -r "/run/credentials/$UNIT.service/geotorget"');
-    expect(p).toContain('proc_env=$(sudo cat "/proc/$tmux_pid/environ" | tr \'\\0\' \'\\n\')');
+    expect(p).toContain('if proc_env=$(sudo cat "/proc/$tmux_pid/environ" | tr \'\\0\' \'\\n\'); then');
     expect(p).toContain('grep -Fxq "MARIEFRED_GEOTORGET_CRED_FILE=/run/credentials/$UNIT.service/geotorget" <<<"$proc_env"');
 
     // Render and execute the credential block against fake files/stat and verify non-mariefred is empty.
