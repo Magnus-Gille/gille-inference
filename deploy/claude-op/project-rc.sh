@@ -939,9 +939,10 @@ want BindsTo "$GUARD.service"
 want PrivateDevices yes
 want NoNewPrivileges yes
 if [ -n "$CRED_UNIT_LINES" ]; then
-  systemctl cat "$UNIT" | grep -Fxq "LoadCredential=geotorget:$CRED_SRC" \
+  unit_txt=$(systemctl cat "$UNIT")
+  grep -Fxq "LoadCredential=geotorget:$CRED_SRC" <<<"$unit_txt" \
     || { echo "MISMATCH LoadCredential: unit does not declare geotorget:$CRED_SRC"; fail=1; }
-  systemctl cat "$UNIT" | grep -Fxq "Environment=MARIEFRED_GEOTORGET_CRED_FILE=%d/geotorget" \
+  grep -Fxq "Environment=MARIEFRED_GEOTORGET_CRED_FILE=%d/geotorget" <<<"$unit_txt" \
     || { echo "MISMATCH Environment: unit does not declare MARIEFRED_GEOTORGET_CRED_FILE=%d/geotorget"; fail=1; }
 fi
 [ -n "$(systemctl show -p IPAddressDeny --value "$UNIT")" ] || { echo "MISMATCH: IPAddressDeny not applied"; fail=1; }
@@ -980,7 +981,8 @@ if [ "$tmux_ok" = 1 ]; then
     sudo nsenter -t "$tmux_pid" -m -- setpriv --reuid="$UID_N" --regid="$(id -g "$ACCT")" --clear-groups -- \
       test -r "/run/credentials/$UNIT.service/geotorget" \
       || { echo "MISMATCH: /run/credentials/$UNIT.service/geotorget not readable by $ACCT inside $UNIT"; fail=1; }
-    sudo cat "/proc/$tmux_pid/environ" | tr '\0' '\n' | grep -Fxq "MARIEFRED_GEOTORGET_CRED_FILE=/run/credentials/$UNIT.service/geotorget" \
+    proc_env=$(sudo cat "/proc/$tmux_pid/environ" | tr '\0' '\n')
+    grep -Fxq "MARIEFRED_GEOTORGET_CRED_FILE=/run/credentials/$UNIT.service/geotorget" <<<"$proc_env" \
       || { echo "MISMATCH: MARIEFRED_GEOTORGET_CRED_FILE not set inside $UNIT"; fail=1; }
   fi
   if sudo test -f "$DROPIN"; then

@@ -128,7 +128,8 @@
       "command(ln)",
       "command(chmod)",
       "command(kill)",
-      "command(pkill)"
+      "command(pkill)",
+      "mcp(m5/*)"
     ],
     "ask": [
       "command(git push)",
