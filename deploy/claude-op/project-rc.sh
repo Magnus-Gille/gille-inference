@@ -44,6 +44,9 @@ case $NAME in
   dronelab) # INFER-596: simulator evals against small CPU models served inside the unit on UNIX
             # sockets in its private /tmp; overnight evals as queued jobs (`dronelab-eval`)
     MEM_HIGH=5G MEM_MAX=6G CPU_QUOTA=1600% SHM=1G CAPACITY=2 FLOOR=8G ;;
+  mariefred) # INFER-664: mariefred-lidar geospatial processing; heavy pilot runs go through the
+             # M5 job queue (`mariefred-pilot`) once its queue route is live
+    MEM_HIGH=5G MEM_MAX=6G CPU_QUOTA=1600% SHM=1G CAPACITY=2 FLOOR=8G ;;
   *) if [ "$ACTION" != remove ]; then
        echo "ABORT: '$NAME' is not an approved project (see the allow-list in $0)"; exit 1
      fi ;;  # remove accepts a retired name so its unit can still be cleaned up
@@ -228,6 +231,10 @@ sudo rm -f "$APPLIED"
 if [ "$NAME" = dronelab ] && ! queue_route dronelab claude-dronelab /usr/local/lib/m5-jobs/bin/dronelab-eval; then
   echo "WARNING: dronelab has no working M5 job-queue route yet (m5-jobd, policy, dronelab-eval); keeping the pre-queue caps (32G)"
   MEM_HIGH=30G MEM_MAX=32G SHM=4G FLOOR=16G
+fi
+if [ "$NAME" = mariefred ] && ! queue_route mariefred claude-mariefred /usr/local/lib/m5-jobs/bin/mariefred-pilot; then
+  echo "WARNING: mariefred has no working M5 job-queue route yet (m5-jobd, policy, mariefred-pilot); keeping the pre-queue caps (24G)"
+  MEM_HIGH=22G MEM_MAX=24G SHM=2G FLOOR=16G
 fi
 
 echo "== 0. Account"
@@ -522,6 +529,25 @@ ${nh}    meta skuid $UID_N reject
   }
 }
 NFT
+# Optional root-owned Geotorget credential for mariefred (INFER-664): fail closed if present with
+# wrong ownership, mode, or symlink; never read, print, or hash the secret contents.
+CRED_UNIT_LINES=""
+CRED_CHECK_LINES=""
+if [ "$NAME" = mariefred ]; then
+  CRED_SRC=$ETC/geotorget.cred
+  if sudo test -e "$CRED_SRC" || sudo test -L "$CRED_SRC"; then
+    sudo test -f "$CRED_SRC" && ! sudo test -L "$CRED_SRC" \
+      && [ "$(sudo stat -c '%u %g %a' "$CRED_SRC")" = "0 0 400" ] \
+      || { echo "ABORT: $CRED_SRC must be a regular non-symlink file owned by root:root with mode 0400"; exit 1; }
+    CRED_UNIT_LINES="LoadCredential=geotorget:$CRED_SRC
+Environment=MARIEFRED_GEOTORGET_CRED_FILE=%d/geotorget
+"
+    CRED_CHECK_LINES="test -f $CRED_SRC && test ! -L $CRED_SRC && [ \"\$(stat -c '%u %g %a' $CRED_SRC)\" = \"0 0 400\" ] || { echo \"$CRED_SRC must be a regular non-symlink root:root 0400 file\" >&2; exit 1; }"$'\n'
+    echo "geotorget credential configured via LoadCredential ($CRED_SRC)"
+  else
+    echo "note: $CRED_SRC not installed; install it as 0400 root:root and re-run add mariefred to enable LoadCredential=geotorget"
+  fi
+fi
 sudo tee "$ETC/check-egress.sh" >/dev/null <<CHK
 #!/bin/sh
 # Loads and verifies the egress rule and the folder before every start of $UNIT (INFER-591).
@@ -550,7 +576,7 @@ if [ -e $ETC/permissions.sha256 ]; then
   setpriv --reuid=$UID_N --regid=\$(id -g $ACCT) --clear-groups -- cat $DROPIN >/dev/null \
     || { echo "$ACCT cannot read its permission allowlist" >&2; exit 1; }
 fi
-if [ -e /run/tailscale ]; then
+${CRED_CHECK_LINES}if [ -e /run/tailscale ]; then
   getfacl -cp /run/tailscale 2>/dev/null | grep -Eqx "user:($ACCT|$UID_N):---" \
     || { echo "/run/tailscale lacks the ACL that denies $ACCT the tailscaled socket" >&2; exit 1; }
 fi
@@ -850,7 +876,7 @@ ExecStartPre=+$ETC/check-egress.sh unit
 Environment=SHELL=/bin/bash
 # The accepted binary is pinned by digest; an update would block the next start.
 Environment=DISABLE_AUTOUPDATER=1
-ProtectProc=invisible
+${CRED_UNIT_LINES}ProtectProc=invisible
 NoNewPrivileges=yes
 RestrictSUIDSGID=yes
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK

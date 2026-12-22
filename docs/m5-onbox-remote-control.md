@@ -64,6 +64,7 @@ Approved projects (a new one, or bigger caps, needs a reviewed change to the all
 | --- | --- | --- | --- |
 | `sagascript` | `claude-sagascript`, `~/work/sagascript` | 40 GiB, 16 CPUs, 1 session, 16 GiB host reserve (stays until the job queue has a route for it); permission allowlist [`projects/sagascript.json`](../deploy/claude-op/projects/sagascript.json) (INFER-590) | INFER-591 |
 | `dronelab` | `claude-dronelab`, `~/work/dronelab` | 6 GiB (MemoryHigh 5 GiB, /dev/shm 1 GiB), 16 CPUs, 2 sessions, 8 GiB host reserve, model servers on UNIX sockets only; heavy work goes through the M5 job queue (INFER-604); permission allowlist [`projects/dronelab.json`](../deploy/claude-op/projects/dronelab.json) (INFER-621) | INFER-596 |
+| `mariefred` | `claude-mariefred`, `~/work/mariefred` | 6 GiB (MemoryHigh 5 GiB, /dev/shm 1 GiB), 16 CPUs, 2 sessions, 8 GiB host reserve (24 GiB pre-queue fallback until `mariefred-pilot` is installed); heavy pilot runs go through the M5 job queue; optional `LoadCredential=geotorget` (`0400 root:root`); permission allowlist [`projects/mariefred.json`](../deploy/claude-op/projects/mariefred.json) | INFER-664 |
 
 ### Project permission allowlist (INFER-621)
 
@@ -178,6 +179,34 @@ ACCEPT_UNPROMPTED_PUSH=Magnus-Gille/sagascript ACCEPT_CLAUDE_SHA256=$(sudo cat /
 ```
 
 from a checkout at the merged commit. Acceptance is in INFER-590.
+
+**Mariefred-LiDAR** (`projects/mariefred.json`, INFER-664): the drone-lab allowlist without local
+model servers, `curl --unix-socket`, `hf`, `ss` or `top -bn1`, plus `ruff`, geospatial CLIs
+(`gdalinfo`, `gdalwarp`, `gdal_translate`, `ogrinfo`, `pdal`), `m5-job` (for the `mariefred-pilot`
+queue route) and `tix` scoped to `LIDAR` (`tix ls`, `tix show`, `tix comment LIDAR-*`,
+`tix edit LIDAR-*`, `tix new -p LIDAR *`). Same `ask` and `deny` push rules as drone-lab.
+
+- **Geotorget credential (optional).** If `/etc/claude-op/projects/mariefred/geotorget.cred` exists,
+  `project-rc.sh add mariefred` requires it to be a regular non-symlink file owned by `root:root`
+  with mode `0400`, passes it via `LoadCredential=geotorget:...` with
+  `MARIEFRED_GEOTORGET_CRED_FILE=%d/geotorget`, and re-checks ownership, mode and non-symlink
+  status in `check-egress.sh` before every start (never prints or hashes its contents).
+- **Gateway, Munin and `tix` access.** Keep loopback and tailnet completely blocked; give the
+  account only a dedicated scoped project key over public HTTPS (no new firewall holes).
+- **Job-queue route.** `deploy/m5-jobs/policy.json` defines `mariefred` (`claude-mariefred`,
+  `class: project`, 24 GiB, 12 h, `/dev/shm` 2 GiB, command `pilot` →
+  `/usr/local/lib/m5-jobs/bin/mariefred-pilot`). Until `m5-jobd` is reloaded with that policy and
+  the root-owned `mariefred-pilot` wrapper is installed, `project-rc.sh add mariefred` warns and
+  keeps the 24 GiB pre-queue unit caps.
+
+Apply for **mariefred** (owner, needs sudo; run from a checkout at the merged commit after creating
+`claude-mariefred`, cloning `Magnus-Gille/mariefred-lidar` into `~/work/mariefred` over an ssh push
+URL, installing the accepted `claude` binary, logging in, and optionally installing
+`geotorget.cred` as `0400 root:root`):
+`ACCEPT_UNPROMPTED_PUSH=Magnus-Gille/mariefred-lidar ACCEPT_CLAUDE_SHA256=<accepted-sha256> bash deploy/claude-op/project-rc.sh add mariefred`.
+Stage 2 (`agy-rc-mariefred` on Linux) waits for a separate feasibility test of `agy` headless
+supervision (`--remote-control`, `agy server run`, `/etc/antigravity/admin_settings.json`,
+`RestrictNamespaces=yes`, `SocketBindDeny=any`, and keyring-free auth).
 
 **Owner preparation (once per project, as the admin user; start no agent session here).**
 Example for `sagascript`; for `dronelab` replace every `sagascript` with `dronelab`:

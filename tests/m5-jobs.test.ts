@@ -193,9 +193,22 @@ describe("m5-jobd policy", () => {
   }
 
   it("accepts the shipped policy", () => {
-    const r = spawnSync("python3", ["-I", JOBD, "--policy", resolve("deploy/m5-jobs/policy.json"), "--check-policy"], { encoding: "utf8" });
+    const policyPath = resolve("deploy/m5-jobs/policy.json");
+    const r = spawnSync("python3", ["-I", JOBD, "--policy", policyPath, "--check-policy"], { encoding: "utf8" });
     expect(r.status, r.stderr).toBe(0);
     expect(r.stdout).toContain("jobs_max 40 GiB, 1 slot(s)");
+    const shipped = JSON.parse(readFileSync(policyPath, "utf8"));
+    expect(shipped.projects.mariefred).toEqual({
+      account: "claude-mariefred",
+      class: "project",
+      max_mem_gib: 24,
+      max_runtime_hours: 12,
+      shm_mib: 2048,
+      workdir: "/var/lib/m5-jobs/work/mariefred",
+      commands: {
+        pilot: { exe: "/usr/local/lib/m5-jobs/bin/mariefred-pilot" },
+      },
+    });
   });
 
   it.each([

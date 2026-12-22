@@ -287,7 +287,7 @@ describe("claude-op project-rc.sh", () => {
   });
 
   it("gives interactive units 6G and lets the guard spare the project's own queued jobs (INFER-604)", () => {
-    for (const name of ["dronelab"]) {
+    for (const name of ["dronelab", "mariefred"]) {
       const line = p.slice(p.indexOf(`  ${name})`)).split("\n").find((l) => l.trimStart().startsWith("MEM_HIGH="))!;
       expect(line).toContain("MEM_HIGH=5G MEM_MAX=6G");
       expect(line).toContain("SHM=1G");
@@ -298,6 +298,10 @@ describe("claude-op project-rc.sh", () => {
     // The route check runs only after the unit and its guard are stopped.
     expect(p.indexOf('! queue_route dronelab')).toBeGreaterThan(p.indexOf('disable_all || { echo "ABORT: could not stop $UNIT"; exit 1; }\nsudo rm -f "$APPLIED"'));
     expect(p).toContain("MEM_HIGH=30G MEM_MAX=32G SHM=4G FLOOR=16G");
+    // Without a working queue route mariefred keeps 24G (INFER-664).
+    expect(p).toContain('! queue_route mariefred claude-mariefred /usr/local/lib/m5-jobs/bin/mariefred-pilot');
+    expect(p.indexOf('! queue_route mariefred')).toBeGreaterThan(p.indexOf('disable_all || { echo "ABORT: could not stop $UNIT"; exit 1; }\nsudo rm -f "$APPLIED"'));
+    expect(p).toContain("MEM_HIGH=22G MEM_MAX=24G SHM=2G FLOOR=16G");
     // Run the guard's own process-scan pattern against cgroup lines.
     const guard = block("GRD");
     const m = /job = re\.compile\((r"[^\n]*\n\s*\+ r"[^)]*)\)/.exec(guard);
@@ -392,6 +396,36 @@ describe("claude-op project allowlist (INFER-621)", () => {
     // No network clients, model servers or job-queue route beyond what the unit's sandbox needs.
     expect(s.allow.some((r) => /^Bash\((curl|wget|ss|hf|huggingface-cli|m5-job|\/usr\/local\/bin\/m5-job)\b/.test(r))).toBe(false);
     expect(s.allow.some((r) => r.includes("llama"))).toBe(false);
+  });
+
+  it("accepts the reviewed mariefred allowlist (INFER-664) and keeps its push rules equal to drone-lab's", () => {
+    const mariefred = JSON.parse(readFileSync("deploy/claude-op/projects/mariefred.json", "utf8"));
+    expect(validate(mariefred)).toBe(true);
+    const m = mariefred.permissions as Record<string, string[]>;
+    const d = dronelab.permissions as Record<string, string[]>;
+    expect(m.ask).toEqual(d.ask);
+    expect(m.deny).toEqual(d.deny);
+    expect(m.allow.filter((r) => r.startsWith("Edit("))).toEqual(["Edit(~/work/**)"]);
+    expect(m.allow.filter((r) => r.startsWith("Read("))).toEqual(["Read(~/**)", "Read(//tmp/**)"]);
+    expect(m.allow).toEqual(expect.arrayContaining([
+      "Bash(m5-job *)", "Bash(/usr/local/bin/m5-job *)", "Bash(ruff *)",
+      "Bash(gdalinfo *)", "Bash(gdalwarp *)", "Bash(gdal_translate *)", "Bash(ogrinfo *)", "Bash(pdal *)",
+      "Bash(tix ls *)", "Bash(tix show *)", "Bash(tix comment LIDAR-*)", "Bash(tix edit LIDAR-*)", "Bash(tix new -p LIDAR *)",
+    ]));
+    // No network clients, model servers, or blanket tix.
+    expect(m.allow.some((r) => /^Bash\((curl|wget|ss|hf|huggingface-cli|top)\b/.test(r))).toBe(false);
+    expect(m.allow.some((r) => r.includes("llama"))).toBe(false);
+    expect(m.allow).not.toContain("Bash(tix *)");
+  });
+
+  it("fails closed on mariefred's optional LoadCredential=geotorget (INFER-664)", () => {
+    expect(p).toContain('CRED_SRC=$ETC/geotorget.cred');
+    expect(p).toContain('sudo test -f "$CRED_SRC" && ! sudo test -L "$CRED_SRC"');
+    expect(p).toContain('stat -c \'%u %g %a\' "$CRED_SRC")" = "0 0 400"');
+    expect(p).toContain("LoadCredential=geotorget:$CRED_SRC");
+    expect(p).toContain("Environment=MARIEFRED_GEOTORGET_CRED_FILE=%d/geotorget");
+    expect(p).toContain("${CRED_UNIT_LINES}ProtectProc=invisible");
+    expect(p).toContain("${CRED_CHECK_LINES}if [ -e /run/tailscale ]; then");
   });
 
   it("refuses blanket, protected-path and mode-changing drop-ins", () => {
