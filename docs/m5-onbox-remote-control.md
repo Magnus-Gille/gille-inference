@@ -182,22 +182,34 @@ from a checkout at the merged commit. Acceptance is in INFER-590.
 
 **Mariefred-LiDAR** (`projects/mariefred.json`, INFER-664): the drone-lab allowlist without local
 model servers, `curl --unix-socket`, `hf`, `ss` or `top -bn1`, plus `ruff`, geospatial CLIs
-(`gdalinfo`, `gdalwarp`, `gdal_translate`, `ogrinfo`, `pdal`), `m5-job` (for the `mariefred-pilot`
-queue route) and `tix` scoped to `LIDAR` (`tix ls`, `tix show`, `tix comment LIDAR-*`,
-`tix edit LIDAR-*`, `tix new -p LIDAR *`). Same `ask` and `deny` push rules as drone-lab.
+(`gdalinfo`, `gdalwarp`, `gdal_translate`, `ogrinfo`, `pdal`) and `tix` scoped to `LIDAR`
+(`tix ls`, `tix show`, `tix comment LIDAR-*`, `tix edit LIDAR-*`, `tix new -p LIDAR *`); `m5-job` is
+already shared with drone-lab. Same `ask` push rules as drone-lab; adds defence-in-depth denies
+blocking `tix` file uploads/double-`-p` (`tix * -f*`, `tix *--f*`, `tix * -p *-p*`) and direct
+reads of `/run/credentials/**`.
 
 - **Geotorget credential (optional).** If `/etc/claude-op/projects/mariefred/geotorget.cred` exists,
   `project-rc.sh add mariefred` requires it to be a regular non-symlink file owned by `root:root`
   with mode `0400`, passes it via `LoadCredential=geotorget:...` with
   `MARIEFRED_GEOTORGET_CRED_FILE=%d/geotorget`, and re-checks ownership, mode and non-symlink
-  status in `check-egress.sh` before every start (never prints or hashes its contents).
+  status in `check-egress.sh` before every start (the setup script itself never prints or hashes
+  its contents). **Accepted residual risk:** systemd exposes the loaded credential under
+  `$CREDENTIALS_DIRECTORY` readable by `claude-mariefred`, so every session and tool process in the
+  unit can read it (defence-in-depth deny rules do not block shell/Python I/O), and public egress
+  stays open — a prompt-injected session could print it into the transcript or exfiltrate it. Use
+  only a least-privilege, expiring read-only Geotorget download credential. Queued
+  `mariefred-pilot` jobs do **not** receive `LoadCredential=geotorget`. `project-rc.sh remove
+  mariefred` leaves `geotorget.cred` in place until the owner runs the printed `rm -rf $ETC`.
 - **Gateway, Munin and `tix` access.** Keep loopback and tailnet completely blocked; give the
-  account only a dedicated scoped project key over public HTTPS (no new firewall holes).
+  account only a dedicated project credential over public HTTPS (no new firewall holes). For `tix`,
+  mint a limited token with `--project LIDAR --expires` (verify the `LIDAR` project key exists in
+  the ticket system before minting).
 - **Job-queue route.** `deploy/m5-jobs/policy.json` defines `mariefred` (`claude-mariefred`,
   `class: project`, 24 GiB, 12 h, `/dev/shm` 2 GiB, command `pilot` →
-  `/usr/local/lib/m5-jobs/bin/mariefred-pilot`). Until `m5-jobd` is reloaded with that policy and
-  the root-owned `mariefred-pilot` wrapper is installed, `project-rc.sh add mariefred` warns and
-  keeps the 24 GiB pre-queue unit caps.
+  `/usr/local/lib/m5-jobs/bin/mariefred-pilot`). Re-run `deploy/m5-jobs/install.sh` (`make_workdirs`)
+  to create `/var/lib/m5-jobs/work/mariefred` (`0750`) alongside installing the root-owned
+  `mariefred-pilot` wrapper. Until `m5-jobd` is reloaded with that policy and the wrapper is
+  installed, `project-rc.sh add mariefred` warns and keeps the 24 GiB pre-queue unit caps.
 
 Apply for **mariefred** (owner, needs sudo; run from a checkout at the merged commit after creating
 `claude-mariefred`, cloning `Magnus-Gille/mariefred-lidar` into `~/work/mariefred` over an ssh push

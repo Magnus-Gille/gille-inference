@@ -404,7 +404,11 @@ describe("claude-op project allowlist (INFER-621)", () => {
     const m = mariefred.permissions as Record<string, string[]>;
     const d = dronelab.permissions as Record<string, string[]>;
     expect(m.ask).toEqual(d.ask);
-    expect(m.deny).toEqual(d.deny);
+    expect(m.deny).toEqual(expect.arrayContaining(d.deny));
+    expect(m.deny).toEqual(expect.arrayContaining([
+      "Bash(tix * -f*)", "Bash(tix *--f*)", "Bash(tix * -p *-p*)",
+      "Read(//run/credentials/**)", "Bash(cat /run/credentials*)",
+    ]));
     expect(m.allow.filter((r) => r.startsWith("Edit("))).toEqual(["Edit(~/work/**)"]);
     expect(m.allow.filter((r) => r.startsWith("Read("))).toEqual(["Read(~/**)", "Read(//tmp/**)"]);
     expect(m.allow).toEqual(expect.arrayContaining([
@@ -426,6 +430,48 @@ describe("claude-op project allowlist (INFER-621)", () => {
     expect(p).toContain("Environment=MARIEFRED_GEOTORGET_CRED_FILE=%d/geotorget");
     expect(p).toContain("${CRED_UNIT_LINES}ProtectProc=invisible");
     expect(p).toContain("${CRED_CHECK_LINES}if [ -e /run/tailscale ]; then");
+    expect(p).toContain('*"geotorget:$CRED_SRC"*) ;;');
+
+    // Render and execute the credential block against fake files/stat and verify non-mariefred is empty.
+    const blkStart = p.indexOf('CRED_UNIT_LINES=""');
+    const blkEnd = p.indexOf('\nsudo tee "$ETC/check-egress.sh"', blkStart);
+    expect(blkStart).toBeGreaterThan(0);
+    expect(blkEnd).toBeGreaterThan(blkStart);
+    const blk = p.slice(blkStart, blkEnd);
+    const testDir = mkdtempSync(join(tmpdir(), "infer-664-cred-"));
+    try {
+      const regFile = join(testDir, "geotorget.cred");
+      const subDir = join(testDir, "dir.cred");
+      const symLink = join(testDir, "link.cred");
+      writeFileSync(regFile, "dummy");
+      mkdirSync(subDir);
+      symlinkSync(regFile, symLink);
+
+      // Other projects get empty CRED_* lines.
+      const otherOut = execFileSync("bash", ["-c", `set -euo pipefail\nNAME=dronelab ETC="${testDir}"\n${blk}\nprintf '%s|%s' "$CRED_UNIT_LINES" "$CRED_CHECK_LINES"`], { encoding: "utf8" });
+      expect(otherOut).toBe("|");
+
+      // Render CRED_CHECK_LINES for mariefred with a passing stub, then run it under /bin/sh with real files + stubbed stat.
+      const renderScript = `set -euo pipefail\nNAME=mariefred ETC="${testDir}"\nsudo() { if [ "$1" = test ]; then shift; [ "$1" = -L ] && return 1; return 0; fi; if [ "$1" = stat ]; then echo "0 0 400"; return 0; fi; }\n{\n${blk}\n} >/dev/null\nprintf '%s' "$CRED_CHECK_LINES"`;
+      const checkLine = execFileSync("bash", ["-c", renderScript], { encoding: "utf8" });
+      const runCheck = (target: string, statOut: string): boolean => {
+        const line = checkLine.replaceAll(regFile, target);
+        const wrapper = `set -eu\nstat() { echo "${statOut}"; }\n${line}`;
+        try {
+          execFileSync("sh", ["-c", wrapper], { stdio: "pipe" });
+          return true;
+        } catch {
+          return false;
+        }
+      };
+      expect(runCheck(regFile, "0 0 400")).toBe(true);
+      expect(runCheck(regFile, "0 0 440")).toBe(false);
+      expect(runCheck(regFile, "1000 1000 400")).toBe(false);
+      expect(runCheck(symLink, "0 0 400")).toBe(false);
+      expect(runCheck(subDir, "0 0 400")).toBe(false);
+    } finally {
+      rmSync(testDir, { recursive: true, force: true });
+    }
   });
 
   it("refuses blanket, protected-path and mode-changing drop-ins", () => {

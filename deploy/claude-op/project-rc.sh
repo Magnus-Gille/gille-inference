@@ -938,6 +938,13 @@ want OOMScoreAdjust 1000
 want BindsTo "$GUARD.service"
 want PrivateDevices yes
 want NoNewPrivileges yes
+if [ -n "$CRED_UNIT_LINES" ]; then
+  got_cred=$(systemctl show -p LoadCredential --value "$UNIT")
+  case "$got_cred" in
+    *"geotorget:$CRED_SRC"*) ;;
+    *) echo "MISMATCH LoadCredential: got '$got_cred', want 'geotorget:$CRED_SRC'"; fail=1 ;;
+  esac
+fi
 [ -n "$(systemctl show -p IPAddressDeny --value "$UNIT")" ] || { echo "MISMATCH: IPAddressDeny not applied"; fail=1; }
 systemctl is-active --quiet "$GUARD" || { echo "MISMATCH: $GUARD is not running"; fail=1; }
 cg=/sys/fs/cgroup$(systemctl show -p ControlGroup --value "$UNIT")
