@@ -245,9 +245,9 @@ URL, installing the accepted `claude` binary, logging in, and optionally install
   `SocketBind`), so `SocketBindAllow=ipv4:tcp` is required instead of `SocketBindDeny=any` alone.
 - Re-running with `IPAddressDeny=127.0.0.0/8` and `IPAddressAllow=127.0.0.53/32` passed in `4.9 s`
   (`148 MB`), confirming `agy 1.6.2` still operates under that filter. Actual blocking of
-  `127.0.0.1:8091` (`llama-swap`) and local/tailnet services is proven on every start by the
-  `ExecStartPre=+$ETC/check-egress.sh unit` cgroup EPERM/timeout probe (plus UID `egress.nft` and
-  `${TABLE}_in` blocking unsolicited inbound connections).
+  `127.0.0.1:8091` (`llama-swap`) is proven on every start by the
+  `ExecStartPre=+$ETC/check-egress.sh unit` cgroup EPERM/timeout probe (while UID `egress.nft`
+  blocks private/tailnet destinations and `${TABLE}_in` blocks unsolicited inbound connections).
 
 Implementation:
 
@@ -261,13 +261,15 @@ Implementation:
   the unit by `check-view.sh`, and passed via `--settings` (never `--dangerously-skip-permissions`,
   `agentMode: ""`, `toolPermission: "request-review"`, `allowNonWorkspaceAccess: false`,
   `sharedServer: "off"`). User `~/.gemini/antigravity-cli/settings.json` is reset to `{}` on every
-  start so stale overrides do not accumulate.
+  start **as `User=$ACCT` inside `check-view.sh` (never as root)** so stale overrides do not
+  accumulate without exposing root to home-directory symlink attacks.
 - **Open follow-up (`/etc/antigravity/admin_settings.json`):** Linux `admin_settings.json` (which
   fails closed on invalid schema) has not yet been live-tested on M5. Until it is verified and
   adopted, treat `--settings` and `command(...)` allow/ask/deny rules as **defence-in-depth**
-  rather than a managed-settings hard boundary; OS UID isolation, cgroup `IPAddressDeny`,
-  `egress.nft`, `${TABLE}_in`, `guard.sh`, scoped project tokens, and GitHub branch protection on
-  `main` are the hard boundaries.
+  only (allowed wrappers such as `bash`/`env`/`timeout`/`nohup`/`python3` and writable `.git/`
+  hooks/config can bypass them); OS UID isolation, cgroup `IPAddressDeny`, `egress.nft`,
+  `${TABLE}_in`, `guard.sh`, scoped project tokens, and GitHub branch protection on `main` are
+  the hard boundaries.
 - **Binary pinning & helper check:** `$ETC/agy` is a root-owned `0755` copy pinned by SHA-256 on
   every start (cannot be overwritten by `agy-mariefred`). Because `agy` has no documented
   `DISABLE_AUTOUPDATER=1` equivalent, confirm during owner acceptance that `agy` does not download

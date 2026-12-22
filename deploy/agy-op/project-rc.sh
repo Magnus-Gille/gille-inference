@@ -299,12 +299,17 @@ if not all(rule.match(r) for r in rules): sys.exit(1)
 bad = ("sudo", "127.", "localhost", "/etc/", "/home/magnus", "/var/lib/", "credentials", ".env", ".key")
 lit_cmd = re.compile(r"^[A-Za-z0-9_./-]+$")
 wild_tok = {".*", ".+", r"\S*", r"\S+"}
+def _unwrap_group(tok):
+    while tok.startswith("(") and tok.endswith(")"):
+        tok = tok[1:-1]
+    return tok[3:] if tok.startswith("?:") else tok
 for r in (p.get("allow") or []):
     tool, arg = rule.match(r).groups()
     if arg.startswith("*") or any(b in arg for b in bad): sys.exit(1)
+    if tool == "command" and arg in ("git", "git push"): sys.exit(1)
     if tool == "command" and arg.startswith("regex:"):
         toks = arg[len("regex:"):].split()
-        if not toks or not lit_cmd.match(toks[0]) or any(t in wild_tok for t in toks):
+        if not toks or not lit_cmd.match(toks[0]) or any(_unwrap_group(t) in wild_tok for t in toks):
             sys.exit(1)
     if tool in ("read_file", "write_file"):
         in_home = arg == acct_home or arg.startswith(acct_home + "/")
@@ -319,8 +324,14 @@ need_deny = {
     "command(git push --force)",
     "command(git push --mirror)",
     "command(git push --all)",
+    "command(regex:git push .* main)",
+    "command(regex:git push .* (-f|--force.*|--mirror|--all))",
     "command(regex:tix (-f.*|--f|--f=.*))",
+    "command(regex:tix \\S+ (-f.*|--f|--f=.*))",
     "command(regex:tix (--p|--p=.*))",
+    "command(regex:tix \\S+ (--p|--p=.*))",
+    "command(regex:tix (comment|edit) -p.*)",
+    "command(regex:tix new -p \\S+ -p.*)",
     "read_file(/etc/gille-inference)",
     "write_file(/etc/gille-inference)",
     "read_file(/var/lib/gille-inference)",
@@ -489,14 +500,6 @@ avail=\$(awk '/^MemAvailable:/ {print \$2}' /proc/meminfo)
 need=\$(( $(numfmt --from=iec "$MEM_MAX") / 1024 + $(numfmt --from=iec "$FLOOR") / 1024 ))
 if [ "\$mode" = start ] || [ "\$mode" = unit ]; then
   [ "\$avail" -ge "\$need" ] || { echo "MemAvailable \$avail KiB < \$need KiB: not starting" >&2; exit 1; }
-  # Reset any user settings.json before start so stale interactive overrides do not accumulate.
-  user_cfg="$HOME_DIR/.gemini/antigravity-cli/settings.json"
-  test ! -L "\$user_cfg" || { echo "\$user_cfg must not be a symlink" >&2; exit 1; }
-  install -d -o "$ACCT" -g "$ACCT" -m 0700 "$HOME_DIR/.gemini/antigravity-cli"
-  printf '{}\n' >"\$user_cfg.tmp"
-  chown "$ACCT:$ACCT" "\$user_cfg.tmp"
-  chmod 0600 "\$user_cfg.tmp"
-  mv -f "\$user_cfg.tmp" "\$user_cfg"
 fi
 if [ "\$mode" = unit ]; then
   grep -qx '0::/system.slice/$UNIT.service' /proc/self/cgroup || { echo "precheck is not inside $UNIT" >&2; exit 1; }
@@ -706,6 +709,7 @@ sudo chown root:root "$REVIVE_FILE" "$REVIVE_TIMER"; sudo chmod 0644 "$REVIVE_FI
 
 sudo tee "$ETC/check-view.sh" >/dev/null <<VIEW
 #!/bin/sh
+# Runs as User=$ACCT inside the unit mount namespace (never as root!).
 set -eu
 sf=$SETTINGS_FILE
 want=\$(cat $ETC/permissions.sha256) && got=\$(sha256sum < \$sf) && got=\${got%% *} \\
@@ -713,6 +717,28 @@ want=\$(cat $ETC/permissions.sha256) && got=\$(sha256sum < \$sf) && got=\${got%%
 [ \${#want} = 64 ] && [ "\$got" = "\$want" ] || { echo "unit does not see the reviewed settings.json" >&2; exit 1; }
 test -r "\$sf" || { echo "\$sf is not readable in the unit" >&2; exit 1; }
 ! test -w "\$sf" || { echo "\$sf must not be writable by the project account" >&2; exit 1; }
+# Reset user settings.json as the account itself (never as root) so stale interactive overrides do not accumulate.
+gem=$HOME_DIR/.gemini
+cli=\$gem/antigravity-cli
+user_cfg=\$cli/settings.json
+for p in "\$gem" "\$cli" "\$user_cfg"; do
+  test ! -L "\$p" || { echo "\$p must not be a symlink" >&2; exit 1; }
+done
+umask 077
+mkdir -p "\$cli"
+python3 -I - "\$user_cfg" <<'RESET'
+import os, sys, tempfile
+target = sys.argv[1]
+parent = os.path.dirname(target)
+fd, tmp = tempfile.mkstemp(dir=parent, prefix=".settings.json.")
+try:
+    os.write(fd, b"{}\n")
+    os.fsync(fd)
+finally:
+    os.close(fd)
+os.chmod(tmp, 0o600)
+os.replace(tmp, target)
+RESET
 VIEW
 sudo chown root:root "$ETC/check-view.sh"; sudo chmod 0755 "$ETC/check-view.sh"
 START_CHECK="/bin/sh -c '$ETC/check-view.sh && exec \"\$\$@\"' check-view "
