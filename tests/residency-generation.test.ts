@@ -223,15 +223,13 @@ describe("eviction credit with a residency generation (INFER-557)", () => {
     expect(shared.logs[0]).toMatchObject({ evictionCreditBytes: 0 });
   });
 
-  it("without a generation source the decision is unchanged, duplicate rows included", async () => {
-    // Counting a resident once in every mode would shift the gate C baseline; that correction is a
-    // separate change (Codex round 2 on #564).
+  it("without a generation source duplicate ready rows are credited only once (INFER-569)", async () => {
     const s = setup(undefined, [
       { model: "r", state: "ready", ttlSeconds: null, port: 9001 },
       { model: "r", state: "ready", ttlSeconds: null, port: 9001 },
     ]);
     const out = await admitHostMemoryWithLease(off, "b", s.deps);
-    expect(s.logs[0]).toMatchObject({ evictionCreditBytes: 60 * GIB });
+    expect(s.logs[0]).toMatchObject({ evictionCreditBytes: 30 * GIB });
     out.lease?.release();
   });
 

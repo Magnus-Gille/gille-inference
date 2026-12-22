@@ -281,8 +281,13 @@ export function decideHostMemoryAdmission(input: {
   if (memory === null) return { ...base, outcome: "refuse", reason: "host_memory_unknown" };
 
   let credit = 0;
+  // INFER-569: credit each resident model at most once even if /running lists duplicate ready rows.
+  const credited = new Set<string>();
   for (const r of (input.creditRunning !== undefined ? input.creditRunning : running) ?? []) {
-    if (r.model !== requestedModel && r.state === "ready") credit += config.modelReclaimBytes.get(r.model) ?? 0;
+    if (r.model !== requestedModel && r.state === "ready" && !credited.has(r.model)) {
+      credited.add(r.model);
+      credit += config.modelReclaimBytes.get(r.model) ?? 0;
+    }
   }
   const usable = usableAvailable(memory);
   // Eviction cannot release more than is in use. Free CMA pages are not in use, so the cap is taken
