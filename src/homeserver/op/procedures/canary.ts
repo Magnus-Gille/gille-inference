@@ -456,6 +456,7 @@ export function createCanaryProcedure(paths: CanaryPaths = DEFAULT_CANARY_PATHS)
       if (config === null || r["model"] !== config.model || r["port"] !== config.port) problems.push("modell eller port skiljer sig från configen");
       if (r["ggufSha256Ok"] !== true) problems.push("GGUF-hashen stämmer inte");
       if (config !== null && config.draftGguf !== null && r["draftGgufSha256Ok"] !== true) problems.push("draft-GGUF-hashen stämmer inte");
+      if (config !== null && config.mmproj !== null && r["mmprojSha256Ok"] !== true) problems.push("mmproj-hashen stämmer inte");
       for (const unit of PROTECTED_UNITS) {
         if (!protectedUnits.some((u) => u.unit === unit && u.activeState === "active")) problems.push(`${unit} inte aktiv`);
       }
@@ -469,7 +470,7 @@ export function createCanaryProcedure(paths: CanaryPaths = DEFAULT_CANARY_PATHS)
         : [];
       const out = [
         "Nyckel: admin bekräftad, inget fönster aktivt.",
-        `Modell: ${v(r["model"])}, GGUF-hash OK: ${v(r["ggufSha256Ok"] === true)}${config !== null && config.draftGguf !== null ? `, draft-GGUF-hash OK: ${v(r["draftGgufSha256Ok"] === true)}` : ""}, port ${v(r["port"])} ledig, disk ${v(r["diskFreeGB"])} GB ledigt.`,
+        `Modell: ${v(r["model"])}, GGUF-hash OK: ${v(r["ggufSha256Ok"] === true)}${config !== null && config.draftGguf !== null ? `, draft-GGUF-hash OK: ${v(r["draftGgufSha256Ok"] === true)}` : ""}${config !== null && config.mmproj !== null ? `, mmproj-hash OK: ${v(r["mmprojSha256Ok"] === true)}` : ""}, port ${v(r["port"])} ledig, disk ${v(r["diskFreeGB"])} GB ledigt.`,
         `Användbart minne: ${v(r["usableGiB"])} GiB. Runner ${v(ctx.state.sha.slice(0, 12))}.`,
         ...runtimeLine,
         r["gatewayToolChoiceNone"] === true

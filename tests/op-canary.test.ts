@@ -215,6 +215,22 @@ describe("op canary", () => {
     }
   });
 
+  it("refuses a dry run whose pinned mmproj hash is not confirmed (INFER-647)", async () => {
+    const host = new CanaryM5();
+    const withMmproj = JSON.parse(CONFIG) as Record<string, unknown>;
+    withMmproj["mmproj"] = "/home/magnus/models/mmproj.gguf";
+    withMmproj["mmprojSha256"] = "b".repeat(64);
+    host.files.set(`${REPO}/deploy/canary/current.json`, { text: JSON.stringify(withMmproj), mode: 0o644 });
+    for (const reported of [null, false]) {
+      host.dryRun = { mmprojSha256Ok: reported };
+      expect(await act(host, "run")).toBe(1);
+      expect(errorCode(host)).toBe("DRY_RUN_FAILED");
+      expect(host.out.join("\n")).toContain("mmproj-hashen stämmer inte");
+      expect(host.activeUnits()).toEqual([]);
+      expect(await act(host, "abort")).toBe(0);
+    }
+  });
+
   it("shows before confirmation how tool_choice none will be graded (INFER-608)", async () => {
     const on = new CanaryM5();
     finishOnWait(on);

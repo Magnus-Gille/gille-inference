@@ -7,7 +7,7 @@ json_float, external_html, relative_script, data_url_html, spaced_word, trailing
 no_timings, no_reasoning_fields, blank_reasoning, huge_body, endless_stream, partial_draft,
 srcset_mixed, srcset_data, srcset_encoded, slow_headers, late_done, off_missing, bool_timings,
 long_line, wrong_model, no_model, js_data, flat_reasoning_off, flat_reasoning_high, contradicted_image,
-svg_namespace, cr_lines, crlf_lines, strict_effort (rejects reasoning_effort "off"), slow_image (appends each POST to <port-file>.posts), thinking_budget (empty content, reasoning only, finish_reason length, unless max_tokens >= 512). Mode "proxy" just records any request it receives to <port-file>.hits.
+svg_namespace, cr_lines, crlf_lines, strict_effort (rejects reasoning_effort "off"), effort_low_only (thinks on "off", answers on "low" with max_tokens >= 512), floor_prompt (prompt_tokens >= 168), slow_image (appends each POST to <port-file>.posts), thinking_budget (empty content, reasoning only, finish_reason length, unless max_tokens >= 512). Mode "proxy" just records any request it receives to <port-file>.hits.
 """
 import base64
 import http.server
@@ -52,6 +52,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         prompt_tokens = max(1, len(text) // 4)
         if MODE == "tiny_prompt":
             prompt_tokens = 12
+        if MODE == "floor_prompt":
+            prompt_tokens = max(168, prompt_tokens)
         effort = body.get("reasoning_effort")
         kwargs = body.get("chat_template_kwargs") or {}
         if "enable_thinking" in kwargs:
@@ -124,6 +126,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if MODE == "thinking_budget" and effort != "high" and body.get("max_tokens", 0) < 512:
             # The template thinks by default and the small budget runs out inside the thinking.
             answer, reasoning, finish = "", "Let me look through the archive text for the code first", "length"
+        if MODE == "effort_low_only" and effort != "high":
+            if body.get("reasoning_effort") != "low" or body.get("max_tokens", 0) < 512:
+                answer, reasoning, finish = "", "Thinking about the question", "length"
         message = {"content": answer, "reasoning_content": reasoning}
         if MODE == "no_reasoning_fields" or (MODE == "off_missing" and effort == "off"):
             del message["reasoning_content"]

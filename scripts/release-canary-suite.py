@@ -368,12 +368,15 @@ def request_timeout(args, deadline: float) -> float:
 def thinking_fields(args, on: bool) -> dict:
     """Request fields selecting thinking on/off for --thinking-control: `kwargs` (llama-server's
     chat_template_kwargs.enable_thinking, the documented Qwen control), `effort` (OpenAI-style
-    reasoning_effort high/off; not every gateway accepts "off"), or `none` (send nothing; the
-    reasoning-* mode checks are then unverified)."""
+    reasoning_effort high/off; not every gateway accepts "off"), `effort-low` (reasoning_effort
+    high/low for models whose template cannot turn thinking fully off), or `none` (send nothing;
+    the reasoning-* mode checks are then unverified)."""
     if args.thinking_control == "kwargs":
         return {"chat_template_kwargs": {"enable_thinking": on}}
     if args.thinking_control == "effort":
         return {"reasoning_effort": "high" if on else "off"}
+    if args.thinking_control == "effort-low":
+        return {"reasoning_effort": "high" if on else "low"}
     return {}
 
 
@@ -518,7 +521,8 @@ def text_checks(args, results):
     ]
     for name, prompt, oracle in cases:
         def fn(name=name, prompt=prompt, oracle=oracle):
-            data = chat(args, [{"role": "user", "content": prompt}], **thinking_fields(args, False), max_tokens=200)
+            data = chat(args, [{"role": "user", "content": prompt}], **thinking_fields(args, False),
+                        max_tokens=args.text_max_tokens)
             answer = content_of(data)
             record(results, name, oracle(answer), answer=answer, wall_s=round(data["_wall_s"], 2), **telemetry(data))
         run_check(results, name, fn)
@@ -558,6 +562,10 @@ def reasoning_checks(args, results):
             if args.thinking_control == "none":
                 record(results, f"reasoning-{effort}", False, mode="unverified",
                        error="--thinking-control none: the mode cannot be requested")
+                return
+            if effort == "off" and args.thinking_control == "effort-low":
+                record(results, "reasoning-off", False, mode="unverified",
+                       error="--thinking-control effort-low: off mode cannot be requested")
                 return
             data = chat(args, [{"role": "user", "content": question}], **thinking_fields(args, effort == "high"),
                         max_tokens=4096)
@@ -612,12 +620,12 @@ def image_check(args, results):
                     ],
                 }],
                 **thinking_fields(args, False),
-                max_tokens=60,
+                max_tokens=args.image_max_tokens,
             )
             answer = content_of(data)
             match = LEFT_RIGHT.fullmatch(answer)
             got = (match.group(1).lower(), match.group(2).lower()) if match else None
-            answers.append({"expected": [left, right], "answer": answer, "parsed": got})
+            answers.append({"expected": [left, right], "answer": answer, "parsed": got, **telemetry(data)})
             ok = ok and got == (left, right)
         record(results, "image", ok, answers=answers)
     run_check(results, "image", fn)
@@ -833,6 +841,16 @@ def speed_checks(args, results):
                 if sized(probe):
                     accepted = probe
                     break
+                if (
+                    is_count(probe["prompt_tokens"])
+                    and probe["prompt_tokens"] > size + tolerance
+                    and (
+                        chars == 0
+                        or (len(history) >= 2 and is_count(history[-2][1]) and chars < history[-2][0] and probe["prompt_tokens"] >= history[-2][1])
+                    )
+                ):
+                    calibration.append({"calibration": "floor: template + instruction exceeds target"})
+                    break
                 nxt = next_speed_chars(history, size, budget)
                 if nxt is None:
                     calibration.append({"calibration": "refused: implausible prompt_tokens or prompt over budget"})
@@ -1041,6 +1059,10 @@ def parse_args(argv=None):
     ap.add_argument("--long-tolerance", type=float, default=0.15)
     ap.add_argument("--long-max-tokens", type=int, default=50,
                     help="answer budget for the needle checks; raise it for models that always think (INFER-637)")
+    ap.add_argument("--text-max-tokens", type=int, default=200,
+                    help="answer budget for the text checks; raise it for models that always think (INFER-647)")
+    ap.add_argument("--image-max-tokens", type=int, default=60,
+                    help="answer budget for the image check; raise it for models that always think (INFER-647)")
     ap.add_argument("--speed-prompts", default="100,4000,16000")
     ap.add_argument("--speed-reps", type=int, default=3)
     ap.add_argument("--max-tokens", type=int, default=256)
@@ -1048,9 +1070,9 @@ def parse_args(argv=None):
     ap.add_argument("--request-deadline", type=float, default=None,
                     help="wall-clock limit per request, seconds (default: --timeout)")
     ap.add_argument("--max-response-bytes", type=int, default=16 * 1024 * 1024)
-    ap.add_argument("--thinking-control", choices=("kwargs", "effort", "none"), default="kwargs",
+    ap.add_argument("--thinking-control", choices=("kwargs", "effort", "effort-low", "none"), default="kwargs",
                     help="how to request thinking on/off: chat_template_kwargs.enable_thinking (llama-server, "
-                         "default), reasoning_effort high/off, or nothing")
+                         "default), reasoning_effort high/off, reasoning_effort high/low (off stays unverified), or nothing")
     ap.add_argument("--suite-deadline", type=float, default=3600,
                     help="wall-clock limit for the whole run, seconds; later checks are not started")
     ap.add_argument("--accept-model", action="append", default=[],
@@ -1072,6 +1094,10 @@ def parse_args(argv=None):
         raise SystemExit("--speed-reps must be >= 1, --max-tokens >= 2, --timeout > 0")
     if not 8 <= args.long_max_tokens <= 8192:
         raise SystemExit("--long-max-tokens must be between 8 and 8192")
+    if not 16 <= args.text_max_tokens <= 8192:
+        raise SystemExit("--text-max-tokens must be between 16 and 8192")
+    if not 16 <= args.image_max_tokens <= 8192:
+        raise SystemExit("--image-max-tokens must be between 16 and 8192")
     if args.request_deadline is None:
         args.request_deadline = args.timeout
     for flag, value in (("--timeout", args.timeout), ("--suite-deadline", args.suite_deadline),

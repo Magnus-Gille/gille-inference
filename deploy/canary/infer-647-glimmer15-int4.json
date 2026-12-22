@@ -1,0 +1,54 @@
+{
+  "ticket": "INFER-647",
+  "model": "muse-glimmer-1.5-30b",
+  "gguf": "/home/magnus/models/staging/infer-647-glimmer15-int4/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+  "ggufSha256": "ded20b3bb3e98b9872a53e6e4c59b4b2e4c77d793c9559ac5c534d415addeb91",
+  "mmproj": "/home/magnus/models/muse-glimmer-1.5-30b/mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf",
+  "mmprojSha256": "c4710bf65bd1434e801932207a8912944b0b00153c748949fd76b266f7e5eb48",
+  "runtimeBin": "/home/magnus/llama.cpp/releases/055a5ff6dc75d2d1bd8b98ea808ee3dac367a904/bin/llama-server",
+  "port": 5923,
+  "windowSeconds": 3600,
+  "minStartUsableGiB": 40,
+  "arms": [
+    {
+      "label": "int4-vision",
+      "required": true,
+      "serverArgs": [
+        "-c",
+        "131072",
+        "-ngl",
+        "999",
+        "-ub",
+        "512",
+        "-np",
+        "1",
+        "--jinja",
+        "-fa",
+        "on",
+        "-ctk",
+        "f16",
+        "-ctv",
+        "f16",
+        "--cache-ram",
+        "2048"
+      ],
+      "suiteArgs": [
+        "--only",
+        "text,image,speed",
+        "--speed-prompts",
+        "256,4000,16000",
+        "--thinking-control",
+        "effort-low",
+        "--text-max-tokens",
+        "1024",
+        "--image-max-tokens",
+        "1024",
+        "--max-tokens",
+        "1024",
+        "--suite-deadline",
+        "2400"
+      ],
+      "toolcallTrials": 0
+    }
+  ]
+}

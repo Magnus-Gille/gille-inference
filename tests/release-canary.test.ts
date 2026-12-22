@@ -202,6 +202,41 @@ describe("canary config", () => {
     }
   });
 
+  it("accepts the INFER-647 Glimmer 1.5 INT4 + vision canary config and pins mmproj (INFER-647)", () => {
+    const c = parseCanaryConfig(readFileSync(new URL("../deploy/canary/infer-647-glimmer15-int4.json", import.meta.url), "utf8"));
+    expect(c.ticket).toBe("INFER-647");
+    expect(c.model).toBe("muse-glimmer-1.5-30b");
+    expect(c.ggufSha256).toBe("ded20b3bb3e98b9872a53e6e4c59b4b2e4c77d793c9559ac5c534d415addeb91");
+    expect(c.mmprojSha256).toBe("c4710bf65bd1434e801932207a8912944b0b00153c748949fd76b266f7e5eb48");
+    expect(c.arms).toHaveLength(1);
+    expect(c.arms[0]!.label).toBe("int4-vision");
+    const argv = serverArgv(c, c.arms[0]!);
+    expect(argv.slice(1, 5)).toEqual(["-m", c.gguf, "-mm", c.mmproj]);
+    expect(argv.filter((a) => a === "-mm")).toHaveLength(1);
+    expect(c.arms[0]!.suiteArgs).toContain("--thinking-control");
+    expect(c.arms[0]!.suiteArgs).toContain("effort-low");
+    expect(c.arms[0]!.suiteArgs).toContain("--text-max-tokens");
+    expect(c.arms[0]!.suiteArgs).toContain("--image-max-tokens");
+  });
+
+  describe("pinned multimodal projector (mmproj, INFER-647)", () => {
+    const MMPROJ = "/home/magnus/models/mmproj.gguf";
+    const SHA = "b".repeat(64);
+    it.each([
+      ["mmproj without sha256", (c: Record<string, unknown>) => { c["mmproj"] = MMPROJ; }],
+      ["mmproj sha256 without path", (c: Record<string, unknown>) => { c["mmprojSha256"] = SHA; }],
+      ["mmproj outside /home/magnus", (c: Record<string, unknown>) => { c["mmproj"] = "/tmp/m.gguf"; c["mmprojSha256"] = SHA; }],
+      ["mmproj with ..", (c: Record<string, unknown>) => { c["mmproj"] = "/home/magnus/../root/m.gguf"; c["mmprojSha256"] = SHA; }],
+      ["mmproj equal to gguf", (c: Record<string, unknown>) => { c["mmproj"] = c["gguf"]; c["mmprojSha256"] = SHA; }],
+      ["mmproj equal to draftGguf", (c: Record<string, unknown>) => { c["draftGguf"] = MMPROJ; c["draftGgufSha256"] = SHA; arms(c)[0]!["serverArgs"] = ["--spec-type", "draft-dflash"]; c["mmproj"] = MMPROJ; c["mmprojSha256"] = SHA; }],
+      ["bad mmproj sha256", (c: Record<string, unknown>) => { c["mmproj"] = MMPROJ; c["mmprojSha256"] = "xyz"; }],
+      ["null mmproj", (c: Record<string, unknown>) => { c["mmproj"] = null; c["mmprojSha256"] = SHA; }],
+      ["non-canonical mmproj path", (c: Record<string, unknown>) => { c["mmproj"] = "/home/magnus//models/m.gguf"; c["mmprojSha256"] = SHA; }],
+    ])("refuses %s", (_name, fn) => {
+      expect(() => parseCanaryConfig(mutate(fn))).toThrow(/canary config/);
+    });
+  });
+
   describe("separate draft model (DFlash)", () => {
     const DRAFT = "/home/magnus/models/d.gguf";
     const SHA = "a".repeat(64);
