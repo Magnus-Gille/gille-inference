@@ -33,7 +33,7 @@ env = {
 }
 # INFER-633: GPU step units carry MESA_VK_WSI_DEBUG=sw (Xvfb has no DRI3, without which RADV
 # cannot present and Vulkan tools fall back to llvmpipe). Only that value is passed on.
-if os.environ.get("MESA_VK_WSI_DEBUG") == "sw":
+if os.environ.get("MESA_VK_WSI_DEBUG") == "sw" and os.path.isdir("/dev/dri"):
     env["MESA_VK_WSI_DEBUG"] = "sw"
 sys.stdout.flush()
 os.execve(path, [argv[0]] + argv[1:], env)
