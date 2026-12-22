@@ -115,6 +115,9 @@ def current_row(row):
     # completes the task for resume nor enters the score (as gate-d/sweep.sh does for R3-io-error).
     if row.get("io_gate") == "R3-io-error" or row.get("scope") == "grade-error":
         return False
+    # INFER-527: refused starts stay in the JSONL as diagnostics but remain resumable and incomplete.
+    if row.get("status") == "start-refused":
+        return False
     # External rows written before #537 carry the exit code without a grade-error marker.
     if external and row.get("check_exit") in GRADER_START_FAILURES:
         return False
@@ -150,6 +153,7 @@ def scoreboard_summary():
         "corpusRevision": corpus_revision,
         "passed": npass,
         "completed": complete,
+        "incomplete": complete < denominator,
         "minimumPass": minimum_pass,
         "denominator": denominator,
         "verdict": verdict,
@@ -157,12 +161,14 @@ def scoreboard_summary():
     }
 
 
-def print_scoreboard():
+def print_scoreboard(require_complete=False):
     summary = scoreboard_summary()
+    verdict_label = (f"{summary['verdict']} (INCOMPLETE)"
+                     if summary["verdict"] == "REPORT" and summary["incomplete"] else summary["verdict"])
     print(f"\n=== GATE D THROUGH code_loop [{corpus_revision}]: {summary['passed']}/{summary['denominator']} "
           f"(completed {summary['completed']}/{summary['denominator']}; " +
           (f"acceptance >= {summary['minimumPass']}/{summary['denominator']}" if summary['minimumPass'] is not None else "no acceptance gate")
-          + f") => {summary['verdict']} ===", flush=True)
+          + f") => {verdict_label} ===", flush=True)
     for tid in task_ids:
         row = summary["rows"].get(tid)
         if row is None:
@@ -170,6 +176,8 @@ def print_scoreboard():
             continue
         print(f"  {tid}: {'PASS' if row.get('passed') else 'FAIL ' + str(row.get('check_tail', ''))[-80:]}", flush=True)
     print("SCOREBOARD_JSON=" + json.dumps({key: value for key, value in summary.items() if key != "rows"}, sort_keys=True), flush=True)
+    if require_complete and summary["incomplete"]:
+        return 1
     return 0 if summary["verdict"] in ("PASS", "REPORT") else 1
 
 
@@ -564,4 +572,4 @@ for tid in task_ids:
 
 # scoreboard
 if not only:
-    raise SystemExit(print_scoreboard())
+    raise SystemExit(print_scoreboard(require_complete=True))

@@ -1254,6 +1254,60 @@ s.serve_forever()
     }
   });
 
+  it("refuses escaping or absolute hidden-oracle paths (INFER-527)", () => {
+    const repo = fixtureRepo();
+    const root = corpus();
+    const meta = JSON.parse(readFileSync(join(root, TASK_A, "meta.json"), "utf8"));
+    for (const bad of ["../escape.ts", "/abs/oracle.ts", "a/../b.ts", "test/ok.ts\nrm", "node_modules/x/index.js", ".git/hooks/x", "./oracle.ts", ".arm.log"]) {
+      Object.assign(meta, { hiddenOracle: "oracle/hidden.ts", oracleCmd: bad });
+      writeFileSync(join(root, TASK_A, "meta.json"), JSON.stringify(meta, null, 2) + "\n");
+      writeManifest(root);
+      const r = codeLoop(repo, ["--tasks-root", root, "--list-tasks"]);
+      expect(r.status, `${JSON.stringify(bad)}: ${r.stderr}`).toBe(9);
+      expect(r.stderr).toContain("'oracleCmd' must");
+    }
+    for (const badHidden of ["../secret.ts", "/abs/secret.ts", "./secret.ts", true, ["oracle/x.ts"]]) {
+      Object.assign(meta, { hiddenOracle: badHidden, oracleCmd: "test/sum.oracle.ts" });
+      writeFileSync(join(root, TASK_A, "meta.json"), JSON.stringify(meta, null, 2) + "\n");
+      writeManifest(root);
+      const r = codeLoop(repo, ["--tasks-root", root, "--list-tasks"]);
+      expect(r.status, `hiddenOracle=${JSON.stringify(badHidden)}: ${r.stderr}`).toBe(9);
+      expect(r.stderr).toContain("'hiddenOracle' must");
+    }
+  });
+
+  it("excludes start-refused rows from completion and marks scoreboard INCOMPLETE (INFER-527)", () => {
+    const repo = fixtureRepo();
+    const root = corpus();
+    const results = join(tmp("gd-ext-cl-"), "cl.jsonl");
+    const rows = [
+      {
+        id: TASK_A,
+        corpusRevision: "gate-d-r3",
+        taskRevision: treeDigest(join(root, TASK_A)),
+        holdout: false,
+        status: "start-refused",
+        passed: false,
+      },
+      {
+        id: TASK_B,
+        corpusRevision: "gate-d-r3",
+        taskRevision: treeDigest(join(root, TASK_B)),
+        holdout: false,
+        status: "done",
+        passed: true,
+        check_exit: 0,
+      },
+    ];
+    writeFileSync(results, rows.map((r) => JSON.stringify(r)).join("\n") + "\n");
+    const r = codeLoop(repo, ["--tasks-root", root, "--scoreboard-only"], { GATE_D_CL_RESULTS: results });
+    expect(r.status, r.stderr).toBe(0);
+    expect(r.stdout).toContain(`${TASK_A}: MISSING`);
+    expect(r.stdout).toContain("REPORT (INCOMPLETE)");
+    expect(r.stdout).toContain('"completed": 1');
+    expect(r.stdout).toContain('"incomplete": true');
+  });
+
   it("both runners refuse a nested gate-d typescript before any arm or remote work (Codex review of #552)", () => {
     const repo = fixtureRepo();
     const root = corpus();
