@@ -53,7 +53,8 @@ Alerts (also logged to the journal as `m5-observe raised|cleared …`):
 
 | Kind | When |
 | --- | --- |
-| `unsupervised_process` | outside supervised units and ≥ 1 GiB, or a watched program ≥ 256 MiB, or a GPU user not in a system unit, or a listener from a user session. **Critical** when a GPU user is not in a system unit, or a model server (llama-server, llama-cli, llama-bench, llama-swap, ollama, vllm, gufo) reaches `critical_model_rss_mib` (4096) |
+| `unsupervised_process` | outside supervised units and ≥ 1 GiB, or a watched program ≥ 256 MiB, or a GPU user not in a system unit, or a listener from a user session that `approved_listeners` does not name. RSS in a unit with its own budget is judged by `unit_rss_budget` instead. **Critical** when a GPU user is not in a system unit, or a model server (llama-server, llama-cli, llama-bench, llama-swap, ollama, vllm, gufo) reaches `critical_model_rss_mib` (4096) |
+| `unit_rss_budget` | a unit in `unit_rss_budgets` uses more RSS in total than its budget |
 | `exposed_listener` (critical) | a user-session process listens on the tailnet, LAN or all addresses |
 | `secret_in_argv` | any process, supervised or not, carries a secret-looking argv value (only the count is kept; the value is readable by every local user through `/proc`) |
 | `observer` | the policy file has invalid keys (ignored) or the journal could not be read; **critical** `isolation` when the collector runs without its AppArmor profile in enforce mode or could open another process's memory or environment (INFER-631) |
@@ -69,7 +70,14 @@ Alerts (also logged to the journal as `m5-observe raised|cleared …`):
   AUTH, BEARER, COOKIE or CREDENTIAL in the name; URL userinfo and key/token query parameters;
   known token shapes and long opaque tokens) only to count them for `secret_in_argv`;
   `argv_scan_complete: false` marks a command line too long to scan fully. Regression
-  test: `tests/m5-observe.test.ts`.
+  test: `tests/m5-observe.test.ts`. A bare lowercase git SHA or sha256 (40 or 64 hex characters: a
+  container id, an image digest, a content-addressed directory) is not counted in these forms only:
+  a component of an absolute local path, after `sha256:`/`sha1:`, or a word on its own that follows
+  no option or one of a short list (`DIGEST_OPTS`, such as `--commit` and `-id`). It always counts
+  in a remote URL and where the token or the word before it names a credential. A hex key passed as
+  a bare positional argument without such a name, as the lone operand of a listed option (`-u`,
+  `-c`), or as a component of a local-looking path (a webhook path) is missed.
+  Published names keep the strict rule and stay `REDACTED`.
 - Process, unit, cgroup and executable names are reduced to vetted labels (other characters
   become `?`, systemd `\xNN` escapes are decoded first, and any known credential prefix such as
   `sk-`, `hf_`, `ghp_` or this gateway's `hs_…_` keys, or a long opaque token, becomes `REDACTED`
@@ -298,8 +306,39 @@ already covered by `claude-rc*.service`. Requires the `acl` package.
 
 `/etc/m5-observe/policy.json` keys: `supervised_units` (fnmatch on the unit name),
 `heavy_rss_mib`, `watched_comms`, `watched_rss_mib`, `critical_model_rss_mib`, `mem_available_min_gib`,
-`swap_used_max_pct`, `oom_window_hours`, `history_lines`. Each key is checked for type and
+`swap_used_max_pct`, `oom_window_hours`, `history_lines`, `approved_listeners`, `unit_rss_budgets`. Each key is checked for type and
 bounds; an invalid or unknown key is ignored (its default stays) and raises an `observer` alert.
+
+- `approved_listeners`: `{"user", "unit", "ports"}` entries for TCP listeners on loopback that the
+  owner has approved. They match only a process of that user directly in that service of the user's
+  own manager (`app.slice/<unit>`). Names are exact, without patterns, so transient `podman-*.scope`
+  units cannot be listed. Any other port, unit, user or address still alerts. Add an entry only
+  for a listener the owner knows.
+- `unit_rss_budgets`: `{"unit", "rss_mib"}` entries for system units. The unit's processes are summed
+  (shared pages count once per process) and compared with the budget instead of the global RSS
+  thresholds. A model server still becomes critical at `critical_model_rss_mib`.
+
+One invalid entry voids its whole list, so a typo adds alerts and never hides one.
+
+A unit or user name that looks like it holds a credential is refused, since the policy is published in
+the snapshot.
+
+**Applying a changed shipped policy.** `install` keeps the policy file on the host. After
+`install <sha>`, compare it with the shipped one, and if it holds no local changes, replace it:
+
+```bash
+( set -e   # the live file is only replaced by a complete copy the installed collector accepts
+  new=$(mktemp -d); mkdir -p "$new/etc/m5-observe"
+  git --no-replace-objects cat-file blob <sha>:deploy/m5-observe/policy.json >"$new/etc/m5-observe/policy.json"
+  python3 -I /usr/local/libexec/m5-observe/collect.py --root "$new" --check-policy
+  sudo install -o root -g root -m 0644 "$new/etc/m5-observe/policy.json" /etc/m5-observe/policy.json.new
+  sudo mv -f /etc/m5-observe/policy.json.new /etc/m5-observe/policy.json
+  sudo cmp "$new/etc/m5-observe/policy.json" /etc/m5-observe/policy.json
+  sudo bash /root/m5-observe-install.sh verify <sha> "$PWD" && echo "policy applied and verified" )
+```
+
+In that order: a collector from before INFER-603 reports the two list keys as invalid, and its
+installer refuses a policy file that has them. To roll back past it, remove the two keys first.
 
 ## Limits
 

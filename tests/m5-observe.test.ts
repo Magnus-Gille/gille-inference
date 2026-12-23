@@ -821,4 +821,130 @@ describe("m5-observe collector", () => {
       put("/proc/300/status", statusOrig);
     }
   });
+
+  // INFER-603: tuning after the first live run.
+  const UM = "/user.slice/user-1000.slice/user@1000.service/app.slice/";
+  const SHA1 = "c5e8f3cd89a67ec33774c6cccca7ce31bf09b16b";
+  const SHA256 = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08";
+  const secretsOf = (cases: string[][]): number[] => {
+    cases.forEach((argv, i) => proc({ pid: 2000 + i, uid: 1000, comm: "python3", argv: ["python3", ...argv], rssKiB: 1000, cgroup: "/user.slice/user-1000.slice/session-42.scope" }));
+    const byPid = Object.fromEntries(collect().processes.map((p: any) => [p.pid, p]));
+    return cases.map((_, i) => byPid[2000 + i].argv_secrets);
+  };
+
+  it("INFER-603: a git SHA or sha256 on its own is an identifier, not a secret", () => {
+    const cases = [
+      ["install", SHA1], [SHA256], [`sha256:${SHA256}`], [`repo/app@sha256:${SHA256}`], [`--commit=${SHA1}`],
+      [`/home/magnus/llama.cpp/releases/${SHA1}/bin/llama-server`], [`/srv/models/${SHA256}/x.gguf`],
+      ["-namespace", "moby", "-id", SHA256, "-address", "/run/containerd/containerd.sock"],
+      ["-c", SHA256, "-u", SHA256, "-b", `/c/${SHA256}/userdata`, "-p", `/c/${SHA256}/userdata/pidfile`, "-l", `k8s-file:/c/${SHA256}/userdata/ctr.log`],
+      [`/system.slice/libpod-${SHA256}.scope`], [`unix:///run/containerd/s/${SHA256}`],
+      ["-c", `git checkout --detach ${SHA1} && sudo bash /root/i.sh install '${SHA1}' /x`],
+      ["-H", "fd://", "--containerd=/run/containerd/containerd.sock"],
+    ];
+    expect(secretsOf(cases)).toEqual(cases.map(() => 0));
+  });
+
+  it("INFER-603: a hex key in a credential position, or any other length or shape, still counts", () => {
+    const B64 = Buffer.from("m5-observe fixture 0123456789 ab").toString("base64"); // padded: ends in "="
+    expect(B64.endsWith("=")).toBe(true);
+    const cases = [
+      [`-uadmin:${B64}`], ["-c", `mysql -p${B64} db`], ["-c", `run -p${B64} ${SHA1}`],
+      ["--api-key", SHA256], ["--gateway-token", SHA256], [`--gateway-token=${SHA256}`], [`GW_KEY=${SHA256}`],
+      [`x-api-key: ${SHA256}`], ["-H", `x-id: ${SHA256}`], [`Bearer ${SHA256}`], [`https://hooks.example.org/${SHA256}`],
+      [`https://example.org/?key=${SHA1}`], ["-a", SHA256], ["-a", `prefix:${SHA256}`], ["-u", `user:${SHA256}`], [`--user=user:${SHA256}`], ["--proxy-user", `user:${SHA256}`], [`-uuser:${SHA1}`], ["-U", `user:${SHA1}`], [`-p${SHA256}`],
+      [SHA256.slice(0, 32)], [SHA256 + "ab"], [SHA256.toUpperCase()], [`dop_v1_${SHA256}`], [`v1.${SHA1}`],
+      [`${SHA1}:${SECRET}`],
+      [`-p=${SHA256}`], ["--passphrase", SHA256], ["--requirepass", SHA256], ["AUTH", SHA256], ["--unknown", SHA256],
+      ["-c", `curl -s -H "X-Session: ${SHA256}" localhost:8080/v1`], ["-c", `redis-cli -a \\\n ${SHA256}`], ["--set", `session: ${SHA256}`],
+      [`NAME=${SHA256}`], [`name:${SHA256}`], ["-c", `docker login -p ${SHA256} example.org`], ["-c", `echo ${SECRET} ${SHA1}`],
+      ["-H", "tcp://user:pw@example.org"],
+    ];
+    expect(secretsOf(cases)).toEqual(cases.map(() => 1));
+    // Published names keep the strict rule.
+    proc({ pid: 2100, uid: 1000, comm: "node", argv: ["node", `${SHA256}.js`], rssKiB: 1000, cgroup: `${UM}libpod-${SHA256}.scope` });
+    collect();
+    expect(allOutput()).not.toContain(SHA256);
+  });
+
+  describe("INFER-603: approved localhost listeners", () => {
+    const shipped = JSON.parse(readFileSync(resolve("deploy/m5-observe/policy.json"), "utf8"));
+    const alertsFor = (o: { unit?: string; cgroup?: string; uid?: number; port?: number; addr?: string }): any[] => {
+      put("/etc/m5-observe/policy.json", JSON.stringify(shipped));
+      proc({ pid: 2200, uid: o.uid ?? 1000, comm: "node", argv: ["node", "cli.js"], rssKiB: 90 * 1024, cgroup: o.cgroup ?? `${UM}${o.unit ?? "ticket-gateway.service"}`, sockets: [2201] });
+      put("/proc/net/tcp", ["  sl  header", tcpLine(0, o.addr ?? "0100007F", o.port ?? 8131, 1000, 2201)].join("\n") + "\n");
+      return collect().alerts.filter((a: any) => String(a.text).includes("pid 2200") && a.kind !== "secret_in_argv");
+    };
+    it("does not alert for the approved user, unit and port", () => {
+      expect(alertsFor({})).toEqual([]);
+    });
+    it.each([
+      ["a new port", { port: 8132 }],
+      ["a new unit", { unit: "other.service" }],
+      ["another account", { uid: 1003 }],
+      ["the same unit name nested elsewhere", { cgroup: "/user.slice/user-1000.slice/session-42.scope/ticket-gateway.service" }],
+      ["a login session", { cgroup: "/user.slice/user-1000.slice/session-42.scope" }],
+    ])("alerts for %s", (_name, o) => {
+      const a = alertsFor(o);
+      expect(a).toHaveLength(1);
+      expect(a[0]).toMatchObject({ kind: "unsupervised_process", severity: "warning" });
+    });
+    it("keeps the critical alert when an approved port is exposed beyond loopback", () => {
+      expect(alertsFor({ addr: "0A004064" }).map((a: any) => a.kind).sort()).toEqual(["exposed_listener", "unsupervised_process"]);
+    });
+    it("names only the new listener of a process that also has an approved one", () => {
+      alertsFor({});
+      symlinkSync("socket:[2202]", join(root, "proc/2200/fd/9"));
+      put("/proc/net/tcp", ["  sl  header", tcpLine(0, "0100007F", 8131, 1000, 2201), tcpLine(1, "0100007F", 9999, 1000, 2202)].join("\n") + "\n");
+      const a = collect().alerts.find((x: any) => String(x.text).includes("pid 2200"));
+      expect(a.text).toContain("127.0.0.1:9999");
+      expect(a.text).not.toContain("8131");
+    });
+  });
+
+  it("INFER-603: a budgeted unit is judged on its total RSS, with the critical model threshold intact", () => {
+    const cgroup = "/system.slice/embed.service";
+    const policy = (rss_mib: number) => put("/etc/m5-observe/policy.json", JSON.stringify({ unit_rss_budgets: [{ unit: "embed.service", rss_mib }] }));
+    const run = () => collect().alerts.filter((a: any) => /embed\.service/.test(a.text));
+    proc({ pid: 2300, uid: 994, comm: "llama-server", argv: ["llama-server"], rssKiB: 1100 * 1024, cgroup });
+    proc({ pid: 2301, uid: 994, comm: "helper", argv: ["helper"], rssKiB: 300 * 1024, cgroup: `${cgroup}/child` });
+    policy(1536);
+    expect(run()).toEqual([]);
+    policy(1200);
+    expect(run()).toMatchObject([{ key: "unit-rss:embed.service", kind: "unit_rss_budget", severity: "warning" }]);
+    expect(run()[0].text).toContain("rss 1400.0 MiB in 2 process(es), over its budget of 1200 MiB");
+    // Compared in KiB: 20 KiB over the budget is over it.
+    proc({ pid: 2301, uid: 994, comm: "helper", argv: ["helper"], rssKiB: 100 * 1024 + 20, cgroup: `${cgroup}/child` });
+    expect(run()).toHaveLength(1);
+    // A user-manager unit of the same name has no budget.
+    proc({ pid: 2300, uid: 1000, comm: "llama-server", argv: ["llama-server"], rssKiB: 1100 * 1024, cgroup: `${UM}embed.service` });
+    policy(1536);
+    expect(run()).toMatchObject([{ kind: "unsupervised_process" }]);
+    // A template instance sits in a slice of its own.
+    proc({ pid: 2302, uid: 994, comm: "worker", argv: ["worker"], rssKiB: 200 * 1024, cgroup: "/system.slice/system-worker.slice/worker@one.service" });
+    put("/etc/m5-observe/policy.json", JSON.stringify({ unit_rss_budgets: [{ unit: "worker@one.service", rss_mib: 100 }] }));
+    expect(collect().alerts.map((a: any) => a.key)).toContain("unit-rss:worker@one.service");
+    // A budget cannot silence a model server at the critical threshold.
+    proc({ pid: 2300, uid: 994, comm: "llama-server", argv: ["llama-server"], rssKiB: 5000 * 1024, cgroup });
+    policy(65536);
+    expect(run()).toMatchObject([{ kind: "unsupervised_process", severity: "critical" }]);
+  });
+
+  it.each([
+    ["approved_listeners", [{ user: "magnus", unit: "*.service", ports: [1] }]],
+    ["approved_listeners", [{ user: "magnus", unit: "a.service", ports: [] }]],
+    ["approved_listeners", [{ user: "magnus", unit: "a.service", ports: [70000] }]],
+    ["approved_listeners", [{ user: "magnus", unit: "a.service", ports: [1], note: "x" }]],
+    ["approved_listeners", {}],
+    ["approved_listeners", [{ user: "magnus", unit: `app-${SHA256}.service`, ports: [1] }]],
+    ["unit_rss_budgets", [{ unit: `app-${SHA256}.service`, rss_mib: 100 }]],
+    ["unit_rss_budgets", [{ unit: "a.service", rss_mib: true }]],
+    ["unit_rss_budgets", [{ unit: "a.service", rss_mib: 100 }, { unit: "a.service", rss_mib: 200 }]],
+  ])("INFER-603: an invalid %s entry voids the list and is reported: %j", (key, value) => {
+    put("/etc/m5-observe/policy.json", JSON.stringify({ [key]: value }));
+    const snap = collect();
+    expect(snap.policy[key]).toEqual([]);
+    expect(allOutput()).not.toContain(SHA256);
+    expect(snap.alerts.find((a: any) => a.key === "policy-error").text).toContain(key);
+  });
 });
