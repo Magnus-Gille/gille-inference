@@ -66,7 +66,10 @@ the fixture mounts and unmounts itself: the copied client runs from it, so it mu
 host's `/run` exec policy, which differs by cloud (AWS-hosted `ubuntu-24.04` VMs were observed to
 mount `/run` `noexec`, Azure-hosted ones not; INFER-514). The job records the kernel release and the
 `/run`, `/tmp` and `/dev/shm` mount options as booted, then remounts `/run` `noexec` on its
-disposable VM, so every run proves the fixture under the stricter policy.
+disposable VM, so every run proves the fixture under the stricter policy. Injected mount, listing,
+leftover, partial-copy and unmount faults must each give the expected cleanup result. Go cleanup does
+not run when the test binary is killed or times out, so a final step fails the job if the directory
+remains.
 This tests protocol interoperability and kernel peer binding, not observer confinement or
 deployment readiness.
 
@@ -90,7 +93,8 @@ rule, and files under `/run/gi-observer-fixture`. That directory is a 16 MiB `no
 script mounts and unmounts itself: both fixture binaries run from it, so they must not inherit the
 host's `/run` exec policy. If the sockets unit fails to start or to become ready, the script prints
 that unit's state, a bounded journal excerpt and the fixture's mount options. It performs no global
-procfs or ptrace changes.
+procfs or ptrace changes. Before it runs, `test-linux-boundary-cleanup.sh` checks its mount cleanup
+against injected faults with every privileged command stubbed.
 The observer test unit uses restricted procfs, only CAP_SYS_PTRACE, 128 MiB/no swap, 25% CPU,
 four tasks and a ten-second start timeout. CAP_DAC_READ_SEARCH is not granted by this fixture.
 

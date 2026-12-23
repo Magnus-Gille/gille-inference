@@ -52,6 +52,7 @@ jobs:
           esac
       - name: Prove Linux MAC and syscall boundary with distinct UIDs
         run: |
+          env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin bash native/tests/test-linux-boundary-cleanup.sh
           sudo -n env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin LANG=C \
             GITHUB_ACTIONS=true RUNNER_ENVIRONMENT=github-hosted \
             bash native/tests/run-linux-boundary.sh "$RUNNER_TEMP/observer-native/boundary-probe" \

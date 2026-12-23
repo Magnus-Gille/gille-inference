@@ -56,22 +56,58 @@ done
 for cmd in node systemd-run pasta bwrap git python3; do command -v "$cmd" >/dev/null || die "missing native prerequisite: $cmd"; done
 CREATED_ACCOUNT=0
 CREATED_TREE=0
-MOUNTED_TREE=0
 CREATED_UNITS=0
 CREATED_LINGER=0
 CREATED_ETC_TARGET=0
+# Runs even after an unrelated cleanup failure, so that failure does not also leave the
+# mount behind. The caller must first prove the fixture's units stopped: a survivor with a
+# private mount namespace would not make this unmount fail as busy.
+release_tree() {
+  local failed=0 mount_state=0 mounted unexpected
+  # Ask the kernel instead of a flag: a signal can arrive between mount and a flag.
+  # mountpoint exits 0 for a mount and 32 for a plain directory; anything else is unknown.
+  mountpoint -q -- "$ROOT" || mount_state=$?
+  case "$mount_state" in
+    0)
+      # CREATED_TREE covers the directory, not what is mounted on it. Stacked mounts list
+      # more than one line here and are refused too.
+      mounted=$(findmnt -rn -o SOURCE,FSTYPE --mountpoint "$ROOT") ||
+        { echo "native-recovery: cannot identify the fixture mount" >&2; return 1; }
+      [[ "$mounted" = 'gi-code-loop-recovery-fixture tmpfs' ]] ||
+        { echo "native-recovery: the fixture tree carries an unexpected mount" >&2; return 1; }
+      # Everything the fixture wrote leaves with its mount. Only root can add names at
+      # the top of the tree, and the declared ones are fixed; report any other name and
+      # fail. The contents of the declared directories are not inspected. Names end in '/',
+      # which no name contains, because $(...) would drop a name made only of newlines.
+      if unexpected=$(find "$ROOT" -mindepth 1 -maxdepth 1 ! -name source ! -name bin \
+        ! -name home ! -name gate ! -name acceptance.json -printf '%f/'); then
+        [[ -z "$unexpected" ]] || { printf 'native-recovery: unexpected fixture tree entry: %q\n' "$unexpected" >&2; failed=1; }
+      else
+        echo "native-recovery: cannot list the fixture tree" >&2; failed=1
+      fi
+      umount -- "$ROOT" || return 1
+      ;;
+    32) ;;
+    *) echo "native-recovery: cannot determine the fixture mount state" >&2; return 1 ;;
+  esac
+  # Removes only the empty directory this fixture created; anything beneath the mount
+  # point fails restoration instead of being deleted.
+  rmdir -- "$ROOT" || failed=1
+  return "$failed"
+}
 cleanup() {
-  local status=$? cleanup_failed=0
+  local status=$? cleanup_failed=0 units_stopped=1
   trap - EXIT TERM INT
   set +e
   if ((CREATED_UNITS)); then
-    systemctl stop "$GATEWAY" "$MANAGER" "$CANARY" "$RUNTIME" "$SLICE" >/dev/null 2>&1 || cleanup_failed=1
+    systemctl stop "$GATEWAY" "$MANAGER" "$CANARY" "$RUNTIME" "$SLICE" >/dev/null 2>&1 || units_stopped=0
     for unit in "$GATEWAY" "$MANAGER" "$CANARY" "$RUNTIME"; do
-      [[ "$(systemctl show "$unit" -p MainPID --value)" = 0 && "$(systemctl show "$unit" -p ControlPID --value)" = 0 ]] || cleanup_failed=1
+      [[ "$(systemctl show "$unit" -p MainPID --value)" = 0 && "$(systemctl show "$unit" -p ControlPID --value)" = 0 ]] || units_stopped=0
     done
     if [[ -e /sys/fs/cgroup/girecovery.slice/cgroup.events ]]; then
-      grep -qx 'populated 0' /sys/fs/cgroup/girecovery.slice/cgroup.events || cleanup_failed=1
+      grep -qx 'populated 0' /sys/fs/cgroup/girecovery.slice/cgroup.events || units_stopped=0
     fi
+    ((units_stopped)) || cleanup_failed=1
   fi
   if ((CREATED_TREE)); then
     # Only these explicitly sanitized receipts cross from the private fixture to
@@ -97,13 +133,7 @@ cleanup() {
     userdel "$USER_NAME" || cleanup_failed=1
     if getent group "$USER_NAME" >/dev/null; then groupdel "$USER_NAME" || cleanup_failed=1; fi
   fi
-  if ((CREATED_TREE)) && ((cleanup_failed==0)); then
-    # Everything the fixture wrote lives on its own mount and leaves with it. A busy
-    # mount, or anything found beneath the mount point afterwards, fails restoration:
-    # rmdir removes only the empty directory this fixture created.
-    if ((MOUNTED_TREE)); then umount -- "$ROOT" || cleanup_failed=1; fi
-    if ((cleanup_failed==0)); then rmdir -- "$ROOT" || cleanup_failed=1; fi
-  fi
+  if ((CREATED_TREE)) && ((units_stopped)); then release_tree || cleanup_failed=1; fi
   printf '{"cleanup_complete":%s}\n' "$([[ "$cleanup_failed" = 0 ]] && echo true || echo false)" > "$OUTPUT/cleanup.json"
   chmod 0644 "$OUTPUT/cleanup.json" || cleanup_failed=1
   ((cleanup_failed==0)) || status=1
@@ -120,7 +150,6 @@ CREATED_TREE=1
 # that host policy; 1 GiB bounds the source archive, node_modules and job state. /run
 # itself is left as the host mounted it.
 mount -t tmpfs -o nosuid,nodev,mode=0755,size=1g gi-code-loop-recovery-fixture "$ROOT"
-MOUNTED_TREE=1
 mkdir "$ROOT"/{source,bin,home,gate}
 chmod 755 "$ROOT" "$ROOT/bin" "$ROOT/source"
 # The unchanged cage masks this canonical application directory after binding
