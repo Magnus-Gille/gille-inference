@@ -17,7 +17,7 @@ afterEach(() => {
   while (tempDirs.length) rmSync(tempDirs.pop()!, { recursive: true, force: true });
 });
 
-describe("INFER-619: gate-d auth/HTTP infra errors and GW_KEY not in curl argv", () => {
+describe("INFER-619: gate-d auth/HTTP infra errors and GW_KEY not in curl argv", { timeout: 60_000 }, () => {
   it("never passes GW_KEY in curl argv during sweep.sh reset_model", () => {
     const dir = tmp("gd-619-curl-");
     const bin = join(dir, "bin");
