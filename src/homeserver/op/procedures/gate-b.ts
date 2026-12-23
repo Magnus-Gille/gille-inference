@@ -257,7 +257,7 @@ export function createGateBProcedure(paths: GateBPaths = DEFAULT_GATE_B_PATHS): 
       // Only lines matching the fixed patterns are kept, whatever the command returned.
       // POSIX [[:space:]] in ROSTER_PATTERN is for grep -E; match the same horizontal/CR whitespace (excluding \n) in JS.
       const rosterLines = snap.stdout.split("\n").filter((l) => /^  "[^"]+":[ \t\r\f\v]*$/.test(l)).join("\n");
-      const ids = [...existingKeys(rosterLines)];
+      const ids = [...existingKeys(`models:\n${rosterLines}`)];
       const envLines = lines(inputs.stdout).filter((l) => new RegExp(GATEWAY_INPUTS_PATTERN).test(l));
       if (sha256 === undefined || ids.length === 0 || !envLines.some((l) => l.startsWith("HOMESERVER_HOST_MEMORY_MODEL_BUDGETS_GIB="))) {
         throw new OpError("SNAPSHOT_EMPTY");
