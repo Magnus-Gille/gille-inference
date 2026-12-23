@@ -556,7 +556,8 @@ const TYPECHECK_SCRIPTS = new Set(["typecheck", "type-check", "tsc"]);
 // The file name must say it is a test: `tests/generate-fixtures.ts` is a script.
 const TEST_FILE = /(?:^|\/)[^/]*\.(?:test|spec)\.[cm]?[jt]sx?$/;
 /** Test-runner flags that rewrite snapshot files. */
-const SNAPSHOT_UPDATE = new Set(["u", "update", "updatesnapshot", "testupdatesnapshots"]);
+const SNAPSHOT_UPDATE = new Set(["u", "update", "updatesnapshot", "updatesnapshots", "testupdatesnapshots"]);
+const PYTEST_MUTATE_FLAGS = new Set(["snapshotupdate", "forceregen", "regenall", "inlinesnapshot"]);
 
 function checkOf(argv: Word[]): { kind: CheckKind | null; info: boolean } {
   const none = { kind: null, info: false };
@@ -589,7 +590,7 @@ function checkOf(argv: Word[]): { kind: CheckKind | null; info: boolean } {
     for (let j = 0; j < args.length; j++) {
       const f = args[j]!.text;
       if (f === "--test") { kind = "tests"; break; }
-      if (f === "--import" || f === "-r" || f === "--require" || f === "--loader") { j++; continue; }
+      if (f === "--import" || f === "-r" || f === "--require" || f === "--loader" || f === "--experimental-loader") { j++; continue; }
       if (!f.startsWith("-")) break;
     }
   }
@@ -605,7 +606,10 @@ const ALWAYS_MUTATING = new Set(["mv", "cp", "rm", "patch", "touch", "ln", "mkdi
   "rsync", "truncate", "tar", "unzip", "install", "jscodeshift"]);
 // Programs that run an operand as code: they may have edited anything.
 const OPAQUE_RUNNERS = new Set(["eval", "exec", "xargs", "sudo", "doas", "find"]);
-const INTERPRETERS = new Set(["node", "tsx", "ts-node", "bun", "deno", "python", "python3", "perl", "ruby", "php"]);
+const INTERPRETERS = new Set(["node", "tsx", "ts-node", "bun", "deno", "python", "python2", "python3", "pypy3", "perl", "ruby", "php"]);
+const PYTHON_MODULES_READ_ONLY = new Set(["pytest", "unittest", "py_compile"]);
+const isPythonName = (name: string) => /^(?:python|pypy)\d*(?:\.\d+)*t?$/.test(name);
+const isInterpreterName = (name: string) => INTERPRETERS.has(name) || isPythonName(name);
 // Programs that only read or print: operands are never scanned for mutators.
 const READ_ONLY = new Set(["echo", "printf", "cat", "ls", "grep", "egrep", "rg", "head", "tail", "wc", "diff", "sort", "uniq", "pwd",
   "cd", "which", "type", "true", "false", "date", "sleep", "stat", "file", "test", "[", "basename", "dirname", "realpath",
@@ -636,9 +640,66 @@ function packageManagerMayEdit(args: string[]): boolean {
 /** Whether an interpreter runs a program (a script operand, a module, stdin) rather than printing. */
 function interpreterRunsCode(name: string, args: string[]): boolean {
   if (args.length === 0) return true; // the program comes from stdin
-  if (args.every((x) => PRINT_ONLY_FLAG.test(x) || (x === "-v" && name !== "python" && name !== "python3"))) return false;
-  // `node --check f.js` only parses it.
-  return !(name === "node" && (args[0] === "--check" || args[0] === "-c"));
+  const isPython = isPythonName(name);
+  const isNode = name === "node";
+  const isNodeLike = isNode || name === "tsx" || name === "ts-node";
+  const isRuby = name === "ruby";
+  const isPrintQuery = (tok: string) => {
+    if (tok === "--version" || tok === "--help" || tok === "-h" || tok === "-?") return true;
+    if (tok === "-V") return isPython || isRuby || name === "perl" || name === "php";
+    // Python and Ruby `-v` enable verbose mode and still execute the script.
+    if (tok === "-v") return !isPython && !isRuby;
+    return false;
+  };
+  let sawNodeCheck = false;
+  let sawUnsafeNodeFlag = false;
+  for (let j = 0; j < args.length; j++) {
+    const a = args[j]!;
+    if (isNodeLike && (a === "--import" || a === "-r" || a === "--require" || a === "--loader" || a === "--experimental-loader")) {
+      sawUnsafeNodeFlag = true;
+      j++;
+      continue;
+    }
+    if (isNodeLike && /^(?:--import|--require|--loader|--experimental-loader)=/.test(a)) {
+      sawUnsafeNodeFlag = true;
+      continue;
+    }
+    if (isPython && (a === "-W" || a === "-X" || a === "--check-hash-based-pycs")) { j++; continue; }
+    if (isNode && (a === "--check" || a === "-c")) { sawNodeCheck = true; continue; }
+    if (EVAL_FLAG.test(a)) return true;
+    if (isPython && (a === "-m" || (a.startsWith("-m") && a.length > 2))) {
+      const mod = a === "-m" ? args[j + 1] : a.slice(2);
+      if (mod === undefined || !PYTHON_MODULES_READ_ONLY.has(mod)) return true;
+      if (mod === "pytest") {
+        const rest = args.slice(j + (a === "-m" ? 2 : 1));
+        return rest.some((x) => {
+          const fn = flagName(x);
+          return SNAPSHOT_UPDATE.has(fn) || PYTEST_MUTATE_FLAGS.has(fn);
+        });
+      }
+      return false;
+    }
+    if (isPrintQuery(a)) return false;
+    if (a === "--") return !(isNode && sawNodeCheck && !sawUnsafeNodeFlag);
+    if (a === "-" || !a.startsWith("-")) {
+      if (isNode && sawNodeCheck && !sawUnsafeNodeFlag) return false;
+      if (j === 0 && (name === "bun" || name === "deno") && (a === "test" || a === "check" || a === "lint")
+        && !args.some((x) => /^--fix/.test(x) || /^(?:--preload|--require|--import)(?:=|$)/.test(x) || /^-r/.test(x) || (name === "bun" && (/^-c/.test(x) || /^--config(?:=|$)/.test(x))) || SNAPSHOT_UPDATE.has(flagName(x)))) {
+        return false;
+      }
+      if (j === 0 && isNodeLike && !sawUnsafeNodeFlag && /(?:^|\/)node_modules\/\.bin\/[^/]+$/.test(a)) {
+        const bin = a.slice(a.lastIndexOf("/") + 1);
+        const rest = args.slice(j + 1);
+        if ((bin === "tsc" || bin === "vitest" || bin === "jest")
+          && rest[0] !== "init"
+          && !rest.some((x) => SNAPSHOT_UPDATE.has(flagName(x)) || flagName(x) === "init")) {
+          return false;
+        }
+      }
+      return true;
+    }
+  }
+  return true;
 }
 const GIT_MUTATING = new Set(["apply", "checkout", "restore", "stash", "reset", "clean", "merge", "pull", "rebase",
   "mv", "rm", "cherry-pick", "revert", "switch", "am"]);
@@ -663,7 +724,7 @@ function isScratchPath(target: string): boolean {
 /** Conservative textual fallback for commands the tokenizer cannot trust. Linear: no regex here rescans a suffix. */
 function textMayMutate(t: string): boolean {
   if (t.length > MAX_FALLBACK_CHARS) return true;
-  const words = /(?:^|[\s;&|(){}`])(?:sed|perl|tee|mv|cp|rm|patch|touch|ln|mkdir|rmdir|chmod|chown|rsync|truncate|dd|tar|unzip|curl|wget|prettier|eslint|git|install|awk|xargs|eval|exec|source|python|python3|node|tsx|ts-node|bun|deno|php|make|gmake|just|ruby|sh|bash|zsh|nohup|stdbuf|setsid|flock|ssh|busybox)(?=\s|$)/;
+  const words = /(?:^|[\s;&|(){}`])(?:sed|perl|tee|mv|cp|rm|patch|touch|ln|mkdir|rmdir|chmod|chown|rsync|truncate|dd|tar|unzip|curl|wget|prettier|eslint|git|install|awk|xargs|eval|exec|source|(?:python|pypy)\d*(?:\.\d+)*t?|node|tsx|ts-node|bun|deno|php|make|gmake|just|ruby|sh|bash|zsh|nohup|stdbuf|setsid|flock|ssh|busybox)(?=\s|$)/;
   if (words.test(t)) return true;
   // A program given by path where a command starts (`for f in *; do ./fix.sh $f; done`), and
   // sourced files. The space run is bounded to keep the scan linear.
@@ -751,7 +812,7 @@ function programEffect(argv: Word[], depth: number): Effect {
     default: break;
   }
   if (OPAQUE_RUNNERS.has(name)) return opaqueIf(name !== "find" || flag(/^(?:-exec|-execdir|-delete|-ok|-fprint)/));
-  if (INTERPRETERS.has(name)) return opaqueIf(interpreterRunsCode(name, args));
+  if (isInterpreterName(name)) return opaqueIf(interpreterRunsCode(name, args));
   if (TASK_RUNNERS.has(name)) return opaqueIf(!args.some((x) => PRINT_ONLY_FLAG.test(x)));
   if (WRAPPERS.has(name)) return opaqueIf(textMayMutate(args.join(" ")));
   if (SHELLS.has(name)) {
