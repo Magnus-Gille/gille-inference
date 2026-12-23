@@ -56,10 +56,38 @@ done
 for cmd in node systemd-run pasta bwrap git python3; do command -v "$cmd" >/dev/null || die "missing native prerequisite: $cmd"; done
 CREATED_ACCOUNT=0
 CREATED_TREE=0
-MOUNTED_TREE=0
 CREATED_UNITS=0
 CREATED_LINGER=0
 CREATED_ETC_TARGET=0
+# Runs even after an earlier cleanup failure, so that failure does not also leave the
+# mount behind. It cannot pull the tree from under a surviving process: the unmount is
+# never lazy or forced, so a tree still in use stays mounted and fails restoration.
+release_tree() {
+  local failed=0 mount_state=0 unexpected
+  # Ask the kernel instead of a flag: a signal can arrive between mount and a flag.
+  # mountpoint exits 0 for a mount and 32 for a plain directory; anything else is unknown.
+  mountpoint -q -- "$ROOT" || mount_state=$?
+  case "$mount_state" in
+    0)
+      # Everything the fixture wrote leaves with its mount. Only root can add names at
+      # the top of the tree, and the declared ones are fixed; report any other name and
+      # fail. The contents of the declared directories are not inspected.
+      if unexpected=$(find "$ROOT" -mindepth 1 -maxdepth 1 ! -name source ! -name bin \
+        ! -name home ! -name gate ! -name acceptance.json -printf '%f\n'); then
+        [[ -z "$unexpected" ]] || { printf 'native-recovery: unexpected fixture tree entry: %q\n' "$unexpected" >&2; failed=1; }
+      else
+        echo "native-recovery: cannot list the fixture tree" >&2; failed=1
+      fi
+      umount -- "$ROOT" || return 1
+      ;;
+    32) ;;
+    *) echo "native-recovery: cannot determine the fixture mount state" >&2; return 1 ;;
+  esac
+  # Removes only the empty directory this fixture created; anything beneath the mount
+  # point fails restoration instead of being deleted.
+  rmdir -- "$ROOT" || failed=1
+  return "$failed"
+}
 cleanup() {
   local status=$? cleanup_failed=0
   trap - EXIT TERM INT
@@ -97,13 +125,7 @@ cleanup() {
     userdel "$USER_NAME" || cleanup_failed=1
     if getent group "$USER_NAME" >/dev/null; then groupdel "$USER_NAME" || cleanup_failed=1; fi
   fi
-  if ((CREATED_TREE)) && ((cleanup_failed==0)); then
-    # Everything the fixture wrote lives on its own mount and leaves with it. A busy
-    # mount, or anything found beneath the mount point afterwards, fails restoration:
-    # rmdir removes only the empty directory this fixture created.
-    if ((MOUNTED_TREE)); then umount -- "$ROOT" || cleanup_failed=1; fi
-    if ((cleanup_failed==0)); then rmdir -- "$ROOT" || cleanup_failed=1; fi
-  fi
+  if ((CREATED_TREE)); then release_tree || cleanup_failed=1; fi
   printf '{"cleanup_complete":%s}\n' "$([[ "$cleanup_failed" = 0 ]] && echo true || echo false)" > "$OUTPUT/cleanup.json"
   chmod 0644 "$OUTPUT/cleanup.json" || cleanup_failed=1
   ((cleanup_failed==0)) || status=1
@@ -120,7 +142,6 @@ CREATED_TREE=1
 # that host policy; 1 GiB bounds the source archive, node_modules and job state. /run
 # itself is left as the host mounted it.
 mount -t tmpfs -o nosuid,nodev,mode=0755,size=1g gi-code-loop-recovery-fixture "$ROOT"
-MOUNTED_TREE=1
 mkdir "$ROOT"/{source,bin,home,gate}
 chmod 755 "$ROOT" "$ROOT/bin" "$ROOT/source"
 # The unchanged cage masks this canonical application directory after binding
