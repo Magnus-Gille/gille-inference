@@ -214,12 +214,16 @@ def _digests_only(tok, prev):
         return False
     for word in tok.split():
         word = word.strip("'\"();&|")
+        if len(word) < 24:  # too short for any secret pattern: only the context of the next word
+            prev = word
+            continue
         opt, value = prev, word
         if word.startswith("-") and "=" in word:
             opt, _, value = word.partition("=")
         prev = word
         if DIGEST_PIECE.match(value):
-            if opt.startswith("-") and opt not in DIGEST_OPTS:
+            # A name before it ("X-Session: <hex>" in a quoted header) or a continued line is not "no option".
+            if opt.endswith((":", "\\")) or (opt.startswith("-") and opt not in DIGEST_OPTS):
                 return False
             continue
         before = ""

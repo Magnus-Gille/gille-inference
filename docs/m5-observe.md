@@ -75,7 +75,8 @@ Alerts (also logged to the journal as `m5-observe raised|cleared …`):
   a component of an absolute local path, after `sha256:`/`sha1:`, or a word on its own that follows
   no option or one of a short list (`DIGEST_OPTS`, such as `--commit` and `-id`). It always counts
   in a remote URL and where the token or the word before it names a credential. A hex key passed as
-  a bare positional argument without such a name is missed.
+  a bare positional argument without such a name, as the lone operand of a listed option (`-u`,
+  `-c`), or as a component of a local-looking path (a webhook path) is missed.
   Published names keep the strict rule and stay `REDACTED`.
 - Process, unit, cgroup and executable names are reduced to vetted labels (other characters
   become `?`, systemd `\xNN` escapes are decoded first, and any known credential prefix such as

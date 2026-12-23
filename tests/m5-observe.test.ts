@@ -853,6 +853,7 @@ describe("m5-observe collector", () => {
       [SHA256.slice(0, 32)], [SHA256 + "ab"], [SHA256.toUpperCase()], [`dop_v1_${SHA256}`], [`v1.${SHA1}`],
       [`${SHA1}:${SECRET}`],
       [`-p=${SHA256}`], ["--passphrase", SHA256], ["--requirepass", SHA256], ["AUTH", SHA256], ["--unknown", SHA256],
+      ["-c", `curl -s -H "X-Session: ${SHA256}" localhost:8080/v1`], ["-c", `redis-cli -a \\\n ${SHA256}`], ["--set", `session: ${SHA256}`],
       [`NAME=${SHA256}`], [`name:${SHA256}`], ["-c", `docker login -p ${SHA256} example.org`], ["-c", `echo ${SECRET} ${SHA1}`],
       ["-H", "tcp://user:pw@example.org"],
     ];
