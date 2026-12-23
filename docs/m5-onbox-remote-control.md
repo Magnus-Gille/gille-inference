@@ -207,7 +207,20 @@ false positives on `--from` and `--priority`) and direct reads of `/run/credenti
   `LoadCredential=geotorget`. `project-rc.sh remove mariefred` leaves `geotorget.cred` in place until
   the owner runs the printed `rm -rf $ETC`.
 - **Gateway, Munin and `tix` access.** Keep loopback and tailnet completely blocked; give the
-  account only a dedicated project credential over public HTTPS (no new firewall holes). For `tix`,
+  account only a dedicated project credential over public HTTPS (no new firewall holes). Use the
+  reviewed helper [`deploy/m5-project-mcp.sh`](../deploy/m5-project-mcp.sh) (`INFER-665`) to mint,
+  rotate, inspect, or revoke a scoped (`inference` or `ask`, never `admin`/`agent`) M5 gateway key
+  and atomically write `mcpServers.m5` into `~/.gemini/config/mcp_config.json` (`agy-*`) or
+  `~/.claude.json` (`claude-*`) with mode `0600` (without printing the key or spawning processes as
+  the project account):
+
+  ```sh
+  bash deploy/m5-project-mcp.sh attach agy mariefred          # add --rotate to replace an active key
+  bash deploy/m5-project-mcp.sh status agy mariefred
+  bash deploy/m5-project-mcp.sh revoke agy mariefred
+  ```
+
+  For `tix`,
   the `LIDAR` project key is verified active (2026-12-22 via `tix projects`); mint a limited token with `--project LIDAR --expires`.
 - **Job-queue route.** `deploy/m5-jobs/policy.json` defines `mariefred` (`claude-mariefred`,
   `class: project`, 24 GiB, 12 h, `/dev/shm` 2 GiB, command `pilot` →
