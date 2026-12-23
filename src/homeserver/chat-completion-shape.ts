@@ -38,7 +38,10 @@ export class ChatCompletionShape {
    */
   feedSse(sse: string): string {
     let out = "";
-    for (const raw of sse.split("\n")) {
+    const lines = sse.split("\n");
+    // The newline that ends the last line is not a blank line, so it must not end the event.
+    if (lines.at(-1) === "") lines.pop();
+    for (const raw of lines) {
       const line = raw.trim();
       if (line === "") {
         this.pending = "";

@@ -2766,8 +2766,8 @@ async function handleChatProxy(
     // reason or a [DONE] marker the completion was cut off, and an error frame means it failed:
     // report both as stream_failed (billed zero), never as a finished, empty turn.
     if (!streamFailed && !identityMismatch && !degenerate && !shape.streamCompleted) streamFailed = true;
-    // A cut can fall inside a `data:` line; a terminal frame must then start on a line of its own.
-    const frameBreak = sseBuf === "" ? "" : "\n\n";
+    // A cut can fall inside an SSE event; a terminal frame must then start an event of its own.
+    const frameBreak = tail === "" || /\n\r?\n$/.test(tail) ? "" : tail.endsWith("\n") ? "\n" : "\n\n";
 
     if (identityMismatch && !clientAborted) {
       // INFER-343: the mismatching frame was NOT forwarded. If it was the first frame (the normal

@@ -47,6 +47,9 @@ let mockMode:
   | "sse-cut-mid-line"
   | "sse-error-frame"
   | "sse-multiline"
+  | "sse-multiline-split"
+  | "sse-error-split"
+  | "sse-cut-before-blank"
   | "busy-reset"
   | "sse-empty"
   | "sse-reasoning-only"
@@ -185,12 +188,16 @@ function startUpstream(): Promise<void> {
         setTimeout(() => req.socket.destroy(), 10);
         return;
       }
-      const sse: Partial<Record<typeof mockMode, string>> = {
+      const sse: Partial<Record<typeof mockMode, string | string[]>> = {
         // INFER-640: the socket closes cleanly, but no finish reason and no [DONE] ever arrived.
         "sse-cut-clean": 'data: {"choices":[{"delta":{"role":"assistant"}}]}\n\n',
         "sse-cut-mid-line": 'data: {"choices":[{"delta":{"content":"par"}}]}\n\ndata: {"choices":[{"del',
         "sse-error-frame": 'data: {"error":{"message":"generation failed"}}\n\ndata: [DONE]\n\n',
         "sse-multiline": 'data: {"choices":[\ndata: {"delta":{"content":"hi"},"finish_reason":"stop"}]}\n\n',
+        // One event whose data lines arrive in separate chunks.
+        "sse-multiline-split": ['data: {"choices":[\n', 'data: {"delta":{"content":"hi"},"finish_reason":"stop"}]}\n\n'],
+        "sse-error-split": ['data: {"error":\n', 'data: {"message":"generation failed"}}\n\n', "data: [DONE]\n\n"],
+        "sse-cut-before-blank": 'data: {"choices":[{"delta":{"content":"par"}}]}\n',
         "sse-empty": 'data: {"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":1,"total_tokens":4}}\n\ndata: [DONE]\n\n',
         "sse-reasoning-only": 'data: {"choices":[{"delta":{"reasoning_content":"SECRET-THOUGHT"}}]}\n\ndata: {"choices":[{"delta":{},"finish_reason":"length"}]}\n\ndata: [DONE]\n\n',
         // The finish reason sits on a last line without a newline.
@@ -199,7 +206,13 @@ function startUpstream(): Promise<void> {
       const sseBody = sse[mockMode];
       if (sseBody !== undefined) {
         res.writeHead(200, { "content-type": "text/event-stream" });
-        res.end(sseBody);
+        void (async () => {
+          for (const part of [sseBody].flat()) {
+            res.write(part);
+            await new Promise((resolve) => setTimeout(resolve, 20));
+          }
+          res.end();
+        })();
         return;
       }
       if (mockMode === "json-empty") {
@@ -463,11 +476,11 @@ describe("R6 graceful degradation — upstream + streaming failures", () => {
     expect(await res.json()).toMatchObject({ error: { code: "server_busy", busy_reason: "upstream_busy" } });
   });
 
-  it.each(["sse-cut-mid-line", "sse-error-frame"] as const)("INFER-640 %s → readable terminal error, stream_failed, 0 credits", async (mode) => {
+  it.each(["sse-cut-mid-line", "sse-cut-before-blank", "sse-error-frame", "sse-error-split"] as const)("INFER-640 %s → readable terminal error, stream_failed, 0 credits", async (mode) => {
     mockMode = mode;
     const k = mintKey({ alias: mode, tier: "guest", creditLimit: 1_000_000 }, DEFAULTS);
     const text = await (await chat(gatewayPort, k.plaintextKey, { stream: true })).text();
-    const terminal = text.split("\n").find((line) => line.startsWith("data: ") && line.includes('"upstream_error"'));
+    const terminal = text.split("\n\n").find((event) => event.startsWith("data: ") && event.includes('"upstream_error"'));
     expect(JSON.parse(terminal!.slice("data: ".length))).toMatchObject({ error: { code: "upstream_error" } });
     expect(lastLog(mode)).toMatchObject({ outcome: "stream_failed" });
     expect(lookupKey(k.plaintextKey)!.creditsUsed).toBe(0);
@@ -490,6 +503,7 @@ describe("R6 graceful degradation — upstream + streaming failures", () => {
     ["sse-tool-no-newline", true, "tool_calls", "tool_calls"],
     ["sse-complete", true, "content", "stop"],
     ["sse-multiline", true, "content", "stop"],
+    ["sse-multiline-split", true, "content", "stop"],
   ] as const)("INFER-640 %s is logged by shape and counted only when a client would see nothing", async (mode, stream, shape, finish) => {
     const { renderMetrics, resetMetrics } = await import("../src/homeserver/metrics.js");
     const { createAccessLogger, defaultLogger, setDefaultLogger } = await import("../src/homeserver/access-log.js");
