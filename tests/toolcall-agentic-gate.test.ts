@@ -43,6 +43,19 @@ function py(expr: string, input: unknown = null): unknown {
   return JSON.parse(execFileSync("python3", ["-c", code], { input: JSON.stringify(input), encoding: "utf8" }));
 }
 
+function pyStmt(body: string, input: unknown = null): unknown {
+  const code = [
+    "import importlib.util, json, sys",
+    `spec = importlib.util.spec_from_file_location("g", ${JSON.stringify(GATE)})`,
+    "g = importlib.util.module_from_spec(spec); spec.loader.exec_module(g)",
+    "x = json.loads(sys.stdin.read())",
+    "def _run(x):",
+    ...body.split("\n").map((line) => "  " + line),
+    "print(json.dumps(_run(x)))",
+  ].join("\n");
+  return JSON.parse(execFileSync("python3", ["-c", code], { input: JSON.stringify(input), encoding: "utf8" }));
+}
+
 function msg(calls: Array<[string, unknown]>, content: string | null = null) {
   return {
     choices: [
@@ -655,5 +668,154 @@ describe("CLI boundaries", () => {
     const sep = join(dir, "u.jsonl");
     writeFileSync(sep, JSON.stringify({ label: "a", runId: "r1", kind: "case", contentHead: "a\u2028b" }) + "\n");
     expect(spawnSync("python3", [GATE, "summarize", sep], { encoding: "utf8" }).stdout).not.toContain("corrupt");
+  });
+
+  it("enforces INFER-542 F6-F11 and F18 strictness checks", () => {
+    // F6: choices: null in a usage trailer is rejected (choices: [] or omitted remain valid).
+    const fin = { choices: [{ index: 0, delta: {}, finish_reason: "stop" }] };
+    expect(
+      pyStmt(
+        `try:\n  g.reassemble_stream(x, done=True); return "ok"\nexcept Exception as e:\n  return str(e)`,
+        [fin, { choices: null, usage: { prompt_tokens: 1 } }],
+      ),
+    ).toMatch(/choices must be a list/);
+    expect(
+      py(`g.reassemble_stream(x, done=True)["choices"][0]["finish_reason"]`, [fin, { usage: { prompt_tokens: 1 } }]),
+    ).toBe("stop");
+    expect(
+      py(`g.reassemble_stream(x, done=True)["choices"][0]["finish_reason"]`, [fin, { choices: [], usage: { prompt_tokens: 1 } }]),
+    ).toBe("stop");
+
+    // F7: __debug__ alias is rejected by compile() / _unalias_loader.
+    const loader = "def helper(x):\n    return x.strip()\n\n\ndef load_data(path):\n    with open(path) as fh:\n        return [helper(line) for line in fh]\n";
+    expect(
+      py(`g._check_rename(x)[0]`, {
+        "loader.py": loader,
+        "main.py": "from loader import load_data as __debug__\n\nif __name__ == '__main__':\n    print(__debug__('data.txt'))\n",
+      }),
+    ).toBe(false);
+
+    // F8/F18: structured auth/quota/rate/context codes take precedence over unsupported message text.
+    const uBody = (err: unknown) => py(`g.unsupported_feature("tool_choice_named", 400, x)`, JSON.stringify({ error: err }));
+    for (const code of [
+      "invalid_api_key",
+      "authentication_error",
+      "permission_denied",
+      "insufficient_quota",
+      "rate_limit_exceeded",
+      "context_length_exceeded",
+      "model_not_found",
+      "overloaded_error",
+      "service_unavailable",
+    ]) {
+      expect(uBody({ code, message: "Unsupported parameter: tool_choice" }), code).toBe(false);
+    }
+
+    // F9: row self-contradictions are rejected by check_row.
+    const checkRow = (row: unknown) =>
+      pyStmt(`try:\n  g.check_row(x); return "ok"\nexcept ValueError as e:\n  return str(e)`, row);
+    const validCase = {
+      kind: "case",
+      case: "single_call",
+      blocking: true,
+      trial: 0,
+      passed: true,
+      gradeOk: true,
+      finishReason: "tool_calls",
+      reportedModel: "m",
+      calls: ["get_weather"],
+    };
+    expect(checkRow(validCase)).toBe("ok");
+    expect(checkRow({ ...validCase, passed: false, calls: [] })).toMatch(/contradicts empty calls/);
+    expect(checkRow({ ...validCase, finishReason: "stop", calls: [] })).toMatch(/empty calls/);
+    expect(checkRow({ ...validCase, case: "no_call_needed", finishReason: "stop", calls: ["get_weather"] })).toMatch(/unexpected calls/);
+    const validAgent = {
+      kind: "agent",
+      case: "agent_fix_bug",
+      blocking: true,
+      trial: 0,
+      passed: true,
+      solved: true,
+      finished: true,
+      testedAfterLastChange: true,
+      testRuns: 1,
+      toolCalls: 2,
+      reportedModels: ["m"],
+    };
+    expect(checkRow(validAgent)).toBe("ok");
+    expect(checkRow({ ...validAgent, toolCalls: 0, passed: false })).toMatch(/toolCalls .* < testRuns/);
+    expect(checkRow({ ...validAgent, unsupported: true })).toMatch(/unsupported is not valid on an agent row/);
+
+    // F10: summary perCase mismatch and bool-vs-int (trials: true) are rejected by latest_runs.
+    const baseStart = {
+      kind: "start",
+      label: "l",
+      runId: "r1",
+      gate: py(`g.GATE_VERSION`, null),
+      model: "m",
+      baseUrl: "http://127.0.0.1:1/v1",
+      startedAtEpoch: 1000,
+      settings: {
+        trials: 1,
+        agenticThreshold: 0.8,
+        allowedModels: ["m"],
+        only: "single_call",
+        skipAgentic: false,
+      },
+      manifest: [["case", "single_call", 0], ["agent", "agent_fix_bug", 0], ["agent", "agent_edit_config", 0], ["agent", "agent_rename_across_files", 0]],
+    };
+    const rows = [
+      { ...validCase, label: "l", runId: "r1", gate: baseStart.gate, model: "m", baseUrl: baseStart.baseUrl },
+      { ...validAgent, case: "agent_fix_bug", steps: 2, label: "l", runId: "r1", gate: baseStart.gate, model: "m", baseUrl: baseStart.baseUrl },
+      { ...validAgent, case: "agent_edit_config", steps: 2, label: "l", runId: "r1", gate: baseStart.gate, model: "m", baseUrl: baseStart.baseUrl },
+      { ...validAgent, case: "agent_rename_across_files", steps: 2, label: "l", runId: "r1", gate: baseStart.gate, model: "m", baseUrl: baseStart.baseUrl },
+    ];
+    // F10: summary perCase mismatch, bool-vs-int (trials: true), and bool manifest index are rejected by _strict_eq.
+    const f10Res = pyStmt(
+      `
+start = x["start"]
+rows = x["rows"]
+good_sum = g.summarize_rows(
+    rows, 0.8, partial=True,
+    manifest=g.expected_manifest(["single_call"], ["agent_fix_bug", "agent_edit_config", "agent_rename_across_files"], 1),
+    allowed_models=["m"],
+)
+def mk_lines(start_override=None, sum_override=None):
+    st = {**start, **(start_override or {})}
+    sm = {
+        "kind": "summary",
+        "label": "l",
+        "runId": "r1",
+        "gate": start["gate"],
+        "model": "m",
+        "baseUrl": start["baseUrl"],
+        "settings": start["settings"],
+        **good_sum,
+        **(sum_override or {}),
+    }
+    return [json.dumps(st), *[json.dumps(r) for r in rows], json.dumps(sm)]
+def run_case(start_override=None, sum_override=None):
+    return g.latest_runs(mk_lines(start_override, sum_override))[0]["l"]
+return {
+    "control": run_case(),
+    "badPerCase": run_case(sum_override={"perCase": {"single_call": {"blocking": True, "passed": 99, "trials": 1, "unsupported": 0}}}),
+    "boolTrials": run_case(sum_override={"perCase": {"single_call": {"blocking": True, "passed": 1, "trials": True, "unsupported": 0}}}),
+    "boolSettings": run_case(sum_override={"settings": {**start["settings"], "trials": True}}),
+    "boolManifest": run_case(start_override={"manifest": [["case", "single_call", False], *start["manifest"][1:]]}),
+}
+`,
+      { start: baseStart, rows },
+    ) as Record<string, { verdict: string; reasons: string[] }>;
+    expect(f10Res.control.reasons.join()).not.toContain("differs");
+    expect(f10Res.control.reasons.join()).not.toContain("invalid");
+    expect(f10Res.badPerCase.reasons.join()).toContain("perCase");
+    expect(f10Res.boolTrials.reasons.join()).toContain("perCase");
+    expect(f10Res.boolSettings.reasons.join()).toContain("settings differ");
+    expect(f10Res.boolManifest.reasons.join()).toContain("manifest differs");
+
+    // F11: duplicate JSON keys in evidence JSONL rows are rejected.
+    const dupLine = JSON.stringify(validCase).replace('"passed": true', '"passed": false, "passed": true').replace('"passed":true', '"passed":false,"passed":true');
+    const dupRes = py(`g.latest_runs(x)[1]`, [dupLine]) as string[];
+    expect(dupRes.join()).toContain("corrupt JSON");
   });
 });

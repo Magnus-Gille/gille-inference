@@ -464,15 +464,15 @@ def reassemble_stream(chunks: list[Any], done: bool = True) -> dict:
             if usage_seen:
                 raise ValueError("stream carries usage twice")
             usage_seen = True
+        if "choices" in ch and not isinstance(ch["choices"], list):
+            raise ValueError("stream chunk choices must be a list")
         if not ch.get("choices"):
             # Only a usage trailer may carry no choice, and only after the terminal finish.
             if not isinstance(ch.get("usage"), dict) or finish is None:
                 raise ValueError("choice-less stream chunk that is not a usage trailer after the finish")
         if "model" in ch and not isinstance(ch["model"], str):
             raise ValueError("stream model is not a string")
-        choices = ch.get("choices")
-        if choices is None:
-            choices = []
+        choices = ch.get("choices", [])
         if not isinstance(choices, list) or len(choices) > 1:
             raise ValueError("stream chunk must carry at most one choice")
         for choice in choices:
@@ -831,9 +831,11 @@ class Workspace:
 
 
 def _parse_py(src: str, fname: str) -> tuple[ast.Module | None, str]:
-    """Parse the UTF-8 bytes a Python loader would read (so encoding declarations apply)."""
+    """Parse and compile (never execute) the UTF-8 bytes a Python loader would read."""
     try:
-        return ast.parse(src.encode("utf-8", "surrogatepass")), ""
+        tree = ast.parse(src.encode("utf-8", "surrogatepass"))
+        compile(tree, fname or "<string>", "exec")
+        return tree, ""
     except (SyntaxError, ValueError, UnicodeError, RecursionError, MemoryError) as e:
         return None, f"{fname}: {type(e).__name__} {getattr(e, 'lineno', '') or ''}".rstrip()
 
@@ -848,6 +850,8 @@ def _unalias_loader(tree: ast.Module) -> tuple[ast.Module | None, str]:
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for a in node.names:
+                if a.asname == "__debug__":
+                    return None, "cannot bind alias '__debug__'"
                 if a.name == "loader" and a.asname == "loader":
                     a.asname = None  # `import loader as loader` is the plain import
                 elif a.name == "loader" and a.asname:
@@ -855,6 +859,8 @@ def _unalias_loader(tree: ast.Module) -> tuple[ast.Module | None, str]:
                     a.asname = None
         elif isinstance(node, ast.ImportFrom) and node.module == "loader":
             for a in node.names:
+                if a.asname == "__debug__":
+                    return None, "cannot bind alias '__debug__'"
                 if a.name == "load_data" and a.asname == "load_data":
                     a.asname = None
                 elif a.name == "load_data" and a.asname:
@@ -1205,8 +1211,16 @@ _FEATURE = {"tool_choice_named": r"tool_choice", "parallel_calls": r"parallel_to
 _REJECT = r"(?:is\s+|are\s+)?(?:not\s+(?:yet\s+)?supported|unsupported|not\s+implemented)"
 _AMBIGUOUS = re.compile(
     r"context|too\s+long|max(?:imum)?_?\s*tokens|auth|unauthori|forbidden|rate.?limit|quota|busy|overload|"
-    r"missing|required\s+field|invalid\s+json|timeout"
+    r"missing|required\s+field|invalid\s+json|timeout|invalid[_-]api[_-]key|api[_-]key|"
+    r"authentication[_-]error|permission[_-](?:error|denied)|insufficient[_-]quota|"
+    r"rate[_-]limit[_-]exceeded|context[_-]length[_-]exceeded|model[_-]not[_-]found|"
+    r"overloaded[_-]error|service[_-]unavailable"
 )
+_AMBIGUOUS_CODES = frozenset({
+    "invalid_api_key", "authentication_error", "unauthorized", "permission_error", "permission_denied",
+    "insufficient_quota", "rate_limit_exceeded", "context_length_exceeded", "model_not_found",
+    "overloaded_error", "service_unavailable",
+})
 _QUALIFIER = r"(?:\s+(?:of\s+type\s+\w+|type\s+\w+|value\s+\S+|parameter|field|option|mode|=\s*\S+|\"[^\"]*\"|'[^']*'|`[^`]*`))*"
 
 
@@ -1234,9 +1248,13 @@ def unsupported_feature(case_id: str, status: int, body: str | None) -> bool:
         msg = err.get("message") if isinstance(err, dict) else err
         # Cause text is every string value of the error object, not its member names, so a
         # metadata key such as "request_context" does not count as a context error.
-        cause = " ".join(_string_values(err))
+        values = _string_values(err)
+        cause = " ".join(values)
     except (json.JSONDecodeError, ValueError, AttributeError, RecursionError):
         msg = cause = body
+        values = [body]
+    if any(v.strip().lower().replace("-", "_") in _AMBIGUOUS_CODES for v in values):
+        return False
     if _AMBIGUOUS.search(cause.lower()):
         return False  # a context, auth, rate or quota error anywhere in the error takes precedence
     if not isinstance(msg, str):
@@ -1505,6 +1523,20 @@ def manifest_from_settings(st: dict) -> list[list[Any]]:
     return expected_manifest(case_ids, task_ids, st["trials"])
 
 
+NO_CALL_CASES = frozenset({"no_call_needed", "answer_from_tool_result", "tool_choice_none", "tool_choice_none_gateway"})
+
+
+def _strict_eq(a: Any, b: Any) -> bool:
+    """Type-strict structural equality so booleans never compare equal to ints (True != 1)."""
+    if type(a) is not type(b):
+        return False
+    if isinstance(a, dict):
+        return a.keys() == b.keys() and all(_strict_eq(a[k], b[k]) for k in a)
+    if isinstance(a, list):
+        return len(a) == len(b) and all(_strict_eq(x, y) for x, y in zip(a, b))
+    return a == b
+
+
 def _str_list(v: Any) -> bool:
     return isinstance(v, list) and all(isinstance(x, str) for x in v)
 
@@ -1529,8 +1561,12 @@ def check_row(row: dict, start: dict | None = None, gateway_tool_choice_none: bo
     if kind == "case":
         if cid not in blocking or row.get("blocking") is not blocking[cid]:
             raise ValueError(f"case {cid!r} or its blocking flag does not match the gate definition")
+        if "calls" in row and not _str_list(row["calls"]):
+            raise ValueError(f"case {cid}: calls is not a list of strings")
         if row.get("unsupported") and (blocking[cid] or row["passed"] or row.get("error")):
             raise ValueError(f"case {cid}: unsupported is only valid on a failed informational case")
+        if clean and row.get("finishReason") == "tool_calls" and not row.get("calls"):
+            raise ValueError(f"case {cid}: finishReason='tool_calls' contradicts empty calls")
         if row["passed"]:
             if not (row.get("gradeOk") is True and clean):
                 raise ValueError(f"case {cid} passed without a clean graded response")
@@ -1538,14 +1574,30 @@ def check_row(row: dict, start: dict | None = None, gateway_tool_choice_none: bo
                 raise ValueError(f"case {cid} passed with finishReason {row.get('finishReason')!r}")
             if not isinstance(row.get("reportedModel"), str):
                 raise ValueError(f"case {cid} passed without a reported model")
+            if "calls" not in row or not _str_list(row["calls"]):
+                raise ValueError(f"case {cid} passed without a valid calls list")
+            if cid in NO_CALL_CASES and row["calls"]:
+                raise ValueError(f"case {cid} passed with unexpected calls")
+            if cid not in NO_CALL_CASES and not row["calls"]:
+                raise ValueError(f"case {cid} passed with empty calls")
     elif kind == "agent":
         if cid not in {t["id"] for t in build_agent_tasks()} or row.get("blocking") is not True:
             raise ValueError(f"agent task {cid!r} does not match the gate definition")
+        if row.get("unsupported"):
+            raise ValueError(f"agent {cid}: unsupported is not valid on an agent row")
         tr = row.get("testRuns")
+        tc = row.get("toolCalls")
+        if tr is not None and (isinstance(tr, bool) or not isinstance(tr, int) or tr < 0):
+            raise ValueError(f"agent {cid}: testRuns invalid")
+        if tc is not None and (isinstance(tc, bool) or not isinstance(tc, int) or tc < 0):
+            raise ValueError(f"agent {cid}: toolCalls invalid")
+        if tr is not None and tc is not None and tc < tr:
+            raise ValueError(f"agent {cid}: toolCalls ({tc}) < testRuns ({tr})")
         models = row.get("reportedModels")
         derived = bool(row.get("solved") is True and row.get("finished") is True
                        and row.get("testedAfterLastChange") is True and clean
-                       and type(tr) is int and tr >= 1 and _str_list(models) and len(models) >= 1)
+                       and type(tr) is int and tr >= 1 and type(tc) is int and tc >= tr
+                       and _str_list(models) and len(models) >= 1)
         if row["passed"] != derived:
             raise ValueError(f"agent {cid} passed flag contradicts its components")
     else:
@@ -1556,15 +1608,16 @@ def latest_runs(lines: list[str]) -> tuple[dict[str, dict], list[str]]:
     """Per label, the most recent run (by a finite start time), with its verdict RECOMPUTED from the
     run's own validated rows against the gate's own definitions. A run is accepted only as
     start -> expected measurements -> one terminal summary whose verdict equals the recomputed one.
-    Anything else (interrupted, reordered, inconsistent, unknown rows, ambiguous ordering) is
-    INCOMPLETE. This is a consistency check on operator-held evidence, not tamper-proofing."""
+    Anything else (interrupted, moved across its start or summary, inconsistent, unknown rows,
+    ambiguous ordering) is INCOMPLETE. Reordering within a run is not detected. This is a
+    consistency check on operator-held evidence, not tamper-proofing."""
     problems: list[str] = []
     runs: dict[tuple[str, str], dict] = {}
     for n, line in enumerate(lines, 1):
         if not line.strip():
             continue
         try:
-            row = json.loads(line, parse_constant=_reject_constant)
+            row = strict_json(line)
         except (json.JSONDecodeError, ValueError, RecursionError):
             problems.append(f"line {n}: corrupt JSON")
             continue
@@ -1625,7 +1678,7 @@ def latest_runs(lines: list[str]) -> tuple[dict[str, dict], list[str]]:
             if start.get("gate") != GATE_VERSION:
                 raise ValueError(f"unsupported gate version {start.get('gate')!r}")
             st = check_settings(start.get("settings"))
-            if summary_row.get("settings") != st:
+            if not _strict_eq(summary_row.get("settings"), st):
                 raise ValueError("summary settings differ from the start record")
             for k in ("gate", "model", "baseUrl"):
                 if summary_row.get(k) != start.get(k):
@@ -1634,7 +1687,7 @@ def latest_runs(lines: list[str]) -> tuple[dict[str, dict], list[str]]:
             if not isinstance(recorded, list) or len(recorded) != len(r["rows"]):
                 raise ValueError("recorded manifest missing or not matching the number of measurements")
             manifest = manifest_from_settings(st)
-            if recorded != manifest:
+            if not _strict_eq(recorded, manifest):
                 raise ValueError("recorded manifest differs from the gate definition")
             for row in r["rows"]:
                 check_row(row, start, gateway_mode(st))
@@ -1646,8 +1699,8 @@ def latest_runs(lines: list[str]) -> tuple[dict[str, dict], list[str]]:
             latest[label] = _incomplete(label, run_id, f"run {run_id} evidence invalid: {e}")
             continue
         summary = r["summaries"][0]
-        diff = [k for k in ("verdict", "blockingCasePassRate", "informationalCasePassRate", "agenticSuccessRate",
-                            "agenticTrials", "medianAgentSteps", "transportErrors") if summary.get(k) != recomputed.get(k)]
+        diff = [k for k in ("verdict", "perCase", "blockingCasePassRate", "informationalCasePassRate", "agenticSuccessRate",
+                            "agenticTrials", "medianAgentSteps", "transportErrors") if not _strict_eq(summary.get(k), recomputed.get(k))]
         if diff:
             latest[label] = _incomplete(
                 label, run_id, f"summary says {summary.get('verdict')} but rows give {recomputed['verdict']} (differs: {', '.join(diff)})"
