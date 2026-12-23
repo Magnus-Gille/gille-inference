@@ -1,5 +1,6 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import * as fs from "node:fs/promises";
+import { constants } from "node:fs";
 import { createHash } from "node:crypto";
 import { join } from "node:path";
 import {spawn} from "node:child_process";
@@ -12,6 +13,14 @@ import {
 import { canonicalNative } from "../src/homeserver/accounted-host-issuer.js";
 import {digestOwnerAllocation} from "../contracts/accounted-host-policy-v1/accounted-host-policy.mjs";
 
+const hooks = vi.hoisted(() => ({ failReceiptRead: false }));
+vi.mock("node:fs/promises", async original => {
+  const actual = await original<typeof import("node:fs/promises")>();
+  return { ...actual, open: async (...args: Parameters<typeof actual.open>) => {
+    if (hooks.failReceiptRead && String(args[0]).endsWith(".commit") && typeof args[1] === "number" && !(args[1] & constants.O_CREAT)) throw new Error("synthetic receipt read failure");
+    return actual.open(...args);
+  } };
+});
 const ownerUid = process.getuid!();
 const handles: { close(): Promise<void> }[] = [];
 const roots: string[] = [];
@@ -68,6 +77,7 @@ async function seeded(intent = accepted()) {
 }
 
 afterEach(async () => {
+  hooks.failReceiptRead = false;
   for (const handle of handles.splice(0)) await handle.close();
   for (const path of roots.splice(0)) {
     const stat = await fs.lstat(path);
@@ -127,6 +137,13 @@ describe.skipIf(ROOT_SKIP)("accounted allocation intent ledger v3", () => {
     const reopened = await openAccountedAllocationIntentLedgerV3({ directory: f.directory, ownerUid, initialVersion: f.bootstrap.version, acceptedIntent: f.intent });
     handles.push(reopened);
     expect((await reopened.read(signal())).reservation?.intentDigest).toBe(receipt.intentDigest);
+  });
+
+  it("stays unknown and consumed when only the readback after a successful CAS fails", async () => {
+    const f = await seeded(); hooks.failReceiptRead = true;
+    await expect(f.ledger.reserve(signal())).rejects.toMatchObject({ code: "reservation_unresolved", outcome: "unknown", attemptConsumed: true });
+    hooks.failReceiptRead = false;
+    expect((await f.ledger.read(signal())).reservation?.intentDigest).toBe(digestAccountedAllocationIntentV3(f.intent));
   });
 
   it("refuses a duplicate global reservation, including the same lease", async () => {

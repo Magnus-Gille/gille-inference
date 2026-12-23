@@ -148,6 +148,18 @@ describe.skipIf(ROOT_SKIP)("LOCAL physical-file issuer CAS backend", () => {
     await expect(f.backend.storage.read(f.signal)).rejects.toMatchObject({code:'transition_in_progress',journalUnchanged:true});hooks.syncAsync=null;
     expect(won).toBe(true);expect((await f.backend.storage.read(f.signal)).state).toEqual({value:2});
   });
+  it("cancelling at any step reports unchanged exactly when no lock was created", async()=>{
+    const outcomes=new Set<boolean>();let finished=false;
+    for(let stopAt=1;!finished;stopAt++){
+      const f=await seeded();let checks=0;
+      const signal={throwIfAborted(){if(++checks===stopAt)throw Error('cancelled');}} as unknown as AbortSignal;
+      const error:any=await f.backend.storage.compareAndSwap(f.initial.version,{value:1},signal).then(()=>null,e=>e);
+      if(error===null){finished=true;break;}
+      const locked=(await fs.readdir(f.directory)).some(n=>n.endsWith('.lock'));
+      expect([stopAt,error.journalUnchanged]).toEqual([stopAt,!locked]);outcomes.add(locked);
+    }
+    expect(outcomes).toEqual(new Set([false,true]));
+  });
   it("a failure after the lock is never reported as unchanged", async()=>{
     const f=await seeded();hooks.sync=p=>{if(p.endsWith('.tmp'))throw Error("synthetic fsync failure");};
     await expect(f.backend.storage.compareAndSwap(f.initial.version,{value:1},f.signal)).rejects.toMatchObject({code:'storage_outcome_unresolved',journalUnchanged:false});

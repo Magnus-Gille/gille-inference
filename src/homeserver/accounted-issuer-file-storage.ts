@@ -191,9 +191,10 @@ export async function openAccountedIssuerFileStorage(options: AccountedIssuerFil
     need(same(state.stat, await fs.lstat(join(directory, "journal.json"), {bigint: true})), "state_changed");
     return {record, stat: state.stat};
   }
-  async function writeExclusive(name: string, text: string, signal: AbortSignal): Promise<BigIntStats> {
+  async function writeExclusive(name: string, text: string, signal: AbortSignal, opening?: () => void): Promise<BigIntStats> {
     await assertRoot(signal);
     let handle: Handle;
+    opening?.();
     try {handle = await fs.open(join(directory, name), constants.O_RDWR | constants.O_CREAT | constants.O_EXCL | NOFOLLOW, 0o600);}
     catch (error) {if (isExisting(error)) throw new ExclusiveCollision(); throw error;}
     try {
@@ -239,8 +240,8 @@ export async function openAccountedIssuerFileStorage(options: AccountedIssuerFil
         need(BigInt(before.record.revision) < MAX_REVISION, "journal_full");
         const next = encode(BigInt(before.record.revision) + 1n, snapshot, initialVersion, version);
         const text = transition(initialVersion, version, next.version, next.revision), lock = `journal-${version}.lock`;
-        stage("lock.create");
-        try {await writeExclusive(lock, text, signal);} catch (error) {if (error instanceof ExclusiveCollision) return false; throw error;}
+        // Marked only once the preflight has passed, right before the first file can appear.
+        try {await writeExclusive(lock, text, signal, () => stage("lock.create"));} catch (error) {if (error instanceof ExclusiveCollision) return false; throw error;}
         // From this point every failure deliberately retains all receipts/temporary files.
         stage("lock.sync"); await syncDirectory(signal);
         const bound = await current(signal, {version, text});

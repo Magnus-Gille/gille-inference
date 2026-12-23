@@ -146,7 +146,7 @@ export async function openAccountedAllocationIntentLedgerV3(options:Readonly<Acc
     async reserve(signal:AbortSignal):Promise<AccountedAllocationIntentReceipt>{
       signal.throwIfAborted(); // An already cancelled call performs no write.
       return operation(async()=>{
-      let mayHaveWritten=false;
+      let phase:"before"|"cas"|"after"="before";
       try{
         const view=await current(signal);
         const receipt=(status:"reserved"|"refused",reason:string,version:string,attemptConsumed=true):AccountedAllocationIntentReceipt=>
@@ -156,15 +156,18 @@ export async function openAccountedAllocationIntentLedgerV3(options:Readonly<Acc
         const next:State={...view.state,reservation:{intent,intentDigest}};
         // Checking the WHOLE host-global state and acquiring it are one CAS.
         // Never scan independent lease files and then O_EXCL only one lease ID.
-        mayHaveWritten=true;
+        phase="cas";
         const changed=await opened.storage.compareAndSwap(view.version,next,signal);
+        phase="after";
         if(!changed)return receipt("refused","transition_in_progress",view.version,false);
         const observed=await current(signal);
         need(observed.state.reservation?.intentDigest===intentDigest
           && canonicalNative(observed.state.reservation.intent)===pin,"reservation_readback");
         return receipt("reserved","intent_persisted",observed.version);
       }catch(error){
-        if(!mayHaveWritten || error instanceof AccountedIssuerStorageError && error.journalUnchanged){
+        // `journalUnchanged` speaks only for the call that failed. After the CAS
+        // that call is the readback, and the reservation is already persisted.
+        if(phase==="before" || phase==="cas" && error instanceof AccountedIssuerStorageError && error.journalUnchanged){
           const busy=error instanceof AccountedIssuerStorageError && error.code==="transition_in_progress";
           throw new AccountedAllocationIntentError(busy?"transition_in_progress":"reservation_not_attempted","refused",false,error);
         }
