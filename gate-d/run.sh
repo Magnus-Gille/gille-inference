@@ -656,8 +656,6 @@ if [ "$pi_infra" = "infra" ]; then status="arm-infra-error"; fi
   # The non-executing scope check runs before anything opens a path inside $W: it also refuses
   # FIFOs, sockets and devices (exit 3), which would block any later read or redirect.
   local io_failed="" special_file="" scope_rc=0 CHECK_LOG="$W/.check.log"
-  # The redirect into the grader log happens outside the sandbox; a planted link must not steer it.
-  rm -rf "$W/.check.log"
   if [ "$EXTERNAL" = 1 ]; then
     python3 "$CORPUS_TOOL" scope-check "$T" --work "$W" 2>/dev/null || scope_rc=$?
     [ "$scope_rc" = 3 ] && special_file=1
@@ -768,6 +766,9 @@ if [ "$pi_infra" = "infra" ]; then status="arm-infra-error"; fi
     if [ "$status" = "arm-error" ]; then exitclass="arm-error"; else exitclass="G0-files"; fi
   else
     local check_rc=0
+    # r1/r2 log into the work dir, and the redirect happens outside the sandbox: a link the arm planted
+    # there must not steer it. check.sh exempts this name, so removing it changes no verdict.
+    [ "$EXTERNAL" = 1 ] || rm -rf "$W/.check.log"
     run_check "$T" "$W" "$CHECK_LOG" || check_rc=$?
     if [ "$SANDBOX" != none ] && [ "$EXTERNAL" != 1 ] && [ "$check_rc" -ge 125 ] && [ "$check_rc" -le 127 ]; then
       # Ungraded, and the bundled corpora have no runner-failure rows: stop like any failed guard.

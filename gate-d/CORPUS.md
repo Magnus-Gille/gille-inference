@@ -83,8 +83,8 @@ Contract:
   `sealed`. Sealed tasks need `GATE_D_INCLUDE_HOLDOUT=1` (code-loop: `--include-holdout`), are left
   out of `all` without it, and are refused by name. **Local arms cannot run sealed tasks yet:** an
   arm runs as the operator and could read the task root's `oracle/` and `solution/`, which no digest
-  check can detect. Until an OS boundary exists (a separate user or container that sees only the
-  seed), `run.sh` and `sweep.sh` refuse any task root that holds a sealed task, even with the opt-in
+  check can detect. The sandbox (INFER-526) now hides the task root from arms, but lifting this
+  refusal is a separate owner decision. Until then, `run.sh` and `sweep.sh` refuse any task root that holds a sealed task, even with the opt-in
   and even when only validation tasks are selected (the arm could read the sealed tasks next to its
   own, so a mixed root is not safer than a sealed one);
   `GATE_D_ACCEPT_UNISOLATED_SEALED=1` overrides that only on an explicit owner decision. Such
@@ -159,12 +159,10 @@ Contract:
   the same node hardening as `check.sh`. Together with R3-io, candidate modules that execute can
   import only workspace modules (and `node:test`/`node:assert` in tests), cannot name `process`,
   `require` or the global object, and cannot compile strings, so they have no handle on files,
-  processes or the network. Why not a real sandbox (a separate user or container that cannot see the
-  corpus, as the corpus's Harbor verifier uses): the operator hosts this runs on have no such
-  facility today, and `check.sh` itself already runs the oracle in-process under the same boundary.
-  Residual risk, unchanged from `check.sh`'s own oracle run: candidate code still runs as the
-  operator's OS user, so any gap in the static gate would have the operator's access. Only a real
-  sandbox removes that reliance on the gate.
+  processes or the network. Behind the static gate, at-stop and `check.sh` run in the OS sandbox
+  (INFER-526, see `README.md`), so a gap in the gate no longer has the operator's access: it reaches
+  this one task and the work dir. Residual risk: that includes the task's own hidden oracle, which
+  `check.sh` runs in-process, so R3-io is still what keeps a candidate from reading it.
 - **Code-loop runner.** `scripts/gate-d-code-loop.py --tasks-root` applies the same enumeration,
   sealing, digest and identity rules (manifest read once, held in memory) and records the at-stop
   fields, but no transcript fields. It grades inside the checkout as before, since its arm runs

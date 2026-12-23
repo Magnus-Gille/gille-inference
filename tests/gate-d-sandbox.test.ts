@@ -272,7 +272,7 @@ print(subprocess.run(sandboxed(argv, task, ${JSON.stringify(work)}, ${JSON.strin
       expect(res.stdout).toContain(expected);
       if (mode === "on") expect(res.stdout).not.toContain(SECRET);
     }
-    // Both places that execute graded code go through it.
+    // Every command that executes graded code goes through it: at-stop, and check.sh for either corpus.
     expect(script.match(/run_capped\(sandboxed\(/g)).toHaveLength(3);
   });
 
