@@ -862,7 +862,7 @@ provision_gateway_codeloop_runtime() {
 }
 
 verify_gateway_codeloop_toolchain_version() {
-  local version="$1" digest="$2" base versions resolved marker marker_value
+  local version="$1" digest="$2" base versions resolved marker marker_value bad
   base="$ROOT/gateway/code-loop-toolchain"
   versions="$base/versions"
   [[ "$digest" =~ ^[a-f0-9]{64}$ ]] || die "could not derive code_loop toolchain identity"
@@ -885,12 +885,12 @@ verify_gateway_codeloop_toolchain_version() {
     || die "code_loop toolchain version ownership or mode drifted"
   [ "$(stat -c '%U:%G:%a' "$marker")" = "root:$GATEWAY_USER:440" ] \
     || die "code_loop toolchain identity marker ownership or mode drifted"
-  if find "$resolved" \( -type d -o -type f \) \( ! -user root -o ! -group "$GATEWAY_USER" -o -perm /022 \) -print -quit | grep -q .; then
-    die "code_loop toolchain contains writable or foreign-owned entries"
-  fi
-  if find "$resolved" -type l \( ! -user root -o ! -group "$GATEWAY_USER" \) -print -quit | grep -q .; then
-    die "code_loop toolchain contains foreign-owned links"
-  fi
+  bad="$(find "$resolved" \( -type d -o -type f \) \( ! -user root -o ! -group "$GATEWAY_USER" -o -perm /022 \) -print -quit)" \
+    || die "could not verify code_loop toolchain entries"
+  [ -z "$bad" ] || die "code_loop toolchain contains writable or foreign-owned entries"
+  bad="$(find "$resolved" -type l \( ! -user root -o ! -group "$GATEWAY_USER" \) -print -quit)" \
+    || die "could not verify code_loop toolchain links"
+  [ -z "$bad" ] || die "code_loop toolchain contains foreign-owned links"
   validate_gateway_codeloop_toolchain_links "$resolved" \
     || die "code_loop toolchain contains an escaping or broken link"
   runuser -u "$GATEWAY_USER" -- test -r "$resolved" \
