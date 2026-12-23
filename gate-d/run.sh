@@ -212,7 +212,7 @@ run_check(){
     bash "$ROOT/check.sh" "$1" "$2" >"$3" 2>&1
     return
   fi
-  home="$(mktemp -d "$WORKROOT/grade-home-XXXXXXXX")" || return 125
+  home="$(mktemp -d "$GRADE_TMP/gdg-XXXXXX")" || return 125
   [ "$SANDBOX" = none ] || sbx=("$SANDBOX_PY" -I "$ROOT/sandbox.py" run "${GRADE_RO[@]}" --ro "$1" --rw "$home" --rw "$2" --chdir "$2" --)
   if [ "$EXTERNAL" = 1 ]; then
     grading_env "$home" "$TIMEOUT_BIN" -k 10 "$GRADE_CAP_S" "${sbx[@]}" bash "$ROOT/check.sh" "$1" "$2" >"$3" 2>&1 </dev/null || rc=$?
@@ -232,7 +232,7 @@ case "${GATE_D_SANDBOX:-on}" in
   on)
     if ! SANDBOX="$("$SANDBOX_PY" -I "$ROOT/sandbox.py" self-test)"; then
       echo "error: the arm and grading sandbox does not hold on this host; refusing to run (INFER-526)." >&2
-      echo "       Linux needs bubblewrap (and passt where AppArmor restricts user namespaces); see gate-d/README.md." >&2
+      echo "       Linux needs bubblewrap and a policy that allows it user namespaces; see gate-d/README.md." >&2
       exit 3
     fi
     case "$ARM" in pi|aider|opencode|qwen-code)
@@ -241,6 +241,10 @@ case "${GATE_D_SANDBOX:-on}" in
   off) SANDBOX=none; echo "  [warn] GATE_D_SANDBOX=off: the arm and the graded code can read this account's files" >&2;;
   *) echo "error: GATE_D_SANDBOX must be on or off (got '$GATE_D_SANDBOX')" >&2; exit 3;;
 esac
+# Grading's HOME and TMPDIR sit directly in the temp directory, not in WORKROOT: tsx puts a socket there,
+# and a path over the platform's limit (104 bytes on macOS) is cut to one outside the sandbox's
+# writable set, which would fail a correct solution at G4.
+GRADE_TMP="$(cd "${TMPDIR:-/tmp}" 2>/dev/null && pwd -P)" && [ -w "$GRADE_TMP" ] || GRADE_TMP="$WORKROOT"
 [ -n "$TIMEOUT_BIN" ] || { echo "error: need GNU 'timeout' (Linux) or 'gtimeout' (macOS: brew install coreutils) on PATH" >&2; exit 3; }
 if [ "$EXTERNAL" = 1 ]; then
   # Fail closed before any arm runs if the grading hardening cannot be enabled on this Node.
@@ -713,7 +717,7 @@ if [ "$pi_infra" = "infra" ]; then status="arm-infra-error"; fi
     elif [ ! -f "$ROOT/at-stop.sh" ]; then
       at_stop_skip="gate-d/at-stop.sh is missing"
     elif AT_STOP_W="$(mktemp -d "$WORKROOT/${id}-atstop-XXXX")" \
-         && AT_STOP_HOME="$(mktemp -d "$WORKROOT/${id}-atstop-home-XXXX")" \
+         && AT_STOP_HOME="$(mktemp -d "$GRADE_TMP/gdg-XXXXXX")" \
          && cp -R "$W/." "$AT_STOP_W/" && rm -rf "$AT_STOP_W/.git"; then
       # No .git in the copy: R3-io and the scope check never inspect it, so a module placed there
       # could otherwise be imported and executed by the visible tests (Codex review, INFER-521).

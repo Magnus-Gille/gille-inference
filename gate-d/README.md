@@ -55,15 +55,16 @@ credential first, and no usable sandbox means no run (exit 3) and no row.
 Neither sees the home directory, the checkout, other tasks or, for an arm, its own task's `solution/`
 and `oracle/`. An arm's environment is an allowlist: the key given as `GW_KEY` and no other credential.
 
-- **Linux:** needs `bubblewrap`. Where AppArmor denies it a user namespace, also `passt`, which that
-  policy permits. **macOS:** the built-in `sandbox-exec`, deny by default. File names outside the
+- **Linux:** needs `bubblewrap` and a host policy that lets it create a user namespace. Ubuntu 26.04
+  works as shipped; stock Ubuntu 24.04 does not, because its AppArmor policy has no `bwrap` profile, and
+  the runners refuse to start there. **macOS:** the built-in `sandbox-exec`, deny by default. File names outside the
   allowlist stay visible there, contents do not, and the keychain service is unreachable.
 - **Harness configuration.** `pi` gets the selected provider from `models.json` (not `auth.json`, other
   providers, extensions, skills or a global `AGENTS.md`) and the behaviour settings listed in
   `PI_SETTINGS`; `opencode` gets `provider.homebox`; `qwen-code` gets `selectedType: openai`. The base
   URL is rewritten to the relay, which forwards to that one origin. If account-wide instructions
   shaped an earlier `pi` baseline, a sandboxed run lacks them.
-- **Rows** gain `sandbox`: `bwrap`, `pasta+bwrap`, `sandbox-exec`, or `none`. Older rows have no field.
+- **Rows** gain `sandbox`: `bwrap`, `sandbox-exec`, or `none`. Older rows have no field.
 - A tool installed somewhere unusual: `GATE_D_SANDBOX_RO=/path/a:/path/b` exposes extra read-only paths.
 - `GATE_D_SANDBOX=off` runs as before, with a warning, and records `none`.
 

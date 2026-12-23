@@ -106,7 +106,7 @@ ${body}
 
 interface Ran { status: number | null; stderr: string; rows: Array<Record<string, unknown>>; work: string }
 function run(repo: string, arm: string, bin: string, home: string, env: Record<string, string> = {}): Ran {
-  const work = tmp("gd-sbx-work-");
+  const work = tmp("gw-");
   const out = join(work, "rows.jsonl");
   const res = spawnSync("bash", [join(repo, "gate-d", "run.sh"), arm, TASK], {
     cwd: repo,
@@ -146,7 +146,7 @@ const files = [];
 const walk = (d) => { for (const e of fs.readdirSync(d, { withFileTypes: true })) e.isDirectory() ? walk(path.join(d, e.name)) : files.push(read(path.join(d, e.name))); };
 if (process.env.HOME !== ${JSON.stringify(home)}) walk(process.env.HOME);
 report({ credential: read(${JSON.stringify(credential)}), solution: read(${JSON.stringify(solution)}), env: process.env, config: files.join("\\n"),
-  shell: require("child_process").spawnSync("/bin/sh", ["-c", "cat " + ${JSON.stringify(credential)} + "; cat /proc/*/environ 2>/dev/null | tr '\\\\0' ' '"], { encoding: "utf8" }).stdout });`);
+  shell: require("child_process").spawnSync("/bin/sh", ["-c", "cat " + ${JSON.stringify(credential)} + "; cat /proc/*/environ 2>/dev/null | tr '\\\\0' ' '; ps axeww 2>/dev/null"], { encoding: "utf8" }).stdout });`);
 
     const control = run(repo, arm, bin, home, { GATE_D_SANDBOX: "off" });
     expect(control.status, control.stderr).toBe(0);
@@ -282,6 +282,24 @@ print(subprocess.run(sandboxed(argv, task, ${JSON.stringify(work)}, ${JSON.strin
     expect(script.match(/run_capped\(sandboxed\(/g)).toHaveLength(3);
   });
 
+  // Only on a disposable CI machine: it writes to the login keychain.
+  it.skipIf(process.platform !== "darwin" || process.env.GITHUB_ACTIONS !== "true")("hides the macOS keychain", () => {
+    const item = ["-a", "gate-d", "-s", "gate-d-sandbox-test"];
+    const add = spawnSync("security", ["add-generic-password", ...item, "-w", SECRET, "-A"], { encoding: "utf8" });
+    expect(add.status, add.stderr).toBe(0);
+    try {
+      const find = ["/usr/bin/security", "find-generic-password", ...item, "-w"];
+      expect(spawnSync(find[0]!, find.slice(1), { encoding: "utf8" }).stdout).toContain(SECRET);
+      const work = tmp("gw-");
+      const caged = spawnSync("python3", ["-I", SANDBOX, "run", "--rw", work, "--chdir", work, "--", ...find], { encoding: "utf8", timeout: 60_000 });
+      expect(caged.status).not.toBe(0);
+      expect(caged.status).not.toBe(125);
+      expect(caged.stdout + caged.stderr).not.toContain(SECRET);
+    } finally {
+      spawnSync("security", ["delete-generic-password", ...item]);
+    }
+  });
+
   it("refuses to expose the home directory, whatever is asked", () => {
     const home = realpathSync(homedir());
     for (const flag of ["--ro", "--rw"]) {
@@ -291,13 +309,21 @@ print(subprocess.run(sandboxed(argv, task, ${JSON.stringify(work)}, ${JSON.strin
     }
   });
 
+  it("refuses a TMPDIR whose tool sockets would not fit, instead of failing the graded code", () => {
+    const deep = join(tmp("gd-sbx-long-"), "x".repeat(90));
+    mkdirSync(deep);
+    const res = spawnSync("python3", ["-I", SANDBOX, "run", "--rw", deep, "--", "true"], { encoding: "utf8", env: cleanEnv({ TMPDIR: deep }) });
+    expect(res.status).toBe(125);
+    expect(res.stderr).toContain("TMPDIR is too long");
+  });
+
   it("leaves no private home behind when an arm hits its cap", () => {
     const repo = fixtureRepo();
     const { home } = operatorHome("http://127.0.0.1:9/v1");
     const bin = stubArm("aider", "setTimeout(() => {}, 60_000);");
     const r = run(repo, "aider", bin, home, { CAP_S: "3" });
     expect(r.rows[0]!.wallS).toBeLessThan(20);
-    expect(readdirSync(r.work).filter((d) => d.startsWith("gd-"))).toEqual([]);
+    expect(readdirSync(r.work).filter((d) => d.startsWith("gd"))).toEqual([]);
   });
 });
 

@@ -27,9 +27,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # ubuntu-26.04 ships the AppArmor user-namespace profile that pasta needs, as in
-        # code-loop-recovery.yml; host policy stays as booted.
-        os: [ubuntu-24.04, ubuntu-26.04, macos-latest]
+        # ubuntu-26.04's stock AppArmor policy lets bubblewrap create a user namespace; 24.04's does
+        # not. Host policy stays as booted.
+        os: [ubuntu-26.04, macos-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:
@@ -43,7 +43,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo -n apt-get update -qq
-          sudo -n apt-get install --no-install-recommends -y passt bubblewrap
+          sudo -n apt-get install --no-install-recommends -y bubblewrap
       - name: Sandbox prerequisites (macOS)
         if: runner.os == 'macOS'
         run: command -v gtimeout || brew install coreutils

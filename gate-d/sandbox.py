@@ -6,9 +6,9 @@ runs as the operator from opening a credential file by absolute path. This launc
 one command with a file system view that holds the system toolchain, the paths named on the command
 line and nothing else, and with no network except (for an arm) its model gateway.
 
-  Linux   bubblewrap: an allowlist of mounts in a fresh mount, PID, IPC and network namespace. Where
-          the host's AppArmor policy denies bubblewrap a user namespace, `pasta` (which that policy
-          permits) provides it, as in the code_loop cage.
+  Linux   bubblewrap: an allowlist of mounts in a fresh mount, PID, IPC and network namespace.
+          Why not `pasta` around it, as in the code_loop cage: that serves hosts whose AppArmor
+          policy denies bubblewrap a user namespace, but on Ubuntu 24.04 it was denied one as well.
   macOS   sandbox-exec with a deny-by-default profile. File *names* outside the allowlist stay
           visible (path resolution needs metadata); contents do not.
 
@@ -49,6 +49,9 @@ SELF = os.path.realpath(__file__)
 REFUSED = 125
 # The gateway's port inside a Linux sandbox. Its network namespace is empty, so nothing collides.
 SHIM_PORT = 18080
+# tsx binds TMPDIR/tsx-<uid>/<pid>.pipe, and a UNIX socket path holds about 104 bytes. Past that the path
+# is silently cut, the bind is denied, and a correct solution would be graded as failing.
+MAX_TMPDIR = 80
 TOOLS = ("node", "npm", "npx", "python3", "git", "bash", "timeout", "gtimeout")
 
 LINUX_SYSTEM = ("/usr", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/libx32")
@@ -234,28 +237,17 @@ def bwrap_argv(view, chdir, hosts):
     return argv
 
 
-PASTA = ["pasta", "--quiet", "-t", "none", "-u", "none", "-T", "none", "-U", "none", "--"]
-
-
-def linux_prefix():
-    """[] when bubblewrap can create its own user namespace, the pasta wrapper when only that can."""
+def check_bwrap():
     if not shutil.which("bwrap"):
         raise SandboxError("bubblewrap (bwrap) is not installed")
     probe = ["bwrap", "--unshare-user", "--unshare-pid", "--unshare-net", "--ro-bind", "/", "/", "--proc", "/proc", "true"]
-    errors = []
-    for prefix in ([], PASTA):
-        if prefix and not shutil.which("pasta"):
-            errors.append("pasta (package passt) is not installed")
-            continue
-        try:
-            res = subprocess.run(prefix + probe, capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL)
-        except (OSError, subprocess.SubprocessError) as error:
-            errors.append(str(error))
-            continue
-        if res.returncode == 0:
-            return prefix
-        errors.append(res.stderr.strip()[:200])
-    raise SandboxError("bubblewrap cannot create a namespace on this host: " + " | ".join(errors))
+    try:
+        res = subprocess.run(probe, capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError) as error:
+        raise SandboxError(f"bubblewrap does not run: {error}") from None
+    if res.returncode != 0:
+        raise SandboxError(f"bubblewrap cannot create its namespaces on this host ({res.stderr.strip()[:200]}); where "
+                           "AppArmor restricts user namespaces it needs a profile that allows bwrap one")
 
 
 # ── macOS ────────────────────────────────────────────────────────────────────────────────────
@@ -559,7 +551,8 @@ def backend():
             raise SandboxError("/usr/bin/sandbox-exec is missing")
         return "sandbox-exec"
     if sys.platform.startswith("linux"):
-        return "pasta+bwrap" if linux_prefix() else "bwrap"
+        check_bwrap()
+        return "bwrap"
     raise SandboxError(f"no sandbox for {sys.platform}")
 
 
@@ -586,7 +579,7 @@ def launch(view, chdir, command, env, control, relay=None, socket_path=None):
             handle.write("127.0.0.1 localhost\n")
         if relay:
             command = [sys.executable, "-I", SELF, "_shim", socket_path, str(SHIM_PORT), "--"] + command
-        argv = linux_prefix() + bwrap_argv(view, chdir, hosts) + command
+        argv = bwrap_argv(view, chdir, hosts) + command
     child = None
     try:
         child = subprocess.Popen(argv, env=env, cwd=chdir)
@@ -607,6 +600,9 @@ def launch(view, chdir, command, env, control, relay=None, socket_path=None):
 
 
 def run_plain(args):
+    scratch = os.path.realpath(os.environ.get("TMPDIR") or "/")
+    if len(os.fsencode(scratch)) > MAX_TMPDIR:
+        raise SandboxError(f"TMPDIR is too long for the sockets the toolchain puts there (over {MAX_TMPDIR} bytes): {scratch}")
     view = base_view(args)
     # realpath: macOS spells its temp directory through a symlink, and the profile names real paths.
     control = os.path.realpath(tempfile.mkdtemp(prefix="gd-ctl-"))
@@ -682,7 +678,7 @@ def self_test(args):
         try:
             res = subprocess.run(argv, capture_output=True, text=True, timeout=120, stdin=subprocess.DEVNULL,
                                  env=dict({k: os.environ[k] for k in ("PATH", "GATE_D_SANDBOX_RO") if k in os.environ},
-                                          HOME=work, TMPDIR=work))
+                                          HOME=work))
         except subprocess.TimeoutExpired:
             raise SandboxError("the self-test timed out") from None
         worked = os.path.exists(os.path.join(work, "probe")) and not os.path.exists(os.path.join(base, "escaped"))

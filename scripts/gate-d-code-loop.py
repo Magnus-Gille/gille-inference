@@ -355,14 +355,14 @@ def at_stop(tdir, wdir):
     # verdict cannot diverge from a second one: Codex review of #552). A throwaway copy keeps files a
     # candidate's visible tests leave behind away from check.sh; it runs with a minimal environment:
     # no inherited credentials and a throwaway HOME (Codex review, INFER-521).
-    scratch, home = f"{wdir}.atstop", f"{wdir}.atstop-home"
+    scratch = f"{wdir}.atstop"
+    # A short path for tsx's socket (gate-d/sandbox.py MAX_TMPDIR), so not next to the work dir.
+    home = tempfile.mkdtemp(prefix="gdg-")
     try:
-        for d in (scratch, home):
-            shutil.rmtree(d, ignore_errors=True)
+        shutil.rmtree(scratch, ignore_errors=True)
         # No .git in the copy: R3-io and the scope check never inspect it, so a module placed there
         # could otherwise be imported and executed by the visible tests (Codex review, INFER-521).
         shutil.copytree(wdir, scratch, symlinks=True, ignore=lambda d, names: [".git"] if d == wdir else [])
-        os.mkdir(home, 0o700)
         env = dict(grading_env(home), AT_STOP_CAP_S=str(AT_STOP_CAP_S),
                    # at-stop.sh bounds each check by the time left before the wall below. The
                    # system-wide CLOCK_MONOTONIC, not time.monotonic(), whose origin is per process
