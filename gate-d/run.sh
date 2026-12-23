@@ -198,17 +198,49 @@ grading_env(){ # <home> -- command...
   env -i PATH="$PATH" HOME="$home" TMPDIR="$home" LANG="${LANG:-C}" GIT_CEILING_DIRECTORIES="$WORKROOT" \
     NODE_OPTIONS="$GRADING_NODE_OPTIONS" TSX_DISABLE_CACHE=1 "$@"
 }
+# In the sandbox (INFER-526) grading sees the verifier's own files, the toolchain and this one task
+# read-only, its private HOME and the work dir, and nothing else: no other task, no home directory, no
+# network. GRADE_RO lists the first group. The bundled corpora keep their Node options (none), so
+# what an r1/r2 pass means is unchanged; only their environment is scrubbed.
+GRADE_RO=(--ro "$REPO_ROOT/node_modules")
+for f in "$ROOT"/*.sh "$ROOT"/*.mjs "$ROOT"/*.py "$REPO_ROOT/package.json"; do
+  [ -f "$f" ] && GRADE_RO+=(--ro "$f")
+done
 run_check(){
-  if [ "$EXTERNAL" = 1 ]; then
-    local home rc=0
-    home="$(mktemp -d "$WORKROOT/grade-home-XXXXXXXX")" || return 125
-    grading_env "$home" "$TIMEOUT_BIN" -k 10 "$GRADE_CAP_S" bash "$ROOT/check.sh" "$1" "$2" >"$3" 2>&1 </dev/null || rc=$?
-    rm -rf "$home"
-    return "$rc"
-  else
+  local home rc=0 sbx=(env)
+  if [ "$EXTERNAL" != 1 ] && [ "$SANDBOX" = none ]; then
     bash "$ROOT/check.sh" "$1" "$2" >"$3" 2>&1
+    return
   fi
+  home="$(mktemp -d "$WORKROOT/grade-home-XXXXXXXX")" || return 125
+  [ "$SANDBOX" = none ] || sbx=("$SANDBOX_PY" -I "$ROOT/sandbox.py" run "${GRADE_RO[@]}" --ro "$1" --rw "$home" --rw "$2" --chdir "$2" --)
+  if [ "$EXTERNAL" = 1 ]; then
+    grading_env "$home" "$TIMEOUT_BIN" -k 10 "$GRADE_CAP_S" "${sbx[@]}" bash "$ROOT/check.sh" "$1" "$2" >"$3" 2>&1 </dev/null || rc=$?
+  else
+    env -i PATH="$PATH" HOME="$home" TMPDIR="$home" LANG="${LANG:-C}" GIT_CEILING_DIRECTORIES="$WORKROOT" \
+      "${sbx[@]}" bash "$ROOT/check.sh" "$1" "$2" >"$3" 2>&1 </dev/null || rc=$?
+  fi
+  rm -rf "$home"
+  return "$rc"
 }
+# OS-level isolation for every arm and every grading step (INFER-526, gate-d/sandbox.py). Everything
+# here runs as the operator, so without it an arm's shell, or graded code that slips past the static
+# gates, can open any credential file by absolute path. On by default and fail closed: no usable
+# sandbox means no run. GATE_D_SANDBOX=off is the explicit, recorded exception (rows say "none").
+SANDBOX_PY="$(command -v python3)"
+case "${GATE_D_SANDBOX:-on}" in
+  on)
+    if ! SANDBOX="$("$SANDBOX_PY" -I "$ROOT/sandbox.py" self-test)"; then
+      echo "error: the arm and grading sandbox does not hold on this host; refusing to run (INFER-526)." >&2
+      echo "       Linux needs bubblewrap (and passt where AppArmor restricts user namespaces); see gate-d/README.md." >&2
+      exit 3
+    fi
+    case "$ARM" in pi|aider|opencode|qwen-code)
+      "$SANDBOX_PY" -I "$ROOT/sandbox.py" check-arm --arm "$ARM" || exit 3;;
+    esac;;
+  off) SANDBOX=none; echo "  [warn] GATE_D_SANDBOX=off: the arm and the graded code can read this account's files" >&2;;
+  *) echo "error: GATE_D_SANDBOX must be on or off (got '$GATE_D_SANDBOX')" >&2; exit 3;;
+esac
 [ -n "$TIMEOUT_BIN" ] || { echo "error: need GNU 'timeout' (Linux) or 'gtimeout' (macOS: brew install coreutils) on PATH" >&2; exit 3; }
 if [ "$EXTERNAL" = 1 ]; then
   # Fail closed before any arm runs if the grading hardening cannot be enabled on this Node.
@@ -414,7 +446,16 @@ PY
     exit 3
   fi
   rm -f "$seed_expected_f" "$seed_actual_f"; trap - INT TERM
-  local t0 t1 status="ran"
+  # The arm's launcher: `env` (a no-op) without the sandbox. Inside it, the arm sees its work dir, the
+  # toolchain, the files named here and a private HOME with this one provider configured.
+  local arm_sbx=(env)
+  if [ "$SANDBOX" != none ]; then
+    arm_sbx=("$SANDBOX_PY" -I "$ROOT/sandbox.py" arm --arm "$ARM" --work "$W" --ro "$REPO_ROOT/node_modules")
+    [ -n "$PROMPT_FILE" ] && arm_sbx+=(--ro "$PROMPT_FILE")
+    [ "$ARM" = aider ] && arm_sbx+=(--ro "$ROOT/aider-model-settings.yml" --ro "$ROOT/aider-model-metadata.json")
+    arm_sbx+=(--)
+  fi
+  local t0 t1 status="ran" arm_rc=0
   t0=$(date +%s)
   case "$ARM" in
     pi)
@@ -427,10 +468,10 @@ PY
       ( cd "$W" \
           && unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE $GD_RUNNER_VARS \
           && export GIT_CEILING_DIRECTORIES="$WORKROOT" \
-          && HS_API_KEY="$GW_KEY" "$TIMEOUT_BIN" "$CAP_S" pi --provider "${PI_PROVIDER:-inference-gille}" --model "$MODEL" \
+          && HS_API_KEY="$GW_KEY" "$TIMEOUT_BIN" "$CAP_S" "${arm_sbx[@]}" pi --provider "${PI_PROVIDER:-inference-gille}" --model "$MODEL" \
              --no-session --print --mode json ${PROMPT_FILE:+--append-system-prompt "$PROMPT_FILE"} "$instr" </dev/null 2>"$W/.arm.stderr.log" \
              | ( cd "$REPO_ROOT" && "$REPO_ROOT/node_modules/.bin/tsx" "$REPO_ROOT/scripts/pi-benchmark-telemetry.ts" \
-                 --log "$W/.arm.log" --summary "$W/.arm-telemetry.json" ) ) || status="arm-error"
+                 --log "$W/.arm.log" --summary "$W/.arm-telemetry.json" ) ) || { arm_rc=$?; status="arm-error"; }
       # The recorder runs from the checkout, not from $W: tsx reads ./tsconfig.json, and an arm that
       # replaces the work dir's tsconfig.json with a FIFO would otherwise hang it (Codex review).
       # INFER-619: classify auth/HTTP 401/403/5xx or zero-assistant-turn failures as arm-infra-error
@@ -500,21 +541,21 @@ if [ "$pi_infra" = "infra" ]; then status="arm-infra-error"; fi
       ( cd "$W" \
           && unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE $GD_RUNNER_VARS \
           && export GIT_CEILING_DIRECTORIES="$WORKROOT" \
-          && OPENAI_API_BASE="$GW" OPENAI_API_KEY="$GW_KEY" "$TIMEOUT_BIN" "$CAP_S" \
-             aider --model "openai/$MODEL" --edit-format diff \
+          && GW="$GW" OPENAI_API_BASE="$GW" OPENAI_API_KEY="$GW_KEY" "$TIMEOUT_BIN" "$CAP_S" \
+             "${arm_sbx[@]}" aider --model "openai/$MODEL" --edit-format diff \
              --model-settings-file "$ROOT/aider-model-settings.yml" \
              --model-metadata-file "$ROOT/aider-model-metadata.json" \
              --no-auto-commit --yes --no-gitignore \
              $fileargs $readargs \
-             --message "$instr" </dev/null >"$W/.arm.log" 2>&1 ) || status="arm-error"
+             --message "$instr" </dev/null >"$W/.arm.log" 2>&1 ) || { arm_rc=$?; status="arm-error"; }
       ;;
     opencode)
       # provider 'homebox' must exist in opencode.json (see docs/gate-de-evaluation-plan.md)
       ( cd "$W" \
           && unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE $GD_RUNNER_VARS \
           && export GIT_CEILING_DIRECTORIES="$WORKROOT" \
-          && HOMEBOX_API_KEY="$GW_KEY" "$TIMEOUT_BIN" "$CAP_S" opencode run -m "homebox/$MODEL" \
-             --dir "$W" --format json "$instr" </dev/null >"$W/.arm.log" 2>&1 ) || status="arm-error"
+          && HOMEBOX_API_KEY="$GW_KEY" "$TIMEOUT_BIN" "$CAP_S" "${arm_sbx[@]}" opencode run -m "homebox/$MODEL" \
+             --dir "$W" --format json "$instr" </dev/null >"$W/.arm.log" 2>&1 ) || { arm_rc=$?; status="arm-error"; }
       ;;
     qwen-code)
       # qwen (v0.21.15+) has no --dir/--cwd flag — it operates on process.cwd(), so cd into $W
@@ -525,11 +566,16 @@ if [ "$pi_infra" = "infra" ]; then status="arm-infra-error"; fi
       ( cd "$W" \
           && unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE $GD_RUNNER_VARS \
           && export GIT_CEILING_DIRECTORIES="$WORKROOT" \
-          && OPENAI_API_KEY="$GW_KEY" OPENAI_BASE_URL="$GW" OPENAI_MODEL="$MODEL" "$TIMEOUT_BIN" "$CAP_S" \
-             qwen -m "$MODEL" --yolo --max-tool-calls 100 "$instr" </dev/null >"$W/.arm.log" 2>&1 ) || status="arm-error"
+          && GW="$GW" OPENAI_API_KEY="$GW_KEY" OPENAI_BASE_URL="$GW" OPENAI_MODEL="$MODEL" "$TIMEOUT_BIN" "$CAP_S" \
+             "${arm_sbx[@]}" qwen -m "$MODEL" --yolo --max-tool-calls 100 "$instr" </dev/null >"$W/.arm.log" 2>&1 ) || { arm_rc=$?; status="arm-error"; }
       ;;
     *) echo "unknown arm: $ARM"; rm -rf "$W"; exit 2;;
   esac
+  if [ "$SANDBOX" != none ] && [ "$arm_rc" = 125 ]; then
+    echo "FATAL[$ARM/$id]: the arm's sandbox could not start; no row written:" >&2
+    for f in "$W/.arm.stderr.log" "$W/.arm.log"; do [ -f "$f" ] && [ ! -L "$f" ] && tail -c 600 "$f" >&2; done
+    rm -rf "$W"; exit 3
+  fi
   # Fixture-corruption guard (#172 belt-and-suspenders) — see IN_GIT_CHECKOUT comment above.
   if [ "$IN_GIT_CHECKOUT" = 1 ]; then
     local dirty
@@ -577,8 +623,9 @@ if [ "$pi_infra" = "infra" ]; then status="arm-infra-error"; fi
   local TRANSCRIPT=""
   TRANSCRIPT="$(mktemp "$WORKROOT/transcript-XXXXXXXX" 2>/dev/null)" || TRANSCRIPT=""
   if [ -n "$TRANSCRIPT" ]; then
-    [ -f "$W/.arm.log" ] && cat "$W/.arm.log" >>"$TRANSCRIPT" 2>/dev/null
-    [ -f "$W/.arm.stderr.log" ] && cat "$W/.arm.stderr.log" >>"$TRANSCRIPT" 2>/dev/null
+    # Never through a link: this runs outside the sandbox and the arm could have replaced the log.
+    [ -f "$W/.arm.log" ] && [ ! -L "$W/.arm.log" ] && cat "$W/.arm.log" >>"$TRANSCRIPT" 2>/dev/null
+    [ -f "$W/.arm.stderr.log" ] && [ ! -L "$W/.arm.stderr.log" ] && cat "$W/.arm.stderr.log" >>"$TRANSCRIPT" 2>/dev/null
   fi
   # Scanning is delegated to gate-d/peek-scan.py, which reads from the PRISTINE task dir (never the
   # work dir). `solution/` and `oracle/` live outside $W, so the thing worth detecting is ACCESS,
@@ -609,6 +656,8 @@ if [ "$pi_infra" = "infra" ]; then status="arm-infra-error"; fi
   # The non-executing scope check runs before anything opens a path inside $W: it also refuses
   # FIFOs, sockets and devices (exit 3), which would block any later read or redirect.
   local io_failed="" special_file="" scope_rc=0 CHECK_LOG="$W/.check.log"
+  # The redirect into the grader log happens outside the sandbox; a planted link must not steer it.
+  rm -rf "$W/.check.log"
   if [ "$EXTERNAL" = 1 ]; then
     python3 "$CORPUS_TOOL" scope-check "$T" --work "$W" 2>/dev/null || scope_rc=$?
     [ "$scope_rc" = 3 ] && special_file=1
@@ -652,6 +701,7 @@ if [ "$pi_infra" = "infra" ]; then status="arm-infra-error"; fi
   # allowlist as check.sh's G0-files gate. A workspace that grading will reject anyway (for example
   # a rewritten package.json test script) is never executed; its at-stop fields stay null. Then the
   # copy runs with a minimal environment: no inherited credentials or tokens, and a throwaway HOME.
+  local at_sbx=(env)
   local AT_STOP_JSON="{}" AT_STOP_W="" AT_STOP_HOME="" at_stop_skip="" at_stop_deadline=""
   if [ "$EXTERNAL" = 1 ]; then
     if [ -n "$special_file" ]; then
@@ -677,10 +727,12 @@ if [ "$pi_infra" = "infra" ]; then status="arm-infra-error"; fi
       # macOS Python 3.9. -I and the runner's directory: nothing is imported from the workspace.
       if at_stop_deadline="$("$TIMEOUT_BIN" -k 5 30 python3 -I -c 'import sys, time; print(int(time.clock_gettime(time.CLOCK_MONOTONIC)) + int(sys.argv[1]))' "$((10#$AT_STOP_WALL_S))" </dev/null)" \
          && [[ "$at_stop_deadline" =~ ^[0-9]+$ ]]; then
+        [ "$SANDBOX" = none ] || at_sbx=("$SANDBOX_PY" -I "$ROOT/sandbox.py" run "${GRADE_RO[@]}" --ro "$T" \
+          --rw "$AT_STOP_HOME" --rw "$AT_STOP_W" --chdir "$AT_STOP_W" --)
         AT_STOP_JSON="$( cd "$AT_STOP_W" && grading_env "$AT_STOP_HOME" \
             env AT_STOP_CAP_S="$((10#$AT_STOP_CAP_S))" AT_STOP_TOOLCHAIN="$REPO_ROOT/node_modules" \
             AT_STOP_DEADLINE="$at_stop_deadline" \
-            "$TIMEOUT_BIN" -k 10 "$AT_STOP_WALL_S" bash "$ROOT/at-stop.sh" "$T" "$AT_STOP_W" </dev/null 2>/dev/null )" \
+            "$TIMEOUT_BIN" -k 10 "$AT_STOP_WALL_S" "${at_sbx[@]}" bash "$ROOT/at-stop.sh" "$T" "$AT_STOP_W" </dev/null 2>/dev/null )" \
           || AT_STOP_JSON="{}"
       else
         at_stop_skip="the monotonic clock could not be read"
@@ -717,6 +769,11 @@ if [ "$pi_infra" = "infra" ]; then status="arm-infra-error"; fi
   else
     local check_rc=0
     run_check "$T" "$W" "$CHECK_LOG" || check_rc=$?
+    if [ "$SANDBOX" != none ] && [ "$EXTERNAL" != 1 ] && [ "$check_rc" -ge 125 ] && [ "$check_rc" -le 127 ]; then
+      # Ungraded, and the bundled corpora have no runner-failure rows: stop like any failed guard.
+      echo "FATAL[$ARM/$id]: the grading sandbox could not start: $(tail -c 300 "$CHECK_LOG"); no row written" >&2
+      rm -rf "$W"; [ -n "$TRANSCRIPT" ] && rm -f "$TRANSCRIPT"; exit 3
+    fi
     if [ "$check_rc" = 0 ]; then pass="true"; exitclass="pass"
     elif [ "$EXTERNAL" = 1 ] && [ "$check_rc" -ge 125 ] && [ "$check_rc" -le 127 ]; then
       # timeout or bash could not start the grader: a runner failure, ahead of any arm status.
@@ -759,6 +816,7 @@ if [ "$pi_infra" = "infra" ]; then status="arm-infra-error"; fi
     GD_TELEMETRY="$([ "$ARM" = pi ] && printf %s "$W/.arm-telemetry.json")" \
     GD_PEEK="$PEEK_JSON" GD_PROMPT_VARIANT="$PROMPT_VARIANT" GD_PROMPT_SHA="$PROMPT_SHA" \
     GD_EXTERNAL="$EXTERNAL" GD_IDENTITY="$identity" GD_AT_STOP="$AT_STOP_JSON" GD_SEALED_IN_ROOT="${SEALED_COUNT:-0}" \
+    GD_SANDBOX="$SANDBOX" \
     python3 -c "import json,os
 row={'arm':os.environ['GD_ARM'],'model':os.environ['GD_MODEL'],'task':os.environ['GD_TASK'],'corpusRevision':os.environ['GD_CORPUS_REVISION'],'taskRevision':os.environ['GD_TASK_REVISION'],'holdout':os.environ['GD_HOLDOUT']=='true','pass':os.environ['GD_PASS']=='true','exitClass':os.environ['GD_EXIT'],'wallS':int(os.environ['GD_WALL'])}
 keys=('turns','toolCalls','promptTokens','completionTokens','modelTurnMs','timedModelTurns','assistantStreamMs','timedAssistantMessages','unparseableLines')
@@ -774,6 +832,7 @@ if p and os.path.isfile(p) and not os.path.islink(p):
 row.update(telemetry)
 peek=json.loads(os.environ.get('GD_PEEK') or '{}')
 row.update({k:bool(v) for k,v in peek.items() if k not in row})
+row['sandbox']=os.environ['GD_SANDBOX']
 row['promptVariant']=os.environ['GD_PROMPT_VARIANT']; row['promptSha256']=os.environ['GD_PROMPT_SHA'] or None
 if os.environ.get('GD_EXTERNAL')=='1':
     # INFER-521: identity from the digest-verified meta.json, then the two verification metrics.

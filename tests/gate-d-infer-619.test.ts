@@ -96,6 +96,7 @@ exit 0
         GW_KEY: "dummy-619-key",
         MODEL: "test-model",
         GATE_D_WORKROOT: work,
+          GATE_D_SANDBOX: "off", // stub arm; gate-d-sandbox.test.ts covers the sandbox
         GATE_D_OUT: out,
       },
       stdio: "pipe",
@@ -155,6 +156,7 @@ exit 0
           GW_KEY: "dummy-619-key",
           MODEL: "test-model",
           GATE_D_WORKROOT: work,
+          GATE_D_SANDBOX: "off", // stub arm; gate-d-sandbox.test.ts covers the sandbox
           GATE_D_OUT: out,
         },
         stdio: "pipe",
@@ -214,6 +216,7 @@ exit 0
           ARMS: "pi",
           SEEDS: "1",
           GATE_D_WORKROOT: work,
+          GATE_D_SANDBOX: "off", // stub arm; gate-d-sandbox.test.ts covers the sandbox
           GATE_D_OUT: out,
           GATE_D_LOG: join(dir, "sweep.log"),
           GATE_D_MAX_CONSECUTIVE_INFRA: "2",

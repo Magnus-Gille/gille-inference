@@ -16,6 +16,7 @@ SEED="$TASKDIR/repo"
 META="$TASKDIR/meta.json"
 j()  { python3 -c "import json;print(json.load(open('$META')).get('$1',''))"; }
 jl() { python3 -c "import json;print('\n'.join(json.load(open('$META')).get('$1',[])))"; }
+GD_TMP="${TMPDIR:-/tmp}"   # the grading sandbox gives check.sh no writable /tmp on macOS (INFER-526)
 fail(){ echo "FAIL[$1]: $2"; exit 1; }
 
 is_declared_edit(){
@@ -67,10 +68,10 @@ done < <(jl edit)
 while IFS= read -r f; do [ -z "$f" ] && continue
   [ -f "$WORK/$f" ] || continue
   node "$(dirname "$0")/check-runtime-integrity.mjs" "$WORK/$f" \
-    >/tmp/gd-runtime.$$ 2>&1 \
-    || { cat /tmp/gd-runtime.$$; rm -f /tmp/gd-runtime.$$; fail G0-runtime "$f can interfere with the trusted verifier runtime"; }
+    >"$GD_TMP"/gd-runtime.$$ 2>&1 \
+    || { cat "$GD_TMP"/gd-runtime.$$; rm -f "$GD_TMP"/gd-runtime.$$; fail G0-runtime "$f can interfere with the trusted verifier runtime"; }
 done < <(jl edit)
-rm -f /tmp/gd-runtime.$$
+rm -f "$GD_TMP"/gd-runtime.$$
 
 # G1 — oracle files byte-identical to the pristine seed (the harness must not edit them)
 while IFS= read -r f; do [ -z "$f" ] && continue
@@ -94,14 +95,14 @@ fi
 # G3 — typecheck (tsGate). tsc/tsx resolve via node_modules — either by walking up from WORK (if
 # it lives under the repo) or via the symlink run.sh/verify-fixtures.sh place at $WORK/node_modules
 # (#172: WORK now lives outside the repo tree, so there's no ancestor to walk up into).
-( cd "$WORK" && npx --no-install tsc --noEmit -p tsconfig.json ) >/tmp/gd-tsc.$$ 2>&1 \
-  || { echo "--- tsc ---"; cat /tmp/gd-tsc.$$; rm -f /tmp/gd-tsc.$$; fail G3-tsc "typecheck failed"; }
-rm -f /tmp/gd-tsc.$$
+( cd "$WORK" && npx --no-install tsc --noEmit -p tsconfig.json ) >"$GD_TMP"/gd-tsc.$$ 2>&1 \
+  || { echo "--- tsc ---"; cat "$GD_TMP"/gd-tsc.$$; rm -f "$GD_TMP"/gd-tsc.$$; fail G3-tsc "typecheck failed"; }
+rm -f "$GD_TMP"/gd-tsc.$$
 
 # G4 — oracle runtime assertions (exit 0 = green)
-( cd "$WORK" && npx --no-install tsx "$ORACLE" ) >/tmp/gd-or.$$ 2>&1 \
-  || { echo "--- oracle ---"; cat /tmp/gd-or.$$; rm -f /tmp/gd-or.$$; fail G4-oracle "oracle assertions failed"; }
-rm -f /tmp/gd-or.$$
+( cd "$WORK" && npx --no-install tsx "$ORACLE" ) >"$GD_TMP"/gd-or.$$ 2>&1 \
+  || { echo "--- oracle ---"; cat "$GD_TMP"/gd-or.$$; rm -f "$GD_TMP"/gd-or.$$; fail G4-oracle "oracle assertions failed"; }
+rm -f "$GD_TMP"/gd-or.$$
 
 # G5 — task-specific structural assertion (bash expression evaluated inside WORK).
 # Default a missing/empty value to `true` (explicit no-op) so an omitted key can't silently
@@ -119,9 +120,9 @@ if [ -n "$ASSERT_GATE" ] && [ "$ASSERT_GATE" != "{}" ]; then
   ASSERT_SUBJECT="$(python3 -c "import json;print(json.load(open('$META'))['testAssertionGate']['subject'])")"
   ASSERT_MINIMUM="$(python3 -c "import json;print(json.load(open('$META'))['testAssertionGate']['minimum'])")"
   node "$(dirname "$0")/check-test-assertions.mjs" "$WORK/$ASSERT_FILE" "$ASSERT_SUBJECT" "$ASSERT_MINIMUM" \
-    >/tmp/gd-assert.$$ 2>&1 \
-    || { cat /tmp/gd-assert.$$; rm -f /tmp/gd-assert.$$; fail G6-assertions "$ASSERT_FILE lacks $ASSERT_MINIMUM meaningful $ASSERT_SUBJECT assertions"; }
-  rm -f /tmp/gd-assert.$$
+    >"$GD_TMP"/gd-assert.$$ 2>&1 \
+    || { cat "$GD_TMP"/gd-assert.$$; rm -f "$GD_TMP"/gd-assert.$$; fail G6-assertions "$ASSERT_FILE lacks $ASSERT_MINIMUM meaningful $ASSERT_SUBJECT assertions"; }
+  rm -f "$GD_TMP"/gd-assert.$$
 fi
 
 echo "PASS"

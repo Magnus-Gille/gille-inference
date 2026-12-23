@@ -239,6 +239,38 @@ if _poll:
         raise SystemExit(3)
     POLL_S = float(_poll)
 
+# Graded code runs in the same OS sandbox as gate-d/run.sh's (INFER-526): the key read below lives in
+# this account's home directory, which env scrubbing alone leaves readable by absolute path. The arm
+# itself runs remotely, in the gateway's cage. Checked before any submission; fail closed.
+SANDBOX_TOOL = os.path.join(REPO, "gate-d", "sandbox.py")
+_sandbox = os.environ.get("GATE_D_SANDBOX", "on")
+if _sandbox == "on":
+    _probe = subprocess.run([sys.executable, "-I", SANDBOX_TOOL, "self-test"], capture_output=True, text=True,
+                            stdin=subprocess.DEVNULL)
+    if _probe.returncode != 0:
+        print(f"error: the grading sandbox does not hold on this host; refusing to run (INFER-526): "
+              f"{_probe.stderr.strip()[-600:]}", file=sys.stderr)
+        raise SystemExit(3)
+    SANDBOX = _probe.stdout.strip()
+elif _sandbox == "off":
+    SANDBOX = "none"
+    print("  [warn] GATE_D_SANDBOX=off: graded code can read this account's files", file=sys.stderr)
+else:
+    print(f"error: GATE_D_SANDBOX must be on or off (got {_sandbox!r})", file=sys.stderr)
+    raise SystemExit(3)
+
+
+def sandboxed(argv, task, home, work):
+    """argv, run where only the verifier, the toolchain, this task, home and work exist, with no network."""
+    if SANDBOX == "none":
+        return argv
+    gate_d = os.path.join(REPO, "gate-d")
+    verifier = [os.path.join(gate_d, n) for n in sorted(os.listdir(gate_d)) if n.endswith((".sh", ".mjs", ".py"))]
+    ro = [os.path.join(REPO, "node_modules"), os.path.join(REPO, "package.json"), task] + verifier
+    return ([sys.executable, "-I", SANDBOX_TOOL, "run"] + [a for p in ro for a in ("--ro", p)]
+            + ["--rw", home, "--rw", work, "--chdir", work, "--"] + argv)
+
+
 # Credentials last: every configuration error above is reported as such (exit 3) before a missing
 # credential file could surface as an uncaught exception (Codex review of #552).
 with open(os.path.expanduser("~/.scout-maintenance.env")) as f:
@@ -340,8 +372,8 @@ def at_stop(tdir, wdir):
                    AT_STOP_TOOLCHAIN=os.path.join(REPO, "node_modules"))
         # Its own process group, killed whole at the wall cap: visible tests that hang must not
         # outlive the row even where at-stop.sh has no timeout binary (Codex review).
-        rc, out = run_capped(["bash", "-c", 'cd "$1" && exec bash "$2" "$3" "$1" 2>/dev/null', "at-stop",
-                              scratch, AT_STOP, tdir], env, AT_STOP_WALL_S)
+        rc, out = run_capped(sandboxed(["bash", "-c", 'cd "$1" && exec bash "$2" "$3" "$1" 2>/dev/null', "at-stop",
+                                        scratch, AT_STOP, tdir], tdir, home, scratch), env, AT_STOP_WALL_S)
         if rc == 0:
             parsed = json.loads(out.strip() or "{}")
     except (OSError, subprocess.SubprocessError, ValueError, shutil.Error):
@@ -429,6 +461,7 @@ for tid in task_ids:
         "taskRevision": task_meta["taskRevision"],
         "holdout": task_meta["holdout"],
         "n_seed_files": len(files),
+        "sandbox": SANDBOX,
     }
     if external:
         row.update({k: task_meta.get(k) for k in ("family", "split", "trap")})
@@ -541,9 +574,17 @@ for tid in task_ids:
         # Bounded per process group: an oracle stuck in candidate code cannot stall the run.
         if external:
             with tempfile.TemporaryDirectory() as home:
-                rc, out = run_capped(["bash", CHECK, tdir, wdir], grading_env(home), GRADE_CAP_S)
-        else:
+                rc, out = run_capped(sandboxed(["bash", CHECK, tdir, wdir], tdir, home, wdir), grading_env(home), GRADE_CAP_S)
+        elif SANDBOX == "none":
             rc, out = run_capped(["bash", CHECK, tdir, wdir], CHILD_ENV, 300)
+        else:
+            # The bundled corpora keep their Node options (none); only credentials leave the environment.
+            with tempfile.TemporaryDirectory() as home:
+                env = {k: v for k, v in grading_env(home).items() if k not in ("NODE_OPTIONS", "TSX_DISABLE_CACHE")}
+                rc, out = run_capped(sandboxed(["bash", CHECK, tdir, wdir], tdir, home, wdir), env, 300)
+            if rc in GRADER_START_FAILURES:
+                print(f"FATAL[{tid}]: the grading sandbox could not start; no row written: {out[-300:]}", file=sys.stderr)
+                raise SystemExit(3)
         row["check_exit"] = rc
         if rc is None:
             row["check_timeout"] = True

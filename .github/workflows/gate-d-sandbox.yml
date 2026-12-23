@@ -1,0 +1,57 @@
+name: Gate D sandbox
+
+# INFER-526: the arm and grading sandbox must hold on both platforms Gate D runs on. ci.yml's runner has
+# no bubblewrap, so there the live cases skip; here they are required.
+
+on:
+  push:
+    branches: [main]
+    paths: &paths
+      - 'gate-d/**'
+      - 'scripts/gate-d-code-loop.py'
+      - 'tests/gate-d-sandbox.test.ts'
+      - 'package-lock.json'
+      - '.github/workflows/gate-d-sandbox.yml'
+  pull_request:
+    paths: *paths
+
+concurrency:
+  group: gate-d-sandbox-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  sandbox:
+    strategy:
+      fail-fast: false
+      matrix:
+        # ubuntu-26.04 ships the AppArmor user-namespace profile that pasta needs, as in
+        # code-loop-recovery.yml; host policy stays as booted.
+        os: [ubuntu-26.04, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: '22'
+      - name: Sandbox prerequisites (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo -n apt-get update -qq
+          sudo -n apt-get install --no-install-recommends -y passt bubblewrap
+      - name: Sandbox prerequisites (macOS)
+        if: runner.os == 'macOS'
+        run: command -v gtimeout || brew install coreutils
+      - name: Install dependencies
+        run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: Self-test
+        run: python3 -I gate-d/sandbox.py self-test
+      - name: Live sandbox tests
+        env:
+          GATE_D_SANDBOX_TESTS: required
+        run: npx vitest run tests/gate-d-sandbox.test.ts

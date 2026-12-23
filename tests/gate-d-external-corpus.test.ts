@@ -50,13 +50,15 @@ function tmp(prefix: string): string {
   return dir;
 }
 
+// The stub arms here log to and read from paths outside the work dir, which the sandbox exists to
+// prevent, so these suites turn it off; tests/gate-d-sandbox.test.ts covers runs with it on.
 function cleanEnv(extra: Record<string, string> = {}): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {};
   for (const [k, v] of Object.entries(process.env)) {
     if (k.startsWith("GIT_") || k.startsWith("GATE_D_") || k.startsWith("AT_STOP_") || k === "KEEP_WORK") continue;
     env[k] = v;
   }
-  return { ...env, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null", GIT_ATTR_NOSYSTEM: "1", ...extra };
+  return { ...env, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null", GIT_ATTR_NOSYSTEM: "1", GATE_D_SANDBOX: "off", ...extra };
 }
 
 function git(cwd: string, ...args: string[]): string {

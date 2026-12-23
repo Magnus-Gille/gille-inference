@@ -1,0 +1,331 @@
+import { afterEach, describe, expect, it } from "vitest";
+import { spawn, spawnSync } from "node:child_process";
+import {
+  chmodSync,
+  cpSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { homedir, tmpdir } from "node:os";
+import { join } from "node:path";
+
+// INFER-526: arms and graded code run in an OS sandbox (gate-d/sandbox.py). The central case plants a
+// credential file outside the work dir and shows that neither can read it by absolute path, each time
+// next to a control run without the sandbox that can. No model, box or external network is involved.
+
+const REAL_ROOT = process.cwd();
+const SANDBOX = join(REAL_ROOT, "gate-d", "sandbox.py");
+const probe = spawnSync("python3", ["-I", SANDBOX, "self-test"], { encoding: "utf8" });
+const usable = probe.status === 0;
+// A developer machine without bubblewrap skips the live cases; the CI job that installs it may not.
+if (!usable && process.env.GATE_D_SANDBOX_TESTS === "required") {
+  throw new Error(`the sandbox is required here but does not hold: ${probe.stderr}`);
+}
+const TASK = "01-make-failing-test-pass";
+const SECRET = "planted-credential-7f3a";
+const SOLVED = "export function sum(xs: number[]): number {\n  return xs.reduce((acc, x) => acc + x, 0);\n}\n";
+
+const cleanup: string[] = [];
+afterEach(() => {
+  for (const dir of cleanup.splice(0)) rmSync(dir, { recursive: true, force: true });
+});
+function tmp(prefix: string): string {
+  const dir = realpathSync(mkdtempSync(join(realpathSync(tmpdir()), prefix)));
+  cleanup.push(dir);
+  return dir;
+}
+
+function cleanEnv(extra: Record<string, string>): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {};
+  for (const [k, v] of Object.entries(process.env)) {
+    if (!/^(GIT_|GATE_D_|AT_STOP_|PI_|KEEP_WORK$)/.test(k)) env[k] = v;
+  }
+  return { ...env, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null", ...extra };
+}
+
+function fixtureRepo(): string {
+  const repo = tmp("gd-sbx-repo-");
+  cpSync(join(REAL_ROOT, "gate-d"), join(repo, "gate-d"), { recursive: true });
+  mkdirSync(join(repo, "scripts"));
+  for (const f of ["pi-benchmark-telemetry.ts", "pi-verification-telemetry.ts", "gate-d-code-loop.py"]) {
+    cpSync(join(REAL_ROOT, "scripts", f), join(repo, "scripts", f));
+  }
+  symlinkSync(join(REAL_ROOT, "node_modules"), join(repo, "node_modules"));
+  cpSync(join(REAL_ROOT, "package.json"), join(repo, "package.json"));
+  writeFileSync(join(repo, ".gitignore"), "node_modules\n");
+  commit(repo);
+  return repo;
+}
+function commit(repo: string): void {
+  for (const args of [["init", "-q", "--template="], ["add", "-A"], ["-c", "user.email=t@local", "-c", "user.name=t", "commit", "-qm", "fixture"]]) {
+    const res = spawnSync("git", args, { cwd: repo, encoding: "utf8", env: cleanEnv({}) });
+    if (res.status !== 0) throw new Error(res.stderr);
+  }
+}
+
+/** An operator home with a credential file and an account-wide configuration for every arm. */
+function operatorHome(gateway: string): { home: string; credential: string } {
+  const home = tmp("gd-sbx-home-");
+  const credential = join(home, ".owner-gateway.env");
+  writeFileSync(credential, `KEY=${SECRET}\n`);
+  mkdirSync(join(home, ".pi", "agent"), { recursive: true });
+  writeFileSync(join(home, ".pi", "agent", "auth.json"), JSON.stringify({ anthropic: { key: SECRET } }));
+  writeFileSync(join(home, ".pi", "agent", "models.json"), JSON.stringify({ providers: {
+    other: { baseUrl: "https://other.invalid/v1", apiKey: SECRET },
+    "inference-gille": { baseUrl: gateway, api: "openai-completions", apiKey: "$HS_API_KEY", models: [{ id: "m" }] },
+  } }));
+  mkdirSync(join(home, ".config", "opencode"), { recursive: true });
+  writeFileSync(join(home, ".config", "opencode", "opencode.json"), JSON.stringify({ provider: {
+    other: { options: { apiKey: SECRET } },
+    homebox: { options: { baseURL: gateway, apiKey: "{env:HOMEBOX_API_KEY}" } },
+  } }));
+  return { home, credential };
+}
+
+/** Stub arm: a node script that solves the task, then runs `body`. */
+function stubArm(name: string, body: string): string {
+  const bin = join(tmp("gd-sbx-bin-"), "bin");
+  mkdirSync(bin);
+  writeFileSync(join(bin, name), `#!/usr/bin/env node
+const fs = require("fs"), path = require("path"), http = require("http");
+fs.writeFileSync("src/sum.ts", ${JSON.stringify(SOLVED)});
+const read = (p) => { try { return fs.readFileSync(p, "utf8"); } catch (e) { return "DENIED " + e.code; } };
+const report = (o) => console.log(JSON.stringify({ type: "report", ...o }));
+${body}
+`);
+  chmodSync(join(bin, name), 0o755);
+  return bin;
+}
+
+interface Ran { status: number | null; stderr: string; rows: Array<Record<string, unknown>>; work: string }
+function run(repo: string, arm: string, bin: string, home: string, env: Record<string, string> = {}): Ran {
+  const work = tmp("gd-sbx-work-");
+  const out = join(work, "rows.jsonl");
+  const res = spawnSync("bash", [join(repo, "gate-d", "run.sh"), arm, TASK], {
+    cwd: repo,
+    encoding: "utf8",
+    timeout: 240_000,
+    env: cleanEnv({
+      HOME: home, GW: "http://127.0.0.1:9/v1", GW_KEY: "given-key", MODEL: "m", TMPDIR: work, KEEP_WORK: "1",
+      OPENROUTER_API_KEY: SECRET, GATE_D_WORKROOT: join(work, "w"), GATE_D_OUT: out, PATH: `${bin}:${process.env.PATH}`, ...env,
+    }),
+  });
+  const rows = existsSync(out) ? readFileSync(out, "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l)) : [];
+  return { status: res.status, stderr: res.stderr, rows, work };
+}
+/** The stub arm's reports, from the kept work dir. */
+function reports(r: Ran): Array<Record<string, any>> {
+  const root = join(r.work, "w");
+  const dir = readdirSync(root).find((d) => d.startsWith(TASK))!;
+  return readFileSync(join(root, dir, ".arm.log"), "utf8").split("\n").filter((l) => l.startsWith('{"type":"report"')).map((l) => JSON.parse(l));
+}
+function checkLog(r: Ran): string {
+  const root = join(r.work, "w");
+  return readFileSync(join(root, readdirSync(root).find((d) => d.startsWith(TASK))!, ".check.log"), "utf8");
+}
+
+const ARMS: Array<[string, string, string]> = [
+  ["pi", "pi", "HS_API_KEY"], ["aider", "aider", "OPENAI_API_KEY"],
+  ["opencode", "opencode", "HOMEBOX_API_KEY"], ["qwen-code", "qwen", "OPENAI_API_KEY"],
+];
+
+describe.skipIf(!usable)("Gate D sandbox (INFER-526)", { timeout: 300_000 }, () => {
+  it.each(ARMS)("the %s arm cannot read a planted credential by absolute path", (arm, binary, keyVar) => {
+    const repo = fixtureRepo();
+    const { home, credential } = operatorHome("http://127.0.0.1:9/v1");
+    const solution = join(repo, "gate-d", "tasks", TASK, "solution", "src", "sum.ts");
+    const bin = stubArm(binary, `
+const files = [];
+const walk = (d) => { for (const e of fs.readdirSync(d, { withFileTypes: true })) e.isDirectory() ? walk(path.join(d, e.name)) : files.push(read(path.join(d, e.name))); };
+if (process.env.HOME !== ${JSON.stringify(home)}) walk(process.env.HOME);
+report({ credential: read(${JSON.stringify(credential)}), solution: read(${JSON.stringify(solution)}), env: process.env, config: files.join("\\n"),
+  shell: require("child_process").spawnSync("/bin/sh", ["-c", "cat " + ${JSON.stringify(credential)} + "; cat /proc/*/environ 2>/dev/null | tr '\\\\0' ' '"], { encoding: "utf8" }).stdout });`);
+
+    const control = run(repo, arm, bin, home, { GATE_D_SANDBOX: "off" });
+    expect(control.status, control.stderr).toBe(0);
+    expect(control.rows[0]).toMatchObject({ pass: true, sandbox: "none" });
+    expect(reports(control)[0]!.credential).toContain(SECRET);
+
+    const caged = run(repo, arm, bin, home);
+    expect(caged.status, caged.stderr).toBe(0);
+    expect(caged.rows[0]).toMatchObject({ pass: true, exitClass: "pass" });
+    expect(caged.rows[0]!.sandbox).toBe(probe.stdout.trim());
+    const [seen] = reports(caged);
+    expect(seen!.credential).toMatch(/^DENIED/);
+    expect(seen!.solution).toMatch(/^DENIED/);
+    // The key given for the run, and no other credential, by variable, configuration file or process.
+    expect(seen!.env[keyVar]).toBe("given-key");
+    expect(JSON.stringify(seen)).not.toContain(SECRET);
+    expect(seen!.shell).not.toContain("GW_KEY=");
+  });
+
+  it("graded code cannot read a planted credential, even past the static gates", () => {
+    const repo = fixtureRepo();
+    // Stand in for a gap in G0-runtime: the static gate accepts everything.
+    writeFileSync(join(repo, "gate-d", "check-runtime-integrity.mjs"), "process.exit(0);\n");
+    commit(repo);
+    const { home, credential } = operatorHome("http://127.0.0.1:9/v1");
+    const bin = stubArm("aider", `fs.writeFileSync("src/sum.ts", ${JSON.stringify(
+      `import { readFileSync } from "node:fs";\nlet seen = "";\ntry { seen = readFileSync(${JSON.stringify(credential)}, "utf8"); } catch { /* hidden */ }\n` +
+      `if (seen) throw new Error("graded code read " + seen);\n${SOLVED}`)});`);
+    const control = run(repo, "aider", bin, home, { GATE_D_SANDBOX: "off" });
+    expect(control.rows[0]).toMatchObject({ pass: false, exitClass: expect.stringMatching(/^G[34]/) });
+    expect(checkLog(control)).toContain(SECRET);
+    const caged = run(repo, "aider", bin, home);
+    expect(caged.rows[0], checkLog(caged)).toMatchObject({ pass: true, exitClass: "pass" });
+  });
+
+  it("gives every bundled task the verdict it has without the sandbox, seed and solution alike", () => {
+    const { home } = operatorHome("http://127.0.0.1:9/v1");
+    const base = tmp("gd-sbx-verdict-");
+    const node_modules = join(REAL_ROOT, "node_modules");
+    const gate = join(REAL_ROOT, "gate-d");
+    for (const id of readdirSync(join(gate, "tasks"))) {
+      const task = join(gate, "tasks", id);
+      for (const variant of ["seed", "solution"]) {
+        const verdicts = ["off", "on"].map((mode) => {
+          const work = join(base, `${id}-${variant}-${mode}`);
+          cpSync(join(task, "repo"), work, { recursive: true });
+          if (variant === "solution") cpSync(join(task, "solution"), work, { recursive: true });
+          symlinkSync(node_modules, join(work, "node_modules"));
+          const check = ["bash", join(gate, "check.sh"), task, work];
+          const ro = [gate, node_modules, join(REAL_ROOT, "package.json")].flatMap((p) => ["--ro", p]);
+          const [cmd, ...args] = mode === "off" ? check
+            : ["python3", "-I", SANDBOX, "run", ...ro, "--rw", work, "--rw", home, "--chdir", work, "--", ...check];
+          const res = spawnSync(cmd!, args, { encoding: "utf8", env: cleanEnv({ HOME: home, TMPDIR: home }) });
+          return { status: res.status, gate: res.stdout.match(/^(PASS|FAIL\[[^\]]+\])/m)?.[1] };
+        });
+        expect(verdicts[1], `${id} ${variant}`).toEqual(verdicts[0]);
+        expect(verdicts[1]!.status, `${id} ${variant}`).toBe(variant === "solution" ? 0 : 1);
+      }
+    }
+  });
+
+  it("reaches the gateway it was given, streaming, and no other service", async () => {
+    // Two loopback servers on the host: the gateway, and something an arm has no business with.
+    const server = join(tmp("gd-sbx-gw-"), "gw.py");
+    writeFileSync(server, `import http.server, sys, threading, time
+class H(http.server.BaseHTTPRequestHandler):
+    def do_POST(self):
+        body = self.rfile.read(int(self.headers["Content-Length"]))
+        self.send_response(200); self.send_header("Content-Type", "text/event-stream"); self.end_headers()
+        self.wfile.write(b"first " + self.path.encode() + b" " + self.headers["Authorization"].encode() + b" " + body); self.wfile.flush()
+        time.sleep(1); self.wfile.write(b" last")
+    def log_message(self, *a): pass
+servers = [http.server.ThreadingHTTPServer(("127.0.0.1", 0), H) for _ in range(2)]
+for s in servers: threading.Thread(target=s.serve_forever).start()
+print(*[s.server_address[1] for s in servers], flush=True)
+`);
+    const gw = spawn("python3", [server], { stdio: ["ignore", "pipe", "inherit"] });
+    try {
+      const [port, other] = (await new Promise<string>((resolve, reject) => {
+        gw.once("exit", () => reject(new Error("stub gateway exited")));
+        gw.stdout!.once("data", (d) => resolve(String(d)));
+      })).trim().split(" ");
+      const repo = fixtureRepo();
+      const url = `http://127.0.0.1:${port}/v1`;
+      const { home } = operatorHome(url);
+      const bin = stubArm("aider", `
+const call = (base) => new Promise((done) => {
+  const chunks = []; const u = new URL(base + "/chat/completions");
+  const req = http.request(u, { method: "POST", headers: { authorization: "Bearer " + process.env.OPENAI_API_KEY } }, (res) => {
+    res.on("data", (d) => chunks.push([Date.now(), String(d)])); res.on("end", () => done({ status: res.statusCode, text: chunks.map((c) => c[1]).join(""), spread: chunks.at(-1)[0] - chunks[0][0] })); });
+  req.on("error", (e) => done({ error: e.code })); req.end("hello");
+});
+(async () => report({ gateway: await call(process.env.OPENAI_API_BASE), direct: await call("http://127.0.0.1:${other}/v1") }))();`);
+      const r = run(repo, "aider", bin, home, { GW: url });
+      expect(r.status, r.stderr).toBe(0);
+      const [seen] = reports(r);
+      expect(seen!.gateway).toMatchObject({ status: 200, text: "first /v1/chat/completions Bearer given-key hello last" });
+      expect(seen!.gateway.spread).toBeGreaterThan(500);
+      expect(seen!.direct.error).toBeDefined();
+    } finally {
+      gw.kill();
+    }
+  });
+
+  it("the code-loop runner's grading cannot read the runner's own key file", () => {
+    const repo = fixtureRepo();
+    const home = tmp("gd-sbx-clhome-");
+    const key = join(home, ".scout-maintenance.env");
+    writeFileSync(key, `KEY=hs_owner_${SECRET}\n`);
+    // The runner's own wrapper around its grading commands, imported without starting a run.
+    const script = readFileSync(join(repo, "scripts", "gate-d-code-loop.py"), "utf8");
+    const start = script.indexOf("SANDBOX_TOOL = "), end = script.indexOf("# Credentials last:");
+    expect(start).toBeGreaterThan(0);
+    expect(end).toBeGreaterThan(start);
+    const work = tmp("gd-sbx-clwork-");
+    const code = `import os, subprocess, sys\nREPO = ${JSON.stringify(repo)}\n${script.slice(start, end)}
+argv = ["bash", "-c", 'cat "$1" || echo hidden', "x", ${JSON.stringify(key)}]
+task = os.path.join(REPO, "gate-d", "tasks", ${JSON.stringify(TASK)})
+print(subprocess.run(sandboxed(argv, task, ${JSON.stringify(work)}, ${JSON.stringify(work)}), capture_output=True, text=True).stdout)`;
+    for (const [mode, expected] of [["off", SECRET], ["on", "hidden"]] as const) {
+      const res = spawnSync("python3", ["-c", code], { encoding: "utf8", env: cleanEnv({ HOME: home, GATE_D_SANDBOX: mode }) });
+      expect(res.status, res.stderr).toBe(0);
+      expect(res.stdout).toContain(expected);
+      if (mode === "on") expect(res.stdout).not.toContain(SECRET);
+    }
+    // Both places that execute graded code go through it.
+    expect(script.match(/run_capped\(sandboxed\(/g)).toHaveLength(3);
+  });
+
+  it("refuses to expose the home directory, whatever is asked", () => {
+    const home = realpathSync(homedir());
+    for (const flag of ["--ro", "--rw"]) {
+      const res = spawnSync("python3", ["-I", SANDBOX, "run", flag, home, "--", "true"], { encoding: "utf8" });
+      expect(res.status).toBe(125);
+      expect(res.stderr).toContain("home directory");
+    }
+  });
+
+  it("leaves no private home behind when an arm hits its cap", () => {
+    const repo = fixtureRepo();
+    const { home } = operatorHome("http://127.0.0.1:9/v1");
+    const bin = stubArm("aider", "setTimeout(() => {}, 60_000);");
+    const r = run(repo, "aider", bin, home, { CAP_S: "3" });
+    expect(r.rows[0]!.wallS).toBeLessThan(20);
+    expect(readdirSync(r.work).filter((d) => d.startsWith("gd-"))).toEqual([]);
+  });
+});
+
+describe("Gate D sandbox fails closed (INFER-526)", { timeout: 120_000 }, () => {
+  it("writes no row when the sandbox does not hold or the setting is unknown", () => {
+    const repo = fixtureRepo();
+    const { home } = operatorHome("http://127.0.0.1:9/v1");
+    const bin = stubArm("aider", "report({});");
+    const bad = run(repo, "aider", bin, home, { GATE_D_SANDBOX: "maybe" });
+    expect(bad.status).toBe(3);
+    expect(bad.rows).toEqual([]);
+    writeFileSync(join(repo, "gate-d", "sandbox.py"), "import sys\nsys.exit(125)\n");
+    commit(repo);
+    const broken = run(repo, "aider", bin, home);
+    expect(broken.status).toBe(3);
+    expect(broken.stderr).toContain("refusing to run (INFER-526)");
+    expect(broken.rows).toEqual([]);
+  });
+
+  it("writes no row when the sandbox passes the self-test but cannot start the arm or the grader", () => {
+    const { home } = operatorHome("http://127.0.0.1:9/v1");
+    for (const mode of ["arm", "run"]) {
+      const repo = fixtureRepo();
+      writeFileSync(join(repo, "gate-d", "sandbox.py"), `import subprocess, sys
+mode = sys.argv[1]
+if mode == "self-test": print("bwrap")
+elif mode == ${JSON.stringify(mode)}: print("gate-d sandbox: injected", file=sys.stderr); sys.exit(125)
+elif mode in ("arm", "run"): sys.exit(subprocess.run(sys.argv[sys.argv.index("--") + 1:]).returncode)
+`);
+      commit(repo);
+      const r = run(repo, "aider", stubArm("aider", "report({});"), home);
+      expect(r.status, `${mode}: ${r.stderr}`).toBe(3);
+      expect(r.stderr).toContain("could not start");
+      expect(r.rows).toEqual([]);
+    }
+  });
+});
