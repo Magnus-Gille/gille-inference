@@ -12,8 +12,12 @@
 #     walks every directory component with dir_fd + O_DIRECTORY|O_NOFOLLOW, verifies regular
 #     single-link owned files via fstat, writes temp files with O_CREAT|O_EXCL|O_NOFOLLOW +
 #     fchmod, and swaps atomically with dir_fd os.replace (no root symlink/TOCTOU race).
-#   - Uses `keys inventory --all --json` for exact alias/logicalAlias matching and verifies
-#     revocations with both stdout confirmation and a post-revoke inventory check.
+#   - Reads live key and rotation state via a WAL-safe `tsx -e` keystore snapshot (same
+#     pattern as src/homeserver/op/root-script.ts; avoids `keys inventory` refusing on an
+#     active WAL sidecar) for exact untruncated alias/logicalAlias matching, and verifies
+#     revocations with both stdout confirmation and a post-revoke snapshot check.
+#   - Treats a 0-byte empty config file (created by `agy` on first launch) as `{}` while
+#     failing closed on non-empty invalid JSON.
 #   - Uses staged rotation (`stage` -> HTTPS MCP initialize probe -> `preflight` -> config
 #     write -> config fingerprint re-check -> `commit`, aborting on any failure). Running
 #     sessions keep their startup MCP headers and must be restarted to load the new token.
@@ -86,11 +90,46 @@ id -u "$ACCT" >/dev/null 2>&1 || { echo "ABORT: account '$ACCT' does not exist";
 UID_N=$(id -u "$ACCT")
 GID_N=$(id -g "$ACCT")
 
+read -r -d '' JS_KEYSTORE_SNAPSHOT <<'JSSNAP' || true
+import("/home/magnus/home-server-eval/src/homeserver/keystore.ts").then((m) => {
+  const nowMs = Date.now();
+  const keys = m.listKeys({ includeRevoked: true }).map((k) => {
+    const expired = k.expiresAt !== null && Date.parse(k.expiresAt) <= nowMs;
+    const status = k.revokedAt !== null ? "revoked" : expired ? "expired" : "active";
+    return {
+      alias: k.alias,
+      logicalAlias: k.logicalAlias,
+      tier: k.tier,
+      scope: k.scope,
+      status,
+      expiresAt: k.expiresAt ?? null,
+    };
+  });
+  const rotations = m.listKeyRotations().map((p) => ({
+    planId: p.planId,
+    logicalAlias: p.logicalAlias,
+    replacementAlias: p.replacementAlias,
+    status: p.status,
+  }));
+  process.stdout.write(JSON.stringify({ keys, rotations }) + "\n");
+}).catch((err) => {
+  process.stderr.write((err instanceof Error ? err.message : String(err)) + "\n");
+  process.exitCode = 1;
+});
+JSSNAP
+
 gw_keys() {
   sudo -n sh -c 'set -eu
 pid=$(systemctl show home-gateway.service -p MainPID --value)
 test "$pid" -gt 0
 exec nsenter -t "$pid" -m -- sh -c "set -a; . /etc/gille-inference/gateway/gateway.env; set +a; cd /home/magnus/home-server-eval; exec /usr/sbin/runuser -u gille-gateway -- /home/magnus/home-server-eval/node_modules/.bin/tsx src/homeserver/cli.ts keys \"\$@\"" sh "$@"' sh "$@" </dev/null
+}
+
+gw_keystore_json() {
+  sudo -n sh -c 'set -eu
+pid=$(systemctl show home-gateway.service -p MainPID --value)
+test "$pid" -gt 0
+exec nsenter -t "$pid" -m -- sh -c '\''set -a; . /etc/gille-inference/gateway/gateway.env; set +a; cd /home/magnus/home-server-eval; exec /usr/sbin/runuser -u gille-gateway -- /home/magnus/home-server-eval/node_modules/.bin/tsx -e "$1"'\'' sh "$1"' sh "$JS_KEYSTORE_SNAPSHOT" </dev/null
 }
 
 read -r -d '' PY_VALIDATE_URL <<'PYURL' || true
@@ -135,18 +174,23 @@ want = sys.argv[1]
 mode = sys.argv[2]
 raw = sys.stdin.read()
 report = json.loads(raw)
-if not isinstance(report, dict) or not isinstance(report.get("keys"), list):
-    sys.exit("unexpected keys inventory --json output")
+if not isinstance(report, dict) or not isinstance(report.get("keys"), list) or not isinstance(report.get("rotations"), list):
+    sys.exit("unexpected keystore snapshot JSON output")
+if mode == "staged_plans":
+    for p in report["rotations"]:
+        if not isinstance(p, dict):
+            continue
+        if p.get("status") == "staged" and p.get("logicalAlias") == want:
+            plan_id = p.get("planId")
+            if isinstance(plan_id, str) and plan_id:
+                print(plan_id)
+    sys.exit(0)
 for k in report["keys"]:
     if not isinstance(k, dict):
         continue
     alias = k.get("alias")
     logical = k.get("logicalAlias")
     status = k.get("status")
-    if mode == "all_active":
-        if status == "active":
-            print(alias)
-        continue
     if alias != want and logical != want:
         continue
     tier = k.get("tier")
@@ -159,41 +203,6 @@ for k in report["keys"]:
     elif mode == "any":
         print(alias)
 PYINV
-
-read -r -d '' PY_MATCH_STAGED <<'PYSTG' || true
-import sys
-want = sys.argv[1]
-actives = set(a for a in sys.argv[2].splitlines() if a)
-all_actives = [a for a in sys.argv[3].splitlines() if a]
-lines = sys.stdin.read().splitlines()
-if not lines or lines[0].startswith("No "):
-    sys.exit(0)
-hdr = lines[0]
-i_log, i_rep, i_stat = hdr.find("LOGICAL"), hdr.find("REPLACEMENT"), hdr.find("STATUS")
-if min(i_log, i_rep, i_stat) < 0:
-    print("HDRERR:rotations")
-    sys.exit(0)
-for line in lines[1:]:
-    plan_id = line[:i_log].strip()
-    logical = line[i_log:i_rep].strip()
-    rep = line[i_rep:i_stat].strip()
-    status = line[i_stat:].strip().split()[0] if line[i_stat:].strip() else ""
-    if status != "staged":
-        continue
-    if len(want) < 17:
-        if logical == want:
-            print(f"EXACT:{plan_id}")
-        continue
-    if logical != want[:17]:
-        continue
-    # Possibly truncated LOGICAL (len >= 17): abort ONLY if exactly one active alias
-    # globally matches the displayed REPLACEMENT column and that alias belongs to us.
-    matches = [a for a in all_actives if (a == rep if len(rep) < 19 else a[:19] == rep)]
-    if len(matches) == 1 and matches[0] in actives:
-        print(f"EXACT:{plan_id}")
-    else:
-        print(f"TRUNC:{plan_id}")
-PYSTG
 
 read -r -d '' PY_CONFIG_OP <<'PYCFG' || true
 import errno, hashlib, hmac, json, os, secrets, stat, sys
@@ -282,6 +291,8 @@ def read_existing_json(parent_fd, base):
                 break
             chunks.append(b)
         raw = b"".join(chunks).decode("utf-8")
+        if raw == "":
+            return {}, st
         try:
             data = json.loads(raw)
         except json.JSONDecodeError as exc:
@@ -414,7 +425,9 @@ PYCFG
 
 inventory_query() {
   local mode=$1
-  gw_keys inventory --all --json | /usr/bin/python3 -I -c "$PY_INVENTORY" "$ALIAS" "$mode"
+  local snap
+  snap=$(gw_keystore_json) || { echo "ABORT: failed to read gateway keystore snapshot" >&2; exit 1; }
+  printf '%s\n' "$snap" | /usr/bin/python3 -I -c "$PY_INVENTORY" "$ALIAS" "$mode"
 }
 
 if [ "$ACTION" = status ]; then
@@ -431,39 +444,21 @@ fi
 if [ "$ACTION" = revoke ]; then
   STAGED_WARN=0
   STAGED_NOTES=""
-  actives=$(inventory_query active)
-  all_actives=$(inventory_query all_active)
-  if rot_out=$(gw_keys rotations); then
-    staged_plans=$(printf '%s\n' "$rot_out" | /usr/bin/python3 -I -c "$PY_MATCH_STAGED" "$ALIAS" "$actives" "$all_actives")
-  else
-    staged_plans="HDRERR:rotations"
-  fi
+  staged_plans=$(inventory_query staged_plans)
   if [ -n "$staged_plans" ]; then
-    while read -r entry; do
-      [ -n "$entry" ] || continue
-      kind=${entry%%:*}
-      pid=${entry#*:}
-      if [ "$kind" = EXACT ]; then
-        if ab_out=$(gw_keys abort --plan "$pid" 2>&1) && [[ $ab_out == *"✓ aborted"* ]]; then
-          printf '%s\n' "$ab_out"
-        else
-          echo "WARNING: could not abort staged plan '$pid' (continuing to revoke active keys): $ab_out" >&2
-          STAGED_WARN=1
-          STAGED_NOTES+=" plan:$pid"
-        fi
-      elif [ "$kind" = HDRERR ]; then
-        echo "WARNING: could not list staged rotation plans (continuing to revoke active keys); check 'keys rotations' afterwards" >&2
-        STAGED_WARN=1
-        STAGED_NOTES+=" rotations-unreadable"
+    while read -r pid; do
+      [ -n "$pid" ] || continue
+      if ab_out=$(gw_keys abort --plan "$pid" 2>&1) && [[ $ab_out == *"✓ aborted"* ]]; then
+        printf '%s\n' "$ab_out"
       else
-        echo "WARNING: truncated LOGICAL match in keys rotations for '$ALIAS' (continuing to revoke active keys); plan '$pid' cannot be aborted after revocation and may need keystore-level cleanup" >&2
+        echo "WARNING: could not abort staged plan '$pid' (continuing to revoke active keys): $ab_out" >&2
         STAGED_WARN=1
-        STAGED_NOTES+=" truncated-plan:$pid"
+        STAGED_NOTES+=" plan:$pid"
       fi
     done <<<"$staged_plans"
-    # Re-read active keys because aborting a staged plan already revokes its replacement key.
-    actives=$(inventory_query active)
   fi
+  # Read active keys after aborting staged plans because abort already revokes replacements.
+  actives=$(inventory_query active)
   if [ -n "$actives" ]; then
     while read -r a; do
       [ -n "$a" ] || continue
