@@ -1,5 +1,5 @@
 import { execFileSync, spawnSync } from "node:child_process";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
@@ -17,6 +17,7 @@ function extractPythonBlock(varName: string): string {
 }
 
 const pyValidateUrl = extractPythonBlock("PY_VALIDATE_URL");
+const pyInventory = extractPythonBlock("PY_INVENTORY");
 const pyConfigOp = extractPythonBlock("PY_CONFIG_OP");
 
 function validateUrl(url: string): boolean {
@@ -24,10 +25,17 @@ function validateUrl(url: string): boolean {
   return r.status === 0;
 }
 
+function queryInventory(report: unknown, want: string, mode: "status" | "active" | "any") {
+  return spawnSync("python3", ["-I", "-c", pyInventory, want, mode], {
+    input: JSON.stringify(report),
+    encoding: "utf8",
+  });
+}
+
 describe("m5-project-mcp.sh (INFER-665)", () => {
   it("parses cleanly with bash -n and enforces security invariants", () => {
     execFileSync("bash", ["-n", SCRIPT_PATH]);
-    expect(script).toContain('case $SCOPE in inference|ask) ;;');
+    expect(script).toContain("case $SCOPE in inference|ask) ;;");
     expect(script).not.toMatch(/--scope\s+(admin|agent)/);
     expect(script).not.toContain('sudo -u "$ACCT"');
     expect(script).not.toContain('sudo -n -u "$ACCT"');
@@ -35,12 +43,84 @@ describe("m5-project-mcp.sh (INFER-665)", () => {
     expect(script).not.toMatch(/printf\s+.*token.*>>/);
     expect(script).toContain("unset out");
     expect(script).toContain("unset token");
-    expect(script).toContain("O_NOFOLLOW".replace("O_NOFOLLOW", "S_ISLNK"));
-    // Unused legacy helper should not sneak in; header-offset parser is used.
-    expect(script).toContain("active_family_rows");
+    // Real dir_fd + O_NOFOLLOW + privilege drop defenses (no path-based chown/open/mkstemp).
+    expect(script).toContain("os.O_DIRECTORY | os.O_NOFOLLOW");
+    expect(script).toContain("os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW");
+    expect(script).toContain("os.setgroups([])");
+    expect(script).toContain("os.setegid(gid)");
+    expect(script).toContain("os.seteuid(uid)");
+    expect(script).toContain("os.fchmod(fd, 0o600)");
+    expect(script).toContain("src_dir_fd=parent_fd, dst_dir_fd=parent_fd");
+    expect(script).not.toContain("tempfile.mkstemp");
+    // Structured JSON inventory + staged zero-outage rotation + verified revoke.
+    expect(script).toContain("gw_keys inventory --all --json");
+    expect(script).toContain("gw_keys stage --alias");
+    expect(script).toContain("gw_keys preflight --plan");
+    expect(script).toContain("gw_keys commit --plan");
+    expect(script).toContain("gw_keys abort --plan");
+    expect(script).toContain('*"✓ revoked"*');
+    expect(script).not.toContain('startswith(want + "-")');
   });
 
-  it("accepts valid public HTTPS /mcp URLs and rejects local/private/malformed URLs", () => {
+  it("matches inventory JSON rows accurately without truncation or prefix collisions", () => {
+    // Empty keystore must succeed cleanly with no output.
+    const empty = queryInventory({ keys: [] }, "agy-mariefred", "active");
+    expect(empty.status).toBe(0);
+    expect(empty.stdout).toBe("");
+
+    // Real 24-char ISO timestamps, long rotated aliases, and prefix-collision decoys.
+    const report = {
+      keys: [
+        {
+          alias: "claude-mariefred",
+          logicalAlias: "claude-mariefred",
+          tier: "owner",
+          scope: "inference",
+          status: "revoked",
+          expiresAt: "2027-03-23T12:00:00.000Z",
+        },
+        {
+          alias: "claude-mariefred-r1",
+          logicalAlias: "claude-mariefred",
+          tier: "owner",
+          scope: "inference",
+          status: "active",
+          expiresAt: "2027-03-23T12:00:00.000Z",
+        },
+        {
+          alias: "claude-mariefred-laptop",
+          logicalAlias: "claude-mariefred-laptop",
+          tier: "owner",
+          scope: "inference",
+          status: "active",
+          expiresAt: "2027-03-23T12:00:00.000Z",
+        },
+        {
+          alias: "agy-mariefred",
+          logicalAlias: "agy-mariefred",
+          tier: "owner",
+          scope: "inference",
+          status: "active",
+          expiresAt: "2027-06-01T00:00:00.000Z",
+        },
+      ],
+    };
+
+    const claudeActive = queryInventory(report, "claude-mariefred", "active");
+    expect(claudeActive.status).toBe(0);
+    expect(claudeActive.stdout.trim().split("\n")).toEqual(["claude-mariefred-r1"]);
+
+    const claudeAny = queryInventory(report, "claude-mariefred", "any");
+    expect(claudeAny.stdout.trim().split("\n")).toEqual(["claude-mariefred", "claude-mariefred-r1"]);
+
+    const agyStatus = queryInventory(report, "agy-mariefred", "status");
+    expect(agyStatus.status).toBe(0);
+    expect(agyStatus.stdout).toContain("status=active");
+    expect(agyStatus.stdout).toContain("expires=2027-06-01T00:00:00.000Z");
+    expect(agyStatus.stdout).not.toContain("laptop");
+  });
+
+  it("accepts valid public HTTPS /mcp URLs and rejects local/private/tailnet/malformed URLs", () => {
     expect(validateUrl("https://inference.example.com/mcp")).toBe(true);
     expect(validateUrl("https://inference.example.com/mcp/")).toBe(true);
 
@@ -48,11 +128,16 @@ describe("m5-project-mcp.sh (INFER-665)", () => {
       "",
       "http://inference.example.com/mcp",
       "https://localhost/mcp",
+      "https://foo.localhost/mcp",
       "https://127.0.0.1/mcp",
-      "https://100.64.0.1/mcp",
+      "https://127.1/mcp",
+      "https://0x7f.0.0.1/mcp",
+      "https://100.64.0.10/mcp",
       "https://192.168.1.10/mcp",
       "https://mybox.local/mcp",
       "https://mybox.internal/mcp",
+      "https://m5.tail1234.ts.net/mcp",
+      "https://m5.beta.tailscale.net/mcp",
       "https://user:pass@inference.example.com/mcp",
       "https://inference.example.com/v1",
       "https://inference.example.com/mcp?x=1",
@@ -151,7 +236,7 @@ describe("m5-project-mcp.sh (INFER-665)", () => {
     }
   });
 
-  it("refuses symlinks in parent directory or target file", () => {
+  it("refuses symlinks, hardlinks, and invalid JSON in precheck and attach", () => {
     const base = mkdtempSync(join(tmpdir(), "mcp-sym-"));
     try {
       const realFile = join(base, "real.json");
@@ -167,7 +252,7 @@ describe("m5-project-mcp.sh (INFER-665)", () => {
         { input: "hs_sym_789\n", encoding: "utf8" },
       );
       expect(r1.status).toBe(1);
-      expect(r1.stderr).toContain("non-symlink");
+      expect(r1.stderr).toContain("symlink");
 
       const home2 = join(base, "home2");
       const realDir = join(base, "real-dir");
@@ -180,7 +265,31 @@ describe("m5-project-mcp.sh (INFER-665)", () => {
         { input: "hs_sym_789\n", encoding: "utf8" },
       );
       expect(r2.status).toBe(1);
-      expect(r2.stderr).toContain("non-symlink");
+      expect(r2.stderr).toContain("cannot safely open directory component");
+
+      // Hardlink must be refused.
+      const home3 = join(base, "home3");
+      mkdirSync(home3);
+      linkSync(realFile, join(home3, ".claude.json"));
+      const r3 = spawnSync(
+        "python3",
+        ["-I", "-c", pyConfigOp, "precheck", "claude", home3, ".claude.json", "1000", "1000", ""],
+        { encoding: "utf8" },
+      );
+      expect(r3.status).toBe(1);
+      expect(r3.stderr).toContain("hardlinked");
+
+      // Invalid JSON must be refused in precheck before touching the keystore.
+      const home4 = join(base, "home4");
+      mkdirSync(home4);
+      writeFileSync(join(home4, ".claude.json"), "{broken");
+      const r4 = spawnSync(
+        "python3",
+        ["-I", "-c", pyConfigOp, "precheck", "claude", home4, ".claude.json", "1000", "1000", ""],
+        { encoding: "utf8" },
+      );
+      expect(r4.status).toBe(1);
+      expect(r4.stderr).toContain("invalid JSON");
     } finally {
       rmSync(base, { recursive: true, force: true });
     }
