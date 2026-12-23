@@ -442,34 +442,6 @@ describe.skipIf(process.platform !== "linux")("m5-host-guard (INFER-595)", () =>
     expect(existsSync(join(dir, "run/systemd/system/user-1000.slice.d/99-m5-host-guard-lift.conf"))).toBe(false);
   });
 
-  it("records the client hold id before sending so a timeout releases it, and handles legacy daemon ids (INFER-622)", async () => {
-    expect(run("apply").status).toBe(0);
-    let jobd = await fakeJobd("timeout_hold");
-    try {
-      const l = run("lift", "30");
-      expect(l.status).not.toBe(0);
-      const reqs = readFileSync(jobd.log, "utf8").trim().split("\n").map((x) => JSON.parse(x));
-      expect(reqs[0].op).toBe("window_hold");
-      expect(reqs[0].id).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/);
-      // do_lift's lift_release attempts to release the pre-recorded id even after the hold timed out.
-      expect(reqs.some((x) => x.op === "window_release" && x.id === reqs[0].id)).toBe(true);
-    } finally {
-      jobd.stop();
-    }
-    rmSync(join(dir, "jobd.sock"), { force: true }); rmSync(join(dir, "jobd.sock.ready"), { force: true });
-    jobd = await fakeJobd("legacy_id");
-    try {
-      const l = run("lift", "30");
-      expect(l.status, l.stderr).toBe(0);
-      expect(readFileSync(join(dir, "run/m5-host-guard-lift.hold"), "utf8").trim()).toBe("0193b1c2-7d3e-7abc-8def-000000000001");
-      env.PATH = env.PATH.replace(/^[^:]*:/, `${join(dir, "bin")}:`);
-      expect(run("restore").status).toBe(0);
-      expect(existsSync(join(dir, "run/m5-host-guard-lift.hold"))).toBe(false);
-    } finally {
-      jobd.stop();
-    }
-  });
-
   it("lift keeps the cap when the restore timer cannot be armed", () => {
     expect(run("apply").status).toBe(0);
     env.STUB_RUN_FAIL = "1";
@@ -478,34 +450,6 @@ describe.skipIf(process.platform !== "linux")("m5-host-guard (INFER-595)", () =>
     expect(r.stderr).toContain("cap stays in force");
     expect(readFileSync(join(env.CG, "user.slice/user-1000.slice/memory.max"), "utf8").trim()).toBe(String(16 * 2 ** 30));
     expect(existsSync(join(dir, "run/systemd/system/user-1000.slice.d/99-m5-host-guard-lift.conf"))).toBe(false);
-  });
-
-  it("records the client hold id before sending so a timeout releases it, and handles legacy daemon ids (INFER-622)", async () => {
-    expect(run("apply").status).toBe(0);
-    let jobd = await fakeJobd("timeout_hold");
-    try {
-      const l = run("lift", "30");
-      expect(l.status).not.toBe(0);
-      const reqs = readFileSync(jobd.log, "utf8").trim().split("\n").map((x) => JSON.parse(x));
-      expect(reqs[0].op).toBe("window_hold");
-      expect(reqs[0].id).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/);
-      // do_lift's lift_release attempts to release the pre-recorded id even after the hold timed out.
-      expect(reqs.some((x) => x.op === "window_release" && x.id === reqs[0].id)).toBe(true);
-    } finally {
-      jobd.stop();
-    }
-    rmSync(join(dir, "jobd.sock"), { force: true }); rmSync(join(dir, "jobd.sock.ready"), { force: true });
-    jobd = await fakeJobd("legacy_id");
-    try {
-      const l = run("lift", "30");
-      expect(l.status, l.stderr).toBe(0);
-      expect(readFileSync(join(dir, "run/m5-host-guard-lift.hold"), "utf8").trim()).toBe("0193b1c2-7d3e-7abc-8def-000000000001");
-      env.PATH = env.PATH.replace(/^[^:]*:/, `${join(dir, "bin")}:`);
-      expect(run("restore").status).toBe(0);
-      expect(existsSync(join(dir, "run/m5-host-guard-lift.hold"))).toBe(false);
-    } finally {
-      jobd.stop();
-    }
   });
 
   // INFER-604: a fake m5-jobd in its own process (spawnSync blocks this one's event loop).
@@ -596,34 +540,6 @@ while True:
     expect(existsSync(join(dir, "run/systemd/system/user-1000.slice.d/99-m5-host-guard-lift.conf"))).toBe(false);
   });
 
-  it("records the client hold id before sending so a timeout releases it, and handles legacy daemon ids (INFER-622)", async () => {
-    expect(run("apply").status).toBe(0);
-    let jobd = await fakeJobd("timeout_hold");
-    try {
-      const l = run("lift", "30");
-      expect(l.status).not.toBe(0);
-      const reqs = readFileSync(jobd.log, "utf8").trim().split("\n").map((x) => JSON.parse(x));
-      expect(reqs[0].op).toBe("window_hold");
-      expect(reqs[0].id).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/);
-      // do_lift's lift_release attempts to release the pre-recorded id even after the hold timed out.
-      expect(reqs.some((x) => x.op === "window_release" && x.id === reqs[0].id)).toBe(true);
-    } finally {
-      jobd.stop();
-    }
-    rmSync(join(dir, "jobd.sock"), { force: true }); rmSync(join(dir, "jobd.sock.ready"), { force: true });
-    jobd = await fakeJobd("legacy_id");
-    try {
-      const l = run("lift", "30");
-      expect(l.status, l.stderr).toBe(0);
-      expect(readFileSync(join(dir, "run/m5-host-guard-lift.hold"), "utf8").trim()).toBe("0193b1c2-7d3e-7abc-8def-000000000001");
-      env.PATH = env.PATH.replace(/^[^:]*:/, `${join(dir, "bin")}:`);
-      expect(run("restore").status).toBe(0);
-      expect(existsSync(join(dir, "run/m5-host-guard-lift.hold"))).toBe(false);
-    } finally {
-      jobd.stop();
-    }
-  });
-
   it("restore keeps the hold id when m5-jobd does not confirm the release", async () => {
     expect(run("apply").status).toBe(0);
     let jobd = await fakeJobd("ok");
@@ -640,10 +556,10 @@ while True:
       expect(r.status, r.stderr).toBe(0);
       expect(r.stderr).toContain("did not confirm");
       // Both the lift's hold and the renewed one stay recorded, so a later restore can release them.
-      const firstReq = JSON.parse(readFileSync(jobd.log, "utf8").trim().split("\n")[0]!);
+      const logged = readFileSync(jobd.log, "utf8").trim().split("\n").map((l) => JSON.parse(l));
       const savedAfterFail = readFileSync(join(dir, "run/m5-host-guard-lift.hold"), "utf8").trim().split("\n");
       expect(savedAfterFail).toHaveLength(2);
-      expect(savedAfterFail[0]).toBe(firstReq.id);
+      expect(savedAfterFail).toEqual([logged[1].id, logged[0].id]);
       // The caps are back, so the lift marker is gone.
       expect(existsSync(join(dir, "run/m5-host-guard-lift.active"))).toBe(false);
       // Next lift adds its hold to the unconfirmed ones instead of forgetting them.
@@ -762,7 +678,7 @@ while True:
     } finally {
       jobd.stop();
     }
-    rmSync(join(dir, "jobd.sock"), { force: true }); rmSync(join(dir, "jobd.sock.ready"), { force: true });
+    rmSync(join(dir, "jobd.sock"), { force: true }); rmSync(join(dir, "jobd.sock.ready"), { force: true }); rmSync(join(dir, "jobd.log"), { force: true });
     jobd = await fakeJobd("legacy_id");
     try {
       const l = run("lift", "30");
