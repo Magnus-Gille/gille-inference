@@ -34,14 +34,16 @@ if (require_unused_slice) >/dev/null 2>&1; then die 'masked slice accepted'; fi
 printf '%s\n' 'Slice collision preflight: implicit inactive accepted; active, explicit, configured, transient and masked refused.'
 
 # Fault injection for the fixture mount: run the launcher's own cleanup against a
-# temporary tree with every privileged command stubbed. No unit, account or /etc flag is
-# set; the only other resource flag used is lingering, whose command is a stub.
+# temporary tree with every privileged command stubbed. No account or /etc flag is set.
+# The one case with units fails to stop them, so cleanup never reaches their removal.
 eval "$(sed -n -e '/^release_tree() {$/,/^}$/p' -e '/^cleanup() {$/,/^}$/p' "$SOURCE")"
 declare -F release_tree cleanup >/dev/null || die 'cleanup functions not found in the launcher'
 WORK=$(mktemp -d)
 # The loaded cleanup reads these. Each case directory stays in the disposable VM's /tmp.
 # shellcheck disable=SC2034
 USER_NAME=gi-code-loop-ci GATEWAY=gateway MANAGER=manager CREATED_ACCOUNT=0 CREATED_UNITS=0 CREATED_ETC_TARGET=0
+CANARY=canary RUNTIME=runtime
+systemctl() { [[ "$1" != stop ]] || return 1; echo 0; }
 journalctl() { :; }
 loginctl() { return "$TEST_LINGER_STATUS"; }
 mountpoint() { return "$TEST_MOUNT_STATE"; }
@@ -89,6 +91,10 @@ expect_cleanup 'unknown mount state' 1 false 0 yes
 new_case mounted 1
 expect_cleanup 'earlier cleanup failure' 1 false 1 no
 new_case mounted
+CREATED_UNITS=1
+expect_cleanup 'units not proven stopped' 1 false 0 yes
+CREATED_UNITS=0
+new_case mounted
 TEST_LIST_STATUS=1
 expect_cleanup 'failed leftover listing' 1 false 1 no
 new_case mounted
@@ -101,4 +107,4 @@ expect_cleanup 'newline-only leftover' 1 false 1 no
 new_case mounted
 TEST_UMOUNT_STATUS=32
 expect_cleanup 'busy unmount' 1 false 1 yes
-printf '%s\n' 'Fixture mount cleanup: mounted and never-mounted trees released; leftover, listing, unknown-state, busy and earlier failures refused.'
+printf '%s\n' 'Fixture mount cleanup: mounted and never-mounted trees released; leftover, listing, unknown-state, busy, running-unit and earlier failures refused.'

@@ -91,18 +91,13 @@ jobs:
               raise SystemExit('replay mutant did not fail its behavioral assertion')
           print('red: replay regression rejects missing nonce validation')
           PY
-      # t.Cleanup does not run when the test binary is killed or hits -test.timeout. Fail
-      # on anything left here, and release it only when its mount carries the fixture's name;
-      # a path the fixture did not create, or refused to start on, is reported untouched.
+      # t.Cleanup does not run when the test binary is killed or hits -test.timeout, and it
+      # refuses to remove what it cannot account for. Report either case; the VM is discarded.
       - name: Verify the fixture directory is gone
         if: always()
         run: |
           directory=/run/llama-swap-observer
           if [[ ! -e "$directory" && ! -L "$directory" ]]; then exit 0; fi
           echo 'producer fixture directory exists after the job' >&2
-          source="$(findmnt -n -o SOURCE --mountpoint "$directory" || true)"
-          if [[ "$source" == gi-producer-channel-fixture ]]; then
-            sudo -n umount -- "$directory"
-            sudo -n rmdir -- /run/llama-swap-observer
-          fi
+          findmnt -n -o TARGET,SOURCE,FSTYPE --mountpoint "$directory" >&2 || true
           exit 1

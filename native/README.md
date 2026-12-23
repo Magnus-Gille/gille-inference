@@ -69,7 +69,7 @@ mount `/run` `noexec`, Azure-hosted ones not; INFER-514). The job records the ke
 disposable VM, so every run proves the fixture under the stricter policy. Injected mount, listing,
 leftover, partial-copy and unmount faults must each give the expected cleanup result. Go cleanup does
 not run when the test binary is killed or times out, so a final step fails the job if the directory
-remains, and releases it only when the fixture's own named tmpfs is still mounted there.
+remains.
 This tests protocol interoperability and kernel peer binding, not observer confinement or
 deployment readiness.
 

@@ -56,7 +56,8 @@ Cleanup stops only declared fixture units, checks zero unit PIDs and an empty re
 only fixture-created lingering and removes only created configuration/account/tree. The tree leaves
 with its mount: a busy mount, or anything found beneath the mount point after unmounting, fails
 restoration instead of being deleted. Whether to unmount follows the kernel's mount state, not a
-recorded flag, and an earlier cleanup failure does not skip it. Before unmounting, any top-level entry
+recorded flag, and an unrelated cleanup failure does not skip it; it is skipped when the units are not proven
+stopped. Before unmounting, any top-level entry
 other than the declared directories and `acceptance.json` is named and fails restoration; what the
 declared directories contain is discarded without inspection. Incomplete cleanup fails the job. An
 independent workflow step checks cleanup evidence, missing task tree/account/group and preserves exact

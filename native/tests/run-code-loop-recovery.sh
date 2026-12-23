@@ -59,9 +59,9 @@ CREATED_TREE=0
 CREATED_UNITS=0
 CREATED_LINGER=0
 CREATED_ETC_TARGET=0
-# Runs even after an earlier cleanup failure, so that failure does not also leave the
-# mount behind. It cannot pull the tree from under a surviving process: the unmount is
-# never lazy or forced, so a tree still in use stays mounted and fails restoration.
+# Runs even after an unrelated cleanup failure, so that failure does not also leave the
+# mount behind. The caller must first prove the fixture's units stopped: a survivor with a
+# private mount namespace would not make this unmount fail as busy.
 release_tree() {
   local failed=0 mount_state=0 unexpected
   # Ask the kernel instead of a flag: a signal can arrive between mount and a flag.
@@ -90,17 +90,18 @@ release_tree() {
   return "$failed"
 }
 cleanup() {
-  local status=$? cleanup_failed=0
+  local status=$? cleanup_failed=0 units_stopped=1
   trap - EXIT TERM INT
   set +e
   if ((CREATED_UNITS)); then
-    systemctl stop "$GATEWAY" "$MANAGER" "$CANARY" "$RUNTIME" "$SLICE" >/dev/null 2>&1 || cleanup_failed=1
+    systemctl stop "$GATEWAY" "$MANAGER" "$CANARY" "$RUNTIME" "$SLICE" >/dev/null 2>&1 || units_stopped=0
     for unit in "$GATEWAY" "$MANAGER" "$CANARY" "$RUNTIME"; do
-      [[ "$(systemctl show "$unit" -p MainPID --value)" = 0 && "$(systemctl show "$unit" -p ControlPID --value)" = 0 ]] || cleanup_failed=1
+      [[ "$(systemctl show "$unit" -p MainPID --value)" = 0 && "$(systemctl show "$unit" -p ControlPID --value)" = 0 ]] || units_stopped=0
     done
     if [[ -e /sys/fs/cgroup/girecovery.slice/cgroup.events ]]; then
-      grep -qx 'populated 0' /sys/fs/cgroup/girecovery.slice/cgroup.events || cleanup_failed=1
+      grep -qx 'populated 0' /sys/fs/cgroup/girecovery.slice/cgroup.events || units_stopped=0
     fi
+    ((units_stopped)) || cleanup_failed=1
   fi
   if ((CREATED_TREE)); then
     # Only these explicitly sanitized receipts cross from the private fixture to
@@ -126,7 +127,7 @@ cleanup() {
     userdel "$USER_NAME" || cleanup_failed=1
     if getent group "$USER_NAME" >/dev/null; then groupdel "$USER_NAME" || cleanup_failed=1; fi
   fi
-  if ((CREATED_TREE)); then release_tree || cleanup_failed=1; fi
+  if ((CREATED_TREE)) && ((units_stopped)); then release_tree || cleanup_failed=1; fi
   printf '{"cleanup_complete":%s}\n' "$([[ "$cleanup_failed" = 0 ]] && echo true || echo false)" > "$OUTPUT/cleanup.json"
   chmod 0644 "$OUTPUT/cleanup.json" || cleanup_failed=1
   ((cleanup_failed==0)) || status=1
