@@ -260,10 +260,16 @@ Implementation:
 - [`deploy/agy-op/projects/mariefred.json`](../deploy/agy-op/projects/mariefred.json) is installed
   root-owned at `/etc/agy-op/projects/mariefred/settings.json`, checked read-only/unwritable inside
   the unit by `check-view.sh`, and passed via `--settings` (never `--dangerously-skip-permissions`,
-  `agentMode: ""`, `toolPermission: "request-review"`, `allowNonWorkspaceAccess: false`,
-  `sharedServer: "off"`). User `~/.gemini/antigravity-cli/settings.json` is reset to `{}` on every
-  start **as `User=$ACCT` inside `check-view.sh` (never as root)** so stale overrides do not
-  accumulate without exposing root to home-directory symlink attacks.
+  `agentMode: ""`, `allowNonWorkspaceAccess: false`, `sharedServer: "off"`). Per the owner-approved
+  ADR-010 exception of 2026-12-23 (`INFER-664`), `mariefred.json` sets
+  `"toolPermission": "always-proceed"` with `"ask": []` so overnight autonomous runs do not stall on
+  shell/redirection/batch prompts while keeping every mandatory `deny` rule intact. Installing a
+  config with `always-proceed` requires explicit owner attestation
+  `ACCEPT_AGY_ALWAYS_PROCEED=<name>` (recorded in root-owned
+  `/etc/agy-op/projects/<name>/always-proceed-accepted` and verified by `check-policy.sh` on every
+  start). User `~/.gemini/antigravity-cli/settings.json` is reset to `{}` on every start **as
+  `User=$ACCT` inside `check-view.sh` (never as root)** so stale overrides do not accumulate
+  without exposing root to home-directory symlink attacks.
 - **Open follow-up (`/etc/antigravity/admin_settings.json`):** Linux `admin_settings.json` (which
   fails closed on invalid schema) has not yet been live-tested on M5. Until it is verified and
   adopted, treat `--settings` and `command(...)` allow/ask/deny rules as **defence-in-depth**
@@ -285,7 +291,7 @@ Implementation:
   `Magnus-Gille/mariefred-lidar` into `/home/agy-mariefred/work/mariefred` over an ssh push URL,
   run `agy login --no-browser` once as `agy-mariefred` (no agent session outside the unit), install
   `mariefred-pilot` + updated `/etc/m5-jobs/policy.json` via `deploy/m5-jobs/install.sh`, and run
-  `ACCEPT_UNPROMPTED_PUSH=Magnus-Gille/mariefred-lidar ACCEPT_AGY_SHA256=<sha256> bash deploy/agy-op/project-rc.sh add mariefred`.
+  `ACCEPT_AGY_ALWAYS_PROCEED=mariefred ACCEPT_UNPROMPTED_PUSH=Magnus-Gille/mariefred-lidar ACCEPT_AGY_SHA256=<sha256> bash deploy/agy-op/project-rc.sh add mariefred`.
   Use `bash deploy/agy-op/project-rc.sh console mariefred` to read the Remote Control link.
 
 **Owner preparation (once per project, as the admin user; start no agent session here).**

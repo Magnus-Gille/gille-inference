@@ -75,14 +75,31 @@ operations tracker, not in this public repository.)
    - no hand-started `claude remote-control`; the only on-box server is the supervised unit from
      `m5-onbox-remote-control.md`, with its root-owned settings and firewall precondition;
    - no `bypassPermissions`, `--dangerously-skip-permissions` or auto modes, and no per-project
-     relaxation of the host-wide managed settings. The single exception is a reviewed project
-     permission allowlist (`deploy/claude-op/projects/<name>.json`), installed by
-     `project-rc.sh add` into that project's own unit only, under the contract in
-     `m5-onbox-remote-control.md` ("Project permission allowlist"), with the owner's per-repository
-     `ACCEPT_UNPROMPTED_PUSH`. The owner accepted its residual risks for `dronelab` on 2026-12-15
-     (`INFER-621`) and for `sagascript` on 2026-12-17 (`INFER-590`): tools run unprompted can read the account's Claude login and deploy key, and
-     can push to the unprotected `main` of its repository. A new project needs its own ticket and
-     owner decision;
+     relaxation of the host-wide managed settings. There are two narrow, owner-approved per-unit
+     exceptions:
+     1. A reviewed project permission allowlist (`deploy/claude-op/projects/<name>.json`),
+        installed by `project-rc.sh add` into that project's own unit only, under the contract in
+        `m5-onbox-remote-control.md` ("Project permission allowlist"), with the owner's
+        per-repository `ACCEPT_UNPROMPTED_PUSH`. The owner accepted its residual risks for
+        `dronelab` on 2026-12-15 (`INFER-621`) and for `sagascript` on 2026-12-17 (`INFER-590`):
+        tools run unprompted can read the account's Claude login and deploy key, and can push to
+        the unprotected `main` of its repository. A new project needs its own ticket and owner
+        decision.
+     2. **Hardened `agy-rc-<project>` units (`INFER-664`, owner decision 2026-12-23):** a tracked
+        `deploy/agy-op/projects/<name>.json` may set `"toolPermission": "always-proceed"` (still
+        never `--dangerously-skip-permissions`, never `agentMode: "auto"`, and keeping
+        `allowNonWorkspaceAccess: false`, `sharedServer: "off"`, and all mandatory `deny` rules)
+        **only** inside its isolated systemd system unit (locked account `agy-<name>`,
+        `egress.nft`, cgroup `IPAddressDeny`, `${TABLE}_in`, `guard.sh`, memory/CPU caps,
+        `OOMScoreAdjust=1000`, `NoNewPrivileges=yes`, `RestrictNamespaces=yes`,
+        `PrivateDevices=yes`). Installing it requires both `ACCEPT_UNPROMPTED_PUSH=<owner>/<repo>`
+        and explicit per-unit owner attestation `ACCEPT_AGY_ALWAYS_PROCEED=<name>`, recorded in
+        root-owned `/etc/agy-op/projects/<name>/always-proceed-accepted` and verified on every
+        start by `check-policy.sh`. **Accepted residual risk:** autonomous sessions can run tools,
+        call public internet destinations, and push feature branches without prompts; OS UID,
+        cgroup, nftables, scoped tokens, and GitHub branch protection on `main` are the hard
+        boundaries. Host-wide accounts (`magnus`, `claude-op`) and `claude-rc-*` units stay barred
+        from `always-proceed`/`bypassPermissions`/auto modes;
    - no ad-hoc traffic to the model backend ports around the gateway from agent sessions, shells
      or other projects; inference goes through the gateway and its admission. Note that ordinary
      admitted inference does not take the durable GPU lease, so the lease alone does not exclude
