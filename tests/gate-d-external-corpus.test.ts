@@ -293,6 +293,25 @@ describe("gate-d/run.sh external task root (INFER-521)", { timeout: 240_000 }, (
     expect(treeDigest(join(root, TASK_A))).toBe(manifest.tasks[0].digest);
   });
 
+  // The other cases stub arms and graders that log outside the work dir, which the sandbox prevents.
+  it.skipIf(spawnSync("python3", ["-I", join(REAL_ROOT, "gate-d", "sandbox.py"), "self-test"]).status !== 0)(
+    "grades an external task in the sandbox, at-stop checks included (INFER-526)", () => {
+      const repo = fixtureRepo();
+      const root = corpus();
+      const bin = tmp("gd-ext-bin-");
+      const solved = readFileSync(join(root, TASK_A, "solution", "src", "sum.ts"), "utf8");
+      writeFileSync(join(bin, "aider"), `#!/usr/bin/env node
+if (!process.argv.includes("--version") && require("fs").existsSync("src/sum.ts")) require("fs").writeFileSync("src/sum.ts", ${JSON.stringify(solved)});
+`);
+      chmodSync(join(bin, "aider"), 0o755);
+      const { res, out } = runGateD(repo, bin, { GATE_D_TASKS_ROOT: root, GATE_D_SANDBOX: "on" }, ["aider", "all"]);
+      expect(res.status, res.stderr).toBe(0);
+      const [a, b] = rows(out);
+      expect(a).toMatchObject({ pass: true, exitClass: "pass", atStopTypecheck: "passed", atStopVisibleTests: "none" });
+      expect(b).toMatchObject({ pass: false, exitClass: "G2-no-edit", atStopTypecheck: "passed", atStopVisibleTests: "failed" });
+      expect(a!.sandbox).toMatch(/^(bwrap|sandbox-exec)$/);
+    });
+
   it("gives non-pi arms the same row schema with null telemetry", () => {
     const repo = fixtureRepo();
     const root = corpus();

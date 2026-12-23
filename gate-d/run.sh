@@ -236,7 +236,7 @@ case "${GATE_D_SANDBOX:-on}" in
       exit 3
     fi
     case "$ARM" in pi|aider|opencode|qwen-code)
-      "$SANDBOX_PY" -I "$ROOT/sandbox.py" check-arm --arm "$ARM" || exit 3;;
+      "$SANDBOX_PY" -I "$ROOT/sandbox.py" check-arm --arm "$ARM" --ro "$REPO_ROOT/node_modules" || exit 3;;
     esac;;
   off) SANDBOX=none; echo "  [warn] GATE_D_SANDBOX=off: the arm and the graded code can read this account's files" >&2;;
   *) echo "error: GATE_D_SANDBOX must be on or off (got '$GATE_D_SANDBOX')" >&2; exit 3;;
@@ -580,6 +580,20 @@ if [ "$pi_infra" = "infra" ]; then status="arm-infra-error"; fi
     for f in "$W/.arm.stderr.log" "$W/.arm.log"; do [ -f "$f" ] && [ ! -L "$f" ] && tail -c 600 "$f" >&2; done
     rm -rf "$W"; exit 3
   fi
+  if [ "$SANDBOX" = sandbox-exec ]; then
+    # macOS has no PID namespace: a process the arm left behind may outlive it and keep write access to
+    # its work dir. Everything from here on uses a copy the arm's profile does not name, so nothing can
+    # change between the gates, or be planted, while grading runs. cp -R copies links as links.
+    local W_ARM="$W"
+    if ! W="$(mktemp -d "$WORKROOT/${id}-XXXXXX")"; then
+      echo "FATAL[$ARM/$id]: could not create the grading copy; no row written" >&2
+      rm -rf "$W_ARM"; exit 3
+    fi
+    # Not fatal: the arm can provoke it (a socket, an unreadable file), and a run must not be able to
+    # drop its own row. What could not be copied is missing for the grader.
+    cp -pR "$W_ARM/." "$W/" || echo "  [warn] $id: part of the work dir could not be copied for grading" >&2
+    rm -rf "$W_ARM" 2>/dev/null
+  fi
   # Fixture-corruption guard (#172 belt-and-suspenders) — see IN_GIT_CHECKOUT comment above.
   if [ "$IN_GIT_CHECKOUT" = 1 ]; then
     local dirty
@@ -735,7 +749,7 @@ if [ "$pi_infra" = "infra" ]; then status="arm-infra-error"; fi
             env AT_STOP_CAP_S="$((10#$AT_STOP_CAP_S))" AT_STOP_TOOLCHAIN="$REPO_ROOT/node_modules" \
             AT_STOP_DEADLINE="$at_stop_deadline" \
             "$TIMEOUT_BIN" -k 10 "$AT_STOP_WALL_S" "${at_sbx[@]}" bash "$ROOT/at-stop.sh" "$T" "$AT_STOP_W" </dev/null 2>/dev/null )" \
-          || AT_STOP_JSON="{}"
+          || { [ $? = 125 ] && at_stop_skip="the grading sandbox could not start"; AT_STOP_JSON="{}"; }
       else
         at_stop_skip="the monotonic clock could not be read"
       fi

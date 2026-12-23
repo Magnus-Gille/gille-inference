@@ -62,10 +62,15 @@ and `oracle/`. An arm's environment is an allowlist: the key given as `GW_KEY` a
 - **Harness configuration.** `pi` gets the selected provider from `models.json` (not `auth.json`, other
   providers, extensions, skills or a global `AGENTS.md`) and the behaviour settings listed in
   `PI_SETTINGS`; `opencode` gets `provider.homebox`; `qwen-code` gets `selectedType: openai`. The base
-  URL is rewritten to the relay, which forwards to that one origin. If account-wide instructions
+  URL is rewritten to the relay, which forwards to that one origin. The key is always `GW_KEY`: a literal
+  `apiKey` or any `headers` in the operator's file is another credential and is not copied. If account-wide instructions
   shaped an earlier `pi` baseline, a sandboxed run lacks them.
 - **Rows** gain `sandbox`: `bwrap`, `sandbox-exec`, or `none`. Older rows have no field.
-- A tool installed somewhere unusual: `GATE_D_SANDBOX_RO=/path/a:/path/b` exposes extra read-only paths.
+- Before any run the harness is started once in its sandbox (`--version`), so an installation the sandbox
+  hides is a refusal (exit 3), not a model failure. `GATE_D_SANDBOX_RO=/path/a:/path/b` exposes extra
+  read-only paths for it.
+- Linux ends every process with the sandbox. macOS has no such namespace, so grading there uses a fresh
+  copy of the work dir that a process left behind by the arm cannot write to.
 - `GATE_D_SANDBOX=off` runs as before, with a warning, and records `none`.
 
 Why this and not the alternatives: a dedicated OS user needs root and a second toolchain install on every

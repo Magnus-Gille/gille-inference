@@ -15,7 +15,7 @@ line and nothing else, and with no network except (for an arm) its model gateway
 Usage:
   sandbox.py backend                      print the usable backend; exit 125 when there is none
   sandbox.py self-test                    prove the boundary with a planted credential; exit 125 if it fails
-  sandbox.py check-arm --arm A ...        validate the arm's configuration without starting it
+  sandbox.py check-arm --arm A            start the harness (`--version`) in its sandbox; exit 125 if it does not run
   sandbox.py run [--ro P]... [--rw P]... [--chdir D] -- CMD...
         No network. CMD gets the caller's environment unchanged, so the caller scrubs it.
   sandbox.py arm --arm A --work W [--ro P]... -- CMD...
@@ -410,7 +410,7 @@ class Relay:
         self.server.server_close()
 
 
-def shim(socket_path, port, command):
+def shim(socket_path, port, started, command):
     """Inside a Linux sandbox: loopback TCP -> the relay's UNIX socket, for the command's lifetime."""
     listener = socket.create_server(("127.0.0.1", port), backlog=64)
 
@@ -446,6 +446,8 @@ def shim(socket_path, port, command):
             threading.Thread(target=serve, args=(client,), daemon=True).start()
 
     threading.Thread(target=accept, daemon=True).start()
+    os.write(started, b"1")
+    os.close(started)
     return exit_status(subprocess.Popen(command).wait())
 
 
@@ -456,6 +458,22 @@ ARM_ENV = ("PATH", "LANG", "LC_ALL", "LC_CTYPE", "TERM", "TZ", "GIT_CEILING_DIRE
 # packages, commands, proxies, session paths) stays outside.
 PI_SETTINGS = ("defaultThinkingLevel", "modelThinkingLevels", "thinkingBudgets", "defaultTools",
                "compaction", "retry", "transport", "httpIdleTimeoutMs", "images", "steeringMode", "followUpMode")
+
+
+PI_PROVIDER_FIELDS = ("name", "api", "authHeader", "compat", "models")
+OPENCODE_PROVIDER_FIELDS = ("npm", "name", "models")
+OPENCODE_OPTIONS = ("baseURL", "timeout", "chunkTimeout", "includeUsage", "setCacheKey")
+
+
+def pick(source, names):
+    return {k: source[k] for k in names if k in source}
+
+
+def without_credentials(value):
+    """A provider entry minus every `headers` and `apiKey`, at any depth (models carry their own)."""
+    if isinstance(value, dict):
+        return {k: without_credentials(v) for k, v in value.items() if k not in ("headers", "apiKey")}
+    return [without_credentials(v) for v in value] if isinstance(value, list) else value
 
 
 def read_json(path, what):
@@ -490,11 +508,9 @@ class ArmConfig:
             for model in provider.get("models") or []:
                 if isinstance(model, dict) and model.pop("baseUrl", self.gateway) != self.gateway:
                     raise SandboxError(f"a model of pi provider {name!r} has its own baseUrl; one gateway per run")
-            # The key given for this run is HS_API_KEY. A command or another variable would need the
-            # operator's account, which is exactly what is not there.
-            key = provider.get("apiKey")
-            if not isinstance(key, str) or key[:1] in ("!", "$") and key not in ("$HS_API_KEY", "${HS_API_KEY}"):
-                provider["apiKey"] = "$HS_API_KEY"
+            # The key given for this run is HS_API_KEY. A literal key or header in the operator's file
+            # is another credential, so neither is copied.
+            provider = dict(without_credentials(pick(provider, PI_PROVIDER_FIELDS)), apiKey="$HS_API_KEY")
             self.provider = provider
             self.files[".pi/agent/models.json"] = {"providers": {name: provider}}
             settings_path = os.path.join(source, "settings.json")
@@ -515,8 +531,10 @@ class ArmConfig:
             options = provider.get("options") if isinstance(provider, dict) else None
             if not isinstance(options, dict) or not isinstance(options.get("baseURL"), str):
                 raise SandboxError("opencode.json has no provider 'homebox' with options.baseURL")
-            self.gateway, self.provider = options["baseURL"], options
-            kept = {k: config[k] for k in ("$schema", "permission", "agent", "compaction") if k in config}
+            self.gateway = options["baseURL"]
+            self.provider = dict(pick(options, OPENCODE_OPTIONS), apiKey="{env:HOMEBOX_API_KEY}")
+            provider = dict(without_credentials(pick(provider, OPENCODE_PROVIDER_FIELDS)), options=self.provider)
+            kept = pick(config, ("$schema", "permission", "agent", "compaction"))
             self.files[".config/opencode/opencode.json"] = dict(kept, provider={"homebox": provider})
         else:
             raise SandboxError(f"unknown arm {arm!r}")
@@ -562,15 +580,16 @@ def exit_status(code):
 
 def launch(view, chdir, command, env, control, relay=None, socket_path=None):
     """Run command inside the view; its exit status, with 128+N for a signal. `control` is a directory
-    of this launcher, read-only inside except for the start marker."""
+    of this launcher, read-only inside."""
     chdir = os.path.realpath(chdir)
-    started = os.path.join(control, "started")
-    open(started, "w").close()
     view.ro.add(control)
-    view.rw.add(started)
-    # The marker separates "the sandbox could not be built" (its own exit status is 1, like a failed
-    # check) from anything the command returned.
-    command = ["/bin/bash", "-c", 'echo 1 >"$0"; exec "$@"', started] + command
+    # One byte on a pipe separates "the sandbox could not be built" (its own exit status is 1, like a
+    # failed check) from anything the command returned. It is sent, and the pipe closed, before the
+    # command starts, and read here at once: the command has nothing to erase. A file would be
+    # erasable, and a failing run could then pass for a sandbox that never started.
+    started, signal_fd = os.pipe()
+    if sys.platform == "darwin" or not relay:
+        command = ["/bin/bash", "-c", f'echo 1 >&{signal_fd}; exec {signal_fd}>&-; exec "$@"', "start"] + command
     if sys.platform == "darwin":
         argv = ["/usr/bin/sandbox-exec", "-p", macos_profile(view, relay.port if relay else None)] + command
     else:
@@ -578,15 +597,21 @@ def launch(view, chdir, command, env, control, relay=None, socket_path=None):
         with open(hosts, "w", encoding="utf-8") as handle:
             handle.write("127.0.0.1 localhost\n")
         if relay:
-            command = [sys.executable, "-I", SELF, "_shim", socket_path, str(SHIM_PORT), "--"] + command
+            command = [sys.executable, "-I", SELF, "_shim", socket_path, str(SHIM_PORT), str(signal_fd), "--"] + command
         argv = bwrap_argv(view, chdir, hosts) + command
     child = None
     try:
-        child = subprocess.Popen(argv, env=env, cwd=chdir)
+        child = subprocess.Popen(argv, env=env, cwd=chdir, pass_fds=(signal_fd,))
+        os.close(signal_fd)
+        signal_fd = None
+        ran = os.read(started, 1) == b"1"
         status = exit_status(child.wait())
     except OSError as error:
         raise SandboxError(f"cannot start the sandbox: {error}") from None
     finally:
+        os.close(started)
+        if signal_fd is not None:
+            os.close(signal_fd)
         if child is not None and child.poll() is None:
             child.terminate()
             try:
@@ -594,9 +619,10 @@ def launch(view, chdir, command, env, control, relay=None, socket_path=None):
             except subprocess.TimeoutExpired:
                 child.kill()
                 child.wait()
-    if os.path.getsize(started) == 0:
+    if not ran:
         raise SandboxError(f"the sandbox did not start its command (exit {status})")
-    return status
+    # REFUSED is this launcher's own word; a command that says it has merely failed.
+    return 1 if status == REFUSED else status
 
 
 def run_plain(args):
@@ -634,11 +660,21 @@ def run_arm(args):
 
 
 def check_arm(args):
-    config = ArmConfig(args.arm)
-    View().add_tool("qwen" if args.arm == "qwen-code" else args.arm, required=True)
-    url = urlsplit(config.gateway)
-    if url.scheme not in ("http", "https") or not url.hostname:
-        raise SandboxError("the gateway must be a plain http(s) URL")
+    """A harness whose files the sandbox hides starts fine outside and dies inside, and that would be
+    scored as the model failing. So start it once, exactly as a run does, before any run counts."""
+    command = ["qwen" if args.arm == "qwen-code" else args.arm, "--version"]
+    with tempfile.TemporaryDirectory(prefix="gd-check-") as work:
+        argv = [sys.executable, "-I", SELF, "arm", "--arm", args.arm, "--work", work]
+        for path in args.ro:
+            argv += ["--ro", path]
+        try:
+            res = subprocess.run(argv + ["--"] + command, capture_output=True, text=True, errors="replace", timeout=120,
+                                 stdin=subprocess.DEVNULL)
+        except subprocess.TimeoutExpired:
+            raise SandboxError(f"`{' '.join(command)}` did not finish inside the sandbox") from None
+    if res.returncode != 0:
+        raise SandboxError(f"`{' '.join(command)}` fails inside the sandbox (exit {res.returncode}); if part of its "
+                           f"installation is hidden, name it in GATE_D_SANDBOX_RO: {(res.stdout + res.stderr).strip()[-600:]}")
     return 0
 
 
@@ -690,7 +726,7 @@ def self_test(args):
 
 def main(argv):
     if argv[:1] == ["_shim"]:
-        return shim(argv[1], int(argv[2]), argv[4:])
+        return shim(argv[1], int(argv[2]), int(argv[3]), argv[5:])
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("mode", choices=("backend", "self-test", "check-arm", "run", "arm"))
     parser.add_argument("--ro", action="append", default=[], metavar="PATH")

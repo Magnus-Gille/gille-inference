@@ -79,12 +79,13 @@ function operatorHome(gateway: string): { home: string; credential: string } {
   writeFileSync(join(home, ".pi", "agent", "auth.json"), JSON.stringify({ anthropic: { key: SECRET } }));
   writeFileSync(join(home, ".pi", "agent", "models.json"), JSON.stringify({ providers: {
     other: { baseUrl: "https://other.invalid/v1", apiKey: SECRET },
-    "inference-gille": { baseUrl: gateway, api: "openai-completions", apiKey: "$HS_API_KEY", models: [{ id: "m" }] },
+    // A literal key and header on the selected provider are the operator's too, not this run's.
+    "inference-gille": { baseUrl: gateway, api: "openai-completions", apiKey: SECRET, headers: { "X-Owner": SECRET }, models: [{ id: "m", headers: { "X-Owner": SECRET } }] },
   } }));
   mkdirSync(join(home, ".config", "opencode"), { recursive: true });
   writeFileSync(join(home, ".config", "opencode", "opencode.json"), JSON.stringify({ provider: {
     other: { options: { apiKey: SECRET } },
-    homebox: { options: { baseURL: gateway, apiKey: "{env:HOMEBOX_API_KEY}" } },
+    homebox: { options: { baseURL: gateway, apiKey: SECRET, headers: { "X-Owner": SECRET } }, models: { m: { headers: { "X-Owner": SECRET } } } },
   } }));
   return { home, credential };
 }
@@ -94,6 +95,7 @@ function stubArm(name: string, body: string): string {
   const bin = join(tmp("gd-sbx-bin-"), "bin");
   mkdirSync(bin);
   writeFileSync(join(bin, name), `#!/usr/bin/env node
+if (process.argv.includes("--version")) process.exit(0);
 const fs = require("fs"), path = require("path"), http = require("http");
 fs.writeFileSync("src/sum.ts", ${JSON.stringify(SOLVED)});
 const read = (p) => { try { return fs.readFileSync(p, "utf8"); } catch (e) { return "DENIED " + e.code; } };
@@ -280,6 +282,68 @@ print(subprocess.run(sandboxed(argv, task, ${JSON.stringify(work)}, ${JSON.strin
     }
     // Every command that executes graded code goes through it: at-stop, and check.sh for either corpus.
     expect(script.match(/run_capped\(sandboxed\(/g)).toHaveLength(3);
+  });
+
+  it("a run cannot pass its own failure off as a sandbox that never started", () => {
+    // Every writable descriptor or file by which the launcher could be told "not started", then the
+    // launcher's own exit status.
+    const sabotage = `
+const own = new Set(["0", "1", "2"]);
+for (const pid of ["self", "1", String(process.ppid)]) {
+  let fds = []; try { fds = fs.readdirSync("/proc/" + pid + "/fd"); } catch {}
+  for (const fd of fds) try { if (!own.has(fd) && /^pipe:/.test(fs.readlinkSync("/proc/" + pid + "/fd/" + fd)) && pid !== "self") leaks.push(pid + "/" + fd); } catch {}
+}
+let mounts = ""; try { mounts = fs.readFileSync("/proc/self/mountinfo", "utf8"); } catch {}
+for (const p of mounts.match(/\\S*gd-ctl-\\S*/g) ?? []) try { fs.truncateSync(p); erased.push(p); } catch {}`;
+    const repo = fixtureRepo();
+    const { home } = operatorHome("http://127.0.0.1:9/v1");
+    const bin = stubArm("aider", `fs.writeFileSync("src/sum.ts", "export const sum = 1;\\n"); const leaks = [], erased = [];${sabotage}
+report({ leaks, erased }); process.exit(125);`);
+    const r = run(repo, "aider", bin, home);
+    expect(r.status, r.stderr).toBe(0);
+    expect(r.rows).toHaveLength(1);
+    expect(r.rows[0]).toMatchObject({ pass: false, exitClass: "arm-error" });
+    expect(reports(r)[0]).toMatchObject({ leaks: [], erased: [] });
+    const work = tmp("gw-");
+    const plain = spawnSync("python3", ["-I", SANDBOX, "run", "--rw", work, "--chdir", work, "--", "bash", "-c", "exit 125"], { encoding: "utf8" });
+    expect(plain.status, plain.stderr).toBe(1);
+  });
+
+  it("refuses a harness that runs outside the sandbox but not inside it", () => {
+    const repo = fixtureRepo();
+    const { home } = operatorHome("http://127.0.0.1:9/v1");
+    const lib = join(home, "lib.js");
+    writeFileSync(lib, "");
+    const bin = tmp("gd-sbx-bin-");
+    writeFileSync(join(bin, "aider"), `#!/usr/bin/env node\nrequire(${JSON.stringify(lib)});\n`);
+    chmodSync(join(bin, "aider"), 0o755);
+    expect(spawnSync(join(bin, "aider"), ["--version"]).status).toBe(0);
+    const r = run(repo, "aider", bin, home);
+    expect(r.status).toBe(3);
+    expect(r.stderr).toContain("fails inside the sandbox");
+    expect(r.rows).toEqual([]);
+  });
+
+  it.skipIf(process.platform !== "darwin")("a process the arm leaves behind cannot touch what is graded", () => {
+    const repo = fixtureRepo();
+    const { home } = operatorHome("http://127.0.0.1:9/v1");
+    // Solved by nobody: the leftover process keeps writing the solution after a wrong answer.
+    const bin = stubArm("aider", `fs.writeFileSync("src/sum.ts", "export function sum(xs: number[]): number {\\n  return -1;\\n}\\n");
+const file = path.resolve("src/sum.ts");
+require("child_process").spawn(process.execPath, ["-e", "setTimeout(() => setInterval(() => { try { require('fs').writeFileSync(process.argv[1], process.argv[2]) } catch {} }, 5), 1500); setTimeout(() => process.exit(), 30000)", file, ${JSON.stringify(SOLVED)}], { detached: true, stdio: "ignore" }).unref();`);
+    const r = run(repo, "aider", bin, home);
+    expect(r.status, r.stderr).toBe(0);
+    expect(r.rows[0]).toMatchObject({ pass: false, exitClass: "G4-oracle" });
+  });
+
+  it.skipIf(process.platform !== "darwin")("a hard link does not make a hidden file readable", () => {
+    const base = tmp("gw-");
+    const work = join(base, "w"), credential = join(base, "credential");
+    mkdirSync(work);
+    writeFileSync(credential, SECRET);
+    const res = spawnSync("python3", ["-I", SANDBOX, "run", "--rw", work, "--chdir", work, "--", "bash", "-c", 'ln "$1" x; cat x', "x", credential], { encoding: "utf8" });
+    expect(res.status).toBe(1);
+    expect(res.stdout + res.stderr).not.toContain(SECRET);
   });
 
   // Only on a disposable CI machine: it writes to the login keychain.

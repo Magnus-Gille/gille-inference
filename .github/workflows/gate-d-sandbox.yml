@@ -51,7 +51,9 @@ jobs:
       - name: Live sandbox tests
         env:
           GATE_D_SANDBOX_TESTS: required
-        run: npx vitest run tests/gate-d-sandbox.test.ts
+        run: |
+          npx vitest run tests/gate-d-sandbox.test.ts
+          npx vitest run tests/gate-d-external-corpus.test.ts -t INFER-526
 
   macos:
     name: Gate D sandbox (macOS)
