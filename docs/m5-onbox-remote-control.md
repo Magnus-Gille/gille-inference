@@ -273,8 +273,9 @@ Implementation:
   all five unit-accessible credentials (Google OAuth token, SSH deploy key, `LIDAR` `tix` token,
   optional `geotorget` credential, optional `inference`-scoped M5 gateway key — revocation steps in
   ADR-010). `deny` enforcement under `always-proceed` on pinned `agy 1.6.2` is **not yet
-  live-verified**; treat it as defence-in-depth and smoke-test `git push origin main` /
-  `tix comment LIDAR-1 -f x` during owner acceptance. User `~/.gemini/antigravity-cli/settings.json`
+  live-verified**; treat it as defence-in-depth and smoke-test `git push --dry-run origin main` /
+  `tix comment LIDAR-1 -f /nonexistent` during owner acceptance (if either command executes instead
+  of being refused, deny enforcement is absent). User `~/.gemini/antigravity-cli/settings.json`
   is reset to `{}` on every start **as `User=$ACCT` inside `check-view.sh` (never as root)** so
   stale overrides do not accumulate without exposing root to home-directory symlink attacks.
 - **Open follow-up (`/etc/antigravity/admin_settings.json`):** Linux `admin_settings.json` (which
@@ -282,8 +283,8 @@ Implementation:
   adopted, treat `--settings` and `command(...)` allow/ask/deny rules as **defence-in-depth**
   only (allowed wrappers such as `bash`/`env`/`timeout`/`nohup`/`python3` and writable `.git/`
   hooks/config can bypass them); OS UID isolation, cgroup `IPAddressDeny`, `egress.nft`,
-  `${TABLE}_in`, `guard.sh`, scoped project tokens, and GitHub branch protection on `main` are
-  the hard boundaries.
+  `${TABLE}_in`, `guard.sh`, scoped project tokens, and GitHub branch protection where enabled
+  (not on `mariefred-lidar`) are the hard boundaries.
 - **Binary pinning & helper check:** `$ETC/agy` is a root-owned `0755` copy pinned by SHA-256 on
   every start (cannot be overwritten by `agy-mariefred`). Because `agy` has no documented
   `DISABLE_AUTOUPDATER=1` equivalent, confirm during owner acceptance that `agy` does not download

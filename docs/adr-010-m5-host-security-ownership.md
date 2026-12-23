@@ -112,16 +112,18 @@ operations tracker, not in this public repository.)
           4. optional Geotorget read-only credential
              (`/run/credentials/agy-rc-mariefred.service/geotorget`) — rotate password, remove
              `/etc/agy-op/projects/mariefred/geotorget.cred`, and re-run `add`;
-          5. optional `inference`-scoped M5 gateway key (`~/.gemini/config/mcp_config.json`) —
-             revoke via `deploy/m5-project-mcp.sh revoke agy mariefred` (or
-             `keys revoke --alias agy-mariefred`).
+          5. optional `inference`-scoped M5 gateway key (provisioned out-of-band; planned helper
+             `INFER-665`) — revoke via `tsx src/homeserver/cli.ts keys revoke --alias <alias>`
+             through the `home-gateway` `nsenter`/`runuser` wrapper in `deploy/README.md` (and
+             remove the entry from `~/.gemini/config/mcp_config.json` if configured).
         - Whether pinned `agy 1.6.2` still enforces `deny` rules and `allowNonWorkspaceAccess: false`
           under `always-proceed` has **not yet been live-verified**; treat those rules strictly as
           defence-in-depth, not a hard boundary, and record a live smoke check during owner
           acceptance.
         The **hard boundaries** are M5 OS/UID isolation, cgroup/nftables network isolation
-        (`egress.nft`, `IPAddressDeny`, `${TABLE}_in`), resource caps (`guard.sh`, 6 GiB RAM,
-        `OOMScoreAdjust=1000`), and server-side scoping/revocation of each external credential.
+        (`egress.nft`, `IPAddressDeny`, `${TABLE}_in`), resource caps (`guard.sh`, 6 GiB RAM
+        (24 GiB pre-queue fallback), `OOMScoreAdjust=1000`), and server-side scoping/revocation of
+        each external credential.
         Host-wide accounts (`magnus`, `claude-op`) and `claude-rc-*` units stay barred from
         `always-proceed`/`bypassPermissions`/auto modes;
    - no ad-hoc traffic to the model backend ports around the gateway from agent sessions, shells

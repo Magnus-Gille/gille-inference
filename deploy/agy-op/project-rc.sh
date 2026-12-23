@@ -261,6 +261,7 @@ echo "$src_sha" | sudo tee "$ETC/permissions.sha256" >/dev/null
 echo "$slug" | sudo tee "$ETC/push-accepted" >/dev/null
 sudo chmod 0644 "$ETC/permissions.sha256" "$ETC/push-accepted"
 AP_MARKER="$ETC/always-proceed-accepted"
+sudo rm -f "$AP_MARKER"
 tool_perm=$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1])).get("toolPermission",""))' "$SETTINGS_FILE")
 if [ "$tool_perm" = "always-proceed" ]; then
   [ "${ACCEPT_AGY_ALWAYS_PROCEED:-}" = "$NAME" ] \
@@ -270,7 +271,6 @@ if [ "$tool_perm" = "always-proceed" ]; then
   sudo chmod 0644 "$AP_MARKER"
   AP_NOTE="; always-proceed accepted for $NAME (ADR-010)"
 else
-  sudo rm -f "$AP_MARKER"
   AP_NOTE=""
 fi
 echo "project agy settings: $HEAD_SHA:$PERMS_REL ($src_sha); unprompted push accepted for $slug$AP_NOTE"
@@ -281,7 +281,8 @@ sudo tee "$ETC/check-policy.sh" >/dev/null <<'POLICY'
 # NOTE: --settings $SETTINGS_FILE is documented by Antigravity as session-scoped override of
 # settings.json keys, while /etc/antigravity/admin_settings.json is not yet live-verified on M5.
 # Tool-approval rules here are defence-in-depth; OS UID/cgroup IPAddressDeny, egress.nft,
-# inbound cgroup nft, guard.sh, scoped tokens, and GitHub branch protection are the hard boundaries.
+# inbound cgroup nft, guard.sh, and scoped tokens (plus branch protection where enabled; not on
+# mariefred-lidar) are the hard boundaries.
 set -eu
 pe=$(dirname "$0")
 acct=$(basename "$pe")
