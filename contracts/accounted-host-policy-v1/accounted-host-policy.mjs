@@ -12,6 +12,7 @@ const DOMAIN = Object.freeze({
   controlPlaneAccounting: 'gille-inference/accounted/control-plane-accounting/v1\n',
   policyInput: 'gille-inference/accounted/policy-input/v1\n',
   policyDecision: 'gille-inference/accounted/policy-decision/v1\n',
+  restorationDecisionV2: 'gille-inference/accounted/policy-decision/v2\n',
 });
 
 const REASON_CODES = Object.freeze([
@@ -177,7 +178,7 @@ function policyInputDigest(input) {
 
 function makeDecisionDigest(decision) {
   const { decisionDigest: ignored, ...body } = decision;
-  return digestDomain(DOMAIN.policyDecision, body);
+  return digestDomain(body.schemaVersion === 2 ? DOMAIN.restorationDecisionV2 : DOMAIN.policyDecision, body);
 }
 
 export { canonicalStringify };
@@ -539,6 +540,26 @@ function compareClock(plan, observation, nowMicros, state) {
   }
 }
 
+/**
+ * Restoration rules v2. A pre-run baseline ages while the work runs, so its age is measured at
+ * admission instead of now. `admittedMicros` is a trusted owner fact, never part of the input.
+ */
+function compareBaselineClockV2(plan, observation, baseline, admittedMicros, state) {
+  if (admittedMicros === null) return; // Already refused as clock_invalid.
+  const baselineMicros = parseTimestampMicros(baseline?.observedAt);
+  const observedMicros = parseTimestampMicros(observation?.observedAt);
+  const deadlineMicros = parseTimestampMicros(plan?.bindings?.deadline);
+  if (deadlineMicros !== null && admittedMicros > deadlineMicros) mark(state, 'expired');
+  // An observation no later than admission describes the host before the work, not after it.
+  if (observedMicros !== null && observedMicros <= admittedMicros) mark(state, 'conflicting_evidence');
+  if (baselineMicros === null) return;
+  if (baselineMicros > admittedMicros) mark(state, 'future_observation');
+  if (validPositiveInteger(plan?.observationMaxAgeMs)
+      && admittedMicros - baselineMicros > BigInt(plan.observationMaxAgeMs) * 1000n) {
+    mark(state, 'observation_stale');
+  }
+}
+
 function compareRestoration(plan, observation, baseline, state) {
   if (!sameServices(baseline?.protectedServices, observation?.protectedServices, 'all')) {
     mark(state, 'protected_inventory_drift');
@@ -560,12 +581,13 @@ function compareRestoration(plan, observation, baseline, state) {
   }
 }
 
-function result(phase, state, inputDigest) {
+function result(phase, state, inputDigest, rulesV2) {
   const reasons = [...state.reasons].sort().slice(0, MAX_REASONS);
   const decision = {
-    schemaVersion: SCHEMA_VERSION,
+    schemaVersion: rulesV2 ? 2 : SCHEMA_VERSION,
     laneId: LANE_ID,
     phase,
+    ...(rulesV2 ? { admittedAt: rulesV2.admittedMicros === null ? null : rulesV2.admittedAt } : {}),
     offlineOnly: true,
     executionAuthorized: false,
     admit: reasons.length === 0,
@@ -575,12 +597,13 @@ function result(phase, state, inputDigest) {
   return { ...decision, decisionDigest: makeDecisionDigest(decision) };
 }
 
-function evaluate(input, nowMicros, phase) {
+function evaluate(input, nowMicros, phase, rulesV2 = null) {
   const state = { reasons: new Set() };
   if (!validClockMicros(nowMicros)) mark(state, 'clock_invalid');
+  if (rulesV2 && rulesV2.admittedMicros === null) mark(state, 'clock_invalid');
   const topKeys = phase === 'admission' ? ['plan', 'protectedManifest', 'observation']
     : ['plan', 'protectedManifest', 'observation', 'baseline'];
-  if (!checkObject(input, topKeys, state)) return result(phase, state, null);
+  if (!checkObject(input, topKeys, state)) return result(phase, state, null, rulesV2);
   if (phase === 'restoration' && !has(input, 'baseline')) mark(state, 'baseline_missing');
   validatePlan(input.plan, state);
   validateManifest(input.protectedManifest, state);
@@ -595,21 +618,22 @@ function evaluate(input, nowMicros, phase) {
     }
     if (!isRecord(input.baseline) || !isRecord(input.baseline.oomCounters)) mark(state, 'baseline_invalid');
   }
-  if (state.structuralInvalid) return result(phase, state, null);
+  if (state.structuralInvalid) return result(phase, state, null, rulesV2);
   comparePlanBindings(input.plan, input.protectedManifest, input.observation, state);
   compareManifest(input.protectedManifest, input.observation, state);
   compareClock(input.plan, input.observation, nowMicros, state);
   if (phase === 'restoration' && isRecord(input.baseline)) {
     comparePlanBindings(input.plan, input.protectedManifest, input.baseline, state);
     compareManifest(input.protectedManifest, input.baseline, state);
-    compareClock(input.plan, input.baseline, nowMicros, state);
+    if (rulesV2) compareBaselineClockV2(input.plan, input.observation, input.baseline, rulesV2.admittedMicros, state);
+    else compareClock(input.plan, input.baseline, nowMicros, state);
     compareRestoration(input.plan, input.observation, input.baseline, state);
   }
   if (phase === 'admission' && isRecord(input.plan?.residency) && !sameModels(input.plan.residency, input.observation?.residency)) {
     mark(state, 'residency_drift');
   }
   const inputDigest = state.structuralInvalid ? null : safeDigest(policyInputDigest, input);
-  return result(phase, state, inputDigest);
+  return result(phase, state, inputDigest, rulesV2);
 }
 
 export function evaluateAdmission(input, nowMs) {
@@ -636,6 +660,14 @@ export function evaluateAdmissionAtTimestamp(input, nowWireTimestampR2) {
 
 export function evaluateRestorationAtTimestamp(input, nowWireTimestampR2) {
   return evaluateRestorationAtMicros(input, parseTimestampMicros(nowWireTimestampR2));
+}
+
+/** Restoration under the v2 baseline time rules; both clocks are exact wire timestamps. */
+export function evaluateRestorationV2AtTimestamp(input, nowWireTimestampR2, admittedAtWireTimestampR2) {
+  return evaluate(input, parseTimestampMicros(nowWireTimestampR2), 'restoration', {
+    admittedAt: admittedAtWireTimestampR2,
+    admittedMicros: parseTimestampMicros(admittedAtWireTimestampR2),
+  });
 }
 
 /**

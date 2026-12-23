@@ -5,7 +5,7 @@ import { createHash } from "node:crypto";
 import { types } from "node:util";
 import { z } from "zod";
 import {
-  digestAccountedOwnerEvidence, digestAccountedRequest, evaluateAccountedHostPolicyAdapter,
+  digestAccountedRequest, evaluateAccountedHostPolicyAdapter,
   isStructurallyValidAccountedOwnerContext, type OwnerEvidenceVerifier, type ReplayCommit,
 } from "./accounted-host-policy-adapter.js";
 
@@ -61,8 +61,10 @@ export interface IssuerExpectation {
 }
 export interface IssuerReservation extends IssuerExpectation { reservationId: string }
 export interface IssuerPersistence {
-  /** Atomic durable claim of BOTH native and policy-attempt identities. Existing/unknown never rearms. */
-  reserve(binding: Readonly<IssuerExpectation>, signal: AbortSignal): Promise<IssuerReservation | null>;
+  /** Atomic durable claim of BOTH native and policy-attempt identities. Existing/unknown never rearms.
+   * `null` means the attempt is already claimed. An AccountedJournalUnchangedError means this call
+   * claimed nothing; every other rejection leaves the outcome unknown. */
+  reserve(binding: Readonly<IssuerExpectation>, hostBootIdSha256: string, signal: AbortSignal): Promise<IssuerReservation | null>;
   /** Atomic CAS of the actual persisted replay state; consume before publishing. Crash leaves consumed. */
   commit(reservation: Readonly<IssuerReservation>, replay: Readonly<ReplayCommit>, admissionDigest: string, signal: AbortSignal): Promise<boolean>;
   /** Root0600 atomic no-replace publication, enforcing deadline at the write. Never overwrite/retry. */
@@ -88,6 +90,8 @@ export interface AccountedIssuerResult {
  */
 export interface IssuerDurableStorage {
   read(signal: AbortSignal): Promise<{version: string; state: unknown}>;
+  /** `false` is a definite loss: this call changed nothing. A rejection is unknown unless it is an
+   * AccountedIssuerStorageError with `journalUnchanged`. */
   compareAndSwap(version: string, state: unknown, signal: AbortSignal): Promise<boolean>;
   publishOnce(attemptId: string, bytes: string, deadlineBoottimeNs: string, signal: AbortSignal): Promise<void>;
 }
@@ -95,20 +99,57 @@ const expectationSchema = z.object({
   challengeDigest: hex, requestDigest: hex, nativeAttemptId: hex32,
   requestId: uuid, policyAttemptId: uuid, issuerReleaseDigest: hex,
 }).strict();
+/** Bounds shared by the journal file, its copies and its canonical encoding. */
+export const ACCOUNTED_JOURNAL_STATE_BYTES = 524288;
+const MAX_JSON_NODES = 20000;
+/** The one journal capacity, in attempts, derived from those bounds with every attempt committed.
+ * Reserving counts uncommitted claims too, so an accepted reservation can always be committed. */
+export const ACCOUNTED_JOURNAL_CAPACITY = deriveJournalCapacity();
+function deriveJournalCapacity(): number {
+  const digest = "f".repeat(64), id = "ffffffff-ffff-ffff-ffff-ffffffffffff";
+  const claim = {challengeDigest: digest, requestDigest: digest, nativeAttemptId: "f".repeat(32), requestId: id, policyAttemptId: id,
+    issuerReleaseDigest: digest, reservationId: digest, committed: true, admissionDigest: digest};
+  const attempt = {phase: "admission", requestId: id, attemptId: id};
+  const state = (n: number) => ({schemaVersion: 1, hostBootIdSha256: digest, observerInstanceSha256: digest, lastSequence: Number.MAX_SAFE_INTEGER,
+    seenEvidenceDigests: Array(n).fill(digest), seenAttempts: Array.from({length: n}, () => ({...attempt})), claims: Array.from({length: n}, () => ({...claim}))});
+  const nodes = (v: unknown): number => 1 + (v !== null && typeof v === "object" ? Object.values(v).reduce<number>((sum, x) => sum + nodes(x), 0) : 0);
+  const fit = (size: (n: number) => number, bound: number) => {
+    const one = size(1), each = size(2) - one; return 1 + Math.floor((bound - one) / each);
+  };
+  // The file record wraps the state in a few more nodes; 16 covers them.
+  return Math.min(fit(n => canonicalNative(state(n)).length, ACCOUNTED_JOURNAL_STATE_BYTES), fit(n => nodes(state(n)), MAX_JSON_NODES - 16));
+}
 const claimSchema = expectationSchema.extend({reservationId: hex, committed: z.boolean(), admissionDigest: hex.nullable()}).strict();
 const journalSchema = z.object({
   schemaVersion: z.literal(1), hostBootIdSha256: hex, observerInstanceSha256: hex,
-  lastSequence: count, seenEvidenceDigests: z.array(hex).max(4096),
-  seenAttempts: z.array(z.object({phase: z.literal("admission"), requestId: uuid, attemptId: uuid}).strict()).max(4096),
-  claims: z.array(claimSchema).max(4096),
+  lastSequence: count, seenEvidenceDigests: z.array(hex).max(ACCOUNTED_JOURNAL_CAPACITY),
+  seenAttempts: z.array(z.object({phase: z.literal("admission"), requestId: uuid, attemptId: uuid}).strict()).max(ACCOUNTED_JOURNAL_CAPACITY),
+  claims: z.array(claimSchema).max(ACCOUNTED_JOURNAL_CAPACITY),
 }).strict();
 function replayStateDigest(s: z.infer<typeof journalSchema>): string {
   const {schemaVersion: _version, claims: _claims, ...body} = s;
   // Same domain and canonical JSON as the unchanged adapter's replayCommit.
   return sha("gille-inference/accounted/replay-state/v1\n" + canonicalNative(body));
 }
+export interface IssuerJournalOwner {
+  /** Trusted owner configuration: the observer this issuer accepts, never a value read back from the journal. */
+  observerInstanceSha256: string;
+}
 /** Actual one-way journal transitions. Storage must implement durable atomic CAS across processes. */
-export function createAccountedIssuerPersistence(storage: IssuerDurableStorage): IssuerPersistence {
+export function createAccountedIssuerPersistence(storage: IssuerDurableStorage, owner: Readonly<IssuerJournalOwner>): IssuerPersistence {
+  const observerInstanceSha256 = hex.parse(owner.observerInstanceSha256);
+  /** Name the failures that provably wrote nothing. Anything else keeps its unknown outcome. */
+  async function readBeforeCas(signal: AbortSignal) {
+    try { return await read(signal); }
+    catch (error) { throw new AccountedJournalUnchangedError(error instanceof AccountedIssuerStorageError || error instanceof Refusal ? error.code : "journal_unavailable", error); }
+  }
+  async function swap(version: string, state: unknown, signal: AbortSignal): Promise<boolean> {
+    try { return await storage.compareAndSwap(version, state, signal); }
+    catch (error) {
+      if (error instanceof AccountedIssuerStorageError && error.journalUnchanged) throw new AccountedJournalUnchangedError(error.code, error);
+      throw error;
+    }
+  }
   async function read(signal: AbortSignal) {
     signal.throwIfAborted();
     const value = await storage.read(signal), state = journalSchema.parse(copy(value.state));
@@ -120,29 +161,36 @@ export function createAccountedIssuerPersistence(storage: IssuerDurableStorage):
     return {version: value.version, state};
   }
   return {
-    async reserve(raw, signal) {
-      const binding = expectationSchema.parse(copy(raw)), {version, state} = await read(signal);
-      if (state.claims.length >= 4096 || state.claims.some(c => c.nativeAttemptId === binding.nativeAttemptId
+    async reserve(raw, hostBootIdSha256, signal) {
+      const binding = expectationSchema.parse(copy(raw)), {version, state} = await readBeforeCas(signal);
+      // Another boot's or observer's journal can never commit this attempt, so do not spend space on it.
+      if (state.hostBootIdSha256 !== hostBootIdSha256 || state.observerInstanceSha256 !== observerInstanceSha256) throw new AccountedJournalUnchangedError("journal_epoch_mismatch");
+      if (state.claims.some(c => c.nativeAttemptId === binding.nativeAttemptId
         || c.policyAttemptId === binding.policyAttemptId || c.requestId === binding.requestId)
         || state.seenAttempts.some(a => a.attemptId === binding.policyAttemptId || a.requestId === binding.requestId)) return null;
-      const reservationId = digestAccountedOwnerEvidence({version, binding});
+      const uncommitted = state.claims.filter(c => !c.committed).length;
+      if (state.claims.length >= ACCOUNTED_JOURNAL_CAPACITY || state.seenAttempts.length + uncommitted >= ACCOUNTED_JOURNAL_CAPACITY
+        || state.seenEvidenceDigests.length + uncommitted >= ACCOUNTED_JOURNAL_CAPACITY) throw new AccountedJournalUnchangedError("journal_full");
+      const reservationId = digestIn("gille-inference/accounted/reservation-id/v1", {version, binding});
       state.claims.push({...binding, reservationId, committed: false, admissionDigest: null});
       signal.throwIfAborted();
-      return await storage.compareAndSwap(version, state, signal) ? {...binding, reservationId} : null;
+      // A definite loss to another writer. Trying again rereads the journal, so it cannot double-claim.
+      if (!await swap(version, state, signal)) throw new AccountedJournalUnchangedError("transition_in_progress");
+      return {...binding, reservationId};
     },
     async commit(reservation, replay, admissionDigest, signal) {
       hex.parse(admissionDigest);
-      const {version, state} = await read(signal), claim = state.claims.find(c => c.reservationId === reservation.reservationId);
+      const {version, state} = await readBeforeCas(signal), claim = state.claims.find(c => c.reservationId === reservation.reservationId);
       if (!claim || claim.committed || !Object.keys(expectationSchema.shape).every(k => claim[k as keyof IssuerExpectation] === reservation[k as keyof IssuerExpectation])
         || replay.phase !== "admission" || replay.requestId !== claim.requestId || replay.attemptId !== claim.policyAttemptId
         || replay.requestDigest !== claim.requestDigest || replay.nonceSha256 !== claim.challengeDigest
         || replay.expectedStateDigest !== replayStateDigest(state) || replay.expectedLastSequence !== state.lastSequence
         || replay.sequence !== state.lastSequence + 1 || state.seenEvidenceDigests.includes(replay.bodyDigest)
-        || state.seenEvidenceDigests.length >= 4096 || state.seenAttempts.length >= 4096) return false;
+        || state.seenEvidenceDigests.length >= ACCOUNTED_JOURNAL_CAPACITY || state.seenAttempts.length >= ACCOUNTED_JOURNAL_CAPACITY) return false;
       claim.committed = true; claim.admissionDigest = admissionDigest;
       state.lastSequence = replay.sequence; state.seenEvidenceDigests.push(hex.parse(replay.bodyDigest));
       state.seenAttempts.push({phase: "admission", requestId: replay.requestId, attemptId: replay.attemptId});
-      signal.throwIfAborted(); return storage.compareAndSwap(version, state, signal);
+      signal.throwIfAborted(); return swap(version, state, signal);
     },
     async publish(reservation, bytes, deadline, signal) {
       ns.parse(deadline);
@@ -153,9 +201,19 @@ export function createAccountedIssuerPersistence(storage: IssuerDurableStorage):
     },
   };
 }
-class Refusal extends Error { constructor(readonly code: string) { super(code); } }
+class Refusal extends Error { constructor(readonly code: string, cause?: unknown) { super(code, {cause}); } }
+/** This persistence call definitely changed nothing in the journal. */
+export class AccountedJournalUnchangedError extends Refusal {}
+/** Lives here, not in the file backend, so the issuer can recognise it without importing a backend. */
+export class AccountedIssuerStorageError extends Error {
+  /** `journalUnchanged` is true only when the failing call had not started to create or replace any file. */
+  constructor(readonly code: string, readonly phase: string, cause?: unknown, readonly journalUnchanged = false) {
+    super(code, {cause}); this.name = "AccountedIssuerStorageError";
+  }
+}
 function need(test: unknown, code: string): asserts test { if (!test) throw new Refusal(code); }
 const sha = (s: string) => createHash("sha256").update(s).digest("hex");
+const digestIn = (domain: string, value: unknown) => sha(domain + "\n" + canonicalNative(value));
 function utcMicros(s: unknown): bigint {
   need(typeof s === "string" && /^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{6}Z$/.test(s) && !s.startsWith("0000"), "clock_utc");
   const base = s.slice(0, 19) + ".000Z", ms = Date.parse(base);
@@ -169,9 +227,9 @@ function copy(value: unknown): unknown {
   let nodes = 0, bytes = 0;
   const seen = new Set<object>();
   function walk(v: unknown, depth: number): unknown {
-    need(++nodes <= 20000 && depth <= 32, "input_bound");
+    need(++nodes <= MAX_JSON_NODES && depth <= 32, "input_bound");
     if (v === null || typeof v === "boolean") return v;
-    if (typeof v === "string") { bytes += Buffer.byteLength(v); need(bytes <= 524288, "input_bound"); return v; }
+    if (typeof v === "string") { bytes += Buffer.byteLength(v); need(bytes <= ACCOUNTED_JOURNAL_STATE_BYTES, "input_bound"); return v; }
     if (typeof v === "number") { need(Number.isSafeInteger(v), "input_number"); return v; }
     need(typeof v === "object" && v !== null && !types.isProxy(v) && !seen.has(v), "input_object");
     need(Object.getPrototypeOf(v) === (Array.isArray(v) ? Array.prototype : Object.prototype) || Object.getPrototypeOf(v) === null, "input_prototype");
@@ -181,7 +239,7 @@ function copy(value: unknown): unknown {
     const out: Record<string, unknown> | unknown[] = Array.isArray(v) ? [] : Object.create(null);
     for (const key of keys as string[]) {
       if (Array.isArray(v) && key === "length") continue;
-      bytes += Buffer.byteLength(key); need(bytes <= 524288, "input_bound");
+      bytes += Buffer.byteLength(key); need(bytes <= ACCOUNTED_JOURNAL_STATE_BYTES, "input_bound");
       const d = desc[key]; need("value" in d && d.enumerable, "input_accessor");
       if (Array.isArray(v)) need(/^(0|[1-9][0-9]*)$/.test(key) && Number(key) < v.length, "input_array");
       Object.defineProperty(out, key, {value: walk(d.value, depth + 1), enumerable: true, writable: true, configurable: true});
@@ -196,10 +254,10 @@ function copy(value: unknown): unknown {
 export function canonicalNative(value: unknown): string {
   let nodes = 0, size = 0; const seen = new Set<object>();
   function encode(v: unknown, depth: number): string {
-    need(++nodes <= 20000 && depth <= 32, "native_bound");
+    need(++nodes <= MAX_JSON_NODES && depth <= 32, "native_bound");
     if (typeof v === "bigint") { need(v >= -(2n ** 63n) && v <= 2n ** 63n - 1n, "native_integer"); return v.toString(); }
     if (typeof v === "number") { need(Number.isSafeInteger(v), "native_number"); return String(v); }
-    if (typeof v === "string") { size += v.length; need(size <= 524288 && /^[\x20-\x7e]*$/.test(v), "native_ascii"); return JSON.stringify(v); }
+    if (typeof v === "string") { size += v.length; need(size <= ACCOUNTED_JOURNAL_STATE_BYTES && /^[\x20-\x7e]*$/.test(v), "native_ascii"); return JSON.stringify(v); }
     if (v === null || typeof v === "boolean") return String(v);
     need(typeof v === "object" && v !== null && !types.isProxy(v) && !seen.has(v), "native_object");
     const array = Array.isArray(v), proto = Object.getPrototypeOf(v);
@@ -207,7 +265,7 @@ export function canonicalNative(value: unknown): string {
     seen.add(v); const desc = Object.getOwnPropertyDescriptors(v), keys = Reflect.ownKeys(desc);
     need(keys.every(k => typeof k === "string"), "native_key");
     const strings = (keys as string[]).filter(k => !array || k !== "length");
-    for (const k of strings) { size += k.length; need(size <= 524288 && /^[\x20-\x7e]*$/.test(k) && "value" in desc[k] && desc[k].enumerable, "native_accessor"); }
+    for (const k of strings) { size += k.length; need(size <= ACCOUNTED_JOURNAL_STATE_BYTES && /^[\x20-\x7e]*$/.test(k) && "value" in desc[k] && desc[k].enumerable, "native_accessor"); }
     let output: string;
     if (array) {
       const length = desc.length.value as number;
@@ -326,11 +384,12 @@ async function issueWithConsumer(rawAccepted: unknown, providers: AccountedIssue
     need(challenge.observed_boottime_ns <= current.boot && current.boot - challenge.observed_boottime_ns < 5000000000n, "challenge_stale");
     const expectation = Object.freeze({challengeDigest: sha(canonicalNative(challenge)), requestDigest: request.requestDigest as string,
       nativeAttemptId: accepted.nativeAttemptId, requestId: accepted.requestId, policyAttemptId: accepted.policyAttemptId, issuerReleaseDigest: accepted.issuerReleaseDigest});
-    // Any ambiguous reservation result is consumed. No finally block deletes/rearms state.
+    // Any ambiguous reservation result is consumed; only a definite no-write below clears this.
+    // No finally block deletes/rearms state.
     consumed = true;
     stage = "reserve";
     persistencePending = true;
-    const reservation = await run(p.persistence.reserve(expectation, controller.signal));
+    const reservation = await run(p.persistence.reserve(expectation, sha(challenge.identity.boot_id), controller.signal));
     persistencePending = false;
     need(reservation && typeof reservation.reservationId === "string" && /^[0-9a-f]{64}$/.test(reservation.reservationId)
       && Object.keys(expectation).every(k => reservation[k as keyof IssuerExpectation] === expectation[k as keyof IssuerExpectation]), "attempt_consumed_or_reservation_invalid");
@@ -377,7 +436,7 @@ async function issueWithConsumer(rawAccepted: unknown, providers: AccountedIssue
     const first = verify(await run(p.collect(expectation, controller.signal)));
     const last = verify(await run(p.collect(expectation, controller.signal)));
     // Fresh timestamps may advance; binding/allocation/coverage must not change during collection.
-    const stable = (v: VerifiedHost) => digestAccountedOwnerEvidence({nativeIdentityJson: canonicalNative(parseNativeJson(v.nativeIdentityJson)), shared: [...v.shared].sort((a,b) => a.component < b.component ? -1 : 1), swapMaxBytes: v.swapMaxBytes, addressSpaceLimitBytes: v.addressSpaceLimitBytes, wholeTaskMaxSeconds: v.wholeTaskMaxSeconds, firstChargedInstructionDigest: v.firstChargedInstructionDigest});
+    const stable = (v: VerifiedHost) => digestIn("gille-inference/accounted/collection-stability/v1", {nativeIdentityJson: canonicalNative(parseNativeJson(v.nativeIdentityJson)), shared: [...v.shared].sort((a,b) => a.component < b.component ? -1 : 1), swapMaxBytes: v.swapMaxBytes, addressSpaceLimitBytes: v.addressSpaceLimitBytes, wholeTaskMaxSeconds: v.wholeTaskMaxSeconds, firstChargedInstructionDigest: v.firstChargedInstructionDigest});
     need(stable(first.host) === stable(last.host) && first.replay.expectedStateDigest === last.replay.expectedStateDigest, "observation_drift");
     const issueClock = checkClock(), issued = issueClock.boot, expires = issued + 35000000000n;
     need(expires <= ownerDeadline && expires <= BigInt(last.host.expiresBoottimeNs), "insufficient_authorized_window");
@@ -412,6 +471,10 @@ async function issueWithConsumer(rawAccepted: unknown, providers: AccountedIssue
     need(checkClock().boot < publicationDeadline, "publication_ack_late");
     return result("published", "provider_publication_acknowledged");
   } catch (error) {
-    return result(publicationStarted || persistencePending ? "unknown" : "refused", error instanceof Refusal ? error.code : error instanceof z.ZodError ? "invalid_input_or_evidence" : "issuer_dependency_failed");
+    // The journal is known to be unchanged, so a failed reserve left the attempt unclaimed by this call
+    // and a failed commit left it reserved but uncommitted. A started publication is always unknown.
+    const unchanged = error instanceof AccountedJournalUnchangedError && !publicationStarted;
+    if (unchanged && stage === "reserve") consumed = false;
+    return result(!unchanged && (publicationStarted || persistencePending) ? "unknown" : "refused", error instanceof Refusal ? error.code : error instanceof z.ZodError ? "invalid_input_or_evidence" : "issuer_dependency_failed");
   } finally { if (timer) clearTimeout(timer); controller.abort(); }
 }

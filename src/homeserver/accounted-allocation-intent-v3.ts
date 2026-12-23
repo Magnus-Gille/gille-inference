@@ -6,7 +6,7 @@ import {createHash} from "node:crypto";
 import {z} from "zod";
 import * as fs from "node:fs/promises";
 import {constants} from "node:fs";
-import {ACCOUNTED_DESCRIPTOR,canonicalNative} from "./accounted-host-issuer.js";
+import {ACCOUNTED_DESCRIPTOR,AccountedIssuerStorageError,canonicalNative} from "./accounted-host-issuer.js";
 import {encodeInitialAccountedIssuerFileRecord,openAccountedIssuerFileStorage} from "./accounted-issuer-file-storage.js";
 
 const hex=z.string().regex(/^[0-9a-f]{64}$(?![\s\S])/);
@@ -85,7 +85,8 @@ export interface AccountedAllocationIntentOptions{
 }
 export interface AccountedAllocationIntentReceipt{
   status:"reserved"|"refused";reason:string;intentDigest:string;ledgerRevision:string;
-  attemptConsumed:true;actualAllocationVerified:false;executionAuthorized:false;
+  /** False only for `transition_in_progress`: another writer moved the ledger and this call wrote nothing. */
+  attemptConsumed:boolean;actualAllocationVerified:false;executionAuthorized:false;
 }
 
 export async function openAccountedAllocationIntentLedgerV3(options:Readonly<AccountedAllocationIntentOptions>){
@@ -145,22 +146,28 @@ export async function openAccountedAllocationIntentLedgerV3(options:Readonly<Acc
     async reserve(signal:AbortSignal):Promise<AccountedAllocationIntentReceipt>{
       signal.throwIfAborted(); // An already cancelled call performs no write.
       return operation(async()=>{
+      let mayHaveWritten=false;
       try{
         const view=await current(signal);
-        const receipt=(status:"reserved"|"refused",reason:string,version:string):AccountedAllocationIntentReceipt=>
-          ({status,reason,intentDigest,ledgerRevision:version,attemptConsumed:true,actualAllocationVerified:false,executionAuthorized:false});
+        const receipt=(status:"reserved"|"refused",reason:string,version:string,attemptConsumed=true):AccountedAllocationIntentReceipt=>
+          ({status,reason,intentDigest,ledgerRevision:version,attemptConsumed,actualAllocationVerified:false,executionAuthorized:false});
         if(view.state.reservation!==null)return receipt("refused","global_reservation_exists",view.version);
         const intent=validateIntent(JSON.parse(pin));
         const next:State={...view.state,reservation:{intent,intentDigest}};
         // Checking the WHOLE host-global state and acquiring it are one CAS.
         // Never scan independent lease files and then O_EXCL only one lease ID.
+        mayHaveWritten=true;
         const changed=await opened.storage.compareAndSwap(view.version,next,signal);
-        if(!changed)return receipt("refused","global_reservation_conflict",view.version);
+        if(!changed)return receipt("refused","transition_in_progress",view.version,false);
         const observed=await current(signal);
         need(observed.state.reservation?.intentDigest===intentDigest
           && canonicalNative(observed.state.reservation.intent)===pin,"reservation_readback");
         return receipt("reserved","intent_persisted",observed.version);
       }catch(error){
+        if(!mayHaveWritten || error instanceof AccountedIssuerStorageError && error.journalUnchanged){
+          const busy=error instanceof AccountedIssuerStorageError && error.code==="transition_in_progress";
+          throw new AccountedAllocationIntentError(busy?"transition_in_progress":"reservation_not_attempted","refused",false,error);
+        }
         // Preserve the actual cause internally, while exposing a bounded public
         // code. Files/locks survive uncertainty; never retry, release or reset.
         throw new AccountedAllocationIntentError("reservation_unresolved","unknown",true,error);

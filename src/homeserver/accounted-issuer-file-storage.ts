@@ -3,17 +3,17 @@ import * as fs from "node:fs/promises";
 import { constants, type BigIntStats } from "node:fs";
 import { createHash, randomBytes } from "node:crypto";
 import { isAbsolute, join, normalize } from "node:path";
-import { canonicalNative, type IssuerDurableStorage } from "./accounted-host-issuer.js";
+import {
+  ACCOUNTED_JOURNAL_CAPACITY, ACCOUNTED_JOURNAL_STATE_BYTES, AccountedIssuerStorageError, canonicalNative, type IssuerDurableStorage,
+} from "./accounted-host-issuer.js";
+export { AccountedIssuerStorageError };
 
-const MAX_STATE_BYTES = 524288, MAX_RECORD_BYTES = MAX_STATE_BYTES + 512;
-const MAX_REVISION = 8192n; // At most two CAS transitions for each of the issuer's4096claims.
+const MAX_STATE_BYTES = ACCOUNTED_JOURNAL_STATE_BYTES, MAX_RECORD_BYTES = MAX_STATE_BYTES + 512;
+/** Each attempt makes at most two transitions: reserve and commit. */
+export const ACCOUNTED_JOURNAL_MAX_REVISION = 2 * ACCOUNTED_JOURNAL_CAPACITY;
+const MAX_REVISION = BigInt(ACCOUNTED_JOURNAL_MAX_REVISION);
 const HEX = /^[0-9a-f]{64}$(?![\s\S])/;
 const NOFOLLOW = constants.O_NOFOLLOW, DIRECTORY = constants.O_DIRECTORY, NONBLOCK = constants.O_NONBLOCK;
-export class AccountedIssuerStorageError extends Error {
-  constructor(readonly code: string, readonly phase: string, cause?: unknown) {
-    super(code, {cause}); this.name = "AccountedIssuerStorageError";
-  }
-}
 class ExclusiveCollision extends Error {}
 function need(test: unknown, code: string): asserts test {
   if (!test) throw new AccountedIssuerStorageError(code, "validation");
@@ -134,16 +134,57 @@ export async function openAccountedIssuerFileStorage(options: AccountedIssuerFil
   function transition(originVersion: string, oldVersion: string, newVersion: string, revision: string): string {
     return canonicalNative({schemaVersion: 1, originVersion, oldVersion, newVersion, revision});
   }
+  /** Is this lock what a writer leaving `oldVersion` writes, whole or cut short? Its new version is not known here. */
+  function isOwnTransition(text: string, oldVersion: string, revision: string): boolean {
+    const [head, tail] = transition(initialVersion, oldVersion, "?", revision).split("?");
+    if (text.length <= head.length) return head.startsWith(text);
+    const newVersion = text.slice(head.length, head.length + 64);
+    return text.startsWith(head) && /^[0-9a-f]+$/.test(newVersion)
+      && (newVersion.length < 64 || tail.startsWith(text.slice(head.length + 64)));
+  }
+  /** A receipt that is absent, or still growing while it is read, is null. */
+  async function readReceipt(name: string, signal: AbortSignal, durable = false): Promise<string | null> {
+    try {return (await readNamed(name, 2048, signal, durable)).text;}
+    catch (error) {
+      if (isMissing(error) || error instanceof AccountedIssuerStorageError && error.code === "file_changed") return null;
+      throw error;
+    }
+  }
+  /** Another writer may replace the journal between any two steps of an inspection. That is a transition
+   * in progress, not damage. A writer that crashed midway looks the same: nothing here can tell them apart. */
   async function current(signal: AbortSignal, ownLock?: {version: string; text: string}): Promise<{record: RecordView; stat: BigIntStats}> {
+    if (ownLock) return inspect(signal, ownLock);
+    await assertRoot(signal);
+    const journal = join(directory, "journal.json"), seen = await fs.lstat(journal, {bigint: true});
+    try {return await inspect(signal);}
+    catch (error) {
+      signal.throwIfAborted();
+      const now = await fs.lstat(journal, {bigint: true}); validFile(now, MAX_RECORD_BYTES);
+      if (now.ino !== seen.ino || now.mtimeNs !== seen.mtimeNs) throw new AccountedIssuerStorageError("transition_in_progress", "validation", error);
+      throw error;
+    }
+  }
+  async function inspect(signal: AbortSignal, ownLock?: {version: string; text: string}): Promise<{record: RecordView; stat: BigIntStats}> {
     const state = await readNamed("journal.json", MAX_RECORD_BYTES, signal), record = decode(state.text, initialVersion);
     const lock = `journal-${record.version}.lock`, completion = `journal-${record.version}.commit`;
     if (ownLock?.version === record.version) {
       need((await readNamed(lock, 2048, signal)).text === ownLock.text && !await exists(completion, signal), "lock_changed");
-    } else need(!await exists(lock, signal) && !await exists(completion, signal), "journal_quarantined");
+    } else {
+      need(!await exists(completion, signal), "journal_quarantined");
+      if (await exists(lock, signal)) {
+        const text = await readReceipt(lock, signal);
+        need(text === null || isOwnTransition(text, record.version, (BigInt(record.revision) + 1n).toString()), "journal_quarantined");
+        need(false, "transition_in_progress");
+      }
+    }
     if (record.parentVersion !== null) {
       const text = transition(initialVersion, record.parentVersion, record.version, record.revision);
-      need((await readNamed(`journal-${record.parentVersion}.lock`, 2048, signal, true)).text === text
-        && (await readNamed(`journal-${record.parentVersion}.commit`, 2048, signal, true)).text === text, "transition_incomplete");
+      need((await readNamed(`journal-${record.parentVersion}.lock`, 2048, signal, true)).text === text, "transition_incomplete");
+      const completed = await readReceipt(`journal-${record.parentVersion}.commit`, signal, true);
+      if (completed !== text) {
+        need(completed === null || text.startsWith(completed), "transition_incomplete");
+        need(false, "transition_in_progress");
+      }
       // Seal an observed completed entry before treating it as a durable predecessor.
       await syncDirectory(signal);
     }
@@ -166,11 +207,12 @@ export async function openAccountedIssuerFileStorage(options: AccountedIssuerFil
     } finally {await handle.close();}
   }
   async function run<T>(phase: string, fn: (stage: (value: string) => void) => Promise<T>): Promise<T> {
-    need(!closed, "storage_closed"); active++; let stage = phase;
-    try {return await fn(value => {stage = value;});}
+    active++; let stage = phase, unchanged = true;
+    // Naming a stage is the promise that files may change from here on.
+    try {need(!closed, "storage_closed"); return await fn(value => {stage = value; unchanged = false;});}
     catch (error) {
-      if (error instanceof AccountedIssuerStorageError) throw error;
-      throw new AccountedIssuerStorageError("storage_outcome_unresolved", stage, error);
+      if (error instanceof AccountedIssuerStorageError) throw new AccountedIssuerStorageError(error.code, error.phase, error.cause, unchanged);
+      throw new AccountedIssuerStorageError(unchanged ? "storage_unavailable" : "storage_outcome_unresolved", stage, error, unchanged);
     } finally {active--;}
   }
   try {
@@ -181,7 +223,11 @@ export async function openAccountedIssuerFileStorage(options: AccountedIssuerFil
     }
     root = await fs.open(directory, constants.O_RDONLY | DIRECTORY | NOFOLLOW);
     await current(new AbortController().signal); // Refuse absent, corrupt or incomplete state; never initialize.
-  } catch (error) {if (root) await root.close(); throw new AccountedIssuerStorageError("storage_open_refused", "open", error);}
+  } catch (error) {
+    if (root) await root.close();
+    if (error instanceof AccountedIssuerStorageError && error.code === "transition_in_progress") throw new AccountedIssuerStorageError(error.code, "open", error, true);
+    throw new AccountedIssuerStorageError("storage_open_refused", "open", error, true);
+  }
 
   const storage: IssuerDurableStorage = {
     read(signal) {return run("read", async () => {const {record} = await current(signal); return {version: record.version, state: record.state};});},
@@ -190,6 +236,7 @@ export async function openAccountedIssuerFileStorage(options: AccountedIssuerFil
         need(typeof version === "string" && HEX.test(version), "expected_version");
         const snapshot = jsonState(state).state; signal.throwIfAborted();
         const before = await current(signal); if (before.record.version !== version) return false;
+        need(BigInt(before.record.revision) < MAX_REVISION, "journal_full");
         const next = encode(BigInt(before.record.revision) + 1n, snapshot, initialVersion, version);
         const text = transition(initialVersion, version, next.version, next.revision), lock = `journal-${version}.lock`;
         stage("lock.create");

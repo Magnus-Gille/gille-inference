@@ -22,8 +22,8 @@ async function main(){
     if(await go!=="go")throw new Error("test_go");
     try{send({phase:"result",receipt:await opened.reserve(new AbortController().signal)});}
     catch(error){
-      if(!(error instanceof AccountedAllocationIntentError) || error.outcome!=="unknown")throw error;
-      send({phase:"result",receipt:{status:"unknown",code:error.code,outcome:error.outcome,attemptConsumed:error.attemptConsumed}});
+      if(!(error instanceof AccountedAllocationIntentError) || error.code==="reservation_not_attempted")throw error;
+      send({phase:"result",receipt:{status:error.outcome,reason:error.code,attemptConsumed:error.attemptConsumed}});
     }
   }finally{await opened.close();}
 }

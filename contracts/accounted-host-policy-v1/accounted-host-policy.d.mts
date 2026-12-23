@@ -10,6 +10,12 @@ export interface AccountedPolicyDecision {
   reasons: AccountedReasonCode[];
   decisionDigest: string;
 }
+/** Result of the v2 restoration time rules. `admittedAt` is null when the supplied value was invalid. */
+export interface AccountedRestorationDecisionV2 extends Omit<AccountedPolicyDecision, "schemaVersion" | "phase"> {
+  schemaVersion: 2;
+  phase: "restoration";
+  admittedAt: string | null;
+}
 export type AccountedReasonCode =
   | "activity_unknown" | "allocation_invalid" | "allocation_mismatch" | "baseline_invalid"
   | "baseline_missing" | "binding_mismatch" | "clock_invalid" | "conflicting_evidence"
@@ -38,3 +44,5 @@ export function evaluateAdmissionAtMicros(input: unknown, nowMicros: bigint): Ac
 export function evaluateRestorationAtMicros(input: unknown, nowMicros: bigint): AccountedPolicyDecision;
 export function evaluateAdmissionAtTimestamp(input: unknown, now: string): AccountedPolicyDecision;
 export function evaluateRestorationAtTimestamp(input: unknown, now: string): AccountedPolicyDecision;
+/** `admittedAt` must come from trusted owner state, never from the evaluated input. */
+export function evaluateRestorationV2AtTimestamp(input: unknown, now: string, admittedAt: string): AccountedRestorationDecisionV2;

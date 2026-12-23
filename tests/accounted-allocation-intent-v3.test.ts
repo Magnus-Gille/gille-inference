@@ -146,11 +146,11 @@ describe.skipIf(ROOT_SKIP)("accounted allocation intent ledger v3", () => {
     const lock = join(f.directory, `journal-${f.bootstrap.version}.lock`);
     await fs.writeFile(lock, "quarantine", { mode: 0o600, flag: "wx" });
     await expect(f.ledger.read(signal())).rejects.toMatchObject({code:"journal_quarantined"});
-    await expect(f.ledger.reserve(signal())).rejects.toMatchObject({code:"reservation_unresolved",outcome:"unknown",attemptConsumed:true,cause:{code:"journal_quarantined"}});
+    await expect(f.ledger.reserve(signal())).rejects.toMatchObject({code:"reservation_not_attempted",outcome:"refused",attemptConsumed:false,cause:{code:"journal_quarantined"}});
     expect(await fs.readFile(lock, "utf8")).toBe("quarantine");
   });
 
-  it("allows exactly one winner across two handles and does not retry an uncertain loser", async () => {
+  it("allows exactly one winner across two handles and tells the loser it wrote nothing", async () => {
     const f = await seeded();
     const rivalIntent=accepted({mandate_id:"55555555-5555-4555-8555-555555555555",native_attempt_id:"c".repeat(32),lease_id:H("c")});
     const second = await openAccountedAllocationIntentLedgerV3({ directory: f.directory, ownerUid, initialVersion: f.bootstrap.version, acceptedIntent: rivalIntent }); handles.push(second);
@@ -161,8 +161,8 @@ describe.skipIf(ROOT_SKIP)("accounted allocation intent ledger v3", () => {
     expect(losers).toHaveLength(1);
     for (const loser of losers) if (loser.status === "rejected") {
       expect(loser.reason).toBeInstanceOf(AccountedAllocationIntentError);
-      expect(loser.reason).toMatchObject({code:"reservation_unresolved",outcome:"unknown",attemptConsumed:true});
-    }
+      expect(loser.reason).toMatchObject({code:"transition_in_progress",outcome:"refused",attemptConsumed:false});
+    } else expect([["transition_in_progress",false],["global_reservation_exists",true]]).toContainEqual([loser.value.reason,loser.value.attemptConsumed]);
     const winner=winners[0];
     expect(winner.status).toBe("fulfilled");
     const readback=await f.ledger.read(signal());
@@ -199,8 +199,8 @@ describe.skipIf(ROOT_SKIP)("accounted allocation intent ledger v3", () => {
       const winners=results.filter(r=>r.receipt.status==="reserved");
       expect(winners).toHaveLength(1);
       const loser=results.find(r=>r.receipt.status!=="reserved")!.receipt;
-      expect(["refused","unknown"]).toContain(loser.status);
-      if(loser.status==="unknown")expect(loser).toMatchObject({code:"reservation_unresolved",outcome:"unknown",attemptConsumed:true});
+      expect(loser.status).toBe("refused");
+      expect([["transition_in_progress",false],["global_reservation_exists",true]]).toContainEqual([loser.reason,loser.attemptConsumed]);
       expect((await f.ledger.read(signal())).reservation?.intentDigest).toBe(winners[0].receipt.intentDigest);
     }finally{
       for(const c of children)if(c.child.exitCode===null)c.child.kill("SIGKILL");
@@ -233,7 +233,7 @@ describe.skipIf(ROOT_SKIP)("accounted allocation intent ledger v3", () => {
     await fs.mkdir(f.directory,{mode:0o700});
     await fs.writeFile(join(f.directory,"journal.json"),f.bootstrap.bytes,{mode:0o600,flag:"wx"});
     await expect(opened.read(signal())).rejects.toMatchObject({code:"ledger_directory_identity"});
-    await expect(opened.reserve(signal())).rejects.toMatchObject({code:"reservation_unresolved",outcome:"unknown",cause:{code:"ledger_directory_identity"}});
+    await expect(opened.reserve(signal())).rejects.toMatchObject({code:"reservation_not_attempted",outcome:"refused",attemptConsumed:false,cause:{code:"ledger_directory_identity"}});
     await expect(openAccountedAllocationIntentLedgerV3({directory:f.directory,ownerUid,initialVersion:f.bootstrap.version,acceptedIntent:f.intent,directoryIdentity})).rejects.toMatchObject({code:"ledger_directory_identity"});
     expect(await fs.readFile(join(f.directory,"journal.json"),"utf8")).toBe(f.bootstrap.bytes);
   });
@@ -255,7 +255,7 @@ describe.skipIf(ROOT_SKIP)("accounted allocation intent ledger v3", () => {
     const f=await seeded(),other=accepted({host_boot_id:"66666666-6666-4666-8666-666666666666"});
     const opened=await openAccountedAllocationIntentLedgerV3({directory:f.directory,ownerUid,initialVersion:f.bootstrap.version,acceptedIntent:other});handles.push(opened);
     await expect(opened.read(signal())).rejects.toMatchObject({code:"ledger_boot_binding"});
-    await expect(opened.reserve(signal())).rejects.toMatchObject({code:"reservation_unresolved",outcome:"unknown",attemptConsumed:true});
+    await expect(opened.reserve(signal())).rejects.toMatchObject({code:"reservation_not_attempted",outcome:"refused",attemptConsumed:false,cause:{code:"ledger_boot_binding"}});
     expect(await fs.readFile(join(f.directory,"journal.json"),"utf8")).toBe(f.bootstrap.bytes);
     expect(await fs.readdir(f.directory)).toEqual(["journal.json"]);
   });

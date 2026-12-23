@@ -121,9 +121,31 @@ baseline must be no older than `observationMaxAgeMs`, not in the future, and not
 past the deadline. A real baseline is captured before the run, so once the run
 has taken longer than `observationMaxAgeMs` restoration refuses it as
 `observation_stale`. **v1 restoration is therefore not usable for real runs.**
-The suite pins this refusal so it cannot change silently. Defining separate
-baseline time rules (for example, baseline before first work and within the
-deadline) is a v2 contract change.
+The suite pins this refusal so it cannot change silently.
+
+## Restoration time rules v2
+
+`evaluateRestorationV2AtTimestamp(input, now, admittedAt)` takes the same input as
+v1 and changes only how the baseline's time is judged. `admittedAt` is the exact
+wire timestamp at which the owner admitted the attempt. It must come from trusted
+owner state; it is not an input field, so evidence cannot supply it.
+
+- The baseline must be no later than `admittedAt` (`future_observation`) and at
+  most `observationMaxAgeMs` old **at `admittedAt`** (`observation_stale`). Its age
+  at restoration is not limited.
+- The restoration observation must be strictly later than `admittedAt`
+  (`conflicting_evidence`). It keeps the v1 rules: fresh now, not in the future,
+  and within the deadline.
+- `admittedAt` and the current clock must both be within the deadline (`expired`).
+  A missing or malformed `admittedAt` is `clock_invalid`.
+
+Every other v1 check applies unchanged. These rules do not prove that the work
+had finished when the restoration observation was taken; the owning actuator must.
+
+The result has `schemaVersion: 2` and an extra `admittedAt` (null if invalid), and
+its `decisionDigest` uses the domain `gille-inference/accounted/policy-decision/v2`.
+The schema describes it as `restorationResultV2`. v1 results are byte-identical to
+before.
 
 ## Proposed flat-core projection
 

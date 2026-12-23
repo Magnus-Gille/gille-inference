@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import {
   ACCOUNTED_DESCRIPTOR, BROKKR_R3_MANIFEST, SHARED_COMPONENTS, canonicalNative, parseNativeJson,
+  ACCOUNTED_JOURNAL_CAPACITY, ACCOUNTED_JOURNAL_STATE_BYTES, AccountedIssuerStorageError,
   createAccountedIssuerPersistence, issueAccountedHostAdmission, createAccountedIssuerV2,
   type AccountedIssuerProviders, type IssuerDurableStorage,
 } from "../src/homeserver/accounted-host-issuer.js";
@@ -58,7 +59,7 @@ function fixture() {
   const providers: AccountedIssuerProviders = {
     clock: () => ({boottimeNs: f.boot.toString(), utc: f.utc}), readChallenge: async () => canonicalNative(challenge),
     collect: async () => ({opaque: "SYNTHETIC"}), verifyHostEvidence: () => host,
-    verifyOwnerEvidence: () => ({state: "verified", body, bodyDigest: digestAccountedOwnerEvidence(body)}), persistence: createAccountedIssuerPersistence(storage),
+    verifyOwnerEvidence: () => ({state: "verified", body, bodyDigest: digestAccountedOwnerEvidence(body)}), persistence: createAccountedIssuerPersistence(storage, {observerInstanceSha256: body.observerInstanceSha256}),
   };
   return {...f, providers, setClock: (boot: bigint, utc = NOW) => {f.boot = boot; f.utc = utc;}};
 }
@@ -133,7 +134,7 @@ describe("LOCAL issuer; no live providers or authority", () => {
   });
   it("refuses the replay even through a fresh journal instance", async () => {
     const f = fixture(); expect((await issue(f)).status).toBe("published");
-    f.providers.persistence = createAccountedIssuerPersistence(f.storage);
+    f.providers.persistence = createAccountedIssuerPersistence(f.storage, {observerInstanceSha256: H("2")});
     expect((await issue(f)).status).toBe("refused"); expect(f.publications.size).toBe(1); expect(f.state().lastSequence).toBe(1);
   });
   it("refuses requested time ceilings below R3's actual 20/5/30 before consuming", async () => {
@@ -170,10 +171,10 @@ describe("LOCAL issuer; no live providers or authority", () => {
   });
   it("a consumed native ID cannot be relabelled as another policy attempt", async () => {
     const f = fixture(); expect((await issue(f)).status).toBe("published");
-    const p = createAccountedIssuerPersistence(f.storage), binding = {...f.state().claims[0]};
+    const p = createAccountedIssuerPersistence(f.storage, {observerInstanceSha256: H("2")}), binding = {...f.state().claims[0]};
     delete binding.reservationId; delete binding.committed; delete binding.admissionDigest;
     binding.policyAttemptId = "99999999-9999-4999-8999-999999999999";
-    expect(await p.reserve(binding, new AbortController().signal)).toBeNull();
+    expect(await p.reserve(binding, f.state().hostBootIdSha256, new AbortController().signal)).toBeNull();
   });
   it.each(["nativeAttemptId", "requestId", "policyAttemptId", "descriptorDigest", "brokkrManifestDigest", "sourceRevision", "configDigest", "releaseId"])("rejects accepted %s mismatch before publication", async key => {
     const f = fixture(); (f.accepted as any)[key] = key.endsWith("Id") ? "9".repeat(32) : H("9");
@@ -260,7 +261,69 @@ describe("LOCAL issuer; no live providers or authority", () => {
   });
   it("does not initialize a missing durable journal", async () => {
     const f = fixture(); f.storage.read = async () => {throw new Error("missing");};
-    expect((await issue(f)).status).toBe("unknown"); expect(f.publications.size).toBe(0);
+    expect(await issue(f)).toMatchObject({status: "refused", reason: "journal_unavailable", stage: "reserve", attemptConsumed: false}); expect(f.publications.size).toBe(0);
+  });
+  it("reports a CAS lost to another writer as a transition in progress, and the attempt stays usable", async () => {
+    const f = fixture(), original = f.storage.compareAndSwap; let calls = 0;
+    f.storage.compareAndSwap = async (...a) => ++calls === 1 ? false : original(...a);
+    expect(await issue(f)).toMatchObject({status: "refused", reason: "transition_in_progress", stage: "reserve", attemptConsumed: false});
+    expect(f.state().claims).toHaveLength(0); expect((await issue(f)).status).toBe("published");
+  });
+  it("trusts a storage failure as harmless only when the storage says nothing was written", async () => {
+    for (const unchanged of [true, false]) {
+      const f = fixture();
+      f.storage.compareAndSwap = async () => {throw new AccountedIssuerStorageError("transition_in_progress", "cas", undefined, unchanged);};
+      expect(await issue(f)).toMatchObject(unchanged
+        ? {status: "refused", reason: "transition_in_progress", attemptConsumed: false}
+        : {status: "unknown", reason: "issuer_dependency_failed", attemptConsumed: true});
+    }
+  });
+  it("a commit that provably wrote nothing is refused, but its reservation stays consumed", async () => {
+    const f = fixture(), original = f.storage.compareAndSwap; let calls = 0;
+    f.storage.compareAndSwap = async (...a) => {if (++calls === 2) throw new AccountedIssuerStorageError("transition_in_progress", "cas", undefined, true); return original(...a);};
+    expect(await issue(f)).toMatchObject({status: "refused", reason: "transition_in_progress", stage: "commit", attemptConsumed: true});
+    expect(f.publications.size).toBe(0); expect(f.state().claims).toHaveLength(1);
+    expect(await issue(f)).toMatchObject({status: "refused", attemptConsumed: true});
+  });
+  it.each(["boot", "observer"])("refuses a journal from another %s epoch before it takes journal space", async kind => {
+    const f = fixture(), read = f.storage.read;
+    f.storage.read = async signal => {const v: any = await read(signal); v.state[kind === "boot" ? "hostBootIdSha256" : "observerInstanceSha256"] = H("7"); return v;};
+    expect(await issue(f)).toMatchObject({status: "refused", reason: "journal_epoch_mismatch", stage: "reserve", attemptConsumed: false});
+    expect(f.casCount()).toBe(0);
+  });
+  it("derives a tight capacity: the last attempt reserves and commits, the next is journal_full", async () => {
+    const f = fixture(), n = ACCOUNTED_JOURNAL_CAPACITY;
+    const hexOf = (i: number, tag: string) => sha(tag + i), id = (i: number, tag: string) => `${i.toString(16).padStart(8, "0")}-0000-4000-8000-${tag.repeat(12)}`;
+    const filled = (count: number) => ({...f.state(), lastSequence: count, seenEvidenceDigests: Array.from({length: count}, (_, i) => hexOf(i, "e")),
+      seenAttempts: Array.from({length: count}, (_, i) => ({phase: "admission", requestId: id(i, "a"), attemptId: id(i, "b")})),
+      claims: Array.from({length: count}, (_, i) => ({challengeDigest: hexOf(i, "c"), requestDigest: hexOf(i, "r"), nativeAttemptId: hexOf(i, "n").slice(0, 32), requestId: id(i, "a"), policyAttemptId: id(i, "b"),
+        issuerReleaseDigest: H("f"), reservationId: hexOf(i, "v"), committed: true, admissionDigest: hexOf(i, "d")}))});
+    let state: any = filled(n - 1);
+    const storage: IssuerDurableStorage = {...f.storage,
+      async read() {return {version: sha(canonicalNative(state)), state: structuredClone(state)};},
+      async compareAndSwap(version, next) {if (version !== sha(canonicalNative(state))) return false; state = structuredClone(next); return true;}};
+    f.providers.persistence = createAccountedIssuerPersistence(storage, {observerInstanceSha256: H("2")});
+    Object.assign(f.context, {lastSequence: n - 1, expectedSequence: n, seenEvidenceDigests: state.seenEvidenceDigests, seenAttempts: state.seenAttempts}); f.body.sequence = n;
+    expect((await issue(f)).status).toBe("published");
+    expect(state.claims).toHaveLength(n); expect(canonicalNative(state).length).toBeLessThanOrEqual(ACCOUNTED_JOURNAL_STATE_BYTES);
+    expect(canonicalNative(filled(n + 1)).length).toBeGreaterThan(ACCOUNTED_JOURNAL_STATE_BYTES);
+    const before = canonicalNative(state);
+    const fresh = {challengeDigest: H("1"), requestDigest: H("1"), nativeAttemptId: "9".repeat(32), requestId: id(n + 5, "a"), policyAttemptId: id(n + 5, "b"), issuerReleaseDigest: H("f")};
+    await expect(f.providers.persistence.reserve(fresh, state.hostBootIdSha256, new AbortController().signal)).rejects.toMatchObject({code: "journal_full"});
+    expect(canonicalNative(state)).toBe(before);
+  });
+  it("keeps room for reserved attempts that have not committed yet", async () => {
+    const f = fixture(), read = f.storage.read;
+    const claim = (i: number) => ({challengeDigest: H("1"), requestDigest: H("1"), nativeAttemptId: sha("n" + i).slice(0, 32), requestId: `${i.toString(16).padStart(8, "0")}-0000-4000-8000-${"a".repeat(12)}`,
+      policyAttemptId: `${i.toString(16).padStart(8, "0")}-0000-4000-8000-${"b".repeat(12)}`, issuerReleaseDigest: H("f"), reservationId: H("3"), committed: false, admissionDigest: null});
+    f.storage.read = async signal => {const v: any = await read(signal); v.state.claims = Array.from({length: ACCOUNTED_JOURNAL_CAPACITY}, (_, i) => claim(i)); return v;};
+    expect(await issue(f)).toMatchObject({status: "refused", reason: "journal_full", stage: "reserve", attemptConsumed: false}); expect(f.casCount()).toBe(0);
+  });
+  it("reservation ids do not share the owner-evidence digest domain", async () => {
+    const f = fixture(), {version} = await f.storage.read(new AbortController().signal); await issue(f);
+    const {reservationId, committed: _c, admissionDigest: _a, ...binding} = f.state().claims[0];
+    expect(reservationId).toBe(sha("gille-inference/accounted/reservation-id/v1\n" + canonicalNative({version, binding})));
+    expect(reservationId).not.toBe(digestAccountedOwnerEvidence({version, binding}));
   });
   it("bounds the native TTL by the owner's actual UTC authorization", async () => {
     const f = fixture(); f.request.deadline = "2030-01-01T00:00:30.000000Z";
