@@ -23,16 +23,13 @@ permissions:
   contents: read
 
 jobs:
-  sandbox:
-    strategy:
-      fail-fast: false
-      matrix:
-        # ubuntu-26.04's stock AppArmor policy lets bubblewrap create a user namespace; 24.04's does
-        # not. Host policy stays as booted.
-        os: [ubuntu-26.04, macos-latest]
-    runs-on: ${{ matrix.os }}
+  linux:
+    name: Gate D sandbox (Linux)
+    # Stock AppArmor policy here lets bubblewrap create a user namespace; 24.04's does not. Host policy
+    # stays as booted.
+    runs-on: ubuntu-26.04
     timeout-minutes: 30
-    steps:
+    steps: &steps
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -55,3 +52,9 @@ jobs:
         env:
           GATE_D_SANDBOX_TESTS: required
         run: npx vitest run tests/gate-d-sandbox.test.ts
+
+  macos:
+    name: Gate D sandbox (macOS)
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps: *steps
