@@ -665,3 +665,69 @@ test("INFER-550: Codex on #734, linear scans", () => {
   assert.equal(s.testRuns, 10_000);
   assert.ok(Date.now() - t0 < 1000);
 });
+
+test("INFER-550 follow-up: versioned python, node --check preload flags, and interpreter queries", () => {
+  for (const cmd of [
+    "python3.12 fix.py",
+    "python3 -v fix.py",
+    "ruby -v fix.rb",
+    "node fix.js --check",
+    "node codemod.js -c cfg",
+    "node --check -r evil.js a.js",
+    "node --check --experimental-loader ./evil.mjs a.js",
+    "node --check --experimental-loader=./evil.mjs a.js",
+    "python3 -m http.server",
+    "python3 -m pytest --snapshot-update",
+    "python3 -m pytest --force-regen",
+    "python3 -m pytest --regen-all",
+    "python3 -m pytest --inline-snapshot=fix",
+    "nohup python3.12 fix.py",
+    "nohup pypy3 fix.py",
+    "pypy3.10 fix.py",
+    "nohup pypy3.10 fix.py",
+    "python3.13t fix.py",
+    "nohup python3.13t fix.py",
+    "bun --cwd test gen.ts",
+    "bun test -u",
+    "bun test --update-snapshots",
+    "bun test --preload ./evil.ts",
+    "bun test --require ./evil.ts",
+    "bun test --import=./evil.ts",
+    "bun test -r ./evil.ts",
+    "bun test -r=./evil.ts",
+    "bun test -r./evil.ts",
+    "bun test -c ./evil-bunfig.toml",
+    "bun test --config=./evil.toml",
+    "deno test -- --update",
+    "deno lint --fix",
+    "node node_modules/.bin/tsx gen.ts",
+    "node node_modules/.bin/npm run fix",
+    "node node_modules/.bin/vitest -u",
+    "node node_modules/.bin/vitest init browser",
+    "node node_modules/.bin/jest --updateSnapshot",
+    "node node_modules/.bin/tsc --init",
+    "node -r ./evil.js node_modules/.bin/vitest run",
+    "node --import=./evil.mjs node_modules/.bin/tsc",
+    "node -C node_modules/.bin/vitest evil.js",
+    "tsx --import=./evil.mjs node_modules/.bin/vitest run",
+    "ts-node --require=./evil.js node_modules/.bin/tsc",
+  ]) {
+    assert.equal(classifyCommand(cmd).mutates, true, cmd);
+  }
+  for (const cmd of [
+    "node --version foo.js",
+    "node --check a.js",
+    "ruby --version",
+    "python3 -V",
+    "python3 -m pytest",
+    "python3 -m pytest -p no:cacheprovider",
+    "python3 -W error -m pytest",
+    "python3 -X dev -m pytest",
+    "bun test",
+    "deno test",
+    "deno test -c deno.json",
+    "node node_modules/.bin/vitest run",
+  ]) {
+    assert.equal(classifyCommand(cmd).mutates, false, cmd);
+  }
+});
