@@ -59,13 +59,11 @@ def bound_names(node):
         return [(node.arg, False)]
     if isinstance(node, (ast.Global, ast.Nonlocal)):
         return [(name, False) for name in node.names]
-    if isinstance(node, (ast.ExceptHandler, ast.MatchAs, ast.MatchStar)):
-        return [(node.name, False)] if node.name else []
-    if isinstance(node, ast.MatchMapping):
-        return [(node.rest, False)] if node.rest else []
-    if type(node).__name__ in ("TypeVar", "ParamSpec", "TypeVarTuple"):
-        return [(node.name, False)]
-    return []
+    # By type name: Python 3.9 has no Match nodes, 3.11 no type parameters.
+    field = {"ExceptHandler": "name", "MatchAs": "name", "MatchStar": "name", "MatchMapping": "rest",
+             "TypeVar": "name", "ParamSpec": "name", "TypeVarTuple": "name"}.get(type(node).__name__)
+    bound = getattr(node, field) if field else None
+    return [(bound, False)] if bound else []
 
 
 def mentioned(node):
