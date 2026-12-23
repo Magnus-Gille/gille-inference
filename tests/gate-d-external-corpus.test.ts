@@ -304,12 +304,17 @@ describe("gate-d/run.sh external task root (INFER-521)", { timeout: 240_000 }, (
 if (!process.argv.includes("--version") && require("fs").existsSync("src/sum.ts")) require("fs").writeFileSync("src/sum.ts", ${JSON.stringify(solved)});
 `);
       chmodSync(join(bin, "aider"), 0o755);
-      const { res, out } = runGateD(repo, bin, { GATE_D_TASKS_ROOT: root, GATE_D_SANDBOX: "on", TMPDIR: tmp("gw-") }, ["aider", "all"]);
-      expect(res.status, res.stderr).toBe(0);
-      const [a, b] = rows(out);
-      expect(a).toMatchObject({ pass: true, exitClass: "pass", atStopTypecheck: "passed", atStopVisibleTests: "none" });
-      expect(b).toMatchObject({ pass: false, exitClass: "G2-no-edit", atStopTypecheck: "passed", atStopVisibleTests: "failed" });
-      expect(a!.sandbox).toMatch(/^(bwrap|sandbox-exec)$/);
+      // Next to a run without the sandbox: the verdicts must agree.
+      for (const mode of ["off", "on"]) {
+        const { res, out } = runGateD(repo, bin, { GATE_D_TASKS_ROOT: root, GATE_D_SANDBOX: mode, TMPDIR: tmp("gw-"), KEEP_WORK: "1" }, ["aider", "all"]);
+        expect(res.status, res.stderr).toBe(0);
+        const work = join(dirname(out), "gate-d-work");
+        const log = readdirSync(work).filter((f) => f.startsWith(`${TASK_A}-check-`)).map((f) => readFileSync(join(work, f), "utf8")).join("\n");
+        const [a, b] = rows(out);
+        expect(a, `${mode}: ${res.stderr}\n${log}`).toMatchObject({ pass: true, exitClass: "pass", atStopTypecheck: "passed", atStopVisibleTests: "none" });
+        expect(b, mode).toMatchObject({ pass: false, exitClass: "G2-no-edit", atStopTypecheck: "passed", atStopVisibleTests: "failed" });
+        expect(a!.sandbox).toMatch(mode === "off" ? /^none$/ : /^(bwrap|sandbox-exec)$/);
+      }
     });
 
   it("gives non-pi arms the same row schema with null telemetry", () => {
