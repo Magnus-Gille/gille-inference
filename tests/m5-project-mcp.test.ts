@@ -1,32 +1,35 @@
 import { execFileSync, spawnSync } from "node:child_process";
-import { chmodSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
+import Database from "better-sqlite3";
 import { describe, expect, it } from "vitest";
+import { initDb } from "../src/db.js";
+import { mintKey, revokeKey, stageKeyRotation } from "../src/homeserver/keystore.js";
 
 const SCRIPT_PATH = "deploy/m5-project-mcp.sh";
 const script = readFileSync(SCRIPT_PATH, "utf8");
 
-function extractPythonBlock(varName: string): string {
+function extractBlock(varName: string, endMarker: RegExp): string {
   const start = script.indexOf(`read -r -d '' ${varName} <<'`);
   if (start < 0) throw new Error(`block ${varName} not found`);
   const bodyStart = script.indexOf("\n", start) + 1;
-  const endMatch = script.slice(bodyStart).match(/\nPY[A-Z]+\n/);
+  const endMatch = script.slice(bodyStart).match(endMarker);
   if (!endMatch || endMatch.index === undefined) throw new Error(`end of ${varName} not found`);
   return script.slice(bodyStart, bodyStart + endMatch.index + 1);
 }
 
-const pyValidateUrl = extractPythonBlock("PY_VALIDATE_URL");
-const pyInventory = extractPythonBlock("PY_INVENTORY");
-const pyMatchStaged = extractPythonBlock("PY_MATCH_STAGED");
-const pyConfigOp = extractPythonBlock("PY_CONFIG_OP");
+const pyValidateUrl = extractBlock("PY_VALIDATE_URL", /\nPY[A-Z]+\n/);
+const pyInventory = extractBlock("PY_INVENTORY", /\nPY[A-Z]+\n/);
+const pyConfigOp = extractBlock("PY_CONFIG_OP", /\nPY[A-Z]+\n/);
+const jsKeystoreSnapshot = extractBlock("JS_KEYSTORE_SNAPSHOT", /\nJSSNAP\n/);
 
 function validateUrl(url: string): boolean {
   const r = spawnSync("python3", ["-I", "-c", pyValidateUrl, url], { encoding: "utf8" });
   return r.status === 0;
 }
 
-function queryInventory(report: unknown, want: string, mode: "status" | "active" | "any" | "all_active") {
+function queryInventory(report: unknown, want: string, mode: "status" | "active" | "any" | "staged_plans") {
   return spawnSync("python3", ["-I", "-c", pyInventory, want, mode], {
     input: JSON.stringify(report),
     encoding: "utf8",
@@ -57,9 +60,14 @@ describe("m5-project-mcp.sh (INFER-665)", () => {
     expect(script).toContain("os.fchmod(fd, 0o600)");
     expect(script).toContain("src_dir_fd=parent_fd, dst_dir_fd=parent_fd");
     expect(script).not.toContain("tempfile.mkstemp");
-    // Structured JSON inventory + staged rotation with pre-commit fingerprint check + verified revoke.
-    expect(script).toContain("gw_keys inventory --all --json");
+    // WAL-safe live keystore snapshot + staged rotation with pre-commit fingerprint check + verified revoke.
+    expect(script).toContain("gw_keystore_json()");
+    expect(script).toContain('tsx -e "$1"');
     expect(script).toContain(`sh "$@"' sh "$@" </dev/null`);
+    expect(script).toContain(`sh "$1"' sh "$JS_KEYSTORE_SNAPSHOT" </dev/null`);
+    expect(script).not.toContain("gw_keys inventory");
+    expect(script).not.toContain("gw_keys rotations");
+    expect(script).toContain("ABORT: failed to read gateway keystore snapshot");
     expect(script).toContain("stage_args=(stage --alias \"$ALIAS\")");
     expect(script).toContain("gw_keys preflight --plan");
     expect(script).toContain("verify_token");
@@ -70,76 +78,125 @@ describe("m5-project-mcp.sh (INFER-665)", () => {
     expect(script).toContain("trap 'exit 143' TERM HUP");
     expect(script).toContain("gw_keys rotate --alias \"$ALIAS\" --tier \"$TIER\" --scope \"$SCOPE\"");
     expect(script).toContain("sed -nE 's/^  (hs_[A-Za-z0-9_-]+)$/\\1/p'");
-    expect(script).toContain('print(f"EXACT:{plan_id}")');
-    expect(script).toContain('print(f"TRUNC:{plan_id}")');
-    expect(script).toContain("len(want) < 17");
-    expect(script).toContain("len(matches) == 1 and matches[0] in actives");
-    expect(script).toContain("cannot be aborted after revocation");
     expect(script).toContain("continuing to revoke active keys");
     expect(script).toContain('*"✓ revoked"*');
     expect(script).not.toContain('startswith(want + "-")');
   });
 
-  it("avoids cross-project collisions on truncated LOGICAL (17) and REPLACEMENT (19) columns", () => {
-    const hdr = `${"PLAN".padEnd(21)} ${"LOGICAL".padEnd(18)} ${"REPLACEMENT".padEnd(20)} ${"STATUS".padEnd(10)} PREFLIGHT`;
-    // Case 1: exact 17-char want=claude-abcdefghij vs staged plan for claude-abcdefghijk (displayed truncated to 17 chars).
-    const t1 = [
-      hdr,
-      `${"rot_aaaaaaaaaaaaaaaa".padEnd(21)} ${"claude-abcdefghij".padEnd(18)} ${"claude-abcdefghijk-".padEnd(20)} ${"staged".padEnd(10)} pending`,
-    ].join("\n");
-    const r1 = spawnSync(
-      "python3",
-      ["-I", "-c", pyMatchStaged, "claude-abcdefghij", "claude-abcdefghij", "claude-abcdefghij\nclaude-abcdefghijk-r2"],
-      { input: t1, encoding: "utf8" },
-    );
-    expect(r1.status).toBe(0);
-    expect(r1.stdout.trim()).toBe("TRUNC:rot_aaaaaaaaaaaaaaaa");
-
-    // Case 2: two 15-char claude- names sharing the first 19 chars of REPLACEMENT.
-    const t2 = [
-      hdr,
-      `${"rot_bbbbbbbbbbbbbbbb".padEnd(21)} ${"claude-abcdefghij".padEnd(18)} ${"claude-abcdefghijkl".padEnd(20)} ${"staged".padEnd(10)} pending`,
-    ].join("\n");
-    const r2 = spawnSync(
-      "python3",
-      [
-        "-I",
-        "-c",
-        pyMatchStaged,
-        "claude-abcdefghijklmno",
-        "claude-abcdefghijklmno-r1",
-        "claude-abcdefghijklmno-r1\nclaude-abcdefghijklmnp-r1",
+  it("matches staged_plans exactly without 17/19-char truncation collisions", () => {
+    const report = {
+      keys: [],
+      rotations: [
+        {
+          planId: "rot_1111111111111111",
+          logicalAlias: "claude-abcdefghij",
+          replacementAlias: "claude-abcdefghij-r1",
+          status: "staged",
+        },
+        {
+          planId: "rot_2222222222222222",
+          logicalAlias: "claude-abcdefghijk",
+          replacementAlias: "claude-abcdefghijk-r1",
+          status: "staged",
+        },
+        {
+          planId: "rot_3333333333333333",
+          logicalAlias: "claude-abcdefghij",
+          replacementAlias: "claude-abcdefghij-r0",
+          status: "committed",
+        },
+        {
+          planId: "rot_4444444444444444",
+          logicalAlias: "claude-abcdefghij",
+          replacementAlias: "claude-abcdefghij-r2",
+          status: "aborted",
+        },
       ],
-      { input: t2, encoding: "utf8" },
-    );
-    expect(r2.status).toBe(0);
-    expect(r2.stdout.trim()).toBe("TRUNC:rot_bbbbbbbbbbbbbbbb");
+    };
+    const exact17 = queryInventory(report, "claude-abcdefghij", "staged_plans");
+    expect(exact17.status).toBe(0);
+    expect(exact17.stdout.trim().split("\n")).toEqual(["rot_1111111111111111"]);
 
-    // Case 3: unique global replacement match owned by us returns EXACT.
-    const r3 = spawnSync(
-      "python3",
-      [
-        "-I",
-        "-c",
-        pyMatchStaged,
-        "claude-abcdefghijklmno",
-        "claude-abcdefghijklmno-r1",
-        "claude-abcdefghijklmno-r1",
-      ],
-      { input: t2, encoding: "utf8" },
-    );
-    expect(r3.status).toBe(0);
-    expect(r3.stdout.trim()).toBe("EXACT:rot_bbbbbbbbbbbbbbbb");
+    const longer = queryInventory(report, "claude-abcdefghijk", "staged_plans");
+    expect(longer.status).toBe(0);
+    expect(longer.stdout.trim().split("\n")).toEqual(["rot_2222222222222222"]);
+
+    const none = queryInventory(report, "claude-abcdefghijkl", "staged_plans");
+    expect(none.status).toBe(0);
+    expect(none.stdout).toBe("");
+  });
+
+  it("reads live WAL-mode keystore snapshot without leaking hashes or tokens", () => {
+    const base = mkdtempSync(join(tmpdir(), "mcp-wal-"));
+    const dbPath = join(base, "eval.db");
+    const prevEnv = process.env["EVAL_DB_PATH"];
+    let holder: Database.Database | null = null;
+    try {
+      process.env["EVAL_DB_PATH"] = dbPath;
+      initDb(dbPath);
+      const defaults = { rpm: 60, tpm: 100_000, dailyTokenBudget: 1_000_000, maxParallel: 2 };
+      const mintedActive = mintKey({ alias: "agy-waltest-active", tier: "guest", scope: "inference" }, defaults);
+      const mintedRevoked = mintKey({ alias: "agy-waltest-revoked", tier: "guest", scope: "inference" }, defaults);
+      revokeKey("agy-waltest-revoked");
+      const staged = stageKeyRotation("agy-waltest-active", { tier: "guest", scope: "inference" }, defaults);
+
+      // Keep a separate WAL-mode connection open with an uncommitted write so the WAL sidecar exists.
+      holder = new Database(dbPath);
+      holder.pragma("journal_mode = WAL");
+      holder.prepare("CREATE TABLE IF NOT EXISTS _wal_probe (id INTEGER PRIMARY KEY)").run();
+      holder.exec("BEGIN IMMEDIATE; INSERT INTO _wal_probe DEFAULT VALUES;");
+      expect(existsSync(`${dbPath}-wal`)).toBe(true);
+
+      const localKeystorePath = resolve("src/homeserver/keystore.ts");
+      const snippet = jsKeystoreSnapshot.replace(
+        "/home/magnus/home-server-eval/src/homeserver/keystore.ts",
+        localKeystorePath,
+      );
+      const r = spawnSync("npx", ["--no-install", "tsx", "-e", snippet], {
+        env: { ...process.env, EVAL_DB_PATH: dbPath },
+        encoding: "utf8",
+      });
+      expect(r.status, r.stderr).toBe(0);
+      expect(r.stdout).not.toContain("keyHash");
+      expect(r.stdout).not.toContain("hs_");
+      expect(r.stdout).not.toContain(mintedActive.plaintextKey);
+      expect(r.stdout).not.toContain(mintedRevoked.plaintextKey);
+      expect(r.stdout).not.toContain(staged.plaintextKey);
+
+      const parsed = JSON.parse(r.stdout) as {
+        keys: Array<{ alias: string; logicalAlias: string | null; status: string }>;
+        rotations: Array<{ planId: string; logicalAlias: string; status: string }>;
+      };
+      expect(parsed.keys.find((k) => k.alias === "agy-waltest-active")?.status).toBe("active");
+      expect(parsed.keys.find((k) => k.alias === "agy-waltest-revoked")?.status).toBe("revoked");
+      expect(parsed.rotations.find((p) => p.planId === staged.plan.planId)).toMatchObject({
+        logicalAlias: "agy-waltest-active",
+        status: "staged",
+      });
+    } finally {
+      if (holder) {
+        try {
+          holder.exec("ROLLBACK");
+        } catch {
+          // ignore
+        }
+        holder.close();
+      }
+      if (prevEnv === undefined) delete process.env["EVAL_DB_PATH"];
+      else process.env["EVAL_DB_PATH"] = prevEnv;
+      rmSync(base, { recursive: true, force: true });
+    }
   });
 
   it("matches inventory JSON rows accurately without truncation or prefix collisions", () => {
     // Empty keystore must succeed cleanly with no output.
-    const empty = queryInventory({ keys: [] }, "agy-mariefred", "active");
+    const empty = queryInventory({ keys: [], rotations: [] }, "agy-mariefred", "active");
     expect(empty.status).toBe(0);
     expect(empty.stdout).toBe("");
 
     // Real 24-char ISO timestamps, long rotated aliases, and prefix-collision decoys.
     const report = {
+      rotations: [],
       keys: [
         {
           alias: "claude-mariefred",
@@ -188,14 +245,6 @@ describe("m5-project-mcp.sh (INFER-665)", () => {
     expect(agyStatus.stdout).toContain("status=active");
     expect(agyStatus.stdout).toContain("expires=2027-06-01T00:00:00.000Z");
     expect(agyStatus.stdout).not.toContain("laptop");
-
-    const allActive = queryInventory(report, "agy-mariefred", "all_active");
-    expect(allActive.status).toBe(0);
-    expect(allActive.stdout.trim().split("\n")).toEqual([
-      "claude-mariefred-r1",
-      "claude-mariefred-laptop",
-      "agy-mariefred",
-    ]);
   });
 
   it("accepts valid public HTTPS /mcp URLs and rejects local/private/tailnet/malformed URLs", () => {
@@ -372,7 +421,7 @@ describe("m5-project-mcp.sh (INFER-665)", () => {
       expect(r3.status).toBe(1);
       expect(r3.stderr).toContain("hardlinked");
 
-      // Invalid JSON must be refused in precheck before touching the keystore.
+      // Invalid non-empty JSON must be refused in precheck before touching the keystore.
       const home4 = join(base, "home4");
       mkdirSync(home4);
       writeFileSync(join(home4, ".claude.json"), "{broken");
@@ -383,6 +432,50 @@ describe("m5-project-mcp.sh (INFER-665)", () => {
       );
       expect(r4.status).toBe(1);
       expect(r4.stderr).toContain("invalid JSON");
+
+      // A 0-byte empty mcp_config.json (created by agy on first launch) is treated as {}.
+      const home5 = join(base, "home5");
+      const agyCfgDir = join(home5, ".gemini", "config");
+      const agyCfgPath = join(agyCfgDir, "mcp_config.json");
+      mkdirSync(agyCfgDir, { recursive: true });
+      writeFileSync(agyCfgPath, "");
+
+      const emptyPre = spawnSync(
+        "python3",
+        ["-I", "-c", pyConfigOp, "precheck", "agy", home5, ".gemini/config/mcp_config.json", "1000", "1000", ""],
+        { encoding: "utf8" },
+      );
+      expect(emptyPre.status, emptyPre.stderr).toBe(0);
+
+      const emptyStatus = spawnSync(
+        "python3",
+        ["-I", "-c", pyConfigOp, "status", "agy", home5, ".gemini/config/mcp_config.json", "1000", "1000", ""],
+        { encoding: "utf8" },
+      );
+      expect(emptyStatus.status, emptyStatus.stderr).toBe(0);
+      expect(emptyStatus.stdout).toContain("m5 not configured");
+
+      const emptyRevoke = spawnSync(
+        "python3",
+        ["-I", "-c", pyConfigOp, "revoke", "agy", home5, ".gemini/config/mcp_config.json", "1000", "1000", ""],
+        { encoding: "utf8" },
+      );
+      expect(emptyRevoke.status, emptyRevoke.stderr).toBe(0);
+
+      const emptyAttach = spawnSync(
+        "python3",
+        ["-I", "-c", pyConfigOp, "attach", "agy", home5, ".gemini/config/mcp_config.json", "1000", "1000", "https://inference.example.com/mcp"],
+        { input: "hs_empty_123\n", encoding: "utf8" },
+      );
+      expect(emptyAttach.status, emptyAttach.stderr).toBe(0);
+      expect(statSync(agyCfgPath).mode & 0o777).toBe(0o600);
+      const written = JSON.parse(readFileSync(agyCfgPath, "utf8")) as {
+        mcpServers: { m5: { serverUrl: string; headers: { Authorization: string } } };
+      };
+      expect(written.mcpServers.m5).toMatchObject({
+        serverUrl: "https://inference.example.com/mcp",
+        headers: { Authorization: "Bearer hs_empty_123" },
+      });
     } finally {
       rmSync(base, { recursive: true, force: true });
     }
