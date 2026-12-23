@@ -531,3 +531,137 @@ test("wrapper operands: expansions, --, attached values, validation and env opti
   ];
   for (const [command, expected] of cases) assert.deepEqual(classifyCommand(command).kinds, expected, command);
 });
+
+// INFER-550 follow-ups: conditional mutations and scripts whose effect is not visible.
+const edit = [start("e", "edit"), end("e", "edit", true)];
+const bash = (id: string, command: string, ok: boolean, code = 1) => [start(id, "bash", command), end(id, "bash", ok, code)];
+
+test("INFER-550: a conditional mutation counts unless the exit status rules it out", () => {
+  // [command, exited zero, edits expected]
+  const cases: Array<[string, boolean, number]> = [
+    // After `||`: a zero exit does not show whether the mutation ran.
+    ["npm test || sed -i 's/a/b/' src/x.ts", true, 1],
+    ["npm test || sed -i 's/a/b/' src/x.ts", false, 0], // the sed was the last to fail
+    ["true || sed -i 's/a/b/' src/x.ts", true, 0],
+    ["false || sed -i 's/a/b/' src/x.ts", true, 1],
+    // In a failed `&&` chain: a later segment may be the one that failed.
+    ["npm test && sed -i 's/a/b/' src/x.ts && npm run typecheck", false, 1],
+    ["npm test && sed -i 's/a/b/' src/x.ts", false, 0],
+    ["false && sed -i 's/a/b/' src/x.ts && npm test", false, 0],
+    // The status of an earlier list is not visible.
+    ["npm test && sed -i 's/a/b/' src/x.ts; echo done", true, 1],
+    ["npm test && sed -i 's/a/b/' src/x.ts\nnpm test", false, 1],
+    ["false && sed -i 's/a/b/' src/x.ts; echo done", true, 0],
+    ["false && true || sed -i 's/a/b/' src/x.ts", true, 1],
+    // The exit status of a background list is not reported.
+    ["npm test && sed -i 's/a/b/' src/x.ts &", false, 1],
+    // `set -e` may end the shell anywhere.
+    ["set -e; sed -i 's/a/b/' src/x.ts; npm test; echo done", false, 1],
+  ];
+  for (const [command, ok, edits] of cases) assert.equal(run(...bash("1", command, ok)).edits, edits, `${command} -> ${ok}`);
+});
+
+test("INFER-550: a conditional mutation after a green check is not reported as verified", () => {
+  const s = run(...edit, ...bash("1", "npm test", true), ...bash("2", "npm run typecheck || sed -i 's/a/b/' src/x.ts", true));
+  assert.equal(s.verificationClass, "checked-before-last-edit-only");
+  assert.equal(s.uncertainEdits, 1);
+});
+
+test("INFER-550: a failed command may still have edited, except a plain mutator on one target", () => {
+  const cases: Array<[string, number]> = [
+    ["sed -i 's/a/b/' src/x.ts", 0], ["mv a b", 0], ["rm a", 0], ["git checkout -- a", 0],
+    ["sed -i 's/a/b/' src/x.ts src/y.ts", 1], ["sed -i 's/a/b/' src/*.ts", 1], ["rm a b", 1], ["cp -r a b", 1],
+    ["git merge topic", 1], ["patch -p1 -i a.patch", 1], ["npx eslint --fix src", 1],
+    ["npm test > src/expected.txt", 1], ["node codemod.js", 1], ["bash -c 'sed -i s/a/b/ x.ts; npm test'", 1],
+    ["bash -c 'sed -i s/a/b/ x.ts'", 0], ["sed -i s/a/b/ x.ts | false", 1],
+  ];
+  for (const [command, edits] of cases) assert.equal(run(...bash("1", command, false)).edits, edits, command);
+  // Killed or refused (no exit code in the result): nothing is known.
+  const killed = JSON.stringify({ type: "tool_execution_end", toolCallId: "1", toolName: "bash", isError: true,
+    result: { content: [{ type: "text", text: "Command timed out after 60 seconds" }] } });
+  const s = run(start("1", "bash", "npm test && sed -i 's/a/b/' src/x.ts"), killed);
+  assert.deepEqual([s.edits, s.uncertainEdits], [1, 1]);
+});
+
+test("INFER-550: running a script may edit", () => {
+  for (const c of ["node codemod.js", "node scripts/fix.mjs src", "npx tsx scripts/gen.ts", "ts-node gen.ts", "python3 fix.py",
+    "python -m tools.gen", "node < fix.js", "./fix.sh", "scripts/fix.sh src", "/w/tools/gen", "../gen.sh", "bash fix.sh", "make", "make gen",
+    "npm run format", "npm run lint:fix", "npm install", "npm audit fix", "pnpm codegen", "yarn", "npx biome check --write",
+    "npm test && node codemod.js", "npm test | node report.js", "CI=1 timeout 5 ./fix.sh", "source fix.sh", ". ./fix.sh",
+    "for f in a b; do ./fix.sh $f; done", "(cd x && npm run format)", "bash -lc 'node codemod.js'",
+  ]) assert.equal(classifyCommand(c).mutates, true, c);
+  for (const c of ["node --version", "node -v", "python3 --version", "node --check src/a.js", "npm ls", "npm view x version", "npm run",
+    "npm --version", "npm audit", "npm config get registry", "make --version", "npm test", "npm run typecheck", "node --test", "npx tsx --test test/a.test.ts",
+    "npx prettier --check .", "npx eslint src", "./node_modules/.bin/biome check", "/usr/bin/grep x a.ts", "bash -lc 'npm test'",
+    "for i in 1 2; do npm test; done", "if npm run typecheck; then echo ok; fi", "cat ./src/a.ts", "ls /tmp"]) {
+    assert.equal(classifyCommand(c).mutates, false, c);
+  }
+});
+
+test("INFER-550: uncertainEdits separates possible edits from certain ones", () => {
+  const of = (command: string, ok = true) => { const s = run(...bash("1", command, ok)); return [s.edits, s.bashMutations, s.uncertainEdits]; };
+  assert.deepEqual(of("node codemod.js"), [1, 1, 1]);
+  assert.deepEqual(of("sed -i s/a/b/ x.ts"), [1, 1, 0]);
+  assert.deepEqual(of("node gen.js > src/value.ts"), [1, 1, 0]); // the redirect surely wrote
+  assert.deepEqual(of("sed -i s/a/b/ x.ts && node codemod.js"), [1, 1, 0]);
+  assert.deepEqual(of("npm test || sed -i s/a/b/ x.ts"), [1, 1, 1]);
+  assert.equal(run(...edit).uncertainEdits, 0);
+});
+
+test("INFER-550: under set -e a check after a possible failure is not certain to have run", () => {
+  const red = run(...edit, ...bash("1", "set -e\nnpx tsc --noEmit\nnpm test", false));
+  assert.deepEqual([red.typecheckRuns, red.testRuns], [1, 0]);
+  const green = run(...edit, ...bash("1", "set -euo pipefail\nnpx tsc --noEmit\nnpm test", true));
+  assert.deepEqual([green.typecheckRuns, green.testRuns], [1, 1]);
+  assert.equal(run(...edit, ...bash("1", "set -e; npm test", false)).testRuns, 1);
+});
+
+test("INFER-550: the observer stays linear in the number of segments", () => {
+  const t0 = Date.now();
+  for (const command of ["rm a||".repeat(1300) + "x", "rm a;".repeat(1600), "npm ".repeat(5000), "do ".repeat(6000), "; ".repeat(9000)]) {
+    run(...bash("1", command, true));
+  }
+  assert.ok(Date.now() - t0 < 500);
+});
+
+// Codex review of #734.
+test("INFER-550: Codex on #734, missed edits", () => {
+  // [command, exited zero]
+  const edits: Array<[string, boolean]> = [
+    ["npx tsc --showConfig > tsconfig.effective.json", true],
+    ["npx tsc --version | tee versions.txt", true],
+    ["npx tsc --init", true],
+    ["npx vitest run --update", true], ["npx jest -u", true], ["npm test -- -u", true],
+    ["git apply --reject changes.patch", false],
+    ['make -j"$(nproc)" generate', true],
+    ["cd src || exit 1; scripts/generate", true],
+    ["npm run build", true],
+    ["npx tsx tests/generate-fixtures.ts", true],
+    [`printf '%s' '${"x".repeat(16384)}' > src/generated.ts`, true],
+    ["sort -o src/words.txt src/words.txt", true],
+    ["git diff --output=changes.patch", true],
+    ["truncate -s0 src/a.ts missing/b.ts", false],
+  ];
+  for (const [command, ok] of edits) assert.equal(run(...bash("1", command, ok)).edits, 1, command.slice(0, 60));
+  for (const c of ["npx tsc --version", "npx tsc --version | cat", "command -v tsc", "git diff", "sort a.txt",
+    "cd src || exit 1; /usr/bin/grep x a.ts", "(node_modules/.bin/tsc --noEmit)"]) assert.equal(classifyCommand(c).mutates, false, c);
+});
+
+test("INFER-550: Codex on #734, checks that did not certainly run", () => {
+  for (const c of ["npm run build", "npx tsx tests/generate-fixtures.ts", "npx tsc -showConfig", "npx jest --list-tests",
+    "exec true && npm test", "timeout 30 CI=1 npm test", "npm test < missing.txt", "npm test &&", "npm test |"]) {
+    assert.deepEqual(kindsOf(c), [], c);
+  }
+  assert.deepEqual(kindsOf("npm test < /dev/null"), ["tests"]);
+  assert.deepEqual(kindsOf("CI=1 timeout 30 env FOO=1 npm test"), ["tests"]);
+  assert.equal(run(...edit, ...bash("1", 'set -euo pipefail; echo "$UNSET"; npm test', false)).testRuns, 0);
+});
+
+test("INFER-550: Codex on #734, linear scans", () => {
+  const t0 = Date.now();
+  classifyCommand("tsx " + "test/".repeat(1600) + "x");
+  const calls = (n: number, tool: string) => Array.from({ length: n }, (_, i) => bash(`${tool}${i}`, tool, true)).flat();
+  const s = run(...calls(10_000, "touch a"), ...calls(10_000, "npm test"));
+  assert.equal(s.testRuns, 10_000);
+  assert.ok(Date.now() - t0 < 1000);
+});

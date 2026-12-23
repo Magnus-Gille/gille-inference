@@ -61,6 +61,9 @@ jobs:
           sudo -n env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin GITHUB_ACTIONS=true RUNNER_ENVIRONMENT=github-hosted \
             GI_NATIVE_PROBE="$RUNNER_TEMP/native-producer-probe" "$RUNNER_TEMP/producer-channel-tests" \
             -test.run '^TestNativeProducerChannel$' -test.v -test.timeout=20s
+      - name: Prove fixture mount cleanup fails closed on injected faults
+        run: |
+          "$RUNNER_TEMP/producer-channel-tests" -test.run '^TestFixtureMount' -test.v -test.timeout=10s
       - name: Prove replay regression rejects a client with nonce validation removed
         run: |
           python3 - <<'PY'
@@ -88,3 +91,13 @@ jobs:
               raise SystemExit('replay mutant did not fail its behavioral assertion')
           print('red: replay regression rejects missing nonce validation')
           PY
+      # t.Cleanup does not run when the test binary is killed or hits -test.timeout, and it
+      # refuses to remove what it cannot account for. Report either case; the VM is discarded.
+      - name: Verify the fixture directory is gone
+        if: always()
+        run: |
+          directory=/run/llama-swap-observer
+          if [[ ! -e "$directory" && ! -L "$directory" ]]; then exit 0; fi
+          echo 'producer fixture directory exists after the job' >&2
+          findmnt -n -o TARGET,SOURCE,FSTYPE --mountpoint "$directory" >&2 || true
+          exit 1

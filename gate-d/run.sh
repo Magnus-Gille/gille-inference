@@ -864,7 +864,7 @@ if os.environ.get('GD_EXTERNAL')=='1':
     vspec={'verificationClass':('no-edit','never-checked','checked-before-last-edit-only','stopped-on-red','checked-green-after-last-edit','checked-after-last-edit-unknown'),
            'typecheckRuns':int,'testRuns':int,'typecheckAfterLastEdit':bool,'testsAfterLastEdit':bool,
            'lastTypecheckOutcome':outcome,'lastTestOutcome':outcome,'stoppedWithFailingCheck':bool,
-           'ambiguousCheckOutcomes':int,'firstEditTurn':'turn','lastEditTurn':'turn','edits':int}
+           'ambiguousCheckOutcomes':int,'firstEditTurn':'turn','lastEditTurn':'turn','edits':int,'uncertainEdits':int}
     ver=raw.get('verification') if p and isinstance(raw,dict) else None
     ok=isinstance(ver,dict) and ver.get('schema')=='gate-d-r3/verification-telemetry@1'
     # verificationSchema is the measured/not-measured flag: several fields are legitimately null

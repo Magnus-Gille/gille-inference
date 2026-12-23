@@ -100,7 +100,8 @@ Contract:
   `detectableFailureAtStop` from `at-stop.sh` (run after the arm, before `check.sh` stages the hidden
   oracle), and the pi-transcript fields `verificationClass`, `typecheckRuns`, `testRuns`,
   `typecheckAfterLastEdit`, `testsAfterLastEdit`, `lastTypecheckOutcome`, `lastTestOutcome`,
-  `stoppedWithFailingCheck`, `ambiguousCheckOutcomes`, `firstEditTurn`, `lastEditTurn` and `edits`.
+  `stoppedWithFailingCheck`, `ambiguousCheckOutcomes`, `firstEditTurn`, `lastEditTurn`, `edits` and
+  `uncertainEdits`.
   `null` means not measured for the at-stop fields (a failed, timed-out or off-schema script, which
   also prints a warning). For the transcript fields use `verificationSchema`: it names the classifier
   when the fields were measured and is `null` otherwise (non-pi arms), because some of those fields
@@ -190,3 +191,16 @@ The telemetry parser is also a standalone CLI for a local pi transcript:
 
 Its summary keeps the `gate-d-r3/verification-telemetry@1` fields and uses one token-based command
 classifier for both the runner and the CLI.
+
+A check is credited only when it certainly ran; an edit is recorded whenever one may have happened.
+A mutation after `||` or inside a failed `&&` chain therefore counts unless the exit status rules it
+out, and running a script (`node codemod.js`, `./fix.sh`, `npm run format`, `make`) counts as an edit
+because the script's effect is not visible. The cost is that trying out the program by hand after a
+green test reads as "checked before the last edit". `uncertainEdits` counts the bash edits recorded
+only on that basis, so an analysis can separate them: rows with `uncertainEdits` of 0 are unaffected.
+Rows from before this rule (INFER-550, December 2026) have no `uncertainEdits` field; do not compare
+their `edits` or `verificationClass` with later rows without re-running the CLI on the transcripts.
+
+Known limits: a bare program the classifier does not know (`codegen`) counts as an edit only when its
+arguments name a mutating program or a write flag, and a script in the background is ordered as if it
+finished with its command.
