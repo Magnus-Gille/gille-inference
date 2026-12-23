@@ -23,8 +23,9 @@ def stub_container(_config, repo, request):
 
 
 w.run_container = stub_container
-if not Path('/proc/self/cmdline').exists():
-    w.prewarm_launcher_alive = lambda name=None: False
+proc_dir = w.ROOT / 'proc'
+proc_dir.mkdir(exist_ok=True)
+w.PROC = proc_dir
 stub_podman = w.ROOT / 'stub-podman'
 stub_podman.write_text('#!/bin/sh\nif [ "$1" = "ps" ]; then exit 0; fi\nexit 1\n')
 stub_podman.chmod(0o700)

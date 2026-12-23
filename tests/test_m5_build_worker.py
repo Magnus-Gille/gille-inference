@@ -306,6 +306,19 @@ class PrewarmResidue(unittest.TestCase):
                 w.check_prewarm_residue(self.podman(exists_code=1), self.locks)
             self.assertIsNone(raised.exception.diagnostic_code)
 
+    @unittest.skipUnless(Path('/proc/self/cmdline').exists(), 'needs Linux /proc')
+    def test_prewarm_launcher_detection_finds_live_process(self):
+        import subprocess
+        name = 'gille-prewarm-abcdef012345'
+        self.assertFalse(self._orig_prewarm_launcher_alive(name))
+        child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)', name])
+        try:
+            self.assertTrue(self._orig_prewarm_launcher_alive(name))
+        finally:
+            child.kill()
+            child.wait()
+        self.assertFalse(self._orig_prewarm_launcher_alive(name))
+
 
 if __name__ == '__main__':
     unittest.main()

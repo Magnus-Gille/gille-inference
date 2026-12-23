@@ -278,9 +278,10 @@ class FixtureResidue(unittest.TestCase):
             patcher = mock.patch.object(w, 'launcher_alive', return_value=False)
             patcher.start()
             self.addCleanup(patcher.stop)
-            patcher2 = mock.patch.object(w, 'prewarm_launcher_alive', return_value=False)
-            patcher2.start()
-            self.addCleanup(patcher2.stop)
+        # Isolate from concurrent m5-build-prewarm tests sharing the CI runner UID.
+        patcher2 = mock.patch.object(w, 'prewarm_launcher_alive', return_value=False)
+        patcher2.start()
+        self.addCleanup(patcher2.stop)
 
     def podman(self, exists_code):
         runtime = self.locks / 'podman'
