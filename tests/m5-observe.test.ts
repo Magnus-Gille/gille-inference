@@ -846,7 +846,10 @@ describe("m5-observe collector", () => {
   });
 
   it("INFER-603: a hex key in a credential position, or any other length or shape, still counts", () => {
+    const B64 = Buffer.from("m5-observe fixture 0123456789 ab").toString("base64"); // padded: ends in "="
+    expect(B64.endsWith("=")).toBe(true);
     const cases = [
+      [`-uadmin:${B64}`], ["-c", `mysql -p${B64} db`], ["-c", `run -p${B64} ${SHA1}`],
       ["--api-key", SHA256], ["--gateway-token", SHA256], [`--gateway-token=${SHA256}`], [`GW_KEY=${SHA256}`],
       [`x-api-key: ${SHA256}`], ["-H", `x-id: ${SHA256}`], [`Bearer ${SHA256}`], [`https://hooks.example.org/${SHA256}`],
       [`https://example.org/?key=${SHA1}`], ["-a", SHA256], ["-a", `prefix:${SHA256}`], ["-u", `user:${SHA256}`], [`--user=user:${SHA256}`], ["--proxy-user", `user:${SHA256}`], [`-uuser:${SHA1}`], ["-U", `user:${SHA1}`], [`-p${SHA256}`],

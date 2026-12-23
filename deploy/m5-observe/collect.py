@@ -201,6 +201,7 @@ DIGEST_PIECE = re.compile(r"(?:(?:sha256|sha1|libpod|libpod-conmon|docker|cri-co
 # after no option at all or one of these; as a component of an absolute local path; after "sha256:".
 DIGEST_OPTS = {"-id", "--id", "-c", "--cid", "-u", "--cuuid", "--exit-command-arg", "--commit", "--sha",
                "--sha256", "--digest", "--rev", "--revision", "--ref", "--detach", "--"}
+SHELL_PUNCT = "'\"();&|"
 DIGEST_ALGO = re.compile(r"(?:^|@)sha(?:256|1)\Z")
 REMOTE_URL = re.compile(r"(?<![A-Za-z0-9+.-])(?!(?:file|unix)://)[A-Za-z][A-Za-z0-9+.-]{0,31}://", re.I)
 # Broader than SENSITIVE_NAME (--passphrase, requirepass, AUTH <password>): it only withholds the exemption.
@@ -214,7 +215,7 @@ def _digests_only(tok, prev):
             or PREFIXED_SECRET.search(tok):  # a known key form, also a short one (AKIA…)
         return False
     for word in tok.split():
-        word = word.strip("'\"();&|")
+        word = word.strip(SHELL_PUNCT)
         if len(word) < 24:  # shorter than any opaque run: only the context of the next word
             prev = word
             continue
@@ -259,8 +260,11 @@ def token_is_secret(tok, prev=""):
         return True
     if _has_auth_value(tok):
         return True
-    if not any(x and _looks_secret(x) for x in re.split(r"[\s:,;=/]", tok)):
+    suspects = [x for x in re.split(r"[\s:,;=/]", tok) if x and _looks_secret(x)]
+    if not suspects:
         return False
+    if not all(DIGEST_PIECE.match(x.strip(SHELL_PUNCT)) for x in suspects):
+        return True  # anything that is not a digest always counts; only then does context matter
     return not _digests_only(whole, prev[:MAX_SCAN_CHARS])
 
 
