@@ -1211,13 +1211,34 @@ describe("LFM3 on the lfm3 runtime (INFER-583)", () => {
       expect(inspectModelRuntimeCompatibility(lfm3Input({ sources })).supported).toBe(false);
     }
 
-    // Legitimate MMPROJ companion and getattr() inside a def method continue to pass.
+    // Legitimate MMPROJ companion, @ModelBase.example, and getattr() inside a def method continue to pass.
     const good = lfm3Sources();
     good["conversion/lfm3.py"] =
-      `@ModelBase.register("Lfm3ForCausalLM", "Lfm3VlForConditionalGeneration")\nclass LFM3Model(TextModel):\n` +
+      `@ModelBase.register("Lfm3ForCausalLM", "Lfm3VlForConditionalGeneration")\n@ModelBase.example("LiquidAI/LFM3-1.7B")\nclass LFM3Model(TextModel):\n` +
       `    model_arch = gguf.MODEL_ARCH.LFM3\n    def helper(self):\n        return getattr(self, "x", None)\n\n` +
       `@ModelBase.register("Lfm3ForCausalLM")\nclass GoodMmproj(MmprojModel):\n    model_arch = gguf.MODEL_ARCH.MMPROJ\n`;
     expect(inspectModelRuntimeCompatibility(lfm3Input({ sources: good })).supported).toBe(true);
+  });
+
+  it("closes Round-3 .model_arch, alias, decorator, metaclass, and def-body global/globals bypasses (INFER-584 R3)", () => {
+    for (const bad of [
+      `@ModelBase.register("Lfm3ForCausalLM")\nclass LFM3Model(TextModel):\n    model_arch = gguf.MODEL_ARCH.LFM3\n\nfor LFM3Model.model_arch in [gguf.MODEL_ARCH.LFM2]: pass\n`,
+      `@ModelBase.register("Lfm3ForCausalLM")\nclass LFM3Model(TextModel):\n    model_arch = gguf.MODEL_ARCH.LFM3\n\nwith open("x") as LFM3Model.model_arch: pass\n`,
+      `@ModelBase.register("Lfm3ForCausalLM")\nclass LFM3Model(TextModel):\n    model_arch = gguf.MODEL_ARCH.LFM3\n\n_ = [0 for LFM3Model.model_arch in [gguf.MODEL_ARCH.LFM2]]\n`,
+      `@ModelBase.register("Lfm3ForCausalLM")\nclass LFM3Model(TextModel):\n    model_arch = gguf.MODEL_ARCH.LFM3\n\n(LFM3Model).model_arch = gguf.MODEL_ARCH.LFM2\n`,
+      `@ModelBase.register("Lfm3ForCausalLM")\nclass LFM3Model(TextModel):\n    model_arch = gguf.MODEL_ARCH.LFM3\n\ntype.__setattr__(LFM3Model, "model_arch", gguf.MODEL_ARCH.LFM2)\n`,
+      `def evil(c):\n    c.model_arch = gguf.MODEL_ARCH.LFM2\n    return c\n@ModelBase.register("Lfm3ForCausalLM")\nclass LFM3Model(TextModel):\n    model_arch = gguf.MODEL_ARCH.LFM3\n\n@ModelBase.register("Lfm3ForCausalLM")\n@evil\nclass V(MmprojModel):\n    pass\n`,
+      `@ModelBase.register("Lfm3ForCausalLM")\nclass LFM3Model(TextModel):\n    model_arch = gguf.MODEL_ARCH.LFM3\n\n@ModelBase.register("Lfm3ForCausalLM")\nclass V(MmprojModel, metaclass=M):\n    pass\n`,
+      `@ModelBase.register("Lfm3ForCausalLM")\nclass LFM3Model(TextModel):\n    model_arch = gguf.MODEL_ARCH.LFM3\n\nclass A(MmprojModel):\n    pass\ndef f():\n    global A\n    A = LFM3Model\nf()\n@ModelBase.register("Lfm3ForCausalLM")\nclass V(A):\n    pass\n`,
+      `@ModelBase.register("Lfm3ForCausalLM")\nclass LFM3Model(TextModel):\n    model_arch = gguf.MODEL_ARCH.LFM3\n\nclass A(MmprojModel):\n    pass\ndef f():\n    globals()["A"] = LFM3Model\nf()\n@ModelBase.register("Lfm3ForCausalLM")\nclass V(A):\n    pass\n`,
+      `@ModelBase.register("Lfm3ForCausalLM")\nclass LFM3Model(TextModel):\n    model_arch = gguf.MODEL_ARCH.LFM3\n\nX = LFM3Model\nX.model_arch = gguf.MODEL_ARCH.LFM2\n`,
+      `@evil\n@ModelBase.register("Lfm3ForCausalLM")\nclass LFM3Model(TextModel):\n    model_arch = gguf.MODEL_ARCH.LFM3\n`,
+      `@ModelBase.register("Lfm3ForCausalLM")\nclass LFM3Model(TextModel, metaclass=M):\n    model_arch = gguf.MODEL_ARCH.LFM3\n`,
+    ]) {
+      const sources = lfm3Sources();
+      sources["conversion/lfm3.py"] = bad;
+      expect(inspectModelRuntimeCompatibility(lfm3Input({ sources })).supported).toBe(false);
+    }
   });
 
   it("requires an active switch case arm in src/llama-model.cpp to return new runtimeClass (INFER-584)", () => {

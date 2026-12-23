@@ -169,7 +169,9 @@ function pythonLogicalLines(source: string): Token[][] | null {
 }
 
 const PY_COMPOUND_HEADS = new Set(["if", "elif", "else", "for", "async", "while", "try", "except", "finally", "with", "match", "case"]);
-const PY_REFLECTIVE = new Set(["getattr", "setattr", "delattr", "globals", "locals", "vars", "exec", "eval"]);
+const PY_REFLECTIVE = new Set(["getattr", "setattr", "delattr", "globals", "locals", "vars", "exec", "eval", "__setattr__", "__delattr__"]);
+const PY_MUTATING_REFLECTIVE = new Set(["setattr", "delattr", "__setattr__", "__delattr__", "globals", "exec", "eval"]);
+const PY_DUNDER_REFLECTIVE = new Set(["__setattr__", "__delattr__"]);
 
 function topLevelColonIndex(tokens: Token[]): number {
   let depth = 0;
@@ -189,7 +191,57 @@ function classHeaderHasInlineBody(line: Token[]): boolean {
 
 function hasReflectiveName(line: Token[]): boolean {
   return line.some((token, idx) =>
-    token.kind === "name" && PY_REFLECTIVE.has(token.text) && line[idx - 1]?.text !== "."
+    token.kind === "name" && PY_REFLECTIVE.has(token.text)
+    && (PY_DUNDER_REFLECTIVE.has(token.text) || line[idx - 1]?.text !== ".")
+  );
+}
+
+function hasMutatingReflectiveName(line: Token[]): boolean {
+  return line.some((token, idx) =>
+    token.kind === "name" && PY_MUTATING_REFLECTIVE.has(token.text)
+    && (PY_DUNDER_REFLECTIVE.has(token.text) || line[idx - 1]?.text !== ".")
+  );
+}
+
+function containsModelArchAttr(line: Token[]): boolean {
+  for (let i = 0; i + 1 < line.length; i++) {
+    if (line[i]!.kind === "op" && line[i]!.text === "." && line[i + 1]!.kind === "name" && line[i + 1]!.text === "model_arch") {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isModelBaseExampleDecorator(line: Token[]): boolean {
+  const head = ["@", "ModelBase", ".", "example", "("];
+  return line.length >= head.length + 1
+    && line[0]!.col0 === true
+    && head.every((text, index) => line[index]!.text === text)
+    && line[line.length - 1]!.text === ")";
+}
+
+function isModelBaseRegisterPlain(line: Token[]): boolean {
+  const head = ["@", "ModelBase", ".", "register", "("];
+  if (line.length < head.length + 1 || line[0]!.col0 !== true) return false;
+  if (!head.every((text, index) => line[index]!.text === text)) return false;
+  if (line[line.length - 1]!.text !== ")") return false;
+  let args = line.slice(head.length, -1);
+  if (args.length > 0 && args[args.length - 1]!.kind === "op" && args[args.length - 1]!.text === ",") {
+    args = args.slice(0, -1);
+  }
+  if (args.length === 0) return false;
+  for (let index = 0; index < args.length; index++) {
+    const token = args[index]!;
+    if (index % 2 === 0) {
+      if (token.kind !== "str" || token.value === undefined || token.opaque === true) return false;
+    } else if (token.text !== ",") return false;
+  }
+  return true;
+}
+
+function lineMentionsBareName(line: Token[], target: string): boolean {
+  return line.some((token, idx) =>
+    token.kind === "name" && token.text === target && line[idx - 1]?.text !== "."
   );
 }
 
@@ -333,48 +385,6 @@ function stmtBindsOrDeletesName(
   return false;
 }
 
-function stmtMutatesAttr(stmt: Token[], obj: string, attr: string): boolean {
-  const isAttr = (i: number) =>
-    i + 2 < stmt.length
-    && stmt[i]!.kind === "name" && stmt[i]!.text === obj && stmt[i - 1]?.text !== "."
-    && stmt[i + 1]!.kind === "op" && stmt[i + 1]!.text === "."
-    && stmt[i + 2]!.kind === "name" && stmt[i + 2]!.text === attr;
-  if (stmt[0]?.kind === "name" && stmt[0].text === "del") {
-    return stmt.some((_, i) => isAttr(i));
-  }
-  for (let i = 0; i + 3 < stmt.length; i++) {
-    if (isAttr(i) && stmt[i + 3]!.kind === "op" && stmt[i + 3]!.text === ":=") return true;
-  }
-  let depth = 0;
-  let lastAssignIdx = -1;
-  for (let i = 0; i < stmt.length; i++) {
-    const token = stmt[i]!;
-    if (token.kind === "op" && (token.text === "(" || token.text === "[" || token.text === "{")) depth++;
-    else if (token.kind === "op" && (token.text === ")" || token.text === "]" || token.text === "}") && depth > 0) depth--;
-    else if (depth === 0 && token.kind === "op" && token.text.endsWith("=") && !PY_COMPARISONS.has(token.text) && token.text !== ":=") {
-      lastAssignIdx = i;
-    }
-  }
-  if (lastAssignIdx >= 0) {
-    for (let i = 0; i + 2 < lastAssignIdx; i++) {
-      if (isAttr(i)) return true;
-    }
-  }
-  return false;
-}
-
-function lineMutatesAttr(line: Token[], obj: string, attr: string): boolean {
-  const colon = line[0]?.kind === "name" && (PY_COMPOUND_HEADS.has(line[0].text) || line[0].text === "def" || line[0].text === "class")
-    ? topLevelColonIndex(line)
-    : -1;
-  if (colon >= 0) {
-    if (stmtMutatesAttr(line.slice(0, colon), obj, attr)) return true;
-    const inline = line.slice(colon + 1);
-    return inline.length > 0 && splitTopLevelSemicolons(inline).some((s) => stmtMutatesAttr(s, obj, attr));
-  }
-  return splitTopLevelSemicolons(line).some((s) => stmtMutatesAttr(s, obj, attr));
-}
-
 function lineTouchesName(line: Token[], target: string, opts: { allowPlainImport?: boolean } = {}): boolean {
   const colon = line[0]?.kind === "name" && (PY_COMPOUND_HEADS.has(line[0].text) || line[0].text === "def" || line[0].text === "class")
     ? topLevelColonIndex(line)
@@ -425,9 +435,8 @@ function classBaseNames(header: Token[]): string[] | null {
   let entry: Token[] = [];
   const flush = (): boolean => {
     if (entry.length === 0) return true;
-    // Skip keyword arguments such as `metaclass=...`.
-    if (entry.length >= 2 && entry[0]!.kind === "name" && entry[1]!.kind === "op" && entry[1]!.text === "=") return true;
-    // Allow only bare identifier bases so dotted names like `evil.MmprojModel` fail closed.
+    // Allow only bare identifier bases — reject dotted names (`evil.MmprojModel`) and keyword
+    // arguments (`metaclass=...`) so a metaclass cannot mutate `model_arch` before registration.
     if (entry.length !== 1 || entry[0]!.kind !== "name") return false;
     bases.push(entry[0]!.text);
     return true;
@@ -541,15 +550,26 @@ function classBodyModelArchState(
 export function converterClassEmits(source: string, converterClass: string, ggufArch: string): boolean {
   const lines = pythonLogicalLines(source);
   if (lines === null) return false;
+  for (const line of lines) {
+    if (hasMutatingReflectiveName(line)) return false;
+  }
   for (const idx of nonDefScopeLineIndices(lines)) {
     const line = lines[idx]!;
     if (hasReflectiveName(line)) return false;
-    if (lineMutatesAttr(line, converterClass, "model_arch")) return false;
+    if (containsModelArchAttr(line)) return false;
+    const isModuleClassHeader = line[0]!.col0 === true && line[0]!.text === "class";
+    if (!isModuleClassHeader && lineMentionsBareName(line, converterClass)) return false;
   }
   let found = 0;
   for (let index = 0; index < lines.length; index++) {
     const line = lines[index]!;
     if (line[0]!.col0 !== true || line[0]!.text !== "class" || line[1]?.text !== converterClass) continue;
+    if (classBaseNames(line) === null) return false;
+    for (let above = index - 1; above >= 0; above--) {
+      const decorator = lines[above]!;
+      if (decorator[0]!.col0 !== true || decorator[0]!.text !== "@") break;
+      if (!isModelBaseRegisterPlain(decorator) && !isModelBaseExampleDecorator(decorator)) return false;
+    }
     if (classBodyModelArchState(lines, index, ggufArch) !== "exact") return false;
     found++;
   }
@@ -588,32 +608,15 @@ export function converterRegistersClass(source: string, architecture: string, co
   if (lines === null) return false;
 
   const scopeIndices = nonDefScopeLineIndices(lines);
-  // Fail closed on reflective calls at module/class-execution scope or any MmprojModel shadowing/capture.
+  // Fail closed on mutating reflective calls anywhere (including `def` bodies), reflective calls
+  // at module/class-execution scope, or any MmprojModel shadowing/capture.
+  for (const line of lines) {
+    if (hasMutatingReflectiveName(line)) return false;
+    if (lineTouchesName(line, "MmprojModel", { allowPlainImport: true })) return false;
+  }
   for (const idx of scopeIndices) {
     if (hasReflectiveName(lines[idx]!)) return false;
   }
-  for (const line of lines) {
-    if (lineTouchesName(line, "MmprojModel", { allowPlainImport: true })) return false;
-  }
-
-  const registersPlain = (line: Token[]): boolean => {
-    const head = ["@", "ModelBase", ".", "register", "("];
-    if (line.length < head.length + 1 || line[0]!.col0 !== true) return false;
-    if (!head.every((text, index) => line[index]!.text === text)) return false;
-    if (line[line.length - 1]!.text !== ")") return false;
-    let args = line.slice(head.length, -1);
-    if (args.length > 0 && args[args.length - 1]!.kind === "op" && args[args.length - 1]!.text === ",") {
-      args = args.slice(0, -1);
-    }
-    if (args.length === 0) return false;
-    for (let index = 0; index < args.length; index++) {
-      const token = args[index]!;
-      if (index % 2 === 0) {
-        if (token.kind !== "str" || token.value === undefined || token.opaque === true) return false;
-      } else if (token.text !== ",") return false;
-    }
-    return true;
-  };
 
   const registersArchIn = (line: Token[]): boolean => {
     const headLen = 5; // @ ModelBase . register (
@@ -627,7 +630,7 @@ export function converterRegistersClass(source: string, architecture: string, co
   // Collect all module-scope classes, their base-class lists, and their decorator stacks.
   const localClasses = new Map<string, { lineIndex: number; bases: string[] | null } | null>();
   const recognizedDecorators = new Set<number>();
-  const classEntries: { name: string; registersArch: boolean }[] = [];
+  const classEntries: { name: string; registersArch: boolean; decoratorIndices: number[] }[] = [];
 
   for (let index = 0; index < lines.length; index++) {
     const line = lines[index]!;
@@ -635,18 +638,20 @@ export function converterRegistersClass(source: string, architecture: string, co
     const className = line[1]!.text;
     localClasses.set(className, localClasses.has(className) ? null : { lineIndex: index, bases: classBaseNames(line) });
     let registersArch = false;
+    const decoratorIndices: number[] = [];
     for (let above = index - 1; above >= 0; above--) {
       const decorator = lines[above]!;
       if (decorator[0]!.col0 !== true || decorator[0]!.text !== "@") break;
+      decoratorIndices.push(above);
       if (containsAttrChain(decorator, "ModelBase", "register")) {
-        if (!registersPlain(decorator)) return false;
+        if (!isModelBaseRegisterPlain(decorator)) return false;
         recognizedDecorators.add(above);
         if (registersArchIn(decorator)) registersArch = true;
       } else if (containsRegisterAttr(decorator)) {
         return false;
       }
     }
-    classEntries.push({ name: className, registersArch });
+    classEntries.push({ name: className, registersArch, decoratorIndices });
   }
 
   // Reject any `.register` attribute access anywhere outside recognised col0 class decorators.
@@ -655,11 +660,16 @@ export function converterRegistersClass(source: string, architecture: string, co
     if (containsRegisterAttr(lines[index]!)) return false;
   }
 
+  const hasOnlyAllowedDecorators = (decoratorIndices: number[]): boolean =>
+    decoratorIndices.every((idx) =>
+      isModelBaseRegisterPlain(lines[idx]!) || isModelBaseExampleDecorator(lines[idx]!)
+    );
+
   const isProvenMmproj = (className: string, activePath = new Set<string>()): boolean => {
     const entry = localClasses.get(className);
     if (!entry || !entry.bases || entry.bases.length === 0 || activePath.has(className)) return false;
-    // Reject any rebinding, capture, or deletion of this class name outside its own header.
-    for (const idx of scopeIndices) {
+    // Reject any rebinding, capture, or deletion of this class name anywhere (including `def` bodies).
+    for (let idx = 0; idx < lines.length; idx++) {
       if (idx === entry.lineIndex) continue;
       if (lineTouchesName(lines[idx]!, className, { allowPlainImport: false })) return false;
     }
@@ -684,10 +694,10 @@ export function converterRegistersClass(source: string, architecture: string, co
   let matchingFound = 0;
   for (const entry of classEntries) {
     if (entry.name === converterClass) {
-      if (!entry.registersArch) return false;
+      if (!entry.registersArch || !hasOnlyAllowedDecorators(entry.decoratorIndices)) return false;
       matchingFound++;
-    } else if (entry.registersArch && !isProvenMmproj(entry.name)) {
-      return false;
+    } else if (entry.registersArch) {
+      if (!hasOnlyAllowedDecorators(entry.decoratorIndices) || !isProvenMmproj(entry.name)) return false;
     }
   }
   return matchingFound > 0;
