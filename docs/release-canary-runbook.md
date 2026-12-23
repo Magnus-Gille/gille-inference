@@ -41,8 +41,13 @@ project's agent asks the owner in the thread for one run, and the ask is the eva
   synchronously right before spawning `llama-server`; a redeploy or a missing file (a deploy
   removes it first) refuses the start or stops the run before the next canary server; a deploy
   after a server starts restarts the gateway, which drops the window, and the runner's window
-  check stops the run, so operators still avoid deploying the gateway while a canary is active
-  until host-side deploy-lock serialization lands);
+  check stops the run; `scripts/deploy-gateway.sh deploy` also refuses to start while an
+  exclusive maintenance window or `canary-*.service`/`gate-b-*.service`/`roster-*.service` unit is
+  active/activating/deactivating/reloading unless `DEPLOY_ALLOW_DURING_MAINTENANCE=1` is set for
+  explicit incident containment — which also downgrades maintenance probe failures to warnings for
+  crash-loop rollback (INFER-657); this is a one-time check before the deploy starts, not a lock,
+  so do not start a canary/gate-b/roster run while a deploy is in progress until host-side
+  deploy-lock serialization lands);
 - the time window and longest runtime (config `windowSeconds`, unit `RuntimeMaxSec`), and that the
   gateway is exclusive (other projects get "not available") for that long;
 - the models loaded in llama-swap just before the ask (host snapshot): the approved resident set,

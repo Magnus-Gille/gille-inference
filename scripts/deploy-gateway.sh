@@ -106,6 +106,8 @@ DEPLOY_CAPABILITY_KEY_ENV="${DEPLOY_CAPABILITY_KEY_ENV:-HOMESERVER_OWNER_KEY}"
 DEPLOY_PUBLIC_HTTP_URL="${DEPLOY_PUBLIC_HTTP_URL:-}"
 DEPLOY_PUBLIC_HTTPS_URL="${DEPLOY_PUBLIC_HTTPS_URL:-}"
 DEPLOY_FORCE_RESTART="${DEPLOY_FORCE_RESTART:-0}"
+DEPLOY_ALLOW_DURING_MAINTENANCE="${DEPLOY_ALLOW_DURING_MAINTENANCE:-0}"
+DEPLOY_MAINTENANCE_WINDOW_URL="${DEPLOY_MAINTENANCE_WINDOW_URL:-}"
 DEPLOY_SOURCE_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
 
 # Default spot-check set for `verify`: files whose content on the box was hash-compared against
@@ -464,6 +466,91 @@ verify_public_edge() {
   echo "  OK: public HTTPS edge redirects and portal headers verified"
 }
 
+# Fail-closed guard (INFER-657): refuse to deploy while an exclusive maintenance window or a
+# canary/gate-b/roster unit holds the M5, before invalidating .deployed-commit or syncing files.
+# Operators may set DEPLOY_ALLOW_DURING_MAINTENANCE=1 only for explicit incident containment
+# (including rollback when a crashed gateway cannot answer /admin/maintenance/window).
+check_no_active_maintenance() {
+  local key_env="$DEPLOY_CAPABILITY_KEY_ENV"
+  local units_out="" reasons=() window_url="" body_and_code="" http_code="" body="" active_state=""
+  local window_probe_ok=1
+
+  if ! units_out="$(remote_run DEPLOY_MAINTENANCE_UNITS_CMD "systemctl list-units --state=active,activating,deactivating,reloading --no-legend --plain 'canary-*.service' 'gate-b-*.service' 'roster-*.service'")"; then
+    reasons+=("could not check active canary/gate-b/roster units")
+  elif [ -n "$(printf '%s' "$units_out" | tr -d '[:space:]')" ]; then
+    reasons+=("active unit(s): $(printf '%s' "$units_out" | awk '{print $1}' | paste -sd, -)")
+  fi
+
+  if [ -n "${DEPLOY_MAINTENANCE_WINDOW_CMD:-}" ]; then
+    if ! body="$(bash -c "$DEPLOY_MAINTENANCE_WINDOW_CMD")"; then
+      reasons+=("maintenance window probe command failed")
+      window_probe_ok=0
+    fi
+  else
+    if [ -n "$DEPLOY_MAINTENANCE_WINDOW_URL" ]; then
+      window_url="$DEPLOY_MAINTENANCE_WINDOW_URL"
+    else
+      # Derive <scheme>://<authority>/admin/maintenance/window from DEPLOY_CAPABILITY_URL.
+      local scheme="${DEPLOY_CAPABILITY_URL%%://*}" rest="${DEPLOY_CAPABILITY_URL#*://}" authority
+      authority="${rest%%[/?#]*}"
+      if [ -z "$scheme" ] || [ -z "$authority" ] || [ "$scheme" = "$DEPLOY_CAPABILITY_URL" ]; then
+        reasons+=("could not derive maintenance window URL from DEPLOY_CAPABILITY_URL")
+        window_probe_ok=0
+      else
+        window_url="${scheme}://${authority}/admin/maintenance/window"
+      fi
+    fi
+    if [ "$window_probe_ok" = 1 ]; then
+      local win_scheme="${window_url%%://*}"
+      if [ "$win_scheme" = "$window_url" ] || { [ "$win_scheme" != "http" ] && [ "$win_scheme" != "https" ]; }; then
+        reasons+=("maintenance window URL must use http or https scheme ($window_url)")
+        window_probe_ok=0
+      elif ! body_and_code="$(printf 'Authorization: Bearer %s\n' "${!key_env}" \
+        | curl -q -sS --proto '=http,https' --max-time 10 --header @- -w '\n%{http_code}' -- "$window_url" 2>/dev/null)"; then
+        reasons+=("could not reach maintenance window endpoint ($window_url)")
+        window_probe_ok=0
+      else
+        http_code="${body_and_code##*$'\n'}"
+        body="${body_and_code%$'\n'*}"
+        if [ "$http_code" != "200" ]; then
+          reasons+=("maintenance window endpoint returned HTTP ${http_code:-none}")
+          window_probe_ok=0
+        fi
+      fi
+    fi
+  fi
+
+  if [ "$window_probe_ok" = 1 ]; then
+    if ! command -v python3 >/dev/null 2>&1; then
+      reasons+=("python3 is required to parse maintenance window JSON")
+    elif ! active_state="$(python3 -I -c '
+import json, sys
+data = json.load(sys.stdin)
+if not isinstance(data, dict) or not isinstance(data.get("active"), bool):
+    sys.exit(2)
+print("true" if data["active"] else "false")
+' <<< "$body" 2>/dev/null)"; then
+      reasons+=("maintenance window endpoint returned invalid JSON")
+    elif [ "$active_state" = "true" ]; then
+      reasons+=("exclusive maintenance window is active")
+    fi
+  fi
+
+  if [ "${#reasons[@]}" -gt 0 ]; then
+    local joined
+    joined="$(printf '%s; ' "${reasons[@]}")"
+    joined="${joined%; }"
+    if [ "$DEPLOY_ALLOW_DURING_MAINTENANCE" = "1" ]; then
+      echo "WARN: DEPLOY_ALLOW_DURING_MAINTENANCE=1 set — proceeding despite ${joined}." >&2
+      return 0
+    fi
+    echo "ERROR: refusing to deploy while/because: ${joined}." >&2
+    echo "       Wait for the window/unit to finish, or set DEPLOY_ALLOW_DURING_MAINTENANCE=1 for explicit incident containment." >&2
+    return 1
+  fi
+  echo "  OK: no active exclusive maintenance window or canary/gate-b/roster units"
+}
+
 # Copy-if-absent seed for the routing table (issue #44): a plain rsync of this ONE path with
 # --ignore-existing, run AFTER the main sync (which excludes it wholesale, see RSYNC_EXCLUDES).
 # rsync's own --ignore-existing does exactly the semantics this needs and nothing more: if the
@@ -770,6 +857,7 @@ cmd_dry_run() {
       return 1
     fi
   fi
+  echo "PLAN: check no active exclusive maintenance window or canary/gate-b/roster units before invalidating .deployed-commit or syncing (INFER-657; override: DEPLOY_ALLOW_DURING_MAINTENANCE=1)"
   echo "PLAN: materialize an immutable local payload with git archive $sha"
   echo "PLAN: rsync -a --delete -i ${RSYNC_EXCLUDES[*]} <immutable-payload>/ $(rsync_dest)"
   echo "PLAN: seed docs/m5-routing.json copy-if-absent (rsync --ignore-existing; never overwrites an adopted table -- issue #44)"
@@ -876,6 +964,9 @@ cmd_deploy() (
   remote_dir="$(verify_path_match)" || return 1
   echo "  OK: WorkingDirectory matches ($remote_dir)"
 
+  echo "==> Checking no active exclusive maintenance window or canary/gate-b/roster units (INFER-657)..."
+  check_no_active_maintenance || return 1
+
   echo "==> Invalidating prior deployment marker (fail-closed boundary)..."
   remote_run DEPLOY_INVALIDATE_MARKER_CMD "rm -f '$remote_dir/.deployed-commit' '$remote_dir/.deployed-commit.tmp'"
 
@@ -980,10 +1071,12 @@ Key env vars (see deploy/README.md, "Live deployment (authoritative)"):
   DEPLOY_HEALTH_TAILNET_URL   Required for `deploy` (no safe default -- never hardcode the IP)
   DEPLOY_HEALTH_READY_TIMEOUT_S  Tailnet readiness budget in seconds (default: 30; integer 1–60)
   DEPLOY_CAPABILITY_URL       Authenticated capability probe URL, required for `deploy`
-  DEPLOY_CAPABILITY_KEY_ENV   Name of the env var holding the bearer key (default: HOMESERVER_OWNER_KEY)
+  DEPLOY_CAPABILITY_KEY_ENV   Name of the env var holding the admin-scoped bearer key (default: HOMESERVER_OWNER_KEY; required for GET /admin/maintenance/window)
   DEPLOY_PUBLIC_HTTP_URL      Required public HTTP origin to validate (no committed hostname default)
   DEPLOY_PUBLIC_HTTPS_URL     Required public HTTPS origin to validate (no committed hostname default)
   DEPLOY_FORCE_RESTART=1      Restart even if rsync reported no changes
+  DEPLOY_MAINTENANCE_WINDOW_URL  Optional http(s) override for GET /admin/maintenance/window (derived from DEPLOY_CAPABILITY_URL)
+  DEPLOY_ALLOW_DURING_MAINTENANCE=1  Explicit incident override to bypass active maintenance gate and probe failures (INFER-657; e.g. crash-loop rollback)
   DEPLOY_DRY_RUN_OFFLINE=1    dry-run only: skip even the read-only WorkingDirectory check
 
 Routing-table seeding (issue #44), the restart interpreter preflight (issue #30), the gi#58
