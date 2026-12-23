@@ -227,6 +227,23 @@ export function promotionPending(): boolean {
   return existsSync(JOURNAL);
 }
 
+/**
+ * Inspect the pending recovery journal without mutating anything (INFER-620). Validates the
+ * backup id before checking whether the backup file exists on disk.
+ */
+export function readPendingRecovery(configPath = CONFIG):
+  | { pending: false }
+  | { pending: true; backupId: string; backupPath: string; backupExists: boolean } {
+  const journalPath = `${configPath}.promote.pending`;
+  if (!existsSync(journalPath)) return { pending: false };
+  const backupId = readFileSync(journalPath, "utf8").trim();
+  if (!/^manual-promotion-backup-[0-9TZ]+-[0-9a-f]{8}$/.test(backupId)) {
+    throw new Error(`[promote-manual] invalid backup id in ${journalPath}: ${JSON.stringify(backupId)}`);
+  }
+  const backupPath = join(dirname(configPath), `${backupId}.yaml`);
+  return { pending: true, backupId, backupPath, backupExists: existsSync(backupPath) };
+}
+
 const LOCK = `${CONFIG}.promote.lock`;
 const JOURNAL = `${CONFIG}.promote.pending`;
 
@@ -327,13 +344,14 @@ export async function modelsListed(): Promise<string[]> {
   return (data.data ?? []).map((m) => m.id);
 }
 
-async function recover(): Promise<void> {
+/**
+ * Transactionally recover an interrupted promotion under the promote-manual lock (INFER-620).
+ * Callers must already hold a verified exclusive maintenance window through residency restoration.
+ */
+export async function recoverTransactionally(): Promise<{ recovered: boolean; backupId: string | null }> {
   const lockFd = acquireLock();
   try {
-    if (!existsSync(JOURNAL)) {
-      console.log("[promote-manual] no interrupted promotion recorded — nothing to recover.");
-      return;
-    }
+    if (!existsSync(JOURNAL)) return { recovered: false, backupId: null };
     const backupId = readFileSync(JOURNAL, "utf8").trim();
     await recoverInterruptedPromotion(backupId, {
       readBackup: (id) => readFileSync(backupFor(id), "utf8"),
@@ -345,10 +363,19 @@ async function recover(): Promise<void> {
       restartCommand: RESTART_CMD,
     });
     unlinkSync(JOURNAL);
-    console.log(`[promote-manual] restored ${backupId}, restarted and serving — rerun the promotion.`);
+    return { recovered: true, backupId };
   } finally {
     releaseLock(lockFd);
   }
+}
+
+async function recover(): Promise<void> {
+  const result = await recoverTransactionally();
+  if (!result.recovered) {
+    console.log("[promote-manual] no interrupted promotion recorded — nothing to recover.");
+    return;
+  }
+  console.log(`[promote-manual] restored ${result.backupId}, restarted and serving — rerun the promotion.`);
 }
 
 // Ownership/permissions preserved exactly like the reviewed manual ceremony: install(1) writes

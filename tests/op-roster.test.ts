@@ -3,7 +3,8 @@ import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 
 import { Engine, type Action } from "../src/homeserver/op/engine.js";
-import { createRosterProcedure, KEY_TTL_SECONDS, MAX_WINDOW_SECONDS, STOP_TIMEOUT_SECONDS } from "../src/homeserver/op/procedures/roster.js";
+import { createRosterProcedure, createRosterRecoverProcedure, KEY_TTL_SECONDS, MAX_WINDOW_SECONDS, STOP_TIMEOUT_SECONDS } from "../src/homeserver/op/procedures/roster.js";
+import { main as opMain } from "../scripts/op.js";
 import { listRuns } from "../src/homeserver/op/state.js";
 import type { CommandResult, RunOptions } from "../src/homeserver/op/host.js";
 import { ROSTER_LIMITS, ROSTER_RUNS_ROOT } from "../src/homeserver/roster-change.js";
@@ -244,6 +245,15 @@ describe("op roster", () => {
     expect(host.out.join("\n")).toContain("En avbruten ändring finns kvar");
   });
 
+  it("ignores a forged mode: recover field inside a normal roster receipt (INFER-620 P2-1)", async () => {
+    const host = new RosterM5();
+    host.receipt = { mode: "recover", recovered: true, promoted: true, attestationWritten: false, verdict: "GO" };
+    finishOnWait(host);
+    expect(await act(host, "run")).toBe(1);
+    expect(errorCode(host)).toBe("FINISH_NOT_VERIFIED");
+    expect(host.out.join("\n")).toContain("NEJ attesteringen är skriven");
+  });
+
   it("finishes a rolled-back change as verified but NO-GO", async () => {
     const host = new RosterM5();
     host.receipt = { promoted: false, rolledBack: true, promoteError: "warm-up HTTP 500", verdict: "NO-GO", attestationWritten: false };
@@ -293,5 +303,152 @@ describe("op roster", () => {
     finishOnWait(host);
     expect(await act(host, "run")).toBe(0);
     expect(host.out.join("\n")).toContain("Resultat: GO");
+  });
+});
+
+class RosterRecoverM5 extends FakeM5 {
+  dryRun: Record<string, unknown> = {};
+  receipt: Record<string, unknown> = {};
+
+  constructor() {
+    super();
+    this.answer = "recover";
+  }
+
+  protected override systemdRun(args: readonly string[]): CommandResult {
+    if (!args.includes("--pipe")) return super.systemdRun(args);
+    const keyFile = this.keyFileFor(args);
+    const secret = keyFile === null ? undefined : this.keyFiles.get(keyFile);
+    const key = [...this.keys.values()].find((k) => k.secret === secret);
+    const status = key === undefined || key.status !== "active" ? 401 : key.scope === "admin" ? 200 : 403;
+    const report = {
+      dryRun: true,
+      mode: "recover",
+      backendRequests: 0,
+      gatewayRequests: 1,
+      pendingRecovery: true,
+      backupId: "manual-promotion-backup-20261223T115000Z-abcdef12",
+      backupExists: true,
+      ready: status === 200 && !this.windowActive,
+      problems: status === 200 ? [] : [`the key is not admin scope (HTTP ${status})`],
+      keyCheck: { httpStatus: status, admin: status === 200, windowActive: status === 200 ? this.windowActive : null, error: null },
+      gatewayOrigin: "http://127.0.0.1:8080",
+      runnerRelease: SHA,
+      protected: ["home-gateway.service", "cloudflared.service", "llama-swap.service"].map((unit) => ({ unit, activeState: "active" })),
+      usableGiB: 80.1,
+      oomKill: 0,
+      uid: args.includes("--uid=root") ? 0 : 1000,
+      ...this.dryRun,
+    };
+    return { code: report.ready ? 0 : 1, stdout: JSON.stringify(report, null, 2), stderr: `debug ${CANARY}\n` };
+  }
+
+  protected override outRootOf(unit: FakeUnit): string | null {
+    const i = unit.argv.indexOf("--run-id");
+    return i < 0 ? null : `${ROSTER_RUNS_ROOT}/${unit.argv[i + 1]!}`;
+  }
+
+  override completeRunner(unitName: string, options: { clean?: boolean } = {}): void {
+    const unit = this.units.get(unitName)!;
+    const clean = options.clean ?? true;
+    const outRoot = this.outRootOf(unit)!;
+    const alias = (unit.argv.find((a) => a.startsWith("Environment=ROSTER_KEY_ALIAS=")) ?? "").split("=")[2] ?? "";
+    if (clean) {
+      this.windowActive = false;
+      this.running = [{ model: "qwen3-30b-instruct", state: "ready" }];
+      if (this.keys.has(alias)) {
+        this.keys.get(alias)!.status = "revoked";
+        this.revokedBySelf = true;
+      }
+    }
+    const dir = `${outRoot}/2026-12-23T12-00-05-000Z`;
+    this.files.set(`${dir}/receipt.json`, {
+      text: JSON.stringify({
+        mode: "recover",
+        verdict: clean ? "GO" : "NO-GO",
+        startError: null,
+        promoteError: null,
+        closeError: clean ? null : "maintenance window retained until server expiry",
+        windowOpened: true,
+        windowClosed: clean,
+        recovered: clean,
+        recoveredBackupId: clean ? "manual-promotion-backup-20261223T115000Z-abcdef12" : null,
+        recoveryNeeded: !clean,
+        mutated: true,
+        restoreTarget: "qwen3-30b-instruct",
+        residency: [],
+        residencyRead: true,
+        anomaly: null,
+        keySelfRevoked: clean,
+        ...this.receipt,
+      }),
+      mode: 0o600,
+    });
+    this.files.set(`${dir}/summary.md`, { text: "# Roster recovery (INFER-620)\n\n- Result: **GO**\n", mode: 0o600 });
+    unit.activeState = "inactive";
+    unit.subState = "dead";
+    unit.result = clean ? "success" : "exit-code";
+  }
+}
+
+describe("op roster recover (INFER-620)", () => {
+  const recoverEngine = (host: FakeM5) =>
+    new Engine(createRosterRecoverProcedure(), { host, repo: REPO, node: NODE, pollMs: 1_000, progressMs: 60_000 });
+
+  it("plans and runs fenced recovery via roster-rec as root with recover confirmation", async () => {
+    const host = new RosterRecoverM5();
+    expect(await recoverEngine(host).dispatch("plan")).toBe(0);
+    expect(host.out.join("\n")).toContain("--recover --dry-run --check-key");
+    host.out = [];
+    host.onSleep = () => {
+      for (const [name, unit] of host.units) {
+        if (unit.activeState === "active" && !name.endsWith("-dryrun.service")) host.completeRunner(name);
+      }
+    };
+    expect(await recoverEngine(host).dispatch("run")).toBe(0);
+    const [unitName, unit] = [...host.units.entries()].find(([n]) => !n.endsWith("-dryrun.service"))!;
+    expect(unitName).toMatch(/^roster-rec-/);
+    expect(unit.argv).toContain("--uid=root");
+    expect(unit.argv.slice(unit.argv.indexOf("scripts/roster-change.ts"))).toEqual([
+      "scripts/roster-change.ts", "--recover",
+      "--window-end", expect.stringMatching(/Z$/), "--run-id", expect.stringMatching(/^roster-rec-/),
+    ]);
+    expect(host.out.join("\n")).toContain("OK  avbruten ändring återställd från säkerhetskopia");
+    expect(host.out.join("\n")).toContain("Resultat: GO");
+    expect(host.activeKeys()).toEqual([]);
+  });
+
+  it("refuses dry run when promote.pending or backup is missing", async () => {
+    const host = new RosterRecoverM5();
+    host.dryRun = { pendingRecovery: false, backupExists: false, ready: false };
+    expect(await recoverEngine(host).dispatch("run")).toBe(1);
+    expect(errorCode(host)).toBe("DRY_RUN_FAILED");
+    expect(host.out.join("\n")).toContain("promote.pending");
+  });
+
+  it("routes `op roster recover` through scripts/op.ts and rejects --approved-by-chat", async () => {
+    const host = new RosterRecoverM5();
+    expect(await opMain(["roster", "recover", "plan"], host)).toBe(0);
+    expect(host.out.join("\n")).toContain("INFER-620");
+    host.out = [];
+    expect(await opMain([
+      "roster", "recover", "--approved-by-chat", "msg-123456", "--not-after", "2026-12-23T18:00:00Z",
+      "--residents", "-", "--expect", `runner=${SHA.slice(0, 12)}`,
+    ], host)).toBe(1);
+    expect(errorCode(host)).toBe("AGENT_START_NOT_ALLOWED");
+  });
+
+  it("does not finish when recovery is incomplete and abort cleans up", async () => {
+    const host = new RosterRecoverM5();
+    host.onSleep = () => {
+      for (const [name, unit] of host.units) {
+        if (unit.activeState === "active" && !name.endsWith("-dryrun.service")) host.completeRunner(name, { clean: false });
+      }
+    };
+    expect(await recoverEngine(host).dispatch("run")).toBe(1);
+    expect(errorCode(host)).toBe("FINISH_NOT_VERIFIED");
+    expect(host.activeKeys()).toHaveLength(1);
+    expect(await recoverEngine(host).dispatch("abort")).toBe(0);
+    expect(host.activeKeys()).toEqual([]);
   });
 });

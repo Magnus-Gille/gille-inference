@@ -24,7 +24,8 @@ import { join } from "node:path";
 
 import { GATE_B_LIMITS, parseHostSample } from "../../gate-b-calibration.js";
 import {
-  parseRosterConfig, resolvedLlamaSpec, ROSTER_LIMITS, ROSTER_RUNS_ROOT, rosterFinishChecks, type RosterConfig, type RosterReceipt,
+  parseRosterConfig, resolvedLlamaSpec, ROSTER_LIMITS, ROSTER_RECOVER_WINDOW_SECONDS, ROSTER_RUNS_ROOT, rosterFinishChecks,
+  type RosterConfig, type RosterReceipt,
 } from "../../roster-change.js";
 import type { LlamaServingSpec } from "../../manual-promotion.js";
 import type { ErrorEntry } from "../errors.js";
@@ -294,14 +295,14 @@ export function createRosterProcedure(paths: RosterPaths = DEFAULT_ROSTER_PATHS)
       }
       const unit = await showUnit(ctx.host, `${ctx.state.runId}.service`);
       const out: string[] = [`Enhetens resultat: ${unit.exists ? v(unit.result) : "klar (städad av systemd)"}`];
-      const checks = rosterFinishChecks(receipt);
+      const checks = rosterFinishChecks({ ...receipt, mode: "change" });
       for (const [ok, label] of checks) out.push(`${ok ? "OK " : "NEJ"} ${label}`);
       out.push(`Ändrad: ${v(receipt.promoted === true)}${receipt.rolledBack === true ? " (återställd till förra configen)" : ""}, attestering skriven: ${v(receipt.attestationWritten === true)}`);
       out.push(`Återladdad modell: ${v(receipt.restoreTarget ?? "ingen låg i minnet")}`);
       if (typeof receipt.startError === "string") out.push(`Startade inte: ${v(receipt.startError)}`);
       if (typeof receipt.promoteError === "string") out.push(`Ändringen misslyckades: ${v(receipt.promoteError)}`);
       if (receipt.mutated === false && typeof receipt.childError === "string") out.push(`Stoppade före ändringen: ${v(receipt.childError)}`);
-      if (receipt.recoveryNeeded === true) out.push("En avbruten ändring finns kvar. Stanna: kör inte promote-manual --recover för hand. Lämna kvittot till en agent; återställningen kräver ägaren och ett nytt exklusivt fönster (INFER-620).");
+      if (receipt.recoveryNeeded === true) out.push("En avbruten ändring finns kvar. Stanna: kör inte promote-manual --recover för hand. Återställ inne i ett nytt exklusivt fönster med: npm run op -- roster recover (INFER-620).");
       if (typeof receipt.anomaly === "string") out.push(`Värdavvikelse: ${v(receipt.anomaly)}. Titta på boxen innan något annat körs.`);
       const residency = Array.isArray(receipt.residency) ? receipt.residency : [];
       if (residency.length > 0) out.push(`llama-swap: ${v(residency.join("; "))}`);
@@ -332,6 +333,199 @@ export function createRosterProcedure(paths: RosterPaths = DEFAULT_ROSTER_PATHS)
       const out: string[] = [];
       if (receipt.windowClosed === true) out.push("Gatewayen bekräftade att inget fönster är aktivt.");
       else out.push(`Fönstret är inte bevisat släppt. Servern släpper det själv vid sin TTL, senast ${v(windowEnd === null ? "en timme efter start" : swedishTime(Date.parse(windowEnd) - 120_000))}.`);
+      if (receipt.recoveryNeeded === true) out.push("En avbruten ändring finns kvar (promote.pending). Återställ med: npm run op -- roster recover.");
+      return out;
+    },
+  };
+}
+
+/**
+ * Guided fenced recovery for an interrupted promote-manual transaction (INFER-620).
+ * Runs `scripts/roster-change.ts --recover` as a transient root unit inside a verified exclusive
+ * maintenance window held through residency restoration. Owner-confirmed only (`confirmWord: "recover"`).
+ */
+export function createRosterRecoverProcedure(paths: RosterPaths = DEFAULT_ROSTER_PATHS): Procedure {
+  const winSeconds = ROSTER_RECOVER_WINDOW_SECONDS;
+  const unitFor = (ctx: ProcedureContext, mode: "dry-run" | "start"): UnitSpec => {
+    const nodeDir = ctx.node.slice(0, ctx.node.lastIndexOf("/")) || "/usr/bin";
+    const environment: Record<string, string> = {
+      PATH: `${nodeDir}:/usr/local/bin:/usr/bin:/bin`,
+      HOME: ctx.host.home,
+    };
+    if (ctx.state.keyAlias !== null) environment["ROSTER_KEY_ALIAS"] = ctx.state.keyAlias;
+    const base = [ctx.node, "--import", "tsx", "scripts/roster-change.ts", "--recover"];
+    const windowEnd = typeof ctx.state.data["windowEnd"] === "string" ? ctx.state.data["windowEnd"] : "";
+    return {
+      name: ctx.state.runId,
+      uid: "root",
+      workingDirectory: ctx.repo,
+      environment,
+      properties: [
+        `RuntimeMaxSec=${winSeconds - 120}`,
+        `TimeoutStopSec=${STOP_TIMEOUT_SECONDS}`,
+        "KillMode=mixed",
+      ],
+      credentials: ctx.credentialPath === null ? [] : [{ name: "maintenance-key", path: ctx.credentialPath }],
+      command: mode === "dry-run"
+        ? [...base, "--dry-run", "--check-key"]
+        : [...base, "--window-end", windowEnd, "--run-id", ctx.state.runId],
+    };
+  };
+
+  return {
+    name: "roster-rec",
+    title: "Återställ avbruten modelländring i exklusivt GPU-fönster (INFER-620)",
+    confirmWord: "recover",
+    key: { scope: "admin", ttlSeconds: KEY_TTL_SECONDS, credential: "maintenance-key" },
+    keyMinRemainingAtStartSeconds: winSeconds - 120 + STOP_TIMEOUT_SECONDS + KEY_MARGIN_SECONDS,
+    minStopTimeoutSeconds: STOP_TIMEOUT_SECONDS,
+    finishAfterStart: true,
+    errors: ROSTER_ERRORS,
+
+    planSteps: () => [
+      { title: "Kontrollera checkouten (ren, mergad på origin/main, node_modules = lockfil). Ändrar inget.", why: "Enheten kör koden härifrån som root; fel kod ska stoppas innan något händer." },
+      { title: "Läsande kontroller utan sudo: skyddade tjänster, minne ≥ 8 GiB, oom_kill, inga andra roster-, canary- eller gate-b-enheter.", why: "Återställningen får bara starta på en frisk box." },
+      { title: "Gatewayens adress och GPU-adress till ~/roster (0700/0600) och lyssnarkontroll. Ändrar inget på boxen.", why: "Lyssnaren ska vara gatewayens egen innan nyckeln används.", root: ["grep -E '<HOMESERVER_HOST|PORT|GPU-adress>' gateway.env", "ss -ltnpH", "cat /proc/<lyssnar-pid>/cgroup"] },
+      { title: `Kortlivad admin-nyckel op-roster-rec-<körning>-k<n>, giltig ${KEY_TTL_SECONDS / 3600} h, skrivs av root till /run/m5-op/<körning>/maintenance-key.`, why: "Runnern måste öppna underhållsfönstret (admin). Nyckeln visas aldrig och återkallas efter verifierat slut." },
+      { title: "Torrkörning som root med --recover --dry-run --check-key.", why: "Kontrollerar admin-scope, att inget fönster är aktivt och att promote.pending + säkerhetskopia finns innan något startas." },
+      { title: "Du skriver recover för att starta.", why: "Endast ägaren får bekräfta en återställning (ingen agentstart)." },
+      { title: `Start av <körning>.service: öppnar exklusivt fönster (${winSeconds / 60} min), kör promote-manual --recover under lås, återladdar förra modellen och släpper fönstret först när allt är bevisat.`, why: "Löser INFER-563/INFER-620: llama-swap startas aldrig om utanför ett verifierat exklusivt fönster." },
+      { title: "Verifierar receipt.json, återkallar nyckeln och skriver ut resultatet.", why: "Nyckeln återkallas först när sluttillståndet är bevisat." },
+    ] satisfies PlanStep[],
+
+    async preflight(ctx) {
+      const out: string[] = [];
+      for (const unit of PROTECTED_UNITS) {
+        const s = await showUnit(ctx.host, unit);
+        if (s.activeState !== "active") throw new OpError("PROTECTED_UNIT_DOWN", [`${v(unit)}: ${v(s.activeState)}`]);
+        if (unit === "home-gateway.service" && s.mainPid <= 0) throw new OpError("GATEWAY_NO_PID");
+      }
+      out.push(`Skyddade tjänster aktiva: ${PROTECTED_UNITS.join(", ")}`);
+      const meminfo = ctx.host.readText(join(paths.proc, "meminfo"));
+      const vmstat = ctx.host.readText(join(paths.proc, "vmstat"));
+      if (meminfo === null) throw new OpError("MEMORY_LOW", ["/proc/meminfo går inte att läsa"]);
+      const sample = parseHostSample(ctx.host.now(), meminfo, ctx.host.readText(join(paths.proc, "pressure", "memory")), vmstat, null);
+      if (sample.oomKill === null) throw new OpError("OOM_UNREADABLE");
+      const gib = Math.round((sample.usableBytes / 1024 ** 3) * 10) / 10;
+      if (sample.usableBytes < GATE_B_LIMITS.minUsableBytes) throw new OpError("MEMORY_LOW", [`användbart: ${gib} GiB`]);
+      out.push(`Användbart minne: ${gib} GiB, oom_kill: ${sample.oomKill}`);
+      const busy: string[] = [];
+      for (const pattern of ["roster-*", "canary-*", "gate-b-*"]) {
+        const listed = await ctx.host.run("systemctl", ["list-units", pattern, "--all", "--plain", "--no-legend", "--no-pager"]);
+        busy.push(...lines(listed.stdout).filter((l) => / (active|activating|deactivating) /.test(` ${l} `) && !l.startsWith(`${ctx.state.runId}-dryrun`)));
+      }
+      if (busy.length > 0) throw new OpError("OTHER_CANARY_UNIT", busy.slice(0, 5).map((l) => v(l.trim().split(/\s+/)[0])));
+      out.push("Inga andra roster-, canary- eller gate-b-enheter.");
+      return out;
+    },
+
+    async prepare(ctx) {
+      const origin = await snapshotGatewayInputs(ctx, paths, snapshotDir(ctx));
+      return [`Gatewayens lyssnare: ${v(origin)} (home-gateway), llama-swap: 127.0.0.1:8091`];
+    },
+
+    beforeStart(ctx) {
+      ctx.state.data["windowEnd"] = new Date(Math.floor(ctx.host.now() / 1000) * 1000 + winSeconds * 1000).toISOString().replace(/\.\d{3}Z$/, "Z");
+    },
+
+    unit: unitFor,
+
+    readDryRun(ctx, result: CommandResult): DryRunReport {
+      const problems: string[] = [];
+      let r: Record<string, unknown>;
+      try {
+        const start = result.stdout.indexOf("{");
+        r = JSON.parse(result.stdout.slice(start)) as Record<string, unknown>;
+      } catch {
+        return { lines: [`Torrkörningen gav ingen läsbar JSON (exit ${result.code}).`], problems: ["ogiltig utdata från torrkörningen"] };
+      }
+      const keyCheck = (r["keyCheck"] ?? null) as { httpStatus?: unknown; windowActive?: unknown } | null;
+      if (keyCheck?.httpStatus === 403) return { lines: ["Nyckelkontroll: 403 (inte admin)."], problems: [], keyCode: "KEY_AGENT_SCOPE" };
+      if (keyCheck?.httpStatus === 401) return { lines: ["Nyckelkontroll: 401 (avvisad)."], problems: [], keyCode: "KEY_REJECTED" };
+      if (keyCheck?.httpStatus === 200 && keyCheck.windowActive === true) return { lines: ["Nyckelkontroll: admin OK, men ett fönster är aktivt."], problems: [], keyCode: "WINDOW_ACTIVE" };
+      if (keyCheck?.httpStatus !== 200 || keyCheck.windowActive !== false) problems.push(`nyckelkontrollen gick inte igenom (HTTP ${v(keyCheck?.httpStatus ?? "inget svar")})`);
+      const protectedUnits = Array.isArray(r["protected"]) ? (r["protected"] as Array<{ unit?: unknown; activeState?: unknown }>) : [];
+      if (r["dryRun"] !== true) problems.push("dryRun saknas");
+      if (r["mode"] !== "recover") problems.push("mode är inte recover");
+      if (r["backendRequests"] !== 0) problems.push("backendRequests är inte 0");
+      if (r["gatewayRequests"] !== 1) problems.push("fel antal gateway-anrop i torrkörningen");
+      if (r["pendingRecovery"] !== true) problems.push("ingen avbruten ändring (promote.pending) att återställa");
+      if (r["backupExists"] !== true) problems.push("säkerhetskopian saknas på disk");
+      if (r["ready"] !== true) problems.push("runnern säger inte ready");
+      for (const p of Array.isArray(r["problems"]) ? r["problems"] : []) problems.push(`runnern: ${v(p)}`);
+      for (const unit of PROTECTED_UNITS) {
+        if (!protectedUnits.some((u) => u.unit === unit && u.activeState === "active")) problems.push(`${unit} inte aktiv`);
+      }
+      if (r["runnerRelease"] !== ctx.state.sha) problems.push("runnerns commit är inte den verifierade checkouten");
+      if (r["uid"] !== 0) problems.push("torrkörningen körde inte som root");
+      if (typeof r["oomKill"] !== "number") problems.push("oom_kill oläsbar i enheten");
+
+      const startMs = ctx.host.now();
+      const out = [
+        "Nyckel: admin bekräftad, inget fönster aktivt.",
+        `Återställning: promote.pending finns, säkerhetskopia ${v(r["backupId"] ?? "-")} finns på disk.`,
+        `Användbart minne: ${v(r["usableGiB"])} GiB. Runner ${v(ctx.state.sha.slice(0, 12))}.`,
+        `Om du startar nu: M5:ans modeller är upptagna för alla andra från ca ${v(swedishTime(startMs))} till senast ${v(swedishTime(startMs + (winSeconds - 120) * 1000))} (svensk tid), oftast bara några minuter.`,
+      ];
+      if (problems.length > 0) out.push(`Problem: ${problems.length}`);
+      return { lines: out, problems };
+    },
+
+    journalAllow: (line) => /^\[roster \d{4}-\d{2}-\d{2}T[0-9:.]+Z\] /.test(line),
+
+    async verifyFinish(ctx): Promise<FinishReport> {
+      const root = outRoot(ctx, paths.runsRoot);
+      const runs = ctx.host.list(root);
+      if (runs.length === 0) throw new OpError("RECEIPT_MISSING");
+      const latest = join(root, [...runs].sort().at(-1)!);
+      const text = ctx.host.readText(join(latest, "receipt.json"));
+      if (text === null) throw new OpError("RECEIPT_MISSING");
+      let receipt: RosterReceipt & { promoteError?: unknown; startError?: unknown };
+      try {
+        receipt = JSON.parse(text);
+      } catch {
+        throw new OpError("RECEIPT_MISSING");
+      }
+      const unit = await showUnit(ctx.host, `${ctx.state.runId}.service`);
+      const out: string[] = [`Enhetens resultat: ${unit.exists ? v(unit.result) : "klar (städad av systemd)"}`];
+      const checks = rosterFinishChecks({ ...receipt, mode: "recover" });
+      for (const [ok, label] of checks) out.push(`${ok ? "OK " : "NEJ"} ${label}`);
+      out.push(`Återställd säkerhetskopia: ${v(receipt.recoveredBackupId ?? "-")}`);
+      out.push(`Återladdad modell: ${v(receipt.restoreTarget ?? "ingen låg i minnet")}`);
+      if (typeof receipt.startError === "string") out.push(`Startade inte: ${v(receipt.startError)}`);
+      if (typeof receipt.promoteError === "string") out.push(`Återställningen misslyckades: ${v(receipt.promoteError)}`);
+      if (receipt.mutated === false && typeof receipt.childError === "string") out.push(`Stoppade före ändringen: ${v(receipt.childError)}`);
+      if (receipt.recoveryNeeded === true) out.push("En avbruten ändring finns kvar (promote.pending). Stanna och läs journalen innan du gör något mer.");
+      if (typeof receipt.anomaly === "string") out.push(`Värdavvikelse: ${v(receipt.anomaly)}. Titta på boxen innan något annat körs.`);
+      const residency = Array.isArray(receipt.residency) ? receipt.residency : [];
+      if (residency.length > 0) out.push(`llama-swap: ${v(residency.join("; "))}`);
+      out.push(`Runnern återkallade sin nyckel själv: ${v(receipt.keySelfRevoked === true)}`);
+      out.push(`Resultat: ${v(receipt.verdict)}`);
+      const summary = ctx.host.readText(join(latest, "summary.md")) ?? "";
+      return {
+        ok: checks.every(([ok]) => ok),
+        lines: out,
+        report: [...summary.split("\n").map((l) => v(l)), "", `Rådata på M5: ${v(latest)}`],
+      };
+    },
+
+    async afterAbort(ctx) {
+      const root = outRoot(ctx, paths.runsRoot);
+      const runs = ctx.host.list(root);
+      const windowEnd = typeof ctx.state.data["windowEnd"] === "string" ? ctx.state.data["windowEnd"] : null;
+      if (runs.length === 0) {
+        return [ctx.state.startIntentAt === null ? "Inget startades; inget fönster öppnades." : "Runnern skrev inget kvitto; den hann troligen inte öppna fönstret."];
+      }
+      const text = ctx.host.readText(join(root, [...runs].sort().at(-1)!, "receipt.json"));
+      let receipt: RosterReceipt = {};
+      try {
+        receipt = text === null ? {} : JSON.parse(text);
+      } catch {
+        receipt = {};
+      }
+      const out: string[] = [];
+      if (receipt.windowClosed === true) out.push("Gatewayen bekräftade att inget fönster är aktivt.");
+      else out.push(`Fönstret är inte bevisat släppt. Servern släpper det själv vid sin TTL, senast ${v(windowEnd === null ? `${winSeconds / 60} min efter start` : swedishTime(Date.parse(windowEnd) - 120_000))}.`);
       if (receipt.recoveryNeeded === true) out.push("En avbruten ändring finns kvar (promote.pending). Lämna kvittot till en agent innan något annat körs.");
       return out;
     },

@@ -83,10 +83,17 @@ hash that was verified at promotion time; it does not re-hash the file later.
 - **Recovery record left (`promote.pending`):** the transaction was interrupted between backup and
   verified rollback. **Do not run `promote-manual --recover` by hand**: it replaces the live config
   and restarts llama-swap, and once the failed run's fence has expired that restart would happen
-  while the gateway admits traffic (an INFER-563 violation). Recovery is an owner-confirmed step
-  inside a fresh, verified exclusive window held through residency restoration; until a guided
-  procedure for it exists (INFER-620), stop, keep the GPU otherwise idle, and hand the receipt to an
-  agent, which files the incident and asks the owner.
+  while the gateway admits traffic (an INFER-563 violation). Instead, run the owner-confirmed
+  fenced recovery command (`INFER-620`), which opens a fresh verified exclusive maintenance window,
+  runs recovery under the `promote-manual` lock, restores the previous resident, proves residency,
+  and releases the window only after verification:
+
+  ```bash
+  npm run op -- roster recover
+  ```
+
+  *(Supports `plan|run|status|stop|finish|abort`; owner-confirmed only with `recover` — agent start
+  is disabled. Requires `promote.pending` and its backup file on disk.)*
 - **Restoring the previous resident:** a System One decision model (for example `clef-flash`) is
   reloaded through `/v1/systemone`, every other model with a 1-token chat request, the same
   requests gate B uses.

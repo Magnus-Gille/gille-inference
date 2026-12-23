@@ -1,4 +1,4 @@
-import { chmodSync, mkdtempSync, readFileSync } from "node:fs";
+import { chmodSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -27,12 +27,16 @@ import {
 } from "../src/homeserver/roster-change.js";
 import {
   evidenceDir,
+  executeRosterRecoverWindow,
   executeRosterWindow,
   LLAMASWAP_ORIGIN,
   writableByOthers,
+  type RosterRecoverWindowDeps,
+  type RosterRecoverWindowParams,
   type RosterWindowDeps,
   type RosterWindowParams,
 } from "../scripts/roster-change.js";
+import { readPendingRecovery } from "../scripts/promote-manual.js";
 
 // Procedure tests pin the first reviewed config (INFER-574, grant-only add); the live
 // deploy/roster/current.json changes per roster change and is checked separately below.
@@ -665,5 +669,234 @@ describe("executeRosterWindow state machine (INFER-609)", () => {
     expect(rMismatch.closeError).toBe(null);
     expect(rMismatch.childError).toBe("Error");
     expect(mismatch.promoteTransactionally).not.toHaveBeenCalled();
+  });
+});
+
+describe("executeRosterRecoverWindow (INFER-620)", () => {
+  const GATEWAY = "http://127.0.0.1:8080";
+  const KEY = "hs_admin_" + "a".repeat(32);
+  const ALIAS = "op-roster-rec-20261223-k1";
+  const PREV_MODEL = "qwen3-30b-instruct";
+  const BASE_NOW = Date.parse("2026-12-23T12:00:00.000Z");
+  const WINDOW_EXPIRES = "2026-12-23T12:30:00.000Z";
+  const BACKUP_ID = "manual-promotion-backup-20261223T115000Z-abcdef12";
+
+  const unitState = (unit: string, overrides: Partial<ProtectedUnitState> = {}): ProtectedUnitState => ({
+    unit, activeState: "active", mainPid: "100", restarts: "0", memoryLimits: "", ...overrides,
+  });
+  const sample = (oomKill = 8): HostSample => ({
+    timestamp: BASE_NOW,
+    usableBytes: 80 * 1024 ** 3,
+    availableBytes: 80 * 1024 ** 3,
+    swapUsedBytes: 0,
+    psiSomeAvg10: 0,
+    psiFullAvg10: 0,
+    oomKill,
+    anonBytes: 0,
+    fileBytes: 0,
+  } as unknown as HostSample);
+  const openedEvidence = (): MaintenanceWindowOpeningEvidence => ({
+    mode: "exclusive",
+    startedAt: "2026-12-23T12:00:00.000Z",
+    expiresAt: WINDOW_EXPIRES,
+    holdModel: "single",
+    jobHoldExpiresAt: WINDOW_EXPIRES,
+    runningModels: [{ model: PREV_MODEL, state: "ready" }],
+  } as unknown as MaintenanceWindowOpeningEvidence);
+
+  function recoverHarness(opts: {
+    pendingBefore?: boolean;
+    pendingAfter?: boolean;
+    recover?: RosterRecoverWindowDeps["recoverTransactionally"];
+    runningAfter?: Array<{ model: string; state: string }>;
+    oomAfter?: number;
+    windowActiveAfter?: boolean;
+    modelsListed?: string[];
+  } = {}) {
+    let pending = opts.pendingBefore ?? true;
+    let runningCalls = 0;
+    let released = false;
+    let deletedKey = false;
+    const baseline = {
+      oomKill: 8,
+      protectedUnits: [unitState("home-gateway.service"), unitState("cloudflared.service"), unitState("claude-rc.service")],
+    };
+    const params: RosterRecoverWindowParams = { gatewayOrigin: GATEWAY, apiKey: KEY, ttlSeconds: 1620, baseline };
+    const fetchImpl = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url === `${LLAMASWAP_ORIGIN}/running`) {
+        runningCalls++;
+        const next = runningCalls === 1
+          ? [{ model: PREV_MODEL, state: "ready" }]
+          : runningCalls === 2
+            ? []
+            : (opts.runningAfter ?? [{ model: PREV_MODEL, state: "ready" }]);
+        return Response.json({ running: next });
+      }
+      if (url === `${LLAMASWAP_ORIGIN}/api/models/unload`) return new Response("", { status: 200 });
+      if (url === `${LLAMASWAP_ORIGIN}/v1/models`) {
+        return Response.json({ data: (opts.modelsListed ?? [PREV_MODEL]).map((id) => ({ id })) });
+      }
+      if (url.startsWith(`${LLAMASWAP_ORIGIN}/v1/`)) return Response.json({ ok: true });
+      if (url === `${GATEWAY}/admin/maintenance/window`) {
+        return Response.json({
+          active: opts.windowActiveAfter ?? false,
+          evidence: { mode: "exclusive", startedAt: "2026-12-23T12:00:00.000Z", expiresAt: WINDOW_EXPIRES, holdModel: "single" },
+        });
+      }
+      if (url === `${GATEWAY}/admin/keys/${encodeURIComponent(ALIAS)}` && init?.method === "DELETE") {
+        deletedKey = true;
+        return new Response("", { status: 200 });
+      }
+      throw new Error(`unexpected fetch: ${url}`);
+    });
+    const recoverTransactionally = vi.fn<RosterRecoverWindowDeps["recoverTransactionally"]>(
+      opts.recover ?? (async () => {
+        pending = opts.pendingAfter ?? false;
+        return { recovered: true, backupId: BACKUP_ID };
+      }),
+    );
+    const deps: RosterRecoverWindowDeps = {
+      fetch: fetchImpl as typeof fetch,
+      recoverTransactionally,
+      promotionPending: () => pending,
+      readUnits: async (units) => units.map((u) => unitState(u)),
+      readSample: async () => sample(opts.oomAfter ?? 8),
+      runMaintenanceWindowCommand: async (_cfg, io) => {
+        let childRc = 1;
+        let err: unknown = null;
+        try {
+          childRc = await io.runChild(["roster-recover"], openedEvidence(), io.signal, BASE_NOW + 1800 * 1000);
+        } catch (e) {
+          err = e;
+        }
+        released = io.canReleaseWindow();
+        if (!released) throw new Error("maintenance window retained until server expiry");
+        if (err !== null) throw err;
+        return { exitCode: childRc, opened: openedEvidence() } as unknown as Awaited<ReturnType<RosterRecoverWindowDeps["runMaintenanceWindowCommand"]>>;
+      },
+      now: () => BASE_NOW,
+      sleep: async () => undefined,
+      signal: new AbortController().signal,
+      log: () => undefined,
+      rosterKeyAlias: ALIAS,
+    };
+    return {
+      run: () => executeRosterRecoverWindow(params, deps),
+      recoverTransactionally,
+      getReleased: () => released,
+      getDeletedKey: () => deletedKey,
+    };
+  }
+
+  it("recovers inside the window, restores residency, releases window, and self-revokes key", async () => {
+    const h = recoverHarness();
+    const res = await h.run();
+    expect(res).toMatchObject({
+      mode: "recover",
+      verdict: "GO",
+      endStateVerified: true,
+      windowOpened: true,
+      windowClosed: true,
+      recovered: true,
+      recoveredBackupId: BACKUP_ID,
+      recoveryNeeded: false,
+      mutated: true,
+      restoreTarget: PREV_MODEL,
+      residency: [],
+      residencyRead: true,
+      anomaly: null,
+      keySelfRevoked: true,
+      closeError: null,
+    });
+    expect(h.getReleased()).toBe(true);
+    expect(h.getDeletedKey()).toBe(true);
+    expect(rosterFinishChecks(res).every(([ok]) => ok)).toBe(true);
+    // Recover mode fails closed on false, string, or missing `recovered`.
+    expect(rosterFinishChecks({ ...res, recovered: false }).some(([ok]) => !ok)).toBe(true);
+    expect(rosterFinishChecks({ ...res, recovered: "true" }).some(([ok]) => !ok)).toBe(true);
+    expect(rosterFinishChecks({ ...res, recovered: undefined }).some(([ok]) => !ok)).toBe(true);
+    // Omitted mode falls back to change checks requiring attestation.
+    const noMode = { ...res, mode: undefined, promoted: true, attestationWritten: false };
+    expect(rosterFinishChecks(noMode).some(([ok]) => !ok)).toBe(true);
+  });
+
+  it("refuses without mutating when promote.pending is absent", async () => {
+    const h = recoverHarness({ pendingBefore: false });
+    const res = await h.run();
+    expect(res.verdict).toBe("NO-GO");
+    expect(res.mutated).toBe(false);
+    expect(res.closeError).toBe(null);
+    expect(h.recoverTransactionally).not.toHaveBeenCalled();
+    expect(h.getReleased()).toBe(true);
+  });
+
+  it("retains the window when recovery fails and promote.pending remains", async () => {
+    const h = recoverHarness({
+      pendingAfter: true,
+      windowActiveAfter: true,
+      recover: async () => { throw new Error("restart command exited 1"); },
+    });
+    const res = await h.run();
+    expect(res.verdict).toBe("NO-GO");
+    expect(res.recoveryNeeded).toBe(true);
+    expect(res.closeError).toBe("maintenance window retained until server expiry");
+    expect(h.getReleased()).toBe(false);
+    expect(h.getDeletedKey()).toBe(false);
+  });
+
+  it("retains the window on lock contention", async () => {
+    const h = recoverHarness({
+      pendingAfter: true,
+      windowActiveAfter: true,
+      recover: async () => { throw new Error("[promote-manual] another promotion holds /etc/llama-swap.promote.lock (pid 42)"); },
+    });
+    const res = await h.run();
+    expect(res.verdict).toBe("NO-GO");
+    expect(res.anomaly).toBe("another promote-manual holds the llama-swap lock");
+    expect(res.closeError).toBe("maintenance window retained until server expiry");
+    expect(h.getReleased()).toBe(false);
+    expect(h.getDeletedKey()).toBe(false);
+  });
+
+  it("retains the window when residency cannot be restored or OOM increases", async () => {
+    const badResidency = recoverHarness({ runningAfter: [], windowActiveAfter: true });
+    const r1 = await badResidency.run();
+    expect(r1.verdict).toBe("NO-GO");
+    expect(r1.closeError).toBe("maintenance window retained until server expiry");
+    expect(badResidency.getReleased()).toBe(false);
+
+    const oom = recoverHarness({ oomAfter: 9, windowActiveAfter: true });
+    const r2 = await oom.run();
+    expect(r2.verdict).toBe("NO-GO");
+    expect(r2.anomaly).toMatch(/OOM/i);
+    expect(r2.closeError).toBe("maintenance window retained until server expiry");
+    expect(oom.getReleased()).toBe(false);
+  });
+
+  it("validates pending recovery journal id and backup existence (INFER-620 P2-2)", () => {
+    const dir = mkdtempSync(join(tmpdir(), "promote-rec-"));
+    const cfg = join(dir, "config.yaml");
+    expect(readPendingRecovery(cfg)).toEqual({ pending: false });
+
+    const journal = `${cfg}.promote.pending`;
+    writeFileSync(journal, "../../etc/passwd\n");
+    expect(() => readPendingRecovery(cfg)).toThrow(/invalid backup id/);
+
+    writeFileSync(journal, `${BACKUP_ID}\n`);
+    expect(readPendingRecovery(cfg)).toEqual({
+      pending: true,
+      backupId: BACKUP_ID,
+      backupPath: join(dir, `${BACKUP_ID}.yaml`),
+      backupExists: false,
+    });
+
+    writeFileSync(join(dir, `${BACKUP_ID}.yaml`), "models: {}\n");
+    expect(readPendingRecovery(cfg)).toEqual({
+      pending: true,
+      backupId: BACKUP_ID,
+      backupPath: join(dir, `${BACKUP_ID}.yaml`),
+      backupExists: true,
+    });
   });
 });
