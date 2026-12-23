@@ -199,6 +199,7 @@ DIGEST_PIECE = re.compile(r"(?:(?:sha256|sha1|libpod|libpod-conmon|docker|cri-co
                           r"(?:[0-9a-f]{40}|[0-9a-f]{64})(?:\.[A-Za-z0-9_-]{1,16}){0,2}\Z")
 REMOTE_URL = re.compile(r"(?<![A-Za-z0-9+.-])(?!(?:file|unix)://)[A-Za-z][A-Za-z0-9+.-]{0,31}://", re.I)
 # Short options that commonly take a password (redis-cli -a, sshpass -p, mosquitto_pub -P, ...).
+# Other programs give them an absolute path (conmon -p /…/<container id>/pidfile), which is no password.
 PASSWORD_SHORT_OPTS = {"-a", "-p", "-P", "-w"}
 
 
@@ -208,7 +209,7 @@ def _digest_context(tok, prev):
     (webhook paths), nor as the operand of a password option or in a `-u user:password` operand."""
     if SENSITIVE_NAME.search(tok) or (prev.startswith("-") and SENSITIVE_NAME.search(prev)):
         return False
-    if REMOTE_URL.search(tok) or (prev in PASSWORD_SHORT_OPTS and DIGEST_PIECE.match(tok)):
+    if REMOTE_URL.search(tok) or (prev in PASSWORD_SHORT_OPTS and not tok.startswith("/")):
         return False
     # user:password after or in -u, -U, --user, --proxy-user and the like.
     option = tok.partition("=")[0] if tok.startswith("-") else prev if prev.startswith("-") else ""
@@ -1210,9 +1211,13 @@ def approved_ports(cgroup, p, pol):
 
 
 def budget_unit(cgroup, budgets):
-    """The budgeted system unit a cgroup belongs to (sub-cgroups included), or None."""
+    """The budgeted system unit a cgroup belongs to (sub-cgroups included), or None. Template
+    instances sit in a slice of their own below system.slice."""
     parts = [x for x in cgroup.split("/") if x]
-    return parts[1] if len(parts) >= 2 and parts[0] == "system.slice" and parts[1] in budgets else None
+    if parts[:1] != ["system.slice"]:
+        return None
+    unit = next((x for x in parts if not x.endswith(".slice")), None)
+    return unit if unit in budgets else None
 
 
 def collect(ctx):

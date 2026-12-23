@@ -848,7 +848,7 @@ describe("m5-observe collector", () => {
     const cases = [
       ["--api-key", SHA256], ["--gateway-token", SHA256], [`--gateway-token=${SHA256}`], [`GW_KEY=${SHA256}`],
       [`x-api-key: ${SHA256}`], ["-H", `x-id: ${SHA256}`], [`Bearer ${SHA256}`], [`https://hooks.example.org/${SHA256}`],
-      [`https://example.org/?key=${SHA1}`], ["-a", SHA256], ["-u", `user:${SHA256}`], [`--user=user:${SHA256}`], ["--proxy-user", `user:${SHA256}`], [`-uuser:${SHA1}`], ["-U", `user:${SHA1}`], [`-p${SHA256}`],
+      [`https://example.org/?key=${SHA1}`], ["-a", SHA256], ["-a", `prefix:${SHA256}`], ["-u", `user:${SHA256}`], [`--user=user:${SHA256}`], ["--proxy-user", `user:${SHA256}`], [`-uuser:${SHA1}`], ["-U", `user:${SHA1}`], [`-p${SHA256}`],
       [SHA256.slice(0, 32)], [SHA256 + "ab"], [SHA256.toUpperCase()], [`dop_v1_${SHA256}`], [`v1.${SHA1}`],
       [`${SHA1}:${SECRET}`], ["-H", "tcp://user:pw@example.org"],
     ];
@@ -912,6 +912,10 @@ describe("m5-observe collector", () => {
     proc({ pid: 2300, uid: 1000, comm: "llama-server", argv: ["llama-server"], rssKiB: 1100 * 1024, cgroup: `${UM}embed.service` });
     policy(1536);
     expect(run()).toMatchObject([{ kind: "unsupervised_process" }]);
+    // A template instance sits in a slice of its own.
+    proc({ pid: 2302, uid: 994, comm: "worker", argv: ["worker"], rssKiB: 200 * 1024, cgroup: "/system.slice/system-worker.slice/worker@one.service" });
+    put("/etc/m5-observe/policy.json", JSON.stringify({ unit_rss_budgets: [{ unit: "worker@one.service", rss_mib: 100 }] }));
+    expect(collect().alerts.map((a: any) => a.key)).toContain("unit-rss:worker@one.service");
     // A budget cannot silence a model server at the critical threshold.
     proc({ pid: 2300, uid: 994, comm: "llama-server", argv: ["llama-server"], rssKiB: 5000 * 1024, cgroup });
     policy(65536);
