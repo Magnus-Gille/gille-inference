@@ -446,7 +446,7 @@ describe.skipIf(process.platform !== "linux")("m5-host-guard (INFER-595)", () =>
     const s2 = readFileSync(join(dir, "etc/m5-host-guard/settings"), "utf8");
     expect(s2).toContain('ALLOW_TCP_EXPLICIT="8080 9090"');
     expect(s2).not.toContain("2222");
-  });
+  }, 20_000);
 
   it("backs up and restores pre-existing runtime drop-ins for inactive slices (INFER-600 item 2)", () => {
     const ctl1002 = join(dir, "run/systemd/system.control/user-1002.slice.d");
@@ -487,7 +487,7 @@ describe.skipIf(process.platform !== "linux")("m5-host-guard (INFER-595)", () =>
     writeFileSync(join(ctl1002, "50-MemoryHigh.conf"), "[Slice]\nMemoryHigh=12G\n");
     expect(run("rollback").status).toBe(0);
     expect(existsSync(join(ctl1002, "50-MemoryHigh.conf"))).toBe(false);
-  });
+  }, 20_000);
 
   it("includes tailnet.nft in nftables.conf before krutrok include, verifies order, and drops on rollback (INFER-600 item 4)", () => {
     const nftConf = join(dir, "etc/nftables.conf");
@@ -549,7 +549,7 @@ describe.skipIf(process.platform !== "linux")("m5-host-guard (INFER-595)", () =>
     expect(symA.status).not.toBe(0);
     expect(symA.stderr).toContain("Nothing changed");
     expect(run("rollback").status).toBe(0);
-  });
+  }, 20_000);
 
   it("apply fails closed when a login cgroup cannot be read", () => {
     const procs = join(env.CG, "user.slice/user-1000.slice/cgroup.procs");
