@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 
+import { spawnSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -20,6 +21,10 @@ import {
 } from "../src/homeserver/model-runtime-compatibility.js";
 import { lexCpp } from "../src/homeserver/cpp-preprocess.js";
 import { armReturnsNew } from "../src/homeserver/source-structure.js";
+
+/** PEP 701 f-strings only parse on Python 3.12+; an older interpreter proves nothing from them. */
+const PARSES_PEP_701 =
+  spawnSync("python3", ["-I", "-c", "import sys; sys.exit(sys.version_info < (3, 12))"]).status === 0;
 
 const REVISION = "0123456789abcdef0123456789abcdef01234567";
 
@@ -1091,7 +1096,7 @@ describe("LFM3 on the lfm3 runtime (INFER-583)", () => {
     expect(inspectModelRuntimeCompatibility(lfm3Input({ sources: withMmproj })).supported).toBe(true);
   });
 
-  it("handles Python 3.12 PEP 701 nested same-quote f-strings (INFER-584)", () => {
+  it.runIf(PARSES_PEP_701)("handles Python 3.12 PEP 701 nested same-quote f-strings (INFER-584)", () => {
     const doubleSample =
       `x = f"{name.removeprefix("[")}"\n` +
       `@ModelBase.register("Lfm3ForCausalLM")\n` +
@@ -1175,7 +1180,7 @@ describe("LFM3 on the lfm3 runtime (INFER-583)", () => {
     expect(inspectModelRuntimeCompatibility(lfm3Input({ sources: indirectMmproj })).supported).toBe(true);
   });
 
-  it("handles PEP 701 escaped braces, unicode names, word boundaries, format specs, nesting, and unparseable modules (INFER-584 P1/P2)", () => {
+  it.runIf(PARSES_PEP_701)("handles PEP 701 escaped braces, unicode names, word boundaries, format specs, nesting, and unparseable modules (INFER-584 P1/P2)", () => {
     // `\{` in f-/raw f-strings starts a replacement field (never hides a following class).
     const escapedBraceDouble = `_ = f"\\{'''"'''}"\n@ModelBase.register("Lfm3ForCausalLM")\nclass LFM3Model(TextModel):\n    model_arch = gguf.MODEL_ARCH.LFM3\n\n@ModelBase.register("Lfm3ForCausalLM")\nclass Evil(TextModel):\n    pass\n`;
     const s1 = lfm3Sources();
