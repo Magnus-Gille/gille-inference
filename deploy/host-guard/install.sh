@@ -356,6 +356,75 @@ port_allowed() {  # $1 proto, $2 port
   [[ " $list " == *" $2 "* ]]
 }
 
+# Ports served by tailscaled's netstack (INFER-630): these bypass nftables entirely.
+# Prints "<port> <mode>" lines sorted by port, where <mode> is e.g. "https", "http", "tcp",
+# with ",funnel" appended if AllowFunnel is true for that port.
+# Returns 0 if parsed (possibly empty) or tailscale is absent; returns 1 if tailscale failed
+# or emitted invalid JSON so callers can warn instead of silently ignoring a broken check.
+tailscale_serve_ports() {
+  local ts_bin raw
+  ts_bin=${M5_HOST_GUARD_TAILSCALE:-}
+  if [ -n "$ts_bin" ]; then
+    [ -x "$ts_bin" ] || return 0
+  else
+    ts_bin=$(command -v tailscale 2>/dev/null || true)
+    [ -n "$ts_bin" ] || return 0
+  fi
+  if ! raw=$(timeout 10 "$ts_bin" serve status --json 2>/dev/null); then
+    return 1
+  fi
+  [ -n "$(printf '%s' "$raw" | tr -d '[:space:]')" ] || return 0
+  python3 -I -c '
+import json, re, sys
+
+try:
+    data = json.load(sys.stdin)
+except Exception:
+    sys.exit(1)
+if not isinstance(data, dict):
+    sys.exit(1)
+
+ports = {}
+def add(port_s, mode):
+    p = str(port_s).strip()
+    if re.fullmatch(r"[0-9]{1,5}", p) and 1 <= int(p) <= 65535:
+        ports.setdefault(int(p), set()).add(mode)
+
+tcp = data.get("TCP") or {}
+if isinstance(tcp, dict):
+    for p, cfg in tcp.items():
+        if isinstance(cfg, dict):
+            if cfg.get("HTTPS"):
+                add(p, "https")
+            elif cfg.get("HTTP"):
+                add(p, "http")
+            elif cfg.get("TLS"):
+                add(p, "tls")
+            elif cfg.get("TCPForward"):
+                add(p, "tcp")
+            else:
+                add(p, "serve")
+        else:
+            add(p, "serve")
+
+web = data.get("Web") or {}
+if isinstance(web, dict):
+    for hp in web.keys():
+        if isinstance(hp, str) and ":" in hp:
+            add(hp.rsplit(":", 1)[1], "https")
+
+funnel = data.get("AllowFunnel") or {}
+if isinstance(funnel, dict):
+    for hp, enabled in funnel.items():
+        if enabled and isinstance(hp, str) and ":" in hp:
+            add(hp.rsplit(":", 1)[1], "funnel")
+
+for p in sorted(ports):
+    modes = sorted(ports[p])
+    print(f"{p} {chr(44).join(modes)}")
+' <<<"$raw"
+}
+
 gpu_nodes() { local d; for d in "$DEV/kfd" "$DEV"/dri/renderD* "$DEV"/dri/card*; do [ -e "$d" ] && echo "$d"; done; return 0; }
 is_compute_node() { case $1 in */kfd|*/renderD*) return 0 ;; esac; return 1; }   # card* (display) is only reported
 
@@ -440,13 +509,36 @@ do_plan() {
   local units
   units=$(grep -rlE "^User=($(human_accounts | awk '{print $2}' | paste -sd'|' -))\s*$" "$P/etc/systemd/system" 2>/dev/null | grep -v '\.d/' || true)
   [ -z "$units" ] || { echo "  NOTE: system units running as a human account lose render/video at their next restart unless they set SupplementaryGroups:"; echo "$units" | sed 's/^/    /'; }
+  local serve_raw="" serve_ok=1 serve_ports=""
+  if ! serve_raw=$(tailscale_serve_ports); then
+    serve_ok=0
+    warn "could not read tailscale serve status --json"
+  elif [ -n "$serve_raw" ]; then
+    serve_ports=" $(printf '%s\n' "$serve_raw" | awk '{print $1}' | paste -sd' ' -) "
+  fi
   say "tailnet listeners ($(tailnet_addrs | paste -sd' ' -)):"
   local proto port addr pname
   while read -r proto port addr pname; do
     [ -n "$proto" ] || continue
-    if port_allowed "$proto" "$port"; then echo "  keep   $proto $port $addr $pname"
+    if [ "$proto" = tcp ] && [[ "$serve_ports" == *" $port "* ]]; then
+      echo "  SERVE  $proto $port $addr $pname (served by tailscaled (nft does not apply))"
+    elif port_allowed "$proto" "$port"; then echo "  keep   $proto $port $addr $pname"
     else echo "  BLOCK  $proto $port $addr $pname"; fi
   done < <(tailnet_listeners)
+  if [ "$serve_ok" = 1 ] && [ -n "$serve_raw" ]; then
+    say "tailscale serve ports (served by tailscaled (nft does not apply)):"
+    local sport smode
+    while read -r sport smode; do
+      [ -n "$sport" ] || continue
+      if [[ ",$smode," == *",funnel,"* ]]; then
+        echo "  FUNNEL tcp $sport ($smode) -- public internet exposure!"
+      elif port_allowed tcp "$sport"; then
+        echo "  SERVE  tcp $sport ($smode) -- in allow-list"
+      else
+        echo "  SERVE  tcp $sport ($smode) -- WARNING: outside ALLOW_TCP allow-list"
+      fi
+    done <<<"$serve_raw"
+  fi
   return 0
 }
 
@@ -1210,6 +1302,20 @@ do_check_net() {  # timer: re-load the table if it is missing or its rules diffe
     say "tailnet table missing or changed; re-loading"
     nft -f "$ETC/tailnet.nft"
   fi
+  local serve_raw sport smode
+  if ! serve_raw=$(tailscale_serve_ports); then
+    warn "could not read tailscale serve status --json"
+  elif [ -n "$serve_raw" ]; then
+    while read -r sport smode; do
+      [ -n "$sport" ] || continue
+      if [[ ",$smode," == *",funnel,"* ]]; then
+        warn "tailscale funnel active on port $sport ($smode) -- served by tailscaled (nft does not apply)"
+      fi
+      if ! port_allowed tcp "$sport"; then
+        warn "tailscale serve port $sport ($smode) is outside ALLOW_TCP allow-list -- served by tailscaled (nft does not apply)"
+      fi
+    done <<<"$serve_raw"
+  fi
 }
 
 lock() {  # one guard operation at a time (apply, lift, restore, rollback, and the restore timer)
@@ -1226,7 +1332,7 @@ case $cmd in
   lift) lock; load_settings; do_lift "${2:-120}" ;;
   restore) lock; load_settings; do_restore ;;
   rollback) lock; do_rollback ;;
-  check-net) need_root; do_check_net ;;
+  check-net) need_root; load_settings; do_check_net ;;
   render-nft) do_render() { validate_settings; render_nft; }; do_render ;;
   *) die "usage: $0 plan|apply|verify|lift [minutes]|restore|rollback" ;;
 esac

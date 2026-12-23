@@ -163,6 +163,7 @@ beforeEach(() => {
     M5_HOST_GUARD_LOGIN_DEFS: join(dir, "login.defs"),
     M5_HOST_GUARD_CGROUP: cg,
     M5_HOST_GUARD_DEV: join(dir, "dev"),
+    M5_HOST_GUARD_TAILSCALE: join(dir, "no-such-tailscale"),
     M5_HOST_GUARD_PROC: join(dir, "proc"),
     M5_HOST_GUARD_BOOT_ID: join(dir, "boot_id"),
   };
@@ -868,6 +869,62 @@ while True:
     expect(group).toContain("render:x:992:magnus");
     expect(group).toMatch(/video:x:44:.*magnus/);
     expect(readFileSync(join(dir, "state/log"), "utf8")).toMatch(/gpasswd -a magnus render/);
+  });
+
+  it("reports tailscale serve ports as served by tailscaled (not BLOCK) and warns outside allow-list in check-net (INFER-630)", () => {
+    const absentPath = join(dir, "no-such-tailscale");
+    env.ALLOW_TCP = "22 8080 8446";
+    env.M5_HOST_GUARD_TAILSCALE = absentPath;
+    expect(run("apply").status).toBe(0);
+    const absentPlan = run("plan");
+    expect(absentPlan.status, absentPlan.stderr).toBe(0);
+    expect(absentPlan.stderr).not.toMatch(/could not read tailscale serve status/);
+
+    const tsStub = join(dir, "bin/tailscale");
+    writeFileSync(
+      tsStub,
+      `#!/bin/bash
+if [ "$1" = serve ] && [ "$2" = status ] && [ "$3" = --json ]; then
+  if [ -n "\${STUB_TS_FAIL:-}" ]; then exit 1; fi
+  if [ -n "\${STUB_TS_JSON:-}" ]; then printf '%s\\n' "$STUB_TS_JSON"; exit 0; fi
+  printf '%s\\n' '{"TCP":{"443":{"HTTPS":true},"8446":{"HTTPS":true}},"Web":{"m5.ts.net:443":{},"m5.ts.net:8446":{}},"AllowFunnel":{"m5.ts.net:9443":true}}'
+  exit 0
+fi
+exit 1
+`
+    );
+    chmodSync(tsStub, 0o755);
+
+    env.M5_HOST_GUARD_TAILSCALE = tsStub;
+    env.STUB_SS_EXTRA = 'tcp LISTEN 0 4096 100.64.1.2:443 0.0.0.0:* users:(("tailscaled",pid=5,fd=9))';
+    const p = run("plan");
+    delete env.STUB_SS_EXTRA;
+    expect(p.status, p.stderr).toBe(0);
+    expect(p.stdout).toMatch(/SERVE\s+tcp 443 100\.64\.1\.2 tailscaled \(served by tailscaled \(nft does not apply\)\)/);
+    expect(p.stdout).toMatch(/SERVE\s+tcp 8446.*in allow-list/);
+    expect(p.stdout).toMatch(/SERVE\s+tcp 443.*outside ALLOW_TCP allow-list/);
+    expect(p.stdout).toMatch(/FUNNEL\s+tcp 9443/);
+    expect(p.stdout).not.toMatch(/BLOCK\s+tcp 443\b/);
+
+    delete env.ALLOW_TCP;
+    const cn = run("check-net");
+    expect(cn.status, cn.stderr).toBe(0);
+    expect(cn.stderr).toMatch(/WARNING: tailscale serve port 443.*outside ALLOW_TCP allow-list/);
+    expect(cn.stderr).toMatch(/WARNING: tailscale funnel active on port 9443/);
+    expect(cn.stderr).not.toMatch(/tailscale serve port 8446/);
+
+    // Invalid JSON or CLI failure warns without breaking check-net.
+    env.STUB_TS_JSON = "not-json";
+    const badJson = run("check-net");
+    delete env.STUB_TS_JSON;
+    expect(badJson.status).toBe(0);
+    expect(badJson.stderr).toMatch(/could not read tailscale serve status --json/);
+
+    env.STUB_TS_FAIL = "1";
+    const failTs = run("check-net");
+    delete env.STUB_TS_FAIL;
+    expect(failTs.status).toBe(0);
+    expect(failTs.stderr).toMatch(/could not read tailscale serve status --json/);
   });
 
   it("the rendered ruleset parses with the real nft when available", () => {
