@@ -281,7 +281,9 @@ ignored. Optional `maxDiffBytes` (1 KiB to 2 MiB, default 256 KiB). The file is 
 not an authorization: whether an L1 may use the path at all comes from the owner's L1 instructions.
 
 Before any credential or network access the helper checks that the repository root is a listed
-checkout, the range, that `origin` has exactly one raw URL naming the listed repository (and no
+checkout, the range (`--base` and `--head` accept full or short SHAs, refs, and bounded ancestry
+expressions such as `HEAD~1`, `HEAD^`, or `origin/main~2`, resolved safely to full commit SHAs via
+`rev-parse --verify --end-of-options <expr>^{commit}`), that `origin` has exactly one raw URL naming the listed repository (and no
 `insteadOf` rewrite), that the base is contained in a local `refs/remotes/origin/*` ref (this trusts
 the checkout's own tracking refs and does not verify where they were fetched from), the secret path
 denylist on every changed path

@@ -487,6 +487,54 @@ describe("m5 review checks (INFER-249)", () => {
       .toEqual([{ code: "review_size_exceeded" }]);
   });
 
+  it("accepts bounded revision expressions (HEAD~1, HEAD^, origin/main) while keeping provenance and syntax checks (INFER-559)", async () => {
+    const { dir, base, config } = repo();
+    const first = commit(dir, { "src/a.ts": "export const a = 2;\n" });
+    git(dir, "update-ref", "refs/remotes/origin/main", first);
+    const second = commit(dir, { "src/a.ts": "export const a = 3;\n" });
+
+    for (const [b, h, expectedBase] of [
+      ["HEAD~1", "HEAD", first],
+      ["HEAD^", "HEAD", first],
+      ["origin/main", "HEAD", first],
+    ] as const) {
+      const prepared = await prepareReview({ cwd: dir, base: b, head: h, config });
+      expect(prepared.baseSha).toBe(expectedBase);
+      expect(prepared.headSha).toBe(second);
+    }
+
+    // runReview end-to-end with HEAD~1 -> HEAD.
+    const verdict = { verdict: "comment", summary: "ok", findings: [] };
+    const ask = vi.fn(async () => ({ model: "m", text: JSON.stringify(verdict), truncated: false, finish_reason: "stop", content_capture: "suppressed" }));
+    const result = await runReview({ cwd: dir, args: ["--base", "HEAD~1", "--head", "HEAD"], config, createClient: async () => ({ ask }) });
+    expect(result).toMatchObject({ status: "reviewed", verdict, untrusted_output: true, file_count: 1 });
+
+    // Provenance 3 still rejects HEAD~1 when it resolves to an unpushed local commit.
+    commit(dir, { "src/a.ts": "export const a = 4;\n" });
+    expect(await denialsOf(prepareReview({ cwd: dir, base: "HEAD~1", head: "HEAD", config })))
+      .toEqual([{ code: "review_base_untrusted" }]);
+
+    // Dangerous or unsupported revision expressions still fail closed with review_range_invalid.
+    for (const bad of [
+      "HEAD@{1}",
+      "HEAD:src/a.ts",
+      "HEAD..HEAD~1",
+      "HEAD...HEAD~1",
+      "HEAD^{tree}",
+      ":/msg",
+      "HEAD~100000",
+      "-HEAD",
+      "~1",
+    ]) {
+      expect(await denialsOf(prepareReview({ cwd: dir, base: bad, head: "HEAD", config }))).toEqual([
+        { code: "review_range_invalid" },
+      ]);
+      expect(await denialsOf(prepareReview({ cwd: dir, base, head: bad, config }))).toEqual([
+        { code: "review_range_invalid" },
+      ]);
+    }
+  });
+
   it("sends one capture-suppressed, schema-bound ask and returns the verdict as untrusted data", async () => {
     const { dir, base, config } = repo();
     const head = commit(dir, { "src/a.ts": "export const a = 2;\n" });
