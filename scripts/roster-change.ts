@@ -319,15 +319,19 @@ async function readResidency(fetchImpl: typeof fetch): Promise<Array<{ model: st
   return parseRunning(await res.json());
 }
 
-async function unloadAll(fetchImpl: typeof fetch): Promise<void> {
+async function unloadAll(
+  fetchImpl: typeof fetch,
+  sleep: (ms: number) => Promise<void> = (ms) => new Promise((r) => setTimeout(r, ms)),
+  now: () => number = Date.now,
+): Promise<void> {
   const res = await fetchImpl(`${LLAMASWAP_ORIGIN}/api/models/unload`, { method: "POST", signal: AbortSignal.timeout(15_000) });
   await res.arrayBuffer().catch(() => undefined);
   if (!res.ok) throw new Error(`llama-swap unload returned HTTP ${res.status}`);
-  const deadline = Date.now() + UNLOAD_TIMEOUT_MS;
+  const deadline = now() + UNLOAD_TIMEOUT_MS;
   for (;;) {
     if ((await readResidency(fetchImpl)).length === 0) return;
-    if (Date.now() >= deadline) throw new Error("llama-swap still reports resident models after unload");
-    await new Promise((r) => setTimeout(r, 2_000));
+    if (now() >= deadline) throw new Error("llama-swap still reports resident models after unload");
+    await sleep(2_000);
   }
 }
 
@@ -427,6 +431,241 @@ async function selfRevoke(gatewayOrigin: string, apiKey: string, alias: string |
   }
 }
 
+export interface RosterWindowParams {
+  config: RosterConfig;
+  spec: LlamaServingSpec;
+  specSha256: string;
+  gatewayOrigin: string;
+  apiKey: string;
+  ttlSeconds: number;
+  baseline: GuardBaseline;
+}
+
+export interface RosterWindowDeps {
+  fetch: typeof fetch;
+  promoteTransactionally: typeof promoteTransactionally;
+  promotionPending: () => boolean;
+  readUnits: (units: readonly string[]) => Promise<ProtectedUnitState[]>;
+  readSample: () => Promise<HostSample>;
+  runMaintenanceWindowCommand: typeof runMaintenanceWindowCommand;
+  removeAttestation: (key: string) => void;
+  writeAttestation: (key: string, body: string) => void;
+  now: () => number;
+  sleep: (ms: number) => Promise<void>;
+  signal: AbortSignal;
+  log: (message: string) => void;
+  rosterKeyAlias: string | undefined;
+}
+
+export interface RosterWindowRunResult {
+  verdict: "GO" | "NO-GO";
+  endStateVerified: boolean;
+  windowOpened: boolean;
+  windowClosed: boolean;
+  promoted: boolean;
+  promoteOk: boolean;
+  rolledBack: boolean;
+  recoveryNeeded: boolean;
+  mutated: boolean;
+  restoreTarget: string | null;
+  residency: string[];
+  residencyRead: boolean;
+  anomaly: string | null;
+  attestationWritten: boolean;
+  keySelfRevoked: boolean;
+  startError: string | null;
+  closeError: string | null;
+  childError: string | null;
+  promoteError: string | null;
+  windowEvidence: Awaited<ReturnType<typeof runMaintenanceWindowCommand>> | null;
+}
+
+export async function executeRosterWindow(
+  params: RosterWindowParams,
+  deps: RosterWindowDeps,
+): Promise<RosterWindowRunResult> {
+  const { config, spec, specSha256, gatewayOrigin, apiKey, ttlSeconds, baseline } = params;
+  const fetchImpl = deps.fetch;
+  let windowOpened = false;
+  /** Set just before the transaction starts: before it, nothing on the box has changed. */
+  let mutated = false;
+  let startError: string | null = null;
+  let closeError: string | null = null;
+  let promoted = false;
+  /** The transaction finished without error (also when the entry already matched). */
+  let promoteOk = false;
+  let rolledBack = false;
+  let promoteError: string | null = null;
+  let recoveryNeeded = false;
+  let target: string | null = null;
+  let residency: string[] = [];
+  let residencyRead = false;
+  let anomaly: string | null = null;
+  let attestationWritten = false;
+  let windowEvidence: Awaited<ReturnType<typeof runMaintenanceWindowCommand>> | null = null;
+  const checkHost = async (): Promise<void> => {
+    try {
+      const units = await deps.readUnits([...GUARDED_UNITS, ...WATCHED_UNITS]);
+      const found = hostAnomaly(baseline, await deps.readSample(), units);
+      if (found !== null && anomaly === null) anomaly = found;
+      const swap = (await deps.readUnits(["llama-swap.service"]))[0];
+      if (swap?.activeState !== "active" && anomaly === null) anomaly = `llama-swap.service is ${swap?.activeState ?? "missing"}`;
+    } catch (err) {
+      if (anomaly === null) anomaly = `host check failed: ${errorText(err)}`;
+    }
+  };
+  // Released only when nothing is left half-done: residency proven equal to before, no recovery
+  // record, no OOM kill and no change to the guarded units.
+  const safeToRelease = (): boolean => anomaly === null && (!mutated || (!recoveryNeeded && residencyRead && residency.length === 0));
+
+  let childError: string | null = null;
+  let childThrown: unknown = undefined;
+  const changeInsideWindow = async (opened: MaintenanceWindowOpeningEvidence, deadlineAt: number): Promise<number> => {
+    deps.log(`window open (exclusive); ${opened.runningModels.length} model(s) reported resident`);
+    // One confirmed m5-jobd hold must cover the whole window (INFER-604); an older gateway that may
+    // renew mid-window, or a hold that ends first, stops here before anything changes.
+    const hold = windowHoldCovers(opened);
+    if (hold !== null) throw new Error(`the maintenance window is not covered by one job-queue hold: ${hold}`);
+    target = restoreTarget(opened.runningModels).model;
+    // Residency as llama-swap reports it now; anything unexpected stops before the change.
+    const before = await readResidency(fetchImpl);
+    residencyRead = true;
+    residency = residencyMatches(before, target);
+    if (residency.length > 0) throw new Error(`residency differs from the window's evidence: ${residency.join("; ")}`);
+    if (config.requireToolChoiceNoneStrip === true) {
+      const res = await fetchImpl(`${gatewayOrigin}/admin/maintenance/window`, {
+        headers: { authorization: `Bearer ${apiKey}` },
+        signal: AbortSignal.any([AbortSignal.timeout(5_000), deps.signal]),
+      });
+      if (res.status !== 200) {
+        throw new Error(`the running gateway window/capability re-check returned HTTP ${res.status}`);
+      }
+      const liveBody = await res.json().catch(() => null) as { toolChoiceNone?: unknown } | null;
+      if (!sameActiveExclusiveWindow(liveBody, opened)) {
+        throw new Error("the original exclusive maintenance window is no longer active on the gateway; aborting before mutation");
+      }
+      if (!gatewayToolChoiceNoneStripped(liveBody?.toolChoiceNone)) {
+        throw new Error(`the running gateway no longer advertises toolChoiceNone="strip-tools-v1" required by ${spec.key}`);
+      }
+    }
+    deps.signal.throwIfAborted();
+    // Every step after this point is bounded; together they fit the mutation budget.
+    const leftSeconds = Math.floor((deadlineAt - deps.now()) / 1000);
+    if (leftSeconds < ROSTER_LIMITS.mutationBudgetSeconds) {
+      throw new Error(`only ${leftSeconds} s of the window left (< ${ROSTER_LIMITS.mutationBudgetSeconds} s needed); not starting the change`);
+    }
+    deps.log(`${config.action} ${spec.key} (restore afterwards: ${target ?? "nothing"})`);
+    mutated = true;
+    // From here on residency must be proven again after restoration.
+    residencyRead = false;
+    residency = [];
+    // An old attestation must never describe a new (or rolled-back) entry: none until it matches.
+    deps.removeAttestation(spec.key);
+    try {
+      const result = await deps.promoteTransactionally(spec, { replace: config.action === "replace", restartCommand: RESTART, maxServed: config.maxServed });
+      promoted = result.unchanged !== true;
+      promoteOk = true;
+      deps.log(result.unchanged === true ? "the live entry already matches the spec; nothing changed" : `${spec.key} promoted and warmed up`);
+    } catch (err) {
+      promoteError = errorText(err);
+      const rawPromoteMsg = err instanceof Error ? err.message : "";
+      rolledBack = err instanceof PromotionRolledBackError;
+      recoveryNeeded = deps.promotionPending();
+      // Someone else holds the promotion lock: their transaction may be mid-flight, so llama-swap is
+      // not ours to unload or restore. Keep the fence until its TTL and stop.
+      if (/another promotion holds|could not take/.test(rawPromoteMsg)) anomaly ??= "another promote-manual holds the llama-swap lock";
+      deps.log(`promotion failed${rolledBack ? " and rolled back" : ""}: ${promoteError}`);
+    }
+    if (anomaly !== null) throw new Error(`stopping before touching llama-swap again: ${anomaly}`);
+    if (promoteOk) {
+      // The attestation describes the roster entry, which now matches the reviewed spec.
+      try {
+        deps.writeAttestation(spec.key, `${JSON.stringify(attestationFor({ spec, config, specSha256, at: new Date(deps.now()) }), null, 2)}\n`);
+        attestationWritten = true;
+      } catch (err) {
+        deps.log(`attestation not written: ${errorText(err)}`);
+      }
+    }
+    await checkHost();
+    if (recoveryNeeded) throw new Error("an interrupted promotion left its recovery record; not touching llama-swap further");
+    residencyRead = false;
+    await unloadAll(fetchImpl, deps.sleep, deps.now);
+    const listed = (await (await fetchImpl(`${LLAMASWAP_ORIGIN}/v1/models`, { signal: AbortSignal.timeout(10_000) })).json()) as { data?: Array<{ id?: unknown }> };
+    if (target !== null) {
+      if (!(listed.data ?? []).some((m) => m.id === target)) throw new Error(`${target} is no longer in the roster; cannot restore it`);
+      await restoreModel(target, fetchImpl);
+    }
+    residency = residencyMatches(await readResidency(fetchImpl), target);
+    residencyRead = true;
+    deps.log(residency.length === 0 ? `residency restored (${target ?? "nothing loaded"})` : `residency NOT restored: ${residency.join("; ")}`);
+    await checkHost();
+    return promoteError === null && residency.length === 0 && anomaly === null ? 0 : 1;
+  };
+
+  try {
+    windowEvidence = await deps.runMaintenanceWindowCommand(
+      {
+        baseUrl: gatewayOrigin, ttlSeconds, drainTimeoutSeconds: ROSTER_LIMITS.drainSeconds,
+        abortBeforeExpirySeconds: ROSTER_LIMITS.abortBeforeExpirySeconds, command: ["roster-change"],
+      },
+      {
+        fetch: fetchImpl,
+        apiKey,
+        signal: deps.signal,
+        canReleaseWindow: safeToRelease,
+        runChild: async (_command, opened, _signal, deadlineAt) => {
+          windowOpened = true;
+          try {
+            return await changeInsideWindow(opened, deadlineAt);
+          } catch (err) {
+            childThrown = err;
+            childError = errorText(err);
+            // Also an early stop (hold or residency refusal) proves host health before "clean".
+            await checkHost();
+            throw err;
+          }
+        },
+      },
+    );
+  } catch (err) {
+    const message = errorText(err);
+    const rawMessage = err instanceof Error ? err.message : "";
+    if (!windowOpened) startError = message;
+    // The child's own error comes back after a verified release; only other errors are close errors.
+    else if (err !== childThrown) {
+      closeError = /^maintenance window retained/.test(rawMessage)
+        ? "maintenance window retained until server expiry"
+        : message;
+    }
+  }
+  const windowClosed = await windowInactive(gatewayOrigin, apiKey, fetchImpl);
+  const endStateVerified = windowClosed && !recoveryNeeded && anomaly === null && closeError === null && (!mutated || (residencyRead && residency.length === 0));
+  const verdict: "GO" | "NO-GO" = endStateVerified && promoteOk && residencyRead && residency.length === 0 && attestationWritten ? "GO" : "NO-GO";
+  const keySelfRevoked = endStateVerified ? await selfRevoke(gatewayOrigin, apiKey, deps.rosterKeyAlias, fetchImpl) : false;
+  return {
+    verdict,
+    endStateVerified,
+    windowOpened,
+    windowClosed,
+    promoted,
+    promoteOk,
+    rolledBack,
+    recoveryNeeded,
+    mutated,
+    restoreTarget: target,
+    residency,
+    residencyRead,
+    anomaly,
+    attestationWritten,
+    keySelfRevoked,
+    startError,
+    closeError,
+    childError,
+    promoteError,
+    windowEvidence,
+  };
+}
+
 async function main(): Promise<void> {
   const args = process.argv.slice(2);
   const inputs = readInputs(args);
@@ -501,165 +740,39 @@ async function main(): Promise<void> {
   const onSignal = (s: NodeJS.Signals): void => termination.abort(new Error(`interrupted by ${s}`));
   for (const s of ["SIGINT", "SIGTERM", "SIGHUP"] as const) process.on(s, onSignal);
 
-  let windowOpened = false;
-  /** Set just before the transaction starts: before it, nothing on the box has changed. */
-  let mutated = false;
-  let startError: string | null = null;
-  let closeError: string | null = null;
-  let promoted = false;
-  /** The transaction finished without error (also when the entry already matched). */
-  let promoteOk = false;
-  let rolledBack = false;
-  let promoteError: string | null = null;
-  let recoveryNeeded = false;
-  let target: string | null = null;
-  let residency: string[] = [];
-  let residencyRead = false;
-  let anomaly: string | null = null;
-  let attestationWritten = false;
-  const checkHost = async (): Promise<void> => {
-    try {
-      const units = await readUnits([...GUARDED_UNITS, ...WATCHED_UNITS]);
-      const found = hostAnomaly(baseline, await readSample(), units);
-      if (found !== null && anomaly === null) anomaly = found;
-      const swap = (await readUnits(["llama-swap.service"]))[0];
-      if (swap?.activeState !== "active" && anomaly === null) anomaly = `llama-swap.service is ${swap?.activeState ?? "missing"}`;
-    } catch (err) {
-      if (anomaly === null) anomaly = `host check failed: ${errorText(err)}`;
-    }
-  };
-  // Released only when nothing is left half-done: residency proven equal to before, no recovery
-  // record, no OOM kill and no change to the guarded units.
-  const safeToRelease = (): boolean => anomaly === null && (!mutated || (!recoveryNeeded && residencyRead && residency.length === 0));
-
-  let childError: string | null = null;
-  const changeInsideWindow = async (opened: MaintenanceWindowOpeningEvidence, deadlineAt: number): Promise<number> => {
-    log(`window open (exclusive); ${opened.runningModels.length} model(s) reported resident`);
-    // One confirmed m5-jobd hold must cover the whole window (INFER-604); an older gateway that may
-    // renew mid-window, or a hold that ends first, stops here before anything changes.
-    const hold = windowHoldCovers(opened);
-    if (hold !== null) throw new Error(`the maintenance window is not covered by one job-queue hold: ${hold}`);
-    target = restoreTarget(opened.runningModels).model;
-    // Residency as llama-swap reports it now; anything unexpected stops before the change.
-    const before = await readResidency(fetchImpl);
-    residencyRead = true;
-    residency = residencyMatches(before, target);
-    if (residency.length > 0) throw new Error(`residency differs from the window's evidence: ${residency.join("; ")}`);
-    if (config.requireToolChoiceNoneStrip === true) {
-      const res = await fetchImpl(`${inputs.gatewayOrigin}/admin/maintenance/window`, {
-        headers: { authorization: `Bearer ${apiKey}` },
-        signal: AbortSignal.any([AbortSignal.timeout(5_000), termination.signal]),
-      });
-      if (res.status !== 200) {
-        throw new Error(`the running gateway window/capability re-check returned HTTP ${res.status}`);
-      }
-      const liveBody = await res.json().catch(() => null) as { toolChoiceNone?: unknown } | null;
-      if (!sameActiveExclusiveWindow(liveBody, opened)) {
-        throw new Error("the original exclusive maintenance window is no longer active on the gateway; aborting before mutation");
-      }
-      if (!gatewayToolChoiceNoneStripped(liveBody?.toolChoiceNone)) {
-        throw new Error(`the running gateway no longer advertises toolChoiceNone="strip-tools-v1" required by ${spec.key}`);
-      }
-    }
-    termination.signal.throwIfAborted();
-    // Every step after this point is bounded; together they fit the mutation budget.
-    const leftSeconds = Math.floor((deadlineAt - Date.now()) / 1000);
-    if (leftSeconds < ROSTER_LIMITS.mutationBudgetSeconds) {
-      throw new Error(`only ${leftSeconds} s of the window left (< ${ROSTER_LIMITS.mutationBudgetSeconds} s needed); not starting the change`);
-    }
-    log(`${config.action} ${spec.key} (restore afterwards: ${target ?? "nothing"})`);
-    mutated = true;
-    // From here on residency must be proven again after restoration.
-    residencyRead = false;
-    residency = [];
-    // An old attestation must never describe a new (or rolled-back) entry: none until it matches.
-    removeAttestation(spec.key);
-    try {
-      const result = await promoteTransactionally(spec, { replace: config.action === "replace", restartCommand: RESTART, maxServed: config.maxServed });
-      promoted = result.unchanged !== true;
-      promoteOk = true;
-      log(result.unchanged === true ? "the live entry already matches the spec; nothing changed" : `${spec.key} promoted and warmed up`);
-    } catch (err) {
-      promoteError = errorText(err);
-      rolledBack = err instanceof PromotionRolledBackError;
-      recoveryNeeded = promotionPending();
-      // Someone else holds the promotion lock: their transaction may be mid-flight, so llama-swap is
-      // not ours to unload or restore. Keep the fence until its TTL and stop.
-      if (/another promotion holds|could not take/.test(promoteError)) anomaly ??= "another promote-manual holds the llama-swap lock";
-      log(`promotion failed${rolledBack ? " and rolled back" : ""}: ${promoteError}`);
-    }
-    if (anomaly !== null) throw new Error(`stopping before touching llama-swap again: ${anomaly}`);
-    if (promoteOk) {
-      // The attestation describes the roster entry, which now matches the reviewed spec.
-      try {
-        writeAttestation(spec.key, `${JSON.stringify(attestationFor({ spec, config, specSha256: inputs.specSha256, at: new Date() }), null, 2)}\n`);
-        attestationWritten = true;
-      } catch (err) {
-        log(`attestation not written: ${errorText(err)}`);
-      }
-    }
-    await checkHost();
-    if (recoveryNeeded) throw new Error("an interrupted promotion left its recovery record; not touching llama-swap further");
-    residencyRead = false;
-    await unloadAll(fetchImpl);
-    const listed = (await (await fetchImpl(`${LLAMASWAP_ORIGIN}/v1/models`, { signal: AbortSignal.timeout(10_000) })).json()) as { data?: Array<{ id?: unknown }> };
-    if (target !== null) {
-      if (!(listed.data ?? []).some((m) => m.id === target)) throw new Error(`${target} is no longer in the roster; cannot restore it`);
-      await restoreModel(target, fetchImpl);
-    }
-    residency = residencyMatches(await readResidency(fetchImpl), target);
-    residencyRead = true;
-    log(residency.length === 0 ? `residency restored (${target ?? "nothing loaded"})` : `residency NOT restored: ${residency.join("; ")}`);
-    await checkHost();
-    return promoteError === null && residency.length === 0 && anomaly === null ? 0 : 1;
-  };
-
-  try {
-    const evidence = await runMaintenanceWindowCommand(
-      {
-        baseUrl: inputs.gatewayOrigin, ttlSeconds, drainTimeoutSeconds: ROSTER_LIMITS.drainSeconds,
-        abortBeforeExpirySeconds: ROSTER_LIMITS.abortBeforeExpirySeconds, command: ["roster-change"],
-      },
-      {
-        fetch: fetchImpl,
-        apiKey,
-        signal: termination.signal,
-        canReleaseWindow: safeToRelease,
-        runChild: async (_command, opened, _signal, deadlineAt) => {
-          windowOpened = true;
-          try {
-            return await changeInsideWindow(opened, deadlineAt);
-          } catch (err) {
-            childError = errorText(err);
-            // Also an early stop (hold or residency refusal) proves host health before "clean".
-            await checkHost();
-            throw err;
-          }
-        },
-      },
-    );
-    writeEvidence(join(outDir, "window.json"), `${JSON.stringify(evidence, null, 2)}\n`);
-  } catch (err) {
-    const message = errorText(err);
-    if (!windowOpened) startError = message;
-    // The child's own error comes back after a verified release; only other errors are close errors.
-    else if (message !== childError) closeError = /^maintenance window retained/.test(message) ? "maintenance window retained until server expiry" : message;
+  const result = await executeRosterWindow(
+    { config, spec, specSha256: inputs.specSha256, gatewayOrigin: inputs.gatewayOrigin, apiKey, ttlSeconds, baseline },
+    {
+      fetch: fetchImpl,
+      promoteTransactionally,
+      promotionPending,
+      readUnits,
+      readSample,
+      runMaintenanceWindowCommand,
+      removeAttestation,
+      writeAttestation,
+      now: Date.now,
+      sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
+      signal: termination.signal,
+      log,
+      rosterKeyAlias: process.env["ROSTER_KEY_ALIAS"],
+    },
+  );
+  if (result.windowEvidence !== null) {
+    writeEvidence(join(outDir, "window.json"), `${JSON.stringify(result.windowEvidence, null, 2)}\n`);
   }
-  const windowClosed = await windowInactive(inputs.gatewayOrigin, apiKey, fetchImpl);
-  const endStateVerified = windowClosed && !recoveryNeeded && anomaly === null && closeError === null && (!mutated || (residencyRead && residency.length === 0));
-  const verdict = endStateVerified && promoteOk && residencyRead && residency.length === 0 && attestationWritten ? "GO" : "NO-GO";
-  const keySelfRevoked = endStateVerified ? await selfRevoke(inputs.gatewayOrigin, apiKey, process.env["ROSTER_KEY_ALIAS"], fetchImpl) : false;
-  writeEvidence(join(outDir, "receipt.json"), `${JSON.stringify({
-    ...summary, ttlSeconds, verdict, startError, closeError, childError, promoteError, promoteOk, mutated, windowOpened, windowClosed, promoted, rolledBack,
-    recoveryNeeded, restoreTarget: target, residency, residencyRead, anomaly, attestationWritten, keySelfRevoked,
-  }, null, 2)}\n`);
+  const { windowEvidence: _omitWindowEvidence, endStateVerified, ...receiptFields } = result;
+  void _omitWindowEvidence;
+  writeEvidence(join(outDir, "receipt.json"), `${JSON.stringify({ ...summary, ttlSeconds, ...receiptFields }, null, 2)}\n`);
   writeEvidence(join(outDir, "summary.md"), renderRosterSummary({
-    config, model: spec.key, verdict, promoted, rolledBack, restore: target, residency, windowClosed, closeError, anomaly,
-    startError: startError ?? promoteError ?? childError,
+    config, model: spec.key, verdict: result.verdict, promoted: result.promoted, rolledBack: result.rolledBack,
+    restore: result.restoreTarget, residency: result.residency, windowClosed: result.windowClosed,
+    closeError: result.closeError, anomaly: result.anomaly,
+    startError: result.startError ?? result.promoteError ?? result.childError,
   }));
-  log(`${verdict}. Window ${windowClosed ? "not active" : "STILL ACTIVE"}. Receipt in ${outDir}`);
+  log(`${result.verdict}. Window ${result.windowClosed ? "not active" : "STILL ACTIVE"}. Receipt in ${outDir}`);
   for (const s of ["SIGINT", "SIGTERM", "SIGHUP"] as const) process.removeListener(s, onSignal);
-  if (!endStateVerified || verdict !== "GO") process.exitCode = 1;
+  if (!endStateVerified || result.verdict !== "GO") process.exitCode = 1;
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

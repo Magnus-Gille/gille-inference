@@ -2,9 +2,11 @@ import { chmodSync, mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
-import { renderManualEntry } from "../src/homeserver/manual-promotion.js";
+import { PromotionRolledBackError, renderManualEntry } from "../src/homeserver/manual-promotion.js";
+import type { HostSample, ProtectedUnitState } from "../src/homeserver/gate-b-calibration.js";
+import type { MaintenanceWindowOpeningEvidence } from "../src/homeserver/maintenance-window-client.js";
 import {
   attestationFor,
   gatewayToolChoiceNoneStripped,
@@ -23,7 +25,14 @@ import {
   rosterWindowTtlSeconds,
   versionMatchesCommit,
 } from "../src/homeserver/roster-change.js";
-import { evidenceDir, writableByOthers } from "../scripts/roster-change.js";
+import {
+  evidenceDir,
+  executeRosterWindow,
+  LLAMASWAP_ORIGIN,
+  writableByOthers,
+  type RosterWindowDeps,
+  type RosterWindowParams,
+} from "../scripts/roster-change.js";
 
 // Procedure tests pin the first reviewed config (INFER-574, grant-only add); the live
 // deploy/roster/current.json changes per roster change and is checked separately below.
@@ -245,5 +254,416 @@ describe("evidence directory", () => {
     const parent = mkdtempSync(join(tmpdir(), "roster-"));
     chmodSync(parent, 0o777);
     expect(() => evidenceDir("roster-1", "s", `${parent}/a/runs`)).toThrow(/root-only/);
+  });
+});
+
+describe("executeRosterWindow state machine (INFER-609)", () => {
+  const BASE_NOW = Date.parse("2026-12-23T12:00:00.000Z");
+  const WINDOW_EXPIRES = "2026-12-23T12:30:00.000Z";
+  const HOLD_EXPIRES = "2026-12-23T12:35:00.000Z";
+  const GATEWAY = "http://127.0.0.1:8080";
+  const PREV_MODEL = "qwen3-30b-instruct";
+  const ALIAS = "op-roster-20261223-k1";
+
+  const unitState = (unit: string, overrides: Partial<ProtectedUnitState> = {}): ProtectedUnitState => ({
+    unit,
+    activeState: "active",
+    mainPid: "100",
+    restarts: "0",
+    memoryLimits: "",
+    ...overrides,
+  });
+
+  const sample = (oomKill = 8): HostSample => ({
+    atMs: BASE_NOW,
+    memTotalBytes: 128 * 1024 ** 3,
+    memAvailableBytes: 80 * 1024 ** 3,
+    usableBytes: 80 * 1024 ** 3,
+    swapUsedBytes: 0,
+    psiSomeAvg10: 0,
+    psiFullAvg10: 0,
+    oomKill,
+    swapIn: 0,
+    swapOut: 0,
+    gpuBusyPct: null,
+  });
+
+  const openedEvidence = (): MaintenanceWindowOpeningEvidence => ({
+    mode: "exclusive",
+    startedAt: "2026-12-23T12:00:00.000Z",
+    expiresAt: WINDOW_EXPIRES,
+    holdModel: "single",
+    runningModels: [{ model: PREV_MODEL, state: "ready" }],
+    jobHoldExpiresAt: HOLD_EXPIRES,
+  } as unknown as MaintenanceWindowOpeningEvidence);
+
+  function harness(opts: {
+    configPatch?: Partial<ReturnType<typeof parseRosterConfig>>;
+    runningSequence?: Array<Array<{ model: string; state: string }>>;
+    modelsListed?: string[];
+    windowActiveAfter?: boolean;
+    windowProbeBody?: Record<string, unknown>;
+    windowProbeStatus?: number;
+    promote?: RosterWindowDeps["promoteTransactionally"];
+    pendingAfterFail?: boolean;
+    unitsAfter?: ProtectedUnitState[];
+    swapStateAfter?: string;
+    oomAfter?: number;
+    writeAttestation?: (key: string, body: string) => void;
+    deadlineAt?: number;
+    controller?: AbortController;
+  } = {}) {
+    const config = { ...CONFIG, ...opts.configPatch };
+    const spec = resolvedLlamaSpec(SPEC_TEXT, config);
+    const params: RosterWindowParams = {
+      config,
+      spec,
+      specSha256: "f".repeat(64),
+      gatewayOrigin: GATEWAY,
+      apiKey: "hs_admin_" + "a".repeat(32),
+      ttlSeconds: 1800,
+      baseline: {
+        oomKill: 8,
+        protectedUnits: [
+          unitState("home-gateway.service"),
+          unitState("cloudflared.service"),
+          unitState("claude-rc.service"),
+        ],
+      },
+    };
+    const runningQueue = [...(opts.runningSequence ?? [
+      [{ model: PREV_MODEL, state: "ready" }],
+      [],
+      [{ model: PREV_MODEL, state: "ready" }],
+    ])];
+    const events: string[] = [];
+    let released: boolean | null = null;
+    let deletedKey = false;
+    let sampleCalls = 0;
+    let readUnitsCalls = 0;
+    const controller = opts.controller ?? new AbortController();
+    const fetchImpl = vi.fn(async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+      const url = String(input);
+      if (url === `${LLAMASWAP_ORIGIN}/running`) {
+        events.push("running");
+        const next = runningQueue.length > 1 ? runningQueue.shift()! : runningQueue[0]!;
+        return Response.json({ running: next });
+      }
+      if (url === `${LLAMASWAP_ORIGIN}/api/models/unload`) {
+        events.push("unload");
+        return new Response("", { status: 200 });
+      }
+      if (url === `${LLAMASWAP_ORIGIN}/v1/models`) {
+        return Response.json({ data: (opts.modelsListed ?? [PREV_MODEL, spec.key]).map((id) => ({ id })) });
+      }
+      if (url.startsWith(`${LLAMASWAP_ORIGIN}/v1/`)) {
+        events.push("restore");
+        return Response.json({ ok: true });
+      }
+      if (url === `${GATEWAY}/admin/maintenance/window`) {
+        if ((opts.windowProbeStatus ?? 200) !== 200) {
+          return new Response("err", { status: opts.windowProbeStatus });
+        }
+        return Response.json(opts.windowProbeBody ?? {
+          active: opts.windowActiveAfter ?? false,
+          toolChoiceNone: "strip-tools-v1",
+          evidence: {
+            mode: "exclusive",
+            startedAt: "2026-12-23T12:00:00.000Z",
+            expiresAt: WINDOW_EXPIRES,
+            holdModel: "single",
+          },
+        });
+      }
+      if (url === `${GATEWAY}/admin/keys/${encodeURIComponent(ALIAS)}` && init?.method === "DELETE") {
+        deletedKey = true;
+        return new Response("", { status: 200 });
+      }
+      throw new Error(`unexpected fetch: ${url}`);
+    });
+
+    const promoteTransactionally = vi.fn<RosterWindowDeps["promoteTransactionally"]>(
+      opts.promote ?? (async () => {
+        events.push("promote");
+        return { unchanged: false } as Awaited<ReturnType<RosterWindowDeps["promoteTransactionally"]>>;
+      }),
+    );
+    const removeAttestation = vi.fn((key: string) => { events.push(`rm-att:${key}`); });
+    const writeAttestation = vi.fn(opts.writeAttestation ?? ((key: string) => { events.push(`wr-att:${key}`); }));
+    const deps: RosterWindowDeps = {
+      fetch: fetchImpl as typeof fetch,
+      promoteTransactionally,
+      promotionPending: () => opts.pendingAfterFail ?? false,
+      readUnits: async (units) => {
+        readUnitsCalls++;
+        if (units.length === 1 && units[0] === "llama-swap.service") {
+          return [unitState("llama-swap.service", { activeState: opts.swapStateAfter ?? "active" })];
+        }
+        if (readUnitsCalls > 0 && opts.unitsAfter) return opts.unitsAfter;
+        return units.map((u) => unitState(u));
+      },
+      readSample: async () => {
+        sampleCalls++;
+        return sample(opts.oomAfter ?? (sampleCalls >= 0 ? 8 : 8));
+      },
+      runMaintenanceWindowCommand: async (_cfg, io) => {
+        let childRc = 1;
+        let err: unknown = null;
+        try {
+          childRc = await io.runChild(
+            ["roster-change"],
+            openedEvidence(),
+            io.signal,
+            opts.deadlineAt ?? (BASE_NOW + 1800 * 1000),
+          );
+        } catch (e) {
+          err = e;
+        }
+        released = io.canReleaseWindow();
+        if (!released) {
+          throw new Error("maintenance window retained until server expiry");
+        }
+        if (err !== null) throw err;
+        return { exitCode: childRc, opened: openedEvidence() } as unknown as Awaited<ReturnType<RosterWindowDeps["runMaintenanceWindowCommand"]>>;
+      },
+      removeAttestation,
+      writeAttestation,
+      now: () => BASE_NOW,
+      sleep: async () => undefined,
+      signal: controller.signal,
+      log: () => undefined,
+      rosterKeyAlias: ALIAS,
+    };
+    return {
+      run: () => executeRosterWindow(params, deps),
+      events,
+      promoteTransactionally,
+      removeAttestation,
+      writeAttestation,
+      getReleased: () => released,
+      getDeletedKey: () => deletedKey,
+    };
+  }
+
+  it("returns GO, writes attestation, restores residency, releases window, and self-revokes key on happy path", async () => {
+    const h = harness();
+    const res = await h.run();
+    expect(res).toMatchObject({
+      verdict: "GO",
+      endStateVerified: true,
+      windowOpened: true,
+      windowClosed: true,
+      promoted: true,
+      promoteOk: true,
+      rolledBack: false,
+      recoveryNeeded: false,
+      mutated: true,
+      restoreTarget: PREV_MODEL,
+      residency: [],
+      residencyRead: true,
+      anomaly: null,
+      attestationWritten: true,
+      keySelfRevoked: true,
+      closeError: null,
+    });
+    expect(h.getReleased()).toBe(true);
+    expect(h.getDeletedKey()).toBe(true);
+    expect(h.events).toContain("unload");
+    expect(h.events).toContain("restore");
+  });
+
+  it("returns GO with promoted=false when live entry already matches spec", async () => {
+    const h = harness({
+      promote: async () => ({ unchanged: true } as Awaited<ReturnType<RosterWindowDeps["promoteTransactionally"]>>),
+    });
+    const res = await h.run();
+    expect(res).toMatchObject({ verdict: "GO", promoted: false, promoteOk: true, attestationWritten: true });
+    expect(h.getReleased()).toBe(true);
+  });
+
+  it("retains window and skips unload/restore when recovery record remains", async () => {
+    const h = harness({
+      promote: async () => { throw new Error("crash mid-write"); },
+      pendingAfterFail: true,
+      windowActiveAfter: true,
+    });
+    const res = await h.run();
+    expect(res.verdict).toBe("NO-GO");
+    expect(res.recoveryNeeded).toBe(true);
+    expect(res.windowClosed).toBe(false);
+    expect(res.closeError).toBe("maintenance window retained until server expiry");
+    expect(res.keySelfRevoked).toBe(false);
+    expect(h.getReleased()).toBe(false);
+    expect(h.events).not.toContain("unload");
+    expect(h.events).not.toContain("restore");
+    expect(h.writeAttestation).not.toHaveBeenCalled();
+  });
+
+  it("retains window when residency cannot be restored", async () => {
+    const h = harness({
+      runningSequence: [
+        [{ model: PREV_MODEL, state: "ready" }],
+        [],
+        [{ model: "wrong-model", state: "ready" }],
+      ],
+      windowActiveAfter: true,
+    });
+    const res = await h.run();
+    expect(res.verdict).toBe("NO-GO");
+    expect(res.residency.length).toBeGreaterThan(0);
+    expect(res.closeError).toBe("maintenance window retained until server expiry");
+    expect(h.getReleased()).toBe(false);
+    expect(h.getDeletedKey()).toBe(false);
+  });
+
+  it("retains window on OOM kill, guarded unit restart, or inactive llama-swap", async () => {
+    const oom = harness({ oomAfter: 9, windowActiveAfter: true });
+    const oomRes = await oom.run();
+    expect(oomRes.anomaly).toMatch(/OOM/i);
+    expect(oomRes.closeError).toBe("maintenance window retained until server expiry");
+    expect(oom.getReleased()).toBe(false);
+
+    const restart = harness({
+      unitsAfter: [
+        unitState("home-gateway.service", { restarts: "1" }),
+        unitState("cloudflared.service"),
+        unitState("claude-rc.service"),
+      ],
+      windowActiveAfter: true,
+    });
+    const restartRes = await restart.run();
+    expect(restartRes.verdict).toBe("NO-GO");
+    expect(restartRes.closeError).toBe("maintenance window retained until server expiry");
+    expect(restart.getReleased()).toBe(false);
+
+    const swapDown = harness({ swapStateAfter: "failed", windowActiveAfter: true });
+    const swapRes = await swapDown.run();
+    expect(swapRes.anomaly).toContain("llama-swap.service is failed");
+    expect(swapRes.closeError).toBe("maintenance window retained until server expiry");
+    expect(swapDown.getReleased()).toBe(false);
+  });
+
+  it("retains window and skips unload/restore on promotion lock contention", async () => {
+    const h = harness({
+      promote: async () => { throw new Error("another promotion holds the llama-swap lock"); },
+      windowActiveAfter: true,
+    });
+    const res = await h.run();
+    expect(res.verdict).toBe("NO-GO");
+    expect(res.anomaly).toContain("promote-manual holds");
+    expect(res.closeError).toBe("maintenance window retained until server expiry");
+    expect(h.getReleased()).toBe(false);
+    expect(h.events).not.toContain("unload");
+  });
+
+  it("releases window cleanly on PromotionRolledBackError with verdict NO-GO and no attestation", async () => {
+    const h = harness({
+      promote: async () => { throw new PromotionRolledBackError("warm-up failed"); },
+      pendingAfterFail: false,
+    });
+    const res = await h.run();
+    expect(res).toMatchObject({
+      verdict: "NO-GO",
+      endStateVerified: true,
+      rolledBack: true,
+      promoteOk: false,
+      attestationWritten: false,
+      windowClosed: true,
+      closeError: null,
+      residency: [],
+    });
+    expect(h.getReleased()).toBe(true);
+    expect(h.writeAttestation).not.toHaveBeenCalled();
+  });
+
+  it("returns NO-GO if attestation write fails even after clean window release", async () => {
+    const h = harness({
+      writeAttestation: () => { throw new Error("ENOSPC"); },
+    });
+    const res = await h.run();
+    expect(res).toMatchObject({
+      verdict: "NO-GO",
+      endStateVerified: true,
+      promoteOk: true,
+      attestationWritten: false,
+      windowClosed: true,
+    });
+    expect(h.getReleased()).toBe(true);
+  });
+
+  it("refuses to start mutation when remaining budget is below mutationBudgetSeconds", async () => {
+    const h = harness({
+      deadlineAt: BASE_NOW + (ROSTER_LIMITS.mutationBudgetSeconds - 1) * 1000,
+    });
+    const res = await h.run();
+    expect(res.verdict).toBe("NO-GO");
+    expect(res.mutated).toBe(false);
+    expect(res.closeError).toBe(null);
+    expect(h.promoteTransactionally).not.toHaveBeenCalled();
+    expect(h.getReleased()).toBe(true);
+  });
+
+  it("stops before mutation on pre-aborted SIGTERM and finishes cleanly when SIGTERM fires mid-transaction", async () => {
+    const pre = new AbortController();
+    pre.abort(new Error("interrupted by SIGTERM"));
+    const hPre = harness({ controller: pre });
+    const resPre = await hPre.run();
+    expect(resPre.mutated).toBe(false);
+    expect(hPre.promoteTransactionally).not.toHaveBeenCalled();
+    expect(hPre.getReleased()).toBe(true);
+
+    const mid = new AbortController();
+    const hMid = harness({
+      controller: mid,
+      promote: async () => {
+        mid.abort(new Error("interrupted by SIGTERM"));
+        return { unchanged: false } as Awaited<ReturnType<RosterWindowDeps["promoteTransactionally"]>>;
+      },
+    });
+    const resMid = await hMid.run();
+    expect(resMid).toMatchObject({ verdict: "GO", mutated: true, attestationWritten: true, residency: [] });
+    expect(hMid.getReleased()).toBe(true);
+  });
+
+  it("aborts before mutation when requireToolChoiceNoneStrip re-check fails or window mismatches", async () => {
+    const dropped = harness({
+      configPatch: { requireToolChoiceNoneStrip: true },
+      windowProbeBody: {
+        active: true,
+        toolChoiceNone: "raw",
+        evidence: {
+          mode: "exclusive",
+          startedAt: "2026-12-23T12:00:00.000Z",
+          expiresAt: WINDOW_EXPIRES,
+          holdModel: "single",
+        },
+      },
+    });
+    const rDropped = await dropped.run();
+    expect(rDropped.verdict).toBe("NO-GO");
+    expect(rDropped.mutated).toBe(false);
+    expect(rDropped.closeError).toBe(null);
+    expect(rDropped.childError).toBe("Error");
+    expect(dropped.promoteTransactionally).not.toHaveBeenCalled();
+
+    const mismatch = harness({
+      configPatch: { requireToolChoiceNoneStrip: true },
+      windowProbeBody: {
+        active: true,
+        toolChoiceNone: "strip-tools-v1",
+        evidence: {
+          mode: "exclusive",
+          startedAt: "2026-12-23T11:59:00.000Z",
+          expiresAt: WINDOW_EXPIRES,
+          holdModel: "single",
+        },
+      },
+    });
+    const rMismatch = await mismatch.run();
+    expect(rMismatch.verdict).toBe("NO-GO");
+    expect(rMismatch.mutated).toBe(false);
+    expect(rMismatch.closeError).toBe(null);
+    expect(rMismatch.childError).toBe("Error");
+    expect(mismatch.promoteTransactionally).not.toHaveBeenCalled();
   });
 });
