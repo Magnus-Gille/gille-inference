@@ -23,10 +23,15 @@ def stub_container(_config, repo, request):
 
 
 w.run_container = stub_container
+if not Path('/proc/self/cmdline').exists():
+    w.prewarm_launcher_alive = lambda name=None: False
+stub_podman = w.ROOT / 'stub-podman'
+stub_podman.write_text('#!/bin/sh\nif [ "$1" = "ps" ]; then exit 0; fi\nexit 1\n')
+stub_podman.chmod(0o700)
 try:
     request, payload = w.read_request(sys.stdin.buffer)
     with payload:
-        code = w.execute(request, payload, {})
+        code = w.execute(request, payload, {'podman': str(stub_podman)})
     w.emit('exit', code=code)
     sys.exit(code)
 except w.BuildError as exc:
