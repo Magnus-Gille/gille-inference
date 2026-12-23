@@ -766,4 +766,59 @@ describe("m5-observe collector", () => {
       chmodSync(join(root, "proc/400/fd"), 0o755);
     }
   });
+
+  it.skipIf(process.getuid?.() === 0)("INFER-635: alternating fd-scan and socket-table gaps never clear unsupervised_process", () => {
+    const tcpOrig = readFileSync(join(root, "proc/net/tcp"), "utf8");
+    const statusOrig = readFileSync(join(root, "proc/300/status"), "utf8");
+    const statusLowRss = statusOrig.replace(/VmRSS:\t\d+ kB/, "VmRSS:\t10240 kB");
+    try {
+      // Run 1: complete scan raises unsupervised_process for non-GPU pid 300 with listens=["tcp"] and high RSS.
+      let snap = collect();
+      const procKey = snap.alerts.find((a: any) => a.kind === "unsupervised_process" && a.key.includes(":300:")).key;
+      const st1 = JSON.parse(readFileSync(join(out, "alert-state.json"), "utf8"));
+      expect(st1[procKey].listens).toEqual(["tcp"]);
+
+      // Direction A: fd gap (high RSS, tcp intact) -> table gap (low RSS, fd restored) -> alert must NOT clear.
+      chmodSync(join(root, "proc/300/fd"), 0);
+      snap = collect();
+      const st2 = JSON.parse(readFileSync(join(out, "alert-state.json"), "utf8"));
+      expect(st2[procKey].listens).toEqual(["tcp"]);
+      expect(readFileSync(join(out, "alerts.jsonl"), "utf8")).not.toContain('"cleared"');
+
+      chmodSync(join(root, "proc/300/fd"), 0o755);
+      rmSync(join(root, "proc/net/tcp"));
+      put("/proc/300/status", statusLowRss);
+      snap = collect();
+      const carriedA = snap.alerts.find((a: any) => a.key === procKey);
+      expect(carriedA).toBeDefined();
+      expect(carriedA.text).toMatch(/\(unverified: fd scan refused\)$/);
+      expect(JSON.parse(readFileSync(join(out, "alert-state.json"), "utf8"))[procKey].listens).toEqual(["tcp"]);
+      expect(readFileSync(join(out, "alerts.jsonl"), "utf8")).not.toContain('"cleared"');
+
+      // Direction B: table gap (high RSS) -> fd gap (low RSS, tcp intact without listener) -> alert must NOT clear.
+      put("/proc/300/status", statusOrig);
+      snap = collect();
+      expect(JSON.parse(readFileSync(join(out, "alert-state.json"), "utf8"))[procKey].listens).toEqual(["tcp"]);
+
+      put("/proc/net/tcp", tcpOrig.split("\n").filter((l) => !l.includes(" 1002 ")).join("\n"));
+      chmodSync(join(root, "proc/300/fd"), 0);
+      put("/proc/300/status", statusLowRss);
+      snap = collect();
+      const carriedB = snap.alerts.find((a: any) => a.key === procKey);
+      expect(carriedB).toBeDefined();
+      expect(carriedB.text).toMatch(/\(unverified: fd scan refused\)$/);
+      expect(JSON.parse(readFileSync(join(out, "alert-state.json"), "utf8"))[procKey].listens).toEqual(["tcp"]);
+      expect(readFileSync(join(out, "alerts.jsonl"), "utf8")).not.toContain('"cleared"');
+
+      // Complete run with listener gone and RSS below threshold: now clears cleanly.
+      chmodSync(join(root, "proc/300/fd"), 0o755);
+      snap = collect();
+      expect(snap.alerts.find((a: any) => a.key === procKey)).toBeUndefined();
+      expect(readFileSync(join(out, "alerts.jsonl"), "utf8")).toContain('"cleared"');
+    } finally {
+      chmodSync(join(root, "proc/300/fd"), 0o755);
+      put("/proc/net/tcp", tcpOrig);
+      put("/proc/300/status", statusOrig);
+    }
+  });
 });

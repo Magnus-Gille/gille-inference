@@ -1332,11 +1332,13 @@ def collect(ctx):
         for k, a in prev_alerts.items():
             if a.get("kind") not in ("unsupervised_process", "exposed_listener"):
                 continue
+            fd_gap = False
             table_gap = False
+            unverified_protos = set()
             if a.get("kind") == "unsupervised_process":
                 parts = k.rsplit(":", 2)
-                # Raised (also) for listening: a socket-table gap can hide that part too.
-                table_gap = bool(net_gap & listen_protos(a))
+                protos = listen_protos(a)
+                table_gap = bool(net_gap & protos)
             else:  # listener keys carry no start time: it is stored beside them
                 # The socket table is read without fd access: a closed endpoint is evidence enough.
                 # Only a completely read table proves it; otherwise the alert stays, unverified.
@@ -1347,7 +1349,7 @@ def collect(ctx):
                 table_gap = proto in net_gap
                 # The socket's inode when recorded: a socket closed and reopened on the same
                 # endpoint (by the same process) is a new socket and the old alert is closed.
-                if proto not in getattr(ctx, "net_incomplete", set()):
+                if not table_gap:
                     inodes = listener_inodes(a)
                     if inodes:
                         # Closed only when every socket seen behind the alert is gone.
@@ -1362,8 +1364,13 @@ def collect(ctx):
                 continue
             pid = int(parts[1])
             p = by_pid.get(pid)
+            fd_gap = pid in denied
+            # Unified incomplete-evidence rule (INFER-635): if any source this alert depends on was
+            # incomplete in this run (fd scan of the holder or socket table of its protocol), the
+            # alert cannot clear and keeps all earlier unverified metadata merged in.
+            source_incomplete = fd_gap or table_gap
             # A process now supervised (its unit added to the policy) no longer warrants either alert.
-            if (pid not in denied and not table_gap) or p is None or p["supervised"]:
+            if not source_incomplete or p is None or p["supervised"]:
                 continue
             # Same process only: boot id and start ticks (immune to clock steps) when recorded,
             # else the wall-clock start time of older states. A reused pid inherits nothing.
@@ -1374,27 +1381,30 @@ def collect(ctx):
                 continue
             sev = (a.get("severity") or (prev_snap_alerts.get(k) or {}).get("severity")
                    or ("critical" if a.get("kind") == "exposed_listener" else "warning"))
+            if a.get("kind") == "unsupervised_process":
+                unverified_protos = protos if fd_gap else (protos & net_gap)
             if a.get("kind") == "exposed_listener":
                 # The earlier sockets that the socket table has not proved closed.
                 kept = [i for i in listener_inodes(a)
-                        if proto in getattr(ctx, "net_incomplete", set()) or (proto, i) in sock_inodes]
+                        if table_gap or (proto, i) in sock_inodes]
             cur = have.get(k)
-            if cur is not None and a.get("kind") == "exposed_listener":
-                # Raised again on the sockets the scan could resolve: keep the earlier ones that the
-                # socket table has not proved closed, or a later close of the visible one "clears" it.
-                # An earlier alert without inodes (a state from before they were kept) or with a cut
-                # list does not say which sockets the refused part hides: the set stays incomplete,
-                # judged by the endpoint, until a complete scan raises the alert afresh.
-                if a.get("inodes_truncated") or cur.get("inodes_truncated") or not listener_inodes(a):
-                    cur["inodes_truncated"] = True
-                else:
-                    set_listener_inodes(cur, set(listener_inodes(cur)) | set(kept))
-            if cur is not None and table_gap and a.get("kind") == "unsupervised_process":
-                # The hidden listener still counts until its full table says otherwise.
-                cur["listens"] = sorted(set(cur.get("listens") or []) | listen_protos(a))
             if cur is not None:
+                if a.get("kind") == "exposed_listener":
+                    # Raised again on the sockets the scan could resolve: keep the earlier ones that the
+                    # socket table has not proved closed, or a later close of the visible one "clears" it.
+                    # An earlier alert without inodes (a state from before they were kept) or with a cut
+                    # list does not say which sockets the refused part hides: the set stays incomplete,
+                    # judged by the endpoint, until a complete scan raises the alert afresh.
+                    if a.get("inodes_truncated") or cur.get("inodes_truncated") or not listener_inodes(a):
+                        cur["inodes_truncated"] = True
+                    else:
+                        set_listener_inodes(cur, set(listener_inodes(cur)) | set(kept))
+                if a.get("kind") == "unsupervised_process" and unverified_protos:
+                    # Keep unverified listener protocols across both fd-scan and socket-table gaps so
+                    # alternating gaps can never drop the listener metadata and clear the alert.
+                    cur["listens"] = sorted(set(cur.get("listens") or []) | unverified_protos)
                 # Still raised on what remains visible (e.g. its RSS), but the GPU or listener part
-                # that made it critical may be the part the refused scan hides: never downgrade.
+                # that made it critical may be the part the incomplete source hides: never downgrade.
                 if sev == "critical" and cur["severity"] != "critical":
                     cur["severity"] = "critical"
                     cur["text"] += UNVERIFIED
@@ -1403,8 +1413,8 @@ def collect(ctx):
             if not text.endswith(UNVERIFIED):
                 text += UNVERIFIED
             carried = {"key": k, "kind": a["kind"], "severity": sev, "text": text, "pid_ticks": proc_identity(ctx, p)}
-            if a.get("kind") == "unsupervised_process" and listen_protos(a):
-                carried["listens"] = sorted(listen_protos(a))
+            if a.get("kind") == "unsupervised_process" and unverified_protos:
+                carried["listens"] = sorted(unverified_protos)
             if a.get("kind") == "exposed_listener":
                 carried["pid_start"] = p["start"]
                 if a.get("inodes_truncated"):
