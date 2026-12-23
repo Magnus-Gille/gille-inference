@@ -1758,4 +1758,63 @@ describe("krutrok render runner inside the M5 job queue (INFER-604 PR 3b)", () =
     // stays inside one lease.
     expect(policy.leases.krrender.max_runtime_hours * 3600).toBeGreaterThanOrEqual(3 * 3600);
   });
+
+  it("validates check_job_queue against live m5-jobd queue --json leases (INFER-622)", () => {
+    const start = installer.indexOf("check_job_queue() {");
+    const end = installer.indexOf("\n}\n", start);
+    expect(start).toBeGreaterThan(-1);
+    const fn = installer.slice(start, end + 3);
+    const tmp = mkdtempSync(join(tmpdir(), "kr-jq-"));
+    try {
+      const fakeClient = join(tmp, "m5-job");
+      writeFileSync(fakeClient, '#!/bin/sh\nprintf "%s" "$MOCK_QUEUE_JSON"\n');
+      chmodSync(fakeClient, 0o755);
+      const runCheck = (json: string, want = "12") => {
+        const res = spawnSync(
+          "bash",
+          [
+            "-c",
+            `set -euo pipefail; die() { echo "DIE:$*" >&2; exit 1; }; stat() { echo 0; }; systemctl() { return 0; }; JOBS_CLIENT="${fakeClient}"; LEASE_NAME=krrender\n${fn}\ncheck_job_queue ${want}`,
+          ],
+          { env: { PATH: process.env.PATH, MOCK_QUEUE_JSON: json }, encoding: "utf8" },
+        );
+        return res;
+      };
+      const good = JSON.stringify({
+        ok: true,
+        features: ["lease-holder-kept", "queue-leases"],
+        leases: { krrender: { unit: "krutrok-render-dispatch.service", max_mem_gib: 16, max_runtime_s: 14400 } },
+      });
+      expect(runCheck(good, "12").status).toBe(0);
+      // Old daemon without queue-leases fails even when lease exists.
+      expect(runCheck(JSON.stringify({
+        ok: true,
+        features: ["lease-holder-kept"],
+        leases: { krrender: { unit: "krutrok-render-dispatch.service", max_mem_gib: 16, max_runtime_s: 14400 } },
+      })).status).not.toBe(0);
+      // Stale daemon missing the lease or undersized fails without reading policy.json on disk.
+      expect(runCheck(JSON.stringify({
+        ok: true,
+        features: ["lease-holder-kept", "queue-leases"],
+        leases: {},
+      })).status).not.toBe(0);
+      expect(runCheck(JSON.stringify({
+        ok: true,
+        features: ["lease-holder-kept", "queue-leases"],
+        leases: { krrender: { unit: "krutrok-render-dispatch.service", max_mem_gib: 8, max_runtime_s: 14400 } },
+      }), "12").status).not.toBe(0);
+      expect(runCheck(JSON.stringify({
+        ok: true,
+        features: ["lease-holder-kept", "queue-leases"],
+        leases: { krrender: { unit: "krutrok-render-dispatch.service", max_mem_gib: 16, max_runtime_s: 3600 } },
+      }), "12").status).not.toBe(0);
+      expect(runCheck(JSON.stringify({
+        ok: true,
+        features: ["lease-holder-kept", "queue-leases"],
+        leases: { krrender: { unit: "wrong.service", max_mem_gib: 16, max_runtime_s: 14400 } },
+      }), "12").status).not.toBe(0);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
 });

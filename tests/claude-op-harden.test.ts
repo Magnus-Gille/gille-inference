@@ -248,23 +248,17 @@ describe("claude-op project-rc.sh", () => {
     expect(unit).not.toContain("ProcSubset=pid");
   });
 
-  it("keeps the large cap while the running m5-jobd predates policy.json (INFER-624)", () => {
+  it("requires m5-job can-submit to confirm project, command, and exe before lowering caps (INFER-622)", () => {
     const start = p.indexOf("queue_route() {");
-    const dir = mkdtempSync(join(tmpdir(), "prc-"));
-    const policy = join(dir, "policy.json");
-    const fn = p.slice(start, p.indexOf("\n}\n", start) + 3).replaceAll("/etc/m5-jobs/policy.json", policy);
-    expect(fn).toContain(policy);
-    const write = (exe: string) =>
-      writeFileSync(policy, JSON.stringify({ projects: { dronelab: { account: "claude-dronelab", commands: { e: { exe } } } } }));
-    // Stubs: host checks pass; the real python check reads the temp policy (no GNU date needed).
+    const fn = p.slice(start, p.indexOf("\n}\n", start) + 3);
     const stubs = [
-      'systemctl() { case "$*" in *is-active*) return 0;; *ExecMainStartTimestamp*) [ "$STARTED" = FAIL ] && return 1; echo "$STARTED";; esac; }',
-      'sudo() { [ "$1" = -u ] && shift 2; case "$1" in /usr/bin/python3) shift; python3 "$@";; stat) echo 0;; *) return 0;; esac; }',
+      'systemctl() { return 0; }',
+      'sudo() { if [ "$1" = -u ]; then shift 2; if [ "$1" = /usr/local/bin/m5-job ]; then printf "%s" "$MOCK_OUT"; return "$MOCK_RC"; fi; fi; case "$1" in stat) echo 0;; *) return 0;; esac; }',
     ].join("\n");
-    const run = (started: string) => {
+    const run = (out: string, rc = 0) => {
       try {
-        execFileSync("bash", ["-c", `${stubs}\n${fn}\nqueue_route dronelab claude-dronelab /x`], {
-          env: { PATH: process.env.PATH, STARTED: started },
+        execFileSync("bash", ["-c", `${stubs}\n${fn}\nqueue_route dronelab claude-dronelab eval /x`], {
+          env: { PATH: process.env.PATH, MOCK_OUT: out, MOCK_RC: String(rc) },
           stdio: "ignore",
         });
         return true;
@@ -272,18 +266,12 @@ describe("claude-op project-rc.sh", () => {
         return false;
       }
     };
-    try {
-      write("/x");
-      expect(run("Thu 2099-01-01 00:00:00.000000 UTC")).toBe(true); // daemon started after the policy
-      expect(run("Sat 2000-01-01 00:00:00.000000 UTC")).toBe(false); // policy changed after the start
-      expect(run("")).toBe(false); // start unknown: never today's midnight
-      expect(run("FAIL")).toBe(false);
-      expect(run("garbage")).toBe(false);
-      write("/other");
-      expect(run("Thu 2099-01-01 00:00:00.000000 UTC")).toBe(false); // command not in the policy
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
+    expect(run(JSON.stringify({ ok: true, project: "dronelab", command: "eval", exe: "/x" }))).toBe(true);
+    expect(run(JSON.stringify({ ok: false, error: "workdir_not_trusted" }), 1)).toBe(false);
+    expect(run(JSON.stringify({ ok: false, error: "unknown_op" }), 1)).toBe(false);
+    expect(run(JSON.stringify({ ok: true, project: "dronelab", command: "eval", exe: "/other" }))).toBe(false);
+    expect(run(JSON.stringify({ ok: true, project: "other", command: "eval", exe: "/x" }))).toBe(false);
+    expect(run("not-json")).toBe(false);
   });
 
   it("gives interactive units 6G and lets the guard spare the project's own queued jobs (INFER-604)", () => {
@@ -294,12 +282,12 @@ describe("claude-op project-rc.sh", () => {
       expect(line).toContain("FLOOR=8G");
     }
     // Without a working queue route (m5-jobd, policy entry, installed command) dronelab keeps 32G.
-    expect(p).toContain('! queue_route dronelab claude-dronelab /usr/local/lib/m5-jobs/bin/dronelab-eval');
+    expect(p).toContain('! queue_route dronelab claude-dronelab eval /usr/local/lib/m5-jobs/bin/dronelab-eval');
     // The route check runs only after the unit and its guard are stopped.
     expect(p.indexOf('! queue_route dronelab')).toBeGreaterThan(p.indexOf('disable_all || { echo "ABORT: could not stop $UNIT"; exit 1; }\nsudo rm -f "$APPLIED"'));
     expect(p).toContain("MEM_HIGH=30G MEM_MAX=32G SHM=4G FLOOR=16G");
     // Without a working queue route mariefred keeps 24G (INFER-664).
-    expect(p).toContain('! queue_route mariefred claude-mariefred /usr/local/lib/m5-jobs/bin/mariefred-pilot');
+    expect(p).toContain('! queue_route mariefred claude-mariefred pilot /usr/local/lib/m5-jobs/bin/mariefred-pilot');
     expect(p.indexOf('! queue_route mariefred')).toBeGreaterThan(p.indexOf('disable_all || { echo "ABORT: could not stop $UNIT"; exit 1; }\nsudo rm -f "$APPLIED"'));
     expect(p).toContain("MEM_HIGH=22G MEM_MAX=24G SHM=2G FLOOR=16G");
     // Run the guard's own process-scan pattern against cgroup lines.

@@ -756,9 +756,12 @@ print(json.dumps(json.loads(buf.split(b"\n")[0])))
 
 queue_installed() { [ -e "$JOBD_UNIT_FILE" ] || [ -S "$JOBD_SOCK" ]; }
 
-jobd_hold() {  # $1 seconds -> prints "<hold id> <running jobs>"; dies when the hold cannot be proven
-  local resp id
-  resp=$(jobd_call "{\"op\":\"window_hold\",\"ttl_s\":$1,\"allow_running\":true}") \
+new_hold_id() { python3 -I -c 'import uuid; print(uuid.uuid4())'; }
+
+jobd_hold() {  # $1 seconds, $2 client UUID -> prints "<hold id> <running jobs>"; dies when the hold cannot be proven
+  local ttl=$1 req_id=$2 resp id
+  [[ $req_id =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]] || die "bad job-queue hold id"
+  resp=$(jobd_call "{\"op\":\"window_hold\",\"ttl_s\":$ttl,\"allow_running\":true,\"id\":\"$req_id\"}") \
     || die "the M5 job queue (m5-jobd) did not answer; refusing to lift while jobs could start"
   id=$(printf '%s' "$resp" | python3 -I -c 'import json,re,sys; d=json.load(sys.stdin); i=d.get("id","") if d.get("ok") is True else ""; print(i if isinstance(i, str) and re.fullmatch(r"[0-9a-f-]{36}", i) else "")')
   [ -n "$id" ] || die "the M5 job queue refused the hold: $(printf '%s' "$resp" | python3 -I -c 'import json,sys; print(str(json.load(sys.stdin).get("error","?"))[:40])')"
@@ -773,33 +776,62 @@ write_ids() {  # ids on stdin -> LIFT_HOLD (atomically; empty = removed); fails 
   if [ -s "$tmp" ]; then mv -f "$tmp" "$LIFT_HOLD"; else rm -f "$tmp" "$LIFT_HOLD"; fi
 }
 
+drop_id() {  # $1 id: remove one exact id from LIFT_HOLD, keeping any other unconfirmed ids
+  local target=$1
+  (valid_ids | grep -Fxv "$target" || true) | write_ids || warn "could not update $LIFT_HOLD"
+}
+
 lift_hold() {  # $1 minutes (decimal): mark the lift for m5-jobd and hold the job queue
-  local id n
+  local req_id id n
   # The marker comes first: m5-jobd starts nothing while it exists, whatever happens to holds.
   : >"$LIFT_MARKER" || die "could not write the lift marker $LIFT_MARKER"
   queue_installed || { rm -f "$LIFT_HOLD"; return 0; }
   [ -S "$JOBD_SOCK" ] || die "the M5 job queue is installed but m5-jobd is not listening; refusing to lift while jobs could start"
-  read -r id n < <(jobd_hold $(( $1 * 60 + 600 )) || echo "") || true
-  [ -n "${id:-}" ] || exit 1
+  req_id=$(new_hold_id)
+  [[ $req_id =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]] || die "could not generate a job-queue hold id"
+  # Record the caller-generated id BEFORE sending so a lost reply or timeout cannot strand a hold.
   # Keep ids an earlier restore could not get confirmed released; they are retried at restore.
-  if ! { printf '%s\n' "$id"; valid_ids; } | write_ids; then
-    jobd_release_id "$id" || warn "could not release the unrecorded hold $id; it expires on its own"
-    die "could not record the job-queue hold"
+  { printf '%s\n' "$req_id"; valid_ids; } | write_ids || die "could not record the job-queue hold"
+  read -r id n < <(jobd_hold $(( $1 * 60 + 600 )) "$req_id" || echo "") || true
+  if [ -z "${id:-}" ]; then
+    if jobd_release_id "$req_id"; then
+      drop_id "$req_id"
+    fi
+    exit 1
+  fi
+  if [ "$id" != "$req_id" ]; then
+    # Older m5-jobd ignored the caller id and issued its own: record the actual id and drop the unused one.
+    if ! { printf '%s\n' "$id"; valid_ids | grep -Fxv "$req_id" || true; } | write_ids; then
+      jobd_release_id "$id" || warn "could not release the unrecorded hold $id; it expires on its own"
+      die "could not record the job-queue hold"
+    fi
   fi
   [ "${n:-0}" = 0 ] || warn "$n batch job(s) are running on the M5 and keep their memory; new jobs wait until restore"
 }
 
 lift_renew() {  # restore (and its retries): keep the queue held until the caps are back
-  local id n
+  local req_id id n
   [ -n "$(valid_ids)" ] || return 0
   [ -S "$JOBD_SOCK" ] || { warn "m5-jobd is not listening; the lift's hold could not be renewed (the lift marker still holds the queue)"; return 0; }
+  req_id=$(new_hold_id)
+  if [[ $req_id =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]]; then
+    { printf '%s\n' "$req_id"; valid_ids; } | write_ids || { warn "could not record the renewed hold"; return 0; }
+  else
+    warn "could not generate a renewed hold id (the lift marker still holds the queue)"
+    return 0
+  fi
   # A refused or failed renewal must not end the restore: the marker keeps the queue closed.
-  read -r id n < <(jobd_hold 900 2>/dev/null || echo "") || true
+  read -r id n < <(jobd_hold 900 "$req_id" 2>/dev/null || echo "") || true
   if [ -n "${id:-}" ]; then
     # The new hold is recorded before any old one is released; old ones stay until confirmed.
-    { printf '%s\n' "$id"; valid_ids; } | write_ids || { warn "could not record the renewed hold"; return 0; }
+    if [ "$id" != "$req_id" ]; then
+      { printf '%s\n' "$id"; valid_ids | grep -Fxv "$req_id" || true; } | write_ids || { warn "could not record the renewed hold"; return 0; }
+    fi
     release_ids_except "$id"
   else
+    if jobd_release_id "$req_id"; then
+      drop_id "$req_id"
+    fi
     warn "could not renew the job-queue hold during restore (the lift marker still holds the queue)"
   fi
 }

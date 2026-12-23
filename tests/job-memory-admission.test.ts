@@ -383,6 +383,39 @@ describe("maintenance window holds the job queue (INFER-604)", () => {
     expect(asked).toEqual([14_465]);
   });
 
+  it("socket client sends a caller-generated UUID id and releases it best-effort on timeout/disconnect (INFER-622)", async () => {
+    const calls: Record<string, unknown>[] = [];
+    const timeoutReq = async (_p: string, r: Record<string, unknown>) => {
+      calls.push(r);
+      if (r["op"] === "window_hold") throw Object.assign(new Error("timeout"), { code: "ETIMEDOUT" });
+      return { ok: true };
+    };
+    await expect(new SocketJobWindowHold({ jobEnforce: true, request: timeoutReq }).hold(60)).rejects.toBeInstanceOf(JobQueueHoldError);
+    expect(calls).toHaveLength(2);
+    expect(calls[0]).toMatchObject({ op: "window_hold", ttl_s: 60, allow_running: false });
+    expect(String(calls[0]!["id"])).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/);
+    expect(calls[1]).toEqual({ op: "window_release", id: calls[0]!["id"] });
+
+    // When not installed (ENOENT + jobEnforce: false + slice absent), does not fire a release.
+    const enoentCalls: Record<string, unknown>[] = [];
+    const enoentReq = async (_p: string, r: Record<string, unknown>) => {
+      enoentCalls.push(r);
+      throw Object.assign(new Error("missing"), { code: "ENOENT" });
+    };
+    expect(await new SocketJobWindowHold({ jobEnforce: false, sliceDir: join(dir, "absent"), request: enoentReq }).hold(30)).toBeNull();
+    expect(enoentCalls).toHaveLength(1);
+
+    // Malformed ok:true receipt releases the caller-generated hold id best-effort.
+    const badReceiptCalls: Record<string, unknown>[] = [];
+    const badReceiptReq = async (_p: string, r: Record<string, unknown>) => {
+      badReceiptCalls.push(r);
+      return { ok: true };
+    };
+    await expect(new SocketJobWindowHold({ jobEnforce: true, request: badReceiptReq }).hold(30)).rejects.toBeInstanceOf(JobQueueHoldError);
+    expect(badReceiptCalls).toHaveLength(2);
+    expect(badReceiptCalls[1]).toEqual({ op: "window_release", id: badReceiptCalls[0]!["id"] });
+  });
+
   it("socket client speaks one newline-JSON frame per connection", async () => {
     const { createServer } = await import("node:net");
     const sock = join(dir, "jobd.sock");

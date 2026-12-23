@@ -91,6 +91,8 @@ describe("agy-op project-rc.sh (INFER-664 Stage 2)", () => {
     // Allow-list strictly scoped to mariefred (add/login/console).
     expect(p).toContain("  mariefred)");
     expect(p).toContain("JOB_KEY=mariefredagy");
+    expect(p).toContain("! queue_route mariefredagy agy-mariefred pilot /usr/local/lib/m5-jobs/bin/mariefred-pilot");
+    expect(p).toContain('m5-job can-submit "$3"');
     expect(p).toContain("ACCEPT_AGY_SHA256");
     expect(p).toContain("ACCEPT_UNPROMPTED_PUSH");
     expect(p).toContain("ACCEPT_AGY_ALWAYS_PROCEED");

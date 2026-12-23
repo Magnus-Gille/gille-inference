@@ -6,6 +6,7 @@
  * Protocol: one newline-terminated JSON request per connection on the root daemon's AF_UNIX socket
  * (`/run/m5-jobs/sock/jobd.sock`, ACL for `gille-gateway`), one newline-terminated JSON response.
  */
+import { randomUUID } from "node:crypto";
 import { connect } from "node:net";
 import { statSync } from "node:fs";
 import { JOB_SLICE_DIR } from "./job-memory.js";
@@ -110,12 +111,15 @@ export class SocketJobWindowHold implements JobWindowHold {
 
   async hold(ttlS: number): Promise<JobQueueHold | null> {
     const asked = Math.max(10, Math.ceil(ttlS));
+    const holdId = randomUUID();
     let response: Record<string, unknown>;
     try {
-      response = await this.request(this.socketPath, { op: "window_hold", ttl_s: asked, allow_running: false });
+      response = await this.request(this.socketPath, { op: "window_hold", id: holdId, ttl_s: asked, allow_running: false });
     } catch (err) {
       const code = (err as NodeJS.ErrnoException).code;
       if (code === "ENOENT" && !this.options.jobEnforce && isEnoent(this.sliceDir)) return null;
+      // INFER-622: m5-jobd may have recorded the hold before a timeout or disconnect.
+      await this.release(holdId);
       throw new JobQueueHoldError("the M5 job queue could not be held (no answer from m5-jobd)");
     }
     // Longer than the daemon's ceiling: a shorter hold could not cover the window, so none is
@@ -127,6 +131,10 @@ export class SocketJobWindowHold implements JobWindowHold {
       throw new JobQueueHoldTooLongError(max);
     }
     if (response.ok === true && typeof response.id === "string" && response.id.length > 0) return { id: response.id, ttlS: asked };
+    if (response.ok === true) {
+      await this.release(holdId);
+      throw new JobQueueHoldError("the M5 job queue returned a malformed hold receipt");
+    }
     const reason = typeof response.error === "string" && /^[a-z_]{1,40}$/.test(response.error) ? response.error : "refused";
     throw new JobQueueHoldError(
       reason === "jobs_active"

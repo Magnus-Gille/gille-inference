@@ -57,9 +57,8 @@ LEGACY_SLICE=krrender.slice
 # The installer's self-test has no lease: its units run in a small slice of their own.
 SELFTEST_SLICE=krselftest.slice
 UNITS=(krutrok-render-dispatch.path krutrok-render-dispatch.service "$SLICE" "$SELFTEST_SLICE" "$LEGACY_SLICE")
-# The M5 job queue: its client, the lease the policy grants this dispatcher, and its policy file.
+# The M5 job queue: its client and the lease the running daemon must grant this dispatcher.
 JOBS_CLIENT=$P/usr/local/bin/m5-job
-JOBS_POLICY=$P/etc/m5-jobs/policy.json
 LEASE_NAME=krrender
 TEMPLATES_NAME=4.7.2.stable
 # Limits; the owner may override any of them in the environment at install.
@@ -155,29 +154,39 @@ check_memory_max() {  # before anything uses it in a subshell, where die would n
 # The runner admits jobs only through the M5 job queue (INFER-604): it must be installed and
 # running, and its policy must grant this dispatcher a `krrender` lease big enough for one job.
 check_job_queue() {  # $1: the lease size in GiB the dispatcher will ask for
-  local want=$1
+  local want=$1 out
   [[ $want =~ ^[0-9]+$ ]] || die "bad lease size"
   [ -f "$JOBS_CLIENT" ] && [ ! -L "$JOBS_CLIENT" ] && [ "$(stat -c %u "$JOBS_CLIENT")" = 0 ] \
     || die "the M5 job queue is not installed ($JOBS_CLIENT); install deploy/m5-jobs first (docs/m5-jobs.md)"
-  [ -f "$JOBS_POLICY" ] || die "the M5 job queue has no policy ($JOBS_POLICY)"
-  /usr/bin/python3 -I - "$JOBS_POLICY" "$LEASE_NAME" krutrok-render-dispatch.service "$want" <<'PY' \
-    || die "the M5 job queue's policy grants no '$LEASE_NAME' lease of $want GiB to krutrok-render-dispatch.service"
-import json, sys
-path, name, unit, want = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4])
-lease = json.load(open(path)).get("leases", {}).get(name)
-ok = isinstance(lease, dict) and lease.get("unit") == unit and isinstance(lease.get("max_mem_gib"), int) \
-    and lease["max_mem_gib"] >= want and isinstance(lease.get("max_runtime_hours"), (int, float)) \
-    and lease["max_runtime_hours"] * 3600 >= 3 * 3600
-sys.exit(0 if ok else 1)
-PY
   systemctl is-active --quiet m5-jobd.service || die "m5-jobd.service is not running"
-  # The running daemon must keep a lease's holder when it rolls a grant back at the start fence
-  # (older daemons then failed every later tick); install m5-jobs from this release first.
-  "$JOBS_CLIENT" queue --json 2>/dev/null | /usr/bin/python3 -I -c '
+  # Validate against the running daemon's loaded lease table and required features (INFER-622),
+  # never the on-disk policy file alone (m5-jobd loads policy.json at start).
+  out=$("$JOBS_CLIENT" queue --json 2>/dev/null) \
+    || die "the running m5-jobd did not answer queue --json; install or start deploy/m5-jobs from this release first"
+  printf '%s' "$out" | /usr/bin/python3 -I -c '
 import json, sys
+name, unit, want = sys.argv[1], sys.argv[2], int(sys.argv[3])
 d = json.load(sys.stdin)
-sys.exit(0 if d.get("ok") and "lease-holder-kept" in (d.get("features") or []) else 1)' \
-    || die "the running m5-jobd does not answer or is too old (needs lease-holder-kept); install deploy/m5-jobs from this release first"
+features = d.get("features") or []
+if d.get("ok") is not True or "lease-holder-kept" not in features or "queue-leases" not in features:
+    sys.exit(1)
+leases = d.get("leases")
+if not isinstance(leases, dict):
+    sys.exit(1)
+lease = leases.get(name)
+ok = (
+    isinstance(lease, dict)
+    and lease.get("unit") == unit
+    and not isinstance(lease.get("max_mem_gib"), bool)
+    and isinstance(lease.get("max_mem_gib"), (int, float))
+    and lease["max_mem_gib"] >= want
+    and not isinstance(lease.get("max_runtime_s"), bool)
+    and isinstance(lease.get("max_runtime_s"), (int, float))
+    and lease["max_runtime_s"] >= 3 * 3600
+)
+sys.exit(0 if ok else 1)
+' "$LEASE_NAME" krutrok-render-dispatch.service "$want" \
+    || die "the running m5-jobd lacks lease-holder-kept/queue-leases or grants no '$LEASE_NAME' lease of $want GiB (>= 3h) to krutrok-render-dispatch.service (install/restart deploy/m5-jobs after policy edits)"
 }
 
 # verify re-checks an installation; it must not reopen admission for an older runner that still
