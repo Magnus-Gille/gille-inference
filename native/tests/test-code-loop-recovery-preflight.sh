@@ -41,8 +41,7 @@ declare -F release_tree cleanup >/dev/null || die 'cleanup functions not found i
 WORK=$(mktemp -d)
 # The loaded cleanup reads these. Each case directory stays in the disposable VM's /tmp.
 # shellcheck disable=SC2034
-USER_NAME=gi-code-loop-ci GATEWAY=gateway MANAGER=manager CREATED_ACCOUNT=0 CREATED_UNITS=0 CREATED_ETC_TARGET=0
-CANARY=canary RUNTIME=runtime
+USER_NAME=gi-code-loop-ci GATEWAY=gateway MANAGER=manager CANARY=canary RUNTIME=runtime CREATED_ACCOUNT=0 CREATED_UNITS=0 CREATED_ETC_TARGET=0
 systemctl() { [[ "$1" != stop ]] || return 1; echo 0; }
 journalctl() { :; }
 loginctl() { return "$TEST_LINGER_STATUS"; }
@@ -93,6 +92,7 @@ expect_cleanup 'earlier cleanup failure' 1 false 1 no
 new_case mounted
 CREATED_UNITS=1
 expect_cleanup 'units not proven stopped' 1 false 0 yes
+# shellcheck disable=SC2034
 CREATED_UNITS=0
 new_case mounted
 TEST_LIST_STATUS=1
