@@ -202,8 +202,9 @@ const EMPTY_THRESHOLDS_SHA256 = hashDraftSettings([]);
 function assertControlledProvenance(control: StrixServerProvenance, candidate: StrixServerProvenance, axis: StrixComparisonAxis, cachePromptChanged = false): void {
   const allowed = ALLOWED_PROVENANCE_FIELDS[axis];
   if (axis === "speculation") {
-    if (control.serverArgsSha256 === candidate.serverArgsSha256) {
-      throw new Error("speculation server arguments did not change");
+    if (control.serverArgsSha256 === candidate.serverArgsSha256
+      && control.draftArtifactSha256 === candidate.draftArtifactSha256) {
+      throw new Error("speculation server arguments and drafter artifact did not change");
     }
     if (control.serverArgsInvariantSha256 === undefined || candidate.serverArgsInvariantSha256 === undefined) {
       throw new Error("speculation comparison requires a non-speculation server-argument invariant hash");

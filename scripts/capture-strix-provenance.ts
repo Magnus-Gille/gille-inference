@@ -1,7 +1,7 @@
 #!/usr/bin/env tsx
 import { createHash, randomUUID } from "node:crypto";
 import { execFileSync } from "node:child_process";
-import { createReadStream, mkdirSync, readFileSync, readlinkSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { closeSync, createReadStream, fstatSync, mkdirSync, openSync, readFileSync, readlinkSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { release as kernelRelease } from "node:os";
 import { dirname, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -47,10 +47,99 @@ interface Dependencies {
   write: (path: string, content: string) => void;
   stdout: (line: string) => void;
   stderr: (line: string) => void;
-  /** True when capture sees the same mount namespace and root as the server process. */
+  /** True when capture shares the server's mount namespace, root, and mountinfo (INFER-539). */
   sameFilesystemView?: (pid: number) => boolean;
   /** Start time, executable identity, mount namespace and root of the process; must not change during capture. */
   readProcIdentity?: (pid: number) => string;
+  /** Read `/proc/<pid>/maps` so artifacts are bound to the loaded dev:inode, not a pathname (INFER-539). */
+  readProcMaps?: (pid: number) => string;
+  /** Hash an open fd and return its sha256 plus fstat dev:ino (INFER-539). */
+  hashFileWithIdentity?: (path: string) => Promise<{ sha256: string; dev: bigint; ino: bigint }>;
+}
+
+export interface ProcMapEntry {
+  devMajor: bigint;
+  devMinor: bigint;
+  ino: bigint;
+  path: string;
+  deleted: boolean;
+}
+
+export function devToMajorMinor(dev: bigint): { major: bigint; minor: bigint } {
+  const major = ((dev >> 8n) & 0xfffn) | ((dev >> 32n) & 0xfffff000n);
+  const minor = (dev & 0xffn) | ((dev >> 12n) & 0xffffff00n);
+  return { major, minor };
+}
+
+export function parseProcMaps(text: string): ProcMapEntry[] {
+  const entries: ProcMapEntry[] = [];
+  for (const rawLine of text.split("\n")) {
+    const line = rawLine.trim();
+    if (line === "") continue;
+    // Format: start-end perms offset dev_major:dev_minor inode [pathname]
+    const match = /^\S+\s+\S+\s+\S+\s+([0-9a-fA-F]+):([0-9a-fA-F]+)\s+([0-9]+)(?:\s+(.+))?$/.exec(line);
+    if (match === null) continue;
+    const rawPath = match[4]?.trim() ?? "";
+    if (rawPath === "" || rawPath.startsWith("[")) continue;
+    const deleted = rawPath.endsWith(" (deleted)");
+    const path = deleted ? rawPath.slice(0, -" (deleted)".length) : rawPath;
+    entries.push({
+      devMajor: BigInt(`0x${match[1]!}`),
+      devMinor: BigInt(`0x${match[2]!}`),
+      ino: BigInt(match[3]!),
+      path,
+      deleted,
+    });
+  }
+  return entries;
+}
+
+export function assertArtifactMapped(
+  maps: ProcMapEntry[],
+  artifactPath: string,
+  dev: bigint,
+  ino: bigint,
+  label: string,
+): void {
+  const { major, minor } = devToMajorMinor(dev);
+  for (const entry of maps) {
+    if (entry.path === artifactPath && entry.deleted) {
+      throw new Error(`${label} mapping was deleted or replaced after launch`);
+    }
+    if (entry.path === artifactPath && (entry.devMajor !== major || entry.devMinor !== minor || entry.ino !== ino)) {
+      throw new Error(`${label} path maps a different dev:inode than the hashed file`);
+    }
+  }
+  const matched = maps.some((entry) =>
+    !entry.deleted && entry.devMajor === major && entry.devMinor === minor && entry.ino === ino);
+  if (!matched) {
+    throw new Error(`${label} is not mapped by the server process with the hashed dev:inode`);
+  }
+}
+
+export async function hashFileWithIdentity(path: string): Promise<{ sha256: string; dev: bigint; ino: bigint }> {
+  const fd = openSync(path, "r");
+  try {
+    const before = fstatSync(fd, { bigint: true });
+    if (!before.isFile() || before.size <= 0n) {
+      throw new Error(`artifact is not a non-empty regular file: ${path}`);
+    }
+    const sha256 = await new Promise<string>((resolveHash, reject) => {
+      const hash = createHash("sha256");
+      const stream = createReadStream("", { fd, autoClose: false });
+      stream.on("data", (chunk) => hash.update(chunk));
+      stream.on("error", reject);
+      stream.on("end", () => resolveHash(hash.digest("hex")));
+    });
+    const after = fstatSync(fd, { bigint: true });
+    if (after.dev !== before.dev || after.ino !== before.ino || after.size !== before.size ||
+        after.ctimeNs !== before.ctimeNs || after.mtimeNs !== before.mtimeNs) {
+      throw new Error(`artifact changed while hashing: ${path}`);
+    }
+    return { sha256, dev: before.dev, ino: before.ino };
+  } finally {
+    closeSync(fd);
+  }
 }
 
 function readProcIdentity(pid: number): string {
@@ -70,7 +159,10 @@ function sameFilesystemView(pid: number): boolean {
     if (readlinkSync(`/proc/${pid}/ns/mnt`, "utf8") !== readlinkSync("/proc/self/ns/mnt", "utf8")) return false;
     const target = statSync(`/proc/${pid}/root`, { bigint: true });
     const self = statSync("/", { bigint: true });
-    return target.dev === self.dev && target.ino === self.ino;
+    if (target.dev !== self.dev || target.ino !== self.ino) return false;
+    // Codex r5 (INFER-539): a non-recursive bind of `/` can share ns/mnt and root dev:ino
+    // while hiding child mounts; compare mountinfo so both processes see the same mounts.
+    return readFileSync(`/proc/${pid}/mountinfo`, "utf8") === readFileSync("/proc/self/mountinfo", "utf8");
   } catch {
     return false;
   }
@@ -190,6 +282,7 @@ interface ObservedSpeculationArgs {
   draftModel: string | null;
   draftSettingsSha256: string;
   thresholdsSha256: string;
+  noMmap: boolean;
 }
 
 const THRESHOLD_FLAGS = ["--spec-draft-n-min", "--spec-draft-p-min", "--spec-draft-p-split"] as const;
@@ -242,6 +335,7 @@ function analyzeServerArgs(procArgs: Buffer): ObservedSpeculationArgs {
     thresholdsSha256: hashDraftSettings(THRESHOLD_FLAGS
       .filter((flag) => speculationValues.has(flag))
       .map((flag) => [flag, speculationValues.get(flag)!] as const)),
+    noMmap: argv.includes("--no-mmap"),
   };
 }
 
@@ -278,6 +372,8 @@ const DEFAULT_DEPS: Dependencies = {
   hashFile,
   readProcExe: (pid) => readlinkSync(`/proc/${pid}/exe`, "utf8"),
   readProcArgs: (pid) => readFileSync(`/proc/${pid}/cmdline`),
+  readProcMaps: (pid) => readFileSync(`/proc/${pid}/maps`, "utf8"),
+  hashFileWithIdentity,
   kernel: kernelRelease,
   mesa: () => commandVersion("vulkaninfo", ["--summary"], /Mesa\s+([0-9]+(?:\.[0-9]+){1,3})/i),
   rocm: rocmVersion,
@@ -291,6 +387,9 @@ export async function runCaptureStrixProvenance(argv: string[], deps: Dependenci
     const args = parseCaptureArgs(argv);
     const identity = (deps.readProcIdentity ?? readProcIdentity)(args.pid);
     const runtimeBinary = deps.readProcExe(args.pid);
+    if (runtimeBinary.endsWith(" (deleted)")) {
+      throw new Error("server runtime binary was deleted or replaced after launch");
+    }
     const procArgs = deps.readProcArgs(args.pid);
     if (procArgs.byteLength === 0) throw new Error("server process has an empty command line");
     const observedSpeculation = analyzeServerArgs(procArgs);
@@ -322,11 +421,40 @@ export async function runCaptureStrixProvenance(argv: string[], deps: Dependenci
         throw new Error("capture does not share the server's mount namespace and root; drafter path is ambiguous");
       }
     }
+    const mapsBefore = deps.readProcMaps ? parseProcMaps(deps.readProcMaps(args.pid)) : null;
+    if (mapsBefore !== null && observedSpeculation.noMmap) {
+      throw new Error("loaded-artifact binding via /proc/<pid>/maps is unavailable when the server runs with --no-mmap");
+    }
+    let modelArtifactSha256: string;
+    let runtimeBinarySha256: string;
+    let draftArtifactSha256: string | null = null;
+    let modelId: { dev: bigint; ino: bigint } | null = null;
+    let draftId: { dev: bigint; ino: bigint } | null = null;
+    if (mapsBefore !== null && deps.hashFileWithIdentity !== undefined) {
+      // Hash the kernel's loaded executable inode directly rather than a pathname.
+      runtimeBinarySha256 = (await deps.hashFileWithIdentity(`/proc/${args.pid}/exe`)).sha256;
+      const model = await deps.hashFileWithIdentity(args.modelArtifact);
+      assertArtifactMapped(mapsBefore, args.modelArtifact, model.dev, model.ino, "model artifact");
+      modelArtifactSha256 = model.sha256;
+      modelId = { dev: model.dev, ino: model.ino };
+      if (args.draftArtifact !== null) {
+        const draft = await deps.hashFileWithIdentity(args.draftArtifact);
+        assertArtifactMapped(mapsBefore, args.draftArtifact, draft.dev, draft.ino, "draft artifact");
+        draftArtifactSha256 = draft.sha256;
+        draftId = { dev: draft.dev, ino: draft.ino };
+      }
+    } else {
+      modelArtifactSha256 = await deps.hashFile(args.modelArtifact);
+      runtimeBinarySha256 = await deps.hashFile(runtimeBinary);
+      if (args.draftArtifact !== null) {
+        draftArtifactSha256 = await deps.hashFile(args.draftArtifact);
+      }
+    }
     const provenance: StrixServerProvenance = validateServerProvenance({
       schemaVersion: 1,
-      modelArtifactSha256: await deps.hashFile(args.modelArtifact),
+      modelArtifactSha256,
       runtimeCommit: args.runtimeCommit,
-      runtimeBinarySha256: await deps.hashFile(runtimeBinary),
+      runtimeBinarySha256,
       serverArgsSha256: createHash("sha256").update(procArgs).digest("hex"),
       serverArgsInvariantSha256: observedSpeculation.invariantSha256,
       backend: args.backend,
@@ -344,7 +472,7 @@ export async function runCaptureStrixProvenance(argv: string[], deps: Dependenci
       speculation: args.speculation,
       draftDepth: args.draftDepth,
       ...(args.draftArtifact === null ? {} : {
-        draftArtifactSha256: await deps.hashFile(args.draftArtifact),
+        draftArtifactSha256: draftArtifactSha256!,
         draftSettingsSha256: observedSpeculation.draftSettingsSha256,
       }),
       speculationThresholdsSha256: observedSpeculation.thresholdsSha256,
@@ -353,11 +481,18 @@ export async function runCaptureStrixProvenance(argv: string[], deps: Dependenci
       checkpointMinStep: args.checkpointMinStep,
       cacheIdleSlots: args.cacheIdleSlots,
     });
-    // Hashing is asynchronous: the process must still have the same argv and filesystem view now.
+    // Hashing is asynchronous: the process must still have the same argv, mappings and filesystem view now.
     if ((deps.readProcIdentity ?? readProcIdentity)(args.pid) !== identity ||
         !deps.readProcArgs(args.pid).equals(procArgs) ||
         (args.draftArtifact !== null && !(deps.sameFilesystemView ?? sameFilesystemView)(args.pid))) {
       throw new Error("server process identity, argv or filesystem view changed during capture");
+    }
+    if (deps.readProcMaps !== undefined && modelId !== null) {
+      const mapsAfter = parseProcMaps(deps.readProcMaps(args.pid));
+      assertArtifactMapped(mapsAfter, args.modelArtifact, modelId.dev, modelId.ino, "model artifact");
+      if (args.draftArtifact !== null && draftId !== null) {
+        assertArtifactMapped(mapsAfter, args.draftArtifact, draftId.dev, draftId.ino, "draft artifact");
+      }
     }
     deps.write(args.outPath, `${JSON.stringify(provenance, null, 2)}\n`);
     deps.stdout(JSON.stringify({ status: "complete", outPath: resolve(args.outPath), pid: args.pid }));

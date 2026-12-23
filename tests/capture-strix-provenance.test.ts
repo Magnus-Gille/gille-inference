@@ -2,8 +2,11 @@ import { hashDraftSettings } from "../src/homeserver/strix-server-benchmark.js";
 import { describe, expect, it, vi } from "vitest";
 
 import {
+  assertArtifactMapped,
+  devToMajorMinor,
   hashServerArgsInvariant,
   parseCaptureArgs,
+  parseProcMaps,
   runCaptureStrixProvenance,
 } from "../scripts/capture-strix-provenance.js";
 
@@ -184,5 +187,105 @@ describe("capture Strix provenance", () => {
 
     expect(() => hashServerArgsInvariant(Buffer.from([...spec, "--model-draft", "/x.gguf", ""].join("\0"))))
       .toThrow(/duplicate speculation argument/);
+  });
+
+  it("binds loaded binary and mapped artifacts to dev:inode and rejects post-launch swaps (INFER-539)", async () => {
+    const dev = 0x10302n;
+    const { major, minor } = devToMajorMinor(dev);
+    const hexDev = `${major.toString(16).padStart(2, "0")}:${minor.toString(16).padStart(2, "0")}`;
+    const mapsOk = [
+      `7f0000000000-7f0000100000 r--p 00000000 ${hexDev} 1001 /models/model.gguf`,
+      `7f0000100000-7f0000200000 r--p 00000000 ${hexDev} 1002 /models/dspark.gguf`,
+    ].join("\n");
+    const mapsDeleted = [
+      `7f0000000000-7f0000100000 r--p 00000000 ${hexDev} 1001 /models/model.gguf`,
+      `7f0000100000-7f0000200000 r--p 00000000 ${hexDev} 1002 /models/dspark.gguf (deleted)`,
+    ].join("\n");
+    const mapsWrongIno = [
+      `7f0000000000-7f0000100000 r--p 00000000 ${hexDev} 1001 /models/model.gguf`,
+      `7f0000100000-7f0000200000 r--p 00000000 ${hexDev} 9999 /models/dspark.gguf`,
+    ].join("\n");
+
+    expect(parseProcMaps(mapsOk)).toHaveLength(2);
+    expect(() => assertArtifactMapped(parseProcMaps(mapsOk), "/models/model.gguf", dev, 1001n, "model")).not.toThrow();
+    expect(() => assertArtifactMapped(parseProcMaps(mapsDeleted), "/models/dspark.gguf", dev, 1002n, "draft")).toThrow(/deleted or replaced/);
+    expect(() => assertArtifactMapped(parseProcMaps(mapsWrongIno), "/models/dspark.gguf", dev, 1002n, "draft")).toThrow(/different dev:inode/);
+    expect(() => assertArtifactMapped(parseProcMaps(""), "/models/model.gguf", dev, 1001n, "model")).toThrow(/not mapped/);
+
+    const draftArgv = ARGV.map((value, index) => {
+      if (ARGV[index - 1] === "--speculation") return "draft-dspark";
+      if (ARGV[index - 1] === "--draft-depth") return "3";
+      return value;
+    }).concat(["--draft-artifact", "/models/dspark.gguf"]);
+    const procArgs = Buffer.from([
+      "llama-server", "-m", "/models/model.gguf", "-ngl", "999",
+      "-md", "/models/dspark.gguf", "-ngld", "99", "--spec-type", "draft-dspark", "--spec-draft-n-max", "3", "",
+    ].join("\0"));
+    const hashedPaths: string[] = [];
+    const baseDeps = {
+      sameFilesystemView: () => true,
+      hashFile: async () => { throw new Error("should use hashFileWithIdentity"); },
+      hashFileWithIdentity: async (path: string) => {
+        hashedPaths.push(path);
+        if (path === "/proc/123/exe") return { sha256: "c".repeat(64), dev, ino: 1000n };
+        if (path === "/models/model.gguf") return { sha256: "a".repeat(64), dev, ino: 1001n };
+        return { sha256: "2".repeat(64), dev, ino: 1002n };
+      },
+      readProcExe: () => "/opt/llama-server",
+      readProcIdentity: () => "server-start-1",
+      readProcArgs: () => procArgs,
+      readProcMaps: () => mapsOk,
+      kernel: () => "6.14.0",
+      mesa: () => "25.2.0",
+      rocm: () => null,
+      write: vi.fn(),
+      stdout: vi.fn(),
+      stderr: vi.fn(),
+    };
+    expect(await runCaptureStrixProvenance(draftArgv, baseDeps)).toBe(0);
+    expect(hashedPaths[0]).toBe("/proc/123/exe");
+
+    // A deleted exe refuses immediately before hashing anything.
+    const deletedExeErr = vi.fn();
+    expect(await runCaptureStrixProvenance(draftArgv, {
+      ...baseDeps,
+      readProcExe: () => "/opt/llama-server (deleted)",
+      stderr: deletedExeErr,
+    })).toBe(1);
+    expect(deletedExeErr).toHaveBeenCalledWith(expect.stringMatching(/binary was deleted or replaced/));
+
+    // A swap after hashing (mapsBefore ok, mapsAfter deleted) refuses before writing provenance.
+    let mapReads = 0;
+    const swapWrite = vi.fn();
+    const swapErr = vi.fn();
+    expect(await runCaptureStrixProvenance(draftArgv, {
+      ...baseDeps,
+      readProcMaps: () => (++mapReads === 1 ? mapsOk : mapsDeleted),
+      write: swapWrite,
+      stderr: swapErr,
+    })).toBe(1);
+    expect(swapWrite).not.toHaveBeenCalled();
+    expect(swapErr).toHaveBeenCalledWith(expect.stringMatching(/deleted or replaced/));
+
+    // P2-2 (INFER-539): devToMajorMinor must mask high bits so major >= 4096 never leaks into minor.
+    const bigMajor = 0x1234n;
+    const bigMinor = 0x56789n;
+    const bigDev = ((bigMajor & 0xfffn) << 8n)
+      | ((bigMajor & 0xfffff000n) << 32n)
+      | (bigMinor & 0xffn)
+      | ((bigMinor & 0xffffff00n) << 12n);
+    expect(devToMajorMinor(bigDev)).toEqual({ major: bigMajor, minor: bigMinor });
+
+    // P1-2 (INFER-539): --no-mmap refuses /proc/<pid>/maps binding with a clear error.
+    const noMmapErr = vi.fn();
+    expect(await runCaptureStrixProvenance(draftArgv, {
+      ...baseDeps,
+      readProcArgs: () => Buffer.from([
+        "llama-server", "--no-mmap", "-m", "/models/model.gguf", "-ngl", "999",
+        "-md", "/models/dspark.gguf", "-ngld", "99", "--spec-type", "draft-dspark", "--spec-draft-n-max", "3", "",
+      ].join("\0")),
+      stderr: noMmapErr,
+    })).toBe(1);
+    expect(noMmapErr).toHaveBeenCalledWith(expect.stringMatching(/unavailable when the server runs with --no-mmap/));
   });
 });
