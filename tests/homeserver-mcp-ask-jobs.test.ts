@@ -577,6 +577,126 @@ describe("asynchronous ask jobs", () => {
     expect(body.result._meta.m5_code).toBe("route_not_allowed");
     expect((await tool(keys["zero"]!, "list_jobs", {})).result.structuredContent.jobs).toEqual([]);
   });
+
+  it("refuses idempotent replay after in-place key narrowing (INFER-575)", async () => {
+    const keystore = await import("../src/homeserver/keystore.js");
+    const minted = keystore.mintKey(
+      { alias: "jobs-idem-narrow", tier: "owner", scope: "agent", maxParallel: 2, modelAllowList: ["mellum", "other"] },
+      { rpm: 100, tpm: 1_000_000, dailyTokenBudget: 0, maxParallel: 2 },
+    ).plaintextKey;
+    const first = await tool(minted, "submit_batch", { tasks: [task(0)], idempotency_key: "narrow-replay-1" });
+    expect(first.result.isError).toBeFalsy();
+    await mcp.askJobsIdleForTests();
+    keystore.updateKeyLimits("jobs-idem-narrow", { rpm: 10 });
+    const replayed = await tool(minted, "submit_batch", { tasks: [task(0)], idempotency_key: "narrow-replay-1" });
+    expect(replayed.result.isError).toBe(true);
+    expect(replayed.result._meta.m5_code).toBe("idempotency_conflict");
+    expect(replayed.result._meta.retryable).toBe(false);
+  });
+
+  it("releases RPM on undispatched server_busy inside ask jobs and honors beforeDispatch (INFER-575)", async () => {
+    const keystore = await import("../src/homeserver/keystore.js");
+    const { AdmissionController } = await import("../src/homeserver/admission.js");
+    const { loadConfig } = await import("../src/homeserver/config.js");
+    const { resetQuotaWindows, snapshotQuota } = await import("../src/homeserver/quota.js");
+    resetQuotaWindows();
+    keystore.mintKey(
+      { alias: "jobs-rpm-retry", tier: "owner", scope: "agent", maxParallel: 1, modelAllowList: ["mellum"], creditLimit: 1000 },
+      { rpm: 1, tpm: 1_000_000, dailyTokenBudget: 1000, maxParallel: 1 },
+    );
+    const stored = keystore.lookupActiveKeyByAlias("jobs-rpm-retry")!;
+    const principal = {
+      alias: "jobs-rpm-retry",
+      tier: "owner" as const,
+      scope: "agent" as const,
+      keyHash: stored.keyHash,
+      modelAllowList: ["mellum"],
+      limits: { rpm: 1, tpm: 1_000_000, dailyTokenBudget: 1000 },
+      maxParallel: 1,
+      creditLimit: 1000,
+    };
+    const cfg = loadConfig();
+    const inflightCounter = { inc() {}, dec() {}, current: () => 0 };
+    const busyController = new AdmissionController({ maxInflight: 1, queueLimit: 0, queueTimeoutMs: 10, busyRetryAfterSeconds: 1 });
+    const held = await busyController.acquire({ lane: "owner", requestedModel: "mellum", keyMaxParallel: 1, keyInflight: 0, keyId: "other", route: "ask" });
+    const busyRes = await mcp.runChatCompletion(principal, cfg, busyController, inflightCounter, {
+      model: "mellum",
+      messages: [{ role: "user", content: "hi" }],
+      maxTokens: 16,
+      admissionInternal: true,
+    });
+    expect(busyRes.ok).toBe(false);
+    expect(busyRes.ok ? "" : busyRes.code).toBe("server_busy");
+    expect(snapshotQuota("jobs-rpm-retry", principal.limits).rpmUsed).toBe(0);
+    expect(snapshotQuota("jobs-rpm-retry", principal.limits).dailyUsed).toBe(0);
+
+    // Non-internal (interactive) server_busy must still count against RPM.
+    const extBusy = await mcp.runChatCompletion(principal, cfg, busyController, inflightCounter, {
+      model: "mellum",
+      messages: [{ role: "user", content: "hi" }],
+      maxTokens: 16,
+    });
+    expect(extBusy.ok).toBe(false);
+    expect(extBusy.ok ? "" : extBusy.code).toBe("server_busy");
+    expect(snapshotQuota("jobs-rpm-retry", principal.limits).rpmUsed).toBe(1);
+    held();
+
+    // Reset windows and verify beforeDispatch refuses unbilled with credits & daily refunded.
+    resetQuotaWindows();
+    const hitsBefore = upstreamHits;
+    const blocked = await mcp.runChatCompletion(principal, cfg, new AdmissionController({ maxInflight: 2, queueLimit: 0, queueTimeoutMs: 10, busyRetryAfterSeconds: 1 }), inflightCounter, {
+      model: "mellum",
+      messages: [{ role: "user", content: "hi" }],
+      maxTokens: 16,
+      admissionInternal: true,
+      beforeDispatch: () => false,
+    });
+    expect(blocked.ok).toBe(false);
+    expect(blocked.ok ? "" : blocked.code).toBe("client_closed");
+    expect(upstreamHits).toBe(hitsBefore);
+    expect(snapshotQuota("jobs-rpm-retry", principal.limits).dailyUsed).toBe(0);
+    expect(keystore.lookupActiveKeyByHash(stored.keyHash)?.creditsUsed).toBe(0);
+
+    // Undispatched insufficient_memory inside ask jobs must also release the RPM ring event.
+    resetQuotaWindows();
+    const memRes = await mcp.runChatCompletion(
+      principal,
+      {
+        ...cfg,
+        hostMemoryAdmission: {
+          ...cfg.hostMemoryAdmission,
+          mode: "enforce",
+          reserveBytes: 20 * 1024 ** 3,
+          modelBudgetBytes: new Map([["mellum", 10 * 1024 ** 3]]),
+        },
+      },
+      new AdmissionController({ maxInflight: 2, queueLimit: 0, queueTimeoutMs: 10, busyRetryAfterSeconds: 1 }),
+      inflightCounter,
+      {
+        model: "mellum",
+        messages: [{ role: "user", content: "hi" }],
+        maxTokens: 16,
+        admissionInternal: true,
+      },
+      {
+        getRunning: async () => [],
+        readMemory: async () => ({
+          ok: true as const,
+          memory: {
+            memTotalBytes: 64 * 1024 ** 3,
+            memAvailableBytes: 1 * 1024 ** 3,
+            cmaFreeBytes: 0,
+            gttUsedBytes: null,
+            gttTotalBytes: null,
+          },
+        }),
+      },
+    );
+    expect(memRes.ok).toBe(false);
+    expect(memRes.ok ? "" : memRes.code).toBe("insufficient_memory");
+    expect(snapshotQuota("jobs-rpm-retry", principal.limits).rpmUsed).toBe(0);
+    expect(snapshotQuota("jobs-rpm-retry", principal.limits).dailyUsed).toBe(0);
+  });
 });
 
 describe("ask job service allow-list (Codex round 9)", () => {

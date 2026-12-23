@@ -118,6 +118,8 @@ interface AskJob<R> {
   runner: AskJobRunner<R>;
   /** Caller-supplied idempotency key, scoped to the owner. */
   idempotencyKey: string | null;
+  /** Canonical authority/limits fingerprint recorded at submit time (INFER-575). */
+  authorityFingerprint: string | null;
 }
 
 export interface AskJobSummary {
@@ -136,7 +138,7 @@ export interface AskJobSummary {
   expires_at: string | null;
 }
 
-export type AskJobSubmitRefusal = "too_many_tasks" | "owner_active_limit" | "gateway_active_limit" | "owner_retained_limit" | "gateway_retained_limit" | "credential_invalid";
+export type AskJobSubmitRefusal = "too_many_tasks" | "owner_active_limit" | "gateway_active_limit" | "owner_retained_limit" | "gateway_retained_limit" | "credential_invalid" | "idempotency_conflict";
 
 export class AskJobStore<R> {
   private readonly jobs = new Map<string, AskJob<R>>();
@@ -165,7 +167,13 @@ export class AskJobStore<R> {
     return this.limits;
   }
 
-  submit(owner: string, tasks: unknown[], runner: AskJobRunner<R>, idempotencyKey: string | null = null):
+  submit(
+    owner: string,
+    tasks: unknown[],
+    runner: AskJobRunner<R>,
+    idempotencyKey: string | null = null,
+    authorityFingerprint: string | null = null,
+  ):
     { ok: true; summary: AskJobSummary; replayed: boolean } | { ok: false; reason: AskJobSubmitRefusal } {
     if (this.closed) return { ok: false, reason: "gateway_active_limit" };
     this.sweep();
@@ -176,6 +184,10 @@ export class AskJobStore<R> {
         // Same authorization as job_status: a job whose credential no longer checks out (narrowed,
         // revoked, or a lookup that failed) is not disclosed, and no duplicate is queued.
         if (typeof safeCheck(prior.runner) !== "number") return { ok: false, reason: "credential_invalid" };
+        // Refuse replay if the key's allow-list/limits changed in place since the job was accepted.
+        if (prior.authorityFingerprint !== null && authorityFingerprint !== null && prior.authorityFingerprint !== authorityFingerprint) {
+          return { ok: false, reason: "idempotency_conflict" };
+        }
         return { ok: true, summary: this.summarize(prior), replayed: true };
       }
     }
@@ -214,6 +226,7 @@ export class AskJobStore<R> {
       abort: new AbortController(),
       runner,
       idempotencyKey,
+      authorityFingerprint,
     };
     this.jobs.set(job.id, job);
     this.queue.push(job.id);
@@ -295,9 +308,10 @@ export class AskJobStore<R> {
 
   /**
    * Gateway stop: no new task starts; queued jobs are marked stopped and the running job stops
-   * before its next task. Does not wait for a task already dispatched (use idle() for that).
+   * before its next task. When `drainTimeoutMs > 0`, waits up to that bound for any already
+   * dispatched attempt to finish and settle its reservations before returning (INFER-575).
    */
-  async shutdown(): Promise<void> {
+  async shutdown(drainTimeoutMs = 0): Promise<boolean> {
     this.closed = true;
     for (const id of this.queue.splice(0)) {
       const job = this.jobs.get(id);
@@ -306,6 +320,19 @@ export class AskJobStore<R> {
       this.finish(job, "stopped", "gateway_shutdown");
     }
     if (this.running !== null) this.jobs.get(this.running)?.abort.abort();
+    if (this.pumping === null) return true;
+    if (drainTimeoutMs <= 0) return false;
+    let drained = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    await Promise.race([
+      this.pumping.then(() => { drained = true; }),
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, drainTimeoutMs);
+        timer.unref?.();
+      }),
+    ]);
+    if (timer !== undefined) clearTimeout(timer);
+    return drained;
   }
 
   /** Resolves once the queue is drained (tests). */
