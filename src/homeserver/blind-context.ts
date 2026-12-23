@@ -760,6 +760,14 @@ export function expandBlindContext(filePaths: readonly string[], cfg: BlindConte
     ok: false,
     error: { code: "outside_roots", path: rawPath, message: `'${rawPath}' is not an attachable file under the file roots granted to this key.` },
   });
+  const unattestedTreeRefusal = (rawPath: string): BlindContextResult => ({
+    ok: false,
+    error: {
+      code: "outside_roots",
+      path: rawPath,
+      message: `'${rawPath}' cannot be safely attested (no /proc/self/fd and an ancestor directory is group/world-writable or owned by another user).`,
+    },
+  });
   if (roots.length === 0) {
     return {
       ok: false,
@@ -828,6 +836,11 @@ export function expandBlindContext(filePaths: readonly string[], cfg: BlindConte
     // A `..` segment could cancel a symlink hop before either check sees it, so key mode refuses it.
     if (keyMode && (rawPath.split(sep).includes("..") || resolve(rawPath) !== resolved)) return keyPathRefusal(rawPath);
     if (keyMode && !stableTree(dirname(resolved), globalRoots)) return keyPathRefusal(rawPath);
+    // INFER-532: on platforms without /proc/self/fd, global-mode reads also require a stable tree
+    // before open so an untrusted local writer cannot swap an intermediate directory.
+    if (!keyMode && cfg.descriptorPath === undefined && !descriptorAttestationAvailable() && !stableTree(dirname(resolved), globalRoots)) {
+      return unattestedTreeRefusal(rawPath);
+    }
     // After containment and the key-mode checks, so a key learns nothing about a path outside its
     // grant from which refusal it gets (the uniform key-path refusal).
     if (containsSensitiveContent(resolved)) return credentialNameRefusal();
@@ -884,8 +897,10 @@ export function expandBlindContext(filePaths: readonly string[], cfg: BlindConte
       const opened = descriptorPath(fd);
       // INFER-533: in key mode any change of path between lookup and open is refused uniformly, so
       // a rename can never put a path the key did not name into the label.
-      if (opened === null ? keyMode
-        : (opened !== resolved && (keyMode || !roots.some((root) => isUnderRoot(opened, root)) || sensitivePathReason(opened, globalRoots)))) {
+      if (opened === null) {
+        if (keyMode) return keyPathRefusal(rawPath);
+        if (!stableTree(dirname(resolved), globalRoots)) return unattestedTreeRefusal(rawPath);
+      } else if (opened !== resolved && (keyMode || !roots.some((root) => isUnderRoot(opened, root)) || sensitivePathReason(opened, globalRoots))) {
         return keyMode ? keyPathRefusal(rawPath) : {
           ok: false,
           error: { code: "outside_roots", path: rawPath, message: `'${rawPath}' resolves outside the allowed HOMESERVER_BLIND_CONTEXT_ROOTS.` },

@@ -442,6 +442,26 @@ describe("content_capture on MCP tools", () => {
     for (const marker of markers) expectAbsent(marker);
   });
 
+  it("ask_batch reports per-item content_capture:'suppressed' for mixed-capture batches (PR #539 Low 6)", async () => {
+    const plain = canary("BATCH_MIX_PLAIN");
+    const optOut = canary("BATCH_MIX_NONE");
+    const out = await mcp(ownerKey, "tools/call", { name: "ask_batch", arguments: {
+      tasks: [
+        { model: "m1", prompt: plain },
+        { model: "m1", prompt: optOut, content_capture: "none" },
+      ],
+    } });
+    expect(out.body.result.isError).toBe(false);
+    const results = out.body.result.structuredContent.results as Array<{ index: number; ok: boolean; content_capture?: string }>;
+    expect(results).toHaveLength(2);
+    expect(results[0]!.ok).toBe(true);
+    expect(results[0]!.content_capture).toBeUndefined();
+    expect(results[1]!.ok).toBe(true);
+    expect(results[1]!.content_capture).toBe("suppressed");
+    await settle();
+    expectAbsent(optOut);
+  });
+
   it.each([["the job argument", "arg"], ["the X-Content-Capture header", "header"]])(
     "an owner submit_batch opted out via %s runs every task with metadata only (INFER-573)", async (_label, via) => {
       const markers = [canary("JOB_RUN_A"), canary("JOB_RUN_B")];
