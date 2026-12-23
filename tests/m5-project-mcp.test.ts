@@ -66,8 +66,11 @@ describe("m5-project-mcp.sh (INFER-665)", () => {
     expect(script).toContain("trap cleanup_on_exit EXIT");
     expect(script).toContain("trap 'exit 130' INT");
     expect(script).toContain("trap 'exit 143' TERM HUP");
-    expect(script).toContain('gw_keys rotate --alias "$ALIAS" --tier "$TIER" --scope "$SCOPE"');
+    expect(script).toContain("gw_keys rotate --alias \"$ALIAS\" --tier \"$TIER\" --scope \"$SCOPE\"");
     expect(script).toContain("sed -nE 's/^  (hs_[A-Za-z0-9_-]+)$/\\1/p'");
+    expect(script).toContain('print(f"EXACT:{plan_id}")');
+    expect(script).toContain('print(f"TRUNC:{plan_id}")');
+    expect(script).toContain("continuing to revoke active keys");
     expect(script).toContain('*"✓ revoked"*');
     expect(script).not.toContain('startswith(want + "-")');
   });

@@ -390,7 +390,9 @@ if [ "$ACTION" = status ]; then
 fi
 
 if [ "$ACTION" = revoke ]; then
-  rot_out=$(gw_keys rotations)
+  STAGED_WARN=0
+  STAGED_NOTES=""
+  rot_out=$(gw_keys rotations || true)
   staged_plans=$(printf '%s\n' "$rot_out" | /usr/bin/python3 -I -c '
 import sys
 want = sys.argv[1]
@@ -406,19 +408,28 @@ for line in lines[1:]:
     logical = line[i_log:i_rep].strip()
     status = line[i_stat:].strip().split()[0] if line[i_stat:].strip() else ""
     if logical == want and status == "staged":
-        print(plan_id)
+        print(f"EXACT:{plan_id}")
     elif len(want) > 17 and logical == want[:17] and status == "staged":
-        sys.exit(f"ABORT: truncated LOGICAL match in keys rotations for {want}; resolve staged plan {plan_id} manually")
+        print(f"TRUNC:{plan_id}")
 ' "$ALIAS")
   if [ -n "$staged_plans" ]; then
-    while read -r pid; do
-      [ -n "$pid" ] || continue
-      ab_out=$(gw_keys abort --plan "$pid")
-      printf '%s\n' "$ab_out"
-      case "$ab_out" in
-        *"✓ aborted"*) ;;
-        *) echo "ABORT: gateway did not confirm abort of staged plan '$pid'" >&2; exit 1 ;;
-      esac
+    while read -r entry; do
+      [ -n "$entry" ] || continue
+      kind=${entry%%:*}
+      pid=${entry#*:}
+      if [ "$kind" = EXACT ]; then
+        if ab_out=$(gw_keys abort --plan "$pid" 2>&1) && [[ $ab_out == *"✓ aborted"* ]]; then
+          printf '%s\n' "$ab_out"
+        else
+          echo "WARNING: could not abort staged plan '$pid' (continuing to revoke active keys): $ab_out" >&2
+          STAGED_WARN=1
+          STAGED_NOTES+=" plan:$pid"
+        fi
+      else
+        echo "WARNING: truncated LOGICAL match in keys rotations for '$ALIAS' (continuing to revoke active keys); resolve staged plan '$pid' manually" >&2
+        STAGED_WARN=1
+        STAGED_NOTES+=" truncated-plan:$pid"
+      fi
     done <<<"$staged_plans"
   fi
   actives=$(inventory_query active)
@@ -438,6 +449,10 @@ for line in lines[1:]:
   remaining=$(inventory_query active)
   [ -z "$remaining" ] || { echo "ABORT: active key(s) still remain for '$ALIAS': $remaining" >&2; exit 1; }
   sudo /usr/bin/python3 -I -c "$PY_CONFIG_OP" revoke "$HARNESS" "$HOME_DIR" "$CFG_REL" "$UID_N" "$GID_N" ""
+  if [ "$STAGED_WARN" = 1 ]; then
+    echo "revoked active keys and removed config for $ACCT, but staged plan cleanup needs manual attention:${STAGED_NOTES}" >&2
+    exit 1
+  fi
   echo "revoked m5 MCP for $ACCT"
   exit 0
 fi
@@ -527,7 +542,7 @@ if [ "$ROTATE" = 1 ] && [ -n "$actives" ]; then
   fi
   # Re-verify the written token fingerprint before retiring the old key (catches concurrent rewrites).
   if ! printf '%s\n' "$TOKEN" | sudo /usr/bin/python3 -I -c "$PY_CONFIG_OP" verify_token "$HARNESS" "$HOME_DIR" "$CFG_REL" "$UID_N" "$GID_N" "$URL"; then
-    echo "ABORT: config token verification failed before commit" >&2
+    echo "ABORT: config token verification failed before commit; config may reference a revoked key — re-run attach --rotate" >&2
     exit 1
   fi
   unset TOKEN
