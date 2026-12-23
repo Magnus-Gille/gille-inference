@@ -29,7 +29,7 @@
  *   PROMOTE_MAX_SERVED   default 12
  *   PROMOTE_RESTART_CMD  default "sudo systemctl restart llama-swap" (split on whitespace, no shell)
  */
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import {
   closeSync,
   existsSync,
@@ -37,7 +37,6 @@ import {
   openSync,
   readFileSync,
   renameSync,
-  statSync,
   unlinkSync,
   writeFileSync,
 } from "node:fs";
@@ -161,8 +160,9 @@ export async function promoteTransactionally(spec: ManualServingSpec, options: P
   const restartCommand = options.restartCommand ?? RESTART_CMD;
   // One promotion at a time: an exclusive lock spans read → apply → verify → rollback, so a
   // concurrent run cannot interleave or roll back someone else's promotion.
-  const lockFd = acquireLock();
+  const lock = await acquireLock();
   try {
+    lock.assertHeld();
     refuseIfInterrupted();
     let journalled = false;
     let result: ManualPromotionResult;
@@ -173,16 +173,26 @@ export async function promoteTransactionally(spec: ManualServingSpec, options: P
           readConfig: () => readFileSync(CONFIG, "utf8"),
           fileExists: (path) => existsSync(path),
           writeBackup: async (backupId, content) => {
+            lock.assertHeld();
             // Exclusive create: a backup is never overwritten. The backup and then the complete
             // recovery record are durable before the candidate config is applied.
             writeDurably(backupFor(backupId), content, "wx");
             publishDurably(JOURNAL, `${backupId}\n`);
             journalled = true;
           },
-          applyConfig: installConfigBytes,
+          applyConfig: async (content) => {
+            lock.assertHeld();
+            await installConfigBytes(content);
+          },
           readBackConfig: () => readFileSync(CONFIG, "utf8"),
-          restoreBackup: (backupId) => installConfigBytes(readFileSync(backupFor(backupId), "utf8")),
-          runCommand,
+          restoreBackup: async (backupId) => {
+            lock.assertHeld();
+            await installConfigBytes(readFileSync(backupFor(backupId), "utf8"));
+          },
+          runCommand: (argv) => {
+            lock.assertHeld();
+            return runCommand(argv);
+          },
           modelsListed,
           warmupModel: async (modelId) => {
             const systemOne = spec.api === "systemone";
@@ -211,14 +221,20 @@ export async function promoteTransactionally(spec: ManualServingSpec, options: P
       );
     } catch (error) {
       // Only a completed rollback (backup restored AND service restarted) returns to a known state.
-      if (journalled && error instanceof PromotionRolledBackError) unlinkSync(JOURNAL);
+      if (journalled && error instanceof PromotionRolledBackError) {
+        lock.assertHeld();
+        unlinkDurably(JOURNAL);
+      }
       else if (journalled) console.error(`[promote-manual] state unknown — run with --recover before retrying`);
       throw error;
     }
-    if (journalled) unlinkSync(JOURNAL);
+    if (journalled) {
+      lock.assertHeld();
+      unlinkDurably(JOURNAL);
+    }
     return result;
   } finally {
-    releaseLock(lockFd);
+    await lock.release();
   }
 }
 
@@ -285,45 +301,86 @@ function publishDurably(path: string, content: string): void {
   }
 }
 
-function pidAlive(pid: number): boolean {
+function unlinkDurably(path: string): void {
+  unlinkSync(path);
+  const dirFd = openSync(dirname(path), "r");
   try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    return (error as NodeJS.ErrnoException).code === "EPERM";
+    fsyncSync(dirFd);
+  } finally {
+    closeSync(dirFd);
   }
 }
+
+const FLOCK_HELPER = `
+import fcntl, os, sys
+path = sys.argv[1]
+fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+try:
+    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+except BlockingIOError:
+    sys.exit(11)
+sys.stdout.write("LOCKED\\n")
+sys.stdout.flush()
+try:
+    sys.stdin.read()
+finally:
+    os.close(fd)
+`;
 
 /**
- * Exclusive lock with stale-owner takeover: a lock whose recorded pid no longer runs belongs to
- * a promotion that died, and the pending journal (not the lock) carries its recovery state.
+ * Kernel-held exclusive flock (via a lightweight Python helper): released automatically by the OS
+ * if this process dies (SIGKILL, crash, reboot), with no PID reuse or stale-takeover race.
+ * Never unlinks the lock file, so concurrent waiters contend on the same inode.
  */
-function acquireLock(): number {
-  for (let attempt = 0; attempt < 2; attempt += 1) {
-    try {
-      const fd = openSync(LOCK, "wx", 0o600);
-      writeFileSync(fd, `${process.pid}\n`);
-      return fd;
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-      const owner = Number.parseInt(readFileSync(LOCK, "utf8").trim(), 10);
-      const ownerless = !(Number.isInteger(owner) && owner > 0);
-      // A lock without a pid is stale once it is older than the instant between create and write.
-      const stale = ownerless ? Date.now() - statSync(LOCK).mtimeMs > 60_000 : !pidAlive(owner);
-      if (attempt === 0 && stale) {
-        console.error(`[promote-manual] removing stale lock${ownerless ? " without a pid" : ` of dead pid ${owner}`}`);
-        unlinkSync(LOCK);
-        continue;
-      }
-      throw new Error(`[promote-manual] another promotion holds ${LOCK} (pid ${owner}) — refusing`);
-    }
-  }
-  throw new Error(`[promote-manual] could not take ${LOCK} — refusing`);
-}
-
-function releaseLock(fd: number): void {
-  closeSync(fd);
-  unlinkSync(LOCK);
+async function acquireLock(): Promise<{ release: () => Promise<void>; assertHeld: () => void }> {
+  const child = spawn("python3", ["-I", "-c", FLOCK_HELPER, LOCK], {
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+  let lockLost = false;
+  let releasing = false;
+  await new Promise<void>((resolve, reject) => {
+    let out = "";
+    let err = "";
+    let settled = false;
+    const finish = (fn: () => void) => {
+      if (settled) return;
+      settled = true;
+      fn();
+    };
+    child.stdout.on("data", (chunk: Buffer) => {
+      out += chunk.toString("utf8");
+      if (out.includes("LOCKED\n")) finish(resolve);
+    });
+    child.stderr.on("data", (chunk: Buffer) => {
+      err += chunk.toString("utf8");
+    });
+    child.once("error", (e) => finish(() => reject(new Error(`[promote-manual] flock helper failed: ${e.message}`))));
+    child.once("close", (code) => {
+      if (!releasing) lockLost = true;
+      if (code === 11) finish(() => reject(new Error(`[promote-manual] another promotion holds ${LOCK} — refusing`)));
+      else finish(() => reject(new Error(`[promote-manual] could not take ${LOCK} (rc=${code}): ${err.trim()}`)));
+    });
+  });
+  return {
+    assertHeld: () => {
+      if (lockLost) throw new Error(`[promote-manual] lost flock on ${LOCK} — aborting`);
+    },
+    release: async () => {
+      releasing = true;
+      if (child.exitCode !== null || child.signalCode !== null) return;
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(() => {
+          try { child.kill("SIGKILL"); } catch { /* already exited */ }
+        }, 2_000);
+        timer.unref?.();
+        child.once("close", () => {
+          clearTimeout(timer);
+          resolve();
+        });
+        try { child.stdin.end(); } catch { clearTimeout(timer); resolve(); }
+      });
+    },
+  };
 }
 
 function refuseIfInterrupted(): void {
@@ -349,23 +406,31 @@ export async function modelsListed(): Promise<string[]> {
  * Callers must already hold a verified exclusive maintenance window through residency restoration.
  */
 export async function recoverTransactionally(): Promise<{ recovered: boolean; backupId: string | null }> {
-  const lockFd = acquireLock();
+  const lock = await acquireLock();
   try {
+    lock.assertHeld();
     if (!existsSync(JOURNAL)) return { recovered: false, backupId: null };
     const backupId = readFileSync(JOURNAL, "utf8").trim();
     await recoverInterruptedPromotion(backupId, {
       readBackup: (id) => readFileSync(backupFor(id), "utf8"),
-      restoreBackup: (id) => installConfigBytes(readFileSync(backupFor(id), "utf8")),
+      restoreBackup: async (id) => {
+        lock.assertHeld();
+        await installConfigBytes(readFileSync(backupFor(id), "utf8"));
+      },
       readBackConfig: () => readFileSync(CONFIG, "utf8"),
-      runCommand,
+      runCommand: (argv) => {
+        lock.assertHeld();
+        return runCommand(argv);
+      },
       modelsListed,
       sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
       restartCommand: RESTART_CMD,
     });
-    unlinkSync(JOURNAL);
+    lock.assertHeld();
+    unlinkDurably(JOURNAL);
     return { recovered: true, backupId };
   } finally {
-    releaseLock(lockFd);
+    await lock.release();
   }
 }
 

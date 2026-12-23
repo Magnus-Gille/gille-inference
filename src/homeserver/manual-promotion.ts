@@ -197,6 +197,11 @@ function boundedInt(value: unknown, field: string, min: number, max: number): nu
   return value;
 }
 
+function parseIntStrict(value: string, field: string): number {
+  if (!/^[0-9]+$/.test(value)) fail(`spec field '${field}' must be an integer, got '${value}'`);
+  return Number(value);
+}
+
 function absolutePath(value: unknown, field: string): string {
   if (typeof value !== "string" || value.length === 0 || !ABSOLUTE_PATH_RE.test(value)) {
     fail(`spec field '${field}' must be an absolute path`);
@@ -267,7 +272,7 @@ export function parseManualSpec(text: string): ManualServingSpec {
       runtimeBin: commandPath(raw.get("runtime_bin"), "runtime_bin"),
       serverScript: commandPath(raw.get("server_script"), "server_script"),
       checkpoint: commandPath(raw.get("checkpoint"), "checkpoint"),
-      ttl: boundedInt(Number(raw.get("ttl")), "ttl", 60, 86400),
+      ttl: boundedInt(parseIntStrict(raw.get("ttl") ?? "", "ttl"), "ttl", 60, 86400),
     };
   }
   for (const field of GUFO_ONLY_FIELDS) {
@@ -280,7 +285,7 @@ export function parseManualSpec(text: string): ManualServingSpec {
   const opt = (field: string): string | null => (raw.has(field) ? (raw.get(field) as string) : null);
   const optInt = (field: string): number | null => {
     const value = opt(field);
-    return value === null ? null : positiveInt(Number(value), field);
+    return value === null ? null : positiveInt(parseIntStrict(value, field), field);
   };
   const bool = (field: string, fallback: boolean): boolean => {
     const value = opt(field);
@@ -310,14 +315,14 @@ export function parseManualSpec(text: string): ManualServingSpec {
     api,
     gguf: absolutePath(get("gguf"), "gguf"),
     runtimeBin: absolutePath(get("runtime_bin"), "runtime_bin"),
-    ctx: boundedInt(Number(get("ctx")), "ctx", 1024, 1048576),
-    batch: raw.has("batch") ? boundedInt(Number(get("batch")), "batch", 1, 1048576) : null,
-    ngl: boundedInt(Number(get("ngl")), "ngl", 0, 999),
-    ubatch: boundedInt(Number(get("ubatch")), "ubatch", 1, 8192),
+    ctx: boundedInt(parseIntStrict(get("ctx"), "ctx"), "ctx", 1024, 1048576),
+    batch: raw.has("batch") ? boundedInt(parseIntStrict(get("batch"), "batch"), "batch", 1, 1048576) : null,
+    ngl: boundedInt(parseIntStrict(get("ngl"), "ngl"), "ngl", 0, 999),
+    ubatch: boundedInt(parseIntStrict(get("ubatch"), "ubatch"), "ubatch", 1, 8192),
     np: optInt("np"),
     jinja: bool("jinja", true),
     fa,
-    cacheRamMib: boundedInt(Number(get("cache_ram_mib")), "cache_ram_mib", 64, 65536),
+    cacheRamMib: boundedInt(parseIntStrict(get("cache_ram_mib"), "cache_ram_mib"), "cache_ram_mib", 64, 65536),
     ctk: flagToken(get("ctk"), "ctk", KV_QUANT_RE),
     ctv: flagToken(get("ctv"), "ctv", KV_QUANT_RE),
     mmproj: opt("mmproj") === null ? null : absolutePath(opt("mmproj"), "mmproj"),
@@ -328,7 +333,7 @@ export function parseManualSpec(text: string): ManualServingSpec {
     reasoningFormat:
       reasoningFormat === null ? null : flagToken(reasoningFormat, "reasoning_format", /^[a-z]+$/),
     reasoning: reasoning === null ? null : flagToken(reasoning, "reasoning", /^[a-z]+$/),
-    ttl: boundedInt(Number(get("ttl")), "ttl", 60, 86400),
+    ttl: boundedInt(parseIntStrict(get("ttl"), "ttl"), "ttl", 60, 86400),
   };
 }
 
@@ -374,14 +379,14 @@ function parseGufoSpec(raw: Map<string, string>): GufoServingSpec {
     runtimeBin: commandPath(raw.get("runtime_bin"), "runtime_bin"),
     gguf: commandPath(raw.get("gguf"), "gguf"),
     mmproj: mmproj === undefined ? null : commandPath(mmproj, "mmproj"),
-    ctx: boundedInt(Number(raw.get("ctx")), "ctx", 1024, 1048576),
-    sessions: boundedInt(Number(raw.get("sessions")), "sessions", 1, 16),
+    ctx: boundedInt(parseIntStrict(raw.get("ctx") ?? "", "ctx"), "ctx", 1024, 1048576),
+    sessions: boundedInt(parseIntStrict(raw.get("sessions") ?? "", "sessions"), "sessions", 1, 16),
     speculative,
     draftModel: draft === undefined ? null : commandPath(draft, "draft_model"),
     // Gufo's prompt cache otherwise defaults to half of free RAM (up to 32 GiB) inside the
     // shared llama-swap cgroup; the reviewed contract always states it explicitly.
-    cacheRamMib: boundedInt(Number(raw.get("cache_ram_mib")), "cache_ram_mib", 0, 32768),
-    ttl: boundedInt(Number(raw.get("ttl")), "ttl", 60, 86400),
+    cacheRamMib: boundedInt(parseIntStrict(raw.get("cache_ram_mib") ?? "", "cache_ram_mib"), "cache_ram_mib", 0, 32768),
+    ttl: boundedInt(parseIntStrict(raw.get("ttl") ?? "", "ttl"), "ttl", 60, 86400),
   };
 }
 
@@ -473,10 +478,23 @@ export function renderManualEntry(spec: ManualServingSpec): string {
   return lines.join("\n");
 }
 
-/** The set of model keys already present in a config.yaml (pure, regex on the `  "key":` lines). */
+/**
+ * The set of model keys already present in the top-level `models:` block (ignores keys in other
+ * sections such as `groups:`, and catches double-quoted, single-quoted and bare keys).
+ */
 export function existingKeys(configText: string): Set<string> {
   const keys = new Set<string>();
-  for (const m of configText.matchAll(/^\s{2}"([^"]+)":\s*$/gm)) keys.add(m[1]!);
+  const lines = configText.split(/\r?\n/);
+  const modelsStart = lines.findIndex((line) => /^models:\s*(?:#.*)?$/.test(line));
+  if (modelsStart < 0) return keys;
+  let modelsEnd = modelsStart + 1;
+  while (modelsEnd < lines.length && !/^[^\s#]/.test(lines[modelsEnd] as string)) modelsEnd += 1;
+  const headerRe = /^  (?:"([^"]+)"|'([^']+)'|([A-Za-z0-9._-]+)):\s*(?:#.*)?$/;
+  for (let i = modelsStart + 1; i < modelsEnd; i += 1) {
+    const m = headerRe.exec(lines[i] as string);
+    const key = m?.[1] ?? m?.[2] ?? m?.[3];
+    if (key !== undefined) keys.add(key);
+  }
   return keys;
 }
 
@@ -733,11 +751,23 @@ async function serviceAnswers(
  */
 export function validateChatWarmupResponse(payload: unknown, modelId: string): void {
   const body = payload as { model?: unknown; choices?: unknown } | null;
-  if (!body || typeof body !== "object") fail("chat warm-up returned no JSON object");
+  if (!body || typeof body !== "object" || Array.isArray(body)) fail("chat warm-up returned no JSON object");
   if (!Array.isArray(body.choices) || body.choices.length === 0) fail("chat warm-up returned no choices");
-  const first = body.choices[0] as { message?: unknown } | null;
-  if (!first || typeof first !== "object" || !first.message || typeof first.message !== "object") {
+  const first = body.choices[0] as { message?: unknown; finish_reason?: unknown } | null;
+  if (!first || typeof first !== "object" || Array.isArray(first)) fail("chat warm-up choice has no message");
+  const msg = first.message;
+  if (!msg || typeof msg !== "object" || Array.isArray(msg)) {
     fail("chat warm-up choice has no message");
+  }
+  const m = msg as { role?: unknown; content?: unknown; reasoning_content?: unknown };
+  if (m.role !== "assistant") fail(`chat warm-up message role must be 'assistant', got '${String(m.role)}'`);
+  const hasContent = typeof m.content === "string" && m.content.length > 0;
+  const hasReasoning = typeof m.reasoning_content === "string" && m.reasoning_content.length > 0;
+  // With max_tokens: 1, reasoning models can emit only a stripped <think> token so content is ""
+  // (or null) while finish_reason is "length". Accept that when role is assistant.
+  const truncatedReasoning = first.finish_reason === "length" && (typeof m.content === "string" || m.content === null);
+  if (!hasContent && !hasReasoning && !truncatedReasoning) {
+    fail("chat warm-up assistant message has neither content nor reasoning_content");
   }
   if (body.model !== undefined && body.model !== modelId) {
     fail(`chat warm-up answered as '${String(body.model)}', expected '${modelId}'`);

@@ -1,4 +1,5 @@
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
+import { createServer } from "node:http";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -860,12 +861,55 @@ describe("interrupted promotion recovery (INFER-545)", () => {
 
   it("accepts only a complete chat completion as a warm-up", () => {
     const ok = { model: "inkling-2-mini", choices: [{ message: { role: "assistant", content: "hi" } }] };
+    const reasoningOnly = { model: "inkling-2-mini", choices: [{ message: { role: "assistant", content: "", reasoning_content: "thinking" } }] };
     expect(() => validateChatWarmupResponse(ok, "inkling-2-mini")).not.toThrow();
-    expect(() => validateChatWarmupResponse({ choices: [{ message: {} }] }, "inkling-2-mini")).not.toThrow();
+    expect(() => validateChatWarmupResponse(reasoningOnly, "inkling-2-mini")).not.toThrow();
+    expect(() => validateChatWarmupResponse({ choices: [{ message: {} }] }, "inkling-2-mini")).toThrow(/role/);
+    expect(() => validateChatWarmupResponse({ choices: [{ message: [] }] }, "inkling-2-mini")).toThrow(/no message/);
+    expect(() => validateChatWarmupResponse({ choices: [{ message: { role: "user", content: "hi" } }] }, "inkling-2-mini")).toThrow(/role/);
+    expect(() => validateChatWarmupResponse({ choices: [{ message: { role: "assistant", content: "" } }] }, "inkling-2-mini")).toThrow(/neither content nor reasoning_content/);
+    // Reasoning models with max_tokens: 1 can emit a stripped <think> token -> empty content with finish_reason "length".
+    expect(() => validateChatWarmupResponse({ model: "inkling-2-mini", choices: [{ finish_reason: "length", message: { role: "assistant", content: "" } }] }, "inkling-2-mini")).not.toThrow();
+    expect(() => validateChatWarmupResponse({ model: "inkling-2-mini", choices: [{ finish_reason: "length", message: { role: "assistant", content: null } }] }, "inkling-2-mini")).not.toThrow();
     expect(() => validateChatWarmupResponse(null, "inkling-2-mini")).toThrow(/no JSON object/);
     expect(() => validateChatWarmupResponse({ choices: [] }, "inkling-2-mini")).toThrow(/no choices/);
     expect(() => validateChatWarmupResponse({ choices: [{}] }, "inkling-2-mini")).toThrow(/no message/);
     expect(() => validateChatWarmupResponse({ ...ok, model: "other" }, "inkling-2-mini")).toThrow(/answered as 'other'/);
+  });
+
+  it("rejects blank cache_ram_mib and scopes existingKeys to the models block (INFER-547)", () => {
+    expect(() => parseManualSpec(FULL_SPEC_TEXT.replace("cache_ram_mib: 2048", "cache_ram_mib: \" \""))).toThrow(/cache_ram_mib/);
+    expect(() => parseManualSpec(FULL_SPEC_TEXT.replace("cache_ram_mib: 2048", "cache_ram_mib: \"2048 \""))).toThrow(/cache_ram_mib/);
+    const gufoText = [
+      "key: gufo-test",
+      "runtime_kind: gufo",
+      "runtime_bin: /r/gufo-server.sh",
+      "gguf: /m/model.gguf",
+      "ctx: 8192",
+      "sessions: 1",
+      "speculative: off",
+      "cache_ram_mib: \" \"",
+      "ttl: 600",
+    ].join("\n");
+    expect(() => parseManualSpec(gufoText)).toThrow(/cache_ram_mib/);
+    const scopedCfg = [
+      "groups:",
+      '  "not-a-model":',
+      "    swap: true",
+      "models:",
+      '  "quoted-m":',
+      "    ttl: 60",
+      "  'single-m':",
+      "    ttl: 60",
+      "  bare-m:",
+      "    ttl: 60",
+      "other:",
+      '  "also-not-a-model":',
+      "    x: 1",
+      "",
+    ].join("\n");
+    expect([...existingKeys(scopedCfg)].sort()).toEqual(["bare-m", "quoted-m", "single-m"]);
+    expect([...existingKeys("health: ok\n")]).toEqual([]);
   });
 
   it("restores the recorded backup, verifies it, restarts and waits for the service", async () => {
@@ -902,7 +946,7 @@ describe("interrupted promotion recovery (INFER-545)", () => {
     ).rejects.toThrow(/restart command exited 3/);
   });
 
-  it("CLI refuses every promotion while an interrupted one is recorded, even behind a stale lock", () => {
+  it("CLI refuses every promotion while an interrupted one is recorded, even when a prior lock file exists", () => {
     const dir = mkdtempSync(join(tmpdir(), "promote-manual-"));
     try {
       const config = join(dir, "config.yaml");
@@ -918,12 +962,145 @@ describe("interrupted promotion recovery (INFER-545)", () => {
         { encoding: "utf8", env: { ...process.env, LLAMASWAP_CONFIG: config, PROMOTE_RESTART_CMD: "false" } },
       );
       expect(res.status).not.toBe(0);
-      expect(res.stderr).toMatch(/removing stale lock/);
       expect(res.stderr).toMatch(/interrupted .*--recover/s);
       expect(readFileSync(config, "utf8")).toBe(BASE_CONFIG);
       expect(existsSync(`${config}.promote.pending`)).toBe(true);
-      expect(existsSync(`${config}.promote.lock`)).toBe(false);
     } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  const runAsync = (
+    cmd: string,
+    args: string[],
+    env: NodeJS.ProcessEnv,
+  ): Promise<{ status: number | null; stdout: string; stderr: string }> =>
+    new Promise((resolve) => {
+      const proc = spawn(cmd, args, { env, stdio: "pipe" });
+      let stdout = "";
+      let stderr = "";
+      proc.stdout.on("data", (d: Buffer) => { stdout += d.toString("utf8"); });
+      proc.stderr.on("data", (d: Buffer) => { stderr += d.toString("utf8"); });
+      proc.once("close", (status) => resolve({ status, stdout, stderr }));
+    });
+
+  it("CLI recovers cleanly after SIGKILL mid-replace and enforces kernel flock contention (INFER-547)", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "promote-kill-"));
+    const script = join(__dirname, "..", "scripts", "promote-manual.ts");
+    const server = createServer((req, res) => {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      if (req.url === "/v1/models") res.end(JSON.stringify({ data: [{ id: "qwen38-27b" }] }));
+      else res.end("{}");
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const port = (server.address() as { port: number }).port;
+    try {
+      const config = join(dir, "config.yaml");
+      const spec = join(dir, "spec.yaml");
+      const artifact = join(dir, "model.gguf");
+      writeFileSync(artifact, "x");
+      writeFileSync(config, BASE_CONFIG);
+      writeFileSync(spec, FULL_SPEC_TEXT.replace("key: manual-35b", "key: qwen38-27b").replace("/m/manual-35b.Q4_K_M.gguf", artifact).replace("mmproj: /m/mmproj-BF16.gguf\n", ""));
+      const binDir = join(dir, "bin");
+      const { mkdirSync } = await import("node:fs");
+      mkdirSync(binDir);
+      writeFileSync(join(binDir, "install"), `#!/bin/sh\ncp "$7" "$8"\n`, { mode: 0o755 });
+      const env = {
+        ...process.env,
+        PATH: `${binDir}:${process.env["PATH"]}`,
+        LLAMASWAP_CONFIG: config,
+        LLAMASWAP_URL: `http://127.0.0.1:${port}`,
+        PROMOTE_RESTART_CMD: "sleep 10",
+      };
+      const child = spawn(
+        process.execPath,
+        ["--import", "tsx", script, "--key", "qwen38-27b", "--spec", spec, "--replace"],
+        { env, stdio: "pipe" },
+      );
+      try {
+        let waited = 0;
+        while (!existsSync(`${config}.promote.pending`) && waited < 10_000) {
+          await new Promise((r) => setTimeout(r, 50));
+          waited += 50;
+        }
+        expect(existsSync(`${config}.promote.pending`)).toBe(true);
+        // Concurrent run must be refused by the kernel flock while the first process holds it.
+        const second = await runAsync(process.execPath, ["--import", "tsx", script, "--recover"], env);
+        expect(second.status).not.toBe(0);
+        expect(second.stderr).toMatch(/another promotion holds/);
+        // Kill ONLY the Node process (not a process group): the Python flock helper must detect
+        // stdin EOF on its own and exit so the kernel releases the flock.
+        child.kill("SIGKILL");
+        await new Promise((resolve) => child.once("close", resolve));
+        expect(existsSync(`${config}.promote.pending`)).toBe(true);
+        // Recovery restores the original config and removes the journal cleanly once the helper exits.
+        let rec = await runAsync(process.execPath, ["--import", "tsx", script, "--recover"], {
+          ...env,
+          PROMOTE_RESTART_CMD: "true",
+        });
+        let retries = 0;
+        while (rec.status !== 0 && /another promotion holds/.test(rec.stderr) && retries < 20) {
+          await new Promise((r) => setTimeout(r, 50));
+          rec = await runAsync(process.execPath, ["--import", "tsx", script, "--recover"], {
+            ...env,
+            PROMOTE_RESTART_CMD: "true",
+          });
+          retries += 1;
+        }
+        expect(rec.status, rec.stderr).toBe(0);
+        expect(existsSync(`${config}.promote.pending`)).toBe(false);
+        expect(readFileSync(config, "utf8")).toBe(BASE_CONFIG);
+      } finally {
+        if (child.exitCode === null && child.signalCode === null) {
+          child.kill("SIGKILL");
+        }
+      }
+    } finally {
+      server.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  it("CLI rolls back on a transport-level truncated HTTP 200 warm-up body (INFER-547)", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "promote-trunc-"));
+    const script = join(__dirname, "..", "scripts", "promote-manual.ts");
+    const server = createServer((req, res) => {
+      if (req.url === "/v1/models") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ data: [{ id: "qwen38-27b" }] }));
+      } else {
+        // Send HTTP 200 header with partial JSON and destroy the socket mid-body.
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.write('{"choices":[{"message":{"role":"assistant","content":"hi');
+        setTimeout(() => res.socket?.destroy(), 10);
+      }
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const port = (server.address() as { port: number }).port;
+    try {
+      const config = join(dir, "config.yaml");
+      const spec = join(dir, "spec.yaml");
+      const artifact = join(dir, "model.gguf");
+      const binDir = join(dir, "bin");
+      const { mkdirSync } = await import("node:fs");
+      mkdirSync(binDir);
+      writeFileSync(join(binDir, "install"), `#!/bin/sh\ncp "$7" "$8"\n`, { mode: 0o755 });
+      writeFileSync(artifact, "x");
+      writeFileSync(config, BASE_CONFIG);
+      writeFileSync(spec, FULL_SPEC_TEXT.replace("key: manual-35b", "key: qwen38-27b").replace("/m/manual-35b.Q4_K_M.gguf", artifact).replace("mmproj: /m/mmproj-BF16.gguf\n", ""));
+      const res = await runAsync("npx", ["tsx", script, "--key", "qwen38-27b", "--spec", spec, "--replace"], {
+        ...process.env,
+        PATH: `${binDir}:${process.env["PATH"]}`,
+        LLAMASWAP_CONFIG: config,
+        LLAMASWAP_URL: `http://127.0.0.1:${port}`,
+        PROMOTE_RESTART_CMD: "true",
+      });
+      expect(res.status).not.toBe(0);
+      expect(res.stderr).toMatch(/rolled back|terminated|unexpected end|JSON|aborted/i);
+      expect(readFileSync(config, "utf8")).toBe(BASE_CONFIG);
+      expect(existsSync(`${config}.promote.pending`)).toBe(false);
+    } finally {
+      server.close();
       rmSync(dir, { recursive: true, force: true });
     }
   }, 30_000);
