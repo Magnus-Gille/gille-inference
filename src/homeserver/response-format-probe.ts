@@ -12,8 +12,9 @@
  * All traffic goes through the injected `fetch`, so unit tests are hermetic. Every request opts
  * out of gateway content capture (`X-Content-Capture: none`) and requires the
  * `X-Content-Capture: suppressed` acknowledgment; the entire probe stops immediately on the first
- * missing acknowledgment so no further prompts reach an unverified gateway. Request prompts, raw
- * response bodies, and bearer tokens are never returned or logged.
+ * call that ends without it, including redirects, auth rejections, timeouts, and network errors, so
+ * no further prompts reach an unverified gateway. Request prompts, raw response bodies, and bearer
+ * tokens are never returned or logged.
  *
  * Running this against a live gateway is a separately approved operation (GPU lease, admission,
  * and owner-preemption rules apply).
@@ -44,7 +45,11 @@ export interface ResponseFormatProbeReport {
   results: ResponseFormatTargetResult[];
   /** True only when every requested check returned `conformed` (behavioral, not grammar proof). */
   allConformed: boolean;
-  /** True when the run stopped early because the gateway did not confirm capture suppression. */
+  /**
+   * True when the run stopped because a call ended without the gateway confirming capture
+   * suppression. The last check's `reasons` says how that call ended (for example
+   * `request_timeout`, `auth_rejected`, or `content_capture_not_suppressed`).
+   */
   abortedCaptureUnsuppressed: boolean;
 }
 
@@ -248,7 +253,13 @@ function classifyFetchError(err: unknown): string {
 
 type CallOutcome =
   | { ok: true; httpStatus: 200; content: string }
-  | { ok: false; httpStatus: number | null; reason: string };
+  | {
+    ok: false;
+    httpStatus: number | null;
+    reason: string;
+    /** False when this call ended without `X-Content-Capture: suppressed`; the run must stop. */
+    captureSuppressed: boolean;
+  };
 
 async function sendChatCall(
   model: string,
@@ -271,51 +282,52 @@ async function sendChatCall(
       signal: AbortSignal.timeout(opts.timeoutMs),
     });
   } catch (err) {
-    return { ok: false, httpStatus: null, reason: classifyFetchError(err) };
+    return { ok: false, httpStatus: null, reason: classifyFetchError(err), captureSuppressed: false };
   }
 
   const httpStatus = response.status;
-  // Redirects and auth rejections happen before inference; check capture suppression on every
-  // other response (including non-200 errors) before branching on HTTP status.
-  if ((httpStatus >= 300 && httpStatus < 400) || httpStatus === 401 || httpStatus === 403) {
-    await response.body?.cancel().catch(() => undefined);
-    return { ok: false, httpStatus, reason: classifyHttpFailure(httpStatus) };
-  }
-
-  const captureEcho = response.headers.get("x-content-capture")?.trim().toLowerCase();
-  if (captureEcho !== "suppressed") {
-    await response.body?.cancel().catch(() => undefined);
-    return { ok: false, httpStatus, reason: "content_capture_not_suppressed" };
-  }
+  const captureSuppressed =
+    response.headers.get("x-content-capture")?.trim().toLowerCase() === "suppressed";
 
   if (httpStatus !== 200) {
     await response.body?.cancel().catch(() => undefined);
-    return { ok: false, httpStatus, reason: classifyHttpFailure(httpStatus) };
+    // Keep the specific reason for redirects and auth rejections, which name the real fault.
+    const isRedirectOrAuth =
+      (httpStatus >= 300 && httpStatus < 400) || httpStatus === 401 || httpStatus === 403;
+    const reason = captureSuppressed || isRedirectOrAuth
+      ? classifyHttpFailure(httpStatus)
+      : "content_capture_not_suppressed";
+    return { ok: false, httpStatus, reason, captureSuppressed };
+  }
+
+  if (!captureSuppressed) {
+    await response.body?.cancel().catch(() => undefined);
+    return { ok: false, httpStatus, reason: "content_capture_not_suppressed", captureSuppressed };
   }
 
   const servedModel = response.headers.get("x-served-model")?.trim() ?? "";
   if (!servedModel) {
     await response.body?.cancel().catch(() => undefined);
-    return { ok: false, httpStatus, reason: "served_model_unverified" };
+    return { ok: false, httpStatus, reason: "served_model_unverified", captureSuppressed };
   }
   if (servedModel !== model) {
     await response.body?.cancel().catch(() => undefined);
-    return { ok: false, httpStatus, reason: "served_model_mismatch" };
+    return { ok: false, httpStatus, reason: "served_model_mismatch", captureSuppressed };
   }
 
   let text: string | null;
   try {
     text = await readBounded(response);
   } catch (err) {
-    return { ok: false, httpStatus, reason: classifyFetchError(err) };
+    return { ok: false, httpStatus, reason: classifyFetchError(err), captureSuppressed };
   }
   if (text === null) {
-    return { ok: false, httpStatus, reason: "response_too_large" };
+    return { ok: false, httpStatus, reason: "response_too_large", captureSuppressed };
   }
 
   const extracted = extractMessageContent(text);
   if (!extracted.ok) {
-    return { ok: false, httpStatus, reason: extracted.reason };
+    return { ok: false, httpStatus, reason: extracted.reason, captureSuppressed };
   }
 
   return { ok: true, httpStatus: 200, content: extracted.content };
@@ -326,10 +338,10 @@ async function runSingleCheck(
   check: ResponseFormatCheckKind,
   opts: { baseUrl: string; apiKey: string; timeoutMs: number; maxTokens?: number; fetchImpl: typeof fetch },
 ): Promise<{ result: ResponseFormatCheckResult; abortAll: boolean }> {
-  // Control call first: if the gateway fails to confirm content-capture suppression, stop the
-  // entire probe before sending any further requests.
+  // Control call first: if it ends without confirmed content-capture suppression, for any reason,
+  // stop the entire probe before sending any further requests.
   const control = await sendChatCall(model, check, false, opts);
-  if (!control.ok && control.reason === "content_capture_not_suppressed") {
+  if (!control.ok && !control.captureSuppressed) {
     return {
       abortAll: true,
       result: {
@@ -337,7 +349,7 @@ async function runSingleCheck(
         verdict: "inconclusive",
         httpStatus: null,
         controlHttpStatus: control.httpStatus,
-        reasons: ["content_capture_not_suppressed"],
+        reasons: [control.reason],
       },
     };
   }
@@ -345,7 +357,7 @@ async function runSingleCheck(
   const formatted = await sendChatCall(model, check, true, opts);
   if (!formatted.ok) {
     return {
-      abortAll: formatted.reason === "content_capture_not_suppressed",
+      abortAll: !formatted.captureSuppressed,
       result: {
         check,
         verdict: "inconclusive",
@@ -415,6 +427,8 @@ export async function runResponseFormatProbe(
   options: ResponseFormatProbeOptions,
 ): Promise<ResponseFormatProbeReport> {
   if (models.length === 0) throw new Error("models-required");
+  // Validate every model before the first request so a bad later entry cannot waste a partial run.
+  const validatedModels = models.map((model) => validateProbeModel(model));
   const baseUrl = parseBaseUrl(options.baseUrl);
   const mode: ResponseFormatProbeMode = options.mode ?? "both";
   const timeoutMs = options.timeoutMs ?? 60_000;
@@ -427,8 +441,7 @@ export async function runResponseFormatProbe(
   const results: ResponseFormatTargetResult[] = [];
   let abortedCaptureUnsuppressed = false;
 
-  for (const rawModel of models) {
-    const model = validateProbeModel(rawModel);
+  for (const model of validatedModels) {
     const checkResults: ResponseFormatCheckResult[] = [];
     for (const check of checks) {
       const { result, abortAll } = await runSingleCheck(model, check, {
@@ -457,7 +470,7 @@ export async function runResponseFormatProbe(
     results,
     allConformed:
       !abortedCaptureUnsuppressed
-      && results.length === models.length
+      && results.length === validatedModels.length
       && results.every((r) => r.allConformed),
     abortedCaptureUnsuppressed,
   };

@@ -39,6 +39,12 @@ export interface VerificationSummary {
   turns: number;
   edits: number;
   bashMutations: number;
+  /**
+   * Bash edits (a subset of bashMutations) recorded only because they MAY have happened: every
+   * mutating segment runs code the classifier cannot see (`node codemod.js`, `./fix.sh`), or was
+   * conditional and may have been skipped (`npm test || sed -i …`).
+   */
+  uncertainEdits: number;
   firstEditTurn: number | null;
   lastEditTurn: number | null;
   typecheckRuns: number;
@@ -72,16 +78,14 @@ interface PendingCheck {
   attribution: Attribution;
   /** Per segment: it runs whatever the earlier segments did (first, or after `;`, `&`, newline). */
   unconditional: boolean[];
+  /** As in Classification. */
+  errexit: number | null;
 }
 
 interface PendingMutation {
-  /** Segment index and position of each mutating segment. */
-  segments: number[];
+  command: Classification;
+  /** Position of each mutating segment (parallel to command.mutationSegments). */
   positions: number[];
-  segmentCount: number;
-  attribution: Attribution;
-  /** Per segment, as in PendingCheck. */
-  unconditional: boolean[];
 }
 
 /**
@@ -89,9 +93,62 @@ interface PendingMutation {
  * every segment ran; otherwise only segments that run unconditionally are known to have run
  * (`false && npm test; echo done` exits 0 without running the test: Codex review).
  */
-function segmentRan(i: number, unconditional: boolean[], attribution: Attribution, isError: unknown): boolean {
-  if (isError === false && attribution !== "none") return true;
-  return unconditional[i] === true;
+function segmentRan(
+  i: number,
+  c: { unconditional: boolean[]; attribution: Attribution; errexit: number | null },
+  isError: unknown,
+): boolean {
+  if (isError === false && c.attribution !== "none") return true;
+  // Under `set -e` a failure ends the shell: a failed command may have stopped before i.
+  if (c.errexit !== null && i > c.errexit && isError !== false) return false;
+  return c.unconditional[i] === true;
+}
+
+/**
+ * The mutating segments that may have edited something, given how the command ended, as indices
+ * into mutationSegments. This is the
+ * edit side of the invariant: a segment is dropped only when the exit status, or a literal
+ * `true`/`false`, rules it out. `npm test || sed -i …` exits 0 whether the sed ran or not, so it
+ * counts; in a failed `npm test && sed -i …` the sed either never ran or failed, so it does not.
+ *
+ * Two linear passes over the exit statuses each segment may leave behind (`$?` is zero or not):
+ * forward for what is reachable, backward for what can still end in the observed status.
+ */
+function segmentsThatMayHaveEdited(c: Classification, exit: "passed" | "failed" | "error"): number[] {
+  const n = c.segmentCount;
+  const OK = 1, BAD = 2;
+  // The status shows nothing about any one segment when the call was killed or refused, when a
+  // background job was started, or when `set -e` may have ended the shell at any segment.
+  const observed = exit === "error" || c.background || (c.errexit !== null && exit === "failed")
+    ? OK | BAD
+    : exit === "passed" ? OK : BAD;
+  const runsAfter = (i: number, previous: number): number => {
+    if (c.unconditional[i] === true) return OK | BAD;
+    return c.before[i] === "&&" ? previous & OK : previous & BAD;
+  };
+  // reachable[i]: statuses possible just before segment i.
+  const reachable: number[] = [OK];
+  for (let i = 0; i < n; i++) {
+    const previous = reachable[i]!;
+    const ran = runsAfter(i, previous);
+    reachable.push((ran !== 0 ? c.statuses[i]! : 0) | (c.unconditional[i] === true ? 0 : previous & ~ran));
+  }
+  // endable[i]: statuses after segment i - 1 from which the command can end as observed.
+  const endable: number[] = new Array<number>(n + 1).fill(0);
+  endable[n] = observed;
+  for (let i = n - 1; i >= 0; i--) {
+    for (const s of [OK, BAD]) {
+      const after = runsAfter(i, s) !== 0 ? c.statuses[i]! : s;
+      if ((after & endable[i + 1]!) !== 0) endable[i] = endable[i]! | s;
+    }
+  }
+  return [...c.mutationSegments.keys()].filter((k) => {
+    const segment = c.mutationSegments[k]!;
+    if (runsAfter(segment, reachable[segment]!) === 0) return false;
+    // A plain mutator that failed changed nothing; anything else may have edited before failing.
+    const statuses = c.mutationEffects[k] === "all-or-nothing" ? OK : c.statuses[segment]!;
+    return (statuses & endable[segment + 1]!) !== 0;
+  });
 }
 
 interface CheckRecord {
@@ -124,6 +181,8 @@ interface EditRecord {
 
 /** A command longer than this is treated as unparseable (no check credit; edit if a mutation token appears). */
 const MAX_COMMAND_CHARS = 8192;
+/** Past this the text is not scanned at all, and may have edited. */
+const MAX_FALLBACK_CHARS = 1_000_000;
 const MAX_PAYLOAD_DEPTH = 3;
 
 interface Word {
@@ -155,7 +214,7 @@ interface Scan {
 const RESERVED = new Set(["if", "then", "else", "elif", "fi", "for", "while", "until", "do", "done", "case",
   "esac", "function", "select", "{", "}", "!", "[[", "]]", "coproc",
   // Builtins that end or redirect the shell: what follows them may never run (`exit 0 && npm test`).
-  "exit", "return", "source", ".", "break", "continue", "trap"]);
+  "exit", "return", "exec", "source", ".", "break", "continue", "trap"]);
 const isAssignment = (w: Word) => !w.quoted && /^[A-Za-z_][A-Za-z0-9_]*=/.test(w.text);
 
 /**
@@ -284,6 +343,8 @@ function scan(command: string): Scan {
   }
   endWord();
   if (pendingRedirect !== null) parseable = false; // a redirect with no target
+  // A trailing `&&`, `||` or `|` is a syntax error: the shell runs nothing.
+  if (!stageHasContent() && (afterPipe || (stages.length === 0 && (lastSep === "&&" || lastSep === "||")))) parseable = false;
   cut();
   return { segments, before, separators, parseable };
 }
@@ -349,8 +410,12 @@ function resolve(words: Word[]): Resolved {
   let w = words;
   const out = (argv: Word[], over: Partial<Resolved> = {}): Resolved => ({ argv, lookup: false, unresolved: false, residual: "", ...over });
   const stuck = (rest: Word[]): Resolved => out(rest, { unresolved: true, residual: rest.map((x) => x.text).join(" ") });
+  // Only the shell, `time` and `env` read leading assignments: `timeout 30 CI=1 npm test` tries to
+  // run a program named `CI=1`.
+  let assignable = true;
   for (let guard = 0; guard < 16; guard++) {
     let k = 0;
+    if (!assignable && w[0] !== undefined && isAssignment(w[0])) return stuck(w);
     while (k < w.length && isAssignment(w[k]!)) {
       // Assignments that change which program or code runs make the command unresolvable.
       if (UNSAFE_ASSIGNMENT.test(w[k]!.text)) return stuck(w.slice(k));
@@ -376,7 +441,7 @@ function resolve(words: Word[]): Resolved {
         if (value === undefined || value.expands || !NICE_ADJUSTMENT.test(value.text)) return stuck(w);
       }
       if (a[j]?.text === "--") j++;
-      w = a.slice(j); continue;
+      w = a.slice(j); assignable = false; continue;
     }
     if (name === "command") {
       let j = 0;
@@ -386,7 +451,7 @@ function resolve(words: Word[]): Resolved {
         if (/^-[pvV]+$/.test(f)) { if (/[vV]/.test(f)) return out(a.slice(j + 1), { lookup: true }); j++; continue; }
         return stuck(w);
       }
-      w = a.slice(j); continue;
+      w = a.slice(j); assignable = false; continue;
     }
     if (name === "timeout" || name === "gtimeout") {
       // timeout [OPTION]... [--] DURATION COMMAND; an invalid value makes timeout exit before COMMAND.
@@ -410,7 +475,7 @@ function resolve(words: Word[]): Resolved {
       }
       const duration = a[j];
       if (duration === undefined || duration.expands || !DURATION.test(duration.text)) return stuck(w);
-      w = a.slice(j + 1); continue;
+      w = a.slice(j + 1); assignable = false; continue;
     }
     if (name === "env") {
       // env [OPTION]... [--] [NAME=VALUE]... [COMMAND]: options end at the first non-option word,
@@ -441,7 +506,7 @@ function resolve(words: Word[]): Resolved {
         if (UNSAFE_ASSIGNMENT.test(f.text)) return stuck(w);
       }
       if (payload !== null) rest = payload.concat(rest);
-      w = rest;
+      w = rest; assignable = true;
       continue;
     }
     if (name === "npx") {
@@ -468,10 +533,10 @@ function resolve(words: Word[]): Resolved {
         if (f.startsWith("-")) return stuck(w);
         break;
       }
-      if (payload !== null) { w = payload; continue; }
-      w = a.slice(j); continue;
+      if (payload !== null) { w = payload; assignable = true; continue; }
+      w = a.slice(j); assignable = false; continue;
     }
-    if ((name === "pnpm" || name === "yarn") && a[0]?.text === "exec") { w = a.slice(1); continue; }
+    if ((name === "pnpm" || name === "yarn") && a[0]?.text === "exec") { w = a.slice(1); assignable = false; continue; }
     return out(w);
   }
   return stuck(w);
@@ -481,12 +546,17 @@ function resolve(words: Word[]): Resolved {
 
 // Query flags make a tool discover rather than check. Scanned across ALL arguments, past `--`
 // (`npm test -- --help` prints help).
-// Compared case-insensitively and with single or double dashes (tsc accepts `-version`, `--Version`).
-const QUERY_FLAGS = new Set(["--version", "-version", "-v", "--help", "-help", "-h", "-?", "--showconfig", "--listfilesonly",
-  "--init", "--dry-run", "--dry", "--clean", "--listtests", "--list", "--if-present", "--clearcache", "--all"]);
+// Compared without case, dashes or value: tsc accepts `-showConfig` and `--Version`, jest `--list-tests`.
+const QUERY_FLAGS = new Set(["version", "v", "help", "h", "?", "showconfig", "listfilesonly",
+  "init", "dryrun", "dry", "clean", "listtests", "list", "ifpresent", "clearcache", "all"]);
+const flagName = (text: string) => (text.startsWith("-") ? text.toLowerCase().replace(/=.*$/s, "").replace(/-/g, "") : "");
 const EVAL_FLAG = /^(?:-[A-Za-z]*[ecp]|--eval|--print|--check)(?:=|$)/;
-const TYPECHECK_SCRIPTS = new Set(["typecheck", "type-check", "tsc", "build"]);
-const TEST_FILE = /(?:^|\/)[^/]*\.(?:test|spec)\.[cm]?[jt]sx?$|(?:^|\/)tests?\/[^\s]*\.[cm]?[jt]sx?$/;
+// Not `build`: it may bundle without checking types (`vite build`), and it writes files.
+const TYPECHECK_SCRIPTS = new Set(["typecheck", "type-check", "tsc"]);
+// The file name must say it is a test: `tests/generate-fixtures.ts` is a script.
+const TEST_FILE = /(?:^|\/)[^/]*\.(?:test|spec)\.[cm]?[jt]sx?$/;
+/** Test-runner flags that rewrite snapshot files. */
+const SNAPSHOT_UPDATE = new Set(["u", "update", "updatesnapshot", "testupdatesnapshots"]);
 
 function checkOf(argv: Word[]): { kind: CheckKind | null; info: boolean } {
   const none = { kind: null, info: false };
@@ -525,22 +595,51 @@ function checkOf(argv: Word[]): { kind: CheckKind | null; info: boolean } {
   }
   if (kind === null) return none;
   if ((name === "tsx" || name === "node") && args.some((x) => EVAL_FLAG.test(x.text))) return none; // `tsx -e … --test`
-  return args.some((x) => QUERY_FLAGS.has(x.text.toLowerCase())) ? { kind: null, info: true } : { kind, info: false };
+  return args.some((x) => QUERY_FLAGS.has(flagName(x.text))) ? { kind: null, info: true } : { kind, info: false };
 }
 
 // ---- mutation recognition --------------------------------------------------------------------
 
 const CHECK_TOOL = new Set(["npm", "npx", "pnpm", "yarn", "tsc", "node", "tsx", "vitest", "jest"]);
 const ALWAYS_MUTATING = new Set(["mv", "cp", "rm", "patch", "touch", "ln", "mkdir", "rmdir", "chmod", "chown",
-  "rsync", "truncate", "tar", "unzip", "install"]);
+  "rsync", "truncate", "tar", "unzip", "install", "jscodeshift"]);
 // Programs that run an operand as code: they may have edited anything.
 const OPAQUE_RUNNERS = new Set(["eval", "exec", "xargs", "sudo", "doas", "find"]);
-const INTERPRETERS = new Set(["node", "tsx", "bun", "deno", "python", "python3", "perl", "ruby", "php"]);
+const INTERPRETERS = new Set(["node", "tsx", "ts-node", "bun", "deno", "python", "python3", "perl", "ruby", "php"]);
 // Programs that only read or print: operands are never scanned for mutators.
 const READ_ONLY = new Set(["echo", "printf", "cat", "ls", "grep", "egrep", "rg", "head", "tail", "wc", "diff", "sort", "uniq", "pwd",
   "cd", "which", "type", "true", "false", "date", "sleep", "stat", "file", "test", "[", "basename", "dirname", "realpath",
   "pgrep", "pkill", "whereis", "hash", "man", "fd", "ag", "tree", "du", "df", "ps", "whoami", "uname", "id", "env", "printenv", "less", "more", "jq", "cut", "tr", "nl", "column"]);
 const SHELLS = new Set(["sh", "bash", "zsh", "dash"]);
+// Task runners: the recipe is project code.
+const TASK_RUNNERS = new Set(["make", "gmake", "just"]);
+// Package-manager subcommands that only read or print. Every other one installs, rewrites
+// package.json or runs a project script, and may edit.
+const PACKAGE_READ_ONLY = new Set(["ls", "list", "ll", "la", "view", "info", "show", "outdated", "help", "root", "prefix",
+  "bin", "whoami", "ping", "search", "explain", "why", "docs", "licenses"]);
+const PRINT_ONLY_FLAG = /^(?:--version|--help|-h|-V)$/;
+/** `npm …` / `pnpm …` / `yarn …` arguments that checkOf did not recognise as a check. */
+function packageManagerMayEdit(args: string[]): boolean {
+  const j = args.findIndex((x) => !x.startsWith("-"));
+  if (j < 0) return false;
+  const sub = args[j]!;
+  if (sub === "run" || sub === "run-script") {
+    const script = args.slice(j + 1).find((x) => !x.startsWith("-"));
+    // A bare `npm run` lists the scripts; the check scripts are only checks.
+    return script !== undefined && script !== "test" && !TYPECHECK_SCRIPTS.has(script);
+  }
+  if (["test", "t", "tst", "typecheck", "type-check", "tsc"].includes(sub)) return false;
+  if (sub === "audit") return args.includes("fix") || args.includes("--fix");
+  if (sub === "config" || sub === "pkg") return !["get", "list", "ls"].includes(args[j + 1] ?? "");
+  return !PACKAGE_READ_ONLY.has(sub);
+}
+/** Whether an interpreter runs a program (a script operand, a module, stdin) rather than printing. */
+function interpreterRunsCode(name: string, args: string[]): boolean {
+  if (args.length === 0) return true; // the program comes from stdin
+  if (args.every((x) => PRINT_ONLY_FLAG.test(x) || (x === "-v" && name !== "python" && name !== "python3"))) return false;
+  // `node --check f.js` only parses it.
+  return !(name === "node" && (args[0] === "--check" || args[0] === "-c"));
+}
 const GIT_MUTATING = new Set(["apply", "checkout", "restore", "stash", "reset", "clean", "merge", "pull", "rebase",
   "mv", "rm", "cherry-pick", "revert", "switch", "am"]);
 // Wrappers whose operands are another command; peeled textually (their flags are not modelled).
@@ -561,11 +660,18 @@ function isScratchPath(target: string): boolean {
   return !target.includes("/") && /\.(?:log|out)$/.test(target);
 }
 
-/** Conservative textual fallback for commands the tokenizer cannot trust. Linear: one regex over bounded text. */
-function textMayMutate(text: string): boolean {
-  const t = text.slice(0, MAX_COMMAND_CHARS * 2);
-  const words = /(?:^|[\s;&|(){}`])(?:sed|perl|tee|mv|cp|rm|patch|touch|ln|mkdir|rmdir|chmod|chown|rsync|truncate|dd|tar|unzip|curl|wget|prettier|eslint|git|install|awk|xargs|eval|exec|python|python3|node|ruby|sh|bash|zsh|nohup|stdbuf|setsid|flock|ssh|busybox)(?=\s|$)/;
+/** Conservative textual fallback for commands the tokenizer cannot trust. Linear: no regex here rescans a suffix. */
+function textMayMutate(t: string): boolean {
+  if (t.length > MAX_FALLBACK_CHARS) return true;
+  const words = /(?:^|[\s;&|(){}`])(?:sed|perl|tee|mv|cp|rm|patch|touch|ln|mkdir|rmdir|chmod|chown|rsync|truncate|dd|tar|unzip|curl|wget|prettier|eslint|git|install|awk|xargs|eval|exec|source|python|python3|node|tsx|ts-node|bun|deno|php|make|gmake|just|ruby|sh|bash|zsh|nohup|stdbuf|setsid|flock|ssh|busybox)(?=\s|$)/;
   if (words.test(t)) return true;
+  // A program given by path where a command starts (`for f in *; do ./fix.sh $f; done`), and
+  // sourced files. The space run is bounded to keep the scan linear.
+  if (/(?:^|[;&|(){}`\n]|\b(?:do|then|else))[ \t]{0,8}(?:\.[ \t]|(?!(?:\.?\/)?node_modules\/\.bin\/|\/(?:usr\/)?(?:local\/)?bin\/)[\w.~-]{0,64}\/[^\s/])/.test(t)) return true;
+  // Package scripts and installs; `npm test` and the typecheck scripts are checks, not edits.
+  for (const m of t.matchAll(/\b(?:npm|pnpm|yarn)[ \t]{1,8}([\w:.-]+)(?:[ \t]{1,8}([\w:.-]+))?/g)) {
+    if (packageManagerMayEdit(m[2] === undefined ? [m[1]!] : [m[1]!, m[2]])) return true;
+  }
   // A redirect that is not an fd dup or /dev/null.
   const stripped = t.replace(/>&[0-9]+|>>?\s*\/dev\/null/g, " ");
   return stripped.includes(">");
@@ -581,39 +687,89 @@ function redirectMutates(r: Redirect): boolean {
   return true;
 }
 
-function programMutates(argv: Word[], depth: number): boolean {
-  if (argv.length === 0) return false;
+/**
+ * What a mutating segment may have done:
+ *  - all-or-nothing: a plain mutator on one target; if it failed, nothing changed;
+ *  - partial: it writes, and may have written before failing (redirects, several operands, `git
+ *    merge` conflicts, `eslint --fix` with problems left);
+ *  - opaque: it runs code or text the classifier cannot see, so it may not have edited at all.
+ */
+type MutationEffect = "all-or-nothing" | "partial" | "opaque";
+type Effect = MutationEffect | null;
+const EFFECT_RANK = { opaque: 1, "all-or-nothing": 2, partial: 3 } as const;
+/** Both ran: a certain write outranks a possible one, and any chance of a partial write is kept. */
+function combine(a: Effect, b: Effect): Effect {
+  if (a === null) return b;
+  if (b === null) return a;
+  if (a !== b && (a === "opaque" || b === "opaque")) return "partial";
+  return EFFECT_RANK[a] >= EFFECT_RANK[b] ? a : b;
+}
+
+const GIT_ATOMIC = new Set(["apply", "checkout", "restore", "reset", "switch"]);
+/** The effect of a mutator known by name: atomic only when it has a single, literal target. */
+function moverEffect(name: string, args: string[]): MutationEffect {
+  if (["patch", "rsync", "tar", "unzip", "jscodeshift", "truncate"].includes(name)) return "partial";
+  const operands = args.filter((x) => !x.startsWith("-"));
+  const single = ["mv", "cp", "ln", "install", "chmod", "chown"].includes(name) ? 2 : 1;
+  const recursive = args.some((x) => /^(?:-[A-Za-z]*[rRa]|--recursive$|--archive$)/.test(x));
+  return operands.length > single || recursive || operands.some((x) => /[*?[{$]/.test(x)) ? "partial" : "all-or-nothing";
+}
+
+function programEffect(argv: Word[], depth: number): Effect {
+  if (argv.length === 0) return null;
+  const word = argv[0]!.text;
   const name = programName(argv[0]!);
   const args = argv.slice(1).map((x) => x.text);
   const flag = (re: RegExp) => args.some((x) => re.test(x));
-  if (ALWAYS_MUTATING.has(name)) return true;
+  const partialIf = (yes: boolean): Effect => (yes ? "partial" : null);
+  const opaqueIf = (yes: boolean): Effect => (yes ? "opaque" : null);
+  if (ALWAYS_MUTATING.has(name)) return moverEffect(name, args);
   switch (name) {
-    case "sed": return flag(/^(?:-[A-Za-z]*i|--in-place)/);
-    case "perl": case "ruby": return flag(/^-[A-Za-z]*i/) || flag(EVAL_FLAG);
-    case "awk": return flag(/^(?:-i|inplace)/);
-    case "tee": return args.some((x) => !x.startsWith("-") && !isScratchPath(x));
-    case "dd": return flag(/^of=/);
-    case "curl": return flag(/^(?:-o|-O|--output|--remote-name)/);
-    case "wget": return flag(/^(?:-O|--output-document)/) || !flag(/^--spider/);
-    case "prettier": return flag(/^(?:--write|-w)$/);
-    case "eslint": return flag(/^--fix/);
-    case "git": return GIT_MUTATING.has(gitSubcommand(args));
+    case "sed": {
+      if (!flag(/^(?:-[A-Za-z]*i|--in-place)/)) return null;
+      const operands = args.filter((x) => !x.startsWith("-"));
+      return operands.length > 2 || operands.slice(1).some((x) => /[*?[{$]/.test(x)) || flag(/^(?:-[A-Za-z]*[ef]$|--expression|--file)/)
+        ? "partial" : "all-or-nothing";
+    }
+    case "sort": return partialIf(flag(/^(?:-[A-Za-z]*o|--output)/));
+    case "awk": return partialIf(flag(/^(?:-i|inplace)/));
+    case "tee": return partialIf(args.some((x) => !x.startsWith("-") && !isScratchPath(x)));
+    case "dd": return partialIf(flag(/^of=/));
+    case "curl": return partialIf(flag(/^(?:-o|-O|--output|--remote-name)/));
+    case "wget": return partialIf(flag(/^(?:-O|--output-document)/) || !flag(/^--spider/));
+    case "prettier": return partialIf(flag(/^(?:--write|-w)$/));
+    case "eslint": return partialIf(flag(/^--fix/));
+    case "git": {
+      const sub = gitSubcommand(args);
+      if (sub === "format-patch" || flag(/^--output(?:=|$)/) || (sub === "archive" && flag(/^-o/))) return "partial";
+      if (sub === "apply" && flag(/^(?:--reject|--3way|-3)$/)) return "partial";
+      return !GIT_MUTATING.has(sub) ? null : GIT_ATOMIC.has(sub) ? "all-or-nothing" : "partial";
+    }
+    case "npm": case "pnpm": case "yarn":
+      // A bare `yarn` installs; bare `npm` and `pnpm` print help.
+      return opaqueIf((name === "yarn" && args.length === 0) || packageManagerMayEdit(args));
     default: break;
   }
-  if (OPAQUE_RUNNERS.has(name)) return name !== "find" || flag(/^(?:-exec|-execdir|-delete|-ok|-fprint)/);
-  if (INTERPRETERS.has(name) && flag(EVAL_FLAG)) return true;
-  if (WRAPPERS.has(name)) return textMayMutate(args.join(" "));
+  if (OPAQUE_RUNNERS.has(name)) return opaqueIf(name !== "find" || flag(/^(?:-exec|-execdir|-delete|-ok|-fprint)/));
+  if (INTERPRETERS.has(name)) return opaqueIf(interpreterRunsCode(name, args));
+  if (TASK_RUNNERS.has(name)) return opaqueIf(!args.some((x) => PRINT_ONLY_FLAG.test(x)));
+  if (WRAPPERS.has(name)) return opaqueIf(textMayMutate(args.join(" ")));
   if (SHELLS.has(name)) {
-    const ci = args.indexOf("-c");
-    if (ci < 0) return true; // `sh script.sh` or a bare `sh` reading stdin runs unknown code
-    const payload = args[ci + 1];
-    if (payload === undefined) return true;
-    return depth >= MAX_PAYLOAD_DEPTH ? textMayMutate(payload) : classifyInner(payload, depth + 1).mutates;
+    const ci = args.findIndex((x) => /^-[A-Za-z]*c$/.test(x)); // `-c`, `-lc`
+    // `sh script.sh` or a bare `sh` reading stdin runs unknown code.
+    const payload = ci < 0 ? undefined : args[ci + 1];
+    if (payload === undefined) return "opaque";
+    if (depth >= MAX_PAYLOAD_DEPTH) return opaqueIf(textMayMutate(payload));
+    const inner = classifyInner(payload, depth + 1);
+    return inner.segmentCount === 1 ? inner.mutationEffects[0] ?? null : opaqueIf(inner.mutates);
   }
+  // Any other program given by path is a script or a project binary: `./fix.sh`, `scripts/gen`.
+  if (word.includes("/") && (name.includes("/") || word === `./${name}`)) return "opaque";
   // An unrecognised program may be a wrapper (`docker exec c sed -i`, `unbuffer rm`): scan its
   // unquoted operands for mutator names. Read-only programs and checkers are exempt.
-  if (READ_ONLY.has(name) || CHECK_TOOL.has(name)) return false;
-  return textMayMutate(argv.slice(1).filter((x) => !x.quoted).map((x) => x.text).join(" "));
+  if (READ_ONLY.has(name) || CHECK_TOOL.has(name)) return null;
+  if (flag(/^--(?:write|fix|in-place|apply)(?:=|$)/)) return "partial"; // `biome check --write`
+  return opaqueIf(textMayMutate(argv.slice(1).filter((x) => !x.quoted).map((x) => x.text).join(" ")));
 }
 
 // ---- classification --------------------------------------------------------------------------
@@ -629,6 +785,16 @@ type Classification = {
   mutationSegment: number | null;
   /** Every mutating segment's index, in order. */
   mutationSegments: number[];
+  /** The effect of each entry of mutationSegments. */
+  mutationEffects: MutationEffect[];
+  /** The separator before each segment ("" for the first). */
+  before: string[];
+  /** Per segment: the exit statuses it may leave, as bits (1 zero, 2 non-zero). */
+  statuses: number[];
+  /** The first segment after a `set -e` that can fail and so end the shell before later ones (null when none). */
+  errexit: number | null;
+  /** Some segment was started in the background, so the exit status is not the last segment's. */
+  background: boolean;
   /** Per segment: whether it runs whatever earlier segments returned. */
   unconditional: boolean[];
   /** Where the last mutating segment sits relative to the check segments (null when nothing mutates). */
@@ -639,11 +805,24 @@ function unparseableShape(command: string): Classification {
   // No check is credited to a command the classifier cannot trust; a mutation anywhere in it
   // still counts as an edit, after anything it might have checked.
   const mutates = textMayMutate(command);
-  // Two segments, the mutation in the first: the observer drops a mutation that is the LAST
-  // segment of a failed command, and a command that cannot be parsed may have edited anyway.
-  return { kinds: [], checkSegments: [], segmentCount: 2, attribution: "none", mutates,
+  // An opaque effect: a command that cannot be parsed may have edited whatever its exit status.
+  return { kinds: [], checkSegments: [], segmentCount: 1, attribution: "none", mutates,
     mutationSegment: mutates ? 0 : null, mutationSegments: mutates ? [0] : [],
-    mutationPosition: mutates ? "after-checks" : null, unconditional: [true, true] };
+    mutationEffects: mutates ? ["opaque"] : [], before: [""], statuses: [3], errexit: null, background: false,
+    mutationPosition: mutates ? "after-checks" : null, unconditional: [true] };
+}
+
+/** The exit statuses a segment may leave (1 zero, 2 non-zero): known only for literal builtins. */
+function literalStatus(stages: Stage[]): number {
+  const stage = stages[0]!;
+  if (stages.length !== 1 || stage.redirects.length > 0 || stage.words.length === 0) return 3;
+  const { text } = stage.words[0]!;
+  if (stage.words.some((x) => x.expands)) return 3; // `set -u` ends the shell on an unset variable
+  return text === "true" || text === ":" || text === "echo" ? 1 : text === "false" ? 2 : 3;
+}
+/** `set -e`, `set -u`, `set -euo pipefail`, `set -o errexit`: a later error may end the shell. */
+function setsErrexit(argv: Word[]): boolean {
+  return argv[0]?.text === "set" && argv.slice(1).some((x) => /^-[A-Za-z]*[eu]/.test(x.text) || x.text === "errexit" || x.text === "nounset");
 }
 
 function classifyInner(command: string, depth: number): Classification {
@@ -660,33 +839,48 @@ function classifyInner(command: string, depth: number): Classification {
   let lastCheck = -1;
   let lastMutation = -1;
   const mutationSegments: number[] = [];
+  const mutationEffects: MutationEffect[] = [];
+  const statuses = split.segments.map(literalStatus);
+  let exitsOnError = false;
+  let errexit: number | null = null;
   split.segments.forEach((stages, i) => {
     const head = resolve(stages[0]!.words);
-    const { kind, info } = head.unresolved || head.lookup ? { kind: null, info: false } : checkOf(head.argv);
-    if (info || head.lookup) return; // neither a check nor an edit
-    let mutates = false;
+    if (exitsOnError && errexit === null && statuses[i] !== 1) errexit = i;
+    if (setsErrexit(head.argv)) exitsOnError = true;
+    const found = head.unresolved || head.lookup ? { kind: null, info: false } : checkOf(head.argv);
+    // The shell opens `< file` first and runs nothing if it is missing.
+    const kind = stages[0]!.redirects.some((r) => r.op === "<" && r.target?.text !== "/dev/null") ? null : found.kind;
+    let effect: Effect = null;
+    const redirects = (yes: boolean) => { if (yes) effect = combine(effect, "partial"); };
     if (kind !== null) {
       kinds.push(kind); checkSegments.push(i); lastCheck = i;
-      mutates = stages[0]!.redirects.some((r) =>
-        redirectMutates(r) && !(r.target !== null && !r.target.expands && isScratchPath(r.target.text)));
+      if (kind === "tests" && head.argv.some((x) => SNAPSHOT_UPDATE.has(flagName(x.text)))) effect = "opaque";
+      redirects(stages[0]!.redirects.some((r) =>
+        redirectMutates(r) && !(r.target !== null && !r.target.expands && isScratchPath(r.target.text))));
     } else if (head.unresolved) {
-      mutates = textMayMutate(head.residual) || stages[0]!.redirects.some(redirectMutates);
+      if (textMayMutate(head.residual)) effect = "opaque";
+      redirects(stages[0]!.redirects.some(redirectMutates));
     } else {
-      const checkTool = head.argv.length > 0 && CHECK_TOOL.has(programName(head.argv[0]!)) && !programMutates(head.argv, depth);
+      // A query or a lookup runs no program that edits (but `tsc --init` writes tsconfig.json);
+      // its redirects and later pipeline stages still count.
+      if (!found.info && found.kind === null && !head.lookup) effect = programEffect(head.argv, depth);
+      else if (head.argv.some((x) => flagName(x.text) === "init") && !head.lookup) effect = "partial";
+      const checkTool = head.argv.length > 0 && CHECK_TOOL.has(programName(head.argv[0]!)) && effect === null;
       // A checker's own scratch log redirects (`npm test > out.log`) are not source edits,
       // but redirecting into a workspace file (`node gen.js > src/value.ts`) is (INFER-527).
-      const redirectEdits = stages[0]!.redirects.some((r) =>
-        redirectMutates(r) && !(checkTool && r.target !== null && !r.target.expands && isScratchPath(r.target.text)));
-      mutates = programMutates(head.argv, depth) || redirectEdits;
+      redirects(stages[0]!.redirects.some((r) =>
+        redirectMutates(r) && !(checkTool && r.target !== null && !r.target.expands && isScratchPath(r.target.text))));
     }
     // Later pipeline stages are separate programs: `npm test | tee src/a.ts` writes a source file.
     for (const stage of stages.slice(1)) {
       const r = resolve(stage.words);
       if (r.lookup) continue;
-      if (r.unresolved ? textMayMutate(r.residual) : programMutates(r.argv, depth)) mutates = true;
-      if (stage.redirects.some(redirectMutates)) mutates = true;
+      effect = combine(effect, r.unresolved ? (textMayMutate(r.residual) ? "opaque" : null) : programEffect(r.argv, depth));
+      redirects(stage.redirects.some(redirectMutates));
     }
-    if (mutates) { lastMutation = i; mutationSegments.push(i); }
+    // A pipeline's status is its last stage's: it does not show that a mutator in it failed.
+    if (stages.length > 1 && effect === "all-or-nothing") effect = "partial";
+    if (effect !== null) { lastMutation = i; mutationSegments.push(i); mutationEffects.push(effect); }
   });
   const hidden = ["|", "||", ";", "&", "\n"].some((sep) => split.separators.has(sep));
   const attribution: Attribution = hidden ? "none" : split.segments.length > 1 || kinds.length > 1 ? "and-chain" : "exact";
@@ -698,7 +892,8 @@ function classifyInner(command: string, depth: number): Classification {
   // `&&` or `||` runs only conditionally.
   const unconditional = split.before.map((sep, i) => i === 0 || sep === ";" || sep === "&" || sep === "\n");
   return { kinds, checkSegments, segmentCount: split.segments.length, attribution, mutates,
-    mutationSegment: mutates ? lastMutation : null, mutationSegments, mutationPosition, unconditional };
+    mutationSegment: mutates ? lastMutation : null, mutationSegments, mutationEffects, mutationPosition,
+    before: split.before, statuses, errexit, background: split.separators.has("&"), unconditional };
 }
 
 /**
@@ -735,6 +930,7 @@ export function createVerificationTelemetry() {
   let seq = 0;
   let edits = 0;
   let bashMutations = 0;
+  let uncertainEdits = 0;
   let firstEditTurn: number | null = null;
   let lastEditTurn: number | null = null;
   // Positions: edit/write tools sit at their tool-call number; checks and mutations inside a bash
@@ -778,11 +974,10 @@ export function createVerificationTelemetry() {
             const at = (i: number) => segmentPosition(seq, i, c.segmentCount);
             if (c.kinds.length > 0) {
               pending.set(id, { kinds: c.kinds, positions: c.checkSegments.map(at), segments: c.checkSegments,
-                attribution: c.attribution, unconditional: c.unconditional });
+                attribution: c.attribution, unconditional: c.unconditional, errexit: c.errexit });
             }
             if (c.mutationSegment !== null) {
-              pendingMutations.set(id, { segments: c.mutationSegments, positions: c.mutationSegments.map(at),
-                segmentCount: c.segmentCount, attribution: c.attribution, unconditional: c.unconditional });
+              pendingMutations.set(id, { command: c, positions: c.mutationSegments.map(at) });
             }
           }
         }
@@ -797,17 +992,16 @@ export function createVerificationTelemetry() {
         const m = pendingMutations.get(id);
         if (m !== undefined) {
           pendingMutations.delete(id);
-          // Count a mutating segment only when it surely ran. A failed command whose last segment is
-          // the mutation is taken as the mutation failing; earlier mutating segments that ran stand.
-          let at: number | null = null;
-          for (const [i, segment] of m.segments.entries()) {
-            if (!segmentRan(segment, m.unconditional, m.attribution, ev["isError"])) continue;
-            if (ev["isError"] !== false && segment === m.segmentCount - 1) continue;
-            at = m.positions[i]!;
-          }
-          if (at !== null) {
+          const { command: c, positions } = m;
+          const exit = outcomeOf(ev);
+          const edited = segmentsThatMayHaveEdited(c, exit);
+          const last = edited[edited.length - 1];
+          if (last !== undefined) {
             bashMutations++;
-            noteEdit(at, id, start, end);
+            const certain = exit !== "error" && edited.some((k) => c.mutationEffects[k] !== "opaque"
+              && segmentRan(c.mutationSegments[k]!, c, ev["isError"]));
+            if (!certain) uncertainEdits++;
+            noteEdit(positions[last]!, id, start, end);
           }
         }
         const p = pending.get(id);
@@ -815,7 +1009,7 @@ export function createVerificationTelemetry() {
           pending.delete(id);
           const raw = outcomeOf(ev);
           let outcome: Outcome = raw === "error" ? "unknown" : raw;
-          const ran = p.segments.map((segment) => segmentRan(segment, p.unconditional, p.attribution, ev["isError"]));
+          const ran = p.segments.map((segment) => segmentRan(segment, p, ev["isError"]));
           // Exact status only for an exact command or a green `&&` chain; a red chain only shows
           // that something failed, and `;`, `||` or pipes say nothing about any check.
           const exact = p.attribution === "exact" || (p.attribution === "and-chain" && ev["isError"] === false);
@@ -843,7 +1037,15 @@ export function createVerificationTelemetry() {
       // later point: it overlaps every check that started after it (Codex review).
       const open = [...pendingEdits.keys(), ...pendingMutations.keys()]
         .map((call) => ({ call, start: callStart.get(call) ?? Infinity, end: Infinity }));
-      const overlapsEdit = (c: CheckRecord) => [...editCalls, ...open].some((e) => e.call !== c.call && e.start < c.end && c.start < e.end);
+      const overlaps = (c: CheckRecord, e: EditRecord) => e.call !== c.call && e.start < c.end && c.start < e.end;
+      // editCalls is in end order, so the scan stops at the first edit that ended before the check
+      // began: linear for sequential calls.
+      const overlapsEdit = (c: CheckRecord) => {
+        for (let i = editCalls.length - 1; i >= 0 && editCalls[i]!.end > c.start; i--) {
+          if (overlaps(c, editCalls[i]!)) return true;
+        }
+        return open.some((e) => overlaps(c, e));
+      };
       const after = (k: CheckKind) => of(k).filter((c) => c.seq > lastEditSeq && !overlapsEdit(c));
       const last = (xs: CheckRecord[]) => (xs.length === 0 ? null : xs[xs.length - 1]!.outcome);
       const tcAfter = after("typecheck");
@@ -858,7 +1060,7 @@ export function createVerificationTelemetry() {
       else cls = "checked-after-last-edit-unknown";
       return {
         schema: "gate-d-r3/verification-telemetry@1",
-        turns, edits, bashMutations, firstEditTurn, lastEditTurn,
+        turns, edits, bashMutations, uncertainEdits, firstEditTurn, lastEditTurn,
         typecheckRuns: of("typecheck").length,
         testRuns: of("tests").length,
         typecheckAfterLastEdit: tcAfter.length > 0,
