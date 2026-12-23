@@ -425,7 +425,7 @@ describe("AdmissionController rejection reasons", () => {
     const c = clock();
     const ctrl = new AdmissionController({ maxInflight: 1, ownerQueueMaxMs: 5000, retryAfterAtCapSeconds: 2, now: c.now });
     expect(ctrl.callerOccupancy("alice", "m1")).toEqual({
-      slots_max: 1, slots_in_use: 0, queued: 0, maintenance: "off", model_in_flight: 0,
+      slot_free: true, slots_max: 1, slots_in_use: 0, queued: 0, maintenance: "off", model_in_flight: 0,
       caller_key_in_flight: 0, caller_key_queued: 0, caller_key_holds_slot: false,
       caller_key_oldest_inflight_ms: null,
     });
@@ -440,23 +440,31 @@ describe("AdmissionController rejection reasons", () => {
     // Matches raw keyId even when displayKey differs, never exposes displayKey/bob/m2.
     const aliceOcc = ctrl.callerOccupancy("alice", "m1");
     expect(aliceOcc).toEqual({
-      slots_max: 1, slots_in_use: 1, queued: 2, maintenance: "off", model_in_flight: 1,
+      slot_free: false, slots_max: 1, slots_in_use: 1, queued: 2, maintenance: "off", model_in_flight: 1,
       caller_key_in_flight: 1, caller_key_queued: 1, caller_key_holds_slot: true,
       caller_key_oldest_inflight_ms: 400,
     });
     expect(ctrl.callerOccupancy("bob", "m1")).toEqual({
-      slots_max: 1, slots_in_use: 1, queued: 2, maintenance: "off", model_in_flight: 1,
+      slot_free: false, slots_max: 1, slots_in_use: 1, queued: 2, maintenance: "off", model_in_flight: 1,
       caller_key_in_flight: 0, caller_key_queued: 1, caller_key_holds_slot: false,
       caller_key_oldest_inflight_ms: null,
     });
     expect(ctrl.callerOccupancy(undefined, "m1")).toEqual({
-      slots_max: 1, slots_in_use: 1, queued: 2, maintenance: "off", model_in_flight: 1,
+      slot_free: false, slots_max: 1, slots_in_use: 1, queued: 2, maintenance: "off", model_in_flight: 1,
       caller_key_in_flight: 0, caller_key_queued: 0, caller_key_holds_slot: false,
       caller_key_oldest_inflight_ms: null,
+    });
+    // Guest callers never observe global slot counts, owner queue depth, or per-model counts.
+    expect(ctrl.callerOccupancy("guest-1", "m1", "guest")).toEqual({
+      slot_free: false, slots_max: null, slots_in_use: null, queued: null, maintenance: "off",
+      model_in_flight: null, caller_key_in_flight: 0, caller_key_queued: 0,
+      caller_key_holds_slot: false, caller_key_oldest_inflight_ms: null,
     });
 
     ctrl.setMaintenanceMode(true, undefined, "guest");
     expect(ctrl.callerOccupancy("bob", "m2").maintenance).toBe("guest");
+    expect(ctrl.callerOccupancy("guest-1", "m2", "guest").maintenance).toBe("active");
+    expect(ctrl.callerOccupancy("guest-1", "m2", "guest").slot_free).toBe(false);
 
     ac.abort();
     await expect(bobWait).rejects.toThrow();

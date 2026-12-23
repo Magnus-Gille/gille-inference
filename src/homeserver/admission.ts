@@ -173,11 +173,19 @@ export interface AdmissionLaneOccupancy {
 }
 
 export interface CallerOccupancy {
-  slots_max: number;
-  slots_in_use: number;
-  queued: number;
-  maintenance: MaintenanceScope | "off";
-  model_in_flight: number;
+  /** Whether a slot is immediately available to this caller's lane without queueing. */
+  slot_free: boolean;
+  /** Owner-only aggregate GPU slot cap; `null` for guest callers. */
+  slots_max: number | null;
+  /** Owner-only aggregate GPU slots in use; `null` for guest callers. */
+  slots_in_use: number | null;
+  /** Owner-only owner-queue depth; `null` for guest callers. */
+  queued: number | null;
+  /** Owners see exact scope (`off` | `guest` | `exclusive`); guests see only `off` | `active`. */
+  maintenance: MaintenanceScope | "off" | "active";
+  /** Owner-only active slots running this model; `null` for guest callers. */
+  model_in_flight: number | null;
+  /** Direct admitted requests held by this minted key (async image worker slots excluded). */
   caller_key_in_flight: number;
   caller_key_queued: number;
   caller_key_holds_slot: boolean;
@@ -747,17 +755,27 @@ export class AdmissionController {
   /**
    * Content-blind slot/queue summary for one caller and one already-authorized model (INFER-640,
    * INFER-666). Never returns other callers' aliases, hashes, client labels, or ungranted models.
-   * When `keyId` is omitted or empty (shared static keys), per-key counts stay zero/`false`/`null`
-   * so one caller cannot observe another static caller's activity.
+   * Guest callers receive only `slot_free`, coarse `maintenance` (`"off"` | `"active"`), and
+   * their own minted-key counts — never global slot counts, owner queue depth, per-model
+   * occupancy, or maintenance scope. When `keyId` is omitted or empty (shared static keys),
+   * per-key counts stay zero/`false`/`null` so one caller cannot observe another static caller's
+   * activity. Matches raw `keyId`, so async image jobs admitted under the shared `image-worker`
+   * are counted in owner aggregate fields but not in `caller_key_*`.
    */
-  callerOccupancy(keyId: string | undefined, model: string): CallerOccupancy {
+  callerOccupancy(
+    keyId: string | undefined,
+    model: string,
+    tier: "owner" | "guest" = "owner",
+  ): CallerOccupancy {
     const nowMs = this.now();
+    const isOwner = tier === "owner";
+    const scope = this.effectiveMaintenanceScope();
     const trackKey = keyId !== undefined && keyId !== "";
     let modelInFlight = 0;
     let callerKeyInFlight = 0;
     let oldestAdmittedAtMs: number | null = null;
     for (const s of this.slots.values()) {
-      if (s.model === model) modelInFlight++;
+      if (isOwner && s.model === model) modelInFlight++;
       if (trackKey && s.keyId === keyId) {
         callerKeyInFlight++;
         if (oldestAdmittedAtMs === null || s.admittedAtMs < oldestAdmittedAtMs) {
@@ -771,12 +789,16 @@ export class AdmissionController {
         if (w.keyId === keyId) callerKeyQueued++;
       }
     }
+    const slotFree = isOwner
+      ? scope !== "exclusive" && this.inflight < this.maxInflight
+      : scope === "off" && this.inflight < this.maxInflight;
     return {
-      slots_max: this.maxInflight,
-      slots_in_use: this.inflight,
-      queued: this.ownerWaiters.length,
-      maintenance: this.effectiveMaintenanceScope(),
-      model_in_flight: modelInFlight,
+      slot_free: slotFree,
+      slots_max: isOwner ? this.maxInflight : null,
+      slots_in_use: isOwner ? this.inflight : null,
+      queued: isOwner ? this.ownerWaiters.length : null,
+      maintenance: isOwner ? scope : (scope === "off" ? "off" : "active"),
+      model_in_flight: isOwner ? modelInFlight : null,
       caller_key_in_flight: callerKeyInFlight,
       caller_key_queued: callerKeyQueued,
       caller_key_holds_slot: callerKeyInFlight > 0,

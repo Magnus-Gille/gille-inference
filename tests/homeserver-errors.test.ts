@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { makeError, classifyUpstreamError, projectUpstreamError, type ErrorCode } from "../src/homeserver/errors.js";
+import { makeError, classifyUpstreamError, projectUpstreamError, toBusyReason, type ErrorCode } from "../src/homeserver/errors.js";
 
 describe("error envelope", () => {
   it("server_busy: mandated message, type server_error, Retry-After and Cache-Control: no-store", () => {
@@ -21,6 +21,28 @@ describe("error envelope", () => {
     const other = makeError("upstream_unavailable", { busyReason: "at_capacity" });
     expect(other.body.error.busy_reason).toBeUndefined();
     expect(other.headers["Cache-Control"]).toBeUndefined();
+  });
+
+  it("toBusyReason: narrows internal rejection reasons to the closed HTTP enum", () => {
+    for (const allowed of [
+      "maintenance",
+      "key_parallel_cap",
+      "at_capacity",
+      "owner_queue_timeout",
+      "lane_busy",
+      "upstream_busy",
+    ] as const) {
+      expect(toBusyReason(allowed)).toBe(allowed);
+    }
+    for (const excluded of [
+      "memory_admission",
+      "gpu_lease",
+      "job_key_limit",
+      "job_gateway_limit",
+      "arbitrary_internal_string",
+    ]) {
+      expect(toBusyReason(excluded)).toBeUndefined();
+    }
   });
 
   it("rate_limit_exceeded: sets X-RateLimit-* and Retry-After", () => {

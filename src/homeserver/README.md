@@ -536,9 +536,11 @@ the gateway, so the same **credit metering** (`reserveCredits`/`reconcileCredits
 **Tools** (model operations respect the key's allow-list):
 
 - `model_status` — accepts one granted model and reports its content-blind residency from the
-  backend's running snapshot, live GPU slot/queue `occupancy` (`slots_max`, `slots_in_use`,
-  `queued`, `maintenance`, `model_in_flight`, and for minted keys `caller_key_in_flight`,
-  `caller_key_queued`, `caller_key_holds_slot`, `caller_key_oldest_inflight_ms` — never other
+  backend's running snapshot, live GPU slot/queue `occupancy` (`slot_free`, `slots_max`,
+  `slots_in_use`, `queued`, `maintenance`, `model_in_flight`, and for minted keys direct
+  `caller_key_in_flight`, `caller_key_queued`, `caller_key_holds_slot`,
+  `caller_key_oldest_inflight_ms` — async image worker jobs excluded; guests receive `null` for
+  aggregate/queue/per-model fields and only `"off" | "active"` for `maintenance`; never other
   callers' aliases, hashes, client labels, or ungranted models), plus the caller's configured
   limits. This is read-only: it does not load or infer with the model. Unknown snapshot facts stay
   `unknown`; see the [reliability diagnostics guide](../../docs/reliability-diagnostics.md).
