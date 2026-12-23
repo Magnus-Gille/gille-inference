@@ -169,9 +169,9 @@ function pythonLogicalLines(source: string): Token[][] | null {
 }
 
 const PY_COMPOUND_HEADS = new Set(["if", "elif", "else", "for", "async", "while", "try", "except", "finally", "with", "match", "case"]);
-const PY_REFLECTIVE = new Set(["getattr", "setattr", "delattr", "globals", "locals", "vars", "exec", "eval", "__setattr__", "__delattr__"]);
-const PY_MUTATING_REFLECTIVE = new Set(["setattr", "delattr", "__setattr__", "__delattr__", "globals", "exec", "eval"]);
-const PY_DUNDER_REFLECTIVE = new Set(["__setattr__", "__delattr__"]);
+const PY_REFLECTIVE = new Set(["getattr", "setattr", "delattr", "globals", "locals", "vars", "exec", "eval", "__setattr__", "__delattr__", "__dict__"]);
+const PY_MUTATING_REFLECTIVE = new Set(["setattr", "delattr", "__setattr__", "__delattr__", "__dict__", "globals", "vars", "exec", "eval"]);
+const PY_DUNDER_REFLECTIVE = new Set(["__setattr__", "__delattr__", "__dict__"]);
 
 function topLevelColonIndex(tokens: Token[]): number {
   let depth = 0;
@@ -223,14 +223,17 @@ function stmtMutatesModelArchAttr(stmt: Token[]): boolean {
   for (let i = 0; i + 2 < stmt.length; i++) {
     if (isModelArchAttr(i) && stmt[i + 2]!.kind === "op" && stmt[i + 2]!.text === ":=") return true;
   }
-  const forIdx = stmt[0]?.text === "for" ? 0 : stmt[0]?.text === "async" && stmt[1]?.text === "for" ? 1 : -1;
-  if (forIdx >= 0) {
+  // Match every `for` target (statement-level or comprehension/generator at any bracket depth).
+  for (let k = 0; k < stmt.length; k++) {
+    if (stmt[k]!.kind !== "name" || stmt[k]!.text !== "for" || stmt[k - 1]?.text === ".") continue;
     let depth = 0;
-    for (let i = forIdx + 1; i < stmt.length; i++) {
+    for (let i = k + 1; i < stmt.length; i++) {
       const token = stmt[i]!;
       if (token.kind === "op" && (token.text === "(" || token.text === "[" || token.text === "{")) depth++;
-      else if (token.kind === "op" && (token.text === ")" || token.text === "]" || token.text === "}") && depth > 0) depth--;
-      else if (depth === 0 && token.kind === "name" && token.text === "in") break;
+      else if (token.kind === "op" && (token.text === ")" || token.text === "]" || token.text === "}")) {
+        if (depth === 0) break;
+        depth--;
+      } else if (depth === 0 && token.kind === "name" && token.text === "in") break;
       if (isModelArchAttr(i)) return true;
     }
   }

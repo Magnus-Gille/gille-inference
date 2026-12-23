@@ -1247,6 +1247,10 @@ describe("LFM3 on the lfm3 runtime (INFER-583)", () => {
       `class P(TextModel):\n    def __init_subclass__(cls, **k):\n        cls.model_arch = gguf.MODEL_ARCH.LFM2\n\n@ModelBase.register("Lfm3ForCausalLM")\nclass LFM3Model(P):\n    model_arch = gguf.MODEL_ARCH.LFM3\n`,
       `from .base import ModelBase as _MB\nclass ModelBase(_MB):\n    @staticmethod\n    def example(*a):\n        return lambda c: c\n\n@ModelBase.register("Lfm3ForCausalLM")\n@ModelBase.example("x")\nclass LFM3Model(TextModel):\n    model_arch = gguf.MODEL_ARCH.LFM3\n`,
       `@ModelBase.register("Lfm3ForCausalLM")\nclass LFM3Model(TextModel):\n    model_arch = gguf.MODEL_ARCH.LFM3\n\nclass H: A = LFM3Model\n`,
+      `@ModelBase.register("Lfm3ForCausalLM")\nclass LFM3Model(TextModel):\n    model_arch = gguf.MODEL_ARCH.LFM3\n\ndef f():\n    [0 for LFM3Model.model_arch in [gguf.MODEL_ARCH.LFM2]]\nf()\n`,
+      `@ModelBase.register("Lfm3ForCausalLM")\nclass LFM3Model(TextModel):\n    model_arch = gguf.MODEL_ARCH.LFM3\n    def __init__(self):\n        any(0 for self.model_arch in [gguf.MODEL_ARCH.LFM2])\n`,
+      `@ModelBase.register("Lfm3ForCausalLM")\nclass LFM3Model(TextModel):\n    model_arch = gguf.MODEL_ARCH.LFM3\n    def f(self):\n        self.__dict__["model_arch"] = gguf.MODEL_ARCH.LFM2\n`,
+      `@ModelBase.register("Lfm3ForCausalLM")\nclass LFM3Model(TextModel):\n    model_arch = gguf.MODEL_ARCH.LFM3\n    def f(self):\n        vars(self)["model_arch"] = gguf.MODEL_ARCH.LFM2\n`,
     ]) {
       const sources = lfm3Sources();
       sources["conversion/lfm3.py"] = bad;
