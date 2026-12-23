@@ -2,11 +2,12 @@
 /** Exact-artifact, Latin-rotated direct/speculative (native MTP or one hashed drafter) qualification inside maintenance:run. */
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { createReadStream, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { closeSync, createReadStream, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { dirname, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
+import { assertArtifactMapped, parseProcMaps } from "./capture-strix-provenance.js";
 import { runStrixServerBenchmark } from "./strix-server-benchmark.js";
 import { writeArtifactPair } from "./synthesize-strix-speculation-policy.js";
 import {
@@ -47,6 +48,8 @@ let activeStop: Promise<void> | null = null;
 
 interface ArtifactPreflight {
   hashes: Record<string, string>;
+  /** fstat dev:ino captured from the exact fd hashed for each artifact (INFER-539). */
+  identities: Record<string, string>;
   runtimeVersion: string;
   runtimeDevicesSha256: string;
   kernel: string;
@@ -105,23 +108,115 @@ export function prepareFreshStrixOutputDirectory(path: string): string {
 
 function assertSameArtifactPreflight(before: ArtifactPreflight, after: ArtifactPreflight): void {
   if (JSON.stringify(before.hashes) !== JSON.stringify(after.hashes) ||
+      JSON.stringify(before.identities) !== JSON.stringify(after.identities) ||
       before.runtimeVersion !== after.runtimeVersion ||
       before.runtimeDevicesSha256 !== after.runtimeDevicesSha256) {
     throw new Error("runtime or evidence artifacts changed during the experiment");
   }
 }
 
-async function sha256File(path: string, signal?: AbortSignal): Promise<string> {
+async function sha256FileWithIdentity(path: string, signal?: AbortSignal): Promise<{ sha256: string; identity: string }> {
   signal?.throwIfAborted();
-  const stat = statSync(path);
-  if (!stat.isFile() || stat.size <= 0) throw new Error(`artifact is not a non-empty regular file: ${path}`);
-  return await new Promise<string>((resolveHash, reject) => {
-    const hash = createHash("sha256");
-    const stream = createReadStream(path, { signal });
-    stream.on("data", (chunk) => hash.update(chunk));
-    stream.on("error", reject);
-    stream.on("end", () => resolveHash(hash.digest("hex")));
-  });
+  const fd = openSync(path, "r");
+  try {
+    const before = fstatSync(fd, { bigint: true });
+    if (!before.isFile() || before.size <= 0n) throw new Error(`artifact is not a non-empty regular file: ${path}`);
+    const sha256 = await new Promise<string>((resolveHash, reject) => {
+      const hash = createHash("sha256");
+      const stream = createReadStream("", { fd, autoClose: false, signal });
+      stream.on("data", (chunk) => hash.update(chunk));
+      stream.on("error", reject);
+      stream.on("end", () => resolveHash(hash.digest("hex")));
+    });
+    const after = fstatSync(fd, { bigint: true });
+    if (after.dev !== before.dev || after.ino !== before.ino || after.size !== before.size ||
+        after.ctimeNs !== before.ctimeNs || after.mtimeNs !== before.mtimeNs) {
+      throw new Error(`artifact changed while hashing: ${path}`);
+    }
+    return { sha256, identity: `${before.dev}:${before.ino}:${before.ctimeNs}:${before.mtimeNs}` };
+  } finally {
+    closeSync(fd);
+  }
+}
+
+interface ArtifactIdentity {
+  dev: bigint;
+  ino: bigint;
+  ctimeNs: bigint;
+  mtimeNs: bigint;
+}
+
+function parseIdentity(raw: string, label: string): ArtifactIdentity {
+  const parts = raw.split(":");
+  if (parts.length !== 4) throw new Error(`missing preflight identity for ${label}`);
+  return {
+    dev: BigInt(parts[0]!),
+    ino: BigInt(parts[1]!),
+    ctimeNs: BigInt(parts[2]!),
+    mtimeNs: BigInt(parts[3]!),
+  };
+}
+
+function sameIdentity(st: { dev: bigint; ino: bigint; ctimeNs: bigint; mtimeNs: bigint }, expected: ArtifactIdentity): boolean {
+  return st.dev === expected.dev && st.ino === expected.ino
+    && st.ctimeNs === expected.ctimeNs && st.mtimeNs === expected.mtimeNs;
+}
+
+function assertNoDeletedMapping(maps: ReturnType<typeof parseProcMaps>, artifactPath: string, label: string): void {
+  if (maps.some((entry) => entry.path === artifactPath && entry.deleted)) {
+    throw new Error(`${label} mapping was deleted or replaced after launch`);
+  }
+}
+
+export interface VerifyLoadedProcFs {
+  stat(path: string): { dev: bigint; ino: bigint; ctimeNs: bigint; mtimeNs: bigint };
+  readText(path: string): string;
+  readBytes(path: string): Buffer;
+}
+
+export function verifyLoadedArmArtifacts(
+  pid: number,
+  config: StrixSpeculationExperimentConfig,
+  plan: StrixSpeculationRunPlan,
+  host: ArtifactPreflight,
+  procFs: VerifyLoadedProcFs = {
+    stat: (p) => statSync(p, { bigint: true }),
+    readText: (p) => readFileSync(p, "utf8"),
+    readBytes: (p) => readFileSync(p),
+  },
+): void {
+  const expectedExe = parseIdentity(host.identities["runtimeBinary"] ?? "", "runtimeBinary");
+  const exeStat = procFs.stat(`/proc/${pid}/exe`);
+  const exePath = procFs.readBytes(`/proc/${pid}/cmdline`);
+  if (exePath.byteLength === 0) throw new Error("ephemeral server process has empty cmdline");
+  if (!sameIdentity(exeStat, expectedExe)) {
+    throw new Error("ephemeral server binary identity differs from preflight");
+  }
+  const maps = parseProcMaps(procFs.readText(`/proc/${pid}/maps`));
+  const noMmap = plan.serverArgv.includes("--no-mmap");
+
+  const checkArtifact = (label: string, path: string, requireMapped: boolean): void => {
+    const expected = parseIdentity(host.identities[label] ?? "", label);
+    const current = procFs.stat(path);
+    if (!sameIdentity(current, expected)) {
+      throw new Error(`${label} path identity changed during arm ${plan.arm.id}`);
+    }
+    if (requireMapped) {
+      assertArtifactMapped(maps, path, expected.dev, expected.ino, label);
+    } else {
+      assertNoDeletedMapping(maps, path, label);
+    }
+  };
+
+  checkArtifact("vulkanLibrary", config.runtime.vulkanLibraryPath, true);
+  checkArtifact("model", config.model.path, !noMmap);
+  // llama.cpp clip.cpp reads mmproj into backend buffers and closes it (never mmap'd).
+  if (config.model.mmprojPath !== null) {
+    checkArtifact("mmproj", config.model.mmprojPath, false);
+  }
+  if (plan.arm.speculation !== "none" && config.draft.modelPath !== null) {
+    checkArtifact("draftModel", config.draft.modelPath, !noMmap);
+  }
 }
 
 function commandOutput(command: string, args: string[], overrides: NodeJS.ProcessEnv = {}, deadlineAt = Infinity): string | null {
@@ -184,12 +279,14 @@ export async function preflightStrixSpeculationArtifacts(
     modelFiles.set(identity, label);
   }
   const hashes: Record<string, string> = {};
+  const identities: Record<string, string> = {};
   for (const [label, path, expected] of artifacts) {
     checkBudget();
-    const observed = await sha256File(path, signal);
+    const observed = await sha256FileWithIdentity(path, signal);
     checkBudget();
-    if (observed !== expected) throw new Error(`${label} hash differs from the reviewed config`);
-    hashes[label] = observed;
+    if (observed.sha256 !== expected) throw new Error(`${label} hash differs from the reviewed config`);
+    hashes[label] = observed.sha256;
+    identities[label] = observed.identity;
   }
   checkBudget();
   // The runtime binary's SHA-256 was checked against the reviewed config above, so an abbreviated
@@ -212,6 +309,7 @@ export async function preflightStrixSpeculationArtifacts(
   checkBudget();
   return {
     hashes,
+    identities,
     runtimeVersion,
     runtimeDevicesSha256: createHash("sha256").update(runtimeDevices).digest("hex"),
     kernel,
@@ -334,12 +432,40 @@ export async function runArm(
   plan: StrixSpeculationRunPlan,
   host: ArtifactPreflight,
   signal: AbortSignal,
-  dependencies: { portIsFree?: typeof portIsFree; spawn?: typeof spawn } = {},
+  dependencies: {
+    portIsFree?: typeof portIsFree;
+    spawn?: typeof spawn;
+    verifyLoadedArtifacts?: (pid: number, config: StrixSpeculationExperimentConfig, plan: StrixSpeculationRunPlan, host: ArtifactPreflight) => void;
+    verifyPathIdentities?: (config: StrixSpeculationExperimentConfig, plan: StrixSpeculationRunPlan, host: ArtifactPreflight) => void;
+  } = {},
 ): Promise<ArmExecution> {
   signal.throwIfAborted();
   const free = await (dependencies.portIsFree ?? portIsFree)(config.server.port);
   signal.throwIfAborted();
   if (!free) throw new Error(`ephemeral port ${config.server.port} is occupied`);
+  const verifyPaths = dependencies.verifyPathIdentities ?? ((cfg, armPlan, preflight) => {
+    const required: Array<[string, string]> = [
+      ["runtimeBinary", cfg.runtime.binaryPath],
+      ["vulkanLibrary", cfg.runtime.vulkanLibraryPath],
+      ["model", cfg.model.path],
+      ["fixtures", cfg.benchmark.fixturesPath],
+    ];
+    if (cfg.model.mmprojPath !== null) required.push(["mmproj", cfg.model.mmprojPath]);
+    if (armPlan.arm.speculation !== "none" && cfg.draft.modelPath !== null) {
+      required.push(["draftModel", cfg.draft.modelPath]);
+    }
+    for (const [label, path] of required) {
+      const expected = preflight.identities[label];
+      if (expected === undefined) {
+        throw new Error(`missing preflight identity for ${label}`);
+      }
+      const st = statSync(path, { bigint: true });
+      if (`${st.dev}:${st.ino}:${st.ctimeNs}:${st.mtimeNs}` !== expected) {
+        throw new Error(`${label} identity changed before launching arm ${armPlan.arm.id}`);
+      }
+    }
+  });
+  verifyPaths(config, plan, host);
   const provenancePath = `${plan.outPrefix}.provenance.json`;
   atomicWrite(provenancePath, `${JSON.stringify(provenance(config, plan, host), null, 2)}\n`);
   const logHash = createHash("sha256");
@@ -365,6 +491,9 @@ export async function runArm(
       child.once("error", rejectSpawn);
     });
     await waitHealthy(child, config.server.port, signal);
+    const verifyLoaded = dependencies.verifyLoadedArtifacts ?? verifyLoadedArmArtifacts;
+    if (child.pid === undefined) throw new Error("ephemeral server process has no pid");
+    verifyLoaded(child.pid, config, plan, host);
     const exitCode = await runStrixServerBenchmark([
       "--base-url", `http://127.0.0.1:${config.server.port}/v1`,
       "--metrics-url", `http://127.0.0.1:${config.server.port}/metrics`,
@@ -378,6 +507,9 @@ export async function runArm(
       "--timeout-ms", String(config.benchmark.timeoutMs),
     ], undefined, signal);
     if (exitCode !== 0) throw new Error(`${plan.arm.id} benchmark failed with exit code ${exitCode}`);
+    // Re-check loaded mappings and path dev:inode before stopping the arm so a mid-arm
+    // swap-and-restore between preflight and postflight fails closed (INFER-539).
+    verifyLoaded(child.pid, config, plan, host);
   } finally {
     await stopActiveChild();
     if (activeChild === child) { activeChild = null; activeStop = null; }

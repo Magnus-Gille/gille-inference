@@ -156,6 +156,24 @@ describe("Strix benchmark comparison", () => {
     expect(() => compareStrixServerReports(control, report({
       provenance: { ...candidate.provenance, draftArtifactSha256: "XYZ" },
     }), "speculation")).toThrow(/draftArtifactSha256/);
+
+    // INFER-539 (Codex r7): same server argv with a different drafter revision at the same path
+    // is permitted on the speculation axis when invariant and controlled fields match.
+    const drafterA = report({
+      provenance: {
+        ...candidate.provenance,
+        draftArtifactSha256: "2".repeat(64),
+      },
+    });
+    const drafterB = report({
+      provenance: {
+        ...candidate.provenance,
+        draftArtifactSha256: "6".repeat(64),
+      },
+    });
+    expect(compareStrixServerReports(drafterA, drafterB, "speculation").axis).toBe("speculation");
+    expect(() => compareStrixServerReports(drafterA, drafterA, "speculation"))
+      .toThrow(/server arguments and drafter artifact did not change/);
   });
 
   it("compares identical workload cells and preserves quality as a separate gate", () => {

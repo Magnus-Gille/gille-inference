@@ -13,10 +13,11 @@ import {
   runArm,
   runStrixSpeculationExperiment,
   stopChild,
+  verifyLoadedArmArtifacts,
   waitHealthy,
 } from "../scripts/strix-speculation-experiment.js";
 
-import { hashServerArgsInvariant } from "../scripts/capture-strix-provenance.js";
+import { devToMajorMinor, hashServerArgsInvariant } from "../scripts/capture-strix-provenance.js";
 
 import {
   buildStrixSpeculationRunPlans,
@@ -605,16 +606,141 @@ describe("speculation child lifecycle", () => {
     const plan = buildStrixSpeculationRunPlans(config, dir)[0]!;
     try {
       await expect(runArm(config, plan, {
-        hashes: {}, runtimeVersion: "fixture", runtimeDevicesSha256: "0".repeat(64),
+        hashes: {}, identities: {}, runtimeVersion: "fixture", runtimeDevicesSha256: "0".repeat(64),
         kernel: "fixture", mesaVersion: null, rocmVersion: null,
       }, controller.signal, {
         portIsFree: async () => { controller.abort(reason); return true; },
         spawn: spawnChild as unknown as typeof spawn,
+        verifyPathIdentities: () => {},
       })).rejects.toBe(reason);
       expect(spawnChild).not.toHaveBeenCalled();
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  it("fails closed when preflight dev:inode changes before spawn or loaded artifact swaps mid-arm (INFER-539)", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "strix-arm-swap-"));
+    const config = validateStrixSpeculationExperimentConfig(fixture());
+    const plan = buildStrixSpeculationRunPlans(config, dir)[0]!;
+    const controller = new AbortController();
+    const fakeChild = childFixture();
+    Object.assign(fakeChild, {
+      pid: 4242,
+      kill: vi.fn(() => {
+        queueMicrotask(() => {
+          Object.assign(fakeChild, { exitCode: 0 });
+          fakeChild.emit("exit", 0, null);
+        });
+        return true;
+      }),
+    });
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(null, { status: 200 })));
+    try {
+      await expect(runArm(config, plan, {
+        hashes: {}, identities: {}, runtimeVersion: "fixture", runtimeDevicesSha256: "0".repeat(64),
+        kernel: "fixture", mesaVersion: null, rocmVersion: null,
+      }, controller.signal, {
+        portIsFree: async () => true,
+        spawn: (() => { throw new Error("should not spawn"); }) as unknown as typeof spawn,
+        verifyPathIdentities: () => { throw new Error("draftModel dev:inode changed before launching arm"); },
+      })).rejects.toThrow(/dev:inode changed before launching/);
+
+      await expect(runArm(config, plan, {
+        hashes: {}, identities: {}, runtimeVersion: "fixture", runtimeDevicesSha256: "0".repeat(64),
+        kernel: "fixture", mesaVersion: null, rocmVersion: null,
+      }, controller.signal, {
+        portIsFree: async () => true,
+        spawn: (() => {
+          queueMicrotask(() => fakeChild.emit("spawn"));
+          return fakeChild;
+        }) as unknown as typeof spawn,
+        verifyPathIdentities: () => {},
+        verifyLoadedArtifacts: () => { throw new Error("draftModel mapping was deleted or replaced after launch"); },
+      })).rejects.toThrow(/deleted or replaced after launch/);
+    } finally {
+      vi.unstubAllGlobals();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("verifies loaded artifacts directly via procFs: tolerates unmapped mmproj and --no-mmap, fails closed on swaps (INFER-539)", () => {
+    const config = validateStrixSpeculationExperimentConfig(fixture());
+    const plan = buildStrixSpeculationRunPlans(config, "/tmp/out")[0]!;
+    const dev = 0x10302n;
+    const { major, minor } = devToMajorMinor(dev);
+    const hexDev = `${major.toString(16).padStart(2, "0")}:${minor.toString(16).padStart(2, "0")}`;
+    const idOf = (ino: bigint, ctimeNs = 100n, mtimeNs = 200n) => ({ dev, ino, ctimeNs, mtimeNs });
+    const fmt = (id: { dev: bigint; ino: bigint; ctimeNs: bigint; mtimeNs: bigint }) =>
+      `${id.dev}:${id.ino}:${id.ctimeNs}:${id.mtimeNs}`;
+    const ids = {
+      runtimeBinary: idOf(10n),
+      vulkanLibrary: idOf(11n),
+      model: idOf(12n),
+      mmproj: idOf(13n),
+    };
+    const host = {
+      hashes: {},
+      identities: {
+        runtimeBinary: fmt(ids.runtimeBinary),
+        vulkanLibrary: fmt(ids.vulkanLibrary),
+        model: fmt(ids.model),
+        mmproj: fmt(ids.mmproj),
+      },
+      runtimeVersion: "fixture",
+      runtimeDevicesSha256: "0".repeat(64),
+      kernel: "fixture",
+      mesaVersion: null,
+      rocmVersion: null,
+    };
+    const mapsWithModel = [
+      `7f0000000000-7f0000100000 r-xp 00000000 ${hexDev} 11 ${config.runtime.vulkanLibraryPath}`,
+      `7f0000100000-7f0000200000 r--p 00000000 ${hexDev} 12 ${config.model.path}`,
+    ].join("\n");
+    const makeFs = (maps: string, stats: Record<string, typeof ids.model>) => ({
+      stat: (p: string) => {
+        const s = stats[p];
+        if (!s) throw new Error(`unexpected stat ${p}`);
+        return s;
+      },
+      readText: () => maps,
+      readBytes: () => Buffer.from("llama-server\0"),
+    });
+    const baseStats = {
+      "/proc/4242/exe": ids.runtimeBinary,
+      [config.runtime.vulkanLibraryPath]: ids.vulkanLibrary,
+      [config.model.path]: ids.model,
+      [config.model.mmprojPath!]: ids.mmproj,
+    };
+    // mmproj absent from maps passes when its on-disk identity matches.
+    expect(() => verifyLoadedArmArtifacts(4242, config, plan, host, makeFs(mapsWithModel, baseStats))).not.toThrow();
+    // mmproj identity changed (in-place or replaced) fails closed.
+    expect(() => verifyLoadedArmArtifacts(4242, config, plan, host, makeFs(mapsWithModel, {
+      ...baseStats,
+      [config.model.mmprojPath!]: idOf(13n, 999n, 200n),
+    }))).toThrow(/mmproj path identity changed/);
+    // Replaced /proc/<pid>/exe fails closed.
+    expect(() => verifyLoadedArmArtifacts(4242, config, plan, host, makeFs(mapsWithModel, {
+      ...baseStats,
+      "/proc/4242/exe": idOf(99n),
+    }))).toThrow(/binary identity differs/);
+    // Deleted model mapping fails closed.
+    expect(() => verifyLoadedArmArtifacts(4242, config, plan, host, makeFs(
+      mapsWithModel.replace(config.model.path, `${config.model.path} (deleted)`),
+      baseStats,
+    ))).toThrow(/deleted or replaced/);
+    // --no-mmap arm tolerates unmapped model when exe/vulkanLibrary/on-disk identities match.
+    const noMmapPlan = { ...plan, serverArgv: [...plan.serverArgv, "--no-mmap"] };
+    const mapsVulkanOnly = `7f0000000000-7f0000100000 r-xp 00000000 ${hexDev} 11 ${config.runtime.vulkanLibraryPath}`;
+    expect(() => verifyLoadedArmArtifacts(4242, config, noMmapPlan, host, makeFs(mapsVulkanOnly, baseStats))).not.toThrow();
+    // --no-mmap still rejects a deleted mapping if one exists.
+    expect(() => verifyLoadedArmArtifacts(4242, config, noMmapPlan, host, makeFs(
+      `${mapsVulkanOnly}\n7f0000100000-7f0000200000 r--p 00000000 ${hexDev} 12 ${config.model.path} (deleted)`,
+      baseStats,
+    ))).toThrow(/deleted or replaced/);
+    // Normal arm (without --no-mmap) rejects unmapped model.
+    expect(() => verifyLoadedArmArtifacts(4242, config, plan, host, makeFs(mapsVulkanOnly, baseStats)))
+      .toThrow(/model is not mapped/);
   });
 
   it("does not poll health with an already aborted signal", async () => {
