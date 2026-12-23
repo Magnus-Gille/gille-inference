@@ -288,9 +288,45 @@ describe("agy-op project-rc.sh (INFER-664 Stage 2)", () => {
     expect(p).toContain('if unit_txt=$(systemctl cat "$UNIT"); then');
     expect(p).toContain('grep -Fxq "LoadCredential=geotorget:$CRED_SRC" <<<"$unit_txt"');
     expect(p).toContain('grep -Fxq "Environment=MARIEFRED_GEOTORGET_CRED_FILE=%d/geotorget" <<<"$unit_txt"');
-    expect(p).toContain('test -r "/run/credentials/$UNIT.service/geotorget"');
+    expect(p).not.toContain('test -r "/run/credentials/$UNIT.service/geotorget"');
+    expect(p).toContain("os.open(sys.argv[1], os.O_RDONLY | os.O_NOFOLLOW)");
+    expect(p).toContain("stat.S_ISREG(st.st_mode) and st.st_size > 0");
     expect(p).toContain('if proc_env=$(sudo cat "/proc/$tmux_pid/environ" | tr \'\\0\' \'\\n\'); then');
     expect(p).toContain('grep -Fxq "MARIEFRED_GEOTORGET_CRED_FILE=/run/credentials/$UNIT.service/geotorget" <<<"$proc_env"');
+
+    // Execute the exact credential readability snippet against real files/edges.
+    const marker = "/usr/bin/python3 -I -c '";
+    const start = p.indexOf(marker, p.indexOf('if [ -n "$CRED_UNIT_LINES" ]; then'));
+    expect(start).toBeGreaterThan(-1);
+    const codeStart = start + marker.length;
+    const codeEnd = p.indexOf('\' "/run/credentials/$UNIT.service/geotorget"', codeStart);
+    expect(codeEnd).toBeGreaterThan(codeStart);
+    const credCheckPy = p.slice(codeStart, codeEnd);
+
+    const base = mkdtempSync(join(tmpdir(), "infer-664-cred-open-"));
+    try {
+      const okFile = join(base, "geotorget.cred");
+      const emptyFile = join(base, "empty.cred");
+      const dirPath = join(base, "dir.cred");
+      const linkPath = join(base, "link.cred");
+      const missingPath = join(base, "missing.cred");
+      writeFileSync(okFile, "secret-value");
+      writeFileSync(emptyFile, "");
+      mkdirSync(dirPath);
+      symlinkSync(okFile, linkPath);
+
+      const ok = spawnSync("python3", ["-I", "-c", credCheckPy, okFile], { encoding: "utf8" });
+      expect(ok.status).toBe(0);
+      expect(ok.stdout).toBe("");
+
+      for (const bad of [emptyFile, dirPath, linkPath, missingPath]) {
+        const res = spawnSync("python3", ["-I", "-c", credCheckPy, bad], { encoding: "utf8" });
+        expect(res.status, bad).toBe(1);
+        expect(res.stdout).toBe("");
+      }
+    } finally {
+      rmSync(base, { recursive: true, force: true });
+    }
   });
 
   it("registers mariefredagy in m5-jobs policy and allows both mariefred and mariefredagy in mariefred-pilot", () => {

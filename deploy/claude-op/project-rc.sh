@@ -981,8 +981,20 @@ fi
 # Only a verified tmux server of this unit: never nsenter into an unverified process.
 if [ "$tmux_ok" = 1 ]; then
   if [ -n "$CRED_UNIT_LINES" ]; then
+    # Ubuntu 26.04's Rust /usr/bin/test -r checks stat mode bits only and ignores systemd's
+    # POSIX ACLs on /run/credentials/<unit>.service; open(O_RDONLY|O_NOFOLLOW) tests real
+    # kernel access without reading any credential bytes into userspace.
     sudo nsenter -t "$tmux_pid" -m -- setpriv --reuid="$UID_N" --regid="$(id -g "$ACCT")" --clear-groups -- \
-      test -r "/run/credentials/$UNIT.service/geotorget" \
+      /usr/bin/python3 -I -c 'import os, stat, sys
+try:
+    fd = os.open(sys.argv[1], os.O_RDONLY | os.O_NOFOLLOW)
+except OSError:
+    sys.exit(1)
+try:
+    st = os.fstat(fd)
+finally:
+    os.close(fd)
+sys.exit(0 if stat.S_ISREG(st.st_mode) and st.st_size > 0 else 1)' "/run/credentials/$UNIT.service/geotorget" \
       || { echo "MISMATCH: /run/credentials/$UNIT.service/geotorget not readable by $ACCT inside $UNIT"; fail=1; }
     if proc_env=$(sudo cat "/proc/$tmux_pid/environ" | tr '\0' '\n'); then
       grep -Fxq "MARIEFRED_GEOTORGET_CRED_FILE=/run/credentials/$UNIT.service/geotorget" <<<"$proc_env" \

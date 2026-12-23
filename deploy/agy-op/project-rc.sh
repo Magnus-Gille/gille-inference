@@ -899,8 +899,20 @@ tmux_pid=$(systemctl show -p MainPID --value "$UNIT")
 if [ "${tmux_pid:-0}" -gt 0 ] && [ "$(sudo readlink "/proc/$tmux_pid/exe" 2>/dev/null)" = /usr/bin/tmux ] && sudo grep -Eq "^0::/system\.slice/$UNIT\.service\$" "/proc/$tmux_pid/cgroup"; then
   [ "$(sudo cat "/proc/$tmux_pid/oom_score_adj")" = 1000 ] || { echo "MISMATCH: tmux oom_score_adj"; fail=1; }
   if [ -n "$CRED_UNIT_LINES" ]; then
+    # Ubuntu 26.04's Rust /usr/bin/test -r checks stat mode bits only and ignores systemd's
+    # POSIX ACLs on /run/credentials/<unit>.service; open(O_RDONLY|O_NOFOLLOW) tests real
+    # kernel access without reading any credential bytes into userspace.
     sudo nsenter -t "$tmux_pid" -m -- setpriv --reuid="$UID_N" --regid="$(id -g "$ACCT")" --clear-groups -- \
-      test -r "/run/credentials/$UNIT.service/geotorget" \
+      /usr/bin/python3 -I -c 'import os, stat, sys
+try:
+    fd = os.open(sys.argv[1], os.O_RDONLY | os.O_NOFOLLOW)
+except OSError:
+    sys.exit(1)
+try:
+    st = os.fstat(fd)
+finally:
+    os.close(fd)
+sys.exit(0 if stat.S_ISREG(st.st_mode) and st.st_size > 0 else 1)' "/run/credentials/$UNIT.service/geotorget" \
       || { echo "MISMATCH: /run/credentials/$UNIT.service/geotorget not readable by $ACCT inside $UNIT"; fail=1; }
     if proc_env=$(sudo cat "/proc/$tmux_pid/environ" | tr '\0' '\n'); then
       grep -Fxq "MARIEFRED_GEOTORGET_CRED_FILE=/run/credentials/$UNIT.service/geotorget" <<<"$proc_env" \
