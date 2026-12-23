@@ -63,11 +63,12 @@ MEM_MIN_BYTES = 256 * MIB
 UNIT_RE = re.compile(r"^[A-Za-z0-9@_.:-]{1,200}\.service$")
 INVOCATION_RE = re.compile(r"^[0-9a-f]{32}$")
 JOB_ID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$")
+HOLD_ID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 ACTIVE_JOB_STATES = ("starting", "running", "cancelling")
 LIVE_UNIT_STATES = ("active", "activating", "reloading", "deactivating")
 # What this daemon guarantees to its clients, answered by `queue`. The krutrok render installer
-# requires "lease-holder-kept" (a lease rolled back at the start fence keeps its holder unit).
-FEATURES = ("lease-holder-kept",)
+# requires "lease-holder-kept" and "queue-leases" (INFER-622).
+FEATURES = ("lease-holder-kept", "client-hold-id", "can-submit", "queue-leases")
 STOP_RETRY_S = 30
 HOLDS_MAX = 16
 EXEC_HELPER = "/usr/local/libexec/m5-jobs/m5job-exec.py"
@@ -1091,7 +1092,50 @@ class Daemon:
     def op_queue(self, uid, req, now):
         if not self.can_read(uid):
             return {"ok": False, "error": "forbidden"}
-        return {"ok": True, "ledger": self.ledger(now), "features": list(FEATURES)}
+        res = {"ok": True, "ledger": self.ledger(now), "features": list(FEATURES)}
+        if uid == self.privileged_uid:
+            res["leases"] = {
+                k: {
+                    "unit": v["unit"],
+                    "max_mem_gib": v["max_mem_bytes"] // GIB if v["max_mem_bytes"] % GIB == 0 else v["max_mem_bytes"] / GIB,
+                    "max_runtime_s": v["max_runtime_s"],
+                }
+                for k, v in self.pol["leases"].items()
+            }
+        return res
+
+    def op_can_submit(self, uid, req, now):
+        """Non-mutating preflight matching submit/launch policy, isolation, and path-trust checks."""
+        name = self.identity(uid)
+        if name is None:
+            return {"ok": False, "error": "forbidden"}
+        p = self.pol["projects"][name]
+        cmd = req.get("command")
+        if not isinstance(cmd, str) or cmd not in p["commands"]:
+            return {"ok": False, "error": "unknown_command"}
+        ver = self.host.systemd_version()
+        if ver is None or ver < PRIVATE_PIDS_MIN_SYSTEMD:
+            return {"ok": False, "error": "pid_isolation_unavailable"}
+        exe = p["commands"][cmd]["exe"]
+        why = self.host.secure_chain(exe, leaf_kind="file")
+        if why:
+            return {"ok": False, "error": "command_not_trusted"}
+        why = self.host.secure_chain(p["workdir"], leaf_uid=uid)
+        if why:
+            return {"ok": False, "error": "workdir_not_trusted"}
+        try:
+            if ACCOUNT_OVERRIDES.get(p["account"]) is None:
+                pwd.getpwuid(uid)
+        except KeyError:
+            return {"ok": False, "error": "account_gone"}
+        return {
+            "ok": True,
+            "project": name,
+            "command": cmd,
+            "exe": exe,
+            "max_mem_gib": p["max_mem_bytes"] // GIB if p["max_mem_bytes"] % GIB == 0 else p["max_mem_bytes"] / GIB,
+            "max_runtime_s": p["max_runtime_s"],
+        }
 
     def op_submit(self, uid, req, now):
         name = self.identity(uid)
@@ -1269,6 +1313,28 @@ class Daemon:
             return {"ok": False, "error": "bad_ttl", "max_ttl_s": self.pol["max_hold_s"]}
         allow = req.get("allow_running") is True
         self.state["holds"] = [h for h in self.state["holds"] if h["expires_at"] > now]
+        req_id = req.get("id")
+        if req_id is not None:
+            if not isinstance(req_id, str) or not HOLD_ID_RE.match(req_id):
+                return {"ok": False, "error": "bad_id"}
+            for h in self.state["holds"]:
+                if h["id"] == req_id:
+                    if h["uid"] != uid or h["allow_running"] != allow:
+                        return {"ok": False, "error": "id_conflict"}
+                    act = active_items(self.state)
+                    _, _, pop = self.host.slice_memory()
+                    busy = [{"project": i["project"], "id": i["id"], "mem_bytes": i["mem_bytes"], "deadline": i.get("deadline")}
+                            for i in act]
+                    if not allow and (act or pop is not False):
+                        return {"ok": False, "error": "jobs_active", "active": busy}
+                    new_exp = now + ttl
+                    if new_exp > h["expires_at"]:
+                        h["expires_at"] = new_exp
+                        self.dirty = True
+                    return {"ok": True, "id": h["id"], "active": busy}
+            hold_id = req_id
+        else:
+            hold_id = uuid7()
         if len(self.state["holds"]) >= HOLDS_MAX:
             return {"ok": False, "error": "too_many_holds", "max": HOLDS_MAX}
         act = active_items(self.state)
@@ -1278,7 +1344,7 @@ class Daemon:
         if not allow and (act or pop is not False):
             # Unknown slice state (pop None) also refuses: an exclusive window must prove no jobs run.
             return {"ok": False, "error": "jobs_active", "active": busy}
-        hold = {"id": uuid7(), "uid": uid, "allow_running": allow, "created_at": now, "expires_at": now + ttl}
+        hold = {"id": hold_id, "uid": uid, "allow_running": allow, "created_at": now, "expires_at": now + ttl}
         self.state["holds"].append(hold)
         self.dirty = True
         log("window hold %s (%ds, allow_running=%s)" % (hold["id"], ttl, allow))

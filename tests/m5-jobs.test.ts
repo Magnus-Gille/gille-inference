@@ -578,7 +578,15 @@ print(json.dumps({"forged": forged, "fifth": fifth.decode(), "slow_closed": gone
 
   it("tells clients it keeps a lease's holder on rollback (the render installer requires it)", async () => {
     await startDaemon(policy());
-    expect(cli("queue", "--json").out.features).toContain("lease-holder-kept");
+    const q = cli("queue", "--json");
+    expect(q.out.features).toEqual(expect.arrayContaining([
+      "lease-holder-kept", "client-hold-id", "can-submit", "queue-leases",
+    ]));
+    expect(q.out.leases).toBeUndefined();
+    const cs = cli("can-submit", "run");
+    expect(cs.code, cs.text).toBe(0);
+    expect(cs.out).toMatchObject({ ok: true, project: "t", command: "run" });
+    expect(ledger().queue).toEqual([]);
   });
 
   it("does not let the project use root-only operations", async () => {
@@ -924,5 +932,103 @@ describe("m5-jobd fixed paths (INFER-604)", () => {
     expect(r.stderr).toContain("/run/home-gateway/start-leases.json");
     const r2 = spawnSync("python3", ["-I", JOBD, "--lift-marker", "/tmp/x", "--check-policy"], { encoding: "utf8" });
     expect(r2.status).toBe(2);
+  });
+});
+
+// Direct-call Python unit tests run on both macOS and Linux (INFER-622).
+describe("m5-jobd INFER-622 protocol ops (direct unit)", () => {
+  it("handles client hold IDs, non-mutating can_submit, and privileged-only queue leases", () => {
+    const pol = policy({ readers: ["rd"], window_clients: ["wc"] });
+    const py = `
+import argparse, copy, importlib.util, json, os, sys
+spec = importlib.util.spec_from_file_location("m5_jobd", sys.argv[1])
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+pol = mod.parse_policy(json.loads(sys.argv[2]))
+tmp = sys.argv[3]
+os.makedirs(tmp, exist_ok=True)
+mod.ACCOUNT_OVERRIDES.update({"tester": 1001, "rd": 1002, "wc": 1003})
+class FakeHost:
+    def __init__(self):
+        self.ver = 259
+        self.bad = {}
+        self.pop = False
+    def systemd_version(self): return self.ver
+    def secure_chain(self, path, leaf_uid=None, leaf_kind="dir"): return self.bad.get((path, leaf_kind))
+    def slice_memory(self): return (40 * mod.GIB, 0, self.pop)
+    def meminfo(self): return (100 * mod.GIB, 0)
+    def gateway_leases(self): return (0, False)
+    def lift_active(self): return False
+    def boot_id(self): return "boot1"
+args = argparse.Namespace(state_dir=tmp, run_dir=tmp, gateway_leases="/x", lift_marker="/y", privileged_uid=0, tick=1.0)
+d = mod.Daemon.__new__(mod.Daemon)
+d.args = args
+d.pol = pol
+d.host = FakeHost()
+d.privileged_uid = 0
+d.accounts = {1001: "t"}
+d.readers = {1002}
+d.window_uids = {0, 1003}
+d.boot_id = "boot1"
+d.state = {"schema": mod.SCHEMA_STATE, "boot_id": "boot1", "seq": 0, "jobs": [], "leases": [], "holds": [], "last_start_seq": {}, "blocked": None}
+d.dirty = False
+
+# 1. op_queue: features everywhere; leases privileged-only.
+q_priv = d.handle(0, {"op": "queue"}, 1000)
+q_proj = d.handle(1001, {"op": "queue"}, 1000)
+q_rd = d.handle(1002, {"op": "queue"}, 1000)
+assert q_priv["ok"] and "queue-leases" in q_priv["features"] and "client-hold-id" in q_priv["features"] and "can-submit" in q_priv["features"]
+assert q_priv["leases"]["krrender"] == {"unit": "krutrok-render-dispatch.service", "max_mem_gib": 16, "max_runtime_s": 3600}
+assert "leases" not in q_proj and "leases" not in q_rd
+
+# 2. op_can_submit: non-mutating check matching submit/launch preconditions.
+before = copy.deepcopy(d.state)
+ok_cs = d.handle(1001, {"op": "can_submit", "command": "run"}, 1000)
+assert ok_cs["ok"] and ok_cs["project"] == "t" and ok_cs["command"] == "run" and ok_cs["exe"].endswith("/bin/run"), ok_cs
+assert d.state == before and d.dirty is False
+assert d.handle(1002, {"op": "can_submit", "command": "run"}, 1000)["error"] == "forbidden"
+assert d.handle(1001, {"op": "can_submit", "command": "nope"}, 1000)["error"] == "unknown_command"
+d.host.ver = 256
+assert d.handle(1001, {"op": "can_submit", "command": "run"}, 1000)["error"] == "pid_isolation_unavailable"
+d.host.ver = 259
+d.host.bad[(ok_cs["exe"], "file")] = "writable"
+assert d.handle(1001, {"op": "can_submit", "command": "run"}, 1000)["error"] == "command_not_trusted"
+d.host.bad.clear()
+d.host.bad[(pol["projects"]["t"]["workdir"], "dir")] = "open"
+assert d.handle(1001, {"op": "can_submit", "command": "run"}, 1000)["error"] == "workdir_not_trusted"
+d.host.bad.clear()
+assert d.state == before and d.dirty is False
+
+# 3. op_window_hold: client UUID, validation, idempotent retry (even at HOLDS_MAX), conflict, release.
+cid = "11111111-2222-4333-8444-555555555555"
+assert d.handle(1003, {"op": "window_hold", "ttl_s": 60, "allow_running": False, "id": "not-a-uuid"}, 1000)["error"] == "bad_id"
+h1 = d.handle(1003, {"op": "window_hold", "ttl_s": 60, "allow_running": False, "id": cid}, 1000)
+assert h1["ok"] and h1["id"] == cid and len(d.state["holds"]) == 1
+assert d.handle(1003, {"op": "window_hold", "ttl_s": 120, "allow_running": False, "id": cid}, 1010)["id"] == cid
+assert len(d.state["holds"]) == 1 and d.state["holds"][0]["expires_at"] == 1130
+# Shorter retry does not shrink expiry.
+assert d.handle(1003, {"op": "window_hold", "ttl_s": 30, "allow_running": False, "id": cid}, 1010)["ok"] is True
+assert d.state["holds"][0]["expires_at"] == 1130
+# Different uid or allow_running -> id_conflict.
+assert d.handle(0, {"op": "window_hold", "ttl_s": 60, "allow_running": False, "id": cid}, 1010)["error"] == "id_conflict"
+assert d.handle(1003, {"op": "window_hold", "ttl_s": 60, "allow_running": True, "id": cid}, 1010)["error"] == "id_conflict"
+# Idempotent retry with allow_running=False while slice populated fails jobs_active.
+d.host.pop = True
+assert d.handle(1003, {"op": "window_hold", "ttl_s": 60, "allow_running": False, "id": cid}, 1010)["error"] == "jobs_active"
+d.host.pop = False
+# Fill to HOLDS_MAX: idempotent retry on cid still succeeds, a new id hits too_many_holds.
+for i in range(mod.HOLDS_MAX - 1):
+    assert d.handle(1003, {"op": "window_hold", "ttl_s": 60, "allow_running": True}, 1010)["ok"] is True
+assert d.handle(1003, {"op": "window_hold", "ttl_s": 60, "allow_running": False, "id": cid}, 1010)["ok"] is True
+assert d.handle(1003, {"op": "window_hold", "ttl_s": 60, "allow_running": True}, 1010)["error"] == "too_many_holds"
+# Without id, generates UUIDv7.
+d.handle(1003, {"op": "window_release", "id": cid}, 1010)
+auto = d.handle(1003, {"op": "window_hold", "ttl_s": 60, "allow_running": True}, 1010)
+assert auto["ok"] and mod.JOB_ID_RE.match(auto["id"])
+print("OK")
+`;
+    const r = spawnSync("python3", ["-I", "-c", py, JOBD, JSON.stringify(pol), join(dir, "unit-state")], { encoding: "utf8" });
+    expect(r.status, r.stdout + r.stderr).toBe(0);
+    expect(r.stdout).toContain("OK");
   });
 });

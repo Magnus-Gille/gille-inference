@@ -62,29 +62,17 @@ BLOCKED_V4='10.0.0.0/8, 100.64.0.0/10, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.
 
 sudo -n true || { echo "ABORT: passwordless sudo is required for the checks"; exit 1; }
 
-# INFER-604: small interactive cap applies only once m5-jobd runs with this project's account
-# and command loaded (ctime < daemon ExecMainStartTimestamp).
-queue_route() {  # $1 policy key, $2 account, $3 command path
+# INFER-604 / INFER-622: small interactive cap applies only once the running m5-jobd confirms
+# it will accept this account's command and workdir (non-mutating can-submit).
+queue_route() {  # $1 policy key, $2 account, $3 command name, $4 command path
   systemctl is-active --quiet m5-jobd.service || return 1
-  sudo test -x "$3" && [ "$(sudo stat -c %u "$3")" = 0 ] || return 1
-  sudo -u "$2" /usr/local/bin/m5-job queue >/dev/null 2>&1 || return 1
-  local started
-  started=$(LC_ALL=C systemctl show --timestamp=us+utc -p ExecMainStartTimestamp --value m5-jobd.service) || return 1
-  [ -n "$started" ] || return 1
-  sudo /usr/bin/python3 -I -c 'import datetime, json, os, sys
-key, acct, exe, started = sys.argv[1:5]
-path = "/etc/m5-jobs/policy.json"
-t = datetime.datetime.strptime(started, "%a %Y-%m-%d %H:%M:%S.%f UTC").replace(tzinfo=datetime.timezone.utc)
-start_ns = (int(t.timestamp()) * 1000000 + t.microsecond) * 1000
-same = lambda a, b: (a.st_dev, a.st_ino, a.st_ctime_ns, a.st_size) == (b.st_dev, b.st_ino, b.st_ctime_ns, b.st_size)
-with open(path, "rb") as f:
-    before = os.fstat(f.fileno())
-    raw = f.read()
-    after = os.fstat(f.fileno())
-if not (same(before, after) and same(before, os.stat(path)) and before.st_ctime_ns < start_ns):
-    sys.exit(1)
-p = json.loads(raw).get("projects", {}).get(key) or {}
-sys.exit(0 if p.get("account") == acct and any(c.get("exe") == exe for c in p.get("commands", {}).values()) else 1)' "$1" "$2" "$3" "$started" 2>/dev/null
+  sudo test -x "$4" && [ "$(sudo stat -c %u "$4")" = 0 ] || return 1
+  local out
+  out=$(sudo -u "$2" /usr/local/bin/m5-job can-submit "$3" 2>/dev/null) || return 1
+  printf '%s' "$out" | /usr/bin/python3 -I -c 'import json, sys
+key, cmd, exe = sys.argv[1:4]
+d = json.load(sys.stdin)
+sys.exit(0 if d.get("ok") is True and d.get("project") == key and d.get("command") == cmd and d.get("exe") == exe else 1)' "$1" "$3" "$4" 2>/dev/null
 }
 
 disable_all() {
@@ -181,7 +169,7 @@ fi
 disable_all || { echo "ABORT: could not stop $UNIT"; exit 1; }
 sudo rm -f "$APPLIED"
 
-if [ "$NAME" = mariefred ] && ! queue_route mariefredagy agy-mariefred /usr/local/lib/m5-jobs/bin/mariefred-pilot; then
+if [ "$NAME" = mariefred ] && ! queue_route mariefredagy agy-mariefred pilot /usr/local/lib/m5-jobs/bin/mariefred-pilot; then
   echo "WARNING: mariefredagy has no working M5 job-queue route yet (m5-jobd, policy, mariefred-pilot); keeping the pre-queue caps (24G)"
   MEM_HIGH=22G MEM_MAX=24G SHM=2G FLOOR=16G
 fi

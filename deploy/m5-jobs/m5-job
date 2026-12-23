@@ -2,6 +2,7 @@
 """m5-job: client for the M5 heavy-job queue (INFER-604). Runbook: docs/m5-jobs.md.
 
   m5-job submit <command> --mem 24 --runtime 8h [-- args...]   queue a job of your project
+  m5-job can-submit <command>                                  check whether your account can submit <command>
   m5-job status <id>                                           state, position, result
   m5-job queue                                                 what runs, what waits, why
   m5-job cancel <id>                                           cancel a queued or running job
@@ -9,7 +10,7 @@
 
 Root-only (the krutrok dispatcher and m5-host-guard; the gateway uses the socket directly):
   m5-job lease-enqueue <name> --mem GiB | lease-status <id> | lease-release <id>
-  m5-job hold --ttl SECONDS [--allow-running] | release-hold <id>
+  m5-job hold --ttl SECONDS [--allow-running] [--id UUID] | release-hold <id>
 
 Your identity is your account: the daemon reads it from the socket, not from these arguments.
 """
@@ -118,6 +119,8 @@ def main(argv):
         if mem is None or rt is None or len(rest) != 1:
             raise SystemExit("usage: m5-job submit <command> --mem GiB --runtime 8h [-- args...]")
         r = call({"op": "submit", "command": rest[0], "mem_gib": gib(mem), "runtime_s": duration(rt), "args": extra})
+    elif cmd == "can-submit" and len(rest) == 1:
+        r = call({"op": "can_submit", "command": rest[0]})
     elif cmd in ("status", "cancel") and len(rest) == 1:
         r = call({"op": cmd, "id": rest[0]})
     elif cmd == "log":
@@ -147,9 +150,13 @@ def main(argv):
     elif cmd == "hold":
         allow = flag("--allow-running")
         ttl = opt("--ttl")
+        hold_id = opt("--id")
         if ttl is None or rest:
-            raise SystemExit("usage: m5-job hold --ttl SECONDS [--allow-running]")
-        r = call({"op": "window_hold", "ttl_s": duration(ttl), "allow_running": allow})
+            raise SystemExit("usage: m5-job hold --ttl SECONDS [--allow-running] [--id UUID]")
+        req = {"op": "window_hold", "ttl_s": duration(ttl), "allow_running": allow}
+        if hold_id is not None:
+            req["id"] = hold_id
+        r = call(req)
     elif cmd == "release-hold" and len(rest) == 1:
         r = call({"op": "window_release", "id": rest[0]})
     else:
