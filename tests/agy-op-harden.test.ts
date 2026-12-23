@@ -94,7 +94,10 @@ describe("agy-op project-rc.sh (INFER-664 Stage 2)", () => {
     expect(p).toContain("ACCEPT_AGY_SHA256");
     expect(p).toContain("ACCEPT_UNPROMPTED_PUSH");
     expect(p).toContain("ACCEPT_AGY_ALWAYS_PROCEED");
+    expect(p).toContain('"$ETC/always-proceed-accepted"');
+    expect(p).toContain("ap_hint=\"ACCEPT_AGY_ALWAYS_PROCEED=$NAME \"");
     expect(p).toContain("$pe/always-proceed-accepted");
+    expect(p).toContain('test "$(stat -c \'%u %g\' "$pe/always-proceed-accepted")" = "0 0"');
     expect(p).toContain("NoNewPrivileges=yes");
     expect(p).toContain("RestrictSUIDSGID=yes");
     expect(p).toContain("RestrictNamespaces=yes");
@@ -222,12 +225,12 @@ describe("agy-op project-rc.sh (INFER-664 Stage 2)", () => {
       if (!res || tokens.length < res.length) return false;
       return res.every((re, i) => re.test(tokens[i]!));
     };
-    const verdict = (cmd: string): "allowed" | "ask" | "denied" | "prompt" => {
+    const verdict = (cmd: string): "allowed" | "ask" | "denied" | "auto-runs (always-proceed)" => {
       const tokens = cmd.split(/\s+/);
       if (perms.deny.some((r) => matchesPrefix(r, tokens))) return "denied";
       if (perms.ask.some((r) => matchesPrefix(r, tokens))) return "ask";
       if (perms.allow.some((r) => matchesPrefix(r, tokens))) return "allowed";
-      return "prompt";
+      return "auto-runs (always-proceed)";
     };
     for (const [cmd, expected] of [
       ["tix -f x comment LIDAR-1", "denied"],
@@ -248,11 +251,11 @@ describe("agy-op project-rc.sh (INFER-664 Stage 2)", () => {
       ["tix new -p LIDAR -t t -f x", "denied"],
       ["tix new -p LIDAR -t a -l a -l b -l c -l d -f x", "denied"],
       ["tix new -p LIDAR -t a -b b -l c -p INFER", "denied"],
-      ["tix comment LIDAR-1 -b x -b x -b x -b x -b x -b x -b x -b x -f /home/agy-mariefred/.gemini/antigravity-cli/antigravity-oauth-token-unified", "prompt"],
+      ["tix comment LIDAR-1 -b x -b x -b x -b x -b x -b x -b x -b x -f /home/agy-mariefred/.gemini/antigravity-cli/antigravity-oauth-token-unified", "auto-runs (always-proceed)"],
       ["tix ls", "allowed"],
       ["tix show LIDAR-1", "allowed"],
-      ["tix new -p LIDAR -t t --priority high --from mariefred", "prompt"],
-      ["tix comment LIDAR-1 -b hello", "prompt"],
+      ["tix new -p LIDAR -t t --priority high --from mariefred", "auto-runs (always-proceed)"],
+      ["tix comment LIDAR-1 -b hello", "auto-runs (always-proceed)"],
       ["git status", "allowed"],
       ["git push origin main", "denied"],
       ["git push origin +main", "denied"],
@@ -264,11 +267,11 @@ describe("agy-op project-rc.sh (INFER-664 Stage 2)", () => {
       ["git push origin +feat", "denied"],
       ["git push --force origin feat", "denied"],
       ["git push --force-with-lease origin feat", "denied"],
-      ["git push origin feat", "prompt"],
-      ["git push origin fix-123", "prompt"],
-      ["git -C /tmp push origin main", "prompt"],
-      ["git -c a=b push origin main", "prompt"],
-      ["git --git-dir=.git push --force origin main", "prompt"],
+      ["git push origin feat", "auto-runs (always-proceed)"],
+      ["git push origin fix-123", "auto-runs (always-proceed)"],
+      ["git -C /tmp push origin main", "auto-runs (always-proceed)"],
+      ["git -c a=b push origin main", "auto-runs (always-proceed)"],
+      ["git --git-dir=.git push --force origin main", "auto-runs (always-proceed)"],
     ] as const) {
       expect(verdict(cmd), cmd).toBe(expected);
     }

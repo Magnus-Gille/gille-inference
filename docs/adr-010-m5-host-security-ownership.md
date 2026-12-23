@@ -95,11 +95,35 @@ operations tracker, not in this public repository.)
         `PrivateDevices=yes`). Installing it requires both `ACCEPT_UNPROMPTED_PUSH=<owner>/<repo>`
         and explicit per-unit owner attestation `ACCEPT_AGY_ALWAYS_PROCEED=<name>`, recorded in
         root-owned `/etc/agy-op/projects/<name>/always-proceed-accepted` and verified on every
-        start by `check-policy.sh`. **Accepted residual risk:** autonomous sessions can run tools,
-        call public internet destinations, and push feature branches without prompts; OS UID,
-        cgroup, nftables, scoped tokens, and GitHub branch protection on `main` are the hard
-        boundaries. Host-wide accounts (`magnus`, `claude-op`) and `claude-rc-*` units stay barred
-        from `always-proceed`/`bypassPermissions`/auto modes;
+        start by `check-policy.sh`. **Accepted residual risks** (matching the `dronelab`/
+        `sagascript` precedent):
+        - `Magnus-Gille/mariefred-lidar` is a private repository with an **unprotected `main`**
+          branch (checked 2026-12-23: `protected: false`; rulesets require a higher plan), so
+          commands that bypass prefix `deny` rules (e.g. `git -c ... push origin main` or
+          `git -C ... push --force origin main`) can push/overwrite `main` unprompted.
+        - `read_file` deny rules do not stop shell commands; unprompted commands can reach public
+          egress and read all credentials accessible to the unit:
+          1. Google OAuth token (`~/.gemini/antigravity-cli/antigravity-oauth-token-unified`) —
+             revoke in Google Account third-party access or `agy logout` and delete the file;
+          2. repo-scoped SSH deploy key (`~/.ssh/id_ed25519`) — delete in repository
+             Settings → Deploy keys;
+          3. `LIDAR`-scoped Plane `tix` token (`~/.config/tix/token`) — revoke via
+             `ticket-gateway token revoke <id>` on M5;
+          4. optional Geotorget read-only credential
+             (`/run/credentials/agy-rc-mariefred.service/geotorget`) — rotate password, remove
+             `/etc/agy-op/projects/mariefred/geotorget.cred`, and re-run `add`;
+          5. optional `inference`-scoped M5 gateway key (`~/.gemini/config/mcp_config.json`) —
+             revoke via `deploy/m5-project-mcp.sh revoke agy mariefred` (or
+             `keys revoke --alias agy-mariefred`).
+        - Whether pinned `agy 1.6.2` still enforces `deny` rules and `allowNonWorkspaceAccess: false`
+          under `always-proceed` has **not yet been live-verified**; treat those rules strictly as
+          defence-in-depth, not a hard boundary, and record a live smoke check during owner
+          acceptance.
+        The **hard boundaries** are M5 OS/UID isolation, cgroup/nftables network isolation
+        (`egress.nft`, `IPAddressDeny`, `${TABLE}_in`), resource caps (`guard.sh`, 6 GiB RAM,
+        `OOMScoreAdjust=1000`), and server-side scoping/revocation of each external credential.
+        Host-wide accounts (`magnus`, `claude-op`) and `claude-rc-*` units stay barred from
+        `always-proceed`/`bypassPermissions`/auto modes;
    - no ad-hoc traffic to the model backend ports around the gateway from agent sessions, shells
      or other projects; inference goes through the gateway and its admission. Note that ordinary
      admitted inference does not take the durable GPU lease, so the lease alone does not exclude

@@ -119,7 +119,9 @@ if [ "$ACTION" = login ]; then
   disable_all || { echo "ABORT: could not stop $UNIT"; exit 1; }
   sudo "$ETC/check-egress.sh" login || { echo "ABORT: egress policy or accepted binary check failed"; exit 1; }
   echo "logging in as $ACCT (open the URL in your browser and paste the code); afterwards restart with:"
-  echo "  ACCEPT_UNPROMPTED_PUSH=$(sudo cat "$ETC/push-accepted" 2>/dev/null) ACCEPT_AGY_SHA256=$(sudo cat "$ETC/agy.sha256") bash $0 add $NAME"
+  ap_hint=""
+  if sudo test -f "$ETC/always-proceed-accepted"; then ap_hint="ACCEPT_AGY_ALWAYS_PROCEED=$NAME "; fi
+  echo "  ${ap_hint}ACCEPT_UNPROMPTED_PUSH=$(sudo cat "$ETC/push-accepted" 2>/dev/null) ACCEPT_AGY_SHA256=$(sudo cat "$ETC/agy.sha256") bash $0 add $NAME"
   sudo systemd-run --pty --wait --collect --quiet --unit="$UNIT-login" \
     --uid="$ACCT" --gid="$ACCT" -E TERM=xterm-256color -E HOME="$HOME_DIR" --working-directory="$HOME_DIR" \
     -p MemoryMax=1G -p MemorySwapMax=0 -p TasksMax=64 -p CPUQuota=100% \
@@ -152,7 +154,7 @@ fi
 
 # Refuse symlinks on any root-managed path touched below.
 for f in /etc/agy-op /etc/agy-op/projects "$ETC" "$APPLIED" "$SETTINGS_FILE" "$ETC/permissions.sha256" \
-  "$ETC/push-accepted" "$ETC/check-policy.sh" "$ETC/check-egress.sh" "$ETC/check-view.sh" "$ETC/guard.sh" "$ETC/egress.nft" \
+  "$ETC/push-accepted" "$ETC/always-proceed-accepted" "$ETC/check-policy.sh" "$ETC/check-egress.sh" "$ETC/check-view.sh" "$ETC/guard.sh" "$ETC/egress.nft" \
   "$ETC/agy" "$ETC/agy.sha256" "$ETC/revive.sh" "$STATE" "$STATE/events.log" "$STATE/revive"; do
   ! sudo test -L "$f" || { echo "ABORT: $f is a symlink"; exit 1; }
 done
@@ -262,7 +264,7 @@ AP_MARKER="$ETC/always-proceed-accepted"
 tool_perm=$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1])).get("toolPermission",""))' "$SETTINGS_FILE")
 if [ "$tool_perm" = "always-proceed" ]; then
   [ "${ACCEPT_AGY_ALWAYS_PROCEED:-}" = "$NAME" ] \
-    || { echo "ABORT: $PERMS_REL sets toolPermission=always-proceed (ADR-010 owner exception). If accepted for $NAME, set ACCEPT_AGY_ALWAYS_PROCEED=$NAME"; exit 1; }
+    || { echo "ABORT: $PERMS_REL sets toolPermission=always-proceed (ADR-010 owner exception): unmatched commands run unprompted and can read account credentials or push to unprotected main. If accepted for $NAME, set ACCEPT_AGY_ALWAYS_PROCEED=$NAME"; exit 1; }
   echo "$NAME" | sudo tee "$AP_MARKER" >/dev/null
   sudo chown root:root "$AP_MARKER"
   sudo chmod 0644 "$AP_MARKER"

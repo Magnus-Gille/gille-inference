@@ -267,9 +267,16 @@ Implementation:
   config with `always-proceed` requires explicit owner attestation
   `ACCEPT_AGY_ALWAYS_PROCEED=<name>` (recorded in root-owned
   `/etc/agy-op/projects/<name>/always-proceed-accepted` and verified by `check-policy.sh` on every
-  start). User `~/.gemini/antigravity-cli/settings.json` is reset to `{}` on every start **as
-  `User=$ACCT` inside `check-view.sh` (never as root)** so stale overrides do not accumulate
-  without exposing root to home-directory symlink attacks.
+  start). **Honest residual risks:** `Magnus-Gille/mariefred-lidar` is private with an unprotected
+  `main` branch (checked 2026-12-23: `protected: false`), so commands that dodge prefix `deny`
+  rules can push/overwrite `main` unprompted; shell commands can also reach public egress and read
+  all five unit-accessible credentials (Google OAuth token, SSH deploy key, `LIDAR` `tix` token,
+  optional `geotorget` credential, optional `inference`-scoped M5 gateway key — revocation steps in
+  ADR-010). `deny` enforcement under `always-proceed` on pinned `agy 1.6.2` is **not yet
+  live-verified**; treat it as defence-in-depth and smoke-test `git push origin main` /
+  `tix comment LIDAR-1 -f x` during owner acceptance. User `~/.gemini/antigravity-cli/settings.json`
+  is reset to `{}` on every start **as `User=$ACCT` inside `check-view.sh` (never as root)** so
+  stale overrides do not accumulate without exposing root to home-directory symlink attacks.
 - **Open follow-up (`/etc/antigravity/admin_settings.json`):** Linux `admin_settings.json` (which
   fails closed on invalid schema) has not yet been live-tested on M5. Until it is verified and
   adopted, treat `--settings` and `command(...)` allow/ask/deny rules as **defence-in-depth**
