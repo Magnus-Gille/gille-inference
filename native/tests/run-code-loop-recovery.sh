@@ -63,7 +63,7 @@ CREATED_ETC_TARGET=0
 # mount behind. The caller must first prove the fixture's units stopped: a survivor with a
 # private mount namespace would not make this unmount fail as busy.
 release_tree() {
-  local failed=0 mount_state=0 unexpected
+  local failed=0 mount_state=0 mounted unexpected
   # Ask the kernel instead of a flag: a signal can arrive between mount and a flag.
   # mountpoint exits 0 for a mount and 32 for a plain directory; anything else is unknown.
   mountpoint -q -- "$ROOT" || mount_state=$?
@@ -71,7 +71,9 @@ release_tree() {
     0)
       # CREATED_TREE covers the directory, not what is mounted on it. Stacked mounts list
       # more than one line here and are refused too.
-      [[ "$(findmnt -rn -o SOURCE,FSTYPE --mountpoint "$ROOT")" = 'gi-code-loop-recovery-fixture tmpfs' ]] ||
+      mounted=$(findmnt -rn -o SOURCE,FSTYPE --mountpoint "$ROOT") ||
+        { echo "native-recovery: cannot identify the fixture mount" >&2; return 1; }
+      [[ "$mounted" = 'gi-code-loop-recovery-fixture tmpfs' ]] ||
         { echo "native-recovery: the fixture tree carries an unexpected mount" >&2; return 1; }
       # Everything the fixture wrote leaves with its mount. Only root can add names at
       # the top of the tree, and the declared ones are fixed; report any other name and
