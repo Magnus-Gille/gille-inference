@@ -5084,11 +5084,21 @@ export function startGateway(
             if (codeLoopSweepTimer !== null) clearInterval(codeLoopSweepTimer);
             clearInterval(rosterProposalExpiryTimer);
             modelLifecycleObserver.stop();
-            await askJobs.close();
-            await backfillTask;
+            // Stop accepting new HTTP connections BEFORE draining async ask jobs (INFER-575),
+            // and bound lingering keep-alive/streaming sockets so systemd shutdown never hangs.
             const stopped = new Promise<void>((r) => server.close(() => r()));
-            await maintenanceWindow.shutdown();
-            await stopped;
+            const closeTimer = setTimeout(() => {
+              try { server.closeAllConnections?.(); } catch { /* ignore */ }
+            }, 15_000);
+            closeTimer.unref?.();
+            try {
+              await askJobs.close();
+              await backfillTask;
+              await maintenanceWindow.shutdown();
+              await stopped;
+            } finally {
+              clearTimeout(closeTimer);
+            }
           },
       });
     });

@@ -453,4 +453,42 @@ describe("AskJobStore", () => {
     expect(done.results.map((e) => e.index)).toEqual([0, 1]);
     expect(done.nextOffset).toBeNull();
   });
+
+  it("shutdown(drainTimeoutMs) waits for an in-flight task and bounds waiting on timeout (INFER-575)", async () => {
+    const s = store();
+    let settled = false;
+    let release!: () => void;
+    const gate = new Promise<void>((r) => { release = r; });
+    s.submit("a", ids(1), runner({
+      runTask: async (index) => { await gate; settled = true; return { index, ok: true, note: "" }; },
+    }));
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    setTimeout(release, 25);
+    expect(await s.shutdown(500)).toBe(true);
+    expect(settled).toBe(true);
+
+    const s2 = store();
+    let release2!: () => void;
+    const gate2 = new Promise<void>((r) => { release2 = r; });
+    s2.submit("a", ids(1), runner({
+      runTask: async (index) => { await gate2; return { index, ok: true, note: "" }; },
+    }));
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    const start = Date.now();
+    expect(await s2.shutdown(30)).toBe(false);
+    expect(Date.now() - start).toBeLessThan(400);
+    release2();
+    await s2.idle();
+  });
+
+  it("refuses idempotent replay when authorityFingerprint changed (INFER-575)", async () => {
+    const s = store();
+    const first = s.submit("a", ids(1), runner(), "idem-1", "fp-wide");
+    expect(first.ok).toBe(true);
+    const same = s.submit("a", ids(1), runner(), "idem-1", "fp-wide");
+    expect(same).toMatchObject({ ok: true, replayed: true, summary: { job_id: first.ok ? first.summary.job_id : "" } });
+    const conflict = s.submit("a", ids(1), runner(), "idem-1", "fp-narrow");
+    expect(conflict).toEqual({ ok: false, reason: "idempotency_conflict" });
+    await s.idle();
+  });
 });

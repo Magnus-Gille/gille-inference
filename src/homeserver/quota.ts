@@ -358,6 +358,16 @@ export function discardQuotaEvent(reservation: QuotaReservation): void {
   if (index >= 0) ring.splice(index, 1);
 }
 
+/**
+ * Fully reverse an undispatched quota reservation: refund the daily debit first (so a SQLite
+ * failure leaves the in-memory RPM event in place rather than permitting unbounded retries), then
+ * drop the event from the RPM/TPM ring (INFER-575).
+ */
+export function releaseQuotaReservation(reservation: QuotaReservation): void {
+  adjustDaily(reservation.alias, reservation.day, -reservation.reservedDaily);
+  discardQuotaEvent(reservation);
+}
+
 /** Test/ops hook: wipe all in-memory windows (daily table untouched). */
 export function resetQuotaWindows(): void {
   windows.clear();

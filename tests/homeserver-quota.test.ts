@@ -6,6 +6,7 @@ import { closeDb, initDb } from "../src/db.js";
 import {
   checkQuota,
   recordUsage,
+  releaseQuotaReservation,
   resetQuotaWindows,
   snapshotQuota,
   type QuotaLimits,
@@ -259,5 +260,20 @@ describe("quota sliding windows", () => {
     const over = checkQuota(b, limits, 7901, T0 + 3);
     expect(over.ok).toBe(false);
     if (!over.ok) expect(over.reason).toBe("tpm");
+  });
+
+  it("releaseQuotaReservation refunds daily debit and drops the RPM/TPM ring event (INFER-575)", () => {
+    const a = alias();
+    const limits: QuotaLimits = { rpm: 1, tpm: 1000, dailyTokenBudget: 500 };
+    const first = checkQuota(a, limits, 400, T0);
+    expect(first.ok).toBe(true);
+    if (!first.ok) return;
+    releaseQuotaReservation(first.reservation);
+    const snap = snapshotQuota(a, limits, T0 + 1);
+    expect(snap.rpmUsed).toBe(0);
+    expect(snap.tpmUsed).toBe(0);
+    expect(snap.dailyUsed).toBe(0);
+    const second = checkQuota(a, limits, 400, T0 + 2);
+    expect(second.ok).toBe(true);
   });
 });

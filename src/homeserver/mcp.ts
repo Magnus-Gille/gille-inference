@@ -8,12 +8,12 @@ import {
 } from "./mcp-chat-response.js";
 import { autoExcludedModels, grantOnlyDenied } from "./grant-only-models.js";
 import type { ServerResponse } from "node:http";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { clampMaxTokensForModel, maxTokensTier, reservationMaxTokens, type HomeserverConfig } from "./config.js";
 import { getRunningSnapshot, listModels } from "./model-admin.js";
 import { admitHostMemoryWithLease, dispatchHoldingLease, hostMemoryAdmissionActive, type HostMemoryAdmissionDeps, type StartLease } from "./host-memory-admission.js";
 import { AdmissionCancelled, AdmissionController, AdmissionRejected, type AdmissionRejectionReason, type Lane } from "./admission.js";
-import { recordUsage, type QuotaReservation } from "./quota.js";
+import { recordUsage, releaseQuotaReservation, type QuotaReservation } from "./quota.js";
 import { quotaScopeForPrincipal, describeQuotaFailure, type QuotaFailureDetail } from "./quota-error.js";
 import { reconcileCredits, recordUsage as recordCreditUsage } from "./keystore.js";
 import { reserveCreditsAndQuota } from "./credit-quota-reservation.js";
@@ -826,6 +826,11 @@ export interface RunChatArgs {
   /** ask_batch: re-checked after admission, before dispatch; false rolls the item back unbilled. */
   stillAuthorized?: () => boolean;
   /**
+   * INFER-575: final synchronous deadline/abort gate checked immediately before `fetch`, after
+   * credential lookup and request-body serialization.
+   */
+  beforeDispatch?: () => boolean;
+  /**
    * INFER-648: when true, re-check the backend running snapshot after admission (holding the slot)
    * immediately before forwarding upstream and fail closed unbilled if the model is not ready.
    */
@@ -1179,7 +1184,13 @@ export async function runChatCompletion(
       console.warn("ask rollback: credit refund failed", { ...detail, reason: error instanceof Error ? error.name : "unknown" });
     }
     try {
-      recordUsage(principal.alias, 0, Date.now(), reservation);
+      // INFER-575: an undispatched busy/memory refusal inside an async ask job must not consume
+      // the key's RPM window during automatic retries.
+      if (args.admissionInternal === true && (cause === "server_busy" || cause === "insufficient_memory" || cause === "m5_memory_busy")) {
+        releaseQuotaReservation(reservation);
+      } else {
+        recordUsage(principal.alias, 0, Date.now(), reservation);
+      }
     } catch (error) {
       console.warn("ask rollback: quota reconciliation failed", { ...detail, reason: error instanceof Error ? error.name : "unknown" });
     }
@@ -1441,6 +1452,33 @@ export async function runChatCompletion(
   // INFER-648: final post-admission residency check with no further awaits before dispatch.
   const notResident = await ensureResidentBeforeDispatch();
   if (notResident !== null) return notResident;
+  // Serialize before the final synchronous deadline gate so a job deadline crossed during
+  // credential lookup or body serialization still rolls back unbilled before fetch (INFER-575).
+  const requestBody = JSON.stringify({
+    model: args.model,
+    messages: args.messages,
+    max_tokens: args.maxTokens,
+    ...(args.temperature !== undefined ? { temperature: args.temperature } : {}),
+    ...(args.topP !== undefined ? { top_p: args.topP } : {}),
+    ...(args.topK !== undefined ? { top_k: args.topK } : {}),
+    ...(args.minP !== undefined ? { min_p: args.minP } : {}),
+    ...(args.reasoningEffort !== undefined ? { reasoning_effort: args.reasoningEffort } : {}),
+    ...(args.responseFormat !== undefined ? { response_format: args.responseFormat } : {}),
+  });
+  if (args.beforeDispatch !== undefined && !args.beforeDispatch()) {
+    startLease?.release();
+    release();
+    rollbackUnrun("job_stopped");
+    logInferenceFailure(499, "client_closed", "job_stopped", "admitted");
+    return {
+      ok: false,
+      requestId: inferenceRequestId,
+      code: "client_closed",
+      message: "Not run: the job stopped before dispatch.",
+      traceOutcome: "client_closed",
+      traceErrorClass: "client_closed",
+    };
+  }
   inflight.inc(principal.alias);
   // Content-blind concurrency gauge: increment on admission acquire, decrement on release (finally).
   inflightInc(principal.tier);
@@ -1462,17 +1500,7 @@ export async function runChatCompletion(
       headers: { "content-type": "application/json", ...currentTraceHeaders() },
       // #8: a single completion only — the MCP path never forwards an `n` parameter, so it cannot
       // be abused for GPU amplification / credit under-reservation.
-      body: JSON.stringify({
-        model: args.model,
-        messages: args.messages,
-        max_tokens: args.maxTokens,
-        ...(args.temperature !== undefined ? { temperature: args.temperature } : {}),
-        ...(args.topP !== undefined ? { top_p: args.topP } : {}),
-        ...(args.topK !== undefined ? { top_k: args.topK } : {}),
-        ...(args.minP !== undefined ? { min_p: args.minP } : {}),
-        ...(args.reasoningEffort !== undefined ? { reasoning_effort: args.reasoningEffort } : {}),
-        ...(args.responseFormat !== undefined ? { response_format: args.responseFormat } : {}),
-      }),
+      body: requestBody,
       signal: AbortSignal.timeout(cfg.callTimeoutMs),
     }));
     // INFER-352: dispatchHoldingLease ends the lease on the backend's HTTP answer; a failed call keeps it.
@@ -1830,6 +1858,8 @@ interface ToolCallContext {
    * unchanged). Also run after admission, immediately before dispatch.
    */
   jobStillAuthorized?: () => boolean;
+  /** INFER-575: final synchronous deadline/abort check immediately before fetch. */
+  jobBeforeDispatch?: () => boolean;
   /** INFER-573: this gateway instance's async job store; absent = job tools unavailable. */
   askJobs?: AskJobStoreHandle;
   /** INFER-573: features the client opted into with `X-M5-Client-Features` (e.g. "ask-jobs"). */
@@ -2086,6 +2116,7 @@ async function callTool(
       ...(ctx.clientClosed === undefined ? {} : { clientClosed: ctx.clientClosed }),
       // Only the async job runner sets jobStillAuthorized (see runAskJob's callTool).
       ...(ctx.jobStillAuthorized === undefined ? {} : { admissionInternal: true }),
+      ...(ctx.jobBeforeDispatch === undefined ? {} : { beforeDispatch: ctx.jobBeforeDispatch }),
       // Final pre-dispatch check (Codex rounds 6–7): a batch item, and any ask carrying key-granted
       // attachments, re-checks its exact credential; the latter also re-checks the grant is unchanged.
       ...(ctx.signal !== undefined || ctx.jobStillAuthorized !== undefined || (filesAccess?.mode === "key" && files !== undefined && files.length > 0) ? {
@@ -2454,6 +2485,7 @@ const ASK_JOB_RESULT_PAGE_DEFAULT = 25;
 const ASK_JOB_RESULT_PAGE_MAX = 100;
 
 const ASK_JOB_SWEEP_INTERVAL_MS = 10 * 60 * 1000;
+const ASK_JOB_SHUTDOWN_DRAIN_MS = 10_000;
 export type AskJobStoreHandle = AskJobStore<AskBatchEntry>;
 /** Stores of the gateway instances currently open in this process (test helpers reach them here). */
 const liveAskJobStores = new Set<AskJobStoreHandle>();
@@ -2463,7 +2495,7 @@ const liveAskJobStores = new Set<AskJobStoreHandle>();
  * (and jobs of revoked credentials) are dropped even when nobody calls a job tool. The caller
  * passes `store` to MCP dispatch and calls `close` on stop; other instances are unaffected.
  */
-export function openAskJobs(): { store: AskJobStoreHandle; close: () => Promise<void> } {
+export function openAskJobs(): { store: AskJobStoreHandle; close: (drainTimeoutMs?: number) => Promise<void> } {
   const store = new AskJobStore<AskBatchEntry>({ ...DEFAULT_ASK_JOB_LIMITS });
   liveAskJobStores.add(store);
   const timer = setInterval(() => {
@@ -2476,10 +2508,13 @@ export function openAskJobs(): { store: AskJobStoreHandle; close: () => Promise<
   timer.unref?.();
   return {
     store,
-    close: async () => {
+    close: async (drainTimeoutMs = ASK_JOB_SHUTDOWN_DRAIN_MS) => {
       clearInterval(timer);
       liveAskJobStores.delete(store);
-      await store.shutdown();
+      const drained = await store.shutdown(drainTimeoutMs);
+      if (!drained) {
+        console.warn("ask job: shutdown drain timed out with an attempt still in flight", { drain_timeout_ms: drainTimeoutMs });
+      }
     },
   };
 }
@@ -2661,6 +2696,8 @@ function askJobRefusalText(reason: AskJobSubmitRefusal, limits: Readonly<AskJobL
       return "Not accepted: the gateway holds its maximum number of jobs. Retry later.";
     case "credential_invalid":
       return "Not accepted: the job this idempotency_key names is no longer available to this credential. Nothing was queued.";
+    case "idempotency_conflict":
+      return "Not accepted: this credential's allow-list or limits changed since the job for this idempotency_key was accepted. Use a new idempotency_key to resubmit.";
   }
 }
 
@@ -2879,7 +2916,11 @@ async function runAskJobTool(name: AskJobToolName, args: Record<string, unknown>
           if (signal.aborted || shouldStop()) { stoppedAtGate = true; return false; }
           return jobStillAuthorized();
         };
-        const out = await callTool("ask", taskArgs, { ...jobCtxBase, principal: current, clientClosed: signal, signal, jobStillAuthorized: finalGate });
+        const beforeDispatch = (): boolean => {
+          if (signal.aborted || shouldStop()) { stoppedAtGate = true; return false; }
+          return true;
+        };
+        const out = await callTool("ask", taskArgs, { ...jobCtxBase, principal: current, clientClosed: signal, signal, jobStillAuthorized: finalGate, jobBeforeDispatch: beforeDispatch });
         const entry = askBatchEntry(index, out);
         const code = entry.error?.m5_code ?? null;
         // Stopped (cancel, run-time limit, shutdown) before this attempt reached the backend: not run.
@@ -2911,13 +2952,22 @@ async function runAskJobTool(name: AskJobToolName, args: Record<string, unknown>
     },
   }, idempotencyKey === undefined ? null
     // Scoped by the capture mode too, so a replay can never confirm a suppression the original lacked.
-    : `${batchCapture === CONTENT_CAPTURE_NONE || ctx.contentCapture === "suppressed" ? "suppressed" : "default"}:${idempotencyKey as string}`);
+    : `${batchCapture === CONTENT_CAPTURE_NONE || ctx.contentCapture === "suppressed" ? "suppressed" : "default"}:${idempotencyKey as string}`,
+  createHash("sha256").update(JSON.stringify({
+    scope: current.scope,
+    tier: current.tier,
+    modelAllowList: [...current.modelAllowList].sort(),
+    limits: current.limits,
+    maxParallel: current.maxParallel,
+    creditLimit: current.creditLimit,
+  })).digest("hex"));
   if (!submitted_.ok) {
     // INFER-638: a job-store capacity refusal is a retryable busy answer; count it once here.
     const busyReason = ASK_JOB_BUSY_REASONS.get(submitted_.reason);
     if (busyReason !== undefined) ctx.controller.recordRejection(busyReason);
     return { text: askJobRefusalText(submitted_.reason, store.jobLimits), isError: true,
       meta: submitted_.reason === "credential_invalid" ? { m5_code: "invalid_api_key", retryable: false }
+        : submitted_.reason === "idempotency_conflict" ? { m5_code: "idempotency_conflict", retryable: false }
         : { m5_code: submitted_.reason === "too_many_tasks" ? "invalid_request" : "job_limit", retryable: submitted_.reason !== "too_many_tasks" },
       trace: badRequestTrace() };
   }

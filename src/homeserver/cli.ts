@@ -1297,9 +1297,24 @@ async function main(): Promise<void> {
   const args = parseArgs(argv.slice(1));
 
   switch (cmd) {
-    case "serve":
-      await startGateway();
+    case "serve": {
+      const handle = await startGateway();
+      let stopping = false;
+      const onSignal = (signal: NodeJS.Signals): void => {
+        if (stopping) return;
+        stopping = true;
+        void handle.stop().then(
+          () => { process.exit(signal === "SIGINT" ? 130 : 0); },
+          (err) => {
+            console.error("[gateway] shutdown failed:", err);
+            process.exit(1);
+          },
+        );
+      };
+      process.once("SIGTERM", () => onSignal("SIGTERM"));
+      process.once("SIGINT", () => onSignal("SIGINT"));
       break;
+    }
     case "models":
       await cmdModels();
       break;
