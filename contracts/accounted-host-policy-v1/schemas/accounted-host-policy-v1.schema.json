@@ -12,6 +12,9 @@
     },
     {
       "$ref": "#/$defs/result"
+    },
+    {
+      "$ref": "#/$defs/restorationResultV2"
     }
   ],
   "$defs": {
@@ -788,6 +791,68 @@
         },
         "decisionDigest": {
           "$ref": "#/$defs/digest"
+        }
+      }
+    },
+    "restorationResultV2": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schemaVersion",
+        "laneId",
+        "phase",
+        "admittedAt",
+        "offlineOnly",
+        "executionAuthorized",
+        "admit",
+        "inputDigest",
+        "reasons",
+        "decisionDigest"
+      ],
+      "properties": {
+        "schemaVersion": {
+          "const": 2
+        },
+        "laneId": {
+          "const": "accounted-podman-info-v1"
+        },
+        "phase": {
+          "const": "restoration"
+        },
+        "offlineOnly": {
+          "const": true
+        },
+        "executionAuthorized": {
+          "const": false
+        },
+        "admit": {
+          "type": "boolean"
+        },
+        "inputDigest": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/digest"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "reasons": {
+          "$ref": "#/$defs/result/properties/reasons"
+        },
+        "decisionDigest": {
+          "$ref": "#/$defs/digest"
+        },
+        "admittedAt": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       }
     }

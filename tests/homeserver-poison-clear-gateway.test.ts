@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeAll, afterAll, beforeEach } from "vitest";
+import { describe, it, expect, beforeAll, afterAll, beforeEach, vi } from "vitest";
 import { createServer, type Server, type IncomingMessage, type ServerResponse } from "node:http";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -87,6 +87,12 @@ function startMock(): Promise<void> {
             res.write("data: [DONE]\n\n");
             res.end();
           }, 30);
+          return;
+        }
+        if (content === "DEGENERATE_CUT") {
+          // The run sits on a last line without a newline, and the stream then just closes.
+          res.writeHead(200, { "content-type": "text/event-stream" });
+          res.end(`data: {"id":"dc","choices":[{"delta":{"content":"${"?".repeat(60)}"}}]}`);
           return;
         }
         if (content === "DEGENERATE_SMALL") {
@@ -325,6 +331,17 @@ describe("gateway recurrent poison-clear on abrupt disconnect", () => {
     const metrics = renderMetrics();
     expect(metrics).toContain("homeserver_degeneracy_detected_total");
     expect(metrics).toContain('outcome="degenerate"');
+  });
+
+  it("forces a poison-clear when the degenerate run ends in an unterminated last line of a cut stream", async () => {
+    const k = mintKey({ alias: "pc-degenerate-cut", tier: "guest", modelAllowList: ["m1", "mellum"] }, DEFAULTS);
+    const res = await fetch(`http://127.0.0.1:${gatewayPort}/v1/chat/completions`, {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: `Bearer ${k.plaintextKey}` },
+      body: JSON.stringify({ model: "m1", stream: true, messages: [{ role: "user", content: "DEGENERATE_CUT" }] }),
+    });
+    expect(await res.text()).toMatch(/\n\ndata: \{"error".*degenerate response/);
+    await vi.waitFor(() => expect(unloadedIds).toContain("m1"));
   });
 
   it("does NOT trip the watchdog on a SUB-threshold run from a recurrent model (no over-eager unload)", async () => {

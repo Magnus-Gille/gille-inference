@@ -53,6 +53,12 @@ DEFAULT_POLICY = {
     "swap_used_max_pct": 50,
     "oom_window_hours": 24,
     "history_lines": 2880,
+    # Owner-approved loopback TCP listeners of user-manager services: {"user", "unit", "ports"}, exact
+    # names only. A new port, unit, user or non-loopback address still alerts (INFER-603).
+    "approved_listeners": [],
+    # {"unit", "rss_mib"}: a system unit whose total RSS is judged against its own budget instead of
+    # heavy_rss_mib/watched_rss_mib. critical_model_rss_mib still applies.
+    "unit_rss_budgets": [],
 }
 SENSITIVE_FLAG = re.compile(
     r"^--?(api[-_]?key|key|token|access[-_]?token|auth|authorization|password|passwd|pass|secret|"
@@ -187,10 +193,57 @@ MAX_SCAN_CHARS = 4096  # per token: a secret is short; a longer token is checked
 MAX_NESTING = 8
 
 
-def token_is_secret(tok):
-    """Whether one argv token (not the value of a sensitive flag) carries a secret. Iterative and
-    bounded: nested `--a=--b=value` forms are unwrapped at most MAX_NESTING times."""
-    tok = tok[:MAX_SCAN_CHARS]
+# A git SHA or sha256 (container id, image digest, content-addressed directory) as a whole path
+# component or word, with at most a known id prefix and short extensions.
+DIGEST_PIECE = re.compile(r"(?:(?:sha256|sha1|libpod|libpod-conmon|docker|cri-containerd)-)?"
+                          r"(?:[0-9a-f]{40}|[0-9a-f]{64})(?:\.[A-Za-z0-9_-]{1,16}){0,2}\Z")
+# Keys can be 40/64 hex characters too, so a digest is an identifier only in one of these forms:
+# after no option at all or one of these; as a component of an absolute local path; after "sha256:".
+DIGEST_OPTS = {"-id", "--id", "-c", "--cid", "-u", "--cuuid", "--exit-command-arg", "--commit", "--sha",
+               "--sha256", "--digest", "--rev", "--revision", "--ref", "--detach", "--"}
+SHELL_PUNCT = "'\"();&|"
+DIGEST_ALGO = re.compile(r"(?:^|@)sha(?:256|1)\Z")
+REMOTE_URL = re.compile(r"(?<![A-Za-z0-9+.-])(?!(?:file|unix)://)[A-Za-z][A-Za-z0-9+.-]{0,31}://", re.I)
+# Broader than SENSITIVE_NAME (--passphrase, requirepass, AUTH <password>): it only withholds the exemption.
+CREDENTIAL_WORD = re.compile(r"KEY|TOKEN|SECRET|PASS|PWD|AUTH|BEARER|COOKIE|CRED", re.I)
+
+
+def _digests_only(tok, prev):
+    """Whether everything secret-looking in tok is a digest used as an identifier. A token with
+    spaces (sh -c '…') is judged word by word, each with the word before it."""
+    if CREDENTIAL_WORD.search(tok) or CREDENTIAL_WORD.search(prev) or REMOTE_URL.search(tok) \
+            or PREFIXED_SECRET.search(tok):  # a known key form, also a short one (AKIA…)
+        return False
+    for word in tok.split():
+        word = word.strip(SHELL_PUNCT)
+        if len(word) < 24:  # shorter than any opaque run: only the context of the next word
+            prev = word
+            continue
+        opt, value = prev, word
+        if word.startswith("-") and "=" in word:
+            opt, _, value = word.partition("=")
+        prev = word
+        if DIGEST_PIECE.match(value):
+            # A name before it ("X-Session: <hex>" in a quoted header) or a continued line is not "no option".
+            if opt.endswith((":", "\\")) or (opt.startswith("-") and opt not in DIGEST_OPTS):
+                return False
+            continue
+        before = ""
+        for field in re.split(r"[:,;=]", value):
+            suspects = [x for x in field.split("/") if x and _looks_secret(x)]
+            local_path = field.startswith("/") and not re.match(r"//[^/]", field)
+            if suspects and not (all(DIGEST_PIECE.match(x) for x in suspects)
+                                 and (local_path or (DIGEST_PIECE.match(field) and DIGEST_ALGO.search(before)))):
+                return False
+            before = field
+    return True
+
+
+def token_is_secret(tok, prev=""):
+    """Whether one argv token (not the value of a sensitive flag) carries a secret; prev is the token
+    before it. Iterative and bounded: nested `--a=--b=value` forms are unwrapped at most
+    MAX_NESTING times."""
+    tok = whole = tok[:MAX_SCAN_CHARS]
     for _ in range(MAX_NESTING):
         m = re.match(r"^(--?[A-Za-z0-9_.-]+)=(.*)$", tok, re.S)
         if not m:
@@ -207,21 +260,32 @@ def token_is_secret(tok):
         return True
     if _has_auth_value(tok):
         return True
-    return any(x and _looks_secret(x) for x in re.split(r"[\s:,;=/]", tok))
+    suspects = [x for x in re.split(r"[\s:,;=/]", tok) if x and _looks_secret(x)]
+    if not suspects:
+        return False
+    if not all(DIGEST_PIECE.match(x.strip(SHELL_PUNCT)) for x in suspects):
+        return True  # anything that is not a digest always counts; only then does context matter
+    return not _digests_only(whole, prev[:MAX_SCAN_CHARS])
+
+
+# `dockerd -H fd://` and `docker -H unix:///run/docker.sock`: -H is a daemon address there, and an
+# HTTP header never has this form.
+DAEMON_ADDRESS = re.compile(r"(?:(?:fd|unix)://[A-Za-z0-9._/-]{0,108}|tcp://[A-Za-z0-9.-]{1,253}(?::[0-9]{1,5})?)\Z")
 
 
 def count_argv_secrets(argv, truncated=False):
     """(number of secret-looking values, scan complete). Values are never returned or stored."""
-    hits, take_next = 0, False
+    hits, take_next, prev = 0, False, ""
     clipped = any(len(t) > MAX_SCAN_CHARS for t in argv[:MAX_SCAN_TOKENS])
     for tok in argv[:MAX_SCAN_TOKENS]:
         if take_next:
-            hits += 1
+            hits += 0 if prev == "-H" and DAEMON_ADDRESS.match(tok) and not token_is_secret(tok) else 1
             take_next = False
         elif SENSITIVE_FLAG.match(tok):
             take_next = True
-        elif token_is_secret(tok):
+        elif token_is_secret(tok, prev):
             hits += 1
+        prev = tok
     complete = not truncated and not clipped and len(argv) <= MAX_SCAN_TOKENS and not take_next
     return hits + (1 if take_next else 0), complete
 
@@ -439,6 +503,7 @@ def proc_info(ctx, pid, clk_tck, boot_time, page_kib, uid_names):
         "cgroup_raw": raw_cgpath,
         "argv_truncated": argv_truncated,
         "rss_mib": round(rss_kib / 1024, 1),
+        "rss_kib_raw": rss_kib,  # for the unit budgets only
         "swap_mib": round(swap_kib / 1024, 1),
         "threads": int(fields.get("Threads", "1")),
         "start": start,
@@ -1029,6 +1094,37 @@ POLICY_BOUNDS = {"heavy_rss_mib": (64, 1 << 20), "watched_rss_mib": (16, 1 << 20
                  "oom_window_hours": (1, 24 * 30), "history_lines": (10, 20000)}
 
 
+# Policy names are published in the snapshot: one that label() would redact is refused.
+UNIT_NAME = re.compile(r"[A-Za-z0-9:_.@-]{1,120}\.service\Z")  # exact names: no glob characters
+USER_NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_-]{0,31}\Z")
+
+
+def _int_in(v, lo, hi):
+    return type(v) is int and lo <= v <= hi
+
+
+def _valid_unit(v):
+    return isinstance(v, str) and UNIT_NAME.match(v) is not None and label(v, 128) == v
+
+
+def _valid_listener_entry(e):
+    return (isinstance(e, dict) and set(e) == {"user", "unit", "ports"}
+            and isinstance(e["user"], str) and USER_NAME.match(e["user"]) is not None
+            and label(e["user"]) == e["user"]
+            and _valid_unit(e["unit"])
+            and isinstance(e["ports"], list) and 0 < len(e["ports"]) <= 16
+            and all(_int_in(x, 1, 65535) for x in e["ports"]))
+
+
+def _valid_budget_entry(e):
+    return (isinstance(e, dict) and set(e) == {"unit", "rss_mib"}
+            and _valid_unit(e["unit"])
+            and _int_in(e["rss_mib"], 16, 1 << 20))
+
+
+POLICY_LISTS = {"approved_listeners": _valid_listener_entry, "unit_rss_budgets": _valid_budget_entry}
+
+
 def load_policy(ctx):
     """Defaults, overridden key by key by valid entries of policy.json; invalid entries are reported."""
     pol = dict(DEFAULT_POLICY)
@@ -1058,6 +1154,12 @@ def load_policy(ctx):
                 continue
         elif k in ("supervised_units", "watched_comms"):
             if isinstance(v, list) and all(isinstance(x, str) and 0 < len(x) <= 64 for x in v):
+                pol[k] = v
+                continue
+        elif k in POLICY_LISTS:
+            # One bad entry voids the whole list: a typo then adds alerts, it never hides one.
+            if (isinstance(v, list) and len(v) <= 64 and all(POLICY_LISTS[k](x) for x in v)
+                    and (k != "unit_rss_budgets" or len({x["unit"] for x in v}) == len(v))):
                 pol[k] = v
                 continue
         bad.append(label(k, 40))
@@ -1122,8 +1224,31 @@ def supervised(cgroup, unit, pol, jobs=(frozenset(), frozenset())):
     return False
 
 
+def approved_ports(cgroup, p, pol):
+    """Loopback TCP ports the owner approved for this process: only for a process of the named user
+    directly in the named service of that user's own manager."""
+    parts = [x for x in cgroup.split("/") if x]
+    if len(parts) != 5 or parts[:4] != ["user.slice", "user-%d.slice" % p["uid"],
+                                        "user@%d.service" % p["uid"], "app.slice"]:
+        return frozenset()
+    return frozenset(port for e in pol["approved_listeners"]
+                     if e["user"] == p["user"] and e["unit"] == parts[4] for port in e["ports"])
+
+
+def budget_unit(cgroup, budgets):
+    """The budgeted system unit a cgroup belongs to (sub-cgroups included), or None. Template
+    instances sit in a slice of their own below system.slice."""
+    parts = [x for x in cgroup.split("/") if x]
+    if parts[:1] != ["system.slice"]:
+        return None
+    unit = next((x for x in parts if not x.endswith(".slice")), None)
+    return unit if unit in budgets else None
+
+
 def collect(ctx):
     pol = load_policy(ctx)
+    budgets = {e["unit"]: e["rss_mib"] for e in pol["unit_rss_budgets"]}
+    approved, budgeted, unit_rss = {}, {}, {}  # by pid, by pid, by unit: [total KiB, processes]
     jobs = jobs_ledger(ctx)
     uids = uid_map(ctx)
     clk = os.sysconf("SC_CLK_TCK") if hasattr(os, "sysconf") else 100
@@ -1151,11 +1276,19 @@ def collect(ctx):
         info["argv_secrets"], info["argv_scan_complete"] = count_argv_secrets(raw_argv, info.pop("argv_truncated"))
         raw_cg = info.pop("cgroup_raw")
         info["supervised"] = supervised(raw_cg, unit_of(raw_cg)[0], pol, jobs)
+        approved[pid] = approved_ports(raw_cg, info, pol)
+        rss_kib = info.pop("rss_kib_raw")
+        budgeted[pid] = unit = budget_unit(raw_cg, budgets)
+        if unit:
+            total = unit_rss.setdefault(unit, [0, 0])
+            total[0] += rss_kib
+            total[1] += 1
         all_procs.append(info)
     by_pid = {p["pid"]: p for p in all_procs}
     iso = isolation_check(ctx, all_procs, fd_denied)
 
     lst, exposed, sock_inodes = [], [], set()
+    unapproved = {}  # pid -> its listeners that policy.json does not approve
     for l in listeners(ctx):
         sock_inodes.add((l["proto"], l["inode"]))
         holders = [by_pid[x] for x in inode_owner.get(l["inode"], []) if x in by_pid]
@@ -1169,7 +1302,10 @@ def collect(ctx):
                  "holders": [h["pid"] for h in holders]}
         lst.append(entry)
         for h in holders:
-            h.setdefault("listens", []).append("%s %s:%d" % (l["proto"], l["addr"], l["port"]))
+            text = "%s %s:%d" % (l["proto"], l["addr"], l["port"])
+            h.setdefault("listens", []).append(text)
+            if not (l["proto"] in ("tcp", "tcp6") and entry["scope"] == "loopback" and l["port"] in approved[h["pid"]]):
+                unapproved.setdefault(h["pid"], []).append(text)
         # An exposed listener alerts for each holder outside supervised units.
         for h in holders:
             if (not h["supervised"] and entry["scope"] in ("all", "tailnet", "lan-or-other")
@@ -1193,7 +1329,9 @@ def collect(ctx):
         if p["supervised"]:
             continue
         reasons = []
-        if p["rss_mib"] >= pol["heavy_rss_mib"]:
+        if budgeted[p["pid"]]:
+            pass  # its unit's budget is judged below
+        elif p["rss_mib"] >= pol["heavy_rss_mib"]:
             reasons.append("rss %.0f MiB" % p["rss_mib"])
         elif is_watched and p["rss_mib"] >= pol["watched_rss_mib"]:
             reasons.append("%s with rss %.0f MiB" % (base, p["rss_mib"]))
@@ -1204,8 +1342,9 @@ def collect(ctx):
             reasons.append("uses the GPU")
         if p["origin"] == "m5-job":
             reasons.append("untracked in m5jobs.slice")  # any size: it also blocks the job queue
-        if p.get("listens") and p["origin"] not in ("system-unit", "kernel-or-root"):
-            reasons.append("listens on " + ", ".join(p["listens"][:4]))
+        listens = unapproved.get(p["pid"]) if p["origin"] not in ("system-unit", "kernel-or-root") else None
+        if listens:
+            reasons.append("listens on " + ", ".join(listens[:4]))
         if reasons:
             # A model server that takes real memory, or anything on the GPU, outside the supervised
             # units competes with production for the serial GPU and memory (INFER-614/616).
@@ -1215,11 +1354,15 @@ def collect(ctx):
                            "kind": "unsupervised_process", "severity": "critical" if critical else "warning",
                            "pid_ticks": proc_identity(ctx, p),
                            # Raised (also) for listening: kept across socket-table gaps (INFER-631).
-                           **({"listens": sorted({x.split()[0] for x in p["listens"]})}
-                              if p.get("listens") and p["origin"] not in ("system-unit", "kernel-or-root") else {}),
+                           **({"listens": sorted({x.split()[0] for x in listens})} if listens else {}),
                            "text": "%s pid %d (user %s, %s, unit %s) %s" % (
                                base, p["pid"], p["user"], p["origin"], p["unit"], "; ".join(reasons))})
     procs.sort(key=lambda x: -x["rss_mib"])
+    for unit, (rss, count) in sorted(unit_rss.items()):
+        if rss > budgets[unit] * 1024:
+            alerts.append({"key": "unit-rss:%s" % unit, "kind": "unit_rss_budget", "severity": "warning",
+                           "text": "unit %s uses rss %.1f MiB in %d process(es), over its budget of %d MiB" % (
+                               unit, rss / 1024, count, budgets[unit])})
     # A credential in argv is readable by every local user via /proc, supervised or not.
     for p in all_procs:
         if p["argv_secrets"]:

@@ -16,5 +16,15 @@
   "mem_available_min_gib": 16,
   "swap_used_max_pct": 50,
   "oom_window_hours": 24,
-  "history_lines": 2880
+  "history_lines": 2880,
+  "approved_listeners": [
+    { "user": "magnus", "unit": "workshop-carmenta.service", "ports": [3100] },
+    { "user": "magnus", "unit": "code-carmenta.service", "ports": [3101] },
+    { "user": "magnus", "unit": "podman-restart.service", "ports": [7701, 7702, 7801, 7802] },
+    { "user": "magnus", "unit": "ticket-gateway.service", "ports": [8131] }
+  ],
+  "unit_rss_budgets": [
+    { "unit": "gille-embeddinggemma2.service", "rss_mib": 1536 },
+    { "unit": "litellm-carmenta.service", "rss_mib": 1024 }
+  ]
 }

@@ -63,9 +63,19 @@ export function toBusyReason(reason: string): BusyReason | undefined {
   return BUSY_REASONS.has(reason) ? (reason as BusyReason) : undefined;
 }
 
+/**
+ * Closed, content-blind cause of a 502 `upstream_unavailable` (INFER-640): what the gateway itself
+ * observed, never a backend message or a guess at why. `connection_failed`: no connection, so the
+ * request never ran. `connection_lost`: the backend dropped it (crash, restart or unload look the
+ * same from here). `backend_error`: the backend answered with an error status. `empty_response`:
+ * it answered success without a body.
+ */
+export type UpstreamReason = "connection_failed" | "connection_lost" | "backend_error" | "empty_response";
+
 export interface OpenAIError {
   error: { message: string; type: string; code: ErrorCode; param: string | null; quota?: QuotaFailureDetail;
     busy_reason?: BusyReason;
+    upstream_reason?: UpstreamReason;
     backoff?: { scope: "key_model"; retry_after_seconds: number; unavailable_until: string } };
 }
 
@@ -258,6 +268,7 @@ export interface MakeErrorOptions {
   quota?: QuotaFailureDetail;
   backoff?: { scope: "key_model"; retry_after_seconds: number; unavailable_until: string };
   busyReason?: BusyReason;
+  upstreamReason?: UpstreamReason;
 }
 
 /**
@@ -293,6 +304,8 @@ export function makeError(code: ErrorCode, opts: MakeErrorOptions = {}): ErrorEn
         param: opts.param !== undefined ? opts.param : spec.param,
         ...(opts.quota === undefined ? {} : { quota: opts.quota }),
         ...(code === "server_busy" && opts.busyReason !== undefined ? { busy_reason: opts.busyReason } : {}),
+        ...(code === "upstream_unavailable" && opts.upstreamReason !== undefined
+          ? { upstream_reason: opts.upstreamReason } : {}),
         ...(opts.backoff === undefined ? {} : { backoff: opts.backoff }),
       },
     },
@@ -303,8 +316,23 @@ export function makeError(code: ErrorCode, opts: MakeErrorOptions = {}): ErrorEn
  * Project a classified upstream failure into its HTTP envelope. Only a timeout has a
  * configured retry interval; an unavailable backend must not imply a precise wait time.
  */
-export function projectUpstreamError(kind: UpstreamErrorKind, retryAfterSeconds: number): ErrorEnvelope {
-  return makeError(kind, kind === "upstream_timeout" ? { retryAfterSeconds } : {});
+export function projectUpstreamError(
+  kind: UpstreamErrorKind,
+  retryAfterSeconds: number,
+  upstreamReason?: UpstreamReason,
+): ErrorEnvelope {
+  return makeError(kind, kind === "upstream_timeout" ? { retryAfterSeconds } : { upstreamReason });
+}
+
+/** Codes that prove the connection was never established, so the backend never saw the request. */
+const CONNECT_FAILURE_CODES: ReadonlySet<string> = new Set([
+  "ECONNREFUSED", "EHOSTUNREACH", "ENETUNREACH", "UND_ERR_CONNECT_TIMEOUT", "ENOENT", "EACCES",
+]);
+
+/** Cause of a thrown fetch/body error already classified as `upstream_unavailable`. */
+export function connectionFailureReason(err: unknown): UpstreamReason {
+  const code = (err as { cause?: { code?: unknown } } | null)?.cause?.code;
+  return typeof code === "string" && CONNECT_FAILURE_CODES.has(code) ? "connection_failed" : "connection_lost";
 }
 
 /**

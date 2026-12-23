@@ -42,7 +42,10 @@ Inspecting the entire global state and acquiring the reservation use one CAS.
 Distinct mandates cannot both win by creating independent lease files. Existing
 reservations refuse, including duplicate IDs and expired intervals. There is no
 time/PID-based unlocking, automatic retry, deletion or recovery. A partial/unknown
-transition retains its files and is UNKNOWN. Readback is required before the
+transition retains its files and is UNKNOWN. A failure before this call writes
+anything is instead `refused` with `attemptConsumed:false`: `transition_in_progress`
+when another writer is moving or has moved the ledger, otherwise
+`reservation_not_attempted` with the cause kept internally. Readback is required before the
 reserved acknowledgement. Error causes remain internal; public error codes are
 bounded. `attemptConsumed` instructs the caller not to retry; it does not replace
 the separate durable native-start and admission replay gates.

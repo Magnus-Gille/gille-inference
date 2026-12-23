@@ -272,6 +272,8 @@ function baseEnv(remoteDir: string, overrides: Partial<Record<string, string>> =
     DEPLOY_NOTIFY_INSTALL_CMD: "true",
     DEPLOY_ISOLATED_TICK_MARKER_CMD: "false",
     DEPLOY_ISOLATED_TOOLCHAIN_REFRESH_CMD: "true",
+    DEPLOY_MAINTENANCE_UNITS_CMD: "true",
+    DEPLOY_MAINTENANCE_WINDOW_CMD: 'printf \'{"active":false}\\n\'',
     // Nonempty placeholders let tests that target source/path/install/restart gates get past the
     // deploy-only certification preflight. Tests exercising successful certification override
     // these with real local servers; negative probe tests override the relevant value to empty.
@@ -1867,6 +1869,237 @@ describe("scripts/deploy-gateway.sh", () => {
       expect(r.status).toBe(0);
       const order = readFileSync(orderLog, "utf8").trim().split("\n");
       expect(order).toEqual(["restart", "local-health", "tailnet-health", "capability", "enable"]);
+      expect(readFileSync(join(remote, ".deployed-commit"), "utf8").trim()).toBe(headSha(src));
+    });
+  });
+
+  describe("active maintenance window gate (INFER-657)", () => {
+    function startWindowServer(status: number, body: string, expectedKey: string) {
+      return new Promise<{ url: string; close: () => Promise<void> }>((resolvePromise) => {
+        const server = createServer((req, res) => {
+          if (req.url === "/admin/maintenance/window") {
+            if (req.headers.authorization !== `Bearer ${expectedKey}`) {
+              res.writeHead(401, { "content-type": "application/json" });
+              res.end('{"error":"unauthorized"}');
+              return;
+            }
+            res.writeHead(status, { "content-type": "application/json" });
+            res.end(body);
+            return;
+          }
+          res.writeHead(200);
+          res.end("ok");
+        });
+        server.listen(0, "127.0.0.1", () => {
+          const { port } = server.address() as AddressInfo;
+          const close = () => new Promise<void>((r) => server.close(() => r()));
+          cleanupServers.push(close);
+          resolvePromise({ url: `http://127.0.0.1:${port}/admin/maintenance/window`, close });
+        });
+      });
+    }
+
+    it("refuses deploy when an active canary/gate-b/roster unit is reported, preserving .deployed-commit, and allows override", async () => {
+      const src = initSourceRepo();
+      const remote = tmpDir("dg-remote-");
+      writeFileSync(join(remote, ".deployed-commit"), "old-marker\n");
+      const r = await runScript(
+        "deploy",
+        src,
+        baseEnv(remote, {
+          DEPLOY_MAINTENANCE_UNITS_CMD: "echo 'canary-20261223t000000z.service loaded active running Canary'",
+        })
+      );
+      expect(r.status).not.toBe(0);
+      expect(r.stderr).toMatch(/refusing to deploy.*canary-20261223t000000z\.service/);
+      expect(readFileSync(join(remote, ".deployed-commit"), "utf8")).toBe("old-marker\n");
+
+      const gateB = await runScript(
+        "deploy",
+        src,
+        baseEnv(remote, {
+          DEPLOY_MAINTENANCE_UNITS_CMD: "echo 'gate-b-20261223t000000z.service loaded deactivating stop-sigterm GateB'",
+        })
+      );
+      expect(gateB.status).not.toBe(0);
+      expect(gateB.stderr).toMatch(/refusing to deploy.*gate-b-20261223t000000z\.service/);
+      expect(readFileSync(join(remote, ".deployed-commit"), "utf8")).toBe("old-marker\n");
+
+      const local = await startOkServer();
+      const tailnet = await startOkServer();
+      const cap = await startCapabilityServer(OWNER_KEY);
+      const overridden = await runScript(
+        "deploy",
+        src,
+        baseEnv(remote, {
+          DEPLOY_MAINTENANCE_UNITS_CMD: "echo 'gate-b-20261223t000000z.service loaded active running GateB'",
+          DEPLOY_ALLOW_DURING_MAINTENANCE: "1",
+          DEPLOY_HEALTH_LOCAL_URL: local.url,
+          DEPLOY_HEALTH_TAILNET_URL: tailnet.url,
+          DEPLOY_CAPABILITY_URL: cap.url,
+        })
+      );
+      expect(overridden.status, overridden.stdout + overridden.stderr).toBe(0);
+      expect(overridden.stderr).toMatch(/WARN: DEPLOY_ALLOW_DURING_MAINTENANCE=1.*gate-b-20261223t000000z\.service/);
+      expect(readFileSync(join(remote, ".deployed-commit"), "utf8").trim()).toBe(headSha(src));
+    });
+
+    it("refuses deploy when /admin/maintenance/window reports active=true, derives URL from DEPLOY_CAPABILITY_URL, and allows override", async () => {
+      const src = initSourceRepo();
+      const remote = tmpDir("dg-remote-");
+      writeFileSync(join(remote, ".deployed-commit"), "old-marker\n");
+      const winActive = await startWindowServer(200, '{"active":true}', OWNER_KEY);
+      const origin = new URL(winActive.url).origin;
+      const local = await startOkServer();
+      const tailnet = await startOkServer();
+
+      // Derive window URL from DEPLOY_CAPABILITY_URL (including query string) without DEPLOY_MAINTENANCE_WINDOW_URL.
+      const refused = await runScript(
+        "deploy",
+        src,
+        baseEnv(remote, {
+          DEPLOY_MAINTENANCE_WINDOW_CMD: "",
+          DEPLOY_MAINTENANCE_WINDOW_URL: "",
+          DEPLOY_HEALTH_LOCAL_URL: local.url,
+          DEPLOY_HEALTH_TAILNET_URL: tailnet.url,
+          DEPLOY_CAPABILITY_URL: `${origin}/v1/capabilities/learning-task?probe=1`,
+        })
+      );
+      expect(refused.status).not.toBe(0);
+      expect(refused.stderr).toMatch(/exclusive maintenance window is active/);
+      expect(readFileSync(join(remote, ".deployed-commit"), "utf8")).toBe("old-marker\n");
+
+      const cap = await startCapabilityServer(OWNER_KEY);
+      const overridden = await runScript(
+        "deploy",
+        src,
+        baseEnv(remote, {
+          DEPLOY_MAINTENANCE_WINDOW_CMD: "",
+          DEPLOY_MAINTENANCE_WINDOW_URL: winActive.url,
+          DEPLOY_ALLOW_DURING_MAINTENANCE: "1",
+          DEPLOY_HEALTH_LOCAL_URL: local.url,
+          DEPLOY_HEALTH_TAILNET_URL: tailnet.url,
+          DEPLOY_CAPABILITY_URL: cap.url,
+        })
+      );
+      expect(overridden.status, overridden.stdout + overridden.stderr).toBe(0);
+      expect(overridden.stderr).toMatch(/WARN: DEPLOY_ALLOW_DURING_MAINTENANCE=1/);
+      expect(readFileSync(join(remote, ".deployed-commit"), "utf8").trim()).toBe(headSha(src));
+    });
+
+    it("fails closed on probe failure, bad scheme/URL, HTTP 401/500, or malformed JSON; override allows crash-loop rollback", async () => {
+      const src = initSourceRepo();
+      const remote = tmpDir("dg-remote-");
+      writeFileSync(join(remote, ".deployed-commit"), "old-marker\n");
+
+      const badUnits = await runScript("deploy", src, baseEnv(remote, { DEPLOY_MAINTENANCE_UNITS_CMD: "false" }));
+      expect(badUnits.status).not.toBe(0);
+      expect(badUnits.stderr).toMatch(/could not check active canary\/gate-b\/roster units/);
+      expect(readFileSync(join(remote, ".deployed-commit"), "utf8")).toBe("old-marker\n");
+
+      for (const badBody of ['printf "not-json\\n"', "printf '{}'\\n", 'printf \'{"active":"true"}\\n\'']) {
+        const badJson = await runScript("deploy", src, baseEnv(remote, { DEPLOY_MAINTENANCE_WINDOW_CMD: badBody }));
+        expect(badJson.status).not.toBe(0);
+        expect(badJson.stderr).toMatch(/invalid JSON/);
+        expect(readFileSync(join(remote, ".deployed-commit"), "utf8")).toBe("old-marker\n");
+      }
+
+      const badScheme = await runScript(
+        "deploy",
+        src,
+        baseEnv(remote, { DEPLOY_MAINTENANCE_WINDOW_CMD: "", DEPLOY_MAINTENANCE_WINDOW_URL: "file:///etc/passwd" })
+      );
+      expect(badScheme.status).not.toBe(0);
+      expect(badScheme.stderr).toMatch(/must use http or https scheme/);
+      expect(readFileSync(join(remote, ".deployed-commit"), "utf8")).toBe("old-marker\n");
+
+      const badUrl = await runScript(
+        "deploy",
+        src,
+        baseEnv(remote, {
+          DEPLOY_MAINTENANCE_WINDOW_CMD: "",
+          DEPLOY_MAINTENANCE_WINDOW_URL: "",
+          DEPLOY_CAPABILITY_URL: "not-a-url",
+        })
+      );
+      expect(badUrl.status).not.toBe(0);
+      expect(badUrl.stderr).toMatch(/could not derive maintenance window URL/);
+      expect(readFileSync(join(remote, ".deployed-commit"), "utf8")).toBe("old-marker\n");
+
+      const http401 = await startWindowServer(200, '{"active":false}', "different-key");
+      const unauthorized = await runScript(
+        "deploy",
+        src,
+        baseEnv(remote, { DEPLOY_MAINTENANCE_WINDOW_CMD: "", DEPLOY_MAINTENANCE_WINDOW_URL: http401.url })
+      );
+      expect(unauthorized.status).not.toBe(0);
+      expect(unauthorized.stderr).toMatch(/HTTP 401/);
+      expect(readFileSync(join(remote, ".deployed-commit"), "utf8")).toBe("old-marker\n");
+
+      const http500 = await startWindowServer(500, '{"active":false}', OWNER_KEY);
+      const badHttp = await runScript(
+        "deploy",
+        src,
+        baseEnv(remote, { DEPLOY_MAINTENANCE_WINDOW_CMD: "", DEPLOY_MAINTENANCE_WINDOW_URL: http500.url })
+      );
+      expect(badHttp.status).not.toBe(0);
+      expect(badHttp.stderr).toMatch(/HTTP 500/);
+      expect(readFileSync(join(remote, ".deployed-commit"), "utf8")).toBe("old-marker\n");
+
+      // Crash-loop rollback: unreachable window URL refused by default, allowed with override + warning.
+      const unreachableBlocked = await runScript(
+        "deploy",
+        src,
+        baseEnv(remote, { DEPLOY_MAINTENANCE_WINDOW_CMD: "false" })
+      );
+      expect(unreachableBlocked.status).not.toBe(0);
+      expect(unreachableBlocked.stderr).toMatch(/maintenance window probe command failed/);
+      expect(readFileSync(join(remote, ".deployed-commit"), "utf8")).toBe("old-marker\n");
+
+      const local = await startOkServer();
+      const tailnet = await startOkServer();
+      const cap = await startCapabilityServer(OWNER_KEY);
+      const rollbackOverride = await runScript(
+        "deploy",
+        src,
+        baseEnv(remote, {
+          DEPLOY_MAINTENANCE_WINDOW_CMD: "false",
+          DEPLOY_ALLOW_DURING_MAINTENANCE: "1",
+          DEPLOY_HEALTH_LOCAL_URL: local.url,
+          DEPLOY_HEALTH_TAILNET_URL: tailnet.url,
+          DEPLOY_CAPABILITY_URL: cap.url,
+        })
+      );
+      expect(rollbackOverride.status, rollbackOverride.stdout + rollbackOverride.stderr).toBe(0);
+      expect(rollbackOverride.stderr).toMatch(/WARN: DEPLOY_ALLOW_DURING_MAINTENANCE=1.*probe command failed/);
+      expect(readFileSync(join(remote, ".deployed-commit"), "utf8").trim()).toBe(headSha(src));
+
+      // dry-run prints the maintenance check BEFORE rsync; --help mentions admin scope and gate-b.
+      const dry = await runScript("dry-run", src, baseEnv(remote, { DEPLOY_DRY_RUN_OFFLINE: "1" }));
+      expect(dry.status).toBe(0);
+      const maintIdx = dry.stdout.indexOf("canary/gate-b/roster units");
+      const rsyncIdx = dry.stdout.indexOf("PLAN: rsync ");
+      expect(maintIdx).toBeGreaterThan(-1);
+      expect(rsyncIdx).toBeGreaterThan(maintIdx);
+
+      const help = await runScript("--help", src, baseEnv(remote));
+      expect(help.status).toBe(0);
+      expect(help.stdout).toMatch(/admin-scoped bearer key/);
+      expect(help.stdout).toMatch(/DEPLOY_ALLOW_DURING_MAINTENANCE=1/);
+
+      const winIdle = await startWindowServer(200, '{"active":false}', OWNER_KEY);
+      const ok = await runScript(
+        "deploy",
+        src,
+        baseEnv(remote, {
+          DEPLOY_MAINTENANCE_WINDOW_CMD: "",
+          DEPLOY_MAINTENANCE_WINDOW_URL: winIdle.url,
+          DEPLOY_HEALTH_LOCAL_URL: local.url,
+          DEPLOY_HEALTH_TAILNET_URL: tailnet.url,
+          DEPLOY_CAPABILITY_URL: cap.url,
+        })
+      );
+      expect(ok.status, ok.stdout + ok.stderr).toBe(0);
       expect(readFileSync(join(remote, ".deployed-commit"), "utf8").trim()).toBe(headSha(src));
     });
   });

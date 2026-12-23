@@ -327,6 +327,34 @@ describe("clocks, allocation and complete-chain policy", () => {
  });
 });
 
+describe("restoration rules v2 (INFER-513)", () => {
+ const later="2030-01-01T00:00:40.000001Z";
+ /** The baseline was sampled at NOW, admitted a second later, and the work ran for about 40 seconds. */
+ function ran() {
+  const f=fixture();f.input.baseline=structuredClone(f.input.observation);f.input.baseline.observedAt=NOW;
+  f.body.phase="restoration";f.body.observedAt=later;f.input.observation.observedAt=later;
+  Object.assign(f.context,{phase:"restoration",now:later,baselineDigest:digestAccountedBaseline(f.input.baseline)});
+  const v2={...f.context,schemaVersion:2,admittedAt:"2030-01-01T00:00:01.000001Z"};
+  return {f,v2,check:(context:unknown)=>evaluateAccountedHostPolicyAdapter(f.request,{},context,f.verified)};
+ }
+ it("admits a real pre-run baseline that v1 still refuses as stale", () => {
+  const {f,v2,check}=ran();
+  expect(check(f.context).policyDecision?.reasons).toEqual(["observation_stale"]);
+  const r=check(v2);expect(r.compatible).toBe(true);expect(r.replayCommit).not.toBeNull();
+  expect(r.policyDecision).toMatchObject({schemaVersion:2,phase:"restoration",admittedAt:v2.admittedAt,executionAuthorized:false});
+ });
+ it("takes admittedAt only from a well-formed v2 restoration context", () => {
+  const {f,v2,check}=ran();const {admittedAt:_drop,...missing}=v2;
+  for(const bad of [missing,{...v2,admittedAt:null},{...v2,admittedAt:"2030-01-01T00:00:01Z"},{...v2,phase:"admission"},{...v2,baselineDigest:null},{...f.context,admittedAt:v2.admittedAt}])
+   expect(check(bad).reasons).toContain("invalid_context");
+ });
+ it("still requires the accepted baseline and refuses drift", () => {
+  const {f,v2,check}=ran();f.input.observation.oomCounters.host++;
+  expect(check(v2).reasons).toContain("policy_refused");
+  f.input.baseline.oomCounters.host++;expect(check(v2).reasons).toContain("baseline_unbound");
+ });
+});
+
 describe("review regression: snapshot uses validated descriptor data", () => {
  it("rejects a proxy before invoking traps or hashing a second unbounded value", () => {
   let reads=0;
