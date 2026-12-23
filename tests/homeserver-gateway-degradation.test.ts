@@ -44,6 +44,10 @@ let mockMode:
   | "error-503"
   | "error-429"
   | "sse-cut-clean"
+  | "sse-cut-mid-line"
+  | "sse-error-frame"
+  | "sse-multiline"
+  | "busy-reset"
   | "sse-empty"
   | "sse-reasoning-only"
   | "sse-tool-no-newline"
@@ -171,12 +175,22 @@ function startUpstream(): Promise<void> {
       }
       if (mockMode === "error-503" || mockMode === "error-429") {
         res.writeHead(mockMode === "error-503" ? 503 : 429, { "content-type": "application/json" });
-        res.end(JSON.stringify({ error: UPSTREAM_LEAK_MARKER }));
+        // The wording must not turn a busy backend into model_not_found.
+        res.end(JSON.stringify({ error: `model worker not found ${UPSTREAM_LEAK_MARKER}` }));
+        return;
+      }
+      if (mockMode === "busy-reset") {
+        res.writeHead(503, { "content-type": "application/json", "content-length": "100" });
+        res.write("{");
+        setTimeout(() => req.socket.destroy(), 10);
         return;
       }
       const sse: Partial<Record<typeof mockMode, string>> = {
         // INFER-640: the socket closes cleanly, but no finish reason and no [DONE] ever arrived.
         "sse-cut-clean": 'data: {"choices":[{"delta":{"role":"assistant"}}]}\n\n',
+        "sse-cut-mid-line": 'data: {"choices":[{"delta":{"content":"par"}}]}\n\ndata: {"choices":[{"del',
+        "sse-error-frame": 'data: {"error":{"message":"generation failed"}}\n\ndata: [DONE]\n\n',
+        "sse-multiline": 'data: {"choices":[\ndata: {"delta":{"content":"hi"},"finish_reason":"stop"}]}\n\n',
         "sse-empty": 'data: {"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":1,"total_tokens":4}}\n\ndata: [DONE]\n\n',
         "sse-reasoning-only": 'data: {"choices":[{"delta":{"reasoning_content":"SECRET-THOUGHT"}}]}\n\ndata: {"choices":[{"delta":{},"finish_reason":"length"}]}\n\ndata: [DONE]\n\n',
         // The finish reason sits on a last line without a newline.
@@ -411,12 +425,14 @@ describe("R6 graceful degradation — upstream + streaming failures", () => {
   it.each([["error-503", false], ["error-503", true], ["error-429", false], ["error-429", true]] as const)(
     "INFER-640 backend %s (stream=%s) → 503 server_busy + upstream_busy + Retry-After, not a dead backend",
     async (mode, stream) => {
+      const catalogue = await warmCatalogue(() => Date.now(), true);
+      expect(catalogue.has("qwen-backoff-check")).toBe(true); // the backoff ignores unknown models
       mockMode = mode;
       const alias = `busy-${mode}-${stream}`;
       const k = mintKey({ alias, tier: "guest", creditLimit: 1_000_000 }, DEFAULTS);
       // Four in a row: a busy backend must not trip the three-failure model backoff.
       for (let i = 0; i < 4; i++) {
-        const res = await chat(gatewayPort, k.plaintextKey, { stream });
+        const res = await chat(gatewayPort, k.plaintextKey, { stream, model: "qwen-backoff-check" });
         expect(res.status).toBe(503);
         expect(res.headers.get("retry-after")).toBe("2");
         expect(res.headers.get("cache-control")).toBe("no-store");
@@ -439,6 +455,24 @@ describe("R6 graceful degradation — upstream + streaming failures", () => {
     expect(await reason(gatewayPort)).toBe("backend_error");
   });
 
+  it.each([false, true])("INFER-640 a reset while the busy body is sent still answers server_busy (stream=%s)", async (stream) => {
+    mockMode = "busy-reset";
+    const k = mintKey({ alias: `busy-reset-${stream}`, tier: "guest" }, DEFAULTS);
+    const res = await chat(gatewayPort, k.plaintextKey, { stream });
+    expect(res.status).toBe(503);
+    expect(await res.json()).toMatchObject({ error: { code: "server_busy", busy_reason: "upstream_busy" } });
+  });
+
+  it.each(["sse-cut-mid-line", "sse-error-frame"] as const)("INFER-640 %s → readable terminal error, stream_failed, 0 credits", async (mode) => {
+    mockMode = mode;
+    const k = mintKey({ alias: mode, tier: "guest", creditLimit: 1_000_000 }, DEFAULTS);
+    const text = await (await chat(gatewayPort, k.plaintextKey, { stream: true })).text();
+    const terminal = text.split("\n").find((line) => line.startsWith("data: ") && line.includes('"upstream_error"'));
+    expect(JSON.parse(terminal!.slice("data: ".length))).toMatchObject({ error: { code: "upstream_error" } });
+    expect(lastLog(mode)).toMatchObject({ outcome: "stream_failed" });
+    expect(lookupKey(k.plaintextKey)!.creditsUsed).toBe(0);
+  });
+
   it("INFER-640 stream closed cleanly without a finish reason → terminal error frame, stream_failed, 0 credits", async () => {
     mockMode = "sse-cut-clean";
     const k = mintKey({ alias: "cut-clean", tier: "guest", creditLimit: 1_000_000 }, DEFAULTS);
@@ -455,6 +489,7 @@ describe("R6 graceful degradation — upstream + streaming failures", () => {
     ["sse-reasoning-only", true, "reasoning_only", "length"],
     ["sse-tool-no-newline", true, "tool_calls", "tool_calls"],
     ["sse-complete", true, "content", "stop"],
+    ["sse-multiline", true, "content", "stop"],
   ] as const)("INFER-640 %s is logged by shape and counted only when a client would see nothing", async (mode, stream, shape, finish) => {
     const { renderMetrics, resetMetrics } = await import("../src/homeserver/metrics.js");
     const { createAccessLogger, defaultLogger, setDefaultLogger } = await import("../src/homeserver/access-log.js");
@@ -474,7 +509,10 @@ describe("R6 graceful degradation — upstream + streaming failures", () => {
       expect(record).not.toContain("SECRET-THOUGHT");
       const counted = shape === "empty" || shape === "reasoning_only";
       expect(renderMetrics().includes("homeserver_empty_completions_total{")).toBe(counted);
-      if (counted) expect(renderMetrics()).toContain(`finish_reason="${finish}"`);
+      if (counted) {
+        expect(renderMetrics()).toContain(`finish_reason="${finish}"`);
+        expect(renderMetrics()).not.toContain('model="m1"'); // caller-supplied names stay out of labels
+      }
     } finally {
       setDefaultLogger(previous);
       resetMetrics();

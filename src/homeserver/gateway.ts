@@ -2574,6 +2574,14 @@ async function handleChatProxy(
       return ZERO_RESULT;
     }
 
+    // INFER-640: the status alone decides "busy". The body is dropped unread, so neither its wording
+    // nor a reset while reading it can turn a busy answer into another error.
+    if (isUpstreamBusyStatus(upstream.status)) {
+      // A body that already failed rejects its cancel; the answer does not depend on it.
+      void upstream.body?.cancel().catch(() => undefined);
+      return refuseUpstreamBusy(res, cfg, lctx, emitInferenceTrace, emitResponseTrace);
+    }
+
     // ── Streaming path: pipe bytes straight through, never buffer. ──
     // Buffering a stream:true response (await upstream.text()) sends zero bytes until the
     // final token, which trips Cloudflare's 524 idle timeout on long generations. Instead we
@@ -2609,9 +2617,6 @@ async function handleChatProxy(
         emitResponseTrace("bad_request");
         sendError(res, envelope);
         return { ...ZERO_RESULT, traceOutcome: "bad_request", traceErrorClass: clientError };
-      }
-      if (isUpstreamBusyStatus(upstream.status)) {
-        return refuseUpstreamBusy(res, cfg, lctx, emitInferenceTrace, emitResponseTrace);
       }
       // #23: any other non-2xx upstream status — DO NOT echo the upstream body verbatim. An
       // LM Studio / llama-swap error body can carry internal detail (file/model paths, host:port,
@@ -2749,12 +2754,20 @@ async function handleChatProxy(
       else streamFailed = true;
     }
 
+    // The last line may lack a newline: account for it in TTFT, assembly and the watchdog before
+    // the verdict. The response is still open, so a trip here can still tell the client to retry.
+    if (sseBuf !== "") {
+      const content = shape.feedSse(sseBuf);
+      if (ttftMs === null && content !== "") ttftMs = Date.now() - upstreamCallStart;
+      if (assembled !== null) assembled += content;
+      if (watchdog !== null && !degenerate && content !== "" && watchdog.feed(content)) degenerate = true;
+    }
     // INFER-640: a backend that dies behind llama-swap can close the relay cleanly. Without a finish
-    // reason, a [DONE] marker or an error frame the completion was cut off: report it as truncated
-    // (terminal error frame, billed zero) instead of letting it look like a finished, empty turn.
-    // The last line may lack a newline, so it is observed here before the verdict.
-    const trailingContent = sseBuf === "" ? "" : shape.feedSse(sseBuf);
-    if (!streamFailed && !identityMismatch && !degenerate && !shape.streamTerminated) streamFailed = true;
+    // reason or a [DONE] marker the completion was cut off, and an error frame means it failed:
+    // report both as stream_failed (billed zero), never as a finished, empty turn.
+    if (!streamFailed && !identityMismatch && !degenerate && !shape.streamCompleted) streamFailed = true;
+    // A cut can fall inside a `data:` line; a terminal frame must then start on a line of its own.
+    const frameBreak = sseBuf === "" ? "" : "\n\n";
 
     if (identityMismatch && !clientAborted) {
       // INFER-343: the mismatching frame was NOT forwarded. If it was the first frame (the normal
@@ -2768,7 +2781,7 @@ async function handleChatProxy(
       requestPoisonClear(parsed.model, cfg.recurrentModelIds, cfg.poisonClearCooldownMs, "served-model identity abort");
       try {
         if (!res.writableEnded) {
-          res.write(`data: ${JSON.stringify(makeError("upstream_model_mismatch").body)}\n\n`);
+          res.write(`${frameBreak}data: ${JSON.stringify(makeError("upstream_model_mismatch").body)}\n\n`);
           res.write("data: [DONE]\n\n");
           res.end();
         }
@@ -2796,7 +2809,8 @@ async function handleChatProxy(
       try {
         if (!res.writableEnded) {
           res.write(
-            'data: {"error":{"message":"The model backend produced a degenerate response and was reset — please retry.","type":"server_error","code":"upstream_error"}}\n\n'
+            frameBreak +
+              'data: {"error":{"message":"The model backend produced a degenerate response and was reset — please retry.","type":"server_error","code":"upstream_error"}}\n\n'
           );
           res.write("data: [DONE]\n\n");
           res.end();
@@ -2844,7 +2858,8 @@ async function handleChatProxy(
       try {
         if (!res.writableEnded) {
           res.write(
-            'data: {"error":{"message":"The model backend stream ended unexpectedly — the response was truncated. Please retry.","type":"server_error","code":"upstream_error"}}\n\n'
+            frameBreak +
+              'data: {"error":{"message":"The model backend stream ended unexpectedly — the response was truncated. Please retry.","type":"server_error","code":"upstream_error"}}\n\n'
           );
           res.write("data: [DONE]\n\n");
           res.end();
@@ -2867,33 +2882,6 @@ async function handleChatProxy(
     const usage = parseTrailingUsage(tail);
     const { prompt, completion } = parseTrailingUsageBreakdown(tail);
     const timings = parseTrailingTimings(tail);
-    // Account for the trailing partial buffer (a final line without a newline) in TTFT + assembly.
-    if (sseBuf !== "") {
-      const content = trailingContent;
-      if (ttftMs === null && content !== "") {
-        ttftMs = Date.now() - upstreamCallStart;
-      }
-      if (assembled !== null) assembled += content;
-      // Fix #2: also feed the watchdog the trailing (newline-less) frame — a degeneration confined
-      // to the final unterminated frame would otherwise slip past the mid-stream tap. The body is
-      // already on the wire so we cannot abort, but we still self-heal (poison-clear) and bill 0.
-      if (watchdog !== null && !degenerate && content !== "" && watchdog.feed(content)) {
-        degenerate = true;
-      }
-    }
-    if (degenerate) {
-      lctx.status = 200;
-      lctx.outcome = "degenerate";
-      lctx.errorClass = "upstream_error";
-      requestPoisonClear(parsed.model, cfg.recurrentModelIds, cfg.poisonClearCooldownMs, "degeneracy watchdog (trailing frame)");
-      recordDegeneracyDetected(parsed.model);
-      if (assembled !== null) {
-        recordOwnerChat(contentCapture, principal, parsed.model, reqMessages, assembled, null, null, Date.now() - chatStart, "degenerate");
-      }
-      emitInferenceTrace("degenerate");
-      emitResponseTrace("degenerate");
-      return ZERO_RESULT;
-    }
     if (ttftMs !== null) {
       recordCompletedSpan("ttft", {
         startedAtMs: upstreamCallStart,
@@ -2902,7 +2890,7 @@ async function handleChatProxy(
         surface: "model",
       });
     }
-    recordCompletionShape(lctx, parsed.model, shape);
+    recordCompletionShape(lctx, servedModel, shape);
     emitInferenceTrace("ok");
     emitResponseTrace("ok");
     if (assembled !== null) {
@@ -3000,9 +2988,6 @@ async function handleChatProxy(
       sendError(res, envelope);
       return { ...ZERO_RESULT, traceOutcome: "bad_request", traceErrorClass: clientError };
     }
-    if (isUpstreamBusyStatus(upstream.status)) {
-      return refuseUpstreamBusy(res, cfg, lctx, emitInferenceTrace, emitResponseTrace);
-    }
     lctx.status = 502;
     lctx.outcome = "upstream_unavailable";
     lctx.errorClass = "upstream_unavailable";
@@ -3066,7 +3051,7 @@ async function handleChatProxy(
     }
     const shape = new ChatCompletionShape();
     shape.feedBody(json.choices);
-    recordCompletionShape(lctx, parsed.model, shape);
+    recordCompletionShape(lctx, servedModel, shape);
     if (ownerLog) {
       recordOwnerChat(
         contentCapture,

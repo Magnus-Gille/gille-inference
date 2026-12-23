@@ -28,17 +28,24 @@ export class ChatCompletionShape {
   private finish: CompletionFinishReason = "none";
   private done = false;
   private errorFrame = false;
+  /** Data lines of an event whose JSON is not complete yet (SSE allows several per event). */
+  private pending = "";
 
   /**
-   * Observe complete SSE lines and return their concatenated `choices[0].delta.content`.
-   * A partial or non-JSON line contributes nothing; this never throws on one.
+   * Observe complete SSE lines and return their concatenated `choices[0].delta.content`. An event
+   * may spread its JSON over several `data:` lines, also across calls. A partial or non-JSON event
+   * contributes nothing; this never throws on one.
    */
   feedSse(sse: string): string {
     let out = "";
     for (const raw of sse.split("\n")) {
       const line = raw.trim();
+      if (line === "") {
+        this.pending = "";
+        continue;
+      }
       if (!line.startsWith("data:")) continue;
-      const payload = line.slice("data:".length).trim();
+      const payload = this.pending + line.slice("data:".length).trim();
       if (payload === "") continue;
       if (payload === "[DONE]") {
         this.done = true;
@@ -49,8 +56,10 @@ export class ChatCompletionShape {
         frame = JSON.parse(payload);
       } catch (error) {
         if (!(error instanceof SyntaxError)) throw error;
+        this.pending = payload + "\n";
         continue;
       }
+      this.pending = "";
       if (frame === null || typeof frame !== "object") continue;
       const { choices, error } = frame as { choices?: unknown; error?: unknown };
       if (error !== undefined && error !== null) this.errorFrame = true;
@@ -96,10 +105,10 @@ export class ChatCompletionShape {
   }
 
   /**
-   * A stream that closed without a finish reason, a `[DONE]` marker or an error frame was cut off,
-   * even when the socket closed cleanly.
+   * True when the backend said the completion finished and sent no error frame. A stream that
+   * closed without a finish reason or `[DONE]` was cut off, even when the socket closed cleanly.
    */
-  get streamTerminated(): boolean {
-    return this.done || this.finish !== "none" || this.errorFrame;
+  get streamCompleted(): boolean {
+    return !this.errorFrame && (this.done || this.finish !== "none");
   }
 }
