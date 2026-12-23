@@ -209,10 +209,12 @@ false positives on `--from` and `--priority`) and direct reads of `/run/credenti
 - **Gateway, Munin and `tix` access.** Keep loopback and tailnet completely blocked; give the
   account only a dedicated project credential over public HTTPS (no new firewall holes). Use the
   reviewed helper [`deploy/m5-project-mcp.sh`](../deploy/m5-project-mcp.sh) (`INFER-665`) to mint,
-  rotate, inspect, or revoke a scoped (`inference` or `ask`, never `admin`/`agent`) M5 gateway key
-  and atomically write `mcpServers.m5` into `~/.gemini/config/mcp_config.json` (`agy-*`) or
-  `~/.claude.json` (`claude-*`) with mode `0600` (without printing the key or spawning processes as
-  the project account):
+  rotate, inspect, or revoke a scoped M5 gateway key (defaults to `--tier guest --scope inference`;
+  `--scope ask` requires explicit `--tier owner`; never `admin`/`agent`) and atomically write
+  `mcpServers.m5` into `~/.gemini/config/mcp_config.json` (`agy-*`) or `~/.claude.json`
+  (`claude-*`) with mode `0600` (without printing the key or spawning processes as the project
+  account). Running sessions keep their startup MCP headers, so restart the unit after `--rotate`
+  (and for `claude-*`, stop the unit before rotating if it may rewrite `~/.claude.json`):
 
   ```sh
   bash deploy/m5-project-mcp.sh attach agy mariefred          # add --rotate to replace an active key

@@ -3,7 +3,9 @@
 # (agy-<project> or claude-<project>) over public HTTPS (INFER-665).
 #
 # Invariants:
-#   - Never mints/rotates/stages keys with admin or agent scope (only inference or ask).
+#   - Defaults to --tier guest --scope inference (never admin or agent). Owner tier is used
+#     only when explicitly requested via --tier owner (required for --scope ask).
+#   - Rotation inherits existing tier/scope unless explicitly overridden.
 #   - Never prints bearer tokens or passes them in argv/env.
 #   - Never spawns any process as the project account (guard.sh-safe).
 #   - Drops effective uid/gid to the project account inside Python before touching $HOME,
@@ -13,17 +15,18 @@
 #   - Uses `keys inventory --all --json` for exact alias/logicalAlias matching and verifies
 #     revocations with both stdout confirmation and a post-revoke inventory check.
 #   - Uses staged rotation (`stage` -> HTTPS MCP initialize probe -> `preflight` -> config
-#     write -> `commit`, aborting on any failure) so a failed rotation never causes an outage.
+#     write -> config fingerprint re-check -> `commit`, aborting on any failure). Running
+#     sessions keep their startup MCP headers and must be restarted to load the new token.
 #
 # Usage (owner, needs sudo):
-#   bash deploy/m5-project-mcp.sh attach <agy|claude> <project> [--scope inference|ask] [--rotate] [--url https://.../mcp]
+#   bash deploy/m5-project-mcp.sh attach <agy|claude> <project> [--tier guest|owner] [--scope inference|ask] [--rotate] [--url https://.../mcp]
 #   bash deploy/m5-project-mcp.sh status <agy|claude> <project>
 #   bash deploy/m5-project-mcp.sh revoke <agy|claude> <project>
 set -euo pipefail
 export LC_ALL=C
 
 usage() {
-  echo "usage: $0 attach <agy|claude> <project> [--scope inference|ask] [--rotate] [--url https://.../mcp]" >&2
+  echo "usage: $0 attach <agy|claude> <project> [--tier guest|owner] [--scope inference|ask] [--rotate] [--url https://.../mcp]" >&2
   echo "       $0 status <agy|claude> <project>" >&2
   echo "       $0 revoke <agy|claude> <project>" >&2
   exit 2
@@ -37,14 +40,20 @@ case $ACTION in attach|status|revoke) ;; *) usage ;; esac
 case $HARNESS in agy|claude) ;; *) echo "ABORT: harness must be 'agy' or 'claude'"; exit 2 ;; esac
 [[ $NAME =~ ^[a-z][a-z0-9]{0,15}$ ]] && [ "$NAME" != op ] || { echo "ABORT: invalid project name '$NAME'"; exit 1; }
 
+TIER=guest
+TIER_SET=0
 SCOPE=inference
+SCOPE_SET=0
 ROTATE=0
 URL=""
 while [ $# -gt 0 ]; do
   case $1 in
+    --tier)
+      [ "$ACTION" = attach ] && [ $# -ge 2 ] || usage
+      TIER=$2; TIER_SET=1; shift 2 ;;
     --scope)
       [ "$ACTION" = attach ] && [ $# -ge 2 ] || usage
-      SCOPE=$2; shift 2 ;;
+      SCOPE=$2; SCOPE_SET=1; shift 2 ;;
     --rotate)
       [ "$ACTION" = attach ] || usage
       ROTATE=1; shift ;;
@@ -55,7 +64,12 @@ while [ $# -gt 0 ]; do
   esac
 done
 
+case $TIER in guest|owner) ;; *) echo "ABORT: --tier must be 'guest' or 'owner'"; exit 1 ;; esac
 case $SCOPE in inference|ask) ;; *) echo "ABORT: --scope must be 'inference' or 'ask' (never admin/agent)"; exit 1 ;; esac
+if [ "$SCOPE" = ask ] && [ "$TIER" != owner ]; then
+  echo "ABORT: --scope ask requires explicit --tier owner (owner-tier traffic enters the owner content log)" >&2
+  exit 1
+fi
 
 ACCT="${HARNESS}-${NAME}"
 HOME_DIR="/home/${ACCT}"
@@ -143,7 +157,7 @@ for k in report["keys"]:
 PYINV
 
 read -r -d '' PY_CONFIG_OP <<'PYCFG' || true
-import errno, json, os, secrets, stat, sys
+import errno, hashlib, hmac, json, os, secrets, stat, sys
 
 mode, harness, home_dir, cfg_rel, uid_s, gid_s, url = sys.argv[1:8]
 uid, gid = int(uid_s), int(gid_s)
@@ -312,6 +326,22 @@ try:
         atomic_write_json(parent_fd, base, data)
         sys.exit(0)
 
+    if mode == "verify_token":
+        token = sys.stdin.read().strip()
+        if not token.startswith("hs_"):
+            fail("stdin did not contain a valid bearer key")
+        if data is None:
+            fail(f"{target} disappeared before commit")
+        entry = (data.get("mcpServers") or {}).get("m5")
+        auth = (entry.get("headers") or {}).get("Authorization") if isinstance(entry, dict) else None
+        if not isinstance(auth, str) or not auth.startswith("Bearer "):
+            fail("mcpServers.m5 Authorization header missing before commit")
+        got_digest = hashlib.sha256(auth[len("Bearer "):].encode("utf-8")).digest()
+        want_digest = hashlib.sha256(token.encode("utf-8")).digest()
+        if not hmac.compare_digest(got_digest, want_digest):
+            fail("mcpServers.m5 token changed on disk before commit (concurrent rewrite?)")
+        sys.exit(0)
+
     if mode == "attach":
         token = sys.stdin.read().strip()
         if not token.startswith("hs_"):
@@ -360,6 +390,35 @@ if [ "$ACTION" = status ]; then
 fi
 
 if [ "$ACTION" = revoke ]; then
+  rot_out=$(gw_keys rotations)
+  staged_plans=$(printf '%s\n' "$rot_out" | /usr/bin/python3 -I -c '
+import sys
+want = sys.argv[1]
+lines = sys.stdin.read().splitlines()
+if not lines or lines[0].startswith("No "):
+    sys.exit(0)
+hdr = lines[0]
+i_log, i_rep, i_stat = hdr.find("LOGICAL"), hdr.find("REPLACEMENT"), hdr.find("STATUS")
+if min(i_log, i_rep, i_stat) < 0:
+    sys.exit(0)
+for line in lines[1:]:
+    plan_id = line[:i_log].strip()
+    logical = line[i_log:i_rep].strip()
+    status = line[i_stat:].strip().split()[0] if line[i_stat:].strip() else ""
+    if logical == want and status == "staged":
+        print(plan_id)
+' "$ALIAS")
+  if [ -n "$staged_plans" ]; then
+    while read -r pid; do
+      [ -n "$pid" ] || continue
+      ab_out=$(gw_keys abort --plan "$pid")
+      printf '%s\n' "$ab_out"
+      case "$ab_out" in
+        *"✓ aborted"*) ;;
+        *) echo "ABORT: gateway did not confirm abort of staged plan '$pid'" >&2; exit 1 ;;
+      esac
+    done <<<"$staged_plans"
+  fi
   actives=$(inventory_query active)
   if [ -n "$actives" ]; then
     while read -r a; do
@@ -397,63 +456,108 @@ if [ -n "$actives" ] && [ "$ROTATE" != 1 ]; then
   exit 1
 fi
 
-if [ "$ROTATE" = 1 ] && [ -n "$actives" ]; then
-  # Zero-outage staged rotation: probe & write new config BEFORE retiring the old key.
-  out=$(gw_keys stage --alias "$ALIAS" --tier owner --scope "$SCOPE")
-  plan_id=$(printf '%s\n' "$out" | sed -n 's/^  plan: //p' | head -n1)
-  token=$(printf '%s\n' "$out" | grep -oE 'hs_[A-Za-z0-9_-]+' | head -n1 || true)
-  unset out
-  [ -n "$plan_id" ] && [ -n "$token" ] || { echo "ABORT: gateway CLI did not emit plan id and bearer key"; exit 1; }
+PLAN_ID=""
+NEW_ALIAS=""
+COMMITTED=0
+TOKEN=""
+cleanup_on_exit() {
+  local rc=$?
+  unset TOKEN || true
+  if [ "$COMMITTED" = 1 ]; then
+    return "$rc"
+  fi
+  if [ -n "$PLAN_ID" ]; then
+    local ab_out
+    if ab_out=$(gw_keys abort --plan "$PLAN_ID" 2>&1) && [[ $ab_out == *"✓ aborted"* ]]; then
+      echo "note: aborted pending rotation plan '$PLAN_ID'" >&2
+    else
+      echo "WARNING: could not confirm abort of plan '$PLAN_ID'; recover manually with: keys abort --plan $PLAN_ID" >&2
+    fi
+  elif [ -n "$NEW_ALIAS" ]; then
+    local rv_out
+    if rv_out=$(gw_keys revoke --alias "$NEW_ALIAS" 2>&1) && [[ $rv_out == *"✓ revoked"* ]]; then
+      echo "note: revoked unattached key '$NEW_ALIAS'" >&2
+    else
+      echo "WARNING: could not confirm revoke of key '$NEW_ALIAS'; recover manually with: keys revoke --alias $NEW_ALIAS" >&2
+    fi
+  fi
+  return "$rc"
+}
+trap cleanup_on_exit EXIT INT TERM
 
-  abort_plan() {
-    unset token || true
-    gw_keys abort --plan "$plan_id" >/dev/null 2>&1 || true
-  }
+if [ "$ROTATE" = 1 ] && [ -n "$actives" ]; then
+  # Staged rotation: inherit existing tier/scope unless explicitly passed.
+  stage_args=(stage --alias "$ALIAS")
+  if [ "$TIER_SET" = 1 ]; then
+    stage_args+=(--tier "$TIER")
+    [ "$TIER" = owner ] && echo "note: using explicit --tier owner (requests enter owner content log and compete at owner priority)" >&2
+  fi
+  if [ "$SCOPE_SET" = 1 ]; then
+    stage_args+=(--scope "$SCOPE")
+  fi
+  out=$(gw_keys "${stage_args[@]}")
+  PLAN_ID=$(printf '%s\n' "$out" | sed -n 's/^  plan: //p' | head -n1)
+  TOKEN=$(printf '%s\n' "$out" | grep -oE 'hs_[A-Za-z0-9_-]+' | head -n1 || true)
+  unset out
+  [ -n "$PLAN_ID" ] && [ -n "$TOKEN" ] || { echo "ABORT: gateway CLI did not emit plan id and bearer key"; exit 1; }
 
   # Probe the public HTTPS MCP endpoint with the replacement key (header via stdin, never argv).
-  if ! printf 'header = "Authorization: Bearer %s"\n' "$token" \
+  if ! printf 'header = "Authorization: Bearer %s"\n' "$TOKEN" \
     | curl -fsS --max-time 15 -K - -X POST \
       -H 'Content-Type: application/json' \
       -H 'Accept: application/json, text/event-stream' \
       -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"m5-project-mcp","version":"1"}}}' \
       "$URL" >/dev/null; then
-    abort_plan
-    echo "ABORT: replacement key probe to $URL failed; rotation aborted and old key kept active" >&2
+    echo "ABORT: replacement key probe to $URL failed" >&2
     exit 1
   fi
-  if ! gw_keys preflight --plan "$plan_id" >/dev/null; then
-    abort_plan
-    echo "ABORT: rotation preflight failed; rotation aborted and old key kept active" >&2
+  if ! gw_keys preflight --plan "$PLAN_ID" >/dev/null; then
+    echo "ABORT: rotation preflight failed" >&2
     exit 1
   fi
-  if ! printf '%s\n' "$token" | sudo /usr/bin/python3 -I -c "$PY_CONFIG_OP" attach "$HARNESS" "$HOME_DIR" "$CFG_REL" "$UID_N" "$GID_N" "$URL"; then
-    abort_plan
-    echo "ABORT: config write failed; rotation aborted and old key kept active" >&2
+  if ! printf '%s\n' "$TOKEN" | sudo /usr/bin/python3 -I -c "$PY_CONFIG_OP" attach "$HARNESS" "$HOME_DIR" "$CFG_REL" "$UID_N" "$GID_N" "$URL"; then
+    echo "ABORT: config write failed" >&2
     exit 1
   fi
-  unset token
-  gw_keys commit --plan "$plan_id"
-  echo "rotated and attached m5 MCP (scope=$SCOPE) for $ACCT at $TARGET"
+  # Re-verify the written token fingerprint before retiring the old key (catches concurrent rewrites).
+  if ! printf '%s\n' "$TOKEN" | sudo /usr/bin/python3 -I -c "$PY_CONFIG_OP" verify_token "$HARNESS" "$HOME_DIR" "$CFG_REL" "$UID_N" "$GID_N" "$URL"; then
+    echo "ABORT: config token verification failed before commit" >&2
+    exit 1
+  fi
+  unset TOKEN
+  COMMITTED=1
+  if ! commit_out=$(gw_keys commit --plan "$PLAN_ID"); then
+    echo "ABORT: config holds the replacement key, but commit failed for plan '$PLAN_ID'." >&2
+    echo "       Recover manually with: keys commit --plan $PLAN_ID (do NOT abort; the new key is already written)." >&2
+    exit 1
+  fi
+  printf '%s\n' "$commit_out"
+  echo "rotated and attached m5 MCP for $ACCT at $TARGET (restart running sessions so they load the new token)"
   exit 0
 fi
 
 # Fresh attach (or --rotate after prior revoke with no active key).
-if [ -n "$any_rows" ]; then
-  out=$(gw_keys rotate --alias "$ALIAS" --tier owner --scope "$SCOPE")
-  new_alias=$(printf '%s\n' "$out" | sed -n "s/.*new active key '\([^']*\)'.*/\1/p" | head -n1)
-else
-  out=$(gw_keys mint --alias "$ALIAS" --tier owner --scope "$SCOPE")
-  new_alias=$(printf '%s\n' "$out" | sed -n "s/^✓ minted [^ ]* key '\([^']*\)'.*/\1/p" | head -n1)
+if [ "$TIER" = owner ]; then
+  echo "note: using explicit --tier owner (requests enter owner content log and compete at owner priority)" >&2
 fi
-token=$(printf '%s\n' "$out" | grep -oE 'hs_[A-Za-z0-9_-]+' | head -n1 || true)
+if [ -n "$any_rows" ]; then
+  rot_args=(rotate --alias "$ALIAS")
+  if [ "$TIER_SET" = 1 ]; then rot_args+=(--tier "$TIER"); fi
+  if [ "$SCOPE_SET" = 1 ]; then rot_args+=(--scope "$SCOPE"); fi
+  out=$(gw_keys "${rot_args[@]}")
+  NEW_ALIAS=$(printf '%s\n' "$out" | sed -n "s/.*new active key '\([^']*\)'.*/\1/p" | head -n1)
+else
+  out=$(gw_keys mint --alias "$ALIAS" --tier "$TIER" --scope "$SCOPE")
+  NEW_ALIAS=$(printf '%s\n' "$out" | sed -n "s/^✓ minted [^ ]* key '\([^']*\)'.*/\1/p" | head -n1)
+fi
+TOKEN=$(printf '%s\n' "$out" | grep -oE 'hs_[A-Za-z0-9_-]+' | head -n1 || true)
 unset out
-[ -n "$token" ] && [ -n "$new_alias" ] || { echo "ABORT: gateway CLI did not emit alias and bearer key"; exit 1; }
+[ -n "$TOKEN" ] && [ -n "$NEW_ALIAS" ] || { echo "ABORT: gateway CLI did not emit alias and bearer key"; exit 1; }
 
-if ! printf '%s\n' "$token" | sudo /usr/bin/python3 -I -c "$PY_CONFIG_OP" attach "$HARNESS" "$HOME_DIR" "$CFG_REL" "$UID_N" "$GID_N" "$URL"; then
-  unset token
-  gw_keys revoke --alias "$new_alias" >/dev/null 2>&1 || true
-  echo "ABORT: config write failed; revoked newly minted key '$new_alias'" >&2
+if ! printf '%s\n' "$TOKEN" | sudo /usr/bin/python3 -I -c "$PY_CONFIG_OP" attach "$HARNESS" "$HOME_DIR" "$CFG_REL" "$UID_N" "$GID_N" "$URL"; then
+  echo "ABORT: config write failed" >&2
   exit 1
 fi
-unset token
-echo "attached m5 MCP (scope=$SCOPE) for $ACCT at $TARGET"
+unset TOKEN
+COMMITTED=1
+echo "attached m5 MCP (tier=${TIER}, scope=${SCOPE}) for $ACCT at $TARGET"

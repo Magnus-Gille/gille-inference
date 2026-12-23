@@ -35,14 +35,18 @@ function queryInventory(report: unknown, want: string, mode: "status" | "active"
 describe("m5-project-mcp.sh (INFER-665)", () => {
   it("parses cleanly with bash -n and enforces security invariants", () => {
     execFileSync("bash", ["-n", SCRIPT_PATH]);
+    expect(script).toContain("TIER=guest");
+    expect(script).toContain("case $TIER in guest|owner) ;;");
     expect(script).toContain("case $SCOPE in inference|ask) ;;");
+    expect(script).toContain('--scope ask requires explicit --tier owner');
     expect(script).not.toMatch(/--scope\s+(admin|agent)/);
+    expect(script).not.toMatch(/zero-outage/i);
     expect(script).not.toContain('sudo -u "$ACCT"');
     expect(script).not.toContain('sudo -n -u "$ACCT"');
-    expect(script).not.toMatch(/echo\s+.*\$token/);
-    expect(script).not.toMatch(/printf\s+.*token.*>>/);
+    expect(script).not.toMatch(/echo\s+.*\$TOKEN/);
+    expect(script).not.toMatch(/printf\s+.*TOKEN.*>>/);
     expect(script).toContain("unset out");
-    expect(script).toContain("unset token");
+    expect(script).toContain("unset TOKEN");
     // Real dir_fd + O_NOFOLLOW + privilege drop defenses (no path-based chown/open/mkstemp).
     expect(script).toContain("os.O_DIRECTORY | os.O_NOFOLLOW");
     expect(script).toContain("os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW");
@@ -52,12 +56,14 @@ describe("m5-project-mcp.sh (INFER-665)", () => {
     expect(script).toContain("os.fchmod(fd, 0o600)");
     expect(script).toContain("src_dir_fd=parent_fd, dst_dir_fd=parent_fd");
     expect(script).not.toContain("tempfile.mkstemp");
-    // Structured JSON inventory + staged zero-outage rotation + verified revoke.
+    // Structured JSON inventory + staged rotation with pre-commit fingerprint check + verified revoke.
     expect(script).toContain("gw_keys inventory --all --json");
-    expect(script).toContain("gw_keys stage --alias");
+    expect(script).toContain("stage_args=(stage --alias \"$ALIAS\")");
     expect(script).toContain("gw_keys preflight --plan");
+    expect(script).toContain("verify_token");
     expect(script).toContain("gw_keys commit --plan");
     expect(script).toContain("gw_keys abort --plan");
+    expect(script).toContain("trap cleanup_on_exit EXIT INT TERM");
     expect(script).toContain('*"✓ revoked"*');
     expect(script).not.toContain('startswith(want + "-")');
   });
@@ -180,6 +186,21 @@ describe("m5-project-mcp.sh (INFER-665)", () => {
       expect(status.status).toBe(0);
       expect(status.stdout).toContain("https://inference.example.com/mcp");
       expect(status.stdout).not.toContain("hs_test_secret_token_123");
+
+      const okVerify = spawnSync(
+        "python3",
+        ["-I", "-c", pyConfigOp, "verify_token", "agy", home, ".gemini/config/mcp_config.json", "1000", "1000", ""],
+        { input: "hs_test_secret_token_123\n", encoding: "utf8" },
+      );
+      expect(okVerify.status).toBe(0);
+
+      const badVerify = spawnSync(
+        "python3",
+        ["-I", "-c", pyConfigOp, "verify_token", "agy", home, ".gemini/config/mcp_config.json", "1000", "1000", ""],
+        { input: "hs_wrong_token_999\n", encoding: "utf8" },
+      );
+      expect(badVerify.status).toBe(1);
+      expect(badVerify.stderr).toContain("token changed");
 
       const revoke = spawnSync(
         "python3",
