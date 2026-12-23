@@ -115,6 +115,9 @@ export function windowHoldCovers(evidence: { holdModel?: unknown; jobHoldExpires
   return holdAt >= expiresAt ? null : "the job-queue hold ends before the window";
 }
 
+/** Exclusive window duration for fenced recovery of an interrupted roster promotion (INFER-620). */
+export const ROSTER_RECOVER_WINDOW_SECONDS = 1800;
+
 export const ROSTER_LIMITS = {
   /** Same floor as gate B and the canary: at least 8 GiB usable host memory before and after. */
   minUsableBytes: 8 * 1024 ** 3,
@@ -313,13 +316,17 @@ export function attestationFor(input: {
 }
 
 export interface RosterReceipt {
+  mode?: "change" | "recover";
   verdict?: unknown;
   startError?: unknown;
   closeError?: unknown;
   windowOpened?: unknown;
   windowClosed?: unknown;
   promoted?: unknown;
+  promoteOk?: unknown;
   rolledBack?: unknown;
+  recovered?: unknown;
+  recoveredBackupId?: unknown;
   recoveryNeeded?: unknown;
   restoreTarget?: unknown;
   residency?: unknown;
@@ -328,7 +335,6 @@ export interface RosterReceipt {
   attestationWritten?: unknown;
   keySelfRevoked?: unknown;
   childError?: unknown;
-  promoteOk?: unknown;
   /** False when the window opened but nothing on the backend was changed. */
   mutated?: unknown;
 }
@@ -337,7 +343,7 @@ export interface RosterReceipt {
 export function rosterFinishChecks(r: RosterReceipt): Array<[boolean, string]> {
   const opened = r.windowOpened !== false;
   const residency = Array.isArray(r.residency) ? r.residency : null;
-  return [
+  const common: Array<[boolean, string]> = [
     [r.recoveryNeeded === false, "ingen avbruten ändring (ingen promote.pending kvar)"],
     [
       r.windowClosed === true && (!opened || r.closeError === null),
@@ -351,9 +357,44 @@ export function rosterFinishChecks(r: RosterReceipt): Array<[boolean, string]> {
         : "llama-swap har samma laddade modell som före fönstret",
     ],
     [r.anomaly === null, "ingen OOM-kill och inga ändrade skyddade tjänster"],
+  ];
+  if (r.mode === "recover") {
+    return [
+      ...common,
+      [r.recovered === true, "avbruten ändring återställd från säkerhetskopia"],
+    ];
+  }
+  return [
+    ...common,
     [r.promoted !== true || r.attestationWritten === true, "attesteringen är skriven för den ändrade modellen"],
     [r.promoteOk !== true || r.attestationWritten === true, "attesteringen finns även när rostern redan stämde"],
   ];
+}
+
+export function renderRosterRecoverSummary(input: {
+  verdict: string;
+  recovered: boolean;
+  backupId: string | null;
+  restore: string | null;
+  residency: string[];
+  windowClosed: boolean;
+  closeError: string | null;
+  anomaly: string | null;
+  startError: string | null;
+}): string {
+  const out = [
+    "# Roster recovery (INFER-620)",
+    "",
+    `- Result: **${input.verdict}**`,
+    `- Recovered: ${input.recovered ? "yes" : "no"}${input.backupId === null ? "" : ` (${input.backupId})`}`,
+    `- Restored resident: ${input.restore ?? "none was loaded"}`,
+    `- Window released: ${input.windowClosed ? "yes" : "NO"}${input.closeError === null ? "" : ` (${input.closeError})`}`,
+  ];
+  if (input.startError !== null) out.push(`- Error: ${input.startError}`);
+  if (input.anomaly !== null) out.push(`- Host anomaly: ${input.anomaly}`);
+  if (input.residency.length > 0) out.push(`- Residency problems: ${input.residency.join("; ")}`);
+  out.push("");
+  return out.join("\n");
 }
 
 export function renderRosterSummary(input: {

@@ -78,11 +78,13 @@ import {
   grantOnlyListed,
   lastEnvValue,
   parseRosterConfig,
+  renderRosterRecoverSummary,
   renderRosterSummary,
   residencyMatches,
   resolvedLlamaSpec,
   restoreTarget,
   ROSTER_LIMITS,
+  ROSTER_RECOVER_WINDOW_SECONDS,
   ROSTER_RUN_ID,
   ROSTER_RUNS_ROOT,
   rosterWindowTtlSeconds,
@@ -90,7 +92,7 @@ import {
   type RosterConfig,
 } from "../src/homeserver/roster-change.js";
 import { assertKeyShape, checkKey, gateBWarmupRequest, keyCheckProblems, readMaintenanceKey, type KeyCheck } from "./gate-b-calibration.js";
-import { promoteTransactionally, promotionPending } from "./promote-manual.js";
+import { promoteTransactionally, promotionPending, readPendingRecovery, recoverTransactionally } from "./promote-manual.js";
 import { boundFetch } from "./release-canary.js";
 
 const run = promisify(execFile);
@@ -666,8 +668,357 @@ export async function executeRosterWindow(
   };
 }
 
+export interface RosterRecoverWindowParams {
+  gatewayOrigin: string;
+  apiKey: string;
+  ttlSeconds: number;
+  baseline: GuardBaseline;
+}
+
+export interface RosterRecoverWindowDeps {
+  fetch: typeof fetch;
+  recoverTransactionally: () => Promise<{ recovered: boolean; backupId: string | null }>;
+  promotionPending: () => boolean;
+  readUnits: (units: readonly string[]) => Promise<ProtectedUnitState[]>;
+  readSample: () => Promise<HostSample>;
+  runMaintenanceWindowCommand: typeof runMaintenanceWindowCommand;
+  now: () => number;
+  sleep: (ms: number) => Promise<void>;
+  signal: AbortSignal;
+  log: (message: string) => void;
+  rosterKeyAlias: string | undefined;
+}
+
+export interface RosterRecoverWindowRunResult {
+  mode: "recover";
+  verdict: "GO" | "NO-GO";
+  endStateVerified: boolean;
+  windowOpened: boolean;
+  windowClosed: boolean;
+  recovered: boolean;
+  recoveredBackupId: string | null;
+  recoveryNeeded: boolean;
+  mutated: boolean;
+  restoreTarget: string | null;
+  residency: string[];
+  residencyRead: boolean;
+  anomaly: string | null;
+  keySelfRevoked: boolean;
+  startError: string | null;
+  closeError: string | null;
+  childError: string | null;
+  promoteError: string | null;
+  windowEvidence: Awaited<ReturnType<typeof runMaintenanceWindowCommand>> | null;
+}
+
+/**
+ * Recover an interrupted promote-manual transaction strictly inside a verified exclusive
+ * maintenance window held through residency restoration (INFER-620).
+ */
+export async function executeRosterRecoverWindow(
+  params: RosterRecoverWindowParams,
+  deps: RosterRecoverWindowDeps,
+): Promise<RosterRecoverWindowRunResult> {
+  const { gatewayOrigin, apiKey, ttlSeconds, baseline } = params;
+  const fetchImpl = deps.fetch;
+  let windowOpened = false;
+  let mutated = false;
+  let startError: string | null = null;
+  let closeError: string | null = null;
+  let childError: string | null = null;
+  let childThrown: unknown = undefined;
+  let promoteError: string | null = null;
+  let recovered = false;
+  let recoveredBackupId: string | null = null;
+  let recoveryNeeded = deps.promotionPending();
+  let target: string | null = null;
+  let residency: string[] = [];
+  let residencyRead = false;
+  let anomaly: string | null = null;
+  let windowEvidence: Awaited<ReturnType<typeof runMaintenanceWindowCommand>> | null = null;
+
+  const checkHost = async (): Promise<void> => {
+    try {
+      const units = await deps.readUnits([...GUARDED_UNITS, ...WATCHED_UNITS]);
+      const found = hostAnomaly(baseline, await deps.readSample(), units);
+      if (found !== null && anomaly === null) anomaly = found;
+      const swap = (await deps.readUnits(["llama-swap.service"]))[0];
+      if (swap?.activeState !== "active" && anomaly === null) anomaly = `llama-swap.service is ${swap?.activeState ?? "missing"}`;
+    } catch (err) {
+      if (anomaly === null) anomaly = `host check failed: ${errorText(err)}`;
+    }
+  };
+  const safeToRelease = (): boolean => anomaly === null && (!mutated || (!recoveryNeeded && residencyRead && residency.length === 0));
+
+  const recoverInsideWindow = async (opened: MaintenanceWindowOpeningEvidence, deadlineAt: number): Promise<number> => {
+    deps.log(`window open (exclusive, recover); ${opened.runningModels.length} model(s) reported resident`);
+    const hold = windowHoldCovers(opened);
+    if (hold !== null) throw new Error(`the maintenance window is not covered by one job-queue hold: ${hold}`);
+    target = restoreTarget(opened.runningModels).model;
+    const before = await readResidency(fetchImpl);
+    residencyRead = true;
+    residency = residencyMatches(before, target);
+    if (residency.length > 0) throw new Error(`residency differs from the window's evidence: ${residency.join("; ")}`);
+    deps.signal.throwIfAborted();
+    if (!deps.promotionPending()) {
+      throw new Error("no interrupted promotion recorded (promote.pending is absent); nothing to recover");
+    }
+    const leftSeconds = Math.floor((deadlineAt - deps.now()) / 1000);
+    if (leftSeconds < ROSTER_LIMITS.mutationBudgetSeconds) {
+      throw new Error(`only ${leftSeconds} s of the window left (< ${ROSTER_LIMITS.mutationBudgetSeconds} s needed); not starting recovery`);
+    }
+    deps.log(`recovering interrupted promotion (restore afterwards: ${target ?? "nothing"})`);
+    mutated = true;
+    residencyRead = false;
+    residency = [];
+    try {
+      const result = await deps.recoverTransactionally();
+      recovered = result.recovered;
+      recoveredBackupId = result.backupId;
+      recoveryNeeded = deps.promotionPending();
+      if (!recovered) throw new Error("no interrupted promotion recorded inside lock");
+      deps.log(`recovered ${recoveredBackupId}`);
+    } catch (err) {
+      promoteError = errorText(err);
+      const rawPromoteMsg = err instanceof Error ? err.message : "";
+      recoveryNeeded = deps.promotionPending();
+      if (/another promotion holds|could not take/.test(rawPromoteMsg)) anomaly ??= "another promote-manual holds the llama-swap lock";
+      deps.log(`recovery failed: ${promoteError}`);
+    }
+    if (anomaly !== null) throw new Error(`stopping before touching llama-swap again: ${anomaly}`);
+    await checkHost();
+    if (recoveryNeeded) throw new Error("an interrupted promotion left its recovery record; not touching llama-swap further");
+    residencyRead = false;
+    await unloadAll(fetchImpl, deps.sleep, deps.now);
+    const listed = (await (await fetchImpl(`${LLAMASWAP_ORIGIN}/v1/models`, { signal: AbortSignal.timeout(10_000) })).json()) as { data?: Array<{ id?: unknown }> };
+    if (target !== null) {
+      if (!(listed.data ?? []).some((m) => m.id === target)) throw new Error(`${target} is no longer in the roster; cannot restore it`);
+      await restoreModel(target, fetchImpl);
+    }
+    residency = residencyMatches(await readResidency(fetchImpl), target);
+    residencyRead = true;
+    deps.log(residency.length === 0 ? `residency restored (${target ?? "nothing loaded"})` : `residency NOT restored: ${residency.join("; ")}`);
+    await checkHost();
+    return promoteError === null && recovered && residency.length === 0 && anomaly === null ? 0 : 1;
+  };
+
+  try {
+    windowEvidence = await deps.runMaintenanceWindowCommand(
+      {
+        baseUrl: gatewayOrigin, ttlSeconds, drainTimeoutSeconds: ROSTER_LIMITS.drainSeconds,
+        abortBeforeExpirySeconds: ROSTER_LIMITS.abortBeforeExpirySeconds, command: ["roster-recover"],
+      },
+      {
+        fetch: fetchImpl,
+        apiKey,
+        signal: deps.signal,
+        canReleaseWindow: safeToRelease,
+        runChild: async (_command, opened, _signal, deadlineAt) => {
+          windowOpened = true;
+          try {
+            return await recoverInsideWindow(opened, deadlineAt);
+          } catch (err) {
+            childThrown = err;
+            childError = errorText(err);
+            await checkHost();
+            throw err;
+          }
+        },
+      },
+    );
+  } catch (err) {
+    const message = errorText(err);
+    const rawMessage = err instanceof Error ? err.message : "";
+    if (!windowOpened) startError = message;
+    else if (err !== childThrown) {
+      closeError = /^maintenance window retained/.test(rawMessage)
+        ? "maintenance window retained until server expiry"
+        : message;
+    }
+  }
+  const windowClosed = await windowInactive(gatewayOrigin, apiKey, fetchImpl);
+  const endStateVerified = windowClosed && !recoveryNeeded && anomaly === null && closeError === null && (!mutated || (residencyRead && residency.length === 0));
+  const verdict: "GO" | "NO-GO" = endStateVerified && recovered && residencyRead && residency.length === 0 ? "GO" : "NO-GO";
+  const keySelfRevoked = endStateVerified ? await selfRevoke(gatewayOrigin, apiKey, deps.rosterKeyAlias, fetchImpl) : false;
+  return {
+    mode: "recover",
+    verdict,
+    endStateVerified,
+    windowOpened,
+    windowClosed,
+    recovered,
+    recoveredBackupId,
+    recoveryNeeded,
+    mutated,
+    restoreTarget: target,
+    residency,
+    residencyRead,
+    anomaly,
+    keySelfRevoked,
+    startError,
+    closeError,
+    childError,
+    promoteError,
+    windowEvidence,
+  };
+}
+
+async function staticRecoverProblems(gatewayOrigin: string): Promise<{
+  problems: string[];
+  facts: Record<string, unknown>;
+  sample: HostSample;
+  units: ProtectedUnitState[];
+}> {
+  const problems: string[] = [];
+  if (process.getuid?.() !== 0) problems.push("the runner must run as root (the live llama-swap config is root-owned)");
+  let pendingRecovery = false;
+  let backupId: string | null = null;
+  let backupExists = false;
+  try {
+    const pending = readPendingRecovery();
+    pendingRecovery = pending.pending;
+    if (!pending.pending) {
+      problems.push("no interrupted promotion recorded (promote.pending is absent)");
+    } else {
+      backupId = pending.backupId;
+      backupExists = pending.backupExists;
+      if (!pending.backupExists) problems.push(`recovery backup ${pending.backupId} is missing`);
+    }
+  } catch (err) {
+    problems.push(`recovery record invalid: ${errorText(err)}`);
+  }
+  try {
+    const { stdout } = await run("/usr/bin/ss", ["-ltnpH"], { timeout: 10_000, env: childEnv() });
+    for (const [target, unit] of [[gatewayOrigin, "home-gateway.service"], [LLAMASWAP_ORIGIN, "llama-swap.service"]] as const) {
+      const pids = listenerPids(stdout, target);
+      if (pids.length === 0) problems.push(`no listener on ${target}`);
+      for (const pid of pids) {
+        const cgroup = pid > 0 ? readFileSync(`/proc/${pid}/cgroup`, "utf8") : "";
+        if (!cgroup.includes(`/${unit}`)) problems.push(`the listener on ${target} does not belong to ${unit}`);
+      }
+    }
+  } catch (err) {
+    problems.push(`listener check failed: ${errorText(err)}`);
+  }
+  const units = await readUnits([...GUARDED_UNITS, "llama-swap.service", ...WATCHED_UNITS]);
+  for (const u of units) if (!(WATCHED_UNITS as readonly string[]).includes(u.unit) && u.activeState !== "active") problems.push(`${u.unit} is ${u.activeState}`);
+  const sample = await readSample();
+  if (sample.oomKill === null) problems.push("oom_kill unreadable");
+  if (sample.usableBytes < ROSTER_LIMITS.minUsableBytes) problems.push("usable memory below 8 GiB");
+  let runnerRelease: string | null = null;
+  try {
+    runnerRelease = (await run("/usr/bin/git", ["-c", `safe.directory=${process.cwd()}`, "rev-parse", "HEAD"], { env: childEnv(), timeout: 10_000 })).stdout.trim();
+  } catch { /* recorded as null */ }
+  return {
+    problems,
+    sample,
+    units,
+    facts: {
+      mode: "recover",
+      pendingRecovery,
+      backupId,
+      backupExists,
+      gatewayOrigin,
+      runnerRelease,
+      protected: units.map((u) => ({ unit: u.unit, activeState: u.activeState })),
+      usableGiB: Math.round((sample.usableBytes / 1024 ** 3) * 100) / 100,
+      oomKill: sample.oomKill,
+      uid: process.getuid?.() ?? null,
+    },
+  };
+}
+
+async function mainRecover(args: string[]): Promise<void> {
+  const envText = readFileSync(GATEWAY_ENV, "utf8");
+  const gatewayOrigin = gatewayOriginFromEnv(envText);
+  if (args.includes("--dry-run")) {
+    const { problems, facts } = await staticRecoverProblems(gatewayOrigin);
+    let keyCheck: KeyCheck | null = null;
+    if (args.includes("--check-key")) {
+      const key = readMaintenanceKey(process.env);
+      keyCheck = await checkKey(gatewayOrigin, key, boundFetch([gatewayOrigin]));
+      problems.push(...keyCheckProblems(keyCheck));
+    }
+    const gatewayRequests = keyCheck === null ? 0 : 1;
+    console.log(JSON.stringify({ dryRun: true, backendRequests: 0, gatewayRequests, ready: problems.length === 0, problems, keyCheck, ...facts }, null, 2));
+    if (problems.length > 0) process.exitCode = 1;
+    return;
+  }
+  const windowEndRaw = flag("--window-end", args);
+  const windowEnd = windowEndRaw === undefined ? NaN : Date.parse(windowEndRaw);
+  if (!windowEndRaw || !/Z$/.test(windowEndRaw) || !Number.isFinite(windowEnd)) throw new Error("--window-end <ISO-8601 UTC, ending in Z> is required");
+  const runId = flag("--run-id", args);
+  if (runId === undefined) throw new Error("--run-id is required");
+  const apiKey = readMaintenanceKey(process.env);
+  assertKeyShape(apiKey);
+  const outDir = evidenceDir(runId, new Date().toISOString().replace(/[:.]/g, "-"));
+
+  const pre = await staticRecoverProblems(gatewayOrigin);
+  const summary = { ...pre.facts, windowEnd: windowEndRaw };
+  writeEvidence(join(outDir, "plan.json"), `${JSON.stringify(summary, null, 2)}\n`);
+  const fetchImpl = boundFetch([gatewayOrigin, LLAMASWAP_ORIGIN]);
+  let ttlSeconds = 0;
+  try {
+    ttlSeconds = rosterWindowTtlSeconds(Date.now(), windowEnd, ROSTER_RECOVER_WINDOW_SECONDS);
+  } catch (err) {
+    pre.problems.push(errorText(err));
+  }
+  if (pre.problems.length > 0) {
+    const inactive = await windowInactive(gatewayOrigin, apiKey, fetchImpl);
+    writeEvidence(join(outDir, "receipt.json"), `${JSON.stringify({
+      ...summary, mode: "recover", verdict: "NO-GO", startError: `preflight failed: ${pre.problems.join("; ")}`,
+      closeError: null, childError: null, promoteError: null, windowOpened: false, windowClosed: inactive,
+      recovered: false, recoveredBackupId: null, recoveryNeeded: promotionPending(), mutated: false,
+      restoreTarget: null, residency: [], residencyRead: true, anomaly: null, keySelfRevoked: false,
+    }, null, 2)}\n`);
+    throw new Error(`preflight failed: ${pre.problems.join("; ")}`);
+  }
+  const guarded = pre.units.filter((u) => u.unit !== "llama-swap.service");
+  const baseline: GuardBaseline = { oomKill: pre.sample.oomKill!, protectedUnits: guarded };
+  const termination = new AbortController();
+  const onSignal = (s: NodeJS.Signals): void => termination.abort(new Error(`interrupted by ${s}`));
+  for (const s of ["SIGINT", "SIGTERM", "SIGHUP"] as const) process.on(s, onSignal);
+  const result = await executeRosterRecoverWindow(
+    { gatewayOrigin, apiKey, ttlSeconds, baseline },
+    {
+      fetch: fetchImpl,
+      recoverTransactionally,
+      promotionPending,
+      readUnits,
+      readSample,
+      runMaintenanceWindowCommand,
+      now: Date.now,
+      sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
+      signal: termination.signal,
+      log,
+      rosterKeyAlias: process.env["ROSTER_KEY_ALIAS"],
+    },
+  );
+  if (result.windowEvidence !== null) {
+    writeEvidence(join(outDir, "window.json"), `${JSON.stringify(result.windowEvidence, null, 2)}\n`);
+  }
+  const { windowEvidence: _omitWindowEvidence, endStateVerified, ...receiptFields } = result;
+  void _omitWindowEvidence;
+  writeEvidence(join(outDir, "receipt.json"), `${JSON.stringify({ ...summary, ttlSeconds, ...receiptFields }, null, 2)}\n`);
+  writeEvidence(join(outDir, "summary.md"), renderRosterRecoverSummary({
+    verdict: result.verdict,
+    recovered: result.recovered,
+    backupId: result.recoveredBackupId,
+    restore: result.restoreTarget,
+    residency: result.residency,
+    windowClosed: result.windowClosed,
+    closeError: result.closeError,
+    anomaly: result.anomaly,
+    startError: result.startError ?? result.promoteError ?? result.childError,
+  }));
+  log(`${result.verdict}. Window ${result.windowClosed ? "not active" : "STILL ACTIVE"}. Receipt in ${outDir}`);
+  for (const s of ["SIGINT", "SIGTERM", "SIGHUP"] as const) process.removeListener(s, onSignal);
+  if (!endStateVerified || result.verdict !== "GO") process.exitCode = 1;
+}
+
 async function main(): Promise<void> {
   const args = process.argv.slice(2);
+  if (args.includes("--recover")) return mainRecover(args);
   const inputs = readInputs(args);
   const { config, spec } = inputs;
   if (args.includes("--dry-run")) {
