@@ -169,9 +169,10 @@ function pythonLogicalLines(source: string): Token[][] | null {
 }
 
 const PY_COMPOUND_HEADS = new Set(["if", "elif", "else", "for", "async", "while", "try", "except", "finally", "with", "match", "case"]);
-const PY_REFLECTIVE = new Set(["getattr", "setattr", "delattr", "globals", "locals", "vars", "exec", "eval", "__setattr__", "__delattr__", "__dict__"]);
-const PY_MUTATING_REFLECTIVE = new Set(["setattr", "delattr", "__setattr__", "__delattr__", "__dict__", "globals", "vars", "exec", "eval"]);
-const PY_DUNDER_REFLECTIVE = new Set(["__setattr__", "__delattr__", "__dict__"]);
+// Full Python AST semantics beyond this fail-closed lexical allowlist are tracked in INFER-553.
+const PY_REFLECTIVE = new Set(["getattr", "setattr", "delattr", "globals", "locals", "vars", "exec", "eval", "__setattr__", "__delattr__", "__dict__", "builtins", "__builtins__"]);
+const PY_MUTATING_REFLECTIVE = new Set(["getattr", "setattr", "delattr", "__setattr__", "__delattr__", "__dict__", "globals", "vars", "exec", "eval", "builtins", "__builtins__"]);
+const PY_DUNDER_REFLECTIVE = new Set(["__setattr__", "__delattr__", "__dict__", "builtins", "__builtins__"]);
 
 function topLevelColonIndex(tokens: Token[]): number {
   let depth = 0;

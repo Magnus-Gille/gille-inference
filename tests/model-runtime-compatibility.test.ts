@@ -1211,11 +1211,11 @@ describe("LFM3 on the lfm3 runtime (INFER-583)", () => {
       expect(inspectModelRuntimeCompatibility(lfm3Input({ sources })).supported).toBe(false);
     }
 
-    // Legitimate MMPROJ companion, @ModelBase.example, and getattr() inside a def method continue to pass.
+    // Legitimate MMPROJ companion and @ModelBase.example continue to pass.
     const good = lfm3Sources();
     good["conversion/lfm3.py"] =
       `@ModelBase.register("Lfm3ForCausalLM", "Lfm3VlForConditionalGeneration")\n@ModelBase.example("LiquidAI/LFM3-1.7B")\nclass LFM3Model(TextModel):\n` +
-      `    model_arch = gguf.MODEL_ARCH.LFM3\n    def helper(self):\n        return getattr(self, "x", None)\n\n` +
+      `    model_arch = gguf.MODEL_ARCH.LFM3\n    def helper(self):\n        return self.hparams\n\n` +
       `@ModelBase.register("Lfm3ForCausalLM")\nclass GoodMmproj(MmprojModel):\n    model_arch = gguf.MODEL_ARCH.MMPROJ\n`;
     expect(inspectModelRuntimeCompatibility(lfm3Input({ sources: good })).supported).toBe(true);
   });
@@ -1251,6 +1251,10 @@ describe("LFM3 on the lfm3 runtime (INFER-583)", () => {
       `@ModelBase.register("Lfm3ForCausalLM")\nclass LFM3Model(TextModel):\n    model_arch = gguf.MODEL_ARCH.LFM3\n    def __init__(self):\n        any(0 for self.model_arch in [gguf.MODEL_ARCH.LFM2])\n`,
       `@ModelBase.register("Lfm3ForCausalLM")\nclass LFM3Model(TextModel):\n    model_arch = gguf.MODEL_ARCH.LFM3\n    def f(self):\n        self.__dict__["model_arch"] = gguf.MODEL_ARCH.LFM2\n`,
       `@ModelBase.register("Lfm3ForCausalLM")\nclass LFM3Model(TextModel):\n    model_arch = gguf.MODEL_ARCH.LFM3\n    def f(self):\n        vars(self)["model_arch"] = gguf.MODEL_ARCH.LFM2\n`,
+      // INFER-584 R6: getattr/builtins/__builtins__ rejected everywhere (full AST tracked in INFER-553).
+      `@ModelBase.register("Lfm3ForCausalLM")\nclass LFM3Model(TextModel):\n    model_arch = gguf.MODEL_ARCH.LFM3\n    def __init__(self):\n        getattr(self, "__dict__")["model_arch"] = gguf.MODEL_ARCH.LFM2\n`,
+      `import builtins\n@ModelBase.register("Lfm3ForCausalLM")\nclass LFM3Model(TextModel):\n    model_arch = gguf.MODEL_ARCH.LFM3\n    def __init__(self):\n        builtins.setattr(self, "model_arch", gguf.MODEL_ARCH.LFM2)\n`,
+      `import builtins\n@ModelBase.register("Lfm3ForCausalLM")\nclass LFM3Model(TextModel):\n    model_arch = gguf.MODEL_ARCH.LFM3\n    def __init__(self):\n        builtins.vars(self)["model_arch"] = gguf.MODEL_ARCH.LFM2\n`,
     ]) {
       const sources = lfm3Sources();
       sources["conversion/lfm3.py"] = bad;
