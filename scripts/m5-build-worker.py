@@ -280,6 +280,7 @@ def fixture_lock(state, fixtures):
 
 
 FIXTURE_ACTIVE = 'fixture-active'
+PREWARM_ACTIVE = 'prewarm-active'
 
 
 def fixture_lock_held(locks):
@@ -374,6 +375,79 @@ def check_fixture_residue(config, locks, worktree_id=None):
                          'build_fixture_busy')
     if worktree_id is None:
         marker.unlink()
+
+
+PREWARM_NAME_RE = re.compile(rb'gille-prewarm-[a-f0-9]{12}')
+
+
+def prewarm_launcher_alive(name=None):
+    """True while any process of this account carries a prewarm container name in argv."""
+    target = name.encode() if name is not None else None
+    uid = os.getuid()
+    try:
+        entries = list(PROC.iterdir())
+    except OSError as exc:
+        raise BuildError('Cannot verify no prewarm launcher is running; retry later.') from exc
+    for entry in entries:
+        if not entry.name.isdigit():
+            continue
+        try:
+            if entry.stat().st_uid != uid:
+                continue
+            argv = (entry / 'cmdline').read_bytes().split(b'\0')
+        except OSError:
+            continue
+        for arg in argv:
+            if (arg == target) if target is not None else bool(PREWARM_NAME_RE.fullmatch(arg)):
+                return True
+    return False
+
+
+def check_prewarm_residue(config, locks):
+    """Refuse any build while a prewarm container, launcher, or unresolved marker survives (INFER-576)."""
+    marker = locks / PREWARM_ACTIVE
+    try:
+        fd = os.open(marker, os.O_RDONLY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        marker_present = False
+        recorded = None
+    except OSError as exc:
+        raise BuildError('Prewarm state is unsafe; operator cleanup required before the next build.') from exc
+    else:
+        marker_present = True
+        with os.fdopen(fd) as handle:
+            recorded = handle.read(256).strip()
+        if not re.fullmatch(r'gille-prewarm-[a-f0-9]{12}', recorded):
+            raise BuildError('Prewarm state is unsafe; operator cleanup required before the next build.')
+    # Scan /proc even when no marker exists so a launcher orphaned before registration is caught.
+    if prewarm_launcher_alive() or (recorded is not None and prewarm_launcher_alive(recorded)):
+        raise BuildError('A previous prewarm container is not yet confirmed removed; operator cleanup '
+                         'required (podman rm --force as gille-build).')
+    if recorded is not None:
+        try:
+            exists = subprocess.run([config['podman'], 'container', 'exists', recorded],
+                                    env=runtime_environment(), stdout=subprocess.DEVNULL,
+                                    stderr=subprocess.DEVNULL, timeout=10)
+            busy = exists.returncode != 1
+        except (subprocess.SubprocessError, OSError, KeyError):
+            busy = True
+        if busy:
+            raise BuildError('A previous prewarm container is not yet confirmed removed; operator cleanup '
+                             'required (podman rm --force as gille-build).')
+    try:
+        listed = subprocess.run(
+            [config['podman'], 'ps', '-a', '--filter', 'name=^gille-prewarm-', '--format', '{{.Names}}'],
+            env=runtime_environment(), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            text=True, timeout=10)
+    except (subprocess.SubprocessError, OSError, KeyError) as exc:
+        raise BuildError('Cannot verify no prewarm container is running; retry later.') from exc
+    if listed.returncode != 0:
+        raise BuildError('Cannot verify no prewarm container is running; retry later.')
+    if any(line.strip().startswith('gille-prewarm-') for line in listed.stdout.splitlines()):
+        raise BuildError('A prewarm container is still present; operator cleanup required '
+                         '(podman rm --force as gille-build).')
+    if marker_present:
+        marker.unlink(missing_ok=True)
 
 
 @contextlib.contextmanager
@@ -692,6 +766,7 @@ def execute(request, payload, config):
     cleanup_stale(state, config=config)
     with job_locks(state / 'locks', request['worktree_id']), \
             fixture_lock(state / 'locks', request.get('fixtures', [])) as fixture_fd:
+        check_prewarm_residue(config, state / 'locks')
         # Verified after the locks and before the container: the files are root-owned, so the
         # build account cannot change them between this check and the read-only mount.
         container_name = None

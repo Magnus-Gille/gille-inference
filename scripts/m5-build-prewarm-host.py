@@ -1017,9 +1017,71 @@ print(json.dumps({'event': 'activated'}))
 
 # ---------------------------------------------------------------- containers
 
+PREWARM_ACTIVE = 'prewarm-active'
+PROC = Path('/proc')
+
+
+def _write_prewarm_marker(path, name):
+    pending = path.with_name(path.name + '.new')
+    fd = os.open(pending, os.O_CREAT | os.O_TRUNC | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, 'w') as handle:
+        handle.write(name)
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.replace(pending, path)
+
+
+def prewarm_launcher_alive(name):
+    """True while any process of this account carries `name` in its argv (fails closed if /proc unreadable)."""
+    marker = name.encode()
+    uid = os.getuid()
+    try:
+        entries = list(PROC.iterdir())
+    except OSError:
+        return True
+    for entry in entries:
+        if not entry.name.isdigit():
+            continue
+        try:
+            if entry.stat().st_uid != uid:
+                continue
+            argv = (entry / 'cmdline').read_bytes().split(b'\0')
+        except OSError:
+            continue
+        if marker in argv:
+            return True
+    return False
+
+
+def check_prewarm_marker(marker_path):
+    """Refuse a new prewarm if a prior unresolved marker still has a live launcher or container."""
+    try:
+        fd = os.open(marker_path, os.O_RDONLY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        raise Refused('Prewarm state is unsafe; operator cleanup required before retrying.') from exc
+    with os.fdopen(fd) as handle:
+        recorded = handle.read(256).strip()
+    if not re.fullmatch(r'gille-prewarm-[a-f0-9]{12}', recorded):
+        raise Refused('Prewarm state is unsafe; operator cleanup required before retrying.')
+    if prewarm_launcher_alive(recorded):
+        raise Refused(f'Previous prewarm launcher for {recorded} is still running; retry after it exits.')
+    try:
+        exists = subprocess.run([PODMAN, 'container', 'exists', recorded], stdin=subprocess.DEVNULL,
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
+    except (subprocess.SubprocessError, OSError) as exc:
+        raise Refused(f'Previous prewarm container {recorded} could not be checked; retry later.') from exc
+    if exists.returncode != 1:
+        raise Refused(f'Previous prewarm container {recorded} is not yet confirmed removed; '
+                      'operator cleanup required (podman rm --force as gille-build).')
+    marker_path.unlink(missing_ok=True)
+
+
 class Runner:
-    def __init__(self, image):
+    def __init__(self, image, marker_path=None):
         self.image = image
+        self.marker_path = Path(marker_path) if marker_path is not None else None
         self.running = None
         self.child = None
 
@@ -1052,8 +1114,11 @@ class Runner:
         log('step', what=what, container=name, network=spec['network'] or 'default')
         started = time.monotonic()
         self.running = name
-        child = self.child = subprocess.Popen(command, stdin=subprocess.DEVNULL,
-                                              stdout=subprocess.PIPE if capture else None, text=capture)
+        if self.marker_path is not None:
+            _write_prewarm_marker(self.marker_path, name)
+        self.child = subprocess.Popen(command, stdin=subprocess.DEVNULL,
+                                      stdout=subprocess.PIPE if capture else None, text=capture)
+        child = self.child
         output = ''
         last = started
         while True:
@@ -1099,8 +1164,11 @@ class Runner:
         while True:
             try:
                 subprocess.run([PODMAN, 'rm', '--force', '--time=5', name], timeout=left(20), **quiet)
-                if subprocess.run([PODMAN, 'container', 'exists', name], timeout=left(10), **quiet).returncode == 1:
+                if (subprocess.run([PODMAN, 'container', 'exists', name], timeout=left(10), **quiet).returncode == 1
+                        and not prewarm_launcher_alive(name)):
                     self.running = None
+                    if self.marker_path is not None:
+                        self.marker_path.unlink(missing_ok=True)
                     return
             except subprocess.TimeoutExpired:
                 pass
@@ -1262,13 +1330,21 @@ def build_account(args, image):
         for handle in handles:
             os.close(handle)
         raise Refused('The builder image changed while the prewarm started; run it again.')
-    runner = Runner(image)
+    marker_path = HOME / 'state' / 'locks' / PREWARM_ACTIVE
+    runner = Runner(image, marker_path=marker_path)
     scratch = None
     try:
         handles += hold_all_build_slots()
+        check_prewarm_marker(marker_path)
         containers = subprocess.run([PODMAN, 'ps', '-q'], capture_output=True, text=True, check=True).stdout
         if containers.strip():
             raise Refused('Build-account containers are still running; retry when the builder is idle.')
+        prewarm_containers = subprocess.run(
+            [PODMAN, 'ps', '-a', '--filter', 'name=^gille-prewarm-', '-q'],
+            capture_output=True, text=True, check=True).stdout
+        if prewarm_containers.strip():
+            raise Refused('A prewarm container is still present; operator cleanup required '
+                          '(podman rm --force as gille-build).')
         for leftover in repo.glob('.prewarm-*'):  # from an interrupted run; private to this tool
             if leftover.is_dir() and not leftover.is_symlink():
                 remove_tree(leftover)

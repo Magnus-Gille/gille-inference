@@ -475,7 +475,11 @@ with open(os.environ['FAKE_LOG'], 'a') as log:
     log.write(json.dumps(argv) + '\n')
 if argv[:2] == ['container', 'exists']:
     sys.exit(int(os.environ.get('FAKE_EXISTS', '1')))
-if argv[:1] in (['ps'], ['rm']):
+if argv[:1] == ['ps']:
+    if '--filter' in argv and os.environ.get('FAKE_PREWARM_PS'):
+        print(os.environ['FAKE_PREWARM_PS'])
+    sys.exit(0)
+if argv[:1] == ['rm']:
     sys.exit(0)
 mounts = {}
 for i, a in enumerate(argv):
@@ -539,6 +543,7 @@ class BuildAccount(unittest.TestCase):
         patches = [mock.patch.object(p, 'HOME', self.home), mock.patch.object(p, 'PODMAN', str(podman)),
                    mock.patch.object(p, 'FORBID_ROOT', False), mock.patch.object(p, 'INSTALL_LOCK', False),
                    mock.patch.object(p, 'check_filesystem', lambda need_free=True: None), mock.patch.object(p, 'RESERVE', 0),
+                   mock.patch.object(p, 'prewarm_launcher_alive', return_value=False),
                    mock.patch.dict(os.environ, {'FAKE_LOG': str(self.log), 'FAKE_FILES': str(self.files)})]
         for patch in patches:
             patch.start()
@@ -681,13 +686,68 @@ class BuildAccount(unittest.TestCase):
         self.assertFalse((self.cache / 'local-registry').exists())
 
     def test_container_that_will_not_go_away_is_reported(self):
-        runner = p.Runner('img@sha256:' + 'c' * 64)
-        runner.running = 'gille-prewarm-x'
+        marker = self.home / 'state/locks' / p.PREWARM_ACTIVE
+        runner = p.Runner('img@sha256:' + 'c' * 64, marker_path=marker)
+        runner.running = 'gille-prewarm-0123456789ab'
+        marker.write_text(runner.running)
         with mock.patch.dict(os.environ, {'FAKE_EXISTS': '0'}), self.assertRaisesRegex(p.Refused, 'intervention'):
             runner.stop(seconds=2)
-        runner.running = 'gille-prewarm-y'
+        self.assertTrue(marker.exists())
+        runner.running = 'gille-prewarm-abcdef012345'
+        marker.write_text(runner.running)
         runner.stop()
         self.assertIsNone(runner.running)
+        self.assertFalse(marker.exists())
+
+    def test_runner_writes_marker_before_launch_and_clears_after_stop(self):
+        marker = self.home / 'state/locks' / p.PREWARM_ACTIVE
+        runner = p.Runner('img@sha256:' + 'c' * 64, marker_path=marker)
+        seen = []
+        real_popen = p.subprocess.Popen
+        def spy_popen(*a, **kw):
+            argv = a[0] if a else kw.get('args', [])
+            if len(argv) > 1 and argv[0] == p.PODMAN and argv[1] == 'run':
+                seen.append(marker.read_text() if marker.exists() else None)
+            return real_popen(*a, **kw)
+        with mock.patch.object(p.subprocess, 'Popen', side_effect=spy_popen):
+            runner.run('noop', network='none', mounts=[], env={}, workdir='/tmp', argv=['true'])
+        self.assertEqual(len(seen), 1)
+        self.assertRegex(seen[0], r'^gille-prewarm-[a-f0-9]{12}$')
+        self.assertFalse(marker.exists())
+
+    def test_refuses_when_stopped_prewarm_container_exists(self):
+        with mock.patch.dict(os.environ, {'FAKE_PREWARM_PS': 'deadbeef1234'}), \
+                self.assertRaisesRegex(p.Refused, 'prewarm container is still present'):
+            self.run_account()
+        self.assertEqual(self.calls(), [])
+
+    def test_stop_keeps_marker_while_launcher_is_alive_and_build_account_checks_marker(self):
+        marker = self.home / 'state/locks' / p.PREWARM_ACTIVE
+        name = 'gille-prewarm-0123456789ab'
+        marker.write_text(name)
+        runner = p.Runner('img@sha256:' + 'c' * 64, marker_path=marker)
+        runner.running = name
+        with mock.patch.object(p, 'prewarm_launcher_alive', return_value=True):
+            with self.assertRaisesRegex(p.Refused, 'intervention'):
+                runner.stop(seconds=1)
+            self.assertTrue(marker.exists())
+            with self.assertRaisesRegex(p.Refused, 'launcher'):
+                self.run_account()
+        self.assertTrue(marker.exists())
+
+    def test_stop_runs_rm_even_while_conmon_matches_name_and_clears_marker_after(self):
+        marker = self.home / 'state/locks' / p.PREWARM_ACTIVE
+        name = 'gille-prewarm-0123456789ab'
+        marker.write_text(name)
+        runner = p.Runner('img@sha256:' + 'c' * 64, marker_path=marker)
+        runner.running = name
+        # Simulate conmon carrying the container name until `podman rm --force` removes it.
+        def alive(_name):
+            return not any(line.startswith('["rm",') for line in (self.log.read_text().splitlines() if self.log.exists() else []))
+        with mock.patch.object(p, 'prewarm_launcher_alive', side_effect=alive):
+            runner.stop(seconds=5)
+        self.assertIsNone(runner.running)
+        self.assertFalse(marker.exists())
 
     def test_failed_activation_is_resolved_by_the_next_run(self):
         self.run_account()

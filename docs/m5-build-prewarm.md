@@ -165,9 +165,11 @@ and a leftover from a killed run is removed at the next start.
 - ONNX Runtime support reads the `dist.txt` layout of ort-sys `2.0.0-rc.12`; other versions are
   refused at `dry-run` until a reviewed change adds them.
   A container whose removal cannot be confirmed keeps the build slots held for up to five minutes
-  of retries, then stops the run with an error that asks for operator cleanup. The worker does not
-  yet refuse builds while such a container survives; until it does (INFER-576), do not
-  start builds after that error before `podman ps` as `gille-build` shows nothing.
+  of retries, then stops the run with an error that asks for operator cleanup. Its `prewarm-active`
+  marker stays in `state/locks`, and both the build worker and the next prewarm refuse to start
+  while that marker, a surviving launcher, or any `gille-prewarm-*` container remains
+  (`INFER-576`), until `podman rm --force` as `gille-build` removes it (after which the next build
+  or prewarm confirms absence and clears the marker).
 - The manifest checks cover every `Cargo.toml` in the named subtree (fail-closed, so a stale
   lock cannot hide a new member), except a separate project: a directory below the workspace with
   its own `Cargo.lock` and its own `[workspace]` root (so Cargo cannot make it a member), such as
