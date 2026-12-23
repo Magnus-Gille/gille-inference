@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
@@ -320,7 +320,8 @@ describe("m5-jobd ordering and fit (pure decision)", () => {
   });
 });
 
-describe("m5-jobd daemon", () => {
+// m5-jobd authenticates UNIX-socket callers with Linux SO_PEERCRED (INFER-669).
+describe.skipIf(process.platform !== "linux")("m5-jobd daemon", () => {
   it("queues, starts one job at a time and starts the next when the first has ended", async () => {
     await startDaemon(policy());
     const a = cli("submit", "run", "--mem", "8", "--runtime", "10m", "--", "--secret-arg", "s3cr3t");
@@ -803,7 +804,8 @@ print(json.dumps({**after, "state2": d.state["leases"][0]["state"]}))
   });
 });
 
-describe("m5-jobd leases and window holds (privileged caller)", () => {
+// m5-jobd authenticates UNIX-socket callers with Linux SO_PEERCRED (INFER-669).
+describe.skipIf(process.platform !== "linux")("m5-jobd leases and window holds (privileged caller)", () => {
   const units = () => join(dir, "units");
   function dispatcher(active = true, inv = "a".repeat(32)): void {
     put(join(units(), "krutrok-render-dispatch.service"),
@@ -900,7 +902,7 @@ describe("m5job-exec", () => {
     const { base, exe } = tree();
     const r = run({ exe, argv: ["a b", "--x"], cwd: join(base, "work"), uid: ME, env: { PATH: "/usr/bin:/bin", HOME: "/h" } }, base);
     expect(r.code, r.text).toBe(0);
-    expect(r.text).toContain(`cwd=${join(base, "work")} args=a b --x home=/h extra=none`);
+    expect(r.text).toContain(`cwd=${realpathSync(join(base, "work"))} args=a b --x home=/h extra=none`);
   });
 
   it("refuses a writable program, a spec for another account and extra environment", () => {
