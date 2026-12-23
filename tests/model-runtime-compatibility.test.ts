@@ -18,6 +18,7 @@ import {
   renderModelRuntimeCompatibilityMarkdown,
   type RuntimeCompatibilityInput,
 } from "../src/homeserver/model-runtime-compatibility.js";
+import { lexPython } from "../src/homeserver/source-structure.js";
 
 const REVISION = "0123456789abcdef0123456789abcdef01234567";
 
@@ -39,7 +40,7 @@ function sources(architecture = "Qwen3_5ForCausalLM"): Record<string, string> {
     "conversion/qwen.py": `@ModelBase.register("${architecture}")\nclass ${converterClass}:\n model_arch = gguf.MODEL_ARCH.${arch}\n`,
     "gguf-py/gguf/constants.py": `${arch} = auto()\nMODEL_ARCH.${arch}: "${lower}"\n`,
     "src/llama-arch.cpp": `{ LLM_ARCH_${arch}, "${lower}" },\n`,
-    "src/llama-model.cpp": `case LLM_ARCH_${arch}: return new ${modelClass}(params);\n`,
+    "src/llama-model.cpp": `switch (arch) {\ncase LLM_ARCH_${arch}: return new ${modelClass}(params);\n}\n`,
     [modelFile]: `void ${modelClass}::load_arch_hparams() {}\nvoid ${modelClass}::build_arch_graph() {}\n${modelClass}::graph_mtp::graph_mtp() {}\nLLM_GRAPH_TYPE_DECODER_MTP\n`,
     "common/speculative.cpp": `qwen35 qwen35moe MTP common_speculative_impl_draft_mtp\n`,
   };
@@ -251,7 +252,7 @@ describe("architecture family table", () => {
           `    model_arch = gguf.MODEL_ARCH.QWEN4EXP\n`,
         "gguf-py/gguf/constants.py": `    QWEN4EXP         = auto()\n    MODEL_ARCH.QWEN4EXP:         "qwen4exp",\n`,
         "src/llama-arch.cpp": `    { LLM_ARCH_QWEN4EXP,         "qwen4exp"         },\n`,
-        "src/llama-model.cpp": `        case LLM_ARCH_QWEN4EXP:\n            return new llama_model_qwen4exp(params);\n`,
+        "src/llama-model.cpp": `switch (arch) {\n        case LLM_ARCH_QWEN4EXP:\n            return new llama_model_qwen4exp(params);\n}\n`,
         "src/models/qwen4exp.cpp":
           `void llama_model_qwen4exp::load_arch_hparams(llama_model_loader & ml) {}\n` +
           `std::unique_ptr<llm_graph_context> llama_model_qwen4exp::build_arch_graph(const llm_graph_params & params) const {\n` +
@@ -919,7 +920,7 @@ describe("LFM3 on the lfm3 runtime (INFER-583)", () => {
         `class LFM3Model(TextModel):\n    model_arch = gguf.MODEL_ARCH.LFM3\n`,
       "gguf-py/gguf/constants.py": `    LFM3             = auto()\n    MODEL_ARCH.LFM3:             "lfm3",\n`,
       "src/llama-arch.cpp": `    { LLM_ARCH_LFM3,             "lfm3"             },\n`,
-      "src/llama-model.cpp": `        case LLM_ARCH_LFM3:\n            return new llama_model_lfm3(params);\n`,
+      "src/llama-model.cpp": `switch (arch) {\n        case LLM_ARCH_LFM3:\n            return new llama_model_lfm3(params);\n}\n`,
       "src/models/lfm3.cpp":
         `void llama_model_lfm3::load_arch_hparams(llama_model_loader & ml) {}\n` +
         `std::unique_ptr<llm_graph_context> llama_model_lfm3::build_arch_graph(const llm_graph_params & params) const {}\n`,
@@ -952,7 +953,7 @@ describe("LFM3 on the lfm3 runtime (INFER-583)", () => {
   it("fails closed on a runtime without the lfm3 model", () => {
     const sources = lfm3Sources();
     delete sources["src/models/lfm3.cpp"];
-    sources["src/llama-model.cpp"] = `        case LLM_ARCH_LFM2:\n            return new llama_model_lfm2(params);\n`;
+    sources["src/llama-model.cpp"] = `switch (arch) {\n        case LLM_ARCH_LFM2:\n            return new llama_model_lfm2(params);\n}\n`;
     const result = inspectModelRuntimeCompatibility(lfm3Input({ sources }));
     expect(result.supported).toBe(false);
   });
@@ -1014,6 +1015,96 @@ describe("LFM3 on the lfm3 runtime (INFER-583)", () => {
       `@ModelBase.register("Lfm3ForCausalLM", "Lfm3VlForConditionalGeneration")\nclass LFM3Model(TextModel):\n` +
       `    model_arch = gguf.MODEL_ARCH.LFM3\n\n    def check(self):\n        logger.info(f"layers={len(self.hparams['layer_types'])}")\n`;
     expect(inspectModelRuntimeCompatibility(lfm3Input({ sources })).supported).toBe(true);
+  });
+
+  it("rejects competing non-projector registrations while allowing MmprojModel companions (INFER-584)", () => {
+    // Competing TextModel registration fails closed.
+    for (const competing of [
+      `@ModelBase.register("Lfm3ForCausalLM")\nclass LFM3Model(TextModel):\n    model_arch = gguf.MODEL_ARCH.LFM3\n\n` +
+        `@ModelBase.register("Lfm3ForCausalLM")\nclass RivalTextModel(TextModel):\n    model_arch = gguf.MODEL_ARCH.LFM2\n`,
+      `@ModelBase.register("Lfm3ForCausalLM")\nclass LFM3Model(TextModel):\n    model_arch = gguf.MODEL_ARCH.LFM3\n\n` +
+        `@ModelBase.register("Lfm3ForCausalLM")\nclass RivalBase(ModelBase):\n    pass\n`,
+      `@ModelBase.register("Lfm3ForCausalLM")\nclass LFM3Model(TextModel):\n    model_arch = gguf.MODEL_ARCH.LFM3\n\n` +
+        `@ModelBase.register("Lfm3ForCausalLM")\nclass Hybrid(TextModel, MmprojModel):\n    pass\n`,
+      `@ModelBase.register("Lfm3ForCausalLM")\nclass LFM3Model(TextModel):\n    model_arch = gguf.MODEL_ARCH.LFM3\n\n` +
+        `@ModelBase.register("Lfm3VlForConditionalGeneration")\nclass LFM3Model(TextModel):\n    model_arch = gguf.MODEL_ARCH.LFM3\n`,
+    ]) {
+      const sources = lfm3Sources();
+      sources["conversion/lfm3.py"] = competing;
+      expect(inspectModelRuntimeCompatibility(lfm3Input({ sources })).supported).toBe(false);
+    }
+
+    // Companion MmprojModel class sharing the same architecture stays allowed.
+    const withMmproj = lfm3Sources();
+    withMmproj["conversion/lfm3.py"] =
+      `@ModelBase.register("Lfm3ForCausalLM", "Lfm3VlForConditionalGeneration")\nclass LFM3Model(TextModel):\n    model_arch = gguf.MODEL_ARCH.LFM3\n\n` +
+      `@ModelBase.register("Lfm3ForCausalLM")\nclass LFM3MmprojModel(MmprojModel):\n    pass\n`;
+    expect(inspectModelRuntimeCompatibility(lfm3Input({ sources: withMmproj })).supported).toBe(true);
+  });
+
+  it("handles Python 3.12 PEP 701 nested same-quote f-strings without breaking col0/depth (INFER-584)", () => {
+    const doubleSample =
+      `x = f"{name.removeprefix("[")}"\n` +
+      `@ModelBase.register("Lfm3ForCausalLM")\n` +
+      `class LFM3Model(TextModel):\n` +
+      `    model_arch = gguf.MODEL_ARCH.LFM3\n`;
+    const doubleTokens = lexPython(doubleSample);
+    expect(doubleTokens.find((t) => t.kind === "str")).toMatchObject({ kind: "str", opaque: true });
+    expect(doubleTokens.find((t) => t.text === "class")?.col0).toBe(true);
+    const sourcesDouble = lfm3Sources();
+    sourcesDouble["conversion/lfm3.py"] = doubleSample;
+    expect(inspectModelRuntimeCompatibility(lfm3Input({ sources: sourcesDouble })).supported).toBe(true);
+
+    const singleSample =
+      `y = f'{name.removeprefix('[')}'\n` +
+      `@ModelBase.register("Lfm3ForCausalLM")\n` +
+      `class LFM3Model(TextModel):\n` +
+      `    model_arch = gguf.MODEL_ARCH.LFM3\n`;
+    const singleTokens = lexPython(singleSample);
+    expect(singleTokens.find((t) => t.kind === "str")).toMatchObject({ kind: "str", opaque: true });
+    expect(singleTokens.find((t) => t.text === "class")?.col0).toBe(true);
+    const sourcesSingle = lfm3Sources();
+    sourcesSingle["conversion/lfm3.py"] = singleSample;
+    expect(inspectModelRuntimeCompatibility(lfm3Input({ sources: sourcesSingle })).supported).toBe(true);
+  });
+
+  it("tracks Python class-body indentation and rejects competing annotated/semicolon bindings (INFER-584)", () => {
+    for (const bad of [
+      `@ModelBase.register("Lfm3ForCausalLM")\nclass LFM3Model(TextModel):\n    def f(self):\n        model_arch = gguf.MODEL_ARCH.LFM3\n`,
+      `@ModelBase.register("Lfm3ForCausalLM")\nclass LFM3Model(TextModel):\n    if False:\n        model_arch = gguf.MODEL_ARCH.LFM3\n`,
+      `@ModelBase.register("Lfm3ForCausalLM")\nclass LFM3Model(TextModel):\n    model_arch = gguf.MODEL_ARCH.LFM3\n    model_arch: Any = gguf.MODEL_ARCH.LFM2\n`,
+      `@ModelBase.register("Lfm3ForCausalLM")\nclass LFM3Model(TextModel):\n    model_arch = gguf.MODEL_ARCH.LFM3\n    pass; model_arch = gguf.MODEL_ARCH.LFM2\n`,
+      `@ModelBase.register("Lfm3ForCausalLM")\nclass LFM3Model(TextModel):\n    model_arch = gguf.MODEL_ARCH.LFM3\n    del model_arch\n`,
+      `@ModelBase.register("Lfm3ForCausalLM")\nclass LFM3Model(TextModel):\n    model_arch = gguf.MODEL_ARCH.LFM3\n    a = model_arch = gguf.MODEL_ARCH.LFM2\n`,
+      `@ModelBase.register("Lfm3ForCausalLM")\nclass LFM3Model(TextModel): model_arch = gguf.MODEL_ARCH.LFM3\n`,
+    ]) {
+      const sources = lfm3Sources();
+      sources["conversion/lfm3.py"] = bad;
+      expect(inspectModelRuntimeCompatibility(lfm3Input({ sources })).supported).toBe(false);
+    }
+
+    // Valid annotated class-level binding and local method assignment stay accepted.
+    const valid = lfm3Sources();
+    valid["conversion/lfm3.py"] =
+      `@ModelBase.register("Lfm3ForCausalLM")\nclass LFM3Model(TextModel):\n` +
+      `    model_arch: gguf.MODEL_ARCH = gguf.MODEL_ARCH.LFM3\n` +
+      `    def f(self):\n` +
+      `        model_arch = gguf.MODEL_ARCH.LFM2\n`;
+    expect(inspectModelRuntimeCompatibility(lfm3Input({ sources: valid })).supported).toBe(true);
+  });
+
+  it("requires an active switch case arm in src/llama-model.cpp to return new runtimeClass (INFER-584)", () => {
+    for (const badFactory of [
+      `switch (arch) {\n#if 0\ncase LLM_ARCH_LFM3:\n    return new llama_model_lfm3(params);\n#endif\n}\n`,
+      `switch (arch) {\ncase LLM_ARCH_LFM3:\n    break;\ncase LLM_ARCH_LFM2:\n    return new llama_model_lfm3(params);\n}\n`,
+      `case LLM_ARCH_LFM3:\n    return new llama_model_lfm3(params);\n`,
+    ]) {
+      const sources = lfm3Sources();
+      sources["src/llama-model.cpp"] = badFactory;
+      const result = inspectModelRuntimeCompatibility(lfm3Input({ sources }));
+      expect(result.supported).toBe(false);
+      expect(result.reasons.join("\n")).toMatch(/active case LLM_ARCH_LFM3 arm returns new llama_model_lfm3/);
+    }
   });
 
   it("never echoes non-identifier strings into reasons or the report", () => {

@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 
 import {
   armConstructs,
+  armReturnsNew,
   cppCaseArms,
   cppClassBodies,
   hasCall,
@@ -165,26 +166,159 @@ function pythonLogicalLines(source: string): Token[][] {
   return lines;
 }
 
+const PY_COMPARISONS = new Set(["==", "!=", "<=", ">="]);
+
+function splitTopLevelSemicolons(tokens: Token[]): Token[][] {
+  const parts: Token[][] = [];
+  let current: Token[] = [];
+  let depth = 0;
+  for (const token of tokens) {
+    if (token.kind === "op" && (token.text === "(" || token.text === "[" || token.text === "{")) depth++;
+    else if (token.kind === "op" && (token.text === ")" || token.text === "]" || token.text === "}") && depth > 0) depth--;
+    if (depth === 0 && token.kind === "op" && token.text === ";") {
+      if (current.length > 0) parts.push(current);
+      current = [];
+    } else current.push(token);
+  }
+  if (current.length > 0) parts.push(current);
+  return parts;
+}
+
+function classHeaderHasInlineBody(line: Token[]): boolean {
+  let depth = 0;
+  for (let i = 0; i < line.length; i++) {
+    const token = line[i]!;
+    if (token.kind === "op" && (token.text === "(" || token.text === "[" || token.text === "{")) depth++;
+    else if (token.kind === "op" && (token.text === ")" || token.text === "]" || token.text === "}") && depth > 0) depth--;
+    else if (depth === 0 && token.kind === "op" && token.text === ":") return i < line.length - 1;
+  }
+  return true;
+}
+
+function stmtMentionsModelArchAsTarget(stmt: Token[]): boolean {
+  if (stmt[0]?.kind === "name" && stmt[0].text === "del") {
+    return stmt.some((token, idx) =>
+      token.kind === "name" && token.text === "model_arch" && stmt[idx - 1]?.text !== "."
+    );
+  }
+  let depth = 0;
+  let lastAssignIdx = -1;
+  for (let i = 0; i < stmt.length; i++) {
+    const token = stmt[i]!;
+    if (token.kind === "op" && (token.text === "(" || token.text === "[" || token.text === "{")) depth++;
+    else if (token.kind === "op" && (token.text === ")" || token.text === "]" || token.text === "}") && depth > 0) depth--;
+    else if (depth === 0 && token.kind === "op" && token.text.endsWith("=") && !PY_COMPARISONS.has(token.text)) {
+      lastAssignIdx = i;
+    }
+  }
+  if (lastAssignIdx < 0) return false;
+  for (let i = 0; i < lastAssignIdx; i++) {
+    if (stmt[i]!.kind === "name" && stmt[i]!.text === "model_arch" && stmt[i - 1]?.text !== ".") return true;
+  }
+  return false;
+}
+
+function classBaseNames(header: Token[]): string[] | null {
+  if (header[2]?.kind !== "op" || header[2].text !== "(") return [];
+  let depth = 0;
+  let closeIdx = -1;
+  for (let i = 2; i < header.length; i++) {
+    const token = header[i]!;
+    if (token.kind === "op" && (token.text === "(" || token.text === "[" || token.text === "{")) depth++;
+    else if (token.kind === "op" && (token.text === ")" || token.text === "]" || token.text === "}")) {
+      depth--;
+      if (depth === 0) {
+        closeIdx = i;
+        break;
+      }
+    }
+  }
+  if (closeIdx < 0) return null;
+  const bases: string[] = [];
+  let entry: Token[] = [];
+  const flush = (): boolean => {
+    if (entry.length === 0) return true;
+    // Skip keyword arguments such as `metaclass=...`.
+    if (entry.length >= 2 && entry[0]!.kind === "name" && entry[1]!.kind === "op" && entry[1]!.text === "=") return true;
+    for (let i = 0; i < entry.length; i++) {
+      if (i % 2 === 0 && entry[i]!.kind !== "name") return false;
+      if (i % 2 === 1 && (entry[i]!.kind !== "op" || entry[i]!.text !== ".")) return false;
+    }
+    if (entry.length % 2 === 0) return false;
+    bases.push(entry[entry.length - 1]!.text);
+    return true;
+  };
+  depth = 0;
+  for (let i = 3; i < closeIdx; i++) {
+    const token = header[i]!;
+    if (token.kind === "op" && (token.text === "(" || token.text === "[" || token.text === "{")) depth++;
+    else if (token.kind === "op" && (token.text === ")" || token.text === "]" || token.text === "}") && depth > 0) depth--;
+    if (depth === 0 && token.kind === "op" && token.text === ",") {
+      if (!flush()) return null;
+      entry = [];
+    } else entry.push(token);
+  }
+  if (!flush()) return null;
+  return bases;
+}
+
+function isMmprojOnlyClass(header: Token[]): boolean {
+  const bases = classBaseNames(header);
+  return bases !== null && bases.includes("MmprojModel") && !bases.includes("TextModel") && !bases.includes("ModelBase");
+}
+
 /**
- * True when every module-scope `class <converterClass>` body assigns exactly
- * `model_arch = gguf.MODEL_ARCH.<ggufArch>` as a statement of its own, and at least one such class
- * exists. Reads code tokens only, so comments and docstrings do not count.
+ * True when every module-scope `class <converterClass>` body sets exactly one direct class-level
+ * binding `model_arch = gguf.MODEL_ARCH.<ggufArch>` (plain or annotated), with no competing or
+ * mutating class-level `model_arch` target (INFER-584). Nested suites (methods, `if False:`, etc.)
+ * are skipped by column indentation. Reads code tokens only, so comments and docstrings never count.
  */
 export function converterClassEmits(source: string, converterClass: string, ggufArch: string): boolean {
   const lines = pythonLogicalLines(source);
+  const expectedRhs = ["gguf", ".", "MODEL_ARCH", ".", ggufArch];
+  const matchesRhs = (tokens: Token[]): boolean =>
+    tokens.length === expectedRhs.length && expectedRhs.every((text, k) => tokens[k]!.text === text);
   let found = 0;
   for (let index = 0; index < lines.length; index++) {
     const line = lines[index]!;
     if (line[0]!.col0 !== true || line[0]!.text !== "class" || line[1]?.text !== converterClass) continue;
+    if (classHeaderHasInlineBody(line)) return false;
+    const firstBody = lines[index + 1];
+    if (firstBody === undefined || firstBody[0]!.col0 === true) return false;
+    const bodyIndent = firstBody[0]!.indent ?? 0;
+    if (bodyIndent <= 0) return false;
     let assignments = 0;
     let correct = true;
     for (let body = index + 1; body < lines.length && lines[body]![0]!.col0 !== true; body++) {
-      const statement = lines[body]!;
-      if (statement[0]!.text !== "model_arch" || statement[1]?.text !== "=") continue;
-      assignments++;
-      const expected = ["model_arch", "=", "gguf", ".", "MODEL_ARCH", ".", ggufArch];
-      if (statement.length !== expected.length || !expected.every((text, k) => statement[k]!.text === text)) {
-        correct = false;
+      const statementLine = lines[body]!;
+      const indent = statementLine[0]!.indent ?? 0;
+      if (indent < bodyIndent) return false;
+      if (indent > bodyIndent) continue;
+      for (const stmt of splitTopLevelSemicolons(statementLine)) {
+        if (stmt[0]?.kind === "name" && stmt[0].text === "model_arch" && stmt[1]?.kind === "op" && stmt[1].text === "=") {
+          assignments++;
+          if (!matchesRhs(stmt.slice(2))) correct = false;
+          continue;
+        }
+        if (stmt[0]?.kind === "name" && stmt[0].text === "model_arch" && stmt[1]?.kind === "op" && stmt[1].text === ":") {
+          let depth = 0;
+          let eqIdx = -1;
+          for (let i = 2; i < stmt.length; i++) {
+            const token = stmt[i]!;
+            if (token.kind === "op" && (token.text === "(" || token.text === "[" || token.text === "{")) depth++;
+            else if (token.kind === "op" && (token.text === ")" || token.text === "]" || token.text === "}") && depth > 0) depth--;
+            else if (depth === 0 && token.kind === "op" && token.text === "=") {
+              eqIdx = i;
+              break;
+            }
+          }
+          if (eqIdx >= 0) {
+            assignments++;
+            if (!matchesRhs(stmt.slice(eqIdx + 1))) correct = false;
+          }
+          continue;
+        }
+        if (stmtMentionsModelArchAsTarget(stmt)) correct = false;
       }
     }
     if (assignments !== 1 || !correct) return false;
@@ -195,9 +329,11 @@ export function converterClassEmits(source: string, converterClass: string, gguf
 
 /**
  * True when `source`, read as Python code tokens (comments and string literals, including
- * docstrings, are not code), has a module-scope `class <converterClass>` whose decorator stack
- * directly above it contains `@ModelBase.register("A", "B", ...)` with only plain string literals,
- * one of them `architecture`. Any other decorator form does not count.
+ * docstrings, are not code), has at least one module-scope `class <converterClass>`, every
+ * `class <converterClass>` carries `@ModelBase.register("A", "B", ...)` with plain string literals
+ * naming `architecture` in its decorator stack, and no other non-`MmprojModel` module-scope class
+ * registers `architecture` (INFER-584). Sharing an architecture between a text model and an
+ * `MmprojModel` projector class is an upstream llama.cpp pattern and remains allowed.
  */
 export function converterRegistersClass(source: string, architecture: string, converterClass: string): boolean {
   // Opaque f-/t-strings elsewhere in the module are still single string tokens; only the
@@ -221,16 +357,25 @@ export function converterRegistersClass(source: string, architecture: string, co
     return values.includes(architecture);
   };
 
+  let matchingFound = 0;
   for (let index = 0; index < lines.length; index++) {
     const line = lines[index]!;
-    if (line[0]!.col0 !== true || line[0]!.text !== "class" || line[1]?.text !== converterClass) continue;
+    if (line[0]!.col0 !== true || line[0]!.text !== "class" || line[1]?.kind !== "name") continue;
+    const className = line[1]!.text;
+    let registersArch = false;
     for (let above = index - 1; above >= 0; above--) {
       const decorator = lines[above]!;
       if (decorator[0]!.col0 !== true || decorator[0]!.text !== "@") break;
-      if (registers(decorator)) return true;
+      if (registers(decorator)) registersArch = true;
+    }
+    if (className === converterClass) {
+      if (!registersArch) return false;
+      matchingFound++;
+    } else if (registersArch && !isMmprojOnlyClass(line)) {
+      return false;
     }
   }
-  return false;
+  return matchingFound > 0;
 }
 
 /**
@@ -324,6 +469,18 @@ function requirements(architecture: string, family: ArchitectureFamily): Archite
       {
         path: "src/llama-model.cpp",
         tokenGroups: [[`case LLM_ARCH_${ggufArch}`, `new ${runtimeClass}`]],
+        patterns: [
+          {
+            description: `active case LLM_ARCH_${ggufArch} arm returns new ${runtimeClass}(...)`,
+            test: (source: string) => {
+              const tokens = lexCpp(source);
+              if (tokens.opaque) return false;
+              return cppCaseArms(tokens, `LLM_ARCH_${ggufArch}`).some((arm) =>
+                armReturnsNew(tokens, arm, runtimeClass)
+              );
+            },
+          },
+        ],
       },
       {
         path: modelFile,
