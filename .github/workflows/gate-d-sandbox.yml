@@ -1,7 +1,7 @@
 name: Gate D sandbox
 
-# INFER-526: the arm and grading sandbox must hold on both platforms Gate D runs on. ci.yml's runner has
-# no bubblewrap, so there the live cases skip; here they are required.
+# INFER-526: the arm and grading sandbox must hold on both platforms Gate D runs on. In ci.yml the
+# live cases skip when the runner cannot build a sandbox; here they are required.
 
 on:
   push:
