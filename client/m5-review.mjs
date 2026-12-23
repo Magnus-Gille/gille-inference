@@ -29,7 +29,9 @@ export const REVIEW_DEFAULT_MAX_DIFF_BYTES = 256 * 1024;
 export const REVIEW_MAX_FILES = 200;
 const REVIEW_CONTEXT_LINES = 10;
 const GIT_OUTPUT_CAP_BYTES = 8 * 1024 * 1024;
-const SHA_OR_REF = /^(?:[0-9a-f]{7,64}|[A-Za-z0-9][A-Za-z0-9._/-]{0,199})$/;
+// Full/short SHAs, refs, and bounded ancestry expressions (HEAD~1, HEAD^, origin/main~2).
+// Dangerous syntax (@{}, :, .., whitespace, leading -) stays excluded before git rev-parse.
+const REVISION_EXPR = /^(?:[0-9a-f]{7,64}|[A-Za-z0-9][A-Za-z0-9._/-]{0,199})(?:[~^][0-9]{0,4}){0,16}$/;
 const OWNER = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$/;
 const REPO_NAME = /^[A-Za-z0-9._-]{1,100}$/;
 const REPO_ID = /^([A-Za-z0-9](?:[A-Za-z0-9-]{0,38}))\/([A-Za-z0-9._-]{1,100})$/;
@@ -476,7 +478,7 @@ export async function prepareReview({ cwd, base, head, config, git = runGit, res
 
   let baseSha;
   let headSha;
-  if (!SHA_OR_REF.test(base) || !SHA_OR_REF.test(head) || base.includes("..") || head.includes("..")) {
+  if (!REVISION_EXPR.test(base) || !REVISION_EXPR.test(head) || base.includes("..") || head.includes("..")) {
     denials.push({ code: "review_range_invalid" });
   } else {
     try {
