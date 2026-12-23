@@ -160,8 +160,11 @@ export async function openAccountedIssuerFileStorage(options: AccountedIssuerFil
     try {return await inspect(signal);}
     catch (error) {
       signal.throwIfAborted();
-      const now = await fs.lstat(journal, {bigint: true}); validFile(now, MAX_RECORD_BYTES);
-      if (now.ino !== seen.ino || now.mtimeNs !== seen.mtimeNs) throw new AccountedIssuerStorageError("transition_in_progress", "validation", error);
+      const now = await fs.lstat(journal, {bigint: true});
+      // During a rename, lstat can still return the old inode after its last link is gone.
+      const replaced = now.nlink === 0n;
+      if (!replaced) validFile(now, MAX_RECORD_BYTES);
+      if (replaced || now.ino !== seen.ino || now.mtimeNs !== seen.mtimeNs) throw new AccountedIssuerStorageError("transition_in_progress", "validation", error);
       throw error;
     }
   }

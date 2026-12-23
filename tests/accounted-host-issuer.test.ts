@@ -327,12 +327,23 @@ describe("LOCAL issuer; no live providers or authority", () => {
     await expect(f.providers.persistence.reserve(fresh, state.hostBootIdSha256, new AbortController().signal)).rejects.toMatchObject({code: "journal_full"});
     expect(canonicalNative(state)).toBe(before);
   });
-  it("keeps room for reserved attempts that have not committed yet", async () => {
+  it("refuses a new claim when every claim is taken, committed or not", async () => {
     const f = fixture(), read = f.storage.read;
     const claim = (i: number) => ({challengeDigest: H("1"), requestDigest: H("1"), nativeAttemptId: sha("n" + i).slice(0, 32), requestId: `${i.toString(16).padStart(8, "0")}-0000-4000-8000-${"a".repeat(12)}`,
       policyAttemptId: `${i.toString(16).padStart(8, "0")}-0000-4000-8000-${"b".repeat(12)}`, issuerReleaseDigest: H("f"), reservationId: H("3"), committed: false, admissionDigest: null});
     f.storage.read = async signal => {const v: any = await read(signal); v.state.claims = Array.from({length: ACCOUNTED_JOURNAL_CAPACITY}, (_, i) => claim(i)); return v;};
     expect(await issue(f)).toMatchObject({status: "refused", reason: "journal_full", stage: "reserve", attemptConsumed: false}); expect(f.casCount()).toBe(0);
+  });
+  it.each(["seenAttempts", "seenEvidenceDigests"])("counts an uncommitted claim against the last free slot in %s", async key => {
+    const f = fixture(), read = f.storage.read, id = (i: number, tag: string) => `${i.toString(16).padStart(8, "0")}-0000-4000-8000-${tag.repeat(12)}`;
+    const claim = {challengeDigest: H("1"), requestDigest: H("1"), nativeAttemptId: "9".repeat(32), requestId: id(0, "c"), policyAttemptId: id(0, "d"), issuerReleaseDigest: H("f"), reservationId: H("3"), committed: false, admissionDigest: null};
+    const seen = Array.from({length: ACCOUNTED_JOURNAL_CAPACITY - 1}, (_, i) => key === "seenAttempts" ? {phase: "admission", requestId: id(i, "a"), attemptId: id(i, "b")} : sha("e" + i));
+    f.storage.read = async signal => {const v: any = await read(signal); v.state.claims = [claim]; v.state[key] = seen; return v;};
+    expect(await issue(f)).toMatchObject({status: "refused", reason: "journal_full", attemptConsumed: false}); expect(f.casCount()).toBe(0);
+  });
+  it("a started publication stays unknown even if the persistence calls the journal unchanged", async () => {
+    const f = fixture(); f.providers.persistence.publish = async () => {throw new AccountedJournalUnchangedError("transition_in_progress");};
+    expect(await issue(f)).toMatchObject({status: "unknown", stage: "publish", attemptConsumed: true});
   });
   it("reservation ids do not share the owner-evidence digest domain", async () => {
     const f = fixture(), {version} = await f.storage.read(new AbortController().signal); await issue(f);

@@ -7,10 +7,11 @@ import { createHash } from "node:crypto";
 import { createAccountedIssuerPersistence, canonicalNative } from "../src/homeserver/accounted-host-issuer.js";
 import { ACCOUNTED_JOURNAL_MAX_REVISION, encodeInitialAccountedIssuerFileRecord, openAccountedIssuerFileStorage } from "../src/homeserver/accounted-issuer-file-storage.js";
 
-const hooks = vi.hoisted(() => ({rename: null as null | ((a: string,b: string) => Promise<void>), sync: null as null | ((path: string) => void), syncAsync: null as null | ((path: string) => Promise<void>), completionRace:false, completionWriteFail:false}));
+const hooks = vi.hoisted(() => ({rename: null as null | ((a: string,b: string) => Promise<void>), sync: null as null | ((path: string) => void), syncAsync: null as null | ((path: string) => Promise<void>), completionRace:false, completionWriteFail:false, lstat: null as null | ((path: string, stat: any) => any)}));
 vi.mock("node:fs/promises", async original => {
   const actual = await original<typeof import("node:fs/promises")>();
   return {...actual,
+    lstat: async (...a: any[]) => {const s=await (actual.lstat as any)(...a);return hooks.lstat?hooks.lstat(String(a[0]),s):s;},
     rename: async (a: any,b: any) => {
       if(hooks.completionRace && String(b).endsWith('.commit')){hooks.completionRace=false;await actual.writeFile(b,'newer-not-ours',{mode:0o600,flag:'wx'});}
       if(hooks.rename) await hooks.rename(String(a),String(b)); return actual.rename(a,b);
@@ -41,7 +42,7 @@ async function seeded(state: unknown = {value:0}) {
   return {directory,initial,options,backend,signal:new AbortController().signal};
 }
 afterEach(async () => {
-  hooks.rename=null;hooks.sync=null;hooks.syncAsync=null;hooks.completionRace=false;hooks.completionWriteFail=false;
+  hooks.rename=null;hooks.sync=null;hooks.syncAsync=null;hooks.lstat=null;hooks.completionRace=false;hooks.completionWriteFail=false;
   for (const h of handles.splice(0)) await h.close();
   for (const r of owned.splice(0)) {
     const s = await fs.lstat(r.path);
@@ -145,6 +146,13 @@ describe.skipIf(ROOT_SKIP)("LOCAL physical-file issuer CAS backend", () => {
     expect(await f.backend.storage.compareAndSwap(f.initial.version,{value:1},f.signal)).toBe(true);
     await fs.writeFile(join(f.directory,`journal-${f.initial.version}.commit`),raw);
     await expect(f.backend.storage.read(f.signal)).rejects.toMatchObject({code:'transition_incomplete'});
+  });
+  it("the replaced journal's unlinked inode, seen during the rival's rename, is in progress", async()=>{
+    const f=await seeded(),text=canonicalNative({schemaVersion:1,originVersion:f.initial.version,oldVersion:f.initial.version,newVersion:H('9'),revision:'1'});
+    await fs.writeFile(join(f.directory,`journal-${f.initial.version}.lock`),text,{mode:0o600});
+    // lstat can return the old inode with no links left. Only the re-check after a refusal is the third look.
+    let looks=0;hooks.lstat=(path,stat)=>path.endsWith('/journal.json')&&++looks===3?Object.assign(Object.create(Object.getPrototypeOf(stat)),stat,{nlink:0n}):stat;
+    await expect(f.backend.storage.read(f.signal)).rejects.toMatchObject({code:'transition_in_progress',journalUnchanged:true});expect(looks).toBe(3);
   });
   it("a journal replaced while it is being inspected is in progress, not damage", async()=>{
     const f=await seeded(),rival=await openAccountedIssuerFileStorage(f.options);handles.push(rival);
