@@ -575,7 +575,9 @@ the gateway, so the same **credit metering** (`reserveCredits`/`reconcileCredits
   parse, invalid-request or method-not-found JSON-RPC error) on with a fixed message built from
   its code, never the gateway's own text, and reports anything else unconfirmed as
   `content_capture_unconfirmed`. Each result entry keeps the `feedback_handle` a single `ask`
-  would return. Before each task the gateway re-checks that the key (and OAuth grant) is still
+  would return. An entry that ran with suppressed capture also carries `content_capture:
+  "suppressed"`; other entries omit it, so a mixed-capture batch identifies which items were
+  suppressed. Before each task the gateway re-checks that the key (and OAuth grant) is still
   active: the exact presented credential (minted key or OAuth access token, including expiry and
   refresh) is re-resolved read-only, and a scope change in place stops later tasks. The same check
   (plus the key's file grant) runs again after admission, immediately before dispatch; a change
@@ -788,7 +790,9 @@ content filters are defence in depth, not a guarantee: a granted root must still
 with no secrets in it. After the open, the descriptor's kernel path (`/proc/self/fd/N`) is
 re-checked against the roots and the denylist as defence in depth (the stable-tree requirement is
 what excludes directory swaps by other accounts); an ask key fails closed where the platform
-cannot attest that path. Reads are bounded to the
+cannot attest that path, and global-mode owner reads fall back to requiring a stable tree on
+platforms without `/proc/self/fd` (failing closed if any ancestor is group/world-writable or owned
+by another user). Reads are bounded to the
 remaining cap plus one byte. The
 denylist is a backstop: roots should still be clean repo mirrors, never the live gateway tree
 (which holds `.env`, `data/` and keystores).

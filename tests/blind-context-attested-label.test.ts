@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -145,5 +145,44 @@ describe("credential-shaped alias names in global mode (INFER-533)", () => {
     // The refusal never echoes the credential-shaped name.
     expect(result.error.path).toBeNull();
     expect(JSON.stringify(result.error)).not.toContain(tokenName);
+  });
+});
+
+describe("unattested global-mode blind-context reads (INFER-532)", () => {
+  it("allows unattested global mode on a stable tree, refuses on group/world-writable ancestors, and keeps key mode strict", (ctx) => {
+    const safe = join(process.cwd(), ".test-tmp");
+    mkdirSync(safe, { recursive: true, mode: 0o755 });
+    if (!isStableKeyFileTree(realpathSync(safe))) ctx.skip();
+    const root = realpathSync(mkdtempSync(join(safe, "bc-infer-532-")));
+    chmodSync(root, 0o755);
+    dirs.push(root);
+    const stableDir = join(root, "stable");
+    mkdirSync(stableDir, { mode: 0o755 });
+    const stableFile = join(stableDir, "note.txt");
+    writeFileSync(stableFile, "stable content");
+
+    // Global mode without descriptor attestation succeeds on a stable tree.
+    expect(expandBlindContext([stableFile], { roots: [root], ...CAPS, descriptorPath: () => null }).ok).toBe(true);
+
+    // Key mode without descriptor attestation STILL fails closed even on a stable tree.
+    const keyCfg = { roots: [root], ...CAPS, keyRoots: [identifyKeyFileRoot(stableDir)!], descriptorPath: () => null };
+    const keyRes = expandBlindContext([stableFile], keyCfg);
+    expect(keyRes.ok).toBe(false);
+    if (!keyRes.ok) expect(keyRes.error.code).toBe("outside_roots");
+
+    // Group-writable or world-writable ancestor fails closed in unattested global mode.
+    for (const mode of [0o775, 0o777]) {
+      const writableDir = join(root, `writable-${mode.toString(8)}`);
+      mkdirSync(writableDir);
+      chmodSync(writableDir, mode);
+      const file = join(writableDir, "note.txt");
+      writeFileSync(file, "mutable ancestor");
+      const res = expandBlindContext([file], { roots: [root], ...CAPS, descriptorPath: () => null });
+      expect(res.ok, `mode ${mode.toString(8)}`).toBe(false);
+      if (!res.ok) {
+        expect(res.error.code).toBe("outside_roots");
+        expect(res.error.message).toContain("/proc/self/fd");
+      }
+    }
   });
 });

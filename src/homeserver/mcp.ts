@@ -353,6 +353,7 @@ const ASK_BATCH_OUTPUT_SCHEMA = {
           reasoning_content: { type: ["string", "null"] },
           reasoning_truncated: { type: ["boolean", "null"] },
           feedback_handle: { type: "string" },
+          content_capture: { type: "string", enum: [CONTENT_CAPTURE_SUPPRESSED] },
           error: {
             oneOf: [
               { type: "null" },
@@ -2192,6 +2193,7 @@ interface AskBatchEntry {
   truncated: boolean | null;
   usage: unknown;
   feedback_handle?: string;
+  content_capture?: typeof CONTENT_CAPTURE_SUPPRESSED;
   error: { message: string; m5_code: string | null; retryable: boolean; retry_after_seconds: number | null } | null;
 }
 
@@ -2222,6 +2224,8 @@ function askBatchEntry(index: number, out: ToolCallOutcome): AskBatchEntry {
     } : {}),
     // INFER-533: keep the per-item feedback handle a single ask would have returned.
     ...(typeof structured?.["feedback_handle"] === "string" ? { feedback_handle: structured["feedback_handle"] } : {}),
+    // PR #539 Low 6: report per-item suppression so mixed-capture batches identify suppressed items.
+    ...(meta["content_capture"] === CONTENT_CAPTURE_SUPPRESSED ? { content_capture: CONTENT_CAPTURE_SUPPRESSED } : {}),
     error: out.isError
       ? {
           message: out.text,
