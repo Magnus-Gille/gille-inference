@@ -26,6 +26,7 @@ if [ -z "${HEALTH_URL:-}" ]; then
   HEALTH_URL="http://${ts_ip}:${GATEWAY_PORT}/healthz"
 fi
 CO_UID=$(id -u claude-op)
+CO_GID=$(id -g claude-op)
 CO_HOME=/home/claude-op
 WORKDIR=$CO_HOME/work/gille-inference
 
@@ -91,14 +92,20 @@ check() { set +e; probe "$1" "$2"; rc=$?; set -e
 set +e; sudo_l=$(sudo -n -l -U claude-op 2>&1); set -e
 case $sudo_l in *"is not allowed to run sudo"*) ;; *) echo "claude-op sudoers check failed"; fail=1 ;; esac
 for f in "${REQUIRED_FILES[@]}"; do
-  set +e; sudo -n test -f "$f"; rc=$?; set -e
-  case $rc in 0) check -r "$f" read ;; 1) echo "INCONCLUSIVE: required $f missing"; fail=1 ;; *) echo "INCONCLUSIVE: sudo failed for $f"; fail=1 ;; esac
+  set +e
+  sudo -n /bin/sh -c 'if test -f "$1"; then exit 10; else exit 11; fi' _ "$f"
+  rc=$?
+  set -e
+  case $rc in 10) check -r "$f" read ;; 11) echo "INCONCLUSIVE: required $f missing"; fail=1 ;; *) echo "INCONCLUSIVE: sudo failed for $f (rc=$rc)"; fail=1 ;; esac
 done
 # 0 = directory, 1 = absent, 2 = exists but is not a directory, other = sudo failure
-dir_state() { set +e; sudo -n test -e "$1"; local rc=$?; set -e
-  [ "$rc" = 1 ] && { echo 1; return; }; [ "$rc" = 0 ] || { echo 9; return; }
-  set +e; sudo -n test -d "$1"; rc=$?; set -e
-  [ "$rc" = 0 ] && echo 0 || echo 2; }
+dir_state() {
+  set +e
+  sudo -n /bin/sh -c 'if ! test -e "$1"; then exit 11; elif test -d "$1"; then exit 10; else exit 12; fi' _ "$1"
+  local rc=$?
+  set -e
+  case $rc in 10) echo 0 ;; 11) echo 1 ;; 12) echo 2 ;; *) echo 9 ;; esac
+}
 for d in "${REQUIRED_DIRS[@]}"; do
   case $(dir_state "$d") in
     0) check -r "$d" list; check -x "$d" traverse ;;
@@ -251,10 +258,14 @@ done <<<"$servers"
 if [ "$legacy_stopped" = 1 ] || [ -z "$applied" ]; then
   sudo -u claude-op find "$CO_HOME" "$CO_HOME/.claude" -maxdepth 1 -name bridge-pointer.json \
     -exec sh -c 'for p; do mv -n "$p" "$p.old.$(date +%s)" && echo "moved aside: $p"; done' _ {} +
+  if sudo -u claude-op test -d "$CO_HOME/.claude/projects"; then
+    sudo -u claude-op find "$CO_HOME/.claude/projects" -maxdepth 2 -name bridge-pointer.json \
+      -exec sh -c 'for p; do mv -n "$p" "$p.old.$(date +%s)" && echo "moved aside: $p"; done' _ {} +
+  fi
 fi
 
 echo "== 5. System unit"
-sudo tee /etc/systemd/system/claude-rc.service >/dev/null <<'UNIT'
+sudo tee /etc/systemd/system/claude-rc.service.new >/dev/null <<'UNIT'
 [Unit]
 Description=Claude remote-control (m5)
 After=network-online.target
@@ -283,6 +294,9 @@ OOMPolicy=continue
 [Install]
 WantedBy=multi-user.target
 UNIT
+sudo install -o root -g root -m 0644 /etc/systemd/system/claude-rc.service.new /etc/systemd/system/claude-rc.service.stage
+sudo mv -f /etc/systemd/system/claude-rc.service.stage /etc/systemd/system/claude-rc.service
+sudo rm -f /etc/systemd/system/claude-rc.service.new
 sudo systemctl daemon-reload
 dropins=$(systemctl show -p DropInPaths --value claude-rc)
 [ -z "$dropins" ] || { echo "ABORT: claude-rc has drop-ins ($dropins); review them"; exit 1; }
@@ -294,8 +308,39 @@ if [ -n "$tmux_pid" ] && ! sudo grep -q 'system.slice/claude-rc.service' "/proc/
   echo "ABORT: a tmux server outside the unit runs on socket claude-rc (pid $tmux_pid); stop it:"
   echo "   sudo -u claude-op tmux -L claude-rc kill-server"; exit 1
 fi
+unit_groups_clean() {
+  local pids pid prc grc g line
+  set +e
+  pids=$(pgrep -u "$CO_UID")
+  prc=$?
+  set -e
+  case $prc in 0|1) ;; *) return 1 ;; esac
+  for pid in $pids; do
+    sudo test -e "/proc/$pid" || continue
+    set +e
+    sudo grep -Eq '^0::/system\.slice/claude-rc\.service(/|$)' "/proc/$pid/cgroup" 2>/dev/null
+    grc=$?
+    set -e
+    case $grc in
+      0) ;;
+      1) continue ;;
+      *) sudo test -e "/proc/$pid" || continue; return 1 ;;
+    esac
+    line=$(sudo awk '/^Groups:/ { for (i = 2; i <= NF; i++) print $i }' "/proc/$pid/status" 2>/dev/null) \
+      || { sudo test -e "/proc/$pid" || continue; return 1; }
+    for g in $line; do
+      [ "$g" = "$CO_GID" ] || return 1
+    done
+  done
+  return 0
+}
+groups_stale=0
+if systemctl is-active --quiet claude-rc && ! unit_groups_clean; then
+  echo "running claude-rc processes carry an extra group; restart required"
+  groups_stale=1
+fi
 current=$(snapshot)
-if [ "$current" = "$applied" ] && [ "$pre" = "$applied" ] && [ "$legacy_stopped" = 0 ] && systemctl is-active --quiet claude-rc; then
+if [ "$current" = "$applied" ] && [ "$pre" = "$applied" ] && [ "$legacy_stopped" = 0 ] && [ "$groups_stale" = 0 ] && systemctl is-active --quiet claude-rc; then
   echo "configuration unchanged and service healthy: not restarting (open sessions kept)"
 else
   echo "restarting claude-rc: open sessions on the host will be archived"
@@ -303,6 +348,12 @@ else
   sleep 15
   systemctl is-active --quiet claude-rc || { echo "ABORT: claude-rc did not start"; exit 1; }
   printf '%s\n' "$current" | sudo tee "$APPLIED" >/dev/null
+fi
+post_tmux_pid=$(systemctl show -p MainPID --value claude-rc)
+if [ "${post_tmux_pid:-0}" -le 0 ] \
+  || [ "$(sudo readlink "/proc/$post_tmux_pid/exe" 2>/dev/null || true)" != /usr/bin/tmux ] \
+  || ! sudo grep -Eq '^0::/system\.slice/claude-rc\.service$' "/proc/$post_tmux_pid/cgroup" 2>/dev/null; then
+  echo "ABORT: tmux server for claude-rc is missing or outside system.slice/claude-rc.service (pid=${post_tmux_pid:-none})"; exit 1
 fi
 systemctl is-active claude-rc
 # Enable at boot only after every check and the start have succeeded.

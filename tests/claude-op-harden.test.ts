@@ -66,6 +66,152 @@ describe("claude-op harden.sh", () => {
     expect(verify).toBeGreaterThanOrEqual(0);
     expect(enable).toBeGreaterThan(verify);
   });
+
+  it("installs the unit atomically, checks post-start tmux cgroup, restarts on group drift, and uses sentinel dir_state codes (INFER-551)", () => {
+    expect(src).toContain("sudo tee /etc/systemd/system/claude-rc.service.new >/dev/null <<'UNIT'");
+    expect(src).toContain("sudo install -o root -g root -m 0644 /etc/systemd/system/claude-rc.service.new /etc/systemd/system/claude-rc.service.stage");
+    expect(src).toContain("sudo mv -f /etc/systemd/system/claude-rc.service.stage /etc/systemd/system/claude-rc.service");
+    expect(src).toContain('sudo -u claude-op find "$CO_HOME/.claude/projects" -maxdepth 2 -name bridge-pointer.json');
+    expect(src).not.toContain('bridge-pointer.json" "$WORKDIR"');
+    expect(src).toContain('unit_groups_clean()');
+    expect(src).toContain('[ "$groups_stale" = 0 ]');
+    const postCheck = src.indexOf("ABORT: tmux server for claude-rc is missing or outside system.slice/claude-rc.service");
+    const enable = src.lastIndexOf("sudo systemctl enable claude-rc");
+    expect(postCheck).toBeGreaterThan(0);
+    expect(postCheck).toBeLessThan(enable);
+    // Behavioral test of dir_state sentinel codes (sudo rc=1 must map to 9, not 1=absent).
+    const fnStart = src.indexOf("dir_state()");
+    const fnEnd = src.indexOf("\nfor d in", fnStart);
+    const dirStateFn = src.slice(fnStart, fnEnd);
+    const runDirState = (sudoCode: number) =>
+      execFileSync(
+        "bash",
+        ["-c", `set -euo pipefail\nsudo() { return ${sudoCode}; }\n${dirStateFn}\ndir_state /x`],
+        { encoding: "utf8" },
+      ).trim();
+    expect(runDirState(10)).toBe("0");
+    expect(runDirState(11)).toBe("1");
+    expect(runDirState(12)).toBe("2");
+    expect(runDirState(1)).toBe("9");
+
+    // Static contract check for post-start MainPID verification (systemd MainPID, /proc/<pid>/exe, anchored cgroup).
+    expect(src).toContain('post_tmux_pid=$(systemctl show -p MainPID --value claude-rc)');
+    expect(src).toContain('"/proc/$post_tmux_pid/exe"');
+    expect(src).toContain("^0::/system\\.slice/claude-rc\\.service$");
+
+    // Behavioral test of REQUIRED_FILES sentinel mapping (10=check, 11=missing, other=sudo failed).
+    const reqStart = src.indexOf('for f in "${REQUIRED_FILES[@]}"; do');
+    const reqEnd = src.indexOf("\ndone\n", reqStart);
+    const reqLoop = src.slice(reqStart, reqEnd + "\ndone".length);
+    const runReqFile = (sudoCode: number) =>
+      execFileSync(
+        "bash",
+        [
+          "-c",
+          `set -euo pipefail
+REQUIRED_FILES=(/secret)
+fail=0
+sudo() { return ${sudoCode}; }
+check() { echo "CHECK:$1:$2:$3"; }
+${reqLoop}
+echo "FAIL=$fail"`,
+        ],
+        { encoding: "utf8" },
+      );
+    expect(runReqFile(10)).toBe("CHECK:-r:/secret:read\nFAIL=0\n");
+    expect(runReqFile(11)).toContain("required /secret missing");
+    expect(runReqFile(11)).toContain("FAIL=1");
+    expect(runReqFile(1)).toContain("sudo failed for /secret (rc=1)");
+    expect(runReqFile(1)).toContain("FAIL=1");
+
+    // Behavioral test of unit_groups_clean() against group drift, outside pids, and unreadable live pids.
+    const ugStart = src.indexOf("unit_groups_clean() {");
+    const ugEnd = src.indexOf("\n}\n", ugStart);
+    const ugFn = src.slice(ugStart, ugEnd + "\n}".length);
+    const runUnitGroups = (body: string) => {
+      try {
+        execFileSync("bash", ["-c", `set -euo pipefail\nCO_UID=999\nCO_GID=999\n${body}\n${ugFn}\nunit_groups_clean`], {
+          encoding: "utf8",
+          stdio: "pipe",
+        });
+        return 0;
+      } catch (err) {
+        return (err as { status?: number }).status ?? 1;
+      }
+    };
+    expect(
+      runUnitGroups(`
+pgrep() { echo 101; }
+sudo() {
+  if [ "$1" = test ]; then return 0; fi
+  if [ "$1" = grep ]; then printf '0::/system.slice/claude-rc.service\\n' | grep -Eq "$3"; return $?; fi
+  if [ "$1" = awk ]; then echo "999"; return 0; fi
+}`),
+    ).toBe(0);
+    expect(
+      runUnitGroups(`
+pgrep() { echo 101; }
+sudo() {
+  if [ "$1" = test ]; then return 0; fi
+  if [ "$1" = grep ]; then printf '0::/system.slice/claude-rc.service\\n' | grep -Eq "$3"; return $?; fi
+  if [ "$1" = awk ]; then echo "999 27"; return 0; fi
+}`),
+    ).toBe(1);
+    expect(
+      runUnitGroups(`
+pgrep() { echo 101; }
+sudo() {
+  if [ "$1" = test ]; then return 0; fi
+  if [ "$1" = grep ]; then printf '0::/user.slice/user-1000.slice\\n' | grep -Eq "$3"; return $?; fi
+  if [ "$1" = awk ]; then echo "999 27"; return 0; fi
+}`),
+    ).toBe(0);
+    expect(
+      runUnitGroups(`
+pgrep() { echo 101; }
+sudo() {
+  if [ "$1" = test ]; then return 0; fi
+  if [ "$1" = grep ]; then printf '0::/system.slice/claude-rc.service\\n' | grep -Eq "$3"; return $?; fi
+  if [ "$1" = awk ]; then return 1; fi
+}`),
+    ).toBe(1);
+    expect(
+      runUnitGroups(`
+pgrep() { echo 101; }
+sudo() {
+  if [ "$1" = test ]; then return 1; fi
+  if [ "$1" = grep ]; then printf '0::/system.slice/claude-rc.service\\n' | grep -Eq "$3"; return $?; fi
+  if [ "$1" = awk ]; then return 1; fi
+}`),
+    ).toBe(0);
+    // pgrep error (rc=2) fails closed.
+    expect(
+      runUnitGroups(`
+pgrep() { return 2; }
+sudo() { return 0; }`),
+    ).toBe(1);
+    // Unreadable cgroup file (grep rc=2) for a live process fails closed.
+    expect(
+      runUnitGroups(`
+pgrep() { echo 101; }
+sudo() {
+  if [ "$1" = test ]; then return 0; fi
+  if [ "$1" = grep ]; then return 2; fi
+  if [ "$1" = awk ]; then echo "999"; return 0; fi
+}`),
+    ).toBe(1);
+    // Process exits between initial test -e and awk failure -> skipped (returns 0).
+    expect(
+      runUnitGroups(`
+pgrep() { echo 101; }
+calls=0
+sudo() {
+  if [ "$1" = test ]; then calls=$((calls + 1)); [ "$calls" -eq 1 ]; return $?; fi
+  if [ "$1" = grep ]; then printf '0::/system.slice/claude-rc.service\\n' | grep -Eq "$3"; return $?; fi
+  if [ "$1" = awk ]; then return 1; fi
+}`),
+    ).toBe(0);
+  });
 });
 
 // INFER-591: other projects get their own account and a capped unit; never claude-op's.
