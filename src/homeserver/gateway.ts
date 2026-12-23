@@ -79,7 +79,7 @@ import {
   MaintenanceWindowTokenError,
   type MaintenanceWindowDependencies,
 } from "./maintenance-window.js";
-import { makeError, sendError, classifyUpstreamError, projectUpstreamError } from "./errors.js";
+import { makeError, sendError, classifyUpstreamError, projectUpstreamError, toBusyReason } from "./errors.js";
 import { createAccessLogger, setDefaultLogger, defaultLogger } from "./access-log.js";
 import { readUpstreamGenerations } from "./residency-generation.js";
 import { SocketJobWindowHold } from "./job-window-hold.js";
@@ -1586,7 +1586,7 @@ async function admitAndMeterLogged(
         lctx.retryAfterS = err.retryAfterSeconds;
         lctx.admission = "busy";
         recordAdmissionRejection(principal.tier);
-        sendError(res, makeError("server_busy", { retryAfterSeconds: err.retryAfterSeconds }));
+        sendError(res, makeError("server_busy", { retryAfterSeconds: err.retryAfterSeconds, busyReason: toBusyReason(err.reason) }));
         finishAdmissionTrace(lctx.outcome);
         return { admitted: false as const };
       }
@@ -2058,7 +2058,10 @@ async function handleSystemOneProxy(
       const code = contextError ? "context_length_exceeded" : upstream.status === 404 ? "model_not_found" :
         upstream.status === 503 ? "server_busy" : upstream.status === 504 ? "upstream_timeout" : "upstream_unavailable";
       const envelope = makeError(code, code === "server_busy" || code === "upstream_timeout"
-        ? { retryAfterSeconds: cfg.busyRetryAfterSeconds } : {});
+        ? {
+          retryAfterSeconds: cfg.busyRetryAfterSeconds,
+          ...(code === "server_busy" ? { busyReason: "upstream_busy" as const } : {}),
+        } : {});
       lctx.status = envelope.status;
       lctx.outcome = contextError || upstream.status === 404 ? "bad_request" :
         code === "server_busy" ? "upstream_unavailable" : code;
@@ -3761,7 +3764,7 @@ async function handleAudioTranscription(
     lctx.admission = "busy";
     recordAdmissionRejection(principal.tier);
     controller.recordRejection("lane_busy");
-    sendError(res, makeError("server_busy", { retryAfterSeconds: cfg.busyRetryAfterSeconds }));
+    sendError(res, makeError("server_busy", { retryAfterSeconds: cfg.busyRetryAfterSeconds, busyReason: "lane_busy" }));
     return;
   }
   try {
@@ -4003,7 +4006,7 @@ async function handleAudioTranscriptionAdmitted(
       lctx.retryAfterS = err.retryAfterSeconds;
       lctx.admission = "busy";
       recordAdmissionRejection(principal.tier);
-      sendError(res, makeError("server_busy", { retryAfterSeconds: err.retryAfterSeconds }));
+      sendError(res, makeError("server_busy", { retryAfterSeconds: err.retryAfterSeconds, busyReason: toBusyReason(err.reason) }));
       return;
     }
     releaseReserve();
@@ -4243,7 +4246,7 @@ async function handleImageGeneration(
     lctx.admission = "busy";
     recordAdmissionRejection(principal.tier);
     controller.recordRejection("maintenance");
-    sendError(res, makeError("server_busy", { retryAfterSeconds }));
+    sendError(res, makeError("server_busy", { retryAfterSeconds, busyReason: "maintenance" }));
     return;
   }
 
@@ -4369,7 +4372,7 @@ async function handleImageGeneration(
       lctx.retryAfterS = err.retryAfterSeconds;
       lctx.admission = "busy";
       recordAdmissionRejection(principal.tier);
-      sendError(res, makeError("server_busy", { retryAfterSeconds: err.retryAfterSeconds }));
+      sendError(res, makeError("server_busy", { retryAfterSeconds: err.retryAfterSeconds, busyReason: toBusyReason(err.reason) }));
       return;
     }
     releaseReserve();
@@ -4538,7 +4541,7 @@ async function handleAdminLoad(req: IncomingMessage, res: ServerResponse,
     } else if (err instanceof AdmissionRejected) {
       lctx.status = 503; lctx.outcome = "busy"; lctx.errorClass = "server_busy";
       lctx.admission = "busy"; lctx.retryAfterS = err.retryAfterSeconds;
-      sendError(res, makeError("server_busy", { retryAfterSeconds: err.retryAfterSeconds }));
+      sendError(res, makeError("server_busy", { retryAfterSeconds: err.retryAfterSeconds, busyReason: toBusyReason(err.reason) }));
     } else throw err;
   } finally {
     if (release !== undefined) {
@@ -6509,7 +6512,7 @@ export async function handleRequest(
         lctx.retryAfterS = cfg.busyRetryAfterSeconds;
         lctx.admission = "busy";
         controller.recordRejection("lane_busy");
-        sendError(res, makeError("server_busy", { retryAfterSeconds: cfg.busyRetryAfterSeconds }));
+        sendError(res, makeError("server_busy", { retryAfterSeconds: cfg.busyRetryAfterSeconds, busyReason: "lane_busy" }));
         return;
       }
       embeddingInFlight.add(controller);
@@ -7676,7 +7679,7 @@ export async function handleRequest(
           lctx.outcome = "forbidden";
           lctx.errorClass = "route_not_allowed";
         } else if (error instanceof MaintenanceWindowBusyError || error instanceof MaintenanceWindowDrainError) {
-          sendError(res, makeError("server_busy", { message: error.message, retryAfterSeconds: 5 }));
+          sendError(res, makeError("server_busy", { message: error.message, retryAfterSeconds: 5, busyReason: "maintenance" }));
           lctx.status = 503;
           lctx.outcome = "busy";
           lctx.errorClass = "server_busy";
@@ -7685,6 +7688,7 @@ export async function handleRequest(
           sendError(res, makeError("server_busy", {
             message: "The exclusive maintenance window could not establish its required GPU lease and fence.",
             retryAfterSeconds: 5,
+            busyReason: "maintenance",
           }));
           lctx.status = 503;
           lctx.outcome = "busy";
@@ -7731,6 +7735,7 @@ export async function handleRequest(
         sendError(res, makeError("server_busy", {
           message: "The server-owned exclusive maintenance window controls admission until it is restored.",
           retryAfterSeconds: 5,
+          busyReason: "maintenance",
         }));
         lctx.status = 503;
         lctx.outcome = "busy";

@@ -172,6 +172,18 @@ export interface AdmissionLaneOccupancy {
   queuedTotal: number;
 }
 
+export interface CallerOccupancy {
+  slots_max: number;
+  slots_in_use: number;
+  queued: number;
+  maintenance: MaintenanceScope | "off";
+  model_in_flight: number;
+  caller_key_in_flight: number;
+  caller_key_queued: number;
+  caller_key_holds_slot: boolean;
+  caller_key_oldest_inflight_ms: number | null;
+}
+
 export interface AdmissionOccupancy {
   observedAt: string;
   coverage: "gateway_admitted_only";
@@ -300,6 +312,7 @@ interface SlotMeta {
   lane: Lane | null;
   activityLane: Lane | null;
   key: string | null;
+  keyId: string | null;
   client: string | null;
   model: string | null;
   route: string | null;
@@ -327,6 +340,7 @@ function slotMeta(id: number, req: AdmissionRequest, admittedAtMs: number, queue
     lane: req.lane,
     activityLane,
     key: req.displayKey ?? req.keyId ?? null,
+    keyId: req.keyId ?? null,
     // Strictly owner-only: guest traffic stays label-blind even if scheduled on the owner lane
     // or if a caller passes `client`.
     client: activityLane === "owner" ? (req.client ?? null) : null,
@@ -599,7 +613,7 @@ export class AdmissionController {
     this.inflight++;
     const id = this.nextOccupancyId++;
     this.slots.set(id, {
-      id, kind: "background", lane: null, activityLane: null, key: null, client: null, model: null, route: "background",
+      id, kind: "background", lane: null, activityLane: null, key: null, keyId: null, client: null, model: null, route: "background",
       admittedAtMs: this.now(), queued: false,
     });
     let released = false;
@@ -728,6 +742,47 @@ export class AdmissionController {
     while (this.rejectionBuckets.length > 0 && this.rejectionBuckets[0].startMs + REJECTION_BUCKET_MS <= cutoff) {
       this.rejectionBuckets.shift();
     }
+  }
+
+  /**
+   * Content-blind slot/queue summary for one caller and one already-authorized model (INFER-640,
+   * INFER-666). Never returns other callers' aliases, hashes, client labels, or ungranted models.
+   * When `keyId` is omitted or empty (shared static keys), per-key counts stay zero/`false`/`null`
+   * so one caller cannot observe another static caller's activity.
+   */
+  callerOccupancy(keyId: string | undefined, model: string): CallerOccupancy {
+    const nowMs = this.now();
+    const trackKey = keyId !== undefined && keyId !== "";
+    let modelInFlight = 0;
+    let callerKeyInFlight = 0;
+    let oldestAdmittedAtMs: number | null = null;
+    for (const s of this.slots.values()) {
+      if (s.model === model) modelInFlight++;
+      if (trackKey && s.keyId === keyId) {
+        callerKeyInFlight++;
+        if (oldestAdmittedAtMs === null || s.admittedAtMs < oldestAdmittedAtMs) {
+          oldestAdmittedAtMs = s.admittedAtMs;
+        }
+      }
+    }
+    let callerKeyQueued = 0;
+    if (trackKey) {
+      for (const w of this.ownerWaiters) {
+        if (w.keyId === keyId) callerKeyQueued++;
+      }
+    }
+    return {
+      slots_max: this.maxInflight,
+      slots_in_use: this.inflight,
+      queued: this.ownerWaiters.length,
+      maintenance: this.effectiveMaintenanceScope(),
+      model_in_flight: modelInFlight,
+      caller_key_in_flight: callerKeyInFlight,
+      caller_key_queued: callerKeyQueued,
+      caller_key_holds_slot: callerKeyInFlight > 0,
+      caller_key_oldest_inflight_ms:
+        oldestAdmittedAtMs === null ? null : Math.max(0, nowMs - oldestAdmittedAtMs),
+    };
   }
 
   /**

@@ -536,9 +536,12 @@ the gateway, so the same **credit metering** (`reserveCredits`/`reconcileCredits
 **Tools** (model operations respect the key's allow-list):
 
 - `model_status` — accepts one granted model and reports its content-blind residency from the
-  backend's running snapshot plus the caller's configured limits. This is read-only: it does not
-  load or infer with the model. Unknown snapshot facts stay `unknown`; see the
-  [reliability diagnostics guide](../../docs/reliability-diagnostics.md).
+  backend's running snapshot, live GPU slot/queue `occupancy` (`slots_max`, `slots_in_use`,
+  `queued`, `maintenance`, `model_in_flight`, and for minted keys `caller_key_in_flight`,
+  `caller_key_queued`, `caller_key_holds_slot`, `caller_key_oldest_inflight_ms` — never other
+  callers' aliases, hashes, client labels, or ungranted models), plus the caller's configured
+  limits. This is read-only: it does not load or infer with the model. Unknown snapshot facts stay
+  `unknown`; see the [reliability diagnostics guide](../../docs/reliability-diagnostics.md).
 
 - `ask` optional `require_resident` (`boolean`) — when `true`, re-checks the backend running
   snapshot after admission (holding the slot) immediately before forwarding to `/chat/completions`,
@@ -1094,11 +1097,14 @@ and never persisted); lookup is timing-safe. Each request then passes the spine:
    slot or counting a refusal. If the queue deadline expires on either global capacity or
    per-key `maxParallel`, the gateway records `owner_queue_timeout` in `GET /admin/admission`
    and returns `503 server_busy` with `Retry-After: max(1, ceil(HOMESERVER_OWNER_QUEUE_MAX_MS / 1000))`.
-   HTTP clients receive `error.code: "server_busy"` plus `Retry-After` (MCP `ask` also sets
-   `_meta.retryable: true` and `_meta.retry_after_seconds`); retry with bounded attempts,
-   `Retry-After` backoff with jitter, and a caller deadline, and do not blindly retry `402`
-   or unknown post-dispatch/streaming outcomes. See `docs/gateway-api-contract.md` for the
-   full client contract.
+   HTTP clients receive `error.code: "server_busy"`, `Cache-Control: no-store`, `Retry-After`,
+   and a closed content-blind `error.busy_reason` (`"maintenance"`, `"key_parallel_cap"`,
+   `"at_capacity"`, `"owner_queue_timeout"`, `"lane_busy"`, or `"upstream_busy"`; MCP `ask` also
+   sets `_meta.retryable: true` and `_meta.retry_after_seconds`). Retry with bounded attempts,
+   `Retry-After` backoff with jitter, and a caller deadline; with `max_parallel: 1`, harnesses
+   should serialize calls on that key rather than fanning out parallel subagents. Do not blindly
+   retry `402` or unknown post-dispatch/streaming outcomes. See `docs/gateway-api-contract.md` for
+   the full client contract.
 5. **Bench / maintenance mode (#108, TTL safety net #105)** — `POST /admin/maintenance {on:true}`
    (or boot with `HOMESERVER_MAINTENANCE_MODE=on`) makes the gateway refuse **guest** admission
    with `503` + `Retry-After: HOMESERVER_MAINTENANCE_RETRY_AFTER_S` while a heavy batch /

@@ -2,14 +2,25 @@ import { describe, it, expect } from "vitest";
 import { makeError, classifyUpstreamError, projectUpstreamError, type ErrorCode } from "../src/homeserver/errors.js";
 
 describe("error envelope", () => {
-  it("server_busy: mandated message, type server_error, Retry-After header", () => {
+  it("server_busy: mandated message, type server_error, Retry-After and Cache-Control: no-store", () => {
     const env = makeError("server_busy", { retryAfterSeconds: 3 });
     expect(env.status).toBe(503);
     expect(env.body.error.type).toBe("server_error");
     expect(env.body.error.code).toBe("server_busy");
     expect(env.body.error.param).toBeNull();
+    expect(env.body.error.busy_reason).toBeUndefined();
     expect(env.body.error.message).toContain("not a problem with your request");
     expect(env.headers["Retry-After"]).toBe("3");
+    expect(env.headers["Cache-Control"]).toBe("no-store");
+  });
+
+  it("server_busy: includes busy_reason only on server_busy", () => {
+    const busy = makeError("server_busy", { retryAfterSeconds: 5, busyReason: "at_capacity" });
+    expect(busy.body.error.busy_reason).toBe("at_capacity");
+    expect(busy.headers["Cache-Control"]).toBe("no-store");
+    const other = makeError("upstream_unavailable", { busyReason: "at_capacity" });
+    expect(other.body.error.busy_reason).toBeUndefined();
+    expect(other.headers["Cache-Control"]).toBeUndefined();
   });
 
   it("rate_limit_exceeded: sets X-RateLimit-* and Retry-After", () => {

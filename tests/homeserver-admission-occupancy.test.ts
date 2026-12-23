@@ -420,4 +420,47 @@ describe("AdmissionController rejection reasons", () => {
     const buckets = (ctrl as unknown as { rejectionBuckets: unknown[] }).rejectionBuckets.length;
     expect(buckets).toBeLessThanOrEqual(ADMISSION_REJECTION_WINDOW_MS / 10_000 + 1);
   });
+
+  it("returns content-blind callerOccupancy with raw keyId matching and queue counts", async () => {
+    const c = clock();
+    const ctrl = new AdmissionController({ maxInflight: 1, ownerQueueMaxMs: 5000, retryAfterAtCapSeconds: 2, now: c.now });
+    expect(ctrl.callerOccupancy("alice", "m1")).toEqual({
+      slots_max: 1, slots_in_use: 0, queued: 0, maintenance: "off", model_in_flight: 0,
+      caller_key_in_flight: 0, caller_key_queued: 0, caller_key_holds_slot: false,
+      caller_key_oldest_inflight_ms: null,
+    });
+
+    const releaseAlice = await ctrl.acquire(ownerReq({ keyId: "alice", displayKey: "masked-alice", requestedModel: "m1" }));
+    c.advance(300);
+    const ac = new AbortController();
+    const bobWait = ctrl.acquire(ownerReq({ keyId: "bob", requestedModel: "m2" }), ac.signal);
+    const aliceWait = ctrl.acquire(ownerReq({ keyId: "alice", requestedModel: "m1" }), ac.signal);
+    c.advance(100);
+
+    // Matches raw keyId even when displayKey differs, never exposes displayKey/bob/m2.
+    const aliceOcc = ctrl.callerOccupancy("alice", "m1");
+    expect(aliceOcc).toEqual({
+      slots_max: 1, slots_in_use: 1, queued: 2, maintenance: "off", model_in_flight: 1,
+      caller_key_in_flight: 1, caller_key_queued: 1, caller_key_holds_slot: true,
+      caller_key_oldest_inflight_ms: 400,
+    });
+    expect(ctrl.callerOccupancy("bob", "m1")).toEqual({
+      slots_max: 1, slots_in_use: 1, queued: 2, maintenance: "off", model_in_flight: 1,
+      caller_key_in_flight: 0, caller_key_queued: 1, caller_key_holds_slot: false,
+      caller_key_oldest_inflight_ms: null,
+    });
+    expect(ctrl.callerOccupancy(undefined, "m1")).toEqual({
+      slots_max: 1, slots_in_use: 1, queued: 2, maintenance: "off", model_in_flight: 1,
+      caller_key_in_flight: 0, caller_key_queued: 0, caller_key_holds_slot: false,
+      caller_key_oldest_inflight_ms: null,
+    });
+
+    ctrl.setMaintenanceMode(true, undefined, "guest");
+    expect(ctrl.callerOccupancy("bob", "m2").maintenance).toBe("guest");
+
+    ac.abort();
+    await expect(bobWait).rejects.toThrow();
+    await expect(aliceWait).rejects.toThrow();
+    releaseAlice();
+  });
 });
