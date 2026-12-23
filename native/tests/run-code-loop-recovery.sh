@@ -71,9 +71,10 @@ release_tree() {
     0)
       # Everything the fixture wrote leaves with its mount. Only root can add names at
       # the top of the tree, and the declared ones are fixed; report any other name and
-      # fail. The contents of the declared directories are not inspected.
+      # fail. The contents of the declared directories are not inspected. Names end in '/',
+      # which no name contains, because $(...) would drop a name made only of newlines.
       if unexpected=$(find "$ROOT" -mindepth 1 -maxdepth 1 ! -name source ! -name bin \
-        ! -name home ! -name gate ! -name acceptance.json -printf '%f\n'); then
+        ! -name home ! -name gate ! -name acceptance.json -printf '%f/'); then
         [[ -z "$unexpected" ]] || { printf 'native-recovery: unexpected fixture tree entry: %q\n' "$unexpected" >&2; failed=1; }
       else
         echo "native-recovery: cannot list the fixture tree" >&2; failed=1

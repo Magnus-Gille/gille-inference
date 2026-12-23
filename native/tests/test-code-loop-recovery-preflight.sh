@@ -94,7 +94,10 @@ expect_cleanup 'failed leftover listing' 1 false 1 no
 new_case mounted
 touch "$ROOT/leftover"
 expect_cleanup 'unexpected leftover' 1 false 1 no
-grep -q 'unexpected fixture tree entry: leftover' "$CASE/stderr" || die 'unexpected leftover not named'
+grep -q 'unexpected fixture tree entry: leftover/' "$CASE/stderr" || die 'unexpected leftover not named'
+new_case mounted
+touch "$ROOT/"$'\n'
+expect_cleanup 'newline-only leftover' 1 false 1 no
 new_case mounted
 TEST_UMOUNT_STATUS=32
 expect_cleanup 'busy unmount' 1 false 1 yes
