@@ -25,6 +25,14 @@ import {
   type StrixServerProvenance,
 } from "../src/homeserver/strix-server-benchmark.js";
 
+export type ToolChoiceNoneModeArg = "auto" | "strip-tools-v1" | "raw" | "direct";
+export type ToolChoiceNoneForwardingMode = "not_applicable" | "strip-tools-v1" | "raw" | "direct" | "unknown";
+export interface ToolChoiceNoneForwarding {
+  mode: ToolChoiceNoneForwardingMode;
+  source: "no_stress_cycles" | "cli_flag" | "gateway_window_probe" | "probe_http_error" | "probe_error";
+  probeHttpStatus: number | null;
+}
+
 interface ProbePlan {
   baseUrl: string;
   model: string;
@@ -38,6 +46,7 @@ interface ProbePlan {
   maxRetryAfterSeconds: number;
   stressCycles: number;
   stressMaxTokens: number;
+  toolChoiceNoneMode: ToolChoiceNoneModeArg;
 }
 
 interface ProbeDependencies {
@@ -125,7 +134,7 @@ export function parseStrixPrefixCacheArgs(argv: string[]): ProbePlan {
     const allowed = new Set([
       "--base-url", "--model", "--provenance", "--out", "--api-key-env", "--stable-items",
       "--max-tokens", "--timeout-ms", "--max-quota-retries", "--max-retry-after-s",
-      "--stress-cycles", "--stress-max-tokens",
+      "--stress-cycles", "--stress-max-tokens", "--tool-choice-none-mode",
     ]);
     if (!allowed.has(flag)) throw new Error(`unrecognized argument: ${flag}`);
     const value = requiredValue(argv, index, flag);
@@ -141,6 +150,10 @@ export function parseStrixPrefixCacheArgs(argv: string[]): ProbePlan {
   if (!MODEL_RE.test(model)) throw new Error("--model is unsafe");
   const apiKeyEnv = required("--api-key-env");
   if (!ENV_RE.test(apiKeyEnv)) throw new Error("--api-key-env must name an uppercase environment variable");
+  const rawToolChoiceNoneMode = values.get("--tool-choice-none-mode") ?? "auto";
+  if (!["auto", "strip-tools-v1", "raw", "direct"].includes(rawToolChoiceNoneMode)) {
+    throw new Error("--tool-choice-none-mode must be auto, strip-tools-v1, raw, or direct");
+  }
   return {
     baseUrl: httpUrl(required("--base-url")),
     model,
@@ -154,6 +167,7 @@ export function parseStrixPrefixCacheArgs(argv: string[]): ProbePlan {
     maxRetryAfterSeconds: integer(values.get("--max-retry-after-s") ?? "60", "--max-retry-after-s", 1, 60),
     stressCycles: integer(values.get("--stress-cycles") ?? "0", "--stress-cycles", 0, 16),
     stressMaxTokens: integer(values.get("--stress-max-tokens") ?? "384", "--stress-max-tokens", 64, 4_096),
+    toolChoiceNoneMode: rawToolChoiceNoneMode as ToolChoiceNoneModeArg,
   };
 }
 
@@ -317,11 +331,48 @@ async function oneCompletion(input: {
   }
 }
 
+async function detectToolChoiceNoneForwarding(
+  plan: ProbePlan,
+  endpointOrigin: string,
+  key: string,
+  deps: ProbeDependencies,
+): Promise<ToolChoiceNoneForwarding> {
+  if (plan.toolChoiceNoneMode !== "auto") {
+    return { mode: plan.toolChoiceNoneMode, source: "cli_flag", probeHttpStatus: null };
+  }
+  if (plan.stressCycles === 0) {
+    return { mode: "not_applicable", source: "no_stress_cycles", probeHttpStatus: null };
+  }
+  try {
+    const response = await deps.fetchImpl(`${endpointOrigin}/admin/maintenance/window`, {
+      method: "GET",
+      headers: { authorization: `Bearer ${key}` },
+      signal: AbortSignal.timeout(Math.min(plan.timeoutMs, 10_000)),
+    });
+    if (!response.ok) {
+      await response.body?.cancel();
+      return { mode: "unknown", source: "probe_http_error", probeHttpStatus: response.status };
+    }
+    const body = await boundedJson(response);
+    const advertised = body["toolChoiceNone"];
+    const mode: ToolChoiceNoneForwardingMode = advertised === "strip-tools-v1"
+      ? "strip-tools-v1"
+      : (advertised === "raw" || advertised === null || advertised === undefined)
+        ? "raw"
+        : "unknown";
+    return { mode, source: "gateway_window_probe", probeHttpStatus: response.status };
+  } catch {
+    return { mode: "unknown", source: "probe_error", probeHttpStatus: null };
+  }
+}
+
 function markdownReport(input: {
   model: string;
   startedAt: string;
   probeCommit: string;
   runtimeCommit: string;
+  toolChoiceNoneForwarding: ToolChoiceNoneForwarding;
+  stressCycles: number;
   observations: PrefixCacheObservation[];
   analysis: ReturnType<typeof analyzePrefixCacheObservations>;
   stressAnalysis: PrefixCacheStressAnalysis | null;
@@ -336,6 +387,7 @@ function markdownReport(input: {
     `Started: ${input.startedAt}`,
     `Probe commit: \`${input.probeCommit}\``,
     `Runtime commit: \`${input.runtimeCommit}\``,
+    `Tool-choice "none" forwarding: \`${input.toolChoiceNoneForwarding.mode}\` (source: \`${input.toolChoiceNoneForwarding.source}\`)`,
     `Decision: **${input.status}** — ${decisionReason}`,
     "",
     "| Phase | Prompt | Cached | Evaluated | Generated | Prompt ms | Request ms | Quota wait ms | Retries |",
@@ -356,6 +408,11 @@ function markdownReport(input: {
       `- Checkpoint-crossing generations: ${input.stressAnalysis.checkpointCrossingCycles}/${input.stressAnalysis.expectedCycles}.`,
       `- Final stress audit evaluated: ${input.stressAnalysis.finalAuditEvalTokens ?? "unobservable"} tokens.`,
       `- Final stress audit bound: ${input.stressAnalysis.maxHealthyAuditEvalTokens ?? "unobservable"} tokens.`,
+    ]),
+    ...(input.stressCycles === 0 ? [] : [
+      input.toolChoiceNoneForwarding.mode === "strip-tools-v1"
+        ? "- Stress cycles hit a gateway advertising `strip-tools-v1` (INFER-608), which strips `tools` and `tool_choice` before forwarding; do not compare directly against pre-strip baselines."
+        : `- Stress-cycle \`tool_choice: "none"\` forwarding mode: \`${input.toolChoiceNoneForwarding.mode}\`.`,
     ]),
     "- Request wall time excludes declared quota wait; server prompt_ms is the authoritative prefill span.",
     "- Synthetic prompts and model text are never written to the artifact.",
@@ -407,6 +464,8 @@ export async function runStrixPrefixCacheProbe(
     }
     const probeCommit = deps.sourceRevision();
     const startedAt = deps.now();
+    const endpointOrigin = new URL(plan.baseUrl).origin;
+    const toolChoiceNoneForwarding = await detectToolChoiceNoneForwarding(plan, endpointOrigin, key, deps);
     const system = { role: "system", content: stablePrefix(plan.stableItems) };
     const baseline = [system, { role: "user", content: "Return one letter." }];
     const observations: PrefixCacheObservation[] = [];
@@ -493,10 +552,10 @@ export async function runStrixPrefixCacheProbe(
         maxTokens: plan.stressMaxTokens,
         instruction: STRESS_INSTRUCTION,
         modelOutputPlaceholder: "<MODEL_OUTPUT_NOT_RETAINED>",
+        ...(plan.stressCycles > 0 ? { toolChoiceNoneForwardingMode: toolChoiceNoneForwarding.mode } : {}),
       },
       tools: [TOOL],
     })).digest("hex");
-    const endpointOrigin = new URL(plan.baseUrl).origin;
     const artifact = {
       schemaVersion: 2,
       kind: "strix-tool-turn-prefix-cache",
@@ -509,6 +568,7 @@ export async function runStrixPrefixCacheProbe(
       maxTokens: plan.maxTokens,
       stressCycles: plan.stressCycles,
       stressMaxTokens: plan.stressMaxTokens,
+      toolChoiceNoneForwarding,
       provenance,
       observations,
       analysis,
@@ -521,6 +581,8 @@ export async function runStrixPrefixCacheProbe(
       startedAt,
       probeCommit,
       runtimeCommit: provenance.runtimeCommit,
+      toolChoiceNoneForwarding,
+      stressCycles: plan.stressCycles,
       observations,
       analysis,
       stressAnalysis,
