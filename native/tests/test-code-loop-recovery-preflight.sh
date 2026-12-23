@@ -46,6 +46,7 @@ systemctl() { [[ "$1" != stop ]] || return 1; echo 0; }
 journalctl() { :; }
 loginctl() { return "$TEST_LINGER_STATUS"; }
 mountpoint() { return "$TEST_MOUNT_STATE"; }
+findmnt() { printf '%s\n' "$TEST_MOUNT"; }
 find() { [[ "$TEST_LIST_STATUS" = 0 ]] || return "$TEST_LIST_STATUS"; command find "$@"; }
 # A successful unmount takes the content with it and uncovers the empty mount point.
 umount() {
@@ -64,6 +65,7 @@ new_case() {
   # shellcheck disable=SC2034
   CREATED_TREE=1 CREATED_LINGER=$(($# - 1))
   TEST_LINGER_STATUS=${2:-0} TEST_MOUNT_STATE=0 TEST_LIST_STATUS=0 TEST_UMOUNT_STATUS=0
+  TEST_MOUNT='gi-code-loop-recovery-fixture tmpfs'
 }
 # expect_cleanup NAME EXIT_STATUS CLEANUP_COMPLETE UNMOUNT_ATTEMPTS TREE_REMAINS
 expect_cleanup() {
@@ -87,6 +89,9 @@ expect_cleanup 'leftover beneath the mount point' 1 false 0 yes
 new_case mounted
 TEST_MOUNT_STATE=1
 expect_cleanup 'unknown mount state' 1 false 0 yes
+new_case mounted
+TEST_MOUNT='unrelated tmpfs'
+expect_cleanup 'unexpected mount' 1 false 0 yes
 new_case mounted 1
 expect_cleanup 'earlier cleanup failure' 1 false 1 no
 new_case mounted
@@ -107,4 +112,4 @@ expect_cleanup 'newline-only leftover' 1 false 1 no
 new_case mounted
 TEST_UMOUNT_STATUS=32
 expect_cleanup 'busy unmount' 1 false 1 yes
-printf '%s\n' 'Fixture mount cleanup: mounted and never-mounted trees released; leftover, listing, unknown-state, busy, running-unit and earlier failures refused.'
+printf '%s\n' 'Fixture mount cleanup: mounted and never-mounted trees released; leftover, listing, unknown-state, unexpected-mount, busy, running-unit and earlier failures refused.'

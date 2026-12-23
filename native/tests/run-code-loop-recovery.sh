@@ -69,6 +69,10 @@ release_tree() {
   mountpoint -q -- "$ROOT" || mount_state=$?
   case "$mount_state" in
     0)
+      # CREATED_TREE covers the directory, not what is mounted on it. Stacked mounts list
+      # more than one line here and are refused too.
+      [[ "$(findmnt -rn -o SOURCE,FSTYPE --mountpoint "$ROOT")" = 'gi-code-loop-recovery-fixture tmpfs' ]] ||
+        { echo "native-recovery: the fixture tree carries an unexpected mount" >&2; return 1; }
       # Everything the fixture wrote leaves with its mount. Only root can add names at
       # the top of the tree, and the declared ones are fixed; report any other name and
       # fail. The contents of the declared directories are not inspected. Names end in '/',
