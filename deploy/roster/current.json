@@ -1,13 +1,13 @@
 {
-  "ticket": "INFER-645",
+  "ticket": "INFER-647",
   "action": "replace",
-  "spec": "deploy/specs/qwen4-35b-a3b.yaml",
+  "spec": "deploy/specs/muse-glimmer-1.5-30b.yaml",
   "resolve": {
     "/operator-resolve/models/": "/home/magnus/models/",
     "/operator-resolve/llama-runtime/": "/home/magnus/llama.cpp/"
   },
-  "ggufSha256": "064e8f1ca0dd253ca8e6ee0120824aec43c005163654e69f7f770bf640197dea",
-  "runtimeCommit": "74e7f44650e264c311e777cd894e24f9847dc050",
+  "ggufSha256": "ded20b3bb3e98b9872a53e6e4c59b4b2e4c77d793c9559ac5c534d415addeb91",
+  "runtimeCommit": "055a5ff6dc75d2d1bd8b98ea808ee3dac367a904",
   "windowSeconds": 1800,
   "maxServed": 21,
   "grantOnly": false

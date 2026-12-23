@@ -1,16 +1,18 @@
-# Muse Glimmer 1.5 30B (ggml-org/Muse-Glimmer-1.5-30B-GGUF), INFER-642.
-# Artifacts (SHA-256 verified against Hugging Face LFS on 2026-12-18):
-#   Muse-Glimmer-1.5-30B-Q8_0.gguf         96a42f913739867535d7d8ee2037ac74f7d2d8d858f08da9afb511af79459af5
+# Muse Glimmer 1.5 30B — Meta QAD INT4-Q4_K (meta-models/Muse-Glimmer-1.5-30B-GGUF), INFER-647.
+# Replaces prior ggml-org Q8_0 weights (INFER-642, 96a42f913739867535d7d8ee2037ac74f7d2d8d858f08da9afb511af79459af5).
+# Artifacts (SHA-256 verified on M5):
+#   Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf    ded20b3bb3e98b9872a53e6e4c59b4b2e4c77d793c9559ac5c534d415addeb91
 #   mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf  c4710bf65bd1434e801932207a8912944b0b00153c748949fd76b266f7e5eb48
-# Runtime: llama.cpp 055a5ff6dc75d2d1bd8b98ea808ee3dac367a904 (1.2.0-dev build 3845), which adds
+# Runtime: llama.cpp 055a5ff6dc75d2d1bd8b98ea808ee3dac367a904 (1.2.0-dev build 3845), with
 #   mtmd_graph_muse_glimmer projector support so Q8_0 mmproj is enabled alongside the text model.
-#   Live since 2026-12-21 via `npm run op -- roster run` (run roster-20261221t133709z, GO); gateway image smoke test
-#   verified (32x32 solid red PNG with reasoning_effort="low" -> "red" in 8.3 s, HTTP 200, oomKillCount unchanged).
-# First smoke test (on prior text-only 87a9305f): ~7.6 tok/s decode, ~120 tok/s prefill on a 157-token prompt; one observation only.
+# Canary (canary-20261222t204206z, arm int4-vision, 2026-12-22): GO (8/8 passed: text 3/3, image 2/2,
+#   model-identity 17/17, speed 3/3). Load 10.0 s, wall 12m 05s, peak GTT 50.1 GiB, min usable RAM 63.6 GiB,
+#   OOM kill count unchanged (8). Speed medians: 256 tok 14.24 tok/s decode / 252.9 tok/s prefill / 1.27 s TTFT;
+#   4000 tok 14.08 / 340.8 / 10.24 s; 16000 tok 13.91 / 335.0 / 47.93 s.
 # /operator-resolve/ paths are resolved by deploy/roster/current.json.
 key: muse-glimmer-1.5-30b
 api: chat
-gguf: /operator-resolve/models/muse-glimmer-1.5-30b/Muse-Glimmer-1.5-30B-Q8_0.gguf
+gguf: /operator-resolve/models/muse-glimmer-1.5-30b/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf
 mmproj: /operator-resolve/models/muse-glimmer-1.5-30b/mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf
 runtime_bin: /operator-resolve/llama-runtime/releases/055a5ff6dc75d2d1bd8b98ea808ee3dac367a904/bin/llama-server
 ctx: 131072

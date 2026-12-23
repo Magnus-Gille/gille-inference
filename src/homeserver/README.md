@@ -1362,19 +1362,26 @@ visible reasoning; llama.cpp reports no reasoning-token count to verify it). Rel
 runtime (the INFER-538 gate fails on `tool_choice` handling, as for other llama.cpp lanes).
 `muse-glimmer-30b` and `nemotron-3.5-lightning-30b-a3b` remain reversible canaries;
 Glimmer delegation requires a grounded task plus an explicit deterministic verifier, and Nemotron
-is served reasoning-off. `muse-glimmer-1.5-30b` (`ggml-org/Muse-Glimmer-1.5-30B-GGUF`,
+is served reasoning-off. `muse-glimmer-1.5-30b` (spec
+[`deploy/specs/muse-glimmer-1.5-30b.yaml`](../../deploy/specs/muse-glimmer-1.5-30b.yaml)) is
+targeted for `op roster` promotion from `ggml-org/Muse-Glimmer-1.5-30B-GGUF` `Q8_0` (`INFER-642`,
 `Muse-Glimmer-1.5-30B-Q8_0.gguf` SHA-256
-`96a42f913739867535d7d8ee2037ac74f7d2d8d858f08da9afb511af79459af5` plus
+`96a42f913739867535d7d8ee2037ac74f7d2d8d858f08da9afb511af79459af5`, live since 2026-12-21 via
+`roster-20261221t133709z`) to Meta's QAD `INT4-Q4_K` (`INFER-647`,
+`meta-models/Muse-Glimmer-1.5-30B-GGUF`, `Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf` SHA-256
+`ded20b3bb3e98b9872a53e6e4c59b4b2e4c77d793c9559ac5c534d415addeb91`, keeping
 `mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf` SHA-256
-`c4710bf65bd1434e801932207a8912944b0b00153c748949fd76b266f7e5eb48`, staged under
-`/home/magnus/models/muse-glimmer-1.5-30b/` per `INFER-642`; spec
-[`deploy/specs/muse-glimmer-1.5-30b.yaml`](../../deploy/specs/muse-glimmer-1.5-30b.yaml)) is served
-on llama.cpp `055a5ff6` at 131,072 context, one slot, with the Q8_0 `mmproj` projector enabled
-(promoted 2026-12-21 via `op roster` run `roster-20261221t133709z`, GO). Live gateway image smoke
-test (2026-12-21, 32×32 solid red PNG with `reasoning_effort: "low"`): HTTP 200, `"red"` in 8.3 s,
-`finish_reason: "stop"`, `oomKillCount` unchanged. Earlier text-only smoke test (2026-12-19,
-`87a9305f`, one short prompt): ~7.6 tok/s decode, ~120 tok/s prefill, ~30 GiB additional host memory
-once resident. These are single observations, not a benchmark.
+`c4710bf65bd1434e801932207a8912944b0b00153c748949fd76b266f7e5eb48`, served on llama.cpp `055a5ff6`
+at 131,072 context, one slot, F16 KV, Flash Attention, 2 GiB prompt cache). Canary
+`canary-20261222t204206z` (`int4-vision`, 2026-12-22): **GO (8/8 passed)** — `text-arith`,
+`text-swedish`, `text-json`, `image` (2/2), `model-identity` (17/17), `speed-256/4000/16000`;
+load 10.0 s, wall 12m 05s, peak GTT 50.1 GiB, min usable RAM 63.6 GiB, OOM kill count unchanged
+(8). Speed medians: 256 tok `14.24 tok/s` decode / `252.9 tok/s` prefill / `1.27 s` TTFT; 4000 tok
+`14.08 tok/s` / `340.8 tok/s` / `10.24 s`; 16000 tok `13.91 tok/s` / `335.0 tok/s` / `47.93 s`.
+Prior `Q8_0` gateway image smoke test (2026-12-21, 32×32 solid red PNG with
+`reasoning_effort: "low"`): HTTP 200, `"red"` in 8.3 s, `finish_reason: "stop"`, `oomKillCount`
+unchanged; earlier text-only `Q8_0` smoke test (2026-12-19, `87a9305f`): ~7.6 tok/s decode, ~120
+tok/s prefill.
 `nemochonk-nano-95b-a7b` (Mistral x NVIDIA NemoChonk Nano 95B-A7B MXFP4, released 2026-12-17 under
 the Mistral 5 Ecosystem Open-Weight License / MEOW — free for personal and general commercial use;
 excludes commercial MaaS API resale and >$1B annual enterprise revenue without a separate agreement;
