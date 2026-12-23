@@ -75,14 +75,57 @@ operations tracker, not in this public repository.)
    - no hand-started `claude remote-control`; the only on-box server is the supervised unit from
      `m5-onbox-remote-control.md`, with its root-owned settings and firewall precondition;
    - no `bypassPermissions`, `--dangerously-skip-permissions` or auto modes, and no per-project
-     relaxation of the host-wide managed settings. The single exception is a reviewed project
-     permission allowlist (`deploy/claude-op/projects/<name>.json`), installed by
-     `project-rc.sh add` into that project's own unit only, under the contract in
-     `m5-onbox-remote-control.md` ("Project permission allowlist"), with the owner's per-repository
-     `ACCEPT_UNPROMPTED_PUSH`. The owner accepted its residual risks for `dronelab` on 2026-12-15
-     (`INFER-621`) and for `sagascript` on 2026-12-17 (`INFER-590`): tools run unprompted can read the account's Claude login and deploy key, and
-     can push to the unprotected `main` of its repository. A new project needs its own ticket and
-     owner decision;
+     relaxation of the host-wide managed settings. There are two narrow, owner-approved per-unit
+     exceptions:
+     1. A reviewed project permission allowlist (`deploy/claude-op/projects/<name>.json`),
+        installed by `project-rc.sh add` into that project's own unit only, under the contract in
+        `m5-onbox-remote-control.md` ("Project permission allowlist"), with the owner's
+        per-repository `ACCEPT_UNPROMPTED_PUSH`. The owner accepted its residual risks for
+        `dronelab` on 2026-12-15 (`INFER-621`) and for `sagascript` on 2026-12-17 (`INFER-590`):
+        tools run unprompted can read the account's Claude login and deploy key, and can push to
+        the unprotected `main` of its repository. A new project needs its own ticket and owner
+        decision.
+     2. **Hardened `agy-rc-<project>` units (`INFER-664`, owner decision 2026-12-23):** a tracked
+        `deploy/agy-op/projects/<name>.json` may set `"toolPermission": "always-proceed"` (still
+        never `--dangerously-skip-permissions`, never `agentMode: "auto"`, and keeping
+        `allowNonWorkspaceAccess: false`, `sharedServer: "off"`, and all mandatory `deny` rules)
+        **only** inside its isolated systemd system unit (locked account `agy-<name>`,
+        `egress.nft`, cgroup `IPAddressDeny`, `${TABLE}_in`, `guard.sh`, memory/CPU caps,
+        `OOMScoreAdjust=1000`, `NoNewPrivileges=yes`, `RestrictNamespaces=yes`,
+        `PrivateDevices=yes`). Installing it requires both `ACCEPT_UNPROMPTED_PUSH=<owner>/<repo>`
+        and explicit per-unit owner attestation `ACCEPT_AGY_ALWAYS_PROCEED=<name>`, recorded in
+        root-owned `/etc/agy-op/projects/<name>/always-proceed-accepted` and verified on every
+        start by `check-policy.sh`. **Accepted residual risks** (matching the `dronelab`/
+        `sagascript` precedent):
+        - `Magnus-Gille/mariefred-lidar` is a private repository with an **unprotected `main`**
+          branch (checked 2026-12-23: `protected: false`; rulesets require a higher plan), so
+          commands that bypass prefix `deny` rules (e.g. `git -c ... push origin main` or
+          `git -C ... push --force origin main`) can push/overwrite `main` unprompted.
+        - `read_file` deny rules do not stop shell commands; unprompted commands can reach public
+          egress and read all credentials accessible to the unit:
+          1. Google OAuth token (`~/.gemini/antigravity-cli/antigravity-oauth-token-unified`) —
+             revoke in Google Account third-party access or `agy logout` and delete the file;
+          2. repo-scoped SSH deploy key (`~/.ssh/id_ed25519`) — delete in repository
+             Settings → Deploy keys;
+          3. `LIDAR`-scoped Plane `tix` token (`~/.config/tix/token`) — revoke via
+             `ticket-gateway token revoke <id>` on M5;
+          4. optional Geotorget read-only credential
+             (`/run/credentials/agy-rc-mariefred.service/geotorget`) — rotate password, remove
+             `/etc/agy-op/projects/mariefred/geotorget.cred`, and re-run `add`;
+          5. optional `inference`-scoped M5 gateway key (provisioned out-of-band; planned helper
+             `INFER-665`) — revoke via `tsx src/homeserver/cli.ts keys revoke --alias <alias>`
+             through the `home-gateway` `nsenter`/`runuser` wrapper in `deploy/README.md` (and
+             remove the entry from `~/.gemini/config/mcp_config.json` if configured).
+        - Whether pinned `agy 1.6.2` still enforces `deny` rules and `allowNonWorkspaceAccess: false`
+          under `always-proceed` has **not yet been live-verified**; treat those rules strictly as
+          defence-in-depth, not a hard boundary, and record a live smoke check during owner
+          acceptance.
+        The **hard boundaries** are M5 OS/UID isolation, cgroup/nftables network isolation
+        (`egress.nft`, `IPAddressDeny`, `${TABLE}_in`), resource caps (`guard.sh`, 6 GiB RAM
+        (24 GiB pre-queue fallback), `OOMScoreAdjust=1000`), and server-side scoping/revocation of
+        each external credential.
+        Host-wide accounts (`magnus`, `claude-op`) and `claude-rc-*` units stay barred from
+        `always-proceed`/`bypassPermissions`/auto modes;
    - no ad-hoc traffic to the model backend ports around the gateway from agent sessions, shells
      or other projects; inference goes through the gateway and its admission. Note that ordinary
      admitted inference does not take the durable GPU lease, so the lease alone does not exclude

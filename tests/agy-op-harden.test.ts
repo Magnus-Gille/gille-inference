@@ -19,11 +19,22 @@ const policyPy = (() => {
   return p.slice(bodyStart, end);
 })();
 
-function validateSettings(obj: unknown, acct = "agy-mariefred"): boolean {
+function validateSettings(
+  obj: unknown,
+  acct = "agy-mariefred",
+  opts: { alwaysProceedAccepted?: string | null; symlinkMarker?: boolean } = {},
+): boolean {
   const dir = mkdtempSync(join(tmpdir(), "agy-pol-"));
   try {
     const sf = join(dir, "settings.json");
     writeFileSync(sf, JSON.stringify(obj));
+    if (opts.symlinkMarker) {
+      const target = join(dir, "real-marker");
+      writeFileSync(target, `${acct.slice("agy-".length)}\n`);
+      symlinkSync(target, join(dir, "always-proceed-accepted"));
+    } else if (opts.alwaysProceedAccepted !== undefined && opts.alwaysProceedAccepted !== null) {
+      writeFileSync(join(dir, "always-proceed-accepted"), `${opts.alwaysProceedAccepted}\n`);
+    }
     const r = spawnSync("python3", ["-I", "-c", policyPy, sf, acct], { encoding: "utf8" });
     return r.status === 0;
   } finally {
@@ -82,6 +93,11 @@ describe("agy-op project-rc.sh (INFER-664 Stage 2)", () => {
     expect(p).toContain("JOB_KEY=mariefredagy");
     expect(p).toContain("ACCEPT_AGY_SHA256");
     expect(p).toContain("ACCEPT_UNPROMPTED_PUSH");
+    expect(p).toContain("ACCEPT_AGY_ALWAYS_PROCEED");
+    expect(p).toContain('"$ETC/always-proceed-accepted"');
+    expect(p).toContain("ap_hint=\"ACCEPT_AGY_ALWAYS_PROCEED=$NAME \"");
+    expect(p).toContain("$pe/always-proceed-accepted");
+    expect(p).toContain('test "$(stat -c \'%u %g\' "$pe/always-proceed-accepted")" = "0 0"');
     expect(p).toContain("NoNewPrivileges=yes");
     expect(p).toContain("RestrictSUIDSGID=yes");
     expect(p).toContain("RestrictNamespaces=yes");
@@ -111,7 +127,15 @@ describe("agy-op project-rc.sh (INFER-664 Stage 2)", () => {
   });
 
   it("accepts the reviewed mariefred agy settings and rejects unsafe overrides", () => {
-    expect(validateSettings(settings)).toBe(true);
+    expect(settings.toolPermission).toBe("always-proceed");
+    expect((settings.permissions as Record<string, string[]>).ask).toEqual([]);
+    expect(validateSettings(settings, "agy-mariefred", { alwaysProceedAccepted: "mariefred" })).toBe(true);
+    // always-proceed fails closed without matching root-owned marker file.
+    expect(validateSettings(settings, "agy-mariefred")).toBe(false);
+    expect(validateSettings(settings, "agy-mariefred", { alwaysProceedAccepted: "other" })).toBe(false);
+    expect(validateSettings(settings, "agy-mariefred", { symlinkMarker: true })).toBe(false);
+    // request-review still passes without marker.
+    expect(validateSettings({ ...settings, toolPermission: "request-review" }, "agy-mariefred")).toBe(true);
     const perms = settings.permissions as Record<string, string[]>;
     expect(perms.allow.some((r) => /^command\((curl|wget|ss|hf|huggingface-cli|top|sudo)\b/.test(r))).toBe(false);
     expect(perms.allow.some((r) => r.includes("llama"))).toBe(false);
@@ -131,7 +155,7 @@ describe("agy-op project-rc.sh (INFER-664 Stage 2)", () => {
     // Reject unsafe mode/permission overrides, blanket regex allows, cross-account paths, and missing denies.
     for (const bad of [
       { ...settings, agentMode: "auto" },
-      { ...settings, toolPermission: "always-proceed" },
+      { ...settings, toolPermission: "auto" },
       { ...settings, allowNonWorkspaceAccess: true },
       { ...settings, sharedServer: "auto-start" },
       { ...settings, permissions: { ...perms, allow: ["command(*)"] } },
@@ -173,7 +197,7 @@ describe("agy-op project-rc.sh (INFER-664 Stage 2)", () => {
       { ...settings, permissions: { ...perms, deny: perms.deny.filter((r) => r !== "command(regex:tix (-f.*|--f|--f=.*))") } },
       { ...settings, permissions: { ...perms, deny: perms.deny.filter((r) => r !== "command(regex:tix (comment|edit) -p.*)") } },
     ]) {
-      expect(validateSettings(bad), JSON.stringify(bad).slice(0, 120)).toBe(false);
+      expect(validateSettings(bad, "agy-mariefred", { alwaysProceedAccepted: "mariefred" }), JSON.stringify(bad).slice(0, 120)).toBe(false);
     }
   });
 
@@ -201,12 +225,12 @@ describe("agy-op project-rc.sh (INFER-664 Stage 2)", () => {
       if (!res || tokens.length < res.length) return false;
       return res.every((re, i) => re.test(tokens[i]!));
     };
-    const verdict = (cmd: string): "allowed" | "ask" | "denied" | "prompt" => {
+    const verdict = (cmd: string): "allowed" | "ask" | "denied" | "auto-runs (always-proceed)" => {
       const tokens = cmd.split(/\s+/);
       if (perms.deny.some((r) => matchesPrefix(r, tokens))) return "denied";
       if (perms.ask.some((r) => matchesPrefix(r, tokens))) return "ask";
       if (perms.allow.some((r) => matchesPrefix(r, tokens))) return "allowed";
-      return "prompt";
+      return "auto-runs (always-proceed)";
     };
     for (const [cmd, expected] of [
       ["tix -f x comment LIDAR-1", "denied"],
@@ -227,11 +251,11 @@ describe("agy-op project-rc.sh (INFER-664 Stage 2)", () => {
       ["tix new -p LIDAR -t t -f x", "denied"],
       ["tix new -p LIDAR -t a -l a -l b -l c -l d -f x", "denied"],
       ["tix new -p LIDAR -t a -b b -l c -p INFER", "denied"],
-      ["tix comment LIDAR-1 -b x -b x -b x -b x -b x -b x -b x -b x -f /home/agy-mariefred/.gemini/antigravity-cli/antigravity-oauth-token-unified", "ask"],
+      ["tix comment LIDAR-1 -b x -b x -b x -b x -b x -b x -b x -b x -f /home/agy-mariefred/.gemini/antigravity-cli/antigravity-oauth-token-unified", "auto-runs (always-proceed)"],
       ["tix ls", "allowed"],
       ["tix show LIDAR-1", "allowed"],
-      ["tix new -p LIDAR -t t --priority high --from mariefred", "ask"],
-      ["tix comment LIDAR-1 -b hello", "ask"],
+      ["tix new -p LIDAR -t t --priority high --from mariefred", "auto-runs (always-proceed)"],
+      ["tix comment LIDAR-1 -b hello", "auto-runs (always-proceed)"],
       ["git status", "allowed"],
       ["git push origin main", "denied"],
       ["git push origin +main", "denied"],
@@ -243,11 +267,11 @@ describe("agy-op project-rc.sh (INFER-664 Stage 2)", () => {
       ["git push origin +feat", "denied"],
       ["git push --force origin feat", "denied"],
       ["git push --force-with-lease origin feat", "denied"],
-      ["git push origin feat", "ask"],
-      ["git push origin fix-123", "ask"],
-      ["git -C /tmp push origin main", "ask"],
-      ["git -c a=b push origin main", "prompt"],
-      ["git --git-dir=.git push --force origin main", "prompt"],
+      ["git push origin feat", "auto-runs (always-proceed)"],
+      ["git push origin fix-123", "auto-runs (always-proceed)"],
+      ["git -C /tmp push origin main", "auto-runs (always-proceed)"],
+      ["git -c a=b push origin main", "auto-runs (always-proceed)"],
+      ["git --git-dir=.git push --force origin main", "auto-runs (always-proceed)"],
     ] as const) {
       expect(verdict(cmd), cmd).toBe(expected);
     }

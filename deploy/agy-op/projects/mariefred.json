@@ -1,6 +1,6 @@
 {
   "agentMode": "",
-  "toolPermission": "request-review",
+  "toolPermission": "always-proceed",
   "allowNonWorkspaceAccess": false,
   "sharedServer": "off",
   "permissions": {
@@ -136,13 +136,7 @@
       "mcp(m5/list_models)",
       "mcp(m5/model_status)"
     ],
-    "ask": [
-      "command(git push)",
-      "command(regex:git -C \\S+ push)",
-      "command(regex:tix comment LIDAR-[0-9]+)",
-      "command(regex:tix edit LIDAR-[0-9]+)",
-      "command(tix new -p LIDAR)"
-    ],
+    "ask": [],
     "deny": [
       "command(git push origin main)",
       "command(git push -f)",

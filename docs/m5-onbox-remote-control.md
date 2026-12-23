@@ -260,17 +260,31 @@ Implementation:
 - [`deploy/agy-op/projects/mariefred.json`](../deploy/agy-op/projects/mariefred.json) is installed
   root-owned at `/etc/agy-op/projects/mariefred/settings.json`, checked read-only/unwritable inside
   the unit by `check-view.sh`, and passed via `--settings` (never `--dangerously-skip-permissions`,
-  `agentMode: ""`, `toolPermission: "request-review"`, `allowNonWorkspaceAccess: false`,
-  `sharedServer: "off"`). User `~/.gemini/antigravity-cli/settings.json` is reset to `{}` on every
-  start **as `User=$ACCT` inside `check-view.sh` (never as root)** so stale overrides do not
-  accumulate without exposing root to home-directory symlink attacks.
+  `agentMode: ""`, `allowNonWorkspaceAccess: false`, `sharedServer: "off"`). Per the owner-approved
+  ADR-010 exception of 2026-12-23 (`INFER-664`), `mariefred.json` sets
+  `"toolPermission": "always-proceed"` with `"ask": []` so overnight autonomous runs do not stall on
+  shell/redirection/batch prompts while keeping every mandatory `deny` rule intact. Installing a
+  config with `always-proceed` requires explicit owner attestation
+  `ACCEPT_AGY_ALWAYS_PROCEED=<name>` (recorded in root-owned
+  `/etc/agy-op/projects/<name>/always-proceed-accepted` and verified by `check-policy.sh` on every
+  start). **Honest residual risks:** `Magnus-Gille/mariefred-lidar` is private with an unprotected
+  `main` branch (checked 2026-12-23: `protected: false`), so commands that dodge prefix `deny`
+  rules can push/overwrite `main` unprompted; shell commands can also reach public egress and read
+  all five unit-accessible credentials (Google OAuth token, SSH deploy key, `LIDAR` `tix` token,
+  optional `geotorget` credential, optional `inference`-scoped M5 gateway key — revocation steps in
+  ADR-010). `deny` enforcement under `always-proceed` on pinned `agy 1.6.2` is **not yet
+  live-verified**; treat it as defence-in-depth and smoke-test `git push --dry-run origin main` /
+  `tix comment LIDAR-1 -f /nonexistent` during owner acceptance (if either command executes instead
+  of being refused, deny enforcement is absent). User `~/.gemini/antigravity-cli/settings.json`
+  is reset to `{}` on every start **as `User=$ACCT` inside `check-view.sh` (never as root)** so
+  stale overrides do not accumulate without exposing root to home-directory symlink attacks.
 - **Open follow-up (`/etc/antigravity/admin_settings.json`):** Linux `admin_settings.json` (which
   fails closed on invalid schema) has not yet been live-tested on M5. Until it is verified and
   adopted, treat `--settings` and `command(...)` allow/ask/deny rules as **defence-in-depth**
   only (allowed wrappers such as `bash`/`env`/`timeout`/`nohup`/`python3` and writable `.git/`
   hooks/config can bypass them); OS UID isolation, cgroup `IPAddressDeny`, `egress.nft`,
-  `${TABLE}_in`, `guard.sh`, scoped project tokens, and GitHub branch protection on `main` are
-  the hard boundaries.
+  `${TABLE}_in`, `guard.sh`, scoped project tokens, and GitHub branch protection where enabled
+  (not on `mariefred-lidar`) are the hard boundaries.
 - **Binary pinning & helper check:** `$ETC/agy` is a root-owned `0755` copy pinned by SHA-256 on
   every start (cannot be overwritten by `agy-mariefred`). Because `agy` has no documented
   `DISABLE_AUTOUPDATER=1` equivalent, confirm during owner acceptance that `agy` does not download
@@ -285,7 +299,7 @@ Implementation:
   `Magnus-Gille/mariefred-lidar` into `/home/agy-mariefred/work/mariefred` over an ssh push URL,
   run `agy login --no-browser` once as `agy-mariefred` (no agent session outside the unit), install
   `mariefred-pilot` + updated `/etc/m5-jobs/policy.json` via `deploy/m5-jobs/install.sh`, and run
-  `ACCEPT_UNPROMPTED_PUSH=Magnus-Gille/mariefred-lidar ACCEPT_AGY_SHA256=<sha256> bash deploy/agy-op/project-rc.sh add mariefred`.
+  `ACCEPT_AGY_ALWAYS_PROCEED=mariefred ACCEPT_UNPROMPTED_PUSH=Magnus-Gille/mariefred-lidar ACCEPT_AGY_SHA256=<sha256> bash deploy/agy-op/project-rc.sh add mariefred`.
   Use `bash deploy/agy-op/project-rc.sh console mariefred` to read the Remote Control link.
 
 **Owner preparation (once per project, as the admin user; start no agent session here).**

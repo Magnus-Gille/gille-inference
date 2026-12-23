@@ -119,7 +119,9 @@ if [ "$ACTION" = login ]; then
   disable_all || { echo "ABORT: could not stop $UNIT"; exit 1; }
   sudo "$ETC/check-egress.sh" login || { echo "ABORT: egress policy or accepted binary check failed"; exit 1; }
   echo "logging in as $ACCT (open the URL in your browser and paste the code); afterwards restart with:"
-  echo "  ACCEPT_UNPROMPTED_PUSH=$(sudo cat "$ETC/push-accepted" 2>/dev/null) ACCEPT_AGY_SHA256=$(sudo cat "$ETC/agy.sha256") bash $0 add $NAME"
+  ap_hint=""
+  if sudo test -f "$ETC/always-proceed-accepted"; then ap_hint="ACCEPT_AGY_ALWAYS_PROCEED=$NAME "; fi
+  echo "  ${ap_hint}ACCEPT_UNPROMPTED_PUSH=$(sudo cat "$ETC/push-accepted" 2>/dev/null) ACCEPT_AGY_SHA256=$(sudo cat "$ETC/agy.sha256") bash $0 add $NAME"
   sudo systemd-run --pty --wait --collect --quiet --unit="$UNIT-login" \
     --uid="$ACCT" --gid="$ACCT" -E TERM=xterm-256color -E HOME="$HOME_DIR" --working-directory="$HOME_DIR" \
     -p MemoryMax=1G -p MemorySwapMax=0 -p TasksMax=64 -p CPUQuota=100% \
@@ -152,7 +154,7 @@ fi
 
 # Refuse symlinks on any root-managed path touched below.
 for f in /etc/agy-op /etc/agy-op/projects "$ETC" "$APPLIED" "$SETTINGS_FILE" "$ETC/permissions.sha256" \
-  "$ETC/push-accepted" "$ETC/check-policy.sh" "$ETC/check-egress.sh" "$ETC/check-view.sh" "$ETC/guard.sh" "$ETC/egress.nft" \
+  "$ETC/push-accepted" "$ETC/always-proceed-accepted" "$ETC/check-policy.sh" "$ETC/check-egress.sh" "$ETC/check-view.sh" "$ETC/guard.sh" "$ETC/egress.nft" \
   "$ETC/agy" "$ETC/agy.sha256" "$ETC/revive.sh" "$STATE" "$STATE/events.log" "$STATE/revive"; do
   ! sudo test -L "$f" || { echo "ABORT: $f is a symlink"; exit 1; }
 done
@@ -258,7 +260,20 @@ sudo mv -f "$SETTINGS_FILE.new" "$SETTINGS_FILE" || { echo "ABORT: cannot instal
 echo "$src_sha" | sudo tee "$ETC/permissions.sha256" >/dev/null
 echo "$slug" | sudo tee "$ETC/push-accepted" >/dev/null
 sudo chmod 0644 "$ETC/permissions.sha256" "$ETC/push-accepted"
-echo "project agy settings: $HEAD_SHA:$PERMS_REL ($src_sha); unprompted push accepted for $slug"
+AP_MARKER="$ETC/always-proceed-accepted"
+sudo rm -f "$AP_MARKER"
+tool_perm=$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1])).get("toolPermission",""))' "$SETTINGS_FILE")
+if [ "$tool_perm" = "always-proceed" ]; then
+  [ "${ACCEPT_AGY_ALWAYS_PROCEED:-}" = "$NAME" ] \
+    || { echo "ABORT: $PERMS_REL sets toolPermission=always-proceed (ADR-010 owner exception): unmatched commands run unprompted and can read account credentials or push to unprotected main. If accepted for $NAME, set ACCEPT_AGY_ALWAYS_PROCEED=$NAME"; exit 1; }
+  echo "$NAME" | sudo tee "$AP_MARKER" >/dev/null
+  sudo chown root:root "$AP_MARKER"
+  sudo chmod 0644 "$AP_MARKER"
+  AP_NOTE="; always-proceed accepted for $NAME (ADR-010)"
+else
+  AP_NOTE=""
+fi
+echo "project agy settings: $HEAD_SHA:$PERMS_REL ($src_sha); unprompted push accepted for $slug$AP_NOTE"
 
 sudo tee "$ETC/check-policy.sh" >/dev/null <<'POLICY'
 #!/bin/sh
@@ -266,7 +281,8 @@ sudo tee "$ETC/check-policy.sh" >/dev/null <<'POLICY'
 # NOTE: --settings $SETTINGS_FILE is documented by Antigravity as session-scoped override of
 # settings.json keys, while /etc/antigravity/admin_settings.json is not yet live-verified on M5.
 # Tool-approval rules here are defence-in-depth; OS UID/cgroup IPAddressDeny, egress.nft,
-# inbound cgroup nft, guard.sh, scoped tokens, and GitHub branch protection are the hard boundaries.
+# inbound cgroup nft, guard.sh, and scoped tokens (plus branch protection where enabled; not on
+# mariefred-lidar) are the hard boundaries.
 set -eu
 pe=$(dirname "$0")
 acct=$(basename "$pe")
@@ -279,10 +295,15 @@ for f in /etc/agy-op /etc/agy-op/projects "$pe" "$pe/permissions.sha256" "$sf"; 
   test $(( 0$(stat -c '%a' "$f") & 022 )) = 0 || fail "$f is group- or other-writable"
 done
 test -f "$sf" || fail "$sf missing"
+if [ -e "$pe/always-proceed-accepted" ] || [ -L "$pe/always-proceed-accepted" ]; then
+  test ! -L "$pe/always-proceed-accepted" || fail "$pe/always-proceed-accepted is a symlink"
+  test "$(stat -c '%u %g' "$pe/always-proceed-accepted")" = "0 0" || fail "$pe/always-proceed-accepted is not owned by root:root"
+  test $(( 0$(stat -c '%a' "$pe/always-proceed-accepted") & 022 )) = 0 || fail "$pe/always-proceed-accepted is group- or other-writable"
+fi
 test "$(sha256sum "$sf" | cut -d' ' -f1)" = "$(cat "$pe/permissions.sha256")" \
   || fail "project settings differ from the digest add installed"
 python3 -I - "$sf" "$acct" <<'PY' || fail "project settings break the agy-op safety contract"
-import json, re, sys
+import json, os, re, sys
 s = json.load(open(sys.argv[1]))
 acct = sys.argv[2]
 acct_home = f"/home/{acct}"
@@ -290,7 +311,11 @@ name = acct[len("agy-"):]
 job_work = f"/var/lib/m5-jobs/work/{name}agy"
 if not isinstance(s, dict): sys.exit(1)
 if set(s) != {"agentMode", "toolPermission", "allowNonWorkspaceAccess", "sharedServer", "permissions"}: sys.exit(1)
-if s["agentMode"] != "" or s["toolPermission"] != "request-review": sys.exit(1)
+if s["agentMode"] != "" or s["toolPermission"] not in ("request-review", "always-proceed"): sys.exit(1)
+if s["toolPermission"] == "always-proceed":
+    marker = os.path.join(os.path.dirname(sys.argv[1]), "always-proceed-accepted")
+    if not os.path.isfile(marker) or os.path.islink(marker): sys.exit(1)
+    if open(marker).read().strip() != name: sys.exit(1)
 if s["allowNonWorkspaceAccess"] is not False or s["sharedServer"] != "off": sys.exit(1)
 p = s["permissions"]
 if not isinstance(p, dict) or not p or not (set(p) <= {"allow", "ask", "deny"}): sys.exit(1)
@@ -812,7 +837,9 @@ WantedBy=multi-user.target
 UNIT
 sudo chown root:root "$UNIT_FILE" "$GUARD_FILE"; sudo chmod 0644 "$UNIT_FILE" "$GUARD_FILE"
 
-current=$(sudo sha256sum "$ETC/egress.nft" "$ETC/agy.sha256" "$ETC/check-policy.sh" "$ETC/check-egress.sh" "$ETC/check-view.sh" "$ETC/guard.sh" "$ETC/revive.sh" "$UNIT_FILE" "$GUARD_FILE" "$REVIVE_FILE" "$REVIVE_TIMER" "$SETTINGS_FILE")
+APPLIED_FILES=("$ETC/egress.nft" "$ETC/agy.sha256" "$ETC/check-policy.sh" "$ETC/check-egress.sh" "$ETC/check-view.sh" "$ETC/guard.sh" "$ETC/revive.sh" "$UNIT_FILE" "$GUARD_FILE" "$REVIVE_FILE" "$REVIVE_TIMER" "$SETTINGS_FILE")
+if sudo test -f "$AP_MARKER"; then APPLIED_FILES+=("$AP_MARKER"); fi
+current=$(sudo sha256sum "${APPLIED_FILES[@]}")
 sudo systemctl daemon-reload
 for u in "$UNIT" "$GUARD" "$REVIVE.service" "$REVIVE_TIMER"; do
   dropins=$(systemctl show -p DropInPaths --value "$u")
