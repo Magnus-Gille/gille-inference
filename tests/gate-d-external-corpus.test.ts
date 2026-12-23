@@ -304,7 +304,7 @@ describe("gate-d/run.sh external task root (INFER-521)", { timeout: 240_000 }, (
 if (!process.argv.includes("--version") && require("fs").existsSync("src/sum.ts")) require("fs").writeFileSync("src/sum.ts", ${JSON.stringify(solved)});
 `);
       chmodSync(join(bin, "aider"), 0o755);
-      const { res, out } = runGateD(repo, bin, { GATE_D_TASKS_ROOT: root, GATE_D_SANDBOX: "on" }, ["aider", "all"]);
+      const { res, out } = runGateD(repo, bin, { GATE_D_TASKS_ROOT: root, GATE_D_SANDBOX: "on", TMPDIR: tmp("gw-") }, ["aider", "all"]);
       expect(res.status, res.stderr).toBe(0);
       const [a, b] = rows(out);
       expect(a).toMatchObject({ pass: true, exitClass: "pass", atStopTypecheck: "passed", atStopVisibleTests: "none" });

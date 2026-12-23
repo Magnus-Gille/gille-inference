@@ -379,6 +379,13 @@ require("child_process").spawn(process.execPath, ["-e", "setTimeout(() => setInt
     const res = spawnSync("python3", ["-I", SANDBOX, "run", "--rw", deep, "--", "true"], { encoding: "utf8", env: cleanEnv({ TMPDIR: deep }) });
     expect(res.status).toBe(125);
     expect(res.stderr).toContain("TMPDIR is too long");
+    // The runner says so before the arm starts, not after it has spent its run.
+    const repo = fixtureRepo();
+    const { home } = operatorHome("http://127.0.0.1:9/v1");
+    const r = run(repo, "aider", stubArm("aider", ""), home, { TMPDIR: deep });
+    expect(r.status).toBe(3);
+    expect(r.stderr).toContain("set a shorter TMPDIR");
+    expect(r.rows).toEqual([]);
   });
 
   it("leaves no private home behind when an arm hits its cap", () => {

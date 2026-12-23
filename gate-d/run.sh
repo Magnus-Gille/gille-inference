@@ -223,6 +223,14 @@ run_check(){
   rm -rf "$home"
   return "$rc"
 }
+# Grading's HOME and TMPDIR sit directly in the temp directory, not in WORKROOT: tsx puts a socket there,
+# and a path over the platform's limit (104 bytes on macOS) is cut to one outside the sandbox's
+# writable set, which would fail a correct solution at G4.
+GRADE_TMP="$(cd "${TMPDIR:-/tmp}" 2>/dev/null && pwd -P)" && [ -w "$GRADE_TMP" ] || GRADE_TMP="$WORKROOT"
+# sandbox.py refuses such a home (its MAX_TMPDIR, 80, less "/gdg-XXXXXX"); say so before an arm spends inference.
+if [ "${GATE_D_SANDBOX:-on}" != off ] && [ "$(printf %s "$GRADE_TMP" | wc -c)" -gt 69 ]; then
+  echo "error: the temp directory's path is too long for sandboxed grading (over 69 bytes); set a shorter TMPDIR: $GRADE_TMP" >&2; exit 3
+fi
 # OS-level isolation for every arm and every grading step (INFER-526, gate-d/sandbox.py). Everything
 # here runs as the operator, so without it an arm's shell, or graded code that slips past the static
 # gates, can open any credential file by absolute path. On by default and fail closed: no usable
@@ -241,10 +249,6 @@ case "${GATE_D_SANDBOX:-on}" in
   off) SANDBOX=none; echo "  [warn] GATE_D_SANDBOX=off: the arm and the graded code can read this account's files" >&2;;
   *) echo "error: GATE_D_SANDBOX must be on or off (got '$GATE_D_SANDBOX')" >&2; exit 3;;
 esac
-# Grading's HOME and TMPDIR sit directly in the temp directory, not in WORKROOT: tsx puts a socket there,
-# and a path over the platform's limit (104 bytes on macOS) is cut to one outside the sandbox's
-# writable set, which would fail a correct solution at G4.
-GRADE_TMP="$(cd "${TMPDIR:-/tmp}" 2>/dev/null && pwd -P)" && [ -w "$GRADE_TMP" ] || GRADE_TMP="$WORKROOT"
 [ -n "$TIMEOUT_BIN" ] || { echo "error: need GNU 'timeout' (Linux) or 'gtimeout' (macOS: brew install coreutils) on PATH" >&2; exit 3; }
 if [ "$EXTERNAL" = 1 ]; then
   # Fail closed before any arm runs if the grading hardening cannot be enabled on this Node.
