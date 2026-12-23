@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, readdirSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
@@ -94,7 +94,7 @@ function runGatewayApplyFailureHarness(): string {
   writeFileSync(harness, `#!/usr/bin/env bash
 LOG="$2"; BACKUP_ROOT="$3"; source "$1"
 record() { printf '%s\\n' "$1" >> "$LOG"; }
-root_only() { :; }; need() { :; }; show_value() { printf 'magnus\\n'; }
+root_only() { :; }; need() { :; }; acquire_isolation_lock() { :; }; show_value() { printf 'magnus\\n'; }
 preflight() { :; }; create_service_user() { :; }; require_gateway_manager_dropin_absent() { :; }; prepare_gateway_user_manager() { :; }; provision_gateway_codeloop_runtime() { :; }; provision_gateway_codeloop_toolchain() { :; }; install() { :; }; stat() { printf '1\\n'; }
 backup_unit() { mkdir -p "$3"; printf 'enabled\\n' > "$3/legacy-timer.enabled"; printf 'active\\n' > "$3/legacy-timer.active"; }
 disable_legacy_autonomy_timer() { record disable; }
@@ -249,7 +249,7 @@ note() {
   case "$1" in APPLIED:*|ROLLED\\ BACK:*) record success ;; esac
   case "$1" in *"Backup evidence:"*) printf '%s\\n' "$1" ;; esac
 }
-root_only() { :; }; need() { :; }; preflight() { :; }; create_service_user() { :; }
+root_only() { :; }; need() { :; }; acquire_isolation_lock() { :; }; preflight() { :; }; create_service_user() { :; }
 require_atomic_move() { :; }; install() { :; }; rollback_feasible() { :; }; install_dropin() { :; }
 backup_unit() { mkdir -p "$3"; printf 'legacy unit\\n' > "$3/unit.before.txt"; }
 migrate_llama_state() { record migrate; gateway_active=0; }
@@ -487,6 +487,7 @@ live_gateway_pid=1000
 record() { printf '%s\\n' "$1" >> "$LOG"; }
 root_only() { :; }
 need() { :; }
+acquire_isolation_lock() { :; }
 id() { printf '4242\\n'; }
 prepare_gateway_user_manager() { :; }
 gateway_codeloop_enabled() { return 1; }
@@ -802,6 +803,7 @@ live_score=-500
 gateway_active=1
 root_only() { :; }
 need() { :; }
+acquire_isolation_lock() { :; }
 id() { printf '4242\\n'; }
 rollback_feasible() { :; }
 capture_transaction_dependents() { :; }
@@ -1028,6 +1030,171 @@ rollback gateway "$2"
     const refresh = source.slice(source.indexOf("refresh_isolation()"), source.indexOf("verify() {"));
     expect(refresh.indexOf("provision_gateway_codeloop_toolchain")).toBeGreaterThan(-1);
     expect(refresh.indexOf("provision_gateway_codeloop_toolchain")).toBeLessThan(refresh.indexOf('atomic_render_dropin "$service" "$dropin"'));
+  });
+
+  it("refreshes the gateway code_loop toolchain without restarting services (INFER-587)", () => {
+    const source = readFileSync(script, "utf8");
+    const fn = source.slice(source.indexOf("refresh_codeloop_toolchain()"), source.indexOf("main() {"));
+    const lockFn = source.slice(source.indexOf("acquire_isolation_lock()"), source.indexOf("unit_for()"));
+    expect(lockFn).not.toContain("install -d");
+    expect(lockFn).toContain("ISOLATION_LOCK_HELD");
+    expect(source).toContain("/run/gille-service-isolation.lock");
+    expect(source).not.toContain("/run/lock/gille-service-isolation.lock");
+    // Exercise the real acquire_isolation_lock checks (symlink dir, symlink file, dir, non-root, ok + re-entrant).
+    const lockWork = realpathSync(mkdtempSync(join(tmpdir(), "gille-iso-lock-")));
+    try {
+      const runLock = (lockPath: string, statUid = "0", extra = "") =>
+        execFileSync(
+          "bash",
+          [
+            "-c",
+            `LOCK_LOG="$3"; SERVICE_ISOLATION_LOCK_FILE="$2" source "$1"; need() { :; }; flock() { echo "FLOCK:$*" >> "$LOCK_LOG"; }; stat() { echo "${statUid}"; }; ${extra ? `${extra}; ` : ""}acquire_isolation_lock; echo "HELD=$ISOLATION_LOCK_HELD"`,
+            "--",
+            script,
+            lockPath,
+            join(lockWork, "flock.log"),
+          ],
+          { encoding: "utf8", stderr: "pipe" },
+        );
+      const realDir = join(lockWork, "real");
+      mkdirSync(realDir);
+      const symDir = join(lockWork, "symdir");
+      symlinkSync(realDir, symDir);
+      expect(() => runLock(join(symDir, "x.lock"))).toThrow(/lock directory.*absent or unsafe/);
+      const target = join(realDir, "target");
+      writeFileSync(target, "");
+      const symLock = join(realDir, "sym.lock");
+      symlinkSync(target, symLock);
+      expect(() => runLock(symLock)).toThrow(/is a symlink/);
+      const dirLock = join(realDir, "dir.lock");
+      mkdirSync(dirLock);
+      expect(() => runLock(dirLock)).toThrow(/not a root-owned regular file/);
+      const nonRoot = join(realDir, "nonroot.lock");
+      writeFileSync(nonRoot, "");
+      expect(() => runLock(nonRoot, "1000")).toThrow(/not a root-owned regular file/);
+      const okLock = join(realDir, "ok.lock");
+      const out = runLock(okLock, "0");
+      expect(out).toContain("HELD=1");
+      expect(readFileSync(join(lockWork, "flock.log"), "utf8").trim().split("\n")).toEqual(["-w 60 9"].map((x) => `FLOCK:${x}`));
+      // Re-entrant call does not invoke flock again.
+      const out2 = runLock(okLock, "0", "acquire_isolation_lock");
+      expect(out2).toContain("HELD=1");
+      expect(readFileSync(join(lockWork, "flock.log"), "utf8").trim().split("\n")).toHaveLength(2);
+    } finally {
+      rmSync(lockWork, { recursive: true, force: true });
+    }
+    expect(fn).toContain("provision_gateway_codeloop_toolchain");
+    expect(fn).toContain("acquire_isolation_lock");
+    expect(fn).toContain("toolchain_refresh_exit_handler");
+    expect(fn).not.toContain("if ! (provision_gateway_codeloop_toolchain)");
+    expect(fn).not.toContain("systemctl restart");
+    expect(source).toContain('refresh-codeloop-toolchain) refresh_codeloop_toolchain "$service" ;;');
+    // Pre-swap verification protects the live pointer against drifted version directories.
+    const prov = source.slice(source.indexOf("provision_gateway_codeloop_toolchain()"), source.indexOf("restore_gateway_codeloop_toolchain_pointer()"));
+    expect(prov.indexOf('verify_gateway_codeloop_toolchain_version "$version" "$digest"')).toBeGreaterThan(-1);
+    expect(prov.indexOf('verify_gateway_codeloop_toolchain_version "$version" "$digest"')).toBeLessThan(prov.indexOf('mv -Tf "$temp_link" "$current"'));
+    expect(prov).toContain('could not write code_loop toolchain identity marker');
+
+    for (const svc of ["cloudflared", "llama-swap"]) {
+      expect(() =>
+        execFileSync("bash", [script, "refresh-codeloop-toolchain", "--service", svc], {
+          cwd: root,
+          encoding: "utf8",
+          stderr: "pipe",
+        }),
+      ).toThrow(/refresh-codeloop-toolchain only applies to gateway/);
+    }
+
+    const work = realpathSync(mkdtempSync(join(tmpdir(), "gille-tc-refresh-")));
+    try {
+      const fakeRoot = join(work, "root");
+      const fakeEtc = join(work, "etc");
+      const fakeTree = join(work, "tree");
+      const markerDir = join(fakeRoot, "gateway");
+      const marker = join(markerDir, "isolation-marker");
+      const envDir = join(fakeEtc, "gateway");
+      const envFile = join(envDir, "gateway.env");
+      mkdirSync(markerDir, { recursive: true });
+      mkdirSync(envDir, { recursive: true });
+      mkdirSync(join(fakeTree, "node_modules", "pkg"), { recursive: true });
+      writeFileSync(join(fakeTree, "node_modules", "pkg", "index.js"), "module.exports = 1;\n");
+      writeFileSync(join(fakeTree, "package-lock.json"), '{"lockfileVersion":3,"name":"v1"}\n');
+      writeFileSync(envFile, "HOMESERVER_CODE_LOOP=on\n");
+
+      const harness = join(work, "service-isolation-tc-harness.sh");
+      writeFileSync(
+        harness,
+        readFileSync(script, "utf8")
+          .replace('readonly ROOT="/var/lib/gille-inference"', `readonly ROOT="${fakeRoot}"`)
+          .replace('readonly ETC="/etc/gille-inference"', `readonly ETC="${fakeEtc}"`)
+          .replace('readonly GATEWAY_TREE="/home/magnus/home-server-eval"', `readonly GATEWAY_TREE="${fakeTree}"`),
+      );
+      const portableShims = [
+        "root_only() { :; }",
+        "need() { :; }",
+        "acquire_isolation_lock() { :; }",
+        "unit_for() { echo home-gateway.service; }",
+        "chown() { :; }",
+        "runuser() { shift 3; if [ \"$1\" = test ] && [ \"$2\" = \"!\" ] && [ \"$3\" = -w ]; then python3 -c 'import os,sys; sys.exit(1 if os.stat(sys.argv[1]).st_mode & 0o022 else 0)' \"$4\"; else \"$@\"; fi; }",
+        "install() { local mode=\"\" isdir=0 args=(); while [ \"$#\" -gt 0 ]; do case \"$1\" in -d) isdir=1 ;; -m) shift; mode=\"$1\" ;; -o|-g) shift ;; *) args+=(\"$1\") ;; esac; shift; done; if [ \"$isdir\" = 1 ]; then for d in \"${args[@]}\"; do mkdir -p \"$d\"; [ -z \"$mode\" ] || chmod \"$mode\" \"$d\"; done; else cp \"${args[0]}\" \"${args[1]}\"; [ -z \"$mode\" ] || chmod \"$mode\" \"${args[1]}\"; fi; }",
+        "mv() { if [ \"$1\" = -T ] || [ \"$1\" = -Tf ]; then if [ \"$(uname -s)\" = Darwin ]; then if [ \"$1\" = -Tf ]; then shift; command mv -fh \"$1\" \"$2\"; else shift; command mv -n \"$1\" \"$2\"; fi; else command mv \"$@\"; fi; else command mv \"$@\"; fi; }",
+        "sha256sum() { if command -v /usr/bin/sha256sum >/dev/null 2>&1; then /usr/bin/sha256sum \"$@\"; else shasum -a 256 \"$@\"; fi; }",
+        "find() { local args=() darwin=0; [ \"$(uname -s)\" = Darwin ] && darwin=1; while [ \"$#\" -gt 0 ]; do case \"$1\" in /111) [ \"$darwin\" = 1 ] && args+=(+111) || args+=(/111) ;; /022) [ \"$darwin\" = 1 ] && args+=(+022) || args+=(/022) ;; -user|-group) shift; args+=(-true) ;; *) args+=(\"$1\") ;; esac; shift; done; command find \"${args[@]}\"; }",
+        "stat() { if [ \"$1\" = -c ]; then python3 -c 'import os,sys; fmt,p=sys.argv[1:3]; m=os.lstat(p).st_mode & 0o777; print(f\"root:gille-gateway:{m:o}\" if fmt==\"%U:%G:%a\" else \"root\")' \"$2\" \"$3\"; else command stat \"$@\"; fi; }",
+      ].join("\n");
+      const runFn = (setup: string) =>
+        execFileSync(
+          "bash",
+          ["-c", `source "$1"; ${portableShims}; ${setup}; refresh_codeloop_toolchain gateway`, "--", harness],
+          { encoding: "utf8", stderr: "pipe" },
+        );
+
+      // Refuses when the gateway is not yet isolated.
+      expect(() => runFn("show_value() { echo magnus; }")).toThrow(/is not already isolated/);
+      // Refuses when the isolation marker is absent.
+      expect(() => runFn("show_value() { echo gille-gateway; }")).toThrow(/isolation marker is absent or unsafe/);
+      // Refuses when the isolation marker is a symlink.
+      const realMarker = join(work, "real-marker");
+      writeFileSync(realMarker, "ok\n");
+      symlinkSync(realMarker, marker);
+      expect(() => runFn("show_value() { echo gille-gateway; }")).toThrow(/isolation marker is absent or unsafe/);
+      rmSync(marker);
+      writeFileSync(marker, "ok\n");
+      // Refuses when env file is missing/unreadable rather than silently reporting NO-OP.
+      rmSync(envFile);
+      expect(() => runFn("show_value() { echo gille-gateway; }")).toThrow(/gateway env file is absent or unreadable/);
+      // No-ops cleanly when code_loop is explicitly disabled.
+      writeFileSync(envFile, "HOMESERVER_CODE_LOOP=off\n");
+      const disabledOut = runFn("show_value() { echo gille-gateway; }");
+      expect(disabledOut).toContain("NO-OP: code_loop is disabled");
+
+      // Real temp-root provisioning: pointer moves to v1, reruns cleanly, moves to v2 keeping v1.
+      writeFileSync(envFile, "HOMESERVER_CODE_LOOP=on\n");
+      const systemctlFail = 'systemctl() { echo "UNEXPECTED_SYSTEMCTL:$*" >&2; return 1; }';
+      const out1 = runFn(`show_value() { echo gille-gateway; }; ${systemctlFail}`);
+      expect(out1).toContain("REFRESHED: gateway code_loop toolchain");
+      const currentLink = join(fakeRoot, "gateway", "node_modules");
+      const v1Target = readlinkSync(currentLink);
+      expect(v1Target).toMatch(/\/versions\/[a-f0-9]{64}\/node_modules$/);
+      // Idempotent rerun keeps the same target.
+      expect(runFn(`show_value() { echo gille-gateway; }; ${systemctlFail}`)).toContain("REFRESHED");
+      expect(readlinkSync(currentLink)).toBe(v1Target);
+      // Update lockfile to v2: flips pointer to v2 while leaving v1 intact for running jobs.
+      writeFileSync(join(fakeTree, "package-lock.json"), '{"lockfileVersion":3,"name":"v2"}\n');
+      runFn(`show_value() { echo gille-gateway; }; ${systemctlFail}`);
+      const v2Target = readlinkSync(currentLink);
+      expect(v2Target).not.toBe(v1Target);
+      expect(existsSync(v1Target)).toBe(true);
+      // Drifted existing v1 version dir fails BEFORE flipping the live pointer off v2.
+      writeFileSync(join(fakeTree, "package-lock.json"), '{"lockfileVersion":3,"name":"v1"}\n');
+      chmodSync(join(v1Target, "pkg", "index.js"), 0o666);
+      expect(() => runFn(`show_value() { echo gille-gateway; }; ${systemctlFail}`)).toThrow(
+        /writable or foreign-owned entries/,
+      );
+      expect(readlinkSync(currentLink)).toBe(v2Target);
+    } finally {
+      rmSync(work, { recursive: true, force: true });
+    }
   });
 
   it("allows cloudflared only the network and files it requires", () => {

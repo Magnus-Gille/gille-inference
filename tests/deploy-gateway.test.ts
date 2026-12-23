@@ -270,6 +270,8 @@ function baseEnv(remoteDir: string, overrides: Partial<Record<string, string>> =
     DEPLOY_LINGER_CHECK_CMD: "true",
     DEPLOY_UNITS_ENABLE_CMD: "true",
     DEPLOY_NOTIFY_INSTALL_CMD: "true",
+    DEPLOY_ISOLATED_TICK_MARKER_CMD: "false",
+    DEPLOY_ISOLATED_TOOLCHAIN_REFRESH_CMD: "true",
     // Nonempty placeholders let tests that target source/path/install/restart gates get past the
     // deploy-only certification preflight. Tests exercising successful certification override
     // these with real local servers; negative probe tests override the relevant value to empty.
@@ -1520,6 +1522,39 @@ describe("scripts/deploy-gateway.sh", () => {
       const src = initSourceRepo();
       const remote = tmpDir("dg-remote-");
       const fakeHome = tmpDir("dg-home-");
+      const orderLog = join(remote, "ORDER_LOG");
+      const local = await startOkServer();
+      const tailnet = await startOkServer(() => appendFileSync(orderLog, "tailnet\n"));
+      const cap = await startCapabilityServer(OWNER_KEY, () => appendFileSync(orderLog, "cap\n"));
+      const r = await runScript("deploy", src, baseEnv(remote, {
+        HOME: fakeHome,
+        DEPLOY_HEALTH_LOCAL_URL: local.url,
+        DEPLOY_HEALTH_TAILNET_URL: tailnet.url,
+        DEPLOY_CAPABILITY_URL: cap.url,
+        DEPLOY_PUBLIC_EDGE_VERIFY_CMD: `echo edge >> '${orderLog}'`,
+        DEPLOY_ISOLATED_TICK_MARKER_CMD: "true",
+        DEPLOY_ISOLATED_TICK_VERIFY_CMD: "true",
+        DEPLOY_ISOLATED_TICK_REFRESH_CMD: "true",
+        DEPLOY_ISOLATED_TOOLCHAIN_REFRESH_CMD: `echo toolchain >> '${orderLog}'`,
+      }));
+      expect(r.status).toBe(0);
+      expect(existsSync(join(fakeHome, "bin", "autonomy-notify.sh"))).toBe(false);
+      expect(existsSync(join(fakeHome, ".config", "systemd", "user", "gille-autonomy-tick.timer"))).toBe(false);
+      expect(r.stdout).toMatch(/isolated system-scope/);
+      expect(r.stdout).toMatch(/isolated code_loop toolchain aligned with deployed lockfile/);
+      expect(readFileSync(orderLog, "utf8").trim().split("\n")).toEqual([
+        "tailnet",
+        "cap",
+        "edge",
+        "toolchain",
+      ]);
+      expect(existsSync(join(remote, ".deployed-commit"))).toBe(true);
+    });
+
+    it("fails closed when isolated code_loop toolchain refresh fails (INFER-587)", async () => {
+      const src = initSourceRepo();
+      const remote = tmpDir("dg-remote-");
+      const fakeHome = tmpDir("dg-home-");
       const local = await startOkServer();
       const tailnet = await startOkServer();
       const cap = await startCapabilityServer(OWNER_KEY);
@@ -1531,11 +1566,73 @@ describe("scripts/deploy-gateway.sh", () => {
         DEPLOY_ISOLATED_TICK_MARKER_CMD: "true",
         DEPLOY_ISOLATED_TICK_VERIFY_CMD: "true",
         DEPLOY_ISOLATED_TICK_REFRESH_CMD: "true",
+        DEPLOY_ISOLATED_TOOLCHAIN_REFRESH_CMD: "false",
+      }));
+      expect(r.status).not.toBe(0);
+      expect(r.stderr).toMatch(/isolated code_loop toolchain refresh failed/i);
+      expect(existsSync(join(remote, ".deployed-commit"))).toBe(false);
+    });
+
+    it("skips isolated code_loop toolchain refresh in legacy mode (INFER-587)", async () => {
+      const src = initSourceRepo();
+      writeAutonomyNotifyTemplate(src);
+      const remote = tmpDir("dg-remote-");
+      const fakeHome = tmpDir("dg-home-");
+      const toolchainCalled = join(remote, "TOOLCHAIN_CALLED");
+      const local = await startOkServer();
+      const tailnet = await startOkServer();
+      const cap = await startCapabilityServer(OWNER_KEY);
+      const r = await runScript("deploy", src, baseEnv(remote, {
+        HOME: fakeHome,
+        DEPLOY_HEALTH_LOCAL_URL: local.url,
+        DEPLOY_HEALTH_TAILNET_URL: tailnet.url,
+        DEPLOY_CAPABILITY_URL: cap.url,
+        DEPLOY_ISOLATED_TICK_MARKER_CMD: "false",
+        DEPLOY_ISOLATED_TOOLCHAIN_REFRESH_CMD: `touch '${toolchainCalled}'`,
+        DEPLOY_NOTIFY_INSTALL_CMD: "",
       }));
       expect(r.status).toBe(0);
-      expect(existsSync(join(fakeHome, "bin", "autonomy-notify.sh"))).toBe(false);
-      expect(existsSync(join(fakeHome, ".config", "systemd", "user", "gille-autonomy-tick.timer"))).toBe(false);
-      expect(r.stdout).toMatch(/isolated system-scope/);
+      expect(existsSync(toolchainCalled)).toBe(false);
+    });
+
+    it("mentions isolated code_loop toolchain refresh in dry-run plan (INFER-587)", async () => {
+      const src = initSourceRepo();
+      const remote = tmpDir("dg-remote-");
+      const r = await runScript("dry-run", src, baseEnv(remote, {
+        DEPLOY_DRY_RUN_OFFLINE: "1",
+      }));
+      expect(r.status).toBe(0);
+      expect(r.stdout).toMatch(/code_loop toolchain mirror/i);
+    });
+
+    it("reports skipped (not aligned) when refresh returns NO-OP and exercises the default command (INFER-587)", async () => {
+      const src = initSourceRepo();
+      const remote = tmpDir("dg-remote-");
+      const fakeHome = tmpDir("dg-home-");
+      const fakeBin = tmpDir("dg-sudo-bin-");
+      const sudoLog = join(remote, "SUDO_LOG");
+      writeFileSync(join(fakeBin, "sudo"), `#!/bin/sh\necho "$*" >> '${sudoLog}'\necho "NO-OP: code_loop is disabled; toolchain refresh skipped"\n`);
+      chmodSync(join(fakeBin, "sudo"), 0o755);
+      const local = await startOkServer();
+      const tailnet = await startOkServer();
+      const cap = await startCapabilityServer(OWNER_KEY);
+      const r = await runScript("deploy", src, baseEnv(remote, {
+        HOME: fakeHome,
+        PATH: `${fakeBin}:${process.env.PATH ?? ""}`,
+        DEPLOY_HEALTH_LOCAL_URL: local.url,
+        DEPLOY_HEALTH_TAILNET_URL: tailnet.url,
+        DEPLOY_CAPABILITY_URL: cap.url,
+        DEPLOY_ISOLATED_TICK_MARKER_CMD: "true",
+        DEPLOY_ISOLATED_TICK_VERIFY_CMD: "true",
+        DEPLOY_ISOLATED_TICK_REFRESH_CMD: "true",
+        DEPLOY_ISOLATED_TOOLCHAIN_REFRESH_CMD: "",
+      }));
+      expect(r.status).toBe(0);
+      expect(readFileSync(sudoLog, "utf8").trim()).toBe(
+        `${remote}/scripts/service-isolation.sh refresh-codeloop-toolchain --service gateway`,
+      );
+      expect(r.stdout).toContain("isolated code_loop toolchain refresh skipped (code_loop disabled)");
+      expect(r.stdout).not.toContain("aligned with deployed lockfile");
     });
 
     it("fails closed for a failed or inactive isolated timer instead of falling back to owner units", async () => {

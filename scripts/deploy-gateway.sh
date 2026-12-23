@@ -669,6 +669,29 @@ install_autonomy_notify_hook() {
   echo "  OK: autonomy notification hook rendered and installed at \$HOME/bin/autonomy-notify.sh (mode 0755)"
 }
 
+# INFER-587: keep the isolated code_loop toolchain mirror aligned with the deployed
+# package-lock.json on every isolated source deploy without restarting home-gateway or
+# user@<gille-gateway>.service (existing version directories remain immutable for running jobs).
+refresh_isolated_codeloop_toolchain() {
+  local remote_dir="$1" out
+  if ! isolated_autonomy_mode; then
+    return 0
+  fi
+  if ! out="$(remote_run DEPLOY_ISOLATED_TOOLCHAIN_REFRESH_CMD \
+    "sudo '$remote_dir/scripts/service-isolation.sh' refresh-codeloop-toolchain --service gateway")"; then
+    [ -z "$out" ] || printf '%s\n' "$out" >&2
+    echo "ERROR: isolated code_loop toolchain refresh failed -- refusing to certify deployment" >&2
+    echo "       with a stale code_loop toolchain." >&2
+    return 1
+  fi
+  case "$out" in
+    *"NO-OP:"*)
+      echo "  OK: isolated code_loop toolchain refresh skipped (code_loop disabled)" ;;
+    *)
+      echo "  OK: isolated code_loop toolchain aligned with deployed lockfile" ;;
+  esac
+}
+
 # Authenticated capability smoke test. Reads the bearer key from an env var (name configurable
 # via DEPLOY_CAPABILITY_KEY_ENV) and NEVER echoes, logs, or includes it in any printed command —
 # only the resulting HTTP status code is reported. This is the credential-safe authenticated
@@ -759,6 +782,7 @@ cmd_dry_run() {
   echo "PLAN: authenticated capability probe at ${DEPLOY_CAPABILITY_URL:-<unset - required for a real deploy>}"
   echo "PLAN: LAST, only after every check above passes: render/install deploy/autonomy-notify.sh and render gille-autonomy-tick.service only when the isolation marker is absent; otherwise refresh/verify isolated autonomy fail-closed (any failure is a deploy ERROR, no marker)"
   echo "PLAN: LAST, only after every check above passes: render gille-autonomy-tick.service only in legacy marker-absent mode; isolated mode is refreshed and verified instead"
+  echo "PLAN: LAST, only after every check above passes: in isolated mode, refresh/verify the lockfile-addressed code_loop toolchain mirror without restarting home-gateway or user@<gille-gateway>.service (INFER-587)"
   echo "PLAN: write .deployed-commit=$sha only after every step above passes"
 }
 
@@ -921,6 +945,8 @@ cmd_deploy() (
   install_autonomy_notify_hook "$remote_dir" || return 1
   echo "==> Installing/enabling the gi#49 autonomy-tick user-scope systemd timer..."
   install_user_units "$remote_dir" || return 1
+  echo "==> Refreshing isolated code_loop toolchain mirror (INFER-587)..."
+  refresh_isolated_codeloop_toolchain "$remote_dir" || return 1
 
   echo "==> All checks passed -- recording accepted deployment $sha..."
   remote_run DEPLOY_WRITE_MARKER_CMD "printf '%s\n' '$sha' > '$remote_dir/.deployed-commit.tmp' && mv '$remote_dir/.deployed-commit.tmp' '$remote_dir/.deployed-commit'"
@@ -966,7 +992,8 @@ render/interpreter-check/lingering-check/enable (armed LAST, after every health/
 have no operator-facing flags -- they always run as part of `deploy`. Their remote commands are
 overridable for tests the same way every other remote step is (DEPLOY_EXECSTART_PROBE_CMD,
 DEPLOY_INTERPRETER_CHECK_CMD, DEPLOY_NOTIFY_INSTALL_CMD, DEPLOY_UNITS_RENDER_CMD,
-DEPLOY_UNITS_RELOAD_CMD, DEPLOY_LINGER_CHECK_CMD, DEPLOY_UNITS_ENABLE_CMD; see
+DEPLOY_UNITS_RELOAD_CMD, DEPLOY_LINGER_CHECK_CMD, DEPLOY_UNITS_ENABLE_CMD,
+DEPLOY_ISOLATED_TOOLCHAIN_REFRESH_CMD; see
 tests/deploy-gateway.test.ts).
 EOF
 }

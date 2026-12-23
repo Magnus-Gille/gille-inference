@@ -20,6 +20,8 @@ readonly LLAMA_GPU_CARD_DEVICE="${LLAMA_GPU_CARD_DEVICE:-/dev/dri/card0}"
 readonly LLAMA_ROCM_DROPIN="/etc/systemd/system/llama-swap.service.d/60-systemone-rocm.conf"
 readonly LLAMA_ROCM_TEMPLATE="$(dirname "${BASH_SOURCE[0]}")/../deploy/systemd/llama-swap-rocm-device.conf"
 readonly GATEWAY_ISOLATION_MARKER="$ROOT/gateway/isolation-marker"
+readonly ISOLATION_LOCK_FILE="${SERVICE_ISOLATION_LOCK_FILE:-/run/gille-service-isolation.lock}"
+ISOLATION_LOCK_HELD=0
 # INFER-562: optional krutrok render lane. Installed only by deploy/krutrok-render/install.sh
 # gateway-lane on; verify accepts it only byte-identical to the reviewed template.
 readonly GATEWAY_RENDER_DROPIN="/etc/systemd/system/home-gateway.service.d/70-krutrok-render.conf"
@@ -43,7 +45,7 @@ gateway_home() { printf '%s\n' "$ROOT/$GATEWAY_USER"; }
 
 usage() {
   cat <<'EOF'
-Usage: scripts/service-isolation.sh <render|preflight|apply|verify|rollback|refresh-isolation|refresh-autonomy> --service <gateway|cloudflared|llama-swap> [options]
+Usage: scripts/service-isolation.sh <render|preflight|apply|verify|rollback|refresh-isolation|refresh-autonomy|refresh-codeloop-toolchain> --service <gateway|cloudflared|llama-swap> [options]
 
 No command accepts "all": migrate, verify, and roll back exactly one service
 at a time. `apply` and `rollback` require root and an explicit acknowledgement.
@@ -58,6 +60,7 @@ Commands:
   refresh-isolation  Re-render an already-isolated gateway drop-in, restart, and verify it.
                      Restores the prior drop-in automatically on failure. Requires --ack-service-restart.
   refresh-autonomy  Re-render the isolated gateway autonomy hook/unit after a source deploy (root-only).
+  refresh-codeloop-toolchain  Provision/verify the isolated gateway code_loop toolchain for the deployed lockfile without restarting services (root-only).
 
 Options:
   --service NAME       gateway | cloudflared | llama-swap (required)
@@ -82,6 +85,23 @@ report_apply_backup() {
   APPLY_BACKUP_REPORTED=1
 }
 need() { command -v "$1" >/dev/null 2>&1 || die "required command missing: $1"; }
+acquire_isolation_lock() {
+  # Serialize pointer/drop-in mutations between deploy's refresh-codeloop-toolchain and
+  # operator-run refresh-isolation/apply/rollback without using world-writable /run/lock.
+  [ "${ISOLATION_LOCK_HELD:-0}" = 1 ] && return 0
+  need flock
+  local lock_dir
+  lock_dir="$(dirname "$ISOLATION_LOCK_FILE")"
+  [ -d "$lock_dir" ] && [ ! -L "$lock_dir" ] || die "isolation lock directory $lock_dir is absent or unsafe"
+  [ ! -L "$ISOLATION_LOCK_FILE" ] || die "isolation lock file $ISOLATION_LOCK_FILE is a symlink"
+  if [ -e "$ISOLATION_LOCK_FILE" ]; then
+    [ -f "$ISOLATION_LOCK_FILE" ] && [ "$(stat -c '%u' "$ISOLATION_LOCK_FILE")" = 0 ] \
+      || die "isolation lock file $ISOLATION_LOCK_FILE is not a root-owned regular file"
+  fi
+  exec 9>"$ISOLATION_LOCK_FILE"
+  flock -w 60 9 || die "could not acquire isolation lock $ISOLATION_LOCK_FILE"
+  ISOLATION_LOCK_HELD=1
+}
 root_only() { [ "$(id -u)" -eq 0 ] || die "this command must run as root (use sudo)"; }
 unit_for() {
   case "$1" in
@@ -841,8 +861,46 @@ provision_gateway_codeloop_runtime() {
   [ ! -e "$home/.pi-code-loop/auth.json" ] || die "refusing to proceed: dedicated Pi runtime contains auth.json"
 }
 
+verify_gateway_codeloop_toolchain_version() {
+  local version="$1" digest="$2" base versions resolved marker marker_value bad
+  base="$ROOT/gateway/code-loop-toolchain"
+  versions="$base/versions"
+  [[ "$digest" =~ ^[a-f0-9]{64}$ ]] || die "could not derive code_loop toolchain identity"
+  [ -f "$version/package-lock.sha256" ] && [ ! -L "$version/package-lock.sha256" ] \
+    || die "code_loop toolchain identity marker is absent or unsafe"
+  marker="$version/package-lock.sha256"
+  marker_value="$(cat "$marker")"
+  [ "$marker_value" = "$digest" ] || die "code_loop toolchain identity marker does not match"
+  [ -d "$version/node_modules" ] && [ ! -L "$version/node_modules" ] \
+    || die "code_loop toolchain node_modules is absent or unsafe"
+  resolved="$(readlink -f "$version/node_modules")" || die "could not resolve code_loop toolchain node_modules"
+  [ "$resolved" = "$version/node_modules" ] || die "code_loop toolchain node_modules is unsafe"
+  [ "$(stat -c '%U:%G:%a' "$base")" = "root:$GATEWAY_USER:750" ] \
+    || die "code_loop toolchain root ownership or mode drifted"
+  [ -d "$versions" ] && [ ! -L "$versions" ] \
+    && [ "$(stat -c '%U:%G:%a' "$versions")" = "root:$GATEWAY_USER:750" ] \
+    || die "code_loop toolchain versions ownership or mode drifted"
+  [ -d "$version" ] && [ ! -L "$version" ] \
+    && [ "$(stat -c '%U:%G:%a' "$version")" = "root:$GATEWAY_USER:750" ] \
+    || die "code_loop toolchain version ownership or mode drifted"
+  [ "$(stat -c '%U:%G:%a' "$marker")" = "root:$GATEWAY_USER:440" ] \
+    || die "code_loop toolchain identity marker ownership or mode drifted"
+  bad="$(find "$resolved" \( -type d -o -type f \) \( ! -user root -o ! -group "$GATEWAY_USER" -o -perm /022 \) -print -quit)" \
+    || die "could not verify code_loop toolchain entries"
+  [ -z "$bad" ] || die "code_loop toolchain contains writable or foreign-owned entries"
+  bad="$(find "$resolved" -type l \( ! -user root -o ! -group "$GATEWAY_USER" \) -print -quit)" \
+    || die "could not verify code_loop toolchain links"
+  [ -z "$bad" ] || die "code_loop toolchain contains foreign-owned links"
+  validate_gateway_codeloop_toolchain_links "$resolved" \
+    || die "code_loop toolchain contains an escaping or broken link"
+  runuser -u "$GATEWAY_USER" -- test -r "$resolved" \
+    || die "code_loop toolchain is not readable by the gateway account"
+  runuser -u "$GATEWAY_USER" -- test ! -w "$resolved" \
+    || die "code_loop toolchain is writable by the gateway account"
+}
+
 verify_gateway_codeloop_toolchain() {
-  local expected_digest="${1:-}" base versions current digest resolved version marker marker_value
+  local expected_digest="${1:-}" base versions current digest resolved version
   base="$ROOT/gateway/code-loop-toolchain"
   versions="$base/versions"
   current="$ROOT/gateway/node_modules"
@@ -857,32 +915,10 @@ verify_gateway_codeloop_toolchain() {
   [[ "$digest" =~ ^[a-f0-9]{64}$ ]] || die "could not derive code_loop toolchain identity"
   version="$versions/$digest"
   [ "$resolved" = "$version/node_modules" ] || die "code_loop toolchain does not match the deployed lockfile"
-  [ -f "$version/package-lock.sha256" ] && [ ! -L "$version/package-lock.sha256" ] \
-    || die "code_loop toolchain identity marker is absent or unsafe"
-  marker="$version/package-lock.sha256"
-  marker_value="$(cat "$marker")"
-  [ "$marker_value" = "$digest" ] || die "code_loop toolchain identity marker does not match"
   [ -d "$current" ] || die "code_loop toolchain node_modules is absent or unsafe"
-  [ "$(stat -c '%U:%G:%a' "$base")" = "root:$GATEWAY_USER:750" ] \
-    || die "code_loop toolchain root ownership or mode drifted"
-  [ -d "$versions" ] && [ ! -L "$versions" ] \
-    && [ "$(stat -c '%U:%G:%a' "$versions")" = "root:$GATEWAY_USER:750" ] \
-    || die "code_loop toolchain versions ownership or mode drifted"
-  [ -d "$version" ] && [ ! -L "$version" ] \
-    && [ "$(stat -c '%U:%G:%a' "$version")" = "root:$GATEWAY_USER:750" ] \
-    || die "code_loop toolchain version ownership or mode drifted"
-  [ "$(stat -c '%U:%G:%a' "$marker")" = "root:$GATEWAY_USER:440" ] \
-    || die "code_loop toolchain identity marker ownership or mode drifted"
   [ "$(stat -c '%U' "$current")" = root ] \
     || die "code_loop toolchain current pointer ownership drifted"
-  if find "$resolved" \( -type d -o -type f \) \( ! -user root -o ! -group "$GATEWAY_USER" -o -perm /022 \) -print -quit | grep -q .; then
-    die "code_loop toolchain contains writable or foreign-owned entries"
-  fi
-  if find "$resolved" -type l \( ! -user root -o ! -group "$GATEWAY_USER" \) -print -quit | grep -q .; then
-    die "code_loop toolchain contains foreign-owned links"
-  fi
-  validate_gateway_codeloop_toolchain_links "$resolved" \
-    || die "code_loop toolchain contains an escaping or broken link"
+  verify_gateway_codeloop_toolchain_version "$version" "$digest"
   runuser -u "$GATEWAY_USER" -- test -r "$current" \
     || die "code_loop toolchain is not readable by the gateway account"
   runuser -u "$GATEWAY_USER" -- test ! -w "$current" \
@@ -910,7 +946,8 @@ provision_gateway_codeloop_toolchain() {
   base="$ROOT/gateway/code-loop-toolchain"
   versions="$base/versions"
   version="$versions/$digest"
-  install -d -m 0750 -o root -g "$GATEWAY_USER" "$ROOT/gateway" "$base" "$versions"
+  install -d -m 0750 -o root -g "$GATEWAY_USER" "$ROOT/gateway" "$base" "$versions" \
+    || die "could not create code_loop toolchain directories"
   if [ ! -e "$version" ]; then
     staging="$(mktemp -d "$versions/.${digest}.XXXXXX")" || die "could not stage code_loop toolchain"
     if ! cp -a "$GATEWAY_TREE/node_modules" "$staging/node_modules"; then
@@ -925,13 +962,17 @@ provision_gateway_codeloop_toolchain() {
     find "$staging" -type d -exec chmod 0750 {} + || { rm -rf -- "$staging"; die "could not restrict code_loop toolchain directories"; }
     find "$staging" -type f -perm /111 -exec chmod 0550 {} + || { rm -rf -- "$staging"; die "could not restrict code_loop toolchain executables"; }
     find "$staging" -type f ! -perm /111 -exec chmod 0440 {} + || { rm -rf -- "$staging"; die "could not restrict code_loop toolchain files"; }
-    install -m 0440 -o root -g "$GATEWAY_USER" /dev/stdin "$staging/package-lock.sha256" <<<"$digest"
+    install -m 0440 -o root -g "$GATEWAY_USER" /dev/stdin "$staging/package-lock.sha256" <<<"$digest" \
+      || { rm -rf -- "$staging"; die "could not write code_loop toolchain identity marker"; }
     if ! mv -T "$staging" "$version"; then
       rm -rf -- "$staging"
       die "could not publish code_loop toolchain"
     fi
   fi
   [ -d "$version" ] && [ ! -L "$version" ] || die "code_loop toolchain version is unsafe"
+  # Verify the target version directory BEFORE flipping the live pointer so a drifted existing
+  # directory is never published to new code_loop jobs.
+  verify_gateway_codeloop_toolchain_version "$version" "$digest"
   current="$ROOT/gateway/node_modules"
   [ ! -e "$current" ] || [ -L "$current" ] || die "code_loop toolchain current pointer is unsafe"
   temp_link="$base/.current.$$.tmp"
@@ -1301,6 +1342,7 @@ refresh_isolation() {
   local service="$1" backup_root="$2" unit dropin stamp backup prior_target prior_digest home uid manager_dropin manager_dir gateway_pid
   root_only; need systemctl; need install; need mktemp; need loginctl; need runuser; need mv; need rm; need chown; need chmod; need cp; need find; need sha256sum; need ln; need readlink; need cmp
   [ "$service" = gateway ] || die "refresh-isolation currently applies only to gateway"
+  acquire_isolation_lock
   unit="$(unit_for "$service")"
   [ "$(show_value "$unit" User)" = "$GATEWAY_USER" ] || die "$unit is not already isolated; use apply instead"
   [ -f "$GATEWAY_ISOLATION_MARKER" ] && [ ! -L "$GATEWAY_ISOLATION_MARKER" ] || die "gateway isolation marker is absent or unsafe"
@@ -1537,6 +1579,7 @@ apply() {
   local service="$1" backup_root="$2" unit stamp backup dependent_state_file
   root_only; need useradd; need install; need systemctl; need curl; need ss; need grep; need sed; need sudo; need runuser; need mktemp; need mv; need chown; need chmod; need find; need readlink
   if [ "$service" = gateway ]; then need awk; need loginctl; need npm; need cp; need sha256sum; need ln; fi
+  acquire_isolation_lock
   unit="$(unit_for "$service")"
   if [ "$(show_value "$unit" User)" = "$(user_for "$service")" ]; then
     verify "$service"
@@ -1637,6 +1680,7 @@ finish_pending_gateway_rollback() {
 rollback() {
   local service="$1" backup_root="$2" unit backup dropin dependent_state_file manager_dropin gateway_uid
   root_only; need systemctl; need install; need mv; need chown; need chmod; need find; need sed; need grep; need runuser
+  acquire_isolation_lock
   unit="$(unit_for "$service")"
   if [ -f "$backup_root/unit.before.txt" ]; then
     backup="$backup_root"
@@ -1765,6 +1809,65 @@ rollback() {
   note "ROLLED BACK: $service. The unused dedicated account/runtime is retained mode-restricted for forensic recovery; remove it only through a separate owner-approved cleanup."
 }
 
+toolchain_refresh_exit_handler() {
+  local status="$1"
+  if [ "$status" -ne 0 ] && [ -n "${REFRESH_BACKUP:-}" ]; then
+    if ( restore_gateway_codeloop_toolchain_pointer ); then
+      note "Toolchain refresh failed; prior pointer was restored." >&2
+    else
+      note "CRITICAL: toolchain refresh failed and prior pointer could not be verified." >&2
+    fi
+  fi
+  if [ -n "${REFRESH_BACKUP:-}" ] && [ -d "$REFRESH_BACKUP" ]; then
+    rm -rf -- "$REFRESH_BACKUP"
+  fi
+  REFRESH_TOOLCHAIN_CURRENT=""
+  REFRESH_BACKUP=""
+  trap - EXIT
+  exit "$status"
+}
+
+refresh_codeloop_toolchain() {
+  local service="$1" unit env_file backup prior_target current
+  [ "$service" = gateway ] || die "refresh-codeloop-toolchain only applies to gateway"
+  root_only
+  need systemctl; need install; need mktemp; need mv; need rm; need chown; need chmod; need cp; need find; need sha256sum; need ln; need readlink; need runuser; need awk
+  acquire_isolation_lock
+  unit="$(unit_for "$service")"
+  [ "$(show_value "$unit" User)" = "$GATEWAY_USER" ] || die "$unit is not already isolated; use apply instead"
+  [ -f "$GATEWAY_ISOLATION_MARKER" ] && [ ! -L "$GATEWAY_ISOLATION_MARKER" ] || die "gateway isolation marker is absent or unsafe"
+  env_file="$(gateway_env_file)"
+  [ -f "$env_file" ] && [ ! -L "$env_file" ] && [ -r "$env_file" ] || die "gateway env file is absent or unreadable"
+  if ! gateway_codeloop_enabled; then
+    note "NO-OP: code_loop is disabled; toolchain refresh skipped"
+    return 0
+  fi
+  current="$ROOT/gateway/node_modules"
+  backup="$(mktemp -d)" || die "could not create temporary toolchain backup directory"
+  if [ -L "$current" ]; then
+    prior_target="$(readlink "$current")" || { rm -rf -- "$backup"; die "could not read prior code_loop toolchain pointer"; }
+    if [[ ! "$prior_target" =~ ^$ROOT/gateway/code-loop-toolchain/versions/([a-f0-9]{64})/node_modules$ ]]; then
+      rm -rf -- "$backup"
+      die "prior code_loop toolchain pointer is not safely restorable"
+    fi
+    printf '%s\n' "$prior_target" >"$backup/toolchain-current.before" || { rm -rf -- "$backup"; die "could not record prior code_loop toolchain pointer"; }
+  elif [ ! -e "$current" ]; then
+    : >"$backup/toolchain-current.absent"
+  else
+    rm -rf -- "$backup"
+    die "code_loop toolchain current pointer is unsafe"
+  fi
+  REFRESH_BACKUP="$backup"
+  REFRESH_TOOLCHAIN_CURRENT="$current"
+  trap 'toolchain_refresh_exit_handler "$?"' EXIT
+  provision_gateway_codeloop_toolchain
+  rm -rf -- "$backup"
+  REFRESH_TOOLCHAIN_CURRENT=""
+  REFRESH_BACKUP=""
+  trap - EXIT
+  note "REFRESHED: $service code_loop toolchain"
+}
+
 main() {
   [ "$#" -ge 1 ] || { usage; exit 2; }
   local command="$1"; shift
@@ -1793,6 +1896,7 @@ main() {
     rollback) [ "$ack_rollback" = 1 ] || die "rollback requires --ack-rollback"; rollback "$service" "$backup_dir" ;;
     refresh-isolation) [ "$ack_restart" = 1 ] || die "refresh-isolation requires --ack-service-restart"; refresh_isolation "$service" "$backup_dir" ;;
     refresh-autonomy) [ "$service" = gateway ] || die "refresh-autonomy only applies to gateway"; root_only; install_gateway_autonomy_timer ;;
+    refresh-codeloop-toolchain) refresh_codeloop_toolchain "$service" ;;
     *) usage >&2; die "unknown command: $command" ;;
   esac
 }
