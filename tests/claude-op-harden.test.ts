@@ -474,7 +474,9 @@ describe("claude-op project allowlist (INFER-621)", () => {
     expect(p).toContain('if unit_txt=$(systemctl cat "$UNIT"); then');
     expect(p).toContain('grep -Fxq "LoadCredential=geotorget:$CRED_SRC" <<<"$unit_txt"');
     expect(p).toContain('grep -Fxq "Environment=MARIEFRED_GEOTORGET_CRED_FILE=%d/geotorget" <<<"$unit_txt"');
-    expect(p).toContain('test -r "/run/credentials/$UNIT.service/geotorget"');
+    expect(p).not.toContain('test -r "/run/credentials/$UNIT.service/geotorget"');
+    expect(p).toContain("os.open(sys.argv[1], os.O_RDONLY | os.O_NOFOLLOW)");
+    expect(p).toContain("stat.S_ISREG(st.st_mode) and st.st_size > 0");
     expect(p).toContain('if proc_env=$(sudo cat "/proc/$tmux_pid/environ" | tr \'\\0\' \'\\n\'); then');
     expect(p).toContain('grep -Fxq "MARIEFRED_GEOTORGET_CRED_FILE=/run/credentials/$UNIT.service/geotorget" <<<"$proc_env"');
 
