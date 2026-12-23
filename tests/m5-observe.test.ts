@@ -848,7 +848,7 @@ describe("m5-observe collector", () => {
     const cases = [
       ["--api-key", SHA256], ["--gateway-token", SHA256], [`--gateway-token=${SHA256}`], [`GW_KEY=${SHA256}`],
       [`x-api-key: ${SHA256}`], ["-H", `x-id: ${SHA256}`], [`Bearer ${SHA256}`], [`https://hooks.example.org/${SHA256}`],
-      [`https://example.org/?key=${SHA1}`], ["-a", SHA256], ["-u", `user:${SHA256}`], [`-p${SHA256}`],
+      [`https://example.org/?key=${SHA1}`], ["-a", SHA256], ["-u", `user:${SHA256}`], [`--user=user:${SHA256}`], ["--proxy-user", `user:${SHA256}`], [`-uuser:${SHA1}`], ["-U", `user:${SHA1}`], [`-p${SHA256}`],
       [SHA256.slice(0, 32)], [SHA256 + "ab"], [SHA256.toUpperCase()], [`dop_v1_${SHA256}`], [`v1.${SHA1}`],
       [`${SHA1}:${SECRET}`], ["-H", "tcp://user:pw@example.org"],
     ];
@@ -904,7 +904,10 @@ describe("m5-observe collector", () => {
     expect(run()).toEqual([]);
     policy(1200);
     expect(run()).toMatchObject([{ key: "unit-rss:embed.service", kind: "unit_rss_budget", severity: "warning" }]);
-    expect(run()[0].text).toContain("rss 1400 MiB in 2 process(es), over its budget of 1200 MiB");
+    expect(run()[0].text).toContain("rss 1400.0 MiB in 2 process(es), over its budget of 1200 MiB");
+    // Compared in KiB: 20 KiB over the budget is over it.
+    proc({ pid: 2301, uid: 994, comm: "helper", argv: ["helper"], rssKiB: 100 * 1024 + 20, cgroup: `${cgroup}/child` });
+    expect(run()).toHaveLength(1);
     // A user-manager unit of the same name has no budget.
     proc({ pid: 2300, uid: 1000, comm: "llama-server", argv: ["llama-server"], rssKiB: 1100 * 1024, cgroup: `${UM}embed.service` });
     policy(1536);
@@ -921,12 +924,15 @@ describe("m5-observe collector", () => {
     ["approved_listeners", [{ user: "magnus", unit: "a.service", ports: [70000] }]],
     ["approved_listeners", [{ user: "magnus", unit: "a.service", ports: [1], note: "x" }]],
     ["approved_listeners", {}],
+    ["approved_listeners", [{ user: "magnus", unit: `app-${SHA256}.service`, ports: [1] }]],
+    ["unit_rss_budgets", [{ unit: `app-${SHA256}.service`, rss_mib: 100 }]],
     ["unit_rss_budgets", [{ unit: "a.service", rss_mib: true }]],
     ["unit_rss_budgets", [{ unit: "a.service", rss_mib: 100 }, { unit: "a.service", rss_mib: 200 }]],
   ])("INFER-603: an invalid %s entry voids the list and is reported: %j", (key, value) => {
     put("/etc/m5-observe/policy.json", JSON.stringify({ [key]: value }));
     const snap = collect();
     expect(snap.policy[key]).toEqual([]);
+    expect(allOutput()).not.toContain(SHA256);
     expect(snap.alerts.find((a: any) => a.key === "policy-error").text).toContain(key);
   });
 });

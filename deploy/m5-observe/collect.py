@@ -205,12 +205,14 @@ PASSWORD_SHORT_OPTS = {"-a", "-p", "-P", "-w"}
 def _digest_context(tok, prev):
     """Whether a bare digest in tok may be read as an identifier. Keys can be 40/64 hex characters
     too, so not when the token or the option before it names a credential, nor in a remote URL
-    (webhook paths), nor as the operand of a password option or of `-u user:password`."""
+    (webhook paths), nor as the operand of a password option or in a `-u user:password` operand."""
     if SENSITIVE_NAME.search(tok) or (prev.startswith("-") and SENSITIVE_NAME.search(prev)):
         return False
     if REMOTE_URL.search(tok) or (prev in PASSWORD_SHORT_OPTS and DIGEST_PIECE.match(tok)):
         return False
-    return not (prev in ("-u", "--user") and ":" in tok)
+    # user:password after or in -u, -U, --user, --proxy-user and the like.
+    option = tok.partition("=")[0] if tok.startswith("-") else prev if prev.startswith("-") else ""
+    return not (":" in tok and (option[:2].lower() == "-u" or "user" in option.lower()))
 
 
 def token_is_secret(tok, prev=""):
@@ -475,6 +477,7 @@ def proc_info(ctx, pid, clk_tck, boot_time, page_kib, uid_names):
         "cgroup_raw": raw_cgpath,
         "argv_truncated": argv_truncated,
         "rss_mib": round(rss_kib / 1024, 1),
+        "rss_kib_raw": rss_kib,  # for the unit budgets only
         "swap_mib": round(swap_kib / 1024, 1),
         "threads": int(fields.get("Threads", "1")),
         "start": start,
@@ -1065,6 +1068,7 @@ POLICY_BOUNDS = {"heavy_rss_mib": (64, 1 << 20), "watched_rss_mib": (16, 1 << 20
                  "oom_window_hours": (1, 24 * 30), "history_lines": (10, 20000)}
 
 
+# Policy names are published in the snapshot: one that label() would redact is refused.
 UNIT_NAME = re.compile(r"[A-Za-z0-9:_.@-]{1,120}\.service\Z")  # exact names: no glob characters
 USER_NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_-]{0,31}\Z")
 
@@ -1073,17 +1077,22 @@ def _int_in(v, lo, hi):
     return type(v) is int and lo <= v <= hi
 
 
+def _valid_unit(v):
+    return isinstance(v, str) and UNIT_NAME.match(v) is not None and label(v, 128) == v
+
+
 def _valid_listener_entry(e):
     return (isinstance(e, dict) and set(e) == {"user", "unit", "ports"}
             and isinstance(e["user"], str) and USER_NAME.match(e["user"]) is not None
-            and isinstance(e["unit"], str) and UNIT_NAME.match(e["unit"]) is not None
+            and label(e["user"]) == e["user"]
+            and _valid_unit(e["unit"])
             and isinstance(e["ports"], list) and 0 < len(e["ports"]) <= 16
             and all(_int_in(x, 1, 65535) for x in e["ports"]))
 
 
 def _valid_budget_entry(e):
     return (isinstance(e, dict) and set(e) == {"unit", "rss_mib"}
-            and isinstance(e["unit"], str) and UNIT_NAME.match(e["unit"]) is not None
+            and _valid_unit(e["unit"])
             and _int_in(e["rss_mib"], 16, 1 << 20))
 
 
@@ -1209,7 +1218,7 @@ def budget_unit(cgroup, budgets):
 def collect(ctx):
     pol = load_policy(ctx)
     budgets = {e["unit"]: e["rss_mib"] for e in pol["unit_rss_budgets"]}
-    approved, budgeted, unit_rss = {}, {}, {}  # by pid, by pid, by unit: [total MiB, processes]
+    approved, budgeted, unit_rss = {}, {}, {}  # by pid, by pid, by unit: [total KiB, processes]
     jobs = jobs_ledger(ctx)
     uids = uid_map(ctx)
     clk = os.sysconf("SC_CLK_TCK") if hasattr(os, "sysconf") else 100
@@ -1238,10 +1247,11 @@ def collect(ctx):
         raw_cg = info.pop("cgroup_raw")
         info["supervised"] = supervised(raw_cg, unit_of(raw_cg)[0], pol, jobs)
         approved[pid] = approved_ports(raw_cg, info, pol)
+        rss_kib = info.pop("rss_kib_raw")
         budgeted[pid] = unit = budget_unit(raw_cg, budgets)
         if unit:
-            total = unit_rss.setdefault(unit, [0.0, 0])
-            total[0] += info["rss_mib"]
+            total = unit_rss.setdefault(unit, [0, 0])
+            total[0] += rss_kib
             total[1] += 1
         all_procs.append(info)
     by_pid = {p["pid"]: p for p in all_procs}
@@ -1319,10 +1329,10 @@ def collect(ctx):
                                base, p["pid"], p["user"], p["origin"], p["unit"], "; ".join(reasons))})
     procs.sort(key=lambda x: -x["rss_mib"])
     for unit, (rss, count) in sorted(unit_rss.items()):
-        if rss > budgets[unit]:
-            alerts.append({"key": "unit-rss:%s" % label(unit, 128), "kind": "unit_rss_budget", "severity": "warning",
-                           "text": "unit %s uses rss %.0f MiB in %d process(es), over its budget of %d MiB" % (
-                               label(unit, 128), rss, count, budgets[unit])})
+        if rss > budgets[unit] * 1024:
+            alerts.append({"key": "unit-rss:%s" % unit, "kind": "unit_rss_budget", "severity": "warning",
+                           "text": "unit %s uses rss %.1f MiB in %d process(es), over its budget of %d MiB" % (
+                               unit, rss / 1024, count, budgets[unit])})
     # A credential in argv is readable by every local user via /proc, supervised or not.
     for p in all_procs:
         if p["argv_secrets"]:

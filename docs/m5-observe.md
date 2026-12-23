@@ -317,11 +317,19 @@ bounds; an invalid or unknown key is ignored (its default stays) and raises an `
 
 One invalid entry voids its whole list, so a typo adds alerts and never hides one.
 
+A unit or user name that looks like it holds a credential is refused, since the policy is published in
+the snapshot.
+
 **Applying a changed shipped policy.** `install` keeps the policy file on the host. After
 `install <sha>`, compare it with the shipped one, and if it holds no local changes, replace it:
 
 ```bash
-git --no-replace-objects cat-file blob <sha>:deploy/m5-observe/policy.json | sudo tee /etc/m5-observe/policy.json >/dev/null
+( set -e   # the live file is only replaced by a complete copy the installed collector accepts
+  new=$(mktemp -d); mkdir -p "$new/etc/m5-observe"
+  git --no-replace-objects cat-file blob <sha>:deploy/m5-observe/policy.json >"$new/etc/m5-observe/policy.json"
+  python3 -I /usr/local/libexec/m5-observe/collect.py --root "$new" --check-policy
+  sudo install -o root -g root -m 0644 "$new/etc/m5-observe/policy.json" /etc/m5-observe/policy.json.new
+  sudo mv -f /etc/m5-observe/policy.json.new /etc/m5-observe/policy.json )
 sudo bash /root/m5-observe-install.sh verify <sha> "$PWD"
 ```
 
