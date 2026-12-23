@@ -264,13 +264,13 @@ describe("manual-promotion spec contract (#217)", () => {
     expect(manualWarmupRequest(spec, spec.key).path).toBe("/v1/chat/completions");
   });
 
-  it("serves Muse Glimmer 1.5 with Q8_0 mmproj on 055a5ff6: 128K, one slot, no draft (INFER-642)", () => {
+  it("serves Muse Glimmer 1.5 INT4-Q4_K with Q8_0 mmproj on 055a5ff6: 128K, one slot, no draft (INFER-647)", () => {
     const fixture = readFileSync(new URL("../deploy/specs/muse-glimmer-1.5-30b.yaml", import.meta.url), "utf8");
     const spec = parseManualSpec(fixture);
     expect(spec).toMatchObject({
       key: "muse-glimmer-1.5-30b",
       api: "chat",
-      gguf: "/operator-resolve/models/muse-glimmer-1.5-30b/Muse-Glimmer-1.5-30B-Q8_0.gguf",
+      gguf: "/operator-resolve/models/muse-glimmer-1.5-30b/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
       mmproj: "/operator-resolve/models/muse-glimmer-1.5-30b/mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf",
       runtimeBin: "/operator-resolve/llama-runtime/releases/055a5ff6dc75d2d1bd8b98ea808ee3dac367a904/bin/llama-server",
       ctx: 131072,

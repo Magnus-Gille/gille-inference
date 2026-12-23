@@ -39,18 +39,18 @@ describe("roster config", () => {
     const spec = readFileSync(new URL(`../${current.spec}`, import.meta.url), "utf8");
     const resolved = resolvedLlamaSpec(spec, current);
     expect(resolved.gguf.startsWith("/home/magnus/models/")).toBe(true);
-    // INFER-645: the live config replaces qwen4-35b-a3b on 74e7f446 with 2 parallel 128K slots (-c 262144 -np 2).
-    expect(current).toMatchObject({ ticket: "INFER-645", action: "replace", grantOnly: false, maxServed: 21, runtimeCommit: "74e7f44650e264c311e777cd894e24f9847dc050" });
+    // INFER-647: the live config replaces muse-glimmer-1.5-30b Q8_0 with Meta QAD INT4-Q4_K on 055a5ff6 (Q8_0 mmproj, 128K, one slot).
+    expect(current).toMatchObject({ ticket: "INFER-647", action: "replace", grantOnly: false, maxServed: 21, runtimeCommit: "055a5ff6dc75d2d1bd8b98ea808ee3dac367a904" });
     expect(resolved).toMatchObject({
-      key: "qwen4-35b-a3b",
-      gguf: "/home/magnus/models/qwen4-35b-a3b/Qwen4-35B-A3B-Q4_K_M.gguf",
-      mmproj: "/home/magnus/models/qwen4-35b-a3b/mmproj-Qwen4-35B-A3B-BF16.gguf",
-      ctx: 262144,
-      np: 2,
+      key: "muse-glimmer-1.5-30b",
+      gguf: "/home/magnus/models/muse-glimmer-1.5-30b/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+      mmproj: "/home/magnus/models/muse-glimmer-1.5-30b/mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf",
+      ctx: 131072,
+      np: 1,
     });
     const entry = renderManualEntry(resolved);
-    expect(entry).toContain(" -c 262144 -np 2 ");
-    expect(entry).toContain("-mm /home/magnus/models/qwen4-35b-a3b/mmproj-Qwen4-35B-A3B-BF16.gguf");
+    expect(entry).toContain(" -c 131072 -np 1 ");
+    expect(entry).toContain("-mm /home/magnus/models/muse-glimmer-1.5-30b/mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf");
   });
 
   it("parses the INFER-574 fixture config", () => {
