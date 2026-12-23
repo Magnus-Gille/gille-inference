@@ -70,6 +70,8 @@ describe("m5-project-mcp.sh (INFER-665)", () => {
     expect(script).toContain("sed -nE 's/^  (hs_[A-Za-z0-9_-]+)$/\\1/p'");
     expect(script).toContain('print(f"EXACT:{plan_id}")');
     expect(script).toContain('print(f"TRUNC:{plan_id}")');
+    expect(script).toContain("len(a) > 19 and a[:19] == rep");
+    expect(script).toContain("cannot be aborted after revocation");
     expect(script).toContain("continuing to revoke active keys");
     expect(script).toContain('*"✓ revoked"*');
     expect(script).not.toContain('startswith(want + "-")');

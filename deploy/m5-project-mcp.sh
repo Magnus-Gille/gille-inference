@@ -392,26 +392,38 @@ fi
 if [ "$ACTION" = revoke ]; then
   STAGED_WARN=0
   STAGED_NOTES=""
-  rot_out=$(gw_keys rotations || true)
-  staged_plans=$(printf '%s\n' "$rot_out" | /usr/bin/python3 -I -c '
+  actives=$(inventory_query active)
+  if rot_out=$(gw_keys rotations); then
+    staged_plans=$(printf '%s\n' "$rot_out" | /usr/bin/python3 -I -c '
 import sys
 want = sys.argv[1]
+actives = [a for a in sys.argv[2].splitlines() if a]
 lines = sys.stdin.read().splitlines()
 if not lines or lines[0].startswith("No "):
     sys.exit(0)
 hdr = lines[0]
 i_log, i_rep, i_stat = hdr.find("LOGICAL"), hdr.find("REPLACEMENT"), hdr.find("STATUS")
 if min(i_log, i_rep, i_stat) < 0:
+    print("HDRERR:rotations")
     sys.exit(0)
 for line in lines[1:]:
     plan_id = line[:i_log].strip()
     logical = line[i_log:i_rep].strip()
+    rep = line[i_rep:i_stat].strip()
     status = line[i_stat:].strip().split()[0] if line[i_stat:].strip() else ""
-    if logical == want and status == "staged":
+    if status != "staged":
+        continue
+    if logical == want:
         print(f"EXACT:{plan_id}")
-    elif len(want) > 17 and logical == want[:17] and status == "staged":
-        print(f"TRUNC:{plan_id}")
-' "$ALIAS")
+    elif len(want) > 17 and logical == want[:17]:
+        if rep and any(a == rep or (len(a) > 19 and a[:19] == rep) for a in actives):
+            print(f"EXACT:{plan_id}")
+        else:
+            print(f"TRUNC:{plan_id}")
+' "$ALIAS" "$actives")
+  else
+    staged_plans="HDRERR:rotations"
+  fi
   if [ -n "$staged_plans" ]; then
     while read -r entry; do
       [ -n "$entry" ] || continue
@@ -425,14 +437,19 @@ for line in lines[1:]:
           STAGED_WARN=1
           STAGED_NOTES+=" plan:$pid"
         fi
+      elif [ "$kind" = HDRERR ]; then
+        echo "WARNING: could not list staged rotation plans (continuing to revoke active keys); check 'keys rotations' afterwards" >&2
+        STAGED_WARN=1
+        STAGED_NOTES+=" rotations-unreadable"
       else
-        echo "WARNING: truncated LOGICAL match in keys rotations for '$ALIAS' (continuing to revoke active keys); resolve staged plan '$pid' manually" >&2
+        echo "WARNING: truncated LOGICAL match in keys rotations for '$ALIAS' (continuing to revoke active keys); plan '$pid' cannot be aborted after revocation and may need keystore-level cleanup" >&2
         STAGED_WARN=1
         STAGED_NOTES+=" truncated-plan:$pid"
       fi
     done <<<"$staged_plans"
+    # Re-read active keys because aborting a staged plan already revokes its replacement key.
+    actives=$(inventory_query active)
   fi
-  actives=$(inventory_query active)
   if [ -n "$actives" ]; then
     while read -r a; do
       [ -n "$a" ] || continue
