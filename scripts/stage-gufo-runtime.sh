@@ -41,21 +41,70 @@ inventory() {
   local root=$1 scope=${2:-nix/store gufo-runtime.env}
   (
     cd "$root"
-    # Sort by path alone, then read metadata per path: sorting whole records would let a
-    # filesystem-dependent field (directory st_size) change the order and hence the digest.
     # shellcheck disable=SC2086
-    find $scope -print0 | sort -z | while IFS= read -r -d '' path; do
-      if [[ -L $path ]]; then
-        printf 'l %s %s\n' "$(readlink -- "$path")" "$path"
-      elif [[ -d $path ]]; then
-        printf 'd %s %s\n' "$(stat -c %a -- "$path")" "$path"
-      elif [[ -f $path ]]; then
-        printf 'f %s %s %s\n' "$(stat -c '%a %s' -- "$path")" "$(sha256sum < "$path" | cut -d' ' -f1)" "$path"
-      else
-        printf 'x %s %s\n' "$(stat -c %F -- "$path")" "$path"
-      fi
-    done
+    python3 -I - $scope <<'PY'
+import hashlib, os, stat, sys
+
+def file_type_name(mode):
+    if stat.S_ISFIFO(mode):
+        return "fifo"
+    if stat.S_ISSOCK(mode):
+        return "socket"
+    if stat.S_ISBLK(mode):
+        return "block special file"
+    if stat.S_ISCHR(mode):
+        return "character special file"
+    return "special file"
+
+def walk_paths(roots):
+    seen = set()
+    items = []
+    for root in roots:
+        if not os.path.lexists(root):
+            sys.exit(f"missing path: {root}")
+        stack = [root]
+        while stack:
+            p = stack.pop()
+            if p in seen:
+                continue
+            seen.add(p)
+            items.append(p)
+            st = os.lstat(p)
+            if stat.S_ISDIR(st.st_mode):
+                with os.scandir(p) as it:
+                    for entry in it:
+                        stack.append(f"{p}/{entry.name}")
+    # Sort strictly by raw path bytes to match LC_ALL=C sort -z without filesystem-dependent st_size.
+    items.sort(key=lambda s: os.fsencode(s))
+    return items
+
+for path in walk_paths(sys.argv[1:]):
+    st = os.lstat(path)
+    mode = st.st_mode
+    if stat.S_ISLNK(mode):
+        print(f"l {os.readlink(path)} {path}")
+    elif stat.S_ISDIR(mode):
+        print(f"d {stat.S_IMODE(mode):o} {path}")
+    elif stat.S_ISREG(mode):
+        h = hashlib.sha256()
+        with open(path, "rb") as f:
+            for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                h.update(chunk)
+        print(f"f {stat.S_IMODE(mode):o} {st.st_size} {h.hexdigest()} {path}")
+    else:
+        print(f"x {file_type_name(mode)} {path}")
+PY
   )
+}
+
+check_env_path_no_symlinks() {
+  local root=$1 key=$2 value=$3
+  local walk=$root part
+  local IFS=/
+  for part in ${value#/}; do
+    walk=$walk/$part
+    [[ ! -L $walk ]] || die "$key path contains a symlink: $walk"
+  done
 }
 
 check_env_file() {
@@ -64,19 +113,14 @@ check_env_file() {
     case "$name" in GUFO_BIN|ROCM_PATH|GUFO_SDK_DIR|LOCALE_ARCHIVE) ;; *) die "unexpected env key: $name" ;; esac
     [[ $value =~ $store_value_re ]] || die "unexpected env value for $name"
     [[ $value != *'/../'* && $value != *'/./'* ]] || die "traversal in $name"
+    # Walk every component before existence checks (not just GUFO_BIN): absolute store symlinks
+    # would resolve against the host or look dangling inside the staging tree.
+    check_env_path_no_symlinks "$root" "$name" "$value"
     [[ -e "$root$value" || -L "$root$value" ]] || die "$name not in staged store: $value"
   done < "$root/gufo-runtime.env"
   local bin
   bin=$(sed -n 's/^GUFO_BIN=//p' "$root/gufo-runtime.env")
   [[ -n $bin ]] || die "GUFO_BIN missing"
-  # GUFO_BIN must name an executable regular file inside the closure with no symlink on the
-  # way: store symlinks are absolute and would otherwise resolve against the host.
-  local walk=$root part
-  local IFS=/
-  for part in ${bin#/}; do
-    walk=$walk/$part
-    [[ ! -L $walk ]] || die "GUFO_BIN path contains a symlink: $walk"
-  done
   [[ -f $root$bin && -x $root$bin ]] || die "GUFO_BIN is not an executable regular file"
 }
 
@@ -102,7 +146,7 @@ case "$cmd" in
     trap 'podman rm -f "$cid" >/dev/null 2>&1 || true' EXIT
     podman export "$cid" | tar -x -C "$staging" nix/store bin/gufo
     gufo_link=$(readlink "$staging/bin/gufo")
-    rm -r -- "$staging/bin"
+    rm -r -- "${staging:?}/bin"
     env_json=$(podman image inspect --format '{{json .Config.Env}}' "$image")
     pick() { printf '%s' "$env_json" | tr ',' '\n' | sed -n "s/^.*\"$1=\\([^\"]*\\)\".*$/\\1/p" | head -n1; }
     {
@@ -115,8 +159,9 @@ case "$cmd" in
     # Normalize to the published form (no write bits) so the manifest also describes the
     # installed tree and can be re-checked after publishing.
     chmod -R a-w -- "$staging/nix" "$staging/gufo-runtime.env"
-    ! inventory "$staging" | grep -q '^x ' || die "special files in image store"
-    printf '%s\n' "$(inventory "$staging")" > "$staging/MANIFEST"
+    listing=$(inventory "$staging")
+    ! grep -q '^x ' <<< "$listing" || die "special files in image store"
+    printf '%s\n' "$listing" > "$staging/MANIFEST"
     sha256sum < "$staging/MANIFEST" | cut -d' ' -f1
     ;;
   verify)

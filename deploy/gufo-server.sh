@@ -13,7 +13,7 @@
 # directly.
 set -eu
 
-script_dir=$(CDPATH= cd "$(dirname "$0")" && pwd)
+script_dir=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 env_file="$script_dir/gufo-runtime.env"
 state_dir="${GUFO_STATE_DIR:-/var/lib/gille-inference/llama-swap/gufo}"
 
