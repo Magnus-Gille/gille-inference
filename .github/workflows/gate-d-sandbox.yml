@@ -29,7 +29,7 @@ jobs:
       matrix:
         # ubuntu-26.04 ships the AppArmor user-namespace profile that pasta needs, as in
         # code-loop-recovery.yml; host policy stays as booted.
-        os: [ubuntu-26.04, macos-latest]
+        os: [ubuntu-24.04, ubuntu-26.04, macos-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:

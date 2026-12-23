@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from "vitest";
-import { spawn, spawnSync } from "node:child_process";
+import { execFile, spawn, spawnSync } from "node:child_process";
 import {
   chmodSync,
   cpSync,
@@ -45,7 +45,7 @@ function tmp(prefix: string): string {
 function cleanEnv(extra: Record<string, string>): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {};
   for (const [k, v] of Object.entries(process.env)) {
-    if (!/^(GIT_|GATE_D_|AT_STOP_|PI_|KEEP_WORK$)/.test(k)) env[k] = v;
+    if (!/^(GIT_|GATE_D_|AT_STOP_|PI_|XDG_|KEEP_WORK$)/.test(k)) env[k] = v;
   }
   return { ...env, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null", ...extra };
 }
@@ -182,15 +182,17 @@ report({ credential: read(${JSON.stringify(credential)}), solution: read(${JSON.
     expect(caged.rows[0], checkLog(caged)).toMatchObject({ pass: true, exitClass: "pass" });
   });
 
-  it("gives every bundled task the verdict it has without the sandbox, seed and solution alike", () => {
+  it("gives every bundled task the verdict it has without the sandbox, seed and solution alike", async () => {
     const { home } = operatorHome("http://127.0.0.1:9/v1");
     const base = tmp("gd-sbx-verdict-");
     const node_modules = join(REAL_ROOT, "node_modules");
     const gate = join(REAL_ROOT, "gate-d");
-    for (const id of readdirSync(join(gate, "tasks"))) {
-      const task = join(gate, "tasks", id);
-      for (const variant of ["seed", "solution"]) {
-        const verdicts = ["off", "on"].map((mode) => {
+    const cases = readdirSync(join(gate, "tasks")).flatMap((id) => ["seed", "solution"].map((variant) => ({ id, variant })));
+    const worker = async () => {
+      for (let next = cases.shift(); next; next = cases.shift()) {
+        const { id, variant } = next;
+        const task = join(gate, "tasks", id);
+        const verdicts = await Promise.all(["off", "on"].map(async (mode) => {
           const work = join(base, `${id}-${variant}-${mode}`);
           cpSync(join(task, "repo"), work, { recursive: true });
           if (variant === "solution") cpSync(join(task, "solution"), work, { recursive: true });
@@ -199,13 +201,17 @@ report({ credential: read(${JSON.stringify(credential)}), solution: read(${JSON.
           const ro = [gate, node_modules, join(REAL_ROOT, "package.json")].flatMap((p) => ["--ro", p]);
           const [cmd, ...args] = mode === "off" ? check
             : ["python3", "-I", SANDBOX, "run", ...ro, "--rw", work, "--rw", home, "--chdir", work, "--", ...check];
-          const res = spawnSync(cmd!, args, { encoding: "utf8", env: cleanEnv({ HOME: home, TMPDIR: home }) });
+          const res = await new Promise<{ status: unknown; stdout: string }>((done) => {
+            execFile(cmd!, args, { env: cleanEnv({ HOME: home, TMPDIR: home }) },
+              (error, stdout) => done({ status: error ? error.code : 0, stdout }));
+          });
           return { status: res.status, gate: res.stdout.match(/^(PASS|FAIL\[[^\]]+\])/m)?.[1] };
-        });
+        }));
         expect(verdicts[1], `${id} ${variant}`).toEqual(verdicts[0]);
         expect(verdicts[1]!.status, `${id} ${variant}`).toBe(variant === "solution" ? 0 : 1);
       }
-    }
+    };
+    await Promise.all([worker(), worker()]);
   });
 
   it("reaches the gateway it was given, streaming, and no other service", async () => {
