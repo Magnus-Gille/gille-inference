@@ -210,11 +210,12 @@ CREDENTIAL_WORD = re.compile(r"KEY|TOKEN|SECRET|PASS|PWD|AUTH|BEARER|COOKIE|CRED
 def _digests_only(tok, prev):
     """Whether everything secret-looking in tok is a digest used as an identifier. A token with
     spaces (sh -c '…') is judged word by word, each with the word before it."""
-    if CREDENTIAL_WORD.search(tok) or CREDENTIAL_WORD.search(prev) or REMOTE_URL.search(tok):
+    if CREDENTIAL_WORD.search(tok) or CREDENTIAL_WORD.search(prev) or REMOTE_URL.search(tok) \
+            or PREFIXED_SECRET.search(tok):  # a known key form, also a short one (AKIA…)
         return False
     for word in tok.split():
         word = word.strip("'\"();&|")
-        if len(word) < 24:  # too short for any secret pattern: only the context of the next word
+        if len(word) < 24:  # shorter than any opaque run: only the context of the next word
             prev = word
             continue
         opt, value = prev, word
