@@ -90,7 +90,7 @@ gw_keys() {
   sudo -n sh -c 'set -eu
 pid=$(systemctl show home-gateway.service -p MainPID --value)
 test "$pid" -gt 0
-exec nsenter -t "$pid" -m -- sh -c "set -a; . /etc/gille-inference/gateway/gateway.env; set +a; cd /home/magnus/home-server-eval; exec /usr/sbin/runuser -u gille-gateway -- /home/magnus/home-server-eval/node_modules/.bin/tsx src/homeserver/cli.ts keys \"\$@\"" sh "$@"' sh "$@"
+exec nsenter -t "$pid" -m -- sh -c "set -a; . /etc/gille-inference/gateway/gateway.env; set +a; cd /home/magnus/home-server-eval; exec /usr/sbin/runuser -u gille-gateway -- /home/magnus/home-server-eval/node_modules/.bin/tsx src/homeserver/cli.ts keys \"\$@\"" sh "$@"' sh "$@" </dev/null
 }
 
 read -r -d '' PY_VALIDATE_URL <<'PYURL' || true

@@ -59,6 +59,7 @@ describe("m5-project-mcp.sh (INFER-665)", () => {
     expect(script).not.toContain("tempfile.mkstemp");
     // Structured JSON inventory + staged rotation with pre-commit fingerprint check + verified revoke.
     expect(script).toContain("gw_keys inventory --all --json");
+    expect(script).toContain(`sh "$@"' sh "$@" </dev/null`);
     expect(script).toContain("stage_args=(stage --alias \"$ALIAS\")");
     expect(script).toContain("gw_keys preflight --plan");
     expect(script).toContain("verify_token");
@@ -385,5 +386,43 @@ describe("m5-project-mcp.sh (INFER-665)", () => {
     } finally {
       rmSync(base, { recursive: true, force: true });
     }
+  });
+
+  it("keeps revoke loops intact even when sudo drains stdin", () => {
+    const fnStart = script.indexOf("gw_keys() {");
+    const fnEnd = script.indexOf("\n}\n", fnStart);
+    expect(fnStart).toBeGreaterThan(-1);
+    expect(fnEnd).toBeGreaterThan(fnStart);
+    const gwKeysDef = script.slice(fnStart, fnEnd + 2);
+
+    const probe = `
+set -euo pipefail
+sudo() {
+  cat >/dev/null
+  printf 'call:%s\\n' "$*"
+}
+${gwKeysDef}
+staged_plans=$'EXACT:rot_1111111111111111\\nEXACT:rot_2222222222222222\\nEXACT:rot_3333333333333333'
+seen_plans=()
+while read -r entry; do
+  [ -n "$entry" ] || continue
+  pid=\${entry#*:}
+  gw_keys abort --plan "$pid" >/dev/null
+  seen_plans+=("$pid")
+done <<<"$staged_plans"
+actives=$'agy-mariefred-r1\\nagy-mariefred-r2\\nagy-mariefred-r3'
+seen_actives=()
+while read -r a; do
+  [ -n "$a" ] || continue
+  gw_keys revoke --alias "$a" >/dev/null
+  seen_actives+=("$a")
+done <<<"$actives"
+printf 'plans=%s\\n' "\${seen_plans[*]}"
+printf 'actives=%s\\n' "\${seen_actives[*]}"
+`;
+    const r = spawnSync("bash", ["-c", probe], { encoding: "utf8" });
+    expect(r.status).toBe(0);
+    expect(r.stdout).toContain("plans=rot_1111111111111111 rot_2222222222222222 rot_3333333333333333");
+    expect(r.stdout).toContain("actives=agy-mariefred-r1 agy-mariefred-r2 agy-mariefred-r3");
   });
 });
