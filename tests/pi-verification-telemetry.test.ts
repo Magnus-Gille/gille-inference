@@ -623,3 +623,45 @@ test("INFER-550: the observer stays linear in the number of segments", () => {
   }
   assert.ok(Date.now() - t0 < 500);
 });
+
+// Codex review of #734.
+test("INFER-550: Codex on #734, missed edits", () => {
+  // [command, exited zero]
+  const edits: Array<[string, boolean]> = [
+    ["npx tsc --showConfig > tsconfig.effective.json", true],
+    ["npx tsc --version | tee versions.txt", true],
+    ["npx tsc --init", true],
+    ["npx vitest run --update", true], ["npx jest -u", true], ["npm test -- -u", true],
+    ["git apply --reject changes.patch", false],
+    ['make -j"$(nproc)" generate', true],
+    ["cd src || exit 1; scripts/generate", true],
+    ["npm run build", true],
+    ["npx tsx tests/generate-fixtures.ts", true],
+    [`printf '%s' '${"x".repeat(16384)}' > src/generated.ts`, true],
+    ["sort -o src/words.txt src/words.txt", true],
+    ["git diff --output=changes.patch", true],
+    ["truncate -s0 src/a.ts missing/b.ts", false],
+  ];
+  for (const [command, ok] of edits) assert.equal(run(...bash("1", command, ok)).edits, 1, command.slice(0, 60));
+  for (const c of ["npx tsc --version", "npx tsc --version | cat", "command -v tsc", "git diff", "sort a.txt",
+    "cd src || exit 1; /usr/bin/grep x a.ts", "(node_modules/.bin/tsc --noEmit)"]) assert.equal(classifyCommand(c).mutates, false, c);
+});
+
+test("INFER-550: Codex on #734, checks that did not certainly run", () => {
+  for (const c of ["npm run build", "npx tsx tests/generate-fixtures.ts", "npx tsc -showConfig", "npx jest --list-tests",
+    "exec true && npm test", "timeout 30 CI=1 npm test", "npm test < missing.txt", "npm test &&", "npm test |"]) {
+    assert.deepEqual(kindsOf(c), [], c);
+  }
+  assert.deepEqual(kindsOf("npm test < /dev/null"), ["tests"]);
+  assert.deepEqual(kindsOf("CI=1 timeout 30 env FOO=1 npm test"), ["tests"]);
+  assert.equal(run(...edit, ...bash("1", 'set -euo pipefail; echo "$UNSET"; npm test', false)).testRuns, 0);
+});
+
+test("INFER-550: Codex on #734, linear scans", () => {
+  const t0 = Date.now();
+  classifyCommand("tsx " + "test/".repeat(1600) + "x");
+  const calls = (n: number, tool: string) => Array.from({ length: n }, (_, i) => bash(`${tool}${i}`, tool, true)).flat();
+  const s = run(...calls(10_000, "touch a"), ...calls(10_000, "npm test"));
+  assert.equal(s.testRuns, 10_000);
+  assert.ok(Date.now() - t0 < 1000);
+});

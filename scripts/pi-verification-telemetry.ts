@@ -181,6 +181,8 @@ interface EditRecord {
 
 /** A command longer than this is treated as unparseable (no check credit; edit if a mutation token appears). */
 const MAX_COMMAND_CHARS = 8192;
+/** Past this the text is not scanned at all, and may have edited. */
+const MAX_FALLBACK_CHARS = 1_000_000;
 const MAX_PAYLOAD_DEPTH = 3;
 
 interface Word {
@@ -212,7 +214,7 @@ interface Scan {
 const RESERVED = new Set(["if", "then", "else", "elif", "fi", "for", "while", "until", "do", "done", "case",
   "esac", "function", "select", "{", "}", "!", "[[", "]]", "coproc",
   // Builtins that end or redirect the shell: what follows them may never run (`exit 0 && npm test`).
-  "exit", "return", "source", ".", "break", "continue", "trap"]);
+  "exit", "return", "exec", "source", ".", "break", "continue", "trap"]);
 const isAssignment = (w: Word) => !w.quoted && /^[A-Za-z_][A-Za-z0-9_]*=/.test(w.text);
 
 /**
@@ -341,6 +343,8 @@ function scan(command: string): Scan {
   }
   endWord();
   if (pendingRedirect !== null) parseable = false; // a redirect with no target
+  // A trailing `&&`, `||` or `|` is a syntax error: the shell runs nothing.
+  if (!stageHasContent() && (afterPipe || (stages.length === 0 && (lastSep === "&&" || lastSep === "||")))) parseable = false;
   cut();
   return { segments, before, separators, parseable };
 }
@@ -406,8 +410,12 @@ function resolve(words: Word[]): Resolved {
   let w = words;
   const out = (argv: Word[], over: Partial<Resolved> = {}): Resolved => ({ argv, lookup: false, unresolved: false, residual: "", ...over });
   const stuck = (rest: Word[]): Resolved => out(rest, { unresolved: true, residual: rest.map((x) => x.text).join(" ") });
+  // Only the shell, `time` and `env` read leading assignments: `timeout 30 CI=1 npm test` tries to
+  // run a program named `CI=1`.
+  let assignable = true;
   for (let guard = 0; guard < 16; guard++) {
     let k = 0;
+    if (!assignable && w[0] !== undefined && isAssignment(w[0])) return stuck(w);
     while (k < w.length && isAssignment(w[k]!)) {
       // Assignments that change which program or code runs make the command unresolvable.
       if (UNSAFE_ASSIGNMENT.test(w[k]!.text)) return stuck(w.slice(k));
@@ -433,7 +441,7 @@ function resolve(words: Word[]): Resolved {
         if (value === undefined || value.expands || !NICE_ADJUSTMENT.test(value.text)) return stuck(w);
       }
       if (a[j]?.text === "--") j++;
-      w = a.slice(j); continue;
+      w = a.slice(j); assignable = false; continue;
     }
     if (name === "command") {
       let j = 0;
@@ -443,7 +451,7 @@ function resolve(words: Word[]): Resolved {
         if (/^-[pvV]+$/.test(f)) { if (/[vV]/.test(f)) return out(a.slice(j + 1), { lookup: true }); j++; continue; }
         return stuck(w);
       }
-      w = a.slice(j); continue;
+      w = a.slice(j); assignable = false; continue;
     }
     if (name === "timeout" || name === "gtimeout") {
       // timeout [OPTION]... [--] DURATION COMMAND; an invalid value makes timeout exit before COMMAND.
@@ -467,7 +475,7 @@ function resolve(words: Word[]): Resolved {
       }
       const duration = a[j];
       if (duration === undefined || duration.expands || !DURATION.test(duration.text)) return stuck(w);
-      w = a.slice(j + 1); continue;
+      w = a.slice(j + 1); assignable = false; continue;
     }
     if (name === "env") {
       // env [OPTION]... [--] [NAME=VALUE]... [COMMAND]: options end at the first non-option word,
@@ -498,7 +506,7 @@ function resolve(words: Word[]): Resolved {
         if (UNSAFE_ASSIGNMENT.test(f.text)) return stuck(w);
       }
       if (payload !== null) rest = payload.concat(rest);
-      w = rest;
+      w = rest; assignable = true;
       continue;
     }
     if (name === "npx") {
@@ -525,10 +533,10 @@ function resolve(words: Word[]): Resolved {
         if (f.startsWith("-")) return stuck(w);
         break;
       }
-      if (payload !== null) { w = payload; continue; }
-      w = a.slice(j); continue;
+      if (payload !== null) { w = payload; assignable = true; continue; }
+      w = a.slice(j); assignable = false; continue;
     }
-    if ((name === "pnpm" || name === "yarn") && a[0]?.text === "exec") { w = a.slice(1); continue; }
+    if ((name === "pnpm" || name === "yarn") && a[0]?.text === "exec") { w = a.slice(1); assignable = false; continue; }
     return out(w);
   }
   return stuck(w);
@@ -538,12 +546,17 @@ function resolve(words: Word[]): Resolved {
 
 // Query flags make a tool discover rather than check. Scanned across ALL arguments, past `--`
 // (`npm test -- --help` prints help).
-// Compared case-insensitively and with single or double dashes (tsc accepts `-version`, `--Version`).
-const QUERY_FLAGS = new Set(["--version", "-version", "-v", "--help", "-help", "-h", "-?", "--showconfig", "--listfilesonly",
-  "--init", "--dry-run", "--dry", "--clean", "--listtests", "--list", "--if-present", "--clearcache", "--all"]);
+// Compared without case, dashes or value: tsc accepts `-showConfig` and `--Version`, jest `--list-tests`.
+const QUERY_FLAGS = new Set(["version", "v", "help", "h", "?", "showconfig", "listfilesonly",
+  "init", "dryrun", "dry", "clean", "listtests", "list", "ifpresent", "clearcache", "all"]);
+const flagName = (text: string) => (text.startsWith("-") ? text.toLowerCase().replace(/=.*$/s, "").replace(/-/g, "") : "");
 const EVAL_FLAG = /^(?:-[A-Za-z]*[ecp]|--eval|--print|--check)(?:=|$)/;
-const TYPECHECK_SCRIPTS = new Set(["typecheck", "type-check", "tsc", "build"]);
-const TEST_FILE = /(?:^|\/)[^/]*\.(?:test|spec)\.[cm]?[jt]sx?$|(?:^|\/)tests?\/[^\s]*\.[cm]?[jt]sx?$/;
+// Not `build`: it may bundle without checking types (`vite build`), and it writes files.
+const TYPECHECK_SCRIPTS = new Set(["typecheck", "type-check", "tsc"]);
+// The file name must say it is a test: `tests/generate-fixtures.ts` is a script.
+const TEST_FILE = /(?:^|\/)[^/]*\.(?:test|spec)\.[cm]?[jt]sx?$/;
+/** Test-runner flags that rewrite snapshot files. */
+const SNAPSHOT_UPDATE = new Set(["u", "update", "updatesnapshot", "testupdatesnapshots"]);
 
 function checkOf(argv: Word[]): { kind: CheckKind | null; info: boolean } {
   const none = { kind: null, info: false };
@@ -582,7 +595,7 @@ function checkOf(argv: Word[]): { kind: CheckKind | null; info: boolean } {
   }
   if (kind === null) return none;
   if ((name === "tsx" || name === "node") && args.some((x) => EVAL_FLAG.test(x.text))) return none; // `tsx -e … --test`
-  return args.some((x) => QUERY_FLAGS.has(x.text.toLowerCase())) ? { kind: null, info: true } : { kind, info: false };
+  return args.some((x) => QUERY_FLAGS.has(flagName(x.text))) ? { kind: null, info: true } : { kind, info: false };
 }
 
 // ---- mutation recognition --------------------------------------------------------------------
@@ -647,14 +660,14 @@ function isScratchPath(target: string): boolean {
   return !target.includes("/") && /\.(?:log|out)$/.test(target);
 }
 
-/** Conservative textual fallback for commands the tokenizer cannot trust. Linear: one regex over bounded text. */
-function textMayMutate(text: string): boolean {
-  const t = text.slice(0, MAX_COMMAND_CHARS * 2);
-  const words = /(?:^|[\s;&|(){}`])(?:sed|perl|tee|mv|cp|rm|patch|touch|ln|mkdir|rmdir|chmod|chown|rsync|truncate|dd|tar|unzip|curl|wget|prettier|eslint|git|install|awk|xargs|eval|exec|source|python|python3|node|tsx|ts-node|bun|deno|php|ruby|sh|bash|zsh|nohup|stdbuf|setsid|flock|ssh|busybox)(?=\s|$)/;
+/** Conservative textual fallback for commands the tokenizer cannot trust. Linear: no regex here rescans a suffix. */
+function textMayMutate(t: string): boolean {
+  if (t.length > MAX_FALLBACK_CHARS) return true;
+  const words = /(?:^|[\s;&|(){}`])(?:sed|perl|tee|mv|cp|rm|patch|touch|ln|mkdir|rmdir|chmod|chown|rsync|truncate|dd|tar|unzip|curl|wget|prettier|eslint|git|install|awk|xargs|eval|exec|source|python|python3|node|tsx|ts-node|bun|deno|php|make|gmake|just|ruby|sh|bash|zsh|nohup|stdbuf|setsid|flock|ssh|busybox)(?=\s|$)/;
   if (words.test(t)) return true;
   // A program given by path where a command starts (`for f in *; do ./fix.sh $f; done`), and
   // sourced files. The space run is bounded to keep the scan linear.
-  if (/(?:^|[;&|(){}`\n]|\b(?:do|then|else))[ \t]{0,8}(?:\.[ \t]|(?:\.{1,2}|~)?\/[^\s/])/.test(t)) return true;
+  if (/(?:^|[;&|(){}`\n]|\b(?:do|then|else))[ \t]{0,8}(?:\.[ \t]|(?!(?:\.?\/)?node_modules\/\.bin\/|\/(?:usr\/)?(?:local\/)?bin\/)[\w.~-]{0,64}\/[^\s/])/.test(t)) return true;
   // Package scripts and installs; `npm test` and the typecheck scripts are checks, not edits.
   for (const m of t.matchAll(/\b(?:npm|pnpm|yarn)[ \t]{1,8}([\w:.-]+)(?:[ \t]{1,8}([\w:.-]+))?/g)) {
     if (packageManagerMayEdit(m[2] === undefined ? [m[1]!] : [m[1]!, m[2]])) return true;
@@ -695,9 +708,9 @@ function combine(a: Effect, b: Effect): Effect {
 const GIT_ATOMIC = new Set(["apply", "checkout", "restore", "reset", "switch"]);
 /** The effect of a mutator known by name: atomic only when it has a single, literal target. */
 function moverEffect(name: string, args: string[]): MutationEffect {
-  if (["patch", "rsync", "tar", "unzip", "jscodeshift"].includes(name)) return "partial";
+  if (["patch", "rsync", "tar", "unzip", "jscodeshift", "truncate"].includes(name)) return "partial";
   const operands = args.filter((x) => !x.startsWith("-"));
-  const single = ["mv", "cp", "ln", "install", "chmod", "chown", "truncate"].includes(name) ? 2 : 1;
+  const single = ["mv", "cp", "ln", "install", "chmod", "chown"].includes(name) ? 2 : 1;
   const recursive = args.some((x) => /^(?:-[A-Za-z]*[rRa]|--recursive$|--archive$)/.test(x));
   return operands.length > single || recursive || operands.some((x) => /[*?[{$]/.test(x)) ? "partial" : "all-or-nothing";
 }
@@ -718,6 +731,7 @@ function programEffect(argv: Word[], depth: number): Effect {
       return operands.length > 2 || operands.slice(1).some((x) => /[*?[{$]/.test(x)) || flag(/^(?:-[A-Za-z]*[ef]$|--expression|--file)/)
         ? "partial" : "all-or-nothing";
     }
+    case "sort": return partialIf(flag(/^(?:-[A-Za-z]*o|--output)/));
     case "awk": return partialIf(flag(/^(?:-i|inplace)/));
     case "tee": return partialIf(args.some((x) => !x.startsWith("-") && !isScratchPath(x)));
     case "dd": return partialIf(flag(/^of=/));
@@ -727,6 +741,8 @@ function programEffect(argv: Word[], depth: number): Effect {
     case "eslint": return partialIf(flag(/^--fix/));
     case "git": {
       const sub = gitSubcommand(args);
+      if (sub === "format-patch" || flag(/^--output(?:=|$)/) || (sub === "archive" && flag(/^-o/))) return "partial";
+      if (sub === "apply" && flag(/^(?:--reject|--3way|-3)$/)) return "partial";
       return !GIT_MUTATING.has(sub) ? null : GIT_ATOMIC.has(sub) ? "all-or-nothing" : "partial";
     }
     case "npm": case "pnpm": case "yarn":
@@ -800,13 +816,13 @@ function unparseableShape(command: string): Classification {
 function literalStatus(stages: Stage[]): number {
   const stage = stages[0]!;
   if (stages.length !== 1 || stage.redirects.length > 0 || stage.words.length === 0) return 3;
-  const { text, expands } = stage.words[0]!;
-  if (expands) return 3;
+  const { text } = stage.words[0]!;
+  if (stage.words.some((x) => x.expands)) return 3; // `set -u` ends the shell on an unset variable
   return text === "true" || text === ":" || text === "echo" ? 1 : text === "false" ? 2 : 3;
 }
-/** `set -e`, `set -euo pipefail`, `set -o errexit`. */
+/** `set -e`, `set -u`, `set -euo pipefail`, `set -o errexit`: a later error may end the shell. */
 function setsErrexit(argv: Word[]): boolean {
-  return argv[0]?.text === "set" && argv.slice(1).some((x) => /^-[A-Za-z]*e/.test(x.text) || x.text === "errexit");
+  return argv[0]?.text === "set" && argv.slice(1).some((x) => /^-[A-Za-z]*[eu]/.test(x.text) || x.text === "errexit" || x.text === "nounset");
 }
 
 function classifyInner(command: string, depth: number): Classification {
@@ -831,19 +847,24 @@ function classifyInner(command: string, depth: number): Classification {
     const head = resolve(stages[0]!.words);
     if (exitsOnError && errexit === null && statuses[i] !== 1) errexit = i;
     if (setsErrexit(head.argv)) exitsOnError = true;
-    const { kind, info } = head.unresolved || head.lookup ? { kind: null, info: false } : checkOf(head.argv);
-    if (info || head.lookup) return; // neither a check nor an edit
+    const found = head.unresolved || head.lookup ? { kind: null, info: false } : checkOf(head.argv);
+    // The shell opens `< file` first and runs nothing if it is missing.
+    const kind = stages[0]!.redirects.some((r) => r.op === "<" && r.target?.text !== "/dev/null") ? null : found.kind;
     let effect: Effect = null;
     const redirects = (yes: boolean) => { if (yes) effect = combine(effect, "partial"); };
     if (kind !== null) {
       kinds.push(kind); checkSegments.push(i); lastCheck = i;
+      if (kind === "tests" && head.argv.some((x) => SNAPSHOT_UPDATE.has(flagName(x.text)))) effect = "opaque";
       redirects(stages[0]!.redirects.some((r) =>
         redirectMutates(r) && !(r.target !== null && !r.target.expands && isScratchPath(r.target.text))));
     } else if (head.unresolved) {
       if (textMayMutate(head.residual)) effect = "opaque";
       redirects(stages[0]!.redirects.some(redirectMutates));
     } else {
-      effect = programEffect(head.argv, depth);
+      // A query or a lookup runs no program that edits (but `tsc --init` writes tsconfig.json);
+      // its redirects and later pipeline stages still count.
+      if (!found.info && found.kind === null && !head.lookup) effect = programEffect(head.argv, depth);
+      else if (head.argv.some((x) => flagName(x.text) === "init") && !head.lookup) effect = "partial";
       const checkTool = head.argv.length > 0 && CHECK_TOOL.has(programName(head.argv[0]!)) && effect === null;
       // A checker's own scratch log redirects (`npm test > out.log`) are not source edits,
       // but redirecting into a workspace file (`node gen.js > src/value.ts`) is (INFER-527).
@@ -1016,7 +1037,15 @@ export function createVerificationTelemetry() {
       // later point: it overlaps every check that started after it (Codex review).
       const open = [...pendingEdits.keys(), ...pendingMutations.keys()]
         .map((call) => ({ call, start: callStart.get(call) ?? Infinity, end: Infinity }));
-      const overlapsEdit = (c: CheckRecord) => [...editCalls, ...open].some((e) => e.call !== c.call && e.start < c.end && c.start < e.end);
+      const overlaps = (c: CheckRecord, e: EditRecord) => e.call !== c.call && e.start < c.end && c.start < e.end;
+      // editCalls is in end order, so the scan stops at the first edit that ended before the check
+      // began: linear for sequential calls.
+      const overlapsEdit = (c: CheckRecord) => {
+        for (let i = editCalls.length - 1; i >= 0 && editCalls[i]!.end > c.start; i--) {
+          if (overlaps(c, editCalls[i]!)) return true;
+        }
+        return open.some((e) => overlaps(c, e));
+      };
       const after = (k: CheckKind) => of(k).filter((c) => c.seq > lastEditSeq && !overlapsEdit(c));
       const last = (xs: CheckRecord[]) => (xs.length === 0 ? null : xs[xs.length - 1]!.outcome);
       const tcAfter = after("typecheck");
