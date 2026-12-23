@@ -209,11 +209,15 @@ class WorkerContract(unittest.TestCase):
                 return 3
             events = []
             with mock.patch.object(w, 'ROOT', root), mock.patch.object(w, 'run_container', side_effect=build), \
-                 mock.patch.object(w, 'emit', side_effect=lambda kind, **kw: events.append((kind, kw))):
+                 mock.patch.object(w, 'emit', side_effect=lambda kind, **kw: events.append((kind, kw))), \
+                 mock.patch.object(w, 'prewarm_launcher_alive', return_value=False):
                 # Existing server-owned ancestor dirs are always private.
                 for parent in [root/'state', root/'state'/'repos', repo, repo/'worktrees', workspace.parent]:
                     parent.chmod(0o700)
-                code = w.execute(request, archive([('new.rs', 'file', b'new')]), {})
+                runtime = root/'podman'
+                runtime.write_text('#!/bin/sh\nexit 0\n')
+                runtime.chmod(0o700)
+                code = w.execute(request, archive([('new.rs', 'file', b'new')]), dict(podman=str(runtime)))
             self.assertEqual(code, 3)
             self.assertEqual(events[0][0], 'artifact')
             self.assertEqual(events[0][1]['path'], 'report.txt')
@@ -225,6 +229,95 @@ class WorkerContract(unittest.TestCase):
                     dict(host=dict(security=dict(rootless=True), cgroupVersion='v1', cgroupManager='systemd'))]:
             with self.assertRaises(w.BuildError):
                 w.validate_runtime_info(bad)
+
+
+class PrewarmResidue(unittest.TestCase):
+    """INFER-576: refuse any build while a gille-prewarm-* container or unresolved marker survives."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.locks = Path(self.tmp.name)
+        self._orig_prewarm_launcher_alive = w.prewarm_launcher_alive
+        patcher = mock.patch.object(w, 'prewarm_launcher_alive', return_value=False)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def podman(self, exists_code=1, ps_code=0, ps_out=''):
+        runtime = self.locks / 'podman'
+        runtime.write_text(
+            '#!/bin/sh\n'
+            'if [ "$1" = "container" ] && [ "$2" = "exists" ]; then exit ' + str(exists_code) + '; fi\n'
+            'if [ "$1" = "ps" ]; then\n'
+            + ('  printf "%s\\n" ' + repr(ps_out) + '\n' if ps_out else '')
+            + '  exit ' + str(ps_code) + '\n'
+            'fi\n'
+            'exit 2\n'
+        )
+        runtime.chmod(0o700)
+        return dict(podman=str(runtime))
+
+    def test_refuses_live_prewarm_container_without_marker(self):
+        with self.assertRaisesRegex(w.BuildError, 'prewarm container is still present'):
+            w.check_prewarm_residue(self.podman(ps_out='gille-prewarm-0123456789ab'), self.locks)
+
+    def test_fails_closed_when_podman_ps_fails_or_missing(self):
+        with self.assertRaisesRegex(w.BuildError, 'Cannot verify no prewarm container'):
+            w.check_prewarm_residue(self.podman(ps_code=125), self.locks)
+        with self.assertRaisesRegex(w.BuildError, 'Cannot verify no prewarm container'):
+            w.check_prewarm_residue({}, self.locks)
+
+    def test_refuses_existing_launcher_bad_or_symlink_marker(self):
+        marker = self.locks / w.PREWARM_ACTIVE
+        name = 'gille-prewarm-0123456789ab'
+        marker.write_text(name)
+        with self.assertRaisesRegex(w.BuildError, 'not yet confirmed removed'):
+            w.check_prewarm_residue(self.podman(exists_code=0), self.locks)
+        with mock.patch.object(w, 'prewarm_launcher_alive', return_value=True):
+            with self.assertRaisesRegex(w.BuildError, 'not yet confirmed removed'):
+                w.check_prewarm_residue(self.podman(exists_code=1), self.locks)
+        # Even without a marker, a live prewarm launcher refuses the build.
+        marker.unlink()
+        with mock.patch.object(w, 'prewarm_launcher_alive', return_value=True):
+            with self.assertRaisesRegex(w.BuildError, 'not yet confirmed removed'):
+                w.check_prewarm_residue(self.podman(exists_code=1), self.locks)
+        marker.write_text(name)
+        for bad in ('../evil', 'm5-build-' + 'a' * 32, 'gille-prewarm-XYZ'):
+            marker.write_text(bad)
+            with self.subTest(bad=bad), self.assertRaisesRegex(w.BuildError, 'Prewarm state is unsafe'):
+                w.check_prewarm_residue(self.podman(exists_code=1), self.locks)
+        marker.unlink()
+        target = self.locks / 'victim'
+        target.write_text(name)
+        marker.symlink_to(target)
+        with self.assertRaisesRegex(w.BuildError, 'Prewarm state is unsafe'):
+            w.check_prewarm_residue(self.podman(exists_code=1), self.locks)
+
+    def test_clears_marker_and_admits_once_gone(self):
+        marker = self.locks / w.PREWARM_ACTIVE
+        marker.write_text('gille-prewarm-0123456789ab')
+        w.check_prewarm_residue(self.podman(exists_code=1, ps_code=0, ps_out=''), self.locks)
+        self.assertFalse(marker.exists())
+
+    def test_unreadable_proc_fails_closed_without_fixture_error_code(self):
+        with mock.patch.object(w, 'prewarm_launcher_alive', self._orig_prewarm_launcher_alive), \
+             mock.patch.object(w, 'PROC', self.locks / 'nonexistent-proc'):
+            with self.assertRaisesRegex(w.BuildError, 'no prewarm launcher') as raised:
+                w.check_prewarm_residue(self.podman(exists_code=1), self.locks)
+            self.assertIsNone(raised.exception.diagnostic_code)
+
+    @unittest.skipUnless(Path('/proc/self/cmdline').exists(), 'needs Linux /proc')
+    def test_prewarm_launcher_detection_finds_live_process(self):
+        import subprocess
+        name = 'gille-prewarm-abcdef012345'
+        self.assertFalse(self._orig_prewarm_launcher_alive(name))
+        child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)', name])
+        try:
+            self.assertTrue(self._orig_prewarm_launcher_alive(name))
+        finally:
+            child.kill()
+            child.wait()
+        self.assertFalse(self._orig_prewarm_launcher_alive(name))
 
 
 if __name__ == '__main__':

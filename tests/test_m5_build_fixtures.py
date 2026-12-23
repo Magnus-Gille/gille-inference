@@ -234,23 +234,36 @@ class Fixtures(unittest.TestCase):
             with w.fixture_lock(self.base, []):
                 pass
 
+    def stub_podman(self, exists_code=1):
+        runtime = self.base / 'podman'
+        runtime.write_text(
+            '#!/bin/sh\n'
+            'if [ "$1" = "container" ] && [ "$2" = "exists" ]; then exit ' + str(exists_code) + '; fi\n'
+            'if [ "$1" = "ps" ]; then exit 0; fi\n'
+            'exit 2\n'
+        )
+        runtime.chmod(0o700)
+        return dict(podman=str(runtime))
+
     def test_execute_verifies_and_reports_before_the_container(self):
         order = []
         request = header(fixtures=['demo-v1'], archive_bytes=10240)
         with mock.patch.object(w, 'ROOT', self.base / 'home'), \
+             mock.patch.object(w, 'prewarm_launcher_alive', return_value=False), \
              mock.patch.object(w, 'verify_fixture', side_effect=lambda f: order.append('verify') or MANIFEST[f]), \
              mock.patch.object(w, 'run_container', side_effect=lambda *a, **k: order.append('run') or 0), \
              mock.patch.object(w, 'extract_snapshot'), \
              mock.patch.object(w, 'emit', side_effect=lambda kind, **kw: order.append((kind, kw.get('id')))):
-            self.assertEqual(w.execute(request, None, {}), 0)
+            self.assertEqual(w.execute(request, None, self.stub_podman()), 0)
         self.assertEqual(order, ['verify', ('fixture', 'demo-v1'), 'run'])
         order.clear()
         with mock.patch.object(w, 'ROOT', self.base / 'home'), \
+             mock.patch.object(w, 'prewarm_launcher_alive', return_value=False), \
              mock.patch.object(w, 'verify_fixture', side_effect=w.BuildError('Fixture missing or unsafe.')), \
              mock.patch.object(w, 'run_container', side_effect=lambda *a, **k: order.append('run') or 0), \
              mock.patch.object(w, 'extract_snapshot'):
             with self.assertRaises(w.BuildError):
-                w.execute(request, None, {})
+                w.execute(request, None, self.stub_podman())
         self.assertEqual(order, [])
 
 
@@ -265,10 +278,18 @@ class FixtureResidue(unittest.TestCase):
             patcher = mock.patch.object(w, 'launcher_alive', return_value=False)
             patcher.start()
             self.addCleanup(patcher.stop)
+        # Isolate from concurrent m5-build-prewarm tests sharing the CI runner UID.
+        patcher2 = mock.patch.object(w, 'prewarm_launcher_alive', return_value=False)
+        patcher2.start()
+        self.addCleanup(patcher2.stop)
 
     def podman(self, exists_code):
         runtime = self.locks / 'podman'
-        runtime.write_text('#!/bin/sh\nexit ' + str(exists_code) + '\n')
+        runtime.write_text(
+            '#!/bin/sh\n'
+            'if [ "$1" = "ps" ]; then exit 0; fi\n'
+            'exit ' + str(exists_code) + '\n'
+        )
         runtime.chmod(0o700)
         return dict(podman=str(runtime))
 
@@ -300,7 +321,7 @@ class FixtureResidue(unittest.TestCase):
              mock.patch.object(w, 'extract_snapshot'), \
              mock.patch.object(w, 'run_container', side_effect=w.BuildError('Build container cleanup failed')):
             with self.assertRaises(w.BuildError):
-                w.execute(request, None, {})
+                w.execute(request, None, self.podman(1))
         marker = base / 'home' / 'state' / 'locks' / w.FIXTURE_ACTIVE
         self.assertRegex(marker.read_text(), '^m5-build-[a-f0-9]{32} ' + request['worktree_id'] + '$')
         # A plain build of the same worktree is refused while that container may live; another
