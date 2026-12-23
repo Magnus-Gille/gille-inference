@@ -98,7 +98,7 @@ function logicalLines(source: string): Piece[][] | null {
   // Compilers allow blanks between the backslash and the newline.
   const splice = /\\[ \t\f\v]*\n/g;
   // Splices are undone inside raw strings, and trigraphs can spell `#` or a splice.
-  if (/[\r\0]|\?\?[=/]/.test(text) || (text.search(splice) >= 0 && text.includes('R"'))) return null;
+  if (/[\r\0]|\?\?[=/]/.test(text) || (text.search(splice) >= 0 && /(?<![\w$])(?:u8|[uUL])?R"/.test(text))) return null;
   text = text.replace(splice, "");
   if (text.includes(RESERVED)) return null;
 
@@ -267,7 +267,7 @@ function tokenize(text: string, groups: { off: boolean }[]): Token[] | null {
       // A macro may drop, repeat or reorder its arguments: every group must come out once, in order.
       const group = Number(marker[2]);
       if (marker[1] === "begin") {
-        if (open !== null || group !== next) return null;
+        if (open !== null || group !== next || group >= groups.length) return null;
         open = next++;
         // Something else may be compiled here than the branch that was kept.
         if (!groups[group]!.off) tokens.push({ kind: "op", text: "#", conditional: true });

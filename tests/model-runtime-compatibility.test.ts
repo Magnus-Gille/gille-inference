@@ -736,6 +736,7 @@ describe("architecture family table", () => {
       ["a drafter name pasted from a conditional macro", `#ifdef OLD\n#define draft_mtp draft_simple\n#endif\n#define CAT_(a, b) a##b\n#define CAT(a, b) CAT_(a, b)\n${GOOD_ARM.replace("make_unique<common_speculative_impl_draft_mtp>", "make_unique<CAT(common_speculative_impl_, draft_mtp)>")}`],
       ["guarded code that a macro moves out of its conditional", GOOD_ARM.replace(CALL, `#define REORDER(a, b, c) a c b\nREORDER(\n#ifdef MTP\n,\n#endif\n, ${CALL})`)],
       ["a reserved marker name in the source", GOOD_ARM.replace(CALL, `int infer553_begin_1; ${CALL}`)],
+      ["a marker name pasted together by a macro", `#define P(a, b) a##b\nP(infer5,53_begin_0)\n${GOOD_ARM.replace("break;", "break; ")}`],
       ["an unconditional #error", GOOD_ARM.replace(CALL, `#error "no"\n${CALL}`)],
       ["a conditional whose markers are hidden in comments", GOOD_ARM.replace(CALL, `/*\n*/ #ifdef MTP\n                ${CALL}\n#endif /*\n*/`)],
       ["a fake #endif in a comment that seems to close a conditional", GOOD_ARM.replace(CALL, `#ifdef MTP\n/*\n#endif\n*/\n                ${CALL}\n/*\n#ifdef MTP\n*/\n#endif`)],
@@ -761,6 +762,7 @@ describe("architecture family table", () => {
       ["a spliced macro definition elsewhere (INFER-553)", `#define TRACE(x) \\\n    log(x)\n${GOOD_ARM}`],
       // Conditions and directives that need headers or a platform say nothing about other code.
       ["a platform #error and header-only conditions", `#if defined(_WIN32)\n#elif defined(__linux__)\n#else\n#error "don't"\n#endif\n#ifndef LLAMA_VERSION\n#error\n#endif\n#if GGML_VER_AT_LEAST(1,2) && __has_include(<x.h>)\n#endif\n${GOOD_ARM}`],
+      ["a spliced macro beside a string that ends in R", `#define TRACE(x) \\\n    log(x)\nconst char * s = "ERROR";\n${GOOD_ARM}`],
       ["a pragma that quotes a warning", `#pragma GCC diagnostic ignored "-Wpedantic"\n${GOOD_ARM}`],
       ["comment openers in line comments and strings on directives", `#include "m.h" // models/*.cpp\n#ifndef M\n#define M "models/*"\n#endif\n${GOOD_ARM}`],
       ["an #include after a comment", `/* License\n text */ #include <vector>\n${GOOD_ARM}`],
