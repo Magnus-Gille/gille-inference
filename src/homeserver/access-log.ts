@@ -11,6 +11,8 @@
  * propagates to the caller, so logging can never break a request.
  */
 
+import type { CompletionFinishReason, CompletionShape } from "./chat-completion-shape.js";
+
 // ─── Types ───────────────────────────────────────────────────────────────────
 
 export type AccessLogEvent = "gateway_request" | "delegate_decision";
@@ -54,6 +56,10 @@ export interface AccessLogRecord {
   admission?: string | null;
   /** Retry-After value in seconds, populated on 429/503. */
   retryAfterS?: number | null;
+  /** Chat completions only: closed finish reason reported by the backend (INFER-640). */
+  finishReason?: CompletionFinishReason | null;
+  /** Chat completions only: what the completion contained, never the content itself (INFER-640). */
+  completionShape?: CompletionShape | null;
 
   // ── delegate_decision extra fields ──────────────────────────────────────────
   /** Task type from the taxonomy classifier (only for delegate_decision events). */
@@ -120,6 +126,9 @@ export function createAccessLogger(
           totalMs: rec.totalMs ?? null,
           admission: rec.admission ?? null,
           retryAfterS: rec.retryAfterS ?? null,
+          // chat completion extras — only include when relevant
+          ...(rec.finishReason !== undefined ? { finishReason: rec.finishReason } : {}),
+          ...(rec.completionShape !== undefined ? { completionShape: rec.completionShape } : {}),
           // delegate_decision extras — only include when relevant
           ...(rec.taskType !== undefined ? { taskType: rec.taskType } : {}),
           ...(rec.decision !== undefined ? { decision: rec.decision } : {}),

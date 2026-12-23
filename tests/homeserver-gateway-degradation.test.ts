@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeAll, afterAll, beforeEach } from "vitest";
+import { describe, it, expect, beforeAll, afterAll, beforeEach, vi } from "vitest";
 import { createServer, type Server, type IncomingMessage, type ServerResponse } from "node:http";
 import { createServer as createNetServer, type Server as NetServer } from "node:net";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -41,6 +41,20 @@ let mockMode:
   | "error-400-context"
   | "error-413-leak"
   | "sse-slow"
+  | "error-503"
+  | "error-429"
+  | "sse-cut-clean"
+  | "sse-cut-mid-line"
+  | "sse-error-frame"
+  | "sse-multiline"
+  | "sse-multiline-split"
+  | "sse-error-split"
+  | "sse-cut-before-blank"
+  | "busy-reset"
+  | "sse-empty"
+  | "sse-reasoning-only"
+  | "sse-tool-no-newline"
+  | "json-empty"
   | "ok-phrase" = "ok";
 
 // #22: set true when the upstream's "sse-slow" stream was interrupted (its request socket closed)
@@ -160,6 +174,50 @@ function startUpstream(): Promise<void> {
       if (mockMode === "error-400-model-missing") {
         res.writeHead(400, { "content-type": "application/json" });
         res.end(JSON.stringify({ error: { message: "model not found on backend" } }));
+        return;
+      }
+      if (mockMode === "error-503" || mockMode === "error-429") {
+        res.writeHead(mockMode === "error-503" ? 503 : 429, { "content-type": "application/json" });
+        // The wording must not turn a busy backend into model_not_found.
+        res.end(JSON.stringify({ error: `model worker not found ${UPSTREAM_LEAK_MARKER}` }));
+        return;
+      }
+      if (mockMode === "busy-reset") {
+        res.writeHead(503, { "content-type": "application/json", "content-length": "100" });
+        res.write("{");
+        setTimeout(() => req.socket.destroy(), 10);
+        return;
+      }
+      const sse: Partial<Record<typeof mockMode, string | string[]>> = {
+        // INFER-640: the socket closes cleanly, but no finish reason and no [DONE] ever arrived.
+        "sse-cut-clean": 'data: {"choices":[{"delta":{"role":"assistant"}}]}\n\n',
+        "sse-cut-mid-line": 'data: {"choices":[{"delta":{"content":"par"}}]}\n\ndata: {"choices":[{"del',
+        "sse-error-frame": 'data: {"error":{"message":"generation failed"}}\n\ndata: [DONE]\n\n',
+        "sse-multiline": 'data: {"choices":[\ndata: {"delta":{"content":"hi"},"finish_reason":"stop"}]}\n\n',
+        // One event whose data lines arrive in separate chunks.
+        "sse-multiline-split": ['data: {"choices":[\n', 'data: {"delta":{"content":"hi"},"finish_reason":"stop"}]}\n\n'],
+        "sse-error-split": ['data: {"error":\n', 'data: {"message":"generation failed"}}\n\n', "data: [DONE]\n\n"],
+        "sse-cut-before-blank": 'data: {"choices":[{"delta":{"content":"par"}}]}\n',
+        "sse-empty": 'data: {"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":1,"total_tokens":4}}\n\ndata: [DONE]\n\n',
+        "sse-reasoning-only": 'data: {"choices":[{"delta":{"reasoning_content":"SECRET-THOUGHT"}}]}\n\ndata: {"choices":[{"delta":{},"finish_reason":"length"}]}\n\ndata: [DONE]\n\n',
+        // The finish reason sits on a last line without a newline.
+        "sse-tool-no-newline": 'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"f","arguments":"{}"}}]}}]}\n\ndata: {"choices":[{"delta":{},"finish_reason":"tool_calls"}]}',
+      };
+      const sseBody = sse[mockMode];
+      if (sseBody !== undefined) {
+        res.writeHead(200, { "content-type": "text/event-stream" });
+        void (async () => {
+          for (const part of [sseBody].flat()) {
+            res.write(part);
+            await new Promise((resolve) => setTimeout(resolve, 20));
+          }
+          res.end();
+        })();
+        return;
+      }
+      if (mockMode === "json-empty") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ choices: [{ message: { role: "assistant", content: "" }, finish_reason: "stop" }], usage: { prompt_tokens: 5, completion_tokens: 0, total_tokens: 5 } }));
         return;
       }
       if (mockMode === "no-body") {
@@ -374,6 +432,105 @@ describe("R6 graceful degradation — upstream + streaming failures", () => {
     expect(log?.outcome).toBe("upstream_unavailable");
     expect(log?.status).toBe(502);
     expect(log?.errorClass).toBe("upstream_unavailable");
+  });
+
+  // ─── INFER-640: actionable busy/unavailable answers and visible empty completions ───
+  it.each([["error-503", false], ["error-503", true], ["error-429", false], ["error-429", true]] as const)(
+    "INFER-640 backend %s (stream=%s) → 503 server_busy + upstream_busy + Retry-After, not a dead backend",
+    async (mode, stream) => {
+      const catalogue = await warmCatalogue(() => Date.now(), true);
+      expect(catalogue.has("qwen-backoff-check")).toBe(true); // the backoff ignores unknown models
+      mockMode = mode;
+      const alias = `busy-${mode}-${stream}`;
+      const k = mintKey({ alias, tier: "guest", creditLimit: 1_000_000 }, DEFAULTS);
+      // Four in a row: a busy backend must not trip the three-failure model backoff.
+      for (let i = 0; i < 4; i++) {
+        const res = await chat(gatewayPort, k.plaintextKey, { stream, model: "qwen-backoff-check" });
+        expect(res.status).toBe(503);
+        expect(res.headers.get("retry-after")).toBe("2");
+        expect(res.headers.get("cache-control")).toBe("no-store");
+        const text = await res.text();
+        expect(text).not.toContain(UPSTREAM_LEAK_MARKER);
+        expect(JSON.parse(text)).toMatchObject({ error: { code: "server_busy", busy_reason: "upstream_busy" } });
+      }
+      expect(lastLog(alias)).toMatchObject({ status: 503, errorClass: "server_busy" });
+      expect(lookupKey(k.plaintextKey)!.creditsUsed).toBe(0);
+    },
+  );
+
+  it("INFER-640 502 says whether the backend was unreachable, dropped the request or answered an error", async () => {
+    const k = mintKey({ alias: "reason-502", tier: "guest" }, DEFAULTS);
+    const reason = async (port: number): Promise<unknown> =>
+      ((await (await chat(port, k.plaintextKey, {})).json()) as { error: { upstream_reason?: string } }).error.upstream_reason;
+    expect(await reason(refusedGatewayPort)).toBe("connection_failed");
+    expect(await reason(bodyResetGatewayPort)).toBe("connection_lost");
+    mockMode = "error-leak";
+    expect(await reason(gatewayPort)).toBe("backend_error");
+  });
+
+  it.each([false, true])("INFER-640 a reset while the busy body is sent still answers server_busy (stream=%s)", async (stream) => {
+    mockMode = "busy-reset";
+    const k = mintKey({ alias: `busy-reset-${stream}`, tier: "guest" }, DEFAULTS);
+    const res = await chat(gatewayPort, k.plaintextKey, { stream });
+    expect(res.status).toBe(503);
+    expect(await res.json()).toMatchObject({ error: { code: "server_busy", busy_reason: "upstream_busy" } });
+  });
+
+  it.each(["sse-cut-mid-line", "sse-cut-before-blank", "sse-error-frame", "sse-error-split"] as const)("INFER-640 %s → readable terminal error, stream_failed, 0 credits", async (mode) => {
+    mockMode = mode;
+    const k = mintKey({ alias: mode, tier: "guest", creditLimit: 1_000_000 }, DEFAULTS);
+    const text = await (await chat(gatewayPort, k.plaintextKey, { stream: true })).text();
+    const terminal = text.split("\n\n").find((event) => event.startsWith("data: ") && event.includes('"upstream_error"'));
+    expect(JSON.parse(terminal!.slice("data: ".length))).toMatchObject({ error: { code: "upstream_error" } });
+    expect(lastLog(mode)).toMatchObject({ outcome: "stream_failed" });
+    expect(lookupKey(k.plaintextKey)!.creditsUsed).toBe(0);
+  });
+
+  it("INFER-640 stream closed cleanly without a finish reason → terminal error frame, stream_failed, 0 credits", async () => {
+    mockMode = "sse-cut-clean";
+    const k = mintKey({ alias: "cut-clean", tier: "guest", creditLimit: 1_000_000 }, DEFAULTS);
+    const text = await (await chat(gatewayPort, k.plaintextKey, { stream: true })).text();
+    expect(text).toContain('"code":"upstream_error"');
+    expect(text.trimEnd().endsWith("data: [DONE]")).toBe(true);
+    expect(lastLog("cut-clean")).toMatchObject({ status: 200, outcome: "stream_failed" });
+    expect(lookupKey(k.plaintextKey)!.creditsUsed).toBe(0);
+  });
+
+  it.each([
+    ["sse-empty", true, "empty", "stop"],
+    ["json-empty", false, "empty", "stop"],
+    ["sse-reasoning-only", true, "reasoning_only", "length"],
+    ["sse-tool-no-newline", true, "tool_calls", "tool_calls"],
+    ["sse-complete", true, "content", "stop"],
+    ["sse-multiline", true, "content", "stop"],
+    ["sse-multiline-split", true, "content", "stop"],
+  ] as const)("INFER-640 %s is logged by shape and counted only when a client would see nothing", async (mode, stream, shape, finish) => {
+    const { renderMetrics, resetMetrics } = await import("../src/homeserver/metrics.js");
+    const { createAccessLogger, defaultLogger, setDefaultLogger } = await import("../src/homeserver/access-log.js");
+    const lines: string[] = [];
+    const previous = defaultLogger;
+    setDefaultLogger(createAccessLogger((line) => lines.push(line)));
+    resetMetrics();
+    try {
+      mockMode = mode;
+      const alias = `shape-${mode}`;
+      const k = mintKey({ alias, tier: "guest" }, DEFAULTS);
+      const text = await (await chat(gatewayPort, k.plaintextKey, { stream })).text();
+      expect(text).not.toContain("upstream_error");
+      await vi.waitFor(() => expect(lines.some((line) => line.includes(alias))).toBe(true));
+      const record = lines.find((line) => line.includes(alias))!;
+      expect(JSON.parse(record)).toMatchObject({ outcome: "ok", completionShape: shape, finishReason: finish });
+      expect(record).not.toContain("SECRET-THOUGHT");
+      const counted = shape === "empty" || shape === "reasoning_only";
+      expect(renderMetrics().includes("homeserver_empty_completions_total{")).toBe(counted);
+      if (counted) {
+        expect(renderMetrics()).toContain(`finish_reason="${finish}"`);
+        expect(renderMetrics()).not.toContain('model="m1"'); // caller-supplied names stay out of labels
+      }
+    } finally {
+      setDefaultLogger(previous);
+      resetMetrics();
+    }
   });
 
   it("upstream timeout → 504 upstream_timeout + Retry-After, outcome recorded, credits reconciled to 0", async () => {

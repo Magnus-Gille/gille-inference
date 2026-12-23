@@ -11,6 +11,8 @@
  * provided for test isolation (never call in production).
  */
 
+import type { CompletionFinishReason } from "./chat-completion-shape.js";
+
 // ─── Label sanitization ─────────────────────────────────────────────────────
 
 /** Escape special characters in a Prometheus label value per the 0.0.4 spec. */
@@ -77,6 +79,7 @@ const poisonClearTotal: LabelMap = new Map();
 // (no-disconnect) trigger from the disconnect-keyed poison_clear path. Content-blind: only the
 // canonical model id — never any request content.
 const degeneracyDetectedTotal: LabelMap = new Map();
+const emptyCompletionsTotal: LabelMap = new Map();
 
 // homeserver_served_model_mismatch_shadow_total{model} — INFER-343 shadow mode: responses whose
 // backend-reported `model` neither equalled the requested roster ID nor a declared alias, and were
@@ -303,6 +306,18 @@ export function recordDegeneracyDetected(model: string | null | undefined): void
   incCounter(degeneracyDetectedTotal, labelKey({ model: modelLabel(model) }));
 }
 
+/**
+ * Count a chat completion that ended cleanly without text or tool calls (INFER-640). Content-blind:
+ * canonical model plus the closed shape and finish-reason enums.
+ */
+export function recordEmptyCompletion(
+  model: string | null | undefined,
+  shape: "reasoning_only" | "empty",
+  finishReason: CompletionFinishReason,
+): void {
+  incCounter(emptyCompletionsTotal, labelKey({ model: modelLabel(model), shape, finish_reason: finishReason }));
+}
+
 /** Count a shadow-mode served-model identity mismatch (INFER-343) for the canonical requested model. */
 export function recordServedModelMismatchShadow(model: string | null | undefined): void {
   incCounter(servedModelMismatchShadowTotal, labelKey({ model: modelLabel(model) }));
@@ -492,6 +507,11 @@ export function renderMetrics(): string {
       degeneracyDetectedTotal
     ),
     renderCounter(
+      "homeserver_empty_completions_total",
+      "Chat completions that ended cleanly without text or tool calls, by model, shape (reasoning_only or empty) and finish reason",
+      emptyCompletionsTotal
+    ),
+    renderCounter(
       "homeserver_served_model_mismatch_shadow_total",
       "Shadow-mode responses whose backend-reported model did not match the requested roster ID or a declared alias (passed through, billed), by requested model",
       servedModelMismatchShadowTotal
@@ -557,6 +577,7 @@ export function resetMetrics(): void {
   imagesTotal.clear();
   poisonClearTotal.clear();
   degeneracyDetectedTotal.clear();
+  emptyCompletionsTotal.clear();
   servedModelMismatchShadowTotal.clear();
   codeLoopRunsTotal.clear();
   codeLoopInterleavedTotal.clear();
