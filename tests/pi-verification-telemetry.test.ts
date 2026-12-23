@@ -531,3 +531,99 @@ test("wrapper operands: expansions, --, attached values, validation and env opti
   ];
   for (const [command, expected] of cases) assert.deepEqual(classifyCommand(command).kinds, expected, command);
 });
+
+test("INFER-550 follow-ups: mutations after || and arbitrary script executions", () => {
+  // Fallback mutations after `||` must be recorded on both exit 0 and non-zero exit so a check
+  // followed by `|| sed -i ...` can never report checked-green-after-last-edit.
+  for (const ok of [true, false]) {
+    const s = run(
+      start("e", "edit"),
+      end("e", "edit", true),
+      start("c", "bash", "npm test || sed -i s/a/b/ src/a.ts"),
+      end("c", "bash", ok),
+    );
+    assert.equal(s.bashMutations, 1, `ok=${ok}`);
+    assert.notEqual(s.verificationClass, "checked-green-after-last-edit", `ok=${ok}`);
+  }
+
+  // Mixed `||` / `&&` chains must not silently drop mutations either.
+  for (const cmd of [
+    "npm test && sed -i s/a/b/ src/a.ts || true",
+    "npm test && sed -i s/a/b/ src/a.ts || echo fail",
+  ]) {
+    for (const ok of [true, false]) {
+      const s = run(
+        start("e", "edit"),
+        end("e", "edit", true),
+        start("c", "bash", cmd),
+        end("c", "bash", ok),
+      );
+      assert.equal(s.bashMutations, 1, `${cmd} ok=${ok}`);
+      assert.notEqual(s.verificationClass, "checked-green-after-last-edit", `${cmd} ok=${ok}`);
+    }
+  }
+  {
+    const s = run(
+      start("e", "edit"),
+      end("e", "edit", true),
+      start("c", "bash", "npm test || npm run build && sed -i s/a/b/ src/a.ts"),
+      end("c", "bash", true),
+    );
+    assert.equal(s.bashMutations, 1, "mixed || && on exit 0");
+    assert.notEqual(s.verificationClass, "checked-green-after-last-edit");
+  }
+
+  // Arbitrary scripts run via interpreters or path-qualified unknown executables may mutate,
+  // including script options that look like query flags, stdin execution, perl/ruby, and versioned python.
+  for (const cmd of [
+    "node codemod.js",
+    "python3 fix.py",
+    "python3.12 fix.py",
+    "python3 fix.py --all",
+    "python3 -v fix.py",
+    "node scripts/gen.js -v",
+    "node build.js --clean",
+    "node fix.js --check",
+    "node codemod.js -c cfg",
+    "node --check -r evil.js a.js",
+    "node --check --experimental-loader ./evil.mjs a.js",
+    "node --check --experimental-loader=./evil.mjs a.js",
+    "perl scripts/fix.pl",
+    "ruby fix.rb",
+    "ruby -v fix.rb",
+    "python3 - < fix.py",
+    "cat fix.js | node",
+    "npx ts-node scripts/gen.ts",
+    "tsx scripts/gen.ts",
+    "./fix.sh",
+    "scripts/patch.sh",
+    "node --import tsx scripts/codemod.ts",
+    "python3 -m http.server",
+    "deno lint --fix",
+  ]) {
+    assert.equal(classifyCommand(cmd).mutates, true, cmd);
+  }
+
+  // Query flags before the operand, test/check runners, and read-only path-qualified binaries remain non-mutating.
+  for (const cmd of [
+    "node --version",
+    "node --version foo.js",
+    "python3 --help",
+    "python3 -V",
+    "node --test",
+    "node --check a.js",
+    "ruby --version",
+    "python3 -m pytest",
+    "python3 -m pytest -p no:cacheprovider",
+    "python3 -W error -m pytest",
+    "python3 -X dev -m pytest",
+    "bun test",
+    "deno test",
+    "deno test -c deno.json",
+    "node node_modules/.bin/vitest run",
+    "tsx tests/foo.test.ts",
+    "/usr/bin/echo hi",
+  ]) {
+    assert.equal(classifyCommand(cmd).mutates, false, cmd);
+  }
+});

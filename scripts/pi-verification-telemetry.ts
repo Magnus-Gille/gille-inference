@@ -82,6 +82,8 @@ interface PendingMutation {
   attribution: Attribution;
   /** Per segment, as in PendingCheck. */
   unconditional: boolean[];
+  /** Per segment: separator immediately preceding that segment (INFER-550). */
+  before: string[];
 }
 
 /**
@@ -519,7 +521,7 @@ function checkOf(argv: Word[]): { kind: CheckKind | null; info: boolean } {
     for (let j = 0; j < args.length; j++) {
       const f = args[j]!.text;
       if (f === "--test") { kind = "tests"; break; }
-      if (f === "--import" || f === "-r" || f === "--require" || f === "--loader") { j++; continue; }
+      if (f === "--import" || f === "-r" || f === "--require" || f === "--loader" || f === "--experimental-loader") { j++; continue; }
       if (!f.startsWith("-")) break;
     }
   }
@@ -535,7 +537,10 @@ const ALWAYS_MUTATING = new Set(["mv", "cp", "rm", "patch", "touch", "ln", "mkdi
   "rsync", "truncate", "tar", "unzip", "install"]);
 // Programs that run an operand as code: they may have edited anything.
 const OPAQUE_RUNNERS = new Set(["eval", "exec", "xargs", "sudo", "doas", "find"]);
-const INTERPRETERS = new Set(["node", "tsx", "bun", "deno", "python", "python3", "perl", "ruby", "php"]);
+const INTERPRETERS = new Set(["node", "tsx", "ts-node", "bun", "deno", "python", "python2", "python3", "pypy3", "perl", "ruby", "php"]);
+const PYTHON_MODULES_READ_ONLY = new Set(["pytest", "unittest", "py_compile"]);
+const isPythonName = (name: string) => /^python\d*(?:\.\d+)*$|^pypy\d*$/.test(name);
+const isInterpreterName = (name: string) => INTERPRETERS.has(name) || isPythonName(name);
 // Programs that only read or print: operands are never scanned for mutators.
 const READ_ONLY = new Set(["echo", "printf", "cat", "ls", "grep", "egrep", "rg", "head", "tail", "wc", "diff", "sort", "uniq", "pwd",
   "cd", "which", "type", "true", "false", "date", "sleep", "stat", "file", "test", "[", "basename", "dirname", "realpath",
@@ -589,7 +594,7 @@ function programMutates(argv: Word[], depth: number): boolean {
   if (ALWAYS_MUTATING.has(name)) return true;
   switch (name) {
     case "sed": return flag(/^(?:-[A-Za-z]*i|--in-place)/);
-    case "perl": case "ruby": return flag(/^-[A-Za-z]*i/) || flag(EVAL_FLAG);
+    case "perl": case "ruby": if (flag(/^-[A-Za-z]*i/)) return true; break;
     case "awk": return flag(/^(?:-i|inplace)/);
     case "tee": return args.some((x) => !x.startsWith("-") && !isScratchPath(x));
     case "dd": return flag(/^of=/);
@@ -601,7 +606,57 @@ function programMutates(argv: Word[], depth: number): boolean {
     default: break;
   }
   if (OPAQUE_RUNNERS.has(name)) return name !== "find" || flag(/^(?:-exec|-execdir|-delete|-ok|-fprint)/);
-  if (INTERPRETERS.has(name) && flag(EVAL_FLAG)) return true;
+  if (isInterpreterName(name)) {
+    // Query flags BEFORE the first operand (`node -v`, `python3 --help`, `python3 -V`, `ruby --version`)
+    // and known test/check runs are exempt. Executing an arbitrary script or reading stdin may mutate.
+    // Flags are parsed strictly up to the first operand or `-m` so script options (e.g.
+    // `node fix.js --check`, `python3 -m pytest -p no:cacheprovider`, `deno test -c deno.json`)
+    // are never mistaken for interpreter flags.
+    const info = checkOf(argv);
+    if (info.kind !== null || info.info) return false;
+    const pythonInterp = isPythonName(name);
+    const isRuby = name === "ruby";
+    const isNode = name === "node";
+    const isInterpQuery = (tok: string) => {
+      const low = tok.toLowerCase();
+      if (low === "--version" || low === "--help" || low === "-help" || low === "-h" || low === "-?") return true;
+      if (tok === "-V") return pythonInterp || isRuby || name === "perl" || name === "php";
+      // Python and Ruby `-v` enable verbose mode and STILL execute the script.
+      if (tok === "-v") return !pythonInterp && !isRuby;
+      return false;
+    };
+    let sawNodeCheck = false;
+    let sawUnsafeNodeFlag = false;
+    for (let j = 0; j < args.length; j++) {
+      const a = args[j]!;
+      if (isNode && (a === "--import" || a === "-r" || a === "--require" || a === "--loader" || a === "--experimental-loader")) {
+        sawUnsafeNodeFlag = true;
+        j++;
+        continue;
+      }
+      if (isNode && /^(?:--import|--require|--loader|--experimental-loader)=/.test(a)) { sawUnsafeNodeFlag = true; continue; }
+      if (pythonInterp && (a === "-W" || a === "-X" || a === "--check-hash-based-pycs")) { j++; continue; }
+      if (isNode && (a === "--check" || a === "-c")) { sawNodeCheck = true; continue; }
+      if (EVAL_FLAG.test(a)) return true;
+      if (pythonInterp && (a === "-m" || (a.startsWith("-m") && a.length > 2))) {
+        const mod = a === "-m" ? args[j + 1] : a.slice(2);
+        return mod === undefined || !PYTHON_MODULES_READ_ONLY.has(mod);
+      }
+      if (isInterpQuery(a)) return false;
+      if (a === "--") return !(isNode && sawNodeCheck && !sawUnsafeNodeFlag);
+      if (a === "-" || !a.startsWith("-")) {
+        if (isNode && sawNodeCheck && !sawUnsafeNodeFlag) return false;
+        if ((name === "bun" || name === "deno") && (a === "test" || a === "check" || a === "lint") && !flag(/^--fix/)) {
+          return false;
+        }
+        if ((isNode || name === "tsx" || name === "ts-node") && /(?:^|\/)node_modules\/\.bin\/[^/]+$/.test(a) && depth < MAX_PAYLOAD_DEPTH) {
+          return programMutates(argv.slice(j + 1), depth + 1);
+        }
+        return true;
+      }
+    }
+    return true;
+  }
   if (WRAPPERS.has(name)) return textMayMutate(args.join(" "));
   if (SHELLS.has(name)) {
     const ci = args.indexOf("-c");
@@ -610,9 +665,11 @@ function programMutates(argv: Word[], depth: number): boolean {
     if (payload === undefined) return true;
     return depth >= MAX_PAYLOAD_DEPTH ? textMayMutate(payload) : classifyInner(payload, depth + 1).mutates;
   }
-  // An unrecognised program may be a wrapper (`docker exec c sed -i`, `unbuffer rm`): scan its
-  // unquoted operands for mutator names. Read-only programs and checkers are exempt.
+  // An unrecognised program may be a wrapper (`docker exec c sed -i`, `unbuffer rm`) or a local
+  // script (`./fix.sh`, `scripts/codemod.sh`): scan unquoted operands for mutator names and treat
+  // any path-qualified unknown executable as potentially mutating. Read-only programs and checkers are exempt.
   if (READ_ONLY.has(name) || CHECK_TOOL.has(name)) return false;
+  if (argv[0]!.text.includes("/")) return true;
   return textMayMutate(argv.slice(1).filter((x) => !x.quoted).map((x) => x.text).join(" "));
 }
 
@@ -631,6 +688,8 @@ type Classification = {
   mutationSegments: number[];
   /** Per segment: whether it runs whatever earlier segments returned. */
   unconditional: boolean[];
+  /** Per segment: separator immediately preceding that segment ("" for first). */
+  before: string[];
   /** Where the last mutating segment sits relative to the check segments (null when nothing mutates). */
   mutationPosition: "before-checks" | "after-checks" | null;
 };
@@ -643,7 +702,7 @@ function unparseableShape(command: string): Classification {
   // segment of a failed command, and a command that cannot be parsed may have edited anyway.
   return { kinds: [], checkSegments: [], segmentCount: 2, attribution: "none", mutates,
     mutationSegment: mutates ? 0 : null, mutationSegments: mutates ? [0] : [],
-    mutationPosition: mutates ? "after-checks" : null, unconditional: [true, true] };
+    mutationPosition: mutates ? "after-checks" : null, unconditional: [true, true], before: ["", ";"] };
 }
 
 function classifyInner(command: string, depth: number): Classification {
@@ -698,7 +757,7 @@ function classifyInner(command: string, depth: number): Classification {
   // `&&` or `||` runs only conditionally.
   const unconditional = split.before.map((sep, i) => i === 0 || sep === ";" || sep === "&" || sep === "\n");
   return { kinds, checkSegments, segmentCount: split.segments.length, attribution, mutates,
-    mutationSegment: mutates ? lastMutation : null, mutationSegments, mutationPosition, unconditional };
+    mutationSegment: mutates ? lastMutation : null, mutationSegments, mutationPosition, unconditional, before: split.before };
 }
 
 /**
@@ -782,7 +841,7 @@ export function createVerificationTelemetry() {
             }
             if (c.mutationSegment !== null) {
               pendingMutations.set(id, { segments: c.mutationSegments, positions: c.mutationSegments.map(at),
-                segmentCount: c.segmentCount, attribution: c.attribution, unconditional: c.unconditional });
+                segmentCount: c.segmentCount, attribution: c.attribution, unconditional: c.unconditional, before: c.before });
             }
           }
         }
@@ -797,12 +856,17 @@ export function createVerificationTelemetry() {
         const m = pendingMutations.get(id);
         if (m !== undefined) {
           pendingMutations.delete(id);
-          // Count a mutating segment only when it surely ran. A failed command whose last segment is
-          // the mutation is taken as the mutation failing; earlier mutating segments that ran stand.
+          // Count a mutating segment when it surely ran, follows `||`, or follows `&&` in a chain
+          // containing `||` (where exit status cannot prove the `&&` branch was skipped), under the
+          // invariant "an edit is recorded whenever one may have happened". A failed command whose
+          // last non-`||` segment is the mutation is still taken as the mutation itself failing.
+          const hasOr = m.before.includes("||");
           let at: number | null = null;
           for (const [i, segment] of m.segments.entries()) {
-            if (!segmentRan(segment, m.unconditional, m.attribution, ev["isError"])) continue;
-            if (ev["isError"] !== false && segment === m.segmentCount - 1) continue;
+            const afterOr = m.before[segment] === "||";
+            const maybeRan = afterOr || (hasOr && m.before[segment] === "&&");
+            if (!segmentRan(segment, m.unconditional, m.attribution, ev["isError"]) && !maybeRan) continue;
+            if (!afterOr && ev["isError"] !== false && segment === m.segmentCount - 1) continue;
             at = m.positions[i]!;
           }
           if (at !== null) {
