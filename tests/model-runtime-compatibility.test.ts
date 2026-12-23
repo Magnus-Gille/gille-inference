@@ -18,7 +18,8 @@ import {
   renderModelRuntimeCompatibilityMarkdown,
   type RuntimeCompatibilityInput,
 } from "../src/homeserver/model-runtime-compatibility.js";
-import { armReturnsNew, lexCpp, lexPython } from "../src/homeserver/source-structure.js";
+import { lexCpp } from "../src/homeserver/cpp-preprocess.js";
+import { armReturnsNew } from "../src/homeserver/source-structure.js";
 
 const REVISION = "0123456789abcdef0123456789abcdef01234567";
 
@@ -470,6 +471,17 @@ describe("architecture family table", () => {
       expect(qwen4Result(sources).reasons).toEqual([]);
     });
 
+    it("accepts unrelated walruses, f-strings and globals beside the map (INFER-553)", () => {
+      const sources = qwen4Sources("Qwen4MoeForConditionalGeneration");
+      sources["conversion/__init__.py"] = textMap(`    "Qwen4MoeForConditionalGeneration": "qwen4" "exp",\n`) +
+        `count = 0\ndef report():\n    global count\n    if (n := len(names)) > 1:\n        count += n\n` +
+        `    print(f"{n + 1:>{width}} {', '.join(sorted(TEXT_MODEL_MAP))}" if False else f"{len(names)}")\n`;
+      // Passing the map itself to sorted() is not an allowed read; the rest is.
+      expect(qwen4Result(sources).supported).toBe(false);
+      sources["conversion/__init__.py"] = sources["conversion/__init__.py"]!.replace("sorted(TEXT_MODEL_MAP)", "sorted(TEXT_MODEL_MAP.keys())");
+      expect(qwen4Result(sources).reasons).toEqual([]);
+    });
+
     it("accepts a one-line text map, a '#' inside a string, and reads of the map elsewhere", () => {
       const sources = qwen4Sources("Qwen4MoeForConditionalGeneration");
       sources["conversion/__init__.py"] =
@@ -638,6 +650,21 @@ describe("architecture family table", () => {
         "a class attribute fetched with getattr (Codex r17)",
         textMap(`    "Qwen4MoeForConditionalGeneration": "qwen4exp",\n`) + `class Converter:\n    registry = TEXT_MODEL_MAP\ngetattr(Converter, "registry").clear()\n`,
       ],
+      ...([
+        ["a conditional alias inside a tuple", `r = {}, {} if False else TEXT_MODEL_MAP\nr[1].clear()\n`],
+        ["an Enum class-body binding", `class E(Enum):\n    M = TEXT_MODEL_MAP\nE.M.value.clear()\n`],
+        ["access through a frame's globals", `import inspect\ninspect.currentframe().f_globals["TEXT_MODEL_" + "MAP"].clear()\n`],
+        ["a namespace reached through a function's __globals__", `(lambda: 0).__globals__["TEXT_MODEL_" + "MAP"].clear()\n`],
+        ["an imported alias of the map", `from conversion import TEXT_MODEL_MAP as m\nm.clear()\n`],
+        ["a match capture that rebinds the map", `match {}:\n    case {**TEXT_MODEL_MAP}:\n        pass\n`],
+        ["a default argument that holds the map", `def f(m=TEXT_MODEL_MAP):\n    m.clear()\nf()\n`],
+        ["a global declaration of an alias", `m = TEXT_MODEL_MAP\ndef f():\n    global m\n    m |= {}\n`],
+        ["a chained comparison that hands the map on", `"x" in TEXT_MODEL_MAP == probe\n`],
+        ["a source that does not parse", `def broken(:\n`],
+      ] as const).map(([label, code]): [string, string] => [
+        `${label} (INFER-553)`,
+        textMap(`    "Qwen4MoeForConditionalGeneration": "qwen4exp",\n`) + code,
+      ]),
       [
         "the map stored under a subscript target (INFER-546)",
         textMap(`    "Qwen4MoeForConditionalGeneration": "qwen4exp",\n`) + `maps = {}\nmaps["text"] = TEXT_MODEL_MAP\n`,
@@ -689,7 +716,13 @@ describe("architecture family table", () => {
       ["a case label that a macro aliases to another enumerator (Codex r6)", `#define COMMON_SPECULATIVE_TYPE_DRAFT_MTP COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE\n${GOOD_ARM.replace("break;", "break; ")}`],
       ["a switch inside an empty macro's arguments (Codex r15)", GOOD_ARM.replace("case COMMON_SPECULATIVE_TYPE_DRAFT_MTP: {", "case 999: {").replace("                break;\n            }\n", "                break;\n            }\n            TRACE_ONLY(switch (config.type) { case COMMON_SPECULATIVE_TYPE_DRAFT_MTP: { " + CALL + " break; } });\n")],
       ["a null-pointer literal argument (Codex r15)", GOOD_ARM.replace("(config.params, n_seq)", "(nullptr)")],
-      ["an apostrophe inside a quoted string in a directive (Codex r17)", `#define NOTE "don't"\n${GOOD_ARM.replace("break;", "break; ")}`],
+      // INFER-553: accepted limitations of the hand-written lexer.
+      ["a macro that renames push_back only in some builds", GOOD_ARM.replace(CALL, `#ifndef PLAIN\n#define APPEND push_back\n#endif\n                impls.APPEND(std::make_unique<common_speculative_impl_draft_mtp>(config.params, n_seq));`)],
+      ["a macro that turns the case label into another enumerator", `#define PICK(x) COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE\n${GOOD_ARM.replace("case COMMON_SPECULATIVE_TYPE_DRAFT_MTP:", "case PICK(COMMON_SPECULATIVE_TYPE_DRAFT_MTP):")}`],
+      ["a switch in a lambda inside a requires-expression", GOOD_ARM.replace("case COMMON_SPECULATIVE_TYPE_DRAFT_MTP: {", "case 999: {").replace("                break;\n", `                (void) requires (int q) { [&] { switch (q) { case COMMON_SPECULATIVE_TYPE_DRAFT_MTP: ${CALL} break; } }; };\n                break;\n`)],
+      ["a conditional whose markers are hidden in comments", GOOD_ARM.replace(CALL, `/*\n*/ #ifdef MTP\n                ${CALL}\n#endif /*\n*/`)],
+      ["a fake #endif in a comment that seems to close a conditional", GOOD_ARM.replace(CALL, `#ifdef MTP\n/*\n#endif\n*/\n                ${CALL}\n/*\n#ifdef MTP\n*/\n#endif`)],
+      ["an unbalanced conditional", GOOD_ARM.replace(CALL, `#ifdef MTP\n                ${CALL}`)],
       ["a case label under the preprocessor before an unguarded construction", GOOD_ARM.replace("case COMMON_SPECULATIVE_TYPE_DRAFT_MTP: {", "#ifdef GGML_USE_MTP\n            case COMMON_SPECULATIVE_TYPE_DRAFT_MTP:\n#endif\n            {")],
     ])("fails closed on %s", (_label, arm) => {
       const sources = qwen4Sources("Qwen4MoeForConditionalGeneration");
@@ -705,10 +738,14 @@ describe("architecture family table", () => {
       ["a qualified enumerator", GOOD_ARM.replace("case COMMON_SPECULATIVE_TYPE_DRAFT_MTP:", "case common_speculative_type::COMMON_SPECULATIVE_TYPE_DRAFT_MTP:")],
       ["a globally qualified return (Codex r1)", GOOD_ARM.replace(`${CALL}\n                break;`, "return ::std::make_unique<::common_speculative_impl_draft_mtp>(config.params, n_seq);")],
       ["a globally qualified std::make_unique (INFER-546)", GOOD_ARM.replace("std::make_unique<common_speculative_impl_draft_mtp>", "::std::make_unique<::common_speculative_impl_draft_mtp>")],
+      ["an apostrophe inside a quoted string in a directive (INFER-553)", `#define NOTE "don't"\n${GOOD_ARM}`],
+      ["quotes and backslashes inside a raw string in a directive (INFER-553)", `#define NOTE R"(don't \\ " /*)"\n${GOOD_ARM}`],
+      ["a construction spelled through an unconditional macro (INFER-553)", `#define DRAFTER common_speculative_impl_draft_mtp\n${GOOD_ARM.replace("make_unique<common_speculative_impl_draft_mtp>", "make_unique<DRAFTER>")}`],
+      ["a spliced macro definition elsewhere (INFER-553)", `#define TRACE(x) \\\n    log(x)\n${GOOD_ARM}`],
       ["a construction after a commented #if 0 block (INFER-546)", GOOD_ARM.replace(CALL, `/* x */ #if 0\n                broken();\n#endif\n                ${CALL}`)],
     ])("accepts %s", (_label, arm) => {
       const sources = qwen4Sources("Qwen4MoeForConditionalGeneration");
-      sources["common/speculative.cpp"] = sources["common/speculative.cpp"]!.replace(GOOD_ARM, arm);
+      sources["common/speculative.cpp"] = sources["common/speculative.cpp"]!.replace(GOOD_ARM, () => arm);
       expect(qwen4Result(sources).reasons).toEqual([]);
     });
 
@@ -744,6 +781,8 @@ describe("architecture family table", () => {
       ["a second definition with a macro after the name (Codex r17)", (src: string) => `#define API_FINAL final\nnamespace other { struct common_speculative_impl_draft_mtp API_FINAL {}; }\n${src}`],
       ["a using alias of the drafter name (Codex r17)", (src: string) => `${src}\nvoid factory() { using common_speculative_impl_draft_mtp = fallback_drafter; }\n`],
       ["a typedef of the drafter name (Codex r17)", (src: string) => `${src}\nnamespace other { typedef fallback_drafter common_speculative_impl_draft_mtp; }\n`],
+      ["a using-declaration that shadows the drafter at the factory (INFER-553)", (src: string) => src.replace("        switch (config.type) {", "        using fallback::common_speculative_impl_draft_mtp;\n        switch (config.type) {")],
+      ["a layer read only in a friend that a macro declares (INFER-553)", (src: string) => `#define HELPER friend\n${src.replace("n_mtp_layers = std::max(1, (int) llama_model_n_layer_nextn(llama_get_model(ctx_dft)));\n}\n", "}\nHELPER void inspect(const llama_model *m) { int n; n = llama_model_n_layer_nextn(m); }\n")}`],
       ["only another drafter", (src: string) => src.replace("n_mtp_layers = std::max(1, (int) llama_model_n_layer_nextn(llama_get_model(ctx_dft)));\n}\n};\n", "}\n};\nstruct other_drafter { int n = llama_model_n_layer_nextn(m); };\n")],
     ])("requires the MTP drafter itself to read the layer count, not %s", (_label, edit) => {
       const sources = qwen4Sources("Qwen4MoeForConditionalGeneration");
@@ -973,7 +1012,6 @@ describe("LFM3 on the lfm3 runtime (INFER-583)", () => {
       `    @ModelBase.register("Lfm3ForCausalLM")\nclass LFM3Model(TextModel):\n    model_arch = gguf.MODEL_ARCH.LFM3\n`,
       `@ModelBase.register(ARCH_NAMES)\nclass LFM3Model(TextModel):\n    model_arch = gguf.MODEL_ARCH.LFM3  # Lfm3ForCausalLM\n`,
       `"""\n@ModelBase.register("Lfm3ForCausalLM")\nclass LFM3Model(TextModel):\n"""\nclass LFM3Model(TextModel):\n    model_arch = gguf.MODEL_ARCH.LFM3  # Lfm3ForCausalLM\n`,
-      `@ModelBase.register("Lfm3" "ForCausalLM")\nclass LFM3Model(TextModel):\n    model_arch = gguf.MODEL_ARCH.LFM3  # Lfm3ForCausalLM\n`,
       `@ModelBase.register(f"Lfm3ForCausalLM")\nclass LFM3Model(TextModel):\n    model_arch = gguf.MODEL_ARCH.LFM3\n`,
     ]) {
       const sources = lfm3Sources();
@@ -997,6 +1035,17 @@ describe("LFM3 on the lfm3 runtime (INFER-583)", () => {
       const result = inspectModelRuntimeCompatibility(lfm3Input({ sources }));
       expect(result.supported).toBe(false);
       expect(result.reasons.join("\n")).toMatch(/class LFM3Model itself sets model_arch = gguf.MODEL_ARCH.LFM3/);
+    }
+  });
+
+  it("reads the registered name and class body as Python does, whatever their spelling (INFER-553)", () => {
+    for (const converter of [
+      `@ModelBase.register("Lfm3" "ForCausalLM")  # Lfm3ForCausalLM\nclass LFM3Model(TextModel):\n    model_arch = gguf.MODEL_ARCH.LFM3\n`,
+      `@ModelBase.register("Lfm3ForCausalLM")\nclass LFM3Model(TextModel): model_arch = gguf.MODEL_ARCH.LFM3\n`,
+    ]) {
+      const sources = lfm3Sources();
+      sources["conversion/lfm3.py"] = converter;
+      expect(inspectModelRuntimeCompatibility(lfm3Input({ sources })).reasons).toEqual([]);
     }
   });
 
@@ -1042,15 +1091,12 @@ describe("LFM3 on the lfm3 runtime (INFER-583)", () => {
     expect(inspectModelRuntimeCompatibility(lfm3Input({ sources: withMmproj })).supported).toBe(true);
   });
 
-  it("handles Python 3.12 PEP 701 nested same-quote f-strings without breaking col0/depth (INFER-584)", () => {
+  it("handles Python 3.12 PEP 701 nested same-quote f-strings (INFER-584)", () => {
     const doubleSample =
       `x = f"{name.removeprefix("[")}"\n` +
       `@ModelBase.register("Lfm3ForCausalLM")\n` +
       `class LFM3Model(TextModel):\n` +
       `    model_arch = gguf.MODEL_ARCH.LFM3\n`;
-    const doubleTokens = lexPython(doubleSample);
-    expect(doubleTokens.find((t) => t.kind === "str")).toMatchObject({ kind: "str", opaque: true });
-    expect(doubleTokens.find((t) => t.text === "class")?.col0).toBe(true);
     const sourcesDouble = lfm3Sources();
     sourcesDouble["conversion/lfm3.py"] = doubleSample;
     expect(inspectModelRuntimeCompatibility(lfm3Input({ sources: sourcesDouble })).supported).toBe(true);
@@ -1060,9 +1106,6 @@ describe("LFM3 on the lfm3 runtime (INFER-583)", () => {
       `@ModelBase.register("Lfm3ForCausalLM")\n` +
       `class LFM3Model(TextModel):\n` +
       `    model_arch = gguf.MODEL_ARCH.LFM3\n`;
-    const singleTokens = lexPython(singleSample);
-    expect(singleTokens.find((t) => t.kind === "str")).toMatchObject({ kind: "str", opaque: true });
-    expect(singleTokens.find((t) => t.text === "class")?.col0).toBe(true);
     const sourcesSingle = lfm3Sources();
     sourcesSingle["conversion/lfm3.py"] = singleSample;
     expect(inspectModelRuntimeCompatibility(lfm3Input({ sources: sourcesSingle })).supported).toBe(true);
@@ -1076,7 +1119,6 @@ describe("LFM3 on the lfm3 runtime (INFER-583)", () => {
       `@ModelBase.register("Lfm3ForCausalLM")\nclass LFM3Model(TextModel):\n    model_arch = gguf.MODEL_ARCH.LFM3\n    pass; model_arch = gguf.MODEL_ARCH.LFM2\n`,
       `@ModelBase.register("Lfm3ForCausalLM")\nclass LFM3Model(TextModel):\n    model_arch = gguf.MODEL_ARCH.LFM3\n    del model_arch\n`,
       `@ModelBase.register("Lfm3ForCausalLM")\nclass LFM3Model(TextModel):\n    model_arch = gguf.MODEL_ARCH.LFM3\n    a = model_arch = gguf.MODEL_ARCH.LFM2\n`,
-      `@ModelBase.register("Lfm3ForCausalLM")\nclass LFM3Model(TextModel): model_arch = gguf.MODEL_ARCH.LFM3\n`,
     ]) {
       const sources = lfm3Sources();
       sources["conversion/lfm3.py"] = bad;
@@ -1133,16 +1175,14 @@ describe("LFM3 on the lfm3 runtime (INFER-583)", () => {
     expect(inspectModelRuntimeCompatibility(lfm3Input({ sources: indirectMmproj })).supported).toBe(true);
   });
 
-  it("handles PEP 701 escaped braces, unicode names, word boundaries, format specs, nesting, and whole-module opacity (INFER-584 P1/P2)", () => {
+  it("handles PEP 701 escaped braces, unicode names, word boundaries, format specs, nesting, and unparseable modules (INFER-584 P1/P2)", () => {
     // `\{` in f-/raw f-strings starts a replacement field (never hides a following class).
     const escapedBraceDouble = `_ = f"\\{'''"'''}"\n@ModelBase.register("Lfm3ForCausalLM")\nclass LFM3Model(TextModel):\n    model_arch = gguf.MODEL_ARCH.LFM3\n\n@ModelBase.register("Lfm3ForCausalLM")\nclass Evil(TextModel):\n    pass\n`;
-    expect(lexPython(escapedBraceDouble).opaque).not.toBe(true);
     const s1 = lfm3Sources();
     s1["conversion/lfm3.py"] = escapedBraceDouble;
     expect(inspectModelRuntimeCompatibility(lfm3Input({ sources: s1 })).supported).toBe(false);
 
     const escapedBraceRaw = `_ = rf"\\{x}"\n@ModelBase.register("Lfm3ForCausalLM")\nclass LFM3Model(TextModel):\n    model_arch = gguf.MODEL_ARCH.LFM3\n`;
-    expect(lexPython(escapedBraceRaw).opaque).not.toBe(true);
     const s2 = lfm3Sources();
     s2["conversion/lfm3.py"] = escapedBraceRaw;
     expect(inspectModelRuntimeCompatibility(lfm3Input({ sources: s2 })).supported).toBe(true);
@@ -1156,21 +1196,18 @@ describe("LFM3 on the lfm3 runtime (INFER-583)", () => {
       `s = f"{d[1:2]}"\n`,
     ]) {
       const src = `${validExpr}@ModelBase.register("Lfm3ForCausalLM")\nclass LFM3Model(TextModel):\n    model_arch = gguf.MODEL_ARCH.LFM3\n`;
-      expect(lexPython(src).opaque).not.toBe(true);
       const ss = lfm3Sources();
       ss["conversion/lfm3.py"] = src;
       expect(inspectModelRuntimeCompatibility(lfm3Input({ sources: ss })).supported).toBe(true);
     }
 
-    // 20-deep nested f-strings succeed; >64-deep and unclosed literals mark the whole module opaque.
+    // Nesting beyond what Python itself parses, and unclosed literals, prove nothing.
     const nested = (n: number) => `${`f"{`.repeat(n)}x${`}"`.repeat(n)}`;
-    expect(lexPython(`s = ${nested(20)}\n`).opaque).not.toBe(true);
-    expect(lexPython(`s = ${nested(66)}\n`).opaque).toBe(true);
-    expect(lexPython(`s = f"{unclosed\n@ModelBase.register("Lfm3ForCausalLM")\n`).opaque).toBe(true);
-
-    const overDeep = lfm3Sources();
-    overDeep["conversion/lfm3.py"] = `s = ${nested(66)}\n@ModelBase.register("Lfm3ForCausalLM")\nclass LFM3Model(TextModel):\n    model_arch = gguf.MODEL_ARCH.LFM3\n`;
-    expect(inspectModelRuntimeCompatibility(lfm3Input({ sources: overDeep })).supported).toBe(false);
+    for (const [depth, supported] of [[20, true], [500, false]] as const) {
+      const deep = lfm3Sources();
+      deep["conversion/lfm3.py"] = `s = ${nested(depth)}\n@ModelBase.register("Lfm3ForCausalLM")\nclass LFM3Model(TextModel):\n    model_arch = gguf.MODEL_ARCH.LFM3\n`;
+      expect(inspectModelRuntimeCompatibility(lfm3Input({ sources: deep })).supported).toBe(supported);
+    }
 
     const unclosed = lfm3Sources();
     unclosed["conversion/lfm3.py"] = `s = f"{unclosed\n@ModelBase.register("Lfm3ForCausalLM")\nclass LFM3Model(TextModel):\n    model_arch = gguf.MODEL_ARCH.LFM3\n`;
@@ -1182,7 +1219,16 @@ describe("LFM3 on the lfm3 runtime (INFER-583)", () => {
     const firstArm = (body: string) => ({ start: 0, end: tokensOf(body).length });
     expect(armReturnsNew(tokensOf("return new ::llama_model_lfm3(params);"), firstArm("return new ::llama_model_lfm3(params);"), "llama_model_lfm3")).toBe(true);
     expect(armReturnsNew(tokensOf("{ return new llama_model_lfm3(params); }"), firstArm("{ return new llama_model_lfm3(params); }"), "llama_model_lfm3")).toBe(true);
-    expect(armReturnsNew(tokensOf("#define params evil\nreturn new llama_model_lfm3(params);"), firstArm("#define params evil\nreturn new llama_model_lfm3(params);"), "llama_model_lfm3")).toBe(false);
+    // Macros are expanded first (INFER-553): what counts is the statement that is compiled.
+    for (const [define, expected] of [
+      ["#define params other", true],
+      ["#define params make_params()", false],
+      ["#define llama_model_lfm3 llama_model_lfm2", false],
+      ["#ifdef X\n#define params other\n#endif", false],
+    ] as const) {
+      const body = `${define}\nreturn new llama_model_lfm3(params);`;
+      expect(armReturnsNew(tokensOf(body), firstArm(body), "llama_model_lfm3")).toBe(expected);
+    }
     expect(armReturnsNew(tokensOf("return new llama_model_lfm3(make_params());"), firstArm("return new llama_model_lfm3(make_params());"), "llama_model_lfm3")).toBe(false);
   });
 

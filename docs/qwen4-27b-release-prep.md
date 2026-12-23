@@ -31,6 +31,9 @@ npx tsx scripts/check-model-runtime-compatibility.ts --release-json <archive>/re
   --llama-dir <pinned llama.cpp checkout> --runtime-revision <40-char sha> --out-dir <dir>
 ```
 
+The check needs `python3` (converter sources are parsed with its `ast` module) and a C++ compiler
+(`c++`, `g++` or `clang++`, used only to preprocess); it stops with an error if either is missing.
+
 A newer llama.cpp revision also means a new relocatable runtime bundle (origin-relative runpath,
 checksums, `readelf -d`/`ldd` with nothing resolving through `scratch`); see
 [`deploy/README.md`](../deploy/README.md#deploying-llama-swap-roster-changes).
