@@ -57,11 +57,18 @@ The default doctor and explicit probe answer different questions:
 
 The additive `model_status` tool accepts one `model` identifier. It reports the backend's
 read-only running snapshot for that granted model, its residency as `resident`, `not_resident`,
-`unavailable`, or `unknown`, and only the limits configured for the caller. It does not load,
-swap, or infer with a model. The result does not contain caller aliases or a key hash. Fields such
-as `loadable_now` and `protected` remain `unknown` when the snapshot cannot establish them;
-`swap_cost_ms` is `null`. `list_models` keeps its existing schema; use `model_status` for this
-runtime observation.
+`unavailable`, or `unknown`, a live content-blind GPU `occupancy` summary (`slot_free`,
+`slots_max`, `slots_in_use`, `queued`, `maintenance`, `model_in_flight`, and for minted keys
+direct `caller_key_in_flight`, `caller_key_queued`, `caller_key_holds_slot`,
+`caller_key_oldest_inflight_ms`), and only the limits configured for the caller. It does not load,
+swap, or infer with a model. The result does not contain caller aliases, key hashes, client
+labels, or ungranted model ids. Guest callers receive `null` for `slots_max`, `slots_in_use`,
+`queued`, and `model_in_flight`, and only `"off" | "active"` for `maintenance`, so they cannot
+observe owner activity or queue depth. `caller_key_*` covers direct admitted requests only (async
+image jobs scheduled under the shared internal worker are excluded). For shared static keys,
+`caller_key_*` fields stay zero, `false`, and `null`. Fields such as `loadable_now` and `protected`
+remain `unknown` when the snapshot cannot establish them; `swap_cost_ms` is `null`. `list_models`
+keeps its existing schema; use `model_status` for this runtime observation.
 
 A loading or unloading model has unknown residency; only a ready model is reported resident.
 

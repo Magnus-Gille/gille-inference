@@ -599,7 +599,7 @@ function toolDefs(principal: McpPrincipal, cfg: HomeserverConfig, userAgent?: st
     },
     {
       name: "model_status",
-      description: "Observe one granted model's residency and this caller's configured limits without loading a model or running inference. Loadability, swap cost and protection remain unknown when not proven.",
+      description: "Observe one granted model's residency, live content-blind slot/queue occupancy (including this caller's direct slot/queue counts; async image worker jobs excluded; guests do not see owner queue depth, global counts, or per-model activity), and this caller's configured limits without loading a model or running inference. Loadability, swap cost and protection remain unknown when not proven.",
       inputSchema: { type: "object", properties: { model: { type: "string" } }, required: ["model"], additionalProperties: false },
     },
     {
@@ -1918,9 +1918,15 @@ async function callTool(
       residency = "unavailable";
     }
     const backoff = modelFailureBackoffFor(ctx.controller, ctx.principal).observe(model);
+    const occupancy = ctx.controller.callerOccupancy(
+      ctx.principal.keyHash !== null ? ctx.principal.alias : undefined,
+      model,
+      ctx.principal.tier === "owner" ? "owner" : "guest",
+    );
     const structuredContent = {
       model, checked_at: new Date().toISOString(), source: "backend_catalogue_running_snapshot",
       residency, inference: "not_checked", loadable_now: "unknown", swap_cost_ms: null, protected: "unknown",
+      occupancy,
       limits: {
         scope: quotaScopeForPrincipal(ctx.principal),
         rpm: { limit: ctx.principal.limits.rpm, window: "60s", zero_means: "blocked" },

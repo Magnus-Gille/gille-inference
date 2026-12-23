@@ -211,6 +211,11 @@ describe("reliability failure evidence and operator access", () => {
     expect(result.structuredContent).toMatchObject({ model: "fixture-model", residency: "not_resident",
       source: "backend_catalogue_running_snapshot", inference: "not_checked", loadable_now: "unknown",
       swap_cost_ms: null, protected: "unknown", backoff: null,
+      occupancy: {
+        slot_free: true, slots_max: 2, slots_in_use: 0, queued: 0, maintenance: "off", model_in_flight: 0,
+        caller_key_in_flight: 0, caller_key_queued: 0, caller_key_holds_slot: false,
+        caller_key_oldest_inflight_ms: null,
+      },
       limits: { scope: "key", rpm: { limit: 1000, window: "60s" }, max_parallel: 2 } });
     expect(JSON.stringify(result)).not.toMatch(/fixture-agent|key_hash|private-backend-detail|command/);
     expect((await rpc("ungranted-private-input")).result.isError).toBe(true);
@@ -224,5 +229,139 @@ describe("reliability failure evidence and operator access", () => {
       expect(JSON.stringify(observation)).not.toContain("private-backend-command");
     }
     expect(attempts).toBe(0);
+  });
+
+  it("reports content-blind live occupancy in model_status and busy_reason + no-store on HTTP 503 server_busy", async () => {
+    const rpc = async (model: string, key = agent) => (await fetch(`${base}/mcp`, {
+      method: "POST", headers: { authorization: `Bearer ${key}`, "content-type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 4, method: "tools/call", params: {
+        name: "model_status", arguments: { model },
+      } }),
+    })).json();
+
+    // Hold one of the two GPU slots with `second` on `other-model`.
+    const heldOther = new Promise<void>((resolve) => { notifyHeld = resolve; });
+    holdNext = true;
+    const otherReq = chat(second, "other-model");
+    await heldOther;
+    const releaseFirst = releaseHeld;
+    releaseHeld = undefined;
+    let releaseSecond: (() => void) | undefined;
+    let secondReq: ReturnType<typeof chat> | undefined;
+    try {
+      now += 250;
+
+      // `agent` sees that a slot is occupied, without alias, client, or other-model leakage.
+      const seenByAgent = (await rpc("fixture-model", agent)).result;
+      expect(seenByAgent.isError).toBe(false);
+      expect(seenByAgent.structuredContent.occupancy).toEqual({
+        slot_free: true,
+        slots_max: 2,
+        slots_in_use: 1,
+        queued: 0,
+        maintenance: "off",
+        model_in_flight: 0,
+        caller_key_in_flight: 0,
+        caller_key_queued: 0,
+        caller_key_holds_slot: false,
+        caller_key_oldest_inflight_ms: null,
+      });
+      expect(JSON.stringify(seenByAgent)).not.toMatch(/fixture-second|other-model/);
+
+      // Guest never sees global slot counts, owner queue depth, or per-model counts.
+      const seenByGuest = (await rpc("fixture-model", guest)).result;
+      expect(seenByGuest.isError).toBe(false);
+      expect(seenByGuest.structuredContent.occupancy).toEqual({
+        slot_free: true,
+        slots_max: null,
+        slots_in_use: null,
+        queued: null,
+        maintenance: "off",
+        model_in_flight: null,
+        caller_key_in_flight: 0,
+        caller_key_queued: 0,
+        caller_key_holds_slot: false,
+        caller_key_oldest_inflight_ms: null,
+      });
+      expect(JSON.stringify(seenByGuest)).not.toMatch(/fixture-second|other-model/);
+
+      // `second` sees its own slot and age on `other-model`.
+      const seenBySecond = (await rpc("other-model", second)).result;
+      expect(seenBySecond.structuredContent.occupancy).toEqual({
+        slot_free: true,
+        slots_max: 2,
+        slots_in_use: 1,
+        queued: 0,
+        maintenance: "off",
+        model_in_flight: 1,
+        caller_key_in_flight: 1,
+        caller_key_queued: 0,
+        caller_key_holds_slot: true,
+        caller_key_oldest_inflight_ms: 250,
+      });
+
+      // Shared static key (guest tier) never sees global or per-key counts.
+      const seenByLegacy = (await rpc("fixture-model", "fixture-legacy")).result;
+      expect(seenByLegacy.structuredContent.occupancy).toMatchObject({
+        slot_free: true,
+        slots_max: null,
+        slots_in_use: null,
+        queued: null,
+        model_in_flight: null,
+        caller_key_in_flight: 0,
+        caller_key_queued: 0,
+        caller_key_holds_slot: false,
+        caller_key_oldest_inflight_ms: null,
+      });
+
+      // Occupy the second GPU slot so guest gets HTTP 503 server_busy with busy_reason: "at_capacity".
+      const heldSecond = new Promise<void>((resolve) => { notifyHeld = resolve; });
+      holdNext = true;
+      secondReq = chat(second, "other-model");
+      await heldSecond;
+      releaseSecond = releaseHeld;
+      releaseHeld = undefined;
+
+      const busy = await chat(guest, "fixture-model");
+      expect(busy.status).toBe(503);
+      expect(busy.headers.get("cache-control")).toBe("no-store");
+      expect(Number(busy.headers.get("retry-after"))).toBeGreaterThanOrEqual(1);
+      expect(await busy.json()).toMatchObject({
+        error: { code: "server_busy", busy_reason: "at_capacity" },
+      });
+    } finally {
+      failing = false;
+      releaseFirst?.();
+      releaseSecond?.();
+      await Promise.allSettled([otherReq, ...(secondReq ? [secondReq] : [])]);
+    }
+    expect((await otherReq).status).toBe(200);
+    expect((await secondReq!).status).toBe(200);
+
+    // Maintenance fence: guests see coarse "active" and receive busy_reason: "maintenance".
+    const maintOn = await fetch(`${base}/admin/maintenance`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${admin}`, "content-type": "application/json" },
+      body: JSON.stringify({ on: true }),
+    });
+    expect(maintOn.status).toBe(200);
+    expect((await rpc("fixture-model", guest)).result.structuredContent.occupancy).toMatchObject({
+      slot_free: false,
+      maintenance: "active",
+      slots_max: null,
+      slots_in_use: null,
+      queued: null,
+      model_in_flight: null,
+    });
+    expect((await rpc("fixture-model", agent)).result.structuredContent.occupancy).toMatchObject({
+      slot_free: true,
+      maintenance: "guest",
+    });
+    const maintBusy = await chat(guest, "fixture-model");
+    expect(maintBusy.status).toBe(503);
+    expect(maintBusy.headers.get("cache-control")).toBe("no-store");
+    expect(await maintBusy.json()).toMatchObject({
+      error: { code: "server_busy", busy_reason: "maintenance" },
+    });
   });
 });

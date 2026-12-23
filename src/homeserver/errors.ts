@@ -37,8 +37,35 @@ export type ErrorCode =
   | "upstream_timeout" // 504 (model backend timed out — may be loading a model)
   | "internal_error"; // 500 (generic, detail logged server-side only)
 
+/**
+ * Closed, content-blind machine reason for HTTP 503 `server_busy` responses (INFER-640).
+ * Safe to expose to callers: never identifies other callers, aliases, or host internals.
+ */
+export type BusyReason =
+  | "maintenance"
+  | "key_parallel_cap"
+  | "at_capacity"
+  | "owner_queue_timeout"
+  | "lane_busy"
+  | "upstream_busy";
+
+const BUSY_REASONS: ReadonlySet<string> = new Set<BusyReason>([
+  "maintenance",
+  "key_parallel_cap",
+  "at_capacity",
+  "owner_queue_timeout",
+  "lane_busy",
+  "upstream_busy",
+]);
+
+/** Narrow an internal rejection reason to the closed HTTP `server_busy` wire enum. */
+export function toBusyReason(reason: string): BusyReason | undefined {
+  return BUSY_REASONS.has(reason) ? (reason as BusyReason) : undefined;
+}
+
 export interface OpenAIError {
   error: { message: string; type: string; code: ErrorCode; param: string | null; quota?: QuotaFailureDetail;
+    busy_reason?: BusyReason;
     backoff?: { scope: "key_model"; retry_after_seconds: number; unavailable_until: string } };
 }
 
@@ -230,6 +257,7 @@ export interface MakeErrorOptions {
   rateLimit?: { limit: number; remaining?: number; resetSeconds: number };
   quota?: QuotaFailureDetail;
   backoff?: { scope: "key_model"; retry_after_seconds: number; unavailable_until: string };
+  busyReason?: BusyReason;
 }
 
 /**
@@ -244,8 +272,8 @@ export function makeError(code: ErrorCode, opts: MakeErrorOptions = {}): ErrorEn
     headers["Retry-After"] = String(code === "m5_memory_busy"
       ? Math.min(600, Math.max(5, Math.ceil(opts.retryAfterSeconds))) : opts.retryAfterSeconds);
   }
-  // INFER-604: a busy answer reflects the host right now and must never be cached.
-  if (code === "m5_memory_busy") headers["Cache-Control"] = "no-store";
+  // INFER-604 / INFER-640: a busy answer reflects live capacity right now and must never be cached.
+  if (code === "m5_memory_busy" || code === "server_busy") headers["Cache-Control"] = "no-store";
   if (opts.rateLimit) {
     headers["X-RateLimit-Limit"] = String(opts.rateLimit.limit);
     if (opts.rateLimit.remaining !== undefined) {
@@ -264,6 +292,7 @@ export function makeError(code: ErrorCode, opts: MakeErrorOptions = {}): ErrorEn
         code,
         param: opts.param !== undefined ? opts.param : spec.param,
         ...(opts.quota === undefined ? {} : { quota: opts.quota }),
+        ...(code === "server_busy" && opts.busyReason !== undefined ? { busy_reason: opts.busyReason } : {}),
         ...(opts.backoff === undefined ? {} : { backoff: opts.backoff }),
       },
     },
