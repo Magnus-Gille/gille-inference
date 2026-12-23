@@ -103,7 +103,7 @@ export function cppCaseArms(tokens: CppTokens, label: string): TokenRange[] {
       while (colon < tokens.length && !(tokens[colon]!.kind === "op" && tokens[colon]!.text === ":")) colon++;
       const labelTokens = tokens.slice(k, Math.min(colon + 1, tokens.length));
       const isTarget = t.text === "case" && isQualifiedLabel(tokens.slice(k + 1, colon), label)
-        && labelTokens.every((x) => !x.conditional && !(x.kind === "name" && tokens.conditionalMacros?.has(x.text)));
+        && labelTokens.every((x) => !x.conditional && !x.conditionalMacro);
       top.labels.push({ at: k, after: colon + 1, isTarget });
       k = colon;
     }
@@ -190,10 +190,8 @@ const PLAIN_INTEGER = /^[0-9]+$/;
  * True when no identifier in `tokens[from..to]` is a macro the source defines only under some
  * configurations. Unconditional macros are already expanded.
  */
-function noMacros(tokens: CppTokens, from: number, to: number): boolean {
-  const defined = tokens.conditionalMacros;
-  if (defined === undefined) return true;
-  for (let x = from; x <= to; x++) if (tokens[x]!.kind === "name" && defined.has(tokens[x]!.text)) return false;
+function noMacros(tokens: Token[], from: number, to: number): boolean {
+  for (let x = from; x <= to; x++) if (tokens[x]!.conditionalMacro) return false;
   return true;
 }
 
@@ -265,7 +263,7 @@ export function armReturnsNew(tokens: CppTokens, arm: TokenRange, className: str
 const CLASS_ATTRIBUTE_HEADS = new Set(["alignas", "__attribute__", "__declspec"]);
 const SIMPLE_BASE_TOKENS = new Set(["public", "protected", "private", "virtual", ",", "::"]);
 
-export function cppClassBodies(tokens: Token[], name: string): TokenRange[] | null {
+export function cppClassBodies(tokens: CppTokens, name: string): TokenRange[] | null {
   const bodies: TokenRange[] = [];
   const skipBalanced = (j: number): number => {
     // tokens[j] is an opener; return the index after its matching closer, or -1 when it never closes.
@@ -279,9 +277,11 @@ export function cppClassBodies(tokens: Token[], name: string): TokenRange[] | nu
   // The drafter name must denote the class itself (Codex r17): a macro of that name, a `using`
   // alias, or a typedef/declaration that ends at the name could make an unqualified construction
   // name another type.
-  if ((tokens as CppTokens).conditionalMacros?.has(name)) return null;
+  // An alternative branch of a conditional may do the same.
+  if (tokens.omittedNames?.has(name)) return null;
   for (let k = 1; k < tokens.length; k++) {
     if (tokens[k]!.text !== name) continue;
+    if (tokens[k]!.conditionalMacro) return null;
     const prev = tokens[k - 1]!;
     if (prev.text === "using") return null;
     // `using other::X;` makes an unqualified X name another type (INFER-553).
@@ -338,7 +338,7 @@ export function cppClassBodies(tokens: Token[], name: string): TokenRange[] | nu
     if (next === "<") return null;
     // A name after the class name that is a macro, or is followed by `{` (`struct X API_FINAL {}`),
     // is not classified (Codex r17).
-    if (tokens[j]?.kind === "name" && ((tokens as CppTokens).conditionalMacros?.has(next!) || tokens[j + 1]?.text === "{")) return null;
+    if (tokens[j]?.kind === "name" && (tokens[j]!.conditionalMacro || tokens[j + 1]?.text === "{")) return null;
     if (next === ":") {
       j++;
       while (j < tokens.length && tokens[j]!.text !== "{") {
@@ -356,7 +356,7 @@ export function cppClassBodies(tokens: Token[], name: string): TokenRange[] | nu
     // The head itself must be unconditional and macro-free (Codex r15): under `#if`/`#else` the
     // shared body may belong to another type.
     if (anyConditional(tokens, k, j + 1)) return null;
-    for (let m = k; m <= j; m++) if (tokens[m]!.kind === "name" && (tokens as CppTokens).conditionalMacros?.has(tokens[m]!.text)) return null;
+    if (!noMacros(tokens, k, j)) return null;
     const after = skipBalanced(j);
     if (after < 0) return null;
     bodies.push({ start: j + 1, end: after - 1 });

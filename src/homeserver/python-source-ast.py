@@ -72,6 +72,8 @@ def mentioned(node):
         return [(node.id, False)]
     if isinstance(node, ast.Attribute):
         return [(node.attr, True)]
+    if type(node).__name__ == "MatchClass":  # `case C(attr=x)` reads the attribute
+        return [(attr, True) for attr in node.kwd_attrs]
     if isinstance(node, (ast.Import, ast.ImportFrom)):
         parts = (getattr(node, "module", None) or "").split(".")
         for alias in node.names:
@@ -115,10 +117,10 @@ def dict_literal_value(module, name, key):
     for node in module.nodes:
         if isinstance(node, ast.Name):
             names.setdefault(node.id, []).append(node)
-        elif isinstance(node, ast.Attribute):
-            attributes.add(node.attr)
         elif isinstance(node, (ast.Global, ast.Nonlocal)):
             attributes.update(node.names)
+        else:
+            attributes.update(word for word, is_attribute in mentioned(node) if is_attribute)
     pending = [name]
     while pending:
         current = pending.pop()
@@ -282,6 +284,10 @@ def class_arch_state(cls, arch):
     for target, value in direct:
         if isinstance(target, ast.Name) and target.id == "model_arch":
             values[target] = value
+    # An assignment expression can hide in a default, annotation or decorator evaluated in this scope.
+    if any(isinstance(node, ast.NamedExpr) and node.target.id == "model_arch"
+           for node in executed_nodes(cls.body)):
+        return "invalid"
     count = 0
     stack = list(cls.body)
     while stack:
@@ -294,15 +300,9 @@ def class_arch_state(cls, arch):
             continue
         if any(bound == "model_arch" for bound, _ in bound_names(node)):
             return "invalid"
-        # Nested scopes bind their own names; a walrus in a comprehension is illegal in a class.
+        # Nested scopes bind their own names, and only assignment expressions bind from inside one.
         if not isinstance(node, (*FUNCTIONS, ast.ClassDef, ast.Lambda, ast.comprehension)):
             stack.extend(ast.iter_child_nodes(node))
-        elif isinstance(node, (*FUNCTIONS, ast.ClassDef)):
-            stack.extend(node.decorator_list)
-            stack.extend(getattr(node, "bases", []))
-            if isinstance(node, FUNCTIONS):
-                stack.extend(node.args.defaults)
-                stack.extend(d for d in node.args.kw_defaults if d is not None)
     if count > 1:
         return "invalid"
     return "exact" if count == 1 else "untouched"
@@ -322,7 +322,7 @@ def class_emits(module, class_name, arch):
     # no import-time code can alias, wrap or replace it.
     as_base = {base for cls in module_classes(module) for base in cls.bases}
     for node in executed_nodes(module.tree.body):
-        if isinstance(node, ast.Attribute) and node.attr == "model_arch":
+        if ("model_arch", True) in mentioned(node):
             return False
         if isinstance(node, ast.Name) and node.id == class_name and node not in as_base:
             return False
@@ -339,7 +339,7 @@ def class_registers(module, architecture, class_name):
     classes = module_classes(module)
     # Every `.register` in the module is a decorator this check understands.
     understood = {d.func for cls in classes for d in cls.decorator_list if registered_names(d) is not None}
-    if any(isinstance(n, ast.Attribute) and n.attr == "register" and n not in understood for n in module.nodes):
+    if any(("register", True) in mentioned(node) and node not in understood for node in module.nodes):
         return False
 
     bindings = {}

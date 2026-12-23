@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import { spawnSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -665,6 +665,7 @@ describe("architecture family table", () => {
         ["a default argument that holds the map", `def f(m=TEXT_MODEL_MAP):\n    m.clear()\nf()\n`],
         ["a global declaration of an alias", `m = TEXT_MODEL_MAP\ndef f():\n    global m\n    m |= {}\n`],
         ["a chained comparison that hands the map on", `"x" in TEXT_MODEL_MAP == probe\n`],
+        ["a class pattern that reads the map from a module", `match conv:\n    case object(TEXT_MODEL_MAP=m): m.clear()\n`],
         ["a source that does not parse", `def broken(:\n`],
       ] as const).map(([label, code]): [string, string] => [
         `${label} (INFER-553)`,
@@ -725,6 +726,17 @@ describe("architecture family table", () => {
       ["a macro that renames push_back only in some builds", GOOD_ARM.replace(CALL, `#ifndef PLAIN\n#define APPEND push_back\n#endif\n                impls.APPEND(std::make_unique<common_speculative_impl_draft_mtp>(config.params, n_seq));`)],
       ["a macro that turns the case label into another enumerator", `#define PICK(x) COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE\n${GOOD_ARM.replace("case COMMON_SPECULATIVE_TYPE_DRAFT_MTP:", "case PICK(COMMON_SPECULATIVE_TYPE_DRAFT_MTP):")}`],
       ["a switch in a lambda inside a requires-expression", GOOD_ARM.replace("case COMMON_SPECULATIVE_TYPE_DRAFT_MTP: {", "case 999: {").replace("                break;\n", `                (void) requires (int q) { [&] { switch (q) { case COMMON_SPECULATIVE_TYPE_DRAFT_MTP: ${CALL} break; } }; };\n                break;\n`)],
+      ["live code after a comment that ends on an #include line", GOOD_ARM.replace(CALL, `/* disabled:\n#include "old.h" */\n                if (!enabled) { return; }\n/* now */\n                ${CALL}`)],
+      ["live code after a comment that ends before an #include", GOOD_ARM.replace(CALL, `/* note\n*/ #include "x.inc"\nreturn;\n/* now */\n${CALL}`)],
+      ["live code after a comment that ends on a conditional macro's #define line", `#ifdef A\n#define FOO 1\n#endif\n${GOOD_ARM.replace(CALL, `/*\n#define FOO 2 */\nreturn;\n/* x */\n${CALL}`)}`],
+      ["a conditional spelled with a spliced digraph", GOOD_ARM.replace(CALL, `%\\\n:ifndef NO_MTP\n${CALL}\n%\\\n:endif`)],
+      ["a conditional with a line separator character in its comment", GOOD_ARM.replace(CALL, `#ifndef NO_MTP // a\u2028b\n${CALL}\n#endif // a\u2028b`)],
+      ["a return after a backslash and a no-break space", GOOD_ARM.replace(CALL, `// note \\\u00a0\nreturn;\n${CALL}`)],
+      ["evidence in a raw string that a splice seems to close", GOOD_ARM.replace("case COMMON_SPECULATIVE_TYPE_DRAFT_MTP: {", "case 999: {").replace("                break;\n", `                s = R"x()x\\\n"; break; } case COMMON_SPECULATIVE_TYPE_DRAFT_MTP: { ${CALL} })x";\n                break;\n`)],
+      ["a drafter name pasted from a conditional macro", `#ifdef OLD\n#define draft_mtp draft_simple\n#endif\n#define CAT_(a, b) a##b\n#define CAT(a, b) CAT_(a, b)\n${GOOD_ARM.replace("make_unique<common_speculative_impl_draft_mtp>", "make_unique<CAT(common_speculative_impl_, draft_mtp)>")}`],
+      ["guarded code that a macro moves out of its conditional", GOOD_ARM.replace(CALL, `#define REORDER(a, b, c) a c b\nREORDER(\n#ifdef MTP\n,\n#endif\n, ${CALL})`)],
+      ["a reserved marker name in the source", GOOD_ARM.replace(CALL, `int infer553_begin_1; ${CALL}`)],
+      ["an unconditional #error", GOOD_ARM.replace(CALL, `#error "no"\n${CALL}`)],
       ["a conditional whose markers are hidden in comments", GOOD_ARM.replace(CALL, `/*\n*/ #ifdef MTP\n                ${CALL}\n#endif /*\n*/`)],
       ["a fake #endif in a comment that seems to close a conditional", GOOD_ARM.replace(CALL, `#ifdef MTP\n/*\n#endif\n*/\n                ${CALL}\n/*\n#ifdef MTP\n*/\n#endif`)],
       ["an unbalanced conditional", GOOD_ARM.replace(CALL, `#ifdef MTP\n                ${CALL}`)],
@@ -747,6 +759,12 @@ describe("architecture family table", () => {
       ["quotes and backslashes inside a raw string in a directive (INFER-553)", `#define NOTE R"(don't \\ " /*)"\n${GOOD_ARM}`],
       ["a construction spelled through an unconditional macro (INFER-553)", `#define DRAFTER common_speculative_impl_draft_mtp\n${GOOD_ARM.replace("make_unique<common_speculative_impl_draft_mtp>", "make_unique<DRAFTER>")}`],
       ["a spliced macro definition elsewhere (INFER-553)", `#define TRACE(x) \\\n    log(x)\n${GOOD_ARM}`],
+      // Conditions and directives that need headers or a platform say nothing about other code.
+      ["a platform #error and header-only conditions", `#if defined(_WIN32)\n#elif defined(__linux__)\n#else\n#error "don't"\n#endif\n#ifndef LLAMA_VERSION\n#error\n#endif\n#if GGML_VER_AT_LEAST(1,2) && __has_include(<x.h>)\n#endif\n${GOOD_ARM}`],
+      ["a pragma that quotes a warning", `#pragma GCC diagnostic ignored "-Wpedantic"\n${GOOD_ARM}`],
+      ["comment openers in line comments and strings on directives", `#include "m.h" // models/*.cpp\n#ifndef M\n#define M "models/*"\n#endif\n${GOOD_ARM}`],
+      ["an #include after a comment", `/* License\n text */ #include <vector>\n${GOOD_ARM}`],
+      ["a conditional inside a block comment", `/*\n#ifdef OLD\n*/\n${GOOD_ARM}`],
       ["a construction after a commented #if 0 block (INFER-546)", GOOD_ARM.replace(CALL, `/* x */ #if 0\n                broken();\n#endif\n                ${CALL}`)],
     ])("accepts %s", (_label, arm) => {
       const sources = qwen4Sources("Qwen4MoeForConditionalGeneration");
@@ -788,6 +806,7 @@ describe("architecture family table", () => {
       ["a typedef of the drafter name (Codex r17)", (src: string) => `${src}\nnamespace other { typedef fallback_drafter common_speculative_impl_draft_mtp; }\n`],
       ["a using-declaration that shadows the drafter at the factory (INFER-553)", (src: string) => src.replace("        switch (config.type) {", "        using fallback::common_speculative_impl_draft_mtp;\n        switch (config.type) {")],
       ["a layer read only in a friend that a macro declares (INFER-553)", (src: string) => `#define HELPER friend\n${src.replace("n_mtp_layers = std::max(1, (int) llama_model_n_layer_nextn(llama_get_model(ctx_dft)));\n}\n", "}\nHELPER void inspect(const llama_model *m) { int n; n = llama_model_n_layer_nextn(m); }\n")}`],
+      ["an alias of the drafter in an alternative branch (INFER-553)", (src: string) => `${src}\nvoid factory() {\n#ifdef A\n;\n#else\nusing common_speculative_impl_draft_mtp = fallback_drafter;\n#endif\n}\n`],
       ["only another drafter", (src: string) => src.replace("n_mtp_layers = std::max(1, (int) llama_model_n_layer_nextn(llama_get_model(ctx_dft)));\n}\n};\n", "}\n};\nstruct other_drafter { int n = llama_model_n_layer_nextn(m); };\n")],
     ])("requires the MTP drafter itself to read the layer count, not %s", (_label, edit) => {
       const sources = qwen4Sources("Qwen4MoeForConditionalGeneration");
@@ -1043,6 +1062,21 @@ describe("LFM3 on the lfm3 runtime (INFER-583)", () => {
     }
   });
 
+  it("rejects an assignment expression that rebinds model_arch from a nested header (INFER-553)", () => {
+    for (const statement of [
+      `f = lambda x=(model_arch := gguf.MODEL_ARCH.LFM2): x`,
+      `def f(self, x: (model_arch := gguf.MODEL_ARCH.LFM2)): ...`,
+      `def f(self) -> (model_arch := gguf.MODEL_ARCH.LFM2): ...`,
+      `def f(self, x=(model_arch := gguf.MODEL_ARCH.LFM2)): ...`,
+      `class I(metaclass=(model_arch := type)): ...`,
+    ]) {
+      const sources = lfm3Sources();
+      sources["conversion/lfm3.py"] =
+        `@ModelBase.register("Lfm3ForCausalLM")\nclass LFM3Model(TextModel):\n    model_arch = gguf.MODEL_ARCH.LFM3\n    ${statement}\n`;
+      expect(inspectModelRuntimeCompatibility(lfm3Input({ sources })).supported).toBe(false);
+    }
+  });
+
   it("reads the registered name and class body as Python does, whatever their spelling (INFER-553)", () => {
     for (const converter of [
       `@ModelBase.register("Lfm3" "ForCausalLM")  # Lfm3ForCausalLM\nclass LFM3Model(TextModel):\n    model_arch = gguf.MODEL_ARCH.LFM3\n`,
@@ -1230,6 +1264,7 @@ describe("LFM3 on the lfm3 runtime (INFER-583)", () => {
       ["#define params make_params()", false],
       ["#define llama_model_lfm3 llama_model_lfm2", false],
       ["#ifdef X\n#define params other\n#endif", false],
+      ["#ifdef X\n#define params other\n#endif\n#undef params", false],
     ] as const) {
       const body = `${define}\nreturn new llama_model_lfm3(params);`;
       expect(armReturnsNew(tokensOf(body), firstArm(body), "llama_model_lfm3")).toBe(expected);
@@ -1542,5 +1577,33 @@ describe("LFM3 on the lfm3 runtime (INFER-583)", () => {
       );
       expect(result.supported).toBe(false);
     }
+  });
+});
+
+describe("lexCpp compiler selection (INFER-553)", () => {
+  /** Import a fresh copy, since a working compiler is remembered, with only `scripts` on PATH. */
+  async function lexWith(scripts: Record<string, string>, source: string) {
+    const dir = mkdtempSync(join(tmpdir(), "infer553-cxx-"));
+    const path = process.env["PATH"];
+    try {
+      for (const [name, body] of Object.entries(scripts)) writeFileSync(join(dir, name), `#!/bin/sh\n${body}\n`, { mode: 0o755 });
+      vi.resetModules();
+      const fresh = await import("../src/homeserver/cpp-preprocess.js");
+      process.env["PATH"] = dir;
+      return fresh.lexCpp(source);
+    } finally {
+      process.env["PATH"] = path;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  it("throws when no compiler works, instead of calling the source unproven", async () => {
+    await expect(lexWith({}, "int a;")).rejects.toThrow(/working C\+\+ compiler/);
+    await expect(lexWith({ "c++": "echo 'xcrun: error' >&2; exit 1" }, "int a;")).rejects.toThrow(/working C\+\+ compiler/);
+  });
+
+  it("falls back past an installed but broken compiler", async () => {
+    const tokens = await lexWith({ "c++": "exit 1", "g++": `PATH='${process.env["PATH"]}' exec c++ "$@"` }, "int a;");
+    expect(tokens.map((token) => token.text)).toEqual(["int", "a", ";"]);
   });
 });
