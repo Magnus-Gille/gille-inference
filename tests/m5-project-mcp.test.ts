@@ -63,7 +63,11 @@ describe("m5-project-mcp.sh (INFER-665)", () => {
     expect(script).toContain("verify_token");
     expect(script).toContain("gw_keys commit --plan");
     expect(script).toContain("gw_keys abort --plan");
-    expect(script).toContain("trap cleanup_on_exit EXIT INT TERM");
+    expect(script).toContain("trap cleanup_on_exit EXIT");
+    expect(script).toContain("trap 'exit 130' INT");
+    expect(script).toContain("trap 'exit 143' TERM HUP");
+    expect(script).toContain('gw_keys rotate --alias "$ALIAS" --tier "$TIER" --scope "$SCOPE"');
+    expect(script).toContain("sed -nE 's/^  (hs_[A-Za-z0-9_-]+)$/\\1/p'");
     expect(script).toContain('*"✓ revoked"*');
     expect(script).not.toContain('startswith(want + "-")');
   });

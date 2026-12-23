@@ -407,6 +407,8 @@ for line in lines[1:]:
     status = line[i_stat:].strip().split()[0] if line[i_stat:].strip() else ""
     if logical == want and status == "staged":
         print(plan_id)
+    elif len(want) > 17 and logical == want[:17] and status == "staged":
+        sys.exit(f"ABORT: truncated LOGICAL match in keys rotations for {want}; resolve staged plan {plan_id} manually")
 ' "$ALIAS")
   if [ -n "$staged_plans" ]; then
     while read -r pid; do
@@ -470,6 +472,7 @@ cleanup_on_exit() {
     local ab_out
     if ab_out=$(gw_keys abort --plan "$PLAN_ID" 2>&1) && [[ $ab_out == *"✓ aborted"* ]]; then
       echo "note: aborted pending rotation plan '$PLAN_ID'" >&2
+      PLAN_ID=""
     else
       echo "WARNING: could not confirm abort of plan '$PLAN_ID'; recover manually with: keys abort --plan $PLAN_ID" >&2
     fi
@@ -477,13 +480,16 @@ cleanup_on_exit() {
     local rv_out
     if rv_out=$(gw_keys revoke --alias "$NEW_ALIAS" 2>&1) && [[ $rv_out == *"✓ revoked"* ]]; then
       echo "note: revoked unattached key '$NEW_ALIAS'" >&2
+      NEW_ALIAS=""
     else
       echo "WARNING: could not confirm revoke of key '$NEW_ALIAS'; recover manually with: keys revoke --alias $NEW_ALIAS" >&2
     fi
   fi
   return "$rc"
 }
-trap cleanup_on_exit EXIT INT TERM
+trap cleanup_on_exit EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM HUP
 
 if [ "$ROTATE" = 1 ] && [ -n "$actives" ]; then
   # Staged rotation: inherit existing tier/scope unless explicitly passed.
@@ -497,7 +503,7 @@ if [ "$ROTATE" = 1 ] && [ -n "$actives" ]; then
   fi
   out=$(gw_keys "${stage_args[@]}")
   PLAN_ID=$(printf '%s\n' "$out" | sed -n 's/^  plan: //p' | head -n1)
-  TOKEN=$(printf '%s\n' "$out" | grep -oE 'hs_[A-Za-z0-9_-]+' | head -n1 || true)
+  TOKEN=$(printf '%s\n' "$out" | sed -nE 's/^  (hs_[A-Za-z0-9_-]+)$/\1/p' | head -n1 || true)
   unset out
   [ -n "$PLAN_ID" ] && [ -n "$TOKEN" ] || { echo "ABORT: gateway CLI did not emit plan id and bearer key"; exit 1; }
 
@@ -541,16 +547,14 @@ if [ "$TIER" = owner ]; then
   echo "note: using explicit --tier owner (requests enter owner content log and compete at owner priority)" >&2
 fi
 if [ -n "$any_rows" ]; then
-  rot_args=(rotate --alias "$ALIAS")
-  if [ "$TIER_SET" = 1 ]; then rot_args+=(--tier "$TIER"); fi
-  if [ "$SCOPE_SET" = 1 ]; then rot_args+=(--scope "$SCOPE"); fi
-  out=$(gw_keys "${rot_args[@]}")
+  # Fresh attach after a prior revoke must NEVER inherit the revoked row's tier/scope.
+  out=$(gw_keys rotate --alias "$ALIAS" --tier "$TIER" --scope "$SCOPE")
   NEW_ALIAS=$(printf '%s\n' "$out" | sed -n "s/.*new active key '\([^']*\)'.*/\1/p" | head -n1)
 else
   out=$(gw_keys mint --alias "$ALIAS" --tier "$TIER" --scope "$SCOPE")
   NEW_ALIAS=$(printf '%s\n' "$out" | sed -n "s/^✓ minted [^ ]* key '\([^']*\)'.*/\1/p" | head -n1)
 fi
-TOKEN=$(printf '%s\n' "$out" | grep -oE 'hs_[A-Za-z0-9_-]+' | head -n1 || true)
+TOKEN=$(printf '%s\n' "$out" | sed -nE 's/^  (hs_[A-Za-z0-9_-]+)$/\1/p' | head -n1 || true)
 unset out
 [ -n "$TOKEN" ] && [ -n "$NEW_ALIAS" ] || { echo "ABORT: gateway CLI did not emit alias and bearer key"; exit 1; }
 
