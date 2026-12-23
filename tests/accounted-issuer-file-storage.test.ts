@@ -5,12 +5,13 @@ import { join } from "node:path";
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { createAccountedIssuerPersistence, canonicalNative } from "../src/homeserver/accounted-host-issuer.js";
-import { encodeInitialAccountedIssuerFileRecord, openAccountedIssuerFileStorage } from "../src/homeserver/accounted-issuer-file-storage.js";
+import { ACCOUNTED_JOURNAL_MAX_REVISION, encodeInitialAccountedIssuerFileRecord, openAccountedIssuerFileStorage } from "../src/homeserver/accounted-issuer-file-storage.js";
 
-const hooks = vi.hoisted(() => ({rename: null as null | ((a: string,b: string) => Promise<void>), sync: null as null | ((path: string) => void), completionRace:false, completionWriteFail:false}));
+const hooks = vi.hoisted(() => ({rename: null as null | ((a: string,b: string) => Promise<void>), sync: null as null | ((path: string) => void), syncAsync: null as null | ((path: string) => Promise<void>), completionRace:false, completionWriteFail:false, lstat: null as null | ((path: string, stat: any) => any)}));
 vi.mock("node:fs/promises", async original => {
   const actual = await original<typeof import("node:fs/promises")>();
   return {...actual,
+    lstat: async (...a: any[]) => {const s=await (actual.lstat as any)(...a);return hooks.lstat?hooks.lstat(String(a[0]),s):s;},
     rename: async (a: any,b: any) => {
       if(hooks.completionRace && String(b).endsWith('.commit')){hooks.completionRace=false;await actual.writeFile(b,'newer-not-ours',{mode:0o600,flag:'wx'});}
       if(hooks.rename) await hooks.rename(String(a),String(b)); return actual.rename(a,b);
@@ -19,7 +20,7 @@ vi.mock("node:fs/promises", async original => {
       if(hooks.completionRace && String(args[0]).endsWith('.commit') && typeof args[1]==='number' && (args[1]&constants.O_CREAT)) {hooks.completionRace=false;await actual.writeFile(args[0],'newer-not-ours',{mode:0o600,flag:'wx'});}
       const h = await actual.open(...args), sync = h.sync.bind(h);
       const write=h.writeFile.bind(h);h.writeFile=async(...a)=>{if(hooks.completionWriteFail&&String(args[0]).endsWith('.commit'))throw Error('synthetic completion-write failure');return write(...a);};
-      h.sync = async () => {hooks.sync?.(String(args[0])); return sync();}; return h;
+      h.sync = async () => {hooks.sync?.(String(args[0])); await hooks.syncAsync?.(String(args[0])); return sync();}; return h;
     },
   };
 });
@@ -41,7 +42,7 @@ async function seeded(state: unknown = {value:0}) {
   return {directory,initial,options,backend,signal:new AbortController().signal};
 }
 afterEach(async () => {
-  hooks.rename=null;hooks.sync=null;hooks.completionRace=false;hooks.completionWriteFail=false;
+  hooks.rename=null;hooks.sync=null;hooks.syncAsync=null;hooks.lstat=null;hooks.completionRace=false;hooks.completionWriteFail=false;
   for (const h of handles.splice(0)) await h.close();
   for (const r of owned.splice(0)) {
     const s = await fs.lstat(r.path);
@@ -77,11 +78,11 @@ describe.skipIf(ROOT_SKIP)("LOCAL physical-file issuer CAS backend", () => {
   });
   it("finite revision ceiling refuses before acquiring another lock", async()=>{
     const f=await seeded();await f.backend.close();const raw=JSON.parse(f.initial.bytes);
-    Object.assign(raw,{revision:'8192',originVersion:f.initial.version,parentVersion:H('9')});const bytes=canonicalNative(raw),version=sha('gille-inference/accounted/file-journal/v1\n'+bytes);
-    await fs.writeFile(join(f.directory,'journal.json'),bytes);const receipt=canonicalNative({schemaVersion:1,originVersion:f.initial.version,oldVersion:H('9'),newVersion:version,revision:'8192'});
+    Object.assign(raw,{revision:String(ACCOUNTED_JOURNAL_MAX_REVISION),originVersion:f.initial.version,parentVersion:H('9')});const bytes=canonicalNative(raw),version=sha('gille-inference/accounted/file-journal/v1\n'+bytes);
+    await fs.writeFile(join(f.directory,'journal.json'),bytes);const receipt=canonicalNative({schemaVersion:1,originVersion:f.initial.version,oldVersion:H('9'),newVersion:version,revision:String(ACCOUNTED_JOURNAL_MAX_REVISION)});
     for(const ext of ['lock','commit'])await fs.writeFile(join(f.directory,`journal-${H('9')}.${ext}`),receipt,{mode:0o600,flag:'wx'});
     const reopened=await openAccountedIssuerFileStorage(f.options);handles.push(reopened);const names=await fs.readdir(f.directory);
-    await expect(reopened.storage.compareAndSwap(version,{value:1},f.signal)).rejects.toThrow();expect(await fs.readdir(f.directory)).toEqual(names);
+    await expect(reopened.storage.compareAndSwap(version,{value:1},f.signal)).rejects.toMatchObject({code:'journal_full',journalUnchanged:true});expect(await fs.readdir(f.directory)).toEqual(names);
   });
   it("never initializes a missing journal", async () => {
     const directory=await root();await expect(openAccountedIssuerFileStorage({directory,ownerUid,initialVersion:H("1")})).rejects.toThrow();
@@ -110,6 +111,74 @@ describe.skipIf(ROOT_SKIP)("LOCAL physical-file issuer CAS backend", () => {
     await expect(f.backend.storage.read(f.signal)).rejects.toThrow();
     await expect(f.backend.storage.compareAndSwap(f.initial.version,{value:1},f.signal)).rejects.toThrow();
     expect(await fs.readFile(join(f.directory,name),"utf8")).toBe('partial');
+  });
+  it("a rival mid-transition is transition_in_progress at every step, and never blamed on this call", async()=>{
+    const f=await seeded();const seen:Record<string,string[]>={};
+    const observe=async(step:string)=>{seen[step]=[];
+      for(const call of [()=>f.backend.storage.read(f.signal),()=>f.backend.storage.compareAndSwap(f.initial.version,{value:9},f.signal)])
+        seen[step].push(await call().then(()=>'ok',e=>`${e.code}:${e.journalUnchanged}`));};
+    const rival=await openAccountedIssuerFileStorage(f.options);handles.push(rival);
+    let busy=false;
+    hooks.rename=async()=>{if(!busy){busy=true;await observe('locked');}};
+    expect(await rival.storage.compareAndSwap(f.initial.version,{value:1},f.signal)).toBe(true);hooks.rename=null;
+    expect(seen.locked).toEqual(['transition_in_progress:true','transition_in_progress:true']);
+    // Replaced but not yet completed, with the completion receipt absent, empty and cut short.
+    const receipt=join(f.directory,`journal-${f.initial.version}.commit`),text=await fs.readFile(receipt,'utf8');
+    await fs.unlink(receipt);await observe('absent');
+    for(const part of ['',text.slice(0,40)]){await fs.writeFile(receipt,part,{mode:0o600});await observe('part'+part.length);}
+    for(const step of ['absent','part0','part40'])expect(seen[step]).toEqual(['transition_in_progress:true','transition_in_progress:true']);
+    await fs.writeFile(receipt,'foreign',{mode:0o600});await observe('foreign');
+    expect(seen.foreign).toEqual(['transition_incomplete:true','transition_incomplete:true']);
+  });
+  it.each([0,10,60,200])("a rival's lock cut at %i bytes is in progress, a foreign one is quarantined", async cut=>{
+    const f=await seeded(),lock=join(f.directory,`journal-${f.initial.version}.lock`);
+    const text=canonicalNative({schemaVersion:1,originVersion:f.initial.version,oldVersion:f.initial.version,newVersion:H('9'),revision:'1'});
+    await fs.writeFile(lock,text.slice(0,cut),{mode:0o600});
+    await expect(f.backend.storage.read(f.signal)).rejects.toMatchObject({code:'transition_in_progress',journalUnchanged:true});
+    await expect(openAccountedIssuerFileStorage(f.options)).rejects.toMatchObject({code:'transition_in_progress'});
+    await fs.writeFile(lock,text.slice(0,cut)+'!',{mode:0o600});
+    await expect(f.backend.storage.read(f.signal)).rejects.toMatchObject({code:'journal_quarantined'});
+  });
+  it.each([[0xef,0xbb,0xbf],[0xff]])("receipts holding non-protocol bytes %j are foreign, not a rival's prefix", async(...bytes)=>{
+    const f=await seeded(),lock=join(f.directory,`journal-${f.initial.version}.lock`),raw=Buffer.from(bytes.filter(b=>typeof b==='number'));
+    await fs.writeFile(lock,raw,{mode:0o600});
+    await expect(f.backend.storage.read(f.signal)).rejects.toMatchObject({code:'journal_quarantined'});await fs.unlink(lock);
+    expect(await f.backend.storage.compareAndSwap(f.initial.version,{value:1},f.signal)).toBe(true);
+    await fs.writeFile(join(f.directory,`journal-${f.initial.version}.commit`),raw);
+    await expect(f.backend.storage.read(f.signal)).rejects.toMatchObject({code:'transition_incomplete'});
+  });
+  it("the replaced journal's unlinked inode, seen during the rival's rename, is in progress", async()=>{
+    const f=await seeded(),text=canonicalNative({schemaVersion:1,originVersion:f.initial.version,oldVersion:f.initial.version,newVersion:H('9'),revision:'1'});
+    await fs.writeFile(join(f.directory,`journal-${f.initial.version}.lock`),text,{mode:0o600});
+    // lstat can return the old inode with no links left. Only the re-check after a refusal is the third look.
+    let looks=0;hooks.lstat=(path,stat)=>path.endsWith('/journal.json')&&++looks===3?Object.assign(Object.create(Object.getPrototypeOf(stat)),stat,{nlink:0n}):stat;
+    await expect(f.backend.storage.read(f.signal)).rejects.toMatchObject({code:'transition_in_progress',journalUnchanged:true});expect(looks).toBe(3);
+  });
+  it("a journal replaced while it is being inspected is in progress, not damage", async()=>{
+    const f=await seeded(),rival=await openAccountedIssuerFileStorage(f.options);handles.push(rival);
+    expect(await rival.storage.compareAndSwap(f.initial.version,{value:1},f.signal)).toBe(true);
+    const {version}=await rival.storage.read(f.signal);let once=true,won:boolean|undefined;
+    // The reader syncs the parent's receipts mid-inspection; let the rival complete a whole transition there.
+    const lockPath=join(f.directory,`journal-${f.initial.version}.lock`);
+    hooks.syncAsync=async p=>{if(once&&p===lockPath){once=false;won=await rival.storage.compareAndSwap(version,{value:2},f.signal);}};
+    await expect(f.backend.storage.read(f.signal)).rejects.toMatchObject({code:'transition_in_progress',journalUnchanged:true});hooks.syncAsync=null;
+    expect(won).toBe(true);expect((await f.backend.storage.read(f.signal)).state).toEqual({value:2});
+  });
+  it("cancelling at any step reports unchanged exactly when no lock was created", async()=>{
+    const outcomes=new Set<boolean>();let finished=false;
+    for(let stopAt=1;!finished;stopAt++){
+      const f=await seeded();let checks=0;
+      const signal={throwIfAborted(){if(++checks===stopAt)throw Error('cancelled');}} as unknown as AbortSignal;
+      const error:any=await f.backend.storage.compareAndSwap(f.initial.version,{value:1},signal).then(()=>null,e=>e);
+      if(error===null){finished=true;break;}
+      const locked=(await fs.readdir(f.directory)).some(n=>n.endsWith('.lock'));
+      expect([stopAt,error.journalUnchanged]).toEqual([stopAt,!locked]);outcomes.add(locked);
+    }
+    expect(outcomes).toEqual(new Set([false,true]));
+  });
+  it("a failure after the lock is never reported as unchanged", async()=>{
+    const f=await seeded();hooks.sync=p=>{if(p.endsWith('.tmp'))throw Error("synthetic fsync failure");};
+    await expect(f.backend.storage.compareAndSwap(f.initial.version,{value:1},f.signal)).rejects.toMatchObject({code:'storage_outcome_unresolved',journalUnchanged:false});
   });
   it("failure before journal replacement leaves a lock; reopening refuses", async()=>{
     const f=await seeded();hooks.rename=async(_a,b)=>{if(b.endsWith('/journal.json'))throw Error("synthetic disk full");};
@@ -162,8 +231,8 @@ describe.skipIf(ROOT_SKIP)("LOCAL physical-file issuer CAS backend", () => {
   it("physical persisted reservation still blocks reuse through a fresh issuer instance", async()=>{
     const state={schemaVersion:1,hostBootIdSha256:H('1'),observerInstanceSha256:H('2'),lastSequence:0,seenEvidenceDigests:[],seenAttempts:[],claims:[]};
     const f=await seeded(state),binding={challengeDigest:H('3'),requestDigest:H('4'),nativeAttemptId:'a'.repeat(32),requestId:'11111111-1111-4111-8111-111111111111',policyAttemptId:'22222222-2222-4222-8222-222222222222',issuerReleaseDigest:H('5')};
-    expect(await createAccountedIssuerPersistence(f.backend.storage).reserve(binding,f.signal)).not.toBeNull();await f.backend.close();
-    const reopened=await openAccountedIssuerFileStorage(f.options);handles.push(reopened);expect(await createAccountedIssuerPersistence(reopened.storage).reserve(binding,f.signal)).toBeNull();
+    expect(await createAccountedIssuerPersistence(f.backend.storage,{observerInstanceSha256:H('2')}).reserve(binding,H('1'),f.signal)).not.toBeNull();await f.backend.close();
+    const reopened=await openAccountedIssuerFileStorage(f.options);handles.push(reopened);expect(await createAccountedIssuerPersistence(reopened.storage,{observerInstanceSha256:H('2')}).reserve(binding,H('1'),f.signal)).toBeNull();
   });
   it("two bounded real child processes have exactly one CAS winner", async()=>{
     const f=await seeded();await f.backend.close();

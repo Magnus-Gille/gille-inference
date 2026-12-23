@@ -12,6 +12,7 @@ import {
   evaluateRestoration,
   evaluateRestorationAtMicros,
   evaluateRestorationAtTimestamp,
+  evaluateRestorationV2AtTimestamp,
   projectWireCore,
 } from '../accounted-host-policy.mjs';
 
@@ -453,6 +454,44 @@ test('v1 restoration refuses a baseline older than observationMaxAgeMs (document
   assert.equal(result.admit, false);
   assert.ok(result.reasons.includes('observation_stale'));
   assert.equal(result.executionAuthorized, false);
+});
+
+// INFER-513: v2 measures the baseline's age at admission, not at restoration.
+test('v2 restoration accepts a fresh-at-admission baseline and refuses every time inconsistency', () => {
+  const now = '2030-01-01T00:00:09.000000Z', admitted = '2030-01-01T00:00:00.000000Z';
+  const make = (baselineAt = OBSERVED, observedAt = now) => {
+    const input = makeInput();
+    input.baseline = structuredClone(input.observation);
+    input.baseline.observedAt = baselineAt;
+    input.observation.observedAt = observedAt;
+    input.plan.observationMaxAgeMs = 1000;
+    return input;
+  };
+  const check = (input, admittedAt = admitted, at = now) => evaluateRestorationV2AtTimestamp(input, at, admittedAt);
+  assert.ok(evaluateRestorationAtTimestamp(make(), now).reasons.includes('observation_stale'));
+  const good = check(make());
+  assert.deepEqual([good.admit, good.reasons, good.schemaVersion, good.admittedAt, good.executionAuthorized], [true, [], 2, admitted, false]);
+  assert.equal(good.decisionDigest, digestPolicyDecision(good));
+  // The admission time is part of the decision, so another one gives another digest.
+  assert.notEqual(check(make(admitted, now), '2030-01-01T00:00:00.000001Z').decisionDigest, check(make(admitted, now)).decisionDigest);
+  assert.deepEqual(check(make('2029-12-31T23:59:58.999999Z')).reasons, ['observation_stale']);
+  assert.deepEqual(check(make('2030-01-01T00:00:00.000001Z')).reasons, ['future_observation']);
+  assert.deepEqual(check(make(OBSERVED, '2030-01-01T00:00:07.999999Z')).reasons, ['observation_stale']);
+  assert.deepEqual(check(make(admitted, admitted), admitted, admitted).reasons, ['conflicting_evidence']);
+  assert.ok(check(make('2030-01-01T00:00:10.000000Z'), '2030-01-01T00:00:10.000001Z').reasons.includes('expired'));
+  assert.ok(check(make(OBSERVED, '2030-01-01T00:00:10.000001Z'), admitted, '2030-01-01T00:00:10.000001Z').reasons.includes('expired'));
+  for (const bad of [undefined, null, 0, '2030-01-01T00:00:00Z']) {
+    const refused = evaluateRestorationV2AtTimestamp(make(), now, bad);
+    assert.equal(refused.admit, false);
+    assert.equal(refused.admittedAt, null);
+    assert.ok(refused.reasons.includes('clock_invalid'));
+  }
+  const drifted = make();
+  drifted.observation.oomCounters.host += 1;
+  assert.ok(check(drifted).reasons.includes('oom_drift'));
+  const noBaseline = make();
+  delete noBaseline.baseline;
+  assert.ok(check(noBaseline).reasons.includes('baseline_missing'));
 });
 
 test('the typed module surface exports every runtime export', async () => {

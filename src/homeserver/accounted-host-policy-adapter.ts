@@ -6,8 +6,8 @@ import { createHash } from "node:crypto";
 import { types } from "node:util";
 import { z } from "zod";
 import {
-  canonicalStringify, evaluateAdmissionAtTimestamp, evaluateRestorationAtTimestamp, projectWireCore,
-  type AccountedPolicyDecision,
+  canonicalStringify, evaluateAdmissionAtTimestamp, evaluateRestorationAtTimestamp, evaluateRestorationV2AtTimestamp, projectWireCore,
+  type AccountedPolicyDecision, type AccountedRestorationDecisionV2,
 } from "../../contracts/accounted-host-policy-v1/accounted-host-policy.mjs";
 
 const LANE = "accounted-podman-info-v1";
@@ -54,7 +54,7 @@ const acceptedPolicy = z.object({
   firstChargedInstructionDigest: hex, controlPlaneAccountingDigest: hex,
 }).strict();
 const seenAttempt = z.object({phase, requestId: uuid, attemptId: uuid}).strict();
-const contextSchema = z.object({
+const contextV1Schema = z.object({
   schemaVersion: z.literal(1), phase, issuerId: id, hostId: host, actorUid: z.literal(1000),
   hostBootIdSha256: hex, observerInstanceSha256: hex, expectedNonceSha256: hex,
   expectedSequence: positive, lastSequence: count, seenEvidenceDigests: z.array(hex).max(4096),
@@ -62,6 +62,12 @@ const contextSchema = z.object({
   maxEvidenceAgeMicros: positive, expiresAt: stamp, expectedRequestDigest: hex,
   acceptedPolicy, baselineDigest: hex.nullable(),
 }).strict();
+/** Version 2 selects the v2 restoration time rules. `admittedAt` is when the owner admitted this
+ * attempt, taken from trusted owner state. Version 1 contexts keep the v1 rules unchanged. */
+const contextV2Schema = contextV1Schema.extend({
+  schemaVersion: z.literal(2), phase: z.literal("restoration"), baselineDigest: hex, admittedAt: stamp,
+}).strict();
+const contextSchema = z.discriminatedUnion("schemaVersion", [contextV1Schema, contextV2Schema]);
 const bodySchema = z.object({
   schemaVersion: z.literal(1), source: z.literal("owner-issued-accounted-policy-v1"), phase,
   issuerId: id, hostId: host, actorUid: z.literal(1000), hostBootIdSha256: hex,
@@ -142,7 +148,7 @@ export interface ReplayCommit {
 }
 export interface AccountedHostAdapterDecision {
   compatible: boolean; offlineOnly: true; executionAuthorized: false; requiresAtomicReplayCommit: true;
-  reasons: string[]; policyDecision: AccountedPolicyDecision | null; replayCommit: ReplayCommit | null;
+  reasons: string[]; policyDecision: AccountedPolicyDecision | AccountedRestorationDecisionV2 | null; replayCommit: ReplayCommit | null;
 }
 
 /** All clock/config/replay facts must come from a trusted owner context, never the request. */
@@ -150,7 +156,7 @@ export function evaluateAccountedHostPolicyAdapter(
   rawRequest: unknown, ownerEnvelope: unknown, rawContext: unknown, verifier?: OwnerEvidenceVerifier,
 ): AccountedHostAdapterDecision {
   const reasons = new Set<string>();
-  let policyDecision: AccountedPolicyDecision | null = null, replayCommit: ReplayCommit | null = null;
+  let policyDecision: AccountedPolicyDecision | AccountedRestorationDecisionV2 | null = null, replayCommit: ReplayCommit | null = null;
   const report = (): AccountedHostAdapterDecision => ({compatible: reasons.size === 0 && policyDecision?.admit === true,
     offlineOnly: true, executionAuthorized: false, requiresAtomicReplayCommit: true,
     reasons: [...reasons].sort(), policyDecision, replayCommit});
@@ -211,6 +217,7 @@ export function evaluateAccountedHostPolicyAdapter(
   try {
     policyDecision = context.phase === "admission"
       ? evaluateAdmissionAtTimestamp(body.policyInput, context.now)
+      : context.schemaVersion === 2 ? evaluateRestorationV2AtTimestamp(body.policyInput, context.now, context.admittedAt)
       : evaluateRestorationAtTimestamp(body.policyInput, context.now);
   } catch {
     // A malformed-data kernel failure is a named refusal, never an implicit permission.

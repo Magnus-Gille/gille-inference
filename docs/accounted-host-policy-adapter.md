@@ -33,7 +33,11 @@ that body against the owner context, exact request and R4 input, and checks both
 wall-clock and monotonic freshness. A fresh envelope cannot relabel an old R4
 observation. The R4 observation window cannot exceed the owner context's window.
 For restoration, the context must additionally pin the entire accepted baseline's
-digest. Baseline time and all original R4 restoration rules remain unchanged.
+digest. A version 1 context keeps the original R4 restoration rules, including the
+baseline time rule that makes v1 restoration unusable after a real run. A version 2
+context is restoration-only, requires `baselineDigest` and adds `admittedAt`, the
+trusted time of admission; it selects the v2 baseline time rules described in the
+contract README.
 
 New adapter-only digest domains end with a literal newline before the canonical
 JSON body; there is no trailing newline after the body:
@@ -42,6 +46,13 @@ JSON body; there is no trailing newline after the body:
 - `gille-inference/accounted/accepted-baseline/v1` hashes the accepted baseline.
 - `gille-inference/accounted/replay-state/v1` hashes the expected boot/observer,
   previous sequence, evidence-digest history and attempt history for a replay CAS.
+- `gille-inference/accounted/reservation-id/v1` hashes the journal version and the
+  attempt binding into the issuer's reservation ID.
+- `gille-inference/accounted/collection-stability/v1` hashes the facts that must not
+  change between the issuer's two evidence collections.
+
+The request digest has no domain prefix, because it is the existing Brokkr request
+digest.
 
 These do not redefine Brokkr receipt digests or Accounted result bytes. Known schema
 keys are ASCII. JSON is bounded and copied before use; proxies, accessors, classes, cycles,
@@ -104,11 +115,17 @@ Results always retain offlineOnly:true/executionAuthorized:false. `published` ac
 
 Opening requires trusted owner configuration: an existing canonical absolute storage directory, explicit owner UID equal to the process effective UID, and the exact accepted bootstrap version. An elevated caller therefore cannot select an actor-owned directory by changing an option. Unprivileged tests use their own UID and synthetic temporary files. The directory must be0700, files0600/regular/singlelink on its filesystem; ancestors must belong to root or that owner and have no group/world write, with a root-owned sticky shared parent allowed under POSIX entry protection. Symlinks, foreign owners, unsafe modes, changed parent/directory/FD/path identities, oversized files and noncanonical or corrupt records refuse. Ownership/mode checks alone do not attest ACL/MAC policy, mount semantics or complete host trust: the actual privileged loader, root path/bootstrap acceptance and Linux/filesystem environment remain separate reviewed integration obligations. Config options must never come from requester fields.
 
-The pure `encodeInitialAccountedIssuerFileRecord` only encodes an explicitly supplied fixture/artifact; it never creates or adopts state. The backend requires the exact already-provisioned `journal.json`. Each bounded canonical JSON record binds payload digest, monotonic decimal revision, parent version and accepted origin. Its opaque64hex version binds revision and bytes, preventing content ABA. At most 8192 CAS transitions are supported (two per 4096 issuer claims); exhaustion refuses without pruning or resetting. This is a code safety ceiling, not approved host disk capacity.
+The pure `encodeInitialAccountedIssuerFileRecord` only encodes an explicitly supplied fixture/artifact; it never creates or adopts state. The backend requires the exact already-provisioned `journal.json`. Each bounded canonical JSON record binds payload digest, monotonic decimal revision, parent version and accepted origin. Its opaque64hex version binds revision and bytes, preventing content ABA. There is one journal capacity, `ACCOUNTED_JOURNAL_CAPACITY`, counted in attempts and derived from the 512 KiB state bound and the JSON node bound with every attempt committed. The schema limits and the revision ceiling (two transitions per attempt) follow from it. Reserving also counts claims that have not committed, so an accepted reservation always has room to commit. A full journal refuses as `journal_full` before any write, without pruning or resetting. This is a code safety ceiling, not approved host disk capacity.
 
 A CAS rechecks its expected version, creates an exclusive per-version intent receipt, syncs it and the directory, then rechecks the bound old state under that ownership. It writes/syncs a new private singlelink temporary record, atomically replaces the journal, and syncs the directory. A completion receipt is created withO_EXCL, written and synced, followed by directory sync before success. No completion rename can overwrite an unknown competing file. Calls using an old version cannot win again. These guarantees assume a local filesystem honoring the required rename/fsync semantics and trusted same-UID writers using this protocol; this is not a sandbox against a malicious privileged peer. A real host path must prevent unauthorized writers and overlapping owner maintenance before use.
 
 Intent and completion receipts remain as bounded audit history; this backend never unlinks them or any temporary file. A stale/partial intent, missing/partial completion, replaced directory, failed write/sync, or ambiguous transition is quarantined. There is no PID/TTL unlock, rearm, rollback, automatic cleanup, bootstrap or repair. An explicit readback can validate a fully written completion after a lost acknowledgement and sync that exact receipt and directory before treating the transition as durable. It does not reconstruct missing bytes, clear a lock or repeat a write. Thus `read` is a durability readback withfsync, not a pure host metadata probe. An incomplete transition remains unavailable until separately authorized reconciliation.
+
+Another writer's unfinished transition is reported as `transition_in_progress`. That covers its lock without a completion receipt, a receipt that is absent or cut short, and a journal replaced while it is being inspected. A lock or receipt with any other content is still `journal_quarantined` or `transition_incomplete`. A writer that crashed midway looks exactly like a live one, because there is no PID or time-based unlock. If `transition_in_progress` persists, treat it as an incomplete transition that needs reconciliation.
+
+A storage error carries `journalUnchanged`, which is true only if the failing call had not started to create or replace a file. The issuer uses it to separate outcomes: a failed `reserve` that wrote nothing, including a lost CAS, is `refused` with `attemptConsumed: false`, and a failed commit that wrote nothing is `refused` with the reservation still consumed. Every other storage failure stays `unknown` and consumed. Public results carry only a fixed set of journal reasons; any other storage code becomes `journal_unavailable` and stays in the internal cause. `attemptConsumed: false` means that this call claimed nothing; a rival may hold the same attempt, and the next `reserve` finds that out by rereading the journal.
+
+`reserve` also refuses with `journal_epoch_mismatch`, before using journal space, when the journal belongs to another boot than the challenge or another observer than the owner configured for the persistence.
 
 Atomic replacement of the private journal does not implement admission publication. R3's root0600/no-replace/deadline publication and its singlelink requirements remain absent; no link/unlink workaround or partial admission is exposed. All actual collectors/verifiers, current allocation/protected inventory/control-plane facts, root bootstrap, host durability proof, native capability, installation and execution authority remain missing. The issuer's existing fail-closed CLI and no-execution-authority flags are unchanged.
 
