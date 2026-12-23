@@ -42,6 +42,12 @@ function chatResponse(
   );
 }
 
+function namedError(name: string): Error {
+  const err = new Error("timed out");
+  err.name = name;
+  return err;
+}
+
 function makeSequenceFetch(responses: Array<Response | Error>) {
   const seen: Array<{ url: string; method: string | undefined; redirect: string | undefined; headers: Record<string, string>; body: Record<string, unknown> }> = [];
   let idx = 0;
@@ -296,18 +302,21 @@ describe("runResponseFormatProbe", () => {
     expect(serialized).not.toContain(JSON_SCHEMA_CANARY_PROMPT);
   });
 
-  it("maps HTTP errors, redirects, empty content, timeouts, and network throws to inconclusive", async () => {
-    const timeoutErr = new Error("timed out");
-    timeoutErr.name = "TimeoutError";
+  it("maps acknowledged HTTP errors, redirects, empty content, and body failures to inconclusive without aborting", async () => {
     const suppressed = { "x-content-capture": "suppressed" };
+    // Headers (and the acknowledgment) arrive, then the body stream fails.
+    const failingBody = (model: string, err: Error) => new Response(
+      new ReadableStream({ start: (controller) => controller.error(err) }),
+      { status: 200, headers: { ...suppressed, "x-served-model": model } },
+    );
     const { fetchImpl } = makeSequenceFetch([
       modelChatResponse("m1", "plain"), new Response("bad gateway body", { status: 502, headers: suppressed }),
       modelChatResponse("m2", "plain"), new Response("service unavailable", { status: 503, headers: suppressed }),
-      modelChatResponse("m3", "plain"), new Response("unauthorized", { status: 401 }),
-      modelChatResponse("m4", "plain"), new Response(null, { status: 302, headers: { location: "https://evil.test" } }),
+      modelChatResponse("m3", "plain"), new Response("unauthorized", { status: 401, headers: suppressed }),
+      modelChatResponse("m4", "plain"), new Response(null, { status: 302, headers: { ...suppressed, location: "https://evil.test" } }),
       modelChatResponse("m5", "plain"), modelChatResponse("m5", ""),
-      modelChatResponse("m6", "plain"), timeoutErr,
-      modelChatResponse("m7", "plain"), new Error("socket hang up"),
+      modelChatResponse("m6", "plain"), failingBody("m6", namedError("TimeoutError")),
+      modelChatResponse("m7", "plain"), failingBody("m7", new Error("socket hang up")),
     ]);
     const report = await runResponseFormatProbe(
       ["m1", "m2", "m3", "m4", "m5", "m6", "m7"],
@@ -320,11 +329,64 @@ describe("runResponseFormatProbe", () => {
       { check: "json_object", verdict: "inconclusive", httpStatus: 401, controlHttpStatus: 200, reasons: ["auth_rejected"] },
       { check: "json_object", verdict: "inconclusive", httpStatus: 302, controlHttpStatus: 200, reasons: ["unexpected_redirect"] },
       { check: "json_object", verdict: "inconclusive", httpStatus: 200, controlHttpStatus: 200, reasons: ["empty_content"] },
-      { check: "json_object", verdict: "inconclusive", httpStatus: null, controlHttpStatus: 200, reasons: ["request_timeout"] },
-      { check: "json_object", verdict: "inconclusive", httpStatus: null, controlHttpStatus: 200, reasons: ["network_error"] },
+      { check: "json_object", verdict: "inconclusive", httpStatus: 200, controlHttpStatus: 200, reasons: ["request_timeout"] },
+      { check: "json_object", verdict: "inconclusive", httpStatus: 200, controlHttpStatus: 200, reasons: ["network_error"] },
     ]);
+    expect(report.abortedCaptureUnsuppressed).toBe(false);
     expect(JSON.stringify(report)).not.toContain("bad gateway body");
     expect(JSON.stringify(report)).not.toContain("socket hang up");
+  });
+
+  const unacknowledged: Array<[string, () => Response | Error, number | null, string]> = [
+    ["timeout", () => namedError("TimeoutError"), null, "request_timeout"],
+    ["network error", () => new Error("socket hang up"), null, "network_error"],
+    ["redirect", () => new Response(null, { status: 302, headers: { location: "https://evil.test" } }), 302, "unexpected_redirect"],
+    ["401", () => new Response("unauthorized", { status: 401 }), 401, "auth_rejected"],
+    ["403", () => new Response("forbidden", { status: 403 }), 403, "auth_rejected"],
+  ];
+
+  it.each(unacknowledged)(
+    "aborts the entire probe when the control call ends in an unacknowledged %s",
+    async (_name, failure, status, reason) => {
+      const { fetchImpl, seen } = makeSequenceFetch([failure()]);
+      const report = await runResponseFormatProbe(["m1", "m2"], {
+        baseUrl: "https://gateway.test", apiKey: FAKE_KEY, mode: "both", fetchImpl,
+      });
+      expect(seen).toHaveLength(1);
+      expect(report.allConformed).toBe(false);
+      expect(report.abortedCaptureUnsuppressed).toBe(true);
+      expect(report.results).toEqual([{
+        model: "m1",
+        allConformed: false,
+        checks: [{ check: "json_object", verdict: "inconclusive", httpStatus: null, controlHttpStatus: status, reasons: [reason] }],
+      }]);
+    },
+  );
+
+  it.each(unacknowledged)(
+    "aborts the entire probe when the formatted call ends in an unacknowledged %s",
+    async (_name, failure, status, reason) => {
+      const { fetchImpl, seen } = makeSequenceFetch([modelChatResponse("m1", "plain"), failure()]);
+      const report = await runResponseFormatProbe(["m1", "m2"], {
+        baseUrl: "https://gateway.test", apiKey: FAKE_KEY, mode: "both", fetchImpl,
+      });
+      expect(seen).toHaveLength(2);
+      expect(report.allConformed).toBe(false);
+      expect(report.abortedCaptureUnsuppressed).toBe(true);
+      expect(report.results).toEqual([{
+        model: "m1",
+        allConformed: false,
+        checks: [{ check: "json_object", verdict: "inconclusive", httpStatus: status, controlHttpStatus: 200, reasons: [reason] }],
+      }]);
+    },
+  );
+
+  it("validates every model before sending the first request", async () => {
+    const { fetchImpl, seen } = makeSequenceFetch([]);
+    await expect(runResponseFormatProbe(["m1", "bad model"], {
+      baseUrl: "https://gateway.test", apiKey: FAKE_KEY, fetchImpl,
+    })).rejects.toThrow("model-invalid");
+    expect(seen).toHaveLength(0);
   });
 });
 

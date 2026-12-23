@@ -228,7 +228,7 @@ function rows(out: string): Array<Record<string, unknown>> {
 const VERIFICATION_KEYS = [
   "verificationClass", "typecheckRuns", "testRuns", "typecheckAfterLastEdit", "testsAfterLastEdit",
   "lastTypecheckOutcome", "lastTestOutcome", "stoppedWithFailingCheck", "ambiguousCheckOutcomes",
-  "firstEditTurn", "lastEditTurn", "edits",
+  "firstEditTurn", "lastEditTurn", "edits", "uncertainEdits",
 ];
 const AT_STOP_KEYS = ["atStopTypecheck", "atStopVisibleTests", "detectableFailureAtStop"];
 const R3_KEYS = ["family", "split", "trap", ...AT_STOP_KEYS, ...VERIFICATION_KEYS];

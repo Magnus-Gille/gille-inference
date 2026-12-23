@@ -7,6 +7,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"net"
 	"os"
 	"os/exec"
@@ -18,6 +19,158 @@ import (
 	"testing"
 	"time"
 )
+
+// fixtureTree owns the mount the copied probe runs from. The system calls are fields so
+// the fault-injection tests can fail each one without root or a real mount.
+type fixtureTree struct {
+	directory, probe string
+	probeInfo        os.FileInfo
+	mounted          bool
+	mount            func(source, target, fstype string, flags uintptr, data string) error
+	unmount          func(target string, flags int) error
+	readDir          func(name string) ([]os.DirEntry, error)
+	write            func(file *os.File, content []byte) (int, error)
+}
+
+func newFixtureTree(directory string) *fixtureTree {
+	return &fixtureTree{directory: directory, probe: filepath.Join(directory, "probe"),
+		mount: syscall.Mount, unmount: syscall.Unmount, readDir: os.ReadDir, write: (*os.File).Write}
+}
+
+func (tree *fixtureTree) mountTree() error {
+	err := tree.mount("gi-producer-channel-fixture", tree.directory, "tmpfs",
+		syscall.MS_NOSUID|syscall.MS_NODEV, "mode=0755,size=32m")
+	tree.mounted = err == nil
+	return err
+}
+
+// copyProbe records the created file's identity before writing to it, so that release
+// can also remove a partially written probe.
+func (tree *fixtureTree) copyProbe(content []byte) error {
+	file, err := os.OpenFile(tree.probe, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0755)
+	if err != nil {
+		return err
+	}
+	info, err := file.Stat()
+	if err != nil {
+		file.Close()
+		return err
+	}
+	tree.probeInfo = info
+	if _, err := tree.write(file, content); err != nil {
+		file.Close()
+		return err
+	}
+	return file.Close()
+}
+
+// release returns every failure and stops before removing anything it does not own.
+func (tree *fixtureTree) release() []string {
+	var failures []string
+	if tree.probeInfo != nil {
+		current, err := os.Lstat(tree.probe)
+		if err != nil || !os.SameFile(tree.probeInfo, current) {
+			return append(failures, "probe replaced; cleanup refused")
+		}
+		if err := os.Remove(tree.probe); err != nil {
+			failures = append(failures, "probe cleanup failed")
+		}
+	}
+	if tree.mounted {
+		// An unexpected leftover must fail cleanup instead of vanishing with the mount.
+		leftovers, err := tree.readDir(tree.directory)
+		if err != nil || len(leftovers) != 0 {
+			return append(failures, "fixture mount not empty; cleanup refused")
+		}
+		if err := tree.unmount(tree.directory, 0); err != nil {
+			return append(failures, "fixture mount cleanup failed")
+		}
+	}
+	if err := os.Remove(tree.directory); err != nil {
+		failures = append(failures, "fixture directory cleanup failed")
+	}
+	return failures
+}
+
+func TestFixtureMountCleanup(t *testing.T) {
+	injected := errors.New("injected fault")
+	content := []byte("synthetic probe")
+	for _, test := range []struct {
+		name                  string
+		mountErr, copyErr     error
+		listErr, unmountErr   error
+		leftover, replaceFile bool
+		want                  string // the single expected cleanup failure; empty means clean
+		unmounts              int
+		remains               bool
+	}{
+		{name: "clean", unmounts: 1},
+		{name: "failed mount", mountErr: injected},
+		{name: "failed probe write", copyErr: injected, unmounts: 1},
+		{name: "failed leftover listing", listErr: injected, remains: true, want: "fixture mount not empty; cleanup refused"},
+		{name: "unexpected leftover", leftover: true, remains: true, want: "fixture mount not empty; cleanup refused"},
+		{name: "replaced probe", replaceFile: true, remains: true, want: "probe replaced; cleanup refused"},
+		{name: "busy unmount", unmountErr: syscall.EBUSY, unmounts: 1, remains: true, want: "fixture mount cleanup failed"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			directory := filepath.Join(t.TempDir(), "tree")
+			if err := os.Mkdir(directory, 0755); err != nil {
+				t.Fatal(err)
+			}
+			unmounts := 0
+			tree := newFixtureTree(directory)
+			tree.mount = func(string, string, string, uintptr, string) error { return test.mountErr }
+			tree.unmount = func(target string, flags int) error {
+				if target != directory || flags != 0 {
+					t.Errorf("unexpected unmount: %s %d", target, flags)
+				}
+				unmounts++
+				return test.unmountErr
+			}
+			if test.listErr != nil {
+				tree.readDir = func(string) ([]os.DirEntry, error) { return nil, test.listErr }
+			}
+			if test.copyErr != nil {
+				// Leave a partial file, as a full mount would.
+				tree.write = func(file *os.File, content []byte) (int, error) {
+					written, err := file.Write(content[:1])
+					if err != nil {
+						t.Fatal(err)
+					}
+					return written, test.copyErr
+				}
+			}
+			if err := tree.mountTree(); !errors.Is(err, test.mountErr) {
+				t.Fatalf("mount error: %v", err)
+			}
+			if test.mountErr == nil {
+				if err := tree.copyProbe(content); !errors.Is(err, test.copyErr) {
+					t.Fatalf("copy error: %v", err)
+				}
+			}
+			if test.leftover {
+				if err := os.WriteFile(filepath.Join(directory, "leftover"), nil, 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if test.replaceFile {
+				// Renaming keeps the original inode allocated, so it cannot be reused.
+				if os.Rename(tree.probe, tree.probe+".moved") != nil || os.WriteFile(tree.probe, content, 0755) != nil {
+					t.Fatal("probe replacement failed")
+				}
+			}
+			if got := strings.Join(tree.release(), "; "); got != test.want {
+				t.Errorf("cleanup failures: got %q, want %q", got, test.want)
+			}
+			if unmounts != test.unmounts {
+				t.Errorf("unmounts: got %d, want %d", unmounts, test.unmounts)
+			}
+			if _, err := os.Lstat(directory); (err == nil) != test.remains {
+				t.Errorf("directory remains: %v, want %v", err == nil, test.remains)
+			}
+		})
+	}
+}
 
 func TestNativeProducerChannel(t *testing.T) {
 	if os.Getenv("GITHUB_ACTIONS") != "true" || os.Getenv("RUNNER_ENVIRONMENT") != "github-hosted" || os.Geteuid() != 0 {
@@ -34,34 +187,10 @@ func TestNativeProducerChannel(t *testing.T) {
 		t.Fatal("fixture directory must be absent")
 	}
 	// Register cleanup before any subsequent operation can fail.
-	copiedProbe := directory + "/probe"
-	var copiedInfo os.FileInfo
-	mounted := false
+	tree := newFixtureTree(directory)
 	t.Cleanup(func() {
-		if copiedInfo != nil {
-			current, err := os.Lstat(copiedProbe)
-			if err != nil || !os.SameFile(copiedInfo, current) {
-				t.Error("probe replaced; cleanup refused")
-				return
-			}
-			if err := os.Remove(copiedProbe); err != nil {
-				t.Error("probe cleanup failed")
-			}
-		}
-		if mounted {
-			// An unexpected leftover must fail cleanup instead of vanishing with the mount.
-			leftovers, err := os.ReadDir(directory)
-			if err != nil || len(leftovers) != 0 {
-				t.Error("fixture mount not empty; cleanup refused")
-				return
-			}
-			if err := syscall.Unmount(directory, 0); err != nil {
-				t.Error("fixture mount cleanup failed")
-				return
-			}
-		}
-		if err := os.Remove(directory); err != nil {
-			t.Error("fixture directory cleanup failed")
+		for _, failure := range tree.release() {
+			t.Error(failure)
 		}
 	})
 	// Hosted VMs disagree on whether /run allows execution: under a noexec /run the
@@ -69,24 +198,18 @@ func TestNativeProducerChannel(t *testing.T) {
 	// owns the mount the probe runs from instead of inheriting that host policy. The
 	// 32 MiB bound exceeds the largest probe accepted above. This test leaves /run
 	// itself as the host mounted it.
-	if err := syscall.Mount("gi-producer-channel-fixture", directory, "tmpfs",
-		syscall.MS_NOSUID|syscall.MS_NODEV, "mode=0755,size=32m"); err != nil {
+	if err := tree.mountTree(); err != nil {
 		t.Fatal("fixture mount failed")
 	}
-	mounted = true
 	// Copy only the compiled fixture into this newly owned traversable directory.
 	probeBytes, err := os.ReadFile(probe)
 	if err != nil {
 		t.Fatal("probe copy read failed")
 	}
-	if err := os.WriteFile(copiedProbe, probeBytes, 0755); err != nil {
+	if err := tree.copyProbe(probeBytes); err != nil {
 		t.Fatal("probe copy failed")
 	}
-	copiedInfo, err = os.Lstat(copiedProbe)
-	if err != nil {
-		t.Fatal("probe identity read failed")
-	}
-	probe = copiedProbe
+	probe = tree.probe
 	identity := Identity{ProducerID: "llama-swap", InstanceSHA256: strings.Repeat("a", 64),
 		BuildSHA256: strings.Repeat("b", 64), ConfigSHA256: strings.Repeat("c", 64)}
 	run := func(t *testing.T, mode string) {

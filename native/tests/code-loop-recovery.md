@@ -52,12 +52,18 @@ mount they run from instead of inheriting the host's policy. The workflow record
 and the `/run`, `/tmp` and `/dev/shm` mount options as booted, then remounts `/run` `noexec` on its
 disposable VM before the fixture, so every run proves the fixture under the stricter policy.
 
-Cleanup stops only declared fixture units, checks zero unit PIDs and an empty remaining slice, disables
-only fixture-created lingering and removes only created configuration/account/tree. The tree leaves
-with its mount: a busy mount, or anything found beneath the mount point after unmounting, fails
-restoration instead of being deleted. Incomplete cleanup fails the job. An independent workflow step
-checks cleanup evidence, missing task tree/account and preserves exact source/launcher receipts. The
-test runner itself is disposable.
+Cleanup stops only declared fixture units, checks zero unit PIDs and an empty remaining slice,
+disables only fixture-created lingering and removes only created configuration/account/tree. The tree
+leaves with its mount: a busy mount, or anything found beneath the mount point after unmounting, fails
+restoration instead of being deleted. Whether to unmount follows the kernel's mount state, not a
+recorded flag, and an unrelated cleanup failure does not skip it; it is skipped when the units are not
+proven stopped or the mount is not the fixture's own named tmpfs. Before unmounting, any top-level
+entry other than the declared directories and `acceptance.json` is named and fails restoration; what
+the declared directories contain is discarded without inspection. Incomplete cleanup fails the job. An
+independent workflow step checks cleanup evidence, missing task tree/account/group and preserves exact
+source/launcher receipts. The test runner itself is disposable. Before the fixture starts,
+`test-code-loop-recovery-preflight.sh` runs the same cleanup functions against injected mount faults
+with every privileged command stubbed.
 
 The conductor records each full hosted fixture attempt against the owner's six-attempt limit.
 No production service, GPU/model, user credentials, repository setting or deployment is authorized here.
