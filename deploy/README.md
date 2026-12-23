@@ -629,6 +629,27 @@ sudo scripts/service-isolation.sh refresh-isolation --service gateway --ack-serv
 sudo scripts/service-isolation.sh verify --service gateway
 ```
 
+When only `package-lock.json` changes on an already-isolated gateway (INFER-587), you do **not**
+need `refresh-isolation --ack-service-restart` (which restarts `user@UID.service` and
+`home-gateway.service` under an exclusive maintenance fence). `scripts/deploy-gateway.sh deploy <sha>`
+automatically runs `scripts/service-isolation.sh refresh-codeloop-toolchain --service gateway` in
+isolated mode after health, capability, and public-edge probes pass, atomically updating the
+`/var/lib/gille-inference/gateway/node_modules` pointer while leaving prior immutable version
+directories intact for already-running jobs. To repair drift from an earlier deploy on the host
+directly without a restart:
+
+```bash
+sudo /home/magnus/home-server-eval/scripts/service-isolation.sh refresh-codeloop-toolchain --service gateway
+sudo /home/magnus/home-server-eval/scripts/service-isolation.sh verify --service gateway
+```
+
+Note: toolchain version directories are verified *before* flipping the live pointer, and are
+serialized with other `service-isolation.sh` mutations via `/run/gille-service-isolation.lock`.
+They are keyed solely by the `package-lock.json` SHA-256: if an existing version directory has
+drifted, remove it before re-running; after a Node.js major/ABI upgrade, remove the version
+directory for the current lockfile so native addons (for example `better-sqlite3`) are copied
+anew from the freshly rebuilt live tree.
+
 The refresh requires the dedicated lingered user manager to be healthy before mutation, backs up
 the exact prior drop-in, orders `home-gateway.service` after the resolved
 `user@<gille-gateway-uid>.service`, then restarts both units and verifies that a user-manager
