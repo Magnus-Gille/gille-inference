@@ -839,6 +839,7 @@ describe("m5-observe collector", () => {
       ["-namespace", "moby", "-id", SHA256, "-address", "/run/containerd/containerd.sock"],
       ["-c", SHA256, "-u", SHA256, "-b", `/c/${SHA256}/userdata`, "-p", `/c/${SHA256}/userdata/pidfile`, "-l", `k8s-file:/c/${SHA256}/userdata/ctr.log`],
       [`/system.slice/libpod-${SHA256}.scope`], [`unix:///run/containerd/s/${SHA256}`],
+      ["-c", `git checkout --detach ${SHA1} && sudo bash /root/i.sh install '${SHA1}' /x`],
       ["-H", "fd://", "--containerd=/run/containerd/containerd.sock"],
     ];
     expect(secretsOf(cases)).toEqual(cases.map(() => 0));
@@ -850,7 +851,10 @@ describe("m5-observe collector", () => {
       [`x-api-key: ${SHA256}`], ["-H", `x-id: ${SHA256}`], [`Bearer ${SHA256}`], [`https://hooks.example.org/${SHA256}`],
       [`https://example.org/?key=${SHA1}`], ["-a", SHA256], ["-a", `prefix:${SHA256}`], ["-u", `user:${SHA256}`], [`--user=user:${SHA256}`], ["--proxy-user", `user:${SHA256}`], [`-uuser:${SHA1}`], ["-U", `user:${SHA1}`], [`-p${SHA256}`],
       [SHA256.slice(0, 32)], [SHA256 + "ab"], [SHA256.toUpperCase()], [`dop_v1_${SHA256}`], [`v1.${SHA1}`],
-      [`${SHA1}:${SECRET}`], ["-H", "tcp://user:pw@example.org"],
+      [`${SHA1}:${SECRET}`],
+      [`-p=${SHA256}`], ["--passphrase", SHA256], ["--requirepass", SHA256], ["AUTH", SHA256], ["--unknown", SHA256],
+      [`NAME=${SHA256}`], [`name:${SHA256}`], ["-c", `docker login -p ${SHA256} example.org`], ["-c", `echo ${SECRET} ${SHA1}`],
+      ["-H", "tcp://user:pw@example.org"],
     ];
     expect(secretsOf(cases)).toEqual(cases.map(() => 1));
     // Published names keep the strict rule.

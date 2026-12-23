@@ -71,9 +71,11 @@ Alerts (also logged to the journal as `m5-observe raised|cleared …`):
   known token shapes and long opaque tokens) only to count them for `secret_in_argv`;
   `argv_scan_complete: false` marks a command line too long to scan fully. Regression
   test: `tests/m5-observe.test.ts`. A bare lowercase git SHA or sha256 (40 or 64 hex characters: a
-  container id, an image digest, a content-addressed directory) is not counted. It still counts
-  where it can be a key: after or in an option, variable or header whose name says so, in a remote
-  URL, or as the operand of a password option. A key passed with none of those signs is missed.
+  container id, an image digest, a content-addressed directory) is not counted in these forms only:
+  a component of an absolute local path, after `sha256:`/`sha1:`, or a word on its own that follows
+  no option or one of a short list (`DIGEST_OPTS`, such as `--commit` and `-id`). It always counts
+  in a remote URL and where the token or the word before it names a credential. A hex key passed as
+  a bare positional argument without such a name is missed.
   Published names keep the strict rule and stay `REDACTED`.
 - Process, unit, cgroup and executable names are reduced to vetted labels (other characters
   become `?`, systemd `\xNN` escapes are decoded first, and any known credential prefix such as
@@ -329,8 +331,9 @@ the snapshot.
   git --no-replace-objects cat-file blob <sha>:deploy/m5-observe/policy.json >"$new/etc/m5-observe/policy.json"
   python3 -I /usr/local/libexec/m5-observe/collect.py --root "$new" --check-policy
   sudo install -o root -g root -m 0644 "$new/etc/m5-observe/policy.json" /etc/m5-observe/policy.json.new
-  sudo mv -f /etc/m5-observe/policy.json.new /etc/m5-observe/policy.json )
-sudo bash /root/m5-observe-install.sh verify <sha> "$PWD"
+  sudo mv -f /etc/m5-observe/policy.json.new /etc/m5-observe/policy.json
+  sudo cmp "$new/etc/m5-observe/policy.json" /etc/m5-observe/policy.json
+  sudo bash /root/m5-observe-install.sh verify <sha> "$PWD" && echo "policy applied and verified" )
 ```
 
 In that order: a collector from before INFER-603 reports the two list keys as invalid, and its

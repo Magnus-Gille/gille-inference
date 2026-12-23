@@ -193,27 +193,44 @@ MAX_SCAN_CHARS = 4096  # per token: a secret is short; a longer token is checked
 MAX_NESTING = 8
 
 
-# A git SHA or sha256 (container id, image digest, content-addressed directory) as a whole path or
-# list component, with at most a known id prefix and short extensions.
+# A git SHA or sha256 (container id, image digest, content-addressed directory) as a whole path
+# component or word, with at most a known id prefix and short extensions.
 DIGEST_PIECE = re.compile(r"(?:(?:sha256|sha1|libpod|libpod-conmon|docker|cri-containerd)-)?"
                           r"(?:[0-9a-f]{40}|[0-9a-f]{64})(?:\.[A-Za-z0-9_-]{1,16}){0,2}\Z")
+# Keys can be 40/64 hex characters too, so a digest is an identifier only in one of these forms:
+# after no option at all or one of these; as a component of an absolute local path; after "sha256:".
+DIGEST_OPTS = {"-id", "--id", "-c", "--cid", "-u", "--cuuid", "--exit-command-arg", "--commit", "--sha",
+               "--sha256", "--digest", "--rev", "--revision", "--ref", "--detach", "--"}
+DIGEST_ALGO = re.compile(r"(?:^|@)sha(?:256|1)\Z")
 REMOTE_URL = re.compile(r"(?<![A-Za-z0-9+.-])(?!(?:file|unix)://)[A-Za-z][A-Za-z0-9+.-]{0,31}://", re.I)
-# Short options that commonly take a password (redis-cli -a, sshpass -p, mosquitto_pub -P, ...).
-# Other programs give them an absolute path (conmon -p /…/<container id>/pidfile), which is no password.
-PASSWORD_SHORT_OPTS = {"-a", "-p", "-P", "-w"}
+# Broader than SENSITIVE_NAME (--passphrase, requirepass, AUTH <password>): it only withholds the exemption.
+CREDENTIAL_WORD = re.compile(r"KEY|TOKEN|SECRET|PASS|PWD|AUTH|BEARER|COOKIE|CRED", re.I)
 
 
-def _digest_context(tok, prev):
-    """Whether a bare digest in tok may be read as an identifier. Keys can be 40/64 hex characters
-    too, so not when the token or the option before it names a credential, nor in a remote URL
-    (webhook paths), nor as the operand of a password option or in a `-u user:password` operand."""
-    if SENSITIVE_NAME.search(tok) or (prev.startswith("-") and SENSITIVE_NAME.search(prev)):
+def _digests_only(tok, prev):
+    """Whether everything secret-looking in tok is a digest used as an identifier. A token with
+    spaces (sh -c '…') is judged word by word, each with the word before it."""
+    if CREDENTIAL_WORD.search(tok) or CREDENTIAL_WORD.search(prev) or REMOTE_URL.search(tok):
         return False
-    if REMOTE_URL.search(tok) or (prev in PASSWORD_SHORT_OPTS and not tok.startswith("/")):
-        return False
-    # user:password after or in -u, -U, --user, --proxy-user and the like.
-    option = tok.partition("=")[0] if tok.startswith("-") else prev if prev.startswith("-") else ""
-    return not (":" in tok and (option[:2].lower() == "-u" or "user" in option.lower()))
+    for word in tok.split():
+        word = word.strip("'\"();&|")
+        opt, value = prev, word
+        if word.startswith("-") and "=" in word:
+            opt, _, value = word.partition("=")
+        prev = word
+        if DIGEST_PIECE.match(value):
+            if opt.startswith("-") and opt not in DIGEST_OPTS:
+                return False
+            continue
+        before = ""
+        for field in re.split(r"[:,;=]", value):
+            suspects = [x for x in field.split("/") if x and _looks_secret(x)]
+            local_path = field.startswith("/") and not re.match(r"//[^/]", field)
+            if suspects and not (all(DIGEST_PIECE.match(x) for x in suspects)
+                                 and (local_path or (DIGEST_PIECE.match(field) and DIGEST_ALGO.search(before)))):
+                return False
+            before = field
+    return True
 
 
 def token_is_secret(tok, prev=""):
@@ -237,10 +254,9 @@ def token_is_secret(tok, prev=""):
         return True
     if _has_auth_value(tok):
         return True
-    suspects = [x for x in re.split(r"[\s:,;=/]", tok) if x and _looks_secret(x)]
-    if not suspects:
+    if not any(x and _looks_secret(x) for x in re.split(r"[\s:,;=/]", tok)):
         return False
-    return not (all(DIGEST_PIECE.match(x) for x in suspects) and _digest_context(whole, prev[:MAX_SCAN_CHARS]))
+    return not _digests_only(whole, prev[:MAX_SCAN_CHARS])
 
 
 # `dockerd -H fd://` and `docker -H unix:///run/docker.sock`: -H is a daemon address there, and an
