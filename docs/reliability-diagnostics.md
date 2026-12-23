@@ -72,6 +72,18 @@ keeps its existing schema; use `model_status` for this runtime observation.
 
 A loading or unloading model has unknown residency; only a ready model is reported resident.
 
+## Completions without text
+
+An agent harness can show a finished turn with no text as "completed". The gateway separates the
+cases without storing content (INFER-640). The access log of a finished chat completion carries
+`completionShape` (`content`, `tool_calls`, `reasoning_only` or `empty`) and `finishReason`
+(`stop`, `length`, `tool_calls`, `content_filter`, `other` or `none`), and
+`homeserver_empty_completions_total{model,shape,finish_reason}` counts the last two shapes.
+`reasoning_only` with `length` means the output-token limit was spent on reasoning. A stream that
+ended without any finish reason is `stream_failed`, not an empty completion. If the harness reports
+an empty turn and none of these is recorded for the request, the response was dropped on the
+client side.
+
 ## Temporary model backoff
 
 Three eligible backend failures for the same minted authenticated key and known model within 60 seconds

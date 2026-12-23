@@ -79,7 +79,8 @@ import {
   MaintenanceWindowTokenError,
   type MaintenanceWindowDependencies,
 } from "./maintenance-window.js";
-import { makeError, sendError, classifyUpstreamError, projectUpstreamError, toBusyReason } from "./errors.js";
+import { makeError, sendError, classifyUpstreamError, connectionFailureReason, projectUpstreamError, toBusyReason } from "./errors.js";
+import { ChatCompletionShape, type CompletionFinishReason, type CompletionShape } from "./chat-completion-shape.js";
 import { createAccessLogger, setDefaultLogger, defaultLogger } from "./access-log.js";
 import { readUpstreamGenerations } from "./residency-generation.js";
 import { SocketJobWindowHold } from "./job-window-hold.js";
@@ -91,7 +92,7 @@ import { sweepCodeLoopSandboxes } from "./code-loop.js";
 import { gatewayRelease } from "./gateway-release.js";
 import { stopTransientCodeLoopUnit } from "./code-loop-cage.js";
 import { probeCodeLoopTransport } from "./code-loop-transport.js";
-import { recordRequest, recordAdmissionRejection, recordRateLimited, recordTtft, recordAudioSeconds, recordImagesGenerated, recordDegeneracyDetected, recordServedModelMismatchShadow, recordReviewCascade, inflightInc, inflightDec, currentM5InflightRequests, renderMetrics } from "./metrics.js";
+import { recordRequest, recordAdmissionRejection, recordRateLimited, recordTtft, recordAudioSeconds, recordImagesGenerated, recordDegeneracyDetected, recordEmptyCompletion, recordServedModelMismatchShadow, recordReviewCascade, inflightInc, inflightDec, currentM5InflightRequests, renderMetrics } from "./metrics.js";
 import { recordFeedback } from "./feedback.js";
 import { modelEvalsPayload } from "./model-evals-portal.js";
 import { poisonClearOnDisconnect, requestPoisonClear } from "./poison-clear.js";
@@ -2193,6 +2194,40 @@ function makeChatUpstreamClientErrorEnvelope(
   });
 }
 
+/** The backend answered but could not take the request now: loading a model, or at its own limit. */
+function isUpstreamBusyStatus(status: number): boolean {
+  return status === 503 || status === 429;
+}
+
+/**
+ * INFER-640: a busy backend is retryable backpressure, not a dead backend. Same envelope as the
+ * SystemOne route: `server_busy` + `busy_reason: "upstream_busy"` + Retry-After, billed zero. Like
+ * there, `outcome` stays `upstream_unavailable`, which counts the refusal as `upstream_busy`.
+ */
+function refuseUpstreamBusy(
+  res: ServerResponse,
+  cfg: HomeserverConfig,
+  lctx: LogCtx,
+  ...emitTraces: Array<(outcome: "upstream_unavailable") => void>
+): MeteredResult {
+  lctx.status = 503;
+  lctx.outcome = "upstream_unavailable";
+  lctx.errorClass = "server_busy";
+  lctx.retryAfterS = cfg.busyRetryAfterSeconds;
+  for (const emit of emitTraces) emit("upstream_unavailable");
+  sendError(res, makeError("server_busy", { retryAfterSeconds: cfg.busyRetryAfterSeconds, busyReason: "upstream_busy" }));
+  return ZERO_RESULT;
+}
+
+/** INFER-640: log what a finished completion contained, and count it when a client would see nothing. */
+function recordCompletionShape(lctx: LogCtx, model: string | null, shape: ChatCompletionShape): void {
+  lctx.finishReason = shape.finishReason;
+  lctx.completionShape = shape.shape;
+  if (shape.shape === "empty" || shape.shape === "reasoning_only") {
+    recordEmptyCompletion(model, shape.shape, shape.finishReason);
+  }
+}
+
 function modelNotFoundResult(): MeteredResult {
   return {
     ...ZERO_RESULT,
@@ -2529,7 +2564,7 @@ async function handleChatProxy(
       }
       const kind = classifyUpstreamError(err);
       if (kind === null) throw err;
-      const envelope = projectUpstreamError(kind, cfg.busyRetryAfterSeconds);
+      const envelope = projectUpstreamError(kind, cfg.busyRetryAfterSeconds, connectionFailureReason(err));
       lctx.status = envelope.status;
       lctx.outcome = kind;
       lctx.errorClass = kind;
@@ -2575,6 +2610,9 @@ async function handleChatProxy(
         sendError(res, envelope);
         return { ...ZERO_RESULT, traceOutcome: "bad_request", traceErrorClass: clientError };
       }
+      if (isUpstreamBusyStatus(upstream.status)) {
+        return refuseUpstreamBusy(res, cfg, lctx, emitInferenceTrace, emitResponseTrace);
+      }
       // #23: any other non-2xx upstream status — DO NOT echo the upstream body verbatim. An
       // LM Studio / llama-swap error body can carry internal detail (file/model paths, host:port,
       // stack-like text) that would leak to a friend-facing client. Normalize to a static
@@ -2584,7 +2622,7 @@ async function handleChatProxy(
       lctx.errorClass = "upstream_unavailable";
       emitInferenceTrace("upstream_unavailable");
       emitResponseTrace("upstream_unavailable");
-      sendError(res, makeError("upstream_unavailable"));
+      sendError(res, makeError("upstream_unavailable", { upstreamReason: "backend_error" }));
       return ZERO_RESULT;
     }
 
@@ -2618,9 +2656,10 @@ async function handleChatProxy(
     let tail = "";
     // SINGLE SSE line buffer, ALWAYS maintained (not just under owner-logging). It drives BOTH
     // TTFT detection and owner-log assembly off COMPLETE frames, so a `data:` frame split across
-    // two TCP chunks is reassembled before we look for content (M4). extractStreamedContent never
-    // throws on a partial/malformed frame — it just contributes nothing until the line completes.
+    // two TCP chunks is reassembled before we look for content (M4). The shape never throws on a
+    // partial/malformed frame — it just contributes nothing until the line completes.
     let sseBuf = "";
+    const shape = new ChatCompletionShape();
     let assembled = ownerLog ? "" : null;
     // TTFT: the first COMPLETE SSE frame carrying non-empty delta content marks "first token". A
     // leading SSE comment / role-only frame is not content. Detection runs on whole buffered lines,
@@ -2636,7 +2675,7 @@ async function handleChatProxy(
       if (nl !== -1) {
         const complete = sseBuf.slice(0, nl + 1);
         sseBuf = sseBuf.slice(nl + 1);
-        const content = extractStreamedContent(complete);
+        const content = shape.feedSse(complete);
         if (ttftMs === null && content !== "") {
           ttftMs = Date.now() - upstreamCallStart;
         }
@@ -2709,6 +2748,13 @@ async function handleChatProxy(
       if (relayErr instanceof ServedIdentityMismatchError) identityMismatch = true;
       else streamFailed = true;
     }
+
+    // INFER-640: a backend that dies behind llama-swap can close the relay cleanly. Without a finish
+    // reason, a [DONE] marker or an error frame the completion was cut off: report it as truncated
+    // (terminal error frame, billed zero) instead of letting it look like a finished, empty turn.
+    // The last line may lack a newline, so it is observed here before the verdict.
+    const trailingContent = sseBuf === "" ? "" : shape.feedSse(sseBuf);
+    if (!streamFailed && !identityMismatch && !degenerate && !shape.streamTerminated) streamFailed = true;
 
     if (identityMismatch && !clientAborted) {
       // INFER-343: the mismatching frame was NOT forwarded. If it was the first frame (the normal
@@ -2821,9 +2867,9 @@ async function handleChatProxy(
     const usage = parseTrailingUsage(tail);
     const { prompt, completion } = parseTrailingUsageBreakdown(tail);
     const timings = parseTrailingTimings(tail);
-    // Flush any trailing partial buffer (a final line without a newline) for TTFT + assembly.
+    // Account for the trailing partial buffer (a final line without a newline) in TTFT + assembly.
     if (sseBuf !== "") {
-      const content = extractStreamedContent(sseBuf);
+      const content = trailingContent;
       if (ttftMs === null && content !== "") {
         ttftMs = Date.now() - upstreamCallStart;
       }
@@ -2856,6 +2902,7 @@ async function handleChatProxy(
         surface: "model",
       });
     }
+    recordCompletionShape(lctx, parsed.model, shape);
     emitInferenceTrace("ok");
     emitResponseTrace("ok");
     if (assembled !== null) {
@@ -2909,7 +2956,7 @@ async function handleChatProxy(
     }
     const kind = classifyUpstreamError(err);
     if (kind === null) throw err;
-    const envelope = projectUpstreamError(kind, cfg.busyRetryAfterSeconds);
+    const envelope = projectUpstreamError(kind, cfg.busyRetryAfterSeconds, connectionFailureReason(err));
     lctx.status = envelope.status;
     lctx.outcome = kind;
     lctx.errorClass = kind;
@@ -2953,12 +3000,15 @@ async function handleChatProxy(
       sendError(res, envelope);
       return { ...ZERO_RESULT, traceOutcome: "bad_request", traceErrorClass: clientError };
     }
+    if (isUpstreamBusyStatus(upstream.status)) {
+      return refuseUpstreamBusy(res, cfg, lctx, emitInferenceTrace, emitResponseTrace);
+    }
     lctx.status = 502;
     lctx.outcome = "upstream_unavailable";
     lctx.errorClass = "upstream_unavailable";
     emitInferenceTrace("upstream_unavailable");
     emitResponseTrace("upstream_unavailable");
-    sendError(res, makeError("upstream_unavailable"));
+    sendError(res, makeError("upstream_unavailable", { upstreamReason: "backend_error" }));
     return ZERO_RESULT;
     }
 
@@ -3014,6 +3064,9 @@ async function handleChatProxy(
       emitResponseTrace("degenerate");
       return { ...ZERO_RESULT, ...timings };
     }
+    const shape = new ChatCompletionShape();
+    shape.feedBody(json.choices);
+    recordCompletionShape(lctx, parsed.model, shape);
     if (ownerLog) {
       recordOwnerChat(
         contentCapture,
@@ -3097,30 +3150,6 @@ function parseTrailingUsage(tail: string): number | null {
 }
 
 // ─── Owner-log helpers ─────────────────────────────────────────────────────────────────
-
-/**
- * Extract the concatenated `choices[].delta.content` from a run of complete SSE lines.
- * Never throws — a malformed frame just contributes nothing. Used to assemble the full
- * completion text for the owner-log row as the stream passes through the existing tap, with
- * NO second upstream call.
- */
-function extractStreamedContent(sse: string): string {
-  let out = "";
-  for (const raw of sse.split("\n")) {
-    const line = raw.trim();
-    if (!line.startsWith("data:")) continue;
-    const payload = line.slice("data:".length).trim();
-    if (payload === "" || payload === "[DONE]") continue;
-    try {
-      const json = JSON.parse(payload) as { choices?: Array<{ delta?: { content?: string } }> };
-      const piece = json.choices?.[0]?.delta?.content;
-      if (typeof piece === "string") out += piece;
-    } catch {
-      // Partial / non-JSON frame — skip it.
-    }
-  }
-  return out;
-}
 
 /**
  * Best-effort prompt/completion token breakdown from the terminal usage frame of an SSE tail.
@@ -5131,6 +5160,9 @@ interface LogCtx {
   totalMs: number | null;
   admission: string | null;
   retryAfterS: number | null;
+  /** Chat completions only, set when one finished (INFER-640). */
+  finishReason?: CompletionFinishReason;
+  completionShape?: CompletionShape;
   /** sha256(token) of the minted key — for the owner's own request_log joins. null otherwise. */
   keyHash: string | null;
 }
