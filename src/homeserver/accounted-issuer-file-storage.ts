@@ -121,7 +121,8 @@ export async function openAccountedIssuerFileStorage(options: AccountedIssuerFil
         await handle.sync(); signal.throwIfAborted();
         need(same(after, await handle.stat({bigint: true})) && same(after, await fs.lstat(path, {bigint: true})), "file_changed");
       }
-      return {text: new TextDecoder("utf-8", {fatal: true}).decode(buffer.subarray(0, size)), stat: after};
+      // Protocol files are ASCII. latin1 keeps one character per byte, so a foreign byte can never disappear.
+      return {text: buffer.toString("latin1", 0, size), stat: after};
     } finally {await handle.close();}
   }
   async function exists(name: string, signal: AbortSignal): Promise<boolean> {

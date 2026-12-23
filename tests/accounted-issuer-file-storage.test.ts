@@ -138,6 +138,14 @@ describe.skipIf(ROOT_SKIP)("LOCAL physical-file issuer CAS backend", () => {
     await fs.writeFile(lock,text.slice(0,cut)+'!',{mode:0o600});
     await expect(f.backend.storage.read(f.signal)).rejects.toMatchObject({code:'journal_quarantined'});
   });
+  it.each([[0xef,0xbb,0xbf],[0xff]])("receipts holding non-protocol bytes %j are foreign, not a rival's prefix", async(...bytes)=>{
+    const f=await seeded(),lock=join(f.directory,`journal-${f.initial.version}.lock`),raw=Buffer.from(bytes.filter(b=>typeof b==='number'));
+    await fs.writeFile(lock,raw,{mode:0o600});
+    await expect(f.backend.storage.read(f.signal)).rejects.toMatchObject({code:'journal_quarantined'});await fs.unlink(lock);
+    expect(await f.backend.storage.compareAndSwap(f.initial.version,{value:1},f.signal)).toBe(true);
+    await fs.writeFile(join(f.directory,`journal-${f.initial.version}.commit`),raw);
+    await expect(f.backend.storage.read(f.signal)).rejects.toMatchObject({code:'transition_incomplete'});
+  });
   it("a journal replaced while it is being inspected is in progress, not damage", async()=>{
     const f=await seeded(),rival=await openAccountedIssuerFileStorage(f.options);handles.push(rival);
     expect(await rival.storage.compareAndSwap(f.initial.version,{value:1},f.signal)).toBe(true);

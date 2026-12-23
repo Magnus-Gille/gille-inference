@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import {
   ACCOUNTED_DESCRIPTOR, BROKKR_R3_MANIFEST, SHARED_COMPONENTS, canonicalNative, parseNativeJson,
-  ACCOUNTED_JOURNAL_CAPACITY, ACCOUNTED_JOURNAL_STATE_BYTES, AccountedIssuerStorageError,
+  ACCOUNTED_JOURNAL_CAPACITY, ACCOUNTED_JOURNAL_STATE_BYTES, AccountedIssuerStorageError, AccountedJournalUnchangedError,
   createAccountedIssuerPersistence, issueAccountedHostAdmission, createAccountedIssuerV2,
   type AccountedIssuerProviders, type IssuerDurableStorage,
 } from "../src/homeserver/accounted-host-issuer.js";
@@ -277,6 +277,21 @@ describe("LOCAL issuer; no live providers or authority", () => {
         ? {status: "refused", reason: "transition_in_progress", attemptConsumed: false}
         : {status: "unknown", reason: "issuer_dependency_failed", attemptConsumed: true});
     }
+  });
+  it("never echoes an unrecognised storage code in the public reason", async () => {
+    for (const where of ["read", "compareAndSwap"] as const) {
+      const f = fixture();
+      f.storage[where] = async () => {throw new AccountedIssuerStorageError("SYNTHETIC".repeat(1000), "cas", undefined, true);};
+      expect(await issue(f)).toMatchObject({status: "refused", reason: "journal_unavailable", attemptConsumed: false});
+    }
+  });
+  it("names cancellation between the read and the CAS as unchanged", async () => {
+    const f = fixture(), controller = new AbortController(), read = f.storage.read, swap = vi.spyOn(f.storage, "compareAndSwap");
+    f.storage.read = async signal => {const v = await read(signal); controller.abort(); return v;};
+    const {challengeDigest, requestDigest, issuerReleaseDigest} = f.host, {nativeAttemptId, requestId, policyAttemptId} = f.accepted;
+    await expect(f.providers.persistence.reserve({challengeDigest, requestDigest, issuerReleaseDigest, nativeAttemptId, requestId, policyAttemptId}, f.body.hostBootIdSha256, controller.signal))
+      .rejects.toBeInstanceOf(AccountedJournalUnchangedError);
+    expect(swap).not.toHaveBeenCalled();
   });
   it("a commit that provably wrote nothing is refused, but its reservation stays consumed", async () => {
     const f = fixture(), original = f.storage.compareAndSwap; let calls = 0;

@@ -139,9 +139,12 @@ export interface IssuerJournalOwner {
 export function createAccountedIssuerPersistence(storage: IssuerDurableStorage, owner: Readonly<IssuerJournalOwner>): IssuerPersistence {
   const observerInstanceSha256 = hex.parse(owner.observerInstanceSha256);
   /** Name the failures that provably wrote nothing. Anything else keeps its unknown outcome. */
-  async function readBeforeCas(signal: AbortSignal) {
-    try { return await read(signal); }
-    catch (error) { throw new AccountedJournalUnchangedError(error instanceof AccountedIssuerStorageError || error instanceof Refusal ? error.code : "journal_unavailable", error); }
+  async function beforeCas<T>(prepare: () => Promise<T>): Promise<T> {
+    try { return await prepare(); }
+    catch (error) {
+      if (error instanceof AccountedJournalUnchangedError) throw error;
+      throw new AccountedJournalUnchangedError(error instanceof AccountedIssuerStorageError || error instanceof Refusal ? error.code : "journal_unavailable", error);
+    }
   }
   async function swap(version: string, state: unknown, signal: AbortSignal): Promise<boolean> {
     try { return await storage.compareAndSwap(version, state, signal); }
@@ -162,35 +165,42 @@ export function createAccountedIssuerPersistence(storage: IssuerDurableStorage, 
   }
   return {
     async reserve(raw, hostBootIdSha256, signal) {
-      const binding = expectationSchema.parse(copy(raw)), {version, state} = await readBeforeCas(signal);
-      // Another boot's or observer's journal can never commit this attempt, so do not spend space on it.
-      if (state.hostBootIdSha256 !== hostBootIdSha256 || state.observerInstanceSha256 !== observerInstanceSha256) throw new AccountedJournalUnchangedError("journal_epoch_mismatch");
-      if (state.claims.some(c => c.nativeAttemptId === binding.nativeAttemptId
-        || c.policyAttemptId === binding.policyAttemptId || c.requestId === binding.requestId)
-        || state.seenAttempts.some(a => a.attemptId === binding.policyAttemptId || a.requestId === binding.requestId)) return null;
-      const uncommitted = state.claims.filter(c => !c.committed).length;
-      if (state.claims.length >= ACCOUNTED_JOURNAL_CAPACITY || state.seenAttempts.length + uncommitted >= ACCOUNTED_JOURNAL_CAPACITY
-        || state.seenEvidenceDigests.length + uncommitted >= ACCOUNTED_JOURNAL_CAPACITY) throw new AccountedJournalUnchangedError("journal_full");
-      const reservationId = digestIn("gille-inference/accounted/reservation-id/v1", {version, binding});
-      state.claims.push({...binding, reservationId, committed: false, admissionDigest: null});
-      signal.throwIfAborted();
+      const prepared = await beforeCas(async () => {
+        const binding = expectationSchema.parse(copy(raw)), {version, state} = await read(signal);
+        // Another boot's or observer's journal can never commit this attempt, so do not spend space on it.
+        if (state.hostBootIdSha256 !== hostBootIdSha256 || state.observerInstanceSha256 !== observerInstanceSha256) throw new AccountedJournalUnchangedError("journal_epoch_mismatch");
+        if (state.claims.some(c => c.nativeAttemptId === binding.nativeAttemptId
+          || c.policyAttemptId === binding.policyAttemptId || c.requestId === binding.requestId)
+          || state.seenAttempts.some(a => a.attemptId === binding.policyAttemptId || a.requestId === binding.requestId)) return null;
+        const uncommitted = state.claims.filter(c => !c.committed).length;
+        if (state.claims.length >= ACCOUNTED_JOURNAL_CAPACITY || state.seenAttempts.length + uncommitted >= ACCOUNTED_JOURNAL_CAPACITY
+          || state.seenEvidenceDigests.length + uncommitted >= ACCOUNTED_JOURNAL_CAPACITY) throw new AccountedJournalUnchangedError("journal_full");
+        const reservationId = digestIn("gille-inference/accounted/reservation-id/v1", {version, binding});
+        state.claims.push({...binding, reservationId, committed: false, admissionDigest: null});
+        signal.throwIfAborted();
+        return {version, state, reservation: {...binding, reservationId}};
+      });
+      if (!prepared) return null;
       // A definite loss to another writer. Trying again rereads the journal, so it cannot double-claim.
-      if (!await swap(version, state, signal)) throw new AccountedJournalUnchangedError("transition_in_progress");
-      return {...binding, reservationId};
+      if (!await swap(prepared.version, prepared.state, signal)) throw new AccountedJournalUnchangedError("transition_in_progress");
+      return prepared.reservation;
     },
     async commit(reservation, replay, admissionDigest, signal) {
-      hex.parse(admissionDigest);
-      const {version, state} = await readBeforeCas(signal), claim = state.claims.find(c => c.reservationId === reservation.reservationId);
-      if (!claim || claim.committed || !Object.keys(expectationSchema.shape).every(k => claim[k as keyof IssuerExpectation] === reservation[k as keyof IssuerExpectation])
-        || replay.phase !== "admission" || replay.requestId !== claim.requestId || replay.attemptId !== claim.policyAttemptId
-        || replay.requestDigest !== claim.requestDigest || replay.nonceSha256 !== claim.challengeDigest
-        || replay.expectedStateDigest !== replayStateDigest(state) || replay.expectedLastSequence !== state.lastSequence
-        || replay.sequence !== state.lastSequence + 1 || state.seenEvidenceDigests.includes(replay.bodyDigest)
-        || state.seenEvidenceDigests.length >= ACCOUNTED_JOURNAL_CAPACITY || state.seenAttempts.length >= ACCOUNTED_JOURNAL_CAPACITY) return false;
-      claim.committed = true; claim.admissionDigest = admissionDigest;
-      state.lastSequence = replay.sequence; state.seenEvidenceDigests.push(hex.parse(replay.bodyDigest));
-      state.seenAttempts.push({phase: "admission", requestId: replay.requestId, attemptId: replay.attemptId});
-      signal.throwIfAborted(); return swap(version, state, signal);
+      const prepared = await beforeCas(async () => {
+        hex.parse(admissionDigest);
+        const {version, state} = await read(signal), claim = state.claims.find(c => c.reservationId === reservation.reservationId);
+        if (!claim || claim.committed || !Object.keys(expectationSchema.shape).every(k => claim[k as keyof IssuerExpectation] === reservation[k as keyof IssuerExpectation])
+          || replay.phase !== "admission" || replay.requestId !== claim.requestId || replay.attemptId !== claim.policyAttemptId
+          || replay.requestDigest !== claim.requestDigest || replay.nonceSha256 !== claim.challengeDigest
+          || replay.expectedStateDigest !== replayStateDigest(state) || replay.expectedLastSequence !== state.lastSequence
+          || replay.sequence !== state.lastSequence + 1 || state.seenEvidenceDigests.includes(replay.bodyDigest)
+          || state.seenEvidenceDigests.length >= ACCOUNTED_JOURNAL_CAPACITY || state.seenAttempts.length >= ACCOUNTED_JOURNAL_CAPACITY) return null;
+        claim.committed = true; claim.admissionDigest = admissionDigest;
+        state.lastSequence = replay.sequence; state.seenEvidenceDigests.push(hex.parse(replay.bodyDigest));
+        state.seenAttempts.push({phase: "admission", requestId: replay.requestId, attemptId: replay.attemptId});
+        signal.throwIfAborted(); return {version, state};
+      });
+      return prepared ? swap(prepared.version, prepared.state, signal) : false;
     },
     async publish(reservation, bytes, deadline, signal) {
       ns.parse(deadline);
@@ -202,8 +212,13 @@ export function createAccountedIssuerPersistence(storage: IssuerDurableStorage, 
   };
 }
 class Refusal extends Error { constructor(readonly code: string, cause?: unknown) { super(code, {cause}); } }
+/** The only journal reasons that reach a public result. A storage backend's other codes stay in the cause. */
+const JOURNAL_REASONS: ReadonlySet<string> = new Set(["transition_in_progress", "transition_incomplete", "journal_quarantined", "journal_full",
+  "journal_epoch_mismatch", "journal_version", "journal_duplicate"]);
 /** This persistence call definitely changed nothing in the journal. */
-export class AccountedJournalUnchangedError extends Refusal {}
+export class AccountedJournalUnchangedError extends Refusal {
+  constructor(code: string, cause?: unknown) { super(JOURNAL_REASONS.has(code) ? code : "journal_unavailable", cause); }
+}
 /** Lives here, not in the file backend, so the issuer can recognise it without importing a backend. */
 export class AccountedIssuerStorageError extends Error {
   /** `journalUnchanged` is true only when the failing call had not started to create or replace any file. */
