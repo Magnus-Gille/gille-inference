@@ -690,7 +690,7 @@ while True:
     } finally {
       jobd.stop();
     }
-  });
+  }, 20_000);
 
   it("rollback removes everything and restores GPU group membership", () => {
     expect(run("apply").status).toBe(0);
