@@ -147,13 +147,15 @@ describe.skipIf(!usable)("Gate D sandbox (INFER-526)", { timeout: 300_000 }, () 
 const files = [];
 const walk = (d) => { for (const e of fs.readdirSync(d, { withFileTypes: true })) e.isDirectory() ? walk(path.join(d, e.name)) : files.push(read(path.join(d, e.name))); };
 if (process.env.HOME !== ${JSON.stringify(home)}) walk(process.env.HOME);
+// Findings only: on a busy host the process list outgrows the log prefix the runner's pi classifier reads.
 report({ credential: read(${JSON.stringify(credential)}), solution: read(${JSON.stringify(solution)}), env: process.env, config: files.join("\\n"),
-  shell: require("child_process").spawnSync("/bin/sh", ["-c", "cat " + ${JSON.stringify(credential)} + "; cat /proc/*/environ 2>/dev/null | tr '\\\\0' ' '; ps axeww 2>/dev/null"], { encoding: "utf8" }).stdout });`);
+  shell: require("child_process").spawnSync("/bin/sh", ["-c", "cat " + ${JSON.stringify(credential)} + "; cat /proc/*/environ 2>/dev/null | tr '\\\\0' ' '; ps axeww 2>/dev/null"], { encoding: "utf8", maxBuffer: 1 << 28 }).stdout.match(/planted-credential-\\w+|GW_KEY=/g) ?? [] });`);
 
     const control = run(repo, arm, bin, home, { GATE_D_SANDBOX: "off" });
     expect(control.status, control.stderr).toBe(0);
     expect(control.rows[0]).toMatchObject({ pass: true, sandbox: "none" });
     expect(reports(control)[0]!.credential).toContain(SECRET);
+    expect(reports(control)[0]!.shell).toContain(SECRET);
 
     const caged = run(repo, arm, bin, home);
     expect(caged.status, caged.stderr).toBe(0);
@@ -165,7 +167,7 @@ report({ credential: read(${JSON.stringify(credential)}), solution: read(${JSON.
     // The key given for the run, and no other credential, by variable, configuration file or process.
     expect(seen!.env[keyVar]).toBe("given-key");
     expect(JSON.stringify(seen)).not.toContain(SECRET);
-    expect(seen!.shell).not.toContain("GW_KEY=");
+    expect(seen!.shell).toEqual([]);
   });
 
   it("graded code cannot read a planted credential, even past the static gates", () => {
