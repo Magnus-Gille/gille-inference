@@ -32,6 +32,9 @@ export interface Token {
 
 const CPP_PUNCT = ["::", "->", "<<=", ">>=", "...", "&&", "||", "==", "!=", "<=", ">=", "++", "--", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^="];
 
+/** Python tokens; `opaque` marks a source with an unclosed or unmodelled string (fail closed). */
+export type PyTokens = Token[] & { opaque?: boolean };
+
 /** C++ tokens; `opaque` marks a source using a form the lexer does not model (fail closed). */
 export type CppTokens = Token[] & { opaque?: boolean; defines?: Set<string> };
 
@@ -414,7 +417,8 @@ export function armConstructs(tokens: CppTokens, arm: TokenRange, className: str
  * True when the arm's first statement returns `new [::]<className>(args);` with plain operands
  * (INFER-584), optionally as the first statement of a `{ ... }` block that opens the arm. The arm
  * must hold no preprocessor-conditional code, and no identifier in the statement may be a macro
- * the source defines.
+ * the source defines. Like `armConstructs`, `cppCaseArms` inspects active `switch` arms anywhere
+ * in the file rather than restricting to a named enclosing function.
  */
 export function armReturnsNew(tokens: CppTokens, arm: TokenRange, className: string): boolean {
   if (anyConditional(tokens, arm.start, arm.end)) return false;
@@ -688,12 +692,12 @@ function simpleReplacementFields(body: string): boolean {
   return true;
 }
 
-const MAX_PY_INTERP_DEPTH = 32;
+const MAX_PY_INTERP_DEPTH = 64;
 
 /**
  * Scan one `{...}` replacement field inside a Python 3.12+ (PEP 701) f-/t-string, starting right
  * after the opening `{`. Handles nested strings (including same-delimiter quotes), comments,
- * newlines, balanced `()`/`[]`/`{}`, and format specs after a top-level `:` (excluding `:=`).
+ * newlines, balanced `()`/`[]`/`{}`, and format specs after a top-level `:`.
  * Returns `{ end, ok }` where `end` is just past the closing `}`.
  */
 function scanPythonField(source: string, start: number, depth: number): { end: number; ok: boolean } {
@@ -707,7 +711,7 @@ function scanPythonField(source: string, start: number, depth: number): { end: n
     if (inFormatSpec) {
       if (c === "}") return { end: j + 1, ok: true };
       if (c === "{") {
-        const nested = scanPythonField(source, j + 1, depth + 1);
+        const nested = scanPythonField(source, j + 1, depth);
         if (!nested.ok) return nested;
         j = nested.end;
         continue;
@@ -737,21 +741,23 @@ function scanPythonField(source: string, start: number, depth: number): { end: n
       continue;
     }
     if (c === ":" && exprDepth === 0) {
-      if (source[j + 1] === "=") {
-        j += 2;
-        continue;
-      }
       inFormatSpec = true;
       j++;
       continue;
     }
     const str = /^([rRbBuUfFtT]{0,2})('''|"""|'|")/.exec(source.slice(j, j + 5));
-    if (str) {
+    if (str && (str[1]!.length === 0 || j === 0 || !/[A-Za-z0-9_]/.test(source[j - 1]!))) {
       const nestedPrefix = str[1]!.toLowerCase();
       const nestedQuote = str[2]!;
       const bodyStart = j + str[0].length;
       if (/[ft]/.test(nestedPrefix)) {
-        const nested = scanPythonInterpolatedString(source, bodyStart, nestedQuote, depth + 1);
+        const nested = scanPythonInterpolatedString(
+          source,
+          bodyStart,
+          nestedQuote,
+          nestedPrefix.includes("r"),
+          depth + 1,
+        );
         if (!nested.ok) return { end: nested.end, ok: false };
         j = nested.end + nestedQuote.length;
       } else {
@@ -787,6 +793,7 @@ function scanPythonInterpolatedString(
   source: string,
   start: number,
   quote: string,
+  isRaw: boolean,
   depth = 0,
 ): { end: number; ok: boolean; body: string } {
   if (depth > MAX_PY_INTERP_DEPTH) return { end: source.length, ok: false, body: "" };
@@ -801,7 +808,26 @@ function scanPythonInterpolatedString(
       return { end: j, ok: false, body: source.slice(start, j) };
     }
     if (c === "\\") {
-      j += source[j + 1] === "\r" && source[j + 2] === "\n" ? 3 : 2;
+      if (!isRaw && source[j + 1] === "N" && source[j + 2] === "{") {
+        const close = source.indexOf("}", j + 3);
+        const nl = quote.length === 1 ? source.indexOf("\n", j + 3) : -1;
+        if (close < 0 || (nl >= 0 && nl < close)) {
+          const end = close < 0 ? (nl >= 0 ? nl : n) : nl;
+          return { end, ok: false, body: source.slice(start, end) };
+        }
+        j = close + 1;
+        continue;
+      }
+      if (source[j + 1] === "\\" || source[j + 1] === "'" || source[j + 1] === "\"") {
+        j += 2;
+        continue;
+      }
+      if (!isRaw && (source[j + 1] === "\n" || (source[j + 1] === "\r" && source[j + 2] === "\n"))) {
+        j += source[j + 1] === "\n" ? 2 : 3;
+        continue;
+      }
+      // Never swallow `{` (PEP 701: `f"\{x}"` and `rf"\{x}"` start a replacement field).
+      j += 1;
       continue;
     }
     if (c === "{") {
@@ -809,7 +835,7 @@ function scanPythonInterpolatedString(
         j += 2;
         continue;
       }
-      const field = scanPythonField(source, j + 1, depth + 1);
+      const field = scanPythonField(source, j + 1, depth);
       if (!field.ok) return { end: field.end, ok: false, body: source.slice(start, field.end) };
       j = field.end;
       continue;
@@ -823,10 +849,11 @@ function scanPythonInterpolatedString(
  * Tokenise Python enough to read literals: comments, strings (all prefixes, triple quotes, and
  * PEP 701 f-/t-strings), brackets, indentation, and logical lines. A `"\n"` op token ends each
  * logical line outside brackets; the first token of a logical line carries its column `indent`
- * and is marked `col0` when `indent === 0` (module scope).
+ * and is marked `col0` when `indent === 0` (module scope). Any unclosed or over-nested string
+ * marks the whole returned `PyTokens` array `opaque` so callers fail closed.
  */
-export function lexPython(source: string): Token[] {
-  const tokens: Token[] = [];
+export function lexPython(source: string): PyTokens {
+  const tokens: PyTokens = [];
   let i = 0;
   const n = source.length;
   let depth = 0;
@@ -871,7 +898,8 @@ export function lexPython(source: string): Token[] {
       const prefix = str[1]!.toLowerCase();
       const quote = str[2]!;
       if (/[ft]/.test(prefix)) {
-        const scanned = scanPythonInterpolatedString(source, i + str[0].length, quote);
+        const scanned = scanPythonInterpolatedString(source, i + str[0].length, quote, prefix.includes("r"));
+        if (!scanned.ok) tokens.opaque = true;
         i = scanned.ok ? scanned.end + quote.length : scanned.end;
         // An f-/t-string's replacement fields are code. Only plain names and attribute chains (with
         // an optional conversion and format spec) are modelled; anything else (a call, a walrus, a
@@ -901,6 +929,7 @@ export function lexPython(source: string): Token[] {
         body += source[j];
         j++;
       }
+      if (!ok) tokens.opaque = true;
       i = ok ? j + quote.length : j;
       const plain = ok && (prefix === "r" || (prefix === "" && !body.includes("\\")));
       push({ kind: "str", text: "str", ...(plain ? { value: body } : {}) });
@@ -1103,6 +1132,7 @@ function newChainTargetsBefore(chain: AssignmentChain, k: number): string[] | nu
  */
 export function pythonDictLiteralValue(source: string, name: string, key: string): string | null {
   const tokens = lexPython(source);
+  if (tokens.opaque === true) return null;
   // INFER-546: forms that can bind or mutate a name without a plain assignment the alias scan
   // models (an assignment expression, a global/nonlocal declaration, reflective access) make the
   // whole module "not proven".

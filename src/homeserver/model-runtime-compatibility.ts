@@ -153,10 +153,12 @@ export interface ArchitectureFamily {
   requireConverterRegistration?: boolean;
 }
 
-function pythonLogicalLines(source: string): Token[][] {
+function pythonLogicalLines(source: string): Token[][] | null {
+  const tokens = lexPython(source);
+  if (tokens.opaque === true) return null;
   const lines: Token[][] = [];
   let current: Token[] = [];
-  for (const token of lexPython(source)) {
+  for (const token of tokens) {
     if (token.kind === "op" && token.text === "\n") {
       if (current.length > 0) lines.push(current);
       current = [];
@@ -164,6 +166,127 @@ function pythonLogicalLines(source: string): Token[][] {
   }
   if (current.length > 0) lines.push(current);
   return lines;
+}
+
+const PY_COMPOUND_HEADS = new Set(["if", "elif", "else", "for", "async", "while", "try", "except", "finally", "with", "match", "case"]);
+
+function topLevelColonIndex(tokens: Token[]): number {
+  let depth = 0;
+  for (let i = 0; i < tokens.length; i++) {
+    const token = tokens[i]!;
+    if (token.kind === "op" && (token.text === "(" || token.text === "[" || token.text === "{")) depth++;
+    else if (token.kind === "op" && (token.text === ")" || token.text === "]" || token.text === "}") && depth > 0) depth--;
+    else if (depth === 0 && token.kind === "op" && token.text === ":") return i;
+  }
+  return -1;
+}
+
+function classHeaderHasInlineBody(line: Token[]): boolean {
+  const colon = topLevelColonIndex(line);
+  return colon < 0 || colon < line.length - 1;
+}
+
+/**
+ * True when a Python simple statement binds, rebinds, aliases, imports, or deletes `target`
+ * (excluding attribute accesses like `self.<target>`). When `allowPlainImport` is true,
+ * `import <target>` / `from m import <target>` without an `as` rename is allowed.
+ */
+function stmtBindsOrDeletesName(
+  stmt: Token[],
+  target: string,
+  opts: { allowPlainImport?: boolean } = {},
+): boolean {
+  if (stmt.length === 0) return false;
+  const isTarget = (idx: number) =>
+    stmt[idx]?.kind === "name" && stmt[idx]!.text === target && stmt[idx - 1]?.text !== ".";
+
+  // `def target`, `async def target`, `class target`.
+  if (stmt[0]?.kind === "name" && (stmt[0].text === "def" || stmt[0].text === "class") && isTarget(1)) return true;
+  if (stmt[0]?.kind === "name" && stmt[0].text === "async" && stmt[1]?.text === "def" && isTarget(2)) return true;
+
+  // `del ... target ...`
+  if (stmt[0]?.kind === "name" && stmt[0].text === "del") {
+    return stmt.some((_, idx) => isTarget(idx));
+  }
+
+  // `as target` (with / except / import alias).
+  for (let i = 0; i + 1 < stmt.length; i++) {
+    if (stmt[i]!.kind === "name" && stmt[i]!.text === "as" && isTarget(i + 1)) return true;
+  }
+
+  // `import target` / `from ... import target` (when not allowed as plain import).
+  if (stmt[0]?.kind === "name" && (stmt[0].text === "import" || stmt[0].text === "from")) {
+    if (opts.allowPlainImport !== true) {
+      let seenImport = stmt[0].text === "import";
+      for (let i = 1; i < stmt.length; i++) {
+        if (!seenImport) {
+          if (stmt[i]!.kind === "name" && stmt[i]!.text === "import") seenImport = true;
+          continue;
+        }
+        if (isTarget(i) && stmt[i + 1]?.text !== "as") return true;
+      }
+    }
+    return false;
+  }
+
+  // `for ... target ... in ...` / `async for ... target ... in ...`
+  const forIdx = stmt[0]?.text === "for" ? 0 : stmt[0]?.text === "async" && stmt[1]?.text === "for" ? 1 : -1;
+  if (forIdx >= 0) {
+    let depth = 0;
+    for (let i = forIdx + 1; i < stmt.length; i++) {
+      const token = stmt[i]!;
+      if (token.kind === "op" && (token.text === "(" || token.text === "[" || token.text === "{")) depth++;
+      else if (token.kind === "op" && (token.text === ")" || token.text === "]" || token.text === "}") && depth > 0) depth--;
+      else if (depth === 0 && token.kind === "name" && token.text === "in") break;
+      if (isTarget(i)) return true;
+    }
+  }
+
+  // Walrus `target :=` at any bracket depth.
+  for (let i = 0; i + 1 < stmt.length; i++) {
+    if (isTarget(i) && stmt[i + 1]!.kind === "op" && stmt[i + 1]!.text === ":=") return true;
+  }
+
+  // Annotated assignment `target: ... = ...` at top level.
+  if (isTarget(0) && stmt[1]?.kind === "op" && stmt[1].text === ":") {
+    let depth = 0;
+    for (let i = 2; i < stmt.length; i++) {
+      const token = stmt[i]!;
+      if (token.kind === "op" && (token.text === "(" || token.text === "[" || token.text === "{")) depth++;
+      else if (token.kind === "op" && (token.text === ")" || token.text === "]" || token.text === "}") && depth > 0) depth--;
+      else if (depth === 0 && token.kind === "op" && token.text === "=") return true;
+    }
+  }
+
+  // Plain/augmented/chained/tuple assignment targeting `target` before the rightmost top-level assign op.
+  let depth = 0;
+  let lastAssignIdx = -1;
+  for (let i = 0; i < stmt.length; i++) {
+    const token = stmt[i]!;
+    if (token.kind === "op" && (token.text === "(" || token.text === "[" || token.text === "{")) depth++;
+    else if (token.kind === "op" && (token.text === ")" || token.text === "]" || token.text === "}") && depth > 0) depth--;
+    else if (depth === 0 && token.kind === "op" && token.text.endsWith("=") && !PY_COMPARISONS.has(token.text) && token.text !== ":=") {
+      lastAssignIdx = i;
+    }
+  }
+  if (lastAssignIdx >= 0) {
+    for (let i = 0; i < lastAssignIdx; i++) {
+      if (isTarget(i)) return true;
+    }
+  }
+  return false;
+}
+
+function lineTouchesName(line: Token[], target: string, opts: { allowPlainImport?: boolean } = {}): boolean {
+  const colon = line[0]?.kind === "name" && (PY_COMPOUND_HEADS.has(line[0].text) || line[0].text === "def" || line[0].text === "class")
+    ? topLevelColonIndex(line)
+    : -1;
+  if (colon >= 0) {
+    if (stmtBindsOrDeletesName(line.slice(0, colon), target, opts)) return true;
+    const inline = line.slice(colon + 1);
+    return inline.length > 0 && splitTopLevelSemicolons(inline).some((s) => stmtBindsOrDeletesName(s, target, opts));
+  }
+  return splitTopLevelSemicolons(line).some((s) => stmtBindsOrDeletesName(s, target, opts));
 }
 
 const PY_COMPARISONS = new Set(["==", "!=", "<=", ">="]);
@@ -182,40 +305,6 @@ function splitTopLevelSemicolons(tokens: Token[]): Token[][] {
   }
   if (current.length > 0) parts.push(current);
   return parts;
-}
-
-function classHeaderHasInlineBody(line: Token[]): boolean {
-  let depth = 0;
-  for (let i = 0; i < line.length; i++) {
-    const token = line[i]!;
-    if (token.kind === "op" && (token.text === "(" || token.text === "[" || token.text === "{")) depth++;
-    else if (token.kind === "op" && (token.text === ")" || token.text === "]" || token.text === "}") && depth > 0) depth--;
-    else if (depth === 0 && token.kind === "op" && token.text === ":") return i < line.length - 1;
-  }
-  return true;
-}
-
-function stmtMentionsModelArchAsTarget(stmt: Token[]): boolean {
-  if (stmt[0]?.kind === "name" && stmt[0].text === "del") {
-    return stmt.some((token, idx) =>
-      token.kind === "name" && token.text === "model_arch" && stmt[idx - 1]?.text !== "."
-    );
-  }
-  let depth = 0;
-  let lastAssignIdx = -1;
-  for (let i = 0; i < stmt.length; i++) {
-    const token = stmt[i]!;
-    if (token.kind === "op" && (token.text === "(" || token.text === "[" || token.text === "{")) depth++;
-    else if (token.kind === "op" && (token.text === ")" || token.text === "]" || token.text === "}") && depth > 0) depth--;
-    else if (depth === 0 && token.kind === "op" && token.text.endsWith("=") && !PY_COMPARISONS.has(token.text)) {
-      lastAssignIdx = i;
-    }
-  }
-  if (lastAssignIdx < 0) return false;
-  for (let i = 0; i < lastAssignIdx; i++) {
-    if (stmt[i]!.kind === "name" && stmt[i]!.text === "model_arch" && stmt[i - 1]?.text !== ".") return true;
-  }
-  return false;
 }
 
 function classBaseNames(header: Token[]): string[] | null {
@@ -262,19 +351,16 @@ function classBaseNames(header: Token[]): string[] | null {
   return bases;
 }
 
-function isMmprojOnlyClass(header: Token[]): boolean {
-  const bases = classBaseNames(header);
-  return bases !== null && bases.includes("MmprojModel") && !bases.includes("TextModel") && !bases.includes("ModelBase");
-}
-
 /**
  * True when every module-scope `class <converterClass>` body sets exactly one direct class-level
  * binding `model_arch = gguf.MODEL_ARCH.<ggufArch>` (plain or annotated), with no competing or
- * mutating class-level `model_arch` target (INFER-584). Nested suites (methods, `if False:`, etc.)
- * are skipped by column indentation. Reads code tokens only, so comments and docstrings never count.
+ * mutating class-level `model_arch` target anywhere outside `def`/`async def`/nested `class`
+ * bodies (INFER-584). Class-level `if`/`for`/`while`/`try`/`with`/`match` blocks execute at class
+ * creation time, so their bindings are checked rather than skipped.
  */
 export function converterClassEmits(source: string, converterClass: string, ggufArch: string): boolean {
   const lines = pythonLogicalLines(source);
+  if (lines === null) return false;
   const expectedRhs = ["gguf", ".", "MODEL_ARCH", ".", ggufArch];
   const matchesRhs = (tokens: Token[]): boolean =>
     tokens.length === expectedRhs.length && expectedRhs.every((text, k) => tokens[k]!.text === text);
@@ -289,11 +375,40 @@ export function converterClassEmits(source: string, converterClass: string, gguf
     if (bodyIndent <= 0) return false;
     let assignments = 0;
     let correct = true;
+    let skipIndent: number | null = null;
     for (let body = index + 1; body < lines.length && lines[body]![0]!.col0 !== true; body++) {
       const statementLine = lines[body]!;
       const indent = statementLine[0]!.indent ?? 0;
       if (indent < bodyIndent) return false;
-      if (indent > bodyIndent) continue;
+      if (skipIndent !== null) {
+        if (indent > skipIndent) continue;
+        skipIndent = null;
+      }
+      // `def`, `async def`, and nested `class` create their own scope; skip their bodies,
+      // while still checking their own name and header for `model_arch`.
+      const isDefOrClass = statementLine[0]?.kind === "name" && (
+        statementLine[0].text === "def"
+        || statementLine[0].text === "class"
+        || (statementLine[0].text === "async" && statementLine[1]?.text === "def")
+      );
+      if (isDefOrClass) {
+        if (lineTouchesName(statementLine, "model_arch")) correct = false;
+        const colon = topLevelColonIndex(statementLine);
+        if (colon >= 0 && colon === statementLine.length - 1) skipIndent = indent;
+        continue;
+      }
+      if (indent > bodyIndent) {
+        // Inside a class-level compound statement (if/for/while/try/with/match): never counts as
+        // an unconditional assignment, and any binding/delete of model_arch fails closed.
+        if (lineTouchesName(statementLine, "model_arch")) correct = false;
+        continue;
+      }
+      // Compound header at direct class-body level (if/for/while/try/with/match): check header
+      // and any inline body after `:`, without skipping its indented suite.
+      if (statementLine[0]?.kind === "name" && PY_COMPOUND_HEADS.has(statementLine[0].text)) {
+        if (lineTouchesName(statementLine, "model_arch")) correct = false;
+        continue;
+      }
       for (const stmt of splitTopLevelSemicolons(statementLine)) {
         if (stmt[0]?.kind === "name" && stmt[0].text === "model_arch" && stmt[1]?.kind === "op" && stmt[1].text === "=") {
           assignments++;
@@ -318,7 +433,7 @@ export function converterClassEmits(source: string, converterClass: string, gguf
           }
           continue;
         }
-        if (stmtMentionsModelArchAsTarget(stmt)) correct = false;
+        if (stmtBindsOrDeletesName(stmt, "model_arch")) correct = false;
       }
     }
     if (assignments !== 1 || !correct) return false;
@@ -327,51 +442,123 @@ export function converterClassEmits(source: string, converterClass: string, gguf
   return found > 0;
 }
 
+function containsAttrChain(line: Token[], obj: string, attr: string): boolean {
+  for (let i = 0; i + 2 < line.length; i++) {
+    if (line[i]!.kind === "name" && line[i]!.text === obj && line[i + 1]!.kind === "op" && line[i + 1]!.text === "."
+      && line[i + 2]!.kind === "name" && line[i + 2]!.text === attr) return true;
+  }
+  return false;
+}
+
+function containsRegisterAttr(line: Token[]): boolean {
+  for (let i = 0; i + 1 < line.length; i++) {
+    if (line[i]!.kind === "op" && line[i]!.text === "." && line[i + 1]!.kind === "name" && line[i + 1]!.text === "register") {
+      return true;
+    }
+  }
+  return false;
+}
+
 /**
  * True when `source`, read as Python code tokens (comments and string literals, including
  * docstrings, are not code), has at least one module-scope `class <converterClass>`, every
  * `class <converterClass>` carries `@ModelBase.register("A", "B", ...)` with plain string literals
- * naming `architecture` in its decorator stack, and no other non-`MmprojModel` module-scope class
- * registers `architecture` (INFER-584). Sharing an architecture between a text model and an
- * `MmprojModel` projector class is an upstream llama.cpp pattern and remains allowed.
+ * naming `architecture` in its decorator stack, no unrecognised/aliased/indented `ModelBase.register`
+ * or `*.register` decorator exists, `MmprojModel` is not shadowed/rebound in the module, and no
+ * other class registers `architecture` unless it transitively inherits only from `MmprojModel`
+ * companions (never `TextModel`/`ModelBase`/unknown bases) (INFER-584).
  */
 export function converterRegistersClass(source: string, architecture: string, converterClass: string): boolean {
-  // Opaque f-/t-strings elsewhere in the module are still single string tokens; only the
-  // decorator arguments must be plain literals (an f-string has no `value`, so it never counts).
   const lines = pythonLogicalLines(source);
+  if (lines === null) return false;
 
-  const registers = (line: Token[]): boolean => {
+  // Fail closed if MmprojModel is defined or rebound anywhere in the module (plain import allowed).
+  for (const line of lines) {
+    if (lineTouchesName(line, "MmprojModel", { allowPlainImport: true })) return false;
+  }
+
+  const registersPlain = (line: Token[]): boolean => {
     const head = ["@", "ModelBase", ".", "register", "("];
     if (line.length < head.length + 1 || line[0]!.col0 !== true) return false;
     if (!head.every((text, index) => line[index]!.text === text)) return false;
     if (line[line.length - 1]!.text !== ")") return false;
-    const args = line.slice(head.length, -1);
-    const values: string[] = [];
+    let args = line.slice(head.length, -1);
+    if (args.length > 0 && args[args.length - 1]!.kind === "op" && args[args.length - 1]!.text === ",") {
+      args = args.slice(0, -1);
+    }
+    if (args.length === 0) return false;
     for (let index = 0; index < args.length; index++) {
       const token = args[index]!;
       if (index % 2 === 0) {
         if (token.kind !== "str" || token.value === undefined || token.opaque === true) return false;
-        values.push(token.value);
       } else if (token.text !== ",") return false;
     }
-    return values.includes(architecture);
+    return true;
   };
 
-  let matchingFound = 0;
+  const registersArchIn = (line: Token[]): boolean => {
+    const headLen = 5; // @ ModelBase . register (
+    const args = line.slice(headLen, -1);
+    for (let index = 0; index < args.length; index += 2) {
+      if (args[index]?.kind === "str" && args[index]?.value === architecture) return true;
+    }
+    return false;
+  };
+
+  // Collect all module-scope classes, their base-class lists, and their decorator stacks.
+  const localClassBases = new Map<string, string[] | null>();
+  const recognizedDecorators = new Set<number>();
+  const classEntries: { name: string; registersArch: boolean }[] = [];
+
   for (let index = 0; index < lines.length; index++) {
     const line = lines[index]!;
     if (line[0]!.col0 !== true || line[0]!.text !== "class" || line[1]?.kind !== "name") continue;
     const className = line[1]!.text;
+    localClassBases.set(className, localClassBases.has(className) ? null : classBaseNames(line));
     let registersArch = false;
     for (let above = index - 1; above >= 0; above--) {
       const decorator = lines[above]!;
       if (decorator[0]!.col0 !== true || decorator[0]!.text !== "@") break;
-      if (registers(decorator)) registersArch = true;
+      if (containsAttrChain(decorator, "ModelBase", "register")) {
+        if (!registersPlain(decorator)) return false;
+        recognizedDecorators.add(above);
+        if (registersArchIn(decorator)) registersArch = true;
+      } else if (containsRegisterAttr(decorator)) {
+        return false;
+      }
     }
-    if (className === converterClass) {
-      if (!registersArch) return false;
+    classEntries.push({ name: className, registersArch });
+  }
+
+  // Reject any ModelBase.register reference outside recognised col0 class decorators, and any
+  // indented `@...register` decorator.
+  for (let index = 0; index < lines.length; index++) {
+    if (recognizedDecorators.has(index)) continue;
+    const line = lines[index]!;
+    if (containsAttrChain(line, "ModelBase", "register")) return false;
+    if ((line[0]!.indent ?? 0) > 0 && line[0]!.text === "@" && containsRegisterAttr(line)) return false;
+  }
+
+  const isProvenMmproj = (className: string, visited = new Set<string>()): boolean => {
+    const bases = localClassBases.get(className);
+    if (!bases || bases.length === 0 || visited.has(className)) return false;
+    visited.add(className);
+    let foundMmproj = false;
+    for (const base of bases) {
+      if (base === "TextModel" || base === "ModelBase") return false;
+      if (base === "MmprojModel") foundMmproj = true;
+      else if (isProvenMmproj(base, visited)) foundMmproj = true;
+      else return false;
+    }
+    return foundMmproj;
+  };
+
+  let matchingFound = 0;
+  for (const entry of classEntries) {
+    if (entry.name === converterClass) {
+      if (!entry.registersArch) return false;
       matchingFound++;
-    } else if (registersArch && !isMmprojOnlyClass(line)) {
+    } else if (entry.registersArch && !isProvenMmproj(entry.name)) {
       return false;
     }
   }

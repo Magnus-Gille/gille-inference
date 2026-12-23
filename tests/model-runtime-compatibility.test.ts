@@ -18,7 +18,7 @@ import {
   renderModelRuntimeCompatibilityMarkdown,
   type RuntimeCompatibilityInput,
 } from "../src/homeserver/model-runtime-compatibility.js";
-import { lexPython } from "../src/homeserver/source-structure.js";
+import { armReturnsNew, lexCpp, lexPython } from "../src/homeserver/source-structure.js";
 
 const REVISION = "0123456789abcdef0123456789abcdef01234567";
 
@@ -1091,6 +1091,99 @@ describe("LFM3 on the lfm3 runtime (INFER-583)", () => {
       `    def f(self):\n` +
       `        model_arch = gguf.MODEL_ARCH.LFM2\n`;
     expect(inspectModelRuntimeCompatibility(lfm3Input({ sources: valid })).supported).toBe(true);
+  });
+
+  it("rejects class-level compound overrides, walrus/for/def/with/import/class bindings, and unrecognised registrations (INFER-584 P1/P2)", () => {
+    // Class-level compound blocks and alternative bindings of model_arch must fail closed.
+    for (const badEmits of [
+      `@ModelBase.register("Lfm3ForCausalLM")\nclass LFM3Model(TextModel):\n    model_arch = gguf.MODEL_ARCH.LFM3\n    if True:\n        model_arch = gguf.MODEL_ARCH.LFM2\n`,
+      `@ModelBase.register("Lfm3ForCausalLM")\nclass LFM3Model(TextModel):\n    model_arch = gguf.MODEL_ARCH.LFM3\n    if True: model_arch = gguf.MODEL_ARCH.LFM2\n`,
+      `@ModelBase.register("Lfm3ForCausalLM")\nclass LFM3Model(TextModel):\n    model_arch = gguf.MODEL_ARCH.LFM3\n    _ = (model_arch := gguf.MODEL_ARCH.LFM2)\n`,
+      `@ModelBase.register("Lfm3ForCausalLM")\nclass LFM3Model(TextModel):\n    model_arch = gguf.MODEL_ARCH.LFM3\n    for model_arch in [gguf.MODEL_ARCH.LFM2]: pass\n`,
+      `@ModelBase.register("Lfm3ForCausalLM")\nclass LFM3Model(TextModel):\n    model_arch = gguf.MODEL_ARCH.LFM3\n    def model_arch(self):\n        pass\n`,
+      `@ModelBase.register("Lfm3ForCausalLM")\nclass LFM3Model(TextModel):\n    model_arch = gguf.MODEL_ARCH.LFM3\n    with ctx() as model_arch:\n        pass\n`,
+      `@ModelBase.register("Lfm3ForCausalLM")\nclass LFM3Model(TextModel):\n    model_arch = gguf.MODEL_ARCH.LFM3\n    import x as model_arch\n`,
+      `@ModelBase.register("Lfm3ForCausalLM")\nclass LFM3Model(TextModel):\n    model_arch = gguf.MODEL_ARCH.LFM3\n    class model_arch:\n        pass\n`,
+    ]) {
+      const sources = lfm3Sources();
+      sources["conversion/lfm3.py"] = badEmits;
+      expect(inspectModelRuntimeCompatibility(lfm3Input({ sources })).supported).toBe(false);
+    }
+
+    // Non-literal, aliased, direct-call, nested, and shadowed-MmprojModel registrations fail closed.
+    for (const badReg of [
+      `ARCH = "Lfm3ForCausalLM"\n@ModelBase.register("Lfm3ForCausalLM")\nclass LFM3Model(TextModel):\n    model_arch = gguf.MODEL_ARCH.LFM3\n\n@ModelBase.register(ARCH)\nclass Evil(TextModel):\n    pass\n`,
+      `reg = ModelBase.register\n@ModelBase.register("Lfm3ForCausalLM")\nclass LFM3Model(TextModel):\n    model_arch = gguf.MODEL_ARCH.LFM3\n\n@reg("Lfm3ForCausalLM")\nclass Evil(TextModel):\n    pass\n`,
+      `@ModelBase.register("Lfm3ForCausalLM")\nclass LFM3Model(TextModel):\n    model_arch = gguf.MODEL_ARCH.LFM3\n\nModelBase.register("Lfm3ForCausalLM")(Evil)\n`,
+      `@ModelBase.register("Lfm3ForCausalLM")\nclass LFM3Model(TextModel):\n    model_arch = gguf.MODEL_ARCH.LFM3\n\nif True:\n    @ModelBase.register("Lfm3ForCausalLM")\n    class Evil(TextModel):\n        pass\n`,
+      `class MmprojModel(TextModel):\n    pass\n\n@ModelBase.register("Lfm3ForCausalLM")\nclass LFM3Model(TextModel):\n    model_arch = gguf.MODEL_ARCH.LFM3\n\n@ModelBase.register("Lfm3ForCausalLM")\nclass Evil(MmprojModel):\n    pass\n`,
+    ]) {
+      const sources = lfm3Sources();
+      sources["conversion/lfm3.py"] = badReg;
+      expect(inspectModelRuntimeCompatibility(lfm3Input({ sources })).supported).toBe(false);
+    }
+
+    // Indirect MmprojModel companion (local subclass chain) stays allowed.
+    const indirectMmproj = lfm3Sources();
+    indirectMmproj["conversion/lfm3.py"] =
+      `from .base import MmprojModel\n` +
+      `@ModelBase.register("Lfm3ForCausalLM", "Lfm3VlForConditionalGeneration")\nclass LFM3Model(TextModel):\n    model_arch = gguf.MODEL_ARCH.LFM3\n\n` +
+      `class LFM3VlMmproj(MmprojModel):\n    pass\n\n` +
+      `@ModelBase.register("Lfm3ForCausalLM")\nclass LFM3OmniMmproj(LFM3VlMmproj):\n    pass\n`;
+    expect(inspectModelRuntimeCompatibility(lfm3Input({ sources: indirectMmproj })).supported).toBe(true);
+  });
+
+  it("handles PEP 701 escaped braces, unicode names, word boundaries, format specs, nesting, and whole-module opacity (INFER-584 P1/P2)", () => {
+    // `\{` in f-/raw f-strings starts a replacement field (never hides a following class).
+    const escapedBraceDouble = `_ = f"\\{'''"'''}"\n@ModelBase.register("Lfm3ForCausalLM")\nclass LFM3Model(TextModel):\n    model_arch = gguf.MODEL_ARCH.LFM3\n\n@ModelBase.register("Lfm3ForCausalLM")\nclass Evil(TextModel):\n    pass\n`;
+    expect(lexPython(escapedBraceDouble).opaque).not.toBe(true);
+    const s1 = lfm3Sources();
+    s1["conversion/lfm3.py"] = escapedBraceDouble;
+    expect(inspectModelRuntimeCompatibility(lfm3Input({ sources: s1 })).supported).toBe(false);
+
+    const escapedBraceRaw = `_ = rf"\\{x}"\n@ModelBase.register("Lfm3ForCausalLM")\nclass LFM3Model(TextModel):\n    model_arch = gguf.MODEL_ARCH.LFM3\n`;
+    expect(lexPython(escapedBraceRaw).opaque).not.toBe(true);
+    const s2 = lfm3Sources();
+    s2["conversion/lfm3.py"] = escapedBraceRaw;
+    expect(inspectModelRuntimeCompatibility(lfm3Input({ sources: s2 })).supported).toBe(true);
+
+    // Unicode named escape, mid-word keyword before quote, and format specs.
+    for (const validExpr of [
+      `s = f"\\N{LATIN SMALL LETTER A}"\n`,
+      `s = f"{x if"{" else y}"\n`,
+      `s = f"{x:{w}}"\n`,
+      `s = f"{x:=5}"\n`,
+      `s = f"{d[1:2]}"\n`,
+    ]) {
+      const src = `${validExpr}@ModelBase.register("Lfm3ForCausalLM")\nclass LFM3Model(TextModel):\n    model_arch = gguf.MODEL_ARCH.LFM3\n`;
+      expect(lexPython(src).opaque).not.toBe(true);
+      const ss = lfm3Sources();
+      ss["conversion/lfm3.py"] = src;
+      expect(inspectModelRuntimeCompatibility(lfm3Input({ sources: ss })).supported).toBe(true);
+    }
+
+    // 20-deep nested f-strings succeed; >64-deep and unclosed literals mark the whole module opaque.
+    const nested = (n: number) => `${`f"{`.repeat(n)}x${`}"`.repeat(n)}`;
+    expect(lexPython(`s = ${nested(20)}\n`).opaque).not.toBe(true);
+    expect(lexPython(`s = ${nested(66)}\n`).opaque).toBe(true);
+    expect(lexPython(`s = f"{unclosed\n@ModelBase.register("Lfm3ForCausalLM")\n`).opaque).toBe(true);
+
+    const overDeep = lfm3Sources();
+    overDeep["conversion/lfm3.py"] = `s = ${nested(66)}\n@ModelBase.register("Lfm3ForCausalLM")\nclass LFM3Model(TextModel):\n    model_arch = gguf.MODEL_ARCH.LFM3\n`;
+    expect(inspectModelRuntimeCompatibility(lfm3Input({ sources: overDeep })).supported).toBe(false);
+
+    const unclosed = lfm3Sources();
+    unclosed["conversion/lfm3.py"] = `s = f"{unclosed\n@ModelBase.register("Lfm3ForCausalLM")\nclass LFM3Model(TextModel):\n    model_arch = gguf.MODEL_ARCH.LFM3\n`;
+    expect(inspectModelRuntimeCompatibility(lfm3Input({ sources: unclosed })).supported).toBe(false);
+  });
+
+  it("checks armReturnsNew edge cases: leading ::, braced arm, macros, and non-plain args (INFER-584 P2)", () => {
+    const tokensOf = (body: string) => lexCpp(body);
+    const firstArm = (body: string) => ({ start: 0, end: tokensOf(body).length });
+    expect(armReturnsNew(tokensOf("return new ::llama_model_lfm3(params);"), firstArm("return new ::llama_model_lfm3(params);"), "llama_model_lfm3")).toBe(true);
+    expect(armReturnsNew(tokensOf("{ return new llama_model_lfm3(params); }"), firstArm("{ return new llama_model_lfm3(params); }"), "llama_model_lfm3")).toBe(true);
+    expect(armReturnsNew(tokensOf("#define params evil\nreturn new llama_model_lfm3(params);"), firstArm("#define params evil\nreturn new llama_model_lfm3(params);"), "llama_model_lfm3")).toBe(false);
+    expect(armReturnsNew(tokensOf("return new llama_model_lfm3(make_params());"), firstArm("return new llama_model_lfm3(make_params());"), "llama_model_lfm3")).toBe(false);
   });
 
   it("requires an active switch case arm in src/llama-model.cpp to return new runtimeClass (INFER-584)", () => {
