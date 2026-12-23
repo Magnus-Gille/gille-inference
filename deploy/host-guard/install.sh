@@ -53,7 +53,8 @@
 # Per-account caps, not one aggregate cap: user.slice also holds service accounts' user managers
 # (gateway code-loop cages, gille-build) whose budgets are their own. Only the owner logs in today.
 # A manual `nft -f` that flushes the ruleset removes the table until the 2-minute check re-loads it;
-# the include-line approach is not used because the krutrok gate requires its include to be last.
+# `/etc/nftables.conf` also includes `/etc/m5-host-guard/tailnet.nft` immediately before any
+# krutrok include (keeping the krutrok include last as its gate requires).
 #
 # Residual risk (not closed here): the owner account has passwordless sudo, so anything that logs in
 # as it can still escape with sudo. The durable fix is that no other project's agent logs in as the
@@ -61,7 +62,8 @@
 # user slice, and crontab/at jobs run in cron.service/atd.service; plan lists both.
 #
 # Settings (environment): MEM_HIGH (default 12G), MEM_MAX (16G), ALLOW_TCP (space-separated ports,
-# default "22 8080"; 22 is always kept), ALLOW_UDP (default empty), TAILNET_IF (tailscale0).
+# default "22 8080"; 22 is always kept; pre-upgrade settings files without ALLOW_TCP_EXPLICIT seed it
+# from ALLOW_TCP until one apply runs with ALLOW_TCP set), ALLOW_UDP (default empty), TAILNET_IF (tailscale0).
 # M5_HOST_GUARD_PREFIX relocates every installed path and M5_HOST_GUARD_PASSWD / _GROUP / _LOGIN_DEFS
 # the account databases; they exist only for the regression test.
 set -euo pipefail
@@ -95,13 +97,16 @@ ENV_ALLOW_UDP=${ALLOW_UDP+1} ENV_TAILNET_IF=${TAILNET_IF:+1}
 MEM_HIGH=${MEM_HIGH:-12G}
 MEM_MAX=${MEM_MAX:-16G}
 ALLOW_TCP=${ALLOW_TCP:-22 8080}
+ALLOW_TCP_EXPLICIT=$ALLOW_TCP
 ALLOW_UDP=${ALLOW_UDP:-}
 TAILNET_IF=${TAILNET_IF:-tailscale0}
 GPU_GROUPS="render video"
 DEV=${M5_HOST_GUARD_DEV:-/dev}
 UDEV_RULE=$P/etc/udev/rules.d/99-m5-host-guard-gpu.rules
+BOOT_ID_FILE=${M5_HOST_GUARD_BOOT_ID:-/proc/sys/kernel/random/boot_id}
 CHECK_UNIT=m5-host-guard-net-check
 NFT_DROPIN=$UNIT_DIR/nftables.service.d/90-m5-host-guard.conf
+NFTCONF=$P/etc/nftables.conf
 cmd=${1:-plan}
 
 die() { echo "ABORT: $*" >&2; exit 1; }
@@ -457,7 +462,30 @@ apply_memory() {  # installs the drop-in per human account and applies it to run
   # Record limits a running slice had before the guard, so rollback can put them back.
   while read -r uid name; do
     grep -q "^$uid " "$ETC/prior" 2>/dev/null && continue
-    [ -d "$(slice_dir "$uid")" ] || { echo "$uid max max max" >>"$ETC/prior"; continue; }
+    local ctl=$P/run/systemd/system.control/user-$uid.slice.d bdir=$ETC/prior-runtime/$uid k
+    if [ ! -e "$bdir/.recorded" ]; then
+      install -d -m 0700 "$bdir"
+      for k in MemoryHigh MemoryMax MemorySwapMax; do
+        if [ -e "$ctl/50-$k.conf" ] || [ -L "$ctl/50-$k.conf" ]; then
+          cp -a "$ctl/50-$k.conf" "$bdir/50-$k.conf"
+        fi
+      done
+      cat "$BOOT_ID_FILE" 2>/dev/null >"$bdir/.recorded" || : >"$bdir/.recorded"
+    fi
+    if [ ! -d "$(slice_dir "$uid")" ]; then
+      local rhi=max rmx=max rsw=max rv
+      for k in MemoryHigh MemoryMax MemorySwapMax; do
+        if [ -f "$ctl/50-$k.conf" ]; then
+          rv=$(sed -n "s/^$k=//p" "$ctl/50-$k.conf" | tail -n 1)
+          [ -n "$rv" ] && [ "$rv" != infinity ] || rv=max
+        else
+          rv=max
+        fi
+        case $k in MemoryHigh) rhi=$rv ;; MemoryMax) rmx=$rv ;; MemorySwapMax) rsw=$rv ;; esac
+      done
+      echo "$uid $rhi $rmx $rsw" >>"$ETC/prior"
+      continue
+    fi
     echo "$uid $(cat "$(slice_dir "$uid")/memory.high" 2>/dev/null || echo max) $(cat "$(slice_dir "$uid")/memory.max" 2>/dev/null || echo max) $(cat "$(slice_dir "$uid")/memory.swap.max" 2>/dev/null || echo max)" >>"$ETC/prior"
   done <"$ETC/accounts.new"
   # A capped account that is no longer a human login (deleted, nologin) loses its guard drop-in,
@@ -469,6 +497,11 @@ apply_memory() {  # installs the drop-in per human account and applies it to run
     if ! grep -q "^$fuid " "$ETC/accounts.new"; then
       rm -f "$f" "$RUN_DIR/user-$fuid.slice.d/$LIFT"; rmdir "$(dirname "$f")" "$RUN_DIR/user-$fuid.slice.d" 2>/dev/null || true
       restore_prior "$fuid"
+      rm -rf "$ETC/prior-runtime/$fuid"
+      if [ -f "$ETC/prior" ]; then
+        grep -v "^$fuid " "$ETC/prior" >"$ETC/prior.new" || true
+        mv -f "$ETC/prior.new" "$ETC/prior"
+      fi
       say "removed cap of retired UID $fuid"
     fi
   done
@@ -546,7 +579,8 @@ apply_net() {
   else
     systemctl start "$UNIT" || die "loading the tailnet table failed"
   fi
-  # Hook into nftables.service only once the table has loaded.
+  # Hook into nftables.service and nftables.conf only once the table has loaded.
+  sync_nftables_conf add
   install -d -m 0755 "$(dirname "$NFT_DROPIN")"
   render_nft_dropin >"$NFT_DROPIN"
   chmod 0644 "$NFT_DROPIN"
@@ -554,6 +588,70 @@ apply_net() {
   systemctl start "$CHECK_UNIT.timer" || die "starting the check timer failed"
   # Enabled for boot only once the table has loaded.
   systemctl enable "$UNIT" "$CHECK_UNIT.timer" >/dev/null 2>&1 || die "systemctl enable failed"
+}
+
+sync_nftables_conf() {  # $1 = add|drop: include tailnet.nft before any krutrok include (which stays last)
+  local mode=$1 inc="include \"$ETC/tailnet.nft\"" tmp="$NFTCONF.m5-host-guard-new" rc=0
+  if [ "$mode" = drop ]; then
+    [ -e "$NFTCONF" ] && awk -v inc="$inc" '{ s=$0; gsub(/^[ \t\r]+|[ \t\r]+$/, "", s) } s==inc { f=1 } END { exit !f }' "$NFTCONF" 2>/dev/null || return 0
+  else
+    [ -e "$NFTCONF" ] || return 0
+  fi
+  [ ! -L "$NFTCONF" ] || die "$NFTCONF is a symlink; refusing to replace it"
+  python3 -I - "$NFTCONF" "$tmp" "$inc" "$mode" <<'PY' || rc=$?
+import os, re, sys
+src, dst, inc, mode = sys.argv[1:5]
+krutrok_re = re.compile(r'^\s*include\s+"[^"]*/krutrok-egress/egress\.nft"\s*$')
+with open(src, "r", encoding="utf-8") as f:
+    raw = f.read()
+lines = raw.splitlines(keepends=True)
+kept = [l for l in lines if l.strip() != inc]
+if mode == "drop":
+    if len(kept) == len(lines):
+        sys.exit(10)  # unchanged
+    out = kept
+else:
+    if kept and not kept[-1].endswith("\n"):
+        kept[-1] += "\n"
+    idx = None
+    for i, l in enumerate(kept):
+        if krutrok_re.match(l):
+            idx = i
+    if idx is None:
+        # Refuse to guess if a non-comment line references krutrok's include with unexpected syntax/comment.
+        for l in kept:
+            s = l.lstrip()
+            if not s.startswith("#") and "krutrok-egress/egress.nft" in s:
+                sys.exit(1)
+    target = inc + "\n"
+    if idx is None:
+        out = kept + [target]
+    else:
+        out = kept[:idx] + [target] + kept[idx:]
+    if out == lines:
+        sys.exit(10)  # unchanged
+# Guard against unexpected line loss: only our single include line may differ.
+expected_len = len(kept) + (1 if mode == "add" else 0)
+if len(out) != expected_len:
+    sys.exit(1)
+with open(dst, "w", encoding="utf-8") as f:
+    f.writelines(out)
+st = os.stat(src)
+os.chmod(dst, st.st_mode & 0o7777)
+if os.geteuid() == 0:
+    os.chown(dst, st.st_uid, st.st_gid)
+PY
+  if [ "$rc" = 10 ]; then return 0; fi
+  if [ "$rc" != 0 ]; then rm -f "$tmp"; die "could not prepare $NFTCONF; unchanged"; fi
+  if [ "$mode" = drop ]; then
+    # Only fail rollback if the original file parsed cleanly; removing our line cannot worsen an already-broken file.
+    if nft -c -f "$NFTCONF" >/dev/null 2>&1; then
+      nft -c -f "$tmp" || { rm -f "$tmp"; die "$NFTCONF would not parse; unchanged"; }
+    fi
+  else
+    nft -c -f "$tmp" || { rm -f "$tmp"; die "$NFTCONF would not parse; unchanged"; }
+  fi
+  mv -f "$tmp" "$NFTCONF"
 }
 
 install_self() {
@@ -571,6 +669,7 @@ save_settings() {  # only after apply_memory accepted them, so a lift's restore 
     echo "MEM_HIGH=$MEM_HIGH"
     echo "MEM_MAX=$MEM_MAX"
     echo "ALLOW_TCP=\"$ALLOW_TCP\""
+    echo "ALLOW_TCP_EXPLICIT=\"$ALLOW_TCP_EXPLICIT\""
     echo "ALLOW_UDP=\"$ALLOW_UDP\""
     echo "TAILNET_IF=$TAILNET_IF"
   } >"$ETC/settings.new"
@@ -579,17 +678,30 @@ save_settings() {  # only after apply_memory accepted them, so a lift's restore 
 
 load_settings() {  # installed copy: settings recorded at apply win over defaults, env wins over both
   [ -f "$ETC/settings" ] || return 0
-  local k v
+  local k v file_allow_tcp="" has_allow_tcp=0 file_allow_explicit="" has_explicit=0
   while IFS='=' read -r k v; do
     v=${v%\"}; v=${v#\"}
     case $k in
       MEM_HIGH) [ -n "$ENV_MEM_HIGH" ] || MEM_HIGH=$v ;;
       MEM_MAX) [ -n "$ENV_MEM_MAX" ] || MEM_MAX=$v ;;
-      ALLOW_TCP) [ -n "$ENV_ALLOW_TCP" ] || ALLOW_TCP=$v ;;
+      ALLOW_TCP) file_allow_tcp=$v; has_allow_tcp=1 ;;
+      ALLOW_TCP_EXPLICIT) file_allow_explicit=$v; has_explicit=1 ;;
       ALLOW_UDP) [ -n "$ENV_ALLOW_UDP" ] || ALLOW_UDP=$v ;;
       TAILNET_IF) [ -n "$ENV_TAILNET_IF" ] || TAILNET_IF=$v ;;
     esac
   done <"$ETC/settings"
+  if [ -z "$ENV_ALLOW_TCP" ]; then
+    if [ "$has_explicit" = 1 ]; then
+      ALLOW_TCP_EXPLICIT=$file_allow_explicit
+    elif [ "$has_allow_tcp" = 1 ]; then
+      ALLOW_TCP_EXPLICIT=$file_allow_tcp
+    fi
+    if [ "$cmd" = plan ] || [ "$cmd" = apply ]; then
+      ALLOW_TCP=$ALLOW_TCP_EXPLICIT
+    elif [ "$has_allow_tcp" = 1 ]; then
+      ALLOW_TCP=$file_allow_tcp
+    fi
+  fi
 }
 
 preflight() {  # every check that can fail runs before the first change
@@ -597,9 +709,10 @@ preflight() {  # every check that can fail runs before the first change
   src=$(readlink -f "${BASH_SOURCE[0]:-}" 2>/dev/null || true)
   [ -f "$src" ] && grep -q 'INFER-595 m5-host-guard' "$src" \
     || die "run from a file, not piped into bash (apply installs this file as $BIN)"
-  for c in nft gpasswd systemctl systemd-run ss ip stat install; do
+  for c in nft gpasswd systemctl systemd-run ss ip stat install python3; do
     command -v "$c" >/dev/null || die "missing command: $c"
   done
+  [ ! -L "$NFTCONF" ] || die "$NFTCONF is a symlink; refusing to replace it. Nothing changed."
   [ -n "$P" ] || [ -f "$CGROOT/cgroup.controllers" ] || die "cgroup v2 is required"
   ip link show "$TAILNET_IF" >/dev/null 2>&1 || die "interface $TAILNET_IF not found; set TAILNET_IF"
   render_nft | nft -c -f - || die "nft rejected the rules; nothing changed"
@@ -700,6 +813,27 @@ do_verify() {
   systemctl is-enabled --quiet "$CHECK_UNIT.timer" || { echo "FAIL: $CHECK_UNIT.timer not enabled"; fail=1; }
   systemctl is-active --quiet "$CHECK_UNIT.timer" || { echo "FAIL: $CHECK_UNIT.timer not active"; fail=1; }
   if ! cmp -s "$NFT_DROPIN" <(render_nft_dropin); then echo "FAIL: $NFT_DROPIN missing or changed"; fail=1; fi
+  if [ -e "$NFTCONF" ]; then
+    if ! python3 -I - "$NFTCONF" "include \"$ETC/tailnet.nft\"" <<'PY'
+import re, sys
+path, inc = sys.argv[1:3]
+krutrok_re = re.compile(r'^\s*include\s+"[^"]*/krutrok-egress/egress\.nft"\s*$')
+with open(path, "r", encoding="utf-8") as f:
+    nonempty = [l.strip() for l in f if l.strip() and not l.lstrip().startswith("#")]
+if nonempty.count(inc) != 1:
+    print(f"FAIL: {path} missing exact include '{inc}'", flush=True)
+    sys.exit(1)
+k_idxs = [i for i, l in enumerate(nonempty) if krutrok_re.match(l)]
+if k_idxs:
+    if k_idxs[-1] != len(nonempty) - 1:
+        print(f"FAIL: krutrok include is not last in {path}", flush=True)
+        sys.exit(1)
+    if nonempty.index(inc) >= k_idxs[-1]:
+        print(f"FAIL: '{inc}' must appear before krutrok include in {path}", flush=True)
+        sys.exit(1)
+PY
+    then fail=1; fi
+  fi
   local gids n=0 pid pending="" lu pids
   gids=" $(awk -F: '$1 == "render" || $1 == "video" {printf "%s ", $3}' "$GROUPDB")"
   while read -r lu _; do
@@ -926,7 +1060,11 @@ do_restore() {
   say "memory cap restored ($MEM_MAX)"
 }
 
-prior_value() { [[ $1 =~ ^[0-9]+$ ]] && echo "$1" || echo infinity; }
+prior_value() {
+  if [ -z "$1" ] || [ "$1" = max ] || [ "$1" = infinity ]; then echo infinity
+  elif [[ $1 =~ ^[0-9]+(\.[0-9]+)?([KMGTPE]|%|‰)?$ ]]; then echo "$1"
+  else echo infinity; fi
+}
 
 # A slice that was active at lift time got runtime overrides (MemoryMax=infinity, ...) in
 # system.control; restore puts the cap values there directly before its reload, so a login that
@@ -972,10 +1110,24 @@ restore_prior() {  # $1 uid: put back the limits a slice had before the guard
   local hi mx sw ctl
   read -r _ hi mx sw < <(grep "^$1 " "$ETC/prior" 2>/dev/null || echo "$1 max max max")
   if ! systemctl is-active --quiet "user-$1.slice"; then
-    # set-property --runtime left drop-ins in system.control; with no earlier limit they are the
-    # guard's own and go, so the next login starts uncapped.
+    # set-property --runtime left drop-ins in system.control; restore any pre-existing ones
+    # recorded at first apply, or fall back to $ETC/prior for older installs.
     ctl=$P/run/systemd/system.control/user-$1.slice.d
-    local k v
+    local bdir=$ETC/prior-runtime/$1 k v rec_boot cur_boot
+    if [ -e "$bdir/.recorded" ]; then
+      rec_boot=$(cat "$bdir/.recorded" 2>/dev/null || true)
+      cur_boot=$(cat "$BOOT_ID_FILE" 2>/dev/null || true)
+      for k in MemoryHigh MemoryMax MemorySwapMax; do
+        if [ -n "$rec_boot" ] && [ "$rec_boot" = "$cur_boot" ] && { [ -e "$bdir/50-$k.conf" ] || [ -L "$bdir/50-$k.conf" ]; }; then
+          install -d -m 0755 "$ctl"
+          cp -a "$bdir/50-$k.conf" "$ctl/50-$k.conf"
+        else
+          rm -f "$ctl/50-$k.conf"
+        fi
+      done
+      rmdir "$ctl" 2>/dev/null || true
+      return 0
+    fi
     for k in MemoryHigh:$hi MemoryMax:$mx MemorySwapMax:$sw; do
       v=${k#*:}; k=${k%%:*}
       if [ "$v" = max ]; then rm -f "$ctl/50-$k.conf"
@@ -998,6 +1150,7 @@ do_rollback() {
   systemctl disable --now "$CHECK_UNIT.timer" >/dev/null 2>&1 || true
   systemctl stop "$CHECK_UNIT.service" >/dev/null 2>&1 || true   # waits for a running check
   # An nftables reload must not bring the table back once it is deleted.
+  sync_nftables_conf drop
   if [ -e "$NFT_DROPIN" ]; then
     rm -f "$NFT_DROPIN"; rmdir "$(dirname "$NFT_DROPIN")" 2>/dev/null || true
     systemctl daemon-reload
@@ -1043,6 +1196,7 @@ do_rollback() {
   [ "$rbfail" = 0 ] || die "rollback incomplete: group membership or device permissions not restored; records kept in $ETC, rerun rollback"
   systemctl stop m5-host-guard-restore.timer m5-host-guard-restore.service >/dev/null 2>&1 || true
   rm -f "$ETC/accounts" "$ETC/accounts.new" "$ETC/gpu-removed" "$ETC/gpu-modes" "$ETC/settings" "$ETC/prior"
+  rm -rf "$ETC/prior-runtime"
   rmdir "$ETC" 2>/dev/null || true
   rm -f "$BIN"
   # Only now, with every step done, may the job queue start jobs again.
