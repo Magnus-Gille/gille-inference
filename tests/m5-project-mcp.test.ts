@@ -18,6 +18,7 @@ function extractPythonBlock(varName: string): string {
 
 const pyValidateUrl = extractPythonBlock("PY_VALIDATE_URL");
 const pyInventory = extractPythonBlock("PY_INVENTORY");
+const pyMatchStaged = extractPythonBlock("PY_MATCH_STAGED");
 const pyConfigOp = extractPythonBlock("PY_CONFIG_OP");
 
 function validateUrl(url: string): boolean {
@@ -70,11 +71,64 @@ describe("m5-project-mcp.sh (INFER-665)", () => {
     expect(script).toContain("sed -nE 's/^  (hs_[A-Za-z0-9_-]+)$/\\1/p'");
     expect(script).toContain('print(f"EXACT:{plan_id}")');
     expect(script).toContain('print(f"TRUNC:{plan_id}")');
-    expect(script).toContain("len(a) > 19 and a[:19] == rep");
+    expect(script).toContain("len(want) < 17");
+    expect(script).toContain("len(matches) == 1 and matches[0] in actives");
     expect(script).toContain("cannot be aborted after revocation");
     expect(script).toContain("continuing to revoke active keys");
     expect(script).toContain('*"✓ revoked"*');
     expect(script).not.toContain('startswith(want + "-")');
+  });
+
+  it("avoids cross-project collisions on truncated LOGICAL (17) and REPLACEMENT (19) columns", () => {
+    const hdr = `${"PLAN".padEnd(21)} ${"LOGICAL".padEnd(18)} ${"REPLACEMENT".padEnd(20)} ${"STATUS".padEnd(10)} PREFLIGHT`;
+    // Case 1: exact 17-char want=claude-abcdefghij vs staged plan for claude-abcdefghijk (displayed truncated to 17 chars).
+    const t1 = [
+      hdr,
+      `${"rot_aaaaaaaaaaaaaaaa".padEnd(21)} ${"claude-abcdefghij".padEnd(18)} ${"claude-abcdefghijk-".padEnd(20)} ${"staged".padEnd(10)} pending`,
+    ].join("\n");
+    const r1 = spawnSync(
+      "python3",
+      ["-I", "-c", pyMatchStaged, "claude-abcdefghij", "claude-abcdefghij", "claude-abcdefghij\nclaude-abcdefghijk-r2"],
+      { input: t1, encoding: "utf8" },
+    );
+    expect(r1.status).toBe(0);
+    expect(r1.stdout.trim()).toBe("TRUNC:rot_aaaaaaaaaaaaaaaa");
+
+    // Case 2: two 15-char claude- names sharing the first 19 chars of REPLACEMENT.
+    const t2 = [
+      hdr,
+      `${"rot_bbbbbbbbbbbbbbbb".padEnd(21)} ${"claude-abcdefghij".padEnd(18)} ${"claude-abcdefghijkl".padEnd(20)} ${"staged".padEnd(10)} pending`,
+    ].join("\n");
+    const r2 = spawnSync(
+      "python3",
+      [
+        "-I",
+        "-c",
+        pyMatchStaged,
+        "claude-abcdefghijklmno",
+        "claude-abcdefghijklmno-r1",
+        "claude-abcdefghijklmno-r1\nclaude-abcdefghijklmnp-r1",
+      ],
+      { input: t2, encoding: "utf8" },
+    );
+    expect(r2.status).toBe(0);
+    expect(r2.stdout.trim()).toBe("TRUNC:rot_bbbbbbbbbbbbbbbb");
+
+    // Case 3: unique global replacement match owned by us returns EXACT.
+    const r3 = spawnSync(
+      "python3",
+      [
+        "-I",
+        "-c",
+        pyMatchStaged,
+        "claude-abcdefghijklmno",
+        "claude-abcdefghijklmno-r1",
+        "claude-abcdefghijklmno-r1",
+      ],
+      { input: t2, encoding: "utf8" },
+    );
+    expect(r3.status).toBe(0);
+    expect(r3.stdout.trim()).toBe("EXACT:rot_bbbbbbbbbbbbbbbb");
   });
 
   it("matches inventory JSON rows accurately without truncation or prefix collisions", () => {

@@ -142,6 +142,10 @@ for k in report["keys"]:
         continue
     alias = k.get("alias")
     logical = k.get("logicalAlias")
+    if mode == "all_active":
+        if status == "active":
+            print(alias)
+        continue
     if alias != want and logical != want:
         continue
     status = k.get("status")
@@ -155,6 +159,41 @@ for k in report["keys"]:
     elif mode == "any":
         print(alias)
 PYINV
+
+read -r -d '' PY_MATCH_STAGED <<'PYSTG' || true
+import sys
+want = sys.argv[1]
+actives = set(a for a in sys.argv[2].splitlines() if a)
+all_actives = [a for a in sys.argv[3].splitlines() if a]
+lines = sys.stdin.read().splitlines()
+if not lines or lines[0].startswith("No "):
+    sys.exit(0)
+hdr = lines[0]
+i_log, i_rep, i_stat = hdr.find("LOGICAL"), hdr.find("REPLACEMENT"), hdr.find("STATUS")
+if min(i_log, i_rep, i_stat) < 0:
+    print("HDRERR:rotations")
+    sys.exit(0)
+for line in lines[1:]:
+    plan_id = line[:i_log].strip()
+    logical = line[i_log:i_rep].strip()
+    rep = line[i_rep:i_stat].strip()
+    status = line[i_stat:].strip().split()[0] if line[i_stat:].strip() else ""
+    if status != "staged":
+        continue
+    if len(want) < 17:
+        if logical == want:
+            print(f"EXACT:{plan_id}")
+        continue
+    if logical != want[:17]:
+        continue
+    # Possibly truncated LOGICAL (len >= 17): abort ONLY if exactly one active alias
+    # globally matches the displayed REPLACEMENT column and that alias belongs to us.
+    matches = [a for a in all_actives if (a == rep if len(rep) < 19 else a[:19] == rep)]
+    if len(matches) == 1 and matches[0] in actives:
+        print(f"EXACT:{plan_id}")
+    else:
+        print(f"TRUNC:{plan_id}")
+PYSTG
 
 read -r -d '' PY_CONFIG_OP <<'PYCFG' || true
 import errno, hashlib, hmac, json, os, secrets, stat, sys
@@ -393,34 +432,9 @@ if [ "$ACTION" = revoke ]; then
   STAGED_WARN=0
   STAGED_NOTES=""
   actives=$(inventory_query active)
+  all_actives=$(inventory_query all_active)
   if rot_out=$(gw_keys rotations); then
-    staged_plans=$(printf '%s\n' "$rot_out" | /usr/bin/python3 -I -c '
-import sys
-want = sys.argv[1]
-actives = [a for a in sys.argv[2].splitlines() if a]
-lines = sys.stdin.read().splitlines()
-if not lines or lines[0].startswith("No "):
-    sys.exit(0)
-hdr = lines[0]
-i_log, i_rep, i_stat = hdr.find("LOGICAL"), hdr.find("REPLACEMENT"), hdr.find("STATUS")
-if min(i_log, i_rep, i_stat) < 0:
-    print("HDRERR:rotations")
-    sys.exit(0)
-for line in lines[1:]:
-    plan_id = line[:i_log].strip()
-    logical = line[i_log:i_rep].strip()
-    rep = line[i_rep:i_stat].strip()
-    status = line[i_stat:].strip().split()[0] if line[i_stat:].strip() else ""
-    if status != "staged":
-        continue
-    if logical == want:
-        print(f"EXACT:{plan_id}")
-    elif len(want) > 17 and logical == want[:17]:
-        if rep and any(a == rep or (len(a) > 19 and a[:19] == rep) for a in actives):
-            print(f"EXACT:{plan_id}")
-        else:
-            print(f"TRUNC:{plan_id}")
-' "$ALIAS" "$actives")
+    staged_plans=$(printf '%s\n' "$rot_out" | /usr/bin/python3 -I -c "$PY_MATCH_STAGED" "$ALIAS" "$actives" "$all_actives")
   else
     staged_plans="HDRERR:rotations"
   fi
