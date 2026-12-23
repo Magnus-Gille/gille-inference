@@ -26,7 +26,7 @@ function validateUrl(url: string): boolean {
   return r.status === 0;
 }
 
-function queryInventory(report: unknown, want: string, mode: "status" | "active" | "any") {
+function queryInventory(report: unknown, want: string, mode: "status" | "active" | "any" | "all_active") {
   return spawnSync("python3", ["-I", "-c", pyInventory, want, mode], {
     input: JSON.stringify(report),
     encoding: "utf8",
@@ -187,6 +187,14 @@ describe("m5-project-mcp.sh (INFER-665)", () => {
     expect(agyStatus.stdout).toContain("status=active");
     expect(agyStatus.stdout).toContain("expires=2027-06-01T00:00:00.000Z");
     expect(agyStatus.stdout).not.toContain("laptop");
+
+    const allActive = queryInventory(report, "agy-mariefred", "all_active");
+    expect(allActive.status).toBe(0);
+    expect(allActive.stdout.trim().split("\n")).toEqual([
+      "claude-mariefred-r1",
+      "claude-mariefred-laptop",
+      "agy-mariefred",
+    ]);
   });
 
   it("accepts valid public HTTPS /mcp URLs and rejects local/private/tailnet/malformed URLs", () => {

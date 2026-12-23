@@ -142,13 +142,13 @@ for k in report["keys"]:
         continue
     alias = k.get("alias")
     logical = k.get("logicalAlias")
+    status = k.get("status")
     if mode == "all_active":
         if status == "active":
             print(alias)
         continue
     if alias != want and logical != want:
         continue
-    status = k.get("status")
     tier = k.get("tier")
     scope = k.get("scope")
     expires = k.get("expiresAt") or "never"
