@@ -64,7 +64,17 @@ exec /usr/bin/stat "$@"
   nft: `#!/bin/bash
 echo "nft $*" >>"$STUB_STATE/log"
 case "$*" in
-  "-c -f "*) grep -q 'table inet m5_host_guard' "$3" ;;
+  "-c -f "*)
+    if grep -q 'table inet m5_host_guard' "$3"; then exit 0; fi
+    if grep -q 'flush ruleset' "$3"; then
+      while IFS= read -r inc; do
+        [ -n "$inc" ] || continue
+        [[ $inc == *krutrok-egress/egress.nft ]] && continue
+        [ -e "$inc" ] || exit 1
+      done < <(sed -nE 's/^[[:space:]]*include[[:space:]]+"([^"]+)".*$/\\1/p' "$3")
+      exit 0
+    fi
+    exit 1 ;;
   "-f "*) cp "$2" "$STUB_STATE/loaded" ;;
   "list table inet m5_host_guard") [ -f "$STUB_STATE/loaded" ] && sed -e '/^#/d' -e '1,2d' -e 's/counter drop/counter packets 3 bytes 180 drop/' "$STUB_STATE/loaded" ;;
   "list chain inet m5_host_guard tailnet_in") [ -f "$STUB_STATE/loaded" ] && sed 's/counter drop/counter packets 0 bytes 0 drop/' "$STUB_STATE/loaded" ;;
@@ -154,7 +164,9 @@ beforeEach(() => {
     M5_HOST_GUARD_CGROUP: cg,
     M5_HOST_GUARD_DEV: join(dir, "dev"),
     M5_HOST_GUARD_PROC: join(dir, "proc"),
+    M5_HOST_GUARD_BOOT_ID: join(dir, "boot_id"),
   };
+  writeFileSync(join(dir, "boot_id"), "boot-1\n");
   mkdirSync(join(dir, "dev", "dri"), { recursive: true });
   writeFileSync(join(dir, "dev", "kfd"), "");
   chmodSync(join(dir, "dev", "kfd"), 0o660);
@@ -391,6 +403,152 @@ describe.skipIf(process.platform !== "linux")("m5-host-guard (INFER-595)", () =>
     expect(r.status, r.stderr).toBe(0);
     expect(r.stdout).toContain("re-loading");
     expect(readFileSync(join(dir, "state/loaded"), "utf8")).toContain("tcp dport { 22, 8080 } accept");
+  });
+
+  it("check-net re-loads a table that still exists but drifted (INFER-600 item 3)", () => {
+    expect(run("apply").status).toBe(0);
+    const loaded = join(dir, "state/loaded");
+    writeFileSync(
+      loaded,
+      readFileSync(loaded, "utf8").replace("tcp dport { 22, 8080 } accept", "tcp dport { 22, 8080 } accept\n    tcp dport 18099 accept"),
+    );
+    const r = run("check-net");
+    expect(r.status, r.stderr).toBe(0);
+    expect(r.stdout).toContain("re-loading");
+    const after = readFileSync(loaded, "utf8");
+    expect(after).toContain("tcp dport { 22, 8080 } accept");
+    expect(after).not.toContain("18099");
+  });
+
+  it("recomputes SSH ports on reapply without keeping stale ports (INFER-600 item 1)", () => {
+    env.ALLOW_TCP = "8080 9090";
+    env.STUB_LISTEN = "listenaddress [::]:2222";
+    env.STUB_SS_EXTRA = "tcp LISTEN 0 128 [::]:2222 [::]:* users:((\"sshd\",pid=2,fd=4))";
+    expect(run("apply").status).toBe(0);
+    const s1 = readFileSync(join(dir, "etc/m5-host-guard/settings"), "utf8");
+    expect(s1).toContain('ALLOW_TCP_EXPLICIT="8080 9090"');
+    expect(s1).toContain("2222");
+    expect(readFileSync(join(dir, "state/loaded"), "utf8")).toContain("tcp dport { 22, 2222, 8080, 9090 } accept");
+
+    // sshd moves back to port 22 only; reapply without ALLOW_TCP in env drops 2222 and keeps 8080/9090.
+    delete env.ALLOW_TCP;
+    env.STUB_LISTEN = "listenaddress 0.0.0.0:22";
+    delete env.STUB_SS_EXTRA;
+    const p = run("plan");
+    expect(p.status, p.stderr).toBe(0);
+    expect(p.stdout).toContain("allow tcp {22, 8080, 9090}");
+    expect(p.stdout).not.toContain("2222");
+    const r2 = run("apply");
+    expect(r2.status, r2.stderr).toBe(0);
+    const loaded = readFileSync(join(dir, "state/loaded"), "utf8");
+    expect(loaded).toContain("tcp dport { 22, 8080, 9090 } accept");
+    expect(loaded).not.toContain("2222");
+    const s2 = readFileSync(join(dir, "etc/m5-host-guard/settings"), "utf8");
+    expect(s2).toContain('ALLOW_TCP_EXPLICIT="8080 9090"');
+    expect(s2).not.toContain("2222");
+  });
+
+  it("backs up and restores pre-existing runtime drop-ins for inactive slices (INFER-600 item 2)", () => {
+    const ctl1002 = join(dir, "run/systemd/system.control/user-1002.slice.d");
+    mkdirSync(ctl1002, { recursive: true });
+    const origHigh = "# pre-existing custom limit\n[Slice]\nMemoryHigh=8G\n";
+    writeFileSync(join(ctl1002, "50-MemoryHigh.conf"), origHigh);
+    // Guard-only files written later while 1002 is stopped must be removed on rollback, while 50-MemoryHigh.conf is restored verbatim.
+    expect(run("apply").status).toBe(0);
+    expect(existsSync(join(dir, "etc/m5-host-guard/prior-runtime/1002/.recorded"))).toBe(true);
+    expect(readFileSync(join(dir, "etc/m5-host-guard/prior-runtime/1002/50-MemoryHigh.conf"), "utf8")).toBe(origHigh);
+    expect(readFileSync(join(dir, "etc/m5-host-guard/prior"), "utf8")).toMatch(/^1002 8G max max$/m);
+    // Simulate runtime drop-ins left behind by guard.
+    writeFileSync(join(ctl1002, "50-MemoryHigh.conf"), "[Slice]\nMemoryHigh=12G\n");
+    writeFileSync(join(ctl1002, "50-MemoryMax.conf"), "[Slice]\nMemoryMax=16G\n");
+    writeFileSync(join(ctl1002, "50-MemorySwapMax.conf"), "[Slice]\nMemorySwapMax=0\n");
+
+    const rb = run("rollback");
+    expect(rb.status, rb.stderr).toBe(0);
+    expect(readFileSync(join(ctl1002, "50-MemoryHigh.conf"), "utf8")).toBe(origHigh);
+    expect(existsSync(join(ctl1002, "50-MemoryMax.conf"))).toBe(false);
+    expect(existsSync(join(ctl1002, "50-MemorySwapMax.conf"))).toBe(false);
+    expect(existsSync(join(dir, "etc/m5-host-guard/prior-runtime"))).toBe(false);
+
+    // Active-slice rollback case: prior_value preserves non-numeric systemd values (e.g. 8G).
+    writeFileSync(join(ctl1002, "50-MemoryHigh.conf"), origHigh);
+    expect(run("apply").status).toBe(0);
+    mkdirSync(join(env.CG, "user.slice/user-1002.slice"), { recursive: true });
+    writeFileSync(join(env.CG, "user.slice/user-1002.slice/memory.stat"), "anon 0\n");
+    const rb2 = run("rollback");
+    expect(rb2.status, rb2.stderr).toBe(0);
+    expect(readFileSync(join(dir, "state/log"), "utf8")).toMatch(/set-property --runtime user-1002\.slice MemoryHigh=8G MemoryMax=infinity MemorySwapMax=infinity/);
+
+    // After a reboot (different boot_id), pre-reboot runtime drop-ins are not resurrected on rollback.
+    writeFileSync(join(ctl1002, "50-MemoryHigh.conf"), "# pre-existing custom limit\n[Slice]\nMemoryHigh=1.5G\n");
+    expect(run("apply").status).toBe(0);
+    writeFileSync(join(dir, "boot_id"), "boot-2\n");
+    rmSync(join(env.CG, "user.slice/user-1002.slice"), { recursive: true, force: true });
+    writeFileSync(join(ctl1002, "50-MemoryHigh.conf"), "[Slice]\nMemoryHigh=12G\n");
+    expect(run("rollback").status).toBe(0);
+    expect(existsSync(join(ctl1002, "50-MemoryHigh.conf"))).toBe(false);
+  });
+
+  it("includes tailnet.nft in nftables.conf before krutrok include, verifies order, and drops on rollback (INFER-600 item 4)", () => {
+    const nftConf = join(dir, "etc/nftables.conf");
+    const inc = `include "${dir}/etc/m5-host-guard/tailnet.nft"`;
+    const krutrok = 'include "/etc/krutrok-egress/egress.nft"';
+    mkdirSync(join(dir, "etc"), { recursive: true });
+    writeFileSync(nftConf, `#!/usr/sbin/nft -f\nflush ruleset\n${krutrok}\n`);
+
+    const r = run("apply");
+    expect(r.status, r.stderr + r.stdout).toBe(0);
+    const nonEmpty = () => readFileSync(nftConf, "utf8").split("\n").map((l) => l.trim()).filter((l) => l && !l.startsWith("#"));
+    expect(nonEmpty()).toEqual(["flush ruleset", inc, krutrok]);
+
+    // Idempotent reapply keeps exactly one include immediately before krutrok.
+    expect(run("apply").status).toBe(0);
+    expect(nonEmpty()).toEqual(["flush ruleset", inc, krutrok]);
+
+    // verify detects misordered include (after krutrok).
+    writeFileSync(nftConf, `#!/usr/sbin/nft -f\nflush ruleset\n${krutrok}\n${inc}\n`);
+    const vBad = run("verify");
+    expect(vBad.status).toBe(1);
+    expect(vBad.stdout).toContain("krutrok include is not last");
+    // Reapply repairs the order.
+    expect(run("apply").status).toBe(0);
+    expect(nonEmpty()).toEqual(["flush ruleset", inc, krutrok]);
+
+    // verify detects missing include.
+    writeFileSync(nftConf, `#!/usr/sbin/nft -f\nflush ruleset\n${krutrok}\n`);
+    const vMiss = run("verify");
+    expect(vMiss.status).toBe(1);
+    expect(vMiss.stdout).toContain("missing exact include");
+    expect(run("apply").status).toBe(0);
+
+    // rollback removes only host-guard's include (even if manually indented) and leaves krutrok's intact.
+    writeFileSync(nftConf, `#!/usr/sbin/nft -f\nflush ruleset\n  ${inc}  \n${krutrok}\n`);
+    expect(run("rollback").status).toBe(0);
+    expect(nonEmpty()).toEqual(["flush ruleset", krutrok]);
+
+    // Without krutrok include, host-guard appends cleanly at the end (even without trailing newline).
+    writeFileSync(nftConf, "#!/usr/sbin/nft -f\nflush ruleset");
+    expect(run("apply").status).toBe(0);
+    expect(nonEmpty()).toEqual(["flush ruleset", inc]);
+    expect(run("rollback").status).toBe(0);
+    expect(nonEmpty()).toEqual(["flush ruleset"]);
+
+    // Trailing comment on krutrok include is rejected instead of appending after krutrok.
+    writeFileSync(nftConf, `#!/usr/sbin/nft -f\nflush ruleset\n${krutrok} # comment\n`);
+    const badK = run("apply");
+    expect(badK.status).not.toBe(0);
+    expect(badK.stderr).toContain("could not prepare");
+    expect(readFileSync(nftConf, "utf8")).toBe(`#!/usr/sbin/nft -f\nflush ruleset\n${krutrok} # comment\n`);
+    expect(run("rollback").status).toBe(0);
+
+    // Symlinked nftables.conf is refused in preflight (before changes) and does not block rollback.
+    rmSync(nftConf);
+    writeFileSync(join(dir, "real-nft.conf"), "flush ruleset\n");
+    symlinkSync(join(dir, "real-nft.conf"), nftConf);
+    const symA = run("apply");
+    expect(symA.status).not.toBe(0);
+    expect(symA.stderr).toContain("Nothing changed");
+    expect(run("rollback").status).toBe(0);
   });
 
   it("apply fails closed when a login cgroup cannot be read", () => {
