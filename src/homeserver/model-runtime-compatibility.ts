@@ -212,6 +212,69 @@ function containsModelArchAttr(line: Token[]): boolean {
   return false;
 }
 
+function stmtMutatesModelArchAttr(stmt: Token[]): boolean {
+  const isModelArchAttr = (i: number) =>
+    i + 1 < stmt.length
+    && stmt[i]!.kind === "op" && stmt[i]!.text === "."
+    && stmt[i + 1]!.kind === "name" && stmt[i + 1]!.text === "model_arch";
+  if (stmt[0]?.kind === "name" && stmt[0].text === "del") {
+    return stmt.some((_, i) => isModelArchAttr(i));
+  }
+  for (let i = 0; i + 2 < stmt.length; i++) {
+    if (isModelArchAttr(i) && stmt[i + 2]!.kind === "op" && stmt[i + 2]!.text === ":=") return true;
+  }
+  const forIdx = stmt[0]?.text === "for" ? 0 : stmt[0]?.text === "async" && stmt[1]?.text === "for" ? 1 : -1;
+  if (forIdx >= 0) {
+    let depth = 0;
+    for (let i = forIdx + 1; i < stmt.length; i++) {
+      const token = stmt[i]!;
+      if (token.kind === "op" && (token.text === "(" || token.text === "[" || token.text === "{")) depth++;
+      else if (token.kind === "op" && (token.text === ")" || token.text === "]" || token.text === "}") && depth > 0) depth--;
+      else if (depth === 0 && token.kind === "name" && token.text === "in") break;
+      if (isModelArchAttr(i)) return true;
+    }
+  }
+  for (let i = 0; i + 1 < stmt.length; i++) {
+    if (stmt[i]!.kind !== "name" || stmt[i]!.text !== "as") continue;
+    let depth = 0;
+    for (let k = i + 1; k < stmt.length; k++) {
+      const token = stmt[k]!;
+      if (token.kind === "op" && (token.text === "(" || token.text === "[" || token.text === "{")) depth++;
+      else if (token.kind === "op" && (token.text === ")" || token.text === "]" || token.text === "}") && depth > 0) depth--;
+      else if (depth === 0 && token.kind === "op" && (token.text === "," || token.text === ":")) break;
+      if (isModelArchAttr(k)) return true;
+    }
+  }
+  let depth = 0;
+  let lastAssignIdx = -1;
+  for (let i = 0; i < stmt.length; i++) {
+    const token = stmt[i]!;
+    if (token.kind === "op" && (token.text === "(" || token.text === "[" || token.text === "{")) depth++;
+    else if (token.kind === "op" && (token.text === ")" || token.text === "]" || token.text === "}") && depth > 0) depth--;
+    else if (depth === 0 && token.kind === "op" && token.text.endsWith("=") && !PY_COMPARISONS.has(token.text) && token.text !== ":=") {
+      lastAssignIdx = i;
+    }
+  }
+  if (lastAssignIdx >= 0) {
+    for (let i = 0; i + 1 < lastAssignIdx; i++) {
+      if (isModelArchAttr(i)) return true;
+    }
+  }
+  return false;
+}
+
+function lineMutatesModelArchAttr(line: Token[]): boolean {
+  const colon = line[0]?.kind === "name" && (PY_COMPOUND_HEADS.has(line[0].text) || line[0].text === "def" || line[0].text === "class")
+    ? topLevelColonIndex(line)
+    : -1;
+  if (colon >= 0) {
+    if (stmtMutatesModelArchAttr(line.slice(0, colon))) return true;
+    const inline = line.slice(colon + 1);
+    return inline.length > 0 && splitTopLevelSemicolons(inline).some((s) => stmtMutatesModelArchAttr(s));
+  }
+  return splitTopLevelSemicolons(line).some((s) => stmtMutatesModelArchAttr(s));
+}
+
 function isModelBaseExampleDecorator(line: Token[]): boolean {
   const head = ["@", "ModelBase", ".", "example", "("];
   return line.length >= head.length + 1
@@ -552,13 +615,22 @@ export function converterClassEmits(source: string, converterClass: string, gguf
   if (lines === null) return false;
   for (const line of lines) {
     if (hasMutatingReflectiveName(line)) return false;
+    if (lineMutatesModelArchAttr(line)) return false;
+    if (lineTouchesName(line, "ModelBase", { allowPlainImport: true })) return false;
   }
   for (const idx of nonDefScopeLineIndices(lines)) {
     const line = lines[idx]!;
     if (hasReflectiveName(line)) return false;
     if (containsModelArchAttr(line)) return false;
     const isModuleClassHeader = line[0]!.col0 === true && line[0]!.text === "class";
-    if (!isModuleClassHeader && lineMentionsBareName(line, converterClass)) return false;
+    if (!isModuleClassHeader) {
+      if (lineMentionsBareName(line, converterClass)) return false;
+    } else {
+      const colon = topLevelColonIndex(line);
+      if (colon >= 0 && colon < line.length - 1 && lineMentionsBareName(line.slice(colon + 1), converterClass)) {
+        return false;
+      }
+    }
   }
   let found = 0;
   for (let index = 0; index < lines.length; index++) {
@@ -612,6 +684,8 @@ export function converterRegistersClass(source: string, architecture: string, co
   // at module/class-execution scope, or any MmprojModel shadowing/capture.
   for (const line of lines) {
     if (hasMutatingReflectiveName(line)) return false;
+    if (lineMutatesModelArchAttr(line)) return false;
+    if (lineTouchesName(line, "ModelBase", { allowPlainImport: true })) return false;
     if (lineTouchesName(line, "MmprojModel", { allowPlainImport: true })) return false;
   }
   for (const idx of scopeIndices) {

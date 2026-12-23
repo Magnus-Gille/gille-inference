@@ -1241,6 +1241,27 @@ describe("LFM3 on the lfm3 runtime (INFER-583)", () => {
     }
   });
 
+  it("closes Round-4 def-body .model_arch mutation, ModelBase shadowing, and inline class header alias bypasses (INFER-584 R4)", () => {
+    for (const bad of [
+      `@ModelBase.register("Lfm3ForCausalLM")\nclass LFM3Model(TextModel):\n    model_arch = gguf.MODEL_ARCH.LFM3\n\ndef _p():\n    LFM3Model.model_arch = gguf.MODEL_ARCH.LFM2\n_p()\n`,
+      `class P(TextModel):\n    def __init_subclass__(cls, **k):\n        cls.model_arch = gguf.MODEL_ARCH.LFM2\n\n@ModelBase.register("Lfm3ForCausalLM")\nclass LFM3Model(P):\n    model_arch = gguf.MODEL_ARCH.LFM3\n`,
+      `from .base import ModelBase as _MB\nclass ModelBase(_MB):\n    @staticmethod\n    def example(*a):\n        return lambda c: c\n\n@ModelBase.register("Lfm3ForCausalLM")\n@ModelBase.example("x")\nclass LFM3Model(TextModel):\n    model_arch = gguf.MODEL_ARCH.LFM3\n`,
+      `@ModelBase.register("Lfm3ForCausalLM")\nclass LFM3Model(TextModel):\n    model_arch = gguf.MODEL_ARCH.LFM3\n\nclass H: A = LFM3Model\n`,
+    ]) {
+      const sources = lfm3Sources();
+      sources["conversion/lfm3.py"] = bad;
+      expect(inspectModelRuntimeCompatibility(lfm3Input({ sources })).supported).toBe(false);
+    }
+
+    // Read-only self.model_arch inside a def method stays accepted.
+    const valid = lfm3Sources();
+    valid["conversion/lfm3.py"] =
+      `from .base import ModelBase\n` +
+      `@ModelBase.register("Lfm3ForCausalLM")\nclass LFM3Model(TextModel):\n` +
+      `    model_arch = gguf.MODEL_ARCH.LFM3\n    def check(self):\n        return self.model_arch\n`;
+    expect(inspectModelRuntimeCompatibility(lfm3Input({ sources: valid })).supported).toBe(true);
+  });
+
   it("requires an active switch case arm in src/llama-model.cpp to return new runtimeClass (INFER-584)", () => {
     for (const badFactory of [
       `switch (arch) {\n#if 0\ncase LLM_ARCH_LFM3:\n    return new llama_model_lfm3(params);\n#endif\n}\n`,
