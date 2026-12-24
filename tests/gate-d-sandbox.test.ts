@@ -396,17 +396,21 @@ require("child_process").spawn(process.execPath, ["-e", "setTimeout(() => setInt
   it("binds the longest tool socket the limit admits", () => {
     const [max, tmpMax] = spawnSync("python3", ["-I", "-c", "import runpy, sys; m = runpy.run_path(sys.argv[1]); print(m['MAX_SOCKET_PATH'], m['MAX_TMPDIR'])", SANDBOX],
       { encoding: "utf8" }).stdout.trim().split(" ").map(Number) as [number, number];
-    const base = tmp("gw-");
-    const dir = join(base, "x".repeat(tmpMax - base.length - 1));
-    mkdirSync(dir);
     const code = `const net = require("net"); const [dir, max] = [process.argv[1], Number(process.argv[2])]; const ok = [];
 (async () => { for (let n = dir.length + 2; n <= 107; n++) await new Promise((done) => {
   const s = net.createServer(); s.on("error", done); s.listen(dir + "/" + "s".repeat(n - dir.length - 1), () => { ok.push(n); s.close(done); }); });
-  console.log("longest sandboxed socket path: " + Math.max(...ok)); process.exit(ok.includes(max) ? 0 : 1); })();`;
-    const res = spawnSync("python3", ["-I", SANDBOX, "run", "--rw", dir, "--chdir", dir, "--", "node", "-e", code, dir, String(max)],
-      { encoding: "utf8", env: cleanEnv({ TMPDIR: dir }) });
-    console.log(res.stdout.trim());
-    expect(res.status, res.stdout + res.stderr).toBe(0);
+  console.log("sandboxed socket path lengths in " + dir + ": " + ok); process.exit(ok.includes(max) ? 0 : 1); })();`;
+    // Under the platform's own temp directory too: that is where grading homes are by default.
+    for (const parent of new Set([TMP_BASE, realpathSync(tmpdir())])) {
+      const base = mkdtempSync(join(parent, "g-"));
+      cleanup.push(base);
+      const dir = join(base, "x".repeat(tmpMax - base.length - 1));
+      mkdirSync(dir);
+      const res = spawnSync("python3", ["-I", SANDBOX, "run", "--rw", dir, "--chdir", dir, "--", "node", "-e", code, dir, String(max)],
+        { encoding: "utf8", env: cleanEnv({ TMPDIR: dir }) });
+      console.log(res.stdout.trim());
+      expect(res.status, res.stdout + res.stderr).toBe(0);
+    }
   });
 
   it("leaves no private home behind when an arm hits its cap", () => {

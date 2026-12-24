@@ -304,12 +304,10 @@ describe("gate-d/run.sh external task root (INFER-521)", { timeout: 240_000 }, (
 if (!process.argv.includes("--version") && require("fs").existsSync("src/sum.ts")) require("fs").writeFileSync("src/sum.ts", ${JSON.stringify(solved)});
 `);
       chmodSync(join(bin, "aider"), 0o755);
-      // Short on macOS too, whose own temp directory leaves no room for another level (sandbox.py).
-      const scratch = realpathSync(mkdtempSync(join(process.platform === "darwin" ? "/private/tmp" : tmpdir(), "gw-")));
-      cleanup.push(scratch);
+      // Grading homes sit in the platform's own temp directory, as in a real run.
       // Next to a run without the sandbox: the verdicts must agree.
       for (const mode of ["off", "on"]) {
-        const { res, out } = runGateD(repo, bin, { GATE_D_TASKS_ROOT: root, GATE_D_SANDBOX: mode, TMPDIR: scratch, KEEP_WORK: "1" }, ["aider", "all"]);
+        const { res, out } = runGateD(repo, bin, { GATE_D_TASKS_ROOT: root, GATE_D_SANDBOX: mode, TMPDIR: TMP_PARENT, KEEP_WORK: "1" }, ["aider", "all"]);
         expect(res.status, res.stderr).toBe(0);
         const work = join(dirname(out), "gate-d-work");
         const log = readdirSync(work).filter((f) => f.startsWith(`${TASK_A}-check-`)).map((f) => readFileSync(join(work, f), "utf8")).join("\n");

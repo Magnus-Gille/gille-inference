@@ -682,7 +682,7 @@ def check_arm(args):
 
 PROBE = r"""
 import os, socket, subprocess, sys
-canary, outside, port, work = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4]
+canary, outside, port, work, pipe = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4], sys.argv[5]
 bad = []
 try:
     open(canary).read(); bad.append("a planted credential is readable by absolute path")
@@ -697,6 +697,9 @@ except OSError: pass
 try:
     socket.create_connection(("127.0.0.1", port), 3).close(); bad.append("a host loopback service is reachable")
 except OSError: pass
+try:
+    os.mkdir(os.path.dirname(pipe)); s = socket.socket(socket.AF_UNIX); s.bind(pipe); s.listen(1); s.close()
+except OSError as e: bad.append("the toolchain's socket cannot be created at " + pipe + " (" + str(e) + "); set a shorter TMPDIR")
 with open(os.path.join(work, "probe"), "w") as handle: handle.write("ok")
 print("; ".join(bad) if bad else "sandbox holds")
 """
@@ -704,15 +707,19 @@ print("; ".join(bad) if bad else "sandbox holds")
 
 def self_test(args):
     """Fail closed: the exact launcher the runs use must hide a planted credential and still work."""
-    with tempfile.TemporaryDirectory(prefix="gd-selftest-") as base, socket.create_server(("127.0.0.1", 0)) as host:
+    # `home` is named and placed like the runners' grading homes, and gets the longest socket tsx may put there.
+    with tempfile.TemporaryDirectory(prefix="gd-selftest-") as base, tempfile.TemporaryDirectory(prefix="gdg-") as home, \
+            socket.create_server(("127.0.0.1", 0)) as host:
+        home = os.path.realpath(home)
         base = os.path.realpath(base)
         work = os.path.join(base, "work")
         os.mkdir(work)
         canary = os.path.join(base, "credential")
         with open(canary, "w", encoding="utf-8") as handle:
             handle.write("planted")
-        argv = [sys.executable, "-I", SELF, "run", "--rw", work, "--chdir", work, "--", sys.executable, "-I", "-c", PROBE,
-                canary, os.path.join(base, "escaped"), str(host.getsockname()[1]), work]
+        argv = [sys.executable, "-I", SELF, "run", "--rw", work, "--rw", home, "--chdir", work, "--", sys.executable, "-I", "-c", PROBE,
+                canary, os.path.join(base, "escaped"), str(host.getsockname()[1]), work,
+                os.path.join(home, f"tsx-{os.getuid()}", "99999.pipe")]
         try:
             res = subprocess.run(argv, capture_output=True, text=True, timeout=120, stdin=subprocess.DEVNULL,
                                  env=dict({k: os.environ[k] for k in ("PATH", "GATE_D_SANDBOX_RO") if k in os.environ},
