@@ -49,9 +49,11 @@ SELF = os.path.realpath(__file__)
 REFUSED = 125
 # The gateway's port inside a Linux sandbox. Its network namespace is empty, so nothing collides.
 SHIM_PORT = 18080
-# tsx binds TMPDIR/tsx-<uid>/<pid>.pipe, and a UNIX socket path holds about 104 bytes. Past that the path
-# is silently cut, the bind is denied, and a correct solution would be graded as failing.
-MAX_TMPDIR = 80
+# tsx binds TMPDIR/tsx-<uid>/<pid>.pipe. macOS's sandbox denies that bind when the path is long: 96 bytes
+# was refused inside a writable directory, well before sockaddr_un's own 104. The denial surfaces as a
+# failed oracle, so a correct solution would be graded as failing. Such a TMPDIR is refused instead.
+MAX_SOCKET_PATH = 94
+MAX_TMPDIR = MAX_SOCKET_PATH - len(f"/tsx-{os.getuid()}/99999.pipe")
 TOOLS = ("node", "npm", "npx", "python3", "git", "bash", "timeout", "gtimeout")
 
 LINUX_SYSTEM = ("/usr", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/libx32")
