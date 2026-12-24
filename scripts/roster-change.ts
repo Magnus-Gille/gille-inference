@@ -52,6 +52,7 @@ import { promisify } from "node:util";
 import {
   envFileValue,
   errorText,
+  GateBAbort,
   gatewayOriginFromEnv,
   parseHostSample,
   parseRunning,
@@ -67,7 +68,7 @@ import {
 } from "../src/homeserver/manual-promotion.js";
 import { runMaintenanceWindowCommand, type MaintenanceWindowOpeningEvidence } from "../src/homeserver/maintenance-window-client.js";
 import { listenerPids } from "../src/homeserver/op/procedures/gate-b.js";
-import { hostAnomaly, type GuardBaseline } from "../src/homeserver/release-canary.js";
+import { GATEWAY_DEPLOYED_COMMIT_PATH, hostAnomaly, type GuardBaseline } from "../src/homeserver/release-canary.js";
 import {
   artifactPaths,
   attestationFor,
@@ -87,6 +88,8 @@ import {
   ROSTER_RECOVER_WINDOW_SECONDS,
   ROSTER_RUN_ID,
   ROSTER_RUNS_ROOT,
+  rosterApprovalPinProblems,
+  rosterOpeningApprovalDrift,
   rosterWindowTtlSeconds,
   versionMatchesCommit,
   type RosterConfig,
@@ -121,6 +124,15 @@ function flag(name: string, args: string[]): string | undefined {
 
 function childEnv(): NodeJS.ProcessEnv {
   return { PATH: "/usr/local/bin:/usr/bin:/bin", LANG: "C.UTF-8" };
+}
+
+/** The live gateway commit marker (a deploy removes it first and rewrites it last). */
+function readDeployedCommit(): string | null {
+  try {
+    return readFileSync(GATEWAY_DEPLOYED_COMMIT_PATH, "utf8");
+  } catch {
+    return null;
+  }
 }
 
 async function sha256File(path: string): Promise<string> {
@@ -457,6 +469,11 @@ export interface RosterWindowDeps {
   signal: AbortSignal;
   log: (message: string) => void;
   rosterKeyAlias: string | undefined;
+  /**
+   * INFER-671: on an agent start, the resident set and live gateway commit the owner approved,
+   * checked right after the window opens; a reason stops the run before anything changes.
+   */
+  openingApprovalDrift?: (openingModels: ReadonlyArray<{ model: string }>) => string | null;
 }
 
 export interface RosterWindowRunResult {
@@ -528,6 +545,9 @@ export async function executeRosterWindow(
     // renew mid-window, or a hold that ends first, stops here before anything changes.
     const hold = windowHoldCovers(opened);
     if (hold !== null) throw new Error(`the maintenance window is not covered by one job-queue hold: ${hold}`);
+    const drift = deps.openingApprovalDrift?.(opened.runningModels) ?? null;
+    // GateBAbort keeps the (content-free) reason in the receipt: model names and commit prefixes only.
+    if (drift !== null) throw new GateBAbort(`${drift}; not starting the change`);
     target = restoreTarget(opened.runningModels).model;
     // Residency as llama-swap reports it now; anything unexpected stops before the change.
     const before = await readResidency(fetchImpl);
@@ -1055,6 +1075,17 @@ async function main(): Promise<void> {
   const outDir = evidenceDir(runId, new Date().toISOString().replace(/[:.]/g, "-"));
 
   const pre = await staticProblems(inputs);
+  // INFER-671: on an agent start the unit runs only the commit, config and spec the owner approved.
+  const runnerRelease = typeof pre.facts["runnerRelease"] === "string" ? pre.facts["runnerRelease"] : null;
+  let worktreeClean = false;
+  try {
+    // The unit is root and the checkout belongs to the owner: name it safe on the command line only,
+    // never let the repository's own config start a filesystem monitor as root, and never write
+    // the owner's index as root (--no-optional-locks: status refreshes it opportunistically).
+    const git = ["--no-optional-locks", "-c", `safe.directory=${process.cwd()}`, "-c", "core.fsmonitor=false"];
+    worktreeClean = (await run("/usr/bin/git", [...git, "status", "--porcelain", "--untracked-files=normal"], { env: childEnv(), timeout: 10_000 })).stdout.trim() === "";
+  } catch { /* stays false: the pins fail closed when an approval is present */ }
+  pre.problems.push(...rosterApprovalPinProblems(process.env, inputs, runnerRelease, worktreeClean));
   const summary = { ...pre.facts, windowEnd: windowEndRaw };
   writeEvidence(join(outDir, "plan.json"), `${JSON.stringify(summary, null, 2)}\n`);
   const fetchImpl = boundFetch([inputs.gatewayOrigin, LLAMASWAP_ORIGIN]);
@@ -1107,6 +1138,7 @@ async function main(): Promise<void> {
       signal: termination.signal,
       log,
       rosterKeyAlias: process.env["ROSTER_KEY_ALIAS"],
+      openingApprovalDrift: (models) => rosterOpeningApprovalDrift(process.env, models, readDeployedCommit()),
     },
   );
   if (result.windowEvidence !== null) {

@@ -76,6 +76,38 @@ Evidence (`plan.json`, `window.json`, `receipt.json`, `summary.md`) is written b
 path the operator account controls, and `op` reads it without sudo. The attestation states the
 hash that was verified at promotion time; it does not re-hash the file later.
 
+## Agent start after the owner's yes in chat (INFER-671)
+
+The owner does not have to run it (INFER-655 pattern; [ADR-011](./adr-011-guided-operator-procedures.md)).
+The agent asks the owner in the thread for one roster run. The ask names the model and action, the
+ticket, the GGUF and runtime pins, the live gateway commit, the window length and the absolute end
+time, and says that Q8/old weights stay on disk for a rollback. After the owner's written yes, the
+agent starts it from the owner's Mac Remote Control session over `ssh m5`, as `magnus`, from a clean
+checkout of merged `main`, without typing `roster`:
+
+```bash
+npm run op -- roster run --approved-by-chat <msg-ref> --not-after <UTC> --residents <models|-> \
+  --expect runner=<sha12> --expect model=<key> --expect action=<add|replace> \
+  --expect config=<sha12 of deploy/roster/current.json> --expect spec=<sha12 of the spec file> \
+  --expect gguf=<first 12 of ggufSha256> --expect runtime=<first 12 of runtimeCommit> \
+  --expect gateway=<first 12 of .deployed-commit>
+```
+
+Every fact must equal what the dry run and the live `.deployed-commit` report, or nothing starts
+(`APPROVAL_MISMATCH`). One reference starts at most one run (`APPROVAL_USED`), and a run that would
+hold the window past `--not-after` is refused (`APPROVAL_EXPIRED`).
+
+The unit of every real run (typed or agent) gets `ROSTER_APPROVED_RUNNER`,
+`ROSTER_APPROVED_CONFIG_SHA12` and `ROSTER_APPROVED_SPEC_SHA12`. An agent start also gets
+`ROSTER_APPROVED_RESIDENTS` and `ROSTER_APPROVED_GATEWAY`. Before the window opens, the runner
+refuses a dirty or different checkout, a changed config and a changed spec. It reads git as root
+with `safe.directory` given on the command line only, `core.fsmonitor=false` and
+`--no-optional-locks`, so it never writes the owner's index. Right after the window opens, before
+anything changes, it re-checks the resident set and the live `.deployed-commit`. On drift it stops
+with no change and releases the unused window.
+
+`roster recover` stays owner-only: an agent start is refused there.
+
 ## When the result is not GO
 
 - **Rolled back:** the previous config is live again and the receipt says why. Fix the spec in a

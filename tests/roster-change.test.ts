@@ -21,7 +21,9 @@ import {
   resolvedLlamaSpec,
   resolveSpecText,
   restoreTarget,
+  rosterApprovalPinProblems,
   rosterFinishChecks,
+  rosterOpeningApprovalDrift,
   rosterWindowTtlSeconds,
   versionMatchesCommit,
 } from "../src/homeserver/roster-change.js";
@@ -316,6 +318,7 @@ describe("executeRosterWindow state machine (INFER-609)", () => {
     writeAttestation?: (key: string, body: string) => void;
     deadlineAt?: number;
     controller?: AbortController;
+    openingApprovalDrift?: RosterWindowDeps["openingApprovalDrift"];
   } = {}) {
     const config = { ...CONFIG, ...opts.configPatch };
     const spec = resolvedLlamaSpec(SPEC_TEXT, config);
@@ -437,6 +440,7 @@ describe("executeRosterWindow state machine (INFER-609)", () => {
       signal: controller.signal,
       log: () => undefined,
       rosterKeyAlias: ALIAS,
+      ...(opts.openingApprovalDrift === undefined ? {} : { openingApprovalDrift: opts.openingApprovalDrift }),
     };
     return {
       run: () => executeRosterWindow(params, deps),
@@ -448,6 +452,25 @@ describe("executeRosterWindow state machine (INFER-609)", () => {
       getDeletedKey: () => deletedKey,
     };
   }
+
+  it("stops before any change and releases the window when the approval drifted after opening (INFER-671)", async () => {
+    const seen: string[][] = [];
+    const h = harness({ openingApprovalDrift: (models) => { seen.push(models.map((m) => m.model)); return "the gateway was redeployed since the owner's approval"; } });
+    const res = await h.run();
+    expect(seen).toEqual([[PREV_MODEL]]);
+    expect(res.verdict).toBe("NO-GO");
+    expect(res.mutated).toBe(false);
+    expect(res.promoted).toBe(false);
+    expect(h.promoteTransactionally).not.toHaveBeenCalled();
+    expect(h.removeAttestation).not.toHaveBeenCalled();
+    expect(h.getReleased()).toBe(true);
+    expect(res.childError).toContain("redeployed since the owner's approval");
+  });
+
+  it("goes ahead when the approval check finds no drift (INFER-671)", async () => {
+    const h = harness({ openingApprovalDrift: () => null });
+    expect((await h.run()).verdict).toBe("GO");
+  });
 
   it("returns GO, writes attestation, restores residency, releases window, and self-revokes key on happy path", async () => {
     const h = harness();
@@ -898,5 +921,39 @@ describe("executeRosterRecoverWindow (INFER-620)", () => {
       backupPath: join(dir, `${BACKUP_ID}.yaml`),
       backupExists: true,
     });
+  });
+});
+
+describe("agent start pins (INFER-671)", () => {
+  const RUNNER = "a".repeat(40);
+  const GW = "b".repeat(40);
+  const inputs = { configSha256: "c".repeat(64), specSha256: "d".repeat(64) };
+  const typed = { ROSTER_APPROVED_RUNNER: RUNNER, ROSTER_APPROVED_CONFIG_SHA12: "c".repeat(12), ROSTER_APPROVED_SPEC_SHA12: "d".repeat(12) };
+  const agent = { ...typed, ROSTER_APPROVED_RESIDENTS: "qwen3-30b-instruct", ROSTER_APPROVED_GATEWAY: GW };
+
+  it("accepts matching pins for a typed and an agent start, and an old op that sets none", () => {
+    expect(rosterApprovalPinProblems({}, inputs, null, false)).toEqual([]);
+    expect(rosterApprovalPinProblems(typed, inputs, RUNNER, true)).toEqual([]);
+    expect(rosterApprovalPinProblems(agent, inputs, RUNNER, true)).toEqual([]);
+  });
+
+  it("refuses a changed config, spec or checkout, a dirty worktree, and missing agent facts", () => {
+    expect(rosterApprovalPinProblems(typed, { ...inputs, configSha256: "e".repeat(64) }, RUNNER, true)).toEqual(["the config changed since the dry run"]);
+    expect(rosterApprovalPinProblems(typed, { ...inputs, specSha256: "e".repeat(64) }, RUNNER, true)).toEqual(["the spec changed since the dry run"]);
+    expect(rosterApprovalPinProblems(typed, inputs, "f".repeat(40), true)).toEqual(["the runner checkout changed since the dry run"]);
+    expect(rosterApprovalPinProblems(typed, inputs, RUNNER, false)[0]).toContain("uncommitted changes");
+    expect(rosterApprovalPinProblems({ ...typed, ROSTER_APPROVED_SPEC_SHA12: undefined }, inputs, RUNNER, true)).toEqual(["the approved spec digest (ROSTER_APPROVED_SPEC_SHA12) is missing or invalid"]);
+    expect(rosterApprovalPinProblems({ ROSTER_APPROVED_GATEWAY: GW }, inputs, RUNNER, true).join("; ")).toMatch(/ROSTER_APPROVED_CONFIG_SHA12.*ROSTER_APPROVED_RUNNER.*ROSTER_APPROVED_SPEC_SHA12.*ROSTER_APPROVED_RESIDENTS/);
+    expect(rosterApprovalPinProblems({ ...agent, ROSTER_APPROVED_GATEWAY: "short" }, inputs, RUNNER, true)).toEqual(["the approved gateway commit (ROSTER_APPROVED_GATEWAY) is missing or invalid"]);
+    expect(rosterApprovalPinProblems({ ...agent, ROSTER_APPROVED_RESIDENTS: "bad model!" }, inputs, RUNNER, true)).toEqual(["the approved resident set (ROSTER_APPROVED_RESIDENTS) is invalid"]);
+  });
+
+  it("detects resident or gateway drift after the window opens, and ignores a typed start", () => {
+    expect(rosterOpeningApprovalDrift(typed, [{ model: "x" }], null)).toBeNull();
+    expect(rosterOpeningApprovalDrift(agent, [{ model: "qwen3-30b-instruct" }], `${GW}\n`)).toBeNull();
+    expect(rosterOpeningApprovalDrift(agent, [], `${GW}\n`)).toBeNull();
+    expect(rosterOpeningApprovalDrift(agent, [{ model: "gemma4" }], `${GW}\n`)).toContain("gemma4 not in the approved set");
+    expect(rosterOpeningApprovalDrift(agent, [{ model: "qwen3-30b-instruct" }], `${"e".repeat(40)}\n`)).toContain("redeployed");
+    expect(rosterOpeningApprovalDrift(agent, [{ model: "qwen3-30b-instruct" }], null)).toContain("missing or unreadable");
   });
 });
