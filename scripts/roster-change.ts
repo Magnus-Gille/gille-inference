@@ -1079,11 +1079,15 @@ async function main(): Promise<void> {
   const runnerRelease = typeof pre.facts["runnerRelease"] === "string" ? pre.facts["runnerRelease"] : null;
   let worktreeClean = false;
   try {
-    // The unit is root and the checkout belongs to the owner: name it safe on the command line only,
-    // never let the repository's own config start a filesystem monitor as root, and never write
-    // the owner's index as root (--no-optional-locks: status refreshes it opportunistically).
+    // The unit is root and the checkout belongs to the owner. git status may run the repository's
+    // own filters or fsmonitor, so it runs as the checkout's owner (setpriv), never as root, and with
+    // --no-optional-locks so it does not rewrite the index.
+    const owner = statSync(process.cwd());
     const git = ["--no-optional-locks", "-c", `safe.directory=${process.cwd()}`, "-c", "core.fsmonitor=false"];
-    worktreeClean = (await run("/usr/bin/git", [...git, "status", "--porcelain", "--untracked-files=normal"], { env: childEnv(), timeout: 10_000 })).stdout.trim() === "";
+    worktreeClean = (await run("/usr/bin/setpriv", [
+      "--reuid", String(owner.uid), "--regid", String(owner.gid), "--clear-groups", "--",
+      "/usr/bin/git", ...git, "status", "--porcelain", "--untracked-files=normal",
+    ], { env: childEnv(), timeout: 10_000 })).stdout.trim() === "";
   } catch { /* stays false: the pins fail closed when an approval is present */ }
   pre.problems.push(...rosterApprovalPinProblems(process.env, inputs, runnerRelease, worktreeClean));
   const summary = { ...pre.facts, windowEnd: windowEndRaw };

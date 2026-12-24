@@ -100,9 +100,9 @@ hold the window past `--not-after` is refused (`APPROVAL_EXPIRED`).
 The unit of every real run (typed or agent) gets `ROSTER_APPROVED_RUNNER`,
 `ROSTER_APPROVED_CONFIG_SHA12` and `ROSTER_APPROVED_SPEC_SHA12`. An agent start also gets
 `ROSTER_APPROVED_RESIDENTS` and `ROSTER_APPROVED_GATEWAY`. Before the window opens, the runner
-refuses a dirty or different checkout, a changed config and a changed spec. It reads git as root
-with `safe.directory` given on the command line only, `core.fsmonitor=false` and
-`--no-optional-locks`, so it never writes the owner's index. Right after the window opens, before
+refuses a dirty or different checkout, a changed config and a changed spec. `git status` can run
+the repository's own filters, so it runs as the checkout's owner (`setpriv`), never as root, with
+`--no-optional-locks` so it never rewrites the owner's index. Right after the window opens, before
 anything changes, it re-checks the resident set and the live `.deployed-commit`. On drift it stops
 with no change and releases the unused window.
 
