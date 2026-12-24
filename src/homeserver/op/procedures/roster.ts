@@ -308,6 +308,7 @@ export function createRosterProcedure(paths: RosterPaths = DEFAULT_ROSTER_PATHS)
       }
       if (r["runnerRelease"] !== ctx.state.sha) problems.push("runnerns commit är inte den verifierade checkouten");
       if (r["uid"] !== 0) problems.push("torrkörningen körde inte som root");
+      if (r["worktreeClean"] !== true) problems.push("checkouten är inte ren enligt enheten (git status som checkoutens ägare)");
       // INFER-671: the digests the unit (and an agent start's facts) are pinned to.
       for (const [field, key] of [["configSha256", "configSha12"], ["specSha256", "specSha12"]] as const) {
         const x = r[field];

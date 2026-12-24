@@ -80,8 +80,9 @@ hash that was verified at promotion time; it does not re-hash the file later.
 
 The owner does not have to run it (INFER-655 pattern; [ADR-011](./adr-011-guided-operator-procedures.md)).
 The agent asks the owner in the thread for one roster run. The ask names the model and action, the
-ticket, the GGUF and runtime pins, the live gateway commit, the window length and the absolute end
-time, and says that Q8/old weights stay on disk for a rollback. After the owner's written yes, the
+ticket, the GGUF and runtime pins, the live gateway commit, the models loaded in llama-swap just
+before the ask (from the host snapshot; passed as `--residents`), the window length and the absolute
+end time, and says whether the old weights stay on disk for a rollback. After the owner's written yes, the
 agent starts it from the owner's Mac Remote Control session over `ssh m5`, as `magnus`, from a clean
 checkout of merged `main`, without typing `roster`:
 
@@ -102,7 +103,10 @@ The unit of every real run (typed or agent) gets `ROSTER_APPROVED_RUNNER`,
 `ROSTER_APPROVED_RESIDENTS` and `ROSTER_APPROVED_GATEWAY`. Before the window opens, the runner
 refuses a dirty or different checkout, a changed config and a changed spec. `git status` can run
 the repository's own filters, so it runs as the checkout's owner (`setpriv`), never as root, with
-`--no-optional-locks` so it never rewrites the owner's index. Right after the window opens, before
+`--no-optional-locks` so it never rewrites the owner's index; the dry run runs the same check and
+must report `worktreeClean: true`. The unit runs as root from the owner's checkout, so these pins
+are defence in depth: the real gate is `op`'s checkout verification right before start, and this
+crosses no new boundary only because the operator account already has full sudo. Right after the window opens, before
 anything changes, it re-checks the resident set and the live `.deployed-commit`. On drift it stops
 with no change and releases the unused window.
 

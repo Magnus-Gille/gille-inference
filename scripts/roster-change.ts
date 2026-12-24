@@ -135,6 +135,27 @@ function readDeployedCommit(): string | null {
   }
 }
 
+/**
+ * INFER-671: whether the checkout the root unit runs from has no uncommitted changes. git status
+ * may run the repository's own filters or fsmonitor, so it runs as the checkout's owner (setpriv),
+ * never as root, with --no-optional-locks so it does not rewrite the index. A root-owned checkout
+ * or any failure counts as not clean (the pins then fail closed).
+ */
+async function checkoutCleanAsOwner(): Promise<boolean> {
+  try {
+    const owner = statSync(process.cwd());
+    if (owner.uid === 0) return false;
+    const git = ["--no-optional-locks", "-c", `safe.directory=${process.cwd()}`, "-c", "core.fsmonitor=false"];
+    const res = await run("/usr/bin/setpriv", [
+      "--reuid", String(owner.uid), "--regid", String(owner.gid), "--clear-groups", "--",
+      "/usr/bin/git", ...git, "status", "--porcelain", "--untracked-files=normal",
+    ], { env: childEnv(), timeout: 10_000 });
+    return res.stdout.trim() === "";
+  } catch {
+    return false;
+  }
+}
+
 async function sha256File(path: string): Promise<string> {
   const hash = createHash("sha256");
   for await (const chunk of createReadStream(path)) hash.update(chunk as Buffer);
@@ -301,6 +322,8 @@ async function staticProblems(inputs: Inputs): Promise<{ problems: string[]; fac
   try {
     runnerRelease = (await run("/usr/bin/git", ["-c", `safe.directory=${process.cwd()}`, "rev-parse", "HEAD"], { env: childEnv(), timeout: 10_000 })).stdout.trim();
   } catch { /* recorded as null */ }
+  // The dry run proves the same clean check the real run's pins need (INFER-671).
+  const worktreeClean = await checkoutCleanAsOwner();
   return {
     problems,
     sample,
@@ -319,6 +342,7 @@ async function staticProblems(inputs: Inputs): Promise<{ problems: string[]; fac
       rosterSize: liveKeys.length,
       gatewayOrigin: inputs.gatewayOrigin,
       runnerRelease,
+      worktreeClean,
       protected: units.map((u) => ({ unit: u.unit, activeState: u.activeState })),
       usableGiB: Math.round((sample.usableBytes / 1024 ** 3) * 100) / 100,
       oomKill: sample.oomKill,
@@ -1075,20 +1099,9 @@ async function main(): Promise<void> {
   const outDir = evidenceDir(runId, new Date().toISOString().replace(/[:.]/g, "-"));
 
   const pre = await staticProblems(inputs);
-  // INFER-671: on an agent start the unit runs only the commit, config and spec the owner approved.
+  // INFER-671: the unit runs only the commit, config and spec the dry run (and any approval) saw.
   const runnerRelease = typeof pre.facts["runnerRelease"] === "string" ? pre.facts["runnerRelease"] : null;
-  let worktreeClean = false;
-  try {
-    // The unit is root and the checkout belongs to the owner. git status may run the repository's
-    // own filters or fsmonitor, so it runs as the checkout's owner (setpriv), never as root, and with
-    // --no-optional-locks so it does not rewrite the index.
-    const owner = statSync(process.cwd());
-    const git = ["--no-optional-locks", "-c", `safe.directory=${process.cwd()}`, "-c", "core.fsmonitor=false"];
-    worktreeClean = (await run("/usr/bin/setpriv", [
-      "--reuid", String(owner.uid), "--regid", String(owner.gid), "--clear-groups", "--",
-      "/usr/bin/git", ...git, "status", "--porcelain", "--untracked-files=normal",
-    ], { env: childEnv(), timeout: 10_000 })).stdout.trim() === "";
-  } catch { /* stays false: the pins fail closed when an approval is present */ }
+  const worktreeClean = pre.facts["worktreeClean"] === true;
   pre.problems.push(...rosterApprovalPinProblems(process.env, inputs, runnerRelease, worktreeClean));
   const summary = { ...pre.facts, windowEnd: windowEndRaw };
   writeEvidence(join(outDir, "plan.json"), `${JSON.stringify(summary, null, 2)}\n`);

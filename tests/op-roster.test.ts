@@ -66,6 +66,7 @@ class RosterM5 extends FakeM5 {
       rosterSize: 9,
       gatewayOrigin: "http://127.0.0.1:8080",
       runnerRelease: SHA,
+      worktreeClean: true,
       protected: ["home-gateway.service", "cloudflared.service", "llama-swap.service"].map((unit) => ({ unit, activeState: "active" })),
       usableGiB: 80.1,
       oomKill: 0,
@@ -195,12 +196,34 @@ describe("op roster", () => {
     if (dry !== undefined) expect(dry[1].argv.some((a) => a.startsWith("Environment=ROSTER_APPROVED_"))).toBe(false);
   });
 
-  it("refuses a dry run that reports no config or spec digest (INFER-671)", async () => {
-    const host = new RosterM5();
-    host.dryRun = { specSha256: null };
-    expect(await act(host, "run")).toBe(1);
-    expect(errorCode(host)).toBe("DRY_RUN_FAILED");
-    expect(host.activeUnits()).toEqual([]);
+  it("refuses a dry run that reports no config or spec digest, or an unclean checkout (INFER-671)", async () => {
+    for (const bad of [{ specSha256: null }, { configSha256: "x" }, { worktreeClean: false }, { worktreeClean: undefined }]) {
+      const host = new RosterM5();
+      host.dryRun = bad;
+      expect(await act(host, "run")).toBe(1);
+      expect(errorCode(host)).toBe("DRY_RUN_FAILED");
+      expect(host.activeUnits()).toEqual([]);
+    }
+  });
+
+  it("refuses an agent start past --not-after or without a readable gateway commit (INFER-671)", async () => {
+    const approved = {
+      runner: SHA.slice(0, 12), model: MODEL, action: "add", config: CONFIG_SHA256.slice(0, 12), spec: SPEC_SHA256.slice(0, 12),
+      gguf: "346e63634df6", runtime: "74e7f44650e2", gateway: LIVE.slice(0, 12),
+    };
+    const expired = new RosterM5();
+    expired.answer = null;
+    expect(await engine(expired, { agentApproval: { ref: "cmsg_exp", expect: approved, notAfter: "2026-12-11T02:10:00Z", residents: "qwen3-30b-instruct" } }).dispatch("run")).toBe(1);
+    expect(errorCode(expired)).toBe("APPROVAL_EXPIRED");
+    expect(expired.sudoValidations).toBe(0);
+    expect(expired.activeUnits()).toEqual([]);
+
+    const noMarker = new RosterM5();
+    noMarker.answer = null;
+    noMarker.files.delete("/home/magnus/home-server-eval/.deployed-commit");
+    expect(await engine(noMarker, { agentApproval: { ref: "cmsg_nomarker", expect: approved, notAfter: NOT_AFTER, residents: "qwen3-30b-instruct" } }).dispatch("run")).toBe(1);
+    expect(errorCode(noMarker)).toBe("APPROVAL_MISMATCH");
+    expect(noMarker.activeUnits()).toEqual([]);
   });
 
   it("starts without the typed word when every approved fact matches (INFER-671), then finishes and revokes", async () => {

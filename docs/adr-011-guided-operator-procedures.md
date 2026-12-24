@@ -65,7 +65,7 @@ The framework's contract:
    tool_choice none grading mode, runner commit, live gateway commit re-read at start; for
    `gate-b`: live llama-swap config hash, planned load count, runner commit, live gateway commit
    re-read at start; for `roster`: model key, action, config and spec hashes, GGUF and runtime pins,
-   runner commit, live gateway commit re-read at start); `<ref>`
+   runner commit, live gateway commit re-read at start, and the resident set from the host snapshot); `<ref>`
    names that message. The engine compares
    the facts found after the dry run with `--expect` exactly (same keys, same values) and refuses
    with `APPROVAL_MISMATCH`, starting nothing, on any difference. It journals `agent-approved` with
