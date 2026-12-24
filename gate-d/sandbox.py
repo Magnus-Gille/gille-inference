@@ -49,10 +49,10 @@ SELF = os.path.realpath(__file__)
 REFUSED = 125
 # The gateway's port inside a Linux sandbox. Its network namespace is empty, so nothing collides.
 SHIM_PORT = 18080
-# tsx binds TMPDIR/tsx-<uid>/<pid>.pipe. macOS's sandbox denies that bind when the path is long: 96 bytes
-# was refused inside a writable directory, well before sockaddr_un's own 104. The denial surfaces as a
-# failed oracle, so a correct solution would be graded as failing. Such a TMPDIR is refused instead.
-MAX_SOCKET_PATH = 94
+# tsx binds TMPDIR/tsx-<uid>/<pid>.pipe, and macOS's sockaddr_un holds 104 bytes with the NUL. A socket
+# that cannot be bound surfaces as a failed oracle, so a correct solution would be graded as failing.
+# A TMPDIR without room for it is refused instead.
+MAX_SOCKET_PATH = 103
 MAX_TMPDIR = MAX_SOCKET_PATH - len(f"/tsx-{os.getuid()}/99999.pipe")
 TOOLS = ("node", "npm", "npx", "python3", "git", "bash", "timeout", "gtimeout")
 
@@ -286,9 +286,11 @@ def macos_profile(view, port=None):
     ]
     if writable:
         rules.append(f"(allow file-write* {sub(writable)})")
-        # tsx talks to its own child over a socket in TMPDIR.
-        rules.append(f"(allow network-bind network-inbound (local unix-socket {sub(writable)}))")
-        rules.append(f"(allow network-outbound (remote unix-socket {sub(writable)}))")
+        # tsx talks to its own child over a socket in TMPDIR. One rule per directory: `unix-socket` takes
+        # several path filters without complaint but honours only the first.
+        for path in writable:
+            rules.append(f"(allow network-bind network-inbound (local unix-socket {sub([path])}))")
+            rules.append(f"(allow network-outbound (remote unix-socket {sub([path])}))")
     if port is not None:
         rules.append(f'(allow network-outbound (remote ip "localhost:{port}"))')
     return "\n".join(rules)

@@ -36,7 +36,7 @@ const cleanup: string[] = [];
 afterEach(() => {
   for (const dir of cleanup.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
-// macOS's own temp directory leaves no room for another level: the runner refuses it (MAX_SOCKET_PATH).
+// Short on macOS, whose own temp directory leaves little room for more levels (MAX_SOCKET_PATH).
 const TMP_BASE = process.platform === "darwin" ? "/private/tmp" : realpathSync(tmpdir());
 function tmp(prefix: string): string {
   const dir = realpathSync(mkdtempSync(join(TMP_BASE, prefix)));
@@ -397,7 +397,7 @@ require("child_process").spawn(process.execPath, ["-e", "setTimeout(() => setInt
     const [max, tmpMax] = spawnSync("python3", ["-I", "-c", "import runpy, sys; m = runpy.run_path(sys.argv[1]); print(m['MAX_SOCKET_PATH'], m['MAX_TMPDIR'])", SANDBOX],
       { encoding: "utf8" }).stdout.trim().split(" ").map(Number) as [number, number];
     const code = `const net = require("net"); const [dir, max] = [process.argv[1], Number(process.argv[2])]; const ok = [];
-(async () => { for (let n = dir.length + 2; n <= 107; n++) await new Promise((done) => {
+(async () => { for (let n = dir.length + 2; n <= max; n++) await new Promise((done) => {
   const s = net.createServer(); s.on("error", done); s.listen(dir + "/" + "s".repeat(n - dir.length - 1), () => { ok.push(n); s.close(done); }); });
   console.log("sandboxed socket path lengths in " + dir + ": " + ok); process.exit(ok.includes(max) ? 0 : 1); })();`;
     // Under the platform's own temp directory too: that is where grading homes are by default.
@@ -406,7 +406,10 @@ require("child_process").spawn(process.execPath, ["-e", "setTimeout(() => setInt
       cleanup.push(base);
       const dir = join(base, "x".repeat(tmpMax - base.length - 1));
       mkdirSync(dir);
-      const res = spawnSync("python3", ["-I", SANDBOX, "run", "--rw", dir, "--chdir", dir, "--", "node", "-e", code, dir, String(max)],
+      // A second writable directory, sorted before it: the macOS profile once allowed sockets in one only.
+      const first = join(base, "a");
+      mkdirSync(first);
+      const res = spawnSync("python3", ["-I", SANDBOX, "run", "--rw", first, "--rw", dir, "--chdir", dir, "--", "node", "-e", code, dir, String(max)],
         { encoding: "utf8", env: cleanEnv({ TMPDIR: dir }) });
       console.log(res.stdout.trim());
       expect(res.status, res.stdout + res.stderr).toBe(0);

@@ -224,10 +224,10 @@ run_check(){
   return "$rc"
 }
 # Grading's HOME and TMPDIR sit directly in the temp directory, not in WORKROOT: tsx puts a socket there,
-# and macOS's sandbox denies a long socket path, which would fail a correct solution at G4.
+# and a socket path holds 103 bytes on macOS. No room for it would fail a correct solution at G4.
 GRADE_TMP="$(cd "${TMPDIR:-/tmp}" 2>/dev/null && pwd -P)" && [ -w "$GRADE_TMP" ] || GRADE_TMP="$WORKROOT"
-# sandbox.py refuses such a home (its MAX_SOCKET_PATH, 94); say so before an arm spends inference.
-if [ "${GATE_D_SANDBOX:-on}" != off ] && [ "$(printf %s "$GRADE_TMP/gdg-XXXXXX/tsx-$(id -u)/99999.pipe" | wc -c)" -gt 94 ]; then
+# sandbox.py refuses such a home (its MAX_SOCKET_PATH, 103); say so before an arm spends inference.
+if [ "${GATE_D_SANDBOX:-on}" != off ] && [ "$(printf %s "$GRADE_TMP/gdg-XXXXXX/tsx-$(id -u)/99999.pipe" | wc -c)" -gt 103 ]; then
   echo "error: the temp directory's path is too long for sandboxed grading; set a shorter TMPDIR: $GRADE_TMP" >&2; exit 3
 fi
 # OS-level isolation for every arm and every grading step (INFER-526, gate-d/sandbox.py). Everything
