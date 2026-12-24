@@ -26,7 +26,7 @@ The manifest is derived from the checked-in workflow sources and validates each 
 workflow name, trigger, and job set. It fails closed when a baseline workflow or known job is
 missing, a workflow identity changes, a new unaccounted workflow appears, or the optional client
 workflow has an unrecognized matrix. Check identity is represented by `workflowName` plus
-`rawName`; display names containing spaces remain intact. The baseline contains fourteen checks:
+`rawName`; display names containing spaces remain intact. The baseline checks include:
 
 | Workflow | Raw check name | Event scope |
 | --- | --- | --- |
@@ -37,6 +37,7 @@ workflow has an unrecognized matrix. Check identity is represented by `workflowN
 | Dependency compatibility | `Vitest coverage compatibility` | `main` push, pull request |
 | Native code-loop recovery | `Real manager and cage recovery` | `main` push, pull request |
 | Portal visual verification | `Portal desktop and mobile states` | `main` push, pull request |
+| Gate D sandbox | `Gate D sandbox (Linux)`, `Gate D sandbox (macOS)` | push to `main` and pull requests, only when Gate D sandbox paths change; the receipt is therefore not demanded offline |
 | Fixed host arbitration | `host-arbiter` | `main` push, pull request |
 | Observer test-host prerequisites | `native-boundary` | `main` push, pull request |
 | Observer test-host prerequisites | `preflight` | `main` push, pull request |

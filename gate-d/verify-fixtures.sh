@@ -1022,7 +1022,8 @@ if git -C "$REPO_ROOT" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
   fi
   mkdir -p "$ROOT/src"
   printf 'preexisting user edit\n' > "$ROOT/src/preexisting-marker"
-  if out="$(GATE_D_WORKROOT="$WORKROOT" GW_KEY=dummy CAP_S=1 bash "$ROOT/run.sh" pi 01-make-failing-test-pass 2>&1)"; then
+  # No arm starts here, so the check needs neither a usable sandbox nor a configured pi (INFER-526).
+  if out="$(GATE_D_SANDBOX=off GATE_D_WORKROOT="$WORKROOT" GW_KEY=dummy CAP_S=1 bash "$ROOT/run.sh" pi 01-make-failing-test-pass 2>&1)"; then
     echo "✗ run.sh did not abort on pre-existing fixture dirtiness"; iso_fail=$((iso_fail+1))
   elif ! grep -q "already dirty before this run" <<<"$out"; then
     echo "✗ run.sh failed for the wrong reason while fixtures were dirty:"; echo "$out" | sed 's/^/    /'; iso_fail=$((iso_fail+1))

@@ -17,7 +17,7 @@ afterEach(() => {
   while (tempDirs.length) rmSync(tempDirs.pop()!, { recursive: true, force: true });
 });
 
-describe("INFER-619: gate-d auth/HTTP infra errors and GW_KEY not in curl argv", () => {
+describe("INFER-619: gate-d auth/HTTP infra errors and GW_KEY not in curl argv", { timeout: 60_000 }, () => {
   it("never passes GW_KEY in curl argv during sweep.sh reset_model", () => {
     const dir = tmp("gd-619-curl-");
     const bin = join(dir, "bin");
@@ -96,6 +96,7 @@ exit 0
         GW_KEY: "dummy-619-key",
         MODEL: "test-model",
         GATE_D_WORKROOT: work,
+          GATE_D_SANDBOX: "off", // stub arm; gate-d-sandbox.test.ts covers the sandbox
         GATE_D_OUT: out,
       },
       stdio: "pipe",
@@ -155,6 +156,7 @@ exit 0
           GW_KEY: "dummy-619-key",
           MODEL: "test-model",
           GATE_D_WORKROOT: work,
+          GATE_D_SANDBOX: "off", // stub arm; gate-d-sandbox.test.ts covers the sandbox
           GATE_D_OUT: out,
         },
         stdio: "pipe",
@@ -214,6 +216,7 @@ exit 0
           ARMS: "pi",
           SEEDS: "1",
           GATE_D_WORKROOT: work,
+          GATE_D_SANDBOX: "off", // stub arm; gate-d-sandbox.test.ts covers the sandbox
           GATE_D_OUT: out,
           GATE_D_LOG: join(dir, "sweep.log"),
           GATE_D_MAX_CONSECUTIVE_INFRA: "2",

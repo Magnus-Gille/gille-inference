@@ -39,6 +39,46 @@ work dir merely nested inside the repo let the `pi` arm's path resolution escape
 git root and overwrite a committed fixture in place). A `node_modules` symlink back to the repo
 keeps tsc/tsx resolving normally from there.
 
+## The sandbox (INFER-526)
+
+Everything here runs as the operator's own OS user. A private `HOME` and a scrubbed environment do not
+stop an arm's shell, or graded code that slips past the static gates, from opening a credential file by
+absolute path. `run.sh`, `sweep.sh` and `scripts/gate-d-code-loop.py` therefore start every arm and
+every grading command through `sandbox.py`. It is on by default and fails closed: a self-test plants a
+credential first, and no usable sandbox means no run (exit 3) and no row.
+
+| | sees | network |
+|---|---|---|
+| arm | its work dir (read-write), a private `HOME`, the toolchain, `node_modules`, and the aider/prompt files it is passed | its gateway only, through a relay outside the sandbox |
+| grading (`check.sh`, `at-stop.sh`) | the work dir, a private `HOME`, the toolchain, the verifier's own files, this one task | none |
+
+Neither sees the home directory, the checkout, other tasks or, for an arm, its own task's `solution/`
+and `oracle/`. An arm's environment is an allowlist: the key given as `GW_KEY` and no other credential.
+
+- **Linux:** needs `bubblewrap` and a host policy that lets it create a user namespace. Ubuntu 26.04
+  works as shipped; stock Ubuntu 24.04 does not, because its AppArmor policy has no `bwrap` profile, and
+  the runners refuse to start there. **macOS:** the built-in `sandbox-exec`, deny by default. File names outside the
+  allowlist stay visible there, contents do not, and the keychain service is unreachable.
+- **Harness configuration.** `pi` gets the selected provider from `models.json` (not `auth.json`, other
+  providers, extensions, skills or a global `AGENTS.md`) and the behaviour settings listed in
+  `PI_SETTINGS`; `opencode` gets `provider.homebox`; `qwen-code` gets `selectedType: openai`. The base
+  URL is rewritten to the relay, which forwards to that one origin. The key is always `GW_KEY`: a literal
+  `apiKey` or any `headers` in the operator's file is another credential and is not copied. If account-wide instructions
+  shaped an earlier `pi` baseline, a sandboxed run lacks them.
+- **Rows** gain `sandbox`: `bwrap`, `sandbox-exec`, or `none`. Older rows have no field.
+- Before any run the harness is started once in its sandbox (`--version`), so an installation the sandbox
+  hides is a refusal (exit 3), not a model failure. `GATE_D_SANDBOX_RO=/path/a:/path/b` exposes extra
+  read-only paths for it.
+- Linux ends every process with the sandbox. macOS has no such namespace, so grading there uses a fresh
+  copy of the work dir that a process left behind by the arm cannot write to.
+- `GATE_D_SANDBOX=off` runs as before, with a warning, and records `none`.
+
+Why this and not the alternatives: a dedicated OS user needs root and a second toolchain install on every
+host; a container needs a daemon the Mac does not run and an image that drifts from the host's
+toolchain; the `code_loop` cage is Linux-only and tied to the gateway service. Limits: graded code still
+shares a process with the hidden oracle, so the static gates stay; there is no memory or process cap;
+and the sandbox does not by itself lift the refusal to run sealed tasks locally (see `CORPUS.md`).
+
 ## Run an arm (NEEDS THE BOX)
 
 Prereqs: a real gateway key (`bin/invite`), and the harness pointed at the box —

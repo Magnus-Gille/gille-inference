@@ -50,13 +50,15 @@ function tmp(prefix: string): string {
   return dir;
 }
 
+// The stub arms here log to and read from paths outside the work dir, which the sandbox exists to
+// prevent, so these suites turn it off; tests/gate-d-sandbox.test.ts covers runs with it on.
 function cleanEnv(extra: Record<string, string> = {}): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {};
   for (const [k, v] of Object.entries(process.env)) {
     if (k.startsWith("GIT_") || k.startsWith("GATE_D_") || k.startsWith("AT_STOP_") || k === "KEEP_WORK") continue;
     env[k] = v;
   }
-  return { ...env, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null", GIT_ATTR_NOSYSTEM: "1", ...extra };
+  return { ...env, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null", GIT_ATTR_NOSYSTEM: "1", GATE_D_SANDBOX: "off", ...extra };
 }
 
 function git(cwd: string, ...args: string[]): string {
@@ -290,6 +292,31 @@ describe("gate-d/run.sh external task root (INFER-521)", { timeout: 240_000 }, (
     // Nothing was written into the task root, and the digests still hold.
     expect(treeDigest(join(root, TASK_A))).toBe(manifest.tasks[0].digest);
   });
+
+  // The other cases stub arms and graders that log outside the work dir, which the sandbox prevents.
+  it.skipIf(spawnSync("python3", ["-I", join(REAL_ROOT, "gate-d", "sandbox.py"), "self-test"]).status !== 0)(
+    "grades an external task in the sandbox, at-stop checks included (INFER-526)", () => {
+      const repo = fixtureRepo();
+      const root = corpus();
+      const bin = tmp("gd-ext-bin-");
+      const solved = readFileSync(join(root, TASK_A, "solution", "src", "sum.ts"), "utf8");
+      writeFileSync(join(bin, "aider"), `#!/usr/bin/env node
+if (!process.argv.includes("--version") && require("fs").existsSync("src/sum.ts")) require("fs").writeFileSync("src/sum.ts", ${JSON.stringify(solved)});
+`);
+      chmodSync(join(bin, "aider"), 0o755);
+      // Grading homes sit in the platform's own temp directory, as in a real run.
+      // Next to a run without the sandbox: the verdicts must agree.
+      for (const mode of ["off", "on"]) {
+        const { res, out } = runGateD(repo, bin, { GATE_D_TASKS_ROOT: root, GATE_D_SANDBOX: mode, TMPDIR: TMP_PARENT, KEEP_WORK: "1" }, ["aider", "all"]);
+        expect(res.status, res.stderr).toBe(0);
+        const work = join(dirname(out), "gate-d-work");
+        const log = readdirSync(work).filter((f) => f.startsWith(`${TASK_A}-check-`)).map((f) => readFileSync(join(work, f), "utf8")).join("\n");
+        const [a, b] = rows(out);
+        expect(a, `${mode}: ${res.stderr}\n${log}`).toMatchObject({ pass: true, exitClass: "pass", atStopTypecheck: "passed", atStopVisibleTests: "none" });
+        expect(b, mode).toMatchObject({ pass: false, exitClass: "G2-no-edit", atStopTypecheck: "passed", atStopVisibleTests: "failed" });
+        expect(a!.sandbox).toMatch(mode === "off" ? /^none$/ : /^(bwrap|sandbox-exec)$/);
+      }
+    });
 
   it("gives non-pi arms the same row schema with null telemetry", () => {
     const repo = fixtureRepo();
