@@ -20,7 +20,8 @@
  * Lifetimes (start = moment of confirmation):
  *   RuntimeMaxSec window−2min  <  window end start+window  <  key expiry (≥ runtime+stop+15min at start)
  */
-import { join } from "node:path";
+import { createHash } from "node:crypto";
+import { dirname, join } from "node:path";
 
 import { GATE_B_LIMITS, parseHostSample } from "../../gate-b-calibration.js";
 import {
@@ -31,6 +32,7 @@ import type { LlamaServingSpec } from "../../manual-promotion.js";
 import type { ErrorEntry } from "../errors.js";
 import { OpError } from "../errors.js";
 import type { CommandResult } from "../host.js";
+import { GATEWAY_DEPLOYED_COMMIT_PATH } from "../../release-canary.js";
 import { swedishTime, v } from "../journal.js";
 import type { DryRunReport, FinishReport, PlanStep, Procedure, ProcedureContext } from "../procedure.js";
 import { showUnit, type UnitSpec } from "../systemd.js";
@@ -52,7 +54,7 @@ export const DEFAULT_ROSTER_PATHS: RosterPaths = {
   proc: "/proc",
   config: "deploy/roster/current.json",
   runsRoot: ROSTER_RUNS_ROOT,
-  liveTree: "/home/magnus/home-server-eval",
+  liveTree: dirname(GATEWAY_DEPLOYED_COMMIT_PATH),
 };
 
 export const MAX_WINDOW_SECONDS = ROSTER_LIMITS.maxWindowSeconds;
@@ -309,13 +311,19 @@ export function createRosterProcedure(paths: RosterPaths = DEFAULT_ROSTER_PATHS)
       if (r["runnerRelease"] !== ctx.state.sha) problems.push("runnerns commit är inte den verifierade checkouten");
       if (r["uid"] !== 0) problems.push("torrkörningen körde inte som root");
       if (r["worktreeClean"] !== true) problems.push("checkouten är inte ren enligt enheten (git status som checkoutens ägare)");
-      // INFER-671: the digests the unit (and an agent start's facts) are pinned to.
+      // INFER-671: the digests the unit (and an agent start's facts) are pinned to. They must equal
+      // op's own hash of the files its preflight parsed (model, action, GGUF and runtime facts).
+      const local: Record<string, string | null> = { configSha256: null, specSha256: null };
+      const cfgText = ctx.host.readText(join(ctx.repo, paths.config));
+      if (cfgText !== null) local["configSha256"] = createHash("sha256").update(cfgText).digest("hex");
+      const specText = config === null ? null : ctx.host.readText(join(ctx.repo, config.spec));
+      if (specText !== null) local["specSha256"] = createHash("sha256").update(specText).digest("hex");
       for (const [field, key] of [["configSha256", "configSha12"], ["specSha256", "specSha12"]] as const) {
         const x = r[field];
-        if (typeof x === "string" && /^[0-9a-f]{64}$/.test(x)) ctx.state.data[key] = x.slice(0, 12);
+        if (typeof x === "string" && /^[0-9a-f]{64}$/.test(x) && x === local[field]) ctx.state.data[key] = x.slice(0, 12);
         else {
           delete ctx.state.data[key];
-          problems.push(`${field} saknas i torrkörningen`);
+          problems.push(`${field} saknas i torrkörningen eller skiljer sig från op:s egen läsning`);
         }
       }
       if (typeof r["oomKill"] !== "number") problems.push("oom_kill oläsbar i enheten");

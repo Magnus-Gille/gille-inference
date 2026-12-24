@@ -96,14 +96,17 @@ npm run op -- roster run --approved-by-chat <msg-ref> --not-after <UTC> --reside
 
 Every fact must equal what the dry run and the live `.deployed-commit` report, or nothing starts
 (`APPROVAL_MISMATCH`). One reference starts at most one run (`APPROVAL_USED`), and a run that would
-hold the window past `--not-after` is refused (`APPROVAL_EXPIRED`).
+hold the window past `--not-after` is refused (`APPROVAL_EXPIRED`). `--not-after` bounds the
+window; a stop that lands in the middle of a transaction may still finish restoring within the
+unit's stop grace after it, as for the canary.
 
 The unit of every real run (typed or agent) gets `ROSTER_APPROVED_RUNNER`,
 `ROSTER_APPROVED_CONFIG_SHA12` and `ROSTER_APPROVED_SPEC_SHA12`. An agent start also gets
 `ROSTER_APPROVED_RESIDENTS` and `ROSTER_APPROVED_GATEWAY`. Before the window opens, the runner
 refuses a dirty or different checkout, a changed config and a changed spec. `git status` can run
 the repository's own filters, so it runs as the checkout's owner (`setpriv`), never as root, with
-`--no-optional-locks` so it never rewrites the owner's index; the dry run runs the same check and
+`--no-optional-locks` so it never rewrites the owner's index, and with the owner's `HOME` so it
+reads the same global excludes as `op`'s own check; the dry run runs the same check and
 must report `worktreeClean: true`. The unit runs as root from the owner's checkout, so these pins
 are defence in depth: the real gate is `op`'s checkout verification right before start, and this
 crosses no new boundary only because the operator account already has full sudo. Right after the window opens, before

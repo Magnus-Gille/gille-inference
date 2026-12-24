@@ -32,6 +32,7 @@ import {
   executeRosterRecoverWindow,
   executeRosterWindow,
   LLAMASWAP_ORIGIN,
+  ownerGitEnv,
   writableByOthers,
   type RosterRecoverWindowDeps,
   type RosterRecoverWindowParams,
@@ -955,5 +956,13 @@ describe("agent start pins (INFER-671)", () => {
     expect(rosterOpeningApprovalDrift(agent, [{ model: "gemma4" }], `${GW}\n`)).toContain("gemma4 not in the approved set");
     expect(rosterOpeningApprovalDrift(agent, [{ model: "qwen3-30b-instruct" }], `${"e".repeat(40)}\n`)).toContain("redeployed");
     expect(rosterOpeningApprovalDrift(agent, [{ model: "qwen3-30b-instruct" }], null)).toContain("missing or unreadable");
+  });
+});
+
+describe("owner git environment (INFER-671)", () => {
+  it("carries the owner's HOME so git reads the same global excludes as op", () => {
+    expect(ownerGitEnv("/home/magnus")).toEqual({ PATH: "/usr/local/bin:/usr/bin:/bin", LANG: "C.UTF-8", HOME: "/home/magnus" });
+    expect(ownerGitEnv(undefined)).toEqual({ PATH: "/usr/local/bin:/usr/bin:/bin", LANG: "C.UTF-8" });
+    expect(ownerGitEnv("relative")).not.toHaveProperty("HOME");
   });
 });

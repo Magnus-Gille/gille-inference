@@ -136,6 +136,14 @@ function readDeployedCommit(): string | null {
 }
 
 /**
+ * The owner's HOME (op sets the unit's HOME to it), so git reads the same global excludes and config
+ * as op's own checkout check; without it an owner-ignored file would look like a change.
+ */
+export function ownerGitEnv(home: string | undefined): NodeJS.ProcessEnv {
+  return home !== undefined && /^\/[^\0]*$/.test(home) ? { ...childEnv(), HOME: home } : childEnv();
+}
+
+/**
  * INFER-671: whether the checkout the root unit runs from has no uncommitted changes. git status
  * may run the repository's own filters or fsmonitor, so it runs as the checkout's owner (setpriv),
  * never as root, with --no-optional-locks so it does not rewrite the index. A root-owned checkout
@@ -149,7 +157,7 @@ async function checkoutCleanAsOwner(): Promise<boolean> {
     const res = await run("/usr/bin/setpriv", [
       "--reuid", String(owner.uid), "--regid", String(owner.gid), "--clear-groups", "--",
       "/usr/bin/git", ...git, "status", "--porcelain", "--untracked-files=normal",
-    ], { env: childEnv(), timeout: 10_000 });
+    ], { env: ownerGitEnv(process.env["HOME"]), timeout: 10_000 });
     return res.stdout.trim() === "";
   } catch {
     return false;

@@ -197,7 +197,7 @@ describe("op roster", () => {
   });
 
   it("refuses a dry run that reports no config or spec digest, or an unclean checkout (INFER-671)", async () => {
-    for (const bad of [{ specSha256: null }, { configSha256: "x" }, { worktreeClean: false }, { worktreeClean: undefined }]) {
+    for (const bad of [{ specSha256: null }, { configSha256: "x" }, { configSha256: "c".repeat(64) }, { specSha256: "d".repeat(64) }, { worktreeClean: false }, { worktreeClean: undefined }]) {
       const host = new RosterM5();
       host.dryRun = bad;
       expect(await act(host, "run")).toBe(1);
@@ -397,7 +397,7 @@ describe("op roster", () => {
     const gated = JSON.stringify({ ...JSON.parse(CONFIG), requireToolChoiceNoneStrip: true });
     const host = new RosterM5();
     host.files.set(`${REPO}/deploy/roster/current.json`, { text: gated, mode: 0o644 });
-    host.dryRun = { gatewayToolChoiceNone: true };
+    host.dryRun = { gatewayToolChoiceNone: true, configSha256: createHash("sha256").update(gated).digest("hex") };
     finishOnWait(host);
     expect(await act(host, "run")).toBe(0);
     expect(host.out.join("\n")).toContain("Resultat: GO");
