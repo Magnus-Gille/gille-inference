@@ -1373,6 +1373,18 @@ at activation. Thinking is on by default, and
 visible reasoning; llama.cpp reports no reasoning-token count to verify it). Release canary: ~52 tok/s decode and 0.44 s TTFT on short prompts,
 ~48 tok/s at 16K; text, image and 100K needle checks pass. Tool calls are not qualified on this
 runtime (the INFER-538 gate fails on `tool_choice` handling, as for other llama.cpp lanes).
+
+**Turning thinking off from pi (`INFER-678`).** pi sends no thinking field unless the model entry has
+`"compat": { "thinkingFormat": "qwen-chat-template" }`, so `--thinking off` alone changes nothing.
+Set it for `qwen38-27b`, `qwen4-35b-a3b`, `ornith-1.5-35b` and `gemma4`; the owner template is
+`pi/m5-provider.json` in `claude-config`. Measured 2026-12-25 on scanned handwritten pages, one run
+each: `qwen38-27b` with thinking on ran to a 420 s client timeout with no answer on two pages; with
+`enable_thinking=false` the same pages finished in 58 s and 59 s, `finish_reason: "stop"`, no
+reasoning content. To keep thinking on but bounded, send llama.cpp's `reasoning_budget_tokens`:
+2,048 gave a complete answer in 146 s on one of those pages. The gateway passes that field through
+and sets no default budget. Transcription accuracy was not assessed. `gemma4` returned no reasoning
+either, but wrote until its 3,000-token limit on its page.
+
 `muse-glimmer-30b` and `nemotron-3.5-lightning-30b-a3b` remain reversible canaries;
 Glimmer delegation requires a grounded task plus an explicit deterministic verifier, and Nemotron
 is served reasoning-off. `muse-glimmer-1.5-30b` (spec
