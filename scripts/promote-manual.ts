@@ -48,6 +48,7 @@ import {
   PROMOTION_DEFAULTS,
   PromotionRolledBackError,
   applyManualPromotion,
+  gufoCapabilityProbes,
   manualWarmupRequest,
   parseManualSpec,
   recoverInterruptedPromotion,
@@ -197,11 +198,13 @@ export async function promoteTransactionally(spec: ManualServingSpec, options: P
           warmupModel: async (modelId) => {
             const systemOne = spec.api === "systemone";
             const warmup = manualWarmupRequest(spec, modelId);
+            // One deadline for the warm-up and every capability probe: the roster window budgets it.
+            const signal = AbortSignal.timeout(180_000);
             const resp = await fetch(`${LLAMASWAP_URL}${warmup.path}`, {
               method: "POST",
               headers: { "Content-Type": "application/json" },
               body: JSON.stringify(warmup.body),
-              signal: AbortSignal.timeout(180_000),
+              signal,
             });
             if (!resp.ok) throw new Error(`warm-up HTTP ${resp.status}`);
             // Read the whole body under the same timeout: a 200 with a cut-off body is a failure.
@@ -210,6 +213,19 @@ export async function promoteTransactionally(spec: ManualServingSpec, options: P
               validateSystemOneWarmupResponse(payload, modelId, warmup.body);
             } else {
               validateChatWarmupResponse(payload, modelId);
+            }
+            for (const probe of gufoCapabilityProbes(spec)) {
+              const res = await fetch(`${LLAMASWAP_URL}/v1/chat/completions`, {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify(probe.body),
+                signal,
+              });
+              if (!res.ok) throw new Error(`${probe.name} probe HTTP ${res.status}`);
+              const answer: unknown = await res.json();
+              validateChatWarmupResponse(answer, modelId, probe.name === "tool call");
+              const { message } = (answer as { choices: Array<{ message: Record<string, unknown> }> }).choices[0]!;
+              if (!probe.ok(message)) throw new Error(`${probe.name} probe gave a wrong answer`);
             }
           },
           sleep: (ms) => new Promise((r) => setTimeout(r, ms)),

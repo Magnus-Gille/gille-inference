@@ -233,7 +233,8 @@ writable; it is published with one rename. Run the root step from a root-owned c
 script. `/nix` is readable under `ProtectSystem=strict`; the unit's
 existing `/dev/kfd` and render-node allow-list suffices; Gufo state lives under the unit's
 `ReadWritePaths`. Model files must sit under `<model-root>`, which the unit binds read-only. There is
-no Nix database on the host, so never run Nix garbage collection there.
+no Nix database on the host, so never run Nix garbage collection there. The entry itself is then changed
+with `npm run op -- roster run` ([Gufo entries](../docs/roster-change-runbook.md#gufo-entries-infer-545)).
 
 For a reviewed roster release:
 

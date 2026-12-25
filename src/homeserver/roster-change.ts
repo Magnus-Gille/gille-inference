@@ -2,7 +2,7 @@
  * Window-safe roster change on the M5 (INFER-607; first uses INFER-574 agent-swarm and INFER-583
  * LFM3-1.7B). Pure logic for scripts/roster-change.ts.
  *
- * A roster change (add one llama.cpp entry, or replace one) restarts llama-swap, which drops every
+ * A roster change (add one llama.cpp or Gufo entry, or replace one) restarts llama-swap, which drops every
  * resident model. Under INFER-563 that is only allowed inside a verified exclusive maintenance
  * window held through restoration. The runner therefore: opens the window, applies the reviewed
  * spec with the existing transaction (scripts/promote-manual.ts: backup → apply → read back →
@@ -13,9 +13,26 @@
  * The reviewed config is deploy/roster/current.json. The spec keeps its /operator-resolve/
  * placeholders; the config maps each placeholder prefix to a real directory on the box.
  */
-import type { LlamaServingSpec, ManualServingSpec } from "./manual-promotion.js";
+import type { GufoServingSpec, LlamaServingSpec, ManualServingSpec } from "./manual-promotion.js";
 import { parseManualSpec } from "./manual-promotion.js";
 import { gatewayRevisionProblem, pinnedInputsProblems, residentDriftProblem } from "./release-canary.js";
+
+/**
+ * What a Gufo entry serves besides its GGUF (INFER-545). The launcher has no `--version`, so the
+ * runtime is pinned by content: the installed launcher, and the env file that names the exact
+ * /nix/store paths of the closure `stage-gufo-runtime.sh install` verified against its manifest.
+ */
+export interface GufoPins {
+  /** Digest (64 hex) of the image the closure was exported from; its first 12 name the release directory. */
+  imageSha256: string;
+  launcherSha256: string;
+  envSha256: string;
+  /** Required exactly when the spec has a draft model or a projector. */
+  draftSha256?: string;
+  mmprojSha256?: string;
+}
+
+export type RosterServingSpec = LlamaServingSpec | GufoServingSpec;
 
 export interface RosterConfig {
   ticket: string;
@@ -25,8 +42,10 @@ export interface RosterConfig {
   /** Placeholder prefix → real directory prefix, both ending in "/". */
   resolve: Record<string, string>;
   ggufSha256: string;
-  /** Full llama.cpp commit the runtime binary must report (short form in `--version`). */
-  runtimeCommit: string;
+  /** Full llama.cpp commit the runtime binary must report (short form in `--version`); llama.cpp specs only. */
+  runtimeCommit?: string;
+  /** Pins of a Gufo spec (INFER-545); exactly one of `runtimeCommit` and `gufo` is set. */
+  gufo?: GufoPins;
   windowSeconds: number;
   /**
    * Served-entry ceiling for an add (promote-manual's guard against an unbounded roster). Reviewed
@@ -152,6 +171,24 @@ function fail(message: string): never {
   throw new Error(`roster config: ${message}`);
 }
 
+function parseGufoPins(raw: unknown): GufoPins {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) fail("gufo must be an object");
+  const pins = raw as Record<string, unknown>;
+  const required = ["imageSha256", "launcherSha256", "envSha256"];
+  const known = new Set([...required, "draftSha256", "mmprojSha256"]);
+  for (const [name, value] of Object.entries(pins)) {
+    if (!known.has(name)) fail(`unknown field gufo.${name}`);
+    if (typeof value !== "string" || !/^[0-9a-f]{64}$/.test(value)) fail(`gufo.${name} must be 64 lowercase hex`);
+  }
+  for (const name of required) if (pins[name] === undefined) fail(`gufo.${name} is required`);
+  return pins as unknown as GufoPins;
+}
+
+/** What identifies the runtime in approvals and summaries: llama.cpp commit or Gufo image digest. */
+export function runtimeIdentity(config: RosterConfig): string {
+  return config.runtimeCommit ?? config.gufo?.imageSha256 ?? "";
+}
+
 export function parseRosterConfig(text: string): RosterConfig {
   let raw: Record<string, unknown>;
   try {
@@ -160,9 +197,9 @@ export function parseRosterConfig(text: string): RosterConfig {
     fail("not valid JSON");
   }
   if (typeof raw !== "object" || raw === null || Array.isArray(raw)) fail("must be an object");
-  const known = new Set(["ticket", "action", "spec", "resolve", "ggufSha256", "runtimeCommit", "windowSeconds", "maxServed", "grantOnly", "requireToolChoiceNoneStrip"]);
+  const known = new Set(["ticket", "action", "spec", "resolve", "ggufSha256", "runtimeCommit", "gufo", "windowSeconds", "maxServed", "grantOnly", "requireToolChoiceNoneStrip"]);
   for (const key of Object.keys(raw)) if (!known.has(key)) fail(`unknown field ${key}`);
-  const { ticket, action, spec, resolve, ggufSha256, runtimeCommit, windowSeconds, maxServed, grantOnly, requireToolChoiceNoneStrip } = raw;
+  const { ticket, action, spec, resolve, ggufSha256, runtimeCommit, gufo, windowSeconds, maxServed, grantOnly, requireToolChoiceNoneStrip } = raw;
   if (typeof ticket !== "string" || !/^INFER-\d{1,5}$/.test(ticket)) fail("ticket must be INFER-<n>");
   if (action !== "add" && action !== "replace") fail("action must be add or replace");
   if (typeof spec !== "string" || !SPEC_PATH.test(spec)) fail("spec must be deploy/specs/<name>.yaml");
@@ -175,7 +212,11 @@ export function parseRosterConfig(text: string): RosterConfig {
   }
   if (Object.keys(map).length === 0 || Object.keys(map).length > 4) fail("resolve must map 1–4 prefixes");
   if (typeof ggufSha256 !== "string" || !/^[0-9a-f]{64}$/.test(ggufSha256)) fail("ggufSha256 must be 64 lowercase hex");
-  if (typeof runtimeCommit !== "string" || !/^[0-9a-f]{40}$/.test(runtimeCommit)) fail("runtimeCommit must be a full 40-hex commit");
+  if ((runtimeCommit === undefined) === (gufo === undefined)) fail("exactly one of runtimeCommit and gufo is required");
+  if (runtimeCommit !== undefined && (typeof runtimeCommit !== "string" || !/^[0-9a-f]{40}$/.test(runtimeCommit))) {
+    fail("runtimeCommit must be a full 40-hex commit");
+  }
+  const pins = gufo === undefined ? undefined : parseGufoPins(gufo);
   if (
     typeof windowSeconds !== "number" || !Number.isInteger(windowSeconds) ||
     windowSeconds < ROSTER_LIMITS.minWindowSeconds || windowSeconds > ROSTER_LIMITS.maxWindowSeconds
@@ -195,7 +236,8 @@ export function parseRosterConfig(text: string): RosterConfig {
     spec,
     resolve: map,
     ggufSha256,
-    runtimeCommit,
+    ...(runtimeCommit === undefined ? {} : { runtimeCommit: runtimeCommit as string }),
+    ...(pins === undefined ? {} : { gufo: pins }),
     windowSeconds,
     maxServed,
     grantOnly,
@@ -227,14 +269,30 @@ export function resolveSpecText(text: string, resolve: Record<string, string>): 
   return out;
 }
 
-/** The resolved llama.cpp spec, with the checks the roster lane adds on top of parseManualSpec. */
-export function resolvedLlamaSpec(specText: string, config: RosterConfig): LlamaServingSpec {
+/** Root-owned Gufo release directory: /opt/gille-inference/gufo/<version>-<digest12>/bin. */
+const GUFO_LAUNCHER = /^\/opt\/gille-inference\/gufo\/[0-9][0-9.]{0,15}-([0-9a-f]{12})\/bin\/gufo-server\.sh$/;
+
+/** The resolved llama.cpp or Gufo spec, with the checks the roster lane adds on top of parseManualSpec. */
+export function resolvedRosterSpec(specText: string, config: RosterConfig): RosterServingSpec {
   const spec: ManualServingSpec = parseManualSpec(resolveSpecText(specText, config.resolve));
-  if ("runtimeKind" in spec) fail("only llama.cpp specs can go through the roster lane");
+  if ("runtimeKind" in spec && spec.runtimeKind === "native") fail("only llama.cpp and Gufo specs can go through the roster lane");
   if (spec.api !== "chat") fail("only chat models can go through the roster lane");
-  if (spec.lora !== null) fail("a LoRA spec cannot go through the roster lane yet");
-  if (!spec.runtimeBin.includes(`/${config.runtimeCommit}/`)) fail("runtime_bin is not the release directory of runtimeCommit");
-  for (const p of artifactPaths(spec)) {
+  let userPaths: string[];
+  if ("runtimeKind" in spec) {
+    const pins = config.gufo;
+    if (pins === undefined) fail("a Gufo spec needs gufo pins, not runtimeCommit");
+    const digest12 = GUFO_LAUNCHER.exec(spec.runtimeBin)?.[1];
+    if (digest12 === undefined || !pins.imageSha256.startsWith(digest12)) fail("runtime_bin is not the release directory of gufo.imageSha256");
+    if ((spec.draftModel !== null) !== (pins.draftSha256 !== undefined)) fail("gufo.draftSha256 is required exactly when the spec has a draft model");
+    if ((spec.mmproj !== null) !== (pins.mmprojSha256 !== undefined)) fail("gufo.mmprojSha256 is required exactly when the spec has an mmproj");
+    userPaths = artifactPaths(spec).filter((p) => p !== spec.runtimeBin);
+  } else {
+    if (spec.lora !== null) fail("a LoRA spec cannot go through the roster lane yet");
+    if (config.runtimeCommit === undefined) fail("a llama.cpp spec needs runtimeCommit, not gufo pins");
+    if (!spec.runtimeBin.includes(`/${config.runtimeCommit}/`)) fail("runtime_bin is not the release directory of runtimeCommit");
+    userPaths = artifactPaths(spec);
+  }
+  for (const p of userPaths) {
     // Rendered unquoted into llama-swap's cmd: no spaces or other bytes that could add a flag.
     if (!/^\/home\/magnus\/[A-Za-z0-9._/-]+$/.test(p) || p.split("/").includes("..")) {
       fail("every artifact must resolve to a plain path under /home/magnus");
@@ -243,9 +301,31 @@ export function resolvedLlamaSpec(specText: string, config: RosterConfig): Llama
   return spec;
 }
 
-/** Files the change serves: model, runtime and (optional) projector. */
-export function artifactPaths(spec: LlamaServingSpec): string[] {
-  return [spec.gguf, spec.runtimeBin, ...(spec.mmproj === null ? [] : [spec.mmproj])];
+/** Files the change serves: model, runtime and (optional) projector and draft model. */
+export function artifactPaths(spec: RosterServingSpec): string[] {
+  return [
+    spec.gguf,
+    spec.runtimeBin,
+    ...(spec.mmproj === null ? [] : [spec.mmproj]),
+    ...("runtimeKind" in spec && spec.draftModel !== null ? [spec.draftModel] : []),
+  ];
+}
+
+/**
+ * The /nix/store paths in a gufo-runtime.env (written by stage-gufo-runtime.sh); null unless every
+ * line is one of its four keys with a plain store path, and GUFO_BIN is there.
+ */
+export function gufoEnvStorePaths(text: string): string[] | null {
+  const paths: string[] = [];
+  let bin = false;
+  for (const line of text.split("\n")) {
+    if (line === "") continue;
+    const m = /^(GUFO_BIN|ROCM_PATH|GUFO_SDK_DIR|LOCALE_ARCHIVE)=(\/nix\/store\/[a-z0-9]{32}-[A-Za-z0-9._+-]+(?:\/[A-Za-z0-9._+-]+)*)$/.exec(line);
+    if (m === null || m[2]!.split("/").some((part) => part === ".." || part === ".")) return null;
+    if (m[1] === "GUFO_BIN") bin = true;
+    paths.push(m[2]!);
+  }
+  return bin ? paths : null;
 }
 
 /** True when `llama-server --version` output names the expected commit (short or full). */
@@ -290,7 +370,9 @@ export interface Attestation {
   model: string;
   ggufFile: string;
   ggufSha256: string;
-  runtimeCommit: string;
+  runtimeCommit?: string;
+  /** Gufo entries: the pinned image digest instead of a llama.cpp commit. */
+  runtimeImageSha256?: string;
   specSha256: string;
   ticket: string;
   attestedAt: string;
@@ -298,7 +380,7 @@ export interface Attestation {
 
 /** The record the gateway may publish next to a model id: file name and hashes, never a path. */
 export function attestationFor(input: {
-  spec: LlamaServingSpec;
+  spec: RosterServingSpec;
   config: RosterConfig;
   specSha256: string;
   at: Date;
@@ -309,7 +391,9 @@ export function attestationFor(input: {
     model: input.spec.key,
     ggufFile: file,
     ggufSha256: input.config.ggufSha256,
-    runtimeCommit: input.config.runtimeCommit,
+    ...(input.config.gufo === undefined
+      ? { runtimeCommit: input.config.runtimeCommit }
+      : { runtimeImageSha256: input.config.gufo.imageSha256 }),
     specSha256: input.specSha256,
     ticket: input.config.ticket,
     attestedAt: input.at.toISOString(),
@@ -415,7 +499,7 @@ export function renderRosterSummary(input: {
     `# Roster change ${input.model} (${input.config.ticket})`,
     "",
     `- Result: **${input.verdict}**`,
-    `- Action: ${input.config.action}, spec ${input.config.spec}, runtime ${input.config.runtimeCommit.slice(0, 12)}`,
+    `- Action: ${input.config.action}, spec ${input.config.spec}, runtime ${runtimeIdentity(input.config).slice(0, 12)}`,
     `- Promoted: ${input.promoted ? "yes" : "no"}${input.rolledBack ? " (rolled back to the previous config)" : ""}`,
     `- Restored resident: ${input.restore ?? "none was loaded"}`,
     `- Window released: ${input.windowClosed ? "yes" : "NO"}${input.closeError === null ? "" : ` (${input.closeError})`}`,

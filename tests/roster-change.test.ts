@@ -1,4 +1,5 @@
-import { chmodSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { chmodSync, mkdtempSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -8,7 +9,10 @@ import { PromotionRolledBackError, renderManualEntry } from "../src/homeserver/m
 import type { HostSample, ProtectedUnitState } from "../src/homeserver/gate-b-calibration.js";
 import type { MaintenanceWindowOpeningEvidence } from "../src/homeserver/maintenance-window-client.js";
 import {
+  artifactPaths,
   attestationFor,
+  gufoEnvStorePaths,
+  runtimeIdentity,
   gatewayToolChoiceNoneStripped,
   grantOnlyPolicyLists,
   sameActiveExclusiveWindow,
@@ -18,7 +22,7 @@ import {
   ROSTER_LIMITS,
   windowHoldCovers,
   residencyMatches,
-  resolvedLlamaSpec,
+  resolvedRosterSpec,
   resolveSpecText,
   restoreTarget,
   rosterApprovalPinProblems,
@@ -33,6 +37,7 @@ import {
   executeRosterWindow,
   LLAMASWAP_ORIGIN,
   ownerGitEnv,
+  rootOnlyPathProblem,
   writableByOthers,
   type RosterRecoverWindowDeps,
   type RosterRecoverWindowParams,
@@ -53,20 +58,15 @@ describe("roster config", () => {
   it("parses the reviewed live config and resolves its spec", () => {
     const current = parseRosterConfig(CURRENT_TEXT);
     const spec = readFileSync(new URL(`../${current.spec}`, import.meta.url), "utf8");
-    const resolved = resolvedLlamaSpec(spec, current);
+    const resolved = resolvedRosterSpec(spec, current);
     expect(resolved.gguf.startsWith("/home/magnus/models/")).toBe(true);
-    // INFER-647: the live config replaces muse-glimmer-1.5-30b Q8_0 with Meta QAD INT4-Q4_K on 055a5ff6 (Q8_0 mmproj, 128K, one slot).
-    expect(current).toMatchObject({ ticket: "INFER-647", action: "replace", grantOnly: false, maxServed: 21, runtimeCommit: "055a5ff6dc75d2d1bd8b98ea808ee3dac367a904" });
-    expect(resolved).toMatchObject({
-      key: "muse-glimmer-1.5-30b",
-      gguf: "/home/magnus/models/muse-glimmer-1.5-30b/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
-      mmproj: "/home/magnus/models/muse-glimmer-1.5-30b/mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf",
-      ctx: 131072,
-      np: 1,
-    });
+    // INFER-545: the live config moves inkling-2-mini from llama.cpp to Gufo + DSpark.
+    expect(current).toMatchObject({ ticket: "INFER-545", action: "replace", grantOnly: false, maxServed: 21 });
+    expect(current.gufo?.launcherSha256).toBe(createHash("sha256").update(readFileSync(new URL("../deploy/gufo-server.sh", import.meta.url))).digest("hex"));
+    expect(resolved).toMatchObject({ runtimeKind: "gufo", key: "inkling-2-mini", ctx: 65536, sessions: 4, speculative: "dspark" });
     const entry = renderManualEntry(resolved);
-    expect(entry).toContain(" -c 131072 -np 1 ");
-    expect(entry).toContain("-mm /home/magnus/models/muse-glimmer-1.5-30b/mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf");
+    expect(entry).toContain("/opt/gille-inference/gufo/0.38.1-5a8127b92935/bin/gufo-server.sh --port ${PORT}");
+    expect(entry).toContain("--dspark-model /home/magnus/models/inkling-2-mini-unsloth/dspark-Inkling-2-Mini-Q8_0.gguf");
   });
 
   it("parses the INFER-574 fixture config", () => {
@@ -147,14 +147,14 @@ describe("roster config", () => {
     const base = JSON.parse(CONFIG_TEXT) as Record<string, unknown>;
     const withModels = (dir: string): ReturnType<typeof parseRosterConfig> =>
       ({ ...parseRosterConfig(JSON.stringify(base)), resolve: { ...CONFIG.resolve, "/operator-resolve/models/": dir } });
-    expect(() => resolvedLlamaSpec(SPEC_TEXT, withModels("/home/magnus/my models/"))).toThrow(/plain path/);
-    expect(() => resolvedLlamaSpec(SPEC_TEXT, withModels("/home/magnus/m;--x/"))).toThrow(/plain path/);
+    expect(() => resolvedRosterSpec(SPEC_TEXT, withModels("/home/magnus/my models/"))).toThrow(/plain path/);
+    expect(() => resolvedRosterSpec(SPEC_TEXT, withModels("/home/magnus/m;--x/"))).toThrow(/plain path/);
   });
 });
 
 describe("spec resolution", () => {
   it("resolves every placeholder and renders a llama.cpp chat spec", () => {
-    const spec = resolvedLlamaSpec(SPEC_TEXT, CONFIG);
+    const spec = resolvedRosterSpec(SPEC_TEXT, CONFIG);
     expect(spec.key).toBe("qwen4-35b-a3b-q8-swarm");
     expect(spec.gguf).toBe("/home/magnus/models/qwen4-35b-a3b/Qwen4-35B-A3B-Q8_0.gguf");
     expect(spec.runtimeBin).toBe(`/home/magnus/llama.cpp/releases/${COMMIT}/bin/llama-server`);
@@ -170,7 +170,70 @@ describe("spec resolution", () => {
 
   it("refuses a runtime that is not the release directory of the pinned commit", () => {
     const other = { ...CONFIG, runtimeCommit: "0".repeat(40) };
-    expect(() => resolvedLlamaSpec(SPEC_TEXT, other)).toThrow(/runtimeCommit/);
+    expect(() => resolvedRosterSpec(SPEC_TEXT, other)).toThrow(/runtimeCommit/);
+  });
+});
+
+describe("Gufo specs (INFER-545)", () => {
+  const GUFO_SPEC = readFileSync(new URL("../deploy/specs/inkling-2-mini.yaml", import.meta.url), "utf8");
+  const IMAGE = "5a8127b92935f89954c87d0f394baf2d29bb2a84957baf2e3759da97503040f0";
+  const base = {
+    ticket: "INFER-545", action: "replace", spec: "deploy/specs/inkling-2-mini.yaml",
+    resolve: { "/operator-resolve/models/": "/home/magnus/models/" },
+    ggufSha256: "a".repeat(64), windowSeconds: 1800, maxServed: 21, grantOnly: false,
+    gufo: { imageSha256: IMAGE, launcherSha256: "b".repeat(64), envSha256: "c".repeat(64), draftSha256: "d".repeat(64), mmprojSha256: "e".repeat(64) },
+  };
+  const parse = (patch: Record<string, unknown> = {}): ReturnType<typeof parseRosterConfig> => parseRosterConfig(JSON.stringify({ ...base, ...patch }));
+  const pins = (patch: Record<string, unknown>): Record<string, unknown> => ({ gufo: { ...base.gufo, ...patch } });
+
+  it("resolves the reviewed spec with pins and attests the image, not a llama.cpp commit", () => {
+    const config = parse();
+    const spec = resolvedRosterSpec(GUFO_SPEC, config);
+    expect(spec).toMatchObject({ runtimeKind: "gufo", key: "inkling-2-mini", speculative: "dspark" });
+    expect(artifactPaths(spec)).toEqual([
+      "/home/magnus/models/inkling-2-mini-unsloth/Inkling-2-Mini-UD-Q4_K_XL.gguf",
+      "/opt/gille-inference/gufo/0.38.1-5a8127b92935/bin/gufo-server.sh",
+      "/home/magnus/models/inkling-2-mini-unsloth/mmproj-BF16.gguf",
+      "/home/magnus/models/inkling-2-mini-unsloth/dspark-Inkling-2-Mini-Q8_0.gguf",
+    ]);
+    expect(runtimeIdentity(config)).toBe(IMAGE);
+    const a = attestationFor({ spec, config, specSha256: "f".repeat(64), at: new Date(0) });
+    expect(a.runtimeImageSha256).toBe(IMAGE);
+    expect("runtimeCommit" in a).toBe(false);
+  });
+
+  it("refuses missing, mixed or mismatched runtime pins", () => {
+    expect(() => parse({ gufo: undefined })).toThrow(/exactly one/);
+    expect(() => parse({ runtimeCommit: COMMIT })).toThrow(/exactly one/);
+    expect(() => parse(pins({ envSha256: undefined }))).toThrow(/envSha256/);
+    expect(() => parse(pins({ launcherSha256: "short" }))).toThrow(/launcherSha256/);
+    expect(() => parse(pins({ extra: "a".repeat(64) }))).toThrow(/unknown field/);
+    expect(() => resolvedRosterSpec(GUFO_SPEC, parse(pins({ imageSha256: "0".repeat(64) })))).toThrow(/release directory/);
+    expect(() => resolvedRosterSpec(GUFO_SPEC, parse(pins({ draftSha256: undefined })))).toThrow(/draftSha256/);
+    expect(() => resolvedRosterSpec(GUFO_SPEC, parse(pins({ mmprojSha256: undefined })))).toThrow(/mmprojSha256/);
+    expect(() => resolvedRosterSpec(GUFO_SPEC, parse({ gufo: undefined, runtimeCommit: COMMIT }))).toThrow(/needs gufo pins/);
+    const userOwned = GUFO_SPEC.replace("runtime_bin: /opt/gille-inference/gufo/", "runtime_bin: /operator-resolve/models/");
+    expect(() => resolvedRosterSpec(userOwned, parse())).toThrow(/release directory/);
+    expect(() => resolvedRosterSpec(SPEC_TEXT, { ...CONFIG, runtimeCommit: undefined, gufo: base.gufo })).toThrow(/needs runtimeCommit/);
+  });
+
+  it("reads only plain store paths from the env file", () => {
+    const store = `/nix/store/${"a".repeat(32)}-gufo-0.38.1`;
+    expect(gufoEnvStorePaths(`GUFO_BIN=${store}/bin/gufo\nROCM_PATH=${store}\n`)).toEqual([`${store}/bin/gufo`, store]);
+    expect(gufoEnvStorePaths(`ROCM_PATH=${store}\n`)).toBeNull();
+    expect(gufoEnvStorePaths(`GUFO_BIN=${store}/../x\n`)).toBeNull();
+    expect(gufoEnvStorePaths("GUFO_BIN=/home/magnus/gufo\n")).toBeNull();
+    expect(gufoEnvStorePaths(`GUFO_BIN=${store}\nLD_PRELOAD=${store}\n`)).toBeNull();
+  });
+
+  it("accepts a runtime path only when every component is owned by root and closed to others", () => {
+    expect(rootOnlyPathProblem("/usr/bin")).toBeNull();
+    expect(rootOnlyPathProblem("/usr/missing-gufo")).toMatch(/missing/);
+    const dir = mkdtempSync(join(tmpdir(), "gufo-path-"));
+    // /tmp is world-writable, so nothing below it can qualify.
+    expect(rootOnlyPathProblem(dir, process.getuid!())).toMatch(/writable|not root-owned/);
+    symlinkSync("/usr/bin", join(dir, "link"));
+    expect(rootOnlyPathProblem(join(dir, "link"), process.getuid!())).toMatch(/symlink/);
   });
 });
 
@@ -217,7 +280,7 @@ describe("runtime and residency", () => {
 
 describe("attestation and finish", () => {
   it("publishes the file name and hashes, never the path", () => {
-    const spec = resolvedLlamaSpec(SPEC_TEXT, CONFIG);
+    const spec = resolvedRosterSpec(SPEC_TEXT, CONFIG);
     const a = attestationFor({ spec, config: CONFIG, specSha256: "a".repeat(64), at: new Date("2026-12-15T10:00:00Z") });
     expect(a).toEqual({
       schema: 1,
@@ -322,7 +385,7 @@ describe("executeRosterWindow state machine (INFER-609)", () => {
     openingApprovalDrift?: RosterWindowDeps["openingApprovalDrift"];
   } = {}) {
     const config = { ...CONFIG, ...opts.configPatch };
-    const spec = resolvedLlamaSpec(SPEC_TEXT, config);
+    const spec = resolvedRosterSpec(SPEC_TEXT, config);
     const params: RosterWindowParams = {
       config,
       spec,

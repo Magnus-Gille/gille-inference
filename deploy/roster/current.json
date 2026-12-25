@@ -1,13 +1,18 @@
 {
-  "ticket": "INFER-647",
+  "ticket": "INFER-545",
   "action": "replace",
-  "spec": "deploy/specs/muse-glimmer-1.5-30b.yaml",
+  "spec": "deploy/specs/inkling-2-mini.yaml",
   "resolve": {
-    "/operator-resolve/models/": "/home/magnus/models/",
-    "/operator-resolve/llama-runtime/": "/home/magnus/llama.cpp/"
+    "/operator-resolve/models/": "/home/magnus/models/"
   },
-  "ggufSha256": "ded20b3bb3e98b9872a53e6e4c59b4b2e4c77d793c9559ac5c534d415addeb91",
-  "runtimeCommit": "055a5ff6dc75d2d1bd8b98ea808ee3dac367a904",
+  "ggufSha256": "e64276656f072e9b2197a61723667cbdb71da66a716ffd966e572c21088f3cd3",
+  "gufo": {
+    "imageSha256": "5a8127b92935f89954c87d0f394baf2d29bb2a84957baf2e3759da97503040f0",
+    "launcherSha256": "ad2f9f7e80f5ab17ebc21ce5f9f437108489175b6427a272c1d4c62df8784a59",
+    "envSha256": "df550b4856c026af948e422fd4521658f381c1fecf2a407f5a5725661e09a14e",
+    "draftSha256": "3da00cf7c31bbe5662b3c0d373ecf782d74d32ef43990acc158ce60c2add72e0",
+    "mmprojSha256": "2c165c78790e78a3f45a2d1e9e931083e52ee69d45ff2a0dc9c281fdf1a666e7"
+  },
   "windowSeconds": 1800,
   "maxServed": 21,
   "grantOnly": false

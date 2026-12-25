@@ -148,6 +148,61 @@ export function manualWarmupRequest(spec: ManualServingSpec, modelId: string): {
     } };
 }
 
+/** 64×64 solid red PNG. */
+const RED_PNG = "iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAIAAAAlC+aJAAAAS0lEQVR42u3PQQkAAAgAsetfWiP4FgYrsKZeS0BAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEDgsqnc8OJg6Ln3AAAAAElFTkSuQmCC";
+
+export interface CapabilityProbe {
+  name: "tool call" | "image";
+  body: Record<string, unknown>;
+  ok: (message: Record<string, unknown>) => boolean;
+}
+
+/**
+ * INFER-545: a Gufo entry must prove the capabilities it is served for inside the promotion
+ * transaction, so an engine that starts but cannot call tools or see images is rolled back.
+ */
+export function gufoCapabilityProbes(spec: ManualServingSpec): CapabilityProbe[] {
+  if (!("runtimeKind" in spec) || spec.runtimeKind !== "gufo") return [];
+  const common = { model: spec.key, max_tokens: 512, temperature: 0, reasoning_effort: "low" };
+  const probes: CapabilityProbe[] = [{
+    name: "tool call",
+    body: {
+      ...common,
+      messages: [{ role: "user", content: "What is the weather in Uppsala? Use the tool." }],
+      tools: [{ type: "function", function: {
+        name: "get_weather",
+        description: "Current weather for a city",
+        parameters: { type: "object", properties: { city: { type: "string" } }, required: ["city"] },
+      } }],
+      tool_choice: "required",
+    },
+    ok: (message) => {
+      const call = (Array.isArray(message["tool_calls"]) ? message["tool_calls"][0] : null) as { function?: { name?: unknown; arguments?: unknown } } | null | undefined;
+      if (call?.function?.name !== "get_weather" || typeof call.function.arguments !== "string") return false;
+      try {
+        const args = JSON.parse(call.function.arguments) as { city?: unknown } | null;
+        return typeof args?.city === "string" && /uppsala/i.test(args.city);
+      } catch {
+        return false;
+      }
+    },
+  }];
+  if (spec.mmproj !== null) {
+    probes.push({
+      name: "image",
+      body: {
+        ...common,
+        messages: [{ role: "user", content: [
+          { type: "text", text: "Which colour fills this image? Answer with one English word." },
+          { type: "image_url", image_url: { url: `data:image/png;base64,${RED_PNG}` } },
+        ] }],
+      },
+      ok: (message) => typeof message["content"] === "string" && /\bred\b/i.test(message["content"]),
+    });
+  }
+  return probes;
+}
+
 export interface PromotionDefaults {
   configPath: string;
   llamaswapUrl: string;
@@ -749,7 +804,7 @@ async function serviceAnswers(
  * A chat warm-up succeeds only on a complete, parsed completion: at least one choice, and when the
  * response names a model it must be the requested one. HTTP 200 alone is not proof of serving.
  */
-export function validateChatWarmupResponse(payload: unknown, modelId: string): void {
+export function validateChatWarmupResponse(payload: unknown, modelId: string, allowToolCalls = false): void {
   const body = payload as { model?: unknown; choices?: unknown } | null;
   if (!body || typeof body !== "object" || Array.isArray(body)) fail("chat warm-up returned no JSON object");
   if (!Array.isArray(body.choices) || body.choices.length === 0) fail("chat warm-up returned no choices");
@@ -766,7 +821,8 @@ export function validateChatWarmupResponse(payload: unknown, modelId: string): v
   // With max_tokens: 1, reasoning models can emit only a stripped <think> token so content is ""
   // (or null) while finish_reason is "length". Accept that when role is assistant.
   const truncatedReasoning = first.finish_reason === "length" && (typeof m.content === "string" || m.content === null);
-  if (!hasContent && !hasReasoning && !truncatedReasoning) {
+  const hasToolCalls = allowToolCalls && Array.isArray((msg as { tool_calls?: unknown }).tool_calls);
+  if (!hasContent && !hasReasoning && !truncatedReasoning && !hasToolCalls) {
     fail("chat warm-up assistant message has neither content nor reasoning_content");
   }
   if (body.model !== undefined && body.model !== modelId) {

@@ -317,7 +317,7 @@ describe("op roster", () => {
     const host = new RosterM5();
     host.dryRun = { runtimeCommitOk: false };
     expect(await act(host, "run")).toBe(1);
-    expect(host.out.join("\n")).toContain("runtime-binären rapporterar inte rätt commit");
+    expect(host.out.join("\n")).toContain("runtimen stämmer inte med den pinnade versionen");
   });
 
   it("does not finish while residency is not restored, and abort cleans up", async () => {
