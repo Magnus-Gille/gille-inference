@@ -336,10 +336,18 @@ read-only catalogue/running observations and returns `checked_at`, source,
 `residency: resident | not_resident | unknown | unavailable`, `inference:not_checked`,
 `loadable_now:unknown`, `protected:unknown`, `swap_cost_ms:null`, caller-only configured limits,
 and current key/model backoff or null. Loading/unloading does not establish non-residency.
-Limits expose scope (`key` or `shared_static_tier`), 60s RPM/TPM and UTC-day token budget, plus
-max parallel. Zero RPM or max parallel blocks; zero TPM/daily means unlimited. Quota-accepted
-backend failures count toward RPM; quota refusals do not; token usage is reconciled. No other
-caller usage, alias or key hash is returned. `list_models` retains its existing output schema.
+Limits expose scope (`key` or `shared_static_tier`), 60s RPM/TPM and UTC-day token budget,
+`max_parallel`, `default_max_output_tokens` (effective completion cap when `max_tokens` is omitted),
+and `max_output_tokens` (maximum completion cap for this caller and model, reflecting per-model
+ceilings and unbudgeted owner uplift). Zero RPM or max parallel blocks; zero TPM/daily means
+unlimited. Quota-accepted backend failures count toward RPM; quota refusals do not; token usage is
+reconciled. No other caller usage, alias or key hash is returned. `list_models` retains its
+existing output schema.
+
+When MCP `ask` receives an upstream HTTP `503` or `429`, it returns `isError: true` with
+`_meta.m5_code: "server_busy"`, `retryable: true`, `busy_reason: "upstream_busy"`, and
+`retry_after_seconds` (matching HTTP `/v1/chat/completions`), drops the upstream body unread,
+charges zero credits, and does not trip key/model failure backoff.
 
 Validated MCP `ask` inference attempts include their correlation UUID in `_meta.request_id`, including failures.
 Optional `require_resident: true` (boolean; advertised in `ask.inputSchema.properties`) re-checks the
