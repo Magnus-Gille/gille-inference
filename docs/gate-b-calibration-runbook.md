@@ -107,7 +107,9 @@ npm run op -- gate-b plan      # what will happen, every sudo command and why; c
 npm run op -- gate-b run       # checks, sudo once, dry run, type gate-b, start
 npm run op -- gate-b status    # unit state and the runner's own journal lines, no pager
 npm run op -- gate-b finish    # waits for exit, verifies window and resident, revokes the key,
-                               # prints the summary table for INFER-352
+                               # prints the summary table for INFER-352; it rests on the
+                               # runner's receipt, and the live residency is informational
+                               # (traffic may swap models after the window, 2026-12-25)
 npm run op -- gate-b abort     # from any state: graceful stop, report, revoke, clean /run
 ```
 
