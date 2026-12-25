@@ -1,3 +1,4 @@
+import { existingKeys } from "../src/homeserver/manual-promotion.js";
 import { describe, expect, it } from "vitest";
 
 import { approvalFingerprint, Engine, type Action, type EngineOptions } from "../src/homeserver/op/engine.js";
@@ -440,6 +441,9 @@ describe("op building blocks", () => {
       return origMixedRun(cmd, args, opts);
     };
     expect(await engine(mixedCrlf, { agentApproval: { ref: "cmsg_crlf", expect: approved, notAfter: NOT_AFTER, residents: "qwen3-30b-instruct" } }).dispatch("run")).toBe(0);
-    expect(mixedCrlf.files.get("/home/magnus/gate-b/roster.yaml")?.text).toBe('  "qwen3-30b-instruct":\n  "gpt-oss-120b":\n');
+    const snapshot = mixedCrlf.files.get("/home/magnus/gate-b/roster.yaml")?.text ?? "";
+    expect(snapshot).toBe('models:\n  "qwen3-30b-instruct":\n  "gpt-oss-120b":\n');
+    // The runner reads the snapshot with existingKeys(); it must see the same roster (INFER-558).
+    expect([...existingKeys(snapshot)]).toEqual(["qwen3-30b-instruct", "gpt-oss-120b"]);
   });
 });
