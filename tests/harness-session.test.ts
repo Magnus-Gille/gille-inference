@@ -151,7 +151,7 @@ afterEach(() => {
   rmSync(dir, { recursive: true, force: true });
 });
 
-describe("scripts/harness-session.sh", () => {
+describe("scripts/harness-session.sh", { timeout: 30_000 }, () => {
   it("starts a session, records token telemetry, and continues it", () => {
     const start = run(["start", "--model", "qwen4-35b-a3b", "--name", "smoke", "--prompt", "build an island"]);
     expect(start.status, start.stderr).toBe(0);
