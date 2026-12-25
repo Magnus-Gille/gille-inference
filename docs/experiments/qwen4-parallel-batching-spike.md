@@ -1,12 +1,32 @@
 # Qwen4-35B-A3B Parallel GPU Batching (`-np`) & Context Dimensioning Spike
 
-Status: **ready for owner-approved run via `op canary --config infer-645-qwen4-parallel`**.
-Nothing in this document changes production serving, the gateway, or `llama-swap`. Execution on M5
-uses the reviewed 4-arm config `deploy/canary/infer-645-qwen4-parallel.json` (Arms A–D; Arm E is
-deferred until Arm C measures ≥ 20 GiB headroom under load) inside the hardened `op canary` system
-unit (leaving `deploy/canary/current.json` untouched for `INFER-637`), with a full-envelope owner
-approval (`op agent start`). Benchmark runs report `EVIDENCE_ONLY` rather than `GO`; spike
-thresholds below are evaluated separately from saved `benchmark.json` and `samples.jsonl`.
+Status: **completed; Arm C (`-np 2 -c 262144`) adopted** (`INFER-645`). The rest of this document
+is the pre-run plan, kept as written; "today" and "current" below mean before the 2026-12-22 change.
+
+## Outcome
+
+Run `canary-20261221t215932z` (2026-12-21) measured Arms A, B and C. Arm D did not run (too little
+window left) and Arm E was deferred, so four parallel slots remain unmeasured.
+
+| N=2, Arm C vs Arm A | Aggregate tok/s | p95 TTFT |
+|---|---|---|
+| `code-slugify-ts` | 74.6 vs 48.2 (+55%) | 565 vs 11,138 ms |
+| `json-config-schema` | 66.2 vs 43.7 (+51%) | 549 vs 2,695 ms |
+| `tool-read-file` | 55.4 vs 35.1 (+58%) | 620 vs 1,971 ms |
+| `reasoning-arithmetic-exact` | 47.0 vs 36.0 (+31%) | 539 vs 1,369 ms |
+
+- **Single stream:** no regression at N=1 (49.4–50.5 vs 49.1–50.0 tok/s).
+- **Memory:** Arm C peaked at 26.4 GiB GTT and 27.2 GiB RSS with at least 63.5 GiB usable, measured
+  text-only (no `mmproj`).
+- **Limits:** the 1.5x throughput criterion was met on three of these four fixtures, not on
+  `reasoning-arithmetic-exact`. Concurrent 16K prompts split decode speed (17.7 vs 44.1 tok/s per
+  stream at N=2).
+- **Verdict label:** the canary printed `NO-GO` because `code-slugify-ts` and
+  `prose-summary-concise` failed their oracles at similar rates in every arm, including the
+  baseline. Arm C was adopted on the comparison above.
+
+The serving spec changed in PR #691, and roster change `roster-20261222t150735z` returned GO on
+2026-12-22, paired with a gateway-wide in-flight limit of 2.
 
 ## Why this spike exists
 
