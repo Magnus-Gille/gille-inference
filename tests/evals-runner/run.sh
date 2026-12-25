@@ -23,7 +23,7 @@ echo '== install'
 stage=$(mktemp -d /run/evals-runner-src.XXXXXX)
 mkdir "$stage/src"
 git -c safe.directory="$repo" -C "$repo" archive "$sha" deploy/evals-runner | tar -x -C "$stage/src" --no-same-owner
-export EVALS_STAGE=$stage OWNER=$owner IMAGE_SIZE=5G MIN_AVAILABLE_GIB=1 REPOS=munin-memory KEY_FILE=/root/ci-key GATEWAY_ADDR=$ip:8080
+export EVALS_STAGE=$stage OWNER=$owner IMAGE_SIZE=5G MIN_AVAILABLE_GIB=1 REPOS='munin-memory tokenatlas' KEY_FILE=/root/ci-key GATEWAY_ADDR=$ip:8080
 installer=$stage/src/deploy/evals-runner/install.sh
 bash "$installer" install "$sha"
 journalctl -u gille-evals@check.service --no-pager -o cat

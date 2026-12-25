@@ -24,6 +24,15 @@ A plan holds an evals commit and arguments for its `tools/replay/run_replay.py`:
 repositories, the fetched packages and the files given with `m5-evals file <name> <file>`. The runner
 adds the output paths, the run key and the gateway itself. `--sandbox` is required.
 
+For Vitest, give a trial a real `node_modules` directory with links in it. Vitest writes there, so one link
+to the read-only packages makes even a correct solution fail. `--grade-cmd` needs an absolute path:
+
+```json
+"--sandbox-ro", "{deps}/<repo>-<lock>/node_modules",
+"--prepare", "mkdir node_modules && ln -s {deps}/<repo>-<lock>/node_modules/* {deps}/<repo>-<lock>/node_modules/.bin node_modules/",
+"--grade-cmd", "python3 {evals}/tools/replay/grade_hidden_tests.py {hidden_tests}"
+```
+
 The queue runs one plan at a time, oldest first, and is looked at every ten minutes. A run that finds
 the GPU busy (exit 4), is stopped or meets a reboot is resumed later. `m5-evals pause` takes effect
 before the next plan. Results are in `/var/lib/gille-evals/results/<name>/`, readable by the owner.
