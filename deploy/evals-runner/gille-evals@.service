@@ -8,6 +8,8 @@ JoinsNamespaceOf=gille-evals-gw.socket
 
 [Service]
 Type=oneshot
+# m5-observe recognises supervised units only directly under system.slice, not in a template's own slice.
+Slice=system.slice
 User=gille-evals
 Group=gille-evals
 # A run that takes longer is stopped and resumed by the timer; it loses at most one trial.
