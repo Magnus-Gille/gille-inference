@@ -576,6 +576,40 @@ print(json.dumps({"forged": forged, "fifth": fifth.decode(), "slow_closed": gone
     expect(call).toMatch(/_SYSTEMD_INVOCATION_ID=[0-9a-f]{32} _SYSTEMD_UNIT=m5job-t-/);
   });
 
+  it("stops and fails a job whose InvocationID changes instead of trusting the restart (INFER-682)", async () => {
+    await startDaemon(policy());
+    const a = cli("submit", "run", "--mem", "8", "--runtime", "10m");
+    await until(() => runLog().length === 1, "start");
+    await until(() => /"invocation_id"/.test(readFileSync(join(dir, "state/state.json"), "utf8")), "invocation id");
+    const unit = `m5job-t-${a.out.id}.service`;
+    const newInv = "c".repeat(32);
+    const f = join(dir, "units", unit);
+    writeFileSync(f, readFileSync(f, "utf8").replace(/^InvocationID=.*$/m, `InvocationID=${newInv}`));
+    await until(() => cli("status", a.out.id).out.job.state === "failed", "failed after restart");
+    expect(cli("status", a.out.id).out.job.result).toBe("restarted");
+    expect(readFileSync(join(dir, "systemctl.log"), "utf8")).toContain(`stop --no-block -- ${unit}`);
+
+    // Even if the restarted invocation already exited cleanly (active/exited, ExecMainStatus=0),
+    // m5-jobd must still stop it and record failed/restarted — never done/success.
+    const b = cli("submit", "run", "--mem", "8", "--runtime", "10m");
+    await until(() => runLog().length === 2, "start b");
+    await until(() => {
+      const jobs = JSON.parse(readFileSync(join(dir, "state/state.json"), "utf8")).jobs;
+      return jobs.some((j: any) => j.id === b.out.id && j.invocation_id);
+    }, "invocation id b");
+    const unitB = `m5job-t-${b.out.id}.service`;
+    const fb = join(dir, "units", unitB);
+    writeFileSync(
+      fb,
+      readFileSync(fb, "utf8")
+        .replace(/^InvocationID=.*$/m, `InvocationID=${"d".repeat(32)}`)
+        .replace(/^SubState=.*$/m, "SubState=exited"),
+    );
+    await until(() => cli("status", b.out.id).out.job.state === "failed", "failed b after restart");
+    expect(cli("status", b.out.id).out.job.result).toBe("restarted");
+    expect(readFileSync(join(dir, "systemctl.log"), "utf8")).toContain(`stop --no-block -- ${unitB}`);
+  });
+
   it("tells clients it keeps a lease's holder on rollback (the render installer requires it)", async () => {
     await startDaemon(policy());
     const q = cli("queue", "--json");

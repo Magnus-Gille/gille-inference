@@ -710,15 +710,18 @@ keep the server alive and hide the exit from systemd.
 ### Package upgrades and open sessions
 
 The M5 installs security updates by itself (`apt-daily-upgrade`), and needrestart then restarts the
-services that still use a replaced library. A restart ends the open agent conversation, so
+services that still use a replaced library. A restart ends the open agent conversation or a running
+queue job, so
 [`deploy/needrestart/90-agent-sessions.conf`](../deploy/needrestart/90-agent-sessions.conf) excludes
-`claude-rc*` and `agy-rc-*` from those restarts. All other services restart as before, including
-running M5 queue jobs (`m5job-*`). Reboots and `project-rc.sh add` still end the session.
+`claude-rc*` and `agy-rc-*` and
+[`deploy/needrestart/90-m5-jobs.conf`](../deploy/needrestart/90-m5-jobs.conf) excludes transient
+queue jobs (`m5job-*`, `INFER-682`) from those restarts. All other services restart as before,
+including `m5-jobd.service`. Reboots and `project-rc.sh add` still end open sessions.
 
 Install (root, restarts nothing), from a checkout at the accepted commit:
 
 ```bash
-sudo install -o root -g root -m 0644 deploy/needrestart/90-agent-sessions.conf /etc/needrestart/conf.d/
+sudo install -o root -g root -m 0644 deploy/needrestart/90-agent-sessions.conf deploy/needrestart/90-m5-jobs.conf /etc/needrestart/conf.d/
 sudo needrestart -b -r l   # list only; "Error parsing" means the file is broken
 ```
 
