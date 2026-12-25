@@ -108,6 +108,7 @@ def main() -> int:
             raise SystemExit(f"{target} exists with other content; look at it before anything replaces it")
         elif "wheelMember" in entry:
             action = "wheel"
+            to_fetch += size
         elif "linkFrom" in entry and matches(Path(entry["linkFrom"]), size, digest):
             action = "link"
         elif "url" in entry:
@@ -121,7 +122,7 @@ def main() -> int:
     anchor = next(p for p in [root, *root.parents] if p.exists())
     stat = os.statvfs(anchor)
     free = stat.f_bavail * stat.f_frsize
-    print(f"to download: {to_fetch / 1e9:.2f} GB, free now: {free / 1e9:.0f} GB")
+    print(f"to download or unpack: {to_fetch / 1e9:.2f} GB, free now: {free / 1e9:.0f} GB")
     if free - to_fetch < args.min_free_gb * 1e9:
         raise SystemExit(f"this would leave less than {args.min_free_gb:.0f} GB free")
     if args.dry_run:

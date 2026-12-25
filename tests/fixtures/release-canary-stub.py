@@ -167,7 +167,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     time.sleep(0.05)
             except (BrokenPipeError, ConnectionResetError):
                 return
-        for word in ["Once", " upon", " a", " time"]:
+        words = ["Once", " upon", " a", " time"]
+        if MODE == "loom_030":
+            words = words * 20
+        for word in words:
+            if MODE == "loom_030":
+                time.sleep(0.005)
             write(f"data: {json.dumps({'choices': [{'delta': {'content': word}}]})}\n\n".encode())
             self.wfile.flush()
             if MODE == "stream_error":
@@ -175,8 +180,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return
         tail = {**({"model": self.model} if self.model else {}), "choices": [], "usage": {"prompt_tokens": prompt_tokens, "completion_tokens": 4},
                 "timings": {"predicted_per_second": 42.0, "prompt_per_second": 900.0, "draft_n": 10, "draft_n_accepted": 7}}
-        if MODE == "no_timings":
+        if MODE in ("no_timings", "loom_030", "loom_buffered"):
             del tail["timings"]
+        if MODE in ("loom_030", "loom_buffered"):  # loom-serve 0.3.0: usage only, never timings
+            tail["usage"].update(completion_tokens=101, prompt_tokens_details={"cached_tokens": 0})
         if MODE == "partial_draft":
             del tail["timings"]["draft_n_accepted"]
         if MODE == "bool_timings":

@@ -30,7 +30,7 @@ export interface LoomConfig {
 /** Per-arm execution settings; they override the package preset in the generated deployment. */
 export interface LoomArm {
   contextCapacity: number;
-  /** Proposals per step from the package's MTP head; 0 turns speculation off. */
+  /** Proposals per step from the package's MTP head (it allows 7); 0 turns speculation off. */
   draftDepth: number;
 }
 
@@ -95,7 +95,7 @@ export function parseLoomArm(value: unknown, what: string): LoomArm {
   const raw = record(value, what, ["contextCapacity", "draftDepth"]);
   return {
     contextCapacity: integer(raw["contextCapacity"], `${what}.contextCapacity`, 4096, 262_144),
-    draftDepth: integer(raw["draftDepth"], `${what}.draftDepth`, 0, 15),
+    draftDepth: integer(raw["draftDepth"], `${what}.draftDepth`, 0, 7),
   };
 }
 

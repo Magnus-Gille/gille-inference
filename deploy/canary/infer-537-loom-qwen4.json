@@ -53,6 +53,8 @@
         "kwargs",
         "--temperature",
         "0",
+        "--decode-clock",
+        "client",
         "--suite-deadline",
         "780"
       ],
@@ -83,6 +85,8 @@
         "kwargs",
         "--temperature",
         "0",
+        "--decode-clock",
+        "client",
         "--suite-deadline",
         "780"
       ],
@@ -114,6 +118,8 @@
         "kwargs",
         "--temperature",
         "0",
+        "--decode-clock",
+        "client",
         "--suite-deadline",
         "780"
       ],

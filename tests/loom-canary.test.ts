@@ -81,6 +81,7 @@ describe("Loom canary config", () => {
     // Neither engine reports an explicit "no reasoning" signal, so that check would force a NO-GO.
     expect(c.arms[0]!.suiteArgs[c.arms[0]!.suiteArgs.indexOf("--only") + 1]).toBe("text,long,speed");
     expect(c.arms[0]!.suiteArgs[c.arms[0]!.suiteArgs.indexOf("--temperature") + 1]).toBe("0");
+    expect(c.arms[0]!.suiteArgs[c.arms[0]!.suiteArgs.indexOf("--decode-clock") + 1]).toBe("client");
     expect(isEvidenceOnly(c)).toBe(true);
   });
 
@@ -94,7 +95,7 @@ describe("Loom canary config", () => {
     ["a manifest outside deploy/canary/loom", (c: Raw) => { c.loom!["manifest"] = "deploy/canary/current.json"; }],
     ["an unknown loom field", (c: Raw) => { c.loom!["listen"] = "0.0.0.0:80"; }],
     ["an unknown loom arm field", (c: Raw) => { (c.arms[1]!["loom"] as Record<string, unknown>)["device"] = "task"; }],
-    ["a draft depth over 15", (c: Raw) => { (c.arms[1]!["loom"] as Record<string, unknown>)["draftDepth"] = 16; }],
+    ["a draft depth the package refuses", (c: Raw) => { (c.arms[1]!["loom"] as Record<string, unknown>)["draftDepth"] = 8; }],
   ])("refuses %s", (_name, fn) => {
     expect(() => parseCanaryConfig(mutate(fn))).toThrow(/canary config/);
   });

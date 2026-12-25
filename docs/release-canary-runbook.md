@@ -219,21 +219,23 @@ manifest under `deploy/canary/loom/`, the manifest's sha256, the staged tree and
 - **Network.** loom-serve's HTTP listener includes unauthenticated model administration. It therefore
   listens only on a UNIX socket in the arm's 0700 directory, and the runner relays `GET /health` and
   `POST /v1/chat/completions` to the canary port.
-- **Fair numbers.** Loom's prefix, session and checkpoint caches are off, because the suite repeats one
-  prompt. `cached_prompt_tokens` in `suite/results.json` must be 0 for every speed run on **both**
-  engines before anything else is compared. Compare client-measured TTFT rather than prefill tok/s:
-  Loom's `prompt_ms` runs through its first output group. "Load s" stops at `/health` 200 and may not
-  cover the same work on both engines.
+- **Fair numbers.** loom-serve 0.3.0 sends token counts but no `timings`, so every arm uses
+  `--decode-clock client`: tokens after the first divided by the time from first to last chunk. The
+  llama.cpp arm also keeps its own figure (`decode_tps_server_median`), which shows how far the client
+  clock is off. Compare that decode rate and TTFT. Server-side prefill tok/s and MTP draft acceptance
+  are not available for Loom. Its prefix, session and checkpoint caches are off, because the suite
+  repeats one prompt; `cached_prompt_tokens` must be 0 for every speed run on both engines. "Load s"
+  stops at `/health` 200 and may not cover the same work on both engines.
 - **Sampling.** Every request sets `--temperature 0`, because Loom's Qwen4 package decodes greedily by
-  default and its publisher marks sampled decoding on Strix Halo as failing. Speed and MTP acceptance
-  under production-style sampling stay unmeasured.
+  default and its publisher marks sampled decoding on Strix Halo as failing. Speed under
+  production-style sampling stays unmeasured.
 - **Approval.** The owner's ask must name loom-serve, the staged tree and the manifest sha256, not only
   llama-server. The llama.cpp build is identified by its release path; its bundle hash is recorded
   only for `benchmark` arms.
 - **Verdict.** `EVIDENCE_ONLY`: such a run informs a decision and never qualifies a release.
 
-`deploy/canary/infer-537-loom-qwen4.json` compares production llama.cpp settings for
-`qwen4-35b-a3b` with Loom on the same target weights, with and without Loom's MTP head. It measures
+`deploy/canary/infer-537-loom-qwen4.json` compares the production llama.cpp
+text settings for `qwen4-35b-a3b` (without the image projector) with Loom on the same target weights, with and without Loom's MTP head. It measures
 one stream at a time and does not test images or tool calls.
 
 ## Adding the next model
