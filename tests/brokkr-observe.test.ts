@@ -211,6 +211,18 @@ describe("m5-brokkr-observe probe", () => {
     expect(kv.FW_STATUS).toBe("update-available");
     expect(kv.FW_PENDING).toBe("1");
     expect(kv.FW_DETAIL).toBe("pending (fwupd enumeration unavailable)");
+
+    // JSON error object without Devices must fail loud rather than report current.
+    writeExecutable(
+      join(bin, "fwupdmgr"),
+      '#!/bin/sh\nif [ "$2" = "--json" ]; then\n  printf \'%s\\n\' \'{"Error":{"Message":"daemon unavailable"}}\'\n  exit 1\nfi\necho "daemon unavailable"\nexit 1\n'
+    );
+    res = spawnSync(probePath, ["--root", root, "--bin", bin, "--now", "1766000000", "os-probe"], {
+      encoding: "utf8",
+    });
+    kv = parseKv(res.stdout);
+    expect(kv.FW_STATUS).toBe("update-available");
+    expect(kv.FW_PENDING).toBe("1");
   });
 
   it("projects guarded-reboot audit.jsonl accurately and resists forged detail text", () => {
@@ -274,11 +286,11 @@ describe("m5-brokkr-observe probe", () => {
     expect(kv.GUARDED_REBOOT_LAST_ACTION).toBe("none");
   });
 
-  it("strips CR/LF from probe output values so no KEY=value line can be forged", () => {
+  it("strips control characters and line breaks from probe output values", () => {
     const { root, bin } = setupProbeEnv();
     writeExecutable(
       join(bin, "fwupdmgr"),
-      '#!/bin/sh\nif [ "$2" = "--json" ]; then\n  printf \'%s\\n\' \'{"Devices":[{"Name":"Foo\\nREBOOT=yes","Releases":[{"Version":"1\\r\\n2"}]}]}\'\n  exit 0\nfi\n'
+      '#!/bin/sh\nif [ "$2" = "--json" ]; then\n  printf \'%s\\n\' \'{"Devices":[{"Name":"Foo\\n\\u001bREBOOT=yes","Releases":[{"Version":"1\\r\\n\\u20282"}]}]}\'\n  exit 0\nfi\n'
     );
     const res = spawnSync(probePath, ["--root", root, "--bin", bin, "--now", "1766000000", "os-probe"], {
       encoding: "utf8",
@@ -286,6 +298,34 @@ describe("m5-brokkr-observe probe", () => {
     const kv = parseKv(res.stdout);
     expect(kv.REBOOT).toBe("no");
     expect(kv.FW_DETAIL).toBe("FooREBOOT=yes->12");
+  });
+
+  it("reads only the first line from journalctl short-unix via Popen", () => {
+    const { root, bin } = setupProbeEnv();
+    writeExecutable(
+      join(bin, "systemd-analyze"),
+      "#!/bin/sh\nexit 1\n"
+    );
+    writeExecutable(
+      join(bin, "journalctl"),
+      [
+        "#!/bin/sh",
+        'if [ "$3" = "--disk-usage" ]; then',
+        '  echo "Archived and active journals take up 120.0M in the file system."',
+        "  exit 0",
+        "fi",
+        "echo 1765990000.123456 m5 test: first",
+        "i=0",
+        "while [ $i -lt 500 ]; do echo '1765999999.000000 m5 test: spam'; i=$((i+1)); done",
+      ].join("\n") + "\n"
+    );
+    const res = spawnSync(probePath, ["--root", root, "--bin", bin, "--now", "1766000000", "os-probe"], {
+      encoding: "utf8",
+    });
+    expect(res.status).toBe(0);
+    const kv = parseKv(res.stdout);
+    expect(kv.JOURNAL_USE).toBe("120.0M");
+    expect(kv.JOURNAL_SPAN_S).toBe("10000");
   });
 
   it("sanitizes reboot-pkgs and returns at most 3 valid packages", () => {
@@ -394,10 +434,33 @@ if [ "$1" = "reload" ]; then
 fi
 exit 1
 `);
+    writeExecutable(join(bin, "tailscale"), `#!/bin/sh
+if [ "$1" = "debug" ] && [ "$2" = "prefs" ]; then
+  if [ -n "\${STUB_TS_PREFS:-}" ]; then
+    printf '%s\\n' "$STUB_TS_PREFS"
+  else
+    printf '%s\\n' '{"RunSSH":false}'
+  fi
+  exit 0
+fi
+exit 1
+`);
     writeExecutable(join(bin, "runuser"), `#!/bin/sh
+# Hermetic stub: never execute the probe against the real host root filesystem.
 # runuser -u brokkr-observe -- env -i SSH_ORIGINAL_COMMAND=... <probe> --ssh-force-command
-shift 3
-exec "$@"
+cmd_arg="$6"
+case "$cmd_arg" in
+  SSH_ORIGINAL_COMMAND=true) exit 0 ;;
+  SSH_ORIGINAL_COMMAND=os-probe)
+    printf 'REBOOT=no\\nKERNEL=7.0.0-48-generic\\nGUARDED_REBOOT=present\\nFW_MECH=fwupd\\n'
+    exit 0
+    ;;
+  SSH_ORIGINAL_COMMAND=id)
+    echo "unsupported command" >&2
+    exit 2
+    ;;
+  *) exit 2 ;;
+esac
 `);
 
     const env = (overrides: Record<string, string> = {}) => ({
@@ -452,6 +515,16 @@ exec "$@"
     expect(run("preflight", { STUB_PW_STATE: "P" }).status).not.toBe(0);
     expect(run("preflight", { STUB_SUDO_OUT: "User brokkr-observe may run ALL" }).status).not.toBe(0);
     expect(run("preflight", { STUB_SHELL: "/usr/sbin/nologin" }).status).not.toBe(0);
+    expect(run("preflight", { STUB_TS_PREFS: '{"RunSSH":true}' }).status).not.toBe(0);
+
+    // 0750 dir and 0640 key file require group brokkr-observe (so sshd can read them).
+    chmodSync(join(prefix, "etc/brokkr-observe"), 0o750);
+    expect(run("preflight", { STUB_GID: "99999" }).status).not.toBe(0);
+    chmodSync(join(prefix, "etc/brokkr-observe"), 0o755);
+
+    chmodSync(join(prefix, "etc/brokkr-observe/authorized_keys"), 0o640);
+    expect(run("preflight", { STUB_GID: "99999" }).status).not.toBe(0);
+    chmodSync(join(prefix, "etc/brokkr-observe/authorized_keys"), 0o644);
 
     mkdirSync(join(prefix, "var/lib/systemd/linger"), { recursive: true });
     writeFileSync(join(prefix, "var/lib/systemd/linger/brokkr-observe"), "");
@@ -471,6 +544,9 @@ exec "$@"
     expect(run("preflight").status).not.toBe(0);
 
     writeFileSync(ak, 'from="100.64.0.10",restrict,permitopen="127.0.0.1:22" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockKeyData test\n');
+    expect(run("preflight").status).not.toBe(0);
+
+    writeFileSync(ak, 'from="100.64.0.10",restrict,pty ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockKeyData test\n');
     expect(run("preflight").status).not.toBe(0);
 
     writeFileSync(ak, "restrict ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQMock test\n");
@@ -499,9 +575,12 @@ exec "$@"
   });
 });
 
-describe("public-host-identifiers sanity check via shell", () => {
+describe("deploy/brokkr-observe syntax checks", () => {
   it("deploy/brokkr-observe scripts have valid syntax", () => {
+    const cacheDir = makeTempDir("brokkr-pycache-");
     execFileSync("bash", ["-n", installPath]);
-    execFileSync("python3", ["-m", "py_compile", probePath]);
+    execFileSync("python3", ["-m", "py_compile", probePath], {
+      env: { ...process.env, PYTHONPYCACHEPREFIX: cacheDir },
+    });
   });
 });

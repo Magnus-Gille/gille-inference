@@ -12,7 +12,11 @@ SRC_PROBE="$SCRIPT_DIR/m5-brokkr-observe"
 
 P="${M5_BROKKR_OBSERVE_PREFIX:-}"
 SKIP_ROOT=0
-if [[ -n "$P" && "${M5_BROKKR_OBSERVE_SKIP_ROOT_CHECK:-0}" == "1" ]]; then
+if [[ -n "$P" ]]; then
+  if [[ "${M5_BROKKR_OBSERVE_SKIP_ROOT_CHECK:-0}" != "1" ]]; then
+    printf 'ERROR: %s\n' 'M5_BROKKR_OBSERVE_PREFIX is test-only and requires M5_BROKKR_OBSERVE_SKIP_ROOT_CHECK=1.' >&2
+    exit 1
+  fi
   SKIP_ROOT=1
 fi
 
@@ -81,15 +85,29 @@ check_not_symlink() {
 }
 
 check_authorized_keys() {
-  local auth_dir_meta auth_keys_meta
+  local auth_dir_meta auth_keys_meta acct_gid
+  acct_gid="$(id -g "$ACCOUNT" 2>/dev/null)" || die "Cannot resolve GID for $ACCOUNT."
+
   auth_dir_meta="$(file_meta "$AUTH_DIR")"
   [[ "$auth_dir_meta" != "missing" ]] || die "Missing $AUTH_DIR (provision directory and authorized_keys first)."
   IFS=: read -r kind uid gid mode <<<"$auth_dir_meta"
   [[ "$kind" == "dir" ]] || die "$AUTH_DIR must be a real directory (not a symlink or file)."
   if [[ "$SKIP_ROOT" != "1" ]]; then
-    [[ "$uid" == "0" && "$gid" == "0" ]] || die "$AUTH_DIR must be owned by root:root."
+    [[ "$uid" == "0" ]] || die "$AUTH_DIR must be owned by root."
+    if [[ "$mode" == "0755" ]]; then
+      [[ "$gid" == "0" ]] || die "$AUTH_DIR mode 0755 must have group root."
+    elif [[ "$mode" == "0750" ]]; then
+      [[ "$gid" == "$acct_gid" ]] || die "$AUTH_DIR mode 0750 must have group $ACCOUNT so sshd can read authorized_keys."
+    else
+      die "$AUTH_DIR must have mode 0755 (root:root) or 0750 (root:$ACCOUNT) (got $mode)."
+    fi
+  else
+    if [[ "$mode" == "0750" ]]; then
+      [[ "$gid" == "$acct_gid" ]] || die "$AUTH_DIR mode 0750 must have group $ACCOUNT so sshd can read authorized_keys."
+    elif [[ "$mode" != "0755" ]]; then
+      die "$AUTH_DIR must have mode 0755 or 0750 (got $mode)."
+    fi
   fi
-  [[ "$mode" == "0755" || "$mode" == "0750" ]] || die "$AUTH_DIR must have mode 0755 or 0750 (got $mode)."
 
   auth_keys_meta="$(file_meta "$AUTH_KEYS")"
   [[ "$auth_keys_meta" != "missing" ]] || die "Missing $AUTH_KEYS (provision authorized_keys first)."
@@ -100,14 +118,16 @@ check_authorized_keys() {
     if [[ "$mode" == "0644" ]]; then
       [[ "$gid" == "0" ]] || die "$AUTH_KEYS mode 0644 must have group root."
     elif [[ "$mode" == "0640" ]]; then
-      local acct_gid
-      acct_gid="$(id -g "$ACCOUNT")" || die "Cannot resolve GID for $ACCOUNT."
-      [[ "$gid" == "$acct_gid" || "$gid" == "0" ]] || die "$AUTH_KEYS mode 0640 must have group $ACCOUNT or root."
+      [[ "$gid" == "$acct_gid" ]] || die "$AUTH_KEYS mode 0640 must have group $ACCOUNT so sshd can read authorized_keys."
     else
-      die "$AUTH_KEYS must have mode 0644 or 0640 (got $mode)."
+      die "$AUTH_KEYS must have mode 0644 (root:root) or 0640 (root:$ACCOUNT) (got $mode)."
     fi
   else
-    [[ "$mode" == "0644" || "$mode" == "0640" ]] || die "$AUTH_KEYS must have mode 0644 or 0640 (got $mode)."
+    if [[ "$mode" == "0640" ]]; then
+      [[ "$gid" == "$acct_gid" ]] || die "$AUTH_KEYS mode 0640 must have group $ACCOUNT so sshd can read authorized_keys."
+    elif [[ "$mode" != "0644" ]]; then
+      die "$AUTH_KEYS must have mode 0644 or 0640 (got $mode)."
+    fi
   fi
 
   python3 -I -c '
@@ -115,7 +135,8 @@ import re, sys
 
 path = sys.argv[1]
 allowed_types = {"ssh-ed25519", "sk-ssh-ed25519@openssh.com"}
-forbidden_opts = ("command=", "environment=", "permitopen=")
+forbidden_prefixes = ("command=", "environment=", "permitopen=", "permitlisten=", "tunnel=")
+forbidden_exact = {"pty", "port-forwarding", "user-rc", "agent-forwarding", "x11-forwarding", "cert-authority"}
 b64_re = re.compile(r"^[A-Za-z0-9+/=]+$")
 
 def split_tokens(line):
@@ -194,7 +215,9 @@ with open(path, "r", encoding="utf-8") as f:
             low = opt.lower()
             if low == "restrict":
                 has_restrict = True
-            for bad in forbidden_opts:
+            if low in forbidden_exact:
+                sys.exit(f"authorized_keys line {lineno}: forbidden option {low}")
+            for bad in forbidden_prefixes:
                 if low.startswith(bad):
                     sys.exit(f"authorized_keys line {lineno}: forbidden option {bad[:-1]}")
         if not has_restrict:
@@ -277,7 +300,21 @@ check_preconditions() {
     ! grep -qx "$ACCOUNT" "$P/etc/at.allow" || die "Account $ACCOUNT must not be listed in at.allow."
   fi
 
+  check_tailscale_ssh
   check_authorized_keys
+}
+
+check_tailscale_ssh() {
+  if command -v tailscale >/dev/null 2>&1; then
+    local prefs
+    prefs="$(tailscale debug prefs 2>/dev/null)" || die "Cannot read tailscale debug prefs to confirm Tailscale SSH is disabled."
+    python3 -I -c '
+import json, sys
+data = json.load(sys.stdin)
+if not isinstance(data, dict) or data.get("RunSSH") is not False:
+    sys.exit(1)
+' <<<"$prefs" || die "Tailscale SSH (RunSSH) must be disabled before installing brokkr-observe (it would bypass OpenSSH ForceCommand)."
+  fi
 }
 
 validate_sshd() {
@@ -355,19 +392,21 @@ ensure_deny_entry() {
   local deny_file="$1"
   check_not_symlink "$deny_file"
   mkdir -p "$(dirname "$deny_file")"
-  touch "$deny_file"
+  if [[ ! -e "$deny_file" ]]; then
+    touch "$deny_file"
+    chmod 0644 "$deny_file"
+  fi
   if ! grep -qx "$ACCOUNT" "$deny_file"; then
     printf '%s\n' "$ACCOUNT" >> "$deny_file"
   fi
-  chmod 0644 "$deny_file"
 }
 
 remove_deny_entry() {
   local deny_file="$1"
   [[ -e "$deny_file" && ! -L "$deny_file" ]] || return 0
   local tmp="${deny_file}.brokkr-observe.tmp"
+  cp -a -- "$deny_file" "$tmp"
   grep -vx "$ACCOUNT" "$deny_file" > "$tmp" || true
-  chmod 0644 "$tmp"
   atomic_replace "$tmp" "$deny_file"
 }
 
