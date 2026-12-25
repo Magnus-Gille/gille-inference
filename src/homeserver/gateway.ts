@@ -2354,6 +2354,8 @@ async function handleChatProxy(
   // `max_tokens`, so a raw value would run past the clamp and the reservation above.
   delete body["max_completion_tokens"];
   delete body["n_predict"];
+  // Same for llama-server's native name for `n`, which is clamped to one completion above.
+  delete body["n_cmpl"];
   delete body["node"];
 
   // Prompt caching is shared server policy, not a caller-controlled slot primitive. llama-server

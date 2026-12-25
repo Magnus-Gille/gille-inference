@@ -1884,6 +1884,8 @@ describe("gateway spine — HTTP integration", () => {
     const native = await sent({ max_tokens: 1, n_predict: 200_000 });
     expect(native["max_tokens"]).toBe(1);
     expect(native).not.toHaveProperty("n_predict");
+    // Nor can the native name for `n` multiply the single completion that was reserved.
+    expect(await sent({ n: 1, n_cmpl: 4 })).not.toHaveProperty("n_cmpl");
     // A non-number falls back to the fleet default.
     expect((await sent({ max_completion_tokens: "9" }))["max_tokens"]).toBe(256);
     // Same floor as max_tokens.
