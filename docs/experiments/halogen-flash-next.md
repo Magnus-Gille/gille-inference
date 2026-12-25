@@ -1,10 +1,37 @@
 # Halogen Flash Next qualification (#317)
 
-Status: **unqualified candidate**. Nothing in these files advertises a production model or
-changes a roster. The owner has requested implementation through production readiness; each
-qualification gate and the exact operations approvals still apply.
+Status: **closed, not adopted** (2026-12-25, INFER-317 and INFER-333). Do not stage, run or
+extend this candidate. Everything below is the historical experiment contract.
+
+What was shown: the synthetic compatibility gate passed on 2026-09-20 (5/5 rows, no network,
+clean restoration). With Halogen, agent usefulness, throughput and contexts beyond 32K were never
+measured on the M5. The earlier llama.cpp HOLD for this model (INFER-317) is unchanged.
+
+Why it stopped:
+
+- **Fit.** The vendor
+  [documents](https://github.com/peonist-ai/halogen-flash-server/blob/main/docs/host-setup.md)
+  about 62 GiB of resident weights for its current checkpoint (68 GiB for the W4B checkpoint
+  pinned here), reserves its context pool on top, and tells operators to give the server a machine
+  of its own. The M5 is shared by several workloads.
+- **Model licence.** Qwen3.8-Flash-Next is under the
+  [Qwen Community License 1.0](https://huggingface.co/Qwen/Qwen3.8-Flash-Next/blob/main/LICENSE).
+  A model-as-a-service or AI-work-assistant business needs a separate licence before commercial
+  use; internal use that gives no third party access is exempt. We did not assess whether our use
+  would need one. The served Qwen 4 is Apache-2.0, so the question does not arise there.
+- **Trust.** The engine is a closed binary that needs direct GPU device access. Its
+  [licence](https://github.com/peonist-ai/halogen-flash-server/blob/main/LICENSE.md) permits our
+  use and states that it sends no telemetry, but we cannot audit that claim. Running it without
+  network limits exfiltration; it does not limit the shared-kernel GPU driver surface.
+- **Priority.** The owner's focus models are Qwen 4, NemoChonk Nano and Muse Glimmer 1.5.
+
+Speed work for the models we serve, including a newer llama.cpp and a newer Gufo, is followed in
+INFER-653. Halogen for another model is a new question that needs its own ticket, security review
+and envelope.
 
 ## Immutable candidate
+
+Historical; do not run (see Status).
 
 `deploy/halogen-candidate.json` pins the public model repository revision, all eight required
 files (checkpoint, quality overlay, tokenizer), container digest, and documentation revision.
