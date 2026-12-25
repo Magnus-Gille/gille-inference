@@ -1,12 +1,14 @@
 # Qwen4-35B-A3B Parallel GPU Batching (`-np`) & Context Dimensioning Spike
 
 Status: **completed; Arm C (`-np 2 -c 262144`) adopted** (`INFER-645`). The rest of this document
-is the pre-run plan, kept as written; "today" and "current" below mean before the 2026-12-22 change.
+is the pre-run plan, kept as written; "today" and "current" below mean before the 2026-12-22 change
+(except `cache_ram_mib`, which was already 16384 per `INFER-648`; all arms used that value).
 
 ## Outcome
 
 Run `canary-20261221t215932z` (2026-12-21) measured Arms A, B and C. Arm D did not run (too little
-window left) and Arm E was deferred, so four parallel slots remain unmeasured.
+window left) and Arm E was deferred, so four parallel slots remain unmeasured. The table shows the
+four short and medium fixtures reported individually at N=2, out of seven.
 
 | N=2, Arm C vs Arm A | Aggregate tok/s | p95 TTFT |
 |---|---|---|
@@ -17,16 +19,20 @@ window left) and Arm E was deferred, so four parallel slots remain unmeasured.
 
 - **Single stream:** no regression at N=1 (49.4–50.5 vs 49.1–50.0 tok/s).
 - **Memory:** Arm C peaked at 26.4 GiB GTT and 27.2 GiB RSS with at least 63.5 GiB usable, measured
-  text-only (no `mmproj`).
-- **Limits:** the 1.5x throughput criterion was met on three of these four fixtures, not on
-  `reasoning-arithmetic-exact`. Concurrent 16K prompts split decode speed (17.7 vs 44.1 tok/s per
+  text-only (no `mmproj`) and with explicit checkpoint and idle-slot flags that the serving spec
+  leaves at defaults.
+- **Baseline caveat:** Arms A and B ran with an idle copy of the model still resident (~22 GiB GTT),
+  and Arm A swapped; Arm C ran without it. The comparison is therefore not fully controlled.
+- **Limits:** across the whole suite, N=2 throughput rose only from 19.0 to 21.4 tok/s (about
+  +13%). The 1.5x criterion was met on three of the four fixtures shown, not on
+  `reasoning-arithmetic-exact` and not suite-wide. Concurrent 16K prompts split decode speed (17.7 vs 44.1 tok/s per
   stream at N=2).
 - **Verdict label:** the canary printed `NO-GO` because `code-slugify-ts` and
   `prose-summary-concise` failed their oracles at similar rates in every arm, including the
   baseline. Arm C was adopted on the comparison above.
 
 The serving spec changed in PR #691, and roster change `roster-20261222t150735z` returned GO on
-2026-12-22, paired with a gateway-wide in-flight limit of 2.
+2026-12-22, with the gateway-wide in-flight limit unchanged at 2.
 
 ## Why this spike exists
 
