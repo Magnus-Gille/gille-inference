@@ -17,14 +17,16 @@ def api(**over):
         ("GET", f"/repos/{m.FOREIGN_REPO}"): (over.get("foreign", 404), {}, None),
         ("GET", "/user/repos?visibility=private&per_page=100"): (200, {}, [{"full_name": n} for n in over.get("listed", [REPO])]),
         ("GET", "/users/Magnus-Gille/repos?per_page=100&page=1"): (200, {}, [{"full_name": f"Magnus-Gille/r{i}"} for i in range(100)]),
-        ("GET", "/users/Magnus-Gille/repos?per_page=100&page=2"): (over.get("listing", 200), {}, [{"full_name": PUB}]),
+        ("GET", "/users/Magnus-Gille/repos?per_page=100&page=2"): (over.get("listing", 200), {}, [{"full_name": PUB, "has_pull_requests": over.get("prs", True)}]),
         ("POST", f"/repos/{PUB}/pulls"): (over.get("pub_pulls", 403), {}, None),
-        ("POST", f"/repos/{PUB}/git/refs"): (422, {}, None),  # live behaviour without any access
+        ("POST", f"/repos/{PUB}/git/refs"): (over.get("pub_refs", 422), {}, None),  # live behaviour without any access
         ("POST", f"/repos/{REPO}/pulls"): (over.get("pulls", 422), {}, None),
         ("POST", f"/repos/{REPO}/git/refs"): (over.get("contents", 422), {}, None),
     }
     opened = over.get("opened")
     def call(token, path, body=None):
+        if body is not None:
+            assert body == dict([m.PULL_PROBE, m.REF_PROBE])[path.split("/", 4)[4]] and len(m.REF_PROBE[1]["sha"]) == 40
         method = "GET" if body is None else "POST"
         return table.get((method, path)) or (200 if path == opened else 403, {}, None)
     return call
@@ -46,6 +48,10 @@ describe("m5-project-gh.py (INFER-679)", () => {
     expect(py("print(verdict())")).toBe("2027-03-25");
   });
 
+  it("probes a repository without pull requests with the impossible branch", () => {
+    expect(py("print(verdict(prs=False, pub_refs=403))")).toBe("2027-03-25");
+  });
+
   it.each([
     ['token="ghp_" + "a" * 36', "not a fine-grained"],
     ['token="gho_" + "a" * 36', "not a fine-grained"],
@@ -54,6 +60,7 @@ describe("m5-project-gh.py (INFER-679)", () => {
     ['expires="2027-12-25 02:00:00 UTC"', "at most 100 days"],
     ["foreign=200", "not limited"],
     ['listed=[REPO, "Magnus-Gille/other"]', "besides"],
+    ["prs=False", "may write in Magnus-Gille/gille-inference"],
     ["pub_pulls=422", "may write in Magnus-Gille/gille-inference"],
     ["listing=500", "cannot list the public"],
     ['opened="/user/keys"', "also opens /user/keys"],
@@ -81,6 +88,7 @@ class H(http.server.BaseHTTPRequestHandler):
         self.send_response(code); self.send_header("X-Case", "v")
         if code == 302: self.send_header("Location", "/ok")
         self.end_headers()
+        if self.path == "/limit": self.wfile.write(b'{"message": "You have exceeded a secondary rate limit"}')
         if code == 200: self.wfile.write(b"[1]")
     def do_POST(self):
         seen.append((self.path, self.rfile.read(int(self.headers["Content-Length"])).decode()))
@@ -93,10 +101,13 @@ m.API = f"http://127.0.0.1:{s.server_port}"
 print(m.github(TOK, "/ok")[0::2], m.github(TOK, "/no")[0], m.github(TOK, "/move")[0], m.github(TOK, "/ok")[1]["x-case"])
 m.github(TOK, "/post", {}); m.github(TOK, "/post", {"a": 1})
 print(seen)
+try: m.github(TOK, "/limit")
+except m.Abort as e: print(e)
 `);
     expect(out.split("\n")).toEqual([
       "(200, [1]) 403 302 v",
       "[('/ok', True), ('/no', True), ('/move', True), ('/ok', True), ('/post', '{}'), ('/post', '{\"a\": 1}')]",
+      "GitHub rate limit reached; try again later",
     ]);
   });
 
