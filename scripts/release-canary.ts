@@ -393,7 +393,10 @@ export async function hashRuntimeBundleNoFollow(runtimeBin: string): Promise<{ b
 /** The pinned Loom manifest from the runner's own release, checked against the config's sha256. */
 function readLoomManifest(config: CanaryConfig, repo: string): LoomManifest {
   if (config.loom === null) throw new Error("the config pins no loom tree");
-  return parseLoomManifest(readRegularUtf8NoFollow(join(repo, config.loom.manifest), 256 * 1024), config.loom.manifestSha256);
+  const manifest = parseLoomManifest(readRegularUtf8NoFollow(join(repo, config.loom.manifest), 256 * 1024), config.loom.manifestSha256);
+  // The arms compare engines, so both must load the same target weights.
+  if (!manifest.files.some((f) => f.sha256 === config.ggufSha256)) throw new Error("the Loom manifest does not pin the config's GGUF");
+  return manifest;
 }
 
 function readInputs(args: string[]): Inputs {

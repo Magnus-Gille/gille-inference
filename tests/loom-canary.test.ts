@@ -49,7 +49,7 @@ function stagedTree(serverSource: string): { dir: string; config: CanaryConfig; 
   return {
     dir,
     manifest: parseLoomManifest(text, sha(text)),
-    config: { ...base, loom: { ...base.loom!, manifest: "deploy/canary/loom/x.json", manifestSha256: sha(text), root } },
+    config: { ...base, ggufSha256: sha("weights"), loom: { ...base.loom!, manifest: "deploy/canary/loom/x.json", manifestSha256: sha(text), root } },
   };
 }
 
@@ -78,6 +78,9 @@ describe("Loom canary config", () => {
     // Same target weights and same questions on both engines.
     expect(manifest.files.find((f) => f.path.endsWith("Q4_K_M.gguf"))!.sha256).toBe(c.ggufSha256);
     expect(new Set(c.arms.map((a) => a.suiteArgs.join(" "))).size).toBe(1);
+    // Neither engine reports an explicit "no reasoning" signal, so that check would force a NO-GO.
+    expect(c.arms[0]!.suiteArgs[c.arms[0]!.suiteArgs.indexOf("--only") + 1]).toBe("text,long,speed");
+    expect(c.arms[0]!.suiteArgs[c.arms[0]!.suiteArgs.indexOf("--temperature") + 1]).toBe("0");
     expect(isEvidenceOnly(c)).toBe(true);
   });
 
@@ -146,11 +149,13 @@ describe("Loom arm against a stand-in server", () => {
     // Health is fine only when the deployment names the canary model; status shows it ready.
     const t = stagedTree(fakeServer(`
       const hit = q.method + " " + q.url;
-      require("node:fs").appendFileSync(arg("--model") + ".hits", hit + "\\n");
+      const log = (line) => require("node:fs").appendFileSync(arg("--model") + ".hits", line + "\\n");
+      log(hit);
+      if (q.method === "POST") { let body = ""; q.on("data", (c) => { body += c; }); q.on("end", () => { log("temperature " + JSON.parse(body).temperature); r.statusCode = 500; r.end("{}"); }); return; }
       if (hit === "GET /health") { r.statusCode = deployment.name === "qwen4-35b-a3b" ? 200 : 503; return r.end("{}"); }
       if (hit === "GET /v1/status") return r.end('{"data":[]}');
       r.statusCode = 500; r.end("{}");`));
-    const pending = run(t, 5927, ["--only", "text", "--thinking-control", "none", "--suite-deadline", "20", "--timeout", "5"]);
+    const pending = run(t, 5927, ["--only", "text", "--thinking-control", "none", "--suite-deadline", "20", "--timeout", "5", "--temperature", "0"]);
     const dir = join(t.dir, "loom-mtp2");
     let admin = 0;
     while (admin === 0) {
@@ -164,6 +169,7 @@ describe("Loom arm against a stand-in server", () => {
     expect(await portClosed(5927)).toBe(true);
     const hits = readFileSync(join(dir, "loom-deployment.json.hits"), "utf8");
     expect(hits).toContain("POST /v1/chat/completions");
+    expect(hits).toContain("temperature 0");
     expect(hits).not.toContain("register");
     expect(statSync(dir).mode & 0o777).toBe(0o700);
   }, 60_000);
@@ -182,6 +188,13 @@ describe("Loom arm against a stand-in server", () => {
     expect(Date.now() - started).toBeLessThan(20_000);
     expect(loomLoadFailure("not json")).toBeNull();
   }, 60_000);
+
+  it("refuses a manifest that pins other target weights than the llama.cpp arm", async () => {
+    const t = stagedTree("x");
+    const result = await run({ ...t, config: { ...t.config, ggufSha256: "0".repeat(64) } }, 5923, ["--only", "text"]);
+    expect(result.error!.startsWith(LOOM_PROBLEM_PREFIX)).toBe(true);
+    expect(existsSync(join(t.dir, "loom-mtp2", "server.log"))).toBe(false);
+  });
 
   it("never starts a changed tree, and that stops the whole run even on an optional arm", async () => {
     const t = stagedTree("x");

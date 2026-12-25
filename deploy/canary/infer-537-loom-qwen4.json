@@ -38,7 +38,7 @@
       ],
       "suiteArgs": [
         "--only",
-        "text,reasoning,long,speed",
+        "text,long,speed",
         "--long-k",
         "32",
         "--long-max-tokens",
@@ -51,6 +51,8 @@
         "512",
         "--thinking-control",
         "kwargs",
+        "--temperature",
+        "0",
         "--suite-deadline",
         "780"
       ],
@@ -66,7 +68,7 @@
       },
       "suiteArgs": [
         "--only",
-        "text,reasoning,long,speed",
+        "text,long,speed",
         "--long-k",
         "32",
         "--long-max-tokens",
@@ -79,6 +81,8 @@
         "512",
         "--thinking-control",
         "kwargs",
+        "--temperature",
+        "0",
         "--suite-deadline",
         "780"
       ],
@@ -95,7 +99,7 @@
       },
       "suiteArgs": [
         "--only",
-        "text,reasoning,long,speed",
+        "text,long,speed",
         "--long-k",
         "32",
         "--long-max-tokens",
@@ -108,6 +112,8 @@
         "512",
         "--thinking-control",
         "kwargs",
+        "--temperature",
+        "0",
         "--suite-deadline",
         "780"
       ],

@@ -380,8 +380,16 @@ def thinking_fields(args, on: bool) -> dict:
     return {}
 
 
+def sampling_fields(args) -> dict:
+    """An explicit temperature on every request, so two engines with different defaults (one greedy,
+    one sampling) answer under the same rule. Unset, each server's own default applies."""
+    temperature = getattr(args, "temperature", None)
+    return {} if temperature is None else {"temperature": temperature}
+
+
 def chat(args, messages, **extra) -> dict:
     body = {"model": args.model, "messages": messages, "max_tokens": extra.pop("max_tokens", 1024)}
+    body.update(sampling_fields(args))
     body.update(extra)
     t0 = time.monotonic()
     deadline = request_deadline(args, t0)
@@ -703,6 +711,7 @@ def stream_once(args, chars: int) -> dict:
         "stream": True,
         "stream_options": {"include_usage": True},
         **thinking_fields(args, False),
+        **sampling_fields(args),
         "cache_prompt": False,
     }
     t0 = time.monotonic()
@@ -1075,6 +1084,8 @@ def parse_args(argv=None):
     ap.add_argument("--thinking-control", choices=("kwargs", "effort", "effort-low", "none"), default="kwargs",
                     help="how to request thinking on/off: chat_template_kwargs.enable_thinking (llama-server, "
                          "default), reasoning_effort high/off, reasoning_effort high/low (off stays unverified), or nothing")
+    ap.add_argument("--temperature", type=float, default=None,
+                    help="send this temperature on every request (default: the server's own sampling default)")
     ap.add_argument("--suite-deadline", type=float, default=3600,
                     help="wall-clock limit for the whole run, seconds; later checks are not started")
     ap.add_argument("--accept-model", action="append", default=[],

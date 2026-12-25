@@ -126,7 +126,7 @@ const SERVER_FLAGS = new Set([
 export const DRAFT_MODEL_SPEC_TYPES: ReadonlySet<string> = new Set(["draft-dflash", "draft-dflash2"]);
 const SUITE_FLAGS = new Set([
   "--only", "--long-k", "--long-tolerance", "--long-max-tokens", "--text-max-tokens", "--image-max-tokens",
-  "--thinking-control", "--suite-deadline", "--speed-prompts",
+  "--thinking-control", "--suite-deadline", "--speed-prompts", "--temperature",
   "--speed-reps", "--max-tokens", "--timeout", "--request-deadline",
 ]);
 

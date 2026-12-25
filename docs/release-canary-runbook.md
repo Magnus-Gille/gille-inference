@@ -221,7 +221,15 @@ manifest under `deploy/canary/loom/`, the manifest's sha256, the staged tree and
   `POST /v1/chat/completions` to the canary port.
 - **Fair numbers.** Loom's prefix, session and checkpoint caches are off, because the suite repeats one
   prompt. `cached_prompt_tokens` in `suite/results.json` must be 0 for every speed run on **both**
-  engines before prefill or TTFT is compared.
+  engines before anything else is compared. Compare client-measured TTFT rather than prefill tok/s:
+  Loom's `prompt_ms` runs through its first output group. "Load s" stops at `/health` 200 and may not
+  cover the same work on both engines.
+- **Sampling.** Every request sets `--temperature 0`, because Loom's Qwen4 package decodes greedily by
+  default and its publisher marks sampled decoding on Strix Halo as failing. Speed and MTP acceptance
+  under production-style sampling stay unmeasured.
+- **Approval.** The owner's ask must name loom-serve, the staged tree and the manifest sha256, not only
+  llama-server. The llama.cpp build is identified by its release path; its bundle hash is recorded
+  only for `benchmark` arms.
 - **Verdict.** `EVIDENCE_ONLY`: such a run informs a decision and never qualifies a release.
 
 `deploy/canary/infer-537-loom-qwen4.json` compares production llama.cpp settings for
