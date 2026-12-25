@@ -980,6 +980,7 @@ exit 1
     expect(p.stdout).not.toMatch(/non-human members \([^)]*magnus/);
 
     expect(run("apply").status).toBe(0);
+    const appliedGrp = readFileSync(grpFile, "utf8");
     const v = run("verify");
     expect(v.status, v.stderr).toBe(0);
     expect(v.stderr).toMatch(/WARNING: human account magnus is in privileged group lxd/);
@@ -994,9 +995,16 @@ exit 1
     expect(vPrimary.status, vPrimary.stderr).toBe(0);
     expect(vPrimary.stderr).toMatch(/WARNING: human account magnus is in privileged group disk/);
 
-    // Removing magnus from all privileged groups clears the warning.
+    // Removing magnus from all privileged groups (keeping apply's GPU-group removals) clears the warning.
     writeFileSync(pwFile, origPw);
-    writeFileSync(grpFile, origGrp + "lxd:x:101:\ndocker:x:102:svc\nlibvirt:x:103:\nincus:x:105:\ndisk:x:104:\n");
+    writeFileSync(
+      grpFile,
+      appliedGrp
+        .replace("lxd:x:101:magnus", "lxd:x:101:")
+        .replace("docker:x:102:magnus,svc", "docker:x:102:svc")
+        .replace("libvirt:x:103:magnus", "libvirt:x:103:")
+        .replace("incus:x:105:magnus", "incus:x:105:"),
+    );
     const vClean = run("verify");
     expect(vClean.status, vClean.stderr).toBe(0);
     expect(vClean.stderr).not.toMatch(/privileged group/);
