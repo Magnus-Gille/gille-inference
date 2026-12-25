@@ -331,9 +331,12 @@ sudo /usr/bin/python3 -I deploy/m5-project-gh.py revoke agy mariefred   # then d
 ```
 
 [`deploy/m5-project-gh.py`](../deploy/m5-project-gh.py) checks the token's reach against GitHub
-before it writes `~/.config/gh/hosts.yml` (`0600`), and refuses classic tokens, tokens without an
-expiry, and tokens that open another private repository. The unit needs no restart. Another project
-needs its own ticket and an entry in `REPOS`.
+before it writes `~/.config/gh/hosts.yml` (`0600`). It refuses classic tokens, tokens without an
+expiry, tokens that open another private repository or can write to a public one, and tokens with
+account keys, e-mail, administration, webhook, secret, variable or Actions access. It cannot probe
+every permission (Workflows, for example), so grant only the two above. After replacing a token,
+delete the old one on GitHub. The unit needs no restart. Another project needs its own ticket and an
+entry in `REPOS`.
 
 **Owner preparation (once per project, as the admin user; start no agent session here).**
 Example for `sagascript`; for `dronelab` replace every `sagascript` with `dronelab`:

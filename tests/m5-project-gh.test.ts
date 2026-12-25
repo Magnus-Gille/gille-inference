@@ -8,6 +8,7 @@ import datetime, importlib.util, os, stat, sys, tempfile
 spec = importlib.util.spec_from_file_location("gh_attach", ${JSON.stringify(SCRIPT)})
 m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
 REPO = "Magnus-Gille/mariefred-lidar"
+PUB = "Magnus-Gille/gille-inference"
 TOK = "github_pat_" + "A1b2" * 10
 NOW = datetime.date(2026, 12, 25)
 def api(**over):
@@ -15,12 +16,17 @@ def api(**over):
         ("GET", f"/repos/{REPO}"): (200, {"github-authentication-token-expiration": over.get("expires", "2027-03-25 02:00:00 UTC")}, {}),
         ("GET", f"/repos/{m.FOREIGN_REPO}"): (over.get("foreign", 404), {}, None),
         ("GET", "/user/repos?visibility=private&per_page=100"): (200, {}, [{"full_name": n} for n in over.get("listed", [REPO])]),
-        ("GET", f"/repos/{REPO}/keys"): (over.get("admin", 403), {}, None),
-        ("GET", f"/repos/{REPO}/actions/secrets"): (over.get("secrets", 403), {}, None),
+        ("GET", "/users/Magnus-Gille/repos?per_page=100&page=1"): (200, {}, [{"full_name": f"Magnus-Gille/r{i}"} for i in range(100)]),
+        ("GET", "/users/Magnus-Gille/repos?per_page=100&page=2"): (over.get("listing", 200), {}, [{"full_name": PUB}]),
+        ("POST", f"/repos/{PUB}/pulls"): (over.get("pub_pulls", 403), {}, None),
+        ("POST", f"/repos/{PUB}/git/refs"): (over.get("pub_contents", 403), {}, None),
         ("POST", f"/repos/{REPO}/pulls"): (over.get("pulls", 422), {}, None),
         ("POST", f"/repos/{REPO}/git/refs"): (over.get("contents", 422), {}, None),
     }
-    return lambda token, path, method="GET": table[(method, path)]
+    opened = over.get("opened")
+    def call(token, path, method="GET"):
+        return table.get((method, path)) or (200 if path == opened else 403, {}, None)
+    return call
 def verdict(token=TOK, **over):
     try:
         return str(m.check_token(token, REPO, api(**over), NOW))
@@ -47,8 +53,14 @@ describe("m5-project-gh.py (INFER-679)", () => {
     ['expires="2027-12-25 02:00:00 UTC"', "at most 100 days"],
     ["foreign=200", "not limited"],
     ['listed=[REPO, "Magnus-Gille/other"]', "besides"],
-    ["admin=200", "administration"],
-    ["secrets=200", "secrets"],
+    ["pub_contents=422", "may write contents in Magnus-Gille/gille-inference"],
+    ["pub_pulls=422", "may write pull requests in Magnus-Gille/gille-inference"],
+    ["listing=500", "cannot list the public"],
+    ['opened="/user/keys"', "also opens /user/keys"],
+    ['opened="/user/emails"', "also opens /user/emails"],
+    ['opened=f"/repos/{REPO}/keys"', "mariefred-lidar/keys"],
+    ['opened=f"/repos/{REPO}/actions/secrets"', "actions/secrets"],
+    ['opened=f"/repos/{REPO}/hooks"', "hooks"],
     ["pulls=403", "lacks write access to pull requests"],
     ["contents=403", "lacks write access to contents"],
   ])("refuses %s and never echoes the token", (args, reason) => {
@@ -56,6 +68,32 @@ describe("m5-project-gh.py (INFER-679)", () => {
     expect(out).toContain("ABORT");
     expect(out).toContain(reason);
     expect(out).not.toContain("A1b2A1b2");
+  });
+
+  it("sends the token only to the first URL and reports refusals as a status", () => {
+    const out = py(`
+import http.server, threading
+seen = []
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        seen.append((self.path, self.headers.get("Authorization") == f"Bearer {TOK}"))
+        code = {"/ok": 200, "/move": 302}.get(self.path, 403)
+        self.send_response(code); self.send_header("X-Case", "v")
+        if code == 302: self.send_header("Location", "/ok")
+        self.end_headers()
+        if code == 200: self.wfile.write(b"[1]")
+    def log_message(self, *a): pass
+s = http.server.HTTPServer(("127.0.0.1", 0), H)
+threading.Thread(target=s.serve_forever, daemon=True).start()
+os.environ["no_proxy"] = "127.0.0.1"
+m.API = f"http://127.0.0.1:{s.server_port}"
+print(m.github(TOK, "/ok")[0::2], m.github(TOK, "/no")[0], m.github(TOK, "/move")[0], m.github(TOK, "/ok")[1]["x-case"])
+print(seen)
+`);
+    expect(out.split("\n")).toEqual([
+      "(200, [1]) 403 302 v",
+      "[('/ok', True), ('/no', True), ('/move', True), ('/ok', True)]",
+    ]);
   });
 
   it("writes a 0600 login, replaces it, keeps config.yml and removes it", () => {

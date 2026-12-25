@@ -8,8 +8,10 @@ Usage (owner, on the M5, from a checkout at the merged commit):
 
 Invariants:
   - Only a fine-grained token is accepted. Before anything is written it must expire within
-    MAX_DAYS, open the project's own repository, and be refused for other private repositories
-    and for that repository's administration and secrets.
+    MAX_DAYS, open the project's own repository, and be refused for the owner's other repositories
+    (read for private ones, write for public ones), for the owner's account keys and e-mail, and for
+    the repository permissions in REFUSED_REPO_PATHS. Permissions without a probe (for example
+    Workflows) are the owner's to leave out when creating the token.
   - The token is never printed and never placed in argv or the environment.
   - No process runs as the project account (its guard kills those): the effective uid is dropped
     in-process, and $HOME is walked with O_NOFOLLOW directory descriptors.
@@ -32,6 +34,12 @@ TOKEN_PREFIX = "github_pat_"
 REPOS = {("agy", "mariefred"): "Magnus-Gille/mariefred-lidar"}
 # A private repository of the same owner that no project token may open.
 FOREIGN_REPO = "Magnus-Gille/grimnir-ops"
+# Account permissions: an SSH key added through one of these would reach every repository.
+REFUSED_ACCOUNT_PATHS = ("/user/keys", "/user/ssh_signing_keys", "/user/gpg_keys", "/user/emails")
+# Repository permissions beyond contents and pull requests.
+REFUSED_REPO_PATHS = ("keys", "hooks", "actions/secrets", "actions/variables", "actions/runs", "dependabot/secrets")
+WRITE_PROBES = (("pulls", "pull requests"), ("git/refs", "contents"))
+MAX_PAGES = 20
 CFG_DIR = (".config", "gh")
 DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 
@@ -67,6 +75,18 @@ def github(token, path, method="GET"):
         raise Abort(f"GitHub API call {method} {path} failed: {type(exc).__name__}") from None
 
 
+def public_repos(token, owner, call):
+    names = []
+    for page in range(1, MAX_PAGES + 1):
+        status, _, rows = call(token, f"/users/{owner}/repos?per_page=100&page={page}")
+        if status != 200 or not isinstance(rows, list):
+            raise Abort(f"cannot list the public repositories of {owner} (HTTP {status})")
+        names += [r["full_name"] for r in rows if not r.get("private")]
+        if len(rows) < 100:
+            return names
+    raise Abort(f"{owner} has too many repositories to check")
+
+
 def check_token(token, repo, call=github, now=None):
     """Prove the token's reach against GitHub; return its expiry date."""
     if not token.startswith(TOKEN_PREFIX) or not token.replace("_", "").isalnum() or not token.isascii():
@@ -96,13 +116,22 @@ def check_token(token, repo, call=github, now=None):
     if extra:
         raise Abort(f"the token reaches {len(extra)} private repositories besides {repo}")
 
-    for path, what in ((f"/repos/{repo}/keys", "administration"), (f"/repos/{repo}/actions/secrets", "secrets")):
+    # Every token can read public repositories, so only a refused write shows they are out of reach.
+    # Empty bodies: GitHub checks permission first and then rejects the request, so nothing is created.
+    for name in public_repos(token, repo.split("/")[0], call):
+        if name.lower() == repo.lower():
+            continue
+        for path, what in WRITE_PROBES:
+            status, _, _ = call(token, f"/repos/{name}/{path}", "POST")
+            if status not in (403, 404):
+                raise Abort(f"the token may write {what} in {name} (HTTP {status}); select only {repo}")
+
+    for path in REFUSED_ACCOUNT_PATHS + tuple(f"/repos/{repo}/{p}" for p in REFUSED_REPO_PATHS):
         status, _, _ = call(token, path)
         if status not in (403, 404):
-            raise Abort(f"the token also has {what} access (HTTP {status}); grant contents and pull requests only")
-    # Empty bodies: GitHub checks permission first and then rejects the request, so nothing is created.
-    for path, what in ((f"/repos/{repo}/pulls", "pull requests"), (f"/repos/{repo}/git/refs", "contents")):
-        status, _, _ = call(token, path, "POST")
+            raise Abort(f"the token also opens {path} (HTTP {status}); grant contents and pull requests only")
+    for path, what in WRITE_PROBES:
+        status, _, _ = call(token, f"/repos/{repo}/{path}", "POST")
         if status not in (400, 422):
             raise Abort(f"the token lacks write access to {what} (HTTP {status})")
     return expires
