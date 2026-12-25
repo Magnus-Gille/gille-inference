@@ -35,9 +35,10 @@ for repo in $REPOS; do
     git clone -q --bare "$OWNER_URL/$repo.git" repos/.new
     mv repos/.new "repos/$repo"
   fi
-  # main only and never forced: an answer key must not change under a frozen manifest.
-  git -C "repos/$repo" fetch -q origin main:main
-  head=$(git -C "repos/$repo" rev-parse main)
+  # The default branch only and never forced: an answer key must not change under a frozen manifest.
+  branch=$(git -C "repos/$repo" symbolic-ref --short HEAD)
+  git -C "repos/$repo" fetch -q origin "$branch:$branch"
+  head=$(git -C "repos/$repo" rev-parse "$branch")
   echo "$repo $head"
   case $NODE_REPOS in *" $repo "*) ;; *) continue ;; esac
   lock=$(git -C "repos/$repo" show "$head:package-lock.json" | sha256sum | cut -c1-16)
