@@ -105,6 +105,7 @@ DEV=${M5_HOST_GUARD_DEV:-/dev}
 UDEV_RULE=$P/etc/udev/rules.d/99-m5-host-guard-gpu.rules
 BOOT_ID_FILE=${M5_HOST_GUARD_BOOT_ID:-/proc/sys/kernel/random/boot_id}
 CHECK_UNIT=m5-host-guard-net-check
+SERVE_STATE=${M5_HOST_GUARD_SERVE_STATE:-$P/run/m5-host-guard/tailscale-serve.json}
 NFT_DROPIN=$UNIT_DIR/nftables.service.d/90-m5-host-guard.conf
 NFTCONF=$P/etc/nftables.conf
 cmd=${1:-plan}
@@ -359,16 +360,16 @@ port_allowed() {  # $1 proto, $2 port
 # Ports served by tailscaled's netstack (INFER-630): these bypass nftables entirely.
 # Prints "<port> <mode>" lines sorted by port, where <mode> is e.g. "https", "http", "tcp",
 # with ",funnel" appended if AllowFunnel is true for that port.
-# Returns 0 if parsed (possibly empty) or tailscale is absent; returns 1 if tailscale failed
-# or emitted invalid JSON so callers can warn instead of silently ignoring a broken check.
+# Returns 0 if parsed (possibly empty); returns 2 if tailscale is absent; returns 1 if tailscale
+# failed, timed out, or emitted invalid JSON so callers can warn instead of silently ignoring it.
 tailscale_serve_ports() {
   local ts_bin raw
   ts_bin=${M5_HOST_GUARD_TAILSCALE:-}
   if [ -n "$ts_bin" ]; then
-    [ -x "$ts_bin" ] || return 0
+    [ -x "$ts_bin" ] || return 2
   else
     ts_bin=$(command -v tailscale 2>/dev/null || true)
-    [ -n "$ts_bin" ] || return 0
+    [ -n "$ts_bin" ] || return 2
   fi
   if ! raw=$(timeout 10 "$ts_bin" serve status --json 2>/dev/null); then
     return 1
@@ -423,6 +424,46 @@ for p in sorted(ports):
     modes = sorted(ports[p])
     print(f"{p} {chr(44).join(modes)}")
 ' <<<"$raw"
+}
+
+# Publish a content-blind snapshot of tailscale serve/funnel ports for m5-observe (INFER-630 step 3),
+# so the confined AppArmor collector never needs the tailscaled socket or /var/lib/tailscale.
+# Stores only port numbers, mode tokens, timestamp, and status — zero hostnames, IPs, or backends.
+write_tailscale_serve_state() {  # $1 = ok|error|absent, $2 = raw "<port> <modes>" lines
+  local st=$1 raw=$2 sdir
+  sdir=$(dirname "$SERVE_STATE")
+  install -d -m 0755 "$sdir" || return 0
+  python3 -I -c '
+import json, os, sys, time
+
+target, status = sys.argv[1], sys.argv[2]
+ports = []
+if status == "ok":
+    for line in sys.stdin.read().splitlines():
+        parts = line.strip().split()
+        if len(parts) == 2 and parts[0].isdigit():
+            p = int(parts[0])
+            modes = sorted(set(m for m in parts[1].split(",") if m in ("https", "http", "tls", "tcp", "serve", "funnel")))
+            if 1 <= p <= 65535 and modes:
+                ports.append({"port": p, "modes": modes})
+doc = {
+    "schema": "m5-host-guard-tailscale-serve/v1",
+    "generated_at": int(time.time()),
+    "status": status,
+    "ports": ports,
+}
+tmp = f"{target}.tmp.{os.getpid()}"
+try:
+    os.unlink(tmp)
+except FileNotFoundError:
+    pass
+fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
+with os.fdopen(fd, "w", encoding="utf-8") as f:
+    json.dump(doc, f, sort_keys=True)
+    f.write("\n")
+os.chmod(tmp, 0o644)
+os.replace(tmp, target)
+' "$SERVE_STATE" "$st" <<<"$raw"
 }
 
 gpu_nodes() { local d; for d in "$DEV/kfd" "$DEV"/dri/renderD* "$DEV"/dri/card*; do [ -e "$d" ] && echo "$d"; done; return 0; }
@@ -509,11 +550,12 @@ do_plan() {
   local units
   units=$(grep -rlE "^User=($(human_accounts | awk '{print $2}' | paste -sd'|' -))\s*$" "$P/etc/systemd/system" 2>/dev/null | grep -v '\.d/' || true)
   [ -z "$units" ] || { echo "  NOTE: system units running as a human account lose render/video at their next restart unless they set SupplementaryGroups:"; echo "$units" | sed 's/^/    /'; }
-  local serve_raw="" serve_ok=1 serve_ports=""
-  if ! serve_raw=$(tailscale_serve_ports); then
+  local serve_raw="" serve_rc=0 serve_ok=1 serve_ports=""
+  serve_raw=$(tailscale_serve_ports) || serve_rc=$?
+  if [ "$serve_rc" = 1 ]; then
     serve_ok=0
     warn "could not read tailscale serve status --json"
-  elif [ -n "$serve_raw" ]; then
+  elif [ "$serve_rc" = 0 ] && [ -n "$serve_raw" ]; then
     serve_ports=" $(printf '%s\n' "$serve_raw" | awk '{print $1}' | paste -sd' ' -) "
   fi
   say "tailnet listeners ($(tailnet_addrs | paste -sd' ' -)):"
@@ -856,6 +898,10 @@ do_apply() {
   apply_memory
   apply_gpu
   apply_net
+  local serve_raw="" serve_rc=0 serve_st=ok
+  serve_raw=$(tailscale_serve_ports) || serve_rc=$?
+  if [ "$serve_rc" = 1 ]; then serve_st=error; serve_raw=""; elif [ "$serve_rc" = 2 ]; then serve_st=absent; serve_raw=""; fi
+  write_tailscale_serve_state "$serve_st" "$serve_raw" || warn "could not write $SERVE_STATE"
   save_settings   # only after every step accepted and loaded them
   do_verify
   say "done. Maintenance: sudo m5-host-guard lift 120. Undo everything: sudo m5-host-guard rollback"
@@ -1289,6 +1335,8 @@ do_rollback() {
   systemctl stop m5-host-guard-restore.timer m5-host-guard-restore.service >/dev/null 2>&1 || true
   rm -f "$ETC/accounts" "$ETC/accounts.new" "$ETC/gpu-removed" "$ETC/gpu-modes" "$ETC/settings" "$ETC/prior"
   rm -rf "$ETC/prior-runtime"
+  rm -f "$SERVE_STATE"
+  rmdir "$(dirname "$SERVE_STATE")" 2>/dev/null || true
   rmdir "$ETC" 2>/dev/null || true
   rm -f "$BIN"
   # Only now, with every step done, may the job queue start jobs again.
@@ -1302,19 +1350,26 @@ do_check_net() {  # timer: re-load the table if it is missing or its rules diffe
     say "tailnet table missing or changed; re-loading"
     nft -f "$ETC/tailnet.nft"
   fi
-  local serve_raw sport smode
-  if ! serve_raw=$(tailscale_serve_ports); then
+  local serve_raw="" serve_rc=0 sport smode
+  serve_raw=$(tailscale_serve_ports) || serve_rc=$?
+  if [ "$serve_rc" = 1 ]; then
     warn "could not read tailscale serve status --json"
-  elif [ -n "$serve_raw" ]; then
-    while read -r sport smode; do
-      [ -n "$sport" ] || continue
-      if [[ ",$smode," == *",funnel,"* ]]; then
-        warn "tailscale funnel active on port $sport ($smode) -- served by tailscaled (nft does not apply)"
-      fi
-      if ! port_allowed tcp "$sport"; then
-        warn "tailscale serve port $sport ($smode) is outside ALLOW_TCP allow-list -- served by tailscaled (nft does not apply)"
-      fi
-    done <<<"$serve_raw"
+    write_tailscale_serve_state error "" || warn "could not write $SERVE_STATE"
+  elif [ "$serve_rc" = 2 ]; then
+    write_tailscale_serve_state absent "" || warn "could not write $SERVE_STATE"
+  else
+    write_tailscale_serve_state ok "$serve_raw" || warn "could not write $SERVE_STATE"
+    if [ -n "$serve_raw" ]; then
+      while read -r sport smode; do
+        [ -n "$sport" ] || continue
+        if [[ ",$smode," == *",funnel,"* ]]; then
+          warn "tailscale funnel active on port $sport ($smode) -- served by tailscaled (nft does not apply)"
+        fi
+        if ! port_allowed tcp "$sport"; then
+          warn "tailscale serve port $sport ($smode) is outside ALLOW_TCP allow-list -- served by tailscaled (nft does not apply)"
+        fi
+      done <<<"$serve_raw"
+    fi
   fi
 }
 
