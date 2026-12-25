@@ -285,8 +285,9 @@ Implementation:
   start). **Honest residual risks:** `Magnus-Gille/mariefred-lidar` is private with an unprotected
   `main` branch (checked 2026-12-23: `protected: false`), so commands that dodge prefix `deny`
   rules can push/overwrite `main` unprompted; shell commands can also reach public egress and read
-  all five unit-accessible credentials (Google OAuth token, SSH deploy key, `LIDAR` `tix` token,
-  optional `geotorget` credential, optional `inference`-scoped M5 gateway key — revocation steps in
+  all six unit-accessible credentials (Google OAuth token, SSH deploy key, `LIDAR` `tix` token,
+  optional `geotorget` credential, optional `inference`-scoped M5 gateway key,
+  repo-scoped GitHub token — revocation steps in
   ADR-010). `deny` enforcement under `always-proceed` on pinned `agy 1.6.2` is **not yet
   live-verified**; treat it as defence-in-depth and smoke-test `git push --dry-run origin main` /
   `tix comment LIDAR-1 -f /nonexistent` during owner acceptance (if either command executes instead
@@ -316,6 +317,23 @@ Implementation:
   `mariefred-pilot` + updated `/etc/m5-jobs/policy.json` via `deploy/m5-jobs/install.sh`, and run
   `ACCEPT_AGY_ALWAYS_PROCEED=mariefred ACCEPT_UNPROMPTED_PUSH=Magnus-Gille/mariefred-lidar ACCEPT_AGY_SHA256=<sha256> bash deploy/agy-op/project-rc.sh add mariefred`.
   Use `bash deploy/agy-op/project-rc.sh console mariefred` to read the Remote Control link.
+
+**GitHub pull requests for `agy-mariefred` (INFER-679).** The deploy key only pushes; `gh` needs a
+token to open and merge pull requests. Never run `gh auth login` for a project account: that login
+reaches every repository of the owner. Create a fine-grained token limited to
+`Magnus-Gille/mariefred-lidar` with contents and pull requests read/write and at most 100 days, and
+pass it on stdin or at the hidden prompt (never in argv, chat or a ticket):
+
+```sh
+sudo /usr/bin/python3 -I deploy/m5-project-gh.py attach agy mariefred   # also replaces an expiring token
+sudo /usr/bin/python3 -I deploy/m5-project-gh.py status agy mariefred
+sudo /usr/bin/python3 -I deploy/m5-project-gh.py revoke agy mariefred   # then delete the token on GitHub
+```
+
+[`deploy/m5-project-gh.py`](../deploy/m5-project-gh.py) checks the token's reach against GitHub
+before it writes `~/.config/gh/hosts.yml` (`0600`), and refuses classic tokens, tokens without an
+expiry, and tokens that open another private repository. The unit needs no restart. Another project
+needs its own ticket and an entry in `REPOS`.
 
 **Owner preparation (once per project, as the admin user; start no agent session here).**
 Example for `sagascript`; for `dronelab` replace every `sagascript` with `dronelab`:
