@@ -8,10 +8,12 @@ let backend: Server;
 let base: string;
 let stop: (() => Promise<void>) | undefined;
 let failing: boolean;
+let failStatus: number;
 let attempts: number;
 let now: number;
 let admin: string;
 let agent: string;
+let ownerUnlimited: string;
 let guest: string;
 let second: string;
 let runningState: string | undefined;
@@ -26,6 +28,7 @@ beforeEach(async () => {
   now = Date.now();
   vi.spyOn(Date, "now").mockImplementation(() => now);
   failing = true;
+  failStatus = 500;
   attempts = 0;
   runningState = undefined;
   holdNext = false;
@@ -45,7 +48,7 @@ beforeEach(async () => {
     req.on("end", () => {
       attempts++;
       const finish = (failed: boolean) => {
-        res.statusCode = failed ? 500 : 200;
+        res.statusCode = failed ? failStatus : 200;
         res.end(JSON.stringify(failed ? { error: { message: "private-backend-detail" } } : {
           choices: [{ message: { content: "OK" }, finish_reason: "stop" }],
           usage: { prompt_tokens: 5, completion_tokens: 1, total_tokens: 6 },
@@ -72,11 +75,15 @@ beforeEach(async () => {
   vi.stubEnv("HOMESERVER_ADMIN_API_KEYS", "fixture-static-admin");
   vi.stubEnv("HOMESERVER_MONITOR_API_KEYS", "fixture-monitor");
   vi.stubEnv("HOMESERVER_HOST_MEMORY_ADMISSION", "off");
+  vi.stubEnv("HOMESERVER_PER_REQUEST_MAX_TOKENS", "12288");
+  vi.stubEnv("HOMESERVER_MODEL_MAX_TOKENS", "fixture-model=32768");
+  vi.stubEnv("HOMESERVER_OWNER_MAX_TOKENS", "262144");
   const database = await import("../src/db.js");
   db = database.initDb(join(mkdtempSync(join(tmpdir(), "reliability-diagnostics-")), "fixture.db"));
   const { mintKey } = await import("../src/homeserver/keystore.js");
   admin = mintKey({ alias: "fixture-admin", tier: "owner", scope: "admin" }, limits).plaintextKey;
   agent = mintKey({ alias: "fixture-agent", tier: "owner", scope: "agent" }, limits).plaintextKey;
+  ownerUnlimited = mintKey({ alias: "fixture-owner-unlimited", tier: "owner", scope: "agent" }, { rpm: 1000, tpm: 1_000_000, dailyTokenBudget: 0, maxParallel: 2 }).plaintextKey;
   guest = mintKey({ alias: "fixture-guest", tier: "guest" }, limits).plaintextKey;
   second = mintKey({ alias: "fixture-second", tier: "owner", scope: "agent" }, limits).plaintextKey;
   const gateway = await (await import("../src/homeserver/gateway.js")).startGateway();
@@ -216,7 +223,23 @@ describe("reliability failure evidence and operator access", () => {
         caller_key_in_flight: 0, caller_key_queued: 0, caller_key_holds_slot: false,
         caller_key_oldest_inflight_ms: null,
       },
-      limits: { scope: "key", rpm: { limit: 1000, window: "60s" }, max_parallel: 2 } });
+      limits: {
+        scope: "key",
+        rpm: { limit: 1000, window: "60s" },
+        max_parallel: 2,
+        default_max_output_tokens: 12288,
+        max_output_tokens: 32768,
+      } });
+    const unlimitedRes = (await rpc("fixture-model", ownerUnlimited)).result;
+    expect(unlimitedRes.structuredContent.limits).toMatchObject({
+      default_max_output_tokens: 12288,
+      max_output_tokens: 262144,
+    });
+    const guestRes = (await rpc("fixture-model", guest)).result;
+    expect(guestRes.structuredContent.limits).toMatchObject({
+      default_max_output_tokens: 12288,
+      max_output_tokens: 32768,
+    });
     expect(JSON.stringify(result)).not.toMatch(/fixture-agent|key_hash|private-backend-detail|command/);
     expect((await rpc("ungranted-private-input")).result.isError).toBe(true);
     const shared = (await rpc("fixture-model", "fixture-legacy")).result;
@@ -363,5 +386,39 @@ describe("reliability failure evidence and operator access", () => {
     expect(await maintBusy.json()).toMatchObject({
       error: { code: "server_busy", busy_reason: "maintenance" },
     });
+  });
+
+  it("maps upstream HTTP 503 and 429 on MCP ask to retryable server_busy without tripping failure backoff", async () => {
+    const ask = async (model: string, key = agent) => (await fetch(`${base}/mcp`, {
+      method: "POST", headers: { authorization: `Bearer ${key}`, "content-type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 5, method: "tools/call", params: {
+        name: "ask", arguments: { model, prompt: "ping" },
+      } }),
+    })).json();
+    failing = true;
+    // Exceed FAILURE_THRESHOLD (3) so a regression that records backoff on 503/429 trips it.
+    const statuses = [503, 503, 503, 429];
+    for (const status of statuses) {
+      failStatus = status;
+      const body = (await ask("fixture-model")).result;
+      expect(body.isError).toBe(true);
+      expect(body.content[0].text).toMatch(/server is busy/i);
+      expect(body._meta).toMatchObject({
+        m5_code: "server_busy",
+        retryable: true,
+        busy_reason: "upstream_busy",
+      });
+      expect(typeof body._meta.retry_after_seconds).toBe("number");
+      expect(JSON.stringify(body)).not.toContain("private-backend-detail");
+    }
+    expect(attempts).toBe(statuses.length);
+    const rows = db.prepare(
+      "SELECT status, outcome, error_class, total_tokens FROM request_log WHERE route = '/mcp/ask' ORDER BY id ASC"
+    ).all() as Array<{ status: number; outcome: string; error_class: string; total_tokens: number | null }>;
+    expect(rows).toEqual(statuses.map(() => (
+      { status: 503, outcome: "upstream_unavailable", error_class: "server_busy", total_tokens: null }
+    )));
+    const used = db.prepare("SELECT credits_used FROM api_keys WHERE alias = 'fixture-agent'").get() as { credits_used: number };
+    expect(used.credits_used).toBe(0);
   });
 });

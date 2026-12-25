@@ -1321,6 +1321,9 @@ describe("askFailureMeta", () => {
     expect(askFailureMeta({ ...base, code: "server_busy", retryAfterSeconds: 5 })).toEqual({
       m5_code: "server_busy", retryable: true, retry_after_seconds: 5,
     });
+    expect(askFailureMeta({ ...base, code: "server_busy", retryAfterSeconds: 5, busyReason: "upstream_busy" })).toEqual({
+      m5_code: "server_busy", retryable: true, retry_after_seconds: 5, busy_reason: "upstream_busy",
+    });
     expect(askFailureMeta({ ...base, code: "rate_limited", retryAfterSeconds: 48 })).toMatchObject({ retryable: true, retry_after_seconds: 48 });
     expect(askFailureMeta({ ...base, code: "credits_exhausted" })).toEqual({ m5_code: "credits_exhausted", retryable: false });
     // The gateway cannot tell whether an upstream model error is transient, so it does not claim to.

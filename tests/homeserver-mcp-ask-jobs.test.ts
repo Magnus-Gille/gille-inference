@@ -51,6 +51,12 @@ beforeAll(async () => {
       if (user.includes("REVOKE-NOW")) revokeDoomed();
       if (user.includes("NARROW-NOW")) narrowKey();
       if (user.includes("HOLD") && hold !== null) await hold;
+      if (user.includes("BUSY-503")) {
+        inflight--;
+        res.writeHead(503, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: { message: "busy" } }));
+        return;
+      }
       setTimeout(() => {
         inflight--;
         const echo = /TASK-(\d+)/.exec(user)?.[0] ?? "none";
@@ -696,6 +702,16 @@ describe("asynchronous ask jobs", () => {
     expect(memRes.ok ? "" : memRes.code).toBe("insufficient_memory");
     expect(snapshotQuota("jobs-rpm-retry", principal.limits).rpmUsed).toBe(0);
     expect(snapshotQuota("jobs-rpm-retry", principal.limits).dailyUsed).toBe(0);
+  });
+
+  it("does not retry post-dispatch upstream 503 server_busy inside ask jobs (INFER-640)", async () => {
+    const before = upstreamHits;
+    const id = await submit(keys["ask"]!, [task(0, { prompt: "BUSY-503" })]);
+    await mcp.askJobsIdleForTests();
+    expect(upstreamHits - before).toBe(1);
+    const body = (await tool(keys["ask"]!, "job_result", { job_id: id })).result.structuredContent;
+    expect(body.results).toHaveLength(1);
+    expect(body.results[0]).toMatchObject({ ok: false, error: { m5_code: "server_busy", retryable: true } });
   });
 });
 

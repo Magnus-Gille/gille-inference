@@ -9,7 +9,7 @@ import {
 import { autoExcludedModels, grantOnlyDenied } from "./grant-only-models.js";
 import type { ServerResponse } from "node:http";
 import { createHash, randomUUID } from "node:crypto";
-import { clampMaxTokensForModel, maxTokensTier, reservationMaxTokens, type HomeserverConfig } from "./config.js";
+import { clampMaxTokensForModel, maxTokensLimitForModel, maxTokensTier, reservationMaxTokens, type HomeserverConfig } from "./config.js";
 import { getRunningSnapshot, listModels } from "./model-admin.js";
 import { admitHostMemoryWithLease, dispatchHoldingLease, hostMemoryAdmissionActive, type HostMemoryAdmissionDeps, type StartLease } from "./host-memory-admission.js";
 import { AdmissionCancelled, AdmissionController, AdmissionRejected, type AdmissionRejectionReason, type Lane } from "./admission.js";
@@ -874,6 +874,8 @@ export type RunChatResult =
       message: string;
       /** Present when the gateway knows how long the caller should wait before retrying. */
       retryAfterSeconds?: number;
+      /** Machine-readable backpressure cause for server_busy rejections. */
+      busyReason?: "upstream_busy";
       /** Sanitized backend failure detail; never contains the backend error or URL. */
       reason?: BackendFailureReason;
       /** Trust boundary that produced a sanitized reason. */
@@ -919,6 +921,7 @@ export function askFailureMeta(failure: Extract<RunChatResult, { ok: false }>): 
     ...(failure.layer === undefined ? {} : { layer: failure.layer }),
     ...(retryable === undefined ? {} : { retryable }),
     ...(failure.retryAfterSeconds === undefined ? {} : { retry_after_seconds: failure.retryAfterSeconds }),
+    ...(failure.busyReason === undefined ? {} : { busy_reason: failure.busyReason }),
     ...(failure.quota === undefined ? {} : { quota: failure.quota }),
   };
 }
@@ -1490,7 +1493,7 @@ export async function runChatCompletion(
   // M2: carries the classified upstream failure kind so the finally / request_log row records
   // the distinct outcome + status label (upstream_unavailable → 502 / upstream_timeout → 504)
   // instead of collapsing both into the generic "error"/502. Mirrors the HTTP path's lctx.
-  let upstreamFailureKind: "upstream_unavailable" | "upstream_timeout" | null = null;
+  let upstreamFailureKind: "upstream_unavailable" | "upstream_timeout" | "upstream_busy" | null = null;
   // M3: metrics breakdown, populated only on a successful completion (finally records it).
   let metricPrompt: number | null = null;
   let metricCompletion: number | null = null;
@@ -1516,6 +1519,23 @@ export async function runChatCompletion(
       noteTaskExposureCaptureFailure();
     }
     const upstream = await upstreamPromise;
+    // INFER-640: match HTTP /v1/chat/completions — 503/429 is retryable backpressure, not a
+    // hard backend crash. Drop the body unread and do not trip failureBackoff.
+    if (upstream.status === 503 || upstream.status === 429) {
+      void upstream.body?.cancel().catch(() => undefined);
+      upstreamFailureKind = "upstream_busy";
+      return {
+        ok: false,
+        requestId: inferenceRequestId,
+        code: "server_busy",
+        message: `The server is busy. Retry after ${cfg.busyRetryAfterSeconds}s.`,
+        retryAfterSeconds: cfg.busyRetryAfterSeconds,
+        busyReason: "upstream_busy",
+        retryable: true,
+        traceOutcome: "upstream_unavailable",
+        traceErrorClass: "server_busy",
+      };
+    }
     const text = await upstream.text();
 
     if (upstream.status >= 500) failureBackoff?.recordFailure(args.model, "upstream_http_error");
@@ -1684,8 +1704,17 @@ export async function runChatCompletion(
     // M2: map the classified upstream failure kind to distinct outcome/status labels so the
     // request_log row mirrors the HTTP path (upstream_unavailable→502, upstream_timeout→504)
     // rather than collapsing both into the generic "error"/502.
-    const failOutcome = upstreamFailureKind ?? "error";
-    const failStatus = upstreamFailureKind === "upstream_timeout" ? 504 : 502;
+    const failOutcome = upstreamFailureKind === "upstream_busy"
+      ? "upstream_unavailable"
+      : (upstreamFailureKind ?? "error");
+    const failStatus = upstreamFailureKind === "upstream_timeout"
+      ? 504
+      : upstreamFailureKind === "upstream_busy"
+        ? 503
+        : 502;
+    const failErrorClass = upstreamFailureKind === "upstream_busy"
+      ? "server_busy"
+      : (upstreamFailureKind ?? "upstream_error");
     // M3: feed the MCP call into the SAME Prometheus counters as /v1/chat/completions so token +
     // credit totals increment for MCP traffic too. C3/M1: canonModel is the canonicalized label.
     recordRequest({
@@ -1712,7 +1741,7 @@ export async function runChatCompletion(
         route: MCP_INFERENCE_ROUTE,
         status: ok ? 200 : failStatus,
         outcome: ok ? "ok" : failOutcome,
-        errorClass: ok ? null : (upstreamFailureKind ?? "upstream_error"),
+        errorClass: ok ? null : failErrorClass,
         promptTokens: metricPrompt,
         completionTokens: metricCompletion,
         totalTokens: ok ? actualTokens : null,
@@ -1954,6 +1983,11 @@ async function callTool(
       model,
       ctx.principal.tier === "owner" ? "owner" : "guest",
     );
+    const modelOutputLimit = maxTokensLimitForModel(ctx.cfg, model);
+    const defaultMaxOutputTokens = Math.min(Math.max(Math.floor(ctx.cfg.perRequestMaxTokens), 1), modelOutputLimit);
+    const maxOutputTokens = Math.max(Math.floor(maxTokensTier(ctx.principal) === "owner"
+      ? Math.max(modelOutputLimit, Number.isFinite(ctx.cfg.ownerMaxTokens) ? ctx.cfg.ownerMaxTokens : modelOutputLimit)
+      : modelOutputLimit), 1);
     const structuredContent = {
       model, checked_at: new Date().toISOString(), source: "backend_catalogue_running_snapshot",
       residency, inference: "not_checked", loadable_now: "unknown", swap_cost_ms: null, protected: "unknown",
@@ -1964,6 +1998,8 @@ async function callTool(
         tpm: { limit: ctx.principal.limits.tpm, window: "60s", zero_means: "unlimited" },
         daily_tokens: { limit: ctx.principal.limits.dailyTokenBudget, window: "utc_day", zero_means: "unlimited" },
         max_parallel: ctx.principal.maxParallel,
+        default_max_output_tokens: defaultMaxOutputTokens,
+        max_output_tokens: maxOutputTokens,
         rpm_counts_failed_upstream: true, token_usage_reconciled: true, quota_rejections_counted: false,
       },
       backoff: backoff === null ? null : { scope: "key_model", retry_after_seconds: backoff.retry_after_seconds, unavailable_until: backoff.unavailable_until },
@@ -2930,6 +2966,8 @@ async function runAskJobTool(name: AskJobToolName, args: Record<string, unknown>
         // The final pre-dispatch lookup failed for THIS attempt (refused before dispatch, unbilled):
         // let the store stop the job. A sibling's answer that did reach the backend is kept.
         if (lookupFailed && !entry.ok && code === "invalid_api_key") return null;
+        // INFER-640: upstream 503/429 already crossed dispatch; do not auto-retry inside ask jobs.
+        if (out.meta?.["busy_reason"] === "upstream_busy") return entry;
         if (entry.ok || code === null || !ASK_JOB_RETRY_CODES.has(code) || attempt >= ASK_JOB_MAX_RETRIES || signal.aborted || shouldStop()) {
           return entry;
         }
