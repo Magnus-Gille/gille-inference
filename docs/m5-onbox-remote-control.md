@@ -712,15 +712,18 @@ keep the server alive and hide the exit from systemd.
 The M5 installs security updates by itself (`apt-daily-upgrade`), and needrestart then restarts the
 services that still use a replaced library. A restart ends the open agent conversation, so
 [`deploy/needrestart/90-agent-sessions.conf`](../deploy/needrestart/90-agent-sessions.conf) excludes
-`claude-rc*` and `agy-rc-*` from those restarts. All other services restart as before. Reboots and
-`project-rc.sh add` still end the session.
+`claude-rc*` and `agy-rc-*` from those restarts. All other services restart as before, including
+running M5 queue jobs (`m5job-*`). Reboots and `project-rc.sh add` still end the session.
 
 Install (root, restarts nothing), from a checkout at the accepted commit:
 
 ```bash
 sudo install -o root -g root -m 0644 deploy/needrestart/90-agent-sessions.conf /etc/needrestart/conf.d/
-sudo needrestart -b -r l   # list only: must exit without "Error parsing"
+sudo needrestart -b -r l   # list only; "Error parsing" means the file is broken
 ```
+
+That list does not show whether a unit is excluded. `sudo needrestart -r l` (also list only) does:
+while an agent uses a replaced library, it is listed under "Service restarts being deferred".
 
 An excluded agent keeps the old library until its next restart. `sudo needrestart -b -r l` lists it
 as `NEEDRESTART-SVC: <unit>`. Restart it at a time agreed with the project. Undo by deleting the
