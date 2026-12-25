@@ -38,7 +38,10 @@ FOREIGN_REPO = "Magnus-Gille/grimnir-ops"
 REFUSED_ACCOUNT_PATHS = ("/user/keys", "/user/ssh_signing_keys", "/user/gpg_keys", "/user/emails")
 # Repository permissions beyond contents and pull requests.
 REFUSED_REPO_PATHS = ("keys", "hooks", "actions/secrets", "actions/variables", "actions/runs", "dependabot/secrets")
-WRITE_PROBES = (("pulls", "pull requests"), ("git/refs", "contents"))
+# Write requests that can never succeed, so nothing is created: a pull request without fields, and
+# a branch at a commit that does not exist.
+PULL_PROBE = ("pulls", {})
+REF_PROBE = ("git/refs", {"ref": "refs/heads/m5-project-gh-probe", "sha": "deadbeef" * 5})
 MAX_PAGES = 20
 CFG_DIR = (".config", "gh")
 DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
@@ -53,12 +56,13 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None  # never forward the token to another URL
 
 
-def github(token, path, method="GET"):
-    """Return (status, lower-cased headers, parsed body) for one GitHub API call."""
+def github(token, path, body=None):
+    """GET, or POST when a body is given; return (status, lower-cased headers, parsed body)."""
+    method = "GET" if body is None else "POST"
     req = urllib.request.Request(
         API + path,
         method=method,
-        data=b"{}" if method == "POST" else None,
+        data=None if body is None else json.dumps(body).encode(),
         headers={
             "Authorization": f"Bearer {token}",
             "Accept": "application/vnd.github+json",
@@ -70,20 +74,31 @@ def github(token, path, method="GET"):
         with opener.open(req, timeout=20) as r:
             return r.status, {k.lower(): v for k, v in r.headers.items()}, json.loads(r.read() or b"null")
     except urllib.error.HTTPError as exc:
-        return exc.code, {k.lower(): v for k, v in exc.headers.items()}, None
+        headers = {k.lower(): v for k, v in exc.headers.items()}
+        # A rate limit can also answer 403, which must not pass for a refused permission.
+        if exc.code == 429 or (
+            exc.code == 403
+            and (
+                "retry-after" in headers
+                or headers.get("x-ratelimit-remaining") == "0"
+                or b"rate limit" in exc.read(65536).lower()
+            )
+        ):
+            raise Abort("GitHub rate limit reached; try again later") from None
+        return exc.code, headers, None
     except (urllib.error.URLError, TimeoutError, ValueError) as exc:
         raise Abort(f"GitHub API call {method} {path} failed: {type(exc).__name__}") from None
 
 
 def public_repos(token, owner, call):
-    names = []
+    repos = []
     for page in range(1, MAX_PAGES + 1):
         status, _, rows = call(token, f"/users/{owner}/repos?per_page=100&page={page}")
         if status != 200 or not isinstance(rows, list):
             raise Abort(f"cannot list the public repositories of {owner} (HTTP {status})")
-        names += [r["full_name"] for r in rows if not r.get("private")]
+        repos += [r for r in rows if not r.get("private")]
         if len(rows) < 100:
-            return names
+            return repos
     raise Abort(f"{owner} has too many repositories to check")
 
 
@@ -116,24 +131,29 @@ def check_token(token, repo, call=github, now=None):
     if extra:
         raise Abort(f"the token reaches {len(extra)} private repositories besides {repo}")
 
+    for (path, body), what in ((PULL_PROBE, "pull requests"), (REF_PROBE, "contents")):
+        status, _, _ = call(token, f"/repos/{repo}/{path}", body)
+        if status != 422:
+            raise Abort(f"the token lacks write access to {what} (HTTP {status})")
     # Every token can read public repositories, so only a refused write shows they are out of reach.
-    # Empty bodies: GitHub checks permission first and then rejects the request, so nothing is created.
-    for name in public_repos(token, repo.split("/")[0], call):
+    # A fine-grained token has the same permissions in every selected repository and was just shown
+    # to write pull requests, so that one probe is enough. git/refs cannot be used here: GitHub
+    # answered 422 to an empty body where the pull request probe was refused (live 2026-12-25).
+    # Where pull requests are turned off, that refusal says nothing, so use the impossible branch and
+    # refuse the token on any doubt. Archived repositories refuse all writes.
+    for other in public_repos(token, repo.split("/")[0], call):
+        name = other["full_name"]
         if name.lower() == repo.lower():
             continue
-        for path, what in WRITE_PROBES:
-            status, _, _ = call(token, f"/repos/{name}/{path}", "POST")
-            if status not in (403, 404):
-                raise Abort(f"the token may write {what} in {name} (HTTP {status}); select only {repo}")
+        path, body = REF_PROBE if other.get("has_pull_requests") is False else PULL_PROBE
+        status, _, _ = call(token, f"/repos/{name}/{path}", body)
+        if status not in (403, 404):
+            raise Abort(f"the token may write in {name} (HTTP {status}); select only {repo}")
 
     for path in REFUSED_ACCOUNT_PATHS + tuple(f"/repos/{repo}/{p}" for p in REFUSED_REPO_PATHS):
         status, _, _ = call(token, path)
         if status not in (403, 404):
             raise Abort(f"the token also opens {path} (HTTP {status}); grant contents and pull requests only")
-    for path, what in WRITE_PROBES:
-        status, _, _ = call(token, f"/repos/{repo}/{path}", "POST")
-        if status not in (400, 422):
-            raise Abort(f"the token lacks write access to {what} (HTTP {status})")
     return expires
 
 
