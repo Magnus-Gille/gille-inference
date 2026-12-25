@@ -457,6 +457,7 @@ export function createCanaryProcedure(paths: CanaryPaths = DEFAULT_CANARY_PATHS)
       if (r["ggufSha256Ok"] !== true) problems.push("GGUF-hashen stämmer inte");
       if (config !== null && config.draftGguf !== null && r["draftGgufSha256Ok"] !== true) problems.push("draft-GGUF-hashen stämmer inte");
       if (config !== null && config.mmproj !== null && r["mmprojSha256Ok"] !== true) problems.push("mmproj-hashen stämmer inte");
+      if (config !== null && config.loom !== null && r["loomTreeOk"] !== true) problems.push("Loom-trädet stämmer inte med manifestet");
       for (const unit of PROTECTED_UNITS) {
         if (!protectedUnits.some((u) => u.unit === unit && u.activeState === "active")) problems.push(`${unit} inte aktiv`);
       }

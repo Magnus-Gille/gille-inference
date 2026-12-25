@@ -1,0 +1,132 @@
+{
+  "preset": "chat",
+  "sdk": {
+    "version": "0.3.0",
+    "commit": "e2c41a720363911c04606ce0f4417e2d55630352",
+    "wheelUrl": "https://files.pythonhosted.org/packages/9b/c1/86a4c6bb87d11966dc53990c1063c4dde1e7f3c5cf3efb9e03d5c75c3cc5/hrx_loom-0.3.0-py3-none-manylinux_2_39_x86_64.whl",
+    "wheelSha256": "6252bb0df262351175bdb2c4aaca22ffa63d80d791659aa4d2fa5c92a0af426f"
+  },
+  "files": [
+    {
+      "path": "bin/libiree.so",
+      "bytes": 4486248,
+      "sha256": "99b699686b7a67dd44e50c1c90b7f0eb4e38cba3d494fec4f5dbcd02a1a72b3c",
+      "wheelMember": "hrx_loom-0.3.0.data/scripts/libiree.so"
+    },
+    {
+      "path": "bin/libloomc.so",
+      "bytes": 27478712,
+      "sha256": "ca096ab447d6933337cd2591175516f32569fc282b1eccb331c619b2538ec61e",
+      "wheelMember": "hrx_loom-0.3.0.data/scripts/libloomc.so"
+    },
+    {
+      "path": "bin/loom-serve",
+      "bytes": 2607256,
+      "sha256": "1db8c4d0cdf4787af6a685dd945802eb559e15e3948a931b446fb6a6570fa71d",
+      "wheelMember": "hrx_loom-0.3.0.data/scripts/loom-serve"
+    },
+    {
+      "path": "package/head_weights.loom",
+      "bytes": 3850,
+      "sha256": "c8e9c676425b637ab452cbe6a53527c4983c8bc0a3ea6cc4759945282fe9db5e",
+      "url": "https://huggingface.co/loom-fun/Qwen-Qwen4-35B-A3B-loom/resolve/b3db17de10560f6b5001dbe9f8297e15a4773de3/head_weights.loom"
+    },
+    {
+      "path": "package/llm_config.json",
+      "bytes": 70048,
+      "sha256": "b764826a56122c4af841ce3561c3a184bac9ba4328901f636e3e38f60c5edd14",
+      "url": "https://huggingface.co/loom-fun/Qwen-Qwen4-35B-A3B-loom/resolve/b3db17de10560f6b5001dbe9f8297e15a4773de3/llm_config.json"
+    },
+    {
+      "path": "package/model.json",
+      "bytes": 4908,
+      "sha256": "43fec33356ce667c5fc476c6a873d459782e2c11a5d847fa016a35496f85d2d6",
+      "url": "https://huggingface.co/loom-fun/Qwen-Qwen4-35B-A3B-loom/resolve/b3db17de10560f6b5001dbe9f8297e15a4773de3/model.json"
+    },
+    {
+      "path": "package/program/control.loom",
+      "bytes": 210230,
+      "sha256": "ba44d6f5cc0d2dd0318a2455a5ecd03c2a5b9f04df2f06f2ee1e99ad9f448668",
+      "url": "https://huggingface.co/loom-fun/Qwen-Qwen4-35B-A3B-loom/resolve/b3db17de10560f6b5001dbe9f8297e15a4773de3/program/control.loom"
+    },
+    {
+      "path": "package/program/llm.loom",
+      "bytes": 9711764,
+      "sha256": "d37534144655b199794cb32881686bbff13f6c22e0d27769437f703bfbb644fc",
+      "url": "https://huggingface.co/loom-fun/Qwen-Qwen4-35B-A3B-loom/resolve/b3db17de10560f6b5001dbe9f8297e15a4773de3/program/llm.loom"
+    },
+    {
+      "path": "package/program/prepare.loom",
+      "bytes": 20642,
+      "sha256": "7b01c05900a429db0f8d7ac4fbe9c4f1ddaa6619df75f1d0706dcb7a780f9ab0",
+      "url": "https://huggingface.co/loom-fun/Qwen-Qwen4-35B-A3B-loom/resolve/b3db17de10560f6b5001dbe9f8297e15a4773de3/program/prepare.loom"
+    },
+    {
+      "path": "package/program/service.loom",
+      "bytes": 26473,
+      "sha256": "c4ce95ba0775317e8723cbb5aad545c6d073fa336d09f5ea28b2336222d01ca7",
+      "url": "https://huggingface.co/loom-fun/Qwen-Qwen4-35B-A3B-loom/resolve/b3db17de10560f6b5001dbe9f8297e15a4773de3/program/service.loom"
+    },
+    {
+      "path": "package/program/storage.loom",
+      "bytes": 12933,
+      "sha256": "53491f9167aa61afb76044ccbe45420f3c83c03172e8a9150f46824d44bb8e0b",
+      "url": "https://huggingface.co/loom-fun/Qwen-Qwen4-35B-A3B-loom/resolve/b3db17de10560f6b5001dbe9f8297e15a4773de3/program/storage.loom"
+    },
+    {
+      "path": "package/program/vision_control.loom",
+      "bytes": 8539,
+      "sha256": "9c2ff0ca17e7d1f20197036e0cd4377785ec09d27565e7506f3d88967c38f2a2",
+      "url": "https://huggingface.co/loom-fun/Qwen-Qwen4-35B-A3B-loom/resolve/b3db17de10560f6b5001dbe9f8297e15a4773de3/program/vision_control.loom"
+    },
+    {
+      "path": "package/program/vision_encoder.loom",
+      "bytes": 251150,
+      "sha256": "74906d819ebf30fd1813001efc63982c97d5330f049f6927e45a1ec23bd7eabb",
+      "url": "https://huggingface.co/loom-fun/Qwen-Qwen4-35B-A3B-loom/resolve/b3db17de10560f6b5001dbe9f8297e15a4773de3/program/vision_encoder.loom"
+    },
+    {
+      "path": "package/program/vision_prepare.loom",
+      "bytes": 1814,
+      "sha256": "14ee1c788d8382471b0dbd8fbb71bb4ffe7bd493582740992ce77a54c827b49d",
+      "url": "https://huggingface.co/loom-fun/Qwen-Qwen4-35B-A3B-loom/resolve/b3db17de10560f6b5001dbe9f8297e15a4773de3/program/vision_prepare.loom"
+    },
+    {
+      "path": "package/program/vision_stages.loom",
+      "bytes": 916,
+      "sha256": "0aa463123aa20128c17c6659f1a4b4539727cca472addaa61825597b2fae7004",
+      "url": "https://huggingface.co/loom-fun/Qwen-Qwen4-35B-A3B-loom/resolve/b3db17de10560f6b5001dbe9f8297e15a4773de3/program/vision_stages.loom"
+    },
+    {
+      "path": "package/tokenizer.json",
+      "bytes": 9833560,
+      "sha256": "ee20a0ca8532087074711e292a9c7d12f8ef1229676e8259260187f93286b29d",
+      "url": "https://huggingface.co/loom-fun/Qwen-Qwen4-35B-A3B-loom/resolve/b3db17de10560f6b5001dbe9f8297e15a4773de3/tokenizer.json"
+    },
+    {
+      "path": "package/weights.loom",
+      "bytes": 467996,
+      "sha256": "d0b06c90f81cb6c45c7e9e0844b61b4725e2f0af45d22e88991c83bf66f50571",
+      "url": "https://huggingface.co/loom-fun/Qwen-Qwen4-35B-A3B-loom/resolve/b3db17de10560f6b5001dbe9f8297e15a4773de3/weights.loom"
+    },
+    {
+      "path": "package/parameter/Qwen4-35B-A3B-Q4_K_M.gguf",
+      "bytes": 36007915136,
+      "sha256": "064e8f1ca0dd253ca8e6ee0120824aec43c005163654e69f7f770bf640197dea",
+      "linkFrom": "/home/magnus/models/qwen4-35b-a3b/Qwen4-35B-A3B-Q4_K_M.gguf"
+    },
+    {
+      "path": "package/parameter/mmproj-Qwen4-35B-A3B-BF16.gguf",
+      "bytes": 902822368,
+      "sha256": "1beaf1fe78ba5a6adfbcf3dd58e40997562f015bb1c126253d55fd11f4d186ab",
+      "linkFrom": "/home/magnus/models/qwen4-35b-a3b/mmproj-Qwen4-35B-A3B-BF16.gguf",
+      "url": "https://huggingface.co/loom-fun/Qwen4-35B-A3B-GGUF/resolve/900d704785a9c33062361bf7d773655f99d30fe6/mmproj-Qwen4-35B-A3B-BF16.gguf"
+    },
+    {
+      "path": "package/parameter/mtp-Qwen4-35B-A3B-Q8_0.gguf",
+      "bytes": 2006806176,
+      "sha256": "665a2bdff3350c3fece326cb27c93d181ef1a24eeaf7490cc07b9127714ab0e4",
+      "url": "https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF/resolve/06c1bf24df22f0045948928730f4ac8169a81f30/mtp-Qwen4-35B-A3B-Q8_0.gguf"
+    }
+  ]
+}

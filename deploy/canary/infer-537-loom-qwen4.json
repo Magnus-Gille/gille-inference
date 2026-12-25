@@ -1,0 +1,117 @@
+{
+  "ticket": "INFER-537",
+  "model": "qwen4-35b-a3b",
+  "gguf": "/home/magnus/models/qwen4-35b-a3b/Qwen4-35B-A3B-Q4_K_M.gguf",
+  "ggufSha256": "064e8f1ca0dd253ca8e6ee0120824aec43c005163654e69f7f770bf640197dea",
+  "runtimeBin": "/home/magnus/llama.cpp/releases/74e7f44650e264c311e777cd894e24f9847dc050/bin/llama-server",
+  "loom": {
+    "manifest": "deploy/canary/loom/qwen4-35b-a3b-sdk-0.3.0.json",
+    "manifestSha256": "b4508e6c37b12537b0e6f0694760f24a95ebfee03f66dc42e6c75eda07b744ee",
+    "root": "/home/magnus/loom/qwen4-35b-a3b-sdk-0.3.0",
+    "memoryGiB": 60
+  },
+  "port": 5920,
+  "windowSeconds": 5400,
+  "minStartUsableGiB": 72,
+  "arms": [
+    {
+      "label": "llama-prod",
+      "required": true,
+      "serverArgs": [
+        "-c",
+        "262144",
+        "-ngl",
+        "999",
+        "-ub",
+        "512",
+        "-np",
+        "2",
+        "--jinja",
+        "-fa",
+        "on",
+        "-ctk",
+        "q8_0",
+        "-ctv",
+        "q8_0",
+        "--cache-ram",
+        "16384"
+      ],
+      "suiteArgs": [
+        "--only",
+        "text,reasoning,long,speed",
+        "--long-k",
+        "32",
+        "--long-max-tokens",
+        "512",
+        "--speed-prompts",
+        "100,4000,16000",
+        "--speed-reps",
+        "3",
+        "--max-tokens",
+        "512",
+        "--thinking-control",
+        "kwargs",
+        "--suite-deadline",
+        "780"
+      ],
+      "toolcallTrials": 0
+    },
+    {
+      "label": "loom-mtp2",
+      "required": true,
+      "serverArgs": [],
+      "loom": {
+        "contextCapacity": 131072,
+        "draftDepth": 2
+      },
+      "suiteArgs": [
+        "--only",
+        "text,reasoning,long,speed",
+        "--long-k",
+        "32",
+        "--long-max-tokens",
+        "512",
+        "--speed-prompts",
+        "100,4000,16000",
+        "--speed-reps",
+        "3",
+        "--max-tokens",
+        "512",
+        "--thinking-control",
+        "kwargs",
+        "--suite-deadline",
+        "780"
+      ],
+      "toolcallTrials": 0
+    },
+    {
+      "label": "loom-nomtp",
+      "required": false,
+      "minChildSecondsLeft": 1080,
+      "serverArgs": [],
+      "loom": {
+        "contextCapacity": 131072,
+        "draftDepth": 0
+      },
+      "suiteArgs": [
+        "--only",
+        "text,reasoning,long,speed",
+        "--long-k",
+        "32",
+        "--long-max-tokens",
+        "512",
+        "--speed-prompts",
+        "100,4000,16000",
+        "--speed-reps",
+        "3",
+        "--max-tokens",
+        "512",
+        "--thinking-control",
+        "kwargs",
+        "--suite-deadline",
+        "780"
+      ],
+      "toolcallTrials": 0
+    }
+  ]
+}

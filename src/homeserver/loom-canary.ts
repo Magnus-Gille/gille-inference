@@ -1,0 +1,286 @@
+/**
+ * AMD Loom (`loom-serve`) as a second engine for the release canary (INFER-537).
+ *
+ * The reviewed config names a pinned manifest (deploy/canary/loom/<name>.json) and the directory it
+ * was staged into (scripts/stage-loom-canary.py). The manifest pins every file loom-serve may read:
+ *
+ *   <root>/bin/<sdk files>        loom-serve and its two shared libraries
+ *   <root>/package/<model files>  model card, Loom programs, tokenizer and weights
+ *
+ * loom-serve's HTTP listener also carries unauthenticated model administration (register, drain,
+ * remove), so it never gets a TCP port: it listens on a UNIX socket inside the arm's 0700
+ * directory, and the runner relays only GET /health and POST /v1/chat/completions to the canary's
+ * loopback port.
+ */
+import { createHash } from "node:crypto";
+import { closeSync, constants, createReadStream, fstatSync, lstatSync, openSync, readdirSync } from "node:fs";
+import { createServer, request, type Server } from "node:http";
+import { join, posix } from "node:path";
+
+export interface LoomConfig {
+  /** Repo-relative pinned manifest, deploy/canary/loom/<name>.json. */
+  manifest: string;
+  manifestSha256: string;
+  /** Staged tree on the M5: <root>/bin and <root>/package, nothing else. */
+  root: string;
+  /** `--memory_bytes` budget; weights, KV state and workspace all live inside it. */
+  memoryGiB: number;
+}
+
+/** Per-arm execution settings; they override the package preset in the generated deployment. */
+export interface LoomArm {
+  contextCapacity: number;
+  /** Proposals per step from the package's MTP head; 0 turns speculation off. */
+  draftDepth: number;
+}
+
+export interface LoomManifestFile {
+  /** Path below <root>, starting with bin/ or package/. */
+  path: string;
+  bytes: number;
+  sha256: string;
+}
+
+export interface LoomManifest {
+  preset: string;
+  files: LoomManifestFile[];
+}
+
+/** Budget bounds; the start floor must cover the budget plus the 8 GiB running floor. */
+export const LOOM_MEMORY_GIB = { min: 8, max: 96, hostReserve: 8 } as const;
+export const LOOM_PROBLEM_PREFIX = "the Loom tree ";
+/** The package publisher's own device setting: the completion worker never stops polling. */
+export const LOOM_DEVICE = "amdgpu://?completion_spin_ns=4294967295";
+/** sockaddr_un.sun_path holds 108 bytes including the terminating NUL. */
+const MAX_SOCKET_PATH_BYTES = 107;
+const MAX_RELAY_BODY_BYTES = 8 * 1024 * 1024;
+
+const SHA256 = /^[0-9a-f]{64}$/;
+const MANIFEST = /^deploy\/canary\/loom\/[a-z0-9][a-z0-9.-]{0,63}\.json$/;
+const ROOT = /^\/home\/magnus\/[A-Za-z0-9._/-]{1,200}$/;
+const FILE = /^(?:bin|package)\/[A-Za-z0-9._/-]{1,200}$/;
+
+function fail(message: string): never {
+  throw new Error(`canary config: ${message}`);
+}
+
+function record(value: unknown, what: string, known: readonly string[]): Record<string, unknown> {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) fail(`${what} must be an object`);
+  const raw = value as Record<string, unknown>;
+  for (const key of Object.keys(raw)) if (!known.includes(key)) fail(`${what} has unknown field ${key}`);
+  return raw;
+}
+
+function integer(value: unknown, what: string, min: number, max: number): number {
+  if (typeof value !== "number" || !Number.isInteger(value) || value < min || value > max) fail(`${what} must be an integer ${min}–${max}`);
+  return value;
+}
+
+export function parseLoomConfig(value: unknown, minStartUsableGiB: number): LoomConfig {
+  const raw = record(value, "loom", ["manifest", "manifestSha256", "root", "memoryGiB"]);
+  const { manifest, manifestSha256, root } = raw;
+  if (typeof manifest !== "string" || !MANIFEST.test(manifest)) fail("loom.manifest must be deploy/canary/loom/<name>.json");
+  if (typeof manifestSha256 !== "string" || !SHA256.test(manifestSha256)) fail("loom.manifestSha256 must be 64 lowercase hex");
+  if (typeof root !== "string" || !ROOT.test(root) || root.split("/").includes("..") || posix.normalize(root) !== root || root.endsWith("/")) {
+    fail("loom.root must be a canonical absolute path under /home/magnus");
+  }
+  const memoryGiB = integer(raw["memoryGiB"], "loom.memoryGiB", LOOM_MEMORY_GIB.min, LOOM_MEMORY_GIB.max);
+  if (minStartUsableGiB < memoryGiB + LOOM_MEMORY_GIB.hostReserve) {
+    fail(`minStartUsableGiB must be at least loom.memoryGiB + ${LOOM_MEMORY_GIB.hostReserve}`);
+  }
+  return { manifest, manifestSha256, root, memoryGiB };
+}
+
+export function parseLoomArm(value: unknown, what: string): LoomArm {
+  const raw = record(value, what, ["contextCapacity", "draftDepth"]);
+  return {
+    contextCapacity: integer(raw["contextCapacity"], `${what}.contextCapacity`, 4096, 262_144),
+    draftDepth: integer(raw["draftDepth"], `${what}.draftDepth`, 0, 15),
+  };
+}
+
+/** Parse the pinned manifest; provenance fields used only by the stage script are ignored here. */
+export function parseLoomManifest(text: string, expectedSha256: string): LoomManifest {
+  if (createHash("sha256").update(text).digest("hex") !== expectedSha256) fail("the Loom manifest sha256 does not match the config");
+  const raw = JSON.parse(text) as { preset?: unknown; files?: unknown };
+  if (typeof raw.preset !== "string" || !/^[a-z0-9][a-z0-9-]{0,31}$/.test(raw.preset)) fail("the Loom manifest needs a preset");
+  if (!Array.isArray(raw.files) || raw.files.length === 0 || raw.files.length > 200) fail("the Loom manifest must hold 1–200 files");
+  const seen = new Set<string>();
+  const files = raw.files.map((entry: unknown): LoomManifestFile => {
+    const f = (typeof entry === "object" && entry !== null ? entry : {}) as Record<string, unknown>;
+    const { path, bytes, sha256 } = f;
+    if (typeof path !== "string" || !FILE.test(path) || path.split("/").includes("..") || posix.normalize(path) !== path || path.endsWith("/") || seen.has(path)) {
+      fail("the Loom manifest has an unsafe or repeated path");
+    }
+    seen.add(path);
+    if (typeof bytes !== "number" || !Number.isSafeInteger(bytes) || bytes < 1) fail(`the Loom manifest has no size for ${path}`);
+    if (typeof sha256 !== "string" || !SHA256.test(sha256)) fail(`the Loom manifest has no sha256 for ${path}`);
+    return { path, bytes, sha256 };
+  });
+  for (const needed of ["bin/loom-serve", "package/model.json"]) if (!seen.has(needed)) fail(`the Loom manifest lacks ${needed}`);
+  return { preset: raw.preset, files };
+}
+
+/**
+ * Stat fingerprint of the whole staged tree, or null when it holds anything but directories and
+ * regular files. Compared around hashing and again right before spawn.
+ */
+export function snapshotLoomTree(root: string): string | null {
+  const rows: string[] = [];
+  const walk = (dir: string, rel: string): boolean => {
+    for (const name of readdirSync(dir).sort()) {
+      const full = join(dir, name);
+      const path = rel === "" ? name : `${rel}/${name}`;
+      const st = lstatSync(full, { bigint: true });
+      if (st.isDirectory()) {
+        if (!walk(full, path)) return false;
+      } else if (st.isFile()) {
+        rows.push(`${path}:${st.dev}:${st.ino}:${st.size}:${st.mtimeNs}:${st.ctimeNs}`);
+      } else {
+        return false;
+      }
+    }
+    return true;
+  };
+  try {
+    return lstatSync(root).isDirectory() && walk(root, "") ? JSON.stringify(rows) : null;
+  } catch {
+    return null;
+  }
+}
+
+async function sha256NoFollow(path: string): Promise<string> {
+  const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    if (!fstatSync(fd).isFile()) throw new Error("not a regular file");
+    const hash = createHash("sha256");
+    for await (const chunk of createReadStream("", { fd, autoClose: false, start: 0 })) hash.update(chunk as Buffer);
+    return hash.digest("hex");
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/** Prove that <root> holds exactly the manifest's files, byte for byte. */
+export async function verifyLoomTree(root: string, manifest: LoomManifest): Promise<{ problem: string | null; snapshot: string | null }> {
+  const bad = (detail: string): { problem: string; snapshot: null } => ({ problem: `${LOOM_PROBLEM_PREFIX}${detail}`, snapshot: null });
+  const before = snapshotLoomTree(root);
+  if (before === null) return bad("is missing, unreadable or holds something other than regular files");
+  const present = (JSON.parse(before) as string[]).map((row) => row.slice(0, row.indexOf(":")));
+  const pinned = new Set(manifest.files.map((f) => f.path));
+  const extra = present.find((path) => !pinned.has(path));
+  if (extra !== undefined) return bad("holds a file the manifest does not pin");
+  for (const file of manifest.files) {
+    if (!present.includes(file.path)) return bad(`lacks ${file.path}`);
+    try {
+      if ((await sha256NoFollow(join(root, file.path))) !== file.sha256) return bad(`has the wrong sha256 for ${file.path}`);
+    } catch {
+      return bad(`has an unreadable ${file.path}`);
+    }
+  }
+  if (snapshotLoomTree(root) !== before) return bad("changed during verification");
+  return { problem: null, snapshot: before };
+}
+
+/**
+ * The deployment document for one arm. One row and no prefix, session or checkpoint cache: the
+ * suite repeats the same prompt, and a cached prefix would report a prefill that never ran.
+ */
+export function loomDeployment(root: string, preset: string, model: string, arm: LoomArm): Record<string, unknown> {
+  return {
+    name: model,
+    model: { path: `${root}/package/model.json`, preset },
+    definition: {
+      kind: "text",
+      rows: 1,
+      max_sessions: 1,
+      context_capacity: arm.contextCapacity,
+      draft_depth: arm.draftDepth,
+      prefix_cache_capacity: 0,
+      session_cache_capacity: 0,
+      checkpoint_capacity: 0,
+    },
+  };
+}
+
+export function loomArgv(loom: LoomConfig, deploymentPath: string, socketPath: string): string[] {
+  return [
+    `${loom.root}/bin/loom-serve`,
+    `--device=${LOOM_DEVICE}`,
+    `--memory_bytes=${loom.memoryGiB}gib`,
+    "--model_capacity=1",
+    `--listen=unix:${socketPath}`,
+    `--model=${deploymentPath}`,
+  ];
+}
+
+export function socketPathProblem(path: string): string | null {
+  return Buffer.byteLength(path) <= MAX_SOCKET_PATH_BYTES ? null : "the Loom socket path is too long";
+}
+
+/** loom-serve keeps running after a failed model load, so /health alone would wait out the timeout. */
+export function loomLoadFailure(statusText: string): string | null {
+  try {
+    const parsed = JSON.parse(statusText) as { data?: Array<{ loom?: { registration?: unknown; error?: { message?: unknown } } }> };
+    const failed = parsed.data?.find((m) => m.loom?.registration === "failed");
+    if (failed === undefined) return null;
+    const message = failed.loom?.error?.message;
+    return typeof message === "string" ? message.slice(0, 300) : "no reason given";
+  } catch {
+    return null;
+  }
+}
+
+/** GET over the arm's UNIX socket; null while the server is not listening yet. */
+export function socketGet(socketPath: string, path: string, timeoutMs = 5_000): Promise<string | null> {
+  return new Promise((done) => {
+    const req = request({ socketPath, path, method: "GET", timeout: timeoutMs }, (res) => {
+      const chunks: Buffer[] = [];
+      res.on("data", (c: Buffer) => chunks.push(c));
+      res.on("end", () => done(Buffer.concat(chunks).toString("utf8")));
+      res.on("error", () => done(null));
+    });
+    req.on("timeout", () => req.destroy(new Error("timeout")));
+    req.on("error", () => done(null));
+    req.end();
+  });
+}
+
+/** Loopback relay to the arm's socket. Everything except the two test routes is refused. */
+export function startLoomRelay(port: number, socketPath: string): Promise<Server> {
+  const server = createServer((req, res) => {
+    const refuse = (status: number): void => {
+      res.writeHead(status, { "content-type": "application/json", connection: "close" });
+      res.end("{}");
+    };
+    const allowed = (req.method === "GET" && req.url === "/health") || (req.method === "POST" && req.url === "/v1/chat/completions");
+    if (!allowed) return refuse(404);
+    if (Number(req.headers["content-length"] ?? 0) > MAX_RELAY_BODY_BYTES) return refuse(413);
+    const headers: Record<string, string> = { host: "localhost" };
+    for (const name of ["content-type", "content-length", "transfer-encoding", "accept"]) {
+      const value = req.headers[name];
+      if (typeof value === "string") headers[name] = value;
+    }
+    const upstream = request({ socketPath, path: req.url, method: req.method, headers }, (answer) => {
+      res.writeHead(answer.statusCode ?? 502, { "content-type": answer.headers["content-type"] ?? "application/json" });
+      res.flushHeaders();
+      answer.on("error", () => res.destroy());
+      answer.pipe(res);
+    });
+    upstream.on("error", () => { if (res.headersSent) res.destroy(); else refuse(503); });
+    // A client that gives up (deadline, stop rule) must also end the generation upstream.
+    res.on("close", () => upstream.destroy());
+    req.pipe(upstream);
+  });
+  return new Promise((done, reject) => {
+    server.once("error", reject);
+    server.listen(port, "127.0.0.1", () => { server.removeListener("error", reject); done(server); });
+  });
+}
+
+export function stopLoomRelay(server: Server): Promise<void> {
+  return new Promise((done) => {
+    server.close(() => done());
+    server.closeAllConnections();
+  });
+}

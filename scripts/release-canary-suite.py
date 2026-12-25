@@ -772,6 +772,7 @@ def stream_once(args, chars: int) -> dict:
         "chunks_per_s": round((chunks - 1) / span, 2) if span and chunks > 1 else None,
         "end_to_end_tokens_per_s": round(e2e, 2) if e2e else None,
         "prefill_tps_server": number_or_none(timings.get("prompt_per_second")),
+        "cache_n": timings.get("cache_n"),
         "draft_n": timings.get("draft_n"),
         "draft_n_accepted": timings.get("draft_n_accepted"),
     }
@@ -893,6 +894,7 @@ def speed_checks(args, results):
                 chunks_per_s_median=med("chunks_per_s"),
                 end_to_end_tokens_per_s_median=med("end_to_end_tokens_per_s"),
                 prefill_tps_median=med("prefill_tps_server"),
+                cached_prompt_tokens=[r.get("cache_n") for r in runs],
                 draft_acceptance=acceptance,
                 draft_coverage=f"{sum(p is not None for p in pairs)}/{len(runs)} runs",
                 calibration=calibration,
