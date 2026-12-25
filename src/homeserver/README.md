@@ -1393,7 +1393,8 @@ at 131,072 context, one slot, F16 KV, Flash Attention, 2 GiB prompt cache). Cana
 `text-swedish`, `text-json`, `image` (2/2), `model-identity` (17/17), `speed-256/4000/16000`;
 load 10.0 s, wall 12m 05s, peak GTT 50.1 GiB, min usable RAM 63.6 GiB, OOM kill count unchanged
 (8); full measurement write-up with the Q8_0 and DFlash-2 arms in
-[`docs/glimmer-1.5-strix-halo-measurements.md`](../../docs/glimmer-1.5-strix-halo-measurements.md). Speed medians: 256 tok `14.24 tok/s` decode / `252.9 tok/s` prefill / `1.27 s` TTFT; 4000 tok
+[`docs/glimmer-1.5-strix-halo-measurements.md`](../../docs/glimmer-1.5-strix-halo-measurements.md).
+Speed medians: 256 tok `14.24 tok/s` decode / `252.9 tok/s` prefill / `1.27 s` TTFT; 4000 tok
 `14.08 tok/s` / `340.8 tok/s` / `10.24 s`; 16000 tok `13.91 tok/s` / `335.0 tok/s` / `47.93 s`.
 Prior `Q8_0` gateway image smoke test (2026-12-21, 32×32 solid red PNG with
 `reasoning_effort: "low"`): HTTP 200, `"red"` in 8.3 s, `finish_reason: "stop"`, `oomKillCount`
