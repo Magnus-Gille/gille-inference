@@ -262,7 +262,10 @@ export function createGateBProcedure(paths: GateBPaths = DEFAULT_GATE_B_PATHS): 
       if (sha256 === undefined || ids.length === 0 || !envLines.some((l) => l.startsWith("HOMESERVER_HOST_MEMORY_MODEL_BUDGETS_GIB="))) {
         throw new OpError("SNAPSHOT_EMPTY");
       }
-      const rosterText = ids.map((id) => `  "${id}":\n`).join("");
+      // The runner reads this file with existingKeys(), which needs the `models:` header since
+      // INFER-547 (b4037c0). Without it the runner saw an empty roster and its dry run died with
+      // no JSON (owner run 2026-12-19→25, INFER-558).
+      const rosterText = `models:\n${ids.map((id) => `  "${id}":\n`).join("")}`;
       const envText = `${envLines.join("\n")}\n`;
       ctx.host.writePrivate(join(dir, "roster.yaml"), rosterText);
       ctx.host.writePrivate(join(dir, "gateway-inputs.env"), envText);

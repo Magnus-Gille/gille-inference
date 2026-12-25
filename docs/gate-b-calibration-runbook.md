@@ -58,7 +58,9 @@ reclaim of any model, covers the plan's largest budgeted load plus the
 8 GiB floor. A pair counts both budgets: a config file is only a snapshot and does not prove that
 the running llama-swap evicts before it loads, so the larger-of-two rule stays off until eviction is
 verified against the running backend (INFER-624). The dry run prints the rule as `pairBudgetRule`
-and whether the file itself shows no `groups:` as `configFileShowsNoGroups`; `--pair a:b` /
+and whether the file itself shows no `groups:` as `configFileShowsNoGroups` (always true for the
+snapshot `npm run op -- gate-b` writes, which keeps only `models:` and the model headers, so it
+proves nothing there); `--pair a:b` /
 `--no-pairs` choose the pairs. While the rule is the sum, a run without `--pair` measures no pairs
 (2026-12-19): every default pair joins two big models whose summed budgets exceed the host, so the
 headroom check refused every default plan ("needs 176 GiB") and gate B could not start. The default
