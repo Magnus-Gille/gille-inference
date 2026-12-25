@@ -201,6 +201,19 @@ describe("op gate-b named failures from 2026-12-10", () => {
     expect(host.activeKeys()[0]).toMatch(/-k2$/);
   });
 
+  it("finish trusts the runner's proof when traffic swapped models after the window (INFER-558)", async () => {
+    const host = new FakeM5();
+    await act(host, "run");
+    host.completeRunner(startedUnit(host), { selfRevoke: false });
+    host.running = [{ model: "gemma4", state: "ready" }];
+    host.out = [];
+    expect(await act(host, "finish")).toBe(0);
+    const text = host.out.join("\n");
+    expect(text).toContain("INFO llama-swap kör inte längre qwen3-30b-instruct");
+    expect(text).toContain("| gpt-oss-120b | 5 |");
+    expectClean(host);
+  });
+
   it("a held window is reported and finish keeps the key for abort", async () => {
     const host = new FakeM5();
     await act(host, "run");
