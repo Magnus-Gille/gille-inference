@@ -469,7 +469,7 @@ describe("op canary", () => {
     finishOnWait(host, { clean: false });
     expect(await act(host, "run")).toBe(1);
     expect(errorCode(host)).toBe("FINISH_NOT_VERIFIED");
-    expect(host.out.join("\n")).toContain("NEJ den tillfälliga llama-servern är stoppad och porten stängd");
+    expect(host.out.join("\n")).toContain("NEJ den tillfälliga modellservern är stoppad och porten stängd");
     expect(host.activeKeys()).toHaveLength(1);
     expect(await act(host, "abort")).toBe(0);
     expect(host.activeKeys()).toEqual([]);

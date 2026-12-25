@@ -205,6 +205,39 @@ npm run op -- canary run --config infer-645-qwen4-parallel --approved-by-chat <m
   --expect gateway=<sha12> --expect runtime=<sha12> --no-wait
 ```
 
+**AMD Loom arms (INFER-537).** An arm with a `loom` object (`contextCapacity`, `draftDepth`) runs on
+`loom-serve` instead of llama-server; its `serverArgs` must be empty. The config's `loom` block names a
+manifest under `deploy/canary/loom/`, the manifest's sha256, the staged tree and the memory budget.
+`minStartUsableGiB` must cover the budget plus 8 GiB.
+
+- **Staging.** `python3 -I scripts/stage-loom-canary.py deploy/canary/infer-537-loom-qwen4.json` builds
+  the tree. It hard-links local weights that match the pinned sha256, downloads the rest from pinned
+  URLs, verifies every file and refuses to leave less than 60 GB free. `--dry-run` writes nothing.
+  It starts no server and needs no GPU window, but it writes to the M5 and so needs the usual ticket.
+- **Verification.** The runner refuses the run unless the tree holds exactly the pinned files. It hashes
+  them in preflight and again before every Loom arm, and a mismatch stops the whole run.
+- **Network.** loom-serve's HTTP listener includes unauthenticated model administration. It therefore
+  listens only on a UNIX socket in the arm's 0700 directory, and the runner relays `GET /health` and
+  `POST /v1/chat/completions` to the canary port.
+- **Fair numbers.** loom-serve 0.3.0 sends token counts but no `timings`, so every arm uses
+  `--decode-clock client`: tokens after the first divided by the time from first to last chunk. The
+  llama.cpp arm also keeps its own figure (`decode_tps_server_median`), which shows how far the client
+  clock is off. Compare that decode rate and TTFT. Server-side prefill tok/s and MTP draft acceptance
+  are not available for Loom. Its prefix, session and checkpoint caches are off, because the suite
+  repeats one prompt; `cached_prompt_tokens` must be 0 for every speed run on both engines. "Load s"
+  stops at `/health` 200 and may not cover the same work on both engines.
+- **Sampling.** Every request sets `--temperature 0`, because Loom's Qwen4 package decodes greedily by
+  default and its publisher marks sampled decoding on Strix Halo as failing. Speed under
+  production-style sampling stays unmeasured.
+- **Approval.** The owner's ask must name loom-serve, the staged tree and the manifest sha256, not only
+  llama-server. The llama.cpp build is identified by its release path; its bundle hash is recorded
+  only for `benchmark` arms.
+- **Verdict.** `EVIDENCE_ONLY`: such a run informs a decision and never qualifies a release.
+
+`deploy/canary/infer-537-loom-qwen4.json` compares the production llama.cpp
+text settings for `qwen4-35b-a3b` (without the image projector) with Loom on the same target weights, with and without Loom's MTP head. It measures
+one stream at a time and does not test images or tool calls.
+
 ## Adding the next model
 
 Change `deploy/canary/current.json` in a PR: model id, GGUF path and sha256, runtime binary, port

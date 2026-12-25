@@ -297,7 +297,7 @@ export function createCanaryProcedure(paths: CanaryPaths = DEFAULT_CANARY_PATHS)
       what = `modellen i ${resolvedPath}`;
       try {
         const c = readConfig({ ...ctx, ...(open === null ? {} : { state: open }) });
-        what = `${c.model} (${c.ticket}), armar ${c.arms.map((a) => a.label).join(", ")}, port ${c.port}`;
+        what = `${c.model} (${c.ticket}), armar ${c.arms.map((a) => a.label).join(", ")}, port ${c.port}${c.loom === null ? "" : `, Loom-träd ${c.loom.root} (manifest ${c.loom.manifestSha256.slice(0, 12)})`}`;
         win = c.windowSeconds;
         floor = c.minStartUsableGiB;
       } catch (err) {
@@ -325,7 +325,7 @@ export function createCanaryProcedure(paths: CanaryPaths = DEFAULT_CANARY_PATHS)
         { title: "Du skriver canary för att starta.", why: "En enda medveten bekräftelse." },
         {
           title: `Start av <körning>.service: RuntimeMaxSec=${unitRuntimeMaxSeconds(win)}s, TimeoutStopSec=${STOP_TIMEOUT_SECONDS / 60}min, KillMode=mixed, NoNewPrivileges, SupplementaryGroups=render video (GPU-åtkomst), nyckeln via LoadCredential; källfilen tas bort när enheten är aktiv.`,
-          why: `Runnern öppnar fönstret, kör testerna mot en tillfällig llama-server på loopback, stoppar den och släpper fönstret; fönstret slutar senast ${win / 60} min efter start, och enheten inklusive stopptid är borta innan gatewayens spärr släpps. Host guard (INFER-595) har tagit bort dig ur render/video, så enheten får GPU-grupperna själv; torrkörningen får dem inte eftersom den inte startar någon server.`,
+          why: `Runnern öppnar fönstret, kör testerna mot en tillfällig modellserver (llama-server, eller loom-serve för Loom-armar) på loopback, stoppar den och släpper fönstret; fönstret slutar senast ${win / 60} min efter start, och enheten inklusive stopptid är borta innan gatewayens spärr släpps. Host guard (INFER-595) har tagit bort dig ur render/video, så enheten får GPU-grupperna själv; torrkörningen får dem inte eftersom den inte startar någon server.`,
           root: [`systemd-run --unit=<körning> -p 'SupplementaryGroups=render video' … --window-end <start+${win / 60}min> --out-root ~/eval-runs/canary/<körning>`, "/bin/sh -s -- remove-key <körning> maintenance-key"],
         },
         {
@@ -457,6 +457,7 @@ export function createCanaryProcedure(paths: CanaryPaths = DEFAULT_CANARY_PATHS)
       if (r["ggufSha256Ok"] !== true) problems.push("GGUF-hashen stämmer inte");
       if (config !== null && config.draftGguf !== null && r["draftGgufSha256Ok"] !== true) problems.push("draft-GGUF-hashen stämmer inte");
       if (config !== null && config.mmproj !== null && r["mmprojSha256Ok"] !== true) problems.push("mmproj-hashen stämmer inte");
+      if (config !== null && config.loom !== null && r["loomTreeOk"] !== true) problems.push("Loom-trädet stämmer inte med manifestet");
       for (const unit of PROTECTED_UNITS) {
         if (!protectedUnits.some((u) => u.unit === unit && u.activeState === "active")) problems.push(`${unit} inte aktiv`);
       }
@@ -507,7 +508,7 @@ export function createCanaryProcedure(paths: CanaryPaths = DEFAULT_CANARY_PATHS)
       const opened = receipt.windowOpened !== false;
       // Every check fails closed: a missing or malformed field is a NO.
       const checks: Array<[boolean, string]> = [
-        [receipt.serversStopped === true, "den tillfälliga llama-servern är stoppad och porten stängd"],
+        [receipt.serversStopped === true, "den tillfälliga modellservern är stoppad och porten stängd"],
         [
           receipt.windowClosed === true && (!opened || receipt.closeError === null),
           opened ? "fönstret släppt och verifierat stängt av gatewayen" : "inget fönster öppnades, och gatewayen bekräftar att inget är aktivt",
@@ -550,7 +551,7 @@ export function createCanaryProcedure(paths: CanaryPaths = DEFAULT_CANARY_PATHS)
       // Only the gateway's own answer at the end of the run counts; "never opened" is not proof.
       if (receipt.windowClosed === true) out.push("Gatewayen bekräftade att inget fönster är aktivt.");
       else out.push(`Fönstret är inte bevisat släppt. Servern släpper det själv vid sin TTL, senast ${v(windowEnd === null ? "90 min efter start" : swedishTime(Date.parse(windowEnd) - 120_000))}.`);
-      out.push(receipt.serversStopped === true ? "Den tillfälliga llama-servern är stoppad." : "Den tillfälliga llama-servern är inte bevisat stoppad; enhetens stopp dödar hela dess process-grupp.");
+      out.push(receipt.serversStopped === true ? "Den tillfälliga modellservern är stoppad." : "Den tillfälliga modellservern är inte bevisat stoppad; enhetens stopp dödar hela dess process-grupp.");
       return out;
     },
   };

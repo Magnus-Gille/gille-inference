@@ -96,6 +96,27 @@ describe("release-canary-suite", () => {
     }
   );
 
+  it("measures an engine without timings by the client clock only when asked to", async () => {
+    const url = await startStub("loom_030");
+    const speed = (...extra: string[]): Result => runSuite(url, ["--only", "speed", ...extra]).byName["speed-50"]!;
+    expect(speed().passed).toBe(false);
+    const check = speed("--decode-clock", "client");
+    expect(check.passed).toBe(true);
+    expect(check.decode_sources).toEqual(["client-span"]);
+    expect(check.cached_prompt_tokens).toEqual([0, 0]);
+    expect(check.decode_tps_server_median).toBeNull();
+    // 100 tokens after the first over 79 gaps of at least 5 ms.
+    expect(check.decode_tps_median).toBeGreaterThan(20);
+    expect(check.decode_tps_median).toBeLessThan(254);
+  });
+
+  it("refuses a client-clock rate from a buffered answer", async () => {
+    const url = await startStub("loom_buffered");
+    const check = runSuite(url, ["--only", "speed", "--decode-clock", "client"]).byName["speed-50"]!;
+    expect(check.passed).toBe(false);
+    expect(check.decode_sources).toEqual(["unavailable"]);
+  });
+
   it("calibrates small speed prompts within a tight tolerance", async () => {
     const url = await startStub("good");
     const run = runSuite(url, ["--only", "speed", "--speed-prompts", "50,100"]);

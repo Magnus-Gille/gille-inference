@@ -1,0 +1,261 @@
+import { execFileSync, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+import { describe, expect, it } from "vitest";
+
+import { boundFetch, portClosed, runArm, runCanaryArmLoop } from "../scripts/release-canary.js";
+import {
+  LOOM_PROBLEM_PREFIX,
+  loomArgv,
+  loomDeployment,
+  loomLoadFailure,
+  parseLoomManifest,
+  socketPathProblem,
+  verifyLoomTree,
+  type LoomManifest,
+} from "../src/homeserver/loom-canary.js";
+import { canaryVerdict, isEvidenceOnly, parseCanaryConfig, type ArmResult, type CanaryConfig } from "../src/homeserver/release-canary.js";
+
+const CONFIG_PATH = "deploy/canary/infer-537-loom-qwen4.json";
+const TEXT = readFileSync(CONFIG_PATH, "utf8");
+const sha = (data: string | Buffer): string => createHash("sha256").update(data).digest("hex");
+
+type Raw = Record<string, unknown> & { arms: Array<Record<string, unknown>>; loom?: Record<string, unknown> };
+
+function mutate(fn: (c: Raw) => void): string {
+  const c = JSON.parse(TEXT) as Raw;
+  fn(c);
+  return JSON.stringify(c);
+}
+
+/** A staged tree with a stand-in loom-serve, plus a repo directory holding its manifest. */
+function stagedTree(serverSource: string): { dir: string; config: CanaryConfig; manifest: LoomManifest } {
+  const dir = mkdtempSync(join(tmpdir(), "loom-"));
+  const root = join(dir, "root");
+  const contents: Record<string, string> = { "bin/loom-serve": serverSource, "package/model.json": "{}\n", "package/parameter/w.gguf": "weights" };
+  for (const [path, text] of Object.entries(contents)) {
+    mkdirSync(join(root, path, ".."), { recursive: true });
+    writeFileSync(join(root, path), text);
+  }
+  chmodSync(join(root, "bin/loom-serve"), 0o755);
+  const text = JSON.stringify({ preset: "chat", files: Object.entries(contents).map(([path, t]) => ({ path, bytes: t.length, sha256: sha(t) })) });
+  mkdirSync(join(dir, "repo/deploy/canary/loom"), { recursive: true });
+  symlinkSync(join(process.cwd(), "scripts"), join(dir, "repo/scripts"));
+  writeFileSync(join(dir, "repo/deploy/canary/loom/x.json"), text);
+  const base = parseCanaryConfig(TEXT);
+  return {
+    dir,
+    manifest: parseLoomManifest(text, sha(text)),
+    config: { ...base, ggufSha256: sha("weights"), loom: { ...base.loom!, manifest: "deploy/canary/loom/x.json", manifestSha256: sha(text), root } },
+  };
+}
+
+function fakeServer(body: string): string {
+  return `#!${process.execPath}
+const arg = (n) => process.argv.find((a) => a.startsWith(n + "=")).slice(n.length + 1);
+const deployment = JSON.parse(require("node:fs").readFileSync(arg("--model"), "utf8"));
+require("node:http").createServer((q, r) => { ${body} }).listen(arg("--listen").slice("unix:".length));
+`;
+}
+
+function run(t: { dir: string; config: CanaryConfig }, port: number, suiteArgs: string[]): Promise<ArmResult> {
+  const config = { ...t.config, port };
+  const arm = { ...config.arms[1]!, suiteArgs };
+  return runArm(
+    { config, configSha256: "x", gatewayOrigin: "http://127.0.0.1:8080", gpuPci: null, runnerRelease: null, repo: join(t.dir, "repo"), gatewayToolChoiceNone: false },
+    arm, t.dir, boundFetch([`http://127.0.0.1:${port}`]), new AbortController().signal, { peakGtt: null, minUsable: null }, new Set(),
+  );
+}
+
+describe("Loom canary config", () => {
+  it("accepts the reviewed INFER-537 config and its pinned manifest", () => {
+    const c = parseCanaryConfig(TEXT);
+    const manifest = parseLoomManifest(readFileSync(c.loom!.manifest, "utf8"), c.loom!.manifestSha256);
+    expect(c.arms.map((a) => [a.label, a.required, a.loom?.draftDepth])).toEqual([["llama-prod", true, undefined], ["loom-mtp2", true, 2], ["loom-nomtp", false, 0]]);
+    // Same target weights and same questions on both engines.
+    expect(manifest.files.find((f) => f.path.endsWith("Q4_K_M.gguf"))!.sha256).toBe(c.ggufSha256);
+    expect(new Set(c.arms.map((a) => a.suiteArgs.join(" "))).size).toBe(1);
+    // Neither engine reports an explicit "no reasoning" signal, so that check would force a NO-GO.
+    expect(c.arms[0]!.suiteArgs[c.arms[0]!.suiteArgs.indexOf("--only") + 1]).toBe("text,long,speed");
+    expect(c.arms[0]!.suiteArgs[c.arms[0]!.suiteArgs.indexOf("--temperature") + 1]).toBe("0");
+    expect(c.arms[0]!.suiteArgs[c.arms[0]!.suiteArgs.indexOf("--decode-clock") + 1]).toBe("client");
+    expect(isEvidenceOnly(c)).toBe(true);
+  });
+
+  it.each([
+    ["a Loom arm without a pinned tree", (c: Raw) => { delete c.loom; }],
+    ["a pinned tree no arm uses", (c: Raw) => { c.arms = [c.arms[0]!]; }],
+    ["llama-server flags on a Loom arm", (c: Raw) => { c.arms[1]!["serverArgs"] = ["-c", "4096"]; }],
+    ["a budget the start floor does not cover", (c: Raw) => { c.loom!["memoryGiB"] = 65; }],
+    ["a tree outside /home/magnus", (c: Raw) => { c.loom!["root"] = "/opt/loom"; }],
+    ["a tree path with ..", (c: Raw) => { c.loom!["root"] = "/home/magnus/loom/../x"; }],
+    ["a manifest outside deploy/canary/loom", (c: Raw) => { c.loom!["manifest"] = "deploy/canary/current.json"; }],
+    ["an unknown loom field", (c: Raw) => { c.loom!["listen"] = "0.0.0.0:80"; }],
+    ["an unknown loom arm field", (c: Raw) => { (c.arms[1]!["loom"] as Record<string, unknown>)["device"] = "task"; }],
+    ["a draft depth the package refuses", (c: Raw) => { (c.arms[1]!["loom"] as Record<string, unknown>)["draftDepth"] = 8; }],
+  ])("refuses %s", (_name, fn) => {
+    expect(() => parseCanaryConfig(mutate(fn))).toThrow(/canary config/);
+  });
+
+  it("refuses a manifest with another sha256 or an escaping path", () => {
+    expect(() => parseLoomManifest("{}", "0".repeat(64))).toThrow(/sha256 does not match/);
+    const text = JSON.stringify({ preset: "chat", files: [{ path: "bin/../../x", bytes: 1, sha256: "0".repeat(64) }] });
+    expect(() => parseLoomManifest(text, sha(text))).toThrow(/unsafe or repeated path/);
+  });
+
+  it("never gives loom-serve a TCP port and turns its caches off", () => {
+    const c = parseCanaryConfig(TEXT);
+    const argv = loomArgv(c.loom!, "/run/d.json", "/run/s.sock");
+    expect(argv.filter((a) => a.startsWith("--listen"))).toEqual(["--listen=unix:/run/s.sock"]);
+    expect(argv).toContain("--memory_bytes=60gib");
+    expect(loomDeployment("/r", "chat", c.model, c.arms[1]!.loom!)).toMatchObject({
+      name: "qwen4-35b-a3b",
+      definition: { draft_depth: 2, prefix_cache_capacity: 0, session_cache_capacity: 0, checkpoint_capacity: 0 },
+    });
+    expect(socketPathProblem(`/${"x".repeat(120)}`)).not.toBeNull();
+  });
+
+  it("reports evidence, never GO, for a run with Loom arms", () => {
+    const passed = { required: true, skipped: null, serverReady: true, suiteExit: 0, suitePassed: 1, suiteTotal: 1, failedChecks: [], toolcallVerdict: null, serverStopped: true, error: null } as unknown as ArmResult;
+    expect(canaryVerdict([passed], null, isEvidenceOnly(parseCanaryConfig(TEXT)))).toBe("EVIDENCE_ONLY");
+  });
+});
+
+describe("pinned Loom tree", () => {
+  it("accepts exactly the pinned files and refuses changed, extra, missing or linked ones", async () => {
+    const good = stagedTree("x");
+    expect((await verifyLoomTree(good.config.loom!.root, good.manifest)).problem).toBeNull();
+    const cases: Array<[RegExp, (root: string) => void]> = [
+      [/wrong sha256 for package\/parameter\/w.gguf/, (root) => writeFileSync(join(root, "package/parameter/w.gguf"), "other!!")],
+      [/does not pin/, (root) => writeFileSync(join(root, "bin/extra.so"), "x")],
+      [/other than regular files/, (root) => symlinkSync("/etc/passwd", join(root, "package/link"))],
+    ];
+    for (const [expected, change] of cases) {
+      const t = stagedTree("x");
+      change(t.config.loom!.root);
+      const { problem } = await verifyLoomTree(t.config.loom!.root, t.manifest);
+      expect(problem).toMatch(expected);
+      expect(problem!.startsWith(LOOM_PROBLEM_PREFIX)).toBe(true);
+    }
+    const lacking = { ...good.manifest, files: [...good.manifest.files, { path: "package/gone", bytes: 1, sha256: "0".repeat(64) }] };
+    expect((await verifyLoomTree(good.config.loom!.root, lacking)).problem).toMatch(/lacks package\/gone/);
+  });
+});
+
+describe("Loom arm against a stand-in server", () => {
+  it("relays only the test routes, runs the suite and closes the port", async () => {
+    // Health is fine only when the deployment names the canary model; status shows it ready.
+    const t = stagedTree(fakeServer(`
+      const hit = q.method + " " + q.url;
+      const log = (line) => require("node:fs").appendFileSync(arg("--model") + ".hits", line + "\\n");
+      log(hit);
+      if (q.method === "POST") { let body = ""; q.on("data", (c) => { body += c; }); q.on("end", () => { log("temperature " + JSON.parse(body).temperature); r.statusCode = 500; r.end("{}"); }); return; }
+      if (hit === "GET /health") { r.statusCode = deployment.name === "qwen4-35b-a3b" ? 200 : 503; return r.end("{}"); }
+      if (hit === "GET /v1/status") return r.end('{"data":[]}');
+      r.statusCode = 500; r.end("{}");`));
+    const pending = run(t, 5927, ["--only", "text", "--thinking-control", "none", "--suite-deadline", "20", "--timeout", "5", "--temperature", "0"]);
+    const dir = join(t.dir, "loom-mtp2");
+    let admin = 0;
+    while (admin === 0) {
+      admin = await fetch("http://127.0.0.1:5927/v1/models/register", { method: "POST", body: "{}" }).then((r) => r.status, () => 0);
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    const result = await pending;
+    expect(admin).toBe(404);
+    expect(result.serverReady).toBe(true);
+    expect(result.serverStopped).toBe(true);
+    expect(await portClosed(5927)).toBe(true);
+    const hits = readFileSync(join(dir, "loom-deployment.json.hits"), "utf8");
+    expect(hits).toContain("POST /v1/chat/completions");
+    expect(hits).toContain("temperature 0");
+    expect(hits).not.toContain("register");
+    expect(statSync(dir).mode & 0o777).toBe(0o700);
+  }, 60_000);
+
+  it("stops at once with the reason when the model fails to load", async () => {
+    const t = stagedTree(fakeServer(`
+      if (q.url === "/v1/status") return r.end(JSON.stringify({ data: [{ loom: { registration: "failed", error: { message: "RESOURCE_EXHAUSTED" } } }] }));
+      r.statusCode = 503; r.end("{}");`));
+    const started = Date.now();
+    const result = await run(t, 5922, ["--only", "text"]);
+    expect(result.error).toMatch(/^the model failed to load/);
+    expect(readFileSync(join(t.dir, "loom-mtp2/loom-load-failure.txt"), "utf8")).toBe("RESOURCE_EXHAUSTED\n");
+    expect(result.serverReady).toBe(false);
+    expect(result.serverStopped).toBe(true);
+    expect(result.suiteExit).toBeNull();
+    expect(Date.now() - started).toBeLessThan(20_000);
+    expect(loomLoadFailure("not json")).toBeNull();
+  }, 60_000);
+
+  it("refuses a manifest that pins other target weights than the llama.cpp arm", async () => {
+    const t = stagedTree("x");
+    const result = await run({ ...t, config: { ...t.config, ggufSha256: "0".repeat(64) } }, 5923, ["--only", "text"]);
+    expect(result.error!.startsWith(LOOM_PROBLEM_PREFIX)).toBe(true);
+    expect(existsSync(join(t.dir, "loom-mtp2", "server.log"))).toBe(false);
+  });
+
+  it("never starts a changed tree, and that stops the whole run even on an optional arm", async () => {
+    const t = stagedTree("x");
+    writeFileSync(join(t.config.loom!.root, "bin/loom-serve"), "y");
+    const result = await run(t, 5921, ["--only", "text"]);
+    expect(result.error).toMatch(/wrong sha256 for bin\/loom-serve/);
+    expect(existsSync(join(t.dir, "loom-mtp2", "server.log"))).toBe(false);
+    const trips: string[] = [];
+    await runCanaryArmLoop({
+      config: { ...t.config, arms: [{ ...t.config.arms[2]!, minChildSecondsLeft: 0 }] },
+      childDeadlineAt: Date.now() + 1e6, signal: new AbortController().signal, getStopReason: () => null, trip: (r) => trips.push(r),
+      checkWindow: async () => undefined, approvedGateway: undefined, readUsableBytes: async () => 100 * 1024 ** 3,
+      executeArm: async () => result, skippedArm: () => result, activeServersCount: () => 0,
+    });
+    expect(trips).toEqual([result.error]);
+  });
+});
+
+describe("stage-loom-canary.py", () => {
+  function fixture(): { repo: string; root: string; local: string; stage: (...args: string[]) => ReturnType<typeof spawnSync> } {
+    const repo = mkdtempSync(join(tmpdir(), "loom-stage-"));
+    const [root, local] = [join(repo, "out/tree"), join(repo, "local.gguf")];
+    writeFileSync(local, "weights");
+    const wheel = join(repo, "out/tree.whl");
+    mkdirSync(join(repo, "out"));
+    execFileSync("python3", ["-I", "-c", "import sys,zipfile\nwith zipfile.ZipFile(sys.argv[1],'w') as z: z.writestr('s/loom-serve','bin')", wheel]);
+    const manifest = JSON.stringify({
+      preset: "chat",
+      sdk: { wheelUrl: "https://files.pythonhosted.org/none.whl", wheelSha256: sha(readFileSync(wheel)) },
+      files: [
+        { path: "bin/loom-serve", bytes: 3, sha256: sha("bin"), wheelMember: "s/loom-serve" },
+        { path: "package/w.gguf", bytes: 7, sha256: sha("weights"), linkFrom: local },
+      ],
+    });
+    writeFileSync(join(repo, "m.json"), manifest);
+    writeFileSync(join(repo, "c.json"), JSON.stringify({ loom: { manifest: "m.json", manifestSha256: sha(manifest), root } }));
+    return { repo, root, local, stage: (...args) => spawnSync("python3", ["-I", "scripts/stage-loom-canary.py", "--repo", repo, "--min-free-gb", "0", ...args, "c.json"], { encoding: "utf8" }) };
+  }
+
+  it("links the local weights, unpacks the SDK and is a no-op the second time", () => {
+    const f = fixture();
+    expect(f.stage("--dry-run").status).toBe(0);
+    expect(existsSync(f.root)).toBe(false);
+    expect(f.stage().status).toBe(0);
+    expect(statSync(join(f.root, "package/w.gguf")).ino).toBe(statSync(f.local).ino);
+    expect(statSync(join(f.root, "bin/loom-serve")).mode & 0o111).not.toBe(0);
+    const again = f.stage();
+    expect(again.status).toBe(0);
+    expect(String(again.stdout).match(/^present/gm)).toHaveLength(2);
+  });
+
+  it("refuses differing local weights without a download, foreign files and too little disk", () => {
+    const f = fixture();
+    writeFileSync(f.local, "changed");
+    expect(String(f.stage().stderr)).toMatch(/local copy is missing or differs/);
+    const g = fixture();
+    mkdirSync(join(g.root, "package"), { recursive: true });
+    writeFileSync(join(g.root, "package/w.gguf"), "foreign");
+    expect(String(g.stage().stderr)).toMatch(/exists with other content/);
+    expect(readFileSync(join(g.root, "package/w.gguf"), "utf8")).toBe("foreign");
+    expect(String(fixture().stage("--min-free-gb", "9999999").stderr)).toMatch(/less than/);
+  });
+});

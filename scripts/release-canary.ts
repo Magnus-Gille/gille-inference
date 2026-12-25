@@ -34,6 +34,7 @@ import { spawn, execFile, type ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
 import { accessSync, closeSync, constants, createReadStream, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readlinkSync, realpathSync, statfsSync, writeFileSync, appendFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
+import type { Server } from "node:http";
 import { release as kernelRelease } from "node:os";
 import { connect } from "node:net";
 import { dirname, join, resolve } from "node:path";
@@ -50,6 +51,20 @@ import {
   type ProtectedUnitState,
 } from "../src/homeserver/gate-b-calibration.js";
 import { readPciDeviceGttUsed } from "../src/homeserver/host-memory-admission.js";
+import {
+  LOOM_PROBLEM_PREFIX,
+  loomArgv,
+  loomDeployment,
+  loomLoadFailure,
+  parseLoomManifest,
+  snapshotLoomTree,
+  socketGet,
+  socketPathProblem,
+  startLoomRelay,
+  stopLoomRelay,
+  verifyLoomTree,
+  type LoomManifest,
+} from "../src/homeserver/loom-canary.js";
 import { runMaintenanceWindowCommand } from "../src/homeserver/maintenance-window-client.js";
 import { versionMatchesCommit } from "../src/homeserver/roster-change.js";
 import { runtimeVersionProvesCommit } from "../src/homeserver/strix-speculation-experiment.js";
@@ -60,6 +75,7 @@ import {
   canaryVerdict,
   floorViolation,
   hostAnomaly,
+  isEvidenceOnly,
   parseCanaryConfig,
   parseProcStatusRssBytes,
   parseVmstatSwapPages,
@@ -374,6 +390,15 @@ export async function hashRuntimeBundleNoFollow(runtimeBin: string): Promise<{ b
   };
 }
 
+/** The pinned Loom manifest from the runner's own release, checked against the config's sha256. */
+function readLoomManifest(config: CanaryConfig, repo: string): LoomManifest {
+  if (config.loom === null) throw new Error("the config pins no loom tree");
+  const manifest = parseLoomManifest(readRegularUtf8NoFollow(join(repo, config.loom.manifest), 256 * 1024), config.loom.manifestSha256);
+  // The arms compare engines, so both must load the same target weights.
+  if (!manifest.files.some((f) => f.sha256 === config.ggufSha256)) throw new Error("the Loom manifest does not pin the config's GGUF");
+  return manifest;
+}
+
 function readInputs(args: string[]): Inputs {
   const repo = process.cwd();
   const configPath = resolve(repo, flag("--config", args) ?? DEFAULT_CONFIG);
@@ -422,6 +447,17 @@ async function staticProblems(
     accessSync(config.runtimeBin, constants.X_OK);
   } catch {
     problems.push("the runtime binary is missing or not executable");
+  }
+  let loomOk: boolean | null = null;
+  if (config.loom !== null) {
+    let problem: string | null;
+    try {
+      problem = (await verifyLoomTree(config.loom.root, readLoomManifest(config, repo))).problem;
+    } catch (err) {
+      problem = `${LOOM_PROBLEM_PREFIX}manifest cannot be used: ${errorText(err)}`;
+    }
+    loomOk = problem === null;
+    if (problem !== null) problems.push(problem);
   }
   const hasBenchmark = config.arms.some((a) => a.benchmark !== undefined);
   let runtimeBinarySha256: string | null = null;
@@ -534,6 +570,7 @@ async function staticProblems(
       ggufSha256Ok: ggufOk,
       draftGgufSha256Ok: draftOk,
       mmprojSha256Ok: mmprojOk,
+      loomTreeOk: loomOk,
       runtimeBinarySha256Ok: hasBenchmark ? runtimeBinarySha256 !== null : null,
       runtimeBinarySha256,
       runtimeBundleSha256,
@@ -652,9 +689,16 @@ function sleep(ms: number, signal: AbortSignal): Promise<void> {
   });
 }
 
-async function waitHealthy(origin: string, server: Proc, fetchImpl: typeof fetch, signal: AbortSignal): Promise<boolean> {
+async function waitHealthy(
+  origin: string,
+  server: Proc,
+  fetchImpl: typeof fetch,
+  signal: AbortSignal,
+  loadFailed?: () => Promise<boolean>,
+): Promise<boolean> {
   const until = Date.now() + HEALTH_TIMEOUT_MS;
   while (Date.now() < until && !server.done) {
+    if (loadFailed !== undefined && await loadFailed()) return false;
     try {
       const res = await fetchImpl(`${origin}/health`, { signal: AbortSignal.any([signal, AbortSignal.timeout(5_000)]) });
       await res.arrayBuffer().catch(() => undefined);
@@ -763,7 +807,26 @@ export async function runArm(
       return result;
     }
   }
-  if (config.mmproj !== null && config.mmprojSha256 !== null) {
+  let loomSnap: string | null = null;
+  let loomManifest: LoomManifest | null = null;
+  const loomSocket = join(dir, "loom.sock");
+  if (arm.loom !== undefined) {
+    let problem: string | null;
+    try {
+      loomManifest = readLoomManifest(config, repo);
+      const verified = await verifyLoomTree(config.loom!.root, loomManifest);
+      loomSnap = verified.snapshot;
+      problem = verified.problem ?? socketPathProblem(loomSocket);
+    } catch (err) {
+      problem = `${LOOM_PROBLEM_PREFIX}manifest cannot be used: ${errorText(err)}`;
+    }
+    if (problem !== null || signal.aborted) {
+      result.error = problem ?? "stopped";
+      result.serverStopped = true;
+      return result;
+    }
+  }
+  if (config.mmproj !== null && config.mmprojSha256 !== null && arm.loom === undefined) {
     const before = readFileSnap(config.mmproj);
     const problem = await pinnedFileProblem(config.mmproj, config.mmprojSha256, "mmproj");
     if (problem !== null) {
@@ -880,6 +943,11 @@ export async function runArm(
     result.serverStopped = true;
     return result;
   }
+  if (arm.loom !== undefined && snapshotLoomTree(config.loom!.root) !== loomSnap) {
+    result.error = `${LOOM_PROBLEM_PREFIX}changed while revalidating the maintenance window`;
+    result.serverStopped = true;
+    return result;
+  }
   if (runtimeBundleSnap !== null && snapshotRuntimeBundleSync(config.runtimeBin) !== runtimeBundleSnap) {
     result.error = `${RUNTIME_PROBLEM_PREFIX}bundle changed while revalidating the maintenance window`;
     result.serverStopped = true;
@@ -907,16 +975,32 @@ export async function runArm(
     result.serverStopped = true;
     return result;
   }
-  log(`arm ${arm.label}: starting llama-server on ${canaryOrigin(config)}`);
+  log(`arm ${arm.label}: starting ${arm.loom === undefined ? "llama-server" : "loom-serve"} on ${canaryOrigin(config)}`);
   const swapBefore = readVmstatSwap();
   const t0 = Date.now();
-  const server = start(serverArgv(config, arm), join(dir, "server.log"));
+  let argv = serverArgv(config, arm);
+  if (arm.loom !== undefined) {
+    const deployment = join(dir, "loom-deployment.json");
+    writeFileSync(deployment, `${JSON.stringify(loomDeployment(config.loom!.root, loomManifest!.preset, config.model, arm.loom), null, 2)}\n`, { mode: 0o600 });
+    argv = loomArgv(config.loom!, deployment, loomSocket);
+  }
+  const server = start(argv, join(dir, "server.log"));
+  let relay: Server | null = null;
   tracker.serverPid = server.child.pid ?? null;
   servers.add(server);
   try {
-    result.serverReady = await waitHealthy(canaryOrigin(config), server, fetchImpl, signal);
+    if (arm.loom !== undefined) relay = await startLoomRelay(config.port, loomSocket);
+    let loomFailed = false;
+    result.serverReady = await waitHealthy(canaryOrigin(config), server, fetchImpl, signal, arm.loom === undefined ? undefined : async () => {
+      const reason = loomLoadFailure((await socketGet(loomSocket, "/v1/status")) ?? "");
+      if (reason === null) return false;
+      loomFailed = true;
+      // The engine's text can name host paths: it stays in the arm's evidence, not in the summary.
+      writeFileSync(join(dir, "loom-load-failure.txt"), `${reason}\n`, { mode: 0o600 });
+      return true;
+    });
     if (!result.serverReady) {
-      result.error = server.done ? "the server exited before it was healthy" : signal.aborted ? "stopped" : "the server was not healthy within 10 minutes";
+      result.error = loomFailed ? "the model failed to load (reason in loom-load-failure.txt)" : server.done ? "the server exited before it was healthy" : signal.aborted ? "stopped" : "the server was not healthy within 10 minutes";
       return result;
     }
     if (signal.aborted) {
@@ -970,6 +1054,7 @@ export async function runArm(
     if (finalRss !== null) tracker.peakServerRss = Math.max(tracker.peakServerRss ?? 0, finalRss);
     tracker.serverPid = null;
     await stopProc(server, SERVER_STOP_GRACE_MS);
+    if (relay !== null) await stopLoomRelay(relay);
     const swapAfter = readVmstatSwap();
     result.serverStopped = server.done && (await portClosed(config.port));
     if (result.serverStopped) servers.delete(server);
@@ -1062,7 +1147,7 @@ export async function runCanaryArmLoop(opts: {
     arms.push(ran);
     // A draft that changed after preflight stops the run, even on an optional arm: the
     // verdict must not stay GO when pinned bytes moved during the window.
-    if (ran.error !== null && (ran.error.startsWith(DRAFT_PROBLEM_PREFIX) || ran.error.startsWith(MMPROJ_PROBLEM_PREFIX) || ran.error.startsWith(MODEL_PROBLEM_PREFIX) || ran.error.startsWith(RUNTIME_PROBLEM_PREFIX))) {
+    if (ran.error !== null && (ran.error.startsWith(DRAFT_PROBLEM_PREFIX) || ran.error.startsWith(MMPROJ_PROBLEM_PREFIX) || ran.error.startsWith(MODEL_PROBLEM_PREFIX) || ran.error.startsWith(RUNTIME_PROBLEM_PREFIX) || ran.error.startsWith(LOOM_PROBLEM_PREFIX))) {
       opts.trip(ran.error);
       continue;
     }
@@ -1382,14 +1467,14 @@ async function main(): Promise<void> {
               opened.runningModels,
               parseRunning(await res.json()),
               config.model,
-              config.arms.some((a) => a.benchmark !== undefined) && approvedIncludesModel,
+              isEvidenceOnly(config) && approvedIncludesModel,
             );
             residencyRead = true;
           } catch (err) {
             residency = [`residency unreadable: ${errorText(err)}`];
           }
-          const hasBenchmarkConfig = config.arms.some((a) => a.benchmark !== undefined);
-          return (canaryVerdict(arms, stopReason, hasBenchmarkConfig) === "GO" || canaryVerdict(arms, stopReason, hasBenchmarkConfig) === "EVIDENCE_ONLY") && residency.length === 0 ? 0 : 1;
+          const evidenceOnly = isEvidenceOnly(config);
+          return (canaryVerdict(arms, stopReason, evidenceOnly) === "GO" || canaryVerdict(arms, stopReason, evidenceOnly) === "EVIDENCE_ONLY") && residency.length === 0 ? 0 : 1;
         },
       },
     );
@@ -1409,9 +1494,9 @@ async function main(): Promise<void> {
   // The gateway's own word, whatever happened above: an open that timed out after the gateway
   // committed it, or a failed close, shows up here as an active window.
   const windowClosed = await windowInactive(inputs.gatewayOrigin, apiKey, fetchImpl);
-  const hasBenchmarkConfig = config.arms.some((a) => a.benchmark !== undefined);
+  const evidenceOnly = isEvidenceOnly(config);
   const verdict = residency.length === 0 && closeError === null && windowClosed && serversStopped && anomaly === null
-    ? canaryVerdict(arms, stopReason, hasBenchmarkConfig)
+    ? canaryVerdict(arms, stopReason, evidenceOnly)
     : "NO-GO";
   const endStateVerified = windowClosed && serversStopped && anomaly === null && (!windowOpened || (closeError === null && residencyRead && residency.length === 0));
   const keySelfRevoked = endStateVerified ? await selfRevoke(inputs.gatewayOrigin, apiKey, process.env["CANARY_KEY_ALIAS"], fetchImpl) : false;

@@ -22,7 +22,7 @@ Checks (PASS/FAIL, raw answers kept in results.json):
   speed-<N>      streamed requests at a calibrated prompt size (every run within max(tolerance x N,
                  8) tokens): TTFT, and decode tokens/s only from llama.cpp `timings`; chunks/s and
                  end-to-end rates are reported separately; MTP draft acceptance only from complete
-                 counter pairs
+                 counter pairs; --decode-clock client uses the first-to-last-chunk span instead
 
   model-identity every response must name --model (or an --accept-model alias); a response
                  without a model id makes it unverified, another id is a mismatch
@@ -380,8 +380,16 @@ def thinking_fields(args, on: bool) -> dict:
     return {}
 
 
+def sampling_fields(args) -> dict:
+    """An explicit temperature on every request, so two engines with different defaults (one greedy,
+    one sampling) answer under the same rule. Unset, each server's own default applies."""
+    temperature = getattr(args, "temperature", None)
+    return {} if temperature is None else {"temperature": temperature}
+
+
 def chat(args, messages, **extra) -> dict:
     body = {"model": args.model, "messages": messages, "max_tokens": extra.pop("max_tokens", 1024)}
+    body.update(sampling_fields(args))
     body.update(extra)
     t0 = time.monotonic()
     deadline = request_deadline(args, t0)
@@ -703,6 +711,7 @@ def stream_once(args, chars: int) -> dict:
         "stream": True,
         "stream_options": {"include_usage": True},
         **thinking_fields(args, False),
+        **sampling_fields(args),
         "cache_prompt": False,
     }
     t0 = time.monotonic()
@@ -752,8 +761,13 @@ def stream_once(args, chars: int) -> dict:
     # Decode tokens/s only from the server's own decode timing. Usage totals over a wall-clock span
     # are skewed by multi-token first chunks and buffered delivery, so they are reported apart as an
     # end-to-end rate (all completion tokens over request start to last content).
+    # --decode-clock client is for comparing engines when one of them reports no decode timing: the
+    # same client-side span is then used for every engine, and the server's figure is kept beside it.
     server_tps = timings.get("predicted_per_second")
-    if isinstance(server_tps, (int, float)) and not isinstance(server_tps, bool) and math.isfinite(server_tps) \
+    client_tps = client_decode_tps(completion, chunks, span)
+    if args.decode_clock == "client":
+        decode_tps, source = client_tps, "unavailable" if client_tps is None else "client-span"
+    elif isinstance(server_tps, (int, float)) and not isinstance(server_tps, bool) and math.isfinite(server_tps) \
             and server_tps > 0:
         decode_tps, source = float(server_tps), "server-timings"
     else:
@@ -769,12 +783,35 @@ def stream_once(args, chars: int) -> dict:
         "ttft_s": round(first - t0, 4),
         "decode_tps": round(decode_tps, 2) if decode_tps else None,
         "decode_source": source,
+        "decode_tps_server": number_or_none(server_tps),
         "chunks_per_s": round((chunks - 1) / span, 2) if span and chunks > 1 else None,
         "end_to_end_tokens_per_s": round(e2e, 2) if e2e else None,
         "prefill_tps_server": number_or_none(timings.get("prompt_per_second")),
+        "cache_n": cached_prompt_tokens(usage, timings),
         "draft_n": timings.get("draft_n"),
         "draft_n_accepted": timings.get("draft_n_accepted"),
     }
+
+
+CLIENT_SPAN_MIN_TOKENS = 64  # below this, tokens hidden in the first chunk distort the rate
+CLIENT_SPAN_MIN_CHUNKS = 16  # fewer chunks mean buffered delivery: the span is not decode time
+
+
+def client_decode_tps(completion, chunks: int, span) -> float | None:
+    """Tokens after the first per second between the first and last content chunk. The first chunk
+    may hold a few speculative tokens, so the answer must be long and arrive in many chunks."""
+    if not is_count(completion) or completion < CLIENT_SPAN_MIN_TOKENS or chunks < CLIENT_SPAN_MIN_CHUNKS or not span:
+        return None
+    return (completion - 1) / span
+
+
+def cached_prompt_tokens(usage: dict, timings: dict):
+    """Prompt tokens served from a cache: the OpenAI usage field, else llama.cpp's cache_n."""
+    details = usage.get("prompt_tokens_details")
+    value = details.get("cached_tokens") if isinstance(details, dict) else None
+    if not is_count(value):
+        value = timings.get("cache_n")
+    return value if is_count(value) else None
 
 
 def number_or_none(value):
@@ -889,10 +926,12 @@ def speed_checks(args, results):
                 prompt_tokens=med("prompt_tokens"),
                 ttft_s_median=med("ttft_s"),
                 decode_tps_median=med("decode_tps"),
+                decode_tps_server_median=med("decode_tps_server"),
                 decode_sources=sorted({r["decode_source"] for r in runs}),
                 chunks_per_s_median=med("chunks_per_s"),
                 end_to_end_tokens_per_s_median=med("end_to_end_tokens_per_s"),
                 prefill_tps_median=med("prefill_tps_server"),
+                cached_prompt_tokens=[r.get("cache_n") for r in runs],
                 draft_acceptance=acceptance,
                 draft_coverage=f"{sum(p is not None for p in pairs)}/{len(runs)} runs",
                 calibration=calibration,
@@ -1073,6 +1112,11 @@ def parse_args(argv=None):
     ap.add_argument("--thinking-control", choices=("kwargs", "effort", "effort-low", "none"), default="kwargs",
                     help="how to request thinking on/off: chat_template_kwargs.enable_thinking (llama-server, "
                          "default), reasoning_effort high/off, reasoning_effort high/low (off stays unverified), or nothing")
+    ap.add_argument("--decode-clock", choices=("server", "client"), default="server",
+                    help="decode tokens/s from the server's own timings (default), or from the client-side span "
+                         "between first and last content chunk, for engines without timings")
+    ap.add_argument("--temperature", type=float, default=None,
+                    help="send this temperature on every request (default: the server's own sampling default)")
     ap.add_argument("--suite-deadline", type=float, default=3600,
                     help="wall-clock limit for the whole run, seconds; later checks are not started")
     ap.add_argument("--accept-model", action="append", default=[],
