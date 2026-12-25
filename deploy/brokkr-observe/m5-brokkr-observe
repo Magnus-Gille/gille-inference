@@ -18,6 +18,7 @@ import grp
 import json
 import os
 import re
+import select
 import shutil
 import stat
 import subprocess
@@ -165,6 +166,10 @@ def _open_nofollow_ro(path):
     flags = os.O_RDONLY
     if hasattr(os, "O_NOFOLLOW"):
         flags |= os.O_NOFOLLOW
+    if hasattr(os, "O_NONBLOCK"):
+        flags |= os.O_NONBLOCK
+    if hasattr(os, "O_NOCTTY"):
+        flags |= os.O_NOCTTY
     return os.open(path, flags)
 
 
@@ -179,8 +184,8 @@ def _read_regular_lines(path):
         if not stat.S_ISREG(st.st_mode):
             return None
         with os.fdopen(fd, "rb") as f:
-            raw = f.read(MAX_TEXT_READ_BYTES + 1)
             fd = -1
+            raw = f.read(MAX_TEXT_READ_BYTES + 1)
         if len(raw) > MAX_TEXT_READ_BYTES:
             return None
         return raw.decode("utf-8", errors="replace").splitlines()
@@ -307,7 +312,61 @@ def _root_path(root, abs_path):
     return os.path.join(root, abs_path.lstrip("/"))
 
 
-def probe_journal(root, path_env, now_epoch):
+def _read_first_line_bounded(cmd_argv, path_env, timeout_s=SUBPROCESS_TIMEOUT_S, max_bytes=4096):
+    """Run cmd_argv, read at most max_bytes up to the first newline within timeout_s, then stop it."""
+    proc = None
+    buf = bytearray()
+    try:
+        proc = subprocess.Popen(
+            cmd_argv,
+            shell=False,
+            env={"PATH": path_env, "LC_ALL": "C"},
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            bufsize=0,
+        )
+        if proc.stdout is not None:
+            fd = proc.stdout.fileno()
+            deadline = time.monotonic() + timeout_s
+            while len(buf) < max_bytes:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return ""
+                ready, _, _ = select.select([fd], [], [], remaining)
+                if not ready:
+                    return ""
+                chunk = os.read(fd, max_bytes - len(buf))
+                if not chunk:
+                    break
+                nl = chunk.find(b"\n")
+                if nl >= 0:
+                    buf.extend(chunk[:nl])
+                    break
+                buf.extend(chunk)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return ""
+    finally:
+        if proc is not None:
+            if proc.stdout is not None:
+                try:
+                    proc.stdout.close()
+                except OSError:
+                    pass
+            try:
+                if proc.poll() is None:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=2)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.wait(timeout=2)
+            except (OSError, subprocess.SubprocessError):
+                pass
+    return bytes(buf).decode("utf-8", errors="replace")
+
+
+def probe_journal(root, path_env, now_epoch, timeout_s=SUBPROCESS_TIMEOUT_S):
     jaccess = _journal_access()
     jdir_path = _root_path(root, "/var/log/journal")
     jdir = "yes" if os.path.isdir(jdir_path) else "no"
@@ -384,36 +443,12 @@ def probe_journal(root, path_env, now_epoch):
 
             jctl_exe = shutil.which("journalctl", path=path_env)
             if jctl_exe:
-                first_line = ""
-                proc = None
-                try:
-                    proc = subprocess.Popen(
-                        [jctl_exe, "-D", jdir_path, "--system", "-q", "--no-pager", "-o", "short-unix"],
-                        shell=False,
-                        env={"PATH": path_env, "LC_ALL": "C"},
-                        stdin=subprocess.DEVNULL,
-                        stdout=subprocess.PIPE,
-                        stderr=subprocess.DEVNULL,
-                        text=True,
-                    )
-                    if proc.stdout is not None:
-                        first_line = proc.stdout.readline()
-                except (OSError, subprocess.SubprocessError):
-                    first_line = ""
-                finally:
-                    if proc is not None:
-                        try:
-                            if proc.stdout is not None:
-                                proc.stdout.close()
-                        except OSError:
-                            pass
-                        if proc.poll() is None:
-                            proc.terminate()
-                            try:
-                                proc.wait(timeout=2)
-                            except subprocess.TimeoutExpired:
-                                proc.kill()
-                                proc.wait(timeout=2)
+                first_line = _read_first_line_bounded(
+                    [jctl_exe, "-D", jdir_path, "--system", "-q", "--no-pager", "-o", "short-unix"],
+                    path_env,
+                    timeout_s=timeout_s,
+                    max_bytes=4096,
+                )
                 oldest_str = first_line.split(".", 1)[0]
                 if oldest_str.isdigit() and len(oldest_str) <= 12:
                     oldest = int(oldest_str)
@@ -615,9 +650,9 @@ def probe_firmware(path_env):
     emit("FW_DETAIL", fw_detail)
 
 
-def cmd_os_probe(root, path_env, now_epoch):
+def cmd_os_probe(root, path_env, now_epoch, timeout_s=SUBPROCESS_TIMEOUT_S):
     probe_reboot_and_kernel(root, path_env)
-    probe_journal(root, path_env, now_epoch)
+    probe_journal(root, path_env, now_epoch, timeout_s=timeout_s)
     probe_guarded_reboot(root, now_epoch)
     probe_firmware(path_env)
     return 0
@@ -639,14 +674,14 @@ def cmd_reboot_pkgs(root):
     return 0
 
 
-def dispatch(command, root, path_env, now_epoch):
+def dispatch(command, root, path_env, now_epoch, timeout_s=SUBPROCESS_TIMEOUT_S):
     if command not in ALLOWED_COMMANDS:
         sys.stderr.write("unsupported command\n")
         return 2
     if command in ("true", "ping"):
         return 0
     if command == "os-probe":
-        return cmd_os_probe(root, path_env, now_epoch)
+        return cmd_os_probe(root, path_env, now_epoch, timeout_s=timeout_s)
     if command == "reboot-pkgs":
         return cmd_reboot_pkgs(root)
     sys.stderr.write("unsupported command\n")
@@ -659,11 +694,12 @@ def parse_args(argv):
             sys.stderr.write("unsupported arguments\n")
             return None
         command = os.environ.get("SSH_ORIGINAL_COMMAND", "")
-        return command, "/", SAFE_PATH, int(time.time())
+        return command, "/", SAFE_PATH, int(time.time()), SUBPROCESS_TIMEOUT_S
 
     root = "/"
     path_env = SAFE_PATH
     now_epoch = None
+    timeout_s = SUBPROCESS_TIMEOUT_S
     positional = []
     i = 0
     while i < len(argv):
@@ -681,6 +717,16 @@ def parse_args(argv):
                 sys.stderr.write("invalid --now\n")
                 return None
             i += 2
+        elif arg == "--timeout" and i + 1 < len(argv):
+            try:
+                timeout_s = float(argv[i + 1])
+            except ValueError:
+                sys.stderr.write("invalid --timeout\n")
+                return None
+            if timeout_s <= 0:
+                sys.stderr.write("invalid --timeout\n")
+                return None
+            i += 2
         elif arg.startswith("-"):
             sys.stderr.write("unsupported arguments\n")
             return None
@@ -693,7 +739,7 @@ def parse_args(argv):
         return None
     if now_epoch is None:
         now_epoch = int(time.time())
-    return positional[0], root, path_env, now_epoch
+    return positional[0], root, path_env, now_epoch, timeout_s
 
 
 def main():
@@ -701,8 +747,8 @@ def main():
         parsed = parse_args(sys.argv[1:])
         if parsed is None:
             return 2
-        command, root, path_env, now_epoch = parsed
-        return dispatch(command, root, path_env, now_epoch)
+        command, root, path_env, now_epoch, timeout_s = parsed
+        return dispatch(command, root, path_env, now_epoch, timeout_s=timeout_s)
     except BrokenPipeError:
         return 0
     except Exception:

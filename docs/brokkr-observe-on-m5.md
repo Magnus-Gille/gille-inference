@@ -16,9 +16,12 @@ expose owner content and host administration.
 Instead, `deploy/brokkr-observe/` provisions a locked SSH identity (`brokkr-observe`) constrained
 at four layers:
 
-1. **Tailscale SSH disabled (`RunSSH: false`):** OpenSSH `ForceCommand` only applies to connections
-   handled by `sshd`. Preflight and verify fail closed if Tailscale SSH is enabled (or unreadable),
-   because `brokkr-observe` requires `/bin/sh` or `/bin/dash` for OpenSSH `ForceCommand`.
+1. **Tailscale SSH disabled (`RunSSH: false`):** Tailscale SSH bypasses `sshd` and therefore
+   `ForceCommand`, and the account has a real shell (`/bin/sh` or `/bin/dash`), so a broad tailnet
+   SSH rule would hand out an unrestricted shell. Confirm `RunSSH: false` (for example via
+   `tailscale debug prefs`) before running `preflight`. Preflight, install, and verify fail closed
+   if Tailscale SSH is enabled, unreadable, or if `tailscaled.service` is active without the
+   `tailscale` CLI.
 2. **Account isolation:** locked password, primary group `brokkr-observe` only (no `sudo`, `adm`,
    `systemd-journal`, `docker`, `render`, or `video`), no crontab, no lingering user manager
    (enforced by polkit rule `/etc/polkit-1/rules.d/49-brokkr-observe-no-linger.rules`), no
@@ -59,7 +62,8 @@ or `systemd-journal` membership.
 
 Run from a checkout of the exact reviewed release SHA on the M5 (record that SHA in the ticket):
 
-1. Create the locked account (no home, no extra groups, shell `/bin/sh`):
+1. Confirm Tailscale SSH is disabled (`tailscale debug prefs` reports `"RunSSH": false`), then
+   create the locked account (no home, no extra groups, shell `/bin/sh`):
 
    ```sh
    sudo useradd --system --user-group --no-create-home --home-dir /nonexistent --shell /bin/sh brokkr-observe

@@ -36,6 +36,7 @@ usage() {
   printf '%s\n' \
     'Usage: install.sh preflight|install|verify|remove' \
     'Prerequisites for preflight/install/verify:' \
+    '  - Tailscale SSH disabled (RunSSH: false)' \
     '  - locked brokkr-observe system account (no extra groups, no sudo, no linger, no subuid/subgid)' \
     '  - shell /bin/sh or /bin/dash (required by OpenSSH ForceCommand), home /nonexistent or root-owned non-writable dir' \
     '  - root-owned /etc/brokkr-observe (0755 or 0750) and authorized_keys (0644 or 0640) with restrict Ed25519 keys'
@@ -314,6 +315,8 @@ data = json.load(sys.stdin)
 if not isinstance(data, dict) or data.get("RunSSH") is not False:
     sys.exit(1)
 ' <<<"$prefs" || die "Tailscale SSH (RunSSH) must be disabled before installing brokkr-observe (it would bypass OpenSSH ForceCommand)."
+  elif command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet tailscaled.service; then
+    die "tailscaled.service is active but tailscale CLI is missing; cannot verify RunSSH is disabled."
   fi
 }
 
@@ -397,6 +400,15 @@ ensure_deny_entry() {
     chmod 0644 "$deny_file"
   fi
   if ! grep -qx "$ACCOUNT" "$deny_file"; then
+    if [[ -s "$deny_file" ]]; then
+      python3 -I -c '
+import sys
+with open(sys.argv[1], "rb+") as f:
+    f.seek(-1, 2)
+    if f.read(1) != b"\n":
+        f.write(b"\n")
+' "$deny_file"
+    fi
     printf '%s\n' "$ACCOUNT" >> "$deny_file"
   fi
 }

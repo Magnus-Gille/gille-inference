@@ -328,6 +328,37 @@ describe("m5-brokkr-observe probe", () => {
     expect(kv.JOURNAL_SPAN_S).toBe("10000");
   });
 
+  it("times out a stalled journalctl read and still completes os-probe", () => {
+    const { root, bin } = setupProbeEnv();
+    writeExecutable(join(bin, "systemd-analyze"), "#!/bin/sh\nexit 1\n");
+    writeExecutable(
+      join(bin, "journalctl"),
+      [
+        "#!/bin/sh",
+        'if [ "$3" = "--disk-usage" ]; then',
+        '  echo "Archived and active journals take up 64.0M in the file system."',
+        "  exit 0",
+        "fi",
+        "exec /bin/sleep 10",
+      ].join("\n") + "\n"
+    );
+    const start = Date.now();
+    const res = spawnSync(
+      probePath,
+      ["--root", root, "--bin", bin, "--now", "1766000000", "--timeout", "0.4", "os-probe"],
+      { encoding: "utf8" }
+    );
+    const elapsedMs = Date.now() - start;
+    expect(res.status).toBe(0);
+    expect(elapsedMs).toBeLessThan(5000);
+    const kv = parseKv(res.stdout);
+    expect(kv.JOURNAL_USE).toBe("64.0M");
+    expect(kv.JOURNAL_SPAN_S).toBe("");
+    expect(kv.REBOOT).toBe("no");
+    expect(kv.KERNEL).toBe("7.0.0-48-generic");
+    expect(kv.FW_MECH).toBe("fwupd");
+  });
+
   it("sanitizes reboot-pkgs and returns at most 3 valid packages", () => {
     const { root } = setupProbeEnv();
     writeFileSync(
@@ -480,6 +511,10 @@ esac
   it("passes preflight, install, verify, and remove cleanly", () => {
     const { prefix, state, run } = setupInstallerEnv();
 
+    // Pre-existing cron.deny without a trailing newline must keep entries separate.
+    mkdirSync(join(prefix, "etc"), { recursive: true });
+    writeFileSync(join(prefix, "etc/cron.deny"), "existing-user", "utf8");
+
     let res = run("preflight");
     expect(res.status, res.stderr).toBe(0);
 
@@ -488,7 +523,7 @@ esac
     expect(existsSync(join(prefix, "usr/local/libexec/m5-brokkr-observe"))).toBe(true);
     expect(existsSync(join(prefix, "etc/ssh/sshd_config.d/75-brokkr-observe.conf"))).toBe(true);
     expect(existsSync(join(prefix, "etc/polkit-1/rules.d/49-brokkr-observe-no-linger.rules"))).toBe(true);
-    expect(readFileSync(join(prefix, "etc/cron.deny"), "utf8")).toContain("brokkr-observe");
+    expect(readFileSync(join(prefix, "etc/cron.deny"), "utf8")).toBe("existing-user\nbrokkr-observe\n");
     expect(readFileSync(join(state, "reloaded"), "utf8").trim()).toBe("ssh.service");
 
     res = run("verify");
@@ -518,12 +553,19 @@ esac
     expect(run("preflight", { STUB_TS_PREFS: '{"RunSSH":true}' }).status).not.toBe(0);
 
     // 0750 dir and 0640 key file require group brokkr-observe (so sshd can read them).
+    const myGid = typeof process.getgid === "function" ? String(process.getgid()) : "";
     chmodSync(join(prefix, "etc/brokkr-observe"), 0o750);
     expect(run("preflight", { STUB_GID: "99999" }).status).not.toBe(0);
+    if (myGid) {
+      expect(run("preflight", { STUB_GID: myGid }).status).toBe(0);
+    }
     chmodSync(join(prefix, "etc/brokkr-observe"), 0o755);
 
     chmodSync(join(prefix, "etc/brokkr-observe/authorized_keys"), 0o640);
     expect(run("preflight", { STUB_GID: "99999" }).status).not.toBe(0);
+    if (myGid) {
+      expect(run("preflight", { STUB_GID: myGid }).status).toBe(0);
+    }
     chmodSync(join(prefix, "etc/brokkr-observe/authorized_keys"), 0o644);
 
     mkdirSync(join(prefix, "var/lib/systemd/linger"), { recursive: true });
