@@ -1,20 +1,24 @@
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 
 import { describe, expect, it } from "vitest";
 
-import { Engine, type Action } from "../src/homeserver/op/engine.js";
+import { Engine, type Action, type EngineOptions } from "../src/homeserver/op/engine.js";
 import { createRosterProcedure, createRosterRecoverProcedure, KEY_TTL_SECONDS, MAX_WINDOW_SECONDS, STOP_TIMEOUT_SECONDS } from "../src/homeserver/op/procedures/roster.js";
 import { main as opMain } from "../scripts/op.js";
 import { listRuns } from "../src/homeserver/op/state.js";
 import type { CommandResult, RunOptions } from "../src/homeserver/op/host.js";
 import { ROSTER_LIMITS, ROSTER_RUNS_ROOT } from "../src/homeserver/roster-change.js";
-import { CANARY, FakeM5, HOME, NODE, REPO, SHA, type FakeUnit } from "./op-fake-host.js";
+import { CANARY, FakeM5, HOME, LIVE, NODE, REPO, SHA, type FakeUnit } from "./op-fake-host.js";
 
 // The fake host serves the INFER-574 fixture as deploy/roster/current.json (see roster-change.test.ts).
 const CONFIG = readFileSync(new URL("./fixtures/roster-infer-574.json", import.meta.url), "utf8");
 const SPEC_PATH = JSON.parse(CONFIG).spec as string;
 const SPEC = readFileSync(new URL(`../${SPEC_PATH}`, import.meta.url), "utf8");
 const MODEL = "qwen4-35b-a3b-q8-swarm";
+const CONFIG_SHA256 = createHash("sha256").update(CONFIG).digest("hex");
+const SPEC_SHA256 = createHash("sha256").update(SPEC).digest("hex");
+const NOT_AFTER = "2026-12-11T06:00:00Z";
 
 /** The fake M5 with the roster runner's dry run and receipt. */
 class RosterM5 extends FakeM5 {
@@ -55,11 +59,14 @@ class RosterM5 extends FakeM5 {
       ticket: "INFER-574",
       action: "add",
       model: MODEL,
+      configSha256: CONFIG_SHA256,
+      specSha256: SPEC_SHA256,
       ggufSha256Ok: true,
       runtimeCommitOk: true,
       rosterSize: 9,
       gatewayOrigin: "http://127.0.0.1:8080",
       runnerRelease: SHA,
+      worktreeClean: true,
       protected: ["home-gateway.service", "cloudflared.service", "llama-swap.service"].map((unit) => ({ unit, activeState: "active" })),
       usableGiB: 80.1,
       oomKill: 0,
@@ -116,8 +123,8 @@ class RosterM5 extends FakeM5 {
   }
 }
 
-function engine(host: FakeM5): Engine {
-  return new Engine(createRosterProcedure(), { host, repo: REPO, node: NODE, pollMs: 1_000, progressMs: 60_000 });
+function engine(host: FakeM5, extra: Partial<EngineOptions> = {}): Engine {
+  return new Engine(createRosterProcedure(), { host, repo: REPO, node: NODE, pollMs: 1_000, progressMs: 60_000, ...extra });
 }
 
 async function act(host: FakeM5, action: Action): Promise<number> {
@@ -173,6 +180,97 @@ describe("op roster", () => {
     expect(host.windowActive).toBe(false);
     expect(listRuns(host, "roster")[0]!.phase).toBe("finished");
     expect(host.everythingVisible()).not.toContain("CANARY");
+  });
+
+  it("pins the typed start to the dry run's commit, config and spec, but fixes no approval (INFER-671)", async () => {
+    const host = new RosterM5();
+    finishOnWait(host);
+    expect(await act(host, "run")).toBe(0);
+    const argv = [...host.units.entries()].find(([n]) => !n.endsWith("-dryrun.service"))![1].argv;
+    expect(argv).toContain(`Environment=ROSTER_APPROVED_RUNNER=${SHA}`);
+    expect(argv).toContain(`Environment=ROSTER_APPROVED_CONFIG_SHA12=${CONFIG_SHA256.slice(0, 12)}`);
+    expect(argv).toContain(`Environment=ROSTER_APPROVED_SPEC_SHA12=${SPEC_SHA256.slice(0, 12)}`);
+    expect(argv.some((a) => a.startsWith("Environment=ROSTER_APPROVED_RESIDENTS="))).toBe(false);
+    expect(argv.some((a) => a.startsWith("Environment=ROSTER_APPROVED_GATEWAY="))).toBe(false);
+    const dry = [...host.units.entries()].find(([n]) => n.endsWith("-dryrun.service"));
+    if (dry !== undefined) expect(dry[1].argv.some((a) => a.startsWith("Environment=ROSTER_APPROVED_"))).toBe(false);
+  });
+
+  it("refuses a dry run that reports no config or spec digest, or an unclean checkout (INFER-671)", async () => {
+    for (const bad of [{ specSha256: null }, { configSha256: "x" }, { configSha256: "c".repeat(64) }, { specSha256: "d".repeat(64) }, { worktreeClean: false }, { worktreeClean: undefined }]) {
+      const host = new RosterM5();
+      host.dryRun = bad;
+      expect(await act(host, "run")).toBe(1);
+      expect(errorCode(host)).toBe("DRY_RUN_FAILED");
+      expect(host.activeUnits()).toEqual([]);
+    }
+  });
+
+  it("refuses an agent start past --not-after or without a readable gateway commit (INFER-671)", async () => {
+    const approved = {
+      runner: SHA.slice(0, 12), model: MODEL, action: "add", config: CONFIG_SHA256.slice(0, 12), spec: SPEC_SHA256.slice(0, 12),
+      gguf: "346e63634df6", runtime: "74e7f44650e2", gateway: LIVE.slice(0, 12),
+    };
+    const expired = new RosterM5();
+    expired.answer = null;
+    expect(await engine(expired, { agentApproval: { ref: "cmsg_exp", expect: approved, notAfter: "2026-12-11T02:10:00Z", residents: "qwen3-30b-instruct" } }).dispatch("run")).toBe(1);
+    expect(errorCode(expired)).toBe("APPROVAL_EXPIRED");
+    expect(expired.sudoValidations).toBe(0);
+    expect(expired.activeUnits()).toEqual([]);
+
+    const noMarker = new RosterM5();
+    noMarker.answer = null;
+    noMarker.files.delete("/home/magnus/home-server-eval/.deployed-commit");
+    expect(await engine(noMarker, { agentApproval: { ref: "cmsg_nomarker", expect: approved, notAfter: NOT_AFTER, residents: "qwen3-30b-instruct" } }).dispatch("run")).toBe(1);
+    expect(errorCode(noMarker)).toBe("APPROVAL_MISMATCH");
+    expect(noMarker.activeUnits()).toEqual([]);
+  });
+
+  it("starts without the typed word when every approved fact matches (INFER-671), then finishes and revokes", async () => {
+    const approved = {
+      runner: SHA.slice(0, 12), model: MODEL, action: "add", config: CONFIG_SHA256.slice(0, 12), spec: SPEC_SHA256.slice(0, 12),
+      gguf: "346e63634df6", runtime: "74e7f44650e2", gateway: LIVE.slice(0, 12),
+    };
+    const host = new RosterM5();
+    host.answer = null;
+    finishOnWait(host);
+    expect(await engine(host, { agentApproval: { ref: "cmsg_roster1", expect: approved, notAfter: NOT_AFTER, residents: "qwen3-30b-instruct" } }).dispatch("run")).toBe(0);
+    const argv = [...host.units.entries()].find(([n]) => !n.endsWith("-dryrun.service"))![1].argv;
+    expect(argv).toContain("Environment=ROSTER_APPROVED_RESIDENTS=qwen3-30b-instruct");
+    expect(argv).toContain(`Environment=ROSTER_APPROVED_GATEWAY=${LIVE}`);
+    expect(argv).toContain(`Environment=ROSTER_APPROVED_SPEC_SHA12=${SPEC_SHA256.slice(0, 12)}`);
+    expect(host.out.join("\n")).toContain("Resultat: GO");
+    expect(host.activeKeys()).toEqual([]);
+    expect(host.activeUnits()).toEqual([]);
+  });
+
+  it("refuses an agent start when any approved fact differs, and a second start with the same reference (INFER-671)", async () => {
+    const approved = {
+      runner: SHA.slice(0, 12), model: MODEL, action: "add", config: CONFIG_SHA256.slice(0, 12), spec: SPEC_SHA256.slice(0, 12),
+      gguf: "346e63634df6", runtime: "74e7f44650e2", gateway: LIVE.slice(0, 12),
+    };
+    for (const bad of [
+      { ...approved, model: "other-model" },
+      { ...approved, action: "replace" },
+      { ...approved, spec: "d".repeat(12) },
+      { ...approved, gguf: "e".repeat(12) },
+      { ...approved, runtime: "f".repeat(12) },
+      { ...approved, gateway: "e".repeat(12) },
+    ]) {
+      const host = new RosterM5();
+      host.answer = null;
+      expect(await engine(host, { agentApproval: { ref: "cmsg_mismatch", expect: bad, notAfter: NOT_AFTER, residents: "qwen3-30b-instruct" } }).dispatch("run")).toBe(1);
+      expect(errorCode(host)).toBe("APPROVAL_MISMATCH");
+      expect(host.activeUnits()).toEqual([]);
+      expect(await act(host, "abort")).toBe(0);
+      expect(host.activeKeys()).toEqual([]);
+    }
+    const once = new RosterM5();
+    once.answer = null;
+    finishOnWait(once);
+    expect(await engine(once, { agentApproval: { ref: "cmsg_once", expect: approved, notAfter: NOT_AFTER, residents: "qwen3-30b-instruct" } }).dispatch("run")).toBe(0);
+    expect(await engine(once, { agentApproval: { ref: "cmsg_once", expect: approved, notAfter: NOT_AFTER, residents: "qwen3-30b-instruct" } }).dispatch("run")).toBe(1);
+    expect(errorCode(once)).toBe("APPROVAL_USED");
   });
 
   it("refuses a dry run that did not run as root", async () => {
@@ -299,7 +397,7 @@ describe("op roster", () => {
     const gated = JSON.stringify({ ...JSON.parse(CONFIG), requireToolChoiceNoneStrip: true });
     const host = new RosterM5();
     host.files.set(`${REPO}/deploy/roster/current.json`, { text: gated, mode: 0o644 });
-    host.dryRun = { gatewayToolChoiceNone: true };
+    host.dryRun = { gatewayToolChoiceNone: true, configSha256: createHash("sha256").update(gated).digest("hex") };
     finishOnWait(host);
     expect(await act(host, "run")).toBe(0);
     expect(host.out.join("\n")).toContain("Resultat: GO");

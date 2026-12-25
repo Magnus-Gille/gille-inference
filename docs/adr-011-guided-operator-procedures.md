@@ -58,13 +58,14 @@ The framework's contract:
 4. **Dry run in the unit's exact identity and environment**, with the same credential, before the
    one typed confirmation. The procedure parses the dry run and checks each field.
    **Agent start (INFER-655, owner decision 2026-12-20).** A procedure that defines
-   `approvalFacts` (`canary` and `gate-b`) may instead be started by this project's agent, from the
+   `approvalFacts` (`canary`, `gate-b`, and since INFER-671 `roster` but not `roster recover`) may instead be started by this project's agent, from the
    owner's Mac Remote Control session over `ssh m5` as the owner, with
    `run --approved-by-chat <ref> --expect runner=<sha12> --expect <fact>=<value> … [--no-wait]`.
    The owner approves one run in chat after seeing the facts (for `canary`: model, config hash,
    tool_choice none grading mode, runner commit, live gateway commit re-read at start; for
    `gate-b`: live llama-swap config hash, planned load count, runner commit, live gateway commit
-   re-read at start); `<ref>`
+   re-read at start; for `roster`: model key, action, config and spec hashes, GGUF and runtime pins,
+   runner commit, live gateway commit re-read at start, and the resident set from the host snapshot); `<ref>`
    names that message. The engine compares
    the facts found after the dry run with `--expect` exactly (same keys, same values) and refuses
    with `APPROVAL_MISMATCH`, starting nothing, on any difference. It journals `agent-approved` with

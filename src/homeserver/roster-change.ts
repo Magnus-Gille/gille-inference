@@ -15,6 +15,7 @@
  */
 import type { LlamaServingSpec, ManualServingSpec } from "./manual-promotion.js";
 import { parseManualSpec } from "./manual-promotion.js";
+import { gatewayRevisionProblem, pinnedInputsProblems, residentDriftProblem } from "./release-canary.js";
 
 export interface RosterConfig {
   ticket: string;
@@ -424,4 +425,52 @@ export function renderRosterSummary(input: {
   if (input.residency.length > 0) out.push(`- Residency problems: ${input.residency.join("; ")}`);
   out.push("");
   return out.join("\n");
+}
+
+/**
+ * INFER-671 (INFER-655 pattern): the unit of a real run gets the runner commit, config digest and
+ * spec digest the dry run saw, and on an agent start also the resident set and live gateway commit
+ * the owner approved in chat. Checked in the unit before the window opens. No ROSTER_APPROVED_*
+ * variable at all (an older op) returns no problems; op always sets the first three.
+ */
+export function rosterApprovalPinProblems(
+  env: NodeJS.ProcessEnv,
+  inputs: { configSha256: string; specSha256: string },
+  runnerRelease: string | null,
+  worktreeClean: boolean,
+): string[] {
+  const problems: string[] = [];
+  const pinned = env["ROSTER_APPROVED_RUNNER"] !== undefined || env["ROSTER_APPROVED_CONFIG_SHA12"] !== undefined || env["ROSTER_APPROVED_SPEC_SHA12"] !== undefined;
+  const agent = env["ROSTER_APPROVED_RESIDENTS"] !== undefined || env["ROSTER_APPROVED_GATEWAY"] !== undefined;
+  if (pinned || agent) {
+    problems.push(...pinnedInputsProblems(env["ROSTER_APPROVED_CONFIG_SHA12"], env["ROSTER_APPROVED_RUNNER"], inputs.configSha256, runnerRelease, worktreeClean)
+      .map((p) => p.replaceAll("CANARY_", "ROSTER_")));
+    const spec12 = env["ROSTER_APPROVED_SPEC_SHA12"];
+    if (spec12 === undefined || !/^[0-9a-f]{12}$/.test(spec12)) problems.push("the approved spec digest (ROSTER_APPROVED_SPEC_SHA12) is missing or invalid");
+    else if (!inputs.specSha256.startsWith(spec12)) problems.push("the spec changed since the dry run");
+  }
+  if (agent) {
+    // An agent start always fixes both.
+    const residents = env["ROSTER_APPROVED_RESIDENTS"];
+    const format = residents === undefined ? "the approved resident set (ROSTER_APPROVED_RESIDENTS) is missing" : residentDriftProblem(residents, []);
+    if (format !== null) problems.push(format.replaceAll("CANARY_", "ROSTER_"));
+    const gateway = env["ROSTER_APPROVED_GATEWAY"];
+    if (gateway === undefined || !/^[0-9a-f]{40}$/.test(gateway)) problems.push("the approved gateway commit (ROSTER_APPROVED_GATEWAY) is missing or invalid");
+  }
+  return problems;
+}
+
+/**
+ * INFER-671: right after the window opens and before anything changes, the resident set and the
+ * live gateway commit must still be what the owner approved. Null = fine (or a typed start).
+ */
+export function rosterOpeningApprovalDrift(
+  env: NodeJS.ProcessEnv,
+  openingModels: ReadonlyArray<{ model: string }>,
+  deployedText: string | null,
+): string | null {
+  const drift = residentDriftProblem(env["ROSTER_APPROVED_RESIDENTS"], openingModels);
+  if (drift !== null) return drift.replaceAll("CANARY_", "ROSTER_");
+  const gw = gatewayRevisionProblem(env["ROSTER_APPROVED_GATEWAY"], deployedText);
+  return gw === null ? null : gw.replaceAll("CANARY_", "ROSTER_");
 }
