@@ -1,8 +1,25 @@
 # Halogen Flash Next qualification (#317)
 
-Status: **unqualified candidate**. Nothing in these files advertises a production model or
-changes a roster. The owner has requested implementation through production readiness; each
-qualification gate and the exact operations approvals still apply.
+Status: **closed, not adopted** (2026-12-25, INFER-317 and INFER-333). Do not stage, run or
+extend this candidate. Everything below is the historical experiment contract.
+
+What was shown: the synthetic compatibility gate passed on 2026-09-20 (5/5 rows, no network,
+clean restoration). Agent usefulness, throughput and long context were never measured here.
+
+Why it stopped:
+
+- **Fit.** The vendor documents about 62 GiB resident for the current checkpoint and tells
+  operators to give the server a machine of its own. The M5 is shared by several workloads.
+- **Model licence.** Qwen3.8-Flash-Next is under the Qwen Community License 1.0, which requires a
+  separate licence before a model-as-a-service business uses it commercially. The served Qwen 4
+  is Apache-2.0.
+- **Trust.** The engine is a closed binary that needs direct GPU device access. Its licence
+  permits our use and states that it sends no telemetry, but we cannot audit that claim. Running
+  it without network limits exfiltration; it does not limit the shared-kernel GPU driver surface.
+- **Priority.** The owner's focus models are Qwen 4, NemoChonk Nano and Muse Glimmer 1.5.
+
+The open alternatives, a newer llama.cpp and a newer Gufo, are followed in INFER-653. Halogen for
+another model is a new question that needs its own ticket, security review and envelope.
 
 ## Immutable candidate
 
