@@ -51,36 +51,34 @@ implementation, so the family overrides the arch-named MTP source check. The che
 for this architecture at that commit (source-level only). The 27B steps below still apply once a
 dense Qwen 4 release exists.
 
-### Runtime candidate (noted 2026-11-13, not a pin)
+### Runtime baseline (decided 2026-12-25, INFER-515)
 
-Start the runtime search at llama.cpp
-[`v1.0.0`](https://github.com/ggml-org/llama.cpp/releases/tag/v1.0.0), commit
-`b1b770d90d94cad9e9ea5b993bdbc383a522fb28`. Use a later commit instead if the official
-architecture is not supported there. The version number marks C API versioning for libllama and
-ggml; there is no release branch, so treat it like any other pinned commit.
+Start the runtime search for a dense Qwen 4 release at llama.cpp
+`74e7f44650e264c311e777cd894e24f9847dc050` or a later commit already used by a reviewed spec in
+[`deploy/specs/`](../deploy/specs). Use a newer commit if the official architecture needs it.
 
-- The Qwen3.8 runtime pin `9b05354ec6fb58b4e665e9a39ebc40285c015638` has no Qwen 4 architecture
-  and is 1,926 commits behind this candidate. The candidate contains `qwen4exp`, which upstream
-  added for a different model. Whether Qwen 4 27B uses it is unknown: do not add a family entry
-  from this note.
-- Evidence so far is a read of the upstream v0.9.0 to v1.0.0 release notes and one checker run on
-  2026-11-13: `check-model-runtime-compatibility.ts` reports PASS for `Qwen/Qwen3.8-27B` at this
-  commit. The run used Hub revision `37561816e66b5b9153b1b64c10968c18c1e6f4a0`, whose
-  `config.json` is identical to the reviewed revision's. That proves source-level wiring for
-  `Qwen3_5ForConditionalGeneration` only; the MoE family was not run. Nothing was built and
-  nothing was measured on the M5.
+**No-go for `v1.0.0`** (`b1b770d90d94cad9e9ea5b993bdbc383a522fb28`), the candidate noted here on
+2026-11-13. It was never built or measured on the M5, and there is no reason to do so now:
+`74e7f446` is 610 commits newer, contains it, and is the first pin with the official `Qwen4`/`Qwen4Moe`
+mapping. `87a9305f` (NemoChonk) and `055a5ff6` (Glimmer 1.5) also contain it.
 
-Re-validate before relying on it (upstream llama.cpp pull request numbers):
+What the later pins settled, and what they did not:
 
-- Native MTP: 32078 removes the non-fused GDN paths; 31660 and 31927 change MTP state handling.
-  Repeat the MTP acceptance and parity checks instead of carrying over the Qwen3.8 results.
-- Images: private media URLs now need `--media-allow-private-urls` (32115). Confirm how the image
-  canary reaches the server before choosing flags.
-- Build: the web UI takes brand assets from a GitHub tarball (32112). Confirm that
-  `-DLLAMA_BUILD_UI=OFF -DLLAMA_USE_PREBUILT_UI=OFF` still fetches nothing.
-- Q8 KV on Vulkan: upstream work (31526, 30487) may supersede the isolated backport in
-  [`strix-kv-dequant-candidate-2026-08-15.md`](./strix-kv-dequant-candidate-2026-08-15.md).
-  Compare the two before carrying the backport forward.
+- Native MTP on `74e7f446`: the Qwen4-35B-A3B release canary accepted only ~25 % of drafts and
+  decode fell from ~52 to ~41 tok/s, so it is served without speculation. Two upstream `qwen4exp` MTP
+  changes (33702, 33778) landed after that pin and are in `87a9305f`; they are unmeasured here.
+  Repeat the acceptance and parity checks for any new pin.
+- Images: the Qwen4-35B-A3B image canary passed on `74e7f446`. It sends images inline as data URLs,
+  so `--media-allow-private-urls` (32115) is not needed for the canary.
+- Q8 KV on Vulkan: 31526 and 30487 are in all three pins. Do not carry the isolated backport in
+  [`strix-kv-dequant-candidate-2026-08-15.md`](./strix-kv-dequant-candidate-2026-08-15.md) forward
+  to them. The two implementations were not compared by measurement.
+- Build: the web UI takes brand assets from a GitHub tarball (32112). No record was found that
+  `-DLLAMA_BUILD_UI=OFF -DLLAMA_USE_PREBUILT_UI=OFF` still fetches nothing; confirm it at the next
+  build.
+- Not done: an A/B of the Qwen3.8 27B profile between its pin
+  (`9b05354ec6fb58b4e665e9a39ebc40285c015638`) and a newer runtime. That model stays on its pin, and
+  moving it needs its own A/B with MTP parity.
 
 ## 3. Stage weights (M5, owner-confirmed download)
 
