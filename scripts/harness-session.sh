@@ -162,7 +162,7 @@ meta = json.load(open(meta_path))
 cfg = {"providers": {"m5": {
     "baseUrl": f"http://127.0.0.1:{int(port)}/v1", "api": "openai-completions",
     "apiKey": token, "authHeader": True,
-    # The gateway reads max_tokens; pi's default max_completion_tokens would be ignored.
+    # max_tokens is the gateway's primary name for the output cap (pi defaults to max_completion_tokens).
     "compat": {"supportsDeveloperRole": False, "supportsReasoningEffort": False, "maxTokensField": "max_tokens"},
     "models": [{"id": meta["model"], "contextWindow": meta["context"], "maxTokens": meta["max_tokens"]}],
 }}}

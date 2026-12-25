@@ -2350,8 +2350,10 @@ async function handleChatProxy(
   // Rewrite max_tokens to the capped value before proxying upstream.
   const body: Record<string, unknown> = { ...parsed.obj, max_tokens: effectiveMax };
   delete body["maxTokens"];
-  // Never forward the alias: a backend that honours it would run past the clamped value above.
+  // Never forward another spelling of the same cap: llama-server lets `n_predict` override
+  // `max_tokens`, so a raw value would run past the clamp and the reservation above.
   delete body["max_completion_tokens"];
+  delete body["n_predict"];
   delete body["node"];
 
   // Prompt caching is shared server policy, not a caller-controlled slot primitive. llama-server

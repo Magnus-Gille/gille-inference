@@ -1880,6 +1880,12 @@ describe("gateway spine — HTTP integration", () => {
     expect(high).not.toHaveProperty("max_completion_tokens");
     // Both present: max_tokens keeps its meaning.
     expect((await sent({ max_tokens: 30, max_completion_tokens: 99999 }))["max_tokens"]).toBe(30);
+    // llama-server's native spelling cannot bypass the cap or the reservation either.
+    const native = await sent({ max_tokens: 1, n_predict: 200_000 });
+    expect(native["max_tokens"]).toBe(1);
+    expect(native).not.toHaveProperty("n_predict");
+    // A non-number falls back to the fleet default.
+    expect((await sent({ max_completion_tokens: "9" }))["max_tokens"]).toBe(256);
     // Same floor as max_tokens.
     expect((await chat(guest.plaintextKey, { max_completion_tokens: 0 })).status).toBe(400);
   });
