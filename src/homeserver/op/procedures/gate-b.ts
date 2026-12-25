@@ -426,11 +426,11 @@ export function createGateBProcedure(paths: GateBPaths = DEFAULT_GATE_B_PATHS): 
       // Why (INFER-558, owner run 2026-12-25): finish often runs long after the window closed, and
       // by then ordinary gateway traffic may legitimately have swapped models. The runner's own
       // proof (recovery verified inside the window, window verified closed) is the evidence; the
-      // live residency is shown, and only counts while that proof is missing.
+      // live residency is shown for information only (without that proof finish fails anyway).
       const runnerProved = checks.every(([ok]) => ok);
       const liveLabel = `llama-swap kör nu ${restored === null ? "ingen modell" : v(restored)}, som före fönstret`;
       if (liveOk) out.push(`OK  ${liveLabel}`);
-      else if (runnerProved && liveKnown) out.push(`INFO llama-swap kör inte längre ${restored === null ? "tomt" : v(restored)}; fönstret är stängt, så vanlig trafik kan ha bytt modell. Runnerns bevis gäller.`);
+      else if (runnerProved && liveKnown) out.push(`INFO llama-swap ${restored === null ? "är inte längre tom" : `kör inte längre bara ${v(restored)}`}; fönstret är stängt, så vanlig trafik kan ha bytt modell. Runnerns bevis gäller.`);
       else if (runnerProved) out.push("INFO llama-swap /running kunde inte läsas; det aktuella läget är okänt. Runnerns bevis gäller.");
       else out.push(`NEJ ${liveLabel}`);
       checks.push([liveOk || runnerProved, liveLabel]);
