@@ -1,0 +1,35 @@
+# INFER-677. Started by the owner to fetch or refresh what plans read; never by the runner.
+[Unit]
+Description=Fetch repositories and tools for eval replays (INFER-677)
+RequiresMountsFor=/var/lib/gille-evals
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=gille-evals-fetch
+Group=gille-evals-fetch
+TimeoutStartSec=1h
+ExecStart=/bin/bash /usr/local/lib/gille-evals/fetch.sh
+Environment=PATH=/usr/bin:/bin LANG=C.UTF-8 HOME=/tmp
+Environment="REPOS=@REPOS@"
+# Public internet only: no local network, no tailnet, no gateway.
+IPAddressDeny=127.0.0.0/8 10.0.0.0/8 100.64.0.0/10 169.254.0.0/16 172.16.0.0/12 192.168.0.0/16 224.0.0.0/4 ::/0
+IPAddressAllow=127.0.0.53 127.0.0.54
+InaccessiblePaths=-/run/tailscale -/run/dbus -/run/snapd.socket -/etc/gille-inference -/etc/claude-op -/etc/gille-evals
+ProtectSystem=strict
+ProtectHome=yes
+TemporaryFileSystem=/var/lib:ro /opt:ro /srv:ro /mnt:ro /media:ro
+BindPaths=/var/lib/gille-evals/fetched
+PrivateTmp=yes
+PrivateDevices=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+RestrictSUIDSGID=yes
+MemoryMax=6G
+MemorySwapMax=0
+CPUWeight=20
+IOWeight=20
+Nice=10
+TasksMax=1024
+OOMScoreAdjust=800

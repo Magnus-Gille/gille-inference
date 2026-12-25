@@ -1,0 +1,7 @@
+# INFER-677. Listens inside a private network namespace that only gille-evals@.service joins.
+[Unit]
+Description=Gateway port for eval replays (INFER-677)
+
+[Socket]
+ListenStream=127.0.0.1:8080
+PrivateNetwork=yes

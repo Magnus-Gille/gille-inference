@@ -940,6 +940,12 @@ tailnet HTTPS port 8446 (owner's tailnet login only) and needs no host-guard por
 `ALLOW_TCP="22 8080 8642"` in the host guard below.
 Runbook, threat model and owner steps: [`deploy/hermes-voice/README.md`](hermes-voice/README.md).
 
+### Eval replays (INFER-677)
+
+`deploy/evals-runner/install.sh` (owner-run root) provisions the locked `gille-evals` account and a
+timer-started unit that works through a queue of eval replays. The unit has no network except a proxy
+to the gateway. Runbook and design: [`deploy/evals-runner/README.md`](evals-runner/README.md).
+
 ### Host guard: no model servers outside supervised units (INFER-595)
 
 `deploy/host-guard/install.sh` is the owner-run root step that keeps login sessions from taking

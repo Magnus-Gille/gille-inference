@@ -1,0 +1,136 @@
+#!/usr/bin/env python3
+"""Queue eval replays on the M5 (INFER-677). For the owner account; needs no sudo.
+
+  git archive <sha> | ssh m5 m5-evals stage <sha>     hand over an evals checkout
+  m5-evals submit <name> < plan.json                  queue {"evals": "<sha>", "args": [...]}
+  m5-evals file <name> <file> < content               hand over a file the plan reads as {plan}/<file>
+  m5-evals status [<name>]    m5-evals log <name>
+  m5-evals pause | resume                             takes effect before the next plan
+"""
+
+import json
+import os
+import re
+import subprocess
+import sys
+import tarfile
+import tempfile
+from pathlib import Path
+
+ROOT = Path("/var/lib/gille-evals")
+INBOX, RESULTS = ROOT / "inbox", ROOT / "results"
+NAME = re.compile(r"[a-z0-9][a-z0-9._-]{0,99}")
+
+
+def fail(message):
+    sys.exit(f"m5-evals: {message}")
+
+
+def checked(name):
+    return name if NAME.fullmatch(name) else fail(f"unusable name {name!r} (a-z, 0-9, . _ -)")
+
+
+def place(target, content):
+    """Create target in one step; an existing file is never replaced."""
+    target.parent.mkdir(mode=0o750, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=INBOX / "incoming", delete=False) as handle:
+        handle.write(content)
+    os.chmod(handle.name, 0o640)
+    try:
+        os.link(handle.name, target)
+    except FileExistsError:
+        fail(f"{target.name} exists already; use a new name")
+    finally:
+        os.unlink(handle.name)
+
+
+def stage(sha):
+    if not re.fullmatch(r"[0-9a-f]{40}", sha):
+        fail("stage needs a full commit SHA")
+    target = INBOX / "evals" / sha
+    if target.exists():
+        sys.stdin.buffer.read()
+        print(f"{sha} is staged already")
+        return
+    with tempfile.TemporaryDirectory(dir=INBOX / "incoming") as work:
+        archive = Path(work, "archive.tar")
+        with open(archive, "wb") as handle:
+            while chunk := sys.stdin.buffer.read(1 << 20):
+                handle.write(chunk)
+        with open(archive, "rb") as handle:
+            named = subprocess.run(["git", "get-tar-commit-id"], stdin=handle, capture_output=True, text=True).stdout.strip()
+        if named != sha:
+            fail(f"the archive is of {named or 'no commit'}, not {sha}")
+        tree = Path(work, "tree")
+        tree.mkdir(mode=0o750)
+        with tarfile.open(archive) as tar:
+            tar.extractall(tree, filter="data")
+        os.rename(tree, target)
+    print(f"staged {sha}")
+
+
+def submit(name):
+    raw = sys.stdin.buffer.read()
+    try:
+        plan = json.loads(raw)
+    except ValueError as error:
+        fail(f"the plan is not JSON: {error}")
+    if not isinstance(plan, dict) or set(plan) != {"evals", "args"}:
+        fail("a plan has exactly the keys evals and args")
+    if not (INBOX / "evals" / str(plan["evals"])).is_dir():
+        fail(f"evals {plan['evals']} is not staged")
+    if (RESULTS / name).exists():
+        fail(f"{name} has results already; use a new name")
+    place(INBOX / "queue" / f"{name}.json", raw)
+    print(f"queued {name}; the runner looks every ten minutes")
+
+
+def status(only=None):
+    if (INBOX / "PAUSE").exists():
+        print("PAUSED")
+    for plan in sorted((INBOX / "queue").glob("*.json"), key=lambda p: (p.stat().st_mtime, p.name)):
+        if only and plan.stem != only:
+            continue
+        results = RESULTS / plan.stem
+        try:
+            state = json.loads((results / "status.json").read_text())
+        except FileNotFoundError:
+            state = {"state": "queued"}
+        outcomes = {}
+        if (results / "cases.jsonl").exists():
+            for line in (results / "cases.jsonl").read_text().splitlines():
+                try:
+                    outcome = json.loads(line)["outcome"]
+                except (ValueError, KeyError):
+                    continue   # the line being written right now
+                outcomes[outcome] = outcomes.get(outcome, 0) + 1
+        detail = " ".join(f"{k}={v}" for k, v in sorted(outcomes.items()))
+        why = state.get("reason") or (f"exit {state['exit']}" if "exit" in state else "")
+        print("  ".join(filter(None, (plan.stem, state["state"], state.get("at", ""), detail, why))))
+
+
+def main(argv):
+    match argv:
+        case ["stage", sha]:
+            stage(sha)
+        case ["submit", name]:
+            submit(checked(name))
+        case ["file", name, file]:
+            place(INBOX / "files" / checked(name) / checked(file), sys.stdin.buffer.read())
+        case ["status"]:
+            status()
+        case ["status", name]:
+            status(checked(name))
+        case ["log", name]:
+            sys.stdout.write((RESULTS / checked(name) / "run.log").read_text(errors="replace"))
+        case ["pause"]:
+            (INBOX / "PAUSE").touch()
+        case ["resume"]:
+            (INBOX / "PAUSE").unlink(missing_ok=True)
+        case _:
+            sys.exit(__doc__)
+
+
+if __name__ == "__main__":
+    os.umask(0o027)
+    main(sys.argv[1:])
