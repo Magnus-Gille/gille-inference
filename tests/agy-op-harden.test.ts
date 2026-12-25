@@ -1,5 +1,5 @@
 import { execFileSync, spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
@@ -110,7 +110,7 @@ describe("agy-op project-rc.sh (INFER-664 Stage 2)", () => {
     expect(p).toContain("SocketBindAllow=ipv4:tcp");
     expect(p).toContain("IPAddressDeny=127.0.0.0/8 10.0.0.0/8 100.64.0.0/10 169.254.0.0/16 172.16.0.0/12 192.168.0.0/16 224.0.0.0/4 ::/0");
     expect(p).toContain("IPAddressAllow=127.0.0.53 127.0.0.54");
-    expect(p).toContain("ExecStart=${START_CHECK}/usr/bin/tmux -S $SOCK new-session -d -s rc $ETC/agy --no-server --settings $SETTINGS_FILE --remote-control");
+    expect(p).toContain("ExecStart=${START_CHECK}/usr/bin/tmux -S $SOCK new-session -d -s rc $ETC/start-agy.sh --no-server --settings $SETTINGS_FILE --remote-control");
     expect(p).toContain("$ETC/check-view.sh");
     // Root-run check-egress.sh (CHK) must NEVER write or chown inside $HOME_DIR or $FOLDER.
     const chk = extractHeredoc("CHK");
@@ -392,5 +392,98 @@ describe("agy-op project-rc.sh (INFER-664 Stage 2)", () => {
     } finally {
       rmSync(base, { recursive: true, force: true });
     }
+  });
+});
+
+describe("start-agy.sh resumes the latest conversation (INFER-683)", () => {
+  const EARLIER = "11111111-1111-4111-8111-111111111111";
+  const LATEST = "22222222-2222-4222-8222-222222222222";
+  const EMPTY = "33333333-3333-4333-8333-333333333333";
+  const ARGS = ["--no-server", "--settings", "s.json", "--remote-control"];
+
+  function sql(db: string, statements: string): void {
+    execFileSync("python3", ["-I", "-c", "import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); c.executescript(sys.argv[2]); c.close()", db, statements]);
+  }
+
+  // agyBody runs after the stub has logged its arguments. Returns one line of arguments per agy start.
+  function start(prepare: (cli: string, add: (id: string, steps: number, time: number) => string) => void, agyBody = ""): string[] {
+    const dir = mkdtempSync(join(tmpdir(), "agy-start-"));
+    try {
+      const cli = join(dir, ".gemini", "antigravity-cli");
+      mkdirSync(join(cli, "conversations"), { recursive: true });
+      const log = join(dir, "log");
+      writeFileSync(log, "");
+      writeFileSync(join(dir, "agy"), `#!/bin/bash\necho "$*" >> "${log}"\n${agyBody}\n`, { mode: 0o755 });
+      writeFileSync(join(dir, "start-agy.sh"), extractHeredoc("'START'"), { mode: 0o755 });
+      prepare(cli, (id, steps, time) => {
+        const db = join(cli, "conversations", `${id}.db`);
+        sql(db, `CREATE TABLE steps(idx INTEGER);${"INSERT INTO steps VALUES (1);".repeat(steps)}`);
+        utimesSync(db, time, time);
+        return db;
+      });
+      spawnSync(join(dir, "start-agy.sh"), ARGS, { env: { PATH: process.env.PATH, HOME: dir }, encoding: "utf8" });
+      return readFileSync(log, "utf8").split("\n").filter(Boolean);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+  const fresh = ARGS.join(" ");
+  const resumed = (id: string): string => `${fresh} --conversation ${id}`;
+  // The stub exits at once, so a resume is followed by the fallback; only the first start is the choice.
+  const choice = (...args: Parameters<typeof start>): string | undefined => start(...args)[0];
+
+  it("picks the last changed conversation and skips newer empty ones", () => {
+    expect(choice((_, add) => {
+      add(EARLIER, 5, 1000);
+      add(LATEST, 1, 2000);
+      add(EMPTY, 0, 3000);
+    })).toBe(resumed(LATEST));
+  });
+
+  it("counts turns that only reached the write-ahead log before a kill", () => {
+    expect(choice((cli, add) => {
+      add(EARLIER, 1, 2000);
+      const db = join(cli, "conversations", `${LATEST}.db`);
+      execFileSync("python3", ["-I", "-c", [
+        "import os, sqlite3, sys",
+        "c = sqlite3.connect(sys.argv[1], isolation_level=None)",
+        "c.execute('PRAGMA journal_mode=WAL')",
+        "c.execute('CREATE TABLE steps(idx INTEGER)')",
+        "c.execute('PRAGMA wal_checkpoint(TRUNCATE)')",
+        "c.execute('INSERT INTO steps VALUES (1)')",
+        "os.utime(sys.argv[1], (1000, 1000))",
+        "os._exit(0)",
+      ].join("\n"), db]);
+    })).toBe(resumed(LATEST));
+  });
+
+  it("ignores subagent, damaged and oddly named conversation files", () => {
+    expect(choice((cli, add) => {
+      add(EARLIER, 1, 1000);
+      add(LATEST, 1, 2000);
+      sql(join(cli, "conversation_summaries.db"), `CREATE TABLE conversation_summaries(conversation_id TEXT, nesting_depth INTEGER);
+        INSERT INTO conversation_summaries VALUES ('${LATEST}', 1), ('${EARLIER}', 0);`);
+      writeFileSync(join(cli, "conversations", `${EMPTY}.db`), "not a database");
+      writeFileSync(join(cli, "conversations", "--help.db"), "");
+    })).toBe(resumed(EARLIER));
+  });
+
+  it("starts a new conversation when there is nothing to resume", () => {
+    expect(start((_, add) => { add(EMPTY, 0, 1000); })).toEqual([fresh]);
+    expect(start((cli) => { rmSync(cli, { recursive: true }); })).toEqual([fresh]);
+  });
+
+  it("falls back to a new conversation when resuming ends agy right away", () => {
+    for (const status of [0, 3]) {
+      const exitOnResume = `case "$*" in *--conversation*) exit ${status} ;; esac`;
+      expect(start((_, add) => { add(LATEST, 1, 1000); }, exitOnResume)).toEqual([resumed(LATEST), fresh]);
+    }
+  });
+
+  it("resumes the latest conversation when the index has no subagent column", () => {
+    expect(choice((cli, add) => {
+      add(LATEST, 1, 2000);
+      sql(join(cli, "conversation_summaries.db"), "CREATE TABLE conversation_summaries(conversation_id TEXT);");
+    })).toBe(resumed(LATEST));
   });
 });

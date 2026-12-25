@@ -142,7 +142,7 @@ fi
 
 # Refuse symlinks on any root-managed path touched below.
 for f in /etc/agy-op /etc/agy-op/projects "$ETC" "$APPLIED" "$SETTINGS_FILE" "$ETC/permissions.sha256" \
-  "$ETC/push-accepted" "$ETC/always-proceed-accepted" "$ETC/check-policy.sh" "$ETC/check-egress.sh" "$ETC/check-view.sh" "$ETC/guard.sh" "$ETC/egress.nft" \
+  "$ETC/push-accepted" "$ETC/always-proceed-accepted" "$ETC/check-policy.sh" "$ETC/check-egress.sh" "$ETC/check-view.sh" "$ETC/start-agy.sh" "$ETC/guard.sh" "$ETC/egress.nft" \
   "$ETC/agy" "$ETC/agy.sha256" "$ETC/revive.sh" "$STATE" "$STATE/events.log" "$STATE/revive"; do
   ! sudo test -L "$f" || { echo "ABORT: $f is a symlink"; exit 1; }
 done
@@ -769,6 +769,75 @@ os.replace(tmp, target)
 RESET
 VIEW
 sudo chown root:root "$ETC/check-view.sh"; sudo chmod 0755 "$ETC/check-view.sh"
+
+sudo tee "$ETC/start-agy.sh" >/dev/null <<'START'
+#!/bin/bash
+# Starts agy on the account's latest conversation, so that a restart of the unit does not leave the
+# owner in an empty one (INFER-683). Runs as the project account inside the unit; arguments go to agy.
+# `agy --continue` is no use here: it picks the empty conversation that a start without an ID leaves.
+set -u
+agy=$(dirname "$0")/agy
+tag=agy-rc-$(basename "$(dirname "$0")")
+note() { logger -t "$tag" -- "$1" 2>/dev/null || true; }
+
+id=$(timeout 20 /usr/bin/python3 -I - "$HOME/.gemini/antigravity-cli" 2> >(logger -t "$tag") <<'PICK'
+import contextlib, os, re, sqlite3, sys
+from urllib.parse import quote
+base = sys.argv[1]
+name = re.compile(r"([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\.db")
+
+def rows(path, query):
+    uri = "file:" + quote(path) + "?mode=ro"
+    with contextlib.closing(sqlite3.connect(uri, uri=True, timeout=2)) as db:
+        return db.execute(query).fetchall()
+
+# Subagent conversations are never resumed. A missing index or column excludes nothing.
+try:
+    nested = {r[0] for r in rows(os.path.join(base, "conversation_summaries.db"),
+        "SELECT conversation_id FROM conversation_summaries WHERE nesting_depth > 0")}
+except sqlite3.Error as e:
+    nested = set()
+    print(f"cannot tell subagent conversations apart: {e}", file=sys.stderr)
+
+found = []
+folder = os.path.join(base, "conversations")
+for entry in os.listdir(folder) if os.path.isdir(folder) else []:
+    m = name.fullmatch(entry)
+    if not m or m[1] in nested: continue
+    path = os.path.join(folder, entry)
+    try:
+        changed = os.stat(path).st_mtime_ns
+        # Recent turns can be in the write-ahead log only. Merely opening a conversation leaves it empty.
+        with contextlib.suppress(FileNotFoundError):
+            wal = os.stat(path + "-wal")
+            if wal.st_size: changed = max(changed, wal.st_mtime_ns)
+        found.append((changed, m[1], path))
+    except OSError:
+        continue
+for _, conversation, path in sorted(found, reverse=True):
+    try:
+        if rows(path, "SELECT EXISTS (SELECT 1 FROM steps)")[0][0]:
+            print(conversation)
+            break
+    except sqlite3.Error as e:
+        print(f"skipping unreadable conversation {conversation}: {e}", file=sys.stderr)
+PICK
+) || id=""
+
+if [ -n "$id" ]; then
+  note "resuming conversation $id"
+  began=$SECONDS
+  "$agy" "$@" --conversation "$id"
+  rc=$?
+  # A conversation that ends agy right away must not put the unit in a restart loop.
+  if [ $((SECONDS - began)) -ge 60 ]; then exit "$rc"; fi
+  note "agy exited with $rc while resuming $id; starting a new conversation"
+else
+  note "no earlier conversation to resume; starting a new one"
+fi
+exec "$agy" "$@"
+START
+sudo chown root:root "$ETC/start-agy.sh"; sudo chmod 0755 "$ETC/start-agy.sh"
 START_CHECK="/bin/sh -c '$ETC/check-view.sh && exec \"\$\$@\"' check-view "
 
 sudo tee "$UNIT_FILE" >/dev/null <<UNIT
@@ -816,7 +885,7 @@ OOMScoreAdjust=1000
 OOMPolicy=continue
 TasksMax=4096
 TimeoutStopSec=10s
-ExecStart=${START_CHECK}/usr/bin/tmux -S $SOCK new-session -d -s rc $ETC/agy --no-server --settings $SETTINGS_FILE --remote-control
+ExecStart=${START_CHECK}/usr/bin/tmux -S $SOCK new-session -d -s rc $ETC/start-agy.sh --no-server --settings $SETTINGS_FILE --remote-control
 ExecStop=/usr/bin/tmux -S $SOCK kill-server
 Restart=always
 RestartSec=30
@@ -825,7 +894,7 @@ WantedBy=multi-user.target
 UNIT
 sudo chown root:root "$UNIT_FILE" "$GUARD_FILE"; sudo chmod 0644 "$UNIT_FILE" "$GUARD_FILE"
 
-APPLIED_FILES=("$ETC/egress.nft" "$ETC/agy.sha256" "$ETC/check-policy.sh" "$ETC/check-egress.sh" "$ETC/check-view.sh" "$ETC/guard.sh" "$ETC/revive.sh" "$UNIT_FILE" "$GUARD_FILE" "$REVIVE_FILE" "$REVIVE_TIMER" "$SETTINGS_FILE")
+APPLIED_FILES=("$ETC/egress.nft" "$ETC/agy.sha256" "$ETC/check-policy.sh" "$ETC/check-egress.sh" "$ETC/check-view.sh" "$ETC/start-agy.sh" "$ETC/guard.sh" "$ETC/revive.sh" "$UNIT_FILE" "$GUARD_FILE" "$REVIVE_FILE" "$REVIVE_TIMER" "$SETTINGS_FILE")
 if sudo test -f "$AP_MARKER"; then APPLIED_FILES+=("$AP_MARKER"); fi
 current=$(sudo sha256sum "${APPLIED_FILES[@]}")
 sudo systemctl daemon-reload
