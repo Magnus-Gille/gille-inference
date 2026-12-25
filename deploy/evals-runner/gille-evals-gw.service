@@ -1,0 +1,20 @@
+# INFER-677. Forwards the runner's only port to the gateway. Runs in the host's network namespace.
+[Unit]
+Description=Gateway proxy for eval replays (INFER-677)
+Requires=gille-evals-gw.socket
+After=gille-evals-gw.socket
+
+[Service]
+ExecStart=/usr/lib/systemd/systemd-socket-proxyd --exit-idle-time=10min @GATEWAY_ADDR@
+DynamicUser=yes
+IPAddressDeny=any
+IPAddressAllow=@GATEWAY_IP@
+RestrictAddressFamilies=AF_UNIX AF_INET
+InaccessiblePaths=-/run/tailscale -/run/dbus
+ProtectSystem=strict
+ProtectHome=yes
+PrivateDevices=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+SystemCallFilter=@system-service
+MemoryMax=128M

@@ -1,0 +1,64 @@
+# INFER-677. Instances: run (the queue, started by gille-evals.timer) and check (proves the boundary).
+[Unit]
+Description=Eval replays on the M5, %i (INFER-677)
+RequiresMountsFor=/var/lib/gille-evals
+Requires=gille-evals-gw.socket
+After=gille-evals-gw.socket
+JoinsNamespaceOf=gille-evals-gw.socket
+
+[Service]
+Type=oneshot
+User=gille-evals
+Group=gille-evals
+# A run that takes longer is stopped and resumed by the timer; it loses at most one trial.
+TimeoutStartSec=36h
+WorkingDirectory=/
+LoadCredential=gateway-key:/etc/gille-evals/key
+Environment=PATH=/usr/bin:/bin:/var/lib/gille-evals/fetched/deps/opencode-@OPENCODE_VERSION@/bin LANG=C.UTF-8 TMPDIR=/tmp
+Environment=OPENCODE_CONFIG_DIR=/usr/local/lib/gille-evals/opencode
+Environment=MIN_AVAILABLE_GIB=@MIN_AVAILABLE_GIB@
+# The mirrors belong to gille-evals-fetch, which git would otherwise refuse to read.
+Environment=GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0=*
+ExecStart=/usr/bin/python3 -I /usr/local/lib/gille-evals/runner.py %i
+
+# The only way out is the gateway proxy that listens in this namespace.
+PrivateNetwork=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_NETLINK
+InaccessiblePaths=-/run/tailscale -/run/systemd/resolve -/run/dbus -/run/snapd.socket -/run/snapd-snap.socket
+InaccessiblePaths=-/etc/gille-inference -/etc/claude-op -/etc/gille-evals
+
+ProtectSystem=strict
+ProtectHome=yes
+TemporaryFileSystem=/var/lib:ro /opt:ro /srv:ro /mnt:ro /media:ro
+# Otherwise the host's, which outlives the unit and is shared with gille-evals-fetch.
+TemporaryFileSystem=/dev/shm:size=64M,mode=1777,nosuid,nodev
+BindReadOnlyPaths=/var/lib/gille-evals/inbox /var/lib/gille-evals/fetched
+BindPaths=/var/lib/gille-evals/results /var/lib/gille-evals/tmp:/tmp
+PrivateDevices=yes
+PrivateIPC=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+LockPersonality=yes
+RestrictRealtime=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service @mount
+SystemCallErrorNumber=EPERM
+UMask=0027
+# No RestrictSUIDSGID: it makes openat2 fail, which breaks tar. The writable paths are mounted nosuid.
+# Each trial runs in its own bubblewrap sandbox, which mounts a fresh /proc in a user namespace. The
+# kernel refuses that when anything covers part of /proc, so ProtectKernelTunables, ProtectKernelLogs,
+# ProtectProc, ProcSubset and RestrictNamespaces must stay out. `check` fails if this breaks.
+
+MemoryMax=12G
+# A trial that runs out of memory fails by itself instead of stopping the unit, which would repeat it.
+OOMPolicy=continue
+MemorySwapMax=0
+CPUQuota=1600%
+CPUWeight=20
+IOWeight=20
+Nice=10
+TasksMax=4096
+OOMScoreAdjust=800

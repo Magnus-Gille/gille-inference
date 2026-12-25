@@ -1,0 +1,10 @@
+[Unit]
+Description=Look for queued eval replays (INFER-677)
+
+[Timer]
+Unit=gille-evals@run.service
+OnBootSec=5min
+OnUnitInactiveSec=10min
+
+[Install]
+WantedBy=timers.target

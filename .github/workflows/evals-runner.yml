@@ -1,0 +1,33 @@
+name: Evals runner
+
+# INFER-677: installs the M5 evals runner with its real installer and runs a plan through its units.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: evals-runner-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  evals-runner:
+    # The M5's Ubuntu release: its AppArmor policy decides whether bubblewrap works in the unit.
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Prerequisites
+        run: |
+          uname -r; systemctl --version | head -n 1
+          sudo -n apt-get update -qq
+          sudo -n apt-get install --no-install-recommends -y -qq bubblewrap acl nodejs npm
+          /usr/bin/node --version
+      - name: Install, run a plan, remove
+        run: sudo -n --preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT bash tests/evals-runner/run.sh

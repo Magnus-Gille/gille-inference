@@ -1,0 +1,85 @@
+#!/usr/bin/env bash
+# INFER-677: installs deploy/evals-runner with the real installer in a disposable GitHub-hosted VM,
+# with a fake gateway, and runs a plan through the real units. Never run this on M5 or a workstation.
+set -euo pipefail
+[[ ${GITHUB_ACTIONS:-} == true && ${RUNNER_ENVIRONMENT:-} == github-hosted && $EUID == 0 ]] || {
+  echo 'refusing: disposable GitHub-hosted root fixture required' >&2; exit 2; }
+repo=$(cd "$(dirname "$0")/../.." && pwd -P)
+owner=${SUDO_USER:?}
+sha=$(git -c safe.directory="$repo" -C "$repo" rev-parse HEAD)
+as_owner() { runuser -u "$owner" -- "$@"; }
+trap '(( $? == 0 )) || { systemctl --no-pager status "gille-evals*" || true; journalctl -u "gille-evals*" --no-pager -n 80
+  journalctl -k -g DENIED --no-pager -n 20 || true; cat /var/lib/gille-evals/results/*/run.log || true; }' EXIT
+
+echo '== fake gateway, on the address the installer is told about'
+key=hs_owner_ci_$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')
+printf '%s' "$key" > /root/ci-key
+ip=$(hostname -I | awk '{print $1}')
+systemd-run --quiet --unit=ci-gateway -p LoadCredential=key:/root/ci-key -p DynamicUser=yes \
+  /usr/bin/python3 -I -c "$(cat "$repo/tests/evals-runner/gateway.py")" "$ip"
+for _ in $(seq 50); do curl -fsS -o /dev/null "http://$ip:8080/healthz" 2>/dev/null && break; sleep 0.2; done
+
+echo '== install'
+stage=$(mktemp -d /run/evals-runner-src.XXXXXX)
+mkdir "$stage/src"
+git -c safe.directory="$repo" -C "$repo" archive "$sha" deploy/evals-runner | tar -x -C "$stage/src" --no-same-owner
+export EVALS_STAGE=$stage OWNER=$owner IMAGE_SIZE=5G MIN_AVAILABLE_GIB=1 REPOS=munin-memory KEY_FILE=/root/ci-key GATEWAY_ADDR=$ip:8080
+installer=$stage/src/deploy/evals-runner/install.sh
+bash "$installer" install "$sha"
+journalctl -u gille-evals@check.service --no-pager -o cat
+# The second install must not follow a link that the owner account puts in its inbox.
+mkdir -m 0755 /etc/ci-target
+as_owner sh -c 'cd /var/lib/gille-evals/inbox && rmdir files && ln -s /etc/ci-target files'
+bash "$installer" install "$sha" > /tmp/again.log || { cat /tmp/again.log; exit 1; }
+grep -qx 'verify OK' /tmp/again.log
+[ "$(stat -c '%U %a' /etc/ci-target)" = 'root 755' ] || { echo 'root followed a link in the inbox'; exit 1; }
+as_owner sh -c 'cd /var/lib/gille-evals/inbox && rm files && mkdir files'
+
+echo '== a plan, submitted by the owner account'
+work=$(as_owner mktemp -d)
+mkdir -p "$work/tools/replay"
+cp "$repo/tests/evals-runner/fake_replay.py" "$work/tools/replay/run_replay.py"
+cp "$repo/gate-d/sandbox.py" "$work/tools/"
+chown -R "$owner" "$work"
+as_owner git -C "$work" init -q
+as_owner git -C "$work" add -A
+as_owner git -C "$work" -c user.name=ci -c user.email=ci@invalid commit -q -m plan
+evals=$(as_owner git -C "$work" rev-parse HEAD)
+as_owner sh -c "git -C '$work' archive HEAD | m5-evals stage $evals"
+if as_owner sh -c "git -C '$work' archive HEAD^{tree} | m5-evals stage $(printf 'a%.0s' $(seq 40))"; then exit 1; fi
+submit() { printf '{"evals": "%s", "args": %s}' "$evals" "$2" | as_owner m5-evals submit "$1"; }
+printf 'tickets' | as_owner m5-evals file good tickets.jsonl
+submit good '["--sandbox", "--file", "{plan}/tickets.jsonl", "--deps", "{deps}", "--exit", "0"]'
+runuser -u gille-evals -- sh -c 'mkdir -p /var/lib/gille-evals/tmp/left/a/b && chmod 500 /var/lib/gille-evals/tmp/left/a/b /var/lib/gille-evals/tmp/left/a'
+submit no-sandbox '["--exit", "0"]'
+submit busy '["--sandbox", "--exit", "4"]'
+submit after-busy '["--sandbox", "--exit", "0"]'
+as_owner m5-evals pause
+systemctl start gille-evals@run.service
+as_owner m5-evals status | tee /tmp/status
+grep -q '^PAUSED' /tmp/status; [ "$(grep -c '  queued' /tmp/status)" = 4 ]
+as_owner m5-evals resume
+systemctl start gille-evals@run.service
+as_owner m5-evals status | tee /tmp/status
+grep -q '^good  done .*pass=1' /tmp/status
+grep -q '^no-sandbox  failed .*--sandbox' /tmp/status
+grep -q '^busy  waiting .*exit 4' /tmp/status
+grep -q '^after-busy  queued' /tmp/status
+as_owner m5-evals log good
+[ ! -e /var/lib/gille-evals/tmp/left ] || { echo 'a read-only leftover survived'; exit 1; }
+
+echo '== a second start resumes the waiting plan and leaves finished ones alone'
+systemctl start gille-evals@run.service
+[ "$(as_owner m5-evals log good | grep -c 'replay starts')" = 1 ]
+[ "$(as_owner m5-evals log busy | grep -c 'replay starts')" = 2 ]
+
+echo '== the key is in no log or result, and the timer starts the queue by itself'
+if grep -rqF "$key" /var/lib/gille-evals/results; then echo 'key found in results'; exit 1; fi
+if journalctl -u 'gille-evals*' --no-pager | grep -qF "$key"; then echo 'key found in the journal'; exit 1; fi
+systemctl is-active gille-evals.timer
+systemctl show -p Unit --value gille-evals.timer | grep -qx gille-evals@run.service
+
+echo '== remove'
+bash "$installer" remove
+[ ! -e /etc/systemd/system/gille-evals@.service ] && [ -s /etc/gille-evals/key ]
+echo 'evals runner OK'
