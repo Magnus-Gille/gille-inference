@@ -1864,6 +1864,26 @@ describe("gateway spine — HTTP integration", () => {
     expect(sent.max_tokens).toBe(256); // HOMESERVER_PER_REQUEST_MAX_TOKENS
   });
 
+  it("max_completion_tokens is honoured as max_tokens and never forwarded (INFER-678)", async () => {
+    const guest = mintKey({ alias: "mct", tier: "guest" }, DEFAULTS);
+    const sent = async (body: Record<string, unknown>): Promise<Record<string, unknown>> => {
+      expect((await chat(guest.plaintextKey, body)).status).toBe(200);
+      return JSON.parse(lastUpstreamBody) as Record<string, unknown>;
+    };
+    // Below the cap: the caller's own limit applies instead of the fleet default.
+    const low = await sent({ max_completion_tokens: 40 });
+    expect(low["max_tokens"]).toBe(40);
+    expect(low).not.toHaveProperty("max_completion_tokens");
+    // Above the cap: clamped, and the raw value cannot reach the backend beside the clamped one.
+    const high = await sent({ max_completion_tokens: 99999 });
+    expect(high["max_tokens"]).toBe(256);
+    expect(high).not.toHaveProperty("max_completion_tokens");
+    // Both present: max_tokens keeps its meaning.
+    expect((await sent({ max_tokens: 30, max_completion_tokens: 99999 }))["max_tokens"]).toBe(30);
+    // Same floor as max_tokens.
+    expect((await chat(guest.plaintextKey, { max_completion_tokens: 0 })).status).toBe(400);
+  });
+
   it("an explicit owner-tier max_tokens is not held to the fleet cap", async () => {
     const owner = mintKey({ alias: "owner-cap", tier: "owner" }, DEFAULTS);
     const res = await chat(owner.plaintextKey, { max_tokens: 99999 });
