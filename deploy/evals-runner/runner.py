@@ -105,7 +105,8 @@ def environment():
             if k in ("PATH", "LANG", "TMPDIR", "OPENCODE_CONFIG_DIR") or k.startswith("GIT_CONFIG_")}
     home = Path(os.environ["TMPDIR"], "home")
     home.mkdir(mode=0o700, exist_ok=True)
-    return {**kept, "HOME": str(home), "M5_API_KEY": gateway_key(), "M5_GATEWAY_URL": GATEWAY}
+    return {**kept, "HOME": str(home), "M5_API_KEY": gateway_key(), "M5_GATEWAY_URL": GATEWAY,
+            "M5_GPU_LOCAL": "1"}   # tools/m5_idle.py: this key may not read host_snapshot
 
 
 def run_plan(path, root=ROOT):

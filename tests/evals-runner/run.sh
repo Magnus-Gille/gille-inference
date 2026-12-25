@@ -9,7 +9,7 @@ owner=${SUDO_USER:?}
 sha=$(git -c safe.directory="$repo" -C "$repo" rev-parse HEAD)
 as_owner() { runuser -u "$owner" -- "$@"; }
 trap '(( $? == 0 )) || { systemctl --no-pager status "gille-evals*" || true; journalctl -u "gille-evals*" --no-pager -n 80
-  journalctl -k -g apparmor --no-pager -n 20 || true; cat /var/lib/gille-evals/results/*/run.log || true; }' EXIT
+  journalctl -k -g 'apparmor="DENIED"' --no-pager -n 20 || true; cat /var/lib/gille-evals/results/*/run.log || true; }' EXIT
 
 echo '== fake gateway, on the address the installer is told about'
 key=hs_owner_ci_$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')

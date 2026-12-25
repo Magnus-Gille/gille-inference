@@ -41,11 +41,11 @@ ProtectControlGroups=yes
 ProtectClock=yes
 LockPersonality=yes
 RestrictRealtime=yes
-RestrictSUIDSGID=yes
 SystemCallArchitectures=native
 SystemCallFilter=@system-service @mount
 SystemCallErrorNumber=EPERM
 UMask=0027
+# No RestrictSUIDSGID: it makes openat2 fail, which breaks tar. The writable paths are mounted nosuid.
 # Each trial runs in its own bubblewrap sandbox, which mounts a fresh /proc in a user namespace. The
 # kernel refuses that when anything covers part of /proc, so ProtectKernelTunables, ProtectKernelLogs,
 # ProtectProc, ProcSubset and RestrictNamespaces must stay out. `check` fails if this breaks.

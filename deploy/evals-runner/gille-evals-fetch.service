@@ -25,7 +25,6 @@ PrivateTmp=yes
 PrivateDevices=yes
 NoNewPrivileges=yes
 CapabilityBoundingSet=
-RestrictSUIDSGID=yes
 MemoryMax=6G
 MemorySwapMax=0
 CPUWeight=20
