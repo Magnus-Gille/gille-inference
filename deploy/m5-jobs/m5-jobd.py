@@ -777,10 +777,27 @@ class Daemon:
             if props is None:
                 continue  # systemctl failed: decide nothing this tick
             inv = props.get("InvocationID", "")
-            if inv and INVOCATION_RE.match(inv) and not j.get("invocation_id"):
-                j["invocation_id"] = inv
-                changed = True
+            if inv and INVOCATION_RE.match(inv):
+                if not j.get("invocation_id"):
+                    j["invocation_id"] = inv
+                    changed = True
+                elif inv != j["invocation_id"] and not j.get("restarted_externally"):
+                    # A changed InvocationID means systemd restarted the transient unit from
+                    # outside (for example needrestart). Never accept a later exit 0 as success.
+                    j["restarted_externally"] = True
+                    j.pop("clean_exit", None)
+                    if j["state"] == "running":
+                        j["state"] = "cancelling"
+                    log("job %s %s invocation changed (%s -> %s); stopping restarted unit" % (
+                        j["project"], j["id"], j["invocation_id"], inv))
+                    changed = True
             act, sub = props.get("ActiveState", ""), props.get("SubState", "")
+            if j.get("restarted_externally") and (act in LIVE_UNIT_STATES or (act == "active" and sub == "exited")):
+                if act != "deactivating" and now - j.get("stop_sent_at", 0) >= STOP_RETRY_S:
+                    self.host.run([self.host.systemctl, "stop", "--no-block", "--", j["unit"]])
+                    j["stop_sent_at"] = now
+                    changed = True
+                continue
             if act == "active" and sub == "exited":
                 # RemainAfterExit=yes: the main process ended cleanly and the unit stays loaded (a
                 # transient unit that went inactive would be unloaded at once and lose its result).
@@ -812,7 +829,9 @@ class Daemon:
                 continue  # queued in PID 1, not started yet
             if self.host.unit_populated("m5jobs.slice/m5jobs-%s.slice/%s" % (j["project"], j["unit"])) is not False:
                 continue  # processes still alive (or unknown): the slot stays taken
-            if j.get("clean_exit") and act != "failed":
+            if j.get("restarted_externally"):
+                j["state"], j["result"] = "failed", "restarted"
+            elif j.get("clean_exit") and act != "failed":
                 j["state"], j["result"] = "done", "success"
             elif j.get("cancel_requested"):
                 res = props.get("Result") or ""
