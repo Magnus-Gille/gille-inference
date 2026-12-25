@@ -1,0 +1,760 @@
+#!/usr/bin/python3 -I
+"""Read-only SSH ForceCommand probe for Brokkr OS/firmware visibility on M5 (INFER-676).
+
+Dispatches strictly on a closed 4-command allowlist:
+  - true / ping   -> exit 0, empty stdout
+  - os-probe      -> KEY=value report matching brokkr/scripts/maintenance-report.sh 1.3.0
+  - reboot-pkgs   -> first 3 sanitized package names from /var/run/reboot-required.pkgs
+
+Production mode (OpenSSH ForceCommand):
+  /usr/local/libexec/m5-brokkr-observe --ssh-force-command
+
+Hermetic test mode (when --ssh-force-command is not used):
+  m5-brokkr-observe [--root DIR] [--bin DIR] [--now EPOCH] <command>
+"""
+
+import collections
+import grp
+import json
+import os
+import re
+import select
+import shutil
+import stat
+import subprocess
+import sys
+import time
+
+SAFE_PATH = "/usr/sbin:/usr/bin:/sbin:/bin"
+ALLOWED_COMMANDS = frozenset(("true", "ping", "os-probe", "reboot-pkgs"))
+SUBPROCESS_TIMEOUT_S = 15
+AUDIT_MAX_BYTES = 16 * 1024 * 1024
+AUDIT_MAX_LINES = 10000
+
+CTRL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]")
+KERNEL_FLAV_RE = re.compile(r"^[0-9]+(?:\.[0-9]+)*(?:\+[a-z0-9]+)?(?:-[0-9]+)?-(.+)$")
+PKG_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9+.:~-]*$")
+APT_CHECK_RE = re.compile(r"^([0-9]+);([0-9]+)$")
+UNIX_TS_RE = re.compile(r"^@([0-9]{1,12})$")
+DISK_USE_RE = re.compile(r"take up ([0-9.]*[A-Z]*) ")
+FW_NO_UPDATE_RE = re.compile(r"No updates available|No updatable devices|No upgrades", re.IGNORECASE)
+
+AUDIT_PREFIX_RE = re.compile(
+    r'^\{"ts":"[^"]*","epoch":([0-9]+),"host":"[^"]*","mode":"[^"]*","action":"([^"]*)"'
+)
+AUDIT_DETAIL_PREFIX = (
+    r'^\{"ts":"[^"]*","epoch":[0-9]+,"host":"[^"]*","mode":"[^"]*",',
+    r'"action":"[^"]*","triggers":"[^"]*","guards":"[^"]*","boot_id":"[^"]*","detail":"',
+)
+AUDIT_DETAIL_BASE_RE = re.compile("".join(AUDIT_DETAIL_PREFIX))
+AUDIT_KNOWN_ACTIONS = frozenset(
+    (
+        "none",
+        "deferred",
+        "would-reboot",
+        "reboot",
+        "alert",
+        "post-boot-ok",
+        "post-boot-issues",
+        "health-ok",
+        "health-issues",
+    )
+)
+
+
+def sanitize_value(value):
+    """Strip C0/C1 control characters and Unicode line breaks so values cannot forge lines."""
+    return CTRL_RE.sub("", str(value))
+
+
+def emit(key, value):
+    sys.stdout.write(f"{key}={sanitize_value(value)}\n")
+
+
+def run_cmd(name, args, path_env):
+    """Run an external binary without a shell. Returns (rc, stdout, stderr) or None if missing."""
+    exe = shutil.which(name, path=path_env)
+    if not exe:
+        return None
+    env = {"PATH": path_env, "LC_ALL": "C"}
+    try:
+        proc = subprocess.run(
+            [exe, *args],
+            shell=False,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=SUBPROCESS_TIMEOUT_S,
+        )
+        return proc.returncode, proc.stdout, proc.stderr
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def _split_ver_chunks(ver):
+    """Split a version string into alternating (non_digit, digit) chunks."""
+    chunks = []
+    i = 0
+    n = len(ver)
+    while i < n:
+        j = i
+        while j < n and not ver[j].isdigit():
+            j += 1
+        nd = ver[i:j]
+        k = j
+        while k < n and ver[k].isdigit():
+            k += 1
+        dg = ver[j:k]
+        chunks.append((nd, int(dg) if dg else 0))
+        i = k
+    return chunks
+
+
+def _char_order(ch):
+    """Debian/dpkg non-digit comparison order: ~ < end < letters < other."""
+    if ch == "~":
+        return -1
+    if ch.isalpha():
+        return ord(ch)
+    return ord(ch) + 256
+
+
+def _cmp_nondigit(a, b):
+    la, lb = len(a), len(b)
+    i = 0
+    while i < la or i < lb:
+        ca = a[i] if i < la else None
+        cb = b[i] if i < lb else None
+        if ca == cb:
+            i += 1
+            continue
+        oa = 0 if ca is None else _char_order(ca)
+        ob = 0 if cb is None else _char_order(cb)
+        return -1 if oa < ob else 1
+    return 0
+
+
+def cmp_debian_ver(a, b):
+    """Compare two version strings using Debian/dpkg-style ordering.
+
+    Note: dpkg ordering can differ from GNU `sort -V` on `~` and some pre-release suffixes,
+    which does not affect standard Ubuntu kernel release names.
+    """
+    ca = _split_ver_chunks(a)
+    cb = _split_ver_chunks(b)
+    for idx in range(max(len(ca), len(cb))):
+        nda, dga = ca[idx] if idx < len(ca) else ("", 0)
+        ndb, dgb = cb[idx] if idx < len(cb) else ("", 0)
+        c = _cmp_nondigit(nda, ndb)
+        if c != 0:
+            return c
+        if dga != dgb:
+            return -1 if dga < dgb else 1
+    return 0
+
+
+def kernel_flavour(rel):
+    m = KERNEL_FLAV_RE.match(rel)
+    return m.group(1) if m else ""
+
+
+MAX_TEXT_READ_BYTES = 1024 * 1024
+
+
+def _open_nofollow_ro(path):
+    flags = os.O_RDONLY
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    if hasattr(os, "O_NONBLOCK"):
+        flags |= os.O_NONBLOCK
+    if hasattr(os, "O_NOCTTY"):
+        flags |= os.O_NOCTTY
+    return os.open(path, flags)
+
+
+def _read_regular_lines(path):
+    """Return lines from a non-symlink regular file (bounded), or None if missing/unreadable."""
+    try:
+        fd = _open_nofollow_ro(path)
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return None
+        with os.fdopen(fd, "rb") as f:
+            fd = -1
+            raw = f.read(MAX_TEXT_READ_BYTES + 1)
+        if len(raw) > MAX_TEXT_READ_BYTES:
+            return None
+        return raw.decode("utf-8", errors="replace").splitlines()
+    except OSError:
+        return None
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
+def probe_reboot_and_kernel(root, path_env):
+    flag_path = os.path.join(root, "var/run/reboot-required")
+    rr = "yes" if (not os.path.islink(flag_path) and os.path.isfile(flag_path)) else "no"
+
+    res = run_cmd("uname", ["-r"], path_env)
+    krel = res[1].strip() if res and res[0] == 0 else ""
+
+    if rr == "no" and krel:
+        kflav = kernel_flavour(krel)
+        boot_dir = os.path.join(root, "boot")
+        if kflav and os.path.isdir(boot_dir):
+            candidates = []
+            try:
+                for name in os.listdir(boot_dir):
+                    if not name.startswith("vmlinuz-"):
+                        continue
+                    full = os.path.join(boot_dir, name)
+                    if not os.path.exists(full):
+                        continue
+                    kr = name[len("vmlinuz-") :]
+                    if kernel_flavour(kr) == kflav:
+                        candidates.append(kr)
+            except OSError:
+                candidates = []
+            if candidates:
+                newest = candidates[0]
+                for cand in candidates[1:]:
+                    if cmp_debian_ver(cand, newest) > 0:
+                        newest = cand
+                if newest != krel and cmp_debian_ver(newest, krel) > 0:
+                    rr = "yes"
+
+    pkgs_lines = _read_regular_lines(os.path.join(root, "var/run/reboot-required.pkgs"))
+    rr_pkgs = len(pkgs_lines) if pkgs_lines is not None else 0
+
+    uu = 0
+    dpkg_res = run_cmd("dpkg", ["-l", "unattended-upgrades"], path_env)
+    if dpkg_res and dpkg_res[0] == 0:
+        uu = sum(1 for line in dpkg_res[1].splitlines() if line.startswith("ii"))
+
+    all_pending = 0
+    sec_pending = 0
+    apt_check_path = os.path.join(root, "usr/lib/update-notifier/apt-check")
+    apt_check_used = False
+    if os.path.isfile(apt_check_path) and not os.path.islink(apt_check_path) and os.access(apt_check_path, os.X_OK):
+        try:
+            proc = subprocess.run(
+                [apt_check_path],
+                shell=False,
+                env={"PATH": path_env, "LC_ALL": "C"},
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=SUBPROCESS_TIMEOUT_S,
+            )
+            combined = (proc.stdout + "\n" + proc.stderr).strip()
+            for line in combined.splitlines():
+                m = APT_CHECK_RE.match(line.strip())
+                if m:
+                    all_pending = int(m.group(1))
+                    sec_pending = int(m.group(2))
+                    apt_check_used = True
+                    break
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+    if not apt_check_used:
+        apt_res = run_cmd("apt-get", ["-s", "upgrade"], path_env)
+        if apt_res and apt_res[0] == 0:
+            for line in apt_res[1].splitlines():
+                if line.startswith("Inst"):
+                    all_pending += 1
+                    if "security" in line:
+                        sec_pending += 1
+
+    disk = 0
+    df_res = run_cmd("df", ["-P", "/"], path_env)
+    if df_res and df_res[0] == 0:
+        lines = df_res[1].splitlines()
+        if len(lines) >= 2:
+            cols = lines[1].split()
+            if len(cols) >= 5 and cols[4].endswith("%"):
+                pct = cols[4][:-1]
+                if pct.isdigit():
+                    disk = int(pct)
+
+    emit("REBOOT", rr)
+    emit("REBOOT_PKGS", rr_pkgs)
+    emit("UU_INSTALLED", uu)
+    emit("SEC_PENDING", sec_pending)
+    emit("ALL_PENDING", all_pending)
+    emit("DISK", disk)
+    emit("KERNEL", krel)
+
+
+def _journal_access():
+    if os.geteuid() == 0:
+        return "full"
+    try:
+        gids = set(os.getgroups())
+        gids.add(os.getegid())
+        for gid in gids:
+            try:
+                if grp.getgrgid(gid).gr_name in ("adm", "systemd-journal"):
+                    return "full"
+            except KeyError:
+                continue
+    except OSError:
+        pass
+    return "partial"
+
+
+def _root_path(root, abs_path):
+    return os.path.join(root, abs_path.lstrip("/"))
+
+
+def _read_first_line_bounded(cmd_argv, path_env, timeout_s=SUBPROCESS_TIMEOUT_S, max_bytes=4096):
+    """Run cmd_argv, read at most max_bytes up to the first newline within timeout_s, then stop it."""
+    proc = None
+    buf = bytearray()
+    try:
+        proc = subprocess.Popen(
+            cmd_argv,
+            shell=False,
+            env={"PATH": path_env, "LC_ALL": "C"},
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            bufsize=0,
+        )
+        if proc.stdout is not None:
+            fd = proc.stdout.fileno()
+            deadline = time.monotonic() + timeout_s
+            while len(buf) < max_bytes:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return ""
+                ready, _, _ = select.select([fd], [], [], remaining)
+                if not ready:
+                    return ""
+                chunk = os.read(fd, max_bytes - len(buf))
+                if not chunk:
+                    break
+                nl = chunk.find(b"\n")
+                if nl >= 0:
+                    buf.extend(chunk[:nl])
+                    break
+                buf.extend(chunk)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return ""
+    finally:
+        if proc is not None:
+            if proc.stdout is not None:
+                try:
+                    proc.stdout.close()
+                except OSError:
+                    pass
+            try:
+                if proc.poll() is None:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=2)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.wait(timeout=2)
+            except (OSError, subprocess.SubprocessError):
+                pass
+    return bytes(buf).decode("utf-8", errors="replace")
+
+
+def probe_journal(root, path_env, now_epoch, timeout_s=SUBPROCESS_TIMEOUT_S):
+    jaccess = _journal_access()
+    jdir_path = _root_path(root, "/var/log/journal")
+    jdir = "yes" if os.path.isdir(jdir_path) else "no"
+    jstorage = ""
+    jmax = ""
+    juse = ""
+    jspan = ""
+    jpending = ""
+
+    if shutil.which("journalctl", path=path_env):
+        sa_res = run_cmd("systemd-analyze", ["cat-config", "systemd/journald.conf"], path_env)
+        if sa_res and sa_res[0] == 0:
+            jconf = sa_res[1]
+            section = ""
+            header_paths = []
+            for raw_line in jconf.splitlines():
+                if re.match(r"^# /[^ \t]*$", raw_line):
+                    section = ""
+                    header_paths.append(raw_line[2:])
+                    continue
+                stripped = raw_line.strip()
+                if not stripped or stripped[0] in ("#", ";"):
+                    continue
+                if stripped.startswith("["):
+                    section = "".join(stripped.split())
+                    continue
+                if section != "[Journal]" or "=" not in raw_line:
+                    continue
+                key, val = raw_line.split("=", 1)
+                key = key.strip()
+                val = val.strip()
+                if key == "Storage":
+                    jstorage = val
+                elif key == "SystemMaxUse":
+                    jmax = val
+
+            sc_res = run_cmd(
+                "systemctl",
+                ["show", "--timestamp=unix", "-p", "ActiveEnterTimestamp", "--value", "systemd-journald.service"],
+                path_env,
+            )
+            if sc_res and sc_res[0] == 0:
+                m = UNIX_TS_RE.match(sc_res[1].strip())
+                if m:
+                    jstart = int(m.group(1))
+                    jpending = "no"
+                    check_paths = list(header_paths) + [
+                        "/etc/systemd/journald.conf.d",
+                        "/usr/local/lib/systemd/journald.conf.d",
+                        "/usr/lib/systemd/journald.conf.d",
+                    ]
+                    if not (
+                        os.path.lexists(_root_path(root, "/etc/systemd/journald.conf"))
+                        and os.path.lexists(_root_path(root, "/etc/systemd/journald.conf.d"))
+                    ):
+                        check_paths.append("/etc/systemd")
+                    for p in check_paths:
+                        rp = _root_path(root, p)
+                        if not os.path.lexists(rp):
+                            continue
+                        for fn in (os.lstat, os.stat):
+                            try:
+                                if int(fn(rp).st_ctime) > jstart:
+                                    jpending = "yes"
+                            except OSError:
+                                pass
+
+        if jdir == "yes":
+            du_res = run_cmd("journalctl", ["-D", jdir_path, "--disk-usage"], path_env)
+            if du_res and du_res[0] == 0:
+                m = DISK_USE_RE.search(du_res[1])
+                if m:
+                    juse = m.group(1)
+
+            jctl_exe = shutil.which("journalctl", path=path_env)
+            if jctl_exe:
+                first_line = _read_first_line_bounded(
+                    [jctl_exe, "-D", jdir_path, "--system", "-q", "--no-pager", "-o", "short-unix"],
+                    path_env,
+                    timeout_s=timeout_s,
+                    max_bytes=4096,
+                )
+                oldest_str = first_line.split(".", 1)[0]
+                if oldest_str.isdigit() and len(oldest_str) <= 12:
+                    oldest = int(oldest_str)
+                    if oldest <= now_epoch:
+                        jspan = str(now_epoch - oldest)
+
+    emit("JOURNAL_ACCESS", jaccess)
+    emit("JOURNAL_STORAGE", jstorage)
+    emit("JOURNAL_DIR", jdir)
+    emit("JOURNAL_MAX", jmax)
+    emit("JOURNAL_USE", juse)
+    emit("JOURNAL_SPAN_S", jspan)
+    emit("JOURNAL_PENDING", jpending)
+
+
+def _read_audit_tail(path):
+    """Read up to the last AUDIT_MAX_LINES lines (bounded by AUDIT_MAX_BYTES), refusing symlinks."""
+    fd = _open_nofollow_ro(path)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError("audit file is not a regular file")
+        with os.fdopen(fd, "rb") as f:
+            fd = -1
+            f.seek(0, os.SEEK_END)
+            size = f.tell()
+            truncated = size > AUDIT_MAX_BYTES
+            if truncated:
+                f.seek(size - AUDIT_MAX_BYTES)
+            else:
+                f.seek(0)
+            raw = f.read()
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    text = raw.decode("utf-8", errors="replace")
+    lines = text.splitlines()
+    if truncated and lines:
+        lines = lines[1:]
+    if len(lines) > AUDIT_MAX_LINES:
+        lines = lines[-AUDIT_MAX_LINES:]
+    return lines
+
+
+def probe_guarded_reboot(root, now_epoch):
+    gr_dir = _root_path(root, "/var/lib/brokkr/guarded-reboot")
+    gr_file = os.path.join(gr_dir, "audit.jsonl")
+
+    dir_exists = os.path.lexists(gr_dir)
+    if dir_exists and os.path.isdir(gr_dir) and not os.access(gr_dir, os.X_OK):
+        emit("GUARDED_REBOOT", "unreadable")
+        return
+
+    if not os.path.lexists(gr_file):
+        emit("GUARDED_REBOOT", "absent")
+        return
+
+    if os.path.islink(gr_file) or not os.path.isfile(gr_file):
+        emit("GUARDED_REBOOT", "unreadable")
+        return
+
+    try:
+        lines = _read_audit_tail(gr_file)
+    except OSError:
+        emit("GUARDED_REBOOT", "unreadable")
+        return
+
+    cutoff = now_epoch - 86400
+    last_action = "none"
+    last_epoch = 0
+    last_reboot_epoch = 0
+    recovered = 1
+    latched = 0
+    n_reboots = 0
+    n_deferrals = 0
+    n_alerts = 0
+    n_issues = 0
+    n_health_issues = 0
+
+    for line in lines:
+        m = AUDIT_PREFIX_RE.match(line)
+        if not m:
+            continue
+        epoch = int(m.group(1))
+        action = m.group(2)
+        if action not in AUDIT_KNOWN_ACTIONS:
+            action = "unknown"
+        last_action = action
+        last_epoch = epoch
+
+        detail_prefix_match = AUDIT_DETAIL_BASE_RE.match(line)
+        detail_rest = line[detail_prefix_match.end() :] if detail_prefix_match else ""
+
+        if action == "reboot":
+            last_reboot_epoch = epoch
+            recovered = 0
+            if epoch >= cutoff:
+                n_reboots += 1
+        elif action in ("post-boot-ok", "post-boot-issues"):
+            if last_reboot_epoch > 0:
+                recovered = 1
+        elif (action == "deferred" and detail_rest.startswith("reboot aborted")) or (
+            action == "alert" and detail_rest.startswith("reboot command failed")
+        ):
+            if last_reboot_epoch > 0 and recovered == 0:
+                if last_reboot_epoch >= cutoff and n_reboots > 0:
+                    n_reboots -= 1
+                last_reboot_epoch = 0
+                recovered = 1
+        elif action == "alert" and detail_rest.startswith("latched"):
+            latched = 1
+        elif action == "none" and detail_rest.startswith("latch-cleared"):
+            latched = 0
+
+        if epoch >= cutoff:
+            if action == "deferred":
+                n_deferrals += 1
+            elif action == "alert":
+                n_alerts += 1
+            elif action == "post-boot-issues":
+                n_issues += 1
+            elif action == "health-issues":
+                n_health_issues += 1
+
+    unrecovered = 1 if (last_reboot_epoch > 0 and recovered == 0 and now_epoch - last_reboot_epoch >= 3600) else 0
+
+    emit("GUARDED_REBOOT", "present")
+    emit("GUARDED_REBOOT_LAST_ACTION", last_action)
+    emit("GUARDED_REBOOT_LAST_EPOCH", last_epoch)
+    emit("GUARDED_REBOOT_REBOOTS_24H", n_reboots)
+    emit("GUARDED_REBOOT_DEFERRALS_24H", n_deferrals)
+    emit("GUARDED_REBOOT_ALERTS_24H", n_alerts)
+    emit("GUARDED_REBOOT_ISSUES_24H", n_issues)
+    emit("GUARDED_REBOOT_HEALTH_ISSUES_24H", n_health_issues)
+    emit("GUARDED_REBOOT_LAST_REBOOT_EPOCH", last_reboot_epoch)
+    emit("GUARDED_REBOOT_UNRECOVERED", unrecovered)
+    emit("GUARDED_REBOOT_LATCHED", latched)
+
+
+def probe_firmware(path_env):
+    fw_mech = "none"
+    fw_status = "unknown"
+    fw_pending = 0
+    fw_cur = ""
+    fw_lat = ""
+    fw_detail = ""
+
+    if shutil.which("fwupdmgr", path=path_env):
+        fw_mech = "fwupd"
+        parsed_ok = False
+        jres = run_cmd("fwupdmgr", ["get-upgrades", "--json"], path_env)
+        if jres is not None:
+            try:
+                data = json.loads(jres[1])
+                if (
+                    isinstance(data, dict)
+                    and "Error" not in data
+                    and isinstance(data.get("Devices"), list)
+                ):
+                    devs = data["Devices"]
+                    out = []
+                    for dev in devs:
+                        if not isinstance(dev, dict):
+                            raise ValueError("device entry is not an object")
+                        rels = dev.get("Releases") or []
+                        ver = "?"
+                        if isinstance(rels, list) and rels and isinstance(rels[0], dict):
+                            ver = sanitize_value(rels[0].get("Version", "?"))
+                        name = sanitize_value(dev.get("Name", "?"))
+                        out.append(f"{name}->{ver}")
+                    fw_pending = len(devs)
+                    if fw_pending == 0:
+                        fw_status = "current"
+                        fw_detail = ""
+                    else:
+                        fw_status = "update-available"
+                        fw_detail = ", ".join(out)
+                    parsed_ok = True
+            except (ValueError, TypeError, json.JSONDecodeError):
+                parsed_ok = False
+
+        if not parsed_ok:
+            tres = run_cmd("fwupdmgr", ["get-upgrades"], path_env)
+            combined = (tres[1] + "\n" + tres[2]) if tres is not None else ""
+            if tres is not None and FW_NO_UPDATE_RE.search(combined):
+                fw_status = "current"
+                fw_pending = 0
+                fw_detail = ""
+            else:
+                fw_status = "update-available"
+                fw_pending = 1
+                fw_detail = "pending (fwupd enumeration unavailable)"
+
+    emit("FW_MECH", fw_mech)
+    emit("FW_STATUS", fw_status)
+    emit("FW_PENDING", fw_pending)
+    emit("FW_CUR", fw_cur)
+    emit("FW_LAT", fw_lat)
+    emit("FW_DETAIL", fw_detail)
+
+
+def cmd_os_probe(root, path_env, now_epoch, timeout_s=SUBPROCESS_TIMEOUT_S):
+    probe_reboot_and_kernel(root, path_env)
+    probe_journal(root, path_env, now_epoch, timeout_s=timeout_s)
+    probe_guarded_reboot(root, now_epoch)
+    probe_firmware(path_env)
+    return 0
+
+
+def cmd_reboot_pkgs(root):
+    lines = _read_regular_lines(_root_path(root, "/var/run/reboot-required.pkgs"))
+    if lines is None:
+        sys.stdout.write("\n")
+        return 0
+    valid = []
+    for raw in lines:
+        pkg = sanitize_value(raw).strip()
+        if PKG_NAME_RE.match(pkg):
+            valid.append(pkg)
+            if len(valid) == 3:
+                break
+    sys.stdout.write(",".join(valid) + "\n")
+    return 0
+
+
+def dispatch(command, root, path_env, now_epoch, timeout_s=SUBPROCESS_TIMEOUT_S):
+    if command not in ALLOWED_COMMANDS:
+        sys.stderr.write("unsupported command\n")
+        return 2
+    if command in ("true", "ping"):
+        return 0
+    if command == "os-probe":
+        return cmd_os_probe(root, path_env, now_epoch, timeout_s=timeout_s)
+    if command == "reboot-pkgs":
+        return cmd_reboot_pkgs(root)
+    sys.stderr.write("unsupported command\n")
+    return 2
+
+
+def parse_args(argv):
+    if "--ssh-force-command" in argv:
+        if argv != ["--ssh-force-command"]:
+            sys.stderr.write("unsupported arguments\n")
+            return None
+        command = os.environ.get("SSH_ORIGINAL_COMMAND", "")
+        return command, "/", SAFE_PATH, int(time.time()), SUBPROCESS_TIMEOUT_S
+
+    root = "/"
+    path_env = SAFE_PATH
+    now_epoch = None
+    timeout_s = SUBPROCESS_TIMEOUT_S
+    positional = []
+    i = 0
+    while i < len(argv):
+        arg = argv[i]
+        if arg == "--root" and i + 1 < len(argv):
+            root = argv[i + 1]
+            i += 2
+        elif arg == "--bin" and i + 1 < len(argv):
+            path_env = argv[i + 1]
+            i += 2
+        elif arg == "--now" and i + 1 < len(argv):
+            try:
+                now_epoch = int(argv[i + 1])
+            except ValueError:
+                sys.stderr.write("invalid --now\n")
+                return None
+            i += 2
+        elif arg == "--timeout" and i + 1 < len(argv):
+            try:
+                timeout_s = float(argv[i + 1])
+            except ValueError:
+                sys.stderr.write("invalid --timeout\n")
+                return None
+            if timeout_s <= 0:
+                sys.stderr.write("invalid --timeout\n")
+                return None
+            i += 2
+        elif arg.startswith("-"):
+            sys.stderr.write("unsupported arguments\n")
+            return None
+        else:
+            positional.append(arg)
+            i += 1
+
+    if len(positional) != 1:
+        sys.stderr.write("unsupported command\n")
+        return None
+    if now_epoch is None:
+        now_epoch = int(time.time())
+    return positional[0], root, path_env, now_epoch, timeout_s
+
+
+def main():
+    try:
+        parsed = parse_args(sys.argv[1:])
+        if parsed is None:
+            return 2
+        command, root, path_env, now_epoch, timeout_s = parsed
+        return dispatch(command, root, path_env, now_epoch, timeout_s=timeout_s)
+    except BrokenPipeError:
+        return 0
+    except Exception:
+        sys.stderr.write("probe error\n")
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
