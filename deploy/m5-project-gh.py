@@ -38,7 +38,10 @@ FOREIGN_REPO = "Magnus-Gille/grimnir-ops"
 REFUSED_ACCOUNT_PATHS = ("/user/keys", "/user/ssh_signing_keys", "/user/gpg_keys", "/user/emails")
 # Repository permissions beyond contents and pull requests.
 REFUSED_REPO_PATHS = ("keys", "hooks", "actions/secrets", "actions/variables", "actions/runs", "dependabot/secrets")
-WRITE_PROBES = (("pulls", "pull requests"), ("git/refs", "contents"))
+# Write requests that can never succeed, so nothing is created: a pull request without fields, and
+# a branch at a commit that does not exist.
+PULL_PROBE = ("pulls", {})
+REF_PROBE = ("git/refs", {"ref": "refs/heads/m5-project-gh-probe", "sha": "deadbeef" * 5})
 MAX_PAGES = 20
 CFG_DIR = (".config", "gh")
 DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
@@ -53,12 +56,13 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None  # never forward the token to another URL
 
 
-def github(token, path, method="GET"):
-    """Return (status, lower-cased headers, parsed body) for one GitHub API call."""
+def github(token, path, body=None):
+    """GET, or POST when a body is given; return (status, lower-cased headers, parsed body)."""
+    method = "GET" if body is None else "POST"
     req = urllib.request.Request(
         API + path,
         method=method,
-        data=b"{}" if method == "POST" else None,
+        data=None if body is None else json.dumps(body).encode(),
         headers={
             "Authorization": f"Bearer {token}",
             "Accept": "application/vnd.github+json",
@@ -116,24 +120,26 @@ def check_token(token, repo, call=github, now=None):
     if extra:
         raise Abort(f"the token reaches {len(extra)} private repositories besides {repo}")
 
+    for (path, body), what in ((PULL_PROBE, "pull requests"), (REF_PROBE, "contents")):
+        status, _, _ = call(token, f"/repos/{repo}/{path}", body)
+        if status != 422:
+            raise Abort(f"the token lacks write access to {what} (HTTP {status})")
     # Every token can read public repositories, so only a refused write shows they are out of reach.
-    # Empty bodies: GitHub checks permission first and then rejects the request, so nothing is created.
+    # A fine-grained token has the same permissions in every selected repository and was just shown
+    # to write pull requests, so that one probe is enough. git/refs cannot be used here: GitHub
+    # answered 422 to an empty body where the pull request probe was refused (live 2026-12-25).
     for name in public_repos(token, repo.split("/")[0], call):
         if name.lower() == repo.lower():
             continue
-        for path, what in WRITE_PROBES:
-            status, _, _ = call(token, f"/repos/{name}/{path}", "POST")
-            if status not in (403, 404):
-                raise Abort(f"the token may write {what} in {name} (HTTP {status}); select only {repo}")
+        path, body = PULL_PROBE
+        status, _, _ = call(token, f"/repos/{name}/{path}", body)
+        if status not in (403, 404):
+            raise Abort(f"the token may write in {name} (HTTP {status}); select only {repo}")
 
     for path in REFUSED_ACCOUNT_PATHS + tuple(f"/repos/{repo}/{p}" for p in REFUSED_REPO_PATHS):
         status, _, _ = call(token, path)
         if status not in (403, 404):
             raise Abort(f"the token also opens {path} (HTTP {status}); grant contents and pull requests only")
-    for path, what in WRITE_PROBES:
-        status, _, _ = call(token, f"/repos/{repo}/{path}", "POST")
-        if status not in (400, 422):
-            raise Abort(f"the token lacks write access to {what} (HTTP {status})")
     return expires
 
 

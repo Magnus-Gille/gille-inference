@@ -19,12 +19,13 @@ def api(**over):
         ("GET", "/users/Magnus-Gille/repos?per_page=100&page=1"): (200, {}, [{"full_name": f"Magnus-Gille/r{i}"} for i in range(100)]),
         ("GET", "/users/Magnus-Gille/repos?per_page=100&page=2"): (over.get("listing", 200), {}, [{"full_name": PUB}]),
         ("POST", f"/repos/{PUB}/pulls"): (over.get("pub_pulls", 403), {}, None),
-        ("POST", f"/repos/{PUB}/git/refs"): (over.get("pub_contents", 403), {}, None),
+        ("POST", f"/repos/{PUB}/git/refs"): (422, {}, None),  # live behaviour without any access
         ("POST", f"/repos/{REPO}/pulls"): (over.get("pulls", 422), {}, None),
         ("POST", f"/repos/{REPO}/git/refs"): (over.get("contents", 422), {}, None),
     }
     opened = over.get("opened")
-    def call(token, path, method="GET"):
+    def call(token, path, body=None):
+        method = "GET" if body is None else "POST"
         return table.get((method, path)) or (200 if path == opened else 403, {}, None)
     return call
 def verdict(token=TOK, **over):
@@ -53,8 +54,7 @@ describe("m5-project-gh.py (INFER-679)", () => {
     ['expires="2027-12-25 02:00:00 UTC"', "at most 100 days"],
     ["foreign=200", "not limited"],
     ['listed=[REPO, "Magnus-Gille/other"]', "besides"],
-    ["pub_contents=422", "may write contents in Magnus-Gille/gille-inference"],
-    ["pub_pulls=422", "may write pull requests in Magnus-Gille/gille-inference"],
+    ["pub_pulls=422", "may write in Magnus-Gille/gille-inference"],
     ["listing=500", "cannot list the public"],
     ['opened="/user/keys"', "also opens /user/keys"],
     ['opened="/user/emails"', "also opens /user/emails"],
@@ -82,17 +82,21 @@ class H(http.server.BaseHTTPRequestHandler):
         if code == 302: self.send_header("Location", "/ok")
         self.end_headers()
         if code == 200: self.wfile.write(b"[1]")
+    def do_POST(self):
+        seen.append((self.path, self.rfile.read(int(self.headers["Content-Length"])).decode()))
+        self.send_response(422); self.end_headers()
     def log_message(self, *a): pass
 s = http.server.HTTPServer(("127.0.0.1", 0), H)
 threading.Thread(target=s.serve_forever, daemon=True).start()
 os.environ["no_proxy"] = "127.0.0.1"
 m.API = f"http://127.0.0.1:{s.server_port}"
 print(m.github(TOK, "/ok")[0::2], m.github(TOK, "/no")[0], m.github(TOK, "/move")[0], m.github(TOK, "/ok")[1]["x-case"])
+m.github(TOK, "/post", {}); m.github(TOK, "/post", {"a": 1})
 print(seen)
 `);
     expect(out.split("\n")).toEqual([
       "(200, [1]) 403 302 v",
-      "[('/ok', True), ('/no', True), ('/move', True), ('/ok', True)]",
+      "[('/ok', True), ('/no', True), ('/move', True), ('/ok', True), ('/post', '{}'), ('/post', '{\"a\": 1}')]",
     ]);
   });
 
