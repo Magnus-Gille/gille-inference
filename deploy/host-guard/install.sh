@@ -518,9 +518,9 @@ privileged_human_groups() {  # prints "account group" lines (supplementary or pr
   local uid name g gid pgid
   while read -r uid name; do
     [ -n "$uid" ] || continue
-    pgid=$(passwd_db | awk -F: -v u="$name" '$1 == u {print $4; exit}')
+    pgid=$(passwd_db | awk -F: -v u="$name" '$1 == u && !found {print $4; found=1}')
     for g in $PRIVILEGED_ESCAPE_GROUPS; do
-      gid=$(awk -F: -v grp="$g" '$1 == grp {print $3; exit}' "$GROUPDB")
+      gid=$(awk -F: -v grp="$g" '$1 == grp && !found {print $3; found=1}' "$GROUPDB")
       if { [ -n "$gid" ] && [ "$pgid" = "$gid" ]; } || group_members "$g" | grep -qxF "$name"; then
         printf '%s %s\n' "$name" "$g"
       fi
@@ -568,10 +568,10 @@ do_plan() {
     fi
   done
   warn_privileged_human_groups
-  local humans_re
-  humans_re=$(human_accounts | awk '{print $2}' | paste -sd'|' -)
+  local human_names
+  human_names=$(human_accounts | awk '{print $2}')
   for g in docker lxd incus; do
-    members=$(group_members "$g" | { if [ -n "$humans_re" ]; then grep -vxE "$humans_re" || true; else cat; fi; } | paste -sd' ' -)
+    members=$(group_members "$g" | { if [ -n "$human_names" ]; then grep -vxF -f <(printf '%s\n' "$human_names") || true; else cat; fi; } | paste -sd' ' -)
     [ -z "$members" ] || echo "  NOTE: group $g has non-human members ($members): they can start containers outside the cap"
   done
   local units
