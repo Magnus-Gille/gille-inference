@@ -1377,7 +1377,9 @@ Glimmer delegation requires a grounded task plus an explicit deterministic verif
 is served reasoning-off. `muse-glimmer-1.5-30b` (spec
 [`deploy/specs/muse-glimmer-1.5-30b.yaml`](../../deploy/specs/muse-glimmer-1.5-30b.yaml)) was
 promoted with `op roster` on 2026-12-25 (`roster-20261225t013046z`, GO, window 22 s, attestation
-spec SHA-256 `4c42636b577864e2a11630d858c0c43197e9f63a2bb3d442882732688f6d9f5c`) from
+spec SHA-256 `4c42636b577864e2a11630d858c0c43197e9f63a2bb3d442882732688f6d9f5c`; post-switch
+gateway smoke test without `reasoning_effort`: correct one-word answer, `finish_reason: "stop"`, 201
+completion tokens for a one-word reply, hence the portal's `reasoning_effort: "low"` advice) from
 `ggml-org/Muse-Glimmer-1.5-30B-GGUF` `Q8_0` (`INFER-642`,
 `Muse-Glimmer-1.5-30B-Q8_0.gguf` SHA-256
 `96a42f913739867535d7d8ee2037ac74f7d2d8d858f08da9afb511af79459af5`, live since 2026-12-21 via
