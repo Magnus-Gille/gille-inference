@@ -23,5 +23,6 @@
   ],
   "unit_rss_budgets": [
     { "unit": "gille-embeddinggemma2.service", "rss_mib": 1536 }
-  ]
+  ],
+  "approved_tailscale_serve_ports": [8446]
 }

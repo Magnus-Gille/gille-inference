@@ -59,6 +59,9 @@ DEFAULT_POLICY = {
     # {"unit", "rss_mib"}: a system unit whose total RSS is judged against its own budget instead of
     # heavy_rss_mib/watched_rss_mib. critical_model_rss_mib still applies.
     "unit_rss_budgets": [],
+    # Owner-approved tailscale serve TCP ports read from m5-host-guard's content-blind state file
+    # (/run/m5-host-guard/tailscale-serve.json, INFER-630 step 3). Funnel always alerts critical.
+    "approved_tailscale_serve_ports": [],
 }
 SENSITIVE_FLAG = re.compile(
     r"^--?(api[-_]?key|key|token|access[-_]?token|auth|authorization|password|passwd|pass|secret|"
@@ -1122,6 +1125,12 @@ def _valid_budget_entry(e):
             and _int_in(e["rss_mib"], 16, 1 << 20))
 
 
+def _valid_port_list(v):
+    return (isinstance(v, list) and len(v) <= 64
+            and all(_int_in(x, 1, 65535) for x in v)
+            and len(set(v)) == len(v))
+
+
 POLICY_LISTS = {"approved_listeners": _valid_listener_entry, "unit_rss_budgets": _valid_budget_entry}
 
 
@@ -1154,6 +1163,10 @@ def load_policy(ctx):
                 continue
         elif k in ("supervised_units", "watched_comms"):
             if isinstance(v, list) and all(isinstance(x, str) and 0 < len(x) <= 64 for x in v):
+                pol[k] = v
+                continue
+        elif k == "approved_tailscale_serve_ports":
+            if _valid_port_list(v):
                 pol[k] = v
                 continue
         elif k in POLICY_LISTS:
@@ -1243,6 +1256,58 @@ def budget_unit(cgroup, budgets):
         return None
     unit = next((x for x in parts if not x.endswith(".slice")), None)
     return unit if unit in budgets else None
+
+
+TAILSCALE_SERVE_PATH = "/run/m5-host-guard/tailscale-serve.json"
+TAILSCALE_SERVE_SCHEMA = "m5-host-guard-tailscale-serve/v1"
+TAILSCALE_SERVE_MODES = frozenset(("https", "http", "tls", "tcp", "serve", "funnel"))
+TAILSCALE_SERVE_MAX_AGE_S = 600
+
+
+def tailscale_serve_state(ctx):
+    """Read m5-host-guard's content-blind tailscale serve snapshot (INFER-630 step 3)."""
+    path = ctx.p(TAILSCALE_SERVE_PATH)
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return {"status": "missing", "ports": []}
+    except OSError:
+        return {"status": "error", "reason": "unreadable or symlink", "ports": []}
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > 65536:
+            return {"status": "error", "reason": "not a bounded regular file", "ports": []}
+        doc = json.loads(os.read(fd, 65537))
+    except (OSError, ValueError):
+        return {"status": "error", "reason": "invalid JSON", "ports": []}
+    finally:
+        os.close(fd)
+    if not isinstance(doc, dict) or doc.get("schema") != TAILSCALE_SERVE_SCHEMA:
+        return {"status": "error", "reason": "unexpected schema", "ports": []}
+    gen = doc.get("generated_at")
+    if isinstance(gen, bool) or not isinstance(gen, (int, float)) or not math.isfinite(gen):
+        return {"status": "error", "reason": "invalid generated_at", "ports": []}
+    if not (-5 <= ctx.now - gen <= TAILSCALE_SERVE_MAX_AGE_S):
+        return {"status": "error", "reason": "stale snapshot", "ports": []}
+    status = doc.get("status")
+    if status not in ("ok", "error", "absent"):
+        return {"status": "error", "reason": "invalid status", "ports": []}
+    if status == "error":
+        return {"status": "error", "reason": "host-guard could not query tailscale serve", "generated_at": int(gen), "ports": []}
+    if status == "absent":
+        return {"status": "absent", "generated_at": int(gen), "ports": []}
+    raw_ports = doc.get("ports")
+    if not isinstance(raw_ports, list) or len(raw_ports) > 128:
+        return {"status": "error", "reason": "invalid ports list", "ports": []}
+    ports = []
+    for entry in raw_ports:
+        if (not isinstance(entry, dict) or not _int_in(entry.get("port"), 1, 65535)
+                or not isinstance(entry.get("modes"), list) or not entry["modes"]
+                or not all(isinstance(m, str) and m in TAILSCALE_SERVE_MODES for m in entry["modes"])):
+            return {"status": "error", "reason": "invalid port entry", "ports": []}
+        ports.append({"port": entry["port"], "modes": sorted(set(entry["modes"]))})
+    ports.sort(key=lambda x: x["port"])
+    return {"status": "ok", "generated_at": int(gen), "ports": ports}
 
 
 def collect(ctx):
@@ -1412,6 +1477,52 @@ def collect(ctx):
                        "text": "kernel OOM killed %s pid %d (uid %d, unit %s, %d MiB anon) at %s" % (
                            e["comm"], e["pid"], e["uid"], e.get("unit"), e["anon_rss_mib"], e["time"])})
     prev_alerts = previous_alerts(ctx)
+    ts_serve = tailscale_serve_state(ctx)
+    if ts_serve["status"] == "ok":
+        approved_ts = set(pol["approved_tailscale_serve_ports"])
+        for entry in ts_serve["ports"]:
+            port = entry["port"]
+            modes = entry["modes"]
+            mode_str = ",".join(modes)
+            if "funnel" in modes:
+                alerts.append({
+                    "key": "tailscale-funnel:%d" % port,
+                    "kind": "tailscale_serve",
+                    "severity": "critical",
+                    "text": "tailscale funnel active on port %d (%s); public internet exposure bypasses nftables" % (port, mode_str),
+                })
+            if port not in approved_ts:
+                alerts.append({
+                    "key": "tailscale-serve:%d" % port,
+                    "kind": "tailscale_serve",
+                    "severity": "critical",
+                    "text": "unexpected tailscale serve port %d (%s) outside approved_tailscale_serve_ports; bypasses nftables" % (port, mode_str),
+                })
+    else:
+        prior_ts = {k: a for k, a in prev_alerts.items()
+                    if a.get("kind") == "tailscale_serve" or k.startswith(("tailscale-serve:", "tailscale-funnel:"))}
+        if (ts_serve["status"] == "error"
+                or (ts_serve["status"] in ("missing", "absent")
+                    and (prior_ts or pol["approved_tailscale_serve_ports"]))):
+            reason = ts_serve.get("reason") or (
+                "tailscale CLI absent" if ts_serve["status"] == "absent" else "state file missing"
+            )
+            alerts.append({
+                "key": "tailscale-serve-incomplete",
+                "kind": "observer",
+                "severity": "warning",
+                "text": "tailscale serve state incomplete (%s); active serve/funnel alerts kept unverified" % reason,
+            })
+            for k, a in prior_ts.items():
+                text = str(a.get("text", k))
+                if not text.endswith(" (unverified)"):
+                    text += " (unverified)"
+                alerts.append({
+                    "key": k,
+                    "kind": "tailscale_serve",
+                    "severity": a.get("severity") or "critical",
+                    "text": text,
+                })
     # Which proof clears a raised isolation alert: a notifier-account target if one was opened
     # (pid 1 alone says nothing about that account), otherwise any conclusive run.
     notify_ok = any(x["user"] == NOTIFY_ACCOUNT and x["mem"] == "blocked" and x["environ"] == "blocked"
@@ -1597,6 +1708,7 @@ def collect(ctx):
         "cron": crontabs(ctx, uids),
         "user_units": user_units(ctx),
         "isolation": iso,
+        "tailscale_serve": ts_serve,
         "policy": {k: v for k, v in pol.items() if not k.startswith("_")},
     }
 
@@ -1686,6 +1798,13 @@ def summary_text(s):
         lines.append("isolation: %s; memory/environ %s; fd scan refused for %d process(es)" % (
             "confined (%s)" % iso["profile"] if iso["confined"] else "NOT CONFINED (%s)" % iso["profile"],
             verdict, iso["fd_denied"]))
+    ts = s.get("tailscale_serve")
+    if isinstance(ts, dict):
+        if ts.get("status") == "ok" and ts.get("ports"):
+            parts = ["%d(%s)" % (e["port"], ",".join(e["modes"])) for e in ts["ports"]]
+            lines.append("tailscale serve (from host-guard, nft does not apply): " + ", ".join(parts))
+        elif ts.get("status") == "error":
+            lines.append("tailscale serve: incomplete (%s)" % (ts.get("reason") or "error"))
     if s["sessions"]:
         lines.append("sessions:")
         for x in s["sessions"]:

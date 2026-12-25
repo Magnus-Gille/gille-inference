@@ -940,11 +940,140 @@ describe("m5-observe collector", () => {
     ["unit_rss_budgets", [{ unit: `app-${SHA256}.service`, rss_mib: 100 }]],
     ["unit_rss_budgets", [{ unit: "a.service", rss_mib: true }]],
     ["unit_rss_budgets", [{ unit: "a.service", rss_mib: 100 }, { unit: "a.service", rss_mib: 200 }]],
+    ["approved_tailscale_serve_ports", [0]],
+    ["approved_tailscale_serve_ports", [8446, 8446]],
+    ["approved_tailscale_serve_ports", ["8446"]],
+    ["approved_tailscale_serve_ports", [true]],
   ])("INFER-603: an invalid %s entry voids the list and is reported: %j", (key, value) => {
     put("/etc/m5-observe/policy.json", JSON.stringify({ [key]: value }));
     const snap = collect();
     expect(snap.policy[key]).toEqual([]);
     expect(allOutput()).not.toContain(SHA256);
     expect(snap.alerts.find((a: any) => a.key === "policy-error").text).toContain(key);
+  });
+
+  describe("INFER-630 step 3: tailscale serve/funnel alerts from host-guard state", () => {
+    const statePath = "/run/m5-host-guard/tailscale-serve.json";
+    const nowEpoch = () => 1765657200;
+    const writeState = (doc: unknown) => put(statePath, JSON.stringify(doc));
+    const tsAlerts = (snap: any) =>
+      snap.alerts.filter((a: any) => a.kind === "tailscale_serve" || a.key === "tailscale-serve-incomplete");
+
+    it("does not alert for approved serve ports (shipped policy approves 8446)", () => {
+      const shipped = JSON.parse(readFileSync(resolve("deploy/m5-observe/policy.json"), "utf8"));
+      put("/etc/m5-observe/policy.json", JSON.stringify(shipped));
+      writeState({
+        schema: "m5-host-guard-tailscale-serve/v1",
+        generated_at: nowEpoch(),
+        status: "ok",
+        ports: [{ port: 8446, modes: ["https"] }],
+      });
+      const snap = collect();
+      expect(tsAlerts(snap)).toEqual([]);
+      expect(snap.tailscale_serve).toMatchObject({ status: "ok", ports: [{ port: 8446, modes: ["https"] }] });
+    });
+
+    it("raises critical alerts for unapproved serve ports and any funnel port", () => {
+      put("/etc/m5-observe/policy.json", JSON.stringify({ approved_tailscale_serve_ports: [8446] }));
+      writeState({
+        schema: "m5-host-guard-tailscale-serve/v1",
+        generated_at: nowEpoch(),
+        status: "ok",
+        ports: [
+          { port: 443, modes: ["https"] },
+          { port: 8446, modes: ["funnel", "https"] },
+        ],
+      });
+      const snap = collect();
+      expect(tsAlerts(snap).map((a: any) => ({ key: a.key, severity: a.severity, kind: a.kind }))).toEqual([
+        { key: "tailscale-serve:443", severity: "critical", kind: "tailscale_serve" },
+        { key: "tailscale-funnel:8446", severity: "critical", kind: "tailscale_serve" },
+      ]);
+      expect(snap.summary_text).toContain("443(https), 8446(funnel,https)");
+    });
+
+    it("keeps active critical serve/funnel alerts unverified on stale, malformed, error, symlink, or vanished state (INFER-635)", () => {
+      put("/etc/m5-observe/policy.json", JSON.stringify({ approved_tailscale_serve_ports: [8446] }));
+      writeState({
+        schema: "m5-host-guard-tailscale-serve/v1",
+        generated_at: nowEpoch(),
+        status: "ok",
+        ports: [
+          { port: 443, modes: ["https"] },
+          { port: 9443, modes: ["funnel"] },
+        ],
+      });
+      expect(tsAlerts(collect()).map((a: any) => a.key).sort()).toEqual(["tailscale-funnel:9443", "tailscale-serve:443", "tailscale-serve:9443"]);
+
+      // Stale (>600s)
+      writeState({
+        schema: "m5-host-guard-tailscale-serve/v1",
+        generated_at: nowEpoch() - 700,
+        status: "ok",
+        ports: [],
+      });
+      let snap = collect();
+      expect(snap.alerts.find((a: any) => a.key === "tailscale-serve-incomplete")).toMatchObject({ severity: "warning" });
+      expect(snap.alerts.find((a: any) => a.key === "tailscale-serve:443")).toMatchObject({ severity: "critical" });
+      expect(snap.alerts.find((a: any) => a.key === "tailscale-serve:443").text).toContain("(unverified)");
+      expect(snap.alerts.find((a: any) => a.key === "tailscale-funnel:9443")).toMatchObject({ severity: "critical" });
+
+      // status=error
+      writeState({ schema: "m5-host-guard-tailscale-serve/v1", generated_at: nowEpoch(), status: "error", ports: [] });
+      snap = collect();
+      expect(snap.alerts.find((a: any) => a.key === "tailscale-serve-incomplete")).toMatchObject({ severity: "warning" });
+      expect(snap.alerts.find((a: any) => a.key === "tailscale-serve:443")).toMatchObject({ severity: "critical" });
+
+      // Invalid JSON
+      put(statePath, "not-json");
+      snap = collect();
+      expect(snap.alerts.find((a: any) => a.key === "tailscale-serve-incomplete")).toMatchObject({ severity: "warning" });
+      expect(snap.alerts.find((a: any) => a.key === "tailscale-serve:443")).toMatchObject({ severity: "critical" });
+
+      // Symlink refused by O_NOFOLLOW
+      const target = join(root, "fake-serve.json");
+      writeFileSync(target, JSON.stringify({ schema: "m5-host-guard-tailscale-serve/v1", generated_at: nowEpoch(), status: "ok", ports: [] }));
+      rmSync(join(root, statePath.slice(1)));
+      symlinkSync(target, join(root, statePath.slice(1)));
+      snap = collect();
+      expect(snap.alerts.find((a: any) => a.key === "tailscale-serve-incomplete")).toMatchObject({ severity: "warning" });
+      expect(snap.alerts.find((a: any) => a.key === "tailscale-serve:443")).toMatchObject({ severity: "critical" });
+
+      // status=absent does not clear active alerts (tailscaled may still be serving)
+      writeState({ schema: "m5-host-guard-tailscale-serve/v1", generated_at: nowEpoch(), status: "absent", ports: [] });
+      snap = collect();
+      expect(snap.alerts.find((a: any) => a.key === "tailscale-serve-incomplete")).toMatchObject({ severity: "warning" });
+      expect(snap.alerts.find((a: any) => a.key === "tailscale-serve:443")).toMatchObject({ severity: "critical" });
+
+      // Vanished file after active alert
+      rmSync(join(root, statePath.slice(1)));
+      snap = collect();
+      expect(snap.alerts.find((a: any) => a.key === "tailscale-serve-incomplete")).toMatchObject({ severity: "warning" });
+      expect(snap.alerts.find((a: any) => a.key === "tailscale-serve:443")).toMatchObject({ severity: "critical" });
+
+      // Fresh clean status=ok clears both alerts
+      writeState({ schema: "m5-host-guard-tailscale-serve/v1", generated_at: nowEpoch(), status: "ok", ports: [] });
+      expect(tsAlerts(collect())).toEqual([]);
+    });
+
+    it("warns when state file is missing or tailscale is absent while approved_tailscale_serve_ports is configured (INFER-630)", () => {
+      put("/etc/m5-observe/policy.json", JSON.stringify({ approved_tailscale_serve_ports: [8446] }));
+      expect(collect().alerts.find((a: any) => a.key === "tailscale-serve-incomplete")).toMatchObject({ severity: "warning" });
+      writeState({ schema: "m5-host-guard-tailscale-serve/v1", generated_at: nowEpoch(), status: "absent", ports: [] });
+      expect(collect().alerts.find((a: any) => a.key === "tailscale-serve-incomplete")).toMatchObject({ severity: "warning" });
+    });
+
+    it("fails closed on invalid approved_tailscale_serve_ports (alerts on 8446)", () => {
+      put("/etc/m5-observe/policy.json", JSON.stringify({ approved_tailscale_serve_ports: ["bad"] }));
+      writeState({
+        schema: "m5-host-guard-tailscale-serve/v1",
+        generated_at: nowEpoch(),
+        status: "ok",
+        ports: [{ port: 8446, modes: ["https"] }],
+      });
+      const snap = collect();
+      expect(snap.alerts.find((a: any) => a.key === "policy-error").text).toContain("approved_tailscale_serve_ports");
+      expect(snap.alerts.find((a: any) => a.key === "tailscale-serve:8446")).toMatchObject({ severity: "critical" });
+    });
   });
 });

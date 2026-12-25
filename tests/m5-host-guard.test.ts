@@ -873,9 +873,15 @@ while True:
 
   it("reports tailscale serve ports as served by tailscaled (not BLOCK) and warns outside allow-list in check-net (INFER-630)", () => {
     const absentPath = join(dir, "no-such-tailscale");
+    const serveStateFile = join(dir, "run/m5-host-guard/tailscale-serve.json");
     env.ALLOW_TCP = "22 8080 8446";
     env.M5_HOST_GUARD_TAILSCALE = absentPath;
     expect(run("apply").status).toBe(0);
+    expect(JSON.parse(readFileSync(serveStateFile, "utf8"))).toMatchObject({
+      schema: "m5-host-guard-tailscale-serve/v1",
+      status: "absent",
+      ports: [],
+    });
     const absentPlan = run("plan");
     expect(absentPlan.status, absentPlan.stderr).toBe(0);
     expect(absentPlan.stderr).not.toMatch(/could not read tailscale serve status/);
@@ -912,19 +918,37 @@ exit 1
     expect(cn.stderr).toMatch(/WARNING: tailscale serve port 443.*outside ALLOW_TCP allow-list/);
     expect(cn.stderr).toMatch(/WARNING: tailscale funnel active on port 9443/);
     expect(cn.stderr).not.toMatch(/tailscale serve port 8446/);
+    const rawState = readFileSync(serveStateFile, "utf8");
+    expect(rawState).not.toContain("m5.ts.net");
+    expect(rawState).not.toContain("100.64.1.2");
+    expect(JSON.parse(rawState)).toMatchObject({
+      schema: "m5-host-guard-tailscale-serve/v1",
+      status: "ok",
+      ports: [
+        { port: 443, modes: ["https"] },
+        { port: 8446, modes: ["https"] },
+        { port: 9443, modes: ["funnel"] },
+      ],
+    });
 
-    // Invalid JSON or CLI failure warns without breaking check-net.
+    // Invalid JSON or CLI failure warns and records status=error without breaking check-net.
     env.STUB_TS_JSON = "not-json";
     const badJson = run("check-net");
     delete env.STUB_TS_JSON;
     expect(badJson.status).toBe(0);
     expect(badJson.stderr).toMatch(/could not read tailscale serve status --json/);
+    expect(JSON.parse(readFileSync(serveStateFile, "utf8"))).toMatchObject({ status: "error", ports: [] });
 
     env.STUB_TS_FAIL = "1";
     const failTs = run("check-net");
     delete env.STUB_TS_FAIL;
     expect(failTs.status).toBe(0);
     expect(failTs.stderr).toMatch(/could not read tailscale serve status --json/);
+    expect(JSON.parse(readFileSync(serveStateFile, "utf8"))).toMatchObject({ status: "error", ports: [] });
+
+    // Rollback cleans up tailscale-serve.json.
+    expect(run("rollback").status).toBe(0);
+    expect(existsSync(serveStateFile)).toBe(false);
   });
 
   it("the rendered ruleset parses with the real nft when available", () => {
