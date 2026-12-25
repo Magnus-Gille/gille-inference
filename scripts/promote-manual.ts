@@ -48,6 +48,7 @@ import {
   PROMOTION_DEFAULTS,
   PromotionRolledBackError,
   applyManualPromotion,
+  gufoCapabilityProbes,
   manualWarmupRequest,
   parseManualSpec,
   recoverInterruptedPromotion,
@@ -141,6 +142,31 @@ async function main(): Promise<void> {
   }
 }
 
+/** INFER-545: every capability a Gufo entry is served for must answer correctly, or the promotion fails. */
+export async function runCapabilityProbes(
+  spec: ManualServingSpec,
+  baseUrl: string,
+  signal: AbortSignal,
+  fetchImpl: typeof fetch = fetch,
+): Promise<void> {
+  for (const probe of gufoCapabilityProbes(spec)) {
+    const res = await fetchImpl(`${baseUrl}/v1/chat/completions`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(probe.body),
+      signal,
+    });
+    if (!res.ok) throw new Error(`${probe.name} probe HTTP ${res.status}`);
+    const answer: unknown = await res.json();
+    validateChatWarmupResponse(answer, spec.key, probe.name === "tool call");
+    const choice = (answer as { choices: Array<{ message: Record<string, unknown>; finish_reason?: unknown }> }).choices[0]!;
+    if (!probe.ok(choice.message)) {
+      const empty = typeof choice.message["content"] !== "string" || choice.message["content"] === "";
+      throw new Error(`${probe.name} probe gave a wrong answer (${choice.finish_reason === "length" ? "cut off at max_tokens" : "finished"}, ${empty ? "no text" : "with text"})`);
+    }
+  }
+}
+
 export interface PromoteOptions {
   replace: boolean;
   /** argv of the restart; the roster runner (already root) passes it without sudo. */
@@ -197,11 +223,13 @@ export async function promoteTransactionally(spec: ManualServingSpec, options: P
           warmupModel: async (modelId) => {
             const systemOne = spec.api === "systemone";
             const warmup = manualWarmupRequest(spec, modelId);
+            // One deadline for the warm-up and every capability probe: the roster window budgets it.
+            const signal = AbortSignal.timeout(180_000);
             const resp = await fetch(`${LLAMASWAP_URL}${warmup.path}`, {
               method: "POST",
               headers: { "Content-Type": "application/json" },
               body: JSON.stringify(warmup.body),
-              signal: AbortSignal.timeout(180_000),
+              signal,
             });
             if (!resp.ok) throw new Error(`warm-up HTTP ${resp.status}`);
             // Read the whole body under the same timeout: a 200 with a cut-off body is a failure.
@@ -211,6 +239,7 @@ export async function promoteTransactionally(spec: ManualServingSpec, options: P
             } else {
               validateChatWarmupResponse(payload, modelId);
             }
+            await runCapabilityProbes(spec, LLAMASWAP_URL, signal);
           },
           sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
           now: () => new Date(),

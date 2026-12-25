@@ -64,7 +64,7 @@ import {
   modelsIsLastTopLevel,
   PROMOTION_DEFAULTS,
   PromotionRolledBackError,
-  type LlamaServingSpec,
+  type GufoServingSpec,
 } from "../src/homeserver/manual-promotion.js";
 import { runMaintenanceWindowCommand, type MaintenanceWindowOpeningEvidence } from "../src/homeserver/maintenance-window-client.js";
 import { listenerPids } from "../src/homeserver/op/procedures/gate-b.js";
@@ -74,6 +74,7 @@ import {
   attestationFor,
   gatewayToolChoiceNoneStripped,
   grantOnlyPolicyLists,
+  gufoEnvStorePaths,
   sameActiveExclusiveWindow,
   windowHoldCovers,
   grantOnlyListed,
@@ -82,7 +83,7 @@ import {
   renderRosterRecoverSummary,
   renderRosterSummary,
   residencyMatches,
-  resolvedLlamaSpec,
+  resolvedRosterSpec,
   restoreTarget,
   ROSTER_LIMITS,
   ROSTER_RECOVER_WINDOW_SECONDS,
@@ -93,6 +94,7 @@ import {
   rosterWindowTtlSeconds,
   versionMatchesCommit,
   type RosterConfig,
+  type RosterServingSpec,
 } from "../src/homeserver/roster-change.js";
 import { assertKeyShape, checkKey, gateBWarmupRequest, keyCheckProblems, readMaintenanceKey, type KeyCheck } from "./gate-b-calibration.js";
 import { promoteTransactionally, promotionPending, readPendingRecovery, recoverTransactionally } from "./promote-manual.js";
@@ -198,7 +200,7 @@ export function writableByOthers(mode: number): boolean {
 interface Inputs {
   config: RosterConfig;
   configSha256: string;
-  spec: LlamaServingSpec;
+  spec: RosterServingSpec;
   specSha256: string;
   gatewayOrigin: string;
   gpuPci: string | null;
@@ -212,7 +214,7 @@ function readInputs(args: string[]): Inputs {
   const config = parseRosterConfig(text);
   const specText = readFileSync(join(repo, config.spec), "utf8");
   const envText = readFileSync(GATEWAY_ENV, "utf8");
-  const spec = resolvedLlamaSpec(specText, config);
+  const spec = resolvedRosterSpec(specText, config);
   return {
     config,
     configSha256: createHash("sha256").update(text).digest("hex"),
@@ -222,6 +224,64 @@ function readInputs(args: string[]): Inputs {
     gatewayOrigin: gatewayOriginFromEnv(envText),
     gpuPci: envFileValue(envText, "HOMESERVER_GPU_SERVING_PCI_ADDRESS") ?? null,
   };
+}
+
+/** Every component of `path` (itself included) is a root-owned non-symlink that only root can change. */
+export function rootOnlyPathProblem(path: string, ownerUid = 0): string | null {
+  for (let p = path; p !== "/"; p = dirname(p)) {
+    let st;
+    try {
+      st = lstatSync(p);
+    } catch {
+      return `${p} is missing`;
+    }
+    if (st.isSymbolicLink()) return `${p} is a symlink`;
+    if (st.uid !== ownerUid) return `${p} is not root-owned`;
+    if (writableByOthers(st.mode)) return `${p} is group- or world-writable`;
+  }
+  return null;
+}
+
+/**
+ * INFER-545: a Gufo release has no `--version` to ask, so the installed launcher, its env file, the
+ * draft model and the projector must hash to the reviewed pins, and the closure paths the env file
+ * names must be root-only. The closure's content was verified against its manifest at install.
+ */
+export async function gufoPinProblems(
+  spec: GufoServingSpec,
+  config: RosterConfig,
+  pathProblem: (path: string) => string | null = rootOnlyPathProblem,
+): Promise<string[]> {
+  const pins = config.gufo;
+  if (pins === undefined) return ["the config has no gufo pins"];
+  const envFile = join(dirname(spec.runtimeBin), "gufo-runtime.env");
+  const out: string[] = [];
+  for (const p of [spec.runtimeBin, envFile]) {
+    const problem = pathProblem(p);
+    if (problem !== null) out.push(problem);
+  }
+  if (out.length > 0) return out;
+  const pinned: Array<readonly [string, string, string | undefined]> = [
+    ["Gufo launcher", spec.runtimeBin, pins.launcherSha256],
+    ["Gufo env file", envFile, pins.envSha256],
+    ...(spec.draftModel === null ? [] : [["draft model", spec.draftModel, pins.draftSha256] as const]),
+    ...(spec.mmproj === null ? [] : [["mmproj", spec.mmproj, pins.mmprojSha256] as const]),
+  ];
+  try {
+    accessSync(spec.runtimeBin, constants.X_OK);
+    for (const [label, path, want] of pinned) {
+      if ((await sha256File(path)) !== want) out.push(`the ${label} sha256 does not match the config`);
+    }
+    const store = gufoEnvStorePaths(readFileSync(envFile, "utf8"));
+    if (store === null) out.push("the Gufo env file is malformed");
+    else for (const p of store) {
+      const problem = pathProblem(p);
+      if (problem !== null) out.push(problem);
+    }
+  } catch {
+    out.push("the Gufo release cannot be read or its launcher is not executable");
+  }
+  return out;
 }
 
 /** Read-only checks shared by the dry run and the start of a real run. */
@@ -242,13 +302,18 @@ async function staticProblems(inputs: Inputs): Promise<{ problems: string[]; fac
   }
   // The attestation vouches only for files nobody but root or the owner can change; nothing else is
   // hashed, executed or attested. The runner changes no permissions itself.
+  const isGufo = "runtimeKind" in spec;
   /** The runtime may be executed as root only after its path and permissions are proven safe. */
   let runtimeSafe = false;
   let ggufSafe = false;
+  /** Every artifact is a regular file that no one else can write; nothing else is hashed. */
+  let filesSafe = true;
   const pathsOk = problems.length === beforeDirs;
-  for (const [label, path] of [["GGUF", spec.gguf], ["runtime binary", spec.runtimeBin], ...(spec.mmproj === null ? [] : [["mmproj", spec.mmproj] as const])] as const) {
+  for (const [label, path] of [["GGUF", spec.gguf], ["runtime binary", spec.runtimeBin], ...(spec.mmproj === null ? [] : [["mmproj", spec.mmproj] as const]), ...(isGufo && spec.draftModel !== null ? [["draft model", spec.draftModel] as const] : [])] as const) {
+    let fileSafe = false;
     try {
       const st = lstatSync(path);
+      fileSafe = st.isFile() && !writableByOthers(st.mode);
       if (!st.isFile()) {
         problems.push(`the ${label} is not a regular file`);
       } else if (writableByOthers(st.mode)) {
@@ -263,6 +328,7 @@ async function staticProblems(inputs: Inputs): Promise<{ problems: string[]; fac
     } catch {
       problems.push(`the ${label} is missing`);
     }
+    filesSafe &&= fileSafe;
   }
   let ggufOk = false;
   // Only a validated regular file is read (a FIFO or a writable copy is refused, never hashed).
@@ -274,12 +340,17 @@ async function staticProblems(inputs: Inputs): Promise<{ problems: string[]; fac
   }
   // Root executes the runtime only when no one but root or its owner could have changed it.
   let runtimeOk = false;
-  if (!runtimeSafe) {
+  if (isGufo) {
+    // Nothing of a Gufo runtime is executed here: its content is compared with the pins instead.
+    const found = pathsOk && filesSafe ? await gufoPinProblems(spec, config) : ["the Gufo release was not checked: its path or permissions are not proven safe"];
+    runtimeOk = found.length === 0;
+    problems.push(...found);
+  } else if (!runtimeSafe) {
     problems.push("the runtime binary was not executed: its path or permissions are not proven safe");
   } else try {
     accessSync(spec.runtimeBin, constants.X_OK);
     const { stdout, stderr } = await run(spec.runtimeBin, ["--version"], { timeout: 30_000, env: childEnv() });
-    runtimeOk = versionMatchesCommit(`${stdout}\n${stderr}`, config.runtimeCommit);
+    runtimeOk = config.runtimeCommit !== undefined && versionMatchesCommit(`${stdout}\n${stderr}`, config.runtimeCommit);
     if (!runtimeOk) problems.push("the runtime binary does not report runtimeCommit");
   } catch {
     problems.push("the runtime binary is missing, not executable or has no --version");
@@ -479,7 +550,7 @@ async function selfRevoke(gatewayOrigin: string, apiKey: string, alias: string |
 
 export interface RosterWindowParams {
   config: RosterConfig;
-  spec: LlamaServingSpec;
+  spec: RosterServingSpec;
   specSha256: string;
   gatewayOrigin: string;
   apiKey: string;

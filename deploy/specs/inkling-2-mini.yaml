@@ -1,5 +1,5 @@
 # Thinking Machines Inkling 2 Mini on Gufo + DSpark (INFER-545). Replaces the llama.cpp entry
-# (rollback spec: deploy/specs/inkling-2-mini-llama.yaml, applied with promote-manual --replace).
+# (rollback spec: deploy/specs/inkling-2-mini-llama.yaml, applied with op -- roster run).
 # Decision evidence: INFER-541 (same weights, preregistered rule): versus llama.cpp f727eab9 +
 #   DSpark, ~3.6x prefill and ~2x decode, GSM8K/HumanEval within noise, passes the INFER-538
 #   tool-call gate that llama.cpp fails, clean soak with flat RSS. Gufo DSpark is greedy-identical.
@@ -12,7 +12,7 @@
 # Artifacts: unsloth/Inkling-2-Mini-GGUF revision 8078d149286eec7193795413b9e0643da6d11fa1
 #   Inkling-2-Mini-UD-Q4_K_XL.gguf   sha256 e64276656f07... (LFS oid; identical to Mainline_Support)
 #   dspark-Inkling-2-Mini-Q8_0.gguf  sha256 3da00cf7c31b...
-#   mmproj-BF16.gguf (vision sidecar; served only after the pre-promotion image check passes)
+#   mmproj-BF16.gguf (vision sidecar; the roster transaction rolls back unless the image probe passes)
 # Serving: 64K context per session, 4 sessions, DSpark speculation, thinking per request.
 # /operator-resolve/ paths are replaced by stable operator paths in the private copy.
 key: inkling-2-mini

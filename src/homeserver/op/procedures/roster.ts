@@ -25,10 +25,9 @@ import { dirname, join } from "node:path";
 
 import { GATE_B_LIMITS, parseHostSample } from "../../gate-b-calibration.js";
 import {
-  parseRosterConfig, resolvedLlamaSpec, ROSTER_LIMITS, ROSTER_RECOVER_WINDOW_SECONDS, ROSTER_RUNS_ROOT, rosterFinishChecks,
-  type RosterConfig, type RosterReceipt,
+  parseRosterConfig, resolvedRosterSpec, ROSTER_LIMITS, ROSTER_RECOVER_WINDOW_SECONDS, ROSTER_RUNS_ROOT, rosterFinishChecks,
+  runtimeIdentity, type RosterConfig, type RosterReceipt, type RosterServingSpec,
 } from "../../roster-change.js";
-import type { LlamaServingSpec } from "../../manual-promotion.js";
 import type { ErrorEntry } from "../errors.js";
 import { OpError } from "../errors.js";
 import type { CommandResult } from "../host.js";
@@ -94,16 +93,16 @@ function outRoot(ctx: ProcedureContext, runsRoot: string): string {
 
 export function createRosterProcedure(paths: RosterPaths = DEFAULT_ROSTER_PATHS): Procedure {
   let config: RosterConfig | null = null;
-  let spec: LlamaServingSpec | null = null;
+  let spec: RosterServingSpec | null = null;
 
-  const readConfig = (ctx: { host: ProcedureContext["host"]; repo: string }): { config: RosterConfig; spec: LlamaServingSpec } => {
+  const readConfig = (ctx: { host: ProcedureContext["host"]; repo: string }): { config: RosterConfig; spec: RosterServingSpec } => {
     const text = ctx.host.readText(join(ctx.repo, paths.config));
     if (text === null) throw new OpError("CONFIG_INVALID", ["filen saknas"]);
     try {
       const c = parseRosterConfig(text);
       const specText = ctx.host.readText(join(ctx.repo, c.spec));
       if (specText === null) throw new Error(`${c.spec} saknas`);
-      return { config: c, spec: resolvedLlamaSpec(specText, c) };
+      return { config: c, spec: resolvedRosterSpec(specText, c) };
     } catch (err) {
       throw new OpError("CONFIG_INVALID", [v(err instanceof Error ? err.message : "ogiltig")]);
     }
@@ -167,7 +166,7 @@ export function createRosterProcedure(paths: RosterPaths = DEFAULT_ROSTER_PATHS)
       let win: number = MAX_WINDOW_SECONDS;
       try {
         const r = readConfig(ctx);
-        what = `${r.config.action === "add" ? "lägg till" : "byt"} ${r.spec.key} (${r.config.ticket}), runtime ${r.config.runtimeCommit.slice(0, 12)}`;
+        what = `${r.config.action === "add" ? "lägg till" : "byt"} ${r.spec.key} (${r.config.ticket}), runtime ${runtimeIdentity(r.config).slice(0, 12)}`;
         win = r.config.windowSeconds;
       } catch { /* shown by run */ }
       return [
@@ -266,7 +265,7 @@ export function createRosterProcedure(paths: RosterPaths = DEFAULT_ROSTER_PATHS)
         config: s("configSha12"),
         spec: s("specSha12"),
         gguf: config?.ggufSha256.slice(0, 12) ?? "",
-        runtime: config?.runtimeCommit.slice(0, 12) ?? "",
+        runtime: config === null ? "" : runtimeIdentity(config).slice(0, 12),
         gateway,
       };
     },
@@ -304,7 +303,7 @@ export function createRosterProcedure(paths: RosterPaths = DEFAULT_ROSTER_PATHS)
       for (const p of Array.isArray(r["problems"]) ? r["problems"] : []) problems.push(`runnern: ${v(p)}`);
       if (config === null || spec === null || r["model"] !== spec.key || r["action"] !== config.action) problems.push("modell eller åtgärd skiljer sig från configen");
       if (r["ggufSha256Ok"] !== true) problems.push("GGUF-hashen stämmer inte");
-      if (r["runtimeCommitOk"] !== true) problems.push("runtime-binären rapporterar inte rätt commit");
+      if (r["runtimeCommitOk"] !== true) problems.push("runtimen stämmer inte med den pinnade versionen");
       for (const unit of PROTECTED_UNITS) {
         if (!protectedUnits.some((u) => u.unit === unit && u.activeState === "active")) problems.push(`${unit} inte aktiv`);
       }

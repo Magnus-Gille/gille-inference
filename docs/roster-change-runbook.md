@@ -16,7 +16,7 @@ gateway must be able to read `/etc/gille-inference/attestations` (no `Inaccessib
 
 ## What it does
 
-Adds one llama.cpp chat entry to the llama-swap roster, or replaces one, without breaking the
+Adds one llama.cpp or Gufo chat entry to the llama-swap roster, or replaces one, without breaking the
 INFER-563 rule: llama-swap is restarted only inside a verified exclusive maintenance window that
 is held until the previous residency is restored. The owner runs one command on the M5, as
 `magnus`, from a clean checkout of merged `main`:
@@ -75,6 +75,28 @@ Evidence (`plan.json`, `window.json`, `receipt.json`, `summary.md`) is written b
 `/var/lib/m5-roster/runs/<run>/<time>/`, root-owned 0755/0644, so the runner never writes through a
 path the operator account controls, and `op` reads it without sudo. The attestation states the
 hash that was verified at promotion time; it does not re-hash the file later.
+
+## Gufo entries (INFER-545)
+
+A Gufo spec goes through the same run. Its config has `gufo` pins instead of `runtimeCommit`:
+
+- `imageSha256`: the digest of the image the closure came from. Its first 12 characters must name the
+  release directory in the spec's `runtime_bin`, and they are the `runtime` fact of an agent start.
+- `launcherSha256` and `envSha256`: the installed `gufo-server.sh` and `gufo-runtime.env`.
+- `draftSha256` and `mmprojSha256`: required exactly when the spec has a draft model or a projector.
+
+The runtime must already be installed with `scripts/stage-gufo-runtime.sh install`
+([deploy/README.md](../deploy/README.md)); that step touches no service and needs no window. The runner
+never executes Gufo in its checks. It requires the release directory and every `/nix/store` path in
+the env file to be root-only, and all pinned files to match. It does not re-hash the closure: the
+install step verified it against the approved manifest. `imageSha256` therefore names the source; what
+binds the runtime is the launcher and env hashes plus that install check. A Gufo entry cannot be
+grant-only yet, because the gateway publishes only attestations with a llama.cpp commit.
+
+After the ordinary warm-up the transaction also asks the new entry for one forced tool call and, with
+a projector, for the colour of a small test image. The warm-up and both probes share one 180 s
+deadline. A wrong answer rolls the change back like any other failure. This proves that the
+capabilities work, not how good they are; quality evidence belongs in the ticket.
 
 ## Agent start after the owner's yes in chat (INFER-671)
 
@@ -158,5 +180,5 @@ mid-window) and a `jobHoldExpiresAt` that is null (no queue installed) or not be
 
 - It does not change the gateway configuration, model budgets, keys other than its own, or
   any roster entry except the one in the config.
-- It never runs a native or Gufo spec, a LoRA spec, or a spec with an unresolved
+- It never runs a native spec, a LoRA spec, or a spec with an unresolved
   `/operator-resolve/` path.

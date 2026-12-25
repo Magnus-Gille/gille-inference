@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 
-import { validateSystemOneWarmupResponse } from "../scripts/promote-manual.js";
+import { runCapabilityProbes, validateSystemOneWarmupResponse } from "../scripts/promote-manual.js";
 import {
   PROMOTION_DEFAULTS,
   PromotionRolledBackError,
@@ -17,6 +17,7 @@ import {
   renderManualEntry,
   validateChatWarmupResponse,
   replaceEntryBlock,
+  gufoCapabilityProbes,
   manualWarmupRequest,
   type ManualPromotionDeps,
   type ManualServingSpec,
@@ -875,6 +876,43 @@ describe("interrupted promotion recovery (INFER-545)", () => {
     expect(() => validateChatWarmupResponse({ choices: [] }, "inkling-2-mini")).toThrow(/no choices/);
     expect(() => validateChatWarmupResponse({ choices: [{}] }, "inkling-2-mini")).toThrow(/no message/);
     expect(() => validateChatWarmupResponse({ ...ok, model: "other" }, "inkling-2-mini")).toThrow(/answered as 'other'/);
+  });
+
+  it("probes tool calls and images only for Gufo entries (INFER-545)", () => {
+    const gufo = parseManualSpec(readFileSync(new URL("../deploy/specs/inkling-2-mini.yaml", import.meta.url), "utf8"));
+    const [tool, image] = gufoCapabilityProbes(gufo);
+    const call = (name: string, args: string): Record<string, unknown> => ({ tool_calls: [{ function: { name, arguments: args } }] });
+    expect(tool!.body).toMatchObject({ model: "inkling-2-mini", tool_choice: "required" });
+    expect(tool!.ok(call("get_weather", '{"city":"Uppsala"}'))).toBe(true);
+    expect(tool!.ok(call("get_weather", '{"city":'))).toBe(false);
+    expect(tool!.ok(call("other", '{"city":"Uppsala"}'))).toBe(false);
+    expect(tool!.ok({ content: "Sunny in Uppsala" })).toBe(false);
+    expect(image!.ok({ content: "Red." })).toBe(true);
+    expect(image!.ok({ content: "I cannot see an image, rendered blank" })).toBe(false);
+    expect(gufoCapabilityProbes({ ...gufo, mmproj: null } as ManualServingSpec).map((p) => p.name)).toEqual(["tool call"]);
+    expect(gufoCapabilityProbes(parseManualSpec(FULL_SPEC_TEXT))).toEqual([]);
+    // A tool-call answer has no text; only the tool probe accepts that.
+    const toolOnly = { model: "inkling-2-mini", choices: [{ finish_reason: "tool_calls", message: { role: "assistant", content: null, tool_calls: [{}] } }] };
+    expect(() => validateChatWarmupResponse(toolOnly, "inkling-2-mini")).toThrow(/neither/);
+    expect(() => validateChatWarmupResponse(toolOnly, "inkling-2-mini", true)).not.toThrow();
+  });
+
+  it("fails the promotion on a refused, wrong or cut-off probe (INFER-545)", async () => {
+    const gufo = parseManualSpec(readFileSync(new URL("../deploy/specs/inkling-2-mini.yaml", import.meta.url), "utf8"));
+    const signal = new AbortController().signal;
+    const seen: Array<AbortSignal | null | undefined> = [];
+    const run = (image: Response): Promise<void> => runCapabilityProbes(gufo, "http://127.0.0.1:1", signal, (async (_url: unknown, init?: RequestInit) => {
+      seen.push(init?.signal);
+      return String(init?.body).includes("tool_choice")
+        ? Response.json({ choices: [{ finish_reason: "tool_calls", message: { role: "assistant", content: null, tool_calls: [{ function: { name: "get_weather", arguments: '{"city":"Uppsala"}' } }] } }] })
+        : image;
+    }) as typeof fetch);
+    const reply = (content: string, finish_reason = "stop"): Response => Response.json({ choices: [{ finish_reason, message: { role: "assistant", content } }] });
+    await expect(run(reply("Red"))).resolves.toBeUndefined();
+    expect(seen).toEqual([signal, signal]);
+    await expect(run(reply("Blue"))).rejects.toThrow(/image probe gave a wrong answer \(finished, with text\)/);
+    await expect(run(reply("", "length"))).rejects.toThrow(/cut off at max_tokens, no text/);
+    await expect(run(new Response("no", { status: 400 }))).rejects.toThrow(/image probe HTTP 400/);
   });
 
   it("rejects blank cache_ram_mib and scopes existingKeys to the models block (INFER-547)", () => {
