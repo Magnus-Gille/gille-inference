@@ -214,6 +214,18 @@ describe("op gate-b named failures from 2026-12-10", () => {
     expectClean(host);
   });
 
+  it("finish says the live state is unknown when /running cannot be read after a proven run", async () => {
+    const host = new FakeM5();
+    await act(host, "run");
+    host.completeRunner(startedUnit(host), { selfRevoke: false });
+    host.getJson = async () => { throw new Error("connection refused"); };
+    host.out = [];
+    expect(await act(host, "finish")).toBe(0);
+    const text = host.out.join("\n");
+    expect(text).toContain("kunde inte läsas; det aktuella läget är okänt");
+    expect(text).not.toContain("kör inte längre");
+  });
+
   it("a held window is reported and finish keeps the key for abort", async () => {
     const host = new FakeM5();
     await act(host, "run");

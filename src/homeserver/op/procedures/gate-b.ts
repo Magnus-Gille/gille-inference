@@ -413,10 +413,12 @@ export function createGateBProcedure(paths: GateBPaths = DEFAULT_GATE_B_PATHS): 
       ];
       const restored = typeof receipt.restored === "string" ? receipt.restored : null;
       let liveOk = false;
+      let liveKnown = false;
       try {
         const res = await ctx.host.getJson(paths.llamaSwapRunning);
         const rows = parseRunning(res.body);
-        liveOk = res.status === 200 && (restored === null ? rows.length === 0 : rows.length === 1 && rows[0]!.model === restored && rows[0]!.state === "ready");
+        liveKnown = res.status === 200;
+        liveOk = liveKnown && (restored === null ? rows.length === 0 : rows.length === 1 && rows[0]!.model === restored && rows[0]!.state === "ready");
       } catch {
         liveOk = false;
       }
@@ -428,7 +430,8 @@ export function createGateBProcedure(paths: GateBPaths = DEFAULT_GATE_B_PATHS): 
       const runnerProved = checks.every(([ok]) => ok);
       const liveLabel = `llama-swap kör nu ${restored === null ? "ingen modell" : v(restored)}, som före fönstret`;
       if (liveOk) out.push(`OK  ${liveLabel}`);
-      else if (runnerProved) out.push(`INFO llama-swap kör inte längre ${restored === null ? "tomt" : v(restored)}; fönstret är stängt, så vanlig trafik kan ha bytt modell. Runnerns bevis gäller.`);
+      else if (runnerProved && liveKnown) out.push(`INFO llama-swap kör inte längre ${restored === null ? "tomt" : v(restored)}; fönstret är stängt, så vanlig trafik kan ha bytt modell. Runnerns bevis gäller.`);
+      else if (runnerProved) out.push("INFO llama-swap /running kunde inte läsas; det aktuella läget är okänt. Runnerns bevis gäller.");
       else out.push(`NEJ ${liveLabel}`);
       checks.push([liveOk || runnerProved, liveLabel]);
       if (typeof receipt.outcome?.aborted === "string") out.push(`Körningen avbröts: ${v(receipt.outcome.aborted)}`);
