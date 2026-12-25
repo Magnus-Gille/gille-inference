@@ -115,7 +115,12 @@ operations tracker, not in this public repository.)
           5. optional `inference`-scoped M5 gateway key (provisioned out-of-band; planned helper
              `INFER-665`) — revoke via `tsx src/homeserver/cli.ts keys revoke --alias <alias>`
              through the `home-gateway` `nsenter`/`runuser` wrapper in `deploy/README.md` (and
-             remove the entry from `~/.gemini/config/mcp_config.json` if configured).
+             remove the entry from `~/.gemini/config/mcp_config.json` if configured);
+          6. fine-grained GitHub token for `gh` (`~/.config/gh/hosts.yml`, `INFER-679`, requested by
+             the owner 2026-12-25) — limited to `Magnus-Gille/mariefred-lidar`, contents and pull
+             requests, at most 100 days. It can merge to `main` and acts under the owner's name in
+             that repository. Revoke at <https://github.com/settings/personal-access-tokens>, then
+             run `deploy/m5-project-gh.py revoke agy mariefred`.
         - Whether pinned `agy 1.6.2` still enforces `deny` rules and `allowNonWorkspaceAccess: false`
           under `always-proceed` has **not yet been live-verified**; treat those rules strictly as
           defence-in-depth, not a hard boundary, and record a live smoke check during owner
