@@ -707,6 +707,29 @@ keep the server alive and hide the exit from systemd.
   `sudo systemctl daemon-reload`, and finally `sudo userdel -r claude-op`. Remove the account last
   so no later account inherits the UID while the rule is loaded.
 
+### Package upgrades and open sessions
+
+The M5 installs security updates by itself (`apt-daily-upgrade`), and needrestart then restarts the
+services that still use a replaced library. A restart ends the open agent conversation, so
+[`deploy/needrestart/90-agent-sessions.conf`](../deploy/needrestart/90-agent-sessions.conf) excludes
+`claude-rc*` and `agy-rc-*` from those restarts. All other services restart as before. Reboots and
+`project-rc.sh add` still end the session.
+
+Install (root, restarts nothing), from a checkout at the accepted commit:
+
+```bash
+sudo install -o root -g root -m 0644 deploy/needrestart/90-agent-sessions.conf /etc/needrestart/conf.d/
+sudo needrestart -b -r l   # list only: must exit without "Error parsing"
+```
+
+An excluded agent keeps the old library until its next restart. `sudo needrestart -b -r l` lists it
+as `NEEDRESTART-SVC: <unit>`. Restart it at a time agreed with the project. Undo by deleting the
+file from `/etc/needrestart/conf.d/`.
+
+After an `agy-rc-*` restart the Antigravity page for the old session says "This terminal session has
+ended" and the unit serves a new, empty conversation. The old conversation is still stored under the
+account's `~/.gemini/antigravity-cli/conversations/`.
+
 ### Terminal type
 
 Terminals such as Ghostty set `TERM=xterm-ghostty`, which the M5 has no terminfo for, so tmux
