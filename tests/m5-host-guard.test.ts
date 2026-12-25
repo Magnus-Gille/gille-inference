@@ -951,6 +951,52 @@ exit 1
     expect(existsSync(serveStateFile)).toBe(false);
   });
 
+  it("warns in plan and verify when a human account holds a privileged escape group (INFER-632)", () => {
+    const grpFile = join(dir, "group");
+    const pwFile = join(dir, "passwd");
+    const origGrp = readFileSync(grpFile, "utf8");
+    const origPw = readFileSync(pwFile, "utf8");
+
+    // Supplementary membership for a human account warns on lxd/docker/libvirt/disk;
+    // a nologin system account in docker must not trigger the human-account warning.
+    writeFileSync(
+      grpFile,
+      origGrp +
+        "lxd:x:101:alice\n" +
+        "docker:x:102:svc\n" +
+        "libvirt:x:103:alice\n" +
+        "disk:x:104:\n",
+    );
+    writeFileSync(pwFile, origPw + "svc:x:990:990::/nonexistent:/usr/sbin/nologin\n");
+
+    const p = run("plan");
+    expect(p.status, p.stderr).toBe(0);
+    expect(p.stderr).toMatch(/WARNING: human account alice is in privileged group lxd/);
+    expect(p.stderr).toMatch(/WARNING: human account alice is in privileged group libvirt/);
+    expect(p.stderr).not.toMatch(/WARNING: human account svc is in privileged group docker/);
+    expect(p.stdout).toMatch(/NOTE: group docker has non-human members \(svc\)/);
+
+    expect(run("apply").status).toBe(0);
+    const v = run("verify");
+    expect(v.status, v.stderr).toBe(0);
+    expect(v.stderr).toMatch(/WARNING: human account alice is in privileged group lxd/);
+    expect(v.stderr).toMatch(/WARNING: human account alice is in privileged group libvirt/);
+    expect(v.stderr).not.toMatch(/WARNING: human account svc is in privileged group docker/);
+
+    // Primary GID membership for a human account also triggers the warning.
+    writeFileSync(pwFile, origPw.replace("alice:x:1000:1000:", "alice:x:1000:104:"));
+    const vPrimary = run("verify");
+    expect(vPrimary.status, vPrimary.stderr).toBe(0);
+    expect(vPrimary.stderr).toMatch(/WARNING: human account alice is in privileged group disk/);
+
+    // Removing alice from all privileged groups clears the warning.
+    writeFileSync(pwFile, origPw);
+    writeFileSync(grpFile, origGrp + "lxd:x:101:\nlibvirt:x:103:\ndisk:x:104:\n");
+    const vClean = run("verify");
+    expect(vClean.status, vClean.stderr).toBe(0);
+    expect(vClean.stderr).not.toMatch(/privileged group/);
+  });
+
   it("the rendered ruleset parses with the real nft when available", () => {
     const has = spawnSync("nft", ["--version"]).status === 0;
     if (!has) return;

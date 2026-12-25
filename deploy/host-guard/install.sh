@@ -101,6 +101,7 @@ ALLOW_TCP_EXPLICIT=$ALLOW_TCP
 ALLOW_UDP=${ALLOW_UDP:-}
 TAILNET_IF=${TAILNET_IF:-tailscale0}
 GPU_GROUPS="render video"
+PRIVILEGED_ESCAPE_GROUPS="lxd docker libvirt disk incus"
 DEV=${M5_HOST_GUARD_DEV:-/dev}
 UDEV_RULE=$P/etc/udev/rules.d/99-m5-host-guard-gpu.rules
 BOOT_ID_FILE=${M5_HOST_GUARD_BOOT_ID:-/proc/sys/kernel/random/boot_id}
@@ -512,6 +513,29 @@ primary_gpu_accounts() {  # human accounts whose primary group is render or vide
     $3 >= min && $3 < 60000 && $7 !~ /(nologin|false)$/ && index(gids, " " $4 " ") { printf "%s ", $1 }'
 }
 
+# Human accounts holding root-equivalent container/VM/raw-disk groups (INFER-632).
+privileged_human_groups() {  # prints "account group" lines (supplementary or primary GID)
+  local uid name g gid pgid
+  while read -r uid name; do
+    [ -n "$uid" ] || continue
+    pgid=$(passwd_db | awk -F: -v u="$name" '$1 == u {print $4; exit}')
+    for g in $PRIVILEGED_ESCAPE_GROUPS; do
+      gid=$(awk -F: -v grp="$g" '$1 == grp {print $3; exit}' "$GROUPDB")
+      if { [ -n "$gid" ] && [ "$pgid" = "$gid" ]; } || group_members "$g" | grep -qxF "$name"; then
+        printf '%s %s\n' "$name" "$g"
+      fi
+    done
+  done < <(human_accounts)
+}
+
+warn_privileged_human_groups() {
+  local name g
+  while read -r name g; do
+    [ -n "$name" ] || continue
+    warn "human account $name is in privileged group $g (root-equivalent escape from host-guard caps)"
+  done < <(privileged_human_groups)
+}
+
 # ---------- plan ----------
 do_plan() {
   validate_settings
@@ -543,9 +567,12 @@ do_plan() {
       else echo "  WARNING: $dev is world-accessible and llama-swap's render group is not confirmed; left unchanged"; fi
     fi
   done
+  warn_privileged_human_groups
+  local humans_re
+  humans_re=$(human_accounts | awk '{print $2}' | paste -sd'|' -)
   for g in docker lxd incus; do
-    members=$(group_members "$g" | paste -sd' ' -)
-    [ -z "$members" ] || echo "  NOTE: group $g has members ($members): they can start containers outside the cap"
+    members=$(group_members "$g" | { if [ -n "$humans_re" ]; then grep -vxE "$humans_re" || true; else cat; fi; } | paste -sd' ' -)
+    [ -z "$members" ] || echo "  NOTE: group $g has non-human members ($members): they can start containers outside the cap"
   done
   local units
   units=$(grep -rlE "^User=($(human_accounts | awk '{print $2}' | paste -sd'|' -))\s*$" "$P/etc/systemd/system" 2>/dev/null | grep -v '\.d/' || true)
@@ -1002,6 +1029,7 @@ PY
     fi
   done
   [ "$fail" = 0 ] || die "verification failed"
+  warn_privileged_human_groups
   if [ -n "$pending" ]; then
     say "memory caps and tailnet allow-list in force; GPU barrier INCOMPLETE: $pending"
     exit 3
