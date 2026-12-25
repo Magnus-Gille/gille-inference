@@ -777,9 +777,10 @@ sudo tee "$ETC/start-agy.sh" >/dev/null <<'START'
 # `agy --continue` is no use here: it picks the empty conversation that a start without an ID leaves.
 set -u
 agy=$(dirname "$0")/agy
-note() { logger -t "agy-rc-$(basename "$(dirname "$0")")" -- "$1" 2>/dev/null || true; }
+tag=agy-rc-$(basename "$(dirname "$0")")
+note() { logger -t "$tag" -- "$1" 2>/dev/null || true; }
 
-id=$(/usr/bin/python3 -I - "$HOME/.gemini/antigravity-cli" <<'PICK'
+id=$(timeout 20 /usr/bin/python3 -I - "$HOME/.gemini/antigravity-cli" 2> >(logger -t "$tag") <<'PICK'
 import contextlib, os, re, sqlite3, sys
 from urllib.parse import quote
 base = sys.argv[1]
@@ -794,8 +795,9 @@ def rows(path, query):
 try:
     nested = {r[0] for r in rows(os.path.join(base, "conversation_summaries.db"),
         "SELECT conversation_id FROM conversation_summaries WHERE nesting_depth > 0")}
-except sqlite3.Error:
+except sqlite3.Error as e:
     nested = set()
+    print(f"cannot tell subagent conversations apart: {e}", file=sys.stderr)
 
 found = []
 folder = os.path.join(base, "conversations")
@@ -827,8 +829,8 @@ if [ -n "$id" ]; then
   began=$SECONDS
   "$agy" "$@" --conversation "$id"
   rc=$?
-  # A conversation that agy cannot open must not put the unit in a restart loop.
-  if [ "$rc" = 0 ] || [ $((SECONDS - began)) -ge 60 ]; then exit "$rc"; fi
+  # A conversation that ends agy right away must not put the unit in a restart loop.
+  if [ $((SECONDS - began)) -ge 60 ]; then exit "$rc"; fi
   note "agy exited with $rc while resuming $id; starting a new conversation"
 else
   note "no earlier conversation to resume; starting a new one"

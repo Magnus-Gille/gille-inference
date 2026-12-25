@@ -406,7 +406,7 @@ describe("start-agy.sh resumes the latest conversation (INFER-683)", () => {
   }
 
   // agyBody runs after the stub has logged its arguments. Returns one line of arguments per agy start.
-  function start(prepare: (cli: string, add: (id: string, steps: number, time: number) => string) => void, agyBody = "exit 0"): string[] {
+  function start(prepare: (cli: string, add: (id: string, steps: number, time: number) => string) => void, agyBody = ""): string[] {
     const dir = mkdtempSync(join(tmpdir(), "agy-start-"));
     try {
       const cli = join(dir, ".gemini", "antigravity-cli");
@@ -429,17 +429,19 @@ describe("start-agy.sh resumes the latest conversation (INFER-683)", () => {
   }
   const fresh = ARGS.join(" ");
   const resumed = (id: string): string => `${fresh} --conversation ${id}`;
+  // The stub exits at once, so a resume is followed by the fallback; only the first start is the choice.
+  const choice = (...args: Parameters<typeof start>): string | undefined => start(...args)[0];
 
   it("picks the last changed conversation and skips newer empty ones", () => {
-    expect(start((_, add) => {
+    expect(choice((_, add) => {
       add(EARLIER, 5, 1000);
       add(LATEST, 1, 2000);
       add(EMPTY, 0, 3000);
-    })).toEqual([resumed(LATEST)]);
+    })).toBe(resumed(LATEST));
   });
 
   it("counts turns that only reached the write-ahead log before a kill", () => {
-    expect(start((cli, add) => {
+    expect(choice((cli, add) => {
       add(EARLIER, 1, 2000);
       const db = join(cli, "conversations", `${LATEST}.db`);
       execFileSync("python3", ["-I", "-c", [
@@ -452,18 +454,18 @@ describe("start-agy.sh resumes the latest conversation (INFER-683)", () => {
         "os.utime(sys.argv[1], (1000, 1000))",
         "os._exit(0)",
       ].join("\n"), db]);
-    })).toEqual([resumed(LATEST)]);
+    })).toBe(resumed(LATEST));
   });
 
   it("ignores subagent, damaged and oddly named conversation files", () => {
-    expect(start((cli, add) => {
+    expect(choice((cli, add) => {
       add(EARLIER, 1, 1000);
       add(LATEST, 1, 2000);
       sql(join(cli, "conversation_summaries.db"), `CREATE TABLE conversation_summaries(conversation_id TEXT, nesting_depth INTEGER);
         INSERT INTO conversation_summaries VALUES ('${LATEST}', 1), ('${EARLIER}', 0);`);
       writeFileSync(join(cli, "conversations", `${EMPTY}.db`), "not a database");
       writeFileSync(join(cli, "conversations", "--help.db"), "");
-    })).toEqual([resumed(EARLIER)]);
+    })).toBe(resumed(EARLIER));
   });
 
   it("starts a new conversation when there is nothing to resume", () => {
@@ -471,8 +473,17 @@ describe("start-agy.sh resumes the latest conversation (INFER-683)", () => {
     expect(start((cli) => { rmSync(cli, { recursive: true }); })).toEqual([fresh]);
   });
 
-  it("falls back to a new conversation when agy cannot open the old one", () => {
-    const failOnResume = 'case "$*" in *--conversation*) exit 3 ;; esac';
-    expect(start((_, add) => { add(LATEST, 1, 1000); }, failOnResume)).toEqual([resumed(LATEST), fresh]);
+  it("falls back to a new conversation when resuming ends agy right away", () => {
+    for (const status of [0, 3]) {
+      const exitOnResume = `case "$*" in *--conversation*) exit ${status} ;; esac`;
+      expect(start((_, add) => { add(LATEST, 1, 1000); }, exitOnResume)).toEqual([resumed(LATEST), fresh]);
+    }
+  });
+
+  it("resumes the latest conversation when the index has no subagent column", () => {
+    expect(choice((cli, add) => {
+      add(LATEST, 1, 2000);
+      sql(join(cli, "conversation_summaries.db"), "CREATE TABLE conversation_summaries(conversation_id TEXT);");
+    })).toBe(resumed(LATEST));
   });
 });

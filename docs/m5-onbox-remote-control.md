@@ -734,8 +734,8 @@ file from `/etc/needrestart/conf.d/`.
 
 After an `agy-rc-*` restart the Antigravity page for the old session says "This terminal session has
 ended". The unit opens a new Remote Control session on the account's most recently changed conversation
-that has any content (`start-agy.sh`, INFER-683), and the agent waits there for the next message. Work
-that was running in the unit is not restarted. With no such conversation, or if agy exits with an error
+that has any content (`start-agy.sh`, INFER-683; subagent conversations are skipped), and the agent waits there for the next message. Work
+that was running in the unit is not restarted. With no such conversation, or if agy exits
 within a minute of resuming it, the unit starts an empty one. `journalctl -t agy-rc-<name>` shows which
 conversation was chosen. To open another one, type `/resume` in the session.
 
