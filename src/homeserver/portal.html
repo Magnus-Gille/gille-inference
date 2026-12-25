@@ -914,7 +914,7 @@ for chunk in stream:
         <p>
           The server enforces a <strong>per-key rate limit and a lifetime credit budget.</strong>
           Both are set when your invite is created and shown on your dashboard above.
-          Ordinary models cap <span class="badge mono">max_tokens</span> at 12,288.
+          Ordinary models cap <span class="badge mono">max_tokens</span> (or its alias <span class="badge mono">max_completion_tokens</span>) at 12,288.
           Explicit <span class="badge mono">vibethinker-3b</span> requests may use up to 32,768;
           omitting the field keeps the safer 12,288 default. Owner keys without a credit or daily
           budget may explicitly request up to the configured owner ceiling (262,144 by default) on

@@ -1071,7 +1071,8 @@ and never persisted); lookup is timing-safe. Each request then passes the spine:
    that System One grant for compatibility.
 2. **`max_tokens` cap** — every request's `max_tokens` is clamped to
    `min(request, HOMESERVER_PER_REQUEST_MAX_TOKENS)` (or the model's
-   `HOMESERVER_MODEL_MAX_TOKENS` ceiling) before proxying. Owner-tier keys sending an explicit
+   `HOMESERVER_MODEL_MAX_TOKENS` ceiling) before proxying. `max_completion_tokens` is an alias for
+   the same cap (`max_tokens` wins when both are sent; `INFER-678`). Owner-tier keys sending an explicit
    `max_tokens` on chat completions or MCP `ask` are clamped to `HOMESERVER_OWNER_MAX_TOKENS`
    instead (default 262,144, so in practice the model's context window), for long agentic and
    generation runs. Only owner keys with no lifetime credit cap and no daily token budget get this;

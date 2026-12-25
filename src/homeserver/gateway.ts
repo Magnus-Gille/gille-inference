@@ -1323,7 +1323,9 @@ interface ParsedChatBody {
 function parseChatBody(raw: string): ParsedChatBody {
   const obj = JSON.parse(raw) as Record<string, unknown>;
   const model = typeof obj["model"] === "string" ? (obj["model"] as string) : null;
-  const mt = obj["max_tokens"] ?? obj["maxTokens"];
+  // INFER-678: `max_completion_tokens` is OpenAI's current name for the same cap and what pi sends by
+  // default. Ignoring it silently replaced the caller's limit with the fleet default.
+  const mt = obj["max_tokens"] ?? obj["maxTokens"] ?? obj["max_completion_tokens"];
   const requestedMax = typeof mt === "number" ? mt : null;
   const stream = obj["stream"] === true;
   return { obj, model, requestedMax, stream, node: obj["node"] };
@@ -2348,6 +2350,12 @@ async function handleChatProxy(
   // Rewrite max_tokens to the capped value before proxying upstream.
   const body: Record<string, unknown> = { ...parsed.obj, max_tokens: effectiveMax };
   delete body["maxTokens"];
+  // Never forward another spelling of the same cap: llama-server lets `n_predict` override
+  // `max_tokens`, so a raw value would run past the clamp and the reservation above.
+  delete body["max_completion_tokens"];
+  delete body["n_predict"];
+  // Same for llama-server's native name for `n`, which is clamped to one completion above.
+  delete body["n_cmpl"];
   delete body["node"];
 
   // Prompt caching is shared server policy, not a caller-controlled slot primitive. llama-server
