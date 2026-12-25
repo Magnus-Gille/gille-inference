@@ -247,13 +247,17 @@ export function rootOnlyPathProblem(path: string, ownerUid = 0): string | null {
  * draft model and the projector must hash to the reviewed pins, and the closure paths the env file
  * names must be root-only. The closure's content was verified against its manifest at install.
  */
-async function gufoPinProblems(spec: GufoServingSpec, config: RosterConfig): Promise<string[]> {
+export async function gufoPinProblems(
+  spec: GufoServingSpec,
+  config: RosterConfig,
+  pathProblem: (path: string) => string | null = rootOnlyPathProblem,
+): Promise<string[]> {
   const pins = config.gufo;
   if (pins === undefined) return ["the config has no gufo pins"];
   const envFile = join(dirname(spec.runtimeBin), "gufo-runtime.env");
   const out: string[] = [];
   for (const p of [spec.runtimeBin, envFile]) {
-    const problem = rootOnlyPathProblem(p);
+    const problem = pathProblem(p);
     if (problem !== null) out.push(problem);
   }
   if (out.length > 0) return out;
@@ -271,7 +275,7 @@ async function gufoPinProblems(spec: GufoServingSpec, config: RosterConfig): Pro
     const store = gufoEnvStorePaths(readFileSync(envFile, "utf8"));
     if (store === null) out.push("the Gufo env file is malformed");
     else for (const p of store) {
-      const problem = rootOnlyPathProblem(p);
+      const problem = pathProblem(p);
       if (problem !== null) out.push(problem);
     }
   } catch {
@@ -302,10 +306,14 @@ async function staticProblems(inputs: Inputs): Promise<{ problems: string[]; fac
   /** The runtime may be executed as root only after its path and permissions are proven safe. */
   let runtimeSafe = false;
   let ggufSafe = false;
+  /** Every artifact is a regular file that no one else can write; nothing else is hashed. */
+  let filesSafe = true;
   const pathsOk = problems.length === beforeDirs;
   for (const [label, path] of [["GGUF", spec.gguf], ["runtime binary", spec.runtimeBin], ...(spec.mmproj === null ? [] : [["mmproj", spec.mmproj] as const]), ...(isGufo && spec.draftModel !== null ? [["draft model", spec.draftModel] as const] : [])] as const) {
+    let fileSafe = false;
     try {
       const st = lstatSync(path);
+      fileSafe = st.isFile() && !writableByOthers(st.mode);
       if (!st.isFile()) {
         problems.push(`the ${label} is not a regular file`);
       } else if (writableByOthers(st.mode)) {
@@ -320,6 +328,7 @@ async function staticProblems(inputs: Inputs): Promise<{ problems: string[]; fac
     } catch {
       problems.push(`the ${label} is missing`);
     }
+    filesSafe &&= fileSafe;
   }
   let ggufOk = false;
   // Only a validated regular file is read (a FIFO or a writable copy is refused, never hashed).
@@ -333,7 +342,7 @@ async function staticProblems(inputs: Inputs): Promise<{ problems: string[]; fac
   let runtimeOk = false;
   if (isGufo) {
     // Nothing of a Gufo runtime is executed here: its content is compared with the pins instead.
-    const found = runtimeSafe && pathsOk ? await gufoPinProblems(spec, config) : ["the Gufo release was not checked: its path or permissions are not proven safe"];
+    const found = pathsOk && filesSafe ? await gufoPinProblems(spec, config) : ["the Gufo release was not checked: its path or permissions are not proven safe"];
     runtimeOk = found.length === 0;
     problems.push(...found);
   } else if (!runtimeSafe) {
@@ -341,7 +350,7 @@ async function staticProblems(inputs: Inputs): Promise<{ problems: string[]; fac
   } else try {
     accessSync(spec.runtimeBin, constants.X_OK);
     const { stdout, stderr } = await run(spec.runtimeBin, ["--version"], { timeout: 30_000, env: childEnv() });
-    runtimeOk = versionMatchesCommit(`${stdout}\n${stderr}`, config.runtimeCommit);
+    runtimeOk = config.runtimeCommit !== undefined && versionMatchesCommit(`${stdout}\n${stderr}`, config.runtimeCommit);
     if (!runtimeOk) problems.push("the runtime binary does not report runtimeCommit");
   } catch {
     problems.push("the runtime binary is missing, not executable or has no --version");

@@ -1,5 +1,5 @@
 # Thinking Machines Inkling 2 Mini on Gufo + DSpark (INFER-545). Replaces the llama.cpp entry
-# (rollback spec: deploy/specs/inkling-2-mini-llama.yaml, applied with promote-manual --replace).
+# (rollback spec: deploy/specs/inkling-2-mini-llama.yaml, applied with op -- roster run).
 # Decision evidence: INFER-541 (same weights, preregistered rule): versus llama.cpp f727eab9 +
 #   DSpark, ~3.6x prefill and ~2x decode, GSM8K/HumanEval within noise, passes the INFER-538
 #   tool-call gate that llama.cpp fails, clean soak with flat RSS. Gufo DSpark is greedy-identical.

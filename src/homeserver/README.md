@@ -1423,7 +1423,7 @@ natively by [`deploy/gufo-server.sh`](../../deploy/gufo-server.sh) on loopback w
 tool-call gate that the llama.cpp runtime fails. Reasoning depth is set per request with
 `reasoning_effort`. Rollback is the llama.cpp spec
 [`deploy/specs/inkling-2-mini-llama.yaml`](../../deploy/specs/inkling-2-mini-llama.yaml) applied with
-`promote-manual.ts --replace`. Never run Nix garbage collection on the M5: the store has no Nix database.
+`npm run op -- roster run`. Never run Nix garbage collection on the M5: the store has no Nix database.
 It is not a route.
 
 ## Coordinating heavy GPU jobs — `gpu` (issue #88)

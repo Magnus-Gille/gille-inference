@@ -1,6 +1,8 @@
 # ROLLBACK SPEC (INFER-545). This is the llama.cpp serving contract that was live from
-# 2026-11-21 until Inkling 2 Mini moved to Gufo. Restore it with
-#   promote-manual.ts --key inkling-2-mini --spec <private copy of this file> --replace
+# 2026-11-21 until Inkling 2 Mini moved to Gufo. Restore it with a
+# reviewed deploy/roster/current.json and `npm run op -- roster run`: action replace, this spec, both
+# /operator-resolve/ prefixes, runtimeCommit 29b52d398b294509746ec0a3f28948a3107c0213 and the IQ4_NL
+# sha256 below. The model directory and files must first be `chmod go-w`.
 # Thinking Machines Inkling 2 Mini (released 2026-11-20). Promoted live 2026-11-21 15:42 UTC.
 # Model: thinkingmachines/Inkling-2-Mini — 26.4B total / 3.4B active looped MoE (layers 6-17 run
 # three times), hybrid local/global attention, image input.

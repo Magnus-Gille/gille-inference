@@ -89,7 +89,9 @@ The runtime must already be installed with `scripts/stage-gufo-runtime.sh instal
 ([deploy/README.md](../deploy/README.md)); that step touches no service and needs no window. The runner
 never executes Gufo in its checks. It requires the release directory and every `/nix/store` path in
 the env file to be root-only, and all pinned files to match. It does not re-hash the closure: the
-install step verified it against the approved manifest.
+install step verified it against the approved manifest. `imageSha256` therefore names the source; what
+binds the runtime is the launcher and env hashes plus that install check. A Gufo entry cannot be
+grant-only yet, because the gateway publishes only attestations with a llama.cpp commit.
 
 After the ordinary warm-up the transaction also asks the new entry for one forced tool call and, with
 a projector, for the colour of a small test image. The warm-up and both probes share one 180 s

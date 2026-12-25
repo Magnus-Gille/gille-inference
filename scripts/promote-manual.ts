@@ -142,6 +142,31 @@ async function main(): Promise<void> {
   }
 }
 
+/** INFER-545: every capability a Gufo entry is served for must answer correctly, or the promotion fails. */
+export async function runCapabilityProbes(
+  spec: ManualServingSpec,
+  baseUrl: string,
+  signal: AbortSignal,
+  fetchImpl: typeof fetch = fetch,
+): Promise<void> {
+  for (const probe of gufoCapabilityProbes(spec)) {
+    const res = await fetchImpl(`${baseUrl}/v1/chat/completions`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(probe.body),
+      signal,
+    });
+    if (!res.ok) throw new Error(`${probe.name} probe HTTP ${res.status}`);
+    const answer: unknown = await res.json();
+    validateChatWarmupResponse(answer, spec.key, probe.name === "tool call");
+    const choice = (answer as { choices: Array<{ message: Record<string, unknown>; finish_reason?: unknown }> }).choices[0]!;
+    if (!probe.ok(choice.message)) {
+      const empty = typeof choice.message["content"] !== "string" || choice.message["content"] === "";
+      throw new Error(`${probe.name} probe gave a wrong answer (${choice.finish_reason === "length" ? "cut off at max_tokens" : "finished"}, ${empty ? "no text" : "with text"})`);
+    }
+  }
+}
+
 export interface PromoteOptions {
   replace: boolean;
   /** argv of the restart; the roster runner (already root) passes it without sudo. */
@@ -214,19 +239,7 @@ export async function promoteTransactionally(spec: ManualServingSpec, options: P
             } else {
               validateChatWarmupResponse(payload, modelId);
             }
-            for (const probe of gufoCapabilityProbes(spec)) {
-              const res = await fetch(`${LLAMASWAP_URL}/v1/chat/completions`, {
-                method: "POST",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify(probe.body),
-                signal,
-              });
-              if (!res.ok) throw new Error(`${probe.name} probe HTTP ${res.status}`);
-              const answer: unknown = await res.json();
-              validateChatWarmupResponse(answer, modelId, probe.name === "tool call");
-              const { message } = (answer as { choices: Array<{ message: Record<string, unknown> }> }).choices[0]!;
-              if (!probe.ok(message)) throw new Error(`${probe.name} probe gave a wrong answer`);
-            }
+            await runCapabilityProbes(spec, LLAMASWAP_URL, signal);
           },
           sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
           now: () => new Date(),

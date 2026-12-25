@@ -5,7 +5,7 @@ import { join } from "node:path";
 
 import { describe, expect, it, vi } from "vitest";
 
-import { PromotionRolledBackError, renderManualEntry } from "../src/homeserver/manual-promotion.js";
+import { PromotionRolledBackError, renderManualEntry, type GufoServingSpec } from "../src/homeserver/manual-promotion.js";
 import type { HostSample, ProtectedUnitState } from "../src/homeserver/gate-b-calibration.js";
 import type { MaintenanceWindowOpeningEvidence } from "../src/homeserver/maintenance-window-client.js";
 import {
@@ -35,6 +35,7 @@ import {
   evidenceDir,
   executeRosterRecoverWindow,
   executeRosterWindow,
+  gufoPinProblems,
   LLAMASWAP_ORIGIN,
   ownerGitEnv,
   rootOnlyPathProblem,
@@ -215,6 +216,29 @@ describe("Gufo specs (INFER-545)", () => {
     const userOwned = GUFO_SPEC.replace("runtime_bin: /opt/gille-inference/gufo/", "runtime_bin: /operator-resolve/models/");
     expect(() => resolvedRosterSpec(userOwned, parse())).toThrow(/release directory/);
     expect(() => resolvedRosterSpec(SPEC_TEXT, { ...CONFIG, runtimeCommit: undefined, gufo: base.gufo })).toThrow(/needs runtimeCommit/);
+  });
+
+  it("refuses a grant-only Gufo entry, whose attestation the gateway would not publish", () => {
+    expect(() => resolvedRosterSpec(GUFO_SPEC, parse({ grantOnly: true }))).toThrow(/grant-only/);
+  });
+
+  it("compares every pinned file and store path, and reports each mismatch", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "gufo-pins-"));
+    const store = `/nix/store/${"a".repeat(32)}-gufo-0.38.1/bin/gufo`;
+    const file = (name: string, text: string): string => { writeFileSync(join(dir, name), text, { mode: 0o755 }); return createHash("sha256").update(text).digest("hex"); };
+    const good = {
+      imageSha256: IMAGE, launcherSha256: file("gufo-server.sh", "#!/bin/sh\n"), envSha256: file("gufo-runtime.env", `GUFO_BIN=${store}\n`),
+      draftSha256: file("draft.gguf", "draft"), mmprojSha256: file("mmproj.gguf", "mmproj"),
+    };
+    const spec = { ...resolvedRosterSpec(GUFO_SPEC, parse()), runtimeBin: join(dir, "gufo-server.sh"), draftModel: join(dir, "draft.gguf"), mmproj: join(dir, "mmproj.gguf") } as GufoServingSpec;
+    const check = (patch: Record<string, string> = {}, pathProblem: (p: string) => string | null = () => null): Promise<string[]> =>
+      gufoPinProblems(spec, parse({ gufo: { ...good, ...patch } }), pathProblem);
+    expect(await check()).toEqual([]);
+    for (const name of ["launcherSha256", "envSha256", "draftSha256", "mmprojSha256"]) {
+      expect(await check({ [name]: "0".repeat(64) })).toEqual([expect.stringMatching(/sha256 does not match/)]);
+    }
+    expect(await check({}, (p) => (p === store ? `${p} is not root-owned` : null))).toEqual([`${store} is not root-owned`]);
+    expect(await check({ envSha256: file("gufo-runtime.env", "GUFO_BIN=/home/magnus/gufo\n") })).toEqual([expect.stringMatching(/malformed/)]);
   });
 
   it("reads only plain store paths from the env file", () => {

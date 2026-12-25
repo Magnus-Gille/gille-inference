@@ -163,7 +163,7 @@ export interface CapabilityProbe {
  */
 export function gufoCapabilityProbes(spec: ManualServingSpec): CapabilityProbe[] {
   if (!("runtimeKind" in spec) || spec.runtimeKind !== "gufo") return [];
-  const common = { model: spec.key, max_tokens: 512, temperature: 0, reasoning_effort: "low" };
+  const common = { model: spec.key, max_tokens: 2048, temperature: 0, reasoning_effort: "low" };
   const probes: CapabilityProbe[] = [{
     name: "tool call",
     body: {

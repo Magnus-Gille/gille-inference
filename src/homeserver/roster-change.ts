@@ -281,6 +281,8 @@ export function resolvedRosterSpec(specText: string, config: RosterConfig): Rost
   if ("runtimeKind" in spec) {
     const pins = config.gufo;
     if (pins === undefined) fail("a Gufo spec needs gufo pins, not runtimeCommit");
+    // The gateway publishes a grant-only model's attestation only with a llama.cpp commit.
+    if (config.grantOnly) fail("a Gufo spec cannot be grant-only yet");
     const digest12 = GUFO_LAUNCHER.exec(spec.runtimeBin)?.[1];
     if (digest12 === undefined || !pins.imageSha256.startsWith(digest12)) fail("runtime_bin is not the release directory of gufo.imageSha256");
     if ((spec.draftModel !== null) !== (pins.draftSha256 !== undefined)) fail("gufo.draftSha256 is required exactly when the spec has a draft model");
