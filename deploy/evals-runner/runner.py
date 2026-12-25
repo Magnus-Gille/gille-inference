@@ -117,8 +117,6 @@ def run_plan(path, root=ROOT):
         log(f"skipping {path.name}: unusable name")
         return True
     status = read_status(results)
-    if status.get("state") in ("done", "failed"):
-        return True
     results.mkdir(mode=0o750, exist_ok=True)
     stops = status.get("infra_stops", 0)
     try:
@@ -151,7 +149,26 @@ def run_plan(path, root=ROOT):
 def clean_tmp():
     # /tmp is this unit's own directory, and only one instance runs: anything in it is left over.
     for entry in Path("/tmp").iterdir():
-        shutil.rmtree(entry, ignore_errors=True) if entry.is_dir() and not entry.is_symlink() else entry.unlink(missing_ok=True)
+        if entry.is_symlink() or not entry.is_dir():
+            entry.unlink(missing_ok=True)
+            continue
+        # A trial can leave directories without write permission, which rmtree would keep.
+        entry.chmod(0o700)
+        for folder, names, _ in os.walk(entry):
+            for name in names:
+                if not os.path.islink(os.path.join(folder, name)):
+                    os.chmod(os.path.join(folder, name), 0o700)
+        shutil.rmtree(entry)
+
+
+def gateway_status():
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    request = urllib.request.Request(GATEWAY + "/v1/models", headers={"authorization": f"Bearer {gateway_key()}"})
+    try:
+        with opener.open(request, timeout=20) as answer:
+            return answer.status
+    except OSError as error:
+        return getattr(error, "code", type(error).__name__)
 
 
 def reachable(host, port):
@@ -170,13 +187,7 @@ def check():
         if not holds:
             problems.append(what)
 
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    request = urllib.request.Request(GATEWAY + "/v1/models", headers={"authorization": f"Bearer {gateway_key()}"})
-    try:
-        with opener.open(request, timeout=20) as answer:
-            status = answer.status
-    except OSError as error:
-        status = getattr(error, "code", type(error).__name__)
+    status = gateway_status()
     expect(f"the gateway accepts the key (answer: {status})", status == 200)
     expect("no route to the internet", not reachable("1.1.1.1", 443))
     expect("no other local port", not reachable("127.0.0.1", 22))
@@ -197,6 +208,8 @@ def check():
         except OSError:
             writable = False
         expect(f"{path} is writable", writable)
+    shm = os.statvfs("/dev/shm")
+    expect("/dev/shm is private", shm.f_blocks * shm.f_frsize <= 64 * 1024 * 1024)
     sandbox = subprocess.run(
         ["/usr/bin/bwrap", "--unshare-all", "--ro-bind", "/", "/", "--proc", "/proc", "--dev", "/dev",
          "--tmpfs", "/tmp", "/usr/bin/true"], capture_output=True, text=True)
@@ -216,6 +229,12 @@ def run():
             return 0
         if memory_available_kib() < minimum_kib:
             log("waiting: the host is short of memory")
+            return 0
+        if read_status(ROOT / "results" / path.stem).get("state") in ("done", "failed"):
+            continue
+        status = gateway_status()
+        if status != 200:   # expired key or gateway down: waiting costs nothing, a failed plan is final
+            log(f"waiting: the gateway answers {status}")
             return 0
         clean_tmp()
         if not run_plan(path):

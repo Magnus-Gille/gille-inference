@@ -44,7 +44,7 @@ sudo bash /root/evals-runner-install.sh install <sha>
 `install` can be repeated. It keeps an existing key and refuses while a run is active. Afterwards, add
 `"gille-evals@*.service"` to `supervised_units` in `/etc/m5-observe/policy.json`.
 
-**Key.** Minted once as `gille-evals-<time>`, 90 days. To rotate: delete `/etc/gille-evals/key`, install
+**Key.** Minted once as `gille-evals-<time>`, 90 days. When it expires, plans wait. To rotate: delete `/etc/gille-evals/key`, install
 again, then revoke the old alias.
 
 **Remove.** `install.sh remove` stops everything and removes the units. Then revoke the key
@@ -64,8 +64,8 @@ Trials run model-written code, so the design assumes that code is hostile.
   (they contain the answers) and the key. The runner refuses a plan without it.
 - **Load.** 12 GiB of memory without swap, 16 of 32 threads, lowest priority, first to be killed. Nothing starts
   with less than 32 GiB available. Model calls go through the gateway's normal admission.
-- **Downloads.** `gille-evals-fetch` has internet but no local network, no key and no results. It runs
-  before a run, never during a trial.
+- **Downloads.** `gille-evals-fetch` has internet but no local network, no key and no results. The
+  packages it installs are trusted like those in CI: OpenCode and test dependencies come from there.
 
 `gille-evals@check.service` proves the network, file and sandbox parts from inside the same unit. CI
 installs all of it on Ubuntu 26.04 with a fake gateway (`tests/evals-runner/run.sh`).

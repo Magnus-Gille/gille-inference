@@ -19,7 +19,7 @@ IPAddressAllow=127.0.0.53 127.0.0.54
 InaccessiblePaths=-/run/tailscale -/run/dbus -/run/snapd.socket -/etc/gille-inference -/etc/claude-op -/etc/gille-evals
 ProtectSystem=strict
 ProtectHome=yes
-TemporaryFileSystem=/var/lib:ro /opt:ro /srv:ro /mnt:ro /media:ro
+TemporaryFileSystem=/var/lib:ro /opt:ro /srv:ro /mnt:ro /media:ro /dev/shm:size=64M,mode=1777,nosuid,nodev
 BindPaths=/var/lib/gille-evals/fetched
 PrivateTmp=yes
 PrivateDevices=yes

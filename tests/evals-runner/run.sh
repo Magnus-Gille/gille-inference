@@ -9,7 +9,7 @@ owner=${SUDO_USER:?}
 sha=$(git -c safe.directory="$repo" -C "$repo" rev-parse HEAD)
 as_owner() { runuser -u "$owner" -- "$@"; }
 trap '(( $? == 0 )) || { systemctl --no-pager status "gille-evals*" || true; journalctl -u "gille-evals*" --no-pager -n 80
-  journalctl -k -g 'apparmor="DENIED"' --no-pager -n 20 || true; cat /var/lib/gille-evals/results/*/run.log || true; }' EXIT
+  journalctl -k -g DENIED --no-pager -n 20 || true; cat /var/lib/gille-evals/results/*/run.log || true; }' EXIT
 
 echo '== fake gateway, on the address the installer is told about'
 key=hs_owner_ci_$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')
@@ -27,8 +27,13 @@ export EVALS_STAGE=$stage OWNER=$owner IMAGE_SIZE=5G MIN_AVAILABLE_GIB=1 REPOS=m
 installer=$stage/src/deploy/evals-runner/install.sh
 bash "$installer" install "$sha"
 journalctl -u gille-evals@check.service --no-pager -o cat
+# The second install must not follow a link that the owner account puts in its inbox.
+mkdir -m 0755 /etc/ci-target
+as_owner sh -c 'cd /var/lib/gille-evals/inbox && rmdir files && ln -s /etc/ci-target files'
 bash "$installer" install "$sha" > /tmp/again.log || { cat /tmp/again.log; exit 1; }
 grep -qx 'verify OK' /tmp/again.log
+[ "$(stat -c '%U %a' /etc/ci-target)" = 'root 755' ] || { echo 'root followed a link in the inbox'; exit 1; }
+as_owner sh -c 'cd /var/lib/gille-evals/inbox && rm files && mkdir files'
 
 echo '== a plan, submitted by the owner account'
 work=$(as_owner mktemp -d)
@@ -45,6 +50,7 @@ if as_owner sh -c "git -C '$work' archive HEAD^{tree} | m5-evals stage $(printf 
 submit() { printf '{"evals": "%s", "args": %s}' "$evals" "$2" | as_owner m5-evals submit "$1"; }
 printf 'tickets' | as_owner m5-evals file good tickets.jsonl
 submit good '["--sandbox", "--file", "{plan}/tickets.jsonl", "--deps", "{deps}", "--exit", "0"]'
+runuser -u gille-evals -- sh -c 'mkdir -p /var/lib/gille-evals/tmp/left/a/b && chmod 500 /var/lib/gille-evals/tmp/left/a/b /var/lib/gille-evals/tmp/left/a'
 submit no-sandbox '["--exit", "0"]'
 submit busy '["--sandbox", "--exit", "4"]'
 submit after-busy '["--sandbox", "--exit", "0"]'
@@ -60,6 +66,7 @@ grep -q '^no-sandbox  failed .*--sandbox' /tmp/status
 grep -q '^busy  waiting .*exit 4' /tmp/status
 grep -q '^after-busy  queued' /tmp/status
 as_owner m5-evals log good
+[ ! -e /var/lib/gille-evals/tmp/left ] || { echo 'a read-only leftover survived'; exit 1; }
 
 echo '== a second start resumes the waiting plan and leaves finished ones alone'
 systemctl start gille-evals@run.service

@@ -60,7 +60,6 @@ verify() {
   [ -z "$problem" ] || die "$problem is not root-owned"
   problem=$(systemctl show -p DropInPaths --value gille-evals@run.service gille-evals-gw.socket gille-evals-gw.service | tr -d '\n')
   [ -z "$problem" ] || die "drop-ins change the units: $problem"
-  systemctl is-active --quiet gille-evals.timer || die "gille-evals.timer is not active"
   # The rest is checked from inside the real unit: gateway, no other network, hidden files, bwrap.
   if ! systemctl start gille-evals@check.service; then
     journalctl -u gille-evals@check.service -n 30 --no-pager -o cat >&2
@@ -68,7 +67,11 @@ verify() {
   fi
   echo "verify OK"
 }
-if [ "$ACTION" = verify ]; then verify; exit 0; fi
+if [ "$ACTION" = verify ]; then
+  verify
+  systemctl is-active --quiet gille-evals.timer || die "gille-evals.timer is not active"
+  exit 0
+fi
 
 # plan and install use only bytes of a commit on main, fetched by root, never a user's checkout.
 if [ -z "${EVALS_STAGE:-}" ]; then
@@ -89,7 +92,7 @@ SRC=$(cd "$(dirname "$0")" && pwd -P)
 echo "source: $SHA"
 
 echo "== Preflight"
-for c in systemd-run setfacl mkfs.ext4 findmnt fallocate sudo git curl npm node python3 /usr/bin/bwrap /usr/lib/systemd/systemd-socket-proxyd; do
+for c in systemd-run setpriv mkfs.ext4 findmnt fallocate sudo git curl npm node python3 /usr/bin/bwrap /usr/lib/systemd/systemd-socket-proxyd; do
   command -v "$c" >/dev/null || die "$c is missing"
 done
 id "$OWNER" >/dev/null || die "no account $OWNER"
@@ -106,6 +109,8 @@ case $(systemctl show -p ActiveState --value gille-evals@run.service) in
   active|activating) die "a run is active: m5-evals pause, wait for it to end, then install" ;; esac
 echo "preflight OK: gateway $GATEWAY_ADDR, owner $OWNER, state $IMAGE_SIZE, repos $REPOS"
 [ "$ACTION" = install ] || exit 0
+# No plan may start until the new install is fetched and verified.
+systemctl stop gille-evals.timer 2>/dev/null || true
 
 echo "== Accounts"
 for a in "$ACCT" "$FETCH"; do
@@ -135,7 +140,9 @@ U
 systemctl daemon-reload
 systemctl enable -q --now "$mount_unit"
 group=$(id -gn "$OWNER")
-install -d -o "$OWNER" -g "$ACCT" -m 2750 "$STATE"/inbox{,/incoming,/evals,/queue,/files}
+install -d -o "$OWNER" -g "$ACCT" -m 2750 "$STATE/inbox"
+# As the owner: root would follow a link that the owner account put in its own inbox.
+setpriv --reuid="$OWNER" --regid="$ACCT" --clear-groups mkdir -p -m 2750 "$STATE"/inbox/{incoming,evals,queue,files}
 install -d -o "$ACCT" -g "$group" -m 2750 "$STATE/results"
 install -d -o "$ACCT" -g "$ACCT" -m 0700 "$STATE/tmp"
 install -d -o "$FETCH" -g "$FETCH" -m 0755 "$STATE/fetched"
@@ -171,7 +178,7 @@ elif [ ! -f "$ETC/key" ]; then
         keys mint --alias "$alias" --tier owner --scope inference --models "$MODELS" \
         --rpm 600 --tpm 0 --daily 0 --parallel 2 --ttl "$KEY_TTL" \
       | grep -Eo '^ *hs_owner_[A-Za-z0-9_-]{43} *$' | tr -d ' \n' > "$ETC/key.new" ) \
-    || { rm -f "$ETC/key.new"; die "could not mint the key"; }
+    || { rm -f "$ETC/key.new"; die "could not mint the key; if keys list shows $alias, revoke it"; }
   mv "$ETC/key.new" "$ETC/key"
   echo "minted $alias (90 days)"
 else
@@ -182,8 +189,8 @@ echo "== Start"
 systemctl daemon-reload
 systemctl stop gille-evals-gw.service gille-evals-gw.socket
 systemctl start gille-evals-gw.socket
-systemctl enable -q --now gille-evals.timer
 echo "fetching repositories, packages and OpenCode (journalctl -fu gille-evals-fetch)"
 systemctl start gille-evals-fetch.service || { journalctl -u gille-evals-fetch -n 30 --no-pager -o cat >&2; die "the fetch failed"; }
 verify
+systemctl enable -q --now gille-evals.timer
 echo "== Done. As $OWNER: m5-evals --help"

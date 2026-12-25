@@ -14,7 +14,7 @@ Group=gille-evals
 TimeoutStartSec=36h
 WorkingDirectory=/
 LoadCredential=gateway-key:/etc/gille-evals/key
-Environment=PATH=/var/lib/gille-evals/fetched/deps/opencode-@OPENCODE_VERSION@/bin:/usr/bin:/bin LANG=C.UTF-8 TMPDIR=/tmp
+Environment=PATH=/usr/bin:/bin:/var/lib/gille-evals/fetched/deps/opencode-@OPENCODE_VERSION@/bin LANG=C.UTF-8 TMPDIR=/tmp
 Environment=OPENCODE_CONFIG_DIR=/usr/local/lib/gille-evals/opencode
 Environment=MIN_AVAILABLE_GIB=@MIN_AVAILABLE_GIB@
 # The mirrors belong to gille-evals-fetch, which git would otherwise refuse to read.
@@ -30,6 +30,8 @@ InaccessiblePaths=-/etc/gille-inference -/etc/claude-op -/etc/gille-evals
 ProtectSystem=strict
 ProtectHome=yes
 TemporaryFileSystem=/var/lib:ro /opt:ro /srv:ro /mnt:ro /media:ro
+# Otherwise the host's, which outlives the unit and is shared with gille-evals-fetch.
+TemporaryFileSystem=/dev/shm:size=64M,mode=1777,nosuid,nodev
 BindReadOnlyPaths=/var/lib/gille-evals/inbox /var/lib/gille-evals/fetched
 BindPaths=/var/lib/gille-evals/results /var/lib/gille-evals/tmp:/tmp
 PrivateDevices=yes
@@ -51,6 +53,8 @@ UMask=0027
 # ProtectProc, ProcSubset and RestrictNamespaces must stay out. `check` fails if this breaks.
 
 MemoryMax=12G
+# A trial that runs out of memory fails by itself instead of stopping the unit, which would repeat it.
+OOMPolicy=continue
 MemorySwapMax=0
 CPUQuota=1600%
 CPUWeight=20
