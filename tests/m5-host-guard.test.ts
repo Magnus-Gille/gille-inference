@@ -951,6 +951,65 @@ exit 1
     expect(existsSync(serveStateFile)).toBe(false);
   });
 
+  it("warns in plan and verify when a human account holds a privileged escape group (INFER-632)", () => {
+    const grpFile = join(dir, "group");
+    const pwFile = join(dir, "passwd");
+    const origGrp = readFileSync(grpFile, "utf8");
+    const origPw = readFileSync(pwFile, "utf8");
+
+    // Supplementary membership for human account magnus warns on lxd/docker/libvirt/incus;
+    // existing nologin account svc (uid 1003) in docker must stay in the non-human NOTE only.
+    writeFileSync(
+      grpFile,
+      origGrp +
+        "lxd:x:101:magnus\n" +
+        "docker:x:102:magnus,svc\n" +
+        "libvirt:x:103:magnus\n" +
+        "incus:x:105:magnus\n" +
+        "disk:x:104:\n",
+    );
+
+    const p = run("plan");
+    expect(p.status, p.stderr).toBe(0);
+    expect(p.stderr).toMatch(/WARNING: human account magnus is in privileged group lxd/);
+    expect(p.stderr).toMatch(/WARNING: human account magnus is in privileged group docker/);
+    expect(p.stderr).toMatch(/WARNING: human account magnus is in privileged group libvirt/);
+    expect(p.stderr).toMatch(/WARNING: human account magnus is in privileged group incus/);
+    expect(p.stderr).not.toMatch(/WARNING: human account svc is in privileged group docker/);
+    expect(p.stdout).toMatch(/NOTE: group docker has non-human members \(svc\)/);
+    expect(p.stdout).not.toMatch(/non-human members \([^)]*magnus/);
+
+    expect(run("apply").status).toBe(0);
+    const appliedGrp = readFileSync(grpFile, "utf8");
+    const v = run("verify");
+    expect(v.status, v.stderr).toBe(0);
+    expect(v.stderr).toMatch(/WARNING: human account magnus is in privileged group lxd/);
+    expect(v.stderr).toMatch(/WARNING: human account magnus is in privileged group docker/);
+    expect(v.stderr).toMatch(/WARNING: human account magnus is in privileged group libvirt/);
+    expect(v.stderr).toMatch(/WARNING: human account magnus is in privileged group incus/);
+    expect(v.stderr).not.toMatch(/WARNING: human account svc is in privileged group docker/);
+
+    // Primary GID membership for a human account also triggers the warning.
+    writeFileSync(pwFile, origPw.replace("magnus:x:1000:1000:", "magnus:x:1000:104:"));
+    const vPrimary = run("verify");
+    expect(vPrimary.status, vPrimary.stderr).toBe(0);
+    expect(vPrimary.stderr).toMatch(/WARNING: human account magnus is in privileged group disk/);
+
+    // Removing magnus from all privileged groups (keeping apply's GPU-group removals) clears the warning.
+    writeFileSync(pwFile, origPw);
+    writeFileSync(
+      grpFile,
+      appliedGrp
+        .replace("lxd:x:101:magnus", "lxd:x:101:")
+        .replace("docker:x:102:magnus,svc", "docker:x:102:svc")
+        .replace("libvirt:x:103:magnus", "libvirt:x:103:")
+        .replace("incus:x:105:magnus", "incus:x:105:"),
+    );
+    const vClean = run("verify");
+    expect(vClean.status, vClean.stderr).toBe(0);
+    expect(vClean.stderr).not.toMatch(/privileged group/);
+  });
+
   it("the rendered ruleset parses with the real nft when available", () => {
     const has = spawnSync("nft", ["--version"]).status === 0;
     if (!has) return;
