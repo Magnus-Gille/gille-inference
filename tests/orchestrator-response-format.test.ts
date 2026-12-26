@@ -169,4 +169,11 @@ describe("delegate() — forwards response_format to the local model (#166)", ()
     expect(formatFor("gpt-oss-120b")).toEqual({ type: "json_object" }); // primary
     expect(formatFor("qwen3-coder-next-80b")).toEqual({ type: "json_object" }); // secondary
   });
+
+  it("INFER-688: both models' transports get the configured call deadline", async () => {
+    setConfig({ disagreementGate: "shadow", disagreementGateModel: "qwen3-coder-next-80b", callTimeoutMs: 1_200_000 });
+    lmInferenceMock.mockImplementation(async () => lmOk('{"verdict":"ready"}'));
+    await delegate({ prompt: "triage this request", taskType: "triage" });
+    expect(lmInferenceMock.mock.calls.map((c) => (c[2] as { deadlineMs?: number }).deadlineMs)).toEqual([1_200_000, 1_200_000]);
+  });
 });

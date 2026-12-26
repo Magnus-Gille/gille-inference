@@ -14,6 +14,7 @@
  * completion will see. No generation, no estimate, no content logging; each call counts as one
  * request against the key's rate limit and charges no tokens or credits.
  */
+import { backendInit } from "./backend-fetch.js";
 import { lookupActiveKeyByAlias, type KeyScope } from "./keystore.js";
 import type { HomeserverConfig } from "./config.js";
 import type { QuotaLimits } from "./quota.js";
@@ -208,12 +209,12 @@ export async function runPromptUtility(kind: PromptUtility, model: string, body:
     timer = setTimeout(() => abort.abort(), cfg.callTimeoutMs);
     dispatched = true;
     const doFetch = ctx.fetchImpl ?? fetch;
-    const response = await dispatchHoldingLease(startLease, () => doFetch(`${origin}/upstream/${encodeURIComponent(model)}/${kind}`, {
+    const response = await dispatchHoldingLease(startLease, () => doFetch(`${origin}/upstream/${encodeURIComponent(model)}/${kind}`, backendInit({
       method: "POST", redirect: "manual",
       signal: ctx.clientClosed ? AbortSignal.any([abort.signal, ctx.clientClosed]) : abort.signal,
       headers: { "content-type": "application/json" },
       body: JSON.stringify(built.payload),
-    }));
+    }, cfg.callTimeoutMs)));
     if (response.type === "opaqueredirect" || (response.status >= 300 && response.status < 400)) {
       await response.body?.cancel().catch(() => undefined);
       return fail("upstream_unavailable", "The model backend is unavailable.");

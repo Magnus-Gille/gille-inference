@@ -343,6 +343,7 @@ function maybeScheduleEscalationShadow(
             ...sampling,
             responseFormat,
             signal: controller.signal,
+            deadlineMs: laneCfg.timeoutMs,
             startLease: lease.hooks,
           });
           if (signal?.aborted) return { ok: false, cancelled: true };
@@ -526,6 +527,7 @@ async function runSecondaryInference(
       // itself trip the harmony 500, and should be graded on the same output shape.
       responseFormat,
       signal: controller.signal,
+      deadlineMs: timeoutMs,
       startLease: lease.hooks,
     });
     // Mirror the primary path: a response that finished only because the abort raced its
@@ -954,6 +956,7 @@ async function delegateImpl(
                 ...attemptSampling,
                 responseFormat,
                 signal: controller.signal,
+                deadlineMs: cfg.callTimeoutMs,
                 startLease: lease.hooks,
               });
         } catch (err) {

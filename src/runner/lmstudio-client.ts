@@ -25,13 +25,17 @@ function getBaseUrl(): string {
   return process.env['LMSTUDIO_BASE_URL'] ?? DEFAULT_BASE_URL;
 }
 
-function createClient(lease?: StartLeaseHooks): OpenAI {
+/** Lets the caller's own deadline fire first, so its timeout is reported and not the transport's. */
+const TRANSPORT_GRACE_MS = 5_000;
+
+function createClient(lease?: StartLeaseHooks, deadlineMs?: number): OpenAI {
   const client = createOpenAIClient({
     baseURL: getBaseUrl(),
     apiKey: process.env['LMSTUDIO_API_KEY'] || 'lm-studio', // LM Studio ignores the key
     // A leased call makes one attempt: an answer to a retry says nothing about an earlier attempt
     // that may have reached llama-swap (Codex round 1 on #562). Explicit callers re-admit per retry.
     ...(lease === undefined ? {} : { maxRetries: 0 }),
+    ...(deadlineMs === undefined ? {} : { timeout: deadlineMs + TRANSPORT_GRACE_MS }),
   });
   if (lease !== undefined) {
     // Report dispatch and answer at the transport, so the SDK's request construction and its read
@@ -116,6 +120,11 @@ export async function runLmStudioInference(
   options: InferenceOptions & {
     signal?: AbortSignal;
     /**
+     * The deadline the caller enforces through `signal`. Without it the client gives up after the
+     * SDK's 10 minutes of silence, whatever deadline the caller has (INFER-688).
+     */
+    deadlineMs?: number;
+    /**
      * Start-lease hooks (INFER-556). When given, the call makes exactly one HTTP attempt (no SDK
      * retries), marks dispatch immediately before the request leaves, and reports the answer when
      * the response headers arrive (any status, before the body is read) or when the attempt failed
@@ -134,7 +143,7 @@ export async function runLmStudioInference(
   const sampling = lmStudioEffectiveSampling(options);
   warnTemperatureFloorOnce(modelId, sampling);
 
-  const client = createClient(options.startLease);
+  const client = createClient(options.startLease, options.deadlineMs);
 
   const messages: OpenAI.Chat.ChatCompletionMessageParam[] = [];
   if (systemPrompt) {
