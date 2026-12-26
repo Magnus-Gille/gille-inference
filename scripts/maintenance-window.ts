@@ -2,10 +2,12 @@
 import { spawn } from "node:child_process";
 import { mkdir, rename, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
+import { createWindowUnitGuard, type WindowUnitGuard } from "../src/homeserver/gpu-unit-guard.js";
+import { localUnitReader } from "../src/homeserver/gpu-unit-reader.js";
 import {
   childEnvironmentWithoutMaintenanceKey,
   parseMaintenanceWindowArgs,
-  runMaintenanceWindowCommand,
+  runGuardedMaintenanceCommand,
 } from "../src/homeserver/maintenance-window-client.js";
 
 async function atomicWriteJson(path: string, value: unknown): Promise<void> {
@@ -57,10 +59,22 @@ async function runChild(command: string[], _opened: unknown, signal: AbortSignal
 
 async function main(): Promise<void> {
   const plan = parseMaintenanceWindowArgs(process.argv.slice(2));
-  const evidence = await runMaintenanceWindowCommand(plan, {
-    fetch,
-    apiKey: process.env["M5_MAINTENANCE_KEY"] ?? "",
-    runChild,
+  const apiKey = process.env["M5_MAINTENANCE_KEY"] ?? "";
+  if (apiKey === "") throw new Error("M5_MAINTENANCE_KEY is required");
+  // INFER-599: a child that crashes can leave a system unit on the GPU. Read what runs before the
+  // window opens; afterwards the window stays closed to traffic until every new GPU unit is gone.
+  let guard: WindowUnitGuard | null = null;
+  if (process.platform === "linux") {
+    guard = await createWindowUnitGuard(localUnitReader(childEnvironmentWithoutMaintenanceKey(process.env)), plan.guardUnits);
+  } else if (plan.guardUnits.length > 0) {
+    throw new Error("--guard-unit works only on the Linux host that runs the unit");
+  }
+  // A closed terminal must not end this process while it still guards the window.
+  for (const stream of [process.stdout, process.stderr]) stream.on("error", () => undefined);
+  const evidence = await runGuardedMaintenanceCommand(plan, { fetch, apiKey, runChild }, guard, {
+    now: Date.now,
+    sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+    log: (line) => console.error(`[maintenance:run] ${line}`),
   });
   if (plan.evidencePath !== undefined) await atomicWriteJson(plan.evidencePath, evidence);
   console.log(JSON.stringify(evidence));

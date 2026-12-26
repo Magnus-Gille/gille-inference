@@ -1,0 +1,151 @@
+/**
+ * Proof that systemd units are gone before an exclusive maintenance window is released (INFER-599).
+ *
+ * A process that starts a transient *system* unit does not own it: when that process crashes, the
+ * unit keeps the GPU. These helpers only read (`systemctl list-units/show`, cgroup files). They
+ * never stop a unit, and anything they cannot read counts as "not proven gone".
+ */
+export interface UnitCommandResult {
+  code: number;
+  stdout: string;
+}
+
+export interface UnitReader {
+  /** Runs `systemctl` with these arguments; rejects when it cannot be executed or times out. */
+  systemctl(args: string[]): Promise<UnitCommandResult>;
+  /** File text, or null when the file does not exist; rejects on any other error. */
+  readFile(path: string): Promise<string | null>;
+}
+
+export interface ActiveGpuUnit {
+  unit: string;
+  invocationId: string;
+}
+
+const UNIT_NAME = /^[A-Za-z0-9][A-Za-z0-9:_.@\\-]{0,200}\.(service|scope)$/;
+const GPU_GROUPS = ["render", "video"] as const;
+
+export function assertUnitName(unit: string): string {
+  if (!UNIT_NAME.test(unit)) throw new Error(`not a plain service or scope unit name: ${unit}`);
+  return unit;
+}
+
+function blocks(text: string): Array<Record<string, string>> {
+  return text.split(/\n\s*\n/).filter((b) => b.trim() !== "").map((block) => {
+    const out: Record<string, string> = {};
+    for (const line of block.split("\n")) {
+      const i = line.indexOf("=");
+      if (i > 0) out[line.slice(0, i)] = line.slice(i + 1).trim();
+    }
+    return out;
+  });
+}
+
+/** The GPU groups by name and by number, since a unit may name either. */
+async function gpuGroupIds(reader: UnitReader): Promise<Set<string>> {
+  const ids = new Set<string>(GPU_GROUPS);
+  const text = await reader.readFile("/etc/group");
+  if (text === null) throw new Error("/etc/group is missing");
+  for (const line of text.split("\n")) {
+    const [name, , gid] = line.split(":");
+    if ((GPU_GROUPS as readonly string[]).includes(name ?? "") && gid !== undefined && gid !== "") ids.add(gid);
+  }
+  return ids;
+}
+
+/**
+ * Transient system units that hold the render or video group right now. After the INFER-595 host
+ * guard that group is how an unprivileged unit reaches the GPU. Permanent units (llama-swap) are
+ * left out on purpose: a reviewed tool may restart them inside a window.
+ */
+export async function activeTransientGpuUnits(reader: UnitReader): Promise<ActiveGpuUnit[]> {
+  const listed = await reader.systemctl([
+    "list-units", "--type=service,scope", "--state=active,activating,deactivating,reloading,refreshing",
+    "--plain", "--no-legend", "--no-pager", "--full",
+  ]);
+  if (listed.code !== 0) throw new Error(`systemctl list-units failed (${listed.code})`);
+  const units = listed.stdout.split("\n").map((l) => l.trim().split(/\s+/)[0] ?? "").filter((u) => u !== "");
+  if (units.length === 0) return [];
+  const shown = await reader.systemctl([
+    "show", "--no-pager", "-p", "Id,Transient,ActiveState,Group,SupplementaryGroups,InvocationID", "--", ...units,
+  ]);
+  if (shown.code !== 0) throw new Error(`systemctl show failed (${shown.code})`);
+  const rows = blocks(shown.stdout);
+  if (rows.length !== units.length || rows.some((r) => r["Id"] === undefined || r["Transient"] === undefined)) {
+    throw new Error("systemctl show returned an incomplete unit inventory");
+  }
+  const groups = await gpuGroupIds(reader);
+  return rows
+    .filter((r) => r["Transient"] === "yes" && r["ActiveState"] !== "inactive" && r["ActiveState"] !== "failed")
+    .filter((r) => [r["Group"] ?? "", ...(r["SupplementaryGroups"] ?? "").split(/\s+/)].some((g) => groups.has(g)))
+    .map((r) => ({ unit: r["Id"]!, invocationId: r["InvocationID"] ?? "" }));
+}
+
+/** True only when systemd reports the unit stopped or unknown AND its cgroup holds no process. */
+export async function unitIsGone(unit: string, reader: UnitReader): Promise<boolean> {
+  assertUnitName(unit);
+  const shown = await reader.systemctl(["show", unit, "--no-pager", "-p", "LoadState,ActiveState,ControlGroup"]);
+  if (shown.code !== 0) return false;
+  const state = blocks(shown.stdout)[0] ?? {};
+  if (state["ActiveState"] !== "inactive" && state["ActiveState"] !== "failed") return false;
+  const cgroup = state["ControlGroup"] || `/system.slice/${unit}`;
+  const events = await reader.readFile(`/sys/fs/cgroup${cgroup}/cgroup.events`);
+  return events === null || /^populated 0$/m.test(events);
+}
+
+export interface WindowUnitGuard {
+  /** Units that still block a release; throws when that cannot be read. */
+  blocking(): Promise<string[]>;
+}
+
+/**
+ * Taken BEFORE the window opens. `named` units must not be running yet. Afterwards `blocking()`
+ * reports the named units that are not gone and every transient GPU unit that was not there before.
+ */
+export async function createWindowUnitGuard(reader: UnitReader, named: readonly string[]): Promise<WindowUnitGuard> {
+  for (const unit of named) {
+    if (!(await unitIsGone(unit, reader))) throw new Error(`guarded unit ${unit} is already running, or its state is unreadable`);
+  }
+  const before = new Set((await activeTransientGpuUnits(reader)).map((u) => `${u.unit}\0${u.invocationId}`));
+  return {
+    async blocking() {
+      const left = new Set<string>();
+      for (const unit of named) if (!(await unitIsGone(unit, reader))) left.add(unit);
+      for (const u of await activeTransientGpuUnits(reader)) {
+        if (!before.has(`${u.unit}\0${u.invocationId}`)) left.add(u.unit);
+      }
+      return [...left].sort();
+    },
+  };
+}
+
+export interface GuardWaitDependencies {
+  now(): number;
+  sleep(ms: number): Promise<void>;
+  log(line: string): void;
+}
+
+/**
+ * Waits, with the fence still held, until two readings in a row show nothing left (a unit whose
+ * start was requested just before a crash appears late). Returns false at `until`.
+ */
+export async function waitForUnitsGone(guard: WindowUnitGuard, until: number, deps: GuardWaitDependencies): Promise<boolean> {
+  let clean = 0;
+  let reported = "";
+  for (;;) {
+    let left: string;
+    try {
+      left = (await guard.blocking()).join(", ");
+    } catch (error) {
+      left = `unreadable unit state (${error instanceof Error ? error.message : String(error)})`;
+    }
+    clean = left === "" ? clean + 1 : 0;
+    if (clean >= 2) return true;
+    if (left !== "" && left !== reported) {
+      reported = left;
+      deps.log(`window kept closed to traffic: still waiting for ${left}`);
+    }
+    if (deps.now() >= until) return false;
+    await deps.sleep(1_000);
+  }
+}

@@ -1,0 +1,400 @@
+/**
+ * Window-bound GPU launcher (INFER-599).
+ *
+ * Runs one owner-approved job as a transient SYSTEM unit with the GPU groups, inside an exclusive
+ * maintenance window that this same process opens and holds:
+ *
+ *   last possible start + RuntimeMaxSec + TimeoutStopSec  <  work deadline  <  gateway fence expiry
+ *
+ * RuntimeMaxSec comes from the expiry the gateway granted, never from the caller. The window is
+ * released only after systemd and the cgroup both show the unit gone; otherwise the gateway keeps
+ * the fence until its TTL. If this process is killed, nothing closes the window, and systemd ends
+ * the unit before the fence does.
+ */
+import { isAbsolute } from "node:path";
+import {
+  runMaintenanceWindowCommand,
+  type MaintenanceWindowClientEvidence,
+  type MaintenanceWindowOpeningEvidence,
+} from "./maintenance-window-client.js";
+
+const GIB = 1024 ** 3;
+export const GPU_UNIT_STOP_SECONDS = 60;
+/** A unit whose start is delayed longer than this refuses to run its command. */
+export const GPU_UNIT_START_ALLOWANCE_SECONDS = 30;
+/** Between the unit's latest end and the fence expiry: verification, close, clock slack. */
+export const GPU_WINDOW_MARGIN_SECONDS = 60;
+/** Extra room, after the unit, to load the models that were resident before the window. */
+export const GPU_WINDOW_RESTORE_SECONDS = 600;
+export const GPU_UNIT_MIN_RUNTIME_SECONDS = 60;
+/** Usable host memory that must remain even if the job uses its whole cap; also the stop floor. */
+export const GPU_HOST_FLOOR_BYTES = 8 * GIB;
+const POLL_MS = 5_000;
+const WINDOW_ERRORS_BEFORE_STOP = 3;
+
+export interface GpuLaunchPlan {
+  baseUrl: string;
+  ttlSeconds: number;
+  drainTimeoutSeconds: number;
+  slug: string;
+  memoryMaxGib: number;
+  memoryHighGib: number | null;
+  workingDirectory: string;
+  unloadResidents: boolean;
+  dryRun: boolean;
+  evidencePath: string | null;
+  command: string[];
+}
+
+export const GPU_LAUNCH_USAGE =
+  "usage: maintenance:gpu --memory-max-gib N [--memory-high-gib N] [--name SLUG] [--working-directory DIR] " +
+  "[--base-url URL] [--ttl-seconds N] [--drain-timeout-seconds N] [--unload-residents] [--evidence FILE] " +
+  "[--dry-run] -- /absolute/command args...";
+
+export function parseGpuLaunchArgs(argv: string[], cwd: string): GpuLaunchPlan {
+  const separator = argv.indexOf("--");
+  if (separator < 0 || separator === argv.length - 1) throw new Error(GPU_LAUNCH_USAGE);
+  const valued = new Set(["--memory-max-gib", "--memory-high-gib", "--name", "--working-directory", "--base-url", "--ttl-seconds", "--drain-timeout-seconds", "--evidence"]);
+  const switches = new Set(["--unload-residents", "--dry-run"]);
+  const values = new Map<string, string>();
+  for (let i = 0; i < separator; i++) {
+    const flag = argv[i]!;
+    if (values.has(flag)) throw new Error(`duplicate flag: ${flag}`);
+    if (switches.has(flag)) { values.set(flag, ""); continue; }
+    if (!valued.has(flag)) throw new Error(`unknown flag: ${flag}\n${GPU_LAUNCH_USAGE}`);
+    const next = argv[++i];
+    if (i >= separator || next === undefined || next.startsWith("--")) throw new Error(`${flag} requires a value`);
+    values.set(flag, next);
+  }
+  const integer = (flag: string, fallback: number | null, min: number, max: number): number => {
+    const raw = values.get(flag);
+    if (raw === undefined && fallback !== null) return fallback;
+    const n = Number(raw);
+    if (raw === undefined || !/^[0-9]+$/.test(raw) || n < min || n > max) throw new Error(`${flag} must be a whole number from ${min} to ${max}`);
+    return n;
+  };
+  const memoryMaxGib = integer("--memory-max-gib", null, 1, 120);
+  const memoryHighGib = values.has("--memory-high-gib") ? integer("--memory-high-gib", null, 1, memoryMaxGib) : null;
+  const slug = values.get("--name") ?? "job";
+  if (!/^[a-z0-9][a-z0-9-]{0,39}$/.test(slug)) throw new Error("--name must be a short lowercase slug");
+  const workingDirectory = values.get("--working-directory") ?? cwd;
+  // systemd expands % in unit settings; quotes and control characters have no safe spelling there.
+  if (!isAbsolute(workingDirectory) || /[%"'\\\p{Cc}]/u.test(workingDirectory)) throw new Error("--working-directory must be a plain absolute path");
+  const ttlSeconds = integer("--ttl-seconds", 3_600, 300, 86_400);
+  const unloadResidents = values.has("--unload-residents");
+  if (unitRuntimeSeconds((ttlSeconds - abortBeforeExpirySeconds({ unloadResidents })) * 1_000, 0) < GPU_UNIT_MIN_RUNTIME_SECONDS) {
+    throw new Error("--ttl-seconds leaves no time for the job after start, stop and restoration");
+  }
+  const command = argv.slice(separator + 1);
+  if (!isAbsolute(command[0]!)) throw new Error("the command must be an absolute path");
+  if (command.some((a) => a.includes("\0"))) throw new Error("the command contains a NUL byte");
+  return {
+    baseUrl: values.get("--base-url") ?? "http://127.0.0.1:8080",
+    ttlSeconds,
+    drainTimeoutSeconds: integer("--drain-timeout-seconds", 60, 1, 600),
+    slug,
+    memoryMaxGib,
+    memoryHighGib,
+    workingDirectory,
+    unloadResidents,
+    dryRun: values.has("--dry-run"),
+    evidencePath: values.get("--evidence") ?? null,
+    command,
+  };
+}
+
+export function abortBeforeExpirySeconds(plan: Pick<GpuLaunchPlan, "unloadResidents">): number {
+  return GPU_WINDOW_MARGIN_SECONDS + (plan.unloadResidents ? GPU_WINDOW_RESTORE_SECONDS : 0);
+}
+
+/** Longest runtime such that even a late start and a full stop timeout end by `workDeadlineAt`. */
+export function unitRuntimeSeconds(workDeadlineAt: number, now: number): number {
+  return Math.floor((workDeadlineAt - now) / 1_000) - GPU_UNIT_START_ALLOWANCE_SECONDS - GPU_UNIT_STOP_SECONDS;
+}
+
+/**
+ * Runs first in the unit. Refuses a late start (systemd counts RuntimeMaxSec from the start, so a
+ * delayed start would move the end), then replaces itself with the command read from a private
+ * file. That keeps the command out of the unit definition, sudo's log and the journal.
+ */
+const UNIT_ENTRY = [
+  '(( EPOCHSECONDS <= $2 )) || { echo "gpu unit started too late; refused" >&2; exit 75; }',
+  'mapfile -d "" -t argv < "$1" && (( ${#argv[@]} > 0 )) || { echo "gpu unit command file unreadable" >&2; exit 74; }',
+  'exec -- "${argv[@]}"',
+].join("\n");
+
+export interface GpuUnitIdentity {
+  user: string;
+  uid: number;
+  group: string;
+  path: string;
+}
+
+export interface GpuUnitLaunch {
+  unit: string;
+  argv: string[];
+}
+
+/** `sudo` arguments that start the unit. The command itself is only in `commandFile`. */
+export function gpuUnitLaunch(options: {
+  plan: Pick<GpuLaunchPlan, "slug" | "memoryMaxGib" | "memoryHighGib" | "workingDirectory">;
+  identity: GpuUnitIdentity;
+  runId: string;
+  commandFile: string;
+  runtimeSeconds: number;
+  now: number;
+}): GpuUnitLaunch {
+  const { plan, identity, runId, runtimeSeconds, now } = options;
+  if (identity.uid === 0 || identity.user === "root") throw new Error("the GPU unit must run as the owner, not root");
+  if (!/^[0-9a-f]{8}$/.test(runId)) throw new Error("invalid run id");
+  if (!Number.isInteger(runtimeSeconds) || runtimeSeconds < GPU_UNIT_MIN_RUNTIME_SECONDS) throw new Error("the maintenance window is too short for this unit");
+  const name = `gille-gpu-${plan.slug}-${runId}`;
+  const properties = [
+    "Type=exec",
+    `WorkingDirectory=${plan.workingDirectory}`,
+    // The INFER-595 host guard took these groups from login accounts.
+    "SupplementaryGroups=render video",
+    `RuntimeMaxSec=${runtimeSeconds}`,
+    `TimeoutStartSec=${GPU_UNIT_START_ALLOWANCE_SECONDS}`,
+    `TimeoutStopSec=${GPU_UNIT_STOP_SECONDS}`,
+    "Restart=no",
+    "KillMode=control-group",
+    "SendSIGKILL=yes",
+    `MemoryMax=${plan.memoryMaxGib}G`,
+    ...(plan.memoryHighGib === null ? [] : [`MemoryHigh=${plan.memoryHighGib}G`]),
+    "MemorySwapMax=0",
+    "TasksMax=4096",
+    "OOMPolicy=kill",
+    "OOMScoreAdjust=1000",
+    "LimitCORE=0",
+    // No sudo from inside, so the job cannot start a unit that outlives this one.
+    "NoNewPrivileges=yes",
+    // Loopback only. Literal prefixes: systemd on the M5 rejects the address aliases here.
+    "IPAddressDeny=0.0.0.0/0 ::/0",
+    "IPAddressAllow=127.0.0.0/8 ::1/128",
+    `Environment=PATH=${identity.path}`,
+    // The moment systemd stops the unit, for drivers that plan their own cleanup.
+    `Environment=M5_MAINTENANCE_CHILD_DEADLINE_AT=${now + runtimeSeconds * 1_000}`,
+  ];
+  return {
+    unit: `${name}.service`,
+    argv: [
+      "-n", "/usr/bin/systemd-run", `--unit=${name}`, `--description=GPU job ${plan.slug} (${runId})`,
+      "--collect", "--wait", "--pipe", "--expand-environment=no",
+      `--uid=${identity.user}`, `--gid=${identity.group}`,
+      ...properties.flatMap((p) => ["-p", p]),
+      "/bin/bash", "-c", UNIT_ENTRY, "gille-gpu", options.commandFile,
+      String(Math.floor(now / 1_000) + GPU_UNIT_START_ALLOWANCE_SECONDS),
+    ],
+  };
+}
+
+export interface HostReading {
+  usableBytes: number;
+  oomKill: number | null;
+}
+
+export interface GpuLaunchDependencies {
+  apiKey: string;
+  fetch: typeof fetch;
+  identity: GpuUnitIdentity;
+  runId: string;
+  /** Operator interruption (SIGINT, SIGTERM, SIGHUP). */
+  termination: AbortSignal;
+  /** Starts `sudo <argv>`; settles when that client has exited. Never kills it. */
+  startClient(argv: string[]): Promise<number>;
+  /** Asks systemd to stop the unit without waiting; failure is ignored (the state is re-read). */
+  requestStop(unit: string): Promise<void>;
+  unitIsGone(unit: string): Promise<boolean>;
+  writeCommandFile(command: string[]): Promise<string>;
+  removeCommandFile(path: string): Promise<void>;
+  readHost(): Promise<HostReading>;
+  /** Unloads every model in llama-swap and proves it empty. */
+  unloadResidents(signal: AbortSignal): Promise<void>;
+  restoreResidents(models: string[], signal: AbortSignal): Promise<void>;
+  now(): number;
+  sleep(ms: number): Promise<void>;
+  log(line: string): void;
+  runWindow?: typeof runMaintenanceWindowCommand;
+}
+
+export interface GpuLaunchOutcome {
+  unit: string | null;
+  exitCode: number;
+  /** Why the launcher stopped the unit early, or null when the job ended by itself. */
+  stopReason: string | null;
+  runtimeSeconds: number | null;
+  windowLost: boolean;
+  /** Null when no residents were unloaded. */
+  residentsRestored: boolean | null;
+  window: MaintenanceWindowClientEvidence;
+}
+
+const errorText = (error: unknown): string => (error instanceof Error ? error.message : String(error));
+
+/** "held" only when the gateway reports the very window we opened. */
+async function windowState(plan: GpuLaunchPlan, deps: GpuLaunchDependencies, opened: MaintenanceWindowOpeningEvidence): Promise<"held" | "lost"> {
+  const response = await deps.fetch(`${plan.baseUrl.replace(/\/+$/, "")}/admin/maintenance/window`, {
+    method: "GET", headers: { authorization: `Bearer ${deps.apiKey}` }, redirect: "error", signal: AbortSignal.timeout(5_000),
+  });
+  if (!response.ok) throw new Error(`HTTP ${response.status}`);
+  const body = await response.json() as { active?: unknown; evidence?: { mode?: unknown; startedAt?: unknown; expiresAt?: unknown } | null };
+  return body.active === true && body.evidence?.mode === "exclusive" &&
+    body.evidence.startedAt === opened.startedAt && body.evidence.expiresAt === opened.expiresAt ? "held" : "lost";
+}
+
+/** Opens the window, runs the unit, proves it gone, restores residents, then releases the window. */
+export async function runGpuUnitInWindow(plan: GpuLaunchPlan, deps: GpuLaunchDependencies): Promise<GpuLaunchOutcome> {
+  let launch: GpuUnitLaunch | null = null;
+  let launched = false;
+  let provenGone = false;
+  let stopReason: string | null = null;
+  let runtimeSeconds: number | null = null;
+  let windowLost = false;
+  let residentsRestored: boolean | null = null;
+  const reserveSeconds = abortBeforeExpirySeconds(plan);
+
+  const runChild = async (_command: string[], opened: MaintenanceWindowOpeningEvidence, expiry: AbortSignal, workDeadlineAt: number): Promise<number> => {
+    const interrupted = (): string | null =>
+      deps.termination.aborted ? errorText(deps.termination.reason) : expiry.aborted ? "the maintenance window is nearing its end" : null;
+    const refuseIfInterrupted = (): void => {
+      const why = interrupted();
+      if (why !== null) throw new Error(`GPU job not started: ${why}`);
+    };
+    const residents = opened.runningModels.filter((m) => m.state === "ready").map((m) => m.model);
+    if (plan.unloadResidents && residents.length !== opened.runningModels.length) throw new Error("a resident model is not in the ready state; nothing was unloaded");
+    let unloadTouched = false;
+    let commandFile: string | null = null;
+    let exitCode = 1;
+    let failure: unknown;
+    try {
+      refuseIfInterrupted();
+      if (plan.unloadResidents) {
+        unloadTouched = true;
+        await deps.unloadResidents(AbortSignal.any([deps.termination, expiry]));
+      }
+      const needed = plan.memoryMaxGib * GIB + GPU_HOST_FLOOR_BYTES;
+      let baseline = await deps.readHost();
+      // Memory of a just-unloaded model comes back with a delay.
+      for (let i = 0; plan.unloadResidents && baseline.usableBytes < needed && i < 30 && interrupted() === null; i++) {
+        await deps.sleep(1_000);
+        baseline = await deps.readHost();
+      }
+      if (baseline.oomKill === null) throw new Error("the host OOM counter is unreadable");
+      if (baseline.usableBytes < needed) {
+        throw new Error(`too little free memory: ${(baseline.usableBytes / GIB).toFixed(1)} GiB usable, need ${plan.memoryMaxGib} GiB for the job plus ${GPU_HOST_FLOOR_BYTES / GIB} GiB for the host`);
+      }
+      commandFile = await deps.writeCommandFile(plan.command);
+      // Last check before the GPU is touched: the gateway itself still reports our window.
+      if ((await windowState(plan, deps, opened)) !== "held") {
+        windowLost = true;
+        throw new Error("the gateway no longer reports our maintenance window");
+      }
+      refuseIfInterrupted();
+      const now = deps.now();
+      runtimeSeconds = unitRuntimeSeconds(workDeadlineAt, now);
+      launch = gpuUnitLaunch({ plan, identity: deps.identity, runId: deps.runId, commandFile, runtimeSeconds, now });
+      deps.log(`starting ${launch.unit}, at most ${runtimeSeconds} s`);
+
+      // Set before the start: a failed or interrupted start does not prove that nothing started.
+      launched = true;
+      const unit = launch.unit;
+      let clientDone = false;
+      const client = deps.startClient(launch.argv).then(
+        (code) => { exitCode = code; },
+        (error: unknown) => { failure = error; },
+      ).finally(() => { clientDone = true; });
+
+      const stopSignal = AbortSignal.any([deps.termination, expiry]);
+      const stopRequested = new Promise<void>((resolve) => {
+        if (stopSignal.aborted) resolve();
+        else stopSignal.addEventListener("abort", () => resolve(), { once: true });
+      });
+      let windowErrors = 0;
+      while (!clientDone && stopReason === null) {
+        await Promise.race([client, stopRequested, deps.sleep(POLL_MS)]);
+        if (clientDone) break;
+        stopReason = interrupted();
+        if (stopReason !== null) break;
+        try {
+          if ((await windowState(plan, deps, opened)) === "held") windowErrors = 0;
+          else { windowLost = true; stopReason = "the gateway no longer reports our maintenance window"; }
+        } catch (error) {
+          windowErrors += 1;
+          if (windowErrors >= WINDOW_ERRORS_BEFORE_STOP) stopReason = `the maintenance window could not be verified: ${errorText(error)}`;
+        }
+        try {
+          const host = await deps.readHost();
+          if (host.oomKill === null || host.oomKill !== baseline.oomKill) stopReason ??= "the host OOM counter changed";
+          else if (host.usableBytes < GPU_HOST_FLOOR_BYTES) stopReason ??= "usable host memory fell below 8 GiB";
+        } catch (error) {
+          stopReason ??= `host memory is unreadable: ${errorText(error)}`;
+        }
+      }
+      if (stopReason !== null) deps.log(`stopping ${unit}: ${stopReason}`);
+
+      // Ends only with proof, or when the gateway's own expiry has passed. The client must have
+      // exited too, since a start request still in flight could create the unit after the check.
+      const giveUpAt = Math.max(deps.now() + (GPU_UNIT_STOP_SECONDS + 30) * 1_000, workDeadlineAt + reserveSeconds * 1_000);
+      let goneReadings = 0;
+      for (let round = 0; ; round++) {
+        const gone = await deps.unitIsGone(unit).catch(() => false);
+        goneReadings = gone && clientDone ? goneReadings + 1 : 0;
+        if (goneReadings >= 2) { provenGone = true; break; }
+        if (deps.now() >= giveUpAt) break;
+        if (!gone && round % 5 === 0) await deps.requestStop(unit).catch(() => undefined);
+        await deps.sleep(1_000);
+      }
+      if (!provenGone) {
+        throw new Error(`${unit} could not be proven stopped; check it with: systemctl status ${unit}`, { cause: failure });
+      }
+      if (failure !== undefined) throw failure;
+      if (stopReason !== null && exitCode === 0) exitCode = 1;
+      return exitCode;
+    } finally {
+      if (commandFile !== null && (!launched || provenGone)) await deps.removeCommandFile(commandFile).catch(() => undefined);
+      // Never load a model next to a job that may still hold the GPU, or after production reopened.
+      if (unloadTouched && residents.length > 0) {
+        residentsRestored = false;
+        if (!launched || provenGone) {
+          try {
+            if ((await windowState(plan, deps, opened)) !== "held") {
+              windowLost = true;
+              throw new Error("the maintenance window is no longer ours");
+            }
+            await deps.restoreResidents(residents, AbortSignal.timeout(Math.max(1, Math.min(
+              GPU_WINDOW_RESTORE_SECONDS * 1_000,
+              Date.parse(opened.expiresAt) - deps.now() - GPU_WINDOW_MARGIN_SECONDS * 500,
+            ))));
+            residentsRestored = true;
+          } catch (error) {
+            deps.log(`previously resident models were not restored: ${errorText(error)}`);
+          }
+        }
+      }
+    }
+  };
+
+  const window = await (deps.runWindow ?? runMaintenanceWindowCommand)(
+    {
+      baseUrl: plan.baseUrl,
+      ttlSeconds: plan.ttlSeconds,
+      drainTimeoutSeconds: plan.drainTimeoutSeconds,
+      abortBeforeExpirySeconds: reserveSeconds,
+      command: ["gpu-unit"],
+    },
+    {
+      fetch: deps.fetch,
+      apiKey: deps.apiKey,
+      signal: deps.termination,
+      now: deps.now,
+      runChild,
+      canReleaseWindow: () => !launched || provenGone,
+    },
+  );
+  return {
+    unit: (launch as GpuUnitLaunch | null)?.unit ?? null,
+    exitCode: window.childExitCode === 0 && residentsRestored === false ? 1 : window.childExitCode,
+    stopReason, runtimeSeconds, windowLost, residentsRestored, window,
+  };
+}

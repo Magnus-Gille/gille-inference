@@ -1136,6 +1136,9 @@ and never persisted); lookup is timing-safe. Each request then passes the spine:
    token. The client runs the supplied command with the caller's unchanged authority, restores in a
    `finally` path, forwards `SIGINT`, `SIGTERM`, and `SIGHUP`, verifies the window is closed, and emits
    content-blind evidence. Server TTL remains the recovery backstop for `SIGKILL` or a lost client.
+   On Linux it releases only when no transient system unit with the GPU groups is left from inside
+   the window, nor any unit named with `--guard-unit` (INFER-599). To run a GPU job, use
+   `npm run maintenance:gpu` (`docs/gpu-window-launcher.md`).
 
 7. **Whole-host memory admission (#350, #353, default OFF)** — GPU memory on the unified-memory host is not
    charged to the model service's cgroup, so starting a large non-resident model can exhaust the whole

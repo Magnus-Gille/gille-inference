@@ -1,3 +1,5 @@
+import { assertUnitName, waitForUnitsGone, type GuardWaitDependencies, type WindowUnitGuard } from "./gpu-unit-guard.js";
+
 export interface MaintenanceWindowClientPlan {
   baseUrl: string;
   ttlSeconds: number;
@@ -188,10 +190,37 @@ export async function runMaintenanceWindowCommand(
   };
 }
 
-export function parseMaintenanceWindowArgs(argv: string[]): MaintenanceWindowClientPlan & { evidencePath?: string } {
+/**
+ * INFER-599: a child that crashes can leave a system unit on the GPU. However the child ends, the
+ * window is released only once every guarded unit is proven gone; until then the fence stays, at
+ * most to the gateway's own expiry. A null guard (not Linux) keeps the unconditional release.
+ */
+export async function runGuardedMaintenanceCommand(
+  plan: MaintenanceWindowClientPlan,
+  deps: MaintenanceWindowClientDependencies,
+  guard: WindowUnitGuard | null,
+  waiting: GuardWaitDependencies,
+): Promise<MaintenanceWindowClientEvidence> {
+  if (guard === null) return runMaintenanceWindowCommand(plan, deps);
+  let unitsGone = true;
+  return runMaintenanceWindowCommand(plan, {
+    ...deps,
+    canReleaseWindow: () => unitsGone && (deps.canReleaseWindow?.() ?? true),
+    runChild: async (command, opened, signal, childDeadlineAt) => {
+      unitsGone = false;
+      try {
+        return await deps.runChild(command, opened, signal, childDeadlineAt);
+      } finally {
+        unitsGone = await waitForUnitsGone(guard, Date.parse(opened.expiresAt), waiting);
+      }
+    },
+  });
+}
+
+export function parseMaintenanceWindowArgs(argv: string[]): MaintenanceWindowClientPlan & { evidencePath?: string; guardUnits: string[] } {
   const separator = argv.indexOf("--");
   if (separator < 0 || separator === argv.length - 1) {
-    throw new Error("usage: maintenance-window [--base-url URL] [--ttl-seconds N] [--drain-timeout-seconds N] [--evidence FILE] -- command ...");
+    throw new Error("usage: maintenance-window [--base-url URL] [--ttl-seconds N] [--drain-timeout-seconds N] [--evidence FILE] [--guard-unit NAME.service]... -- command ...");
   }
   const flags = argv.slice(0, separator);
   const value = (name: string): string | undefined => {
@@ -201,13 +230,15 @@ export function parseMaintenanceWindowArgs(argv: string[]): MaintenanceWindowCli
     if (result === undefined || result.startsWith("--")) throw new Error(`${name} requires a value`);
     return result;
   };
-  const known = new Set(["--base-url", "--ttl-seconds", "--drain-timeout-seconds", "--evidence"]);
+  const known = new Set(["--base-url", "--ttl-seconds", "--drain-timeout-seconds", "--evidence", "--guard-unit"]);
+  const guardUnits: string[] = [];
   const seen = new Set<string>();
   for (let i = 0; i < flags.length; i += 2) {
     if (!known.has(flags[i]!)) throw new Error(`unknown maintenance-window flag: ${flags[i]}`);
-    if (seen.has(flags[i]!)) throw new Error(`duplicate maintenance-window flag: ${flags[i]}`);
+    if (seen.has(flags[i]!) && flags[i] !== "--guard-unit") throw new Error(`duplicate maintenance-window flag: ${flags[i]}`);
     seen.add(flags[i]!);
     if (flags[i + 1] === undefined) throw new Error(`${flags[i]} requires a value`);
+    if (flags[i] === "--guard-unit") guardUnits.push(assertUnitName(flags[i + 1]!));
   }
   const parseBounded = (name: string, raw: string | undefined, fallback: number, max: number): number => {
     const number = raw === undefined ? fallback : Number(raw);
@@ -235,6 +266,7 @@ export function parseMaintenanceWindowArgs(argv: string[]): MaintenanceWindowCli
     ttlSeconds: parseBounded("--ttl-seconds", value("--ttl-seconds"), 3_600, 86_400),
     drainTimeoutSeconds: parseBounded("--drain-timeout-seconds", value("--drain-timeout-seconds"), 60, 600),
     evidencePath: value("--evidence"),
+    guardUnits,
     command: argv.slice(separator + 1),
   };
 }
