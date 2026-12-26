@@ -110,6 +110,38 @@ describe("release-canary-suite", () => {
     expect(check.decode_tps_median).toBeLessThan(254);
   });
 
+  const CLIENT = ["--decode-clock", "client", "--temperature", "0", "--speed-reps", "2"];
+
+  it("measures sampling, parallel streams and a cached second turn only when asked", async () => {
+    const url = await startStub("loom_030");
+    const run = runSuite(url, ["--only", "sampling,parallel,cache", "--parallel", "2,4", "--cache-k", "2", ...CLIENT]);
+    expect(Object.values(run.byName).filter((r) => !r.passed)).toEqual([]);
+    expect(Object.keys(run.byName).sort()).toEqual(["cache-2k", "model-identity", "parallel-2", "parallel-4", "sampling-correct",
+      "sampling-seeds", "sampling-speed", "sampling-spread", "sampling-top-k-1"]);
+    expect(run.byName["cache-2k"]!.cached_prompt_tokens).toEqual([0, 1000]);
+    expect(run.byName["sampling-spread"]!.counts).toEqual({ blue: 40 });
+    // Streams overlap: four together finish far faster than four in a row.
+    const [two, four] = ["parallel-2", "parallel-4"].map((n) => run.byName[n]!.aggregate_tps_median as number);
+    expect(four!).toBeGreaterThan(two! * 1.3);
+  }, 60_000);
+
+  it.each([
+    ["loom_crossed", "parallel-2"],
+    ["stream_error", "parallel-2"],
+    ["loom_fixed_seed", "sampling-seeds"],
+    ["loom_garbled", "sampling-correct"],
+  ])("fails closed in mode %s on %s", async (mode, check) => {
+    const run = runSuite(await startStub(mode), ["--only", "sampling,parallel", "--parallel", "2", ...CLIENT]);
+    expect(run.byName[check]?.passed).toBe(false);
+    expect(run.status).toBe(1);
+  }, 60_000);
+
+  it("gives every speed prompt its own first line with --unique-prompts", async () => {
+    const url = await startStub("good");
+    const run = runSuite(url, ["--only", "speed", "--unique-prompts"]);
+    expect(run.byName["speed-50"]!.passed).toBe(true);
+  });
+
   it("refuses a client-clock rate from a buffered answer", async () => {
     const url = await startStub("loom_buffered");
     const check = runSuite(url, ["--only", "speed", "--decode-clock", "client"]).byName["speed-50"]!;

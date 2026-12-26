@@ -25,6 +25,8 @@ export interface LoomConfig {
   root: string;
   /** `--memory_bytes` budget; weights, KV state and workspace all live inside it. */
   memoryGiB: number;
+  /** Set when the Loom arms serve other target weights than the config's `gguf` (candidate vs production). */
+  targetSha256: string | null;
 }
 
 /** Per-arm execution settings; they override the package preset in the generated deployment. */
@@ -32,6 +34,10 @@ export interface LoomArm {
   contextCapacity: number;
   /** Proposals per step from the package's MTP head (it allows 7); 0 turns speculation off. */
   draftDepth: number;
+  /** Requests decoded together; 1 unless the arm measures parallel use. */
+  rows: number;
+  /** Leave the package's prompt caches on. Speed prompts must then be unique (--unique-prompts). */
+  promptCache: boolean;
 }
 
 export interface LoomManifestFile {
@@ -77,8 +83,10 @@ function integer(value: unknown, what: string, min: number, max: number): number
 }
 
 export function parseLoomConfig(value: unknown, minStartUsableGiB: number): LoomConfig {
-  const raw = record(value, "loom", ["manifest", "manifestSha256", "root", "memoryGiB"]);
+  const raw = record(value, "loom", ["manifest", "manifestSha256", "root", "memoryGiB", "targetSha256"]);
   const { manifest, manifestSha256, root } = raw;
+  const targetSha256 = raw["targetSha256"] ?? null;
+  if (targetSha256 !== null && (typeof targetSha256 !== "string" || !SHA256.test(targetSha256))) fail("loom.targetSha256 must be 64 lowercase hex");
   if (typeof manifest !== "string" || !MANIFEST.test(manifest)) fail("loom.manifest must be deploy/canary/loom/<name>.json");
   if (typeof manifestSha256 !== "string" || !SHA256.test(manifestSha256)) fail("loom.manifestSha256 must be 64 lowercase hex");
   if (typeof root !== "string" || !ROOT.test(root) || root.split("/").includes("..") || posix.normalize(root) !== root || root.endsWith("/")) {
@@ -88,14 +96,18 @@ export function parseLoomConfig(value: unknown, minStartUsableGiB: number): Loom
   if (minStartUsableGiB < memoryGiB + LOOM_MEMORY_GIB.hostReserve) {
     fail(`minStartUsableGiB must be at least loom.memoryGiB + ${LOOM_MEMORY_GIB.hostReserve}`);
   }
-  return { manifest, manifestSha256, root, memoryGiB };
+  return { manifest, manifestSha256, root, memoryGiB, targetSha256 };
 }
 
 export function parseLoomArm(value: unknown, what: string): LoomArm {
-  const raw = record(value, what, ["contextCapacity", "draftDepth"]);
+  const raw = record(value, what, ["contextCapacity", "draftDepth", "rows", "promptCache"]);
+  const promptCache = raw["promptCache"] ?? false;
+  if (typeof promptCache !== "boolean") fail(`${what}.promptCache must be true or false`);
   return {
     contextCapacity: integer(raw["contextCapacity"], `${what}.contextCapacity`, 4096, 262_144),
     draftDepth: integer(raw["draftDepth"], `${what}.draftDepth`, 0, 7),
+    rows: integer(raw["rows"] ?? 1, `${what}.rows`, 1, 4),
+    promptCache,
   };
 }
 
@@ -183,8 +195,9 @@ export async function verifyLoomTree(root: string, manifest: LoomManifest): Prom
 }
 
 /**
- * The deployment document for one arm. One row and no prefix, session or checkpoint cache: the
- * suite repeats the same prompt, and a cached prefix would report a prefill that never ran.
+ * The deployment document for one arm. No prefix, session or checkpoint cache unless the arm asks
+ * for them: the suite repeats the same prompt by default, and a cached prefix would report a
+ * prefill that never ran.
  */
 export function loomDeployment(root: string, preset: string, model: string, arm: LoomArm): Record<string, unknown> {
   return {
@@ -192,13 +205,10 @@ export function loomDeployment(root: string, preset: string, model: string, arm:
     model: { path: `${root}/package/model.json`, preset },
     definition: {
       kind: "text",
-      rows: 1,
-      max_sessions: 1,
+      rows: arm.rows,
       context_capacity: arm.contextCapacity,
       draft_depth: arm.draftDepth,
-      prefix_cache_capacity: 0,
-      session_cache_capacity: 0,
-      checkpoint_capacity: 0,
+      ...(arm.promptCache ? {} : { max_sessions: arm.rows, prefix_cache_capacity: 0, session_cache_capacity: 0, checkpoint_capacity: 0 }),
     },
   };
 }

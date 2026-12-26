@@ -7,7 +7,7 @@ json_float, external_html, relative_script, data_url_html, spaced_word, trailing
 no_timings, no_reasoning_fields, blank_reasoning, huge_body, endless_stream, partial_draft,
 srcset_mixed, srcset_data, srcset_encoded, slow_headers, late_done, off_missing, bool_timings,
 long_line, wrong_model, no_model, js_data, flat_reasoning_off, flat_reasoning_high, contradicted_image,
-svg_namespace, cr_lines, crlf_lines, strict_effort (rejects reasoning_effort "off"), effort_low_only (thinks on "off", answers on "low" with max_tokens >= 512), floor_prompt (prompt_tokens >= 168), slow_image (appends each POST to <port-file>.posts), thinking_budget (empty content, reasoning only, finish_reason length, unless max_tokens >= 512). Mode "proxy" just records any request it receives to <port-file>.hits.
+svg_namespace, cr_lines, crlf_lines, strict_effort (rejects reasoning_effort "off"), effort_low_only (thinks on "off", answers on "low" with max_tokens >= 512), floor_prompt (prompt_tokens >= 168), slow_image (appends each POST to <port-file>.posts), thinking_budget (empty content, reasoning only, finish_reason length, unless max_tokens >= 512). loom_crossed (loom_030, but every parallel answer starts with the first code seen), loom_fixed_seed (ignores the seed), loom_garbled (sampled answers are wrong). Mode "proxy" just records any request it receives to <port-file>.hits.
 """
 import base64
 import http.server
@@ -18,6 +18,9 @@ import time
 import zlib
 
 MODE = sys.argv[2]
+LOOM = MODE.startswith("loom_") and MODE != "loom_buffered"
+CODES = []
+PROMPTS = set()
 
 
 def png_left_is_red(data_url: str) -> bool:
@@ -82,9 +85,21 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return
         self.model = {"wrong_model": "fallback-model", "no_model": None}.get(MODE, body.get("model"))
         if body.get("stream"):
-            return self.stream(prompt_tokens)
+            code = re.search(r"KEY-[0-9A-F]{8}", json.dumps(body["messages"]))
+            if code:
+                CODES.append(code.group(0))
+            cached = 0
+            if body.get("cache_prompt") and body["messages"][0]["content"] in PROMPTS:
+                cached = 1000
+            PROMPTS.add(body["messages"][0]["content"])
+            return self.stream(prompt_tokens, (CODES[0] if MODE == "loom_crossed" else CODES[-1]) if code else "", cached)
+        greedy = body.get("temperature") == 0 or body.get("top_k") == 1
         if "17 * 23" in text:
-            answer = "391..." if MODE == "trailing_dots" else "391"
+            answer = "391..." if MODE == "trailing_dots" else "17" if MODE == "loom_garbled" and not greedy else "391"
+        elif "three sentences" in text:
+            answer = "greedy" if greedy else "sampled" if MODE == "loom_fixed_seed" else f"sampled {body['seed']}"
+        elif "random colour" in text:
+            answer = "blue"
         elif "huvudstad" in text:
             answer = "Stock holm" if MODE == "spaced_word" else "Stockholm"
         elif "JSON object" in text:
@@ -145,7 +160,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             "timings": {"prompt_per_second": 1000.0},
         })
 
-    def stream(self, prompt_tokens):
+    def stream(self, prompt_tokens, code="", cached=0):
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.end_headers()
@@ -168,10 +183,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
             except (BrokenPipeError, ConnectionResetError):
                 return
         words = ["Once", " upon", " a", " time"]
-        if MODE == "loom_030":
-            words = words * 20
+        if LOOM:
+            words = [code, *words * 20][not code:]
         for word in words:
-            if MODE == "loom_030":
+            if LOOM:
                 time.sleep(0.005)
             write(f"data: {json.dumps({'choices': [{'delta': {'content': word}}]})}\n\n".encode())
             self.wfile.flush()
@@ -180,10 +195,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return
         tail = {**({"model": self.model} if self.model else {}), "choices": [], "usage": {"prompt_tokens": prompt_tokens, "completion_tokens": 4},
                 "timings": {"predicted_per_second": 42.0, "prompt_per_second": 900.0, "draft_n": 10, "draft_n_accepted": 7}}
-        if MODE in ("no_timings", "loom_030", "loom_buffered"):
+        if MODE in ("no_timings", "loom_buffered") or LOOM:
             del tail["timings"]
-        if MODE in ("loom_030", "loom_buffered"):  # loom-serve 0.3.0: usage only, never timings
-            tail["usage"].update(completion_tokens=101, prompt_tokens_details={"cached_tokens": 0})
+        if LOOM or MODE == "loom_buffered":  # loom-serve 0.3.0: usage only, never timings
+            tail["usage"].update(completion_tokens=101, prompt_tokens_details={"cached_tokens": cached})
         if MODE == "partial_draft":
             del tail["timings"]["draft_n_accepted"]
         if MODE == "bool_timings":
@@ -201,7 +216,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             write(b"data: [DONE]\n\n")
 
 
-server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
 with open(sys.argv[1], "w") as fh:
     fh.write(str(server.server_address[1]))
 server.serve_forever()

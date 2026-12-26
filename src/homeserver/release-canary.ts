@@ -127,7 +127,7 @@ export const DRAFT_MODEL_SPEC_TYPES: ReadonlySet<string> = new Set(["draft-dflas
 const SUITE_FLAGS = new Set([
   "--only", "--long-k", "--long-tolerance", "--long-max-tokens", "--text-max-tokens", "--image-max-tokens",
   "--thinking-control", "--suite-deadline", "--speed-prompts", "--temperature", "--decode-clock",
-  "--speed-reps", "--max-tokens", "--timeout", "--request-deadline",
+  "--speed-reps", "--max-tokens", "--timeout", "--request-deadline", "--unique-prompts", "--parallel", "--cache-k",
 ]);
 
 function fail(message: string): never {
@@ -299,6 +299,7 @@ export function parseCanaryConfig(text: string): CanaryConfig {
     if (loomArm !== undefined) {
       if (loom === null) fail(`arm ${i} uses loom but the config pins no loom tree`);
       if (serverArgs.length > 0) fail(`arm ${i} uses loom, so serverArgs (llama-server flags) must be empty`);
+      if (loomArm.promptCache && !suiteArgs.includes("--unique-prompts")) fail(`arm ${i} keeps Loom's prompt cache on, so suiteArgs need --unique-prompts`);
       if (benchmark !== undefined) fail(`arm ${i} cannot combine loom with benchmark: its provenance describes llama.cpp`);
     }
     if (benchmark !== undefined) {
