@@ -107,6 +107,9 @@ def verify(release: Path, manifest_sha: str, launcher_sha: str, owner: int = 0) 
         found |= {str((Path(directory) / name).relative_to(release)) for name in leaves}
     if found != expected:
         die(f"the release does not hold exactly the approved files: {sorted(found ^ expected)[:3]}")
+    for name in ("loom-server.py", f"tree/{EXECUTABLE}"):
+        if os.lstat(release / name).st_mode & 0o111 != 0o111:
+            die(f"{name} is not executable for the service")
     for relative, entry in files.items():
         digest = hashlib.sha256()
         with os.fdopen(open_regular(release / relative), "rb", buffering=0) as stream:
@@ -153,6 +156,7 @@ def install(staged: Path, manifest: Path, manifest_sha: str, launcher: Path, lau
                 (work / name).chmod(mode)
             for directory, _, _ in os.walk(work):
                 os.chmod(directory, 0o755)
+            os.sync()  # file data and names are durable before the release gets its name
             os.rename(work, release)
         finally:
             shutil.rmtree(work, ignore_errors=True)

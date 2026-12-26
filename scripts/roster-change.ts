@@ -307,7 +307,9 @@ export async function loomPinProblems(
       if (problem !== null) return [problem];
     }
     if ((await sha256File(spec.runtimeBin)) !== pins.launcherSha256) return ["the Loom launcher sha256 does not match the config"];
-    accessSync(spec.runtimeBin, constants.X_OK);
+    for (const p of [spec.runtimeBin, join(dir, "tree/bin/loom-serve")]) {
+      if ((lstatSync(p).mode & 0o111) !== 0o111) return [`${p} is not executable for the service`];
+    }
     if ((await sha256File(manifestFile)) !== pins.manifestSha256) return ["the Loom manifest sha256 does not match the config"];
     const manifest = parseLoomManifest(readFileSync(manifestFile, "utf8"), pins.manifestSha256);
     for (const file of manifest.files) {

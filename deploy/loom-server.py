@@ -46,7 +46,7 @@ DEVICE = "amdgpu://?completion_spin_ns=4294967295"
 # loom-serve's own default; the gateway accepts at most 4 MiB.
 MAX_BODY_BYTES = 8 * 1024 * 1024
 STATE_DIR = "/var/lib/gille-inference/llama-swap/loom"
-STOP_GRACE_SECONDS = 15
+STOP_GRACE_SECONDS = 8
 PR_SET_PDEATHSIG = 1
 LIBC = ctypes.CDLL(None, use_errno=True)
 
@@ -69,7 +69,7 @@ class Relay(http.server.ThreadingHTTPServer):
     def __init__(self, port: int, upstream: str, rows: int) -> None:
         super().__init__(("127.0.0.1", port), Handler)
         self.upstream, self.rows = upstream, rows
-        self.active, self.lock = 0, threading.Lock()
+        self.active, self.lock, self.stopping = 0, threading.Lock(), False
 
     def handle_error(self, request, client_address) -> None:  # noqa: ANN001 - stdlib signature
         # A client that hung up is normal; the default handler prints a traceback per request.
@@ -108,6 +108,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         if self.path != "/v1/chat/completions":
             return self.refuse(404, "not found")
+        if self.server.stopping:
+            return self.refuse(503, "the model server is stopping")
         length = self.headers.get("Content-Length", "")
         if self.headers.get("Transfer-Encoding") is not None or re.fullmatch(r"[0-9]{1,12}", length) is None:
             return self.refuse(411, "Content-Length is required")
@@ -176,20 +178,22 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
 def registration(sock: str) -> tuple[str, str]:
     """(state, error) of the only model; ('', '') while the server does not answer yet."""
-    connection = UnixConnection(sock, timeout=10)
+    connection = UnixConnection(sock, timeout=2)
     try:
         connection.request("GET", "/v1/status")
         rows = json.loads(connection.getresponse().read()).get("data") or [{}]
         loom = rows[0].get("loom") or {}
         return str(loom.get("registration", "")), str((loom.get("error") or {}).get("message", "no reason given"))
-    except (OSError, http.client.HTTPException, ValueError, AttributeError):
+    except (OSError, http.client.HTTPException, ValueError, AttributeError, LookupError, TypeError):
         return "", ""
     finally:
         connection.close()
 
 
-def die_with_parent() -> None:
+def die_with(parent: int) -> None:
     LIBC.prctl(PR_SET_PDEATHSIG, signal.SIGKILL, 0, 0, 0)
+    if os.getppid() != parent:  # the launcher died before the line above took effect
+        os._exit(1)
 
 
 def bounded(low: int, high: int):  # noqa: ANN201
@@ -203,6 +207,7 @@ def bounded(low: int, high: int):  # noqa: ANN201
 def main() -> int:
     parser = argparse.ArgumentParser(description="AMD Loom behind llama-swap", allow_abbrev=False)
     parser.add_argument("--port", type=bounded(1, 65535), required=True)
+    parser.add_argument("--model", required=True, help="target weights; must be a file the manifest pins")
     parser.add_argument("--served-model-name", required=True)
     parser.add_argument("--ctx-size", type=bounded(4096, 262144), required=True, help="context per row")
     parser.add_argument("--rows", type=bounded(1, 8), required=True, help="requests decoded together")
@@ -213,7 +218,12 @@ def main() -> int:
         parser.error("--served-model-name must be a roster key")
 
     release = Path(__file__).resolve().parent
-    preset = json.loads((release / "manifest.json").read_text())["preset"]
+    manifest = json.loads((release / "manifest.json").read_text())
+    preset = manifest["preset"]
+    # The package's model card names the weights. The flag tells the gateway, which reads the running
+    # command, what is served, so it must not be able to say anything else.
+    if args.model not in {str(release / "tree" / f["path"]) for f in manifest["files"] if f["path"].startswith("package/")}:
+        parser.error("--model is not in this release's package")
     state = Path(os.environ.get("LOOM_STATE_DIR", STATE_DIR))
     state.mkdir(mode=0o700, parents=True, exist_ok=True)
     # The unit has a private /tmp, and a UNIX socket path may hold only 107 bytes.
@@ -233,12 +243,13 @@ def main() -> int:
         signal.signal(name, lambda *_: stopping.set())
     # Bound before the child starts: a taken port must not cost a model load.
     relay = Relay(args.port, sock, args.rows)
+    launcher = os.getpid()
     child = subprocess.Popen(
         [str(release / "tree/bin/loom-serve"), f"--device={DEVICE}", f"--memory_bytes={args.memory_gib}gib",
          "--model_capacity=1", "--heartbeat_ms=0",
          f"--listen=unix:{sock}", f"--model={deployment}"],
         env={"HOME": str(state), "PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"},
-        stdin=subprocess.DEVNULL, preexec_fn=die_with_parent,
+        stdin=subprocess.DEVNULL, preexec_fn=lambda: die_with(launcher),
     )
     threading.Thread(target=relay.serve_forever, daemon=True).start()
     code, next_check = 0, 0.0
@@ -256,6 +267,7 @@ def main() -> int:
                     code = 1
                     break
     finally:
+        relay.stopping = True
         child.terminate()
         try:
             child.wait(STOP_GRACE_SECONDS)

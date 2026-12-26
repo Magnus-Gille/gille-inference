@@ -9,6 +9,7 @@ import { dirname, join } from "node:path";
 
 import { afterEach, describe, expect, it } from "vitest";
 
+import { evidenceIdentityFromServedModelCmd } from "../src/homeserver/evidence-identity.js";
 import { engineCapabilityProbes, parseManualSpec, renderManualEntry, type LoomServingSpec } from "../src/homeserver/manual-promotion.js";
 import { artifactPaths, attestationFor, parseRosterConfig, resolvedRosterSpec, runtimeIdentity } from "../src/homeserver/roster-change.js";
 import { loomPinProblems } from "../scripts/roster-change.js";
@@ -32,13 +33,14 @@ describe("Loom roster spec", () => {
       '  "qwen4-35b-a3b":',
       "    cmd: |",
       `      ${RELEASE}/loom-server.py --port \${PORT}`,
-      "      --served-model-name qwen4-35b-a3b",
+      `      --model ${RELEASE}/tree/package/parameter/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf --served-model-name qwen4-35b-a3b`,
       "      --ctx-size 262144 --rows 4 --draft-depth 7",
       "      --memory-gib 60",
       "    checkEndpoint: /health",
       "    ttl: 1800",
       "",
     ].join("\n"));
+    expect(evidenceIdentityFromServedModelCmd(renderManualEntry(spec)).modelArtifact).toMatchObject({ kind: "digest" });
     expect(artifactPaths(spec)).toEqual([spec.gguf, spec.runtimeBin]);
     const pinned = (JSON.parse(MANIFEST) as { files: Array<{ path: string }> }).files.map((f) => `${RELEASE}/tree/${f.path}`);
     expect(pinned).toContain(spec.gguf);
@@ -105,6 +107,9 @@ describe("Loom release check before a roster change", () => {
     expect(await check({ loom: { ...r.config.loom!, launcherSha256: "0".repeat(64) } })).toEqual([expect.stringMatching(/launcher sha256/)]);
     expect(await check({ loom: { ...r.config.loom!, manifestSha256: "0".repeat(64) } })).toEqual([expect.stringMatching(/manifest sha256/)]);
     expect(await check({}, (p) => (p.endsWith("w.gguf") ? "not root-owned" : null))).toEqual(["not root-owned"]);
+    chmodSync(join(r.dir, "tree/bin/loom-serve"), 0o644);
+    expect(await check()).toEqual([expect.stringMatching(/loom-serve is not executable/)]);
+    chmodSync(join(r.dir, "tree/bin/loom-serve"), 0o755);
     appendFileSync(join(r.dir, "tree/package/model.json"), "x");
     expect(await check()).toEqual([expect.stringMatching(/wrong sha256 for package\/model.json/)]);
   });
@@ -141,6 +146,17 @@ ${call}`, dir], { encoding: "utf8" });
     expect(refused.status).not.toBe(0);
     expect(refused.stderr).toMatch(/does not match its pinned/);
     expect(spawnSync("ls", ["-A", join(bad.dir, "base")], { encoding: "utf8" }).stdout.trim()).toBe(".lock");
+  });
+
+  it("refuses to write below a path that is not root's alone", () => {
+    const r = release("engine");
+    const check = (path: string): ReturnType<typeof spawnSync> => spawnSync("python3", ["-I", "-c", `
+import importlib.util, pathlib, sys
+s = importlib.util.spec_from_file_location("m", "scripts/install-loom-runtime.py"); m = importlib.util.module_from_spec(s); s.loader.exec_module(m)
+m.require_root_only(pathlib.Path(sys.argv[1]))`, path], { encoding: "utf8" });
+    expect(check("/usr/bin").status).toBe(0);
+    // /tmp is world-writable, so nothing below it can qualify.
+    expect(check(r.dir).stderr).toMatch(/untrusted ancestor/);
   });
 
   it("refuses bad arguments and a release that is not root's", () => {
@@ -193,13 +209,13 @@ async function until(what: () => boolean | Promise<boolean>): Promise<void> {
   throw new Error("timed out");
 }
 
-async function launch(fail = false): Promise<{ url: string; port: number; log: () => string; child: ChildProcess; stderr: () => string; exited: Promise<number | null> }> {
+async function launch(fail = false, model = "package/parameter/w.gguf"): Promise<{ url: string; port: number; log: () => string; child: ChildProcess; stderr: () => string; exited: Promise<number | null> }> {
   const r = release(SERVER);
   const state = join(r.dir, "state");
   mkdirSync(state);
   if (fail) writeFileSync(join(state, "fail"), "");
   const port = await freePort();
-  const child = spawn("python3", ["-I", join(r.dir, "loom-server.py"), "--port", String(port), "--served-model-name", "m", "--ctx-size", "8192", "--rows", "2", "--draft-depth", "7", "--memory-gib", "8"],
+  const child = spawn("python3", ["-I", join(r.dir, "loom-server.py"), "--port", String(port), "--model", join(r.dir, "tree", model), "--served-model-name", "m", "--ctx-size", "8192", "--rows", "2", "--draft-depth", "7", "--memory-gib", "8"],
     { env: { PATH: process.env["PATH"], LOOM_STATE_DIR: state }, stdio: ["ignore", "ignore", "pipe"] });
   children.push(child);
   let stderr = "";
@@ -262,6 +278,13 @@ describe("loom-server.py", () => {
     await pending;
     await until(() => s.log().includes("cancelled"));
     await until(async () => (await busy()) === 0);
+  }, 30_000);
+
+  it("refuses to announce weights its package does not hold", async () => {
+    const s = await launch(true, "package/parameter/other.gguf");
+    expect(await s.exited).toBe(2);
+    expect(s.stderr()).toMatch(/not in this release's package/);
+    expect(s.log()).toBe("");
   }, 30_000);
 
   it("exits with the reason when the model fails to load", async () => {

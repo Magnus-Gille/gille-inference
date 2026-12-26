@@ -7,7 +7,7 @@
 # The release directory is root-owned (scripts/install-loom-runtime.py) and started by
 #   deploy/loom-server.py, which gives loom-serve only a UNIX socket and relays the chat route.
 # Serving: 262,144 context for each of 4 sessions, elastic up to memory_gib in total. The same
-#   settings as the canary arm loom-xl. Thinking is on by default, as on llama.cpp.
+#   model settings as the canary arm loom-xl; only the engine's periodic log lines are off. Thinking is on by default, as on llama.cpp.
 key: qwen4-35b-a3b
 api: chat
 runtime_kind: loom

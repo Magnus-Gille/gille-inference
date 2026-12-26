@@ -555,12 +555,12 @@ export function renderManualEntry(spec: ManualServingSpec): string {
     return lines.join("\n");
   }
   if ("runtimeKind" in spec && spec.runtimeKind === "loom") {
-    // --ctx-size is the name the gateway's model list reads the context length from.
+    // The gateway reads the context length from --ctx-size and the evidence identity from --model.
     return [
       `  "${spec.key}":`,
       "    cmd: |",
       `      ${spec.runtimeBin} --port \${PORT}`,
-      `      --served-model-name ${spec.key}`,
+      `      --model ${spec.gguf} --served-model-name ${spec.key}`,
       `      --ctx-size ${spec.ctx} --rows ${spec.sessions} --draft-depth ${spec.draftDepth}`,
       `      --memory-gib ${spec.memoryGib}`,
       "    checkEndpoint: /health",
