@@ -113,7 +113,7 @@ export function resolveGatewayJobTarget(opts: GatewayJobTargetOptions): GatewayJ
   }
   // With this Node option the global fetch may hand the key and the prompts to a proxy.
   if (onBox && ((env["NODE_USE_ENV_PROXY"] ?? "") !== "" ||
-    [env["NODE_OPTIONS"] ?? "", ...process.execArgv].some((option) => option.includes("--use-env-proxy")))) {
+    [env["NODE_OPTIONS"] ?? "", ...process.execArgv].some((option) => option.replaceAll("_", "-").includes("--use-env-proxy")))) {
     throw new Error(`${job} talks to this machine only; unset NODE_USE_ENV_PROXY and --use-env-proxy`);
   }
   const rawUrl = (opts.gatewayUrlFlag ?? env[urlVar] ?? "").trim();

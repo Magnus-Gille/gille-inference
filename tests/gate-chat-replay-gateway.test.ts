@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import Database from "better-sqlite3";
 import {
-  MAX_CONSECUTIVE_BUSY_ROWS,
+  MAX_CONSECUTIVE_BLOCKED_ROWS,
   ReplayAuthError,
   ReplayBusyError,
   checkReplayGateway,
@@ -135,7 +135,9 @@ describe("replay gateway target", () => {
   it("refuses to run with an environment proxy for fetch", () => {
     const env = { REPLAY_GATEWAY_URL: "http://127.0.0.1:8080/v1", REPLAY_API_KEY: KEY };
     expect(() => resolveReplayTarget([], { ...env, NODE_USE_ENV_PROXY: "1" })).toThrow(/NODE_USE_ENV_PROXY/);
-    expect(() => resolveReplayTarget([], { ...env, NODE_OPTIONS: "--use-env-proxy" })).toThrow(/NODE_USE_ENV_PROXY/);
+    for (const NODE_OPTIONS of ["--use-env-proxy", "--use_env_proxy"]) {
+      expect(() => resolveReplayTarget([], { ...env, NODE_OPTIONS })).toThrow(/NODE_USE_ENV_PROXY/);
+    }
   });
 
   it("refuses a malformed key without showing it", () => {
@@ -372,13 +374,24 @@ describe("gate-chat-replay run", () => {
     expect([hits, targetHits]).toEqual([1, 0]);
   }, 30_000);
 
+  it("stops when the gateway verifies no answer's model", async () => {
+    let hits = 0;
+    const gw = await gateway((_req, res) => { hits++; answer(res, 200, completion("x"), { "x-served-model": "" }); });
+    const dir = tempDir();
+    const r = await runReplay(dir, seedDb(dir, 6), { REPLAY_GATEWAY_URL: gw, REPLAY_API_KEY: KEY });
+    expect(r.code).toBe(1);
+    expect(hits).toBe(MAX_CONSECUTIVE_BLOCKED_ROWS);
+    expect(r.stderr).toContain("did not verify the model");
+    expect(existsSync(join(dir, "data/trend.jsonl"))).toBe(false);
+  }, 30_000);
+
   it("yields when the gateway stays busy and records no fire-rate", async () => {
     let hits = 0;
     const gw = await gateway((_req, res) => { hits++; answer(res, 503, { error: "maintenance" }, { "retry-after": "0" }); });
     const dir = tempDir();
     const r = await runReplay(dir, seedDb(dir, 6), { REPLAY_GATEWAY_URL: gw, REPLAY_API_KEY: KEY });
     expect(r.code).toBe(1);
-    expect(hits).toBe(MAX_CONSECUTIVE_BUSY_ROWS * 4); // one call and three retries per row
+    expect(hits).toBe(MAX_CONSECUTIVE_BLOCKED_ROWS * 4); // one call and three retries per row
     expect(r.stderr).toContain("3 sampled requests were not sent");
     expect(existsSync(join(dir, "data/trend.jsonl"))).toBe(false);
   }, 30_000);
@@ -414,7 +427,7 @@ describe("gate-chat-replay trend honesty", () => {
     expect(r.code).toBe(1);
     // Newest first: ids 6, 5, 4 and 3 were attempted; 2 and 1 were not.
     expect(JSON.parse(readFileSync(join(dir, "data/trend.jsonl"), "utf8"))).toMatchObject({
-      n: 1, secondaryErrors: 3, sampledFrom: stamps[2], sampledTo: stamps[5],
+      n: 1, secondaryErrors: 3, stoppedEarly: true, sampledFrom: stamps[2], sampledTo: stamps[5],
     });
   }, 30_000);
 });

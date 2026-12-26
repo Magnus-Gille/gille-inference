@@ -113,6 +113,8 @@ export interface TrendRecord {
   ts: string;
   date: string;
   window: string;
+  /** Present when the run stopped before every sampled request was sent, so the row covers only part. */
+  stoppedEarly?: true;
   /** Model that replayed the requests. Absent on rows written before INFER-565. */
   secondaryModel?: string;
   /** Loader interpretation-policy epoch this run's eligible population was built under (#222).
@@ -163,6 +165,8 @@ export function buildTrendRecord(p: {
   /** The `--task-types` filter applied to this run, when the flag was used. Omitted (undefined
    *  or empty) → the built record leaves `taskTypesFilter` off entirely (see TrendRecord). */
   taskTypesFilter?: string[];
+  /** The run stopped before every sampled request was sent. */
+  stoppedEarly?: boolean;
   sampledTsSorted: string[];
   minReliableN?: number;
 }): TrendRecord {
@@ -183,6 +187,7 @@ export function buildTrendRecord(p: {
     lowSample: p.okCount < (p.minReliableN ?? DEFAULT_MIN_RELIABLE_N),
   };
   if (p.taskTypesFilter && p.taskTypesFilter.length > 0) record.taskTypesFilter = p.taskTypesFilter;
+  if (p.stoppedEarly === true) record.stoppedEarly = true;
   return record;
 }
 
@@ -406,6 +411,9 @@ export async function checkReplayGateway(target: GatewayJobTarget, model: string
   }
 }
 
+/** The gateway did not confirm which model answered. One can be a glitch; several mean a setup fault. */
+export class ReplayIdentityError extends Error {}
+
 /** One non-streaming chat completion through the admitted gateway. */
 export async function replayOnce(
   target: GatewayJobTarget,
@@ -440,7 +448,7 @@ export async function replayOnce(
     const served = resp.headers.get("x-served-model")?.trim() ?? "";
     if (served !== model) {
       void resp.body?.cancel().catch(() => undefined);
-      throw new Error(`answer not verified as ${model} (X-Served-Model: ${served.slice(0, 40) || "missing"})`);
+      throw new ReplayIdentityError(`answer not verified as ${model} (X-Served-Model: ${served.slice(0, 40) || "missing"})`);
     }
     const data = (await resp.json()) as { choices?: { message?: { content?: string } }[] };
     const content = data.choices?.[0]?.message?.content;
@@ -480,8 +488,8 @@ export function cooldownAfterRowMs(err: unknown): number {
   return err instanceof ReplayBusyError ? (err.retryAfterMs ?? BUSY_RETRY_DEFAULT_MS) : 0;
 }
 
-/** After this many rows in a row stay busy through every retry, the run yields and stops. */
-export const MAX_CONSECUTIVE_BUSY_ROWS = 3;
+/** The run stops after this many rows in a row that stay busy through every retry, or whose model is unverified. */
+export const MAX_CONSECUTIVE_BLOCKED_ROWS = 3;
 
 /** Max tokens the secondary may generate — a served response longer than this can't be compared
  *  fairly (the secondary would be budget-truncated → phantom disagreement), so such rows are skipped. */
@@ -663,7 +671,8 @@ async function main(): Promise<void> {
 
   const results: ResultRow[] = [];
   let consecutiveBusy = 0;
-  let stoppedBusy = false;
+  let consecutiveUnverified = 0;
+  let stoppedEarly = false;
   const t0 = Date.now();
   for (const [i, r] of requests.entries()) {
     const taskType = r.taskType;
@@ -679,10 +688,12 @@ async function main(): Promise<void> {
       const d = gateDecision(r.completion, secondaryOut, threshold);
       row = { id: r.id, servedModel: r.model, taskType, score: d.score, wouldEscalate: d.disagree, secondaryError: null, wallMs: Date.now() - w0 };
       consecutiveBusy = 0;
+      consecutiveUnverified = 0;
     } catch (err) {
       // Neither can be cured by the next row, and an unsuppressed call must never be repeated.
       if (err instanceof CaptureSuppressionError || err instanceof ReplayAuthError) throw err;
       consecutiveBusy = err instanceof ReplayBusyError ? consecutiveBusy + 1 : 0;
+      consecutiveUnverified = err instanceof ReplayIdentityError ? consecutiveUnverified + 1 : 0;
       cooldownMs = cooldownAfterRowMs(err);
       row = { id: r.id, servedModel: r.model, taskType, score: 0, wouldEscalate: false, secondaryError: err instanceof Error ? err.message.slice(0, 80) : String(err), wallMs: Date.now() - w0 };
     }
@@ -692,10 +703,12 @@ async function main(): Promise<void> {
         (row.secondaryError ? `ERR=${row.secondaryError}` : `score=${row.score.toFixed(2)} would-escalate=${row.wouldEscalate ? 1 : 0}`) +
         ` (${(row.wallMs / 1000).toFixed(1)}s)`
     );
-    if (consecutiveBusy >= MAX_CONSECUTIVE_BUSY_ROWS) {
-      stoppedBusy = true;
+    if (consecutiveBusy >= MAX_CONSECUTIVE_BLOCKED_ROWS || consecutiveUnverified >= MAX_CONSECUTIVE_BLOCKED_ROWS) {
+      stoppedEarly = true;
       console.error(
-        `[warn] gateway stayed busy for ${consecutiveBusy} requests in a row — stopping; ` +
+        (consecutiveBusy > 0
+          ? `[warn] gateway stayed busy for ${consecutiveBusy} requests in a row — stopping; `
+          : `[warn] gateway did not verify the model of ${consecutiveUnverified} answers in a row (no matching X-Served-Model; see the runbook, "Model identity") — stopping; `) +
           `${requests.length - results.length} sampled requests were not sent.`
       );
       break;
@@ -765,7 +778,7 @@ async function main(): Promise<void> {
   // A night without eligible traffic still writes its n=0 row; a night whose requests all failed
   // measured nothing, and a 0% row for it would read as perfect agreement.
   const nothingScored = requests.length > 0 && ok.length === 0;
-  if (stoppedBusy || nothingScored) process.exitCode = 1;
+  if (stoppedEarly || nothingScored) process.exitCode = 1;
   if (trendJsonlPath && nothingScored) {
     console.log("trend → not written (no request was scored, so there is no fire-rate)");
   } else if (trendJsonlPath) {
@@ -779,6 +792,7 @@ async function main(): Promise<void> {
       byModel: [...byModel.entries()].sort((a, b) => b[1].n - a[1].n).map(([model, e]) => ({ model, n: e.n, esc: e.esc })),
       byTaskType: [...byTaskType.entries()].sort((a, b) => b[1].n - a[1].n).map(([taskType, e]) => ({ taskType, n: e.n, esc: e.esc })),
       taskTypesFilter: taskTypesFilter ? [...taskTypesFilter] : undefined,
+      stoppedEarly,
       // Only what was attempted: an early stop must not claim coverage of unsent requests.
       sampledTsSorted: requests.slice(0, results.length).map((r) => r.ts).sort(),
     });

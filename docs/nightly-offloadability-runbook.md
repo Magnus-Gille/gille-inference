@@ -39,6 +39,12 @@ offloadable. Pushes the trend to Heimdall.
   | `HOMESERVER_DISAGREEMENT_GATE_MODEL` | The secondary model. The code default is `qwen3-coder-next-80b`; set `qwen3-30b-instruct` to continue the earlier trend. New trend rows record the model as `secondaryModel`. |
   | `HEIMDALL_PANELS_URL`, `HEIMDALL_FLEET_TOKEN` | Same values as the other panel jobs use. Optional; without them nothing is pushed. |
 
+- **Model identity.** The gateway must be able to verify the secondary model, or no answer counts. That
+  takes `HOMESERVER_SERVED_MODEL_IDENTITY` in `shadow` (default) or `enforce`, and a backend that
+  reports the roster ID: started with `--alias <roster-id>`, or listed in
+  `HOMESERVER_SERVED_MODEL_ALIASES`. The tracked `deploy/llama-swap-config.yaml` sets no alias for
+  `qwen3-30b-instruct`; check the live entry. If the smoke log says `X-Served-Model: missing`, this is
+  the cause. Adding the alias is a roster change with its own ticket.
 - An owner key of its own with scope `inference`, limited to the secondary model, with an expiry.
   An `ask` key does not work, because it cannot call `/v1/chat/completions`.
 
@@ -59,9 +65,10 @@ checks and maintenance windows therefore apply to it. It takes no GPU lease.
   must be an owner key with scope `inference` and only the secondary model.
 - **Busy gateway.** A 429, a 503 or a connection that was never made is retried three times, waiting as long as
   `Retry-After` asks (at most two minutes). After three requests in a row that stay busy, the run
-  stops and exits 1. If no request could be scored, the run writes no trend row and exits 1. The
+  stops and exits 1, and a trend row from it says `stoppedEarly`. If no request could be scored, the run writes no trend row and exits 1. The
   wrapper then pushes nothing to Heimdall, so the panel goes stale instead of repeating an old value.
 - **Wrong model.** An answer counts only when `X-Served-Model` names the secondary model.
+  Three unverified answers in a row stop the run.
 - **Broken connection.** If the connection breaks after the request was sent, the row counts as failed
   and is not repeated, because the gateway may already be running it.
 - **Rejected key.** A 401 or 403 stops the run at once.
