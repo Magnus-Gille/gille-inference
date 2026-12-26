@@ -2,7 +2,7 @@
 
 Runs replays from the private `evals` repository on the M5 itself, so that a run no longer needs the
 owner's Mac to be awake. The model was always on the M5. What moves here is the rest: the harness
-(OpenCode), the repositories, the tests that grade a trial, and the queue.
+(OpenCode or pi), the repositories, the tests that grade a trial, and the queue.
 
 ## Use
 
@@ -43,7 +43,15 @@ evals commit in the plan has a `tools/sandbox.py` that passes `headerTimeout` on
 ends every call at `HOMESERVER_CALL_TIMEOUT_MS` (10 minutes by default), so the lower of the two decides. A
 gateway deployed before INFER-688 stops sooner, after 5 minutes in which the model server sends nothing.
 
-Refresh the mirrors, packages and OpenCode after new commits or a version bump:
+Two harnesses are installed: OpenCode (`--harness opencode --model homebox/<model>`) and pi
+(`--harness pi --model inference-gille/<model>`). `pi/` holds pi's lock file and configuration, with
+the same limits, wait and retry schedule as OpenCode's and no sampling fields, because OpenCode sends
+none. The rest is pi's default. pi needs an evals commit whose `tools/sandbox.py` keeps pi's key outside
+the trial and whose `run_replay.py` reads pi's events; before that, a gateway error counts as the
+model's failure. Two differences remain: pi ignores `Retry-After`, and it does not retry when the
+gateway ends a reply halfway ("stream ended unexpectedly"), which OpenCode does.
+
+Refresh the mirrors, packages, OpenCode and pi after new commits or a version bump:
 `sudo systemctl start gille-evals-fetch`. Its log names the package directories to use in plans.
 
 ## Install
@@ -80,7 +88,7 @@ Trials run model-written code, so the design assumes that code is hostile.
 - **Load.** 12 GiB of memory without swap, 16 of 32 threads, lowest priority, first to be killed. Nothing starts
   with less than 32 GiB available. Model calls go through the gateway's normal admission.
 - **Downloads.** `gille-evals-fetch` has internet but no local network, no key and no results. The
-  packages it installs are trusted like those in CI: OpenCode and test dependencies come from there.
+  packages it installs are trusted like those in CI: OpenCode, pi (without install scripts) and test dependencies come from there.
 
 `gille-evals@check.service` proves the network, file and sandbox parts from inside the same unit. CI
 installs all of it on Ubuntu 26.04 with a fake gateway (`tests/evals-runner/run.sh`).

@@ -16,8 +16,8 @@ Group=gille-evals
 TimeoutStartSec=36h
 WorkingDirectory=/
 LoadCredential=gateway-key:/etc/gille-evals/key
-Environment=PATH=/usr/bin:/bin:/var/lib/gille-evals/fetched/deps/opencode-@OPENCODE_VERSION@/bin LANG=C.UTF-8 TMPDIR=/tmp
-Environment=OPENCODE_CONFIG_DIR=/usr/local/lib/gille-evals/opencode
+Environment=PATH=/usr/bin:/bin:/var/lib/gille-evals/fetched/deps/opencode-@OPENCODE_VERSION@/bin:/var/lib/gille-evals/fetched/deps/pi-@PI_VERSION@/bin LANG=C.UTF-8 TMPDIR=/tmp
+Environment=OPENCODE_CONFIG_DIR=/usr/local/lib/gille-evals/opencode PI_CODING_AGENT_DIR=/usr/local/lib/gille-evals/pi
 Environment=MIN_AVAILABLE_GIB=@MIN_AVAILABLE_GIB@
 # The mirrors belong to gille-evals-fetch, which git would otherwise refuse to read.
 Environment=GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0=*

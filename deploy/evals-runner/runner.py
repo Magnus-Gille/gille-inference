@@ -102,7 +102,7 @@ def gateway_key():
 
 def environment():
     kept = {k: v for k, v in os.environ.items()
-            if k in ("PATH", "LANG", "TMPDIR", "OPENCODE_CONFIG_DIR") or k.startswith("GIT_CONFIG_")}
+            if k in ("PATH", "LANG", "TMPDIR", "OPENCODE_CONFIG_DIR", "PI_CODING_AGENT_DIR") or k.startswith("GIT_CONFIG_")}
     home = Path(os.environ["TMPDIR"], "home")
     home.mkdir(mode=0o700, exist_ok=True)
     return {**kept, "HOME": str(home), "M5_API_KEY": gateway_key(), "M5_GATEWAY_URL": GATEWAY,
@@ -214,9 +214,12 @@ def check():
         ["/usr/bin/bwrap", "--unshare-all", "--ro-bind", "/", "/", "--proc", "/proc", "--dev", "/dev",
          "--tmpfs", "/tmp", "/usr/bin/true"], capture_output=True, text=True)
     expect(f"bubblewrap works in this unit {sandbox.stderr.strip()}", sandbox.returncode == 0)
-    opencode = shutil.which("opencode")
-    version = opencode and subprocess.run([opencode, "--version"], capture_output=True, text=True, env=environment()).stdout.strip()
-    expect(f"OpenCode starts ({version})", bool(version))
+    for name, tool in (("OpenCode", "opencode"), ("pi", "pi")):
+        path = shutil.which(tool)
+        # pi looks for a newer version unless told not to; it has no way out from here.
+        version = path and subprocess.run([path, "--version"], capture_output=True, text=True,
+                                          env={**environment(), "PI_OFFLINE": "1"}).stdout.strip()
+        expect(f"{name} starts ({version})", bool(version))
     return 1 if problems else 0
 
 

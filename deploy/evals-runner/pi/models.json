@@ -1,0 +1,16 @@
+{
+  "providers": {
+    "inference-gille": {
+      "name": "M5",
+      "baseUrl": "http://127.0.0.1:8080/v1",
+      "api": "openai-completions",
+      "apiKey": "!/usr/bin/cat /run/credentials/gille-evals@run.service/gateway-key",
+      "compat": { "supportsStore": false },
+      "models": [
+        { "id": "qwen4-35b-a3b", "contextWindow": 131072, "maxTokens": 32768 },
+        { "id": "muse-glimmer-1.5-30b", "contextWindow": 131072, "maxTokens": 32768 },
+        { "id": "nemochonk-nano-95b-a7b", "contextWindow": 131072, "maxTokens": 32768 }
+      ]
+    }
+  }
+}

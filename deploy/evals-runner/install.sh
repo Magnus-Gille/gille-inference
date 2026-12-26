@@ -105,6 +105,8 @@ if [ ! -f "$IMAGE" ]; then
   free=$(df -B1 --output=avail /var/lib | tail -n1)
   [ "$free" -gt $(( $(numfmt --from=iec "$IMAGE_SIZE") + 5 * 1024 ** 3 )) ] || die "too little disk for $IMAGE_SIZE"
 fi
+node -e 'const [a, b] = process.versions.node.split("."); process.exit(a > 22 || (a == 22 && b >= 19) ? 0 : 1)' \
+  || die "pi needs Node 22.19 or later (found $(node --version))"
 case $(systemctl show -p ActiveState --value gille-evals@run.service) in
   active|activating) die "a run is active: m5-evals pause, wait for it to end, then install" ;; esac
 echo "preflight OK: gateway $GATEWAY_ADDR, owner $OWNER, state $IMAGE_SIZE, repos $REPOS"
@@ -148,13 +150,15 @@ install -d -o "$ACCT" -g "$ACCT" -m 0700 "$STATE/tmp"
 install -d -o "$FETCH" -g "$FETCH" -m 0755 "$STATE/fetched"
 
 echo "== Files"
-install -d -m 0755 "$LIB" "$LIB/opencode"
+install -d -m 0755 "$LIB" "$LIB/opencode" "$LIB/pi"
 install -m 0644 "$SRC/runner.py" "$SRC/fetch.sh" "$LIB/"
 install -m 0644 "$SRC/opencode.json" "$LIB/opencode/"
+install -m 0644 "$SRC"/pi/{models,settings,package,package-lock}.json "$LIB/pi/"
 install -m 0755 "$SRC/m5-evals" /usr/local/bin/m5-evals
 version=$(sed -n 's/^OPENCODE_VERSION=//p' "$SRC/fetch.sh")
+pi_version=$(sed -n 's/^PI_VERSION=//p' "$SRC/fetch.sh")
 for u in gille-evals@.service gille-evals.timer gille-evals-gw.socket gille-evals-gw.service gille-evals-fetch.service; do
-  sed -e "s|@OPENCODE_VERSION@|$version|" -e "s|@MIN_AVAILABLE_GIB@|$MIN_AVAILABLE_GIB|" -e "s|@GATEWAY_ADDR@|$GATEWAY_ADDR|" \
+  sed -e "s|@OPENCODE_VERSION@|$version|" -e "s|@PI_VERSION@|$pi_version|" -e "s|@MIN_AVAILABLE_GIB@|$MIN_AVAILABLE_GIB|" -e "s|@GATEWAY_ADDR@|$GATEWAY_ADDR|" \
     -e "s|@GATEWAY_IP@|$GATEWAY_IP|" -e "s|@REPOS@|$REPOS|" "$SRC/$u" > "$UNITS/$u.new"
   chmod 0644 "$UNITS/$u.new"; mv "$UNITS/$u.new" "$UNITS/$u"
 done
@@ -189,7 +193,7 @@ echo "== Start"
 systemctl daemon-reload
 systemctl stop gille-evals-gw.service gille-evals-gw.socket
 systemctl start gille-evals-gw.socket
-echo "fetching repositories, packages and OpenCode (journalctl -fu gille-evals-fetch)"
+echo "fetching repositories, packages, OpenCode and pi (journalctl -fu gille-evals-fetch)"
 systemctl start gille-evals-fetch.service || { journalctl -u gille-evals-fetch -n 30 --no-pager -o cat >&2; die "the fetch failed"; }
 verify
 systemctl enable -q --now gille-evals.timer
