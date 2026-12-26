@@ -39,9 +39,9 @@ before the next plan. Results are in `/var/lib/gille-evals/results/<name>/`, rea
 
 OpenCode waits up to 20 minutes for an answer to start (`headerTimeout` in `opencode.json`, in
 milliseconds), not its default 5, after which it sends the request again. A trial gets this only if the
-evals commit in the plan has a `tools/sandbox.py` that passes `headerTimeout` on. The gateway has shorter
-limits of its own, and until they are raised they decide: `HOMESERVER_CALL_TIMEOUT_MS` for a whole call (10
-minutes by default), and 5 minutes in which the model server sends nothing (the default of Node's `fetch`).
+evals commit in the plan has a `tools/sandbox.py` that passes `headerTimeout` on. The gateway also
+ends every call at `HOMESERVER_CALL_TIMEOUT_MS` (10 minutes by default), so the lower of the two decides. A
+gateway deployed before INFER-688 stops sooner, after 5 minutes in which the model server sends nothing.
 
 Refresh the mirrors, packages and OpenCode after new commits or a version bump:
 `sudo systemctl start gille-evals-fetch`. Its log names the package directories to use in plans.
