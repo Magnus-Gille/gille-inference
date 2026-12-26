@@ -260,6 +260,23 @@ by about 3 %, because its first chunk may hold several speculative tokens.
 text settings for `qwen4-35b-a3b` (without the image projector) with Loom on the same target weights, with and without Loom's MTP head. It measures
 one stream at a time and does not test images or tool calls.
 
+### JSON formats on a changed package (INFER-693)
+
+`deploy/canary/infer-693-loom-qwen4-json.json` compares a changed Qwen 4 package, which enforces
+`response_format` on the GPU, with the stock package and with production llama.cpp in one window. The changed
+programs are in `deploy/canary/loom/qwen4-json-package/`; weights and engine are the stock files.
+
+- **Two trees.** `loomBaseline` pins a second tree and `loom.baseline: true` runs an arm on it. Both trees must
+  serve the same weights. Stage the changed tree with `scripts/stage-loom-canary.py`: it hard-links unchanged
+  files from the staged stock tree, copies the changed ones from the repository and generates the token table
+  from the package's tokenizer. Without the stock tree it downloads about 40 GB.
+- **`json` group.** Every answer must finish and satisfy its schema. The suite talks to loom-serve without the
+  gateway, so `--json-constraint` sends the table that the gateway would send. After a change to
+  `src/homeserver/json-constraint.ts`, run `npx tsx scripts/build-loom-json-cases.ts`.
+- **What to read.** Validity in `json-*`. The cost of a format in `json-speed` (`decode_tps_constrained` against
+  `decode_tps_free`). The cost for ordinary requests in `speed-*` and `parallel-4`, `loom-json` against
+  `loom-stock`.
+
 ## Adding the next model
 
 Change `deploy/canary/current.json` in a PR: model id, GGUF path and sha256, runtime binary, port

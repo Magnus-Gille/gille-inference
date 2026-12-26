@@ -73,6 +73,8 @@ export interface CanaryConfig {
   runtimeBin: string;
   /** Pinned AMD Loom tree for arms with `loom` (INFER-537), or null. */
   loom: LoomConfig | null;
+  /** A second pinned tree, for arms with `loom.baseline`: the package the candidate is compared with (INFER-693). */
+  loomBaseline: LoomConfig | null;
   port: number;
   windowSeconds: number;
   /**
@@ -128,6 +130,7 @@ const SUITE_FLAGS = new Set([
   "--only", "--long-k", "--long-tolerance", "--long-max-tokens", "--text-max-tokens", "--image-max-tokens",
   "--thinking-control", "--suite-deadline", "--speed-prompts", "--temperature", "--decode-clock",
   "--speed-reps", "--max-tokens", "--timeout", "--request-deadline", "--unique-prompts", "--parallel", "--cache-k",
+  "--json-constraint", "--json-reps",
 ]);
 
 function fail(message: string): never {
@@ -233,7 +236,7 @@ export function parseCanaryConfig(text: string): CanaryConfig {
     fail("not valid JSON");
   }
   if (typeof raw !== "object" || raw === null || Array.isArray(raw)) fail("must be an object");
-  const known = new Set(["ticket", "model", "gguf", "ggufSha256", "draftGguf", "draftGgufSha256", "mmproj", "mmprojSha256", "runtimeBin", "loom", "port", "windowSeconds", "minStartUsableGiB", "arms"]);
+  const known = new Set(["ticket", "model", "gguf", "ggufSha256", "draftGguf", "draftGgufSha256", "mmproj", "mmprojSha256", "runtimeBin", "loom", "loomBaseline", "port", "windowSeconds", "minStartUsableGiB", "arms"]);
   for (const key of Object.keys(raw)) if (!known.has(key)) fail(`unknown field ${key}`);
   const { ticket, model, gguf, ggufSha256, runtimeBin, port, windowSeconds, arms } = raw;
   // Default only when the field is absent: an explicit null is invalid, never a lower floor.
@@ -242,6 +245,12 @@ export function parseCanaryConfig(text: string): CanaryConfig {
     fail(`minStartUsableGiB must be an integer ${CANARY_LIMITS.minStartUsableGiB}–${CANARY_LIMITS.maxStartUsableGiB}`);
   }
   const loom = Object.hasOwn(raw, "loom") ? parseLoomConfig(raw["loom"], minStartUsableGiB) : null;
+  const loomBaseline = Object.hasOwn(raw, "loomBaseline") ? parseLoomConfig(raw["loomBaseline"], minStartUsableGiB) : null;
+  if (loomBaseline !== null) {
+    if (loom === null) fail("loomBaseline needs loom");
+    if (loomBaseline.root === loom.root || loomBaseline.manifest === loom.manifest) fail("loomBaseline must be another tree than loom");
+    if (loomBaseline.targetSha256 !== loom.targetSha256) fail("loomBaseline and loom must serve the same target weights");
+  }
   if (typeof ticket !== "string" || !/^INFER-\d{1,5}$/.test(ticket)) fail("ticket must be INFER-<n>");
   if (typeof model !== "string" || !MODEL.test(model)) fail("model must be a lowercase model id");
   for (const [name, p] of [["gguf", gguf], ["runtimeBin", runtimeBin]] as const) {
@@ -298,6 +307,7 @@ export function parseCanaryConfig(text: string): CanaryConfig {
     const loomArm = Object.hasOwn(arm, "loom") ? parseLoomArm(arm["loom"], `arm ${i} loom`) : undefined;
     if (loomArm !== undefined) {
       if (loom === null) fail(`arm ${i} uses loom but the config pins no loom tree`);
+      if (loomArm.baseline === true && loomBaseline === null) fail(`arm ${i} uses the Loom baseline but the config pins none`);
       if (serverArgs.length > 0) fail(`arm ${i} uses loom, so serverArgs (llama-server flags) must be empty`);
       if (loomArm.promptCache && !suiteArgs.includes("--unique-prompts")) fail(`arm ${i} keeps Loom's prompt cache on, so suiteArgs need --unique-prompts`);
       if (benchmark !== undefined) fail(`arm ${i} cannot combine loom with benchmark: its provenance describes llama.cpp`);
@@ -335,7 +345,8 @@ export function parseCanaryConfig(text: string): CanaryConfig {
   });
   if (!parsed.some((a) => a.required)) fail("at least one arm must be required");
   if (hasDraftPath && !parsed.some((a) => usesDraftModel(a.serverArgs))) fail("draftGguf is set but no arm uses a draft-model --spec-type");
-  if (loom !== null && !parsed.some((a) => a.loom !== undefined)) fail("loom is set but no arm uses it");
+  if (loom !== null && !parsed.some((a) => a.loom !== undefined && a.loom.baseline !== true)) fail("loom is set but no arm uses it");
+  if (loomBaseline !== null && !parsed.some((a) => a.loom?.baseline === true)) fail("loomBaseline is set but no arm uses it");
   if (hasMmprojPath && parsed.some((a) => a.benchmark !== undefined)) {
     fail("mmproj cannot be combined with benchmark arms until provenance records mmprojArtifactSha256");
   }
@@ -346,7 +357,7 @@ export function parseCanaryConfig(text: string): CanaryConfig {
     ticket, model, gguf: gguf as string, ggufSha256,
     draftGguf: draftGguf as string | null, draftGgufSha256: draftGgufSha256 as string | null,
     mmproj: mmproj as string | null, mmprojSha256: mmprojSha256 as string | null,
-    runtimeBin: runtimeBin as string, loom, port, windowSeconds, minStartUsableGiB, arms: parsed,
+    runtimeBin: runtimeBin as string, loom, loomBaseline, port, windowSeconds, minStartUsableGiB, arms: parsed,
   };
 }
 

@@ -605,4 +605,22 @@ describe("release-canary-suite internals (INFER-546)", () => {
     expect(JSON.stringify(check.calibration)).toContain("floor: template + instruction exceeds target");
     expect(run.status).toBe(1);
   });
+
+  it("judges JSON answers by their schema and never passes an unfinished or unknown one (INFER-693)", () => {
+    const run = pythonUnit([
+      "import json",
+      "cases = {c['name']: c for c in json.loads(canary.JSON_CASES.read_text())}",
+      "v = lambda name, value, finish='stop': canary.json_verdict(cases[name], value if isinstance(value, str) else json.dumps(value), finish)",
+      "print(v('person', {'name': 'x', 'age': 41, 'role': 'nurse'}), v('person', {'name': 'x', 'age': 41.5, 'role': 'nurse'}), v('person', {'name': 'x', 'age': 1, 'role': 'nurse', 'z': 1}), sep='|')",
+      "print(v('tree', {'title': 'a', 'children': [{'title': 'b', 'children': []}]}), v('tree', {'title': 'a', 'children': [{'title': 'b'}]}), sep='|')",
+      "print(v('union', {'action': 'search', 'query': 'x'}), v('union', {'action': 'search', 'text': 'x'}), v('object', []), sep='|')",
+      "print(v('object', '{', 'length'), v('object', 'Sure: {}'), sep='|')",
+      "try: canary.satisfies(1, {'minimum': 0}, {})\nexcept RuntimeError as e: print(e)",
+    ].join("\n"));
+    expect(run.stderr).toBe("");
+    expect(run.stdout.trim().split("\n")).toEqual([
+      "valid|breaks the schema|breaks the schema", "valid|breaks the schema", "valid|breaks the schema|breaks the schema",
+      "unfinished (length)|not JSON", "the validator does not know ['minimum']",
+    ]);
+  });
 });

@@ -38,6 +38,8 @@ export interface LoomArm {
   rows: number;
   /** Leave the package's prompt caches on. Speed prompts must then be unique (--unique-prompts). */
   promptCache: boolean;
+  /** Runs the config's `loomBaseline` tree instead of `loom` (INFER-693). */
+  baseline?: boolean;
 }
 
 export interface LoomManifestFile {
@@ -99,15 +101,24 @@ export function parseLoomConfig(value: unknown, minStartUsableGiB: number): Loom
   return { manifest, manifestSha256, root, memoryGiB, targetSha256 };
 }
 
+/** The pinned tree an arm runs, or null for a llama.cpp arm. */
+export function loomTreeOf(config: { loom: LoomConfig | null; loomBaseline: LoomConfig | null }, arm: { loom?: LoomArm }): LoomConfig | null {
+  if (arm.loom === undefined) return null;
+  return arm.loom.baseline === true ? config.loomBaseline : config.loom;
+}
+
 export function parseLoomArm(value: unknown, what: string): LoomArm {
-  const raw = record(value, what, ["contextCapacity", "draftDepth", "rows", "promptCache"]);
+  const raw = record(value, what, ["contextCapacity", "draftDepth", "rows", "promptCache", "baseline"]);
   const promptCache = raw["promptCache"] ?? false;
   if (typeof promptCache !== "boolean") fail(`${what}.promptCache must be true or false`);
+  const baseline = raw["baseline"] ?? false;
+  if (typeof baseline !== "boolean") fail(`${what}.baseline must be true or false`);
   return {
     contextCapacity: integer(raw["contextCapacity"], `${what}.contextCapacity`, 4096, 262_144),
     draftDepth: integer(raw["draftDepth"], `${what}.draftDepth`, 0, 7),
     rows: integer(raw["rows"] ?? 1, `${what}.rows`, 1, 4),
     promptCache,
+    ...(baseline ? { baseline } : {}),
   };
 }
 

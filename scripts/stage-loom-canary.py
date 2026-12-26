@@ -3,7 +3,9 @@
 
 Reads the reviewed canary config and its Loom manifest, then builds <root>/bin and <root>/package
 with exactly the pinned files: SDK files from the pinned wheel, model files by hard link from an
-existing local copy when its size and sha256 match, otherwise by download from a pinned URL. Every
+existing local copy when its size and sha256 match, otherwise by download from a pinned URL. A
+changed package (INFER-693) also has files from this repository and one table generated from the
+package's own tokenizer. Every
 file is verified before it is moved into place. A second run keeps verified files and fetches only
 what is missing. It starts nothing, loads no model and removes nothing but its own partial files.
 
@@ -18,12 +20,15 @@ import hashlib
 import json
 import os
 import re
+import subprocess
 import sys
 import urllib.parse
 import urllib.request
 import zipfile
 from pathlib import Path, PurePosixPath
 
+REPO_FILE = re.compile(r"deploy/canary/loom/[A-Za-z0-9._/-]+")
+GENERATORS = {"constraint-vocabulary": ("scripts/loom-constraint-vocabulary.py", "package/tokenizer.json")}
 ALLOWED_HOSTS = {"files.pythonhosted.org", "huggingface.co"}
 CHUNK = 8 * 1024 * 1024
 
@@ -82,6 +87,23 @@ def from_wheel(wheel: Path, member: str, target: Path, size: int, digest: str) -
         partial.unlink(missing_ok=True)
 
 
+def write_checked(target: Path, size: int, digest: str, produce) -> None:
+    partial = target.with_name(target.name + ".partial")
+    try:
+        produce(partial)
+        if not matches(partial, size, digest):
+            raise SystemExit(f"{target.name} does not match its pinned size and sha256")
+        partial.chmod(0o444)
+        partial.replace(target)
+    finally:
+        partial.unlink(missing_ok=True)
+
+
+def generate(repo: Path, root: Path, name: str, partial: Path) -> None:
+    script, source = GENERATORS[name]
+    subprocess.run([sys.executable, "-I", str(repo / script), str(root / source), str(partial)], check=True, stdout=subprocess.DEVNULL)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("config")
@@ -109,6 +131,17 @@ def main() -> int:
         elif "wheelMember" in entry:
             action = "wheel"
             to_fetch += size
+        elif "repoFile" in entry:
+            source = entry["repoFile"]
+            if not REPO_FILE.fullmatch(source) or ".." in source.split("/"):
+                raise SystemExit(f"unsafe repository path in the manifest: {source}")
+            if not matches(repo / source, size, digest):
+                raise SystemExit(f"{source} does not match its pinned size and sha256")
+            action = "repo"
+        elif "generator" in entry:
+            if entry["generator"] not in GENERATORS:
+                raise SystemExit(f"unknown generator in the manifest: {entry['generator']}")
+            action = "generate"
         elif "linkFrom" in entry and matches(Path(entry["linkFrom"]), size, digest):
             action = "link"
         elif "url" in entry:
@@ -142,6 +175,12 @@ def main() -> int:
         elif action == "download":
             download(entry["url"], target, entry["bytes"], entry["sha256"])
             target.chmod(0o444)
+        elif action == "repo":
+            write_checked(target, entry["bytes"], entry["sha256"], lambda partial: partial.write_bytes((repo / entry["repoFile"]).read_bytes()))
+    # Generated files come last: they read other staged files.
+    for action, entry, target in plan:
+        if action == "generate":
+            write_checked(target, entry["bytes"], entry["sha256"], lambda partial: generate(repo, root, entry["generator"], partial))
     print(f"staged {len(plan)} files in {root}")
     return 0
 
