@@ -28,6 +28,9 @@ installer=$stage/src/deploy/evals-runner/install.sh
 bash "$installer" install "$sha"
 journalctl -u gille-evals@check.service --no-pager -o cat
 [ "$(systemctl show -p Slice --value gille-evals@run.service)" = system.slice ]
+# On a VM up for more than OnBootSec the new timer starts a run at once, and the installer rightly
+# refuses while one is active. Starting the oneshot unit joins that run and waits for its end.
+systemctl start gille-evals@run.service
 # The second install must not follow a link that the owner account puts in its inbox.
 mkdir -m 0755 /etc/ci-target
 as_owner sh -c 'cd /var/lib/gille-evals/inbox && rmdir files && ln -s /etc/ci-target files'
