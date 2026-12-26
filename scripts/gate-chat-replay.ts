@@ -77,7 +77,8 @@ export function readFlag(args: string[], name: string): string | undefined {
   if (i < 0) return undefined;
   const v = args[i + 1];
   if (v === undefined || v.startsWith("--")) {
-    throw new Error(`${name}: missing value (expected a value, got ${v === undefined ? "end of args" : JSON.stringify(v)})`);
+    // Never echo the next argument: it can be a mistyped `--api-key=<secret>`, and this text is logged.
+    throw new Error(`${name}: missing value (expected a value, got ${v === undefined ? "end of args" : "another flag"})`);
   }
   return v;
 }
@@ -402,6 +403,8 @@ export async function replayOnce(
   }
 }
 
+const sleepMs = (ms: number): Promise<void> => new Promise((done) => setTimeout(done, ms));
+
 const BUSY_RETRIES = 3;
 const BUSY_RETRY_DEFAULT_MS = 15_000;
 
@@ -411,7 +414,7 @@ export async function replayWithRetry(
   opts?: { retries?: number; sleep?: (ms: number) => Promise<void> },
 ): Promise<string> {
   const retries = opts?.retries ?? BUSY_RETRIES;
-  const sleep = opts?.sleep ?? ((ms: number) => new Promise<void>((done) => setTimeout(done, ms)));
+  const sleep = opts?.sleep ?? sleepMs;
   for (let attempt = 0; ; attempt++) {
     try {
       return await callOnce();
@@ -420,6 +423,11 @@ export async function replayWithRetry(
       await sleep(err.retryAfterMs ?? BUSY_RETRY_DEFAULT_MS);
     }
   }
+}
+
+/** How long to wait before the next request after a row ended with `err`; 0 unless the gateway was busy. */
+export function cooldownAfterRowMs(err: unknown): number {
+  return err instanceof ReplayBusyError ? (err.retryAfterMs ?? BUSY_RETRY_DEFAULT_MS) : 0;
 }
 
 /** After this many rows in a row stay busy through every retry, the run yields and stops. */
@@ -613,6 +621,7 @@ async function main(): Promise<void> {
 
     const w0 = Date.now();
     let row: ResultRow;
+    let cooldownMs = 0;
     try {
       const secondaryOut = await replayWithRetry(() => replayOnce(gateway, secondary, toReplayMessages(r.messages), budget));
       const d = gateDecision(r.completion, secondaryOut, threshold);
@@ -622,6 +631,7 @@ async function main(): Promise<void> {
       // Neither can be cured by the next row, and an unsuppressed call must never be repeated.
       if (err instanceof CaptureSuppressionError || err instanceof ReplayAuthError) throw err;
       consecutiveBusy = err instanceof ReplayBusyError ? consecutiveBusy + 1 : 0;
+      cooldownMs = cooldownAfterRowMs(err);
       row = { id: r.id, servedModel: r.model, taskType, score: 0, wouldEscalate: false, secondaryError: err instanceof Error ? err.message.slice(0, 80) : String(err), wallMs: Date.now() - w0 };
     }
     results.push(row);
@@ -638,6 +648,8 @@ async function main(): Promise<void> {
       );
       break;
     }
+    // The last retry's Retry-After also covers the next row, which is a new request to the same gateway.
+    if (cooldownMs > 0 && i < requests.length - 1) await sleepMs(cooldownMs);
   }
   const elapsedMs = Date.now() - t0;
 

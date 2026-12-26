@@ -12,7 +12,8 @@
 #   REPLAY_API_KEY_FILE                  mode-0600 file holding an owner inference key
 #   HOMESERVER_DISAGREEMENT_GATE_MODEL   the secondary model; keep it equal to earlier trend rows
 #
-# After the replay the trend is pushed to Heimdall (best-effort; it never fails the replay).
+# When the replay added a trend row, the trend is pushed to Heimdall (best-effort; it never fails
+# the replay). Without a new row nothing is pushed, so the panel goes stale instead of looking fresh.
 #
 # Track:  grep -E "=====|fire-rate" /home/magnus/home-server-eval/data/gate-chat-replay-trend.log
 # Cron (the owner removes #PAUSED-INFER-563 once the runbook's restart steps are done):
@@ -42,13 +43,18 @@ fi
 exec 9>"$LOCK" || exit 1
 flock -n 9 || skip "lock held ($LOCK)"
 
+trend_rows() { if [ -f "$TREND" ]; then wc -l < "$TREND"; else echo 0; fi; }
+
 {
   echo "===== $(date -u +%Y-%m-%dT%H:%M:%SZ) ====="
+  rows_before="$(trend_rows)"
   "$REPO/node_modules/.bin/tsx" scripts/gate-chat-replay.ts --n "$N" --recent 24h --trend-jsonl "$TREND" \
     2>&1 | grep -vE "punycode|trace-deprecation"
   rc="${PIPESTATUS[0]}"
   [ "$rc" -eq 0 ] || echo "[replay] FAILED or stopped early (exit $rc)"
-  if [ -f "$HOME/.heimdall-push.env" ]; then
+  if [ "$(trend_rows)" -le "$rows_before" ]; then
+    echo "[post-panel] no new trend row — skipping Heimdall push"
+  elif [ -f "$HOME/.heimdall-push.env" ]; then
     set -a
     . "$HOME/.heimdall-push.env"
     set +a

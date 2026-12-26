@@ -157,7 +157,11 @@ export async function postSuppressedChat(
   return resp;
 }
 
-/** A failed response as `HTTP <status>: <snippet>`, with the key removed before the text is cut. */
+/**
+ * A failed response as `HTTP <status>: <snippet>`, with the key removed before the text is cut.
+ * Never rejects: the caller classifies by status, so a body that breaks off must not hide it.
+ */
 export async function describeHttpFailure(resp: Response, apiKey: string): Promise<string> {
-  return `HTTP ${resp.status}: ${(await resp.text()).replaceAll(apiKey, "[REDACTED]").slice(0, 160)}`;
+  const text = await resp.text().catch(() => "(response body unreadable)");
+  return `HTTP ${resp.status}: ${text.replaceAll(apiKey, "[REDACTED]").slice(0, 160)}`;
 }

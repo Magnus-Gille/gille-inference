@@ -10,6 +10,7 @@ import {
   MAX_CONSECUTIVE_BUSY_ROWS,
   ReplayAuthError,
   ReplayBusyError,
+  cooldownAfterRowMs,
   replayOnce,
   replayWithRetry,
   resolveReplayTarget,
@@ -97,6 +98,12 @@ describe("replay gateway target", () => {
     expect(() => resolveReplayTarget([], { REPLAY_GATEWAY_URL: ok.REPLAY_GATEWAY_URL })).toThrow(/REPLAY_API_KEY_FILE is required/);
   });
 
+  it("never echoes a key passed by mistake after a flag", () => {
+    const error = (() => { try { resolveReplayTarget(["--gateway-url", `--api-key=${KEY}`], {}); } catch (e) { return String(e); } return ""; })();
+    expect(error).toMatch(/--gateway-url: missing value/);
+    expect(error).not.toContain(KEY);
+  });
+
   it("does not take harvest's settings", () => {
     expect(() => resolveReplayTarget([], { HARVEST_GATEWAY_URL: "http://127.0.0.1:8080/v1", HARVEST_API_KEY: KEY })).toThrow(/REPLAY_GATEWAY_URL/);
   });
@@ -132,6 +139,19 @@ describe("replayOnce", () => {
   });
 });
 
+describe("replayOnce with a body that breaks off", () => {
+  it.each([[401, ReplayAuthError], [503, ReplayBusyError]])("still classifies HTTP %i", async (status, type) => {
+    const baseUrl = await gateway((_req, res) => {
+      res.writeHead(status, { "x-content-capture": "suppressed", "content-length": "100", "retry-after": "9" });
+      res.write("partial");
+      setTimeout(() => res.destroy(), 20);
+    });
+    const error = await replayOnce({ baseUrl, apiKey: KEY }, "m", MESSAGES, 64).catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(type);
+    if (error instanceof ReplayBusyError) expect(error.retryAfterMs).toBe(9000);
+  });
+});
+
 describe("replayWithRetry", () => {
   it("waits for Retry-After and is bounded; other failures are not retried", async () => {
     const sleeps: number[] = [];
@@ -153,6 +173,29 @@ describe("replayWithRetry", () => {
     await expect(replayWithRetry(async () => { calls++; throw new Error("HTTP 500"); }, { sleep })).rejects.toThrow("HTTP 500");
     expect(calls).toBe(1);
   });
+});
+
+describe("cooldown between rows", () => {
+  it("is the busy response's Retry-After, and nothing after other failures", () => {
+    expect(cooldownAfterRowMs(new ReplayBusyError("busy", 60_000))).toBe(60_000);
+    expect(cooldownAfterRowMs(new ReplayBusyError("busy"))).toBe(15_000);
+    expect(cooldownAfterRowMs(new Error("HTTP 500"))).toBe(0);
+  });
+
+  it("delays the next row's first request", async () => {
+    const at: number[] = [];
+    const gw = await gateway((_req, res) => {
+      at.push(Date.now());
+      // Only the last retry of the first row asks for a pause.
+      if (at.length <= 4) answer(res, 503, { error: "busy" }, { "retry-after": at.length === 4 ? "2" : "0" });
+      else answer(res, 200, completion("the served answer"));
+    });
+    const dir = tempDir();
+    const r = await runReplay(dir, seedDb(dir, 2), { REPLAY_GATEWAY_URL: gw, REPLAY_API_KEY: KEY });
+    expect(r.code).toBe(0);
+    expect(at).toHaveLength(5);
+    expect(at[4]! - at[3]!).toBeGreaterThanOrEqual(1900);
+  }, 30_000);
 });
 
 describe("gate-chat-replay run", () => {
@@ -240,7 +283,7 @@ describe("gate-chat-replay trend honesty", () => {
 describe("deploy/gate-chat-replay-nightly.sh", () => {
   // pgrep sees the whole host, including replays that other test files spawn, so it is stubbed: the
   // wrapper under test is the real file with a stub directory put first on its fixed PATH.
-  function fakeRepo(exitCode: number, running = ""): string {
+  function fakeRepo(exitCode: number, running = "", trendRow = true): string {
     const dir = tempDir();
     mkdirSync(join(dir, "bin"));
     writeFileSync(join(dir, "bin/pgrep"), `#!/usr/bin/env bash\ngrep -q -- "$2" <<< ${JSON.stringify(running)}\n`);
@@ -252,7 +295,7 @@ describe("deploy/gate-chat-replay-nightly.sh", () => {
     mkdirSync(join(dir, "data"));
     mkdirSync(join(dir, "node_modules/.bin"), { recursive: true });
     const tsx = join(dir, "node_modules/.bin/tsx");
-    writeFileSync(tsx, `#!/usr/bin/env bash\necho "ARGS $*"\nexit ${exitCode}\n`);
+    writeFileSync(tsx, `#!/usr/bin/env bash\necho "ARGS $*"\n${trendRow ? 'case "$1" in *gate-chat-replay.ts) echo "{}" >> data/gate-chat-replay-trend.jsonl;; esac\n' : ""}exit ${exitCode}\n`);
     chmodSync(tsx, 0o755);
     return dir;
   }
@@ -274,6 +317,16 @@ describe("deploy/gate-chat-replay-nightly.sh", () => {
     const bad = fakeRepo(1);
     expect(await run(bad)).toBe(1);
     expect(log(bad)).toContain("FAILED or stopped early (exit 1)");
+  });
+
+  it.skipIf(process.platform !== "linux")("pushes to Heimdall only when the run added a trend row", async () => {
+    for (const [exitCode, trendRow] of [[0, true], [1, true], [1, false]] as const) {
+      const dir = fakeRepo(exitCode, "", trendRow);
+      writeFileSync(join(dir, ".heimdall-push.env"), "HEIMDALL_PANELS_URL=x\n");
+      writeFileSync(join(dir, "data/gate-chat-replay-trend.jsonl"), "{}\n"); // an earlier night
+      expect(await run(dir)).toBe(exitCode);
+      expect(log(dir).includes("ARGS scripts/post-offloadability-panel.ts")).toBe(trendRow);
+    }
   });
 
   it.skipIf(process.platform !== "linux")("skips while another run holds the lock", async () => {

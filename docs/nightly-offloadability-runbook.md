@@ -52,7 +52,8 @@ checks and maintenance windows therefore apply to it. It takes no GPU lease.
   replay's own requests as real traffic.
 - **Busy gateway.** A 429, a 503 or a failed connection is retried three times, waiting as long as
   `Retry-After` asks (at most two minutes). After three requests in a row that stay busy, the run
-  stops and exits 1. If no request could be scored, the run writes no trend row and exits 1.
+  stops and exits 1. If no request could be scored, the run writes no trend row and exits 1. The
+  wrapper then pushes nothing to Heimdall, so the panel goes stale instead of repeating an old value.
 - **Rejected key.** A 401 or 403 stops the run at once.
 
 ## Wrapper: `deploy/gate-chat-replay-nightly.sh`
@@ -67,7 +68,11 @@ It also holds a lock that its child processes inherit, so two runs cannot overla
 
 ## Restarting the job (owner)
 
-1. Deploy a gateway release that contains INFER-565.
+1. Deploy a gateway release that contains INFER-565. The gateway also needs
+   `HOMESERVER_EXPOSURE_FINGERPRINT_KEY` (see `deploy/README.md`, "Content-capture opt-out key").
+   Without it every request from the job is refused. Confirm with an owner key that
+   `GET /portal/me` contains `contentCaptureOptOut`; the smoke test below does not show this when no
+   rows are eligible.
 2. Create the key and the settings above, and copy the new wrapper over the old one.
 3. Confirm that nothing from the old job is left. Both commands must print nothing:
 
