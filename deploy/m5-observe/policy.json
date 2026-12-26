@@ -9,7 +9,7 @@
     "m5-jobd.service"
   ],
   "heavy_rss_mib": 1024,
-  "watched_comms": ["llama-server", "llama-swap", "llama-cli", "llama-bench", "ollama", "vllm", "gufo",
+  "watched_comms": ["llama-server", "llama-swap", "llama-cli", "llama-bench", "ollama", "vllm", "gufo", "loom-serve",
                     "whisper-server", "python", "python3", "node", "claude", "codex", "gemini"],
   "watched_rss_mib": 256,
   "critical_model_rss_mib": 4096,

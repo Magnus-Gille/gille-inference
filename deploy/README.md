@@ -236,6 +236,21 @@ existing `/dev/kfd` and render-node allow-list suffices; Gufo state lives under 
 no Nix database on the host, so never run Nix garbage collection there. The entry itself is then changed
 with `npm run op -- roster run` ([Gufo entries](../docs/roster-change-runbook.md#gufo-entries-infer-545)).
 
+**Loom runtime (INFER-537).** AMD Loom serves a model from its own package (engine, model programs
+and weights), pinned file by file in a manifest under `deploy/canary/loom/`. The unit does not see
+`/home/magnus/loom`, and it must not run model programs that a user account can change, so the package
+is copied to a root-owned release under `/opt`, which the unit can already read; no isolation setting
+changes. After `scripts/stage-loom-canary.py` has staged the package and the owner has approved the two
+hashes:
+`sudo /usr/bin/python3 -I scripts/install-loom-runtime.py install <staged-root> <manifest> <manifest-sha256> deploy/loom-server.py <launcher-sha256> /opt/gille-inference/loom/<name>-<manifest12>`.
+It hashes the bytes it copies, keeps 60 GB of disk free, publishes with one rename and is a verified
+no-op when the release exists; `verify` re-checks it without root. `loom-serve` has unauthenticated
+model administration on its listener, so [`loom-server.py`](loom-server.py) gives it only a UNIX
+socket and relays `GET /health`, `GET /slots` (its own count, no content) and
+`POST /v1/chat/completions` on loopback. Exact token counting (`apply-template`, `tokenize`) and
+`timings` are not available for a Loom entry. The entry itself is then changed with
+`npm run op -- roster run` ([Loom entries](../docs/roster-change-runbook.md#loom-entries-infer-537)).
+
 For a reviewed roster release:
 
 1. Review model identity, context, cache, KV, slot, reasoning, and runtime requirements in the

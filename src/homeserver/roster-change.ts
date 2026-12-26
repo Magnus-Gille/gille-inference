@@ -2,7 +2,7 @@
  * Window-safe roster change on the M5 (INFER-607; first uses INFER-574 agent-swarm and INFER-583
  * LFM3-1.7B). Pure logic for scripts/roster-change.ts.
  *
- * A roster change (add one llama.cpp or Gufo entry, or replace one) restarts llama-swap, which drops every
+ * A roster change (add one llama.cpp, Gufo or Loom entry, or replace one) restarts llama-swap, which drops every
  * resident model. Under INFER-563 that is only allowed inside a verified exclusive maintenance
  * window held through restoration. The runner therefore: opens the window, applies the reviewed
  * spec with the existing transaction (scripts/promote-manual.ts: backup → apply → read back →
@@ -13,7 +13,7 @@
  * The reviewed config is deploy/roster/current.json. The spec keeps its /operator-resolve/
  * placeholders; the config maps each placeholder prefix to a real directory on the box.
  */
-import type { GufoServingSpec, LlamaServingSpec, ManualServingSpec } from "./manual-promotion.js";
+import type { GufoServingSpec, LlamaServingSpec, LoomServingSpec, ManualServingSpec } from "./manual-promotion.js";
 import { parseManualSpec } from "./manual-promotion.js";
 import { gatewayRevisionProblem, pinnedInputsProblems, residentDriftProblem } from "./release-canary.js";
 
@@ -32,7 +32,17 @@ export interface GufoPins {
   mmprojSha256?: string;
 }
 
-export type RosterServingSpec = LlamaServingSpec | GufoServingSpec;
+/**
+ * A Loom release (INFER-537) is pinned by its package manifest, which names every file below
+ * <release>/tree with its sha256, and by the launcher beside it.
+ */
+export interface LoomPins {
+  /** Its first 12 characters end the release directory's name. */
+  manifestSha256: string;
+  launcherSha256: string;
+}
+
+export type RosterServingSpec = LlamaServingSpec | GufoServingSpec | LoomServingSpec;
 
 export interface RosterConfig {
   ticket: string;
@@ -44,8 +54,10 @@ export interface RosterConfig {
   ggufSha256: string;
   /** Full llama.cpp commit the runtime binary must report (short form in `--version`); llama.cpp specs only. */
   runtimeCommit?: string;
-  /** Pins of a Gufo spec (INFER-545); exactly one of `runtimeCommit` and `gufo` is set. */
+  /** Pins of a Gufo spec (INFER-545); exactly one of `runtimeCommit`, `gufo` and `loom` is set. */
   gufo?: GufoPins;
+  /** Pins of a Loom spec (INFER-537). */
+  loom?: LoomPins;
   windowSeconds: number;
   /**
    * Served-entry ceiling for an add (promote-manual's guard against an unbounded roster). Reviewed
@@ -184,9 +196,19 @@ function parseGufoPins(raw: unknown): GufoPins {
   return pins as unknown as GufoPins;
 }
 
-/** What identifies the runtime in approvals and summaries: llama.cpp commit or Gufo image digest. */
+function parseLoomPins(raw: unknown): LoomPins {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) fail("loom must be an object");
+  const pins = raw as Record<string, unknown>;
+  for (const name of Object.keys(pins)) if (name !== "manifestSha256" && name !== "launcherSha256") fail(`unknown field loom.${name}`);
+  const { manifestSha256, launcherSha256 } = pins;
+  if (typeof manifestSha256 !== "string" || !/^[0-9a-f]{64}$/.test(manifestSha256)) fail("loom.manifestSha256 must be 64 lowercase hex");
+  if (typeof launcherSha256 !== "string" || !/^[0-9a-f]{64}$/.test(launcherSha256)) fail("loom.launcherSha256 must be 64 lowercase hex");
+  return { manifestSha256, launcherSha256 };
+}
+
+/** What identifies the runtime in approvals and summaries: llama.cpp commit, Gufo image or Loom manifest. */
 export function runtimeIdentity(config: RosterConfig): string {
-  return config.runtimeCommit ?? config.gufo?.imageSha256 ?? "";
+  return config.runtimeCommit ?? config.gufo?.imageSha256 ?? config.loom?.manifestSha256 ?? "";
 }
 
 export function parseRosterConfig(text: string): RosterConfig {
@@ -197,9 +219,9 @@ export function parseRosterConfig(text: string): RosterConfig {
     fail("not valid JSON");
   }
   if (typeof raw !== "object" || raw === null || Array.isArray(raw)) fail("must be an object");
-  const known = new Set(["ticket", "action", "spec", "resolve", "ggufSha256", "runtimeCommit", "gufo", "windowSeconds", "maxServed", "grantOnly", "requireToolChoiceNoneStrip"]);
+  const known = new Set(["ticket", "action", "spec", "resolve", "ggufSha256", "runtimeCommit", "gufo", "loom", "windowSeconds", "maxServed", "grantOnly", "requireToolChoiceNoneStrip"]);
   for (const key of Object.keys(raw)) if (!known.has(key)) fail(`unknown field ${key}`);
-  const { ticket, action, spec, resolve, ggufSha256, runtimeCommit, gufo, windowSeconds, maxServed, grantOnly, requireToolChoiceNoneStrip } = raw;
+  const { ticket, action, spec, resolve, ggufSha256, runtimeCommit, gufo, loom, windowSeconds, maxServed, grantOnly, requireToolChoiceNoneStrip } = raw;
   if (typeof ticket !== "string" || !/^INFER-\d{1,5}$/.test(ticket)) fail("ticket must be INFER-<n>");
   if (action !== "add" && action !== "replace") fail("action must be add or replace");
   if (typeof spec !== "string" || !SPEC_PATH.test(spec)) fail("spec must be deploy/specs/<name>.yaml");
@@ -210,13 +232,17 @@ export function parseRosterConfig(text: string): RosterConfig {
     if (typeof to !== "string" || !REAL_PREFIX.test(to) || to.split("/").includes("..")) fail(`resolve value for ${from} must be /home/magnus/<dir>/`);
     map[from] = to;
   }
-  if (Object.keys(map).length === 0 || Object.keys(map).length > 4) fail("resolve must map 1–4 prefixes");
+  // A Loom spec names only its root-owned release directory, so it has nothing to resolve.
+  if ((Object.keys(map).length === 0) !== (loom !== undefined) || Object.keys(map).length > 4) {
+    fail("resolve must map 1–4 prefixes (none with loom pins)");
+  }
   if (typeof ggufSha256 !== "string" || !/^[0-9a-f]{64}$/.test(ggufSha256)) fail("ggufSha256 must be 64 lowercase hex");
-  if ((runtimeCommit === undefined) === (gufo === undefined)) fail("exactly one of runtimeCommit and gufo is required");
+  if ([runtimeCommit, gufo, loom].filter((x) => x !== undefined).length !== 1) fail("exactly one of runtimeCommit, gufo and loom is required");
   if (runtimeCommit !== undefined && (typeof runtimeCommit !== "string" || !/^[0-9a-f]{40}$/.test(runtimeCommit))) {
     fail("runtimeCommit must be a full 40-hex commit");
   }
   const pins = gufo === undefined ? undefined : parseGufoPins(gufo);
+  const loomPins = loom === undefined ? undefined : parseLoomPins(loom);
   if (
     typeof windowSeconds !== "number" || !Number.isInteger(windowSeconds) ||
     windowSeconds < ROSTER_LIMITS.minWindowSeconds || windowSeconds > ROSTER_LIMITS.maxWindowSeconds
@@ -238,6 +264,7 @@ export function parseRosterConfig(text: string): RosterConfig {
     ggufSha256,
     ...(runtimeCommit === undefined ? {} : { runtimeCommit: runtimeCommit as string }),
     ...(pins === undefined ? {} : { gufo: pins }),
+    ...(loomPins === undefined ? {} : { loom: loomPins }),
     windowSeconds,
     maxServed,
     grantOnly,
@@ -272,15 +299,33 @@ export function resolveSpecText(text: string, resolve: Record<string, string>): 
 /** Root-owned Gufo release directory: /opt/gille-inference/gufo/<version>-<digest12>/bin. */
 const GUFO_LAUNCHER = /^\/opt\/gille-inference\/gufo\/[0-9][0-9.]{0,15}-([0-9a-f]{12})\/bin\/gufo-server\.sh$/;
 
-/** The resolved llama.cpp or Gufo spec, with the checks the roster lane adds on top of parseManualSpec. */
+/** Root-owned Loom release: /opt/gille-inference/loom/<name>-<manifest12>/loom-server.py. */
+const LOOM_LAUNCHER = /^(\/opt\/gille-inference\/loom\/[a-z0-9][a-z0-9.-]{0,63}-([0-9a-f]{12}))\/loom-server\.py$/;
+
+/** The release directory of a Loom launcher path, or null when it is not one. */
+export function loomRelease(runtimeBin: string): { dir: string; manifest12: string } | null {
+  const m = LOOM_LAUNCHER.exec(runtimeBin);
+  return m === null ? null : { dir: m[1]!, manifest12: m[2]! };
+}
+
+/** The resolved llama.cpp, Gufo or Loom spec, with the checks the roster lane adds on top of parseManualSpec. */
 export function resolvedRosterSpec(specText: string, config: RosterConfig): RosterServingSpec {
   const spec: ManualServingSpec = parseManualSpec(resolveSpecText(specText, config.resolve));
-  if ("runtimeKind" in spec && spec.runtimeKind === "native") fail("only llama.cpp and Gufo specs can go through the roster lane");
+  if ("runtimeKind" in spec && spec.runtimeKind === "native") fail("only llama.cpp, Gufo and Loom specs can go through the roster lane");
   if (spec.api !== "chat") fail("only chat models can go through the roster lane");
   let userPaths: string[];
-  if ("runtimeKind" in spec) {
+  if ("runtimeKind" in spec && spec.runtimeKind === "loom") {
+    const pins = config.loom;
+    if (pins === undefined) fail("a Loom spec needs loom pins");
+    // The gateway publishes a grant-only model's attestation only with a llama.cpp commit.
+    if (config.grantOnly) fail("a Loom spec cannot be grant-only yet");
+    const release = loomRelease(spec.runtimeBin);
+    if (release === null || !pins.manifestSha256.startsWith(release.manifest12)) fail("runtime_bin is not the release directory of loom.manifestSha256");
+    if (!spec.gguf.startsWith(`${release.dir}/tree/package/`)) fail("gguf must lie in the Loom release's own package");
+    userPaths = [];
+  } else if ("runtimeKind" in spec) {
     const pins = config.gufo;
-    if (pins === undefined) fail("a Gufo spec needs gufo pins, not runtimeCommit");
+    if (pins === undefined) fail("a Gufo spec needs gufo pins");
     // The gateway publishes a grant-only model's attestation only with a llama.cpp commit.
     if (config.grantOnly) fail("a Gufo spec cannot be grant-only yet");
     const digest12 = GUFO_LAUNCHER.exec(spec.runtimeBin)?.[1];
@@ -290,7 +335,7 @@ export function resolvedRosterSpec(specText: string, config: RosterConfig): Rost
     userPaths = artifactPaths(spec).filter((p) => p !== spec.runtimeBin);
   } else {
     if (spec.lora !== null) fail("a LoRA spec cannot go through the roster lane yet");
-    if (config.runtimeCommit === undefined) fail("a llama.cpp spec needs runtimeCommit, not gufo pins");
+    if (config.runtimeCommit === undefined) fail("a llama.cpp spec needs runtimeCommit");
     if (!spec.runtimeBin.includes(`/${config.runtimeCommit}/`)) fail("runtime_bin is not the release directory of runtimeCommit");
     userPaths = artifactPaths(spec);
   }
@@ -305,6 +350,7 @@ export function resolvedRosterSpec(specText: string, config: RosterConfig): Rost
 
 /** Files the change serves: model, runtime and (optional) projector and draft model. */
 export function artifactPaths(spec: RosterServingSpec): string[] {
+  if ("runtimeKind" in spec && spec.runtimeKind === "loom") return [spec.gguf, spec.runtimeBin];
   return [
     spec.gguf,
     spec.runtimeBin,
@@ -375,6 +421,8 @@ export interface Attestation {
   runtimeCommit?: string;
   /** Gufo entries: the pinned image digest instead of a llama.cpp commit. */
   runtimeImageSha256?: string;
+  /** Loom entries: the package manifest, which pins the engine, the model programs and all weights. */
+  runtimeManifestSha256?: string;
   specSha256: string;
   ticket: string;
   attestedAt: string;
@@ -393,9 +441,9 @@ export function attestationFor(input: {
     model: input.spec.key,
     ggufFile: file,
     ggufSha256: input.config.ggufSha256,
-    ...(input.config.gufo === undefined
-      ? { runtimeCommit: input.config.runtimeCommit }
-      : { runtimeImageSha256: input.config.gufo.imageSha256 }),
+    ...(input.config.runtimeCommit === undefined ? {} : { runtimeCommit: input.config.runtimeCommit }),
+    ...(input.config.gufo === undefined ? {} : { runtimeImageSha256: input.config.gufo.imageSha256 }),
+    ...(input.config.loom === undefined ? {} : { runtimeManifestSha256: input.config.loom.manifestSha256 }),
     specSha256: input.specSha256,
     ticket: input.config.ticket,
     attestedAt: input.at.toISOString(),
