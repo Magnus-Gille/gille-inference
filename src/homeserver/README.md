@@ -1392,7 +1392,10 @@ is `on`; without one its starts are refused (`budget_unknown`), always under `en
 batch job runs. Request defaults differ between the two entries: Loom uses the model's own temperature 1.0,
 `top_p` 0.95 and `top_k` 20, llama.cpp its built-in values unless the GGUF names others. A comparison must
 send `temperature`, `top_p` and `top_k` explicitly to both, and `min_p: 0` to llama.cpp, because this
-Loom package lists no `min_p`.
+Loom package lists no `min_p`. The package also ignores `response_format`, `stop`, `min_p`, repetition penalties and
+every `tool_choice` except `none` (read in its pinned chat program). The gateway therefore answers `400`
+with the field as `param` when a request for this id carries a JSON `response_format`, a non-empty `stop`
+or a `tool_choice` that demands a call (`INFER-685`); use `qwen4-35b-a3b` for those.
 
 **Turning thinking off from pi (`INFER-678`).** pi sends no thinking field unless the model entry has
 `"compat": { "thinkingFormat": "qwen-chat-template" }`, so `--thinking off` alone changes nothing.
