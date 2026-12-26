@@ -1,0 +1,163 @@
+/**
+ * Shared client rules for scheduled jobs (harvest, gate-chat-replay) that need local inference.
+ *
+ * ADR-010: such a job calls the authenticated, admitted gateway, never the model backend directly.
+ * This module resolves and validates that target, reads the key from a private file, and defines the
+ * errors a job must not swallow.
+ */
+import { closeSync, constants as fsConstants, fstatSync, openSync, readFileSync } from "node:fs";
+import { CONTENT_CAPTURE_HEADER, CONTENT_CAPTURE_NONE, CONTENT_CAPTURE_SUPPRESSED } from "./content-capture.js";
+
+export interface GatewayJobTarget {
+  baseUrl: string;
+  apiKey: string;
+}
+
+/**
+ * Fatal: the gateway did not confirm X-Content-Capture: suppressed. Without it the job's own calls
+ * would land in owner_request_log and be mined as real traffic by the next run.
+ */
+export class CaptureSuppressionError extends Error {}
+
+/** Parse a Retry-After header (delta-seconds only) into milliseconds, bounded to two minutes. */
+export function parseRetryAfterMs(header: string | null): number | null {
+  if (header === null) return null;
+  const trimmed = header.trim();
+  if (!/^[0-9]{1,6}$/.test(trimmed)) return null;
+  return Math.min(Number(trimmed) * 1000, 120_000);
+}
+
+/** Read an API key from a regular, non-symlink file owned by the current user with mode 0600 (no group/other bits). */
+export function readPrivateKeyFile(filePath: string, label: string): string {
+  const flags = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0);
+  let fd: number;
+  try {
+    fd = openSync(filePath, flags);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ELOOP") {
+      throw new Error(`${label} must be a regular non-symlink file`);
+    }
+    throw err;
+  }
+  try {
+    const st = fstatSync(fd);
+    if (!st.isFile()) throw new Error(`${label} must be a regular non-symlink file`);
+    if ((st.mode & 0o077) !== 0) {
+      throw new Error(`${label} must have no group or other permissions (chmod 0600)`);
+    }
+    if (typeof process.getuid === "function" && st.uid !== process.getuid()) {
+      throw new Error(`${label} must be owned by the running user`);
+    }
+    const key = readFileSync(fd, "utf8").trim();
+    if (key.length === 0 || /[\r\n]/.test(key)) {
+      throw new Error(`${label} must contain exactly one non-empty line`);
+    }
+    return key;
+  } finally {
+    closeSync(fd);
+  }
+}
+
+export interface GatewayJobTargetOptions {
+  /** Prefix of the job's variables: `<PREFIX>_GATEWAY_URL`, `<PREFIX>_API_KEY`, `<PREFIX>_API_KEY_FILE`. */
+  envPrefix: string;
+  /** Job name used in error messages. */
+  job: string;
+  args: readonly string[];
+  /** Value of `--gateway-url`, already parsed by the caller; wins over the environment. */
+  gatewayUrlFlag?: string;
+  env: Readonly<Record<string, string | undefined>>;
+  /** The configured model backend, whose origin is refused as a target. */
+  backendBaseUrl?: string;
+}
+
+/**
+ * Resolve the gateway endpoint and bearer key for a job. Refuses `--api-key` in argv, refuses the
+ * llama-swap port 8091 and the LMSTUDIO_BASE_URL origin, and requires exactly one key source.
+ */
+export function resolveGatewayJobTarget(opts: GatewayJobTargetOptions): GatewayJobTarget {
+  const { env, job } = opts;
+  const urlVar = `${opts.envPrefix}_GATEWAY_URL`;
+  const keyVar = `${opts.envPrefix}_API_KEY`;
+  const keyFileVar = `${opts.envPrefix}_API_KEY_FILE`;
+  if (opts.args.some((a) => a === "--api-key" || a.startsWith("--api-key="))) {
+    throw new Error(`--api-key in argv is forbidden; set ${keyVar} or ${keyFileVar}`);
+  }
+  const rawUrl = (opts.gatewayUrlFlag ?? env[urlVar] ?? "").trim();
+  if (rawUrl === "") {
+    throw new Error(
+      `${urlVar} (or --gateway-url) is required; direct backend LMSTUDIO_BASE_URL calls are disallowed (ADR-010)`,
+    );
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    throw new Error(`${urlVar} must be a valid http(s) URL`);
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new Error(`${urlVar} must use http: or https:`);
+  }
+  if (parsed.username !== "" || parsed.password !== "") {
+    throw new Error(`${urlVar} must not contain embedded credentials`);
+  }
+  if (parsed.port === "8091") {
+    throw new Error(`${urlVar} targets direct backend port 8091; route ${job} through the admitted gateway (ADR-010)`);
+  }
+  const rawBackend = (opts.backendBaseUrl ?? env["LMSTUDIO_BASE_URL"] ?? "http://127.0.0.1:1234").trim();
+  let backendOrigin: string | null = null;
+  try {
+    backendOrigin = new URL(rawBackend).origin;
+  } catch {
+    // An unset or malformed backend URL has no origin to compare with.
+  }
+  if (parsed.origin === backendOrigin) {
+    throw new Error(
+      `${urlVar} matches direct backend origin (${backendOrigin}); route ${job} through the admitted gateway (ADR-010)`,
+    );
+  }
+  const envKey = env[keyVar]?.trim();
+  const keyFile = env[keyFileVar]?.trim();
+  if (envKey && keyFile) throw new Error(`Set either ${keyVar} or ${keyFileVar}, not both`);
+  const apiKey = envKey ? envKey : keyFile ? readPrivateKeyFile(keyFile, keyFileVar) : "";
+  if (apiKey === "") {
+    throw new Error(`${keyVar} or ${keyFileVar} is required for gateway-admitted ${job}`);
+  }
+  return { baseUrl: rawUrl.replace(/\/+$/, ""), apiKey };
+}
+
+/**
+ * POST one chat completion to the gateway with content capture suppressed. Redirects are refused so
+ * the key cannot follow one. Throws CaptureSuppressionError when the gateway does not acknowledge.
+ */
+export async function postSuppressedChat(
+  target: GatewayJobTarget,
+  body: unknown,
+  opts: { signal: AbortSignal; job: string; clientLabel?: string },
+): Promise<Response> {
+  const resp = await fetch(`${target.baseUrl}/chat/completions`, {
+    method: "POST",
+    redirect: "error",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${target.apiKey}`,
+      [CONTENT_CAPTURE_HEADER]: CONTENT_CAPTURE_NONE,
+      ...(opts.clientLabel === undefined ? {} : { "X-M5-Client": opts.clientLabel }),
+    },
+    body: JSON.stringify(body),
+    signal: opts.signal,
+  });
+  const ack = resp.headers.get(CONTENT_CAPTURE_HEADER)?.trim().toLowerCase();
+  if (ack !== CONTENT_CAPTURE_SUPPRESSED) {
+    void resp.body?.cancel().catch(() => undefined);
+    throw new CaptureSuppressionError(
+      `gateway did not acknowledge X-Content-Capture: suppressed (HTTP ${resp.status}); aborting to prevent ${opts.job} recursion`,
+    );
+  }
+  return resp;
+}
+
+/** A failed response as `HTTP <status>: <snippet>`, with the key removed before the text is cut. */
+export async function describeHttpFailure(resp: Response, apiKey: string): Promise<string> {
+  return `HTTP ${resp.status}: ${(await resp.text()).replaceAll(apiKey, "[REDACTED]").slice(0, 160)}`;
+}

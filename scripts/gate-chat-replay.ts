@@ -12,12 +12,20 @@
  * (`disagreementScore`/`gateDecision`).
  *
  * It is READ-ONLY on the database (reads owner_request_log; writes nothing to the ledger) and does
- * NOT call the frontier, so there is no OpenRouter spend. Wrap it in the GPU lease so the secondary
- * swaps don't collide with another owner session; it is safe to schedule (e.g. nightly):
+ * NOT call the frontier, so there is no OpenRouter spend.
  *
- *   cd /srv/gille-inference
- *   npx tsx src/homeserver/cli.ts gpu run --model gate-chat-replay --eta 30m --purpose gate-chat-replay \
- *     -- npx tsx scripts/gate-chat-replay.ts --n 40 --recent 24h
+ * The secondary model is called through the authenticated, admitted gateway (INFER-565 / ADR-010),
+ * never through llama-swap, so the replay needs no GPU lease and yields to a maintenance window.
+ * Every call sends X-Content-Capture: none, and the run aborts if the gateway does not confirm it:
+ * a captured replay would be sampled as real traffic by the next run. Schedule it with
+ * deploy/gate-chat-replay-nightly.sh; by hand:
+ *
+ *   cd /home/magnus/home-server-eval
+ *   REPLAY_GATEWAY_URL=http://<gateway-listener>:8080/v1 REPLAY_API_KEY_FILE=/path/to/key \
+ *     npx tsx scripts/gate-chat-replay.ts --n 40 --recent 24h
+ *
+ * Env: REPLAY_GATEWAY_URL (or --gateway-url), REPLAY_API_KEY_FILE (mode 0600) or REPLAY_API_KEY,
+ *      GATE_CALL_TIMEOUT_MS (default 600000).
  *
  * Flags:
  *   --n <int>            number of requests to sample (stride-sampled across the window; default 20)
@@ -47,6 +55,14 @@ import { gateDecision } from "../src/homeserver/disagreement-gate.js";
 import { ownerLogContentRowsPredicate } from "../src/homeserver/owner-log.js";
 import { classifyTask, isKnownTaskType, TASK_TYPES } from "../src/homeserver/taxonomy.js";
 import { loadConfig } from "../src/homeserver/config.js";
+import {
+  CaptureSuppressionError,
+  describeHttpFailure,
+  parseRetryAfterMs,
+  postSuppressedChat,
+  resolveGatewayJobTarget,
+  type GatewayJobTarget,
+} from "../src/homeserver/gateway-job-client.js";
 
 const DB_PATH = process.env["EVAL_DB_PATH"] ?? "./data/eval.db";
 const CALL_TIMEOUT_MS = Number(process.env["GATE_CALL_TIMEOUT_MS"] ?? 600_000);
@@ -91,6 +107,8 @@ export interface TrendRecord {
   ts: string;
   date: string;
   window: string;
+  /** Model that replayed the requests. Absent on rows written before INFER-565. */
+  secondaryModel?: string;
   /** Loader interpretation-policy epoch this run's eligible population was built under (#222).
    *  Absent on rows written before 2026-07-11 (pre-#216 semantics). */
   loaderPolicy?: string;
@@ -129,6 +147,7 @@ export interface TrendRecord {
 export function buildTrendRecord(p: {
   nowIso: string;
   windowShort: string;
+  secondaryModel?: string;
   okCount: number;
   errCount: number;
   wouldEscalateCount: number;
@@ -145,6 +164,7 @@ export function buildTrendRecord(p: {
     ts: p.nowIso,
     date: p.nowIso.slice(0, 10),
     window: p.windowShort,
+    ...(p.secondaryModel === undefined ? {} : { secondaryModel: p.secondaryModel }),
     loaderPolicy: LOADER_POLICY,
     n: p.okCount,
     secondaryErrors: p.errCount,
@@ -316,18 +336,61 @@ export function toReplayMessages(messages: ChatMsg[]): ChatMsg[] {
   return messages.map((m) => (m.role === "tool" ? { role: "user", content: m.content } : m));
 }
 
-/** One non-streaming chat completion against the local OpenAI-compatible endpoint (llama-swap). */
-async function chat(baseUrl: string, model: string, messages: ChatMsg[], maxTokens: number): Promise<string> {
+/** Resolve the gateway and key for the replay's secondary calls (INFER-565 / ADR-010). */
+export function resolveReplayTarget(
+  args: readonly string[],
+  env: Readonly<Record<string, string | undefined>> = process.env,
+  opts?: { backendBaseUrl?: string },
+): GatewayJobTarget {
+  return resolveGatewayJobTarget({
+    envPrefix: "REPLAY",
+    job: "gate-chat-replay",
+    args,
+    gatewayUrlFlag: readFlag([...args], "--gateway-url"),
+    env,
+    backendBaseUrl: opts?.backendBaseUrl,
+  });
+}
+
+/** The gateway rejected the key (401/403): no later row can succeed, so the run must stop. */
+export class ReplayAuthError extends Error {}
+
+/** The gateway is busy, in maintenance, or unreachable; the same call may succeed later. */
+export class ReplayBusyError extends Error {
+  constructor(message: string, readonly retryAfterMs: number | null = null) {
+    super(message);
+  }
+}
+
+/** One non-streaming chat completion through the admitted gateway. */
+export async function replayOnce(
+  target: GatewayJobTarget,
+  model: string,
+  messages: ChatMsg[],
+  maxTokens: number,
+): Promise<string> {
   const ac = new AbortController();
   const timer = setTimeout(() => ac.abort(), CALL_TIMEOUT_MS);
   try {
-    const resp = await fetch(`${baseUrl}/chat/completions`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", Authorization: "Bearer x" },
-      body: JSON.stringify({ model, messages, max_tokens: maxTokens, temperature: 0 }),
-      signal: ac.signal,
-    });
-    if (!resp.ok) throw new Error(`HTTP ${resp.status}: ${(await resp.text()).slice(0, 160)}`);
+    let resp: Response;
+    try {
+      resp = await postSuppressedChat(
+        target,
+        { model, messages, max_tokens: maxTokens, temperature: 0 },
+        { signal: ac.signal, job: "gate-chat-replay", clientLabel: "gate-chat-replay" },
+      );
+    } catch (err) {
+      if (err instanceof CaptureSuppressionError || ac.signal.aborted) throw err;
+      throw new ReplayBusyError(`gateway unreachable: ${err instanceof Error ? err.message : String(err)}`);
+    }
+    if (!resp.ok) {
+      const msg = await describeHttpFailure(resp, target.apiKey);
+      if (resp.status === 401 || resp.status === 403) throw new ReplayAuthError(msg);
+      if (resp.status === 429 || resp.status === 503) {
+        throw new ReplayBusyError(msg, parseRetryAfterMs(resp.headers.get("retry-after")));
+      }
+      throw new Error(msg);
+    }
     const data = (await resp.json()) as { choices?: { message?: { content?: string } }[] };
     const content = data.choices?.[0]?.message?.content;
     // An empty/blank secondary completion is a model FAILURE (the live gate treats it so), not an
@@ -338,6 +401,29 @@ async function chat(baseUrl: string, model: string, messages: ChatMsg[], maxToke
     clearTimeout(timer);
   }
 }
+
+const BUSY_RETRIES = 3;
+const BUSY_RETRY_DEFAULT_MS = 15_000;
+
+/** Retry a busy gateway a bounded number of times, waiting as long as its Retry-After asks. */
+export async function replayWithRetry(
+  callOnce: () => Promise<string>,
+  opts?: { retries?: number; sleep?: (ms: number) => Promise<void> },
+): Promise<string> {
+  const retries = opts?.retries ?? BUSY_RETRIES;
+  const sleep = opts?.sleep ?? ((ms: number) => new Promise<void>((done) => setTimeout(done, ms)));
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await callOnce();
+    } catch (err) {
+      if (!(err instanceof ReplayBusyError) || attempt >= retries) throw err;
+      await sleep(err.retryAfterMs ?? BUSY_RETRY_DEFAULT_MS);
+    }
+  }
+}
+
+/** After this many rows in a row stay busy through every retry, the run yields and stops. */
+export const MAX_CONSECUTIVE_BUSY_ROWS = 3;
 
 /** Max tokens the secondary may generate — a served response longer than this can't be compared
  *  fairly (the secondary would be budget-truncated → phantom disagreement), so such rows are skipped. */
@@ -444,7 +530,7 @@ async function main(): Promise<void> {
   const n = nIdx >= 0 ? Number(args[nIdx + 1]) : 20;
   if (!Number.isInteger(n) || n <= 0) {
     console.error(
-      "usage: gate-chat-replay --n <positive-integer> [--recent <24h|7d|…> | --since <YYYY-MM-DD|ISO>] [--task-types <csv>] [--count-only] [--trend-jsonl <path>]"
+      "usage: gate-chat-replay --n <positive-integer> [--recent <24h|7d|…> | --since <YYYY-MM-DD|ISO>] [--task-types <csv>] [--count-only] [--trend-jsonl <path>] [--gateway-url <url>]"
     );
     process.exit(1);
   }
@@ -472,9 +558,17 @@ async function main(): Promise<void> {
   const cfg = loadConfig();
   const secondary = cfg.disagreementGateModel;
   const threshold = cfg.disagreementGateThreshold;
-  const baseUrl = cfg.lmStudioBaseUrl;
+  let target: GatewayJobTarget | null = null;
+  if (!countOnly) {
+    try {
+      target = resolveReplayTarget(args, process.env, { backendBaseUrl: cfg.lmStudioBaseUrl });
+    } catch (err) {
+      console.error(`[error] ${err instanceof Error ? err.message : String(err)}`);
+      process.exit(1);
+    }
+  }
   console.error(
-    `[setup] secondary=${secondary} threshold=${threshold} endpoint=${baseUrl} (read-only over owner_request_log; no ledger writes, no frontier spend)`
+    `[setup] secondary=${secondary} threshold=${threshold} endpoint=${target?.baseUrl ?? "(none, count only)"} (read-only over owner_request_log; no ledger writes, no frontier spend)`
   );
   console.error(`[setup] window=${window.label}`);
   if (taskTypesFilter) console.error(`[setup] task-types filter=${[...taskTypesFilter].join(",")}`);
@@ -482,7 +576,7 @@ async function main(): Promise<void> {
   if (countOnly) {
     // Zero-inference sizing mode (#201 fix-forward): report the FULL eligible pool for this
     // window/filter, uncapped by --n (a stride-sampled --n would undercount what's actually
-    // available). Returns here — nothing below this branch (in particular `chat()`) ever runs.
+    // available). Returns here — nothing below this branch (in particular `replayOnce()`) ever runs.
     const eligible = loadChatRequests(secondary, Number.MAX_SAFE_INTEGER, window.sinceIso, DB_PATH, taskTypesFilter);
     const report = buildCountReport(eligible);
     console.log("\n============ ELIGIBLE ROW COUNT (no model calls) ============");
@@ -496,6 +590,8 @@ async function main(): Promise<void> {
     console.log("================================================================");
     return;
   }
+  if (target === null) throw new Error("unreachable: replay without a gateway target");
+  const gateway = target;
 
   const requests = loadChatRequests(secondary, n, window.sinceIso, DB_PATH, taskTypesFilter);
   const tsSorted = requests.map((r) => r.ts).sort();
@@ -506,6 +602,8 @@ async function main(): Promise<void> {
   }
 
   const results: ResultRow[] = [];
+  let consecutiveBusy = 0;
+  let stoppedBusy = false;
   const t0 = Date.now();
   for (const [i, r] of requests.entries()) {
     const taskType = r.taskType;
@@ -516,10 +614,14 @@ async function main(): Promise<void> {
     const w0 = Date.now();
     let row: ResultRow;
     try {
-      const secondaryOut = await chat(baseUrl, secondary, toReplayMessages(r.messages), budget);
+      const secondaryOut = await replayWithRetry(() => replayOnce(gateway, secondary, toReplayMessages(r.messages), budget));
       const d = gateDecision(r.completion, secondaryOut, threshold);
       row = { id: r.id, servedModel: r.model, taskType, score: d.score, wouldEscalate: d.disagree, secondaryError: null, wallMs: Date.now() - w0 };
+      consecutiveBusy = 0;
     } catch (err) {
+      // Neither can be cured by the next row, and an unsuppressed call must never be repeated.
+      if (err instanceof CaptureSuppressionError || err instanceof ReplayAuthError) throw err;
+      consecutiveBusy = err instanceof ReplayBusyError ? consecutiveBusy + 1 : 0;
       row = { id: r.id, servedModel: r.model, taskType, score: 0, wouldEscalate: false, secondaryError: err instanceof Error ? err.message.slice(0, 80) : String(err), wallMs: Date.now() - w0 };
     }
     results.push(row);
@@ -528,6 +630,14 @@ async function main(): Promise<void> {
         (row.secondaryError ? `ERR=${row.secondaryError}` : `score=${row.score.toFixed(2)} would-escalate=${row.wouldEscalate ? 1 : 0}`) +
         ` (${(row.wallMs / 1000).toFixed(1)}s)`
     );
+    if (consecutiveBusy >= MAX_CONSECUTIVE_BUSY_ROWS) {
+      stoppedBusy = true;
+      console.error(
+        `[warn] gateway stayed busy for ${consecutiveBusy} requests in a row — stopping; ` +
+          `${requests.length - results.length} sampled requests were not sent.`
+      );
+      break;
+    }
   }
   const elapsedMs = Date.now() - t0;
 
@@ -588,10 +698,14 @@ async function main(): Promise<void> {
 
   // Structured trend spine (one record per run) — the source the Heimdall offloadability
   // panel is built from. Append-only; opt-in via --trend-jsonl so ad-hoc runs don't pollute it.
-  if (trendJsonlPath) {
+  if (stoppedBusy) process.exitCode = 1;
+  if (trendJsonlPath && stoppedBusy && ok.length === 0) {
+    console.log("trend → not written (the gateway answered no request, so there is no fire-rate)");
+  } else if (trendJsonlPath) {
     const record = buildTrendRecord({
       nowIso,
       windowShort,
+      secondaryModel: secondary,
       okCount: ok.length,
       errCount: errs.length,
       wouldEscalateCount: wouldEsc.length,

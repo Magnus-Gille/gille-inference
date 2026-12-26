@@ -1,0 +1,269 @@
+/** INFER-565: the nightly replay reaches models only through the admitted gateway. */
+import { afterEach, describe, expect, it } from "vitest";
+import { spawn, execFileSync } from "node:child_process";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import Database from "better-sqlite3";
+import {
+  MAX_CONSECUTIVE_BUSY_ROWS,
+  ReplayAuthError,
+  ReplayBusyError,
+  replayOnce,
+  replayWithRetry,
+  resolveReplayTarget,
+} from "../scripts/gate-chat-replay.js";
+import { CaptureSuppressionError } from "../src/homeserver/gateway-job-client.js";
+
+const ROOT = resolve(import.meta.dirname, "..");
+const TSX = join(ROOT, "node_modules/tsx/dist/cli.mjs");
+const SCRIPT = join(ROOT, "scripts/gate-chat-replay.ts");
+const WRAPPER = join(ROOT, "deploy/gate-chat-replay-nightly.sh");
+const KEY = "replay-secret-key";
+const MESSAGES = [{ role: "user" as const, content: "hello" }];
+
+const servers: Server[] = [];
+const dirs: string[] = [];
+
+afterEach(async () => {
+  for (const s of servers.splice(0)) await new Promise<void>((done) => s.close(() => done()));
+  for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
+});
+
+function tempDir(): string {
+  const d = mkdtempSync(join(tmpdir(), "replay-gw-"));
+  dirs.push(d);
+  return d;
+}
+
+async function gateway(handler: (req: IncomingMessage, res: ServerResponse, body: string) => void): Promise<string> {
+  const server = createServer((req, res) => {
+    let body = "";
+    req.on("data", (c) => (body += c));
+    req.on("end", () => handler(req, res, body));
+  });
+  servers.push(server);
+  await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
+  return `http://127.0.0.1:${(server.address() as { port: number }).port}/v1`;
+}
+
+function answer(res: ServerResponse, status: number, body: unknown, headers: Record<string, string> = {}): void {
+  res.writeHead(status, { "content-type": "application/json", "x-content-capture": "suppressed", ...headers });
+  res.end(JSON.stringify(body));
+}
+const completion = (content: string) => ({ choices: [{ message: { content } }] });
+
+function seedDb(dir: string, rows: number): string {
+  const path = join(dir, "eval.db");
+  const db = new Database(path);
+  db.exec(`CREATE TABLE owner_request_log (id INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT, alias TEXT, model TEXT,
+    route TEXT, messages_json TEXT, completion TEXT, prompt_tokens INTEGER, completion_tokens INTEGER,
+    latency_ms INTEGER, tok_per_sec REAL, outcome TEXT, content_capture TEXT)`);
+  const insert = db.prepare(`INSERT INTO owner_request_log (ts, alias, model, route, messages_json, completion, completion_tokens, outcome)
+    VALUES (?, 'owner', 'served-model', 'chat', ?, 'the served answer', 5, 'ok')`);
+  for (let i = 0; i < rows; i++) {
+    insert.run(new Date().toISOString(), JSON.stringify([{ role: "user", content: `request ${i}: please explain this topic in some detail` }]));
+  }
+  db.close();
+  return path;
+}
+
+function runReplay(dir: string, dbPath: string, env: Record<string, string>): Promise<{ code: number | null; stdout: string; stderr: string }> {
+  mkdirSync(join(dir, "data"), { recursive: true });
+  const inherited = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith("REPLAY_")));
+  return new Promise((done, reject) => {
+    const child = spawn(process.execPath, [TSX, SCRIPT, "--n", "10", "--recent", "24h", "--trend-jsonl", "data/trend.jsonl"], {
+      cwd: dir,
+      env: { ...inherited, EVAL_DB_PATH: dbPath, HOMESERVER_DISAGREEMENT_GATE_MODEL: "second-model", ...env },
+    });
+    let stdout = "";
+    let stderr = "";
+    child.stdout.on("data", (d) => (stdout += d));
+    child.stderr.on("data", (d) => (stderr += d));
+    child.on("error", reject);
+    child.on("close", (code) => done({ code, stdout, stderr }));
+  });
+}
+
+describe("replay gateway target", () => {
+  it("requires a gateway URL and refuses the backend, argv keys and a missing key", () => {
+    const ok = { REPLAY_GATEWAY_URL: "http://127.0.0.1:8080/v1/", REPLAY_API_KEY: KEY };
+    expect(resolveReplayTarget([], ok)).toEqual({ baseUrl: "http://127.0.0.1:8080/v1", apiKey: KEY });
+    expect(() => resolveReplayTarget([], { REPLAY_API_KEY: KEY })).toThrow(/REPLAY_GATEWAY_URL .* is required/);
+    expect(() => resolveReplayTarget([], { ...ok, REPLAY_GATEWAY_URL: "http://localhost:8091/v1" })).toThrow(/port 8091/);
+    expect(() => resolveReplayTarget([], ok, { backendBaseUrl: "http://127.0.0.1:8080/v1" })).toThrow(/backend origin/);
+    expect(() => resolveReplayTarget(["--api-key=x"], ok)).toThrow(/argv is forbidden/);
+    expect(() => resolveReplayTarget([], { REPLAY_GATEWAY_URL: ok.REPLAY_GATEWAY_URL })).toThrow(/REPLAY_API_KEY_FILE is required/);
+  });
+
+  it("does not take harvest's settings", () => {
+    expect(() => resolveReplayTarget([], { HARVEST_GATEWAY_URL: "http://127.0.0.1:8080/v1", HARVEST_API_KEY: KEY })).toThrow(/REPLAY_GATEWAY_URL/);
+  });
+});
+
+describe("replayOnce", () => {
+  it("authenticates and suppresses content capture", async () => {
+    let seen: { headers: IncomingMessage["headers"]; body: Record<string, unknown> } | undefined;
+    const baseUrl = await gateway((req, res, body) => {
+      seen = { headers: req.headers, body: JSON.parse(body) as Record<string, unknown> };
+      answer(res, 200, completion("hi"));
+    });
+    await expect(replayOnce({ baseUrl, apiKey: KEY }, "m", MESSAGES, 64)).resolves.toBe("hi");
+    expect(seen?.headers["authorization"]).toBe(`Bearer ${KEY}`);
+    expect(seen?.headers["x-content-capture"]).toBe("none");
+    expect(seen?.body).toEqual({ model: "m", messages: MESSAGES, max_tokens: 64, temperature: 0 });
+  });
+
+  it("classifies missing suppression, auth failure and busy, and redacts the key", async () => {
+    const bare = await gateway((_req, res) => {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify(completion("hi")));
+    });
+    await expect(replayOnce({ baseUrl: bare, apiKey: KEY }, "m", MESSAGES, 64)).rejects.toBeInstanceOf(CaptureSuppressionError);
+
+    const denied = await gateway((_req, res) => answer(res, 401, { error: `bad key ${KEY}` }));
+    const authError = await replayOnce({ baseUrl: denied, apiKey: KEY }, "m", MESSAGES, 64).catch((e: unknown) => e);
+    expect(authError).toBeInstanceOf(ReplayAuthError);
+    expect(String(authError)).not.toContain(KEY);
+
+    const busy = await gateway((_req, res) => answer(res, 503, { error: "maintenance" }, { "retry-after": "7" }));
+    await expect(replayOnce({ baseUrl: busy, apiKey: KEY }, "m", MESSAGES, 64)).rejects.toMatchObject({ retryAfterMs: 7000 });
+  });
+});
+
+describe("replayWithRetry", () => {
+  it("waits for Retry-After and is bounded; other failures are not retried", async () => {
+    const sleeps: number[] = [];
+    const sleep = async (ms: number) => { sleeps.push(ms); };
+    let calls = 0;
+    await expect(replayWithRetry(async () => {
+      calls++;
+      if (calls === 1) throw new ReplayBusyError("busy", 7000);
+      if (calls === 2) throw new ReplayBusyError("busy");
+      return "ok";
+    }, { sleep })).resolves.toBe("ok");
+    expect(sleeps).toEqual([7000, 15_000]);
+
+    calls = 0;
+    await expect(replayWithRetry(async () => { calls++; throw new ReplayBusyError("busy", 0); }, { sleep, retries: 2 })).rejects.toBeInstanceOf(ReplayBusyError);
+    expect(calls).toBe(3);
+
+    calls = 0;
+    await expect(replayWithRetry(async () => { calls++; throw new Error("HTTP 500"); }, { sleep })).rejects.toThrow("HTTP 500");
+    expect(calls).toBe(1);
+  });
+});
+
+describe("gate-chat-replay run", () => {
+  it("refuses to start without a gateway and never touches the configured backend", async () => {
+    let backendHits = 0;
+    const backend = await gateway((_req, res) => { backendHits++; answer(res, 200, completion("x")); });
+    const dir = tempDir();
+    const r = await runReplay(dir, seedDb(dir, 2), { LMSTUDIO_BASE_URL: backend });
+    expect(r.code).toBe(1);
+    expect(r.stderr).toContain("REPLAY_GATEWAY_URL");
+    expect(backendHits).toBe(0);
+  }, 30_000);
+
+  it("replays through the gateway only and stamps the secondary model in the trend", async () => {
+    let backendHits = 0;
+    let gatewayHits = 0;
+    const backend = await gateway((_req, res) => { backendHits++; answer(res, 200, completion("x")); });
+    const gw = await gateway((_req, res) => { gatewayHits++; answer(res, 200, completion("the served answer")); });
+    const dir = tempDir();
+    const r = await runReplay(dir, seedDb(dir, 2), { LMSTUDIO_BASE_URL: backend, REPLAY_GATEWAY_URL: gw, REPLAY_API_KEY: KEY });
+    expect(r.code).toBe(0);
+    expect([gatewayHits, backendHits]).toEqual([2, 0]);
+    const trend = JSON.parse(readFileSync(join(dir, "data/trend.jsonl"), "utf8")) as Record<string, unknown>;
+    expect(trend).toMatchObject({ n: 2, secondaryErrors: 0, secondaryModel: "second-model" });
+    expect(r.stdout + r.stderr).not.toContain(KEY);
+  }, 30_000);
+
+  it("aborts after one call when the gateway would log the replay as real traffic", async () => {
+    let hits = 0;
+    const gw = await gateway((_req, res) => { hits++; res.writeHead(200, { "content-type": "application/json" }); res.end(JSON.stringify(completion("x"))); });
+    const dir = tempDir();
+    const r = await runReplay(dir, seedDb(dir, 3), { REPLAY_GATEWAY_URL: gw, REPLAY_API_KEY: KEY });
+    expect(r.code).toBe(1);
+    expect(hits).toBe(1);
+    expect(existsSync(join(dir, "data/trend.jsonl"))).toBe(false);
+  }, 30_000);
+
+  it("yields when the gateway stays busy and records no fire-rate", async () => {
+    let hits = 0;
+    const gw = await gateway((_req, res) => { hits++; answer(res, 503, { error: "maintenance" }, { "retry-after": "0" }); });
+    const dir = tempDir();
+    const r = await runReplay(dir, seedDb(dir, 6), { REPLAY_GATEWAY_URL: gw, REPLAY_API_KEY: KEY });
+    expect(r.code).toBe(1);
+    expect(hits).toBe(MAX_CONSECUTIVE_BUSY_ROWS * 4); // one call and three retries per row
+    expect(r.stderr).toContain("3 sampled requests were not sent");
+    expect(existsSync(join(dir, "data/trend.jsonl"))).toBe(false);
+  }, 30_000);
+});
+
+describe("deploy/gate-chat-replay-nightly.sh", () => {
+  // pgrep sees the whole host, including replays that other test files spawn, so it is stubbed: the
+  // wrapper under test is the real file with a stub directory put first on its fixed PATH.
+  function fakeRepo(exitCode: number, running = ""): string {
+    const dir = tempDir();
+    mkdirSync(join(dir, "bin"));
+    writeFileSync(join(dir, "bin/pgrep"), `#!/usr/bin/env bash\ngrep -q -- "$2" <<< ${JSON.stringify(running)}\n`);
+    chmodSync(join(dir, "bin/pgrep"), 0o755);
+    const source = readFileSync(WRAPPER, "utf8");
+    const patched = source.replace("export PATH=", `export PATH=${join(dir, "bin")}:`);
+    expect(patched).not.toBe(source);
+    writeFileSync(join(dir, "wrapper.sh"), patched);
+    mkdirSync(join(dir, "data"));
+    mkdirSync(join(dir, "node_modules/.bin"), { recursive: true });
+    const tsx = join(dir, "node_modules/.bin/tsx");
+    writeFileSync(tsx, `#!/usr/bin/env bash\necho "ARGS $*"\nexit ${exitCode}\n`);
+    chmodSync(tsx, 0o755);
+    return dir;
+  }
+  const run = (dir: string) => new Promise<number | null>((done) => {
+    spawn("bash", [join(dir, "wrapper.sh")], { env: { PATH: process.env["PATH"], HOME: dir, REPLAY_REPO: dir }, stdio: "ignore" }).on("close", done);
+  });
+  const log = (dir: string) => readFileSync(join(dir, "data/gate-chat-replay-trend.log"), "utf8");
+
+  it("takes no GPU lease and names no backend", () => {
+    const code = readFileSync(WRAPPER, "utf8").split("\n").filter((l) => !l.trimStart().startsWith("#")).join("\n");
+    execFileSync("bash", ["-n", WRAPPER]);
+    expect(code).not.toMatch(/cli\.ts gpu run|LMSTUDIO|8091/);
+  });
+
+  it.skipIf(process.platform !== "linux")("runs the replay and reports its exit code", async () => {
+    const ok = fakeRepo(0);
+    expect(await run(ok)).toBe(0);
+    expect(log(ok)).toContain("ARGS scripts/gate-chat-replay.ts --n 60 --recent 24h --trend-jsonl");
+    const bad = fakeRepo(1);
+    expect(await run(bad)).toBe(1);
+    expect(log(bad)).toContain("FAILED or stopped early (exit 1)");
+  });
+
+  it.skipIf(process.platform !== "linux")("skips while another run holds the lock", async () => {
+    const dir = fakeRepo(0);
+    const holder = spawn("bash", ["-c", 'exec 9>"$1"; flock 9; echo held; exec sleep 30', "holder", join(dir, "data/.gate-chat-replay.flock")]);
+    await new Promise((done) => holder.stdout.once("data", done));
+    try {
+      expect(await run(dir)).toBe(0);
+      expect(log(dir)).toContain("SKIP: lock held");
+      expect(log(dir)).not.toContain("ARGS");
+    } finally {
+      holder.kill();
+      await new Promise((done) => holder.once("close", done));
+    }
+  });
+
+  it.skipIf(process.platform !== "linux")("skips while an old replay or lease waiter is alive", async () => {
+    for (const running of [
+      "node tsx scripts/gate-chat-replay.ts --n 60",
+      "node tsx src/homeserver/cli.ts gpu run --model gate-chat-replay --eta 30m",
+    ]) {
+      const dir = fakeRepo(0, running);
+      expect(await run(dir)).toBe(0);
+      expect(log(dir)).toContain("SKIP: a prior replay or lease-waiter");
+      expect(log(dir)).not.toContain("ARGS");
+    }
+  });
+});

@@ -1,9 +1,9 @@
 # Nightly offloadability gate — runbook (Job C)
 
-The box-side self-improvement cron job for offloadability, alongside the Research Sweep, and the
-oldest one — live since
-2026-06-26 — but the only one that was never given its own runbook or a CLAUDE.md mention as
-"scheduled infra." This closes that gap; no code or cron behavior changes.
+A box-side cron job, alongside the weekly research sweep. It ran from 2026-06-26 until the owner
+paused it on 2026-12-09, because it called the model backend directly
+([ADR-010](./adr-010-m5-host-security-ownership.md)). Since INFER-565 the code goes through the
+gateway. **The cron line stays paused until the owner has done the restart steps below.**
 
 Every night, replays a sample of real owner chat/ask traffic through the disagreement gate's
 secondary model (OFFLINE, read-only on the DB — no ledger writes, no live routing change) to
@@ -13,8 +13,8 @@ offloadable. Pushes the trend to Heimdall.
 ## Pieces (in this repo)
 
 - `scripts/gate-chat-replay.ts` — the replay itself. Samples rows from `owner_request_log`,
-  re-runs each prompt through the configured secondary model (`qwen3-30b-instruct` in
-  production), scores disagreement vs. the response that was ACTUALLY served, and reports a
+  re-runs each prompt through the configured secondary model (`qwen3-30b-instruct` until
+  the pause), scores disagreement vs. the response that was ACTUALLY served, and reports a
   fire-rate. `--n 60 --recent 24h` (production flags) scopes to the last day's traffic;
   `--trend-jsonl <path>` appends one structured record per run to a trend spine instead of just
   printing a one-off summary.
@@ -31,82 +31,67 @@ offloadable. Pushes the trend to Heimdall.
 
 - `~/.heimdall-push.env` (mode 600) exporting `HEIMDALL_PANELS_URL` + `HEIMDALL_FLEET_TOKEN`
   (same file Job A/B use).
-- A real owner-tier API key already exists in the live keystore for the replay to have
-  `owner_request_log` rows to sample from — this is just live traffic, no separate provisioning.
+- Settings, in the job's environment or in `.env` in the live deploy directory:
 
-> **Blocked until `INFER-563`:** with eligible rows, a non-`--count-only` `gate-chat-replay.ts`
-> run (including the nightly wrapper below) sends completions straight to llama-swap under at most
-> the batch GPU lease, so it can load a model during admitted traffic. Do not install or launch the
-> existing wrapper at all, not even during a maintenance window: its `gpu run` waits for the same
-> lease the window holds and can start right after the window closes. Its replacement must use
-> gateway admission or own one window through restoration
-> ([ADR-010](./adr-010-m5-host-security-ownership.md)). Rollout step for the owner: identify every
-> enabled cron entry or timer that drives the backend this way (this replay, and likewise the
-> research sweep and harvest wrappers) and keep each one paused until reconciled. Pausing stops only
-> future launches: before declaring the pause complete, also confirm that no affected wrapper is
-> still running or waiting for the GPU lease, and stop any that is. The
-> `--count-only` smoke command below sends no request and stays allowed.
+  | Variable | Value |
+  | --- | --- |
+  | `REPLAY_GATEWAY_URL` | The gateway listener, ending in `/v1`. The live listener is the tailnet address, not `127.0.0.1` (see `deploy/README.md`). |
+  | `REPLAY_API_KEY_FILE` | A mode-0600 file, owned by the user running the job, holding the key below. Never pass the key in argv. |
+  | `HOMESERVER_DISAGREEMENT_GATE_MODEL` | The secondary model. The code default is `qwen3-coder-next-80b`; set `qwen3-30b-instruct` to continue the earlier trend. New trend rows record the model as `secondaryModel`. |
 
-## On-box wrapper — `~/gate-chat-replay-nightly.sh`
+- An owner key of its own with scope `inference`, limited to the secondary model, with an expiry.
+  An `ask` key does not work, because it cannot call `/v1/chat/completions`.
 
-Verbatim from the box (2026-07-01) — this file lives directly in `/home/inference/`, NOT inside
-`/srv/gille-inference/`, so it is genuinely not part of the repo's rsync deploy tree;
-this doc + the block below is its tracked record. If it ever changes on the box, re-copy it
-here so drift stays visible instead of silent — same discipline as
-`deploy/llama-swap-config.yaml` for the llama-swap config.
+## How it reaches the model
 
-```bash
-#!/usr/bin/env bash
-#
-# Nightly offloadability trend over REAL chat/ask traffic, via gate-chat-replay (PR #96),
-# wrapped in the GPU lease (#88) so the secondary-model run cannot thrash a live owner session.
-# READ-ONLY on the DB, no frontier spend. Ops glue (not in git); rationale in
-# docs/cascade-gate-experiment-design.md and ~/.claude/CLAUDE.md.
-#
-# After the replay, pushes the trend to Heimdall as a typed panel (gille-inference #102):
-#   gate-chat-replay --trend-jsonl  appends a structured record per run;
-#   post-offloadability-panel       POSTs the series to Heimdall /api/panels (best-effort).
-# The push is plain HTTP (no GPU) and runs OUTSIDE the lease; a failure never blocks the replay.
-#
-# Each run appends a dated summary to data/gate-chat-replay-trend.log; track with:
-#   grep -E "=====|fire-rate" /srv/gille-inference/data/gate-chat-replay-trend.log
-#
-set -uo pipefail
-export PATH=/usr/bin:/bin:/usr/local/bin
-REPO=/srv/gille-inference
-LOG="$REPO/data/gate-chat-replay-trend.log"
-TREND="$REPO/data/gate-chat-replay-trend.jsonl"
-cd "$REPO" || exit 1
-{
-  echo "===== $(date -u +%Y-%m-%dT%H:%M:%SZ) ====="
-  npx tsx src/homeserver/cli.ts gpu run --model gate-chat-replay --eta 30m --purpose gate-chat-replay-nightly \
-    -- npx tsx scripts/gate-chat-replay.ts --n 60 --recent 24h --trend-jsonl "$TREND" 2>&1 | grep -vE "punycode|trace-deprecation"
-  if [ -f "$HOME/.heimdall-push.env" ]; then
-    set -a; . "$HOME/.heimdall-push.env"; set +a
-    npx tsx scripts/post-offloadability-panel.ts --trend-jsonl "$TREND" 2>&1 | grep -vE "punycode|trace-deprecation" || true
-  else
-    echo "[post-panel] ~/.heimdall-push.env missing — skipping Heimdall push"
-  fi
-  echo
-} >> "$LOG" 2>&1
-```
+The replay sends ordinary authenticated requests to the gateway, one at a time. Admission, memory
+checks and maintenance windows therefore apply to it. It takes no GPU lease.
 
-`chmod +x ~/gate-chat-replay-nightly.sh`.
+- **No self-sampling.** Each call sends `X-Content-Capture: none`. If the gateway does not confirm
+  with `suppressed`, the run aborts after that call. Otherwise the next night would sample the
+  replay's own requests as real traffic.
+- **Busy gateway.** A 429, a 503 or a failed connection is retried three times, waiting as long as
+  `Retry-After` asks (at most two minutes). After three requests in a row that stay busy, the run
+  stops and exits 1. A run with no answered request writes no trend row.
+- **Rejected key.** A 401 or 403 stops the run at once.
 
-## Cron (on the box)
+## Wrapper: `deploy/gate-chat-replay-nightly.sh`
 
-Off-peak, ahead of the two weekly jobs (which run Sundays only):
+The tracked wrapper is the source of truth. The owner copies it to
+`/home/magnus/gate-chat-replay-nightly.sh`, like the harvest wrapper. The old untracked wrapper used
+`gpu run` and must not be started again: its lease waiter could start right after a maintenance
+window closed.
 
-```cron
-# Nightly offloadability trend — every night, 03:00 UTC (≈04:00-05:00 CEST)
-0 3 * * * /home/inference/gate-chat-replay-nightly.sh
-```
+The wrapper skips the night if a replay, or a lease waiter from the old wrapper, is still running.
+It also holds a lock that its child processes inherit, so two runs cannot overlap.
+
+## Restarting the job (owner)
+
+1. Deploy a gateway release that contains INFER-565.
+2. Create the key and the settings above, and copy the new wrapper over the old one.
+3. Confirm that nothing from the old job is left. Both commands must print nothing:
+
+   ```bash
+   pgrep -af 'gate-chat-replay\.ts'
+   pgrep -af 'gpu run.*gate-chat-replay'
+   ```
+
+4. Run the count-only smoke test below, then one small admitted run with `--n 2 --recent 24h`.
+5. Remove `#PAUSED-INFER-563` from the cron line:
+
+   ```cron
+   # Nightly offloadability trend, every night at 03:00 UTC
+   0 3 * * * /home/magnus/gate-chat-replay-nightly.sh
+   ```
+
+To pause it again, comment out the line and repeat step 3. Commenting out a cron line stops only
+future starts.
 
 ## First-run / smoke test
 
 ```bash
 # From the live deploy dir (see deploy/README.md "Live deployment"), with EVAL_DB_PATH pointing at
-# the approved read-only database — no backend request, no GPU lease, no Heimdall push:
+# the approved read-only database — no gateway or backend request, no Heimdall push:
 npx tsx scripts/gate-chat-replay.ts --n 10 --recent 24h --count-only
 # Panels dry-run (prints the Heimdall envelope without POSTing):
 npx tsx scripts/post-offloadability-panel.ts --trend-jsonl data/gate-chat-replay-trend.jsonl --dry-run
@@ -120,11 +105,10 @@ Track results without re-running anything: `grep -E "=====|fire-rate" data/gate-
   `owner_request_log` through a second model purely for scoring — it never re-serves the
   original prompt live, never touches `delegations`, and cannot affect what any real request
   gets served.
-- **GPU-lease wrapped** (`gpu run --model gate-chat-replay --eta 30m`) so the secondary-model
-  load/run sequences against other heavy jobs instead of thrashing the serial GPU mid-run.
-- **Heimdall push is best-effort and OUTSIDE the lease** — plain HTTP, no GPU touch, and a
-  failure (missing `~/.heimdall-push.env`, network hiccup) is logged and swallowed, never blocks
-  or invalidates the replay's own log entry.
+- **Admitted traffic only.** The backend port and the configured backend origin are refused as
+  targets.
+- **Heimdall push is best-effort.** It is plain HTTP after the replay. A failure is logged and never
+  invalidates the replay's own log entry.
 - **`--recent 24h` windowing** means each night's run only samples the last day of traffic —
   the trend accumulates a real day-over-day fire-rate series, not an all-time blend that would
   dilute a recent regression or improvement.
