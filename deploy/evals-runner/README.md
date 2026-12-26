@@ -38,8 +38,9 @@ the GPU busy (exit 4), is stopped or meets a reboot is resumed later. `m5-evals 
 before the next plan. Results are in `/var/lib/gille-evals/results/<name>/`, readable by the owner.
 
 OpenCode waits up to 20 minutes for an answer to start (`headerTimeout` in `opencode.json`, in
-milliseconds), not its default 5, after which it sends the request again. The gateway has shorter limits
-of its own, and until they are raised they decide: `HOMESERVER_CALL_TIMEOUT_MS` for a whole call (10
+milliseconds), not its default 5, after which it sends the request again. A trial gets this only if the
+evals commit in the plan has a `tools/sandbox.py` that passes `headerTimeout` on. The gateway has shorter
+limits of its own, and until they are raised they decide: `HOMESERVER_CALL_TIMEOUT_MS` for a whole call (10
 minutes by default), and 5 minutes in which the model server sends nothing (the default of Node's `fetch`).
 
 Refresh the mirrors, packages and OpenCode after new commits or a version bump:
