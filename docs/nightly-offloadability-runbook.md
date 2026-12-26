@@ -97,12 +97,12 @@ Each step on the M5 needs the ticket and the owner's yes. The unit has not yet r
    `GET /portal/me` contains `contentCaptureOptOut`.
 2. Create the key and the settings above.
 3. Delete the paused `#PAUSED-INFER-563` crontab line of this job and the old wrapper
-   `/home/magnus/gate-chat-replay-nightly.sh`, and confirm that nothing from it is left. Both commands
-   must print nothing:
+   `/home/magnus/gate-chat-replay-nightly.sh`, and confirm that nothing from it is left. It must
+   exit 0, or exit 1 without a `RUNNING` line for the nightly replay or for `gpu run`. Exit 2 means
+   that it could not read the process list, which proves nothing; run it with `sudo` then:
 
    ```bash
-   pgrep -af 'gate-chat-replay\.ts'
-   pgrep -af 'gpu run.*gate-chat-replay'
+   bash /home/magnus/home-server-eval/scripts/check-paused-jobs.sh
    ```
 
 4. Install the unit and the timer, without enabling the timer:
@@ -126,7 +126,7 @@ Each step on the M5 needs the ticket and the owner's yes. The unit has not yet r
 6. `sudo systemctl enable --now gille-gate-chat-replay.timer` starts the nightly runs at 03:00 UTC.
 
 To pause it again: `sudo systemctl disable --now gille-gate-chat-replay.timer`, stop a running service,
-and repeat the two commands in step 3.
+and repeat the check in step 3.
 
 ## Checks without model calls
 

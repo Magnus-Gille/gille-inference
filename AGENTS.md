@@ -107,6 +107,9 @@ Canonical policy: `docs/trust-and-routing-policy.md`, `docs/task-delegation-cont
 - There is no product called "Codex Max". Distinguish Claude Max from ChatGPT/Codex access.
 - Codex review uses ChatGPT auth, not the OpenRouter key. An OpenRouter quota failure does not
   prove Codex review is unavailable.
+- Codex is not the only accepted PR reviewer. When its credits are out, a review with `agy`
+  (Antigravity CLI) counts the same (owner decision 2026-12-26). Run it read-only and sandboxed on a
+  throwaway worktree, without MCP servers and never in a mode that approves commands by itself.
 - MCP (`src/homeserver/mcp.ts`) is one client surface. Direct authenticated API inference is
   valid without MCP or Hugin.
 - Gate-D results are not interpretable without `gate-d/README.md` and

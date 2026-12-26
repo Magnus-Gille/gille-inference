@@ -87,6 +87,9 @@ describe("Strix prefix-cache probe CLI", () => {
 
     expect(exit).toBe(1);
     expect(fetchImpl).toHaveBeenCalledTimes(7);
+    for (const [, init] of fetchImpl.mock.calls as unknown as Array<[string, RequestInit]>) {
+      expect(init.headers).toMatchObject({ "x-content-capture": "none" });
+    }
     expect(sleep).toHaveBeenCalledWith(1000);
     const [, json, markdown] = writePair.mock.calls[0]!;
     expect(JSON.parse(json).analysis.state).toBe("regression");

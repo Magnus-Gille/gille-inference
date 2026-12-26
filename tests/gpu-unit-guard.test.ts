@@ -107,8 +107,8 @@ describe("GPU unit guard", () => {
     await expect(createWindowUnitGuard(reader, ["mine.service"])).rejects.toThrow(/already running/);
     expect(() => assertUnitName("--user")).toThrow();
     expect(() => assertUnitName("gille-*.service")).toThrow();
-    expect(parseMaintenanceWindowArgs(["--guard-unit", "a.service", "--guard-unit", "b.service", "--", "true"]).guardUnits).toEqual(["a.service", "b.service"]);
-    expect(() => parseMaintenanceWindowArgs(["--guard-unit", "a", "--", "true"])).toThrow(/unit name/);
+    expect(parseMaintenanceWindowArgs(["--base-url", "http://127.0.0.1:8080", "--guard-unit", "a.service", "--guard-unit", "b.service", "--", "true"]).guardUnits).toEqual(["a.service", "b.service"]);
+    expect(() => parseMaintenanceWindowArgs(["--base-url", "http://127.0.0.1:8080", "--guard-unit", "a", "--", "true"])).toThrow(/unit name/);
   });
 
   it("does not close the window when only the child dies and its unit lives on", async () => {

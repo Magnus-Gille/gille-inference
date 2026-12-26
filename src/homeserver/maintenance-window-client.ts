@@ -217,10 +217,33 @@ export async function runGuardedMaintenanceCommand(
   });
 }
 
+/**
+ * The gateway origin that will receive the admin key. There is no default: the live gateway does not
+ * listen on loopback, so a guess would aim at the wrong origin (INFER-563).
+ */
+export function requiredGatewayOrigin(name: string, raw: string | undefined): string {
+  if (raw === undefined || raw.trim() === "") {
+    throw new Error(`${name} is required: use the verified gateway origin (deploy/README.md)`);
+  }
+  let url: URL;
+  try {
+    url = new URL(raw.trim());
+  } catch {
+    throw new Error(`${name} must be a valid HTTP(S) origin`);
+  }
+  if (
+    !["http:", "https:"].includes(url.protocol) || url.username !== "" || url.password !== "" ||
+    (url.pathname !== "" && url.pathname !== "/") || url.search !== "" || url.hash !== ""
+  ) {
+    throw new Error(`${name} must be an HTTP(S) origin without credentials, path, query, or fragment`);
+  }
+  return url.origin;
+}
+
 export function parseMaintenanceWindowArgs(argv: string[]): MaintenanceWindowClientPlan & { evidencePath?: string; guardUnits: string[] } {
   const separator = argv.indexOf("--");
   if (separator < 0 || separator === argv.length - 1) {
-    throw new Error("usage: maintenance-window [--base-url URL] [--ttl-seconds N] [--drain-timeout-seconds N] [--evidence FILE] [--guard-unit NAME.service]... -- command ...");
+    throw new Error("usage: maintenance-window --base-url URL [--ttl-seconds N] [--drain-timeout-seconds N] [--evidence FILE] [--guard-unit NAME.service]... -- command ...");
   }
   const flags = argv.slice(0, separator);
   const value = (name: string): string | undefined => {
@@ -247,22 +270,9 @@ export function parseMaintenanceWindowArgs(argv: string[]): MaintenanceWindowCli
     }
     return number;
   };
-  const rawBaseUrl = value("--base-url") ?? "http://127.0.0.1:8080";
-  let baseUrl: URL;
-  try {
-    baseUrl = new URL(rawBaseUrl);
-  } catch {
-    throw new Error("--base-url must be a valid HTTP(S) origin");
-  }
-  if (
-    !["http:", "https:"].includes(baseUrl.protocol) || baseUrl.username !== "" ||
-    baseUrl.password !== "" || (baseUrl.pathname !== "" && baseUrl.pathname !== "/") ||
-    baseUrl.search !== "" || baseUrl.hash !== ""
-  ) {
-    throw new Error("--base-url must be an HTTP(S) origin without credentials, path, query, or fragment");
-  }
+  const baseUrl = requiredGatewayOrigin("--base-url", value("--base-url"));
   return {
-    baseUrl: baseUrl.origin,
+    baseUrl,
     ttlSeconds: parseBounded("--ttl-seconds", value("--ttl-seconds"), 3_600, 86_400),
     drainTimeoutSeconds: parseBounded("--drain-timeout-seconds", value("--drain-timeout-seconds"), 60, 600),
     evidencePath: value("--evidence"),

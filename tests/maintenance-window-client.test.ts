@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import {
   childEnvironmentWithoutMaintenanceKey,
   parseMaintenanceWindowArgs,
+  requiredGatewayOrigin,
   runMaintenanceWindowCommand,
 } from "../src/homeserver/maintenance-window-client.js";
 
@@ -82,16 +83,25 @@ describe("maintenance window client", () => {
 
   it("parses only bounded flags before the command separator", () => {
     expect(parseMaintenanceWindowArgs([
-      "--ttl-seconds", "120", "--drain-timeout-seconds", "10", "--", "npm", "test",
-    ])).toMatchObject({ ttlSeconds: 120, drainTimeoutSeconds: 10, command: ["npm", "test"] });
-    expect(() => parseMaintenanceWindowArgs(["--ttl-seconds", "0", "--", "true"])).toThrow();
-    expect(() => parseMaintenanceWindowArgs(["--unknown", "x", "--", "true"])).toThrow();
+      "--base-url", "http://gateway.test:8080", "--ttl-seconds", "120", "--drain-timeout-seconds", "10", "--", "npm", "test",
+    ])).toMatchObject({ baseUrl: "http://gateway.test:8080", ttlSeconds: 120, drainTimeoutSeconds: 10, command: ["npm", "test"] });
+    expect(() => parseMaintenanceWindowArgs(["--base-url", "http://127.0.0.1:8080", "--ttl-seconds", "0", "--", "true"])).toThrow();
+    expect(() => parseMaintenanceWindowArgs(["--ttl-seconds", "10", "--", "true"])).toThrow(/--base-url is required/);
+    expect(() => parseMaintenanceWindowArgs(["--base-url", "http://127.0.0.1:8080", "--unknown", "x", "--", "true"])).toThrow();
     expect(() => parseMaintenanceWindowArgs([
       "--base-url", "https://secret@example.test", "--", "true",
     ])).toThrow(/without credentials/);
     expect(() => parseMaintenanceWindowArgs([
       "--ttl-seconds", "10", "--ttl-seconds", "20", "--", "true",
     ])).toThrow(/duplicate/);
+  });
+
+  it("accepts only an explicit plain origin for the admin key", () => {
+    expect(requiredGatewayOrigin("X", " http://gateway.test:8080/ ")).toBe("http://gateway.test:8080");
+    for (const raw of [undefined, "", " "]) expect(() => requiredGatewayOrigin("X", raw)).toThrow(/X is required/);
+    for (const raw of ["//", "gateway.test", "ftp://gateway.test", "http://gateway.test/v1", "http://u:p@gateway.test", "http://gateway.test?a=1"]) {
+      expect(() => requiredGatewayOrigin("X", raw)).toThrow(/X must be/);
+    }
   });
 
   it("does not pass the maintenance credential to the child environment", () => {

@@ -1,11 +1,11 @@
 import { spawn, spawnSync } from "node:child_process";
 import { createServer } from "node:http";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 
-import { runCapabilityProbes, validateSystemOneWarmupResponse } from "../scripts/promote-manual.js";
+import { runCapabilityProbes, targetsLiveBackend, validateSystemOneWarmupResponse } from "../scripts/promote-manual.js";
 import {
   PROMOTION_DEFAULTS,
   PromotionRolledBackError,
@@ -997,12 +997,54 @@ describe("interrupted promotion recovery (INFER-545)", () => {
       const res = spawnSync(
         "npx",
         ["tsx", join(__dirname, "..", "scripts", "promote-manual.ts"), "--key", "manual-35b", "--spec", spec],
-        { encoding: "utf8", env: { ...process.env, LLAMASWAP_CONFIG: config, PROMOTE_RESTART_CMD: "false" } },
+        { encoding: "utf8", env: { ...process.env, LLAMASWAP_CONFIG: config, LLAMASWAP_URL: "http://127.0.0.1:9", PROMOTE_RESTART_CMD: "false" } },
       );
       expect(res.status).not.toBe(0);
       expect(res.stderr).toMatch(/interrupted .*--recover/s);
       expect(readFileSync(config, "utf8")).toBe(BASE_CONFIG);
       expect(existsSync(`${config}.promote.pending`)).toBe(true);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  it("CLI refuses to change or recover the live llama-swap outside a window (INFER-563)", () => {
+    const scratch = "http://127.0.0.1:18091";
+    expect(targetsLiveBackend("/etc/gille-inference/llama-swap/config.yaml", ["true"], scratch)).toBe(true);
+    expect(targetsLiveBackend("/etc/gille-inference/x/../llama-swap/config.yaml", ["true"], scratch)).toBe(true);
+    expect(targetsLiveBackend("/tmp/config.yaml", ["sudo", "systemctl", "restart", "llama-swap.service"], scratch)).toBe(true);
+    for (const url of [PROMOTION_DEFAULTS.llamaswapUrl, "http://localhost:8091/", "not a url"]) {
+      expect(targetsLiveBackend("/tmp/config.yaml", ["true"], url)).toBe(true); // the warmup would load a model
+    }
+    expect(targetsLiveBackend("/tmp/config.yaml", ["true"], scratch)).toBe(false);
+
+    const dir = mkdtempSync(join(tmpdir(), "promote-live-"));
+    try {
+      const live = join(dir, "live", "config.yaml");
+      mkdirSync(join(dir, "live", "sub"), { recursive: true });
+      mkdirSync(join(dir, "other"));
+      symlinkSync(join(dir, "live"), join(dir, "other", "link"));
+      symlinkSync(join(dir, "live", "sub"), join(dir, "other", "sub"));
+      for (const exists of [false, true]) {
+        if (exists) writeFileSync(live, "models: {}\n");
+        for (const path of ["link/config.yaml", "sub/../config.yaml"]) {
+          expect(targetsLiveBackend(`${dir}/other/${path}`, ["true"], scratch, live)).toBe(true);
+        }
+        expect(targetsLiveBackend(join(dir, "other", "config.yaml"), ["true"], scratch, live)).toBe(false);
+      }
+      const spec = join(dir, "spec.yaml");
+      writeFileSync(spec, FULL_SPEC_TEXT);
+      const env = { ...process.env };
+      delete env["LLAMASWAP_CONFIG"];
+      delete env["PROMOTE_RESTART_CMD"];
+      for (const [args, procedure] of [
+        [["--key", "manual-35b", "--spec", spec], "roster run"],
+        [["--recover"], "roster recover"],
+      ] as const) {
+        const res = spawnSync(process.execPath, ["--import", "tsx", join(__dirname, "..", "scripts", "promote-manual.ts"), ...args], { encoding: "utf8", env });
+        expect(res.status).not.toBe(0);
+        expect(res.stderr).toContain(`npm run op -- ${procedure}`);
+      }
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

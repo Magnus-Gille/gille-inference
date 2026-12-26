@@ -170,8 +170,11 @@ HOMESERVER_OWNER_KEY=… curl -sS http://100.64.0.10:8080/v1/chat/completions \
   -d '{"model":"ornith-1.5-35b","messages":[{"role":"user","content":"ping"}],"max_tokens":16}'
 ```
 
-Rollback (≈5 s, if needed). **Historical record; blocked as written until `INFER-563`:** the
-restart below has no drain or admission fence, so do not run it until reconciled; a maintenance window alone is not sufficient while the gateway unit hard-requires llama-swap, because the restart also restarts the gateway and destroys its exclusive-window fence (see [`deploy/README.md`](../deploy/README.md) step 4) ([ADR-010](./adr-010-m5-host-security-ownership.md)). Incident
+Rollback (≈5 s, if needed). **Historical record; do not run as written:** the restart
+below has no drain or admission fence. This
+entry was added, so there is no previous spec to go back to, and
+[`npm run op -- roster`](./roster-change-runbook.md) can add or replace an entry but not remove one.
+A removal has no reviewed path yet. Incident
 containment covers stopping a service, not restoring configuration and restarting the backend.
 
 ```bash

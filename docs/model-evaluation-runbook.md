@@ -34,6 +34,8 @@ that deadline rather than being allowed to outlive the lease.
 
 ```bash
 # Resolve M5_MAINTENANCE_KEY from the approved private operator credential source first.
+# EVAL_MODEL_GATEWAY_URL is the verified gateway origin; a real run has no default (INFER-563).
+EVAL_MODEL_GATEWAY_URL=<verified-gateway-origin> \
 npx tsx scripts/evaluate-model.ts \
   --evaluation-id manual-eval-muse-glimmer-20260904-01 \
   --model-id meta-models/Muse-Glimmer-30B-GGUF \

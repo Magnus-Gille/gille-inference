@@ -127,13 +127,16 @@ describe("an open exclusive window (INFER-606)", () => {
     backendCalls = [];
     expect(await (await mcp("submit_batch", { tasks: [{ model: "m1", prompt: "hello" }] })).text()).toContain("job_id");
     await tried;
-    expect(modelCalls()).toEqual([]);
+    const duringWindow = modelCalls();
     await closeWindow();
     retry();
     await askJobsIdleForTests();
-    expect(modelCalls()).toEqual(["POST /v1/chat/completions"]);
+    const afterWindow = modelCalls();
+    // Clean up before asserting, so that a failure leaves no job or closed window behind.
     resetAskJobsForTests();
     await openWindow();
+    expect(duringWindow).toEqual([]);
+    expect(afterWindow).toEqual(["POST /v1/chat/completions"]);
   });
 });
 

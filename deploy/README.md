@@ -209,9 +209,9 @@ tsx scripts/promote-manual.ts --key <model-key> --spec deploy/specs/<model-key>.
 same transaction; rolling back is the same command with the previous spec. Only that entry's block
 changes.
 
-**Live roster changes only through `npm run op -- roster` (INFER-607, reconciles `INFER-563`
-for roster changes):** a direct live (non-`--dry-run`) `promote-manual.ts` run, including
-`--replace`, restarts llama-swap without a verified drain and admission fence and stays blocked
+**Live roster changes only through `npm run op -- roster` (INFER-607, INFER-563):** a direct live
+(non-`--dry-run`) `promote-manual.ts` run, including `--replace` and `--recover`, would restart
+llama-swap without a verified drain and admission fence, so the script refuses it
 ([ADR-010](../docs/adr-010-m5-host-security-ownership.md), `AGENTS.md`). The op procedure runs the
 same transaction inside an exclusive maintenance window held until the previous residency is
 restored; see [the roster change runbook](../docs/roster-change-runbook.md). Dry runs remain
@@ -290,12 +290,17 @@ For a reviewed roster release:
    llama-swap restart leaves the gateway and exclusive window alive; restore prior model residency
    after the restart. On rollback, restore the exact backed-up unit and dependency set before
    resuming normal service.
-5. Restart llama-swap, verify model readiness, then issue one explicit owner-only completion
-   against the new model. **Blocked until `INFER-563`:** a maintenance window alone is not sufficient while the gateway unit hard-requires llama-swap, because the restart also restarts the gateway and destroys its exclusive-window fence (see step 4 above; ADR-010). A roster addition is not an automatic route change.
+5. Make the roster change with `npm run op -- roster run`
+   ([runbook](../docs/roster-change-runbook.md)), then issue one explicit owner-only completion
+   against the new model through the gateway. Never restart llama-swap by hand: that has no drain or
+   fence, and while the gateway unit hard-requires llama-swap (step 4) it also restarts the gateway.
+   A roster addition is not an automatic route change.
 6. Apply only the non-secret shadow/canary routing settings from the accepted release, restart the
    gateway, and verify private-network health plus the authenticated model list.
 7. Roll back through the private ticket's recorded backups and re-run the same health checks.
 
+`npm run op -- roster` accepts chat models only, so a live System One roster change has no permitted
+path yet; dry runs of the spec work. The transaction itself supports them:
 For a System One decision model, use a spec with `api: systemone` so the transactional
 promoter warms `/v1/systemone` and verifies a typed probability rather than sending a chat
 completion. The [customer System One contract](../docs/systemone-customer-access.md) records

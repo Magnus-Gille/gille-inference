@@ -137,7 +137,7 @@ approved private operator credential source and is never accepted in argv.
 
 ```bash
 npm run maintenance:run -- \
-  --base-url http://127.0.0.1:8080 \
+  --base-url <verified-gateway-origin> \
   --ttl-seconds 7200 \
   --drain-timeout-seconds 60 \
   --evidence data/strix-benchmarks/qwen3-coder-window.json \
@@ -156,8 +156,8 @@ npm run maintenance:run -- \
     --out data/strix-benchmarks/qwen3-coder-q4ks-vulkan
 ```
 
-The base URL above is an example, not a listener assumption: supply the gateway origin verified by
-the live deployment runbook. The evidence file is mode/timestamps/exit/restoration/residency only;
+`<verified-gateway-origin>` is the gateway origin verified by the live deployment runbook;
+`maintenance:run` has no default. The evidence file is mode/timestamps/exit/restoration/residency only;
 it contains neither the admin credential, release token, command argv, prompt, nor model output.
 
 The harness:
@@ -248,13 +248,21 @@ through a named environment variable, never argv.
 
 ```bash
 npm run benchmark:strix-server -- \
-  --base-url http://127.0.0.1:8091/v1 \
+  --base-url <verified-gateway-origin>/v1 \
   --model qwen36-a3b \
   --fixtures benchmarks/strix-agent-fixtures.json \
   --provenance data/strix-benchmarks/qwen36-direct-provenance.json \
-  --concurrency 1,2,4,8 --repetitions 3 --max-tokens 128 \
+  --api-key-env M5_API_KEY \
+  --concurrency 1 --repetitions 3 --max-tokens 128 \
   --out data/strix-benchmarks/qwen36-direct-server
 ```
+
+Never point these probes at llama-swap (`127.0.0.1:8091`): that is backend traffic around the gateway
+(`AGENTS.md`). A throwaway llama-server on loopback is a valid target only inside an exclusive window.
+Through the gateway, `--concurrency` cannot exceed the key's `max_parallel` or the gateway's in-flight
+limit: an owner key's excess requests wait in a queue, so the run measures serial work under a higher
+label, and those that wait too long are refused and not retried. Measure higher concurrency on a throwaway server.
+Both probes ask for no content capture, so the gateway needs its content-capture opt-out key.
 
 The JSON/Markdown pair records measured TTFT, total latency, internal llama.cpp PP/TG rates when
 returned, prompt-cache hits, speculative accepted/draft token deltas, aggregate throughput,
@@ -302,7 +310,7 @@ repetition per arm per cycle. Run it only as the child of the authoritative main
 
 ```bash
 npm run maintenance:run -- \
-  --base-url http://127.0.0.1:8080 \
+  --base-url <verified-gateway-origin> \
   --ttl-seconds 14250 \
   --drain-timeout-seconds 60 \
   --evidence data/strix-benchmarks/qwen38-mtp-window.json \
@@ -400,7 +408,7 @@ probe sources, accepts credentials only through a named environment variable, ho
 
 ```bash
 npm run benchmark:strix-prefix-cache -- \
-  --base-url http://127.0.0.1:8091/v1 \
+  --base-url <verified-gateway-origin>/v1 \
   --model qwen36-a3b \
   --provenance data/strix-benchmarks/qwen36-direct-provenance.json \
   --out data/strix-benchmarks/qwen36-prefix-cache \
@@ -434,7 +442,7 @@ than a second fence; the outer `maintenance:run` command is authoritative.
 
 ```bash
 npm run maintenance:run -- \
-  --base-url http://127.0.0.1:8080 \
+  --base-url <verified-gateway-origin> \
   --ttl-seconds 3600 \
   --drain-timeout-seconds 60 \
   --evidence data/strix-benchmarks/qwen36-mmap-window.json \

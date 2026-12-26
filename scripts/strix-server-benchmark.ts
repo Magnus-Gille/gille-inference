@@ -141,7 +141,7 @@ async function streamOne(input: {
   signal?: AbortSignal;
 }): Promise<StrixServerRequestResult> {
   const started = performance.now();
-  const headers: Record<string, string> = { "content-type": "application/json", accept: "text/event-stream" };
+  const headers: Record<string, string> = { "content-type": "application/json", accept: "text/event-stream", "x-content-capture": "none" };
   if (input.apiKey !== null) headers["authorization"] = `Bearer ${input.apiKey}`;
   let response: Response;
   try {

@@ -129,10 +129,9 @@ npx tsx scripts/evaluate-model.ts --evaluation-id manual-eval-qwen4-27b-<yyyymmd
 
 Then the real run per [`model-evaluation-runbook.md`](./model-evaluation-runbook.md). Also run one
 short release canary of the exact serving profile (text, thinking off per request, image if
-multimodal, MTP acceptance) under the GPU lease. **Blocked until `INFER-563`:** a lease-only
-canary does not exclude admitted traffic; do not run it until it runs inside a verified exclusive
-maintenance window held through cleanup and residency restoration
-([ADR-010](./adr-010-m5-host-security-ownership.md)).
+multimodal, MTP acceptance) with the
+[release canary procedure](./release-canary-runbook.md) (`npm run op -- canary`), which holds an
+exclusive maintenance window through cleanup.
 
 ## 6. Customer release
 
@@ -143,12 +142,11 @@ maintenance window held through cleanup and residency restoration
    `execution-feedback-report.ts`, and `KNOWN_MODEL_IDS` in `adoption-evidence-bundle.ts`.
 3. Update `src/homeserver/portal.html` ("What's running", "How to use it") and
    `src/homeserver/README.md` in the same change.
-4. Owner-confirmed roster transaction:
-   `tsx scripts/promote-manual.ts --key qwen4-27b --spec <reviewed private spec> --dry-run`, then
-   without `--dry-run` with `PROMOTE_MAX_SERVED` set to the current roster size plus one.
-   **Blocked until `INFER-563`:** the live (non-dry-run) step restarts llama-swap without a verified
-   drain and admission fence; do not run it until reconciled
-   ([ADR-010](./adr-010-m5-host-security-ownership.md)). The dry run remains allowed.
+4. Owner-confirmed roster transaction with `npm run op -- roster`, after a reviewed
+   `deploy/roster/current.json` ([roster change runbook](./roster-change-runbook.md)). Check the
+   rendered entry first with
+   `tsx scripts/promote-manual.ts --key qwen4-27b --spec <reviewed private spec> --dry-run`; without
+   `--dry-run` that script refuses the live llama-swap.
 5. Owner-confirmed gateway deploy with `scripts/deploy-gateway.sh deploy <accepted-full-sha>`, then
    authenticated private and public edge canaries against the new ID and a tested rollback.
 

@@ -203,6 +203,7 @@ describe("runStrixServerBenchmark reasoning separation", () => {
       cacheIdleSlots: "off",
     });
     let writtenJson = "";
+    const sentHeaders: unknown[] = [];
     const sse = [
       'data: {"choices":[{"delta":{"reasoning_content":"Let me find the marker..."}}]}',
       'data: {"choices":[{"delta":{"content":"ALPHA-7429"}}]}',
@@ -222,7 +223,10 @@ describe("runStrixServerBenchmark reasoning separation", () => {
         "--repetitions", "1",
       ],
       {
-        fetchImpl: async () => new Response(sse, { status: 200, headers: { "content-type": "text/event-stream" } }),
+        fetchImpl: async (_url, init) => {
+          sentHeaders.push(init?.headers);
+          return new Response(sse, { status: 200, headers: { "content-type": "text/event-stream" } });
+        },
         now: () => "2026-12-21T13:00:00.000Z",
         stdout: () => undefined,
         stderr: () => undefined,
@@ -234,6 +238,8 @@ describe("runStrixServerBenchmark reasoning separation", () => {
       },
     );
     expect(code).toBe(0);
+    expect(sentHeaders.length).toBeGreaterThan(0);
+    for (const headers of sentHeaders) expect(headers).toMatchObject({ "x-content-capture": "none" });
     const report = JSON.parse(writtenJson) as { summaries: Array<{ oraclePasses: number; p50TtftMs: number | null }> };
     expect(report.summaries[0]?.oraclePasses).toBe(1);
     expect(report.summaries[0]?.p50TtftMs).not.toBeNull();
