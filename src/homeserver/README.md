@@ -1400,6 +1400,15 @@ or a `tool_choice` that demands a call (`INFER-685`). The llama.cpp spellings `g
 `function_call` are refused too. Use `qwen4-35b-a3b` for JSON and `stop`; no Qwen 4 entry is proven to
 honour a demanded tool call. A request that names no model is never given this id.
 
+JSON formats on Loom (`INFER-694`, off): a changed Qwen 4 package (`INFER-693`) enforces a compiled
+constraint on the GPU. For ids in `LOOM_CONSTRAINED_MODEL_IDS` the chat route compiles `response_format` and sends the
+table as `constraint`; a caller that sends `constraint` itself gets `400`. The set is empty until that
+package is live, because the stock package ignores the field. The compiler accepts `type`, `properties`,
+`required`, `additionalProperties`, `items`, `minItems`, `maxItems`, `minLength`, `maxLength`, `enum`,
+`const`, `anyOf`, one-branch `allOf` and local `$ref`. It refuses every other rule (`pattern`, `format`,
+number ranges, `oneOf`) with `400`, and so does a schema whose table exceeds 256 KiB or a request that
+also offers `tools`. `max_tokens` can still cut an answer short.
+
 **Turning thinking off from pi (`INFER-678`).** pi sends no thinking field unless the model entry has
 `"compat": { "thinkingFormat": "qwen-chat-template" }`, so `--thinking off` alone changes nothing.
 Set it for `qwen38-27b`, `qwen4-35b-a3b`, `ornith-1.5-35b` and `gemma4`; the owner template is
