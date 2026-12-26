@@ -19,8 +19,13 @@ const ENV: Record<string, string> = {
   HOMESERVER_KEY_DEFAULT_RPM: "1000",
   HOMESERVER_KEY_DEFAULT_TPM: "1000000",
   HOMESERVER_SYSTEMONE_MODELS: "clef-flash",
+  // Set, not deleted: loadEnv() fills a missing variable from a .env in the working directory, which
+  // could point these tests at a real backend.
+  HOMESERVER_MAINTENANCE_MODE: "off",
+  HOMESERVER_STARTUP_EXCLUSIVE_UNTIL: "2020-01-01T00:00:00.000Z",
+  HOMESERVER_API_KEYS: "",
+  HOMESERVER_ADMIN_API_KEYS: "",
 };
-const UNSET = ["HOMESERVER_MAINTENANCE_MODE", "HOMESERVER_STARTUP_EXCLUSIVE_UNTIL", "HOMESERVER_API_KEYS", "HOMESERVER_ADMIN_API_KEYS", "LLAMASWAP_BASE_URL"];
 /** Backend reads that never start a model. */
 const READ_ONLY = new Set(["GET /running", "GET /v1/models"]);
 
@@ -39,6 +44,7 @@ const messages = [{ role: "user", content: "hello" }];
 
 const SURFACES: Array<[string, () => Promise<Response>]> = [
   ["chat completions", () => post("/v1/chat/completions", { model: "m1", messages })],
+  ["chat completions without a model", () => post("/v1/chat/completions", { messages })],
   ["System One", () => post("/v1/systemone", { model: "clef-flash", state: "hello", questions: { q: { type: "choice", instructions: "Is it a greeting?", criteria: { yes: "a greeting", no: "anything else" } } } })],
   ["prompt utility tokenize", () => post("/v1/models/m1/tokenize", { content: "hello" })],
   ["prompt utility apply-template", () => post("/v1/models/m1/apply-template", { messages })],
@@ -50,7 +56,7 @@ const SURFACES: Array<[string, () => Promise<Response>]> = [
 ];
 
 beforeAll(async () => {
-  for (const key of [...Object.keys(ENV), ...UNSET, "LMSTUDIO_BASE_URL"]) previousEnv.set(key, process.env[key]);
+  for (const key of [...Object.keys(ENV), "LMSTUDIO_BASE_URL", "LLAMASWAP_BASE_URL"]) previousEnv.set(key, process.env[key]);
   dir = mkdtempSync(join(tmpdir(), "hs-fence-surfaces-"));
   initDb(join(dir, "test.db"));
   upstream = createServer((req, res) => {
@@ -60,8 +66,8 @@ beforeAll(async () => {
     res.end(JSON.stringify(req.url === "/running" ? { running: [] } : req.url === "/v1/models" ? { data: [{ id: "m1", object: "model" }] } : {}));
   });
   await new Promise<void>((done) => upstream.listen(0, "127.0.0.1", done));
-  Object.assign(process.env, ENV, { LMSTUDIO_BASE_URL: `http://127.0.0.1:${(upstream.address() as { port: number }).port}/v1` });
-  for (const key of UNSET) delete process.env[key];
+  const origin = `http://127.0.0.1:${(upstream.address() as { port: number }).port}`;
+  Object.assign(process.env, ENV, { LMSTUDIO_BASE_URL: `${origin}/v1`, LLAMASWAP_BASE_URL: origin });
   resetConfig();
 
   const { mintKey } = await import("../src/homeserver/keystore.js");
@@ -73,10 +79,19 @@ beforeAll(async () => {
   });
   base = `http://127.0.0.1:${handle.port}`;
   stopGateway = handle.stop;
-  const opened = await post("/admin/maintenance/window", { action: "open", ttlSeconds: 120, drainTimeoutSeconds: 2 });
+});
+
+async function openWindow(): Promise<void> {
+  const opened = await post("/admin/maintenance/window", { action: "open", ttlSeconds: 120, drainTimeoutSeconds: 5 });
   expect(opened.status).toBe(201);
   token = (await opened.json() as { token: string }).token;
-});
+}
+
+async function closeWindow(): Promise<void> {
+  expect((await post("/admin/maintenance/window", { action: "close", token })).status).toBe(200);
+}
+
+const modelCalls = (): string[] => backendCalls.filter((c) => !READ_ONLY.has(c));
 
 afterAll(async () => {
   await stopGateway?.();
@@ -90,27 +105,45 @@ afterAll(async () => {
 });
 
 describe("an open exclusive window (INFER-606)", () => {
+  beforeAll(openWindow);
+  afterAll(closeWindow);
+
   for (const [name, call] of SURFACES) {
     it(`refuses ${name} as busy without a model-starting backend call`, async () => {
       backendCalls = [];
       const text = await (await call()).text();
-      // "busy" rather than any refusal: a malformed probe would also be refused and prove nothing.
       expect(text).toContain("server_busy");
-      expect(backendCalls.filter((c) => !READ_ONLY.has(c))).toEqual([]);
+      expect(modelCalls()).toEqual([]);
     });
   }
 
-  it("cannot load a System One model through MCP at all, window or not", async () => {
+  it("holds an accepted MCP submit_batch job back from the backend", async () => {
+    backendCalls = [];
+    const text = await (await mcp("submit_batch", { tasks: [{ model: "m1", prompt: "hello" }] })).text();
+    const jobId = /"job_id\\*":\s*\\*"([^"\\]+)/.exec(text)?.[1];
+    expect(jobId, text).toBeDefined();
+    await new Promise((resolve) => setTimeout(resolve, 300)); // time enough for the first attempt
+    expect(modelCalls()).toEqual([]);
+    await mcp("job_cancel", { job_id: jobId });
+  });
+});
+
+// The same probes without a window: each reaches the backend, so the window is what refused them.
+describe("without a window (INFER-606)", () => {
+  for (const [name, call] of SURFACES) {
+    it(`lets ${name} reach the backend`, async () => {
+      backendCalls = [];
+      await (await call()).text();
+      expect(modelCalls()).not.toEqual([]);
+    });
+  }
+});
+
+describe("a System One model through MCP (INFER-606)", () => {
+  it("cannot be loaded even without a window", async () => {
     backendCalls = [];
     expect(await (await mcp("ask", { model: "clef-flash", prompt: "hello" })).text()).toContain("model_not_allowed");
     expect(await (await mcp("tokenize", { model: "clef-flash", text: "hello" })).text()).toContain("tokenizer_unsupported");
-    expect(backendCalls.filter((c) => !READ_ONLY.has(c))).toEqual([]);
-  });
-
-  it("is what refused them: chat reaches the backend once the window closes", async () => {
-    expect((await post("/admin/maintenance/window", { action: "close", token })).status).toBe(200);
-    backendCalls = [];
-    await (await post("/v1/chat/completions", { model: "m1", messages })).text();
-    expect(backendCalls).toContain("POST /v1/chat/completions");
+    expect(modelCalls()).toEqual([]);
   });
 });

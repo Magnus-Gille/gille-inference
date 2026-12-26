@@ -4979,6 +4979,7 @@ export function startGateway(
           onLeaseLost: options.onLeaseLost,
         }),
       observeRunning: getRunningSnapshot,
+      pendingStarts: () => startLeaseRegistry.startLeases().map((lease) => lease.model),
       jobHold: new SocketJobWindowHold({ jobEnforce: cfg.hostMemoryAdmission.jobEnforce === true }),
     },
   );

@@ -1,5 +1,5 @@
 import { randomUUID, timingSafeEqual } from "node:crypto";
-import type { AdmissionController } from "./admission.js";
+import type { AdmissionController, MaintenanceFence } from "./admission.js";
 import { JobQueueHoldError, JobQueueHoldTooLongError, type JobQueueHold, type JobWindowHold } from "./job-window-hold.js";
 
 /** Margin on the job-queue hold beyond the window's end (INFER-604). */
@@ -50,6 +50,11 @@ export interface MaintenanceWindowDependencies {
   }): Promise<MaintenanceGpuLease>;
   observeRunning(): Promise<Array<{ model: string; state: string; ttlSeconds: number | null }>>;
   /**
+   * INFER-606: models whose start may still happen although no request is in flight, because the
+   * client left after the call had been sent. The window waits until each is ready or its lease ends.
+   */
+  pendingStarts?: () => string[];
+  /**
    * INFER-604: holds the M5 job queue for the window's lifetime (no job starts; refused while a
    * job runs). Absent = no job queue on this host.
    */
@@ -65,6 +70,8 @@ interface ActiveWindow {
   /** The job-queue hold; one confirmed hold covers the whole window (never renewed). */
   jobHold: JobQueueHold | null;
   timer: NodeJS.Timeout;
+  /** The operator's fence from before the window, put back when it ends. */
+  previousFence: MaintenanceFence | null;
   evidence: MaintenanceWindowEvidence;
 }
 
@@ -90,6 +97,8 @@ export class ExclusiveMaintenanceWindow {
   private readonly createToken: () => string;
   private opening = false;
   private active: ActiveWindow | null = null;
+  /** A closed window whose lease is not released yet: its fence still stands and is about to lift. */
+  private closing = false;
 
   constructor(
     private readonly controller: AdmissionController,
@@ -105,11 +114,11 @@ export class ExclusiveMaintenanceWindow {
   }
 
   isBusy(): boolean {
-    return this.opening || this.active !== null;
+    return this.opening || this.closing || this.active !== null;
   }
 
   async open(options: MaintenanceWindowOptions): Promise<OpenMaintenanceWindowResult> {
-    if (this.opening || this.active !== null) {
+    if (this.isBusy()) {
       throw new MaintenanceWindowBusyError("an exclusive maintenance window is already active");
     }
     if (!Number.isFinite(options.ttlMs) || options.ttlMs <= 0) {
@@ -124,6 +133,7 @@ export class ExclusiveMaintenanceWindow {
     let jobHold: JobQueueHold | null = null;
     let jobHoldExpiresAtMs = 0;
     let fenceEngaged = false;
+    let previousFence: MaintenanceFence | null = null;
     const operationAbort = new AbortController();
     const abortFromClient = (): void => operationAbort.abort();
     options.signal?.addEventListener("abort", abortFromClient, { once: true });
@@ -172,11 +182,16 @@ export class ExclusiveMaintenanceWindow {
       }
       // Cover both bounded drain phases as well as the requested command window. Once the drain is
       // proven, renew to the exact operator TTL so evidence and automatic restore agree.
+      previousFence = this.controller.maintenanceFence();
       this.controller.setMaintenanceMode(true, options.ttlMs + 2 * options.drainTimeoutMs, "exclusive");
       fenceEngaged = true;
       await this.waitForDrain(options.drainTimeoutMs, operationAbort.signal);
       const runningModels = await this.waitForStableResidency(options.drainTimeoutMs, operationAbort.signal);
       operationAbort.signal.throwIfAborted();
+      // A slow observation can outlast the fence, and then a request may have started a model.
+      if (this.controller.maintenanceScopeNow() !== "exclusive") {
+        throw new MaintenanceWindowDrainError("the fence expired before the drain was proven; retry the window");
+      }
       // Let the manager's release timer run before the controller's lazy fallback can admit a
       // request. The extra second is only an ordering guard; evidence still names the requested
       // window deadline, and closeInternal restores both resources together.
@@ -204,11 +219,11 @@ export class ExclusiveMaintenanceWindow {
         });
       }, options.ttlMs);
       timer.unref();
-      this.active = { token, lease, timer, evidence, jobHold };
+      this.active = { token, lease, timer, evidence, jobHold, previousFence };
       jobHold = null; // owned by the active window from here on
       return { token, evidence };
     } catch (error) {
-      if (fenceEngaged) this.controller.setMaintenanceMode(false);
+      if (fenceEngaged) this.controller.restoreMaintenanceFence(previousFence);
       if (jobHold !== null) await this.deps.jobHold?.release(jobHold.id);
       if (lease !== null) await lease.release();
       throw error;
@@ -232,12 +247,14 @@ export class ExclusiveMaintenanceWindow {
   private async closeInternal(token: string): Promise<void> {
     const active = this.active;
     if (active === null || !tokensEqual(token, active.token)) return;
+    this.closing = true;
     this.active = null;
     clearTimeout(active.timer);
     try {
       await active.lease.release();
     } finally {
-      this.controller.setMaintenanceMode(false);
+      this.controller.restoreMaintenanceFence(active.previousFence);
+      this.closing = false;
       // Released last: no job may start before the GPU work is fenced off again.
       if (active.jobHold !== null) await this.deps.jobHold?.release(active.jobHold.id);
     }
@@ -271,7 +288,10 @@ export class ExclusiveMaintenanceWindow {
       const canonical = JSON.stringify(
         [...snapshot].sort((a, b) => a.model.localeCompare(b.model)),
       );
-      if (!snapshot.some((entry) => entry.state === "starting") && canonical === previous) {
+      const ready = new Set(snapshot.filter((entry) => entry.state === "ready").map((entry) => entry.model));
+      const startPending = snapshot.some((entry) => entry.state === "starting")
+        || (this.deps.pendingStarts?.() ?? []).some((model) => !ready.has(model));
+      if (!startPending && canonical === previous) {
         return JSON.parse(canonical) as Array<{ model: string; state: string; ttlSeconds: number | null }>;
       }
       if (this.now() >= deadline) {

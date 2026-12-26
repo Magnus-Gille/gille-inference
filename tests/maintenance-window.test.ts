@@ -137,6 +137,82 @@ describe("ExclusiveMaintenanceWindow", () => {
     expect(ctrl.snapshot().maintenanceMode).toBe(false);
   });
 
+  it("stays busy until a closing window has lifted its own fence (INFER-606)", async () => {
+    const ctrl = controller();
+    let finishRelease!: () => void;
+    const window = new ExclusiveMaintenanceWindow(ctrl, {
+      acquireLease: async () => ({ release: () => new Promise<void>((resolve) => { finishRelease = resolve; }) }),
+      observeRunning: async () => [],
+    });
+    const { token } = await window.open({ ttlMs: 60_000, drainTimeoutMs: 500, model: "m1", purpose: "test" });
+    const closed = window.close(token);
+    expect(window.isBusy()).toBe(true);
+    expect(ctrl.maintenanceScopeNow()).toBe("exclusive");
+    await expect(
+      window.open({ ttlMs: 60_000, drainTimeoutMs: 500, model: "m1", purpose: "test" }),
+    ).rejects.toBeInstanceOf(MaintenanceWindowBusyError);
+    finishRelease();
+    await closed;
+    expect(window.isBusy()).toBe(false);
+    expect(ctrl.maintenanceScopeNow()).toBe("off");
+  });
+
+  it.each(["guest", "exclusive"] as const)("puts back the operator's own %s fence after a failed and a closed window (INFER-606)", async (scope) => {
+    let now = 0;
+    const ctrl = new AdmissionController({ maxInflight: 1, ownerQueueMaxMs: 20, retryAfterAtCapSeconds: 1, now: () => now });
+    let state = "starting";
+    const window = new ExclusiveMaintenanceWindow(ctrl, {
+      acquireLease: async () => ({ release: async () => undefined }),
+      observeRunning: async () => [{ model: "m1", state, ttlSeconds: null }],
+      now: () => now,
+      sleep: async (ms) => { now += ms; },
+    });
+    ctrl.setMaintenanceMode(true, 10_000, scope);
+    await expect(
+      window.open({ ttlMs: 1_000, drainTimeoutMs: 100, model: "m1", purpose: "test" }),
+    ).rejects.toBeInstanceOf(MaintenanceWindowDrainError);
+    expect(ctrl.maintenanceScopeNow()).toBe(scope);
+    state = "ready";
+    const { token } = await window.open({ ttlMs: 1_000, drainTimeoutMs: 200, model: "m1", purpose: "test" });
+    await window.close(token);
+    expect(ctrl.maintenanceScopeNow()).toBe(scope);
+    now = 10_001;
+    expect(ctrl.maintenanceScopeNow()).toBe("off");
+  });
+
+  it("refuses the window when the fence expired during a slow residency read (INFER-606)", async () => {
+    let now = 0;
+    const ctrl = new AdmissionController({ maxInflight: 1, ownerQueueMaxMs: 20, retryAfterAtCapSeconds: 1, now: () => now });
+    let reads = 0;
+    const window = new ExclusiveMaintenanceWindow(ctrl, {
+      acquireLease: async () => ({ release: async () => undefined }),
+      observeRunning: async () => { if (++reads === 2) now += 5_000; return []; },
+      now: () => now,
+      sleep: async (ms) => { now += ms; },
+    });
+    await expect(
+      window.open({ ttlMs: 1_000, drainTimeoutMs: 1_000, model: "m1", purpose: "test" }),
+    ).rejects.toThrow(/fence expired/);
+    expect(ctrl.maintenanceScopeNow()).toBe("off");
+  });
+
+  it("waits for a start that an absent client left behind (INFER-606)", async () => {
+    let now = 0;
+    let state: string | null = null;
+    const window = new ExclusiveMaintenanceWindow(controller(), {
+      acquireLease: async () => ({ release: async () => undefined }),
+      observeRunning: async () => (state === null ? [] : [{ model: "m1", state, ttlSeconds: null }]),
+      pendingStarts: () => ["m1"],
+      now: () => now,
+      sleep: async (ms) => { now += ms; },
+    });
+    const options = { ttlMs: 1_000, drainTimeoutMs: 500, model: "m1", purpose: "test" };
+    await expect(window.open(options)).rejects.toBeInstanceOf(MaintenanceWindowDrainError);
+    state = "ready";
+    const { token } = await window.open(options);
+    await window.close(token);
+  });
+
   it("restores admission if the canonical lease is reclaimed", async () => {
     const ctrl = controller();
     let onLeaseLost: (() => void) | undefined;

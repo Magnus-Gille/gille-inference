@@ -19,6 +19,11 @@
 export type Lane = "owner" | "guest";
 export type MaintenanceScope = "guest" | "exclusive";
 
+export interface MaintenanceFence {
+  scope: MaintenanceScope;
+  expiresAtMs: number | null;
+}
+
 export interface AdmissionState {
   maxInflight: number;
   inflight: number; // total slots in use across both lanes
@@ -980,6 +985,28 @@ export class AdmissionController {
       for (const lane of this.lanes) lane.drainQueue();
     }
     return this.effectiveMaintenanceMode();
+  }
+
+  /** The operator's own fence in force now, for `restoreMaintenanceFence`; null when there is none. */
+  maintenanceFence(): MaintenanceFence | null {
+    if (!this.maintenanceMode) return null;
+    if (this.maintenanceExpiresAtMs !== null && this.now() > this.maintenanceExpiresAtMs) return null;
+    return { scope: this.maintenanceScope, expiresAtMs: this.maintenanceExpiresAtMs };
+  }
+
+  /** Put back a fence that an exclusive window replaced, with its original deadline (INFER-606). */
+  restoreMaintenanceFence(fence: MaintenanceFence | null): void {
+    const remainingMs = fence === null || fence.expiresAtMs === null ? undefined : fence.expiresAtMs - this.now();
+    if (fence === null || (remainingMs !== undefined && remainingMs <= 0)) {
+      this.setMaintenanceMode(false);
+      return;
+    }
+    this.setMaintenanceMode(true, remainingMs, fence.scope);
+    // A guest-only fence lets owner traffic through, so wake what waited behind the exclusive one.
+    if (fence.scope === "guest") {
+      this.drainQueue();
+      for (const lane of this.lanes) lane.drainQueue();
+    }
   }
 
   /** Whether maintenance/bench mode is currently engaged. */
