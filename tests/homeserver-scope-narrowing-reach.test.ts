@@ -26,6 +26,7 @@ const ROUTES: Probe[] = [
   { name: "GET /v1/models", method: "GET", path: "/v1/models" },
   { name: "GET /models/residency", method: "GET", path: "/models/residency" },
   { name: "GET /ops/summary", method: "GET", path: "/ops/summary" },
+  { name: "GET /ops/host", method: "GET", path: "/ops/host" },
   { name: "GET /portal/me", method: "GET", path: "/portal/me" },
   { name: "GET /portal/capture-policy", method: "GET", path: "/portal/capture-policy" },
   { name: "GET /admin/keys", method: "GET", path: "/admin/keys" },

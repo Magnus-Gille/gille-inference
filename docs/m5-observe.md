@@ -106,6 +106,10 @@ write, and that an unlisted account (`nobody`) cannot read.
 - **On-box Remote Control** (`claude-op`): `cat /var/lib/m5-observe/snapshot.txt` or read
   `snapshot.json`.
 - **Owner on the Mac**: `ssh m5 cat /var/lib/m5-observe/snapshot.txt`.
+- **Owner in a browser**: the gateway page `/host` (INFER-601), with a minted owner key of scope
+  `agent` or `admin`. The page itself holds no data; it reads `GET /ops/host`, a fixed selection of
+  the snapshot, `alerts.jsonl` and `history.jsonl` (worst sample per 10 minutes over 48 h). Missing
+  or stopped files are named on the page and never shown as "no alerts".
 - **Cloud threads and any MCP client with an owner key**: the gateway MCP tool `host_snapshot`
   (`view`: `summary` text report, `full` JSON, `alerts`, `history`; `lines` for the last two). It
   is visible to a minted owner key with scope `agent` or `admin`, and to an owner-consented
@@ -197,7 +201,7 @@ be enabled (it reloads `/etc/apparmor.d` at boot; the unit has `Wants=`/`After=`
   `isolation.fd_denied` instead of hiding them.
 The argv secret scan is linear in the size of the command line.
 
-## Owner push for critical alerts (INFER-616)
+## Owner push for critical alerts and lasting warnings (INFER-616, INFER-601)
 
 The collector stays network-free. A separate oneshot, `m5-observe-notify.timer` →
 `m5-observe-notify.service`, runs `notify.py` about once a minute.
@@ -209,7 +213,7 @@ The collector stays network-free. A separate oneshot, `m5-observe-notify.timer` 
 - **What is sent:** the snapshot's critical alerts are diffed against what was already sent
   (`/var/lib/m5-observe-notify/state.json`). A critical alert not sent yet is pushed, including
   one first raised as a warning that has since become critical. A sent alert that has left the
-  snapshot is pushed as `cleared`. Warnings are never pushed. One message holds at most 10 lines
+  snapshot is pushed as `cleared`, once it has been gone for 10 minutes. One message holds at most 10 lines
   and 3000 bytes; only the alerts that fit are recorded as sent, and the rest go out on the next
   run (INFER-624), so a burst is delayed, never dropped. New criticals go before clears; a
   pending clear stays in the state and is sent later (the state keeps up to 4000 keys, or 2000
@@ -224,9 +228,21 @@ The collector stays network-free. A separate oneshot, `m5-observe-notify.timer` 
   of reports: one alert rejected on several failed sends counts once per attempt). If that retry queue
   cannot be saved either (a full disk), the journal says so. A queued critical that the current
   snapshot lists only as a warning is sent marked "(now below critical)".
+- **Flapping alerts (INFER-601):** the owner is told `cleared` only when the alert has been gone for
+  10 minutes (`CLEAR_AFTER_S`). One that comes back sooner sends nothing, so the last message
+  ("critical") stays true. One that comes back later than that is pushed as critical again, also when no run
+  in between saw it end. Both this and the 30 minutes below are timed by when the snapshots were taken, so
+  an old snapshot read again proves nothing new. The timers are in the state (`gone`, at most 200 keys; past that, or when
+  the state is over three quarters of its 1 MiB limit, a clear goes out at once). `observer-stale` clears at once: it already takes 5 minutes to be raised.
+- **Lasting warnings (INFER-601):** a warning that has been listed for 30 minutes (`WARN_AFTER_S`) is
+  pushed once as `warning for over 30 min: …`. Dips shorter than 10 minutes do not restart the wait. At most
+  one digest of warnings is delivered per hour, only when no critical or clear is waiting; what does not
+  fit is counted and not repeated. A warning that has lasted long enough is kept (`digest` in the
+  state) until it is delivered, also when it ends before that. The end of a warning is not pushed. At most 200 warnings are
+  followed at a time (`warn` in the state).
 - **Why a diff, not a log:** there is no log cursor, so a torn read, a log rewrite or a clock step
   cannot skip an alert. A critical that appears and clears between two runs (about a minute) is
-  not seen. An alert that dips back to a warning stays "sent" until it disappears, so a value
+  not seen. A critical that dips back to a warning stays "sent" until it disappears, so a value
   hovering at a threshold is pushed once, not every minute. A truncated alert list clears nothing.
   A model server run inside an interpreter (`python -m vllm`) is critical only through its GPU use.
 - **Stale snapshots:** a snapshot more than 5 minutes off the clock is not used to raise or clear
