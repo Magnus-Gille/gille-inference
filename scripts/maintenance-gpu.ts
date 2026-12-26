@@ -2,7 +2,8 @@
 /**
  * Run one owner-approved GPU job as a transient system unit inside its own exclusive maintenance
  * window (INFER-599). See docs/gpu-window-launcher.md. The admin key comes only from
- * M5_MAINTENANCE_KEY and reaches neither sudo nor the job.
+ * M5_MAINTENANCE_KEY and is passed on to neither sudo nor the job. The job runs under the same
+ * account, though, so it could read it from this process: run only drivers the owner trusts.
  */
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
@@ -17,6 +18,7 @@ import {
   runGpuUnitInWindow,
   unitRuntimeSeconds,
   abortBeforeExpirySeconds,
+  GPU_WINDOW_RESTORE_SECONDS,
   type GpuLaunchOutcome,
   type GpuUnitIdentity,
 } from "../src/homeserver/gpu-window-launcher.js";
@@ -24,7 +26,7 @@ import { unitIsGone } from "../src/homeserver/gpu-unit-guard.js";
 import { captureCommand, localUnitReader } from "../src/homeserver/gpu-unit-reader.js";
 import { parseGatewayBaseUrl } from "../src/homeserver/halogen-gateway-url.js";
 import { childEnvironmentWithoutMaintenanceKey } from "../src/homeserver/maintenance-window-client.js";
-import { runningSnapshot, unloadAll } from "../src/homeserver/strix-residency.js";
+import { loadModels, runningSnapshot, unloadAll } from "../src/homeserver/strix-residency.js";
 
 const LLAMA_SWAP = "http://127.0.0.1:8091";
 const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
@@ -34,20 +36,6 @@ async function identity(): Promise<GpuUnitIdentity> {
   const group = (await readFile("/etc/group", "utf8")).split("\n").map((l) => l.split(":")).find((f) => f[2] === String(me.gid))?.[0];
   if (group === undefined) throw new Error("the caller's primary group has no name");
   return { user: me.username, uid: me.uid, group, path: `${dirname(process.execPath)}:/usr/local/bin:/usr/bin:/bin` };
-}
-
-/** One tiny request per model; llama-swap loads it. */
-async function loadResidents(models: string[], signal: AbortSignal): Promise<void> {
-  for (const model of models) {
-    const response = await fetch(`${LLAMA_SWAP}/v1/chat/completions`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ model, messages: [{ role: "user", content: "Reply with exactly OK." }], max_tokens: 2, temperature: 0 }),
-      signal,
-    });
-    await response.arrayBuffer();
-    if (!response.ok) throw new Error(`loading ${model} returned HTTP ${response.status}`);
-  }
 }
 
 async function main(): Promise<void> {
@@ -119,7 +107,7 @@ async function main(): Promise<void> {
       await unloadAll(LLAMA_SWAP);
       signal.throwIfAborted();
     },
-    loadResidents,
+    loadResidents: (models, signal) => loadModels(LLAMA_SWAP, models, signal, GPU_WINDOW_RESTORE_SECONDS * 1_000),
     residency: () => runningSnapshot(LLAMA_SWAP),
   }).catch((error: unknown) => {
     if (!(error instanceof GpuLaunchError)) throw error;

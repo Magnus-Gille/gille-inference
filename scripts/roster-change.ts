@@ -99,7 +99,8 @@ import {
   type RosterConfig,
   type RosterServingSpec,
 } from "../src/homeserver/roster-change.js";
-import { assertKeyShape, checkKey, gateBWarmupRequest, keyCheckProblems, readMaintenanceKey, type KeyCheck } from "./gate-b-calibration.js";
+import { assertKeyShape, checkKey, keyCheckProblems, readMaintenanceKey, type KeyCheck } from "./gate-b-calibration.js";
+import { gateBWarmupRequest } from "../src/homeserver/strix-residency.js";
 import { promoteTransactionally, promotionPending, readPendingRecovery, recoverTransactionally } from "./promote-manual.js";
 import { boundFetch } from "./release-canary.js";
 

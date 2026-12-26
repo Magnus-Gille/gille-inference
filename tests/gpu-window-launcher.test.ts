@@ -14,6 +14,7 @@ import {
   runGpuUnitInWindow,
   type GpuLaunchDependencies,
 } from "../src/homeserver/gpu-window-launcher.js";
+import { loadModels } from "../src/homeserver/strix-residency.js";
 
 const GIB = 1024 ** 3;
 const T0 = Date.parse("2027-01-01T00:00:00.000Z");
@@ -143,7 +144,7 @@ describe("GPU window launcher: arguments", () => {
     expect(unit).toBe("gille-gpu-job-0123abcd.service");
     expect(argv).not.toContain("--user");
     expect(argv).toContain("--uid=owner");
-    for (const p of ["Type=exec", "SupplementaryGroups=render video", "RuntimeMaxSec=600", "TimeoutStopSec=30", "OOMScoreAdjust=1000", "MemoryMax=20G", "MemorySwapMax=0", "NoNewPrivileges=yes", "KillMode=control-group"]) expect(argv).toContain(p);
+    for (const p of ["Type=exec", "SupplementaryGroups=render video", "RuntimeMaxSec=600", "TimeoutStopSec=30", "OOMScoreAdjust=1000", "MemoryMax=20G", "MemorySwapMax=0", "NoNewPrivileges=yes", "InaccessiblePaths=-/run/user/1000", "KillMode=control-group"]) expect(argv).toContain(p);
     expect(argv.join(" ")).not.toContain("private words");
     expect(() => gpuUnitLaunch({ plan: plan(), identity: { ...identity, uid: 0 }, runId: "0123abcd", commandFile: "/c", runtimeSeconds: 600, now: T0 })).toThrow(/not root/);
   });
@@ -209,6 +210,26 @@ describe("GPU window launcher: lifecycle", () => {
     expect(r.events).toEqual(["open", "unload", "write", "start", "gone", "remove", "restore:a,b", "close"]);
     expect(Number(property(r.argvs[0]!, "RuntimeMaxSec"))).toBe(1800 - 30 - 60 - GPU_WINDOW_MARGIN_SECONDS - GPU_WINDOW_RESTORE_SECONDS);
     expect(outcome.residentsRestored).toBe(true);
+  });
+
+  it("loads each model with the request it answers: decision models do not answer chat", async () => {
+    const paths: string[] = [];
+    const swap = (async (url: unknown, init?: RequestInit) => {
+      const path = new URL(String(url)).pathname;
+      const { model } = JSON.parse(String(init?.body)) as { model: string };
+      paths.push(`${model}${path}`);
+      expect(init).toHaveProperty("dispatcher");
+      return json((model === "clef-flash") === (path === "/v1/systemone") ? 200 : 500, {});
+    }) as typeof fetch;
+    await loadModels("http://swap", ["clef-flash", "chatty"], AbortSignal.timeout(5_000), 600_000, swap);
+    expect(paths).toEqual(["clef-flash/v1/systemone", "chatty/v1/chat/completions"]);
+    const down = (async () => json(502, {})) as unknown as typeof fetch;
+    await expect(loadModels("http://swap", ["chatty"], AbortSignal.timeout(5_000), 600_000, down)).rejects.toThrow(/loading chatty returned HTTP 502/);
+  });
+
+  it("says so when the job reached the time limit systemd enforces", async () => {
+    const r = rig({ jobMs: 1650_000, jobExit: 143 });
+    expect(await runGpuUnitInWindow(plan(), r.deps)).toMatchObject({ runtimeSeconds: 1650, exitCode: 143, stopReason: "the job reached its time limit" });
   });
 
   it("starts nothing when the granted window is too short, and releases it", async () => {

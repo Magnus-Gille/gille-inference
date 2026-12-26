@@ -41,16 +41,19 @@ function blocks(text: string): Array<Record<string, string>> {
   });
 }
 
-/** The GPU groups by name and by number, since a unit may name either. */
-async function gpuGroupIds(reader: UnitReader): Promise<Set<string>> {
+/** The GPU groups by name and number, since a unit may name either, and the accounts in them. */
+async function gpuGroups(reader: UnitReader): Promise<{ ids: Set<string>; members: Set<string> }> {
   const ids = new Set<string>(GPU_GROUPS);
+  const members = new Set<string>();
   const text = await reader.readFile("/etc/group");
   if (text === null) throw new Error("/etc/group is missing");
   for (const line of text.split("\n")) {
-    const [name, , gid] = line.split(":");
-    if ((GPU_GROUPS as readonly string[]).includes(name ?? "") && gid !== undefined && gid !== "") ids.add(gid);
+    const [name, , gid, users] = line.split(":");
+    if (!(GPU_GROUPS as readonly string[]).includes(name ?? "")) continue;
+    if (gid !== undefined && gid !== "") ids.add(gid);
+    for (const user of (users ?? "").split(",")) if (user.trim() !== "") members.add(user.trim());
   }
-  return ids;
+  return { ids, members };
 }
 
 /** Active, about to be started by a queued systemd job, or stopped with a process left behind. */
@@ -76,18 +79,19 @@ export async function activeTransientGpuUnits(reader: UnitReader): Promise<Activ
   const units = listed.stdout.split("\n").map((l) => l.trim().split(/\s+/)[0] ?? "").filter((u) => u !== "");
   if (units.length === 0) return [];
   const shown = await reader.systemctl([
-    "show", "--no-pager", "-p", "Id,Transient,ActiveState,ControlGroup,Job,TriggeredBy,Group,SupplementaryGroups,InvocationID", "--", ...units,
+    "show", "--no-pager", "-p", "Id,Transient,ActiveState,ControlGroup,Job,TriggeredBy,User,Group,SupplementaryGroups,InvocationID", "--", ...units,
   ]);
   if (shown.code !== 0) throw new Error(`systemctl show failed (${shown.code})`);
   const rows = blocks(shown.stdout);
   if (rows.length !== units.length || rows.some((r) => r["Id"] === undefined || r["Transient"] === undefined)) {
     throw new Error("systemctl show returned an incomplete unit inventory");
   }
-  const groups = await gpuGroupIds(reader);
+  const { ids, members } = await gpuGroups(reader);
   const found: ActiveGpuUnit[] = [];
   for (const r of rows) {
     if (r["Transient"] !== "yes") continue;
-    if (![r["Group"] ?? "", ...(r["SupplementaryGroups"] ?? "").split(/\s+/)].some((g) => groups.has(g))) continue;
+    const named = [r["Group"] ?? "", ...(r["SupplementaryGroups"] ?? "").split(/\s+/)].some((g) => ids.has(g));
+    if (!named && !members.has(r["User"] ?? "")) continue;
     if ((r["TriggeredBy"] ?? "") === "" && !(await mayStillRun(r, r["Id"]!, reader))) continue;
     found.push({ unit: r["Id"]!, invocationId: r["InvocationID"] ?? "" });
   }

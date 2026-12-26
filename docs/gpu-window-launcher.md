@@ -43,11 +43,12 @@ with it. Pass settings with `/usr/bin/env NAME=value` before the command, never 
 - **The window is released only when the unit is proven gone**, by systemd and by an empty cgroup,
   twice in a row, without a queued systemd job.
 - **It is also released only to a healthy host in its opening state.** No OOM event from before the
-  unload to after the restoration, at least 8 GiB of usable memory, and llama-swap holding exactly
+  unload to after the restoration, at least 8 GiB of usable memory once the job is gone, and llama-swap holding exactly
   the models it held before (without `--unload-residents`: no others).
 - **A killed launcher is safe while the gateway keeps running.** Nothing closes the window, and
   systemd stops the unit in time. The fence lives in the gateway process, though: a gateway restart
-  opens for traffic again. Check `systemctl list-units 'gille-gpu-*'` before you restart it.
+  opens for traffic again, and models unloaded with `--unload-residents` stay unloaded until
+  someone loads them. Check `systemctl list-units 'gille-gpu-*'` before you restart it.
 - **It stops the job early** on `SIGINT`, `SIGTERM` or `SIGHUP`, when the gateway no longer reports
   this window, after three failed window checks in a row (about 15 to 30 s), when usable host memory
   falls below 8 GiB, or when the host's OOM counter changes. Use Ctrl-C, or `kill` with the launcher
@@ -57,7 +58,10 @@ with it. Pass settings with `/usr/bin/env NAME=value` before the command, never 
   short.
 - **The command stays out of the journal**, sudo's log and the unit definition. It is still visible
   in the process list while it runs, like any command.
-- The unit runs as the owner without a way to gain root, with loopback networking only and no swap.
+- The unit runs as the owner, with loopback networking only and no swap. `sudo` does not work inside
+  it and the owner's own service manager is out of reach. This guards against mistakes, not against a
+  hostile job: it runs under the same account as the launcher and could read the admin key from it.
+  Run only drivers the owner trusts.
 
 The result file is written on failure too, with the reason in `error`.
 
@@ -83,3 +87,4 @@ the window while a transient system unit with the `render` or `video` group is l
 window, even when the driver crashed. That includes a queued or timer-triggered start and a stopped
 unit with a process left. Name other units with `--guard-unit NAME.service`. It waits and
 reports; it never stops a unit. A root unit without those groups is not detected, so name it.
+An account that is listed in one of the groups counts as having it.

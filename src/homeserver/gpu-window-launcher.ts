@@ -183,8 +183,10 @@ export function gpuUnitLaunch(options: {
     "OOMPolicy=kill",
     "OOMScoreAdjust=1000",
     "LimitCORE=0",
-    // No sudo from inside, so the job cannot start a unit that outlives this one.
+    // No sudo from inside, nor by way of the owner's own service manager: a process started there
+    // would be outside this unit.
     "NoNewPrivileges=yes",
+    `InaccessiblePaths=-/run/user/${identity.uid}`,
     // Loopback only. Literal prefixes: systemd on the M5 rejects the address aliases here.
     "IPAddressDeny=0.0.0.0/0 ::/0",
     "IPAddressAllow=127.0.0.0/8 ::1/128",
@@ -240,7 +242,7 @@ export interface GpuLaunchDependencies {
 export interface GpuLaunchOutcome {
   unit: string | null;
   exitCode: number;
-  /** Why the launcher stopped the unit early, or null when the job ended by itself. */
+  /** Why the unit was stopped before its job was done, or null when it ended by itself or from outside. */
   stopReason: string | null;
   runtimeSeconds: number | null;
   windowLost: boolean;
@@ -380,7 +382,9 @@ export async function runGpuUnitInWindow(plan: GpuLaunchPlan, deps: GpuLaunchDep
         }
         stopReason ??= hostUnsafe;
       }
-      if (stopReason !== null) deps.log(`stopping ${unit}: ${stopReason}`);
+      // systemd ends the unit itself at RuntimeMaxSec, before our own deadline signal.
+      if (stopReason === null && exitCode !== 0 && deps.now() >= now + runtimeSeconds * 1_000) stopReason = "the job reached its time limit";
+      if (stopReason !== null) deps.log(`${unit} ends early: ${stopReason}`);
 
       // Ends only with proof, or when the gateway's own expiry has passed. The client must have
       // exited too, since a start request still in flight could create the unit after the check.

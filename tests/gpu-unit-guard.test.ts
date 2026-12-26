@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { activeTransientGpuUnits, assertUnitName, createWindowUnitGuard, unitIsGone, waitForUnitsGone, type UnitReader } from "../src/homeserver/gpu-unit-guard.js";
 import { parseMaintenanceWindowArgs, runGuardedMaintenanceCommand } from "../src/homeserver/maintenance-window-client.js";
 
-interface FakeUnit { transient?: boolean; groups?: string; group?: string; state?: string; invocation?: string; populated?: boolean; job?: string; triggeredBy?: string }
+interface FakeUnit { transient?: boolean; groups?: string; group?: string; state?: string; invocation?: string; user?: string; populated?: boolean; job?: string; triggeredBy?: string }
 
 function host(units: Record<string, FakeUnit>) {
   const control = { units, broken: false };
@@ -12,7 +12,7 @@ function host(units: Record<string, FakeUnit>) {
       const row = (id: string) => {
         const u = control.units[id];
         return [`Id=${id}`, `Transient=${u?.transient === false || u === undefined ? "no" : "yes"}`, `LoadState=${u === undefined ? "not-found" : "loaded"}`,
-          `ActiveState=${u === undefined ? "inactive" : u.state ?? "active"}`, `Group=${u?.group ?? ""}`, `SupplementaryGroups=${u?.groups ?? ""}`,
+          `ActiveState=${u === undefined ? "inactive" : u.state ?? "active"}`, `Group=${u?.group ?? ""}`, `User=${u?.user ?? ""}`, `SupplementaryGroups=${u?.groups ?? ""}`,
           `InvocationID=${u?.invocation ?? "1"}`, `ControlGroup=${u === undefined ? "" : `/system.slice/${id}`}`,
           `TriggeredBy=${u?.triggeredBy ?? ""}`, ...(u?.job === undefined ? [] : [`Job=${u.job}`])].join("\n");
       };
@@ -23,7 +23,7 @@ function host(units: Record<string, FakeUnit>) {
       return { code: 0, stdout: `${ids.map(row).join("\n\n")}\n` };
     },
     async readFile(path) {
-      if (path === "/etc/group") return "root:x:0:\nvideo:x:44:\nrender:x:993:\n";
+      if (path === "/etc/group") return "root:x:0:\nvideo:x:44:\nrender:x:993:gpu-svc,other\n";
       const u = control.units[path.split("/").at(-2)!];
       return u === undefined ? null : `populated ${u.populated === false ? 0 : 1}\nfrozen 0\n`;
     },
@@ -41,8 +41,10 @@ describe("GPU unit guard", () => {
       "primary.service": { group: "video" },
       "llama-swap.service": { transient: false, groups: "render" },
       "session-3.scope": {},
+      "member.service": { user: "gpu-svc" },
+      "nonmember.service": { user: "owner" },
     });
-    expect((await activeTransientGpuUnits(reader)).map((u) => u.unit)).toEqual(["gille-gpu-a.service", "numeric.service", "primary.service"]);
+    expect((await activeTransientGpuUnits(reader)).map((u) => u.unit)).toEqual(["gille-gpu-a.service", "numeric.service", "primary.service", "member.service"]);
   });
 
   it("calls a unit gone only when systemd and its cgroup agree", async () => {

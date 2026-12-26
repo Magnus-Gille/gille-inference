@@ -1,4 +1,6 @@
+import { backendInit } from "./backend-fetch.js";
 import type { StrixResidentEntry } from "./strix-combined-experiment.js";
+import { isSystemOneDecisionModel } from "./systemone-request.js";
 
 const MAX_RESPONSE_BYTES = 4 * 1024 * 1024;
 const RESTORE_TIMEOUT_MS = 600_000;
@@ -120,4 +122,45 @@ export async function restoreResidency(
     await dependencies.sleep(500);
   }
   throw new Error(`restored model ${model} did not reach the ready state`);
+}
+
+/**
+ * The fixed, content-blind request that loads `model` and runs one real inference inside the
+ * sampled window. System One decision models (INFER-558, 2026-12-11: clef-flash answered a chat
+ * completion with HTTP 500 and aborted the run at step 1) get the reviewed typed /v1/systemone
+ * warm-up; every other model keeps the one-token chat completion. Why not a tokenize-only load:
+ * it never exercises first inference, so decode or prompt-cache pages could be missing from the
+ * measured peak (Codex r1 on #595). An unknown decision model still gets a chat completion and
+ * aborts safely; add it to the classifier in systemone-request.ts before it is calibrated.
+ */
+export function gateBWarmupRequest(model: string): { path: string; body: Record<string, unknown> } {
+  return isSystemOneDecisionModel(model, [])
+    ? { path: "/v1/systemone", body: {
+      model,
+      state: ".",
+      questions: { warmup: { type: "noul", instructions: "Is this empty?" } },
+    } }
+    : { path: "/v1/chat/completions", body: { model, messages: [{ role: "user", content: "." }], max_tokens: 1, temperature: 0 } };
+}
+
+/** Loads these models one by one, each with its warm-up request (INFER-599). */
+export async function loadModels(
+  origin: string,
+  models: string[],
+  signal: AbortSignal,
+  timeoutMs: number,
+  fetchImpl: typeof fetch = fetch,
+): Promise<void> {
+  for (const model of models) {
+    const { path, body } = gateBWarmupRequest(model);
+    // Native fetch gives up after 300 s without headers, and a cold load sends none.
+    const response = await fetchImpl(`${origin}${path}`, backendInit({
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(body),
+      signal,
+    }, timeoutMs));
+    await readBounded(response);
+    if (!response.ok) throw new Error(`loading ${model} returned HTTP ${response.status}`);
+  }
 }

@@ -72,7 +72,7 @@ describe.skipIf(!live).concurrent("GPU launcher on a real systemd", () => {
     const g = await gateway(300);
     const dir = mkdtempSync(join(tmpdir(), "gpu-live-"));
     const script = join(dir, "job.sh");
-    writeFileSync(script, `id -un >${dir}/out; id -nG >>${dir}/out; cat /proc/self/cgroup /proc/self/oom_score_adj >>${dir}/out; grep NoNewPrivs /proc/self/status >>${dir}/out; echo "\${M5_MAINTENANCE_KEY:-nokey}" >>${dir}/out; sudo -n true && echo escalated >>${dir}/out; exit 3\n`);
+    writeFileSync(script, `id -un >${dir}/out; id -nG >>${dir}/out; cat /proc/self/cgroup /proc/self/oom_score_adj >>${dir}/out; grep NoNewPrivs /proc/self/status >>${dir}/out; echo "\${M5_MAINTENANCE_KEY:-nokey}" >>${dir}/out; sudo -n true && echo escalated >>${dir}/out; ls /run/user/$(id -u) >/dev/null 2>&1 && echo user-manager >>${dir}/out; exit 3\n`);
     const run = launcher(g.url, "normal", "/bin/bash", script, "argument-not-in-journal");
     expect(await run.done, run.output()).toBe(3);
     const out = readFileSync(join(dir, "out"), "utf8");
@@ -84,6 +84,7 @@ describe.skipIf(!live).concurrent("GPU launcher on a real systemd", () => {
     expect(out).toMatch(/NoNewPrivs:\s+1/);
     expect(out).toContain("nokey");
     expect(out).not.toContain("escalated");
+    expect(out).not.toContain("user-manager");
     expect(g.events.map((e) => e.action)).toEqual(["open", "close"]);
     const journal = spawnSync("sudo", ["-n", "journalctl", "--no-pager", "--since", "-10min"], { encoding: "utf8", maxBuffer: 256 * 1024 * 1024 });
     expect(journal.stdout).toContain(unitOf(run.output()));
