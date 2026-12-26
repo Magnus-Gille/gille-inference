@@ -45,20 +45,22 @@ export interface HostDashboard {
   generated_epoch: number;
   age_seconds: number;
   stale: boolean;
-  /** Missing or doubtful evidence: `alerts_log`, `history_log`, `history_stale`. */
+  /** Missing or doubtful evidence: `alerts_cut`, `alerts_log`, `history_log`, `history_stale`, `processes`, `listeners`. */
   gaps: string[];
   memory: { total_gib: number | null; available_gib: number | null; swap_used_gib: number | null; swap_total_gib: number | null; swap_used_pct: number | null; limit_gib: number | null };
   gpu: { gtt_used_gib: number | null; gtt_total_gib: number | null; busy_pct: number | null };
   load: string[];
   alerts: { severity: string; kind: string | null; text: string }[];
+  /** The observer publishes a bounded list; with `alerts_cut` in `gaps` both totals are minimums. */
   alerts_total: number;
   critical_total: number;
   transitions: { time: string | null; event: string; severity: string | null; text: string }[];
   history: { bucket_seconds: number; hours: number; points: HistoryPoint[] };
-  /** Processes outside supervised units, largest first; growth against the oldest sample in 24 h. */
-  unsupervised: { pid: number; program: string; user: string | null; origin: string | null; unit: string | null; rss_mib: number; gpu: boolean; growth_mib: number | null; growth_hours: number | null }[];
+  /** Processes outside supervised units, largest first; growth against the oldest sample in 24 h.
+   *  null when the snapshot has no process list (unknown, not "none"); `listeners` likewise. */
+  unsupervised: { pid: number; program: string; user: string | null; origin: string | null; unit: string | null; rss_mib: number; gpu: boolean; growth_mib: number | null; growth_hours: number | null }[] | null;
   unsupervised_total: number;
-  listeners: { scope: string; address: string; program: string | null; user: string | null; unit: string | null; supervised: boolean | null }[];
+  listeners: { scope: string; address: string; program: string | null; user: string | null; unit: string | null; supervised: boolean | null }[] | null;
   listeners_total: number;
   /** null when the kernel journal could not be read (unknown, not "none"). */
   oom_kills: { time: string | null; program: string | null; unit: string | null; rss_mib: number | null }[] | null;
@@ -141,7 +143,12 @@ export async function readHostDashboard(options: { dir?: string; nowMs?: number 
 
   const memory = rec(snap["memory"]);
   const cards = list(snap["gpu"]);
-  const alerts = list(snap["alerts"]);
+  // The observer's own marker for a cut list (collect.py) says something about the list and is no alert.
+  const published = list(snap["alerts"]);
+  const alerts = published.filter((a) => a["key"] !== "alerts-truncated");
+  if (alerts.length < published.length) gaps.unshift("alerts_cut");
+  if (!Array.isArray(snap["processes"])) gaps.push("processes");
+  if (!Array.isArray(snap["listeners"])) gaps.push("listeners");
   const loose = list(snap["processes"])
     .filter((p) => p["supervised"] !== true && num(p["pid"]) !== null)
     .sort((a, b) => (num(b["rss_mib"]) ?? 0) - (num(a["rss_mib"]) ?? 0));
@@ -187,7 +194,7 @@ export async function readHostDashboard(options: { dir?: string; nowMs?: number 
       text: str(e["text"]) ?? str(e["key"]) ?? "?",
     })),
     history: { bucket_seconds: BUCKET_SECONDS, hours: HISTORY_HOURS, points },
-    unsupervised: loose.slice(0, MAX_ROWS).map((p) => {
+    unsupervised: !Array.isArray(snap["processes"]) ? null : loose.slice(0, MAX_ROWS).map((p) => {
       const rss = num(p["rss_mib"]) ?? 0;
       const from = first.get(JSON.stringify([p["pid"], p["comm"], p["user"]]));
       return {
@@ -203,7 +210,7 @@ export async function readHostDashboard(options: { dir?: string; nowMs?: number 
       };
     }),
     unsupervised_total: loose.length,
-    listeners: listeners.slice(0, MAX_LISTENERS).map((l) => ({
+    listeners: !Array.isArray(snap["listeners"]) ? null : listeners.slice(0, MAX_LISTENERS).map((l) => ({
       scope: str(l["scope"], 20) ?? "?",
       address: `${str(l["proto"], 8) ?? "?"} ${str(l["addr"], 80) ?? "?"}:${num(l["port"]) ?? "?"}`,
       program: str(l["comm"], 80),

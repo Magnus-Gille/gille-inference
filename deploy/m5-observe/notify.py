@@ -238,6 +238,8 @@ def track_warnings(alerts, warn, now, clear_after, truncated, room=MAX_TRACKED):
     `room` are followed; the rest wait for room.
     """
     listed = {a["key"] for a in alerts}
+    for k in [k for k, w in warn.items() if k in listed and w[1] and now - w[1] >= clear_after]:
+        del warn[k]  # back after the whole window, though no run in between saw it end: a new warning
     for a in alerts:
         w = warn.get(a["key"])
         if w is not None:
@@ -254,8 +256,11 @@ def track_warnings(alerts, warn, now, clear_after, truncated, room=MAX_TRACKED):
 
 
 def plan(alerts, gen, state, host="", reinstalled=False, head=None, synthetic=False, now=0,
-         clear_after=CLEAR_AFTER_S, warn_after=WARN_AFTER_S):
+         clear_after=CLEAR_AFTER_S, warn_after=WARN_AFTER_S, seen_at=None):
     """(message lines, new state) from the snapshot's alerts and what was already sent.
+
+    `now` is the clock and paces the digests; `seen_at` is when the snapshot was taken (default
+    `now`) and times how long an alert has lasted or been gone, so an old snapshot proves nothing new.
 
     Only events that fit in this one message (MAX_LINES lines and MAX_TEXT bytes) change the
     state; the rest stay pending and go out on the next run, so a burst never drops an alert.
@@ -270,6 +275,7 @@ def plan(alerts, gen, state, host="", reinstalled=False, head=None, synthetic=Fa
     # A truncated alert list may lack active alerts: nothing is cleared from it.
     truncated = "alerts-truncated" in active
     now = int(now)
+    seen_at = now if seen_at is None else int(seen_at)
     missing = dict(state.get("gone", {})) if state else {}  # sent key -> when it was first missing
     warn = {k: list(v) for k, v in state.get("warn", {}).items()} if state else {}
     warned_at = min(state.get("warned_at", 0), now) if state else 0
@@ -279,10 +285,14 @@ def plan(alerts, gen, state, host="", reinstalled=False, head=None, synthetic=Fa
     if not room:
         missing = {}
     if not synthetic:
-        track_warnings(alerts, warn, now, clear_after, truncated, room)
+        track_warnings(alerts, warn, seen_at, clear_after, truncated, room)
     events = []  # (line, key, raise?)
     seen = set()  # one snapshot may repeat a key (e.g. a process with several sockets)
     texts = {a["key"]: a.get("text") or a["key"] for a in alerts if a.get("severity") == "critical"}
+    # A critical that is back after the whole window, though no run in between saw it end, is news again.
+    for k in [k for k, t in missing.items() if k in texts and k in sent and seen_at - t >= clear_after]:
+        del sent[k], missing[k]
+    known = dict(sent)  # what counts as sent if this message is not delivered
     # The backlog drains first, in the order it was queued, so it can never be starved by new
     # bursts; then new criticals; clears come last (INFER-624, Codex r2 on #641).
     for key in list(pending):
@@ -310,8 +320,8 @@ def plan(alerts, gen, state, host="", reinstalled=False, head=None, synthetic=Fa
             # Not for the observer-down alert, which already needs STALE_S to be raised. A key without
             # room for a timer clears at once, as before INFER-601.
             if k != STALE_KEY and (k in missing or len(missing) < room):
-                missing[k] = min(missing.get(k, now), now)
-                if now - missing[k] < clear_after:
+                missing[k] = min(missing.get(k, seen_at), seen_at)
+                if seen_at - missing[k] < clear_after:
                     continue
             events.append(("cleared: " + clean(k, 120), k, False))
     lines = list(head or [])
@@ -376,11 +386,11 @@ def plan(alerts, gen, state, host="", reinstalled=False, head=None, synthetic=Fa
             del sent[k]
     # If the send fails, nothing is marked sent, but every critical seen now is still queued, so
     # one that clears before the retry is not lost (Codex r2 on #641).
-    waiting = {"gone": {k: v for k, v in missing.items() if k in (state["sent"] if state else {})}}
+    waiting = {"gone": {k: v for k, v in missing.items() if k in known}}
     unsent = dict(state.get("pending", {})) if state else {}
     lost = enqueue(unsent, [(key, line[len("CRITICAL: "):]) for line, key, is_raise in events
                             if is_raise and key not in unsent])
-    fallback = {"sent": dict(state["sent"]) if state else {}, "pending": unsent,
+    fallback = {"sent": known, "pending": unsent,
                 "dropped": (state.get("dropped", 0) if state else 0) + lost, "down": False,
                 "hold": list(state.get("hold", [])) if state else [], **waiting}
     # A warning joins the owed digest as soon as it has lasted long enough, so one that ends before
@@ -391,7 +401,7 @@ def plan(alerts, gen, state, host="", reinstalled=False, head=None, synthetic=Fa
     for a in [] if synthetic else alerts:
         w = warn.get(a["key"])
         if (a.get("severity") != "warning" or w is None or w[2] or a["key"] in sent or a["key"] in pending
-                or now - w[0] < warn_after):
+                or seen_at - w[0] < warn_after):
             continue
         w[2] = 1
         line = "warning for over %d min: %s" % (warn_after // 60, clean(a.get("text") or a["key"]))
@@ -478,7 +488,7 @@ def main():
         fallback["down"] = state["down"]
     else:
         lines, new_state, fallback = plan(alerts, gen, state, host, reinstalled, now=now,
-                                          clear_after=a.clear_after, warn_after=a.warn_after)
+                                          clear_after=a.clear_after, warn_after=a.warn_after, seen_at=parse_time(gen))
     if lines:
         text = render(lines, host)
         if a.dry_run:

@@ -613,6 +613,34 @@ describe("m5-observe notifier", () => {
       expect(saved().warn).toEqual({});
     });
 
+    itLinux("an alert back after the whole window is a new one, also when the runs in between are missing", async () => {
+      await at(0, [SWAP, LISTENER]);
+      expect(await at(30, [SWAP, LISTENER])).toEqual(["warning for over 30 min: swap 59 % used"]);
+      await at(100, []);
+      expect(await at(109, [])).toEqual([]);
+      // The send of the new critical fails once: it is still news on the retry.
+      status = 500;
+      await at(111, [SWAP, LISTENER]);
+      expect(Object.keys(saved().pending)).toEqual([LISTENER.key]);
+      expect(saved().sent).toEqual({});
+      status = 200;
+      expect(await at(112, [SWAP, LISTENER])).toEqual([`CRITICAL: ${LISTENER.text}`]);
+      expect(await at(140, [SWAP, LISTENER])).toEqual([]);
+      expect(await at(141, [SWAP, LISTENER])).toEqual(["warning for over 30 min: swap 59 % used"]);
+    });
+
+    itLinux("times alerts by when the snapshot was taken, so an old one read again proves nothing new", async () => {
+      await at(0, [SWAP, LISTENER]);
+      await at(27, [SWAP]);
+      await run(["--clear-after", "600"], iso(31)); // the snapshot of minute 27 again
+      expect(received).toHaveLength(1);
+      await at(33, [SWAP]);
+      expect(received.at(-1)!.body.text).toContain("warning for over 30 min");
+      await run(["--clear-after", "600"], iso(37.5)); // gone for 10 minutes on the clock, 6 in evidence
+      expect(received).toHaveLength(2);
+      expect(await at(38, [SWAP])).toEqual([`cleared: ${LISTENER.key}`]);
+    });
+
     itLinux("never pushes a warning that was gone for the whole window before 30 minutes", async () => {
       await at(0, [SWAP]);
       await at(10, []);

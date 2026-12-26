@@ -109,7 +109,7 @@ describe("host overview report", () => {
     // Newest first; a transition newer than the snapshot is left out.
     expect(r.transitions.map((t) => t.text)).toEqual(["MemAvailable 10 GiB", "listens"]);
     // Largest first, supervised left out; growth against the oldest sample of the last day.
-    expect(r.unsupervised.map((p) => [p.pid, p.growth_mib, p.growth_hours, p.gpu])).toEqual([[30, 3072 - 1025, 10, true], [20, -100, 10, false]]);
+    expect(r.unsupervised!.map((p) => [p.pid, p.growth_mib, p.growth_hours, p.gpu])).toEqual([[30, 3072 - 1025, 10, true], [20, -100, 10, false]]);
     const text = JSON.stringify(r);
     for (const leak of ["cmd", "argc", "sessions", "100.64.1.2", "summary_text"]) expect(text).not.toContain(leak);
   });
@@ -166,7 +166,7 @@ describe("host overview report", () => {
     const proc = (start?: number) => ({ pid: 30, comm: "python3", user: "magnus", supervised: false, rss_mib: 3072, start });
     const growth = async (start?: number) => {
       writeFileSync(join(dir, "snapshot.json"), JSON.stringify(snapshot({ processes: [proc(start)] })));
-      const [p] = (await report()).unsupervised;
+      const [p] = (await report()).unsupervised!;
       return [p!.growth_mib, p!.growth_hours];
     };
     expect(await growth(EPOCH - 90_000)).toEqual([3072 - 1025, 10]);
@@ -192,6 +192,28 @@ describe("host overview report", () => {
     }
     appendFileSync(join(dir, "snapshot.json"), "}");
     expect(await readHostDashboard({ dir })).toEqual({ status: "unavailable", reason: "the snapshot is not valid JSON" });
+  });
+
+  it("keeps a missing process or port list unknown instead of empty", async () => {
+    for (const [field, gap] of [["processes", "unsupervised"], ["listeners", "listeners"]] as const) {
+      for (const value of [undefined, null, { a: 1 }]) {
+        writeFileSync(join(dir, "snapshot.json"), JSON.stringify(snapshot({ alerts: [], [field]: value })));
+        const r = await report(), c = core();
+        expect(r[gap]).toBeNull();
+        expect(r.gaps).toEqual([field]);
+        expect(plain(c.verdict(r))).toEqual({ level: "warning", text: "Inga larm, men underlaget är ofullständigt" });
+        expect(plain(field === "processes" ? c.processes(r) : c.ports(r))).toEqual([]);
+      }
+    }
+  });
+
+  it("says that the alert list was cut instead of counting the observer's marker as a warning", async () => {
+    const alerts = [...Array.from({ length: 2000 }, (_, i) => ({ key: `c${i}`, severity: "critical", text: "c" })),
+      { key: "alerts-truncated", kind: "observer", severity: "warning", text: "more than 2000 alerts; rest omitted" }];
+    writeFileSync(join(dir, "snapshot.json"), JSON.stringify(snapshot({ alerts })));
+    const r = await report();
+    expect(r).toMatchObject({ gaps: ["alerts_cut"], alerts_total: 2000, critical_total: 2000 });
+    expect(plain(core().verdict(r)).text).toBe("Minst 2000 kritiska larm");
   });
 
   it("survives malformed observer fields", async () => {

@@ -121,13 +121,18 @@ globalThis.HostCore = (() => {
   function verdict(r) {
     const crit = r.critical_total;
     const warn = r.alerts_total - crit;
+    const least = r.gaps.includes("alerts_cut") ? "minst " : "";
+    const first = least ? "Minst " : "";
     if (r.stale) return { level: "critical", text: "Mätningen har stannat. Siffrorna nedan är gamla." };
-    if (crit > 0) return { level: "critical", text: count(crit, "kritiskt larm", "kritiska larm") + (warn > 0 ? " och " + count(warn, "varning", "varningar") : "") };
-    if (warn > 0) return { level: "warning", text: "Inget kritiskt, " + count(warn, "varning", "varningar") };
+    if (crit > 0) return { level: "critical", text: first + count(crit, "kritiskt larm", "kritiska larm") + (warn > 0 ? " och " + least + count(warn, "varning", "varningar") : "") };
+    if (warn > 0) return { level: "warning", text: "Inget kritiskt, " + least + count(warn, "varning", "varningar") };
     if (r.gaps.length > 0) return { level: "warning", text: "Inga larm, men underlaget är ofullständigt" };
     return { level: "good", text: "Inga larm" };
   }
   const GAPS = {
+    alerts_cut: "Det finns fler larm än mätningen kan lista. Antalen är minimivärden.",
+    processes: "Processlistan saknas i mätningen.",
+    listeners: "Listan över öppna portar saknas i mätningen.",
     alerts_log: "Loggen över larmändringar gick inte att läsa helt.",
     history_log: "Historiken gick inte att läsa helt. Kurvorna kan ha luckor.",
     history_stale: "Historiken har slutat fyllas på. Kurvorna slutar för tidigt.",
@@ -173,7 +178,7 @@ globalThis.HostCore = (() => {
   const from = (p) => [own(ORIGINS, p.origin) || p.origin, p.unit].filter(Boolean).join(", ") || "okänt";
 
   function processes(r) {
-    return r.unsupervised.map((p) => [
+    return (r.unsupervised || []).map((p) => [
       p.program + " (" + p.pid + ")", p.user || "okänd", from(p), mib(p.rss_mib),
       p.growth_mib === null ? "" : (p.growth_mib > 0 ? "+" : p.growth_mib < 0 ? "−" : "") + mib(Math.abs(p.growth_mib)) + " på " + one.format(p.growth_hours) + " h",
       p.gpu ? "ja" : "",
@@ -183,7 +188,7 @@ globalThis.HostCore = (() => {
   function ports(r) {
     const order = Object.keys(SCOPES);
     const rank = (l) => { const i = order.indexOf(l.scope); return i < 0 ? 0 : i; };
-    return r.listeners.map((l, i) => ({ l, i })).sort((a, b) => rank(a.l) - rank(b.l) || a.i - b.i).map(({ l }) => [
+    return (r.listeners || []).map((l, i) => ({ l, i })).sort((a, b) => rank(a.l) - rank(b.l) || a.i - b.i).map(({ l }) => [
       own(SCOPES, l.scope) || l.scope, l.address, l.program || "okänt", l.user || "okänd", l.unit || "",
       l.supervised === true ? "ja" : l.supervised === false ? "nej" : "okänt",
     ]);
@@ -321,10 +326,10 @@ globalThis.HostCore = (() => {
     }) : [el("li", "muted", "Inga aktiva larm.")]));
     if (r.alerts_total > r.alerts.length) $("alerts").append(el("li", "muted", "Ytterligare " + (r.alerts_total - r.alerts.length) + " larm visas inte."));
     drawCharts();
-    table($("procs"), ["Program (pid)", "Användare", "Startad från", "Minne", "Ändring senaste dygnet", "Använder GPU"], C.processes(r), "Inga.", [3, 4]);
-    if (r.unsupervised_total > r.unsupervised.length) $("procs").append(el("div", "muted", "De " + r.unsupervised.length + " största av " + r.unsupervised_total + "."));
-    table($("ports"), ["Nås från", "Adress", "Program", "Användare", "Tjänst", "Övervakad"], C.ports(r), "Inga.", []);
-    if (r.listeners_total > r.listeners.length) $("ports").append(el("div", "muted", r.listeners.length + " av " + r.listeners_total + " visas."));
+    table($("procs"), ["Program (pid)", "Användare", "Startad från", "Minne", "Ändring senaste dygnet", "Använder GPU"], C.processes(r), r.unsupervised === null ? "Okänt: listan saknas i mätningen." : "Inga.", [3, 4]);
+    if (r.unsupervised && r.unsupervised_total > r.unsupervised.length) $("procs").append(el("div", "muted", "De " + r.unsupervised.length + " största av " + r.unsupervised_total + "."));
+    table($("ports"), ["Nås från", "Adress", "Program", "Användare", "Tjänst", "Övervakad"], C.ports(r), r.listeners === null ? "Okänt: listan saknas i mätningen." : "Inga.", []);
+    if (r.listeners && r.listeners_total > r.listeners.length) $("ports").append(el("div", "muted", r.listeners.length + " av " + r.listeners_total + " visas."));
     table($("changes"), ["Tid", "Händelse", "Larm"], C.changes(r), r.gaps.includes("alerts_log") ? "Loggen gick inte att läsa." : "Inga larmändringar.", []);
     table($("ooms"), ["Tid", "Program", "Tjänst", "Minne"], C.ooms(r), r.oom_kills === null ? "Okänt: systemloggen gick inte att läsa." : "Inga i den lästa delen av systemloggen.", [3]);
   }
@@ -351,6 +356,10 @@ globalThis.HostCore = (() => {
     // Another tab may have remembered a newer key: only the key this tab gives up is removed.
     stored("localStorage", (s) => { if (k || s.getItem(STORE) === old) s.removeItem(STORE); });
     if (k) stored(remember ? "localStorage" : "sessionStorage", (s) => s.setItem(STORE, k));
+  }
+  /** Once a key is remembered, the copy this tab kept for itself would outlive "forget": drop it. */
+  function dropSessionCopy(k) {
+    stored("sessionStorage", (s) => { if (k && s.getItem(STORE) === k) s.removeItem(STORE); });
   }
   function showLogin() {
     seq++; report = null;
@@ -403,7 +412,12 @@ globalThis.HostCore = (() => {
 
   // A key forgotten or replaced in another tab is forgotten or replaced here too, view included.
   window.addEventListener("storage", (e) => {
-    if (e.storageArea !== stored("localStorage", (s) => s) || (e.key !== STORE && e.key !== null) || (key && !remembered)) return;
+    if (e.storageArea !== stored("localStorage", (s) => s) || (e.key !== STORE && e.key !== null)) return;
+    for (const k of [e.oldValue, e.newValue]) {
+      dropSessionCopy(k);
+      if (key && k === key) remembered = true; // the same key as here: it is now shared with the other tabs
+    }
+    if (key && !remembered) return;
     const now = readKey("localStorage");
     if (now === key) return;
     key = now; remembered = now !== "";
@@ -412,6 +426,7 @@ globalThis.HostCore = (() => {
 
   remembered = readKey("localStorage") !== "";
   key = readKey("localStorage") || readKey("sessionStorage");
+  if (remembered) dropSessionCopy(key);
   load();
 })();
 </script>
