@@ -224,7 +224,7 @@ describe.skipIf(process.platform !== "linux")("m5-host-guard (INFER-595)", () =>
     expect(run("verify").stdout).toContain("world-accessible again");
     expect(run("rollback").status).toBe(0);
     expect(existsSync(join(dir, "etc/udev/rules.d/99-m5-host-guard-gpu.rules"))).toBe(false);
-  });
+  }, 30_000); // runs the installer repeatedly: 3-4 s on an idle machine
 
   it("plan is read-only and names what would be blocked", () => {
     const r = run("plan");

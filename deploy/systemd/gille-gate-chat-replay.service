@@ -1,0 +1,47 @@
+# Nightly offloadability replay (INFER-565) on the isolated M5. Runbook and install steps:
+# docs/nightly-offloadability-runbook.md. deploy-gateway.sh does not install this unit.
+#
+# On the isolated host the live database is readable only by gille-gateway, below a mode-0700
+# directory, and <tree>/data is an empty root-owned mount point (scripts/service-isolation.sh). The
+# job therefore runs under that identity with the same mounts as the isolated autonomy tick. It does
+# not get gateway.env: its own settings and key are all it can use.
+[Unit]
+Description=Nightly offloadability replay through the gateway (INFER-565)
+After=home-gateway.service
+
+[Service]
+Type=oneshot
+User=gille-gateway
+Group=gille-gateway
+WorkingDirectory=/home/magnus/home-server-eval
+EnvironmentFile=/etc/gille-inference/gateway/replay.env
+ExecStart=/bin/bash /home/magnus/home-server-eval/deploy/gate-chat-replay-nightly.sh
+TimeoutStartSec=4h
+BindReadOnlyPaths=/home/magnus/home-server-eval
+BindPaths=/var/lib/gille-inference/gateway/data:/home/magnus/home-server-eval/data
+ReadOnlyPaths=/home/magnus/home-server-eval
+ReadWritePaths=/var/lib/gille-inference/gateway/data
+InaccessiblePaths=-/etc/gille-inference/gateway/gateway.env
+InaccessiblePaths=-/home/magnus/home-server-eval/.claude
+InaccessiblePaths=-/home/magnus/home-server-eval/.codex
+InaccessiblePaths=-/home/magnus/home-server-eval/.ssh
+InaccessiblePaths=-/home/magnus/home-server-eval/.git
+InaccessiblePaths=-/home/magnus/home-server-eval/.pi-code-loop
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+PrivateDevices=true
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=tmpfs
+PrivateTmp=true
+PrivateMounts=true
+ProtectControlGroups=true
+ProtectKernelModules=true
+ProtectKernelTunables=true
+ProtectKernelLogs=true
+ProtectClock=true
+LockPersonality=true
+RestrictSUIDSGID=true
+RemoveIPC=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+UMask=0077
