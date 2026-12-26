@@ -220,7 +220,7 @@ export async function runGuardedMaintenanceCommand(
 export function parseMaintenanceWindowArgs(argv: string[]): MaintenanceWindowClientPlan & { evidencePath?: string; guardUnits: string[] } {
   const separator = argv.indexOf("--");
   if (separator < 0 || separator === argv.length - 1) {
-    throw new Error("usage: maintenance-window [--base-url URL] [--ttl-seconds N] [--drain-timeout-seconds N] [--evidence FILE] [--guard-unit NAME.service]... -- command ...");
+    throw new Error("usage: maintenance-window --base-url URL [--ttl-seconds N] [--drain-timeout-seconds N] [--evidence FILE] [--guard-unit NAME.service]... -- command ...");
   }
   const flags = argv.slice(0, separator);
   const value = (name: string): string | undefined => {
@@ -247,7 +247,11 @@ export function parseMaintenanceWindowArgs(argv: string[]): MaintenanceWindowCli
     }
     return number;
   };
-  const rawBaseUrl = value("--base-url") ?? "http://127.0.0.1:8080";
+  // No default: the live gateway does not listen on loopback, so a guess would aim at the wrong origin.
+  const rawBaseUrl = value("--base-url");
+  if (rawBaseUrl === undefined) {
+    throw new Error("--base-url is required: use the verified gateway origin (deploy/README.md)");
+  }
   let baseUrl: URL;
   try {
     baseUrl = new URL(rawBaseUrl);

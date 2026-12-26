@@ -212,11 +212,12 @@ dependency closure. Any such need requires a new approval and a new runbook.
 
 ## Apply and verify
 
-**Blocked until `INFER-563`:** live apply and rollback stop and start the backend; an idle check
-does not fence new requests, and restart propagation can destroy the gateway's process-local
-fence. Do not run them until a verified exclusive maintenance window survives the full operation
-([ADR-010](./adr-010-m5-host-security-ownership.md), `AGENTS.md`). Artifact and compatibility
-checks stay allowed.
+**Blocked:** live apply and rollback stop and start the backend, and an idle check does not fence new
+requests. There is no reviewed runner that replaces the binary inside an exclusive maintenance window
+held until residency is restored; `npm run op -- roster` changes roster entries only. A restart must
+also leave the gateway running, or its process-local fence is lost. Do not run the live steps until
+such a runner exists ([ADR-010](./adr-010-m5-host-security-ownership.md), `AGENTS.md`). Artifact and
+compatibility checks stay allowed.
 
 Using the approved operator procedure:
 

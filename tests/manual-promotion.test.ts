@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 
-import { runCapabilityProbes, validateSystemOneWarmupResponse } from "../scripts/promote-manual.js";
+import { runCapabilityProbes, targetsLiveBackend, validateSystemOneWarmupResponse } from "../scripts/promote-manual.js";
 import {
   PROMOTION_DEFAULTS,
   PromotionRolledBackError,
@@ -1003,6 +1003,32 @@ describe("interrupted promotion recovery (INFER-545)", () => {
       expect(res.stderr).toMatch(/interrupted .*--recover/s);
       expect(readFileSync(config, "utf8")).toBe(BASE_CONFIG);
       expect(existsSync(`${config}.promote.pending`)).toBe(true);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  it("CLI refuses to change or recover the live llama-swap outside a window (INFER-563)", () => {
+    expect(targetsLiveBackend("/etc/gille-inference/llama-swap/config.yaml", ["true"])).toBe(true);
+    expect(targetsLiveBackend("/etc/gille-inference/x/../llama-swap/config.yaml", ["true"])).toBe(true);
+    expect(targetsLiveBackend("/tmp/config.yaml", ["sudo", "systemctl", "restart", "llama-swap.service"])).toBe(true);
+    expect(targetsLiveBackend("/tmp/config.yaml", ["true"])).toBe(false);
+
+    const dir = mkdtempSync(join(tmpdir(), "promote-live-"));
+    try {
+      const spec = join(dir, "spec.yaml");
+      writeFileSync(spec, FULL_SPEC_TEXT);
+      const env = { ...process.env };
+      delete env["LLAMASWAP_CONFIG"];
+      delete env["PROMOTE_RESTART_CMD"];
+      for (const [args, procedure] of [
+        [["--key", "manual-35b", "--spec", spec], "roster run"],
+        [["--recover"], "roster recover"],
+      ] as const) {
+        const res = spawnSync(process.execPath, ["--import", "tsx", join(__dirname, "..", "scripts", "promote-manual.ts"), ...args], { encoding: "utf8", env });
+        expect(res.status).not.toBe(0);
+        expect(res.stderr).toContain(`npm run op -- ${procedure}`);
+      }
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

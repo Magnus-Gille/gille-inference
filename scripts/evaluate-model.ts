@@ -13,7 +13,7 @@
  *   npx tsx scripts/evaluate-model.ts --evaluation-id <opaque-id> --model-id <org/model> --gguf <path> --dry-run
  *   npx tsx scripts/evaluate-model.ts --registry-verify-only
  *
- * ENV (all optional)
+ * ENV (optional unless noted)
  *   MODELS_DIR                 /home/magnus/models
  *   EVAL_MODEL_PORT             9099
  *   EVAL_MODEL_CTX              8192
@@ -24,7 +24,7 @@
  *   LLAMA_SERVER_BIN            /home/magnus/llama.cpp/build/bin/llama-server
  *   LLAMASWAP_URL               http://127.0.0.1:8091
  *   M5_MAINTENANCE_KEY           owner/admin gateway key (never inherited by llama-server)
- *   EVAL_MODEL_GATEWAY_URL      gateway admin URL
+ *   EVAL_MODEL_GATEWAY_URL      verified gateway origin (required for a real run, no default)
  *   EVAL_MODEL_MAINTENANCE_TTL_S 7200
  *   EVAL_MODEL_MAINTENANCE_DRAIN_TIMEOUT_S 60
  */
@@ -63,7 +63,6 @@ import {
 
 const DEFAULT_MODELS_DIR = "/home/magnus/models";
 const DEFAULT_LLAMA_SERVER_BIN = "/home/magnus/llama.cpp/build/bin/llama-server";
-const DEFAULT_GATEWAY_URL = "http://127.0.0.1:8080";
 const DEFAULT_PORT = 9099;
 const DEFAULT_CTX = 8192;
 const DEFAULT_REPEATS = 1;
@@ -91,7 +90,7 @@ const BIN = process.env["LLAMA_SERVER_BIN"] ?? DEFAULT_LLAMA_SERVER_BIN;
 const LLAMASWAP_URL = (process.env["LLAMASWAP_URL"] ?? "http://127.0.0.1:8091").replace(/\/$/, "");
 const REGISTRY = process.env["EVAL_MODEL_REGISTRY"] ?? DEFAULT_REGISTRY_PATH;
 const MAINTENANCE_KEY = process.env["M5_MAINTENANCE_KEY"] ?? "";
-const GATEWAY_URL = (process.env["EVAL_MODEL_GATEWAY_URL"] ?? DEFAULT_GATEWAY_URL).replace(/\/$/, "");
+const GATEWAY_URL = (process.env["EVAL_MODEL_GATEWAY_URL"] ?? "").trim().replace(/\/$/, "");
 const MAINTENANCE_TTL_S = Number(process.env["EVAL_MODEL_MAINTENANCE_TTL_S"] ?? DEFAULT_MAINTENANCE_TTL_S);
 const MAINTENANCE_DRAIN_TIMEOUT_S = Number(
   process.env["EVAL_MODEL_MAINTENANCE_DRAIN_TIMEOUT_S"] ?? DEFAULT_MAINTENANCE_DRAIN_TIMEOUT_S,
@@ -587,6 +586,10 @@ async function main(): Promise<void> {
     return;
   }
 
+  // No default: the live gateway does not listen on loopback (INFER-563).
+  if (GATEWAY_URL === "") {
+    throw new Error("EVAL_MODEL_GATEWAY_URL is required: use the verified gateway origin (deploy/README.md)");
+  }
   const entry = await runProtectedEvaluation(candidate, {
     apiKey: MAINTENANCE_KEY,
     baseUrl: GATEWAY_URL,

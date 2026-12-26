@@ -7,8 +7,12 @@
  * gives a named model plus a reviewed serving-contract spec the same guarantee.
  *
  *   tsx scripts/promote-manual.ts --key ornith-1.5-35b --spec deploy/specs/ornith-1.5-35b.yaml --dry-run
- *   tsx scripts/promote-manual.ts --key ornith-1.5-35b --spec deploy/specs/ornith-1.5-35b.yaml
- *   tsx scripts/promote-manual.ts --key inkling-2-mini --spec <private-spec> --replace
+ *
+ * This CLI refuses to change the live llama-swap (INFER-563): it would restart the backend without
+ * draining the gateway or fencing new requests. A live change goes through `npm run op -- roster run`,
+ * and a recovery through `npm run op -- roster recover`; both run the transaction below inside an
+ * exclusive maintenance window. Without --dry-run the CLI works only on another config and restart
+ * command (tests, a scratch llama-swap).
  *
  * --replace (INFER-545) swaps the serving contract of one entry that is already in the roster,
  * under the same transaction; rolling back is the same command with the previous spec.
@@ -16,8 +20,7 @@
  * Interrupted runs: once a backup is written, `<config>.promote.pending` records it until the
  * promotion either succeeds or has rolled back and restarted. If the process dies in between, the
  * disk may hold the new config while the service still runs the old one, so every later run
- * refuses until `--recover` restores that backup, restarts the service and clears the record:
- *   tsx scripts/promote-manual.ts --recover
+ * refuses until a recovery restores that backup, restarts the service and clears the record.
  *
  * Runs on the inference node. Production install/restart additionally requires the exact
  * release/target/action/verification/rollback approval per deploy/README.md; this tool never
@@ -41,7 +44,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { randomBytes } from "node:crypto";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve as resolvePath } from "node:path";
 import { pathToFileURL } from "node:url";
 
 import {
@@ -107,9 +110,28 @@ export function validateSystemOneWarmupResponse(
   return validateSystemOneResponse(payload, request);
 }
 
+/**
+ * True when this process would change the live backend: its config file or its service (INFER-563).
+ * The roster runner does not pass through here; it calls the transaction inside its own window.
+ */
+export function targetsLiveBackend(configPath: string, restartCommand: readonly string[]): boolean {
+  return resolvePath(configPath) === PROMOTION_DEFAULTS.configPath || restartCommand.some((arg) => /llama-swap/.test(arg));
+}
+
+function refuseLiveBackend(procedure: string): void {
+  if (!targetsLiveBackend(CONFIG, RESTART_CMD)) return;
+  throw new Error(
+    `[promote-manual] refusing to change the live llama-swap outside an exclusive maintenance window; ` +
+      `use 'npm run op -- roster ${procedure}' (docs/roster-change-runbook.md)`,
+  );
+}
+
 async function main(): Promise<void> {
   const args = process.argv.slice(2);
-  if (args.length === 1 && args[0] === "--recover") return recover();
+  if (args.length === 1 && args[0] === "--recover") {
+    refuseLiveBackend("recover");
+    return recover();
+  }
   const keyIdx = args.indexOf("--key");
   const specIdx = args.indexOf("--spec");
   if (keyIdx < 0 || specIdx < 0 || !args[keyIdx + 1] || !args[specIdx + 1]) usage();
@@ -132,6 +154,7 @@ async function main(): Promise<void> {
     return;
   }
 
+  refuseLiveBackend("run");
   const result = await promoteTransactionally(spec, { replace });
   if (result.unchanged) {
     console.log(`[promote-manual] '${result.key}' already matches the spec — nothing written, no restart.`);
@@ -254,7 +277,7 @@ export async function promoteTransactionally(spec: ManualServingSpec, options: P
         lock.assertHeld();
         unlinkDurably(JOURNAL);
       }
-      else if (journalled) console.error(`[promote-manual] state unknown — run with --recover before retrying`);
+      else if (journalled) console.error(`[promote-manual] state unknown — recover before retrying (live: npm run op -- roster recover)`);
       throw error;
     }
     if (journalled) {
@@ -417,7 +440,7 @@ function refuseIfInterrupted(): void {
   const backupId = readFileSync(JOURNAL, "utf8").trim();
   throw new Error(
     `[promote-manual] an earlier promotion was interrupted (backup ${backupId}); the service may not run ` +
-      `the config on disk. Run 'tsx scripts/promote-manual.ts --recover' first — refusing`,
+      `the config on disk. Run 'npm run op -- roster recover' first (promote-manual --recover outside the live config) — refusing`,
   );
 }
 
