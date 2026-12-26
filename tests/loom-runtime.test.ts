@@ -1,0 +1,284 @@
+/** Loom in production (INFER-537): spec, roster pins, installer and the launcher in front of loom-serve. */
+import { spawn, spawnSync, type ChildProcess } from "node:child_process";
+import { createHash } from "node:crypto";
+import { appendFileSync, chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { createServer } from "node:net";
+import { request } from "node:http";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+
+import { afterEach, describe, expect, it } from "vitest";
+
+import { engineCapabilityProbes, parseManualSpec, renderManualEntry, type LoomServingSpec } from "../src/homeserver/manual-promotion.js";
+import { artifactPaths, attestationFor, parseRosterConfig, resolvedRosterSpec, runtimeIdentity } from "../src/homeserver/roster-change.js";
+import { loomPinProblems } from "../scripts/roster-change.js";
+
+const sha = (data: string | Buffer): string => createHash("sha256").update(data).digest("hex");
+const SPEC = readFileSync("deploy/specs/qwen4-35b-a3b-loom.yaml", "utf8");
+const LAUNCHER = "deploy/loom-server.py";
+const MANIFEST = readFileSync("deploy/canary/loom/qwen4-35b-a3b-ud-q4-k-xl-sdk-0.3.0.json", "utf8");
+const RELEASE = "/opt/gille-inference/loom/qwen4-35b-a3b-ud-q4-k-xl-123d03a713ca";
+const base = {
+  ticket: "INFER-537", action: "replace", spec: "deploy/specs/qwen4-35b-a3b-loom.yaml", resolve: {},
+  ggufSha256: "a".repeat(64), windowSeconds: 1800, maxServed: 21, grantOnly: false,
+  loom: { manifestSha256: sha(MANIFEST), launcherSha256: "b".repeat(64) } as Record<string, string>,
+};
+const parse = (patch: Record<string, unknown> = {}): ReturnType<typeof parseRosterConfig> => parseRosterConfig(JSON.stringify({ ...base, ...patch }));
+
+describe("Loom roster spec", () => {
+  it("renders the reviewed launcher call and names only files the manifest pins", () => {
+    const spec = resolvedRosterSpec(SPEC, parse()) as LoomServingSpec;
+    expect(renderManualEntry(spec)).toBe([
+      '  "qwen4-35b-a3b":',
+      "    cmd: |",
+      `      ${RELEASE}/loom-server.py --port \${PORT}`,
+      "      --served-model-name qwen4-35b-a3b",
+      "      --ctx-size 262144 --rows 4 --draft-depth 7",
+      "      --memory-gib 60",
+      "    checkEndpoint: /health",
+      "    ttl: 1800",
+      "",
+    ].join("\n"));
+    expect(artifactPaths(spec)).toEqual([spec.gguf, spec.runtimeBin]);
+    const pinned = (JSON.parse(MANIFEST) as { files: Array<{ path: string }> }).files.map((f) => `${RELEASE}/tree/${f.path}`);
+    expect(pinned).toContain(spec.gguf);
+    expect(engineCapabilityProbes(spec).map((p) => p.name)).toEqual(["tool call", "image"]);
+    expect(engineCapabilityProbes({ ...spec, image: false }).map((p) => p.name)).toEqual(["tool call"]);
+  });
+
+  it("refuses fields of other engines, missing fields and values the launcher would refuse", () => {
+    expect(() => parseManualSpec(`${SPEC}\nctk: q8_0`)).toThrow(/not supported by the loom/);
+    expect(() => parseManualSpec(SPEC.replace(/^memory_gib.*$/m, ""))).toThrow(/memory_gib/);
+    expect(() => parseManualSpec(SPEC.replace("memory_gib: 60", "memory_gib: 96"))).toThrow(/memory_gib/);
+    expect(() => parseManualSpec(SPEC.replace("draft_depth: 7", "draft_depth: 8"))).toThrow(/draft_depth/);
+    expect(() => parseManualSpec(SPEC.replace("image: true", "image: yes"))).toThrow(/image/);
+    const llama = readFileSync("deploy/specs/qwen4-35b-a3b.yaml", "utf8");
+    expect(() => parseManualSpec(`${llama}\nmemory_gib: 60`)).toThrow(/not supported by the llama.cpp/);
+  });
+
+  it("refuses missing, mixed or mismatched pins", () => {
+    expect(() => parse({ runtimeCommit: "c".repeat(40) })).toThrow(/exactly one/);
+    expect(() => parse({ loom: undefined, runtimeCommit: "c".repeat(40) })).toThrow(/resolve/);
+    expect(() => parse({ resolve: { "/operator-resolve/models/": "/home/magnus/models/" } })).toThrow(/none with loom/);
+    expect(() => parse({ loom: { ...base.loom, extra: "a".repeat(64) } })).toThrow(/unknown field/);
+    expect(() => parse({ loom: { manifestSha256: sha(MANIFEST) } })).toThrow(/launcherSha256/);
+    expect(() => resolvedRosterSpec(SPEC, parse({ loom: { ...base.loom, manifestSha256: "0".repeat(64) } }))).toThrow(/release directory/);
+    expect(() => resolvedRosterSpec(SPEC, parse({ grantOnly: true }))).toThrow(/grant-only/);
+    expect(() => resolvedRosterSpec(SPEC.replace(/^gguf: .*$/m, "gguf: /opt/gille-inference/other.gguf"), parse())).toThrow(/own package/);
+    expect(() => resolvedRosterSpec(SPEC.replace("runtime_bin: /opt/gille-inference/loom", "runtime_bin: /home/magnus/loom"), parse())).toThrow(/release directory/);
+  });
+
+  it("attests the manifest instead of a llama.cpp commit", () => {
+    const config = parse();
+    const a = attestationFor({ spec: resolvedRosterSpec(SPEC, config), config, specSha256: "f".repeat(64), at: new Date(0) });
+    expect(a).toMatchObject({ runtimeManifestSha256: sha(MANIFEST), ggufFile: "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf" });
+    expect("runtimeCommit" in a || "runtimeImageSha256" in a).toBe(false);
+    expect(runtimeIdentity(config)).toBe(sha(MANIFEST));
+  });
+});
+
+/** A release directory with a stand-in loom-serve. */
+function release(server: string): { dir: string; spec: LoomServingSpec; config: ReturnType<typeof parseRosterConfig>; manifest: string } {
+  const dir = mkdtempSync(join(tmpdir(), "loom-rel-"));
+  const contents: Record<string, string> = { "bin/loom-serve": server, "package/model.json": "{}\n", "package/parameter/w.gguf": "weights" };
+  for (const [path, text] of Object.entries(contents)) {
+    mkdirSync(dirname(join(dir, "tree", path)), { recursive: true });
+    writeFileSync(join(dir, "tree", path), text);
+  }
+  chmodSync(join(dir, "tree/bin/loom-serve"), 0o755);
+  copyFileSync(LAUNCHER, join(dir, "loom-server.py"));
+  const manifest = JSON.stringify({ preset: "chat", files: Object.entries(contents).map(([path, t]) => ({ path, bytes: t.length, sha256: sha(t) })) });
+  writeFileSync(join(dir, "manifest.json"), manifest);
+  return {
+    dir, manifest,
+    spec: { ...(resolvedRosterSpec(SPEC, parse()) as LoomServingSpec), runtimeBin: join(dir, "loom-server.py"), gguf: join(dir, "tree/package/parameter/w.gguf") },
+    config: parse({ ggufSha256: sha("weights"), loom: { manifestSha256: sha(manifest), launcherSha256: sha(readFileSync(LAUNCHER)) } }),
+  };
+}
+
+describe("Loom release check before a roster change", () => {
+  it("accepts exactly the pinned release and reports each deviation", async () => {
+    const r = release("engine");
+    const check = (patch: Partial<typeof r.config> = {}, path: (p: string) => string | null = () => null): Promise<string[]> => loomPinProblems(r.spec, { ...r.config, ...patch }, path);
+    expect(await check()).toEqual([]);
+    expect(await check({ ggufSha256: "0".repeat(64) })).toEqual([expect.stringMatching(/served GGUF/)]);
+    expect(await check({ loom: { ...r.config.loom!, launcherSha256: "0".repeat(64) } })).toEqual([expect.stringMatching(/launcher sha256/)]);
+    expect(await check({ loom: { ...r.config.loom!, manifestSha256: "0".repeat(64) } })).toEqual([expect.stringMatching(/manifest sha256/)]);
+    expect(await check({}, (p) => (p.endsWith("w.gguf") ? "not root-owned" : null))).toEqual(["not root-owned"]);
+    appendFileSync(join(r.dir, "tree/package/model.json"), "x");
+    expect(await check()).toEqual([expect.stringMatching(/wrong sha256 for package\/model.json/)]);
+  });
+});
+
+describe("install-loom-runtime.py", () => {
+  const run = (...args: string[]): ReturnType<typeof spawnSync> => spawnSync("python3", ["-I", "scripts/install-loom-runtime.py", ...args], { encoding: "utf8" });
+
+  /** The installer with its fixed base directory and ownership rule pointed at a test directory. */
+  const inDir = (dir: string, call: string): ReturnType<typeof spawnSync> => spawnSync("python3", ["-I", "-c", `
+import importlib.util, os, pathlib, sys
+s = importlib.util.spec_from_file_location("m", "scripts/install-loom-runtime.py"); m = importlib.util.module_from_spec(s); s.loader.exec_module(m)
+D = pathlib.Path(sys.argv[1]); m.BASE = D / "base"; m.FREE_FLOOR_BYTES = 0; m.require_root_only = lambda p: None
+os.geteuid = lambda: 0
+real = m.verify; m.verify = lambda a, b, c: real(a, b, c, os.getuid())
+${call}`, dir], { encoding: "utf8" });
+
+  it("publishes exactly the verified files, once, and refuses a changed source without leaving a trace", () => {
+    const r = release("engine");
+    const [m, l] = [sha(r.manifest), sha(readFileSync(LAUNCHER))];
+    const call = `m.install(D / "tree", D / "manifest.json", "${m}", D / "loom-server.py", "${l}", m.BASE / "x-${m.slice(0, 12)}")`;
+    writeFileSync(join(r.dir, "tree/package/unpinned"), "not in the manifest, never copied");
+    const first = inDir(r.dir, call);
+    expect(first.stderr).toBe("");
+    expect(first.stdout).toMatch(/installed 3 files/);
+    const target = join(r.dir, "base", `x-${m.slice(0, 12)}`);
+    expect(existsSync(join(target, "tree/package/unpinned"))).toBe(false);
+    expect(readFileSync(join(target, "tree/package/parameter/w.gguf"), "utf8")).toBe("weights");
+    expect(inDir(r.dir, call).stdout).toMatch(/already installed and verified/);
+
+    const bad = release("engine");
+    writeFileSync(join(bad.dir, "tree/package/parameter/w.gguf"), "WEIGHTS");
+    const refused = inDir(bad.dir, call);
+    expect(refused.status).not.toBe(0);
+    expect(refused.stderr).toMatch(/does not match its pinned/);
+    expect(spawnSync("ls", ["-A", join(bad.dir, "base")], { encoding: "utf8" }).stdout.trim()).toBe(".lock");
+  });
+
+  it("refuses bad arguments and a release that is not root's", () => {
+    expect(run("install").stderr).toMatch(/usage/);
+    expect(run("verify", "/x", "short", "short").stderr).toMatch(/64 lowercase hex/);
+    const r = release("engine");
+    chmodSync(join(r.dir, "tree"), 0o777);
+    const v = run("verify", r.dir, sha(r.manifest), sha(readFileSync(LAUNCHER)));
+    expect(v.status).not.toBe(0);
+    expect(v.stderr).toMatch(/root alone/);
+  });
+});
+
+/** Stand-in for loom-serve: status, health, admin and three kinds of chat answers. */
+const SERVER = `#!${process.execPath}
+const fs = require("node:fs");
+const arg = (n) => process.argv.find((a) => a.startsWith(n + "=")).slice(n.length + 1);
+const log = (t) => fs.appendFileSync(process.env.HOME + "/log", t + "\\n");
+log("pid " + process.pid);
+log("argv " + JSON.stringify(process.argv.slice(2)));
+log("deployment " + fs.readFileSync(arg("--model"), "utf8"));
+const failed = fs.existsSync(process.env.HOME + "/fail");
+require("node:http").createServer((q, r) => {
+  if (q.url === "/v1/status") return r.end(JSON.stringify({ data: [{ loom: failed ? { registration: "failed", error: { message: "no such device" } } : { registration: "ready" } }] }));
+  if (q.url === "/health") { r.statusCode = failed ? 503 : 200; return r.end("{}"); }
+  if (q.url !== "/v1/chat/completions") { log("reached " + q.url); return r.end("{}"); }
+  let body = ""; q.on("data", (c) => body += c); q.on("end", () => {
+    const mode = JSON.parse(body).mode;
+    if (mode === "error") { r.statusCode = 400; return r.end('{"error":1}'); }
+    if (mode === "hang") { log("hanging"); r.on("close", () => log("cancelled")); return; }
+    r.setHeader("content-type", "text/event-stream");
+    r.write("data: 1\\n\\n");
+    setTimeout(() => { if (mode === "cut") return r.destroy(); r.write("data: 2\\n\\n"); r.end("data: [DONE]\\n\\n"); }, 300);
+  });
+}).listen(arg("--listen").slice("unix:".length));
+`;
+
+const children: ChildProcess[] = [];
+afterEach(() => { for (const c of children.splice(0)) c.kill("SIGKILL"); });
+
+const freePort = (): Promise<number> => new Promise((done) => {
+  const s = createServer().listen(0, "127.0.0.1", () => { const { port } = s.address() as { port: number }; s.close(() => done(port)); });
+});
+
+async function until(what: () => boolean | Promise<boolean>): Promise<void> {
+  for (let i = 0; i < 150; i += 1) {
+    if (await what()) return;
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  throw new Error("timed out");
+}
+
+async function launch(fail = false): Promise<{ url: string; port: number; log: () => string; child: ChildProcess; stderr: () => string; exited: Promise<number | null> }> {
+  const r = release(SERVER);
+  const state = join(r.dir, "state");
+  mkdirSync(state);
+  if (fail) writeFileSync(join(state, "fail"), "");
+  const port = await freePort();
+  const child = spawn("python3", ["-I", join(r.dir, "loom-server.py"), "--port", String(port), "--served-model-name", "m", "--ctx-size", "8192", "--rows", "2", "--draft-depth", "7", "--memory-gib", "8"],
+    { env: { PATH: process.env["PATH"], LOOM_STATE_DIR: state }, stdio: ["ignore", "ignore", "pipe"] });
+  children.push(child);
+  let stderr = "";
+  child.stderr!.on("data", (c: Buffer) => { stderr += c.toString(); });
+  const exited = new Promise<number | null>((done) => child.on("exit", (code) => done(code)));
+  const url = `http://127.0.0.1:${port}`;
+  const log = (): string => (existsSync(join(state, "log")) ? readFileSync(join(state, "log"), "utf8") : "");
+  if (!fail) await until(() => fetch(`${url}/health`).then((x) => x.status === 200, () => false));
+  return { url, port, log, child, stderr: () => stderr, exited };
+}
+
+const chat = (url: string, mode: string, signal?: AbortSignal): Promise<Response> =>
+  fetch(`${url}/v1/chat/completions`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ mode }), ...(signal === undefined ? {} : { signal }) });
+
+const alive = (pid: number): boolean => {
+  try { return !/^State:\s+Z/m.test(readFileSync(`/proc/${pid}/status`, "utf8")); } catch { return false; }
+};
+const serverPid = (log: string): number => Number(/^pid (\d+)$/m.exec(log)![1]);
+
+describe("loom-server.py", () => {
+  it("starts loom-serve on a UNIX socket only and relays nothing but the chat and health routes", async () => {
+    const s = await launch();
+    const argv = JSON.parse(/^argv (.*)$/m.exec(s.log())![1]!) as string[];
+    expect(argv.filter((a) => a.startsWith("--listen"))).toEqual([expect.stringMatching(/^--listen=unix:/)]);
+    const deployment = JSON.parse(/^deployment (.*)$/m.exec(s.log())![1]!) as Record<string, unknown>;
+    expect(deployment).toMatchObject({ name: "m", model: { preset: "chat" }, definition: { rows: 2, context_capacity: 8192, draft_depth: 7 } });
+    for (const [method, path] of [["POST", "/v1/models/unregister"], ["GET", "/v1/status"], ["GET", "/v1/models"], ["POST", "/health"], ["GET", "/v1/chat/completions"], ["POST", "/v1/chat/completions?x=/v1/models/drain"]] as const) {
+      expect((await fetch(`${s.url}${path}`, { method, ...(method === "POST" ? { body: "{}" } : {}) })).status).toBe(404);
+    }
+    expect(s.log()).not.toContain("reached");
+    expect(await (await chat(s.url, "stream")).text()).toBe("data: 1\n\ndata: 2\n\ndata: [DONE]\n\n");
+    expect((await chat(s.url, "error")).status).toBe(400);
+  }, 30_000);
+
+  it("refuses a body without a length or over the limit before it reaches the engine", async () => {
+    const s = await launch();
+    const status = (headers: Record<string, string>): Promise<number> => new Promise((done, reject) => {
+      const q = request({ host: "127.0.0.1", port: s.port, path: "/v1/chat/completions", method: "POST", headers }, (r) => { r.resume(); done(r.statusCode!); });
+      q.on("error", reject);
+      q.flushHeaders();
+    });
+    expect(await status({ "content-length": String(9 * 1024 * 1024) })).toBe(413);
+    expect(await status({ "transfer-encoding": "chunked" })).toBe(411);
+  }, 30_000);
+
+  it("breaks a cut-off answer instead of ending it cleanly", async () => {
+    const s = await launch();
+    await expect(chat(s.url, "cut").then((r) => r.text())).rejects.toThrow();
+  }, 30_000);
+
+  it("cancels the generation when the client leaves, and counts active requests in /slots", async () => {
+    const s = await launch();
+    const busy = async (): Promise<number> => ((await (await fetch(`${s.url}/slots`)).json()) as Array<{ is_processing: boolean }>).filter((x) => x.is_processing).length;
+    expect(await busy()).toBe(0);
+    const abort = new AbortController();
+    const pending = chat(s.url, "hang", abort.signal).catch(() => null);
+    await until(() => s.log().includes("hanging"));
+    expect(await busy()).toBe(1);
+    abort.abort();
+    await pending;
+    await until(() => s.log().includes("cancelled"));
+    await until(async () => (await busy()) === 0);
+  }, 30_000);
+
+  it("exits with the reason when the model fails to load", async () => {
+    const s = await launch(true);
+    expect(await s.exited).toBe(1);
+    expect(s.stderr()).toMatch(/the model failed: no such device/);
+    expect(alive(serverPid(s.log()))).toBe(false);
+  }, 30_000);
+
+  it("takes the engine down with it on SIGTERM and on SIGKILL", async () => {
+    for (const signal of ["SIGTERM", "SIGKILL"] as const) {
+      const s = await launch();
+      const pid = serverPid(s.log());
+      expect(alive(pid)).toBe(true);
+      s.child.kill(signal);
+      expect(await s.exited).toBe(signal === "SIGTERM" ? 0 : null);
+      await until(() => !alive(pid));
+    }
+  }, 30_000);
+});

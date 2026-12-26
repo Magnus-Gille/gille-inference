@@ -65,8 +65,10 @@ import {
   PROMOTION_DEFAULTS,
   PromotionRolledBackError,
   type GufoServingSpec,
+  type LoomServingSpec,
 } from "../src/homeserver/manual-promotion.js";
 import { runMaintenanceWindowCommand, type MaintenanceWindowOpeningEvidence } from "../src/homeserver/maintenance-window-client.js";
+import { parseLoomManifest, verifyLoomTree } from "../src/homeserver/loom-canary.js";
 import { listenerPids } from "../src/homeserver/op/procedures/gate-b.js";
 import { GATEWAY_DEPLOYED_COMMIT_PATH, hostAnomaly, type GuardBaseline } from "../src/homeserver/release-canary.js";
 import {
@@ -79,6 +81,7 @@ import {
   windowHoldCovers,
   grantOnlyListed,
   lastEnvValue,
+  loomRelease,
   parseRosterConfig,
   renderRosterRecoverSummary,
   renderRosterSummary,
@@ -284,6 +287,42 @@ export async function gufoPinProblems(
   return out;
 }
 
+/**
+ * INFER-537: a Loom release holds its engine, model programs and weights below <release>/tree. The
+ * manifest and launcher must hash to the reviewed pins, everything must be root-only, and every file
+ * is re-hashed against the manifest, the served GGUF among them. Nothing of it is executed here.
+ */
+export async function loomPinProblems(
+  spec: LoomServingSpec,
+  config: RosterConfig,
+  pathProblem: (path: string) => string | null = rootOnlyPathProblem,
+): Promise<string[]> {
+  const pins = config.loom;
+  if (pins === undefined) return ["the config has no loom pins"];
+  const dir = dirname(spec.runtimeBin);
+  const manifestFile = join(dir, "manifest.json");
+  try {
+    for (const p of [spec.runtimeBin, manifestFile, join(dir, "tree")]) {
+      const problem = pathProblem(p);
+      if (problem !== null) return [problem];
+    }
+    if ((await sha256File(spec.runtimeBin)) !== pins.launcherSha256) return ["the Loom launcher sha256 does not match the config"];
+    accessSync(spec.runtimeBin, constants.X_OK);
+    if ((await sha256File(manifestFile)) !== pins.manifestSha256) return ["the Loom manifest sha256 does not match the config"];
+    const manifest = parseLoomManifest(readFileSync(manifestFile, "utf8"), pins.manifestSha256);
+    for (const file of manifest.files) {
+      const problem = pathProblem(join(dir, "tree", file.path));
+      if (problem !== null) return [problem];
+    }
+    const served = manifest.files.find((f) => join(dir, "tree", f.path) === spec.gguf);
+    if (served?.sha256 !== config.ggufSha256) return ["the Loom manifest does not pin the served GGUF to ggufSha256"];
+    const { problem } = await verifyLoomTree(join(dir, "tree"), manifest);
+    return problem === null ? [] : [problem];
+  } catch (err) {
+    return [`the Loom release cannot be verified: ${errorText(err)}`];
+  }
+}
+
 /** Read-only checks shared by the dry run and the start of a real run. */
 async function staticProblems(inputs: Inputs): Promise<{ problems: string[]; facts: Record<string, unknown>; sample: HostSample; units: ProtectedUnitState[] }> {
   const { config, spec } = inputs;
@@ -302,14 +341,15 @@ async function staticProblems(inputs: Inputs): Promise<{ problems: string[]; fac
   }
   // The attestation vouches only for files nobody but root or the owner can change; nothing else is
   // hashed, executed or attested. The runner changes no permissions itself.
-  const isGufo = "runtimeKind" in spec;
+  const isGufo = "runtimeKind" in spec && spec.runtimeKind === "gufo";
+  const isLoom = "runtimeKind" in spec && spec.runtimeKind === "loom";
   /** The runtime may be executed as root only after its path and permissions are proven safe. */
   let runtimeSafe = false;
   let ggufSafe = false;
   /** Every artifact is a regular file that no one else can write; nothing else is hashed. */
   let filesSafe = true;
   const pathsOk = problems.length === beforeDirs;
-  for (const [label, path] of [["GGUF", spec.gguf], ["runtime binary", spec.runtimeBin], ...(spec.mmproj === null ? [] : [["mmproj", spec.mmproj] as const]), ...(isGufo && spec.draftModel !== null ? [["draft model", spec.draftModel] as const] : [])] as const) {
+  for (const [label, path] of [["GGUF", spec.gguf], ["runtime binary", spec.runtimeBin], ...(isLoom || spec.mmproj === null ? [] : [["mmproj", spec.mmproj] as const]), ...(isGufo && spec.draftModel !== null ? [["draft model", spec.draftModel] as const] : [])] as const) {
     let fileSafe = false;
     try {
       const st = lstatSync(path);
@@ -332,7 +372,8 @@ async function staticProblems(inputs: Inputs): Promise<{ problems: string[]; fac
   }
   let ggufOk = false;
   // Only a validated regular file is read (a FIFO or a writable copy is refused, never hashed).
-  if (ggufSafe) try {
+  // A Loom release is hashed as a whole below, the GGUF with it.
+  if (ggufSafe && !isLoom) try {
     ggufOk = (await sha256File(spec.gguf)) === config.ggufSha256;
     if (!ggufOk) problems.push("the GGUF sha256 does not match the config");
   } catch {
@@ -340,7 +381,11 @@ async function staticProblems(inputs: Inputs): Promise<{ problems: string[]; fac
   }
   // Root executes the runtime only when no one but root or its owner could have changed it.
   let runtimeOk = false;
-  if (isGufo) {
+  if (isLoom) {
+    const found = pathsOk && filesSafe ? await loomPinProblems(spec, config) : ["the Loom release was not checked: its path or permissions are not proven safe"];
+    runtimeOk = ggufOk = found.length === 0;
+    problems.push(...found);
+  } else if (isGufo) {
     // Nothing of a Gufo runtime is executed here: its content is compared with the pins instead.
     const found = pathsOk && filesSafe ? await gufoPinProblems(spec, config) : ["the Gufo release was not checked: its path or permissions are not proven safe"];
     runtimeOk = found.length === 0;

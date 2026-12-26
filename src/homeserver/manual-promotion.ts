@@ -49,6 +49,9 @@ const SPEC_FIELDS = new Set([
   "sessions",
   "speculative",
   "draft_model",
+  "draft_depth",
+  "memory_gib",
+  "image",
   "ttl",
 ]);
 
@@ -129,7 +132,33 @@ export interface GufoServingSpec {
   ttl: number;
 }
 
-export type ManualServingSpec = LlamaServingSpec | NativeServingSpec | GufoServingSpec;
+/**
+ * AMD Loom (INFER-537): `loom-serve` behind the reviewed launcher `deploy/loom-server.py`, from a
+ * root-owned release directory that also holds the model package. The package's reviewed manifest
+ * pins the weights, projector and draft heads, so the spec names only serving parameters.
+ */
+export interface LoomServingSpec {
+  runtimeKind: "loom";
+  key: string;
+  api: "chat";
+  /** <release>/loom-server.py */
+  runtimeBin: string;
+  /** Target weights (first shard) inside the release's package. */
+  gguf: string;
+  /** Context per session; Loom does not divide it between sessions. */
+  ctx: number;
+  /** Requests decoded together. */
+  sessions: number;
+  /** Proposals per step from the package's draft head; 0 turns speculation off. */
+  draftDepth: number;
+  /** Shared budget for weights, KV state and workspace. */
+  memoryGib: number;
+  /** The package preset takes image input, and the promotion must prove it. */
+  image: boolean;
+  ttl: number;
+}
+
+export type ManualServingSpec = LlamaServingSpec | NativeServingSpec | GufoServingSpec | LoomServingSpec;
 
 export function manualWarmupRequest(spec: ManualServingSpec, modelId: string): {
   path: string;
@@ -158,11 +187,11 @@ export interface CapabilityProbe {
 }
 
 /**
- * INFER-545: a Gufo entry must prove the capabilities it is served for inside the promotion
+ * INFER-545, INFER-537: a Gufo or Loom entry must prove the capabilities it is served for inside the promotion
  * transaction, so an engine that starts but cannot call tools or see images is rolled back.
  */
-export function gufoCapabilityProbes(spec: ManualServingSpec): CapabilityProbe[] {
-  if (!("runtimeKind" in spec) || spec.runtimeKind !== "gufo") return [];
+export function engineCapabilityProbes(spec: ManualServingSpec): CapabilityProbe[] {
+  if (!("runtimeKind" in spec) || spec.runtimeKind === "native") return [];
   const common = { model: spec.key, max_tokens: 2048, temperature: 0, reasoning_effort: "low" };
   const probes: CapabilityProbe[] = [{
     name: "tool call",
@@ -187,7 +216,7 @@ export function gufoCapabilityProbes(spec: ManualServingSpec): CapabilityProbe[]
       }
     },
   }];
-  if (spec.mmproj !== null) {
+  if (spec.runtimeKind === "loom" ? spec.image : spec.mmproj !== null) {
     probes.push({
       name: "image",
       body: {
@@ -307,8 +336,9 @@ export function parseManualSpec(text: string): ManualServingSpec {
     raw.set(field, value);
   }
   if (raw.get("runtime_kind") === "gufo") return parseGufoSpec(raw);
+  if (raw.get("runtime_kind") === "loom") return parseLoomSpec(raw);
   const native = raw.get("runtime_kind") === "native";
-  if (raw.has("runtime_kind") && !native) fail("spec field 'runtime_kind' must be 'native' or 'gufo'");
+  if (raw.has("runtime_kind") && !native) fail("spec field 'runtime_kind' must be 'native', 'gufo' or 'loom'");
   if (native) {
     const nativeFields = new Set(["key", "api", "runtime_kind", "runtime_bin", "server_script", "checkpoint", "ttl"]);
     for (const field of raw.keys()) {
@@ -330,7 +360,7 @@ export function parseManualSpec(text: string): ManualServingSpec {
       ttl: boundedInt(parseIntStrict(raw.get("ttl") ?? "", "ttl"), "ttl", 60, 86400),
     };
   }
-  for (const field of GUFO_ONLY_FIELDS) {
+  for (const field of OTHER_ENGINE_FIELDS) {
     if (raw.has(field)) fail(`field '${field}' is not supported by the llama.cpp runtime`);
   }
   for (const field of REQUIRED_SPEC_FIELDS) {
@@ -392,7 +422,9 @@ export function parseManualSpec(text: string): ManualServingSpec {
   };
 }
 
-const GUFO_ONLY_FIELDS = ["sessions", "speculative", "draft_model", "server_script", "checkpoint"] as const;
+const OTHER_ENGINE_FIELDS = [
+  "sessions", "speculative", "draft_model", "server_script", "checkpoint", "draft_depth", "memory_gib", "image",
+] as const;
 
 const GUFO_FIELDS = new Set([
   "key",
@@ -445,6 +477,38 @@ function parseGufoSpec(raw: Map<string, string>): GufoServingSpec {
   };
 }
 
+const LOOM_FIELDS = [
+  "key", "runtime_kind", "runtime_bin", "gguf", "ctx", "sessions", "draft_depth", "memory_gib", "image", "ttl",
+] as const;
+
+function parseLoomSpec(raw: Map<string, string>): LoomServingSpec {
+  for (const field of raw.keys()) {
+    if (field !== "api" && !(LOOM_FIELDS as readonly string[]).includes(field)) fail(`field '${field}' is not supported by the loom runtime`);
+  }
+  for (const field of LOOM_FIELDS) {
+    if (!raw.has(field)) fail(`missing required spec field '${field}'`);
+  }
+  if ((raw.get("api") ?? "chat") !== "chat") fail("loom runtime serves the chat API only");
+  const image = raw.get("image");
+  if (image !== "true" && image !== "false") fail("spec field 'image' must be true or false");
+  // The same bounds as deploy/loom-server.py, so a bad value fails in review, not at start.
+  const int = (field: string, min: number, max: number): number => boundedInt(parseIntStrict(raw.get(field) ?? "", field), field, min, max);
+  return {
+    runtimeKind: "loom",
+    key: flagToken(raw.get("key"), "key", /^[a-z0-9][a-z0-9.-]{0,63}$/),
+    api: "chat",
+    runtimeBin: commandPath(raw.get("runtime_bin"), "runtime_bin"),
+    gguf: commandPath(raw.get("gguf"), "gguf"),
+    ctx: int("ctx", 4096, 262144),
+    sessions: int("sessions", 1, 8),
+    draftDepth: int("draft_depth", 0, 7),
+    // The llama-swap unit is capped at 96 GiB; the rest is for the host side of the engine.
+    memoryGib: int("memory_gib", 8, 88),
+    image: image === "true",
+    ttl: int("ttl", 60, 86400),
+  };
+}
+
 /** Paths a spec requires on disk before the roster may be touched. */
 function requiredArtifacts(spec: ManualServingSpec): Array<readonly [string, string]> {
   if ("runtimeKind" in spec && spec.runtimeKind === "native") {
@@ -452,6 +516,7 @@ function requiredArtifacts(spec: ManualServingSpec): Array<readonly [string, str
   }
   if ("runtimeKind" in spec) {
     const paths: Array<readonly [string, string]> = [["runtime launcher", spec.runtimeBin], ["served GGUF", spec.gguf]];
+    if (spec.runtimeKind === "loom") return paths;
     if (spec.mmproj !== null) paths.push(["served mmproj", spec.mmproj]);
     if (spec.draftModel !== null) paths.push(["draft model", spec.draftModel]);
     return paths;
@@ -488,6 +553,20 @@ export function renderManualEntry(spec: ManualServingSpec): string {
     lines.push(`      --cache-ram-bytes ${spec.cacheRamMib * 1024 * 1024}`);
     lines.push("    checkEndpoint: /ready", `    ttl: ${spec.ttl}`, "");
     return lines.join("\n");
+  }
+  if ("runtimeKind" in spec && spec.runtimeKind === "loom") {
+    // --ctx-size is the name the gateway's model list reads the context length from.
+    return [
+      `  "${spec.key}":`,
+      "    cmd: |",
+      `      ${spec.runtimeBin} --port \${PORT}`,
+      `      --served-model-name ${spec.key}`,
+      `      --ctx-size ${spec.ctx} --rows ${spec.sessions} --draft-depth ${spec.draftDepth}`,
+      `      --memory-gib ${spec.memoryGib}`,
+      "    checkEndpoint: /health",
+      `    ttl: ${spec.ttl}`,
+      "",
+    ].join("\n");
   }
   if ("runtimeKind" in spec && spec.runtimeKind === "native") {
     return [

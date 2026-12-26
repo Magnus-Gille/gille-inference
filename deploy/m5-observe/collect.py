@@ -42,7 +42,7 @@ DEFAULT_POLICY = {
     "heavy_rss_mib": 1024,
     # These programs are always reported; outside supervised units they alert at watched_rss_mib.
     "watched_comms": [
-        "llama-server", "llama-swap", "llama-cli", "llama-bench", "ollama", "vllm", "gufo",
+        "llama-server", "llama-swap", "llama-cli", "llama-bench", "ollama", "vllm", "gufo", "loom-serve",
         "whisper-server", "python", "python3", "node", "claude", "codex", "gemini",
     ],
     "watched_rss_mib": 256,
@@ -1183,7 +1183,7 @@ def load_policy(ctx):
 
 # Programs that serve or run a model; outside supervised units they are critical from
 # critical_model_rss_mib on (INFER-616).
-MODEL_SERVERS = frozenset(("llama-server", "llama-cli", "llama-bench", "llama-swap", "ollama", "vllm", "gufo"))
+MODEL_SERVERS = frozenset(("llama-server", "llama-cli", "llama-bench", "llama-swap", "ollama", "vllm", "gufo", "loom-serve"))
 
 # Units a granted m5-jobs lease may run below m5jobs.slice/m5jobs-<lease>.slice (INFER-604).
 LEASE_UNIT_PATTERNS = {"krrender": "krutrok-render-*.service"}

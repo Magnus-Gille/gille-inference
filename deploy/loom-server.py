@@ -1,0 +1,271 @@
+#!/usr/bin/python3 -I
+"""Reviewed llama-swap launcher for the AMD Loom engine (INFER-537).
+
+Installed by scripts/install-loom-runtime.py in a root-owned release directory:
+
+  /opt/gille-inference/loom/<name>-<manifest12>/
+    loom-server.py   this file
+    manifest.json    the reviewed manifest that pins every file below tree/
+    tree/bin/        loom-serve and its shared libraries
+    tree/package/    model card, Loom programs, tokenizer and weights
+
+loom-serve's HTTP listener also carries unauthenticated model administration (register, drain,
+remove), so it never gets a TCP port. It listens on a UNIX socket in a private directory, and this
+process relays only GET /health, GET /slots and POST /v1/chat/completions on loopback:
+
+  * /health answers 503 until the model is loaded (llama-swap's checkEndpoint);
+  * /slots is answered here from the relay's own count, in the llama-server shape the gateway's
+    activity probe reads, without prompts or parameters;
+  * the client going away ends the generation upstream, and a cut-off answer stays cut off.
+
+loom-serve keeps running after a failed model load, so the launcher watches /v1/status and exits
+instead of waiting out llama-swap's timeout. The child dies with the launcher, also on SIGKILL.
+"""
+from __future__ import annotations
+
+import argparse
+import ctypes
+import http.client
+import http.server
+import json
+import os
+import re
+import select
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from pathlib import Path
+
+# The package publisher's own device setting: poll for 4.3 s after the last completion.
+DEVICE = "amdgpu://?completion_spin_ns=4294967295"
+# loom-serve's own default; the gateway accepts at most 4 MiB.
+MAX_BODY_BYTES = 8 * 1024 * 1024
+STATE_DIR = "/var/lib/gille-inference/llama-swap/loom"
+STOP_GRACE_SECONDS = 15
+PR_SET_PDEATHSIG = 1
+LIBC = ctypes.CDLL(None, use_errno=True)
+
+
+class UnixConnection(http.client.HTTPConnection):
+    def __init__(self, path: str, timeout: float | None = None) -> None:
+        super().__init__("localhost", timeout=timeout)
+        self.path = path
+
+    def connect(self) -> None:
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.settimeout(self.timeout)
+        self.sock.connect(self.path)
+
+
+class Relay(http.server.ThreadingHTTPServer):
+    daemon_threads = True
+    request_queue_size = 64
+
+    def __init__(self, port: int, upstream: str, rows: int) -> None:
+        super().__init__(("127.0.0.1", port), Handler)
+        self.upstream, self.rows = upstream, rows
+        self.active, self.lock = 0, threading.Lock()
+
+    def handle_error(self, request, client_address) -> None:  # noqa: ANN001 - stdlib signature
+        # A client that hung up is normal; the default handler prints a traceback per request.
+        print(f"loom-server: request ended: {type(sys.exc_info()[1]).__name__}", file=sys.stderr, flush=True)
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    timeout = 600
+    server: Relay
+
+    def log_message(self, *_: object) -> None:
+        pass
+
+    def reply(self, status: int, body: object) -> None:
+        data = json.dumps(body).encode()
+        self.close_connection = True
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(data)
+
+    def refuse(self, status: int, message: str) -> None:
+        self.reply(status, {"error": {"message": message, "type": "loom_relay_error"}})
+
+    def do_GET(self) -> None:
+        if self.path == "/slots":
+            active = min(self.server.active, self.server.rows)
+            return self.reply(200, [{"id": i, "is_processing": i < active} for i in range(self.server.rows)])
+        if self.path == "/health":
+            return self.forward(None, {})
+        self.refuse(404, "not found")
+
+    def do_POST(self) -> None:
+        if self.path != "/v1/chat/completions":
+            return self.refuse(404, "not found")
+        length = self.headers.get("Content-Length", "")
+        if self.headers.get("Transfer-Encoding") is not None or re.fullmatch(r"[0-9]{1,12}", length) is None:
+            return self.refuse(411, "Content-Length is required")
+        if int(length) > MAX_BODY_BYTES:
+            return self.refuse(413, "request body too large")
+        body = self.rfile.read(int(length))
+        if len(body) != int(length):
+            self.close_connection = True
+            return
+        with self.server.lock:
+            self.server.active += 1
+        try:
+            self.forward(body, {"Content-Type": self.headers.get("Content-Type", "application/json")})
+        finally:
+            with self.server.lock:
+                self.server.active -= 1
+
+    def forward(self, body: bytes | None, headers: dict[str, str]) -> None:
+        upstream = UnixConnection(self.server.upstream, timeout=None if body is not None else 10)
+        done = threading.Event()
+        try:
+            try:
+                upstream.request(self.command, self.path, body=body, headers=headers)
+                # getresponse() may drop its own reference to the socket; the watcher keeps one.
+                threading.Thread(target=self.watch_client, args=(upstream.sock, done), daemon=True).start()
+                answer = upstream.getresponse()
+            except (OSError, http.client.HTTPException):
+                return self.refuse(503, "the model server is not ready")
+            self.close_connection = True
+            self.send_response(answer.status)
+            self.send_header("Content-Type", answer.headers.get("Content-Type", "application/json"))
+            self.send_header("Transfer-Encoding", "chunked")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            try:
+                while chunk := answer.read1(65536):
+                    self.wfile.write(b"%x\r\n%s\r\n" % (len(chunk), chunk))
+                    self.wfile.flush()
+            except (OSError, http.client.HTTPException):
+                return  # no terminating chunk: the client sees a broken answer, not a short one
+            if answer.length:
+                return
+            self.wfile.write(b"0\r\n\r\n")
+        finally:
+            done.set()
+            upstream.close()
+
+    def watch_client(self, upstream: socket.socket, done: threading.Event) -> None:
+        """End the generation when the client hangs up, also during a long silent prefill."""
+        while not done.is_set():
+            try:
+                readable, _, _ = select.select([self.connection], [], [], 0.5)
+                if not readable:
+                    continue
+                if self.connection.recv(1, socket.MSG_PEEK) != b"":
+                    return  # pipelined bytes: ignored, the connection closes after this answer
+            except (OSError, ValueError):
+                pass
+            if not done.is_set():
+                try:
+                    upstream.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+            return
+
+
+def registration(sock: str) -> tuple[str, str]:
+    """(state, error) of the only model; ('', '') while the server does not answer yet."""
+    connection = UnixConnection(sock, timeout=10)
+    try:
+        connection.request("GET", "/v1/status")
+        rows = json.loads(connection.getresponse().read()).get("data") or [{}]
+        loom = rows[0].get("loom") or {}
+        return str(loom.get("registration", "")), str((loom.get("error") or {}).get("message", "no reason given"))
+    except (OSError, http.client.HTTPException, ValueError, AttributeError):
+        return "", ""
+    finally:
+        connection.close()
+
+
+def die_with_parent() -> None:
+    LIBC.prctl(PR_SET_PDEATHSIG, signal.SIGKILL, 0, 0, 0)
+
+
+def bounded(low: int, high: int):  # noqa: ANN201
+    def parse(text: str) -> int:
+        if re.fullmatch(r"[0-9]{1,9}", text) is None or not low <= int(text) <= high:
+            raise argparse.ArgumentTypeError(f"must be an integer {low}-{high}")
+        return int(text)
+    return parse
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="AMD Loom behind llama-swap", allow_abbrev=False)
+    parser.add_argument("--port", type=bounded(1, 65535), required=True)
+    parser.add_argument("--served-model-name", required=True)
+    parser.add_argument("--ctx-size", type=bounded(4096, 262144), required=True, help="context per row")
+    parser.add_argument("--rows", type=bounded(1, 8), required=True, help="requests decoded together")
+    parser.add_argument("--draft-depth", type=bounded(0, 7), required=True, help="0 turns speculation off")
+    parser.add_argument("--memory-gib", type=bounded(8, 88), required=True, help="weights, KV state and workspace")
+    args = parser.parse_args()
+    if re.fullmatch(r"[a-z0-9][a-z0-9.-]{0,63}", args.served_model_name) is None:
+        parser.error("--served-model-name must be a roster key")
+
+    release = Path(__file__).resolve().parent
+    preset = json.loads((release / "manifest.json").read_text())["preset"]
+    state = Path(os.environ.get("LOOM_STATE_DIR", STATE_DIR))
+    state.mkdir(mode=0o700, parents=True, exist_ok=True)
+    # The unit has a private /tmp, and a UNIX socket path may hold only 107 bytes.
+    private = Path(tempfile.mkdtemp(prefix="loom-"))
+    sock = str(private / "s")
+    deployment = private / "deployment.json"
+    deployment.write_text(json.dumps({
+        "name": args.served_model_name,
+        "model": {"path": str(release / "tree/package/model.json"), "preset": preset},
+        "definition": {
+            "kind": "text", "rows": args.rows, "context_capacity": args.ctx_size, "draft_depth": args.draft_depth,
+        },
+    }))
+
+    stopping = threading.Event()
+    for name in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(name, lambda *_: stopping.set())
+    # Bound before the child starts: a taken port must not cost a model load.
+    relay = Relay(args.port, sock, args.rows)
+    child = subprocess.Popen(
+        [str(release / "tree/bin/loom-serve"), f"--device={DEVICE}", f"--memory_bytes={args.memory_gib}gib",
+         "--model_capacity=1", "--heartbeat_ms=0",
+         f"--listen=unix:{sock}", f"--model={deployment}"],
+        env={"HOME": str(state), "PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"},
+        stdin=subprocess.DEVNULL, preexec_fn=die_with_parent,
+    )
+    threading.Thread(target=relay.serve_forever, daemon=True).start()
+    code, next_check = 0, 0.0
+    try:
+        while not stopping.wait(0.2):
+            if child.poll() is not None:
+                print(f"loom-server: loom-serve exited with {child.returncode}", file=sys.stderr, flush=True)
+                code = 1
+                break
+            if time.monotonic() >= next_check:
+                next_check = time.monotonic() + 2
+                phase, error = registration(sock)
+                if phase == "failed":
+                    print(f"loom-server: the model failed: {error[:300]}", file=sys.stderr, flush=True)
+                    code = 1
+                    break
+    finally:
+        child.terminate()
+        try:
+            child.wait(STOP_GRACE_SECONDS)
+        except subprocess.TimeoutExpired:
+            child.kill()
+            child.wait()
+        relay.server_close()
+        shutil.rmtree(private, ignore_errors=True)
+    return code
+
+
+if __name__ == "__main__":
+    sys.exit(main())

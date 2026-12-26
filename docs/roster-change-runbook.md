@@ -16,7 +16,7 @@ gateway must be able to read `/etc/gille-inference/attestations` (no `Inaccessib
 
 ## What it does
 
-Adds one llama.cpp or Gufo chat entry to the llama-swap roster, or replaces one, without breaking the
+Adds one llama.cpp, Gufo or Loom chat entry to the llama-swap roster, or replaces one, without breaking the
 INFER-563 rule: llama-swap is restarted only inside a verified exclusive maintenance window that
 is held until the previous residency is restored. The owner runs one command on the M5, as
 `magnus`, from a clean checkout of merged `main`:
@@ -97,6 +97,28 @@ After the ordinary warm-up the transaction also asks the new entry for one force
 a projector, for the colour of a small test image. The warm-up and both probes share one 180 s
 deadline. A wrong answer rolls the change back like any other failure. This proves that the
 capabilities work, not how good they are; quality evidence belongs in the ticket.
+
+## Loom entries (INFER-537)
+
+A Loom spec (`runtime_kind: loom`) also goes through the same run. Its config has an empty `resolve`
+and `loom` pins instead of `runtimeCommit`:
+
+- `manifestSha256`: the reviewed package manifest under `deploy/canary/loom/`. It names every file of
+  the engine, the model programs, the weights, the projector and the draft heads with its sha256. Its
+  first 12 characters must end the release directory's name, and they are the `runtime` fact of an
+  agent start.
+- `launcherSha256`: the installed `deploy/loom-server.py`.
+- `ggufSha256` is the spec's `gguf`, the first shard of the target weights; the manifest must agree.
+
+The release must already be installed with `scripts/install-loom-runtime.py`
+([deploy/README.md](../deploy/README.md)); that step touches no service and needs no window. The runner
+requires every file of it to be root-only and re-hashes the whole release against the manifest (about
+as long as hashing any GGUF of that size). It executes nothing of it in its checks. The tool-call
+probe, the image probe (with `image: true`), the shared 180 s deadline and the rollback work as for
+Gufo, and a Loom entry cannot be grant-only yet for the same reason.
+
+The rollback spec is the model's llama.cpp spec; keep its weights on disk until the owner says
+otherwise.
 
 ## Agent start after the owner's yes in chat (INFER-671)
 

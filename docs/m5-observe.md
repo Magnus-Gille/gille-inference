@@ -53,7 +53,7 @@ Alerts (also logged to the journal as `m5-observe raised|cleared …`):
 
 | Kind | When |
 | --- | --- |
-| `unsupervised_process` | outside supervised units and ≥ 1 GiB, or a watched program ≥ 256 MiB, or a GPU user not in a system unit, or a listener from a user session that `approved_listeners` does not name. RSS in a unit with its own budget is judged by `unit_rss_budget` instead. **Critical** when a GPU user is not in a system unit, or a model server (llama-server, llama-cli, llama-bench, llama-swap, ollama, vllm, gufo) reaches `critical_model_rss_mib` (4096) |
+| `unsupervised_process` | outside supervised units and ≥ 1 GiB, or a watched program ≥ 256 MiB, or a GPU user not in a system unit, or a listener from a user session that `approved_listeners` does not name. RSS in a unit with its own budget is judged by `unit_rss_budget` instead. **Critical** when a GPU user is not in a system unit, or a model server (llama-server, llama-cli, llama-bench, llama-swap, ollama, vllm, gufo, loom-serve) reaches `critical_model_rss_mib` (4096) |
 | `unit_rss_budget` | a unit in `unit_rss_budgets` uses more RSS in total than its budget |
 | `exposed_listener` (critical) | a user-session process listens on the tailnet, LAN or all addresses |
 | `tailscale_serve` (critical) | from `m5-host-guard`'s content-blind `/run/m5-host-guard/tailscale-serve.json` (port numbers + mode tokens only, zero hostnames/IPs/backends, so `m5-observe-collector.apparmor` keeps zero socket and zero `/var/lib/tailscale` access): any Tailscale Funnel port, or any Tailscale Serve port outside `approved_tailscale_serve_ports` (bypasses nftables) |

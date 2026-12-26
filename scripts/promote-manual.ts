@@ -48,7 +48,7 @@ import {
   PROMOTION_DEFAULTS,
   PromotionRolledBackError,
   applyManualPromotion,
-  gufoCapabilityProbes,
+  engineCapabilityProbes,
   manualWarmupRequest,
   parseManualSpec,
   recoverInterruptedPromotion,
@@ -142,14 +142,14 @@ async function main(): Promise<void> {
   }
 }
 
-/** INFER-545: every capability a Gufo entry is served for must answer correctly, or the promotion fails. */
+/** INFER-545: every capability a Gufo or Loom entry is served for must answer correctly, or the promotion fails. */
 export async function runCapabilityProbes(
   spec: ManualServingSpec,
   baseUrl: string,
   signal: AbortSignal,
   fetchImpl: typeof fetch = fetch,
 ): Promise<void> {
-  for (const probe of gufoCapabilityProbes(spec)) {
+  for (const probe of engineCapabilityProbes(spec)) {
     const res = await fetchImpl(`${baseUrl}/v1/chat/completions`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
