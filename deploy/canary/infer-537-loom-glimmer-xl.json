@@ -59,7 +59,7 @@
     {
       "label": "llama-prod",
       "required": false,
-      "minChildSecondsLeft": 2700,
+      "minChildSecondsLeft": 2200,
       "serverArgs": [
         "-c",
         "131072",
@@ -106,7 +106,7 @@
         "--decode-clock",
         "client",
         "--suite-deadline",
-        "2400"
+        "1900"
       ],
       "toolcallTrials": 2
     }

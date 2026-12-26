@@ -1391,7 +1391,8 @@ first token at 16K, and used 59.7 against 27.4 GiB of GPU memory. Both engines f
 is `on`; without one its starts are refused (`budget_unknown`), always under `enforce` and otherwise while a
 batch job runs. Request defaults differ between the two entries: Loom uses the model's own temperature 1.0,
 `top_p` 0.95 and `top_k` 20, llama.cpp its built-in values unless the GGUF names others. A comparison must
-send `temperature`, `top_p`, `top_k` and `min_p: 0` explicitly to both; Loom has no `min_p`.
+send `temperature`, `top_p` and `top_k` explicitly to both, and `min_p: 0` to llama.cpp, because this
+Loom package lists no `min_p`.
 
 **Turning thinking off from pi (`INFER-678`).** pi sends no thinking field unless the model entry has
 `"compat": { "thinkingFormat": "qwen-chat-template" }`, so `--thinking off` alone changes nothing.
