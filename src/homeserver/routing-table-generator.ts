@@ -82,6 +82,11 @@ export const MODEL_META: Record<string, ModelMeta> = {
     role: "Qwen 4 35B-A3B multimodal MoE, served without MTP; explicit use until task evidence qualifies routing.",
     unsafeFor: [],
   },
+  "qwen4-35b-a3b-loom": {
+    thinking: true,
+    role: "Qwen 4 35B-A3B on AMD Loom, a comparison entry beside qwen4-35b-a3b; explicit use only.",
+    unsafeFor: [],
+  },
   "nemochonk-nano-95b-a7b": {
     thinking: true,
     role: "Mistral x NVIDIA NemoChonk Nano 95B-A7B MXFP4 MoE (text-only, served without MTP); explicit use until task evidence qualifies routing.",
@@ -113,6 +118,7 @@ export const MODEL_FAMILY: Record<string, string> = {
   "qwen35-122b-a10b": "qwen",
   "qwen38-27b": "qwen",
   "qwen4-35b-a3b": "qwen",
+  "qwen4-35b-a3b-loom": "qwen",
   "nemochonk-nano-95b-a7b": "mistral",
   gemma4: "gemma",
   "gpt-oss-120b": "gpt-oss",

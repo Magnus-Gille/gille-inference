@@ -1279,10 +1279,10 @@ profile configuration, diagnostics, and transport behavior.
 
 llama-swap serves one model at a time. The production roster, including `qwen4-35b-a3b` and `nemochonk-nano-95b-a7b` once authenticated `GET /v1/models`
 readback confirms each entry (`qwen4-35b-a3b` approved 2026-12-04; `nemochonk-nano-95b-a7b` rollout pending `op roster`), has
-18 entries: the fifteen chat models below plus three separately gated System One entries. The chat roster IDs are `mellum`,
+19 entries: the sixteen chat models below plus three separately gated System One entries. The chat roster IDs are `mellum`,
 `qwen3-30b-instruct`, `gemma4`, `qwen36-a3b`, `vibethinker-3b`,
 `qwen3-coder-next-80b`, `gpt-oss-120b`, `qwen35-122b-a10b`, `muse-glimmer-30b`, `muse-glimmer-1.5-30b`,
-`nemotron-3.5-lightning-30b-a3b`, `qwen38-27b`, `qwen4-35b-a3b`, `nemochonk-nano-95b-a7b`, and `ornith-1.5-35b`.
+`nemotron-3.5-lightning-30b-a3b`, `qwen38-27b`, `qwen4-35b-a3b`, `qwen4-35b-a3b-loom` (not live until readback confirms it), `nemochonk-nano-95b-a7b`, and `ornith-1.5-35b`.
 The additional ordinary chat entry `flint` uses the official
 Recursive Flint 40B-A2.5B INT4/Q4_1 model at revision
 `9c47151036bc2c34331142dda04488bceab2bc9f` with GGUF SHA-256
@@ -1378,6 +1378,21 @@ at activation. Thinking is on by default, and
 visible reasoning; llama.cpp reports no reasoning-token count to verify it). Release canary: ~52 tok/s decode and 0.44 s TTFT on short prompts,
 ~48 tok/s at 16K; text, image and 100K needle checks pass. Tool calls are not qualified on this
 runtime (the INFER-538 gate fails on `tool_choice` handling, as for other llama.cpp lanes).
+
+`qwen4-35b-a3b-loom` (`INFER-537`; spec
+[`deploy/specs/qwen4-35b-a3b-loom.yaml`](../../deploy/specs/qwen4-35b-a3b-loom.yaml)) is the same model as
+UD-Q4_K_XL on AMD Loom, served beside `qwen4-35b-a3b` for a quality comparison and conditional on
+live `GET /v1/models` readback. It has 262,144 context per request and up to 4 parallel requests. In
+the release canary it decoded 69–82 tok/s against 46–50 on llama.cpp, with 4.2 s against 16.0 s to the
+first token at 16K, and used 59.7 against 27.4 GiB of GPU memory. Both engines fail
+`tool_choice_required` in the tool-call gate. Loom reports no `timings` and serves no `tokenize` or
+`apply-template`. It is not a route and not a default. Before the add, give it a host-memory budget in
+`HOMESERVER_HOST_MEMORY_MODEL_BUDGETS_GIB` when admission is `enforce` or `HOMESERVER_HOST_MEMORY_JOB_ENFORCE`
+is `on`; without one its starts are refused (`budget_unknown`), always under `enforce` and otherwise while a
+batch job runs. Request defaults differ between the two entries: Loom uses the model's own temperature 1.0,
+`top_p` 0.95 and `top_k` 20, llama.cpp its built-in values unless the GGUF names others. A comparison must
+send `temperature`, `top_p` and `top_k` explicitly to both, and `min_p: 0` to llama.cpp, because this
+Loom package lists no `min_p`.
 
 **Turning thinking off from pi (`INFER-678`).** pi sends no thinking field unless the model entry has
 `"compat": { "thinkingFormat": "qwen-chat-template" }`, so `--thinking off` alone changes nothing.

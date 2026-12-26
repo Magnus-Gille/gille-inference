@@ -12,3 +12,7 @@ a28449ce99522ee0e020659f376839b2ba243805:tests/manual-promotion.test.ts:generic-
 # literal. The follow-up commit builds it from parts; this covers only that historical line.
 480f1ab91b587289265cc748bacc28b9adb1f343:tests/m5-observe.test.ts:generic-api-key:10
 d793381e4338a8d7fbe27d3bbb1bddb712995551:tests/m5-observe.test.ts:generic-api-key:392
+# INFER-537: the served model ID `qwen4-35b-a3b-loom` after `key:`, in the deployment spec and in the
+# roster test that reads it. A public model name, not a credential.
+05fb5181faa872dd3b13de6c2be10201c7c2dccc:deploy/specs/qwen4-35b-a3b-loom.yaml:generic-api-key:18
+05fb5181faa872dd3b13de6c2be10201c7c2dccc:tests/roster-change.test.ts:generic-api-key:68

@@ -17,6 +17,7 @@ import {
   verifyLoomTree,
   type LoomManifest,
 } from "../src/homeserver/loom-canary.js";
+import { parseManualSpec, type LlamaServingSpec } from "../src/homeserver/manual-promotion.js";
 import { canaryVerdict, isEvidenceOnly, parseCanaryConfig, type ArmResult, type CanaryConfig } from "../src/homeserver/release-canary.js";
 
 const CONFIG_PATH = "deploy/canary/infer-537-loom-qwen4.json";
@@ -97,6 +98,31 @@ describe("Loom canary config", () => {
     // Prompt caches stay at the package's own settings, so every speed prompt must be new.
     expect(definition).toEqual({ kind: "text", rows: 4, context_capacity: 262144, draft_depth: 7 });
     expect(c.arms[0]!.suiteArgs).toContain("--unique-prompts");
+  });
+
+  it.each([
+    ["nemochonk-nano-95b-a7b", "deploy/canary/infer-537-loom-nemochonk-xl.json", "chat-256k", "deploy/specs/nemochonk-nano-95b-a7b.yaml"],
+    ["muse-glimmer-1.5-30b", "deploy/canary/infer-537-loom-glimmer-xl.json", "chat-64k", "deploy/specs/muse-glimmer-1.5-30b.yaml"],
+  ])("accepts the INFER-537 config for %s and measures it against its production settings", (model, path, preset, specPath) => {
+    const c = parseCanaryConfig(readFileSync(path, "utf8"));
+    const manifest = parseLoomManifest(readFileSync(c.loom!.manifest, "utf8"), c.loom!.manifestSha256);
+    expect([c.model, manifest.preset]).toEqual([model, preset]);
+    expect(manifest.files.some((f) => f.sha256 === c.loom!.targetSha256)).toBe(true);
+    const spec = parseManualSpec(readFileSync(specPath, "utf8")) as LlamaServingSpec;
+    expect(c.runtimeBin.split("/").at(-3)).toBe(spec.runtimeBin.split("/").at(-3));
+    expect(c.gguf.split("/").at(-1)).toBe(spec.gguf.split("/").at(-1));
+    const flags = c.arms[1]!.serverArgs.join(" ");
+    expect(flags).toBe(`-c ${spec.ctx} -ngl ${spec.ngl} -ub ${spec.ubatch} -np ${spec.np} --jinja -fa ${spec.fa} -ctk ${spec.ctk} -ctv ${spec.ctv} --cache-ram ${spec.cacheRamMib}`);
+    const options = (args: string[]): Record<string, string> => {
+      const pairs = args.filter((a) => a !== "--unique-prompts");
+      return Object.fromEntries(Array.from({ length: pairs.length / 2 }, (_, i) => [pairs[2 * i]!, pairs[2 * i + 1]!]));
+    };
+    const [loom, prod] = [options(c.arms[0]!.suiteArgs), options(c.arms[1]!.suiteArgs)];
+    // The one-slot reference arm runs fewer repetitions and one parallel round so that it can finish.
+    expect({ ...prod, "--speed-reps": "3", "--parallel": "2,4", "--suite-deadline": loom["--suite-deadline"] }).toEqual(loom);
+    // The sampling checks allow at most 96 answer tokens, which a model that always thinks spends first.
+    expect(loom["--only"]).toBe("text,long,speed,parallel,cache");
+    expect(c.arms[1]!.minChildSecondsLeft).toBeGreaterThan(Number(prod["--suite-deadline"]));
   });
 
   it.each([

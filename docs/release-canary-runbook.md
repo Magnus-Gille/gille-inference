@@ -210,6 +210,9 @@ npm run op -- canary run --config infer-645-qwen4-parallel --approved-by-chat <m
 manifest under `deploy/canary/loom/`, the manifest's sha256, the staged tree and the memory budget.
 `minStartUsableGiB` must cover the budget plus 8 GiB.
 
+- **Pinning.** `python3 -I scripts/pin-loom-package.py --package loom-fun/<repo> --revision <commit>
+  --preset <preset> --sdk-from <existing manifest> --out deploy/canary/loom/<name>.json` writes the
+  manifest of a published package. It reads only Hugging Face, and its output is reviewed like any pin.
 - **Staging.** `python3 -I scripts/stage-loom-canary.py deploy/canary/infer-537-loom-qwen4.json` builds
   the tree. It hard-links local weights that match the pinned sha256, downloads the rest from pinned
   URLs, verifies every file and refuses to leave less than 60 GB free. `--dry-run` writes nothing.
