@@ -53,21 +53,30 @@ async function gpuGroupIds(reader: UnitReader): Promise<Set<string>> {
   return ids;
 }
 
+/** Active, about to be started by a queued systemd job, or stopped with a process left behind. */
+async function mayStillRun(row: Record<string, string>, unit: string, reader: UnitReader): Promise<boolean> {
+  if (row["ActiveState"] !== "inactive" && row["ActiveState"] !== "failed") return true;
+  if (!/^0?$/.test(row["Job"] ?? "")) return true;
+  const events = await reader.readFile(`/sys/fs/cgroup${row["ControlGroup"] || `/system.slice/${unit}`}/cgroup.events`);
+  return events !== null && !/^populated 0$/m.test(events);
+}
+
 /**
- * Transient system units that hold the render or video group right now. After the INFER-595 host
+ * Transient system units with the render or video group that run, will run (a queued start, or a
+ * timer or other unit that triggers them) or left a process behind. After the INFER-595 host
  * guard that group is how an unprivileged unit reaches the GPU. Permanent units (llama-swap) are
  * left out on purpose: a reviewed tool may restart them inside a window.
  */
 export async function activeTransientGpuUnits(reader: UnitReader): Promise<ActiveGpuUnit[]> {
   const listed = await reader.systemctl([
-    "list-units", "--type=service,scope", "--state=active,activating,deactivating,reloading,refreshing",
+    "list-units", "--all", "--type=service,scope",
     "--plain", "--no-legend", "--no-pager", "--full",
   ]);
   if (listed.code !== 0) throw new Error(`systemctl list-units failed (${listed.code})`);
   const units = listed.stdout.split("\n").map((l) => l.trim().split(/\s+/)[0] ?? "").filter((u) => u !== "");
   if (units.length === 0) return [];
   const shown = await reader.systemctl([
-    "show", "--no-pager", "-p", "Id,Transient,ActiveState,Group,SupplementaryGroups,InvocationID", "--", ...units,
+    "show", "--no-pager", "-p", "Id,Transient,ActiveState,ControlGroup,Job,TriggeredBy,Group,SupplementaryGroups,InvocationID", "--", ...units,
   ]);
   if (shown.code !== 0) throw new Error(`systemctl show failed (${shown.code})`);
   const rows = blocks(shown.stdout);
@@ -75,22 +84,22 @@ export async function activeTransientGpuUnits(reader: UnitReader): Promise<Activ
     throw new Error("systemctl show returned an incomplete unit inventory");
   }
   const groups = await gpuGroupIds(reader);
-  return rows
-    .filter((r) => r["Transient"] === "yes" && r["ActiveState"] !== "inactive" && r["ActiveState"] !== "failed")
-    .filter((r) => [r["Group"] ?? "", ...(r["SupplementaryGroups"] ?? "").split(/\s+/)].some((g) => groups.has(g)))
-    .map((r) => ({ unit: r["Id"]!, invocationId: r["InvocationID"] ?? "" }));
+  const found: ActiveGpuUnit[] = [];
+  for (const r of rows) {
+    if (r["Transient"] !== "yes") continue;
+    if (![r["Group"] ?? "", ...(r["SupplementaryGroups"] ?? "").split(/\s+/)].some((g) => groups.has(g))) continue;
+    if ((r["TriggeredBy"] ?? "") === "" && !(await mayStillRun(r, r["Id"]!, reader))) continue;
+    found.push({ unit: r["Id"]!, invocationId: r["InvocationID"] ?? "" });
+  }
+  return found;
 }
 
-/** True only when systemd reports the unit stopped or unknown AND its cgroup holds no process. */
+/** True only when systemd reports the unit stopped or unknown, without a queued job, AND its cgroup holds no process. */
 export async function unitIsGone(unit: string, reader: UnitReader): Promise<boolean> {
   assertUnitName(unit);
-  const shown = await reader.systemctl(["show", unit, "--no-pager", "-p", "LoadState,ActiveState,ControlGroup"]);
+  const shown = await reader.systemctl(["show", unit, "--no-pager", "-p", "LoadState,ActiveState,ControlGroup,Job"]);
   if (shown.code !== 0) return false;
-  const state = blocks(shown.stdout)[0] ?? {};
-  if (state["ActiveState"] !== "inactive" && state["ActiveState"] !== "failed") return false;
-  const cgroup = state["ControlGroup"] || `/system.slice/${unit}`;
-  const events = await reader.readFile(`/sys/fs/cgroup${cgroup}/cgroup.events`);
-  return events === null || /^populated 0$/m.test(events);
+  return !(await mayStillRun(blocks(shown.stdout)[0] ?? {}, unit, reader));
 }
 
 export interface WindowUnitGuard {

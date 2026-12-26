@@ -36,8 +36,8 @@ async function identity(): Promise<GpuUnitIdentity> {
   return { user: me.username, uid: me.uid, group, path: `${dirname(process.execPath)}:/usr/local/bin:/usr/bin:/bin` };
 }
 
-/** One tiny request per model; llama-swap loads it. Then all of them must be ready together. */
-async function restoreResidents(models: string[], signal: AbortSignal): Promise<void> {
+/** One tiny request per model; llama-swap loads it. */
+async function loadResidents(models: string[], signal: AbortSignal): Promise<void> {
   for (const model of models) {
     const response = await fetch(`${LLAMA_SWAP}/v1/chat/completions`, {
       method: "POST",
@@ -48,9 +48,6 @@ async function restoreResidents(models: string[], signal: AbortSignal): Promise<
     await response.arrayBuffer();
     if (!response.ok) throw new Error(`loading ${model} returned HTTP ${response.status}`);
   }
-  const ready = new Set((await runningSnapshot(LLAMA_SWAP)).filter((e) => e.state === "ready").map((e) => e.model));
-  const missing = models.filter((m) => !ready.has(m));
-  if (missing.length > 0) throw new Error(`not resident after restoration: ${missing.join(", ")}`);
 }
 
 async function main(): Promise<void> {
@@ -63,7 +60,7 @@ async function main(): Promise<void> {
     const now = Date.now();
     const runtimeSeconds = unitRuntimeSeconds(now + (plan.ttlSeconds - abortBeforeExpirySeconds(plan)) * 1_000, now);
     const launch = gpuUnitLaunch({ plan, identity: who, runId, commandFile: "<private command file>", runtimeSeconds, now });
-    console.log(JSON.stringify({ dryRun: true, baseUrl: plan.baseUrl, ttlSeconds: plan.ttlSeconds, unloadResidents: plan.unloadResidents, longestRuntimeSeconds: runtimeSeconds, unit: launch.unit, start: ["sudo", ...launch.argv], command: plan.command }, null, 2));
+    console.log(JSON.stringify({ dryRun: true, baseUrl: plan.baseUrl, ttlSeconds: plan.ttlSeconds, approvedResidents: plan.approvedResidents, longestRuntimeSeconds: runtimeSeconds, unit: launch.unit, start: ["sudo", ...launch.argv], command: plan.command }, null, 2));
     return;
   }
   if (process.platform !== "linux") throw new Error("the GPU launcher runs only on the M5 itself");
@@ -122,7 +119,8 @@ async function main(): Promise<void> {
       await unloadAll(LLAMA_SWAP);
       signal.throwIfAborted();
     },
-    restoreResidents,
+    loadResidents,
+    residency: () => runningSnapshot(LLAMA_SWAP),
   }).catch((error: unknown) => {
     if (!(error instanceof GpuLaunchError)) throw error;
     failure = error;

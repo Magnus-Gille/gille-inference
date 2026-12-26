@@ -17,7 +17,7 @@ cached password does not count. The admin key comes only from `M5_MAINTENANCE_KE
 
 ```bash
 npm run maintenance:gpu -- --base-url http://<gateway-listener>:8080 \
-  --ttl-seconds 3600 --memory-max-gib 40 --name my-test --unload-residents \
+  --ttl-seconds 3600 --memory-max-gib 40 --name my-test --unload-residents model-a,model-b \
   --evidence data/maintenance/my-test.json -- /absolute/path/to/driver.sh arg
 ```
 
@@ -28,7 +28,7 @@ Add `--dry-run` to print the unit it would start. A dry run needs no key and sen
 | `--memory-max-gib` | Required. The unit's hard cap. Count GPU memory too: it is not charged to the unit, and the start check uses this number |
 | `--memory-high-gib` | Optional soft cap |
 | `--ttl-seconds` | Window length, default 3600, at least 300. The job gets this minus 150 s, or minus 750 s with `--unload-residents` |
-| `--unload-residents` | Unload every llama-swap model first and load the same ones again before the window is released |
+| `--unload-residents MODEL,...` | Unload every llama-swap model first and load the same ones again before the window is released. List the models the owner approved (`-` for none): if any other model is loaded, nothing is unloaded and nothing starts |
 | `--name`, `--working-directory`, `--evidence`, `--drain-timeout-seconds` | Unit name part, directory, result file, gateway drain limit |
 
 There is no flag for a deadline or for other systemd settings. Put a driver script in the unit when a
@@ -41,8 +41,10 @@ with it. Pass settings with `/usr/bin/env NAME=value` before the command, never 
   granted: latest start (30 s) + runtime + longest stop (2 x 30 s) + margin (60 s) fits inside it. A
   start that is delayed longer refuses to run the command.
 - **The window is released only when the unit is proven gone**, by systemd and by an empty cgroup,
-  twice in a row. Otherwise the gateway keeps the fence until its own expiry and the launcher exits
-  with an error that names the unit.
+  twice in a row, without a queued systemd job.
+- **It is also released only to a healthy host in its opening state.** No OOM event from before the
+  unload to after the restoration, at least 8 GiB of usable memory, and llama-swap holding exactly
+  the models it held before (without `--unload-residents`: no others).
 - **A killed launcher is safe while the gateway keeps running.** Nothing closes the window, and
   systemd stops the unit in time. The fence lives in the gateway process, though: a gateway restart
   opens for traffic again. Check `systemctl list-units 'gille-gpu-*'` before you restart it.
@@ -59,8 +61,14 @@ with it. Pass settings with `/usr/bin/env NAME=value` before the command, never 
 
 The result file is written on failure too, with the reason in `error`.
 
-A failed restoration of the resident models gives a non-zero exit code, but the window is released:
-the GPU is free, and llama-swap loads a model again on the next request.
+## When the window is kept
+
+If any of the release conditions fails, the launcher exits with an error that says which one, and the
+gateway stays closed to traffic until the window expires. After a memory or OOM stop it does not
+load any model either; a job that exceeds its own cap also counts as an OOM event. Check the host
+(`systemctl status <unit>`, `free -g`, llama-swap `/running`) before production returns, and choose
+`--ttl-seconds` with this wait in mind. If the launcher fails before it unloads or starts anything,
+it releases the window at once.
 
 ## What it does not do
 
@@ -72,5 +80,6 @@ gateway; the envelope rules in `docs/model-evaluation-runbook.md` cover that.
 
 `npm run maintenance:run` runs a driver with the caller's own rights. It now also refuses to release
 the window while a transient system unit with the `render` or `video` group is left from inside the
-window, even when the driver crashed. Name other units with `--guard-unit NAME.service`. It waits and
+window, even when the driver crashed. That includes a queued or timer-triggered start and a stopped
+unit with a process left. Name other units with `--guard-unit NAME.service`. It waits and
 reports; it never stops a unit. A root unit without those groups is not detected, so name it.

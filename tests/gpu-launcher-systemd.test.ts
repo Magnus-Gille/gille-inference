@@ -8,12 +8,20 @@ import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { GPU_UNIT_STOP_SECONDS } from "../src/homeserver/gpu-window-launcher.js";
 
 const live = process.env["GPU_LAUNCHER_LIVE"] === "1" && process.env["RUNNER_ENVIRONMENT"] === "github-hosted";
 const cleanups: Array<() => void> = [];
 afterAll(() => { for (const c of cleanups) c(); });
+
+// The launcher reads what llama-swap holds before it releases the window.
+beforeAll(async () => {
+  if (!live) return;
+  const swap = createServer((_req, res) => { res.writeHead(200, { "content-type": "application/json" }); res.end('{"running":[]}'); });
+  await new Promise<void>((resolve, reject) => { swap.once("error", reject); swap.listen(8091, "127.0.0.1", resolve); });
+  cleanups.push(() => swap.close());
+});
 
 async function gateway(grantSeconds: number) {
   const events: Array<{ action: string; at: number }> = [];
@@ -137,6 +145,10 @@ describe.skipIf(!live).concurrent("GPU launcher on a real systemd", () => {
     expect(g.events.map((e) => e.action)).toEqual(["open"]);
   }, 150_000);
 
+});
+
+// Not concurrent: maintenance:run waits for every new GPU unit on the host, also another test's.
+describe.skipIf(!live)("maintenance:run on a real systemd", () => {
   it("maintenance:run keeps the window when only the driver dies and its unit lives on", async () => {
     const g = await gateway(300);
     const unit = `gille-gpu-orphan-${process.pid}.service`;
@@ -152,4 +164,32 @@ describe.skipIf(!live).concurrent("GPU launcher on a real systemd", () => {
     expect(g.events.map((e) => e.action)).toEqual(["open", "close"]);
     expect(g.events[1]!.at - seen).toBeGreaterThan(10_000);
   }, 90_000);
+
+  const wrapper = (url: string, driver: string) =>
+    start("scripts/maintenance-window.ts", ["--base-url", url, "--ttl-seconds", "300", "--", "/bin/bash", "-c", driver]);
+
+  it("keeps the window for a start that systemd has only queued", async () => {
+    const g = await gateway(300);
+    const unit = `gille-gpu-queued-${process.pid}.service`;
+    const blocker = `gille-blocker-${process.pid}.service`;
+    const run = wrapper(g.url, `sudo -n systemd-run --quiet --collect --no-block --unit=${blocker} -p Type=oneshot /usr/bin/sleep 10
+      sudo -n systemd-run --quiet --collect --no-block --unit=${unit} -p After=${blocker} -p SupplementaryGroups=render /usr/bin/sleep 5`);
+    await until("the wrapper waits for the queued unit", () => run.output().includes(unit), 30_000);
+    expect(active(unit)).toBe(false);
+    const seen = Date.now();
+    expect(await run.done, run.output()).toBe(0);
+    expect(g.events[1]!.at - seen).toBeGreaterThan(9_000);
+  }, 60_000);
+
+  it("keeps the window for a process that outlives its failed unit", async () => {
+    const g = await gateway(300);
+    const unit = `gille-gpu-leftover-${process.pid}.service`;
+    cleanups.push(() => { spawnSync("sudo", ["-n", "systemctl", "reset-failed", unit]); });
+    const run = wrapper(g.url, `sudo -n systemd-run --quiet --unit=${unit} -p KillMode=process -p SupplementaryGroups=render /bin/bash -c '/usr/bin/sleep 12 & exit 1'; sleep 2`);
+    await until("the wrapper waits for the leftover", () => run.output().includes(unit), 30_000);
+    expect(active(unit)).toBe(false);
+    const seen = Date.now();
+    expect(await run.done, run.output()).toBe(0);
+    expect(g.events[1]!.at - seen).toBeGreaterThan(5_000);
+  }, 60_000);
 });

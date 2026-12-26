@@ -25,6 +25,7 @@ fi
 
 BUDGET_GIB=20
 BUDGETS="20,60,90"
+APPROVED_RESIDENTS=""
 DRY_RUN=0
 
 # The expert arena is not the whole host-memory cost. The Vulkan dense skeleton, TTM/GTT
@@ -47,6 +48,9 @@ Usage:
   scripts/achilles-glm52-m5.sh probe-baseline [--budget-gib N] [--dry-run]
   scripts/achilles-glm52-m5.sh quality  [--budget-gib N] [--dry-run]
   scripts/achilles-glm52-m5.sh sweep    [--budgets A,B,...] [--dry-run]
+
+A measured run also needs --approved-residents MODEL,...|- : the resident models the owner approved
+unloading. It refuses to unload anything else, at every sweep point.
 
 Environment:
   ACHILLES_BIN       Native achilles-arena binary
@@ -82,6 +86,11 @@ if [[ "${MODE}" != "__inner" ]]; then
       --budgets)
         [[ $# -ge 2 ]] || die "--budgets requires a comma-separated value"
         BUDGETS="$2"
+        shift 2
+        ;;
+      --approved-residents)
+        [[ $# -ge 2 ]] || die "--approved-residents requires a value"
+        APPROVED_RESIDENTS="$2"
         shift 2
         ;;
       --dry-run)
@@ -155,6 +164,7 @@ preflight_run() {
   if find "${GLM52_DIR}" -maxdepth 1 -name '*.aria2' -print -quit | grep -q .; then
     die "partial .aria2 downloads remain in ${GLM52_DIR}"
   fi
+  [[ -n "${APPROVED_RESIDENTS}" ]] || die "--approved-residents is required (use - for none)"
   command -v timeout >/dev/null || die "timeout is required"
   command -v curl >/dev/null || die "curl is required"
   command -v node >/dev/null || die "node is required"
@@ -253,7 +263,7 @@ run_one() {
     --memory-high-gib "$((budget + 12))"
     --memory-max-gib "$((budget + 16))"
     --working-directory "${REPO_DIR}"
-    --unload-residents
+    --unload-residents "${APPROVED_RESIDENTS:-APPROVED_MODELS}"
     --
     /usr/bin/env ACHILLES_HARNESS_INNER=1 "ACHILLES_BIN=${ACHILLES_BIN}"
     "ACHILLES_PROBE_PATH=${ACHILLES_PROBE_PATH}" "GLM52_DIR=${GLM52_DIR}"

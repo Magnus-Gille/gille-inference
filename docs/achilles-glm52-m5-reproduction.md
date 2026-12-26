@@ -61,14 +61,15 @@ bash scripts/achilles-glm52-m5.sh verify
 Every measured run needs `M5_MAINTENANCE_KEY` in the environment and an owner-approved envelope. It
 goes through [`npm run maintenance:gpu`](gpu-window-launcher.md), which fences all gateway traffic,
 unloads the resident models, runs one bounded system unit and restores the residents before it
-releases the window. Set `M5_GATEWAY_ORIGIN` when the gateway does not listen on
+releases the window. `--approved-residents` names the resident models the envelope allows it to
+unload (`-` for none); any other loaded model stops the run. Set `M5_GATEWAY_ORIGIN` when the gateway does not listen on
 `127.0.0.1:8080`. `verify` and `--dry-run` need neither the key nor a window. The launcher has not
 been tried live yet; its first run is the harmless one described in its runbook.
 
 Reproduce the measured raw 48-token throughput baseline at a 20 GiB expert-cache budget:
 
 ```bash
-bash scripts/achilles-glm52-m5.sh baseline --budget-gib 20
+bash scripts/achilles-glm52-m5.sh baseline --budget-gib 20 --approved-residents model-a,model-b
 ```
 
 This selects plan-aware LRU using the model's existing router weights for gate-ahead prediction. In
@@ -105,7 +106,7 @@ at the resulting local artifact and run the separate mode:
 ```bash
 export ACHILLES_PROBE_PATH=/opt/achilles/models/glm52-probes-d3.bin
 bash scripts/achilles-glm52-m5.sh probe-baseline \
-  --budget-gib 20
+  --budget-gib 20 --approved-residents model-a,model-b
 ```
 
 The current M5 artifact retained 61 probes and improved mean held-out recall@8 from 0.512 to 0.566,
@@ -119,7 +120,7 @@ excluded contaminated attempts, and the implementation-gap analysis.
 Run the manually serialized chat-template smoke that should answer `323`:
 
 ```bash
-bash scripts/achilles-glm52-m5.sh quality --budget-gib 20
+bash scripts/achilles-glm52-m5.sh quality --budget-gib 20 --approved-residents model-a,model-b
 ```
 
 After the documented small-UMA / 100 GiB-TTM reconfiguration, run the measured-feasible
@@ -127,7 +128,7 @@ cold-process cache sweep:
 
 ```bash
 bash scripts/achilles-glm52-m5.sh sweep \
-  --budgets 20,60,90
+  --budgets 20,60,90 --approved-residents model-a,model-b
 ```
 
 The 2026-07-13 sweep measured 0.592 / 0.943 / 1.221 tok/s at 20 / 60 / 90 GiB, with

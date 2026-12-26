@@ -37,6 +37,10 @@ function rig(options: {
   usableGib?: (now: number) => number;
   oomKill?: (now: number) => number | null;
   windowHeld?: (now: number) => boolean | "error";
+  /** What the job leaves loaded in llama-swap. */
+  leaves?: string[];
+  /** State of a model after it was loaded again. */
+  loadedState?: string;
 } = {}) {
   let now = T0;
   const events: string[] = [];
@@ -48,6 +52,7 @@ function rig(options: {
   let expiresAt = "";
   const termination = new AbortController();
   const residents = options.residents ?? [];
+  let loaded = residents.map(({ model, state }) => ({ model, state }));
 
   const deps: GpuLaunchDependencies = {
     apiKey: KEY,
@@ -81,7 +86,7 @@ function rig(options: {
       events.push("start");
       running = true;
       return new Promise((resolve) => {
-        endJob = (code) => { if (running) { running = false; events.push("gone"); resolve(code); } };
+        endJob = (code) => { if (running) { running = false; loaded.push(...(options.leaves ?? []).map((model) => ({ model, state: "ready" }))); events.push("gone"); resolve(code); } };
         waiters.push({ at: now + (options.jobMs ?? 1_000), run: () => endJob(options.jobExit ?? 0) });
       });
     },
@@ -93,13 +98,27 @@ function rig(options: {
     writeCommandFile: async () => { events.push("write"); return "/private/command"; },
     removeCommandFile: async () => { events.push("remove"); },
     readHost: async () => ({ usableBytes: (options.usableGib?.(now) ?? 100) * GIB, oomKill: options.oomKill === undefined ? 0 : options.oomKill(now) }),
-    unloadResidents: async () => { events.push("unload"); },
-    restoreResidents: async (models) => { events.push(`restore:${models.join(",")}`); },
+    unloadResidents: async () => { events.push("unload"); loaded = []; },
+    loadResidents: async (models) => {
+      events.push(`restore:${models.join(",")}`);
+      loaded = models.map((model) => ({ model, state: options.loadedState ?? "ready" }));
+    },
+    residency: async () => [...loaded],
   };
   return { deps, events, argvs, termination, at: (ms: number, run: () => void) => waiters.push({ at: T0 + ms, run }) };
 }
 
 const plan = (...flags: string[]) => parseGpuLaunchArgs(["--memory-max-gib", "20", "--ttl-seconds", "1800", ...flags, "--", "/opt/run", "--prompt", "private words"], "/home/owner");
+/** The run must fail with the fence kept; returns the error. */
+const kept = async (r: ReturnType<typeof rig>, ...flags: string[]): Promise<GpuLaunchError> => {
+  const error = await runGpuUnitInWindow(plan(...flags), r.deps).catch((e: unknown) => e);
+  expect(error).toBeInstanceOf(GpuLaunchError);
+  expect((error as GpuLaunchError).message).toMatch(/retained until server expiry/);
+  expect((error as GpuLaunchError).outcome).toMatchObject({ exitCode: 1, window: null });
+  expect(r.events).not.toContain("close");
+  return error as GpuLaunchError;
+};
+const UNLOAD = ["--unload-residents", "a,b"];
 const ready = [{ model: "a", state: "ready", ttlSeconds: null }, { model: "b", state: "ready", ttlSeconds: null }];
 
 describe("GPU window launcher: arguments", () => {
@@ -112,7 +131,9 @@ describe("GPU window launcher: arguments", () => {
     expect(bad("--memory-max-gib", "20", "--memory-high-gib", "21", "--", "/x")).toThrow(/memory-high/);
     expect(bad("--memory-max-gib", "20", "--name", "a b", "--", "/x")).toThrow(/slug/);
     expect(bad("--memory-max-gib", "20", "--working-directory", "/a%h", "--", "/x")).toThrow(/plain absolute/);
-    expect(bad("--memory-max-gib", "20", "--ttl-seconds", "600", "--unload-residents", "--", "/x")).toThrow(/no time for the job/);
+    expect(bad("--memory-max-gib", "20", "--ttl-seconds", "600", "--unload-residents", "a", "--", "/x")).toThrow(/no time for the job/);
+    expect(bad("--memory-max-gib", "20", "--unload-residents", "--", "/x")).toThrow(/requires a value/);
+    expect(bad("--memory-max-gib", "20", "--unload-residents", "a b", "--", "/x")).toThrow(/approved models/);
     expect(bad("--memory-max-gib", "20", "--", "relative")).toThrow(/absolute path/);
     expect(bad("--memory-max-gib", "--", "/x")).toThrow(/requires a value/);
   });
@@ -128,7 +149,9 @@ describe("GPU window launcher: arguments", () => {
   });
 });
 
-describe("GPU window launcher: unit entry", () => {
+// The entry needs bash 5 (mapfile, EPOCHSECONDS), as on the M5; macOS ships 3.2.
+const bash5 = /^([5-9]|\d\d)/.test(spawnSync("bash", ["-c", "echo $BASH_VERSION"], { encoding: "utf8" }).stdout ?? "");
+describe.skipIf(!bash5)("GPU window launcher: unit entry", () => {
   const entry = (command: string[], latestStart: number) => {
     const dir = mkdtempSync(join(tmpdir(), "gpu-entry-"));
     try {
@@ -182,7 +205,7 @@ describe("GPU window launcher: lifecycle", () => {
 
   it("reserves restoration time when residents are unloaded, and restores them inside the window", async () => {
     const r = rig({ residents: ready });
-    const outcome = await runGpuUnitInWindow(plan("--unload-residents"), r.deps);
+    const outcome = await runGpuUnitInWindow(plan(...UNLOAD), r.deps);
     expect(r.events).toEqual(["open", "unload", "write", "start", "gone", "remove", "restore:a,b", "close"]);
     expect(Number(property(r.argvs[0]!, "RuntimeMaxSec"))).toBe(1800 - 30 - 60 - GPU_WINDOW_MARGIN_SECONDS - GPU_WINDOW_RESTORE_SECONDS);
     expect(outcome.residentsRestored).toBe(true);
@@ -202,9 +225,16 @@ describe("GPU window launcher: lifecycle", () => {
 
   it("starts nothing when the gateway does not report our window, and leaves residents alone", async () => {
     const r = rig({ residents: ready, windowHeld: () => false });
-    await expect(runGpuUnitInWindow(plan("--unload-residents"), r.deps)).rejects.toThrow(/no longer reports/);
-    expect(r.events).not.toContain("start");
-    expect(r.events.some((e) => e.startsWith("restore"))).toBe(false);
+    await expect(runGpuUnitInWindow(plan(...UNLOAD), r.deps)).rejects.toThrow(/no longer reports/);
+    expect(r.events).toEqual(["open", "close"]);
+  });
+
+  it("unloads only the approved models, and nothing when another one is loaded", async () => {
+    const r = rig({ residents: ready });
+    await expect(runGpuUnitInWindow(plan("--unload-residents", "a"), r.deps)).rejects.toThrow(/changed since the owner's approval: b not in the approved set; nothing was unloaded/);
+    expect(r.events).toEqual(["open", "close"]);
+    const none = rig({ residents: ready });
+    await expect(runGpuUnitInWindow(plan("--unload-residents", "-"), none.deps)).rejects.toThrow(/nothing was unloaded/);
   });
 
   it("stops the unit on an operator signal, proves it gone, then releases", async () => {
@@ -218,7 +248,7 @@ describe("GPU window launcher: lifecycle", () => {
   it("keeps the window fenced when the unit cannot be proven stopped", async () => {
     const r = rig({ jobMs: 10 * 3600_000, stopWorks: false, residents: ready });
     r.at(20_000, () => r.termination.abort(new Error("interrupted by SIGINT")));
-    await expect(runGpuUnitInWindow(plan("--unload-residents"), r.deps)).rejects.toThrow(/retained until server expiry/);
+    await expect(runGpuUnitInWindow(plan(...UNLOAD), r.deps)).rejects.toThrow(/retained until server expiry/);
     expect(r.events.filter((e) => e === "stop").length).toBeGreaterThan(1);
     expect(r.events).not.toContain("close");
     expect(r.events.some((e) => e.startsWith("restore"))).toBe(false);
@@ -236,10 +266,9 @@ describe("GPU window launcher: lifecycle", () => {
 
   it("stops the unit when the window is lost or cannot be verified", async () => {
     const lost = rig({ jobMs: 3600_000, windowHeld: (now) => now < T0 + 30_000 });
-    const error = await runGpuUnitInWindow(plan(), lost.deps).catch((e: unknown) => e);
-    expect(error).toBeInstanceOf(GpuLaunchError);
-    expect((error as GpuLaunchError).message).toMatch(/job was stopped: the gateway no longer reports.*token is invalid/);
-    expect((error as GpuLaunchError).outcome).toMatchObject({ windowLost: true, exitCode: 1, window: null, stopReason: expect.stringMatching(/no longer reports/) });
+    const error = await kept(lost);
+    expect(error.message).toMatch(/job was stopped: the gateway no longer reports.*window is no longer ours/);
+    expect(error.outcome).toMatchObject({ windowLost: true, stopReason: expect.stringMatching(/no longer reports/) });
     expect(lost.events).toContain("stop");
 
     const blip = rig({ jobMs: 60_000, windowHeld: (now) => (now > T0 + 20_000 && now < T0 + 30_000 ? "error" : true) });
@@ -249,27 +278,77 @@ describe("GPU window launcher: lifecycle", () => {
     expect((await runGpuUnitInWindow(plan(), down.deps)).stopReason).toMatch(/could not be verified/);
   });
 
-  it("stops the unit on low host memory, an OOM kill or an unreadable counter", async () => {
+  it("stops the unit on low host memory, an OOM kill or an unreadable counter, then loads nothing and keeps the fence", async () => {
     for (const [options, reason] of [
       [{ usableGib: (now: number) => (now < T0 + 20_000 ? 100 : 7) }, /below 8 GiB/],
       [{ oomKill: (now: number) => (now < T0 + 20_000 ? 4 : 5) }, /OOM counter/],
       [{ oomKill: (now: number) => (now < T0 + 20_000 ? 4 : null) }, /OOM counter/],
     ] as const) {
-      const r = rig({ jobMs: 3600_000, ...options });
-      const outcome = await runGpuUnitInWindow(plan(), r.deps);
+      const r = rig({ jobMs: 3600_000, residents: ready, ...options });
+      const { outcome } = await kept(r, ...UNLOAD);
       expect(outcome.stopReason).toMatch(reason);
-      expect(outcome.exitCode).not.toBe(0);
-      expect(r.events.at(-1)).toBe("close");
+      expect(outcome.residentsRestored).toBe(false);
+      expect(r.events).toEqual(["open", "unload", "write", "start", "stop", "gone", "remove"]);
     }
+    // The memory came back once the job was gone: still a safety stop.
+    const recovers = rig({ jobMs: 3600_000, usableGib: (now) => (now > T0 + 20_000 && now < T0 + 26_000 ? 7 : 100) });
+    expect((await kept(recovers)).message).toMatch(/host safety stop/);
+  });
+
+  it("sees an OOM kill the polling missed: at the end of a short job, and during restoration", async () => {
+    let oom = 4;
+    const short = rig({ oomKill: () => oom });
+    const start = short.deps.startClient;
+    short.deps.startClient = (argv) => start(argv).then((code) => { oom = 5; return code; });
+    expect((await kept(short)).message).toMatch(/OOM counter changed/);
+
+    oom = 4;
+    const restoring = rig({ residents: ready, oomKill: () => oom });
+    const load = restoring.deps.loadResidents;
+    restoring.deps.loadResidents = async (m, s) => { await load(m, s); oom = 5; };
+    const { outcome } = await kept(restoring, ...UNLOAD);
+    expect(outcome.residentsRestored).toBe(false);
+  });
+
+  it("loads nothing when memory stays below the floor before the job could start", async () => {
+    let unloaded = false;
+    const r = rig({ residents: ready, usableGib: () => (unloaded ? 7 : 40) });
+    const unload = r.deps.unloadResidents;
+    r.deps.unloadResidents = async (s) => { await unload(s); unloaded = true; };
+    expect((await kept(r, ...UNLOAD)).message).toMatch(/too little free memory.*stayed below 8 GiB/);
+    expect(r.events).toEqual(["open", "unload"]);
+
+    // Enough for the residents, not for the job: they come back and the window is released.
+    const tight = rig({ residents: ready, usableGib: () => 20 });
+    await expect(runGpuUnitInWindow(plan(...UNLOAD), tight.deps)).rejects.toThrow(/too little free memory/);
+    expect(tight.events).toEqual(["open", "unload", "restore:a,b", "close"]);
+  });
+
+  it("releases only with llama-swap back in its opening state", async () => {
+    // Left by the job: unloaded again when unloading was approved, otherwise the fence stays.
+    const swapped = rig({ residents: ready, leaves: ["candidate"] });
+    expect(await runGpuUnitInWindow(plan(...UNLOAD), swapped.deps)).toMatchObject({ exitCode: 0, residentsRestored: true });
+    expect(swapped.events.slice(-4)).toEqual(["remove", "unload", "restore:a,b", "close"]);
+    const empty = rig({ leaves: ["candidate"] });
+    expect(await runGpuUnitInWindow(plan("--unload-residents", "-"), empty.deps)).toMatchObject({ exitCode: 0, residentsRestored: null });
+    expect(empty.events.slice(-3)).toEqual(["remove", "unload", "close"]);
+    expect((await kept(rig({ residents: ready, leaves: ["candidate"] }))).message).toMatch(/unexpected: candidate/);
+
+    expect((await kept(rig({ residents: ready, loadedState: "starting" }), ...UNLOAD)).message).toMatch(/not ready: a, b/);
+    const unreadable = rig();
+    unreadable.deps.residency = async () => { throw new Error("llama-swap /running returned 502"); };
+    expect((await kept(unreadable)).message).toMatch(/returned 502/);
   });
 
   it("refuses to unload when a resident is not ready, and reports a failed restoration", async () => {
     const r = rig({ residents: [{ model: "a", state: "stopping", ttlSeconds: null }] });
-    await expect(runGpuUnitInWindow(plan("--unload-residents"), r.deps)).rejects.toThrow(/nothing was unloaded/);
+    await expect(runGpuUnitInWindow(plan(...UNLOAD), r.deps)).rejects.toThrow(/nothing was unloaded/);
     expect(r.events).toEqual(["open", "close"]);
 
     const failing = rig({ residents: ready });
-    failing.deps.restoreResidents = async () => { throw new Error("HTTP 500"); };
-    expect(await runGpuUnitInWindow(plan("--unload-residents"), failing.deps)).toMatchObject({ exitCode: 1, residentsRestored: false });
+    failing.deps.loadResidents = async () => { throw new Error("HTTP 500"); };
+    const error = await kept(failing, ...UNLOAD);
+    expect(error.message).toMatch(/HTTP 500/);
+    expect(error.outcome.residentsRestored).toBe(false);
   });
 });

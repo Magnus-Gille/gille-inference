@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { activeTransientGpuUnits, assertUnitName, createWindowUnitGuard, unitIsGone, waitForUnitsGone, type UnitReader } from "../src/homeserver/gpu-unit-guard.js";
 import { parseMaintenanceWindowArgs, runGuardedMaintenanceCommand } from "../src/homeserver/maintenance-window-client.js";
 
-interface FakeUnit { transient?: boolean; groups?: string; group?: string; state?: string; invocation?: string; populated?: boolean }
+interface FakeUnit { transient?: boolean; groups?: string; group?: string; state?: string; invocation?: string; populated?: boolean; job?: string; triggeredBy?: string }
 
 function host(units: Record<string, FakeUnit>) {
   const control = { units, broken: false };
@@ -13,10 +13,11 @@ function host(units: Record<string, FakeUnit>) {
         const u = control.units[id];
         return [`Id=${id}`, `Transient=${u?.transient === false || u === undefined ? "no" : "yes"}`, `LoadState=${u === undefined ? "not-found" : "loaded"}`,
           `ActiveState=${u === undefined ? "inactive" : u.state ?? "active"}`, `Group=${u?.group ?? ""}`, `SupplementaryGroups=${u?.groups ?? ""}`,
-          `InvocationID=${u?.invocation ?? "1"}`, `ControlGroup=${u === undefined ? "" : `/system.slice/${id}`}`].join("\n");
+          `InvocationID=${u?.invocation ?? "1"}`, `ControlGroup=${u === undefined ? "" : `/system.slice/${id}`}`,
+          `TriggeredBy=${u?.triggeredBy ?? ""}`, ...(u?.job === undefined ? [] : [`Job=${u.job}`])].join("\n");
       };
       if (args[0] === "list-units") {
-        return { code: 0, stdout: Object.entries(control.units).filter(([, u]) => (u.state ?? "active") !== "failed").map(([id]) => `${id} loaded active running text`).join("\n") };
+        return { code: 0, stdout: Object.entries(control.units).filter(([, u]) => args.includes("--all") || (u.state ?? "active") !== "failed").map(([id]) => `${id} loaded active running text`).join("\n") };
       }
       const ids = args.includes("--") ? args.slice(args.indexOf("--") + 1) : [args[1]!];
       return { code: 0, stdout: `${ids.map(row).join("\n\n")}\n` };
@@ -52,6 +53,20 @@ describe("GPU unit guard", () => {
     expect(await unitIsGone("never.service", reader)).toBe(true);
     control.broken = true;
     await expect(unitIsGone("b.service", reader)).rejects.toThrow("bus down");
+  });
+
+  it("counts a queued or triggered start and a process left behind, not a unit that is really over", async () => {
+    const over = { groups: "render", state: "failed", populated: false };
+    const { reader } = host({
+      "leftover.service": { ...over, populated: true },
+      "queued.service": { ...over, state: "inactive", job: "812" },
+      "timed.service": { ...over, state: "inactive", triggeredBy: "timed.timer" },
+      "over.service": over,
+      "over-no-job.service": { ...over, job: "0" },
+    });
+    expect((await activeTransientGpuUnits(reader)).map((u) => u.unit)).toEqual(["leftover.service", "queued.service", "timed.service"]);
+    expect(await unitIsGone("queued.service", reader)).toBe(false);
+    expect(await unitIsGone("over.service", reader)).toBe(true);
   });
 
   it("holds the window while a unit left by a crashed child still runs", async () => {

@@ -7,8 +7,8 @@
  *   last possible start + RuntimeMaxSec + 2 x TimeoutStopSec  <  work deadline  <  gateway fence expiry
  *
  * RuntimeMaxSec comes from the expiry the gateway granted, never from the caller. The window is
- * released only after systemd and the cgroup both show the unit gone; otherwise the gateway keeps
- * the fence until its TTL. If this process is killed, nothing closes the window, and systemd ends
+ * released only after systemd and the cgroup both show the unit gone, the host is healthy and
+ * llama-swap holds the models it held before; otherwise the gateway keeps the fence until its TTL. If this process is killed, nothing closes the window, and systemd ends
  * the unit before the fence does.
  */
 import { isAbsolute } from "node:path";
@@ -17,6 +17,7 @@ import {
   type MaintenanceWindowClientEvidence,
   type MaintenanceWindowOpeningEvidence,
 } from "./maintenance-window-client.js";
+import { residentDriftProblem } from "./release-canary.js";
 
 const GIB = 1024 ** 3;
 export const GPU_UNIT_STOP_TIMEOUT_SECONDS = 30;
@@ -33,6 +34,8 @@ export const GPU_UNIT_MIN_RUNTIME_SECONDS = 60;
 export const GPU_HOST_FLOOR_BYTES = 8 * GIB;
 const POLL_MS = 5_000;
 const WINDOW_ERRORS_BEFORE_STOP = 3;
+/** How long memory, the gateway or llama-swap may take to settle after the job. */
+const SETTLE_SECONDS = 30;
 
 export interface GpuLaunchPlan {
   baseUrl: string;
@@ -43,6 +46,8 @@ export interface GpuLaunchPlan {
   memoryHighGib: number | null;
   workingDirectory: string;
   unloadResidents: boolean;
+  /** The resident models the owner approved unloading ("-" = none), or null without --unload-residents. */
+  approvedResidents: string | null;
   dryRun: boolean;
   evidencePath: string | null;
   command: string[];
@@ -50,14 +55,14 @@ export interface GpuLaunchPlan {
 
 export const GPU_LAUNCH_USAGE =
   "usage: maintenance:gpu --memory-max-gib N [--memory-high-gib N] [--name SLUG] [--working-directory DIR] " +
-  "[--base-url URL] [--ttl-seconds N] [--drain-timeout-seconds N] [--unload-residents] [--evidence FILE] " +
+  "[--base-url URL] [--ttl-seconds N] [--drain-timeout-seconds N] [--unload-residents MODEL,...|-] [--evidence FILE] " +
   "[--dry-run] -- /absolute/command args...";
 
 export function parseGpuLaunchArgs(argv: string[], cwd: string): GpuLaunchPlan {
   const separator = argv.indexOf("--");
   if (separator < 0 || separator === argv.length - 1) throw new Error(GPU_LAUNCH_USAGE);
-  const valued = new Set(["--memory-max-gib", "--memory-high-gib", "--name", "--working-directory", "--base-url", "--ttl-seconds", "--drain-timeout-seconds", "--evidence"]);
-  const switches = new Set(["--unload-residents", "--dry-run"]);
+  const valued = new Set(["--memory-max-gib", "--memory-high-gib", "--name", "--working-directory", "--base-url", "--ttl-seconds", "--drain-timeout-seconds", "--evidence", "--unload-residents"]);
+  const switches = new Set(["--dry-run"]);
   const values = new Map<string, string>();
   for (let i = 0; i < separator; i++) {
     const flag = argv[i]!;
@@ -83,7 +88,11 @@ export function parseGpuLaunchArgs(argv: string[], cwd: string): GpuLaunchPlan {
   // systemd expands % in unit settings; quotes and control characters have no safe spelling there.
   if (!isAbsolute(workingDirectory) || /[%"'\\\p{Cc}]/u.test(workingDirectory)) throw new Error("--working-directory must be a plain absolute path");
   const ttlSeconds = integer("--ttl-seconds", 3_600, 300, 86_400);
-  const unloadResidents = values.has("--unload-residents");
+  const approvedResidents = values.get("--unload-residents") ?? null;
+  const unloadResidents = approvedResidents !== null;
+  if (approvedResidents !== null && residentDriftProblem(approvedResidents, []) !== null) {
+    throw new Error("--unload-residents needs the approved models as a,b or - for none");
+  }
   if (unitRuntimeSeconds((ttlSeconds - abortBeforeExpirySeconds({ unloadResidents })) * 1_000, 0) < GPU_UNIT_MIN_RUNTIME_SECONDS) {
     throw new Error("--ttl-seconds leaves no time for the job after start, stop and restoration");
   }
@@ -99,6 +108,7 @@ export function parseGpuLaunchArgs(argv: string[], cwd: string): GpuLaunchPlan {
     memoryHighGib,
     workingDirectory,
     unloadResidents,
+    approvedResidents,
     dryRun: values.has("--dry-run"),
     evidencePath: values.get("--evidence") ?? null,
     command,
@@ -215,9 +225,12 @@ export interface GpuLaunchDependencies {
   writeCommandFile(command: string[]): Promise<string>;
   removeCommandFile(path: string): Promise<void>;
   readHost(): Promise<HostReading>;
-  /** Unloads every model in llama-swap and proves it empty. */
+  /** Unloads every llama-swap model and waits until none is left. */
   unloadResidents(signal: AbortSignal): Promise<void>;
-  restoreResidents(models: string[], signal: AbortSignal): Promise<void>;
+  /** Loads these models, one request each. The launcher checks the result with `residency`. */
+  loadResidents(models: string[], signal: AbortSignal): Promise<void>;
+  /** What llama-swap holds now, in any state. */
+  residency(): Promise<Array<{ model: string; state: string }>>;
   now(): number;
   sleep(ms: number): Promise<void>;
   log(line: string): void;
@@ -268,6 +281,13 @@ export async function runGpuUnitInWindow(plan: GpuLaunchPlan, deps: GpuLaunchDep
   let windowLost = false;
   let residentsRestored: boolean | null = null;
   let jobError: unknown;
+  let oomBaseline: number | null = null;
+  /** Sticky: a memory or OOM stop is not forgotten when the memory comes back. */
+  let hostUnsafe: string | null = null;
+  /** True once the host is back in its opening state after a job or an unload. */
+  let safeToRelease = false;
+  let touched = false;
+  let cleanupProblem: string | null = null;
   const reserveSeconds = abortBeforeExpirySeconds(plan);
 
   const runChild = async (_command: string[], opened: MaintenanceWindowOpeningEvidence, expiry: AbortSignal, workDeadlineAt: number): Promise<number> => {
@@ -277,35 +297,46 @@ export async function runGpuUnitInWindow(plan: GpuLaunchPlan, deps: GpuLaunchDep
       const why = interrupted();
       if (why !== null) throw new Error(`GPU job not started: ${why}`);
     };
-    const residents = opened.runningModels.filter((m) => m.state === "ready").map((m) => m.model);
-    if (plan.unloadResidents && residents.length !== opened.runningModels.length) throw new Error("a resident model is not in the ready state; nothing was unloaded");
+    const residents = opened.runningModels.map((m) => m.model);
+    if (plan.unloadResidents) {
+      if (opened.runningModels.some((m) => m.state !== "ready")) throw new Error("a resident model is not in the ready state; nothing was unloaded");
+      const drift = residentDriftProblem(plan.approvedResidents ?? "-", opened.runningModels);
+      if (drift !== null) throw new Error(`${drift}; nothing was unloaded`);
+    }
+    const requireHeld = async (): Promise<void> => {
+      if ((await windowState(plan, deps, opened)) === "held") return;
+      windowLost = true;
+      throw new Error("the gateway no longer reports our maintenance window");
+    };
     let unloadTouched = false;
     let commandFile: string | null = null;
     let exitCode = 1;
     let failure: unknown;
     try {
-      refuseIfInterrupted();
+      const before = await deps.readHost();
+      oomBaseline = before.oomKill;
+      if (oomBaseline === null) throw new Error("the host OOM counter is unreadable");
       if (plan.unloadResidents) {
+        await requireHeld();
+        refuseIfInterrupted();
         unloadTouched = true;
+        touched = true;
         await deps.unloadResidents(AbortSignal.any([deps.termination, expiry]));
       }
       const needed = plan.memoryMaxGib * GIB + GPU_HOST_FLOOR_BYTES;
-      let baseline = await deps.readHost();
+      let host = await deps.readHost();
       // Memory of a just-unloaded model comes back with a delay.
-      for (let i = 0; plan.unloadResidents && baseline.usableBytes < needed && i < 30 && interrupted() === null; i++) {
+      for (let i = 0; plan.unloadResidents && host.usableBytes < needed && i < 30 && interrupted() === null; i++) {
         await deps.sleep(1_000);
-        baseline = await deps.readHost();
+        host = await deps.readHost();
       }
-      if (baseline.oomKill === null) throw new Error("the host OOM counter is unreadable");
-      if (baseline.usableBytes < needed) {
-        throw new Error(`too little free memory: ${(baseline.usableBytes / GIB).toFixed(1)} GiB usable, need ${plan.memoryMaxGib} GiB for the job plus ${GPU_HOST_FLOOR_BYTES / GIB} GiB for the host`);
+      if (host.oomKill !== oomBaseline) throw new Error("the host OOM counter changed before the job started");
+      if (host.usableBytes < needed) {
+        throw new Error(`too little free memory: ${(host.usableBytes / GIB).toFixed(1)} GiB usable, need ${plan.memoryMaxGib} GiB for the job plus ${GPU_HOST_FLOOR_BYTES / GIB} GiB for the host`);
       }
       commandFile = await deps.writeCommandFile(plan.command);
       // Last check before the GPU is touched: the gateway itself still reports our window.
-      if ((await windowState(plan, deps, opened)) !== "held") {
-        windowLost = true;
-        throw new Error("the gateway no longer reports our maintenance window");
-      }
+      await requireHeld();
       refuseIfInterrupted();
       const now = deps.now();
       runtimeSeconds = unitRuntimeSeconds(workDeadlineAt, now);
@@ -314,6 +345,7 @@ export async function runGpuUnitInWindow(plan: GpuLaunchPlan, deps: GpuLaunchDep
 
       // Set before the start: a failed or interrupted start does not prove that nothing started.
       launched = true;
+      touched = true;
       const unit = launch.unit;
       let clientDone = false;
       const client = deps.startClient(launch.argv).then(
@@ -340,12 +372,13 @@ export async function runGpuUnitInWindow(plan: GpuLaunchPlan, deps: GpuLaunchDep
           if (windowErrors >= WINDOW_ERRORS_BEFORE_STOP) stopReason = `the maintenance window could not be verified: ${errorText(error)}`;
         }
         try {
-          const host = await deps.readHost();
-          if (host.oomKill === null || host.oomKill !== baseline.oomKill) stopReason ??= "the host OOM counter changed";
-          else if (host.usableBytes < GPU_HOST_FLOOR_BYTES) stopReason ??= "usable host memory fell below 8 GiB";
+          const sample = await deps.readHost();
+          if (sample.oomKill === null || sample.oomKill !== oomBaseline) hostUnsafe = "the host OOM counter changed";
+          else if (sample.usableBytes < GPU_HOST_FLOOR_BYTES) hostUnsafe = "usable host memory fell below 8 GiB";
         } catch (error) {
-          stopReason ??= `host memory is unreadable: ${errorText(error)}`;
+          hostUnsafe = `host memory is unreadable: ${errorText(error)}`;
         }
+        stopReason ??= hostUnsafe;
       }
       if (stopReason !== null) deps.log(`stopping ${unit}: ${stopReason}`);
 
@@ -376,33 +409,76 @@ export async function runGpuUnitInWindow(plan: GpuLaunchPlan, deps: GpuLaunchDep
       throw error;
     } finally {
       if (commandFile !== null && (!launched || provenGone)) await deps.removeCommandFile(commandFile).catch(() => undefined);
-      // Never load a model next to a job that may still hold the GPU, or after production reopened.
-      if (unloadTouched && residents.length > 0) {
-        residentsRestored = false;
-        if (!launched || provenGone) {
-          try {
-            if ((await windowState(plan, deps, opened)) !== "held") {
-              windowLost = true;
-              throw new Error("the maintenance window is no longer ours");
-            }
-            await deps.restoreResidents(residents, AbortSignal.timeout(Math.max(1, Math.min(
-              GPU_WINDOW_RESTORE_SECONDS * 1_000,
-              Date.parse(opened.expiresAt) - deps.now() - GPU_WINDOW_MARGIN_SECONDS * 500,
-            ))));
-            residentsRestored = true;
-          } catch (error) {
-            deps.log(`previously resident models were not restored: ${errorText(error)}`);
-          }
+      // An unproven unit may still hold the GPU: touch nothing more and keep the fence.
+      if ((launched || unloadTouched) && (!launched || provenGone)) {
+        try {
+          await settleHost(opened, residents, unloadTouched);
+          safeToRelease = true;
+        } catch (error) {
+          cleanupProblem = errorText(error);
+          deps.log(`the window is kept until its expiry: ${cleanupProblem}`);
         }
       }
     }
   };
 
+  /** Retries until `check` returns null; throws its last problem when the time is up. */
+  const settled = async (check: () => Promise<string | null>): Promise<void> => {
+    const until = deps.now() + SETTLE_SECONDS * 1_000;
+    for (;;) {
+      const problem = await check().catch(errorText);
+      if (problem === null) return;
+      if (deps.now() >= until) throw new Error(problem);
+      await deps.sleep(1_000);
+    }
+  };
+
+  /**
+   * Once the job is gone (or never started): proves the host healthy and llama-swap back to the
+   * opening models. Any throw keeps the fence, because production must not return to a host in an
+   * unknown state, and no model is loaded on one that just ran out of memory.
+   */
+  const settleHost = async (opened: MaintenanceWindowOpeningEvidence, residents: string[], unloaded: boolean): Promise<void> => {
+    if (unloaded && residents.length > 0) residentsRestored = false;
+    const refuseAfterOom = async (): Promise<void> => {
+      const { oomKill } = await deps.readHost();
+      if (oomKill === null || oomKill !== oomBaseline) hostUnsafe ??= "the host OOM counter changed";
+      if (hostUnsafe !== null) throw new Error(`host safety stop, check the host before production returns: ${hostUnsafe}`);
+    };
+    await refuseAfterOom();
+    await settled(async () => ((await deps.readHost()).usableBytes < GPU_HOST_FLOOR_BYTES ? "usable host memory stayed below 8 GiB after the job" : null));
+    await settled(async () => {
+      windowLost = (await windowState(plan, deps, opened)) !== "held";
+      return null;
+    });
+    if (windowLost) throw new Error("the maintenance window is no longer ours, so the models were left alone");
+    if (unloaded) {
+      const budget = AbortSignal.timeout(Math.max(1, Math.min(
+        GPU_WINDOW_RESTORE_SECONDS * 1_000,
+        Date.parse(opened.expiresAt) - deps.now() - GPU_WINDOW_MARGIN_SECONDS * 500,
+      )));
+      // The job, or an unload that failed halfway, may have left something else loaded.
+      if ((await deps.residency()).length > 0) await deps.unloadResidents(budget);
+      if (residents.length > 0) await deps.loadResidents(residents, budget);
+    }
+    // Without --unload-residents a model may have left by its own TTL, but nothing may be added.
+    await settled(async () => {
+      const now = await deps.residency();
+      const extra = now.filter((m) => !residents.includes(m.model)).map((m) => m.model);
+      const unready = now.filter((m) => m.state !== "ready").map((m) => m.model);
+      const missing = unloaded ? residents.filter((r) => !now.some((m) => m.model === r)) : [];
+      const problems = [["unexpected", extra], ["not ready", unready], ["missing", missing]] as const;
+      const text = problems.filter(([, models]) => models.length > 0).map(([what, models]) => `${what}: ${models.join(", ")}`).join("; ");
+      return text === "" ? null : `llama-swap does not hold the models it held before the window (${text})`;
+    });
+    await refuseAfterOom();
+    if (unloaded && residents.length > 0) residentsRestored = true;
+  };
+
   const outcome = (window: MaintenanceWindowClientEvidence | null, error: string | null): GpuLaunchOutcome => {
-    const code = window?.childExitCode ?? 1;
     return {
       unit: (launch as GpuUnitLaunch | null)?.unit ?? null,
-      exitCode: code === 0 && residentsRestored === false ? 1 : code,
+      exitCode: window?.childExitCode ?? 1,
       stopReason, runtimeSeconds, windowLost, residentsRestored, window, error,
     };
   };
@@ -421,7 +497,7 @@ export async function runGpuUnitInWindow(plan: GpuLaunchPlan, deps: GpuLaunchDep
         signal: deps.termination,
         now: deps.now,
         runChild,
-        canReleaseWindow: () => !launched || provenGone,
+        canReleaseWindow: () => !touched || safeToRelease,
       },
     );
     return outcome(window, null);
@@ -430,6 +506,7 @@ export async function runGpuUnitInWindow(plan: GpuLaunchPlan, deps: GpuLaunchDep
     const why = [...new Set([
       ...(stopReason === null ? [] : [`the job was stopped: ${stopReason}`]),
       ...(jobError === undefined ? [] : [errorText(jobError)]),
+      ...(cleanupProblem === null ? [] : [cleanupProblem]),
       errorText(error),
     ])].join("; ");
     throw new GpuLaunchError(why, outcome(null, why), { cause: error });
