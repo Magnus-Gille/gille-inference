@@ -1,4 +1,5 @@
 import { stripToolsForToolChoiceNone, TOOL_CHOICE_NONE_CONTRACT } from "./tool-choice-none.js";
+import { LOOM_MODEL_IDS, unsupportedLoomField, unsupportedLoomMessage } from "./loom-request-guard.js";
 import { createServer, type Server, type IncomingHttpHeaders, type IncomingMessage, type ServerResponse } from "node:http";
 import { attributeGpuMemory, type GpuAttribution } from "./gpu-attribution.js";
 import { timingSafeEqual, createHash, randomUUID } from "node:crypto";
@@ -3401,6 +3402,10 @@ function parseDelegateBody(rawBody: string): DelegateParse {
     if (!parsed.ok) {
       return { ok: false, param: "responseFormat", message: parsed.message };
     }
+    const modelId = typeof body["modelId"] === "string" ? body["modelId"] : null;
+    if (unsupportedLoomField(modelId, { response_format: parsed.value }) !== null) {
+      return { ok: false, param: "responseFormat", message: unsupportedLoomMessage(modelId as string, "responseFormat") };
+    }
     responseFormat = parsed.value;
   }
   let learningTaskStamp: HuginRequestStamp | undefined;
@@ -6666,7 +6671,7 @@ export async function handleRequest(
           try {
             chatModel = (await listModels()).find((candidate) =>
               !isSystemOneDecisionModel(candidate.key, autoExcludedModels(cfg)) &&
-              !isEmbeddingModel(candidate.key))?.key;
+              !LOOM_MODEL_IDS.has(candidate.key) && !isEmbeddingModel(candidate.key))?.key;
           } catch {
             chatModel = null;
           }
@@ -6720,6 +6725,14 @@ export async function handleRequest(
       // INFER-608: llama.cpp still renders tools for tool_choice "none", so call markup leaks into
       // content; remove them so the template never sees them.
       stripToolsForToolChoiceNone(parsed.obj);
+      const ignoredField = unsupportedLoomField(parsed.model, parsed.obj);
+      if (ignoredField !== null) {
+        lctx.status = 400; lctx.outcome = "bad_request"; lctx.errorClass = "invalid_request_error";
+        sendError(res, makeError("invalid_request_error", {
+          param: ignoredField, message: unsupportedLoomMessage(parsed.model as string, ignoredField),
+        }));
+        return;
+      }
       // A non-positive max_tokens (0 / negative) would collapse the quota reservation — reject
       // it outright rather than silently clamp it to the cap.
       if (parsed.requestedMax !== null && parsed.requestedMax <= 0) {
