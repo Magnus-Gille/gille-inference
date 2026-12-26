@@ -6,12 +6,15 @@ import { join } from "node:path";
 
 import { describe, expect, it } from "vitest";
 
+import { buildCases, CASES_PATH } from "../scripts/build-loom-json-cases.js";
 import { boundFetch, portClosed, runArm, runCanaryArmLoop } from "../scripts/release-canary.js";
 import {
   LOOM_PROBLEM_PREFIX,
   loomArgv,
   loomDeployment,
   loomLoadFailure,
+  loomTreeOf,
+  loomWeightsProblem,
   parseLoomManifest,
   socketPathProblem,
   verifyLoomTree,
@@ -141,6 +144,58 @@ describe("Loom canary config", () => {
     ["a draft depth the package refuses", (c: Raw) => { (c.arms[1]!["loom"] as Record<string, unknown>)["draftDepth"] = 8; }],
   ])("refuses %s", (_name, fn) => {
     expect(() => parseCanaryConfig(mutate(fn))).toThrow(/canary config/);
+  });
+
+  describe("INFER-693: the changed package beside the stock one", () => {
+    const path = "deploy/canary/infer-693-loom-qwen4-json.json";
+    const text = readFileSync(path, "utf8");
+    const config = parseCanaryConfig(text);
+    const changed = (fn: (c: Raw & { loomBaseline?: Record<string, unknown> }) => void) => {
+      const c = JSON.parse(text) as Raw;
+      fn(c);
+      return () => parseCanaryConfig(JSON.stringify(c));
+    };
+
+    it("runs both trees on the same weights and settings", () => {
+      const [json, stock] = config.arms;
+      expect(loomTreeOf(config, json!)).toBe(config.loom);
+      expect(loomTreeOf(config, stock!)).toBe(config.loomBaseline);
+      expect({ ...stock!.loom, baseline: undefined }).toEqual({ ...json!.loom, baseline: undefined });
+      expect(config.loomBaseline).toEqual(parseCanaryConfig(readFileSync(XL_PATH, "utf8")).loom);
+      expect(json!.suiteArgs).toContain("--json-constraint");
+    });
+
+    it("pins the stock files plus the changed ones, whose repository copies match", () => {
+      type Entry = { path: string; bytes: number; sha256: string; repoFile?: string; generator?: string };
+      const read = (file: string) => JSON.parse(readFileSync(file, "utf8")) as { files: Entry[] };
+      parseLoomManifest(readFileSync(config.loom!.manifest, "utf8"), config.loom!.manifestSha256);
+      const stock = new Map(read(config.loomBaseline!.manifest).files.map((f) => [f.path, f.sha256]));
+      const differing = read(config.loom!.manifest).files.filter((f) => stock.get(f.path) !== f.sha256);
+      expect(differing).toHaveLength(15);
+      expect(differing.filter((f) => f.generator === "constraint-vocabulary")).toHaveLength(1);
+      for (const f of differing) if (f.repoFile !== undefined) expect(sha(readFileSync(f.repoFile))).toBe(f.sha256);
+      expect(differing.every((f) => f.repoFile !== undefined || f.generator !== undefined)).toBe(true);
+      expect(differing.some((f) => /\.gguf$|^bin\//.test(f.path))).toBe(false);
+    });
+
+    it("refuses trees whose weight files differ, also beyond the target's first shard", () => {
+      const read = (tree: { manifest: string; manifestSha256: string }) => parseLoomManifest(readFileSync(tree.manifest, "utf8"), tree.manifestSha256);
+      const [json, stock] = [read(config.loom!), read(config.loomBaseline!)];
+      expect(loomWeightsProblem(json, stock)).toBeNull();
+      const files = stock.files.map((f) => (f.path.endsWith("-00002-of-00002.gguf") ? { ...f, sha256: "0".repeat(64) } : f));
+      expect(loomWeightsProblem(json, { ...stock, files })).toMatch(/different weight files/);
+    });
+
+    it("keeps the suite's compiled constraints up to date with the gateway's compiler", () => {
+      expect(readFileSync(CASES_PATH, "utf8")).toBe(buildCases());
+    });
+
+    it("refuses a baseline that is missing, unused, the same tree or other weights", () => {
+      expect(changed((c) => { delete c.loomBaseline; })).toThrow(/pins none/);
+      expect(changed((c) => { c.arms.splice(1, 1); })).toThrow(/loomBaseline is set but no arm/);
+      expect(changed((c) => { c.loomBaseline = c.loom!; })).toThrow(/another tree/);
+      expect(changed((c) => { delete c.loomBaseline!["targetSha256"]; })).toThrow(/same target weights/);
+    });
   });
 
   it("refuses a manifest with another sha256 or an escaping path", () => {
@@ -306,5 +361,62 @@ describe("stage-loom-canary.py", () => {
     expect(String(g.stage().stderr)).toMatch(/exists with other content/);
     expect(readFileSync(join(g.root, "package/w.gguf"), "utf8")).toBe("foreign");
     expect(String(fixture().stage("--min-free-gb", "9999999").stderr)).toMatch(/less than/);
+  });
+
+  it("copies pinned repository files and generates the vocabulary from the staged tokenizer", () => {
+    const f = fixture();
+    const tokenizer = JSON.stringify({ added_tokens: [{ id: 2 }], model: { vocab: { a: 0, "\u0120b": 1, "<end>": 2 } } });
+    const program = "// changed program\n";
+    const [source, generated] = [join(f.repo, "source.json"), join(f.repo, "generated.loom")];
+    writeFileSync(source, tokenizer);
+    expect(spawnSync("python3", ["-I", "scripts/loom-constraint-vocabulary.py", source, generated], { encoding: "utf8" }).stderr).toBe("");
+    const vocabulary = readFileSync(generated, "utf8");
+    // "a", " b" and no text for the control token: offsets 0, 1, 3, 3.
+    expect(vocabulary).toContain('bytes("00000000010000000300000003000000' + "00".repeat(8) + '612062")');
+    const repoFile = "deploy/canary/loom/pkg/a.loom";
+    mkdirSync(join(f.repo, "deploy/canary/loom/pkg"), { recursive: true });
+    mkdirSync(join(f.repo, "scripts"));
+    writeFileSync(join(f.repo, "scripts/loom-constraint-vocabulary.py"), readFileSync("scripts/loom-constraint-vocabulary.py"));
+    writeFileSync(join(f.repo, repoFile), program);
+    writeFileSync(join(f.repo, "tokenizer.json"), tokenizer);
+    const pin = (path: string, text: string, more: object) => ({ path, bytes: Buffer.byteLength(text), sha256: sha(text), ...more });
+    const write = (repo: string) => {
+      const manifest = JSON.stringify({ preset: "chat", sdk: {}, files: [
+        pin("package/v.loom", vocabulary, { generator: "constraint-vocabulary" }),
+        pin("package/a.loom", program, { repoFile: repo }),
+        pin("package/tokenizer.json", tokenizer, { linkFrom: join(f.repo, "tokenizer.json") }),
+      ] });
+      writeFileSync(join(f.repo, "m.json"), manifest);
+      writeFileSync(join(f.repo, "c.json"), JSON.stringify({ loom: { manifest: "m.json", manifestSha256: sha(manifest), root: f.root } }));
+    };
+    write("deploy/canary/loom/../../../tokenizer.json");
+    expect(String(f.stage().stderr)).toMatch(/unsafe repository path/);
+    write(repoFile);
+    const staged = f.stage();
+    expect(staged.stderr).toBe("");
+    expect(readFileSync(join(f.root, "package/v.loom"), "utf8")).toBe(vocabulary);
+    expect(readFileSync(join(f.root, "package/a.loom"), "utf8")).toBe(program);
+    writeFileSync(join(f.repo, repoFile), "// other\n");
+    expect(f.stage().status).toBe(0);
+    expect(readFileSync(join(f.root, "package/a.loom"), "utf8")).toBe(program);
+  });
+
+  it("stages the baseline first and never downloads what it should hold", () => {
+    const f = fixture();
+    const pin = (path: string, text: string, more: object) => ({ path, bytes: text.length, sha256: sha(text), ...more });
+    const baselineRoot = join(f.repo, "baseline");
+    writeFileSync(join(f.repo, "source.gguf"), "weights");
+    const tree = (name: string, root: string, linkFrom: string) => {
+      const manifest = JSON.stringify({ preset: "chat", sdk: {}, files: [pin("package/w.gguf", "weights", { linkFrom, url: "https://huggingface.co/x" })] });
+      writeFileSync(join(f.repo, name), manifest);
+      return { manifest: name, manifestSha256: sha(manifest), root };
+    };
+    writeFileSync(join(f.repo, "c.json"), JSON.stringify({
+      loom: tree("m.json", f.root, join(baselineRoot, "package/w.gguf")), loomBaseline: tree("b.json", baselineRoot, join(f.repo, "source.gguf")),
+    }));
+    expect(String(f.stage().stderr)).toMatch(/stage it first with --baseline/);
+    expect(f.stage("--baseline").status).toBe(0);
+    expect(f.stage().status).toBe(0);
+    expect(readFileSync(join(f.root, "package/w.gguf"), "utf8")).toBe("weights");
   });
 });

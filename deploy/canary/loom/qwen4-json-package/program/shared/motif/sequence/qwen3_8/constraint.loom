@@ -1,0 +1,384 @@
+// Per-row output constraints inside the Qwen sequence packet.
+//
+// The packet ends in one region, shared by both banks:
+//   flag word, padded to 64 bytes: nonzero when this epoch has a constrained row
+//   vocabulary: 248,078 i32 text offsets, padding, 1,843,045 text bytes
+//   64 slots of 262,400 bytes, indexed by resident row:
+//     {request i64, mode i32, table bytes i32}, automaton table (256 KiB),
+//     then the device record {request i64, position i32, pending i32,
+//     pending tokens[16], automaton record[36]}
+// The host uploads the flag, the vocabulary, and each slot up to its record.
+// Only the device touches records, and nothing reads them back. An automaton
+// record describes the document before the token at `position`. Tokens of the
+// latest speculative span stay pending: the position of the next span tells how
+// many of them were accepted. The first selected output of a new request starts
+// its document, so prompt tokens never reach the automaton.
+//
+// Word 0 of an automaton record holds its phase: 0 unconstrained, 1 inside the
+// document, 2 inside the reasoning block, 3 failed. Word 3 is 1 while one blank
+// line may precede the document. A failed row may only stop.
+
+func.decl @constraint_permits(%table: buffer, %origin: offset, %record: view<36xi32>, %size: index, %bytes: view<[%size]xi8>, %begin: i32, %end: i32) -> (i1)
+
+func.decl @constraint_complete(%table: buffer, %origin: offset, %record: view<36xi32>) -> (i1)
+
+func.decl @constraint_commit(%table: buffer, %origin: offset, %record: view<36xi32>, %size: index, %bytes: view<[%size]xi8>, %begin: i32, %end: i32) -> (i1)
+
+func.decl pure @qwen38_packet_constraint_origin(%capacity: index) -> (offset)
+
+func.decl @qwen38_packet_options_origin(%capacity: index) -> (offset)
+
+func.decl @qwen38_input_token(%mixed: index, %capacity: index, %inputs: buffer, %input: index) -> (i32)
+
+func.def public pure inline @qwen38_constraint_region_bytes() -> (offset) {
+  %bytes = index.constant 19629040 : offset
+  func.return %bytes : offset
+}
+
+func.def public pure inline @qwen38_constraint_slot_bytes() -> (offset) {
+  %bytes = index.constant 262400 : offset
+  func.return %bytes : offset
+}
+
+func.def public inline @qwen38_constraint_slot_origin(%capacity: index, %row: index) -> (offset) {
+  %region = func.call pure @qwen38_packet_constraint_origin(%capacity) : (index) -> (offset)
+  %slots = index.constant 2835440 : offset
+  %first = index.add %region, %slots : offset
+  %stride = func.call pure @qwen38_constraint_slot_bytes() : () -> (offset)
+  %relative = index.scale %row, %stride : index, offset -> offset
+  %origin = index.add %first, %relative : offset
+  func.return %origin : offset
+}
+
+// Loads one token's text interval.
+func.def inline @qwen38_constraint_text(%epoch: buffer, %capacity: index, %token: i32) -> (i32, i32) {
+  %region = func.call pure @qwen38_packet_constraint_origin(%capacity) : (index) -> (offset)
+  %header = index.constant 64 : offset
+  %origin = index.add %region, %header : offset
+  %offsets = buffer.view %epoch[%origin] : buffer -> view<248078xi32>
+  %last = scalar.constant 248076 : i32
+  %clamped = scalar.minui %token, %last : i32
+  %bounded = scalar.assume %clamped [range(%clamped, 0, 248076)] : i32
+  %first = index.cast %bounded : i32 to index
+  %c1 = index.constant 1 : index
+  %next = index.add %first, %c1 : index
+  %begin = view.load %offsets[%first] : view<248078xi32> -> i32
+  %end = view.load %offsets[%next] : view<248078xi32> -> i32
+  func.return %begin, %end : i32, i32
+}
+
+func.def inline @qwen38_constraint_bytes_origin(%capacity: index) -> (offset) {
+  %region = func.call pure @qwen38_packet_constraint_origin(%capacity) : (index) -> (offset)
+  %relative = index.constant 992384 : offset
+  %origin = index.add %region, %relative : offset
+  func.return %origin : offset
+}
+
+func.def inline @qwen38_constraint_table_origin(%capacity: index, %row: index) -> (offset) {
+  %slot = func.call @qwen38_constraint_slot_origin(%capacity, %row) : (index, index) -> (offset)
+  %key = index.constant 16 : offset
+  %origin = index.add %slot, %key : offset
+  func.return %origin : offset
+}
+
+// Advances an automaton record by one generated token.
+func.def inline @qwen38_constraint_advance(%epoch: buffer, %capacity: index, %row: index, %record: view<36xi32>, %token: i32) {
+  %c1 = scalar.constant 1 : i32
+  %c2 = scalar.constant 2 : i32
+  %c3 = scalar.constant 3 : i32
+  %c0 = scalar.constant 0 : i32
+  // </think> and the blank line that follows it.
+  %think_close = scalar.constant 248069 : i32
+  %blank_line = scalar.constant 271 : i32
+  %phase = view.load %record[0] : view<36xi32> -> i32
+  %lead = view.load %record[3] : view<36xi32> -> i32
+  %reasoning = scalar.cmpi eq, %phase, %c2 : i32
+  %document = scalar.cmpi eq, %phase, %c1 : i32
+  %leads = scalar.cmpi ne, %lead, %c0 : i32
+  %blank = scalar.cmpi eq, %token, %blank_line : i32
+  %skipped = scalar.andi %leads, %blank : i1
+  scf.if %reasoning {
+    %closes = scalar.cmpi eq, %token, %think_close : i32
+    scf.if %closes {
+      view.store %c1, %record[0] : i32, view<36xi32>
+      view.store %c1, %record[3] : i32, view<36xi32>
+    }
+  } else {
+    scf.if %document {
+      view.store %c0, %record[3] : i32, view<36xi32>
+      %true = scalar.constant true : i1
+      %reads = scalar.xori %skipped, %true : i1
+      scf.if %reads {
+        %table = func.call @qwen38_constraint_table_origin(%capacity, %row) : (index, index) -> (offset)
+        %begin, %end = func.call @qwen38_constraint_text(%epoch, %capacity, %token) : (buffer, index, i32) -> (i32, i32)
+        %size = index.constant 1843045 : index
+        %bytes_origin = func.call @qwen38_constraint_bytes_origin(%capacity) : (index) -> (offset)
+        %bytes = buffer.view %epoch[%bytes_origin] : buffer -> view<[%size]xi8>
+        %alive = func.call @constraint_commit(%epoch, %table, %record, %size, %bytes, %begin, %end) : (buffer, offset, view<36xi32>, index, view<[%size]xi8>, i32, i32) -> (i1)
+        %failed = scalar.xori %alive, %true : i1
+        scf.if %failed {
+          view.store %c3, %record[0] : i32, view<36xi32>
+        }
+      }
+    }
+  }
+  func.return
+}
+
+// True when a published record lets its row select the token.
+func.def public @qwen38_constraint_token_allowed(%epoch: buffer, %capacity: index, %row: index, %record: view<36xi32>, %complete: i1, %token: i32) -> (i1) {
+  %c0 = scalar.constant 0 : i32
+  %c1 = scalar.constant 1 : i32
+  %c2 = scalar.constant 2 : i32
+  %true = scalar.constant true : i1
+  // <|im_end|>, the blank line, and the first control token.
+  %terminal = scalar.constant 248046 : i32
+  %blank_line = scalar.constant 271 : i32
+  %control = scalar.constant 248044 : i32
+  %think_close = scalar.constant 248069 : i32
+  %tag = view.load %record[0] : view<36xi32> -> i32
+  %low = scalar.constant 255 : i32
+  %phase = scalar.andi %tag, %low : i32
+  %lead = view.load %record[3] : view<36xi32> -> i32
+  %reasoning = scalar.cmpi eq, %phase, %c2 : i32
+  %document = scalar.cmpi eq, %phase, %c1 : i32
+  %stops = scalar.cmpi eq, %token, %terminal : i32
+  %is_text = scalar.cmpi ult, %token, %control : i32
+  %allowed = scf.if %reasoning -> (i1) {
+    // Reasoning is free text that must close before the row may stop.
+    %closes = scalar.cmpi eq, %token, %think_close : i32
+    %continues = scalar.ori %is_text, %closes : i1
+    scf.yield %continues : i1
+  } else {
+    %inner = scf.if %document -> (i1) {
+      %text = scf.if %is_text -> (i1) {
+        %table = func.call @qwen38_constraint_table_origin(%capacity, %row) : (index, index) -> (offset)
+        %begin, %end = func.call @qwen38_constraint_text(%epoch, %capacity, %token) : (buffer, index, i32) -> (i32, i32)
+        %size = index.constant 1843045 : index
+        %bytes_origin = func.call @qwen38_constraint_bytes_origin(%capacity) : (index) -> (offset)
+        %bytes = buffer.view %epoch[%bytes_origin] : buffer -> view<[%size]xi8>
+        %fits = func.call @constraint_permits(%epoch, %table, %record, %size, %bytes, %begin, %end) : (buffer, offset, view<36xi32>, index, view<[%size]xi8>, i32, i32) -> (i1)
+        %leads = scalar.cmpi ne, %lead, %c0 : i32
+        %blank = scalar.cmpi eq, %token, %blank_line : i32
+        %skipped = scalar.andi %leads, %blank : i1
+        %either = scalar.ori %fits, %skipped : i1
+        scf.yield %either : i1
+      } else {
+        %ends = scalar.andi %stops, %complete : i1
+        scf.yield %ends : i1
+      }
+      scf.yield %text : i1
+    } else {
+      scf.yield %stops : i1
+    }
+    scf.yield %inner : i1
+  }
+  func.return %allowed : i1
+}
+
+func.def public @qwen38_constraint_document_complete(%epoch: buffer, %capacity: index, %row: index, %record: view<36xi32>) -> (i1) {
+  %table = func.call @qwen38_constraint_table_origin(%capacity, %row) : (index, index) -> (offset)
+  %result = func.call @constraint_complete(%epoch, %table, %record) : (buffer, offset, view<36xi32>) -> (i1)
+  func.return %result : i1
+}
+
+// Brings one span's record up to date and writes the automaton record that
+// applies to each of its selected outputs. `scratch` holds 144 private bytes.
+func.def public @qwen38_constraint_span(%mixed: index, %token_capacity: index, %capacity: index, %epoch: buffer, %inputs: buffer, %span_value: index, %output_capacity: index, %states: buffer, %scratch: buffer) {
+  %origin = index.constant 0 : offset
+  %descriptor_origin = index.constant 12 : offset
+  %options_origin = func.call @qwen38_packet_options_origin(%capacity) : (index) -> (offset)
+  %span = index.assume %span_value [ge(%span_value, 0), lt(%span_value, %capacity)] : index
+  %descriptors = buffer.view %epoch[%descriptor_origin] : buffer -> view<[%capacity]x6xi32>
+  %options = buffer.view %epoch[%options_origin] : buffer -> view<[%capacity]x2xi32>
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c4 = index.constant 4 : index
+  %c16 = index.constant 16 : index
+  %c36 = index.constant 36 : index
+  %zero = scalar.constant 0 : i32
+  %one = scalar.constant 1 : i32
+  %two = scalar.constant 2 : i32
+  %three = scalar.constant 3 : i32
+  %sixteen = scalar.constant 16 : i32
+  %think_open = scalar.constant 248068 : i32
+  %true = scalar.constant true : i1
+  %length = view.load %descriptors[%span, 0] : view<[%capacity]x6xi32> -> i32
+  %position = view.load %descriptors[%span, 1] : view<[%capacity]x6xi32> -> i32
+  %begin = view.load %descriptors[%span, 2] : view<[%capacity]x6xi32> -> i32
+  %row32 = view.load %descriptors[%span, 3] : view<[%capacity]x6xi32> -> i32
+  %selection = view.load %descriptors[%span, 5] : view<[%capacity]x6xi32> -> i32
+  %source = view.load %options[%span, 0] : view<[%capacity]x2xi32> -> i32
+  %speculative = scalar.cmpi ne, %source, %zero : i32
+  %selects = scalar.cmpi sge, %selection, %zero : i32
+  %work = buffer.view %scratch[%origin] : buffer -> view<36xi32>
+  scf.for %i = [%c0 to %c36 step %c1] {
+    view.store %zero, %work[%i] : i32, view<36xi32>
+  }
+  %row_limit = scalar.constant 63 : i32
+  %has_slot = scalar.cmpi ule, %row32, %row_limit : i32
+  %row_clamped = scalar.minui %row32, %row_limit : i32
+  %row_bounded = scalar.assume %row_clamped [range(%row_clamped, 0, 63)] : i32
+  %row = index.cast %row_bounded : i32 to index
+  %slot = func.call @qwen38_constraint_slot_origin(%capacity, %row) : (index, index) -> (offset)
+  %key = buffer.view %epoch[%slot] : buffer -> view<4xi32>
+  %mode = view.load %key[2] : view<4xi32> -> i32
+  %requested = scalar.cmpi ne, %mode, %zero : i32
+  %constrained = scalar.andi %requested, %has_slot : i1
+  %length_index = index.cast %length : i32 to index
+  %last = scalar.subi %length, %one : i32
+  scf.if %constrained {
+    %record_relative = index.constant 262160 : offset
+    %record_origin = index.add %slot, %record_relative : offset
+    %fields = buffer.view %epoch[%record_origin] : buffer -> view<20xi32>
+    %saved_relative = index.constant 80 : offset
+    %saved_origin = index.add %record_origin, %saved_relative : offset
+    %saved = buffer.view %epoch[%saved_origin] : buffer -> view<36xi32>
+    %key0 = view.load %key[0] : view<4xi32> -> i32
+    %key1 = view.load %key[1] : view<4xi32> -> i32
+    %held0 = view.load %fields[0] : view<20xi32> -> i32
+    %held1 = view.load %fields[1] : view<20xi32> -> i32
+    %same0 = scalar.cmpi eq, %key0, %held0 : i32
+    %same1 = scalar.cmpi eq, %key1, %held1 : i32
+    %known_request = scalar.andi %same0, %same1 : i1
+    %tracked = scalar.ori %known_request, %selects : i1
+    scf.if %tracked {
+      %reached = scf.if %known_request -> (i32) {
+        scf.for %i = [%c0 to %c36 step %c1] {
+          %word = view.load %saved[%i] : view<36xi32> -> i32
+          view.store %word, %work[%i] : i32, view<36xi32>
+        }
+        %before = view.load %fields[2] : view<20xi32> -> i32
+        %pending = view.load %fields[3] : view<20xi32> -> i32
+        %behind = scalar.cmpi sle, %position, %before : i32
+        %distance = scalar.subi %position, %before : i32
+        %accepted = scf.select %behind, %zero, %distance : i32
+        %gap = scalar.cmpi ugt, %accepted, %pending : i32
+        %replayed = scf.select %gap, %zero, %accepted : i32
+        %replay_bound = scalar.assume %replayed [range(%replayed, 0, 16)] : i32
+        %replay_count = index.cast %replay_bound : i32 to index
+        scf.for %i = [%c0 to %replay_count step %c1] {
+          %i_ok = index.assume %i [range(%i, 0, 15)] : index
+          %field = index.add %c4, %i_ok : index
+          %token = view.load %fields[%field] : view<20xi32> -> i32
+          func.call @qwen38_constraint_advance(%epoch, %capacity, %row, %work, %token) : (buffer, index, index, view<36xi32>, i32)
+        }
+        // A token the record never saw makes the document unknown.
+        scf.if %gap {
+          view.store %three, %work[0] : i32, view<36xi32>
+        }
+        %now = scf.select %behind, %before, %position : i32
+        scf.yield %now : i32
+      } else {
+        // The span that selects the first output ends in the prompt.
+        %prompt = scf.select %speculative, %one, %length : i32
+        %start = scalar.addi %position, %prompt : i32
+        %last_input = scalar.addi %begin, %prompt : i32
+        %final = scalar.subi %last_input, %one : i32
+        %final_index = index.cast %final : i32 to index
+        %opening = func.call @qwen38_input_token(%mixed, %token_capacity, %inputs, %final_index) : (index, index, buffer, index) -> (i32)
+        %reasons = scalar.cmpi eq, %opening, %think_open : i32
+        %phase = scf.select %reasons, %two, %one : i32
+        %header_relative = index.constant 16 : offset
+        %header_origin = index.add %slot, %header_relative : offset
+        %header = buffer.view %epoch[%header_origin] : buffer -> view<8xi32>
+        %initial = view.load %header[3] : view<8xi32> -> i32
+        view.store %phase, %work[0] : i32, view<36xi32>
+        view.store %initial, %work[1] : i32, view<36xi32>
+        view.store %one, %work[3] : i32, view<36xi32>
+        view.store %key0, %fields[0] : i32, view<20xi32>
+        view.store %key1, %fields[1] : i32, view<20xi32>
+        scf.yield %start : i32
+      }
+      %span_end = scalar.addi %position, %length : i32
+      // Known input is final; candidates wait for the next span's position.
+      scf.if %speculative {
+        scf.for %i = [%c0 to %c36 step %c1] {
+          %word = view.load %work[%i] : view<36xi32> -> i32
+          view.store %word, %saved[%i] : i32, view<36xi32>
+        }
+      }
+      %stored = scf.for %r = [%c0 to %length_index step %c1](%stored = %zero : i32) -> (i32) {
+        %r32 = index.cast %r : index to i32
+        %at = scalar.addi %position, %r32 : i32
+        %generated = scalar.cmpi sge, %at, %reached : i32
+        %input = scalar.addi %begin, %r32 : i32
+        %input_index = index.cast %input : i32 to index
+        %next_stored = scf.if %generated -> (i32) {
+          %token = func.call @qwen38_input_token(%mixed, %token_capacity, %inputs, %input_index) : (index, index, buffer, index) -> (i32)
+          func.call @qwen38_constraint_advance(%epoch, %capacity, %row, %work, %token) : (buffer, index, index, view<36xi32>, i32)
+          %room = scalar.cmpi ult, %stored, %sixteen : i32
+          %keeps = scalar.andi %speculative, %room : i1
+          %kept = scf.if %keeps -> (i32) {
+            %slot_bound = scalar.assume %stored [range(%stored, 0, 15)] : i32
+            %slot_index = index.cast %slot_bound : i32 to index
+            %field = index.add %c4, %slot_index : index
+            view.store %token, %fields[%field] : i32, view<20xi32>
+            %more = scalar.addi %stored, %one : i32
+            scf.yield %more : i32
+          } else {
+            scf.yield %stored : i32
+          }
+          scf.yield %kept : i32
+        } else {
+          scf.yield %stored : i32
+        }
+        %is_last = scalar.cmpi eq, %r32, %last : i32
+        %chosen = scalar.ori %speculative, %is_last : i1
+        %publishes = scalar.andi %chosen, %selects : i1
+        scf.if %publishes {
+          %relative = scf.select %speculative, %r32, %zero : i32
+          %output = scalar.addi %selection, %relative : i32
+          func.call @qwen38_constraint_publish(%output, %output_capacity, %row32, %work, %states) : (i32, index, i32, view<36xi32>, buffer)
+        }
+        scf.yield %next_stored : i32
+      }
+      %known_end = scalar.maxsi %reached, %span_end : i32
+      %frontier = scf.select %speculative, %reached, %known_end : i32
+      view.store %frontier, %fields[2] : i32, view<20xi32>
+      view.store %stored, %fields[3] : i32, view<20xi32>
+      %final_input = scalar.xori %speculative, %true : i1
+      scf.if %final_input {
+        scf.for %i = [%c0 to %c36 step %c1] {
+          %word = view.load %work[%i] : view<36xi32> -> i32
+          view.store %word, %saved[%i] : i32, view<36xi32>
+        }
+      }
+    }
+  } else {
+    scf.if %selects {
+      %count32 = scf.select %speculative, %length, %one : i32
+      %count = index.cast %count32 : i32 to index
+      scf.for %r = [%c0 to %count step %c1] {
+        %r32 = index.cast %r : index to i32
+        %output = scalar.addi %selection, %r32 : i32
+        func.call @qwen38_constraint_publish(%output, %output_capacity, %row32, %work, %states) : (i32, index, i32, view<36xi32>, buffer)
+      }
+    }
+  }
+  func.return
+}
+
+// A published record carries its resident row above the low byte of word 0.
+func.def inline @qwen38_constraint_publish(%output: i32, %output_capacity: index, %resident: i32, %record: view<36xi32>, %states: buffer) {
+  %origin = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c36 = index.constant 36 : index
+  %value = index.cast %output : i32 to index
+  %row = index.assume %value [ge(%value, 0), lt(%value, %output_capacity)] : index
+  %target = buffer.view %states[%origin] : buffer -> view<[%output_capacity]x36xi32>
+  scf.for %i = [%c0 to %c36 step %c1] {
+    %word = view.load %record[%i] : view<36xi32> -> i32
+    view.store %word, %target[%row, %i] : i32, view<[%output_capacity]x36xi32>
+  }
+  %phase = view.load %record[0] : view<36xi32> -> i32
+  %zero = scalar.constant 0 : i32
+  %eight = scalar.constant 8 : i32
+  %shifted = scalar.shli %resident, %eight : i32
+  %tagged = scalar.ori %phase, %shifted : i32
+  %free = scalar.cmpi eq, %phase, %zero : i32
+  %tag = scf.select %free, %zero, %tagged : i32
+  view.store %tag, %target[%row, 0] : i32, view<[%output_capacity]x36xi32>
+  func.return
+}

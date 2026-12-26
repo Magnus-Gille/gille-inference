@@ -56,6 +56,8 @@ import {
   loomArgv,
   loomDeployment,
   loomLoadFailure,
+  loomTreeOf,
+  loomWeightsProblem,
   parseLoomManifest,
   snapshotLoomTree,
   socketGet,
@@ -63,6 +65,7 @@ import {
   startLoomRelay,
   stopLoomRelay,
   verifyLoomTree,
+  type LoomConfig,
   type LoomManifest,
 } from "../src/homeserver/loom-canary.js";
 import { runMaintenanceWindowCommand } from "../src/homeserver/maintenance-window-client.js";
@@ -390,12 +393,11 @@ export async function hashRuntimeBundleNoFollow(runtimeBin: string): Promise<{ b
   };
 }
 
-/** The pinned Loom manifest from the runner's own release, checked against the config's sha256. */
-function readLoomManifest(config: CanaryConfig, repo: string): LoomManifest {
-  if (config.loom === null) throw new Error("the config pins no loom tree");
-  const manifest = parseLoomManifest(readRegularUtf8NoFollow(join(repo, config.loom.manifest), 256 * 1024), config.loom.manifestSha256);
+/** A tree's pinned Loom manifest from the runner's own release, checked against the config's sha256. */
+function readLoomManifest(config: CanaryConfig, tree: LoomConfig, repo: string): LoomManifest {
+  const manifest = parseLoomManifest(readRegularUtf8NoFollow(join(repo, tree.manifest), 256 * 1024), tree.manifestSha256);
   // Both engines load the same target weights unless the config names Loom's own (targetSha256).
-  const target = config.loom.targetSha256 ?? config.ggufSha256;
+  const target = tree.targetSha256 ?? config.ggufSha256;
   if (!manifest.files.some((f) => f.sha256 === target)) throw new Error("the Loom manifest does not pin the target weights");
   return manifest;
 }
@@ -450,15 +452,20 @@ async function staticProblems(
     problems.push("the runtime binary is missing or not executable");
   }
   let loomOk: boolean | null = null;
-  if (config.loom !== null) {
+  for (const tree of [config.loom, config.loomBaseline]) {
+    if (tree === null) continue;
     let problem: string | null;
     try {
-      problem = (await verifyLoomTree(config.loom.root, readLoomManifest(config, repo))).problem;
+      problem = (await verifyLoomTree(tree.root, readLoomManifest(config, tree, repo))).problem;
     } catch (err) {
       problem = `${LOOM_PROBLEM_PREFIX}manifest cannot be used: ${errorText(err)}`;
     }
-    loomOk = problem === null;
+    loomOk = (loomOk ?? true) && problem === null;
     if (problem !== null) problems.push(problem);
+  }
+  if (loomOk === true && config.loom !== null && config.loomBaseline !== null) {
+    const problem = loomWeightsProblem(readLoomManifest(config, config.loom, repo), readLoomManifest(config, config.loomBaseline, repo));
+    if (problem !== null) { loomOk = false; problems.push(problem); }
   }
   const hasBenchmark = config.arms.some((a) => a.benchmark !== undefined);
   let runtimeBinarySha256: string | null = null;
@@ -811,11 +818,12 @@ export async function runArm(
   let loomSnap: string | null = null;
   let loomManifest: LoomManifest | null = null;
   const loomSocket = join(dir, "loom.sock");
-  if (arm.loom !== undefined) {
+  const loomTree = loomTreeOf(config, arm);
+  if (loomTree !== null) {
     let problem: string | null;
     try {
-      loomManifest = readLoomManifest(config, repo);
-      const verified = await verifyLoomTree(config.loom!.root, loomManifest);
+      loomManifest = readLoomManifest(config, loomTree, repo);
+      const verified = await verifyLoomTree(loomTree.root, loomManifest);
       loomSnap = verified.snapshot;
       problem = verified.problem ?? socketPathProblem(loomSocket);
     } catch (err) {
@@ -944,7 +952,7 @@ export async function runArm(
     result.serverStopped = true;
     return result;
   }
-  if (arm.loom !== undefined && snapshotLoomTree(config.loom!.root) !== loomSnap) {
+  if (loomTree !== null && snapshotLoomTree(loomTree.root) !== loomSnap) {
     result.error = `${LOOM_PROBLEM_PREFIX}changed while revalidating the maintenance window`;
     result.serverStopped = true;
     return result;
@@ -980,10 +988,10 @@ export async function runArm(
   const swapBefore = readVmstatSwap();
   const t0 = Date.now();
   let argv = serverArgv(config, arm);
-  if (arm.loom !== undefined) {
+  if (arm.loom !== undefined && loomTree !== null) {
     const deployment = join(dir, "loom-deployment.json");
-    writeFileSync(deployment, `${JSON.stringify(loomDeployment(config.loom!.root, loomManifest!.preset, config.model, arm.loom), null, 2)}\n`, { mode: 0o600 });
-    argv = loomArgv(config.loom!, deployment, loomSocket);
+    writeFileSync(deployment, `${JSON.stringify(loomDeployment(loomTree.root, loomManifest!.preset, config.model, arm.loom), null, 2)}\n`, { mode: 0o600 });
+    argv = loomArgv(loomTree, deployment, loomSocket);
   }
   const server = start(argv, join(dir, "server.log"));
   let relay: Server | null = null;

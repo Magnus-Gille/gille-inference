@@ -1,0 +1,569 @@
+// Qwen3.8 text input encoding and exact upload planning.
+// The host supplies validated ownership events and first/continuation plans.
+// Retained control, metadata, and token buffers belong to model preparation.
+// Encoding mutates these host buffers before submission, allocates nothing,
+// and returns borrowed upload descriptors valid until queued transfers retire.
+// This unit never calls the runner or observes incomplete device feedback.
+
+func.decl pure @qwen38.transfer_bytes() -> (offset)
+
+func.decl pure @qwen38.speculation_origin(%state: buffer) -> (offset)
+
+func.def pure inline @qwen38_encode_cf_origin(%state: buffer) -> (offset) {
+  %spec = func.call pure @qwen38.speculation_origin(%state) : (buffer) -> (offset)
+  %size = index.constant 1088 : offset
+  %origin = index.sub %spec, %size : offset
+  func.return %origin : offset
+}
+
+func.decl @qwen38_packet_capacity(%bytes: offset) -> (index)
+
+func.decl @qwen38_packet_selection_origin(%capacity: index) -> (offset)
+
+func.decl @qwen38_packet_options_origin(%capacity: index) -> (offset)
+
+func.decl @qwen38_packet_eos_origin(%capacity: index) -> (offset)
+
+func.decl @qwen38_packet_bank_bytes(%capacity: index) -> (offset)
+
+func.decl @qwen38_packet_indices_origin(%capacity: index) -> (offset)
+
+func.decl @qwen38_packet_policy_origin(%capacity: index) -> (offset)
+
+func.decl @qwen38_packet_identity_origin(%capacity: index) -> (offset)
+
+func.decl @qwen38.speculation_choose(%state: buffer, %plan: buffer, %first_count: i32, %next_count: i32, %media_count: i32) -> (i32, i32)
+
+func.decl @qwen38.hybrid_route_choose(%state: buffer, %plan: buffer, %first_count: i32, %next_count: i32, %media_count: i32, %in_tw: i32, %in_nw: i32) -> (i32, i32)
+
+func.decl @qwen38_row_policy_flags(%state: buffer, %row_word: i32) -> (i32)
+
+func.decl @qwen38_constraint_encode(%control_state: buffer, %metadata: buffer, %capacity: index, %plan: buffer, %count: index) -> (i1)
+
+func.decl @encode_media_plan(%plan: buffer, %inputs: buffer, %media_plan: buffer, %media_begin: index, %media_end: index, %count: index, %first: index, %metadata: buffer, %metadata_origin: offset, %tokens: buffer)
+
+// Ownership events provide {row, read_origin, write_origin, fork_position}.
+// The retained payload is source-owned; KV origins and unchanged rows survive.
+func.def public @text_encode_state_v2(%bindings: buffer, %count: i32, %origins: buffer) {
+  %origin = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %length = index.cast %count : i32 to index
+  %origin_bytes = buffer.length %origins
+  %origin_length = index.cast %origin_bytes : offset to index
+  %record_length = index.constant 40 : index
+  %capacity = index.div %origin_length, %record_length : index
+  %records = buffer.view %bindings[%origin] : buffer -> view<[%length]x4xi64>
+  %rows = buffer.view %origins[%origin] : buffer -> view<[%capacity]x5xi64>
+  scf.for %i = [%c0 to %length step %c1] {
+    %row_word = view.load %records[%i, 0] : view<[%length]x4xi64> -> i64
+    %row_value = index.cast %row_word : i64 to index
+    %row = index.assume %row_value [range(%row_value, 0, 2147483647), lt(%row_value, %capacity)] : index
+    %read = view.load %records[%i, 1] : view<[%length]x4xi64> -> i64
+    %write = view.load %records[%i, 2] : view<[%length]x4xi64> -> i64
+    %position = view.load %records[%i, 3] : view<[%length]x4xi64> -> i64
+    view.store %read, %rows[%row, 0] : i64, view<[%capacity]x5xi64>
+    view.store %write, %rows[%row, 1] : i64, view<[%capacity]x5xi64>
+    view.store %position, %rows[%row, 3] : i64, view<[%capacity]x5xi64>
+  }
+  func.return
+}
+
+// Host plans carry {length, position, source_position, row, input_begin,
+// input_count, flags, output_credit, first_span}. Flags are SELECT=1 and
+// PROPOSE=2. The second plan follows the first cohort; known IDs form one
+// contiguous host stream. Six-word descriptors preserve source position and
+// selected output independently; neither field steals bits from the other.
+func.def @encode_plan(%control_state: buffer, %plan: buffer, %inputs: buffer, %count: index, %first: index, %metadata: buffer, %metadata_origin: offset, %tokens: buffer, %token_origin: offset, %record_origin: i32, %ordinary: i1, %target_width: i32, %neural_width: i32) -> (i32, i32) {
+  %origin = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c4 = index.constant 4 : offset
+  %descriptor_base = index.constant 12 : offset
+  %metadata_bytes = buffer.length %metadata
+  %capacity = func.call @qwen38_packet_capacity(%metadata_bytes) : (offset) -> (index)
+  %selection_base = func.call @qwen38_packet_selection_origin(%capacity) : (index) -> (offset)
+  %options_base = func.call @qwen38_packet_options_origin(%capacity) : (index) -> (offset)
+  %descriptor_origin = index.add %metadata_origin, %descriptor_base : offset
+  %selection_origin = index.add %metadata_origin, %selection_base : offset
+  %options_origin = index.add %metadata_origin, %options_base : offset
+  %plan_bytes = buffer.length %plan
+  %plan_length = index.cast %plan_bytes : offset to index
+  %plan_stride = index.constant 36 : index
+  %plan_capacity = index.div %plan_length, %plan_stride : index
+  %requests = buffer.view %plan[%origin] : buffer -> view<[%plan_capacity]x9xi32>
+  %descriptors = buffer.view %metadata[%descriptor_origin] : buffer -> view<[%capacity]x6xi32>
+  %selections = buffer.view %metadata[%selection_origin] : buffer -> view<[%capacity]xi32>
+  %options = buffer.view %metadata[%options_origin] : buffer -> view<[%capacity]x2xi32>
+  %identity_origin = func.call @qwen38_packet_identity_origin(%capacity) : (index) -> (offset)
+  %identities = buffer.view %metadata[%identity_origin] : buffer -> view<[%capacity]x2xi32>
+  %primary = index.cmp eq, %metadata_origin, %origin : offset
+  %span_count = index.assume %count [range(%count, 1, %capacity)] : index
+  %zero32 = scalar.constant 0 : i32
+  %one32 = scalar.constant 1 : i32
+  %two32 = scalar.constant 2 : i32
+  %c31_32 = scalar.constant 31 : i32
+  %c64_32 = scalar.constant 64 : i32
+  %m32_32 = scalar.constant -32 : i32
+  %absent = scalar.constant -1 : i32
+  %c64_idx = index.constant 64 : index
+  %spans_le64 = index.cmp ule, %span_count, %c64_idx : index
+  %cf_en0 = scalar.andi %primary, %ordinary : i1
+  %cf_en = scalar.andi %cf_en0, %spans_le64 : i1
+  %cf_orig = func.call pure @qwen38_encode_cf_origin(%control_state) : (buffer) -> (offset)
+  %cf_hdr = buffer.view %control_state[%cf_orig] : buffer -> view<8xi32>
+  %cf_off32 = index.constant 32 : offset
+  %cf_map_orig = index.add %cf_orig, %cf_off32 : offset
+  %cf_smap = buffer.view %control_state[%cf_map_orig] : buffer -> view<64xi32>
+  %cf_off288 = index.constant 288 : offset
+  %cf_elen_orig = index.add %cf_orig, %cf_off288 : offset
+  %cf_elen = buffer.view %control_state[%cf_elen_orig] : buffer -> view<64xi32>
+  %cf_off544 = index.constant 544 : offset
+  %cf_sflag_orig = index.add %cf_orig, %cf_off544 : offset
+  %cf_sflag = buffer.view %control_state[%cf_sflag_orig] : buffer -> view<64xi32>
+  %false_i1 = scalar.constant false : i1
+  %token_count, %output_count, %epoch_split, %emitted_spans = scf.for %i = [%c0 to %span_count step %c1](%cursor = %zero32 : i32, %outputs = %zero32 : i32, %any_split = %false_i1 : i1, %out_span = %c0 : index) -> (i32, i32, i1, index) {
+    %record_value = index.add %first, %i : index
+    %record = index.assume %record_value [ge(%record_value, 0), lt(%record_value, %plan_capacity)] : index
+    %reserved_length = view.load %requests[%record, 0] : view<[%plan_capacity]x9xi32> -> i32
+    %position = view.load %requests[%record, 1] : view<[%plan_capacity]x9xi32> -> i32
+    %source_position = view.load %requests[%record, 2] : view<[%plan_capacity]x9xi32> -> i32
+    %row = view.load %requests[%record, 3] : view<[%plan_capacity]x9xi32> -> i32
+    %input_begin = view.load %requests[%record, 4] : view<[%plan_capacity]x9xi32> -> i32
+    %input_count = view.load %requests[%record, 5] : view<[%plan_capacity]x9xi32> -> i32
+    %flags = view.load %requests[%record, 6] : view<[%plan_capacity]x9xi32> -> i32
+    %credit = view.load %requests[%record, 7] : view<[%plan_capacity]x9xi32> -> i32
+    %select_bits = scalar.andi %flags, %one32 : i32
+    %selected = scalar.cmpi ne, %select_bits, %zero32 : i32
+    %propose_bits = scalar.andi %flags, %two32 : i32
+    %proposes = scalar.cmpi ne, %propose_bits, %zero32 : i32
+    %chosen = scalar.cmpi ne, %target_width, %zero32 : i32
+    %shortened = scalar.andi %chosen, %proposes : i1
+    %length_base = scf.select %shortened, %target_width, %reserved_length : i32
+    %speculative = scalar.cmpi ne, %credit, %zero32 : i32
+    %speculative32 = scalar.extui %speculative : i1 to i32
+    %limited = scalar.cmpi ne, %neural_width, %zero32 : i32
+    %draft_width = scf.select %limited, %neural_width, %reserved_length : i32
+    %mode_base = scf.select %proposes, %draft_width, %speculative32 : i32
+    // Per-request drafter="off" (policy.flags bits 2..3 == 3): disable drafting
+    // for this span (length=1, mode=1) both solo and inside multi-span cohorts.
+    %row_pflags = func.call @qwen38_row_policy_flags(%control_state, %row) : (buffer, i32) -> (i32)
+    %dm_sh = scalar.shrui %row_pflags, %two32 : i32
+    %c3_32 = scalar.constant 3 : i32
+    %dm_val = scalar.andi %dm_sh, %c3_32 : i32
+    %drafter_off0 = scalar.cmpi eq, %dm_val, %c3_32 : i32
+    %is_anchor_ep = scalar.cmpi ule, %input_count, %one32 : i32
+    %drafter_off1 = scalar.andi %drafter_off0, %proposes : i1
+    %drafter_off = scalar.andi %drafter_off1, %is_anchor_ep : i1
+    %length_raw = scf.select %drafter_off, %one32, %length_base : i32
+    %mode = scf.select %drafter_off, %one32, %mode_base : i32
+    %selection = scf.select %selected, %outputs, %absent : i32
+
+    // 32-aligned chunk-boundary trimming via native short-consumption (Epoch 1 ordinary text):
+    // Trims non-final prefill chunks so every chunk boundary lands on absolute pos%32==0
+    // (closing GDN 32-block and QSA 4-quad straddle invariance to 0-ULP). For 1..31 token
+    // starvation chunks (aligned_end == position), emits 0 tokens and skips the GPU
+    // descriptor; publish.cxx reports honest consumed = emit_len (including 0) so the host
+    // natively re-offers the untrimmed suffix on the next epoch without any carry buffer.
+    %row_lt64 = scalar.cmpi ult, %row, %c64_32 : i32
+    %cf_row_ok = scalar.andi %cf_en, %row_lt64 : i1
+    %span_was_split = scf.if %cf_row_ok -> (i1) {
+      %r_idx0 = index.cast %row : i32 to index
+      %r_idx = index.assume %r_idx0 [range(%r_idx0, 0, 63)] : index
+      %old_sf = view.load %cf_sflag[%r_idx] : view<64xi32> -> i32
+      %has_sf = scalar.cmpi ne, %old_sf, %zero32 : i32
+      scf.yield %has_sf : i1
+    } else {
+      scf.yield %false_i1 : i1
+    }
+
+    %true_i1 = scalar.constant true : i1
+    %not_sel = scalar.xori %selected, %true_i1 : i1
+    %not_prop = scalar.xori %proposes, %true_i1 : i1
+    %not_spec = scalar.xori %speculative, %true_i1 : i1
+    %nf0 = scalar.andi %not_sel, %not_prop : i1
+    %nf1 = scalar.andi %nf0, %not_spec : i1
+    %is_nonfinal_pf = scalar.andi %nf1, %cf_row_ok : i1
+
+    %emit_len, %next_any_split = scf.if %is_nonfinal_pf -> (i32, i1) {
+      %r_idx0 = index.cast %row : i32 to index
+      %r_idx = index.assume %r_idx0 [range(%r_idx0, 0, 63)] : index
+      %cand_end = scalar.addi %position, %input_count : i32
+      %aligned_end = scalar.andi %cand_end, %m32_32 : i32
+      %can_align_nz = scalar.cmpi ugt, %aligned_end, %position : i32
+      %is_zero_emit = scalar.cmpi eq, %aligned_end, %position : i32
+      %has_emitted = index.cmp ugt, %out_span, %c0 : index
+      %next_i = index.add %i, %c1 : index
+      %has_more = index.cmp ult, %next_i, %span_count : index
+      %safe_skip = scalar.ori %has_emitted, %has_more : i1
+      %can_zero = scalar.andi %is_zero_emit, %safe_skip : i1
+      %do_trim = scalar.ori %can_align_nz, %can_zero : i1
+      %raw_emit = scalar.subi %aligned_end, %position : i32
+      %em = scf.select %do_trim, %raw_emit, %input_count : i32
+      %has_em = scalar.cmpi ugt, %em, %zero32 : i32
+      scf.if %has_em {
+        %in_beg_idx = index.cast %input_begin : i32 to index
+        %em_idx = index.cast %em : i32 to index
+        %cur_idx = index.cast %cursor : i32 to index
+        %src_off_n = index.scale %in_beg_idx, %c4 : index, offset -> offset
+        %take_bytes = index.scale %em_idx, %c4 : index, offset -> offset
+        %dst_off_n = index.scale %cur_idx, %c4 : index, offset -> offset
+        %tgt_off_n = index.add %token_origin, %dst_off_n : offset
+        buffer.copy %inputs[%src_off_n], %tokens[%tgt_off_n], %take_bytes
+      }
+      view.store %one32, %cf_sflag[%r_idx] : i32, view<64xi32>
+      %ns = scalar.ori %any_split, %true_i1 : i1
+      scf.yield %em, %ns : i32, i1
+    } else {
+      scf.if %cf_row_ok {
+        %r_idx0 = index.cast %row : i32 to index
+        %r_idx = index.assume %r_idx0 [range(%r_idx0, 0, 63)] : index
+        view.store %zero32, %cf_sflag[%r_idx] : i32, view<64xi32>
+      }
+      %input_index = index.cast %input_begin : i32 to index
+      %input_extent = index.cast %input_count : i32 to index
+      %cur_idx = index.cast %cursor : i32 to index
+      %source_offset = index.scale %input_index, %c4 : index, offset -> offset
+      %input_bytes = index.scale %input_extent, %c4 : index, offset -> offset
+      %cursor_bytes = index.scale %cur_idx, %c4 : index, offset -> offset
+      %target_offset = index.add %token_origin, %cursor_bytes : offset
+      scf.if %ordinary {
+        buffer.copy %inputs[%source_offset], %tokens[%target_offset], %input_bytes
+        // Speculative placeholders are live; unused packet capacity is not.
+        %unknown_count = scalar.subi %length_raw, %input_count : i32
+        %unknown = index.cast %unknown_count : i32 to index
+        %unknown_bytes = index.scale %unknown, %c4 : index, offset -> offset
+        %unknown_begin = index.add %target_offset, %input_bytes : offset
+        buffer.fill %zero32, %tokens[%unknown_begin], %unknown_bytes : i32
+      }
+      %is_pf_multi = scalar.cmpi ugt, %input_count, %one32 : i32
+      %pf_need0 = scalar.ori %span_was_split, %is_pf_multi : i1
+      %ns = scalar.ori %any_split, %pf_need0 : i1
+      scf.yield %length_raw, %ns : i32, i1
+    }
+
+    %has_emit = scalar.cmpi ugt, %emit_len, %zero32 : i32
+    %i_lt64 = index.cmp ult, %i, %c64_idx : index
+    %rec_map = scalar.andi %cf_en, %i_lt64 : i1
+    scf.if %rec_map {
+      %i_m = index.assume %i [range(%i, 0, 63)] : index
+      %os32 = index.cast %out_span : index to i32
+      %map_v = scf.select %has_emit, %os32, %absent : i32
+      view.store %map_v, %cf_smap[%i_m] : i32, view<64xi32>
+      view.store %emit_len, %cf_elen[%i_m] : i32, view<64xi32>
+    }
+    %next_cursor, %next_outputs, %next_out_span = scf.if %has_emit -> (i32, i32, index) {
+      %os_ok = index.assume %out_span [ge(%out_span, 0), lt(%out_span, %capacity)] : index
+      view.store %emit_len, %descriptors[%os_ok, 0] : i32, view<[%capacity]x6xi32>
+      view.store %position, %descriptors[%os_ok, 1] : i32, view<[%capacity]x6xi32>
+      %record_begin = scalar.addi %record_origin, %cursor : i32
+      view.store %record_begin, %descriptors[%os_ok, 2] : i32, view<[%capacity]x6xi32>
+      view.store %row, %descriptors[%os_ok, 3] : i32, view<[%capacity]x6xi32>
+      view.store %source_position, %descriptors[%os_ok, 4] : i32, view<[%capacity]x6xi32>
+      view.store %selection, %descriptors[%os_ok, 5] : i32, view<[%capacity]x6xi32>
+      view.store %mode, %options[%os_ok, 0] : i32, view<[%capacity]x2xi32>
+      view.store %credit, %options[%os_ok, 1] : i32, view<[%capacity]x2xi32>
+      %end = scalar.addi %cursor, %emit_len : i32
+      %selected_count = scf.select %speculative, %emit_len, %one32 : i32
+      %active_selections = scf.select %selected, %selected_count, %zero32 : i32
+      %bounded_selections = scalar.assume %active_selections [range(%active_selections, 0, 16)] : i32
+      %selection_count = index.cast %bounded_selections : i32 to index
+      %selection_first = scalar.subi %end, %active_selections : i32
+      scf.for %j = [%c0 to %selection_count step %c1] {
+        %j32 = index.cast %j : index to i32
+        %slot32 = scalar.addi %outputs, %j32 : i32
+        %slot_value = index.cast %slot32 : i32 to index
+        %slot = index.assume %slot_value [ge(%slot_value, 0), lt(%slot_value, %capacity)] : index
+        %token = scalar.addi %selection_first, %j32 : i32
+        view.store %token, %selections[%slot] : i32, view<[%capacity]xi32>
+        scf.if %primary {
+          %relative = scalar.subi %token, %cursor : i32
+          %input_position = scalar.addi %position, %relative : i32
+          %target_position = scalar.addi %input_position, %one32 : i32
+          %owner = index.cast %i : index to i32
+          view.store %owner, %identities[%slot, 0] : i32, view<[%capacity]x2xi32>
+          view.store %target_position, %identities[%slot, 1] : i32, view<[%capacity]x2xi32>
+        }
+      }
+      %next_out = scalar.addi %outputs, %active_selections : i32
+      %next_os = index.add %out_span, %c1 : index
+      scf.yield %end, %next_out, %next_os : i32, i32, index
+    } else {
+      scf.yield %cursor, %outputs, %out_span : i32, i32, index
+    }
+    scf.yield %next_cursor, %next_outputs, %next_any_split, %next_out_span : i32, i32, i1, index
+  }
+  %header = buffer.view %metadata[%metadata_origin] : buffer -> view<3xi32>
+  %count32 = index.cast %emitted_spans : index to i32
+  view.store %token_count, %header[0] : i32, view<3xi32>
+  view.store %count32, %header[1] : i32, view<3xi32>
+  view.store %output_count, %header[2] : i32, view<3xi32>
+  scf.if %primary {
+    view.store %token_count, %cf_hdr[0] : i32, view<8xi32>
+    view.store %count32, %cf_hdr[1] : i32, view<8xi32>
+    %es_w = scalar.extui %epoch_split : i1 to i32
+    view.store %es_w, %cf_hdr[3] : i32, view<8xi32>
+    %ord_w = scalar.extui %cf_en : i1 to i32
+    view.store %ord_w, %cf_hdr[4] : i32, view<8xi32>
+  }
+  func.return %output_count, %token_count : i32, i32
+}
+
+// All backing is cold retained storage. This transform allocates nothing and
+// completes before its opaque outputs are borrowed by queued host uploads.
+func.def public @text_encode_epoch_v2(%control_state: buffer, %plan: buffer, %inputs: buffer, %media_plan: buffer, %first_count: i32, %next_count: i32, %input_count: i32, %first_media_count: i32, %next_media_count: i32, %first_reserved_tokens: i32, %next_reserved_tokens: i32, %eos: i32, %metadata: buffer, %tokens: buffer) -> (i32, buffer, i64, i64) {
+  %origin = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %zero32 = scalar.constant 0 : i32
+  %token_bytes = buffer.length %tokens
+  %metadata_bytes = buffer.length %metadata
+  %capacity = func.call @qwen38_packet_capacity(%metadata_bytes) : (offset) -> (index)
+  %policy_source = index.constant 40 : offset
+  %policy_target = func.call @qwen38_packet_policy_origin(%capacity) : (index) -> (offset)
+  %policy_stride = index.constant 24 : offset
+  %first_bounded = scalar.assume %first_count [range(%first_count, 1, 2147483647)] : i32
+  %first = index.cast %first_bounded : i32 to index
+  %requests = buffer.view %plan[%origin] : buffer -> view<[%first]x9xi32>
+  %ctrl_hdr = buffer.view %control_state[%origin] : buffer -> view<10xi32>
+  // Deduplicate GPU-readonly policies (slot9) against retained host %metadata.
+  %pol_prev_cnt = view.load %ctrl_hdr[8] : view<10xi32> -> i32
+  %pol_grew = scalar.cmpi ugt, %first_count, %pol_prev_cnt : i32
+  %pol_dst_all = buffer.view %metadata[%policy_target] : buffer -> view<[%first]x3xi64>
+  // Sampling follows the compact first cohort, not the resident directory.
+  // A queued continuation retains its first-plan policy index after compaction.
+  %pol_dirty = scf.for %i = [%c0 to %first step %c1](%dirty = %pol_grew : i1) -> (i1) {
+    %row_word = view.load %requests[%i, 3] : view<[%first]x9xi32> -> i32
+    %row = index.cast %row_word : i32 to index
+    %source_relative = index.scale %row, %policy_stride : index, offset -> offset
+    %source_offset = index.add %policy_source, %source_relative : offset
+    %src_p = buffer.view %control_state[%source_offset] : buffer -> view<3xi64>
+    %s0 = view.load %src_p[0] : view<3xi64> -> i64
+    %s1 = view.load %src_p[1] : view<3xi64> -> i64
+    %s2 = view.load %src_p[2] : view<3xi64> -> i64
+    %d0 = view.load %pol_dst_all[%i, 0] : view<[%first]x3xi64> -> i64
+    %d1 = view.load %pol_dst_all[%i, 1] : view<[%first]x3xi64> -> i64
+    %d2 = view.load %pol_dst_all[%i, 2] : view<[%first]x3xi64> -> i64
+    %n0 = scalar.cmpi ne, %s0, %d0 : i64
+    %n1 = scalar.cmpi ne, %s1, %d1 : i64
+    %n2 = scalar.cmpi ne, %s2, %d2 : i64
+    %n01 = scalar.ori %n0, %n1 : i1
+    %chg = scalar.ori %n01, %n2 : i1
+    scf.if %chg {
+      view.store %s0, %pol_dst_all[%i, 0] : i64, view<[%first]x3xi64>
+      view.store %s1, %pol_dst_all[%i, 1] : i64, view<[%first]x3xi64>
+      view.store %s2, %pol_dst_all[%i, 2] : i64, view<[%first]x3xi64>
+    }
+    %next_dirty = scalar.ori %dirty, %chg : i1
+    scf.yield %next_dirty : i1
+  }
+  scf.if %pol_grew {
+    view.store %first_count, %ctrl_hdr[8] : i32, view<10xi32>
+  }
+  %media_count = scalar.addi %first_media_count, %next_media_count : i32
+  %ordinary = scalar.cmpi eq, %media_count, %zero32 : i32
+  // Chain device continuations strictly on pure decode -> decode cohorts
+  // (every span in Epoch 1 and Epoch 2 carries speculative output credit,
+  // zero media). Never chain across a prefill epoch so host prefix-cache
+  // checkpoints (e.g. P=4096) are always captured cleanly at chunk boundaries.
+  %has_next_plan = scalar.cmpi ne, %next_count, %zero32 : i32
+  %true_c = scalar.constant true : i1
+  %cand_cont = scalar.andi %has_next_plan, %ordinary : i1
+  // The device advances one constraint record per row and epoch, so a queued
+  // second epoch would select against a stale record.
+  %constrained = func.call @qwen38_constraint_encode(%control_state, %metadata, %capacity, %plan, %first) : (buffer, buffer, index, buffer, index) -> (i1)
+  %unconstrained = scalar.xori %constrained, %true_c : i1
+  %may_continue = scalar.andi %cand_cont, %unconstrained : i1
+  %continues = scf.if %may_continue -> (i1) {
+    %next_chk_bounded = scalar.assume %next_count [range(%next_count, 1, 2147483647)] : i32
+    %next_chk = index.cast %next_chk_bounded : i32 to index
+    %total_chk = index.add %first, %next_chk : index
+    %all_reqs = buffer.view %plan[%origin] : buffer -> view<[%total_chk]x9xi32>
+    %init_ok = scalar.constant true : i1
+    %all_dec = scf.for %r = [%c0 to %total_chk step %c1](%ok = %init_ok : i1) -> (i1) {
+      %credit = view.load %all_reqs[%r, 7] : view<[%total_chk]x9xi32> -> i32
+      %is_dec = scalar.cmpi ne, %credit, %zero32 : i32
+      %next_ok = scalar.andi %ok, %is_dec : i1
+      scf.yield %next_ok : i1
+    }
+    scf.yield %all_dec : i1
+  } else {
+    %no_cont = scalar.constant false : i1
+    scf.yield %no_cont : i1
+  }
+  %cont_word = scalar.extui %continues : i1 to i32
+  view.store %cont_word, %ctrl_hdr[9] : i32, view<10xi32>
+  %effective_next_count = scf.select %continues, %next_count, %zero32 : i32
+  %spec_tw, %spec_nw = func.call @qwen38.speculation_choose(%control_state, %plan, %first_count, %effective_next_count, %media_count) : (buffer, buffer, i32, i32, i32) -> (i32, i32)
+  %target_width, %neural_width = func.call @qwen38.hybrid_route_choose(%control_state, %plan, %first_count, %effective_next_count, %media_count, %spec_tw, %spec_nw) : (buffer, buffer, i32, i32, i32, i32, i32) -> (i32, i32)
+  %outputs, %first_tokens = func.call @encode_plan(%control_state, %plan, %inputs, %first, %c0, %metadata, %origin, %tokens, %origin, %zero32, %ordinary, %target_width, %neural_width) : (buffer, buffer, buffer, index, index, buffer, offset, buffer, offset, i32, i1, i32, i32) -> (i32, i32)
+  %eos_offset = func.call @qwen38_packet_eos_origin(%capacity) : (index) -> (offset)
+  %terminal = buffer.view %metadata[%eos_offset] : buffer -> view<1xi32>
+  %eos_init = view.load %ctrl_hdr[6] : view<10xi32> -> i32
+  %eos_not_init = scalar.cmpi eq, %eos_init, %zero32 : i32
+  %eos_old = view.load %terminal[0] : view<1xi32> -> i32
+  %eos_diff = scalar.cmpi ne, %eos_old, %eos : i32
+  %eos_dirty = scalar.ori %eos_not_init, %eos_diff : i1
+  scf.if %eos_dirty {
+    view.store %eos, %terminal[0] : i32, view<1xi32>
+    %c1_i32 = scalar.constant 1 : i32
+    view.store %c1_i32, %ctrl_hdr[6] : i32, view<10xi32>
+  }
+  %metadata_base = func.call @qwen38_packet_bank_bytes(%capacity) : (index) -> (offset)
+  %next_output_count, %next_token_count, %idx_dirty = scf.if %continues -> (i32, i32, i1) {
+    %next_bounded = scalar.assume %next_count [range(%next_count, 1, 2147483647)] : i32
+    %next_value = index.cast %next_bounded : i32 to index
+    %next = index.assume %next_value [le(%next_value, %capacity)] : index
+    // Ordinary IDs use two equal retained planes. Mixed spans index one
+    // contiguous record array, even if the GPU later shortens the first epoch.
+    %token_byte_count = index.cast %token_bytes : offset to index
+    %plane_count = index.constant 2 : index
+    %plane_bytes = index.div %token_byte_count, %plane_count : index
+    %token_base = index.cast %plane_bytes : index to offset
+    %queued_record_origin = scf.select %ordinary, %zero32, %first_reserved_tokens : i32
+    %next_outputs, %next_tokens = func.call @encode_plan(%control_state, %plan, %inputs, %next, %first, %metadata, %metadata_base, %tokens, %token_base, %queued_record_origin, %ordinary, %target_width, %neural_width) : (buffer, buffer, buffer, index, index, buffer, offset, buffer, offset, i32, i1, i32, i32) -> (i32, i32)
+    %plan_count = index.add %first, %next : index
+    %requests = buffer.view %plan[%origin] : buffer -> view<[%plan_count]x9xi32>
+    %indices_origin = func.call @qwen38_packet_indices_origin(%capacity) : (index) -> (offset)
+    %indices = buffer.view %metadata[%indices_origin] : buffer -> view<[%capacity]xi32>
+    %idx_prev_cnt = view.load %ctrl_hdr[7] : view<10xi32> -> i32
+    %idx_grew = scalar.cmpi ugt, %next_count, %idx_prev_cnt : i32
+    %indices_dirty = scf.for %i = [%c0 to %next step %c1](%idirty = %idx_grew : i1) -> (i1) {
+      %record = index.add %first, %i : index
+      %first_span = view.load %requests[%record, 8] : view<[%plan_count]x9xi32> -> i32
+      %old_span = view.load %indices[%i] : view<[%capacity]xi32> -> i32
+      %ichg = scalar.cmpi ne, %old_span, %first_span : i32
+      scf.if %ichg {
+        view.store %first_span, %indices[%i] : i32, view<[%capacity]xi32>
+      }
+      %next_idirty = scalar.ori %idirty, %ichg : i1
+      scf.yield %next_idirty : i1
+    }
+    scf.if %idx_grew {
+      view.store %next_count, %ctrl_hdr[7] : i32, view<10xi32>
+    }
+    scf.yield %next_outputs, %next_tokens, %indices_dirty : i32, i32, i1
+  } else {
+    %false_idx = scalar.constant false : i1
+    scf.yield %zero32, %zero32, %false_idx : i32, i32, i1
+  }
+  %mixed = scalar.cmpi ne, %media_count, %zero32 : i32
+  scf.if %mixed {
+    %first_media = index.cast %first_media_count : i32 to index
+    func.call @encode_media_plan(%plan, %inputs, %media_plan, %c0, %first_media, %first, %c0, %metadata, %origin, %tokens) : (buffer, buffer, buffer, index, index, index, index, buffer, offset, buffer)
+    scf.if %continues {
+      %next = index.cast %next_count : i32 to index
+      %all_media = index.cast %media_count : i32 to index
+      func.call @encode_media_plan(%plan, %inputs, %media_plan, %first_media, %all_media, %next, %first, %metadata, %metadata_base, %tokens) : (buffer, buffer, buffer, index, index, index, index, buffer, offset, buffer)
+    }
+  }
+  %state_bytes = buffer.length %control_state
+  %transfer_bytes = func.call pure @qwen38.transfer_bytes() : () -> (offset)
+  %transfer_offset = index.sub %state_bytes, %transfer_bytes : offset
+  %table = buffer.view %control_state[%transfer_offset] : buffer -> view<79x5xi64>
+  func.call @qwen38.epoch_transfers(%table, %capacity, %first_count, %effective_next_count, %outputs, %next_output_count, %first_tokens, %next_token_count, %tokens, %mixed, %eos_dirty, %idx_dirty, %pol_dirty) : (view<79x5xi64>, index, i32, i32, i32, i32, i32, i32, buffer, i1, i1, i1, i1)
+  %transfer_begin = index.cast %transfer_offset : offset to i64
+  %transfer_length = index.cast %transfer_bytes : offset to i64
+  func.return %outputs, %control_state, %transfer_begin, %transfer_length : i32, buffer, i64, i64
+}
+
+// The ordered, disjoint placements describe the live packet fields.
+// The retained table follows the 40-byte control header and resident sampling
+// directory. Empty placements carry zero length; they upload no bytes.
+func.def @qwen38.epoch_transfer(%table: view<79x5xi64>, %slot: index, %binding: i64, %begin: i64, %length: i64) {
+  %entry = index.assume %slot [range(%slot, 0, 78)] : index
+  view.store %binding, %table[%entry, 0] : i64, view<79x5xi64>
+  view.store %begin, %table[%entry, 1] : i64, view<79x5xi64>
+  view.store %binding, %table[%entry, 2] : i64, view<79x5xi64>
+  view.store %begin, %table[%entry, 3] : i64, view<79x5xi64>
+  view.store %length, %table[%entry, 4] : i64, view<79x5xi64>
+  func.return
+}
+
+func.def @qwen38.epoch_transfers(%table: view<79x5xi64>, %capacity: index, %first_count: i32, %next_count: i32, %first_outputs: i32, %next_outputs: i32, %first_tokens: i32, %next_tokens: i32, %tokens: buffer, %mixed: i1, %eos_dirty: i1, %idx_dirty: i1, %pol_dirty: i1) {
+  %metadata = scalar.constant 0 : i64
+  %input = scalar.constant 1 : i64
+  %word = scalar.constant 4 : i64
+  %pair = scalar.constant 8 : i64
+  %header = scalar.constant 12 : i64
+  %descriptor = scalar.constant 24 : i64
+  %record = scalar.constant 32 : i64
+  %c0_i32 = scalar.constant 0 : i32
+  %has_next = scalar.cmpi ne, %next_count, %c0_i32 : i32
+  %first = scalar.extui %first_count : i32 to i64
+  %next = scalar.extui %next_count : i32 to i64
+  %outputs = scalar.extui %first_outputs : i32 to i64
+  %first_descriptors = scalar.muli %first, %descriptor : i64
+  %first_header = scalar.addi %header, %first_descriptors : i64
+  %next_descriptors = scalar.muli %next, %descriptor : i64
+  %next_header_size = scalar.addi %header, %next_descriptors : i64
+  %next_header = scf.select %has_next, %next_header_size, %metadata : i64
+  %first_selections = scalar.muli %outputs, %word : i64
+  // next_selections (slot5) and next_eos (slot7) are never read on device.
+  %next_selections = scalar.constant 0 : i64
+  %first_options = scalar.muli %first, %pair : i64
+  %next_options = scalar.muli %next, %pair : i64
+  %eos_len = scf.select %eos_dirty, %word, %metadata : i64
+  %next_eos = scalar.constant 0 : i64
+  %indices_raw = scalar.muli %next, %word : i64
+  %indices = scf.select %idx_dirty, %indices_raw, %metadata : i64
+  %policy_stride = scalar.constant 24 : i64
+  %policies_raw = scalar.muli %first, %policy_stride : i64
+  %policies = scf.select %pol_dirty, %policies_raw, %metadata : i64
+  %identities = scalar.muli %outputs, %pair : i64
+  %stride = scf.select %mixed, %record, %word : i64
+  %first_token_count = scalar.extui %first_tokens : i32 to i64
+  %next_token_count = scalar.extui %next_tokens : i32 to i64
+  %first_length = scalar.muli %first_token_count, %stride : i64
+  %next_length = scalar.muli %next_token_count, %stride : i64
+  %token_bytes = buffer.length %tokens
+  %token_length = index.cast %token_bytes : offset to i64
+  %planes = scalar.constant 2 : i64
+  %token_plane = scalar.divui %token_length, %planes : i64
+  %input_next = scf.select %mixed, %first_length, %token_plane : i64
+  %slot0 = index.constant 0 : index
+  %begin0 = scalar.constant 0 : i64
+  func.call @qwen38.epoch_transfer(%table, %slot0, %metadata, %begin0, %first_header) : (view<79x5xi64>, index, i64, i64, i64)
+  %slot1 = index.constant 1 : index
+  %offset1 = func.call @qwen38_packet_selection_origin(%capacity) : (index) -> (offset)
+  %begin1 = index.cast %offset1 : offset to i64
+  func.call @qwen38.epoch_transfer(%table, %slot1, %metadata, %begin1, %first_selections) : (view<79x5xi64>, index, i64, i64, i64)
+  %slot2 = index.constant 2 : index
+  %offset2 = func.call @qwen38_packet_options_origin(%capacity) : (index) -> (offset)
+  %begin2 = index.cast %offset2 : offset to i64
+  func.call @qwen38.epoch_transfer(%table, %slot2, %metadata, %begin2, %first_options) : (view<79x5xi64>, index, i64, i64, i64)
+  %slot3 = index.constant 3 : index
+  %offset3 = func.call @qwen38_packet_eos_origin(%capacity) : (index) -> (offset)
+  %begin3 = index.cast %offset3 : offset to i64
+  func.call @qwen38.epoch_transfer(%table, %slot3, %metadata, %begin3, %eos_len) : (view<79x5xi64>, index, i64, i64, i64)
+  %slot4 = index.constant 4 : index
+  %offset4 = func.call @qwen38_packet_bank_bytes(%capacity) : (index) -> (offset)
+  %begin4 = index.cast %offset4 : offset to i64
+  func.call @qwen38.epoch_transfer(%table, %slot4, %metadata, %begin4, %next_header) : (view<79x5xi64>, index, i64, i64, i64)
+  %slot5 = index.constant 5 : index
+  %begin5 = scalar.addi %begin4, %begin1 : i64
+  func.call @qwen38.epoch_transfer(%table, %slot5, %metadata, %begin5, %next_selections) : (view<79x5xi64>, index, i64, i64, i64)
+  %slot6 = index.constant 6 : index
+  %begin6 = scalar.addi %begin4, %begin2 : i64
+  func.call @qwen38.epoch_transfer(%table, %slot6, %metadata, %begin6, %next_options) : (view<79x5xi64>, index, i64, i64, i64)
+  %slot7 = index.constant 7 : index
+  %begin7 = scalar.addi %begin4, %begin3 : i64
+  func.call @qwen38.epoch_transfer(%table, %slot7, %metadata, %begin7, %next_eos) : (view<79x5xi64>, index, i64, i64, i64)
+  %slot8 = index.constant 8 : index
+  %offset8 = func.call @qwen38_packet_indices_origin(%capacity) : (index) -> (offset)
+  %begin8 = index.cast %offset8 : offset to i64
+  func.call @qwen38.epoch_transfer(%table, %slot8, %metadata, %begin8, %indices) : (view<79x5xi64>, index, i64, i64, i64)
+  %slot9 = index.constant 9 : index
+  %offset9 = func.call @qwen38_packet_policy_origin(%capacity) : (index) -> (offset)
+  %begin9 = index.cast %offset9 : offset to i64
+  func.call @qwen38.epoch_transfer(%table, %slot9, %metadata, %begin9, %policies) : (view<79x5xi64>, index, i64, i64, i64)
+  %slot10 = index.constant 10 : index
+  %offset10 = func.call @qwen38_packet_identity_origin(%capacity) : (index) -> (offset)
+  %begin10 = index.cast %offset10 : offset to i64
+  func.call @qwen38.epoch_transfer(%table, %slot10, %metadata, %begin10, %identities) : (view<79x5xi64>, index, i64, i64, i64)
+  %slot11 = index.constant 77 : index
+  func.call @qwen38.epoch_transfer(%table, %slot11, %input, %begin0, %first_length) : (view<79x5xi64>, index, i64, i64, i64)
+  %slot12 = index.constant 78 : index
+  func.call @qwen38.epoch_transfer(%table, %slot12, %input, %input_next, %next_length) : (view<79x5xi64>, index, i64, i64, i64)
+  func.return
+}

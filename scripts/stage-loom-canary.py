@@ -3,13 +3,18 @@
 
 Reads the reviewed canary config and its Loom manifest, then builds <root>/bin and <root>/package
 with exactly the pinned files: SDK files from the pinned wheel, model files by hard link from an
-existing local copy when its size and sha256 match, otherwise by download from a pinned URL. Every
+existing local copy when its size and sha256 match, otherwise by download from a pinned URL. A
+changed package (INFER-693) also has files from this repository and one table generated from the
+package's own tokenizer. Every
 file is verified before it is moved into place. A second run keeps verified files and fetches only
 what is missing. It starts nothing, loads no model and removes nothing but its own partial files.
 
-The free-space floor is checked against the bytes still to download before the first one starts.
+The free-space floor is checked against the bytes still to write before the first one starts.
 
-Usage: stage-loom-canary.py [--repo DIR] [--min-free-gb 60] [--dry-run] CONFIG
+A config with a second tree (loomBaseline) needs both staged. Stage that one first, with --baseline: the
+changed tree then links its unchanged files instead of downloading them again.
+
+Usage: stage-loom-canary.py [--repo DIR] [--min-free-gb 60] [--dry-run] [--baseline] CONFIG
 """
 from __future__ import annotations
 
@@ -18,12 +23,15 @@ import hashlib
 import json
 import os
 import re
+import subprocess
 import sys
 import urllib.parse
 import urllib.request
 import zipfile
 from pathlib import Path, PurePosixPath
 
+REPO_FILE = re.compile(r"deploy/canary/loom/[A-Za-z0-9._/-]+")
+GENERATORS = {"constraint-vocabulary": ("scripts/loom-constraint-vocabulary.py", "package/tokenizer.json")}
 ALLOWED_HOSTS = {"files.pythonhosted.org", "huggingface.co"}
 CHUNK = 8 * 1024 * 1024
 
@@ -82,16 +90,37 @@ def from_wheel(wheel: Path, member: str, target: Path, size: int, digest: str) -
         partial.unlink(missing_ok=True)
 
 
+def write_checked(target: Path, size: int, digest: str, produce) -> None:
+    partial = target.with_name(target.name + ".partial")
+    try:
+        produce(partial)
+        if not matches(partial, size, digest):
+            raise SystemExit(f"{target.name} does not match its pinned size and sha256")
+        partial.chmod(0o444)
+        partial.replace(target)
+    finally:
+        partial.unlink(missing_ok=True)
+
+
+def generate(repo: Path, root: Path, name: str, partial: Path) -> None:
+    script, source = GENERATORS[name]
+    subprocess.run([sys.executable, "-I", str(repo / script), str(root / source), str(partial)], check=True, stdout=subprocess.DEVNULL)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("config")
     parser.add_argument("--repo", default=str(Path(__file__).resolve().parent.parent))
     parser.add_argument("--min-free-gb", type=float, default=60.0)
     parser.add_argument("--dry-run", action="store_true", help="report what is present, linkable or missing; write nothing")
+    parser.add_argument("--baseline", action="store_true", help="stage the config's loomBaseline tree")
     args = parser.parse_args()
 
     repo = Path(args.repo)
-    loom = json.loads((repo / args.config).read_text())["loom"]
+    config = json.loads((repo / args.config).read_text())
+    if args.baseline and "loomBaseline" not in config:
+        raise SystemExit("the config has no loomBaseline")
+    loom = config["loomBaseline" if args.baseline else "loom"]
     manifest_path = repo / loom["manifest"]
     if sha256(manifest_path) != loom["manifestSha256"]:
         raise SystemExit("the Loom manifest sha256 does not match the config")
@@ -109,6 +138,21 @@ def main() -> int:
         elif "wheelMember" in entry:
             action = "wheel"
             to_fetch += size
+        elif "repoFile" in entry:
+            source = entry["repoFile"]
+            if not REPO_FILE.fullmatch(source) or ".." in source.split("/"):
+                raise SystemExit(f"unsafe repository path in the manifest: {source}")
+            if not (repo / source).resolve().is_relative_to((repo / "deploy/canary/loom").resolve()):
+                raise SystemExit(f"{source} leads out of deploy/canary/loom")
+            if not matches(repo / source, size, digest):
+                raise SystemExit(f"{source} does not match its pinned size and sha256")
+            action = "repo"
+            to_fetch += size
+        elif "generator" in entry:
+            if entry["generator"] not in GENERATORS:
+                raise SystemExit(f"unknown generator in the manifest: {entry['generator']}")
+            action = "generate"
+            to_fetch += size
         elif "linkFrom" in entry and matches(Path(entry["linkFrom"]), size, digest):
             action = "link"
         elif "url" in entry:
@@ -119,10 +163,15 @@ def main() -> int:
         plan.append((action, entry, target))
         print(f"{action:9} {size / 1e9:8.3f} GB  {entry['path']}", flush=True)
 
+    if "loomBaseline" in config and not args.baseline:
+        missing = [entry["path"] for action, entry, _ in plan if action == "download" and "linkFrom" in entry]
+        if missing:
+            raise SystemExit(f"the baseline tree does not hold {missing[0]}; stage it first with --baseline")
+
     anchor = next(p for p in [root, *root.parents] if p.exists())
     stat = os.statvfs(anchor)
     free = stat.f_bavail * stat.f_frsize
-    print(f"to download or unpack: {to_fetch / 1e9:.2f} GB, free now: {free / 1e9:.0f} GB")
+    print(f"to write: {to_fetch / 1e9:.2f} GB, free now: {free / 1e9:.0f} GB")
     if free - to_fetch < args.min_free_gb * 1e9:
         raise SystemExit(f"this would leave less than {args.min_free_gb:.0f} GB free")
     if args.dry_run:
@@ -142,6 +191,12 @@ def main() -> int:
         elif action == "download":
             download(entry["url"], target, entry["bytes"], entry["sha256"])
             target.chmod(0o444)
+        elif action == "repo":
+            write_checked(target, entry["bytes"], entry["sha256"], lambda partial: partial.write_bytes((repo / entry["repoFile"]).read_bytes()))
+    # Generated files come last: they read other staged files.
+    for action, entry, target in plan:
+        if action == "generate":
+            write_checked(target, entry["bytes"], entry["sha256"], lambda partial: generate(repo, root, entry["generator"], partial))
     print(f"staged {len(plan)} files in {root}")
     return 0
 
