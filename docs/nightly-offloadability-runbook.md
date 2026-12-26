@@ -98,7 +98,8 @@ Each step on the M5 needs the ticket and the owner's yes. The unit has not yet r
 2. Create the key and the settings above.
 3. Delete the paused `#PAUSED-INFER-563` crontab line of this job and the old wrapper
    `/home/magnus/gate-chat-replay-nightly.sh`, and confirm that nothing from it is left. It must
-   print no `RUNNING` line for the nightly replay or for `gpu run`:
+   exit 0, or exit 1 without a `RUNNING` line for the nightly replay or for `gpu run`. Exit 2 means
+   that it could not read the process list, which proves nothing; run it with `sudo` then:
 
    ```bash
    bash /home/magnus/home-server-eval/scripts/check-paused-jobs.sh

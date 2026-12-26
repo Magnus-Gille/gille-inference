@@ -997,7 +997,7 @@ describe("interrupted promotion recovery (INFER-545)", () => {
       const res = spawnSync(
         "npx",
         ["tsx", join(__dirname, "..", "scripts", "promote-manual.ts"), "--key", "manual-35b", "--spec", spec],
-        { encoding: "utf8", env: { ...process.env, LLAMASWAP_CONFIG: config, PROMOTE_RESTART_CMD: "false" } },
+        { encoding: "utf8", env: { ...process.env, LLAMASWAP_CONFIG: config, LLAMASWAP_URL: "http://127.0.0.1:9", PROMOTE_RESTART_CMD: "false" } },
       );
       expect(res.status).not.toBe(0);
       expect(res.stderr).toMatch(/interrupted .*--recover/s);
@@ -1009,10 +1009,14 @@ describe("interrupted promotion recovery (INFER-545)", () => {
   }, 30_000);
 
   it("CLI refuses to change or recover the live llama-swap outside a window (INFER-563)", () => {
-    expect(targetsLiveBackend("/etc/gille-inference/llama-swap/config.yaml", ["true"])).toBe(true);
-    expect(targetsLiveBackend("/etc/gille-inference/x/../llama-swap/config.yaml", ["true"])).toBe(true);
-    expect(targetsLiveBackend("/tmp/config.yaml", ["sudo", "systemctl", "restart", "llama-swap.service"])).toBe(true);
-    expect(targetsLiveBackend("/tmp/config.yaml", ["true"])).toBe(false);
+    const scratch = "http://127.0.0.1:18091";
+    expect(targetsLiveBackend("/etc/gille-inference/llama-swap/config.yaml", ["true"], scratch)).toBe(true);
+    expect(targetsLiveBackend("/etc/gille-inference/x/../llama-swap/config.yaml", ["true"], scratch)).toBe(true);
+    expect(targetsLiveBackend("/tmp/config.yaml", ["sudo", "systemctl", "restart", "llama-swap.service"], scratch)).toBe(true);
+    for (const url of [PROMOTION_DEFAULTS.llamaswapUrl, "http://localhost:8091/", "not a url"]) {
+      expect(targetsLiveBackend("/tmp/config.yaml", ["true"], url)).toBe(true); // the warmup would load a model
+    }
+    expect(targetsLiveBackend("/tmp/config.yaml", ["true"], scratch)).toBe(false);
 
     const dir = mkdtempSync(join(tmpdir(), "promote-live-"));
     try {

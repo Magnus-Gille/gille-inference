@@ -124,23 +124,19 @@ describe("an open exclusive window (INFER-606)", () => {
     const tried = new Promise<void>((resolve) => { refused = resolve; });
     const mayRetry = new Promise<void>((resolve) => { retry = resolve; });
     resetAskJobsForTests({}, undefined, async () => { refused(); await mayRetry; });
-    try {
-      backendCalls = [];
-      expect(await (await mcp("submit_batch", { tasks: [{ model: "m1", prompt: "hello" }] })).text()).toContain("job_id");
-      await tried;
-      expect(modelCalls()).toEqual([]);
-      await closeWindow();
-      try {
-        retry();
-        await askJobsIdleForTests();
-        expect(modelCalls()).toEqual(["POST /v1/chat/completions"]);
-      } finally {
-        await openWindow();
-      }
-    } finally {
-      retry(); // a failed assertion must not leave the job waiting at shutdown
-      resetAskJobsForTests();
-    }
+    backendCalls = [];
+    expect(await (await mcp("submit_batch", { tasks: [{ model: "m1", prompt: "hello" }] })).text()).toContain("job_id");
+    await tried;
+    const duringWindow = modelCalls();
+    await closeWindow();
+    retry();
+    await askJobsIdleForTests();
+    const afterWindow = modelCalls();
+    // Clean up before asserting, so that a failure leaves no job or closed window behind.
+    resetAskJobsForTests();
+    await openWindow();
+    expect(duringWindow).toEqual([]);
+    expect(afterWindow).toEqual(["POST /v1/chat/completions"]);
   });
 });
 

@@ -290,6 +290,7 @@ async function oneCompletion(input: {
     const response = await input.deps.fetchImpl(`${input.plan.baseUrl}/chat/completions`, {
       method: "POST",
       headers: {
+        "x-content-capture": "none", // synthetic prompts must not enter the owner log
         authorization: `Bearer ${input.key}`,
         "content-type": "application/json",
       },

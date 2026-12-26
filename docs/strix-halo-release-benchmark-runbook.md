@@ -253,12 +253,15 @@ npm run benchmark:strix-server -- \
   --fixtures benchmarks/strix-agent-fixtures.json \
   --provenance data/strix-benchmarks/qwen36-direct-provenance.json \
   --api-key-env M5_API_KEY \
-  --concurrency 1,2,4,8 --repetitions 3 --max-tokens 128 \
+  --concurrency 1 --repetitions 3 --max-tokens 128 \
   --out data/strix-benchmarks/qwen36-direct-server
 ```
 
 Never point these probes at llama-swap (`127.0.0.1:8091`): that is backend traffic around the gateway
 (`AGENTS.md`). A throwaway llama-server on loopback is a valid target only inside an exclusive window.
+Through the gateway, `--concurrency` cannot exceed the key's `max_parallel` or the gateway's in-flight
+limit: excess requests are refused and not retried. Measure higher concurrency on a throwaway server.
+Both probes ask for no content capture, so the gateway needs its content-capture opt-out key.
 
 The JSON/Markdown pair records measured TTFT, total latency, internal llama.cpp PP/TG rates when
 returned, prompt-cache hits, speculative accepted/draft token deltas, aggregate throughput,

@@ -54,6 +54,7 @@ import {
 } from "../src/homeserver/scout-gate.js";
 import {
   childEnvironmentWithoutMaintenanceKey,
+  requiredGatewayOrigin,
   runMaintenanceWindowCommand,
   type MaintenanceWindowClientDependencies,
   type MaintenanceWindowClientEvidence,
@@ -90,7 +91,6 @@ const BIN = process.env["LLAMA_SERVER_BIN"] ?? DEFAULT_LLAMA_SERVER_BIN;
 const LLAMASWAP_URL = (process.env["LLAMASWAP_URL"] ?? "http://127.0.0.1:8091").replace(/\/$/, "");
 const REGISTRY = process.env["EVAL_MODEL_REGISTRY"] ?? DEFAULT_REGISTRY_PATH;
 const MAINTENANCE_KEY = process.env["M5_MAINTENANCE_KEY"] ?? "";
-const GATEWAY_URL = (process.env["EVAL_MODEL_GATEWAY_URL"] ?? "").trim().replace(/\/$/, "");
 const MAINTENANCE_TTL_S = Number(process.env["EVAL_MODEL_MAINTENANCE_TTL_S"] ?? DEFAULT_MAINTENANCE_TTL_S);
 const MAINTENANCE_DRAIN_TIMEOUT_S = Number(
   process.env["EVAL_MODEL_MAINTENANCE_DRAIN_TIMEOUT_S"] ?? DEFAULT_MAINTENANCE_DRAIN_TIMEOUT_S,
@@ -586,13 +586,10 @@ async function main(): Promise<void> {
     return;
   }
 
-  // No default: the live gateway does not listen on loopback (INFER-563).
-  if (GATEWAY_URL === "") {
-    throw new Error("EVAL_MODEL_GATEWAY_URL is required: use the verified gateway origin (deploy/README.md)");
-  }
+  const gatewayOrigin = requiredGatewayOrigin("EVAL_MODEL_GATEWAY_URL", process.env["EVAL_MODEL_GATEWAY_URL"]);
   const entry = await runProtectedEvaluation(candidate, {
     apiKey: MAINTENANCE_KEY,
-    baseUrl: GATEWAY_URL,
+    baseUrl: gatewayOrigin,
     ttlSeconds: Number.isFinite(MAINTENANCE_TTL_S) && MAINTENANCE_TTL_S > 0
       ? MAINTENANCE_TTL_S
       : DEFAULT_MAINTENANCE_TTL_S,

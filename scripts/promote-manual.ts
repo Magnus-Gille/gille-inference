@@ -11,8 +11,8 @@
  * This CLI refuses to change the live llama-swap (INFER-563): it would restart the backend without
  * draining the gateway or fencing new requests. A live change goes through `npm run op -- roster run`,
  * and a recovery through `npm run op -- roster recover`; both run the transaction below inside an
- * exclusive maintenance window. Without --dry-run the CLI works only on another config and restart
- * command (tests, a scratch llama-swap).
+ * exclusive maintenance window. Without --dry-run the CLI works only on another config, restart
+ * command and LLAMASWAP_URL port (tests, a scratch llama-swap).
  *
  * --replace (INFER-545) swaps the serving contract of one entry that is already in the roster,
  * under the same transaction; rolling back is the same command with the previous spec.
@@ -39,12 +39,13 @@ import {
   fsyncSync,
   openSync,
   readFileSync,
+  realpathSync,
   renameSync,
   unlinkSync,
   writeFileSync,
 } from "node:fs";
 import { randomBytes } from "node:crypto";
-import { dirname, join, resolve as resolvePath } from "node:path";
+import { basename, dirname, join, resolve as resolvePath } from "node:path";
 import { pathToFileURL } from "node:url";
 
 import {
@@ -110,16 +111,34 @@ export function validateSystemOneWarmupResponse(
   return validateSystemOneResponse(payload, request);
 }
 
+/** The path with symlinks resolved, also when the file itself does not exist yet. */
+function canonicalPath(path: string): string {
+  const absolute = resolvePath(path);
+  try {
+    return realpathSync(absolute);
+  } catch {
+    try {
+      return join(realpathSync(dirname(absolute)), basename(absolute));
+    } catch {
+      return absolute;
+    }
+  }
+}
+
 /**
- * True when this process would change the live backend: its config file or its service (INFER-563).
+ * True when this process would touch the live backend: its config file, its service, or its port,
+ * which the warmup would make load a model (INFER-563). An unreadable URL counts as live.
  * The roster runner does not pass through here; it calls the transaction inside its own window.
  */
-export function targetsLiveBackend(configPath: string, restartCommand: readonly string[]): boolean {
-  return resolvePath(configPath) === PROMOTION_DEFAULTS.configPath || restartCommand.some((arg) => /llama-swap/.test(arg));
+export function targetsLiveBackend(configPath: string, restartCommand: readonly string[], llamaswapUrl: string): boolean {
+  const live = PROMOTION_DEFAULTS.configPath;
+  if (resolvePath(configPath) === live || canonicalPath(configPath) === canonicalPath(live)) return true;
+  if (restartCommand.some((arg) => /llama-swap/.test(arg))) return true;
+  return !URL.canParse(llamaswapUrl) || new URL(llamaswapUrl).port === new URL(PROMOTION_DEFAULTS.llamaswapUrl).port;
 }
 
 function refuseLiveBackend(procedure: string): void {
-  if (!targetsLiveBackend(CONFIG, RESTART_CMD)) return;
+  if (!targetsLiveBackend(CONFIG, RESTART_CMD, LLAMASWAP_URL)) return;
   throw new Error(
     `[promote-manual] refusing to change the live llama-swap outside an exclusive maintenance window; ` +
       `use 'npm run op -- roster ${procedure}' (docs/roster-change-runbook.md)`,

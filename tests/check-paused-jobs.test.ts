@@ -6,11 +6,12 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
 const ROOT = resolve(import.meta.dirname, "..");
+const GREP = spawnSync("bash", ["-c", "type -P grep"], { encoding: "utf8" }).stdout.trim();
 const dirs: string[] = [];
 afterEach(() => { for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true }); });
 
 /** Runs the script against a fixed process list: other test files spawn these jobs for real. */
-function check(processes: string[], pgrepFailure = 0): { status: number | null; stdout: string } {
+function check(processes: string[], { pgrepFailure = 0, ps = "echo jobuser", proc = "rw" } = {}): { status: number | null; stdout: string } {
   const dir = mkdtempSync(join(tmpdir(), "paused-jobs-"));
   dirs.push(dir);
   writeFileSync(join(dir, "list"), processes.map((p) => `${p}\n`).join(""));
@@ -20,7 +21,9 @@ function check(processes: string[], pgrepFailure = 0): { status: number | null; 
   };
   // `pgrep -f -- PATTERN`; list lines are "PID COMMAND".
   stub("pgrep", pgrepFailure ? `exit ${pgrepFailure}` : `out="$(grep -E -- "$3" "${dir}/list" | cut -d' ' -f1)"; [ -n "$out" ] && echo "$out"`);
-  stub("ps", "echo jobuser");
+  stub("ps", ps);
+  // The host's own /proc mount options must not decide the result.
+  stub("grep", `[ "\${!#}" = /proc/self/mountinfo ] && { echo "22 1 0:5 / /proc rw - proc proc ${proc}"; exit 0; }; exec ${GREP} "$@"`);
   const r = spawnSync("bash", [join(ROOT, "scripts/check-paused-jobs.sh")], {
     encoding: "utf8", env: { ...process.env, PATH: `${dir}:${process.env["PATH"]}` },
   });
@@ -37,6 +40,7 @@ describe("check-paused-jobs.sh", () => {
     ["bash /home/x/harvest-nightly.sh", "nightly harvest"],
     ["npx tsx scripts/weekly-research-sweep.ts", "weekly research sweep"],
     ["node tsx src/homeserver/deep-research-cli.ts run --query q", "deep-research run"],
+    ["node tsx src/homeserver/cli.ts deep-research --query q", "deep-research run"],
     ["node tsx src/homeserver/cli.ts gpu run --model other --eta 5m -- sleep 1", "GPU lease holder or waiter"],
   ])("reports %s", (command, label) => {
     const r = check([`4242 ${command}`]);
@@ -49,6 +53,15 @@ describe("check-paused-jobs.sh", () => {
   });
 
   it("does not report success when the process list cannot be read", () => {
-    expect(check([], 3).status).toBe(2);
+    expect(check([], { pgrepFailure: 3 }).status).toBe(2);
+  });
+
+  it("still reports a process whose user ps cannot tell", () => {
+    const r = check(["4242 node tsx scripts/gate-chat-replay.ts"], { ps: "exit 127" });
+    expect(r).toMatchObject({ status: 1, stdout: expect.stringContaining("RUNNING pid=4242 user=unknown") });
+  });
+
+  it.skipIf(process.getuid?.() === 0)("refuses to conclude anything when /proc hides other users", () => {
+    expect(check([], { proc: "rw,hidepid=invisible" }).status).toBe(2);
   });
 });
