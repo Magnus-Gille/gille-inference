@@ -226,13 +226,32 @@ manifest under `deploy/canary/loom/`, the manifest's sha256, the staged tree and
   are not available for Loom. Its prefix, session and checkpoint caches are off, because the suite
   repeats one prompt; `cached_prompt_tokens` must be 0 for every speed run on both engines. "Load s"
   stops at `/health` 200 and may not cover the same work on both engines.
-- **Sampling.** Every request sets `--temperature 0`, because Loom's Qwen4 package decodes greedily by
+- **Sampling.** The first config sets `--temperature 0` on every request, because Loom's Qwen4 package decodes greedily by
   default and its publisher marks sampled decoding on Strix Halo as failing. Speed under
   production-style sampling stays unmeasured.
 - **Approval.** The owner's ask must name loom-serve, the staged tree and the manifest sha256, not only
   llama-server. The llama.cpp build is identified by its release path; its bundle hash is recorded
   only for `benchmark` arms.
 - **Verdict.** `EVIDENCE_ONLY`: such a run informs a decision and never qualifies a release.
+
+- **Another target.** `loom.targetSha256` names the Loom arms' own weights when they deliberately differ
+  from the config's `gguf`: such a run compares a candidate with production, engine and quantization
+  together. Without it both engines must load the same file.
+- **Production-like arm.** `rows` (1–4) sets how many requests decode together. `promptCache: true`
+  leaves the package's caches on and requires `--unique-prompts`, so speed prompts are never cached.
+
+The opt-in suite groups `sampling`, `parallel` and `cache` (see the suite's header) run only when `--only`
+names them. `sampling-spread` and `cache-*` report numbers to compare between arms; they are not
+quality verdicts.
+
+`deploy/canary/infer-537-loom-qwen4-xl.json` compares production llama.cpp (Q4_K_M, two slots, image
+projector) with the newer `loom-fun/Qwen4-35B-A3B-UD-Q4_K_XL-loom` package: text, images, speed with
+unique prompts, sampling, 2 and 4 parallel streams, a cached second turn and the tool-call gate.
+Staging it downloads about 40 GB. Only the Loom arm is required, and it runs first, so the run's
+verdict speaks about the candidate. The production arm is the reference: it is NOT_QUALIFIED on the
+tool-call gate today (see `deploy/specs/qwen4-35b-a3b.yaml`), so compare the failed cases, not only the
+verdicts. It runs without production's `image_min_tokens`. Client-clock decode rates can favour Loom
+by about 3 %, because its first chunk may hold several speculative tokens.
 
 `deploy/canary/infer-537-loom-qwen4.json` compares the production llama.cpp
 text settings for `qwen4-35b-a3b` (without the image projector) with Loom on the same target weights, with and without Loom's MTP head. It measures

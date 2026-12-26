@@ -32,13 +32,22 @@ script needs POSIX and the main thread), and the whole run has --suite-deadline:
 start after it are recorded as not run. Name resolution runs in a helper thread bounded by the
 request's remaining time, because the C library's resolver cannot be interrupted by SIGALRM; a
 loopback or IP endpoint inside a GPU window still avoids the lookup entirely.
+  sampling       opt-in: the model's recommended sampling (temperature 1.0, top_p 0.95, top_k 20):
+                 top_k 1 equals greedy, one seed repeats and different seeds vary, a simple sum
+                 stays right, plus the spread of a one-word choice to compare between engines
+  parallel-<N>   opt-in: N streams released together, each told to start with its own code (an answer
+                 with another stream's code is a FAIL); per-stream and aggregate tokens/s
+  cache-<N>k     opt-in: a second chat turn on an N thousand token history with the prompt cache on;
+                 TTFT of both turns and the cached tokens; how much was cached is reported, not judged,
+                 but a missing counter or a history of another size is a FAIL
   creative       only with --creative-out: a single-file HTML animation, saved as generated output
                  and statically screened for external resources (render it in an isolated browser
                  with network blocked before calling it self-contained)
 
 Usage:
   release-canary-suite.py --base-url http://127.0.0.1:5920 --model qwen4-35b-a3b --out-dir DIR
-    [--only text,reasoning,image,long,speed,creative] [--long-k 32,128] [--long-tolerance 0.15]
+    [--only text,reasoning,image,long,speed,sampling,parallel,cache,creative] [--long-k 32,128]
+    [--long-tolerance 0.15] [--unique-prompts] [--parallel 2,4] [--cache-k 20]
     [--speed-prompts 100,4000,16000] [--speed-reps 3] [--max-tokens 256] [--long-max-tokens 50] [--timeout 900]
     [--request-deadline S] [--max-response-bytes N] [--max-line-bytes N]
     [--creative-out FILE]
@@ -53,9 +62,11 @@ import html as htmllib
 import ipaddress
 import json
 import math
+import multiprocessing
 import os
 import random
 import re
+import secrets
 import signal
 import socket
 from html.parser import HTMLParser
@@ -70,7 +81,8 @@ import urllib.request
 import zlib
 from pathlib import Path
 
-GROUPS = ("text", "reasoning", "image", "long", "speed", "creative")
+GROUPS = ("text", "reasoning", "image", "long", "speed", "sampling", "parallel", "cache", "creative")
+OPT_IN_GROUPS = {"sampling", "parallel", "cache", "creative"}
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -702,17 +714,23 @@ def filler_chars(chars: int) -> str:
     return cut[:cut.rfind(" ")] if " " in cut and len(cut) < len(text) else cut
 
 
-def stream_once(args, chars: int) -> dict:
-    prompt = filler_chars(chars) + SPEED_INSTRUCTION
+def stream_once(args, chars: int, *, messages=None, cache_prompt: bool = False, extra: dict | None = None,
+                texts: list | None = None) -> dict:
+    """One measured stream. `messages` replaces the filler prompt; `texts` receives the answer text."""
+    if messages is None:
+        # A random first line makes every prompt new, so no cache can hold its prefix.
+        nonce = f"Note {secrets.token_hex(4)}.\n" if args.unique_prompts else ""
+        messages = [{"role": "user", "content": nonce + filler_chars(chars) + SPEED_INSTRUCTION}]
     body = {
         "model": args.model,
-        "messages": [{"role": "user", "content": prompt}],
+        "messages": messages,
         "max_tokens": args.max_tokens,
         "stream": True,
         "stream_options": {"include_usage": True},
         **thinking_fields(args, False),
         **sampling_fields(args),
-        "cache_prompt": False,
+        "cache_prompt": cache_prompt,
+        **(extra or {}),
     }
     t0 = time.monotonic()
     deadline = request_deadline(args, t0)
@@ -743,6 +761,8 @@ def stream_once(args, chars: int) -> dict:
                 timings = obj["timings"]
             for choice in obj.get("choices", []):
                 delta = choice.get("delta", {})
+                if texts is not None and isinstance(delta.get("content"), str):
+                    texts.append(delta["content"])
                 if delta.get("content") or delta.get("reasoning_content"):
                     now = time.monotonic()
                     chunks += 1
@@ -907,6 +927,9 @@ def speed_checks(args, results):
                 and isinstance(r["ttft_s"], (int, float)) and r["ttft_s"] >= 0
                 for r in runs
             )
+            # Unique prompts exist to keep caches out of the numbers, so a reused or unreported prefix
+            # invalidates them. A few template tokens before the random line may still be shared.
+            uncached = not args.unique_prompts or all(is_count(r["cache_n"]) and r["cache_n"] <= max(16, 0.02 * size) for r in runs)
             # Acceptance only from complete, valid counter pairs in every run; partial telemetry is
             # reported as coverage, never as a measured rate.
             pairs = [draft_pair(r) for r in runs]
@@ -918,8 +941,9 @@ def speed_checks(args, results):
             record(
                 results,
                 f"speed-{size}",
-                valid and len(runs) == args.speed_reps,
+                valid and uncached and len(runs) == args.speed_reps,
                 size_verified=size_ok,
+                cache_ok=uncached,
                 target_tokens=size,
                 tolerance_tokens=round(tolerance, 1),
                 last_measured_prompt_tokens=last_measured,
@@ -938,6 +962,158 @@ def speed_checks(args, results):
                 runs=runs,
             )
         run_check(results, f"speed-{size}", fn)
+
+
+RECOMMENDED_SAMPLING = {"temperature": 1.0, "top_p": 0.95, "top_k": 20}
+SAMPLING_STORY = "Write three sentences about a lighthouse keeper."
+SAMPLING_SEEDS = 20
+SAMPLING_MIN_CORRECT = 0.9
+
+
+def sampling_checks(args, results):
+    """Sampled decoding under the model's recommended settings; every request overrides --temperature."""
+    def ask(question: str, max_tokens: int, **fields) -> str:
+        return content_of(chat(args, [{"role": "user", "content": question}], **thinking_fields(args, False),
+                               max_tokens=max_tokens, cache_prompt=False, **fields))
+
+    def top_k_one():
+        greedy = ask(SAMPLING_STORY, 96, temperature=0)
+        sampled = ask(SAMPLING_STORY, 96, temperature=1.0, top_k=1, seed=1)
+        record(results, "sampling-top-k-1", bool(greedy) and greedy == sampled, answers=[greedy, sampled])
+
+    def seeds():
+        first, repeat = (ask(SAMPLING_STORY, 96, **RECOMMENDED_SAMPLING, seed=1) for _ in range(2))
+        others = [ask(SAMPLING_STORY, 96, **RECOMMENDED_SAMPLING, seed=n) for n in range(2, 6)]
+        distinct = len({first, *others})
+        record(results, "sampling-seeds", bool(first) and first == repeat and distinct >= 3,
+               repeats=first == repeat, distinct_of_5=distinct, answers=[first, repeat, *others])
+
+    def correct():
+        answers = [ask("What is 17 * 23? Reply with the number only.", 32, **RECOMMENDED_SAMPLING, seed=n)
+                   for n in range(SAMPLING_SEEDS)]
+        right = sum(whole(a, "391") for a in answers)
+        record(results, "sampling-correct", right >= SAMPLING_MIN_CORRECT * SAMPLING_SEEDS,
+               correct=right, total=SAMPLING_SEEDS, answers=answers)
+
+    def spread():
+        counts: dict = {}
+        for n in range(2 * SAMPLING_SEEDS):
+            word = ask("Name one random colour. Reply with the colour only, as one lowercase English word.", 8,
+                       **RECOMMENDED_SAMPLING, seed=n).strip(" .!").lower()
+            counts[word] = counts.get(word, 0) + 1
+        single = sum(c for w, c in counts.items() if re.fullmatch(r"[a-z]+", w))
+        record(results, "sampling-spread", single >= SAMPLING_MIN_CORRECT * 2 * SAMPLING_SEEDS,
+               counts=dict(sorted(counts.items(), key=lambda kv: -kv[1])), total=2 * SAMPLING_SEEDS)
+
+    def speed():
+        runs = [stream_once(args, 4000, extra={**RECOMMENDED_SAMPLING, "seed": n}) for n in range(args.speed_reps)]
+        rates = [r["decode_tps"] for r in runs]
+        record(results, "sampling-speed", all(rates),
+               decode_tps_median=round(statistics.median(rates), 2) if all(rates) else None,
+               prompt_tokens=runs[0]["prompt_tokens"], runs=runs)
+
+    for name, fn in (("sampling-top-k-1", top_k_one), ("sampling-seeds", seeds), ("sampling-correct", correct),
+                     ("sampling-spread", spread), ("sampling-speed", speed)):
+        run_check(results, name, fn)
+
+
+def parallel_worker(args, code: str, barrier, conn) -> None:
+    """One stream in its own process: the request deadline uses SIGALRM, which needs a main thread."""
+    args.observed_models = {}
+    texts: list = []
+    try:
+        content = (f"Note {code}.\n" + filler_chars(4000) +
+                   f"\nStart your answer with the code {code}. Then write a short story (about 200 words) about a lighthouse keeper.")
+        barrier.wait(30)
+        start = time.monotonic()
+        run = stream_once(args, 4000, messages=[{"role": "user", "content": content}], texts=texts)
+        conn.send({"run": run, "start": start, "end": time.monotonic(), "text": "".join(texts), "models": args.observed_models})
+    except Exception as exc:  # noqa: BLE001 - reported by the parent as a failed stream
+        conn.send({"error": f"{type(exc).__name__}: {exc}"[:300]})
+    finally:
+        conn.close()
+
+
+def parallel_round(args, streams: int) -> dict:
+    ctx = multiprocessing.get_context("fork")
+    barrier = ctx.Barrier(streams)
+    codes = [f"KEY-{secrets.token_hex(4).upper()}" for _ in range(streams)]
+    workers = []
+    try:
+        for code in codes:
+            parent, child = ctx.Pipe(duplex=False)
+            proc = ctx.Process(target=parallel_worker, args=(args, code, barrier, child), daemon=True)
+            proc.start()
+            child.close()
+            workers.append((proc, parent))
+        limit = min(time.monotonic() + args.request_deadline, args.suite_end) + 5
+        replies = []
+        for _, parent in workers:
+            try:
+                replies.append(parent.recv() if parent.poll(max(0, limit - time.monotonic())) else {"error": "no result before the deadline"})
+            except EOFError:
+                replies.append({"error": "the stream's process ended without a result"})
+    finally:
+        for proc, parent in workers:
+            if proc.is_alive():
+                proc.join(2)
+            if proc.is_alive():
+                proc.kill()
+                proc.join()
+            parent.close()
+    good = [r for r in replies if "error" not in r]
+    for reply in good:
+        for model, count in reply["models"].items():
+            args.observed_models[model] = args.observed_models.get(model, 0) + count
+    tokens = [r["run"]["completion_tokens"] for r in good]
+    whole_round = len(good) == streams and all(is_count(t) for t in tokens)
+    span = max(r["end"] for r in good) - min(r["start"] for r in good) if good else 0
+    return {
+        "errors": [r["error"] for r in replies if "error" in r],
+        "own_code": [code in r.get("text", "") for code, r in zip(codes, replies)],
+        "foreign_code": any(other in r.get("text", "") for i, r in enumerate(replies) for j, other in enumerate(codes) if i != j),
+        "aggregate_tps": round(sum(tokens) / span, 2) if whole_round and span > 0 else None,
+        "ttft_s_max": max((r["run"]["ttft_s"] for r in good), default=None),
+        "streams": [r["run"] for r in good],
+    }
+
+
+def parallel_checks(args, results):
+    for streams in args.parallel_sizes:
+        def fn(streams=streams):
+            rounds = [parallel_round(args, streams) for _ in range(args.speed_reps)]
+            rates = [r["aggregate_tps"] for r in rounds]
+            decode = [s["decode_tps"] for r in rounds for s in r["streams"] if s["decode_tps"]]
+            ok = all(rates) and all(all(r["own_code"]) and not r["foreign_code"] for r in rounds)
+            record(results, f"parallel-{streams}", ok,
+                   aggregate_tps_median=round(statistics.median(rates), 2) if all(rates) else None,
+                   stream_decode_tps_median=round(statistics.median(decode), 2) if decode else None,
+                   stream_decode_measured=f"{len(decode)}/{streams * args.speed_reps} streams",
+                   ttft_s_max_median=round(statistics.median(r["ttft_s_max"] for r in rounds), 3)
+                   if all(r["ttft_s_max"] is not None for r in rounds) else None,
+                   foreign_code=any(r["foreign_code"] for r in rounds),
+                   errors=[e for r in rounds for e in r["errors"]], runs=rounds)
+        run_check(results, f"parallel-{streams}", fn)
+
+
+CACHE_TOLERANCE = 0.3  # the history is not calibrated: only its order of size matters
+
+
+def cache_checks(args, results):
+    for k in args.cache_sizes:
+        def fn(k=k):
+            texts: list = []
+            history = [{"role": "user", "content": f"Note {secrets.token_hex(4)}.\n" + filler_chars(k * 5000) + SPEED_INSTRUCTION}]
+            first = stream_once(args, 0, messages=history, cache_prompt=True, texts=texts)
+            history += [{"role": "assistant", "content": "".join(texts)},
+                        {"role": "user", "content": "Now write another story, about 150 words, about the keeper's boat."}]
+            second = stream_once(args, 0, messages=history, cache_prompt=True)
+            size = first["prompt_tokens"]
+            size_ok = is_count(size) and abs(size - k * 1000) <= CACHE_TOLERANCE * k * 1000
+            record(results, f"cache-{k}k", size_ok and is_count(second["cache_n"]), size_verified=size_ok, prompt_tokens=[first["prompt_tokens"], second["prompt_tokens"]],
+                   ttft_s=[first["ttft_s"], second["ttft_s"]], cached_prompt_tokens=[first["cache_n"], second["cache_n"]],
+                   runs=[first, second])
+        run_check(results, f"cache-{k}k", fn)
 
 
 CREATIVE_PROMPT = (
@@ -1093,7 +1269,8 @@ def parse_args(argv=None):
     ap.add_argument("--base-url", required=True)
     ap.add_argument("--model", required=True)
     ap.add_argument("--out-dir", required=True)
-    ap.add_argument("--only", default=None, help="default: every group (creative only with --creative-out)")
+    ap.add_argument("--only", default=None,
+                    help="default: every group except the opt-in sampling, parallel and cache (creative only with --creative-out)")
     ap.add_argument("--long-k", default="32,128")
     ap.add_argument("--long-tolerance", type=float, default=0.15)
     ap.add_argument("--long-max-tokens", type=int, default=50,
@@ -1117,6 +1294,10 @@ def parse_args(argv=None):
                          "between first and last content chunk, for engines without timings")
     ap.add_argument("--temperature", type=float, default=None,
                     help="send this temperature on every request (default: the server's own sampling default)")
+    ap.add_argument("--unique-prompts", action="store_true",
+                    help="start every speed prompt with a random line, so no prompt cache can hold it")
+    ap.add_argument("--parallel", default="2,4", help="stream counts for the parallel group (at most 8)")
+    ap.add_argument("--cache-k", default="20", help="history sizes for the cache group, in thousands of tokens")
     ap.add_argument("--suite-deadline", type=float, default=3600,
                     help="wall-clock limit for the whole run, seconds; later checks are not started")
     ap.add_argument("--accept-model", action="append", default=[],
@@ -1125,7 +1306,7 @@ def parse_args(argv=None):
     ap.add_argument("--creative-out")
     args = ap.parse_args(argv)
     if args.only is None:
-        args.groups = set(GROUPS) if args.creative_out else set(GROUPS) - {"creative"}
+        args.groups = set(GROUPS) - OPT_IN_GROUPS | ({"creative"} if args.creative_out else set())
     else:
         groups = [g.strip() for g in args.only.split(",") if g.strip()]
         unknown = sorted(set(groups) - set(GROUPS))
@@ -1158,6 +1339,10 @@ def parse_args(argv=None):
     args.speed_sizes = positive_ints(args.speed_prompts, "--speed-prompts")
     if min(args.speed_sizes) < SPEED_MIN_SIZE:
         raise SystemExit(f"--speed-prompts sizes must be >= {SPEED_MIN_SIZE} tokens")
+    args.parallel_sizes = positive_ints(args.parallel, "--parallel")
+    if max(args.parallel_sizes) > 8:
+        raise SystemExit("--parallel must be at most 8 streams")
+    args.cache_sizes = positive_ints(args.cache_k, "--cache-k")
     validate_endpoint(args.base_url)
     return args
 
@@ -1171,7 +1356,8 @@ def main(argv=None) -> int:
     results = Results()
     results.suite_end = args.suite_end
     for group, runner in (("text", text_checks), ("reasoning", reasoning_checks), ("image", image_check),
-                          ("long", long_checks), ("speed", speed_checks), ("creative", creative_check)):
+                          ("long", long_checks), ("speed", speed_checks), ("sampling", sampling_checks),
+                          ("parallel", parallel_checks), ("cache", cache_checks), ("creative", creative_check)):
         if group in args.groups:
             runner(args, results)
     model_identity_check(args, results)

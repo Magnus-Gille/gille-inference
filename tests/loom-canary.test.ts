@@ -20,6 +20,7 @@ import {
 import { canaryVerdict, isEvidenceOnly, parseCanaryConfig, type ArmResult, type CanaryConfig } from "../src/homeserver/release-canary.js";
 
 const CONFIG_PATH = "deploy/canary/infer-537-loom-qwen4.json";
+const XL_PATH = "deploy/canary/infer-537-loom-qwen4-xl.json";
 const TEXT = readFileSync(CONFIG_PATH, "utf8");
 const sha = (data: string | Buffer): string => createHash("sha256").update(data).digest("hex");
 
@@ -85,6 +86,19 @@ describe("Loom canary config", () => {
     expect(isEvidenceOnly(c)).toBe(true);
   });
 
+  it("accepts the reviewed INFER-537 candidate config: production llama.cpp against the newer package", () => {
+    const c = parseCanaryConfig(readFileSync(XL_PATH, "utf8"));
+    const manifest = parseLoomManifest(readFileSync(c.loom!.manifest, "utf8"), c.loom!.manifestSha256);
+    expect(c.arms.map((a) => [a.label, a.required, a.toolcallTrials])).toEqual([["loom-xl", true, 2], ["llama-prod", false, 2]]);
+    expect(manifest.files.some((f) => f.sha256 === c.ggufSha256)).toBe(false);
+    expect(manifest.files.some((f) => f.sha256 === c.loom!.targetSha256)).toBe(true);
+    expect(c.arms[0]!.suiteArgs).toEqual(c.arms[1]!.suiteArgs);
+    const { definition } = loomDeployment("/r", manifest.preset, c.model, c.arms[0]!.loom!) as { definition: object };
+    // Prompt caches stay at the package's own settings, so every speed prompt must be new.
+    expect(definition).toEqual({ kind: "text", rows: 4, context_capacity: 262144, draft_depth: 7 });
+    expect(c.arms[0]!.suiteArgs).toContain("--unique-prompts");
+  });
+
   it.each([
     ["a Loom arm without a pinned tree", (c: Raw) => { delete c.loom; }],
     ["a pinned tree no arm uses", (c: Raw) => { c.arms = [c.arms[0]!]; }],
@@ -95,6 +109,9 @@ describe("Loom canary config", () => {
     ["a manifest outside deploy/canary/loom", (c: Raw) => { c.loom!["manifest"] = "deploy/canary/current.json"; }],
     ["an unknown loom field", (c: Raw) => { c.loom!["listen"] = "0.0.0.0:80"; }],
     ["an unknown loom arm field", (c: Raw) => { (c.arms[1]!["loom"] as Record<string, unknown>)["device"] = "task"; }],
+    ["prompt caches with repeated prompts", (c: Raw) => { (c.arms[1]!["loom"] as Record<string, unknown>)["promptCache"] = true; }],
+    ["more rows than the package serves", (c: Raw) => { (c.arms[1]!["loom"] as Record<string, unknown>)["rows"] = 5; }],
+    ["a malformed target sha256", (c: Raw) => { c.loom!["targetSha256"] = "abc"; }],
     ["a draft depth the package refuses", (c: Raw) => { (c.arms[1]!["loom"] as Record<string, unknown>)["draftDepth"] = 8; }],
   ])("refuses %s", (_name, fn) => {
     expect(() => parseCanaryConfig(mutate(fn))).toThrow(/canary config/);
@@ -195,6 +212,12 @@ describe("Loom arm against a stand-in server", () => {
     const result = await run({ ...t, config: { ...t.config, ggufSha256: "0".repeat(64) } }, 5923, ["--only", "text"]);
     expect(result.error!.startsWith(LOOM_PROBLEM_PREFIX)).toBe(true);
     expect(existsSync(join(t.dir, "loom-mtp2", "server.log"))).toBe(false);
+    // Naming Loom's own target passes that check; a target the manifest lacks does not.
+    for (const [target, refused] of [[sha("weights"), false], ["1".repeat(64), true]] as const) {
+      const u = stagedTree("#!/bin/false\n");
+      const other = await run({ ...u, config: { ...u.config, ggufSha256: "0".repeat(64), loom: { ...u.config.loom!, targetSha256: target } } }, 5923, ["--only", "text"]);
+      expect(other.error!.startsWith(LOOM_PROBLEM_PREFIX)).toBe(refused);
+    }
   });
 
   it("never starts a changed tree, and that stops the whole run even on an optional arm", async () => {
