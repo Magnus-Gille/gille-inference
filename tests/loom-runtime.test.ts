@@ -5,7 +5,7 @@ import { appendFileSync, chmodSync, copyFileSync, existsSync, mkdirSync, mkdtemp
 import { createServer } from "node:net";
 import { request } from "node:http";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 
 import { afterEach, describe, expect, it } from "vitest";
 
@@ -122,7 +122,7 @@ describe("install-loom-runtime.py", () => {
   const inDir = (dir: string, call: string): ReturnType<typeof spawnSync> => spawnSync("python3", ["-I", "-c", `
 import importlib.util, os, pathlib, sys
 s = importlib.util.spec_from_file_location("m", "scripts/install-loom-runtime.py"); m = importlib.util.module_from_spec(s); s.loader.exec_module(m)
-D = pathlib.Path(sys.argv[1]); m.BASE = D / "base"; m.FREE_FLOOR_BYTES = 0; m.require_root_only = lambda p: None
+D = pathlib.Path(sys.argv[1]); m.BASE = D / "base"; m.FREE_FLOOR_BYTES = 0; m.require_root_only = lambda p: print("root-only", p.name or p)
 os.geteuid = lambda: 0
 real = m.verify; m.verify = lambda a, b, c: real(a, b, c, os.getuid())
 ${call}`, dir], { encoding: "utf8" });
@@ -134,6 +134,8 @@ ${call}`, dir], { encoding: "utf8" });
     writeFileSync(join(r.dir, "tree/package/unpinned"), "not in the manifest, never copied");
     const first = inDir(r.dir, call);
     expect(first.stderr).toBe("");
+    // Both the parent and the base directory are checked before anything is written.
+    expect(first.stdout.toString().split("\n").slice(0, 2)).toEqual([`root-only ${basename(r.dir)}`, "root-only base"]);
     expect(first.stdout).toMatch(/installed 3 files/);
     const target = join(r.dir, "base", `x-${m.slice(0, 12)}`);
     expect(existsSync(join(target, "tree/package/unpinned"))).toBe(false);

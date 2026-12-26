@@ -220,8 +220,8 @@ def main() -> int:
     release = Path(__file__).resolve().parent
     manifest = json.loads((release / "manifest.json").read_text())
     preset = manifest["preset"]
-    # The package's model card names the weights. The flag tells the gateway, which reads the running
-    # command, what is served, so it must not be able to say anything else.
+    # The package's model card selects the weights. The flag only tells the gateway, which reads the
+    # running command, what is served; review checks that it names the target weights.
     if args.model not in {str(release / "tree" / f["path"]) for f in manifest["files"] if f["path"].startswith("package/")}:
         parser.error("--model is not in this release's package")
     state = Path(os.environ.get("LOOM_STATE_DIR", STATE_DIR))
