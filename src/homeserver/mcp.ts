@@ -1,3 +1,4 @@
+import { backendInit } from "./backend-fetch.js";
 import {
   ASK_REASONING_MAX_BYTES,
   ASK_TRUNCATION_FINISH_REASON,
@@ -1513,14 +1514,14 @@ export async function runChatCompletion(
   let metricPrompt: number | null = null;
   let metricCompletion: number | null = null;
   try {
-    const upstreamPromise = dispatchHoldingLease(startLease, () => fetch(`${cfg.lmStudioBaseUrl}/chat/completions`, {
+    const upstreamPromise = dispatchHoldingLease(startLease, () => fetch(`${cfg.lmStudioBaseUrl}/chat/completions`, backendInit({
       method: "POST",
       headers: { "content-type": "application/json", ...currentTraceHeaders() },
       // #8: a single completion only — the MCP path never forwards an `n` parameter, so it cannot
       // be abused for GPU amplification / credit under-reservation.
       body: requestBody,
       signal: AbortSignal.timeout(cfg.callTimeoutMs),
-    }));
+    }, cfg.callTimeoutMs)));
     // INFER-352: dispatchHoldingLease ends the lease on the backend's HTTP answer; a failed call keeps it.
     // Dispatch has been initiated: record the exposure before awaiting the result, so it is
     // still recorded when the upstream call later fails.

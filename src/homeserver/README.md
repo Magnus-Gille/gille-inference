@@ -1086,7 +1086,8 @@ and never persisted); lookup is timing-safe. Each request then passes the spine:
    budgeted owner keys and `/v1/delegate` keep the ordinary ceiling. Such a request reserves only the
    ordinary ceiling against TPM up front and is reconciled to actual usage afterwards; a stream
    without a usage frame is billed at the ordinary ceiling, not the uplifted allowance.
-   `HOMESERVER_CALL_TIMEOUT_MS` (default 600 s) still bounds every call, so a long completion at
+   `HOMESERVER_CALL_TIMEOUT_MS` (default 600 s) still bounds every call, including one whose backend
+   stays silent until it is done (`INFER-688`), so a long completion at
    ~30 tok/s needs a raised timeout or a streaming client that reaches it before the deadline. An omitted `max_tokens` uses the
    fleet default for every caller, which keeps credit reservations for ordinary calls small.
 3. **Quota** — per-key sliding-window RPM/TPM (60s) + a persisted daily token budget.

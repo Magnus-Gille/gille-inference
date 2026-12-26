@@ -1,4 +1,5 @@
 /** Deterministic raw-text tokenization. No generation, estimates or content logging. */
+import { backendInit } from "./backend-fetch.js";
 import type { HomeserverConfig } from "./config.js";
 import type { McpPrincipal } from "./mcp.js";
 import { AdmissionController, AdmissionRejected } from "./admission.js";
@@ -124,13 +125,13 @@ export async function runTokenize(args: Record<string, unknown>, ctx: TokenizeCo
     // configured upstream deadline rather than cutting healthy model starts short.
     timer = setTimeout(() => abort.abort(), cfg.callTimeoutMs);
     dispatched = true;
-    const response = await dispatchHoldingLease(startLease, () => fetch(`${origin}/upstream/${encodeURIComponent(model)}/tokenize`, {
+    const response = await dispatchHoldingLease(startLease, () => fetch(`${origin}/upstream/${encodeURIComponent(model)}/tokenize`, backendInit({
       // "manual": a redirect is still never followed, but it arrives as an HTTP answer, so the
       // start lease is released and the 3xx is mapped below (INFER-352).
       method: "POST", redirect: "manual", signal: abort.signal,
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ content: text, add_special: false, parse_special: false, with_pieces: true }),
-    }));
+    }, cfg.callTimeoutMs)));
     if (response.type === "opaqueredirect" || (response.status >= 300 && response.status < 400)) {
       await response.body?.cancel().catch(() => undefined);
       return failure("upstream_unavailable", "The tokenizer backend is unavailable.", true);

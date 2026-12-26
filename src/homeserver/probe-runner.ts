@@ -9,6 +9,7 @@
  * Runs probes sequentially — the GPU is serial; never parallelise probe calls.
  */
 
+import { backendInit } from "./backend-fetch.js";
 import type { Probe } from "./probes.js";
 import { resolveLocalSampling } from "./sampling-profile.js";
 import { offsetSeed } from "../runner/sampling.js";
@@ -120,12 +121,12 @@ export function makeChatFn(opts: {
     const t0 = Date.now();
     let resp: Response;
     try {
-      resp = await fetch(`${base}/chat/completions`, {
+      resp = await fetch(`${base}/chat/completions`, backendInit({
         method: "POST",
         headers,
         body,
         signal: opts.signal ? AbortSignal.any([controller.signal, opts.signal]) : controller.signal,
-      });
+      }, timeoutMs));
     } finally {
       clearTimeout(timer);
     }

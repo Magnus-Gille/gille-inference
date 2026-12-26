@@ -19,7 +19,7 @@
       "name": "M5",
       "package": "@opencode/ai/providers/openai-compatible",
       "identity": "m5",
-      "settings": { "baseURL": "http://127.0.0.1:8080/v1" },
+      "settings": { "baseURL": "http://127.0.0.1:8080/v1", "headerTimeout": 1200000 },
       "models": {
         "qwen4-35b-a3b": { "limit": { "context": 131072, "output": 32768 } },
         "muse-glimmer-1.5-30b": { "limit": { "context": 131072, "output": 32768 } },
