@@ -1,9 +1,11 @@
 import { randomUUID, timingSafeEqual } from "node:crypto";
-import type { AdmissionController, MaintenanceFence } from "./admission.js";
+import type { AdmissionController } from "./admission.js";
 import { JobQueueHoldError, JobQueueHoldTooLongError, type JobQueueHold, type JobWindowHold } from "./job-window-hold.js";
 
 /** Margin on the job-queue hold beyond the window's end (INFER-604). */
 const JOB_HOLD_MARGIN_S = 5;
+/** How long the fence stands at most while an ended window releases its GPU lease. */
+const CLOSE_FENCE_MS = 30_000;
 
 export interface MaintenanceGpuLease {
   release(): Promise<void>;
@@ -50,11 +52,6 @@ export interface MaintenanceWindowDependencies {
   }): Promise<MaintenanceGpuLease>;
   observeRunning(): Promise<Array<{ model: string; state: string; ttlSeconds: number | null }>>;
   /**
-   * INFER-606: models whose start may still happen although no request is in flight, because the
-   * client left after the call had been sent. The window waits until each is ready or its lease ends.
-   */
-  pendingStarts?: () => string[];
-  /**
    * INFER-604: holds the M5 job queue for the window's lifetime (no job starts; refused while a
    * job runs). Absent = no job queue on this host.
    */
@@ -70,8 +67,6 @@ interface ActiveWindow {
   /** The job-queue hold; one confirmed hold covers the whole window (never renewed). */
   jobHold: JobQueueHold | null;
   timer: NodeJS.Timeout;
-  /** The operator's fence from before the window, put back when it ends. */
-  previousFence: MaintenanceFence | null;
   evidence: MaintenanceWindowEvidence;
 }
 
@@ -97,8 +92,8 @@ export class ExclusiveMaintenanceWindow {
   private readonly createToken: () => string;
   private opening = false;
   private active: ActiveWindow | null = null;
-  /** A closed window whose lease is not released yet: its fence still stands and is about to lift. */
-  private closing = false;
+  /** The restore of a window that has ended but still holds its fence, GPU lease or job hold. */
+  private closing: Promise<void> | null = null;
 
   constructor(
     private readonly controller: AdmissionController,
@@ -114,7 +109,7 @@ export class ExclusiveMaintenanceWindow {
   }
 
   isBusy(): boolean {
-    return this.opening || this.closing || this.active !== null;
+    return this.opening || this.closing !== null || this.active !== null;
   }
 
   async open(options: MaintenanceWindowOptions): Promise<OpenMaintenanceWindowResult> {
@@ -133,7 +128,6 @@ export class ExclusiveMaintenanceWindow {
     let jobHold: JobQueueHold | null = null;
     let jobHoldExpiresAtMs = 0;
     let fenceEngaged = false;
-    let previousFence: MaintenanceFence | null = null;
     const operationAbort = new AbortController();
     const abortFromClient = (): void => operationAbort.abort();
     options.signal?.addEventListener("abort", abortFromClient, { once: true });
@@ -182,8 +176,7 @@ export class ExclusiveMaintenanceWindow {
       }
       // Cover both bounded drain phases as well as the requested command window. Once the drain is
       // proven, renew to the exact operator TTL so evidence and automatic restore agree.
-      previousFence = this.controller.maintenanceFence();
-      this.controller.setMaintenanceMode(true, options.ttlMs + 2 * options.drainTimeoutMs, "exclusive");
+      this.controller.setWindowFence(options.ttlMs + 2 * options.drainTimeoutMs);
       fenceEngaged = true;
       await this.waitForDrain(options.drainTimeoutMs, operationAbort.signal);
       const runningModels = await this.waitForStableResidency(options.drainTimeoutMs, operationAbort.signal);
@@ -195,7 +188,7 @@ export class ExclusiveMaintenanceWindow {
       // Let the manager's release timer run before the controller's lazy fallback can admit a
       // request. The extra second is only an ordering guard; evidence still names the requested
       // window deadline, and closeInternal restores both resources together.
-      this.controller.setMaintenanceMode(true, options.ttlMs + 1_000, "exclusive");
+      this.controller.setWindowFence(options.ttlMs + 1_000);
       const startedAtMs = this.now();
       // The drain may have overrun its budget (a slow last observation): the hold must still cover
       // the whole window from now, or the window is refused rather than granted short.
@@ -219,11 +212,11 @@ export class ExclusiveMaintenanceWindow {
         });
       }, options.ttlMs);
       timer.unref();
-      this.active = { token, lease, timer, evidence, jobHold, previousFence };
+      this.active = { token, lease, timer, evidence, jobHold };
       jobHold = null; // owned by the active window from here on
       return { token, evidence };
     } catch (error) {
-      if (fenceEngaged) this.controller.restoreMaintenanceFence(previousFence);
+      if (fenceEngaged) this.controller.setWindowFence(null);
       if (jobHold !== null) await this.deps.jobHold?.release(jobHold.id);
       if (lease !== null) await lease.release();
       throw error;
@@ -242,19 +235,25 @@ export class ExclusiveMaintenanceWindow {
 
   async shutdown(): Promise<void> {
     if (this.active !== null) await this.closeInternal(this.active.token);
+    else await this.closing;
   }
 
   private async closeInternal(token: string): Promise<void> {
     const active = this.active;
     if (active === null || !tokensEqual(token, active.token)) return;
-    this.closing = true;
     this.active = null;
     clearTimeout(active.timer);
+    this.closing = this.restore(active).finally(() => { this.closing = null; });
+    await this.closing;
+  }
+
+  private async restore(active: ActiveWindow): Promise<void> {
     try {
+      // The window's fence may have a second left; it must outlast a slow lease release.
+      this.controller.setWindowFence(CLOSE_FENCE_MS);
       await active.lease.release();
     } finally {
-      this.controller.restoreMaintenanceFence(active.previousFence);
-      this.closing = false;
+      this.controller.setWindowFence(null);
       // Released last: no job may start before the GPU work is fenced off again.
       if (active.jobHold !== null) await this.deps.jobHold?.release(active.jobHold.id);
     }
@@ -288,10 +287,7 @@ export class ExclusiveMaintenanceWindow {
       const canonical = JSON.stringify(
         [...snapshot].sort((a, b) => a.model.localeCompare(b.model)),
       );
-      const ready = new Set(snapshot.filter((entry) => entry.state === "ready").map((entry) => entry.model));
-      const startPending = snapshot.some((entry) => entry.state === "starting")
-        || (this.deps.pendingStarts?.() ?? []).some((model) => !ready.has(model));
-      if (!startPending && canonical === previous) {
+      if (!snapshot.some((entry) => entry.state === "starting") && canonical === previous) {
         return JSON.parse(canonical) as Array<{ model: string; state: string; ttlSeconds: number | null }>;
       }
       if (this.now() >= deadline) {

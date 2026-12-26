@@ -19,11 +19,6 @@
 export type Lane = "owner" | "guest";
 export type MaintenanceScope = "guest" | "exclusive";
 
-export interface MaintenanceFence {
-  scope: MaintenanceScope;
-  expiresAtMs: number | null;
-}
-
 export interface AdmissionState {
   maxInflight: number;
   inflight: number; // total slots in use across both lanes
@@ -407,6 +402,7 @@ export class AdmissionController {
    * the next read — no timer, no persistence, just a lazy check against `now()`.
    */
   private maintenanceExpiresAtMs: number | null = null;
+  private windowFenceExpiresAtMs: number | null = null;
   private ownerWaiters: Waiter[] = [];
   /** Per-key in-flight tracking for drainQueue re-check. Only populated for requests that carry a keyId. */
   private keyInflight = new Map<string, number>();
@@ -475,7 +471,7 @@ export class AdmissionController {
 
   private effectiveMaintenanceMode(): boolean {
     if (this.maintenanceSource !== null) return this.maintenanceSource.maintenanceScopeNow() !== "off";
-    if (this.startupExclusiveActive()) return true;
+    if (this.startupExclusiveActive() || this.windowFenceActive()) return true;
     if (!this.maintenanceMode) return false;
     if (this.maintenanceExpiresAtMs !== null && this.now() > this.maintenanceExpiresAtMs) {
       return false;
@@ -504,7 +500,7 @@ export class AdmissionController {
 
   private effectiveMaintenanceScope(): MaintenanceScope | "off" {
     if (this.maintenanceSource !== null) return this.maintenanceSource.maintenanceScopeNow();
-    if (this.startupExclusiveActive()) return "exclusive";
+    if (this.startupExclusiveActive() || this.windowFenceActive()) return "exclusive";
     return this.effectiveMaintenanceMode() ? this.maintenanceScope : "off";
   }
 
@@ -987,26 +983,20 @@ export class AdmissionController {
     return this.effectiveMaintenanceMode();
   }
 
-  /** The operator's own fence in force now, for `restoreMaintenanceFence`; null when there is none. */
-  maintenanceFence(): MaintenanceFence | null {
-    if (!this.maintenanceMode) return null;
-    if (this.maintenanceExpiresAtMs !== null && this.now() > this.maintenanceExpiresAtMs) return null;
-    return { scope: this.maintenanceScope, expiresAtMs: this.maintenanceExpiresAtMs };
-  }
-
-  /** Put back a fence that an exclusive window replaced, with its original deadline (INFER-606). */
-  restoreMaintenanceFence(fence: MaintenanceFence | null): void {
-    const remainingMs = fence === null || fence.expiresAtMs === null ? undefined : fence.expiresAtMs - this.now();
-    if (fence === null || (remainingMs !== undefined && remainingMs <= 0)) {
-      this.setMaintenanceMode(false);
-      return;
-    }
-    this.setMaintenanceMode(true, remainingMs, fence.scope);
-    // A guest-only fence lets owner traffic through, so wake what waited behind the exclusive one.
-    if (fence.scope === "guest") {
+  /**
+   * The exclusive window's own fence, beside the operator's `setMaintenanceMode` one, so that neither
+   * shortens or lifts the other (INFER-606). `ttlMs` is the backstop; null lifts the window's fence.
+   */
+  setWindowFence(ttlMs: number | null): void {
+    this.windowFenceExpiresAtMs = ttlMs === null ? null : this.now() + ttlMs;
+    if (ttlMs === null && this.effectiveMaintenanceScope() !== "exclusive") {
       this.drainQueue();
       for (const lane of this.lanes) lane.drainQueue();
     }
+  }
+
+  private windowFenceActive(): boolean {
+    return this.windowFenceExpiresAtMs !== null && this.now() <= this.windowFenceExpiresAtMs;
   }
 
   /** Whether maintenance/bench mode is currently engaged. */

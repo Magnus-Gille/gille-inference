@@ -3,13 +3,16 @@
  * surface that can make llama-swap start a model must be refused while such a window is open, MCP
  * tools included, and must not send the backend anything that could start one.
  */
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { createServer, type Server } from "node:http";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { initDb } from "../src/db.js";
 import { resetConfig } from "../src/homeserver/config.js";
+
+// A .env in the working directory could point these tests at a real backend.
+vi.mock("../src/env.js", () => ({ loadEnv: () => undefined }));
 
 const ENV: Record<string, string> = {
   HOMESERVER_BACKEND: "llamaswap",
@@ -19,13 +22,8 @@ const ENV: Record<string, string> = {
   HOMESERVER_KEY_DEFAULT_RPM: "1000",
   HOMESERVER_KEY_DEFAULT_TPM: "1000000",
   HOMESERVER_SYSTEMONE_MODELS: "clef-flash",
-  // Set, not deleted: loadEnv() fills a missing variable from a .env in the working directory, which
-  // could point these tests at a real backend.
-  HOMESERVER_MAINTENANCE_MODE: "off",
-  HOMESERVER_STARTUP_EXCLUSIVE_UNTIL: "2020-01-01T00:00:00.000Z",
-  HOMESERVER_API_KEYS: "",
-  HOMESERVER_ADMIN_API_KEYS: "",
 };
+const UNSET = ["HOMESERVER_MAINTENANCE_MODE", "HOMESERVER_STARTUP_EXCLUSIVE_UNTIL", "HOMESERVER_API_KEYS", "HOMESERVER_ADMIN_API_KEYS"];
 /** Backend reads that never start a model. */
 const READ_ONLY = new Set(["GET /running", "GET /v1/models"]);
 
@@ -56,7 +54,7 @@ const SURFACES: Array<[string, () => Promise<Response>]> = [
 ];
 
 beforeAll(async () => {
-  for (const key of [...Object.keys(ENV), "LMSTUDIO_BASE_URL", "LLAMASWAP_BASE_URL"]) previousEnv.set(key, process.env[key]);
+  for (const key of [...Object.keys(ENV), ...UNSET, "LMSTUDIO_BASE_URL", "LLAMASWAP_BASE_URL"]) previousEnv.set(key, process.env[key]);
   dir = mkdtempSync(join(tmpdir(), "hs-fence-surfaces-"));
   initDb(join(dir, "test.db"));
   upstream = createServer((req, res) => {
@@ -68,6 +66,7 @@ beforeAll(async () => {
   await new Promise<void>((done) => upstream.listen(0, "127.0.0.1", done));
   const origin = `http://127.0.0.1:${(upstream.address() as { port: number }).port}`;
   Object.assign(process.env, ENV, { LMSTUDIO_BASE_URL: `${origin}/v1`, LLAMASWAP_BASE_URL: origin });
+  for (const key of UNSET) delete process.env[key];
   resetConfig();
 
   const { mintKey } = await import("../src/homeserver/keystore.js");
@@ -117,14 +116,24 @@ describe("an open exclusive window (INFER-606)", () => {
     });
   }
 
-  it("holds an accepted MCP submit_batch job back from the backend", async () => {
+  it("holds an accepted MCP submit_batch job back until the window closes", async () => {
+    const { askJobsIdleForTests, resetAskJobsForTests } = await import("../src/homeserver/mcp.js");
+    // The job sleeps only after a refused attempt, so the first sleep proves that it tried.
+    let refused!: () => void;
+    let retry!: () => void;
+    const tried = new Promise<void>((resolve) => { refused = resolve; });
+    const mayRetry = new Promise<void>((resolve) => { retry = resolve; });
+    resetAskJobsForTests({}, undefined, async () => { refused(); await mayRetry; });
     backendCalls = [];
-    const text = await (await mcp("submit_batch", { tasks: [{ model: "m1", prompt: "hello" }] })).text();
-    const jobId = /"job_id\\*":\s*\\*"([^"\\]+)/.exec(text)?.[1];
-    expect(jobId, text).toBeDefined();
-    await new Promise((resolve) => setTimeout(resolve, 300)); // time enough for the first attempt
+    expect(await (await mcp("submit_batch", { tasks: [{ model: "m1", prompt: "hello" }] })).text()).toContain("job_id");
+    await tried;
     expect(modelCalls()).toEqual([]);
-    await mcp("job_cancel", { job_id: jobId });
+    await closeWindow();
+    retry();
+    await askJobsIdleForTests();
+    expect(modelCalls()).toEqual(["POST /v1/chat/completions"]);
+    resetAskJobsForTests();
+    await openWindow();
   });
 });
 
