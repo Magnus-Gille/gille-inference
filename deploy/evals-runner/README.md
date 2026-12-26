@@ -37,6 +37,9 @@ The queue runs one plan at a time, oldest first, and is looked at every ten minu
 the GPU busy (exit 4), is stopped or meets a reboot is resumed later. `m5-evals pause` takes effect
 before the next plan. Results are in `/var/lib/gille-evals/results/<name>/`, readable by the owner.
 
+OpenCode waits up to 20 minutes for the model to answer (`timeout` in `opencode.json`, in milliseconds).
+Its default of 5 minutes makes it give up on a slow answer and send the request again.
+
 Refresh the mirrors, packages and OpenCode after new commits or a version bump:
 `sudo systemctl start gille-evals-fetch`. Its log names the package directories to use in plans.
 
