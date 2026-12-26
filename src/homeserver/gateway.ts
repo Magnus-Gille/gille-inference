@@ -1,5 +1,5 @@
 import { stripToolsForToolChoiceNone, TOOL_CHOICE_NONE_CONTRACT } from "./tool-choice-none.js";
-import { unsupportedLoomField, unsupportedLoomMessage } from "./loom-request-guard.js";
+import { LOOM_MODEL_IDS, unsupportedLoomField, unsupportedLoomMessage } from "./loom-request-guard.js";
 import { createServer, type Server, type IncomingHttpHeaders, type IncomingMessage, type ServerResponse } from "node:http";
 import { attributeGpuMemory, type GpuAttribution } from "./gpu-attribution.js";
 import { timingSafeEqual, createHash, randomUUID } from "node:crypto";
@@ -6671,7 +6671,7 @@ export async function handleRequest(
           try {
             chatModel = (await listModels()).find((candidate) =>
               !isSystemOneDecisionModel(candidate.key, autoExcludedModels(cfg)) &&
-              !isEmbeddingModel(candidate.key))?.key;
+              !LOOM_MODEL_IDS.has(candidate.key) && !isEmbeddingModel(candidate.key))?.key;
           } catch {
             chatModel = null;
           }

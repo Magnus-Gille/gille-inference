@@ -1100,14 +1100,14 @@ export async function runChatCompletion(
   }
   const ignoredField = unsupportedLoomField(args.model, { response_format: args.responseFormat });
   if (ignoredField !== null) {
-    logInferenceFailure(400, "bad_request", "invalid_request", "n/a");
+    logInferenceFailure(400, "bad_request", "invalid_request_error", "n/a");
     return {
       ok: false,
       requestId: inferenceRequestId,
       code: "invalid_request",
       message: unsupportedLoomMessage(args.model, ignoredField),
       traceOutcome: "bad_request",
-      traceErrorClass: "invalid_request",
+      traceErrorClass: "invalid_request_error",
     };
   }
 

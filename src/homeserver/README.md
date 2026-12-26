@@ -1395,7 +1395,9 @@ send `temperature`, `top_p` and `top_k` explicitly to both, and `min_p: 0` to ll
 Loom package lists no `min_p`. The package also ignores `response_format`, `stop`, `min_p`, repetition penalties and
 every `tool_choice` except `none` (read in its pinned chat program). The gateway therefore answers `400`
 with the field as `param` when a request for this id carries a JSON `response_format`, a non-empty `stop`
-or a `tool_choice` that demands a call (`INFER-685`); use `qwen4-35b-a3b` for those.
+or a `tool_choice` that demands a call (`INFER-685`). The llama.cpp spellings `grammar`, `json_schema` and
+`function_call` are refused too. Use `qwen4-35b-a3b` for JSON and `stop`; no Qwen 4 entry is proven to
+honour a demanded tool call. A request that names no model is never given this id.
 
 **Turning thinking off from pi (`INFER-678`).** pi sends no thinking field unless the model entry has
 `"compat": { "thinkingFormat": "qwen-chat-template" }`, so `--thinking off` alone changes nothing.
