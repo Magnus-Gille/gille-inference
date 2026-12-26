@@ -113,8 +113,16 @@ describe("Loom canary config", () => {
     expect(c.gguf.split("/").at(-1)).toBe(spec.gguf.split("/").at(-1));
     const flags = c.arms[1]!.serverArgs.join(" ");
     expect(flags).toBe(`-c ${spec.ctx} -ngl ${spec.ngl} -ub ${spec.ubatch} -np ${spec.np} --jinja -fa ${spec.fa} -ctk ${spec.ctk} -ctv ${spec.ctv} --cache-ram ${spec.cacheRamMib}`);
-    const withoutDeadline = (args: string[]): string[] => args.slice(0, args.indexOf("--suite-deadline"));
-    expect(withoutDeadline(c.arms[0]!.suiteArgs)).toEqual(withoutDeadline(c.arms[1]!.suiteArgs));
+    const options = (args: string[]): Record<string, string> => {
+      const pairs = args.filter((a) => a !== "--unique-prompts");
+      return Object.fromEntries(Array.from({ length: pairs.length / 2 }, (_, i) => [pairs[2 * i]!, pairs[2 * i + 1]!]));
+    };
+    const [loom, prod] = [options(c.arms[0]!.suiteArgs), options(c.arms[1]!.suiteArgs)];
+    // The one-slot reference arm runs fewer repetitions and one parallel round so that it can finish.
+    expect({ ...prod, "--speed-reps": "3", "--parallel": "2,4", "--suite-deadline": loom["--suite-deadline"] }).toEqual(loom);
+    // The sampling checks allow at most 96 answer tokens, which a model that always thinks spends first.
+    expect(loom["--only"]).toBe("text,long,speed,parallel,cache");
+    expect(c.arms[1]!.minChildSecondsLeft).toBeGreaterThan(Number(prod["--suite-deadline"]));
   });
 
   it.each([

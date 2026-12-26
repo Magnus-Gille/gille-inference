@@ -144,6 +144,15 @@ describe("generateRoutingTable — per-task-type selection", () => {
     expect(MODEL_META["qwen38-27b"]?.role).toContain("multimodal");
   });
 
+  it("does not prefer the Loom comparison entry over a better Qwen 4 result", () => {
+    const evidence = { attempts: 12, recommendation: "delegate-local" as const, avgTokPerSec: 60 };
+    const doc = generateRoutingTable(baseInputs([
+      row("reason-math", "qwen4-35b-a3b", { ...evidence, successRate: 0.95 }),
+      row("reason-math", "qwen4-35b-a3b-loom", { ...evidence, successRate: 0.8 }),
+    ]));
+    expect(doc.routing["reason-math"]?.model).toBe("qwen4-35b-a3b");
+  });
+
   it("does not route to a model with stale evidence when it is not currently servable", () => {
     const inputs = baseInputs([
       row("reason-math", "qwen35-a3b", {

@@ -13,7 +13,7 @@
   },
   "port": 5920,
   "windowSeconds": 5400,
-  "minStartUsableGiB": 80,
+  "minStartUsableGiB": 90,
   "arms": [
     {
       "label": "loom-xl",
@@ -27,7 +27,7 @@
       },
       "suiteArgs": [
         "--only",
-        "text,long,speed,sampling,parallel,cache",
+        "text,long,speed,parallel,cache",
         "--long-k",
         "32",
         "--speed-prompts",
@@ -57,7 +57,7 @@
     {
       "label": "llama-prod",
       "required": false,
-      "minChildSecondsLeft": 2400,
+      "minChildSecondsLeft": 2700,
       "serverArgs": [
         "-c",
         "131072",
@@ -79,16 +79,16 @@
       ],
       "suiteArgs": [
         "--only",
-        "text,long,speed,sampling,parallel,cache",
+        "text,long,speed,parallel,cache",
         "--long-k",
         "32",
         "--speed-prompts",
         "100,4000,16000",
         "--speed-reps",
-        "3",
+        "2",
         "--unique-prompts",
         "--parallel",
-        "2,4",
+        "2",
         "--cache-k",
         "20",
         "--thinking-control",

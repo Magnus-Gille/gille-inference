@@ -27,7 +27,7 @@
       },
       "suiteArgs": [
         "--only",
-        "text,long,speed,sampling,parallel,cache",
+        "text,long,speed,parallel,cache",
         "--long-k",
         "32",
         "--speed-prompts",
@@ -52,14 +52,14 @@
         "--decode-clock",
         "client",
         "--suite-deadline",
-        "1200"
+        "1500"
       ],
       "toolcallTrials": 2
     },
     {
       "label": "llama-prod",
       "required": false,
-      "minChildSecondsLeft": 2400,
+      "minChildSecondsLeft": 2700,
       "serverArgs": [
         "-c",
         "131072",
@@ -81,16 +81,16 @@
       ],
       "suiteArgs": [
         "--only",
-        "text,long,speed,sampling,parallel,cache",
+        "text,long,speed,parallel,cache",
         "--long-k",
         "32",
         "--speed-prompts",
         "100,4000,16000",
         "--speed-reps",
-        "3",
+        "2",
         "--unique-prompts",
         "--parallel",
-        "2,4",
+        "2",
         "--cache-k",
         "20",
         "--thinking-control",
