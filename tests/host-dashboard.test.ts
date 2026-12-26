@@ -132,6 +132,27 @@ describe("host overview report", () => {
     expect(core().series(r, "mem", 6, 16).points.length).toBeLessThanOrEqual(37);
   });
 
+  it("refuses a snapshot from the future and samples newer than the snapshot", async () => {
+    const at = (offset: number) => readHostDashboard({ dir, nowMs: (EPOCH + offset) * 1000 });
+    expect(await at(-301)).toMatchObject({ status: "unavailable" });
+    expect(await at(-299)).toMatchObject({ status: "ok", stale: false });
+    appendFileSync(join(dir, "history.jsonl"), JSON.stringify({ t: iso(EPOCH + 60), mem_avail_gib: 0.1 }) + "\n");
+    const r = await report();
+    expect(r.gaps).toEqual([]);
+    expect(Math.min(...r.history.points.map((p) => p.mem!))).toBe(2.5);
+  });
+
+  it("keeps the most exposed listeners when the list is cut", async () => {
+    const l = (port: number, scope: string) => ({ proto: "tcp", addr: "x", port, scope });
+    writeFileSync(join(dir, "snapshot.json"), JSON.stringify(snapshot({
+      listeners: [...Array.from({ length: 250 }, (_, i) => l(i, "loopback")), l(9000, "tailnet"), l(9001, "all"), l(9002, "new-scope")],
+    })));
+    const r = await report();
+    expect(r.listeners).toHaveLength(200);
+    expect(r.listeners.slice(0, 4).map((x) => x.address)).toEqual(["tcp x:9002", "tcp x:9001", "tcp x:9000", "tcp x:0"]);
+    expect(r.listeners_total).toBe(253);
+  });
+
   it("never compares a process with an earlier one that had its pid", async () => {
     const proc = (start?: number) => ({ pid: 30, comm: "python3", user: "magnus", supervised: false, rss_mib: 3072, start });
     const growth = async (start?: number) => {

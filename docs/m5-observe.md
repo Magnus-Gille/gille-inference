@@ -230,11 +230,11 @@ The collector stays network-free. A separate oneshot, `m5-observe-notify.timer` 
   snapshot lists only as a warning is sent marked "(now below critical)".
 - **Flapping alerts (INFER-601):** the owner is told `cleared` only when the alert has been gone for
   10 minutes (`CLEAR_AFTER_S`). One that comes back sooner sends nothing, so the last message
-  ("critical") stays true. The timers are in the state (`gone`, at most 200 keys; past that a clear
-  goes out at once). `observer-stale` clears at once: it already takes 5 minutes to be raised.
+  ("critical") stays true. The timers are in the state (`gone`, at most 200 keys; past that, or when
+  the state is over three quarters of its 1 MiB limit, a clear goes out at once). `observer-stale` clears at once: it already takes 5 minutes to be raised.
 - **Lasting warnings (INFER-601):** a warning that has been listed for 30 minutes (`WARN_AFTER_S`) is
   pushed once as `warning for N min: …`. Dips shorter than 10 minutes do not restart the wait. At most
-  one digest of warnings goes out per hour, only when no critical or clear is waiting; what does not
+  one digest of warnings is delivered per hour, only when no critical or clear is waiting; what does not
   fit is counted and not repeated. A digest whose send failed is kept (`digest` in the state) and sent
   again unchanged, also when the warning has ended meanwhile. The end of a warning is not pushed. At most 200 warnings are
   followed at a time (`warn` in the state).

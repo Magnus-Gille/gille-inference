@@ -637,9 +637,25 @@ describe("m5-observe notifier", () => {
       status = 200;
       expect(await at(43, [late])).toEqual(["warning for 30 min: swap 59 % used"]);
       expect(saved().digest).toEqual([]);
-      expect(await at(45, [late])).toEqual([]);
-      expect(await at(89, [late])).toEqual([]);
-      expect(await at(90, [late])).toEqual(["warning for 80 min: late"]);
+      // The hour counts from the delivery, not from the failed attempt.
+      expect(await at(102, [late])).toEqual([]);
+      expect(await at(103, [late])).toEqual(["warning for 93 min: late"]);
+    });
+
+    itLinux("stays readable when the timers would push the state over its limit", async () => {
+      const long = (p: string, i: number) => `${p}${String(i).padStart(4, "0")}`.padEnd(67, "k");
+      const keys = Array.from({ length: 4000 }, (_, i) => long("s", i));
+      const pending = Object.fromEntries(Array.from({ length: 1700 }, (_, i) => [`p${i}`, "x".repeat(285)]));
+      const base = { sent: Object.fromEntries(keys.map((k) => [k, iso(-9)])), pending, dropped: 0, down: false, hold: keys.slice(0, 1500) };
+      writeFileSync(join(state, "state.json"), JSON.stringify(base));
+      const warnings = Array.from({ length: 200 }, (_, i) => ({ key: long("w", i), severity: "warning", text: "w" }));
+      for (const [min, code] of [[0, 500], [1, 200], [2, 200]] as const) {
+        status = code;
+        const lines = await at(min, warnings);
+        expect(lines[0]).toContain("CRITICAL: x"); // never "notifier started": the state was read
+        expect(readFileSync(join(state, "state.json")).length).toBeLessThanOrEqual(1 << 20);
+        expect(Object.keys(saved().pending).length).toBeGreaterThan(1600);
+      }
     });
 
     itLinux("an owed digest waits while criticals fill the message, and is not lost", async () => {

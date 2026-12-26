@@ -218,19 +218,29 @@ def load_snapshot(obs_dir, now):
     return gen, [a for a in alerts if isinstance(a, dict) and isinstance(a.get("key"), str)]
 
 
-def track_warnings(alerts, warn, now, clear_after, truncated):
+def fit_state(state):
+    """The state within STATE_LIMIT, or load_state would refuse it and start over: the timers go
+    first (a wait restarts), then an owed warning digest; never `sent` or the critical queue."""
+    for k, empty in (("warn", {}), ("gone", {}), ("digest", [])):
+        if len(json.dumps(state).encode()) <= STATE_LIMIT:
+            break
+        state = {**state, k: empty}
+    return state
+
+
+def track_warnings(alerts, warn, now, clear_after, truncated, room=MAX_TRACKED):
     """Update {key: [first seen, gone since or 0, pushed 0/1]} from one snapshot, in place.
 
     A warning gone for less than clear_after keeps its first-seen time and its pushed mark, so one
     that hovers at a threshold still counts as lasting and is still pushed only once. At most
-    MAX_TRACKED are followed; the rest wait for room.
+    `room` are followed; the rest wait for room.
     """
     listed = {a["key"] for a in alerts}
     for a in alerts:
         w = warn.get(a["key"])
         if w is not None:
             w[0], w[1] = min(w[0], now), 0  # a clock stepped back restarts the wait
-        elif a.get("severity") == "warning" and len(warn) < MAX_TRACKED:
+        elif a.get("severity") == "warning" and len(warn) < room:
             warn[a["key"]] = [now, 0, 0]
     if truncated:  # a missing key may only have been left out
         return
@@ -261,8 +271,13 @@ def plan(alerts, gen, state, host="", reinstalled=False, head=None, synthetic=Fa
     missing = dict(state.get("gone", {})) if state else {}  # sent key -> when it was first missing
     warn = {k: list(v) for k, v in state.get("warn", {}).items()} if state else {}
     warned_at = min(state.get("warned_at", 0), now) if state else 0
+    # Close to the state's size limit nothing new is timed: a clear then goes out at once, which also
+    # makes the state smaller.
+    room = MAX_TRACKED if len(json.dumps(state).encode()) < STATE_LIMIT * 3 // 4 else 0
+    if not room:
+        missing = {}
     if not synthetic:
-        track_warnings(alerts, warn, now, clear_after, truncated)
+        track_warnings(alerts, warn, now, clear_after, truncated, room)
     events = []  # (line, key, raise?)
     seen = set()  # one snapshot may repeat a key (e.g. a process with several sockets)
     texts = {a["key"]: a.get("text") or a["key"] for a in alerts if a.get("severity") == "critical"}
@@ -290,9 +305,9 @@ def plan(alerts, gen, state, host="", reinstalled=False, head=None, synthetic=Fa
         if k in active:
             missing.pop(k, None)
         elif not truncated:
-            # Not for the observer-down alert, which already needs STALE_S to be raised. A key past
-            # MAX_TRACKED clears at once, as before INFER-601.
-            if k != STALE_KEY and (k in missing or len(missing) < MAX_TRACKED):
+            # Not for the observer-down alert, which already needs STALE_S to be raised. A key without
+            # room for a timer clears at once, as before INFER-601.
+            if k != STALE_KEY and (k in missing or len(missing) < room):
                 missing[k] = min(missing.get(k, now), now)
                 if now - missing[k] < clear_after:
                     continue
@@ -387,16 +402,16 @@ def plan(alerts, gen, state, host="", reinstalled=False, head=None, synthetic=Fa
                 digest.append(MORE_WARNINGS % (len(due) - len(digest)))
             for k in due:
                 warn[k][2] = 1
-            warned_at = now
     fallback.update(warn={k: list(v) for k, v in warn.items()}, warned_at=warned_at, digest=list(digest))
     if digest and not synthetic and deferred <= 0 and len(lines) + len(digest) <= MAX_LINES + 1 \
             and len("\n".join([render(lines, host)] + digest).encode()) <= MAX_TEXT:
         lines += digest
         digest = []
+        warned_at = now  # only a delivered digest starts the hour
     hold = [k for k in hold if k in sent][-MAX_SENT_KEYS:]
-    return lines, {"sent": sent, "pending": pending, "dropped": 0, "down": False, "hold": hold,
+    return lines, fit_state({"sent": sent, "pending": pending, "dropped": 0, "down": False, "hold": hold,
                    "gone": {k: v for k, v in missing.items() if k in sent}, "warn": warn, "warned_at": warned_at,
-                   "digest": digest}, fallback
+                   "digest": digest}), fit_state(fallback)
 
 
 def enqueue(pending, items):

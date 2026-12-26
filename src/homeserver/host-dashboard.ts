@@ -17,6 +17,8 @@ const MAX_HISTORY_LINES = 2_880;
 const MAX_TRANSITIONS = 40;
 const MAX_ALERTS_SHOWN = 100;
 const MAX_ROWS = 60;
+const MAX_LISTENERS = 200;
+const SCOPE_ORDER = ["all", "lan-or-other", "tailnet", "loopback"];
 
 type Rec = Record<string, unknown>;
 const rec = (v: unknown): Rec => (v !== null && typeof v === "object" && !Array.isArray(v) ? (v as Rec) : {});
@@ -71,7 +73,7 @@ export function bucketHistory(samples: unknown[], nowSeconds: number): HistoryPo
   const buckets = new Map<number, HistoryPoint>();
   for (const s of samples.map(rec)) {
     const at = Date.parse(str(s["t"]) ?? "") / 1000;
-    if (!Number.isFinite(at) || at < nowSeconds - HISTORY_HOURS * 3600 || at > nowSeconds + HOST_SNAPSHOT_STALE_SECONDS) continue;
+    if (!Number.isFinite(at) || at < nowSeconds - HISTORY_HOURS * 3600 || at > nowSeconds) continue;
     const t = Math.floor(at / BUCKET_SECONDS) * BUCKET_SECONDS;
     const gtt = Array.isArray(s["gtt_gib"]) ? sum(s["gtt_gib"].map(num)) : null;
     const p = buckets.get(t) ?? { t, mem: null, swap: null, gtt: null };
@@ -115,13 +117,17 @@ export async function readHostDashboard(options: { dir?: string; nowMs?: number 
   // Without its alert list a snapshot cannot say that there are no alerts.
   if (!Array.isArray(snap["alerts"])) return { status: "unavailable", reason: "the snapshot has no alert list" };
   if (hostSnapshotTestHooks.afterSnapshotRead !== undefined) await hostSnapshotTestHooks.afterSnapshotRead();
+  const generated = snap["generated_epoch"] as number;
+  // After a clock step back a dead observer's last snapshot would look fresh until the clock catches up.
+  if (generated - nowMs / 1000 > HOST_SNAPSHOT_STALE_SECONDS) return { status: "unavailable", reason: "the snapshot is dated in the future; check the clock and the observer" };
+  // A sample from a newer run than the snapshot is left out, like a newer transition.
+  const notNewerSample = (e: unknown): boolean => !(Date.parse(str(rec(e)["t"]) ?? "") / 1000 > generated);
   const [transitions, history] = await Promise.all([
     readLastLines(join(dir, "alerts.jsonl"), MAX_TRANSITIONS, notNewerThan(snap)),
-    readLastLines(join(dir, "history.jsonl"), MAX_HISTORY_LINES),
+    readLastLines(join(dir, "history.jsonl"), MAX_HISTORY_LINES, notNewerSample),
   ]);
   const entries = "lines" in transitions ? transitions.lines : [];
   const samples = "lines" in history ? history.lines : [];
-  const generated = snap["generated_epoch"] as number;
   const points = bucketHistory(samples, generated);
 
   const gaps: string[] = [];
@@ -142,7 +148,9 @@ export async function readHostDashboard(options: { dir?: string; nowMs?: number 
     return start === null ? [] : [[p["pid"] as number, start] as const];
   }));
   const first = firstSeen(samples, generated, starts);
-  const listeners = list(snap["listeners"]);
+  // Widest exposure first, before the cap: an unknown scope counts as the widest.
+  const listeners = list(snap["listeners"])
+    .sort((a, b) => SCOPE_ORDER.indexOf(String(a["scope"])) - SCOPE_ORDER.indexOf(String(b["scope"])));
   return {
     status: "ok",
     generated_at: str(snap["generated_at"], 40),
@@ -193,7 +201,7 @@ export async function readHostDashboard(options: { dir?: string; nowMs?: number 
       };
     }),
     unsupervised_total: loose.length,
-    listeners: listeners.slice(0, 200).map((l) => ({
+    listeners: listeners.slice(0, MAX_LISTENERS).map((l) => ({
       scope: str(l["scope"], 20) ?? "?",
       address: `${str(l["proto"], 8) ?? "?"} ${str(l["addr"], 80) ?? "?"}:${num(l["port"]) ?? "?"}`,
       program: str(l["comm"], 80),

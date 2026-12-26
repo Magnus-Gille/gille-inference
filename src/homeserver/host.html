@@ -209,7 +209,7 @@ globalThis.HostCore = (() => {
     { field: "swap", title: "Växlingsminne", unit: "högst per 10 min, GiB" },
     { field: "gtt", title: "GPU-minne (GTT)", unit: "högst per 10 min, GiB" },
   ];
-  let key = "", report = null, loadedAt = 0, hours = 48, seq = 0;
+  let key = "", remembered = false, report = null, loadedAt = 0, hours = 48, seq = 0;
 
   const el = (tag, cls, text) => {
     const n = document.createElement(tag);
@@ -340,12 +340,13 @@ globalThis.HostCore = (() => {
 
   function fail(text) { $("error").textContent = text; $("error").hidden = false; }
   function setKey(k, remember) {
-    key = k;
+    key = k; remembered = remember && k !== "";
     localStorage.removeItem(STORE); sessionStorage.removeItem(STORE);
     if (k) (remember ? localStorage : sessionStorage).setItem(STORE, k);
   }
   function showLogin() {
     seq++; report = null;
+    for (const id of ["notes", "tiles", "alerts", "ranges", "charts", "points", "procs", "ports", "changes", "ooms", "vtext"]) $(id).replaceChildren();
     $("login").hidden = false; $("view").hidden = true; $("reload").hidden = $("forget").hidden = true; $("fresh").textContent = "";
   }
 
@@ -390,6 +391,16 @@ globalThis.HostCore = (() => {
   setInterval(drawAge, 10000);
   document.addEventListener("visibilitychange", () => { if (!document.hidden && Date.now() - loadedAt > REFRESH_MS) load(); });
 
+  // A key forgotten or replaced in another tab is forgotten or replaced here too, view included.
+  window.addEventListener("storage", (e) => {
+    if (e.storageArea !== localStorage || (e.key !== STORE && e.key !== null) || (key && !remembered)) return;
+    const now = localStorage.getItem(STORE) || "";
+    if (now === key) return;
+    key = now; remembered = now !== "";
+    showLogin(); load();
+  });
+
+  remembered = localStorage.getItem(STORE) !== null;
   key = localStorage.getItem(STORE) || sessionStorage.getItem(STORE) || "";
   load();
 })();
