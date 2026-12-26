@@ -12,10 +12,12 @@ import { dirname, join } from "node:path";
 import { parseHostSample } from "../src/homeserver/gate-b-calibration.js";
 import {
   gpuUnitLaunch,
+  GpuLaunchError,
   parseGpuLaunchArgs,
   runGpuUnitInWindow,
   unitRuntimeSeconds,
   abortBeforeExpirySeconds,
+  type GpuLaunchOutcome,
   type GpuUnitIdentity,
 } from "../src/homeserver/gpu-window-launcher.js";
 import { unitIsGone } from "../src/homeserver/gpu-unit-guard.js";
@@ -68,8 +70,9 @@ async function main(): Promise<void> {
   const apiKey = process.env["M5_MAINTENANCE_KEY"] ?? "";
   if (apiKey === "") throw new Error("M5_MAINTENANCE_KEY is required");
   const env = childEnvironmentWithoutMaintenanceKey(process.env);
-  if ((await captureCommand("/usr/bin/sudo", ["-n", "/usr/bin/true"], env)).code !== 0) {
-    throw new Error("sudo needs a password here; run `sudo -v` first (no window was opened)");
+  if ((await captureCommand("/usr/bin/sudo", ["-k", "-n", "/usr/bin/true"], env)).code !== 0) {
+    // -k ignores a cached password: it is tied to the terminal, and the unit is started without one.
+    throw new Error("this account needs passwordless sudo (no window was opened)");
   }
 
   const termination = new AbortController();
@@ -81,7 +84,9 @@ async function main(): Promise<void> {
   for (const stream of [process.stdout, process.stderr]) stream.on("error", () => undefined);
   const reader = localUnitReader(env);
   const log = (line: string): void => console.error(`[maintenance:gpu] ${line}`);
-  const outcome = await runGpuUnitInWindow(plan, {
+  log(`launcher pid ${process.pid}; stop the job with Ctrl-C or: kill ${process.pid}`);
+  let failure: GpuLaunchError | null = null;
+  const outcome: GpuLaunchOutcome = await runGpuUnitInWindow(plan, {
     apiKey,
     fetch,
     identity: who,
@@ -94,9 +99,12 @@ async function main(): Promise<void> {
       // Own session: Ctrl-C reaches only this launcher, which then stops the unit in order.
       const child = spawn("/usr/bin/sudo", argv, { stdio: ["ignore", "inherit", "inherit"], env, detached: true });
       child.once("error", reject);
-      child.once("exit", (code) => resolve(code ?? 1));
+      child.once("exit", (code, signal) => (code === null ? reject(new Error(`the start client was killed by ${signal}`)) : resolve(code)));
     }),
-    requestStop: async (unit) => { await captureCommand("/usr/bin/sudo", ["-n", "/usr/bin/systemctl", "stop", "--no-block", unit], env); },
+    requestStop: async (unit) => {
+      const { code } = await captureCommand("/usr/bin/sudo", ["-n", "/usr/bin/systemctl", "stop", "--no-block", unit], env);
+      if (code !== 0) throw new Error(`systemctl stop ${unit} exited ${code}`);
+    },
     unitIsGone: (unit) => unitIsGone(unit, reader),
     writeCommandFile: async (command) => {
       const path = join(await mkdtemp(join(tmpdir(), "gille-gpu-")), "command");
@@ -115,6 +123,10 @@ async function main(): Promise<void> {
       signal.throwIfAborted();
     },
     restoreResidents,
+  }).catch((error: unknown) => {
+    if (!(error instanceof GpuLaunchError)) throw error;
+    failure = error;
+    return error.outcome;
   });
   if (plan.evidencePath !== null) {
     await mkdir(dirname(plan.evidencePath), { recursive: true });
@@ -123,11 +135,11 @@ async function main(): Promise<void> {
     await rename(temporary, plan.evidencePath);
   }
   console.error(JSON.stringify(outcome));
+  if (failure !== null) throw failure as GpuLaunchError;
   process.exitCode = outcome.exitCode;
 }
 
 main().catch((error: unknown) => {
-  const cause = error instanceof Error && error.cause instanceof Error ? ` (${error.cause.message})` : "";
-  console.error(`[maintenance:gpu] ${error instanceof Error ? error.message : String(error)}${cause}`);
+  console.error(`[maintenance:gpu] ${error instanceof Error ? error.message : String(error)}`);
   process.exitCode = 1;
 });

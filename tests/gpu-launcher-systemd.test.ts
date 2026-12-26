@@ -9,6 +9,7 @@ import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
+import { GPU_UNIT_STOP_SECONDS } from "../src/homeserver/gpu-window-launcher.js";
 
 const live = process.env["GPU_LAUNCHER_LIVE"] === "1" && process.env["RUNNER_ENVIRONMENT"] === "github-hosted";
 const cleanups: Array<() => void> = [];
@@ -93,6 +94,35 @@ describe.skipIf(!live).concurrent("GPU launcher on a real systemd", () => {
     expect(g.events.map((e) => e.action)).toEqual(["open", "close"]);
   }, 60_000);
 
+  it("works through npm run, and reports a unit stopped from outside as a failure", async () => {
+    const g = await gateway(300);
+    const dir = mkdtempSync(join(tmpdir(), "gpu-live-"));
+    const child = spawn("npm", ["run", "maintenance:gpu", "--", "--base-url", g.url, "--ttl-seconds", "300", "--memory-max-gib", "1", "--name", "npm",
+      "--evidence", join(dir, "result.json"), "--", "/usr/bin/sleep", "600"], { env: { ...process.env, M5_MAINTENANCE_KEY: "live-secret" }, stdio: ["ignore", "pipe", "pipe"] });
+    let output = "";
+    child.stderr.on("data", (c) => { output += String(c); });
+    child.stdout.resume();
+    const done = new Promise<number | null>((resolve) => child.once("exit", (code) => resolve(code)));
+    await until("the unit runs", () => unitOf(output) !== "" && active(unitOf(output)), 30_000);
+    spawnSync("sudo", ["-n", "systemctl", "stop", unitOf(output)]);
+    expect(await done, output).toBe(143);
+    expect(JSON.parse(readFileSync(join(dir, "result.json"), "utf8"))).toMatchObject({ exitCode: 143, stopReason: null, error: null });
+    expect(g.events.map((e) => e.action)).toEqual(["open", "close"]);
+  }, 60_000);
+
+  it("ends a stubborn unit within the stop time the window reserves", async () => {
+    const g = await gateway(300);
+    // The first process leaves late, its child ignores TERM: systemd then starts a second timeout.
+    const run = launcher(g.url, "stubborn", "/bin/bash", "-c", "(trap '' TERM; while :; do /usr/bin/sleep 1; done) & trap '/usr/bin/sleep 20; exit 0' TERM; wait");
+    await until("the unit runs", () => unitOf(run.output()) !== "" && active(unitOf(run.output())), 30_000);
+    await new Promise((r) => setTimeout(r, 1_000));
+    const asked = Date.now();
+    run.child.kill("SIGTERM");
+    expect(await run.done, run.output()).not.toBe(0);
+    expect(Date.now() - asked).toBeLessThan((GPU_UNIT_STOP_SECONDS + 5) * 1000);
+    expect(g.events.map((e) => e.action)).toEqual(["open", "close"]);
+  }, 110_000);
+
   it("ends the unit before the fence expires when the launcher is killed", async () => {
     // 215 s granted: 65 s for the job.
     const g = await gateway(215);
@@ -112,8 +142,10 @@ describe.skipIf(!live).concurrent("GPU launcher on a real systemd", () => {
     const unit = `gille-gpu-orphan-${process.pid}.service`;
     const run = start("scripts/maintenance-window.ts", ["--base-url", g.url, "--ttl-seconds", "300", "--", "/bin/bash", "-c",
       `sudo -n systemd-run --quiet --collect --unit=${unit} -p SupplementaryGroups=render /usr/bin/sleep 20; kill -9 $$`]);
-    await until("the orphan runs", () => active(unit), 30_000);
+    await until("the wrapper waits for the orphan", () => run.output().includes(unit), 30_000);
     const seen = Date.now();
+    // An impatient second and third Ctrl-C must not abandon the window.
+    for (const s of ["SIGINT", "SIGTERM"] as const) run.child.kill(s);
     expect(await run.done, run.output()).not.toBe(0);
     expect(run.output()).toContain(unit);
     expect(active(unit)).toBe(false);

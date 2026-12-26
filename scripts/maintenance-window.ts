@@ -27,11 +27,13 @@ async function runChild(command: string[], _opened: unknown, signal: AbortSignal
         M5_MAINTENANCE_CHILD_DEADLINE_AT: String(childDeadlineAt),
       },
     });
+    // Not `child.killed`: that is already true after one signal the child ignored.
+    const alive = (): boolean => child.exitCode === null && child.signalCode === null;
     const forward = (signal: NodeJS.Signals): void => {
-      if (!child.killed) child.kill(signal);
+      if (alive()) child.kill(signal);
     };
     const abortForExpiry = (): void => {
-      if (!child.killed) {
+      if (alive()) {
         child.kill("SIGTERM");
         abortKillTimer = setTimeout(() => child.kill("SIGKILL"), 3_000);
         abortKillTimer.unref();
@@ -71,7 +73,22 @@ async function main(): Promise<void> {
   }
   // A closed terminal must not end this process while it still guards the window.
   for (const stream of [process.stdout, process.stderr]) stream.on("error", () => undefined);
-  const evidence = await runGuardedMaintenanceCommand(plan, { fetch, apiKey, runChild }, guard, {
+  // Kept until exit: once the child is gone, a second Ctrl-C must not end this process while it
+  // waits for a unit, since that would leave the fence up until its expiry. While the child runs
+  // its own handler forwards the signal; before that, the signal cancels the opening.
+  const opening = new AbortController();
+  for (const s of ["SIGINT", "SIGTERM", "SIGHUP"] as const) {
+    process.on(s, () => opening.abort(new Error(`interrupted by ${s}`)));
+  }
+  const evidence = await runGuardedMaintenanceCommand(plan, {
+    fetch,
+    apiKey,
+    signal: opening.signal,
+    runChild: async (command, opened, signal, childDeadlineAt) => {
+      opening.signal.throwIfAborted();
+      return runChild(command, opened, signal, childDeadlineAt);
+    },
+  }, guard, {
     now: Date.now,
     sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
     log: (line) => console.error(`[maintenance:run] ${line}`),

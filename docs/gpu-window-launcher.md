@@ -12,8 +12,8 @@ For a new model release, use the release canary instead (`docs/release-canary-ru
 
 ## Use
 
-Run it on the M5, as the owner, from a verified checkout. `sudo` must work without a password prompt
-(`sudo -v` first if needed). The admin key comes only from `M5_MAINTENANCE_KEY`.
+Run it on the M5, as the owner, from a verified checkout. The account needs passwordless `sudo`; a
+cached password does not count. The admin key comes only from `M5_MAINTENANCE_KEY`.
 
 ```bash
 npm run maintenance:gpu -- --base-url http://<gateway-listener>:8080 \
@@ -38,20 +38,26 @@ with it. Pass settings with `/usr/bin/env NAME=value` before the command, never 
 ## What it guarantees
 
 - **The unit ends before the window does.** The runtime limit comes from the expiry the gateway
-  granted: latest start (30 s) + runtime + stop timeout (60 s) + margin (60 s) fits inside it. A
+  granted: latest start (30 s) + runtime + longest stop (2 x 30 s) + margin (60 s) fits inside it. A
   start that is delayed longer refuses to run the command.
 - **The window is released only when the unit is proven gone**, by systemd and by an empty cgroup,
   twice in a row. Otherwise the gateway keeps the fence until its own expiry and the launcher exits
   with an error that names the unit.
-- **A killed launcher is safe.** Nothing closes the window, and systemd stops the unit in time.
+- **A killed launcher is safe while the gateway keeps running.** Nothing closes the window, and
+  systemd stops the unit in time. The fence lives in the gateway process, though: a gateway restart
+  opens for traffic again. Check `systemctl list-units 'gille-gpu-*'` before you restart it.
 - **It stops the job early** on `SIGINT`, `SIGTERM` or `SIGHUP`, when the gateway no longer reports
   this window, after three failed window checks in a row (about 15 to 30 s), when usable host memory
-  falls below 8 GiB, or when the host's OOM counter changes.
+  falls below 8 GiB, or when the host's OOM counter changes. Use Ctrl-C, or `kill` with the launcher
+  PID it prints at the start. A signal sent to `npm` instead may not reach it. `systemctl stop` on the
+  unit works too, and the run is then reported as failed.
 - **It starts nothing** without free memory for the whole cap plus 8 GiB, or when the window is too
   short.
 - **The command stays out of the journal**, sudo's log and the unit definition. It is still visible
   in the process list while it runs, like any command.
 - The unit runs as the owner without a way to gain root, with loopback networking only and no swap.
+
+The result file is written on failure too, with the reason in `error`.
 
 A failed restoration of the resident models gives a non-zero exit code, but the window is released:
 the GPU is free, and llama-swap loads a model again on the next request.

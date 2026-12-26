@@ -8,6 +8,7 @@ import {
   GPU_UNIT_STOP_SECONDS,
   GPU_WINDOW_MARGIN_SECONDS,
   GPU_WINDOW_RESTORE_SECONDS,
+  GpuLaunchError,
   gpuUnitLaunch,
   parseGpuLaunchArgs,
   runGpuUnitInWindow,
@@ -68,6 +69,8 @@ function rig(options: {
       }
       const body = JSON.parse(String(init?.body)) as { action: string; ttlSeconds: number };
       events.push(body.action);
+      // Like the real gateway: a window that is gone answers with a token error.
+      if (body.action === "close" && options.windowHeld?.(now) === false) return json(403, { error: { message: "token is invalid or expired" } });
       if (body.action === "close") { open = false; return json(200, { restored: true }); }
       open = true;
       expiresAt = new Date(now + (options.grantSeconds ?? body.ttlSeconds) * 1000).toISOString();
@@ -119,7 +122,7 @@ describe("GPU window launcher: arguments", () => {
     expect(unit).toBe("gille-gpu-job-0123abcd.service");
     expect(argv).not.toContain("--user");
     expect(argv).toContain("--uid=owner");
-    for (const p of ["Type=exec", "SupplementaryGroups=render video", "RuntimeMaxSec=600", "TimeoutStopSec=60", "OOMScoreAdjust=1000", "MemoryMax=20G", "MemorySwapMax=0", "NoNewPrivileges=yes", "KillMode=control-group"]) expect(argv).toContain(p);
+    for (const p of ["Type=exec", "SupplementaryGroups=render video", "RuntimeMaxSec=600", "TimeoutStopSec=30", "OOMScoreAdjust=1000", "MemoryMax=20G", "MemorySwapMax=0", "NoNewPrivileges=yes", "KillMode=control-group"]) expect(argv).toContain(p);
     expect(argv.join(" ")).not.toContain("private words");
     expect(() => gpuUnitLaunch({ plan: plan(), identity: { ...identity, uid: 0 }, runId: "0123abcd", commandFile: "/c", runtimeSeconds: 600, now: T0 })).toThrow(/not root/);
   });
@@ -145,6 +148,12 @@ describe("GPU window launcher: unit entry", () => {
     const r = entry([process.execPath, "-e", "console.log(JSON.stringify(process.argv.slice(1)))", "--", ...args], soon());
     expect(r.status).toBe(0);
     expect(JSON.parse(r.stdout)).toEqual(args);
+  });
+
+  it("reports a job killed by a signal as a failure, not as the clean exit systemd would see", () => {
+    for (const [signal, code] of [["TERM", 143], ["PIPE", 141], ["KILL", 137]] as const) {
+      expect(entry(["/bin/bash", "-c", `kill -${signal} $$`], soon()).status).toBe(code);
+    }
   });
 
   it("refuses a start that comes too late, and an empty command file", () => {
@@ -221,12 +230,16 @@ describe("GPU window launcher: lifecycle", () => {
     r.deps.startClient = (argv) => { void start(argv); return Promise.reject(new Error("client crashed")); };
     await expect(runGpuUnitInWindow(plan(), r.deps)).rejects.toThrow("client crashed");
     expect(r.events).toEqual(["open", "write", "start", "stop", "gone", "remove", "close"]);
+    // Not before the latest start: systemd could still have been about to act on the request.
+    expect(r.deps.now()).toBeGreaterThan(T0 + GPU_UNIT_START_ALLOWANCE_SECONDS * 1000);
   });
 
   it("stops the unit when the window is lost or cannot be verified", async () => {
     const lost = rig({ jobMs: 3600_000, windowHeld: (now) => now < T0 + 30_000 });
-    // The rig accepts the close; the real gateway answers it with a token error.
-    expect(await runGpuUnitInWindow(plan(), lost.deps)).toMatchObject({ windowLost: true, stopReason: expect.stringMatching(/no longer reports/) });
+    const error = await runGpuUnitInWindow(plan(), lost.deps).catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(GpuLaunchError);
+    expect((error as GpuLaunchError).message).toMatch(/job was stopped: the gateway no longer reports.*token is invalid/);
+    expect((error as GpuLaunchError).outcome).toMatchObject({ windowLost: true, exitCode: 1, window: null, stopReason: expect.stringMatching(/no longer reports/) });
     expect(lost.events).toContain("stop");
 
     const blip = rig({ jobMs: 60_000, windowHeld: (now) => (now > T0 + 20_000 && now < T0 + 30_000 ? "error" : true) });

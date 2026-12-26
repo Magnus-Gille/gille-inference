@@ -4,7 +4,7 @@
  * Runs one owner-approved job as a transient SYSTEM unit with the GPU groups, inside an exclusive
  * maintenance window that this same process opens and holds:
  *
- *   last possible start + RuntimeMaxSec + TimeoutStopSec  <  work deadline  <  gateway fence expiry
+ *   last possible start + RuntimeMaxSec + 2 x TimeoutStopSec  <  work deadline  <  gateway fence expiry
  *
  * RuntimeMaxSec comes from the expiry the gateway granted, never from the caller. The window is
  * released only after systemd and the cgroup both show the unit gone; otherwise the gateway keeps
@@ -19,7 +19,9 @@ import {
 } from "./maintenance-window-client.js";
 
 const GIB = 1024 ** 3;
-export const GPU_UNIT_STOP_SECONDS = 60;
+export const GPU_UNIT_STOP_TIMEOUT_SECONDS = 30;
+/** systemd restarts TimeoutStopSec for the remaining processes when the main one exits late. */
+export const GPU_UNIT_STOP_SECONDS = 2 * GPU_UNIT_STOP_TIMEOUT_SECONDS;
 /** A unit whose start is delayed longer than this refuses to run its command. */
 export const GPU_UNIT_START_ALLOWANCE_SECONDS = 30;
 /** Between the unit's latest end and the fence expiry: verification, close, clock slack. */
@@ -114,13 +116,17 @@ export function unitRuntimeSeconds(workDeadlineAt: number, now: number): number 
 
 /**
  * Runs first in the unit. Refuses a late start (systemd counts RuntimeMaxSec from the start, so a
- * delayed start would move the end), then replaces itself with the command read from a private
- * file. That keeps the command out of the unit definition, sudo's log and the journal.
+ * delayed start would move the end), then runs the command read from a private file. That keeps
+ * the command out of the unit definition, sudo's log and the journal. It stays as the parent
+ * because systemd reports a main process killed by TERM, INT, HUP or PIPE as a success; here such
+ * a job ends as 128 + signal.
  */
 const UNIT_ENTRY = [
   '(( EPOCHSECONDS <= $2 )) || { echo "gpu unit started too late; refused" >&2; exit 75; }',
   'mapfile -d "" -t argv < "$1" && (( ${#argv[@]} > 0 )) || { echo "gpu unit command file unreadable" >&2; exit 74; }',
-  'exec -- "${argv[@]}"',
+  "trap : TERM INT HUP",
+  '"${argv[@]}"',
+  "exit $?",
 ].join("\n");
 
 export interface GpuUnitIdentity {
@@ -156,7 +162,7 @@ export function gpuUnitLaunch(options: {
     "SupplementaryGroups=render video",
     `RuntimeMaxSec=${runtimeSeconds}`,
     `TimeoutStartSec=${GPU_UNIT_START_ALLOWANCE_SECONDS}`,
-    `TimeoutStopSec=${GPU_UNIT_STOP_SECONDS}`,
+    `TimeoutStopSec=${GPU_UNIT_STOP_TIMEOUT_SECONDS}`,
     "Restart=no",
     "KillMode=control-group",
     "SendSIGKILL=yes",
@@ -201,9 +207,9 @@ export interface GpuLaunchDependencies {
   runId: string;
   /** Operator interruption (SIGINT, SIGTERM, SIGHUP). */
   termination: AbortSignal;
-  /** Starts `sudo <argv>`; settles when that client has exited. Never kills it. */
+  /** Starts `sudo <argv>`; settles when that client has exited, rejects if it was killed. Never kills it. */
   startClient(argv: string[]): Promise<number>;
-  /** Asks systemd to stop the unit without waiting; failure is ignored (the state is re-read). */
+  /** Asks systemd to stop the unit without waiting; a failure is logged and retried. */
   requestStop(unit: string): Promise<void>;
   unitIsGone(unit: string): Promise<boolean>;
   writeCommandFile(command: string[]): Promise<string>;
@@ -227,7 +233,16 @@ export interface GpuLaunchOutcome {
   windowLost: boolean;
   /** Null when no residents were unloaded. */
   residentsRestored: boolean | null;
-  window: MaintenanceWindowClientEvidence;
+  /** Null when the window was not closed by us; then `error` says why. */
+  window: MaintenanceWindowClientEvidence | null;
+  error: string | null;
+}
+
+/** Carries what is known about the run when it ends without a clean window release or start. */
+export class GpuLaunchError extends Error {
+  constructor(message: string, readonly outcome: GpuLaunchOutcome, options: ErrorOptions) {
+    super(message, options);
+  }
 }
 
 const errorText = (error: unknown): string => (error instanceof Error ? error.message : String(error));
@@ -252,6 +267,7 @@ export async function runGpuUnitInWindow(plan: GpuLaunchPlan, deps: GpuLaunchDep
   let runtimeSeconds: number | null = null;
   let windowLost = false;
   let residentsRestored: boolean | null = null;
+  let jobError: unknown;
   const reserveSeconds = abortBeforeExpirySeconds(plan);
 
   const runChild = async (_command: string[], opened: MaintenanceWindowOpeningEvidence, expiry: AbortSignal, workDeadlineAt: number): Promise<number> => {
@@ -336,13 +352,17 @@ export async function runGpuUnitInWindow(plan: GpuLaunchPlan, deps: GpuLaunchDep
       // Ends only with proof, or when the gateway's own expiry has passed. The client must have
       // exited too, since a start request still in flight could create the unit after the check.
       const giveUpAt = Math.max(deps.now() + (GPU_UNIT_STOP_SECONDS + 30) * 1_000, workDeadlineAt + reserveSeconds * 1_000);
+      // A client that died, or failed to talk to systemd (exit 1), may leave a start that systemd
+      // has yet to act on. Past the latest start the entry above refuses to run the job.
+      const startSettledAt = now + (GPU_UNIT_START_ALLOWANCE_SECONDS + 1) * 1_000;
+      const startSettled = (): boolean => clientDone && ((failure === undefined && exitCode !== 1) || deps.now() > startSettledAt);
       let goneReadings = 0;
       for (let round = 0; ; round++) {
         const gone = await deps.unitIsGone(unit).catch(() => false);
-        goneReadings = gone && clientDone ? goneReadings + 1 : 0;
+        goneReadings = gone && startSettled() ? goneReadings + 1 : 0;
         if (goneReadings >= 2) { provenGone = true; break; }
         if (deps.now() >= giveUpAt) break;
-        if (!gone && round % 5 === 0) await deps.requestStop(unit).catch(() => undefined);
+        if (!gone && round % 5 === 0) await deps.requestStop(unit).catch((error: unknown) => deps.log(`stop request failed: ${errorText(error)}`));
         await deps.sleep(1_000);
       }
       if (!provenGone) {
@@ -351,6 +371,9 @@ export async function runGpuUnitInWindow(plan: GpuLaunchPlan, deps: GpuLaunchDep
       if (failure !== undefined) throw failure;
       if (stopReason !== null && exitCode === 0) exitCode = 1;
       return exitCode;
+    } catch (error) {
+      jobError = error;
+      throw error;
     } finally {
       if (commandFile !== null && (!launched || provenGone)) await deps.removeCommandFile(commandFile).catch(() => undefined);
       // Never load a model next to a job that may still hold the GPU, or after production reopened.
@@ -375,26 +398,40 @@ export async function runGpuUnitInWindow(plan: GpuLaunchPlan, deps: GpuLaunchDep
     }
   };
 
-  const window = await (deps.runWindow ?? runMaintenanceWindowCommand)(
-    {
-      baseUrl: plan.baseUrl,
-      ttlSeconds: plan.ttlSeconds,
-      drainTimeoutSeconds: plan.drainTimeoutSeconds,
-      abortBeforeExpirySeconds: reserveSeconds,
-      command: ["gpu-unit"],
-    },
-    {
-      fetch: deps.fetch,
-      apiKey: deps.apiKey,
-      signal: deps.termination,
-      now: deps.now,
-      runChild,
-      canReleaseWindow: () => !launched || provenGone,
-    },
-  );
-  return {
-    unit: (launch as GpuUnitLaunch | null)?.unit ?? null,
-    exitCode: window.childExitCode === 0 && residentsRestored === false ? 1 : window.childExitCode,
-    stopReason, runtimeSeconds, windowLost, residentsRestored, window,
+  const outcome = (window: MaintenanceWindowClientEvidence | null, error: string | null): GpuLaunchOutcome => {
+    const code = window?.childExitCode ?? 1;
+    return {
+      unit: (launch as GpuUnitLaunch | null)?.unit ?? null,
+      exitCode: code === 0 && residentsRestored === false ? 1 : code,
+      stopReason, runtimeSeconds, windowLost, residentsRestored, window, error,
+    };
   };
+  try {
+    const window = await (deps.runWindow ?? runMaintenanceWindowCommand)(
+      {
+        baseUrl: plan.baseUrl,
+        ttlSeconds: plan.ttlSeconds,
+        drainTimeoutSeconds: plan.drainTimeoutSeconds,
+        abortBeforeExpirySeconds: reserveSeconds,
+        command: ["gpu-unit"],
+      },
+      {
+        fetch: deps.fetch,
+        apiKey: deps.apiKey,
+        signal: deps.termination,
+        now: deps.now,
+        runChild,
+        canReleaseWindow: () => !launched || provenGone,
+      },
+    );
+    return outcome(window, null);
+  } catch (error) {
+    // A failed close must not hide why the job did not run or was stopped.
+    const why = [...new Set([
+      ...(stopReason === null ? [] : [`the job was stopped: ${stopReason}`]),
+      ...(jobError === undefined ? [] : [errorText(jobError)]),
+      errorText(error),
+    ])].join("; ");
+    throw new GpuLaunchError(why, outcome(null, why), { cause: error });
+  }
 }

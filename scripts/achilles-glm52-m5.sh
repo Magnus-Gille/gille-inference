@@ -157,7 +157,7 @@ preflight_run() {
   fi
   command -v timeout >/dev/null || die "timeout is required"
   command -v curl >/dev/null || die "curl is required"
-  command -v npx >/dev/null || die "npx is required"
+  command -v node >/dev/null || die "node is required"
   [[ -n "${M5_MAINTENANCE_KEY:-}" ]] || die "M5_MAINTENANCE_KEY is required for the exclusive window"
 
   local total_gib
@@ -246,7 +246,7 @@ run_one() {
   # The launcher also checks free memory for the whole cap plus
   # 8 GiB for the host, measured after the residents are unloaded.
   local launch=(
-    npx tsx "${REPO_DIR}/scripts/maintenance-gpu.ts"
+    node --import tsx "${REPO_DIR}/scripts/maintenance-gpu.ts"
     --base-url "${M5_GATEWAY_ORIGIN}"
     --ttl-seconds 4200
     --name "achilles-${run_mode}-b${budget}"
@@ -279,8 +279,8 @@ run_one() {
   echo "Writing run log to ${log}"
   (
     cd "${REPO_DIR}"
-    "${launch[@]}"
-  ) 2>&1 | tee "${log}"
+    exec "${launch[@]}"
+  ) 2>&1 | tee -i "${log}"
 }
 
 if [[ "${MODE}" == "__inner" ]]; then
