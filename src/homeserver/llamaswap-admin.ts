@@ -21,10 +21,12 @@ import { oneShotBody } from "./one-shot-body.js";
 import {
   assertModelKey,
   assertGpu,
+  type BackendActivityEvidence,
   type ModelInfo,
   type LoadOptions,
   type LoadResult,
   type RunningSnapshotEntry,
+  type RunningSnapshotWithActivity,
   RunningSnapshotUnavailableError,
 } from "./model-admin-contract.js";
 import {
@@ -36,7 +38,7 @@ import {
   type TraceSpanFinish,
 } from "./tracing.js";
 
-export type { ModelInfo, LoadOptions, LoadResult, RunningSnapshotEntry };
+export type { BackendActivityEvidence, ModelInfo, LoadOptions, LoadResult, RunningSnapshotEntry, RunningSnapshotWithActivity };
 // Keep the adapter's public validation helpers available.
 export { assertModelKey, assertGpu };
 
@@ -225,6 +227,192 @@ export async function getRunningSnapshot(
       ...(port !== null ? { port } : {}),
     };
   });
+}
+
+const SLOTS_PROBE_TIMEOUT_MS = 1_000;
+const SLOTS_PROBE_MAX_BYTES = 512 * 1024;
+
+/** Read a response body up to `maxBytes`; aborts and returns null when exceeded. */
+async function readBoundedText(res: Response, maxBytes: number): Promise<string | null> {
+  if (res.body === null) return null;
+  const reader = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => undefined);
+        return null;
+      }
+      chunks.push(value);
+    }
+  } catch {
+    return null;
+  }
+  const merged = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return new TextDecoder("utf-8", { fatal: true }).decode(merged);
+}
+
+/**
+ * Probe one local llama-server `GET http://127.0.0.1:<port>/slots` endpoint without following
+ * redirects or triggering any model load. Fails closed (null) on HTTP error (incl. 501 --no-slots),
+ * timeout, redirect, oversized body, empty array, or non-boolean `is_processing`.
+ */
+async function probeLocalSlotsActiveCount(port: number, signal?: AbortSignal): Promise<number | null> {
+  if (!Number.isSafeInteger(port) || port < 1 || port > 65_535) return null;
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), SLOTS_PROBE_TIMEOUT_MS);
+  timer.unref?.();
+  const combined = signal === undefined ? ctrl.signal : AbortSignal.any([ctrl.signal, signal]);
+  try {
+    const res = await fetch(`http://127.0.0.1:${port}/slots`, {
+      method: "GET",
+      redirect: "error",
+      signal: combined,
+    });
+    if (!res.ok) {
+      await res.body?.cancel().catch(() => undefined);
+      return null;
+    }
+    const raw = await readBoundedText(res, SLOTS_PROBE_MAX_BYTES);
+    if (raw === null) return null;
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed) || parsed.length === 0) return null;
+    let active = 0;
+    for (const slot of parsed) {
+      if (typeof slot !== "object" || slot === null || Array.isArray(slot)) return null;
+      const isProcessing = (slot as Record<string, unknown>)["is_processing"];
+      if (typeof isProcessing !== "boolean") return null;
+      if (isProcessing) active += 1;
+    }
+    return active;
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * Return a sanitized `/running` snapshot paired with direct loopback `/slots` activity probes for
+ * ready entries (INFER-376). Never probes llama-swap `/upstream/<model>/...` (which could load a
+ * cold model), never probes non-ready entries, and never leaks ports, URLs, commands, or params.
+ */
+export async function getRunningSnapshotWithActivity(
+  signal?: AbortSignal,
+): Promise<RunningSnapshotWithActivity> {
+  const origin = getOrigin();
+  const { entries: rawEntries, finalUrl } = await fetchRunningWithUrl(origin, signal);
+  const running: RunningSnapshotEntry[] = rawEntries.map(({ model, state, ttl }) => ({
+    model,
+    state,
+    ttlSeconds: typeof ttl === "number" ? ttl : null,
+  }));
+  const activitySamplesByModel: RunningSnapshotWithActivity["activitySamplesByModel"] = Object.create(null);
+  const readyIndices = rawEntries
+    .map((entry, idx) => (entry.state === "ready" ? idx : -1))
+    .filter((idx) => idx >= 0);
+
+  if (readyIndices.length === 0) {
+    return {
+      running,
+      activitySamplesByModel,
+      backendActivity: { status: "not_probed", coverage: null, observedAt: null },
+    };
+  }
+  if (!isLoopbackOrigin(origin) || !isLoopbackOrigin(finalUrl)) {
+    return {
+      running,
+      activitySamplesByModel,
+      backendActivity: { status: "unavailable", coverage: null, observedAt: null },
+    };
+  }
+
+  // Only probe ports uniquely owned across all running entries (fail closed on ambiguity).
+  const portByIndex = rawEntries.map(({ proxy, cmd }) => portFromRunningRow({ proxy, cmd }));
+  const portCounts = new Map<number, number>();
+  for (const port of portByIndex) {
+    if (port !== null) portCounts.set(port, (portCounts.get(port) ?? 0) + 1);
+  }
+  // If the same model appears twice as ready, fail closed unless every row for it probes cleanly.
+  const readyCountsByModel = new Map<string, number>();
+  for (const idx of readyIndices) {
+    const m = rawEntries[idx]!.model;
+    readyCountsByModel.set(m, (readyCountsByModel.get(m) ?? 0) + 1);
+  }
+
+  const probeResults = await Promise.all(
+    readyIndices.map(async (idx) => {
+      const model = rawEntries[idx]!.model;
+      const port = portByIndex[idx] ?? null;
+      if (port === null || portCounts.get(port) !== 1) {
+        return { model, activeCount: null as number | null, observedAtMs: null as number | null };
+      }
+      const activeCount = await probeLocalSlotsActiveCount(port, signal);
+      return {
+        model,
+        activeCount,
+        observedAtMs: activeCount === null ? null : Date.now(),
+      };
+    }),
+  );
+
+  let succeeded = 0;
+  let maxObservedAtMs: number | null = null;
+  const byModel = new Map<string, Array<{ activeCount: number; observedAtMs: number }>>();
+  for (const res of probeResults) {
+    if (res.activeCount === null || res.observedAtMs === null) continue;
+    succeeded += 1;
+    if (maxObservedAtMs === null || res.observedAtMs > maxObservedAtMs) {
+      maxObservedAtMs = res.observedAtMs;
+    }
+    const list = byModel.get(res.model) ?? [];
+    list.push({ activeCount: res.activeCount, observedAtMs: res.observedAtMs });
+    byModel.set(res.model, list);
+  }
+
+  for (const [model, samples] of byModel) {
+    const expected = readyCountsByModel.get(model) ?? 0;
+    const anyActive = samples.some((s) => s.activeCount > 0);
+    if (samples.length === expected) {
+      const totalActive = samples.reduce((sum, s) => sum + s.activeCount, 0);
+      const newestMs = Math.max(...samples.map((s) => s.observedAtMs));
+      activitySamplesByModel[model] = [{
+        coverage: "all_backend_traffic",
+        activeCount: totalActive,
+        observedAtMs: newestMs,
+      }];
+    } else if (anyActive) {
+      // Positive evidence is still decisive even if a sibling row failed to probe.
+      const totalActive = samples.reduce((sum, s) => sum + s.activeCount, 0);
+      const newestMs = Math.max(...samples.map((s) => s.observedAtMs));
+      activitySamplesByModel[model] = [{
+        coverage: "all_backend_traffic",
+        activeCount: totalActive,
+        observedAtMs: newestMs,
+      }];
+    }
+  }
+
+  const status: BackendActivityEvidence["status"] =
+    succeeded === readyIndices.length ? "probed" : succeeded > 0 ? "partial" : "unavailable";
+  return {
+    running,
+    activitySamplesByModel,
+    backendActivity: {
+      status,
+      coverage: succeeded > 0 ? "all_backend_traffic" : null,
+      observedAt: maxObservedAtMs === null ? null : new Date(maxObservedAtMs).toISOString(),
+    },
+  };
 }
 
 /** Unload a model by key (POST /api/models/unload/:id), or unload all (POST /api/models/unload). */

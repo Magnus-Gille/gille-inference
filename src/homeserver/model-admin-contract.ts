@@ -78,6 +78,24 @@ export interface RunningSnapshotEntry {
   port?: number | null;
 }
 
+/** Content-blind aggregate provenance for direct backend `/slots` activity probing (INFER-376). */
+export interface BackendActivityEvidence {
+  status: "probed" | "partial" | "unavailable" | "not_probed";
+  coverage: "all_backend_traffic" | null;
+  observedAt: string | null;
+}
+
+/** Result of a single read-only `/running` snapshot paired with optional `/slots` activity probes. */
+export interface RunningSnapshotWithActivity {
+  running: RunningSnapshotEntry[];
+  activitySamplesByModel: Record<string, Array<{
+    coverage: "all_backend_traffic";
+    activeCount: number;
+    observedAtMs: number;
+  }>>;
+  backendActivity: BackendActivityEvidence;
+}
+
 /** A running-model observation could not be obtained; an empty list is never equivalent. */
 export class RunningSnapshotUnavailableError extends Error {
   readonly status: number | null;

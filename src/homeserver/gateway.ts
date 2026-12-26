@@ -20,6 +20,8 @@ import {
   unloadModel,
   downloadModel,
   getRunningSnapshot,
+  getRunningSnapshotWithActivity,
+  type BackendActivityEvidence,
   RunningSnapshotUnavailableError,
 } from "./model-admin.js";
 import { currentModel, delegate, getDelegateTelemetryModel, resolveTaskType, type DelegationOutcome } from "./orchestrator.js";
@@ -120,7 +122,7 @@ import { queryLatestSuccessfulM5InferenceAt } from "./inference-freshness.js";
 import { getDb } from "../db.js";
 import { handleOAuthRequest, isOAuthAccessToken, OAUTH_PUBLIC_PATHS, protectedResourceMetadataUrl, resolveAccessToken } from "./oauth.js";
 import { getCurrentModelLifecycleStartAtMsByModel } from "./model-lifecycle.js";
-import { diagnoseModelResidency, type ModelResidencyDiagnostic, type ModelResidencyFacts } from "./model-residency.js";
+import { diagnoseModelResidency, type ModelActivitySample, type ModelResidencyDiagnostic, type ModelResidencyFacts } from "./model-residency.js";
 import { startModelLifecycleObserver } from "./model-lifecycle-observer.js";
 import { canonicalizeModelFromTrustedCatalogue, canonicalizeModelTrusted, getTrustedCatalogue, peekTrustedCatalogue, warmCatalogue } from "./catalogue.js";
 import { modelFailureBackoffFor } from "./model-failure-backoff-state.js";
@@ -699,21 +701,20 @@ type ModelResidencyResponse =
   | { status: "unavailable"; resourceEvidence: ResourceEvidence; models?: never };
 
 /**
- * Activity provenance for /models/residency (INFER-376). Gateway admission counters are
- * aggregate (not per model) and cover only gateway-admitted traffic, so they can show that
- * the gateway is busy but never that a model or the backend is idle. No backend activity
- * probe is wired yet: per-model activity is therefore `unknown` / `not_probed`.
+ * Activity provenance for /models/residency (INFER-376). Gateway admission counters cover only
+ * gateway-admitted traffic; direct loopback `/slots` probes cover all backend traffic on ready
+ * llama-server entries (never calling llama-swap `/upstream/<model>/...`).
  */
 interface ActivityEvidence {
   gateway: {
     coverage: "gateway_admitted_only";
-    perModel: false;
+    perModel: true;
     inflight: number;
     ownerQueued: number;
     maintenance: "off" | "guest" | "exclusive";
     observedAt: string;
   };
-  backend: { status: "not_probed" };
+  backend: BackendActivityEvidence;
 }
 
 interface ResourceEvidence {
@@ -819,12 +820,13 @@ async function readModelResidency(
     servingPciAddress?: string;
     readServingGttUsed: (pciAddress: string) => Promise<number | null>;
   },
+  readModelInFlight?: (model: string) => number,
 ): Promise<ModelResidencyResponse> {
   const handlerStartedAtMs = performance.now(); // monotonic: a clock rewind must not extend the budget
   const resourceEvidence = await readResourceEvidence(admissionMode, readOom);
-  let running: Awaited<ReturnType<typeof getRunningSnapshot>>;
+  let snapshot: Awaited<ReturnType<typeof getRunningSnapshotWithActivity>>;
   try {
-    running = await getRunningSnapshot();
+    snapshot = await getRunningSnapshotWithActivity();
   } catch (error) {
     if (error instanceof RunningSnapshotUnavailableError) {
       // An unavailable observation is not an idle backend. Keep the response safe and
@@ -833,11 +835,33 @@ async function readModelResidency(
     }
     throw error;
   }
+  const running = snapshot.running;
+  const nowMs = Date.now();
   const models = [...new Set(running.map((entry) => entry.model))];
   const lastUseByModel = Object.fromEntries(
     models.map((model) => [model, getLatestSuccessfulModelUse("m5", model)] as const)
   ) as Record<string, LatestSuccessfulModelUse | null>;
   const lifecycleStartAtMsByModel = getCurrentModelLifecycleStartAtMsByModel(models);
+  const activitySamplesByModel: Record<string, ModelActivitySample[]> = Object.create(null);
+  const activeCountByModel: Record<string, number> = Object.create(null);
+  for (const model of models) {
+    const backendSamples = Object.hasOwn(snapshot.activitySamplesByModel, model)
+      ? snapshot.activitySamplesByModel[model]!
+      : [];
+    const samples: ModelActivitySample[] = [...backendSamples];
+    const gwActive = readModelInFlight === undefined ? null : Math.max(0, Math.floor(readModelInFlight(model)));
+    if (gwActive !== null) {
+      samples.push({
+        coverage: "gateway_admitted_only",
+        activeCount: gwActive,
+        observedAtMs: nowMs,
+      });
+    }
+    if (samples.length > 0) activitySamplesByModel[model] = samples;
+    const backendSample = backendSamples[0];
+    if (backendSample !== undefined) activeCountByModel[model] = backendSample.activeCount;
+    else if (gwActive !== null && gwActive > 0) activeCountByModel[model] = gwActive;
+  }
   const facts: ModelResidencyFacts = {
     lastUseAtMsByModel: Object.fromEntries(
       models.flatMap((model) => {
@@ -846,10 +870,10 @@ async function readModelResidency(
       })
     ),
     lifecycleStartAtMsByModel,
-    // A request-log row cannot establish current activity; absence is intentionally unknown.
-    activeCountByModel: {},
+    activeCountByModel,
+    activitySamplesByModel,
   };
-  const modelsOutput = diagnoseModelResidency({ running, facts, nowMs: Date.now() }).map((diagnostic) => {
+  const modelsOutput = diagnoseModelResidency({ running, facts, nowMs }).map((diagnostic) => {
     const use = lastUseByModel[diagnostic.model];
     return {
       model: diagnostic.model,
@@ -940,13 +964,13 @@ async function readModelResidency(
   const activityEvidence: ActivityEvidence = {
     gateway: {
       coverage: "gateway_admitted_only",
-      perModel: false,
+      perModel: true,
       inflight: admission.inflight,
       ownerQueued: admission.ownerQueued,
       maintenance: admission.maintenanceMode === true ? (admission.maintenanceScope ?? "guest") : "off",
-      observedAt: new Date().toISOString(),
+      observedAt: new Date(nowMs).toISOString(),
     },
-    backend: { status: "not_probed" },
+    backend: snapshot.backendActivity,
   };
   return { models: modelsOutput, hostMemory, gpuAttribution, resourceEvidence, activityEvidence };
 }
@@ -7060,6 +7084,7 @@ export async function handleRequest(
             : { servingPciAddress: cfg.hostMemoryAdmission.gpuServingPciAddress }),
           readServingGttUsed: hostMemoryDeps.readServingGttUsed ?? ((address) => readPciDeviceGttUsed(address)),
         },
+        (model) => controller.modelInFlight(model),
       );
       const status = residency.status === "unavailable" ? 503 : 200;
       sendJson(res, status, residency);

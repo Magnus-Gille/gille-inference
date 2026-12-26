@@ -270,11 +270,16 @@ evidence:
    from a sample covering **all backend traffic**, including direct loopback consumers that bypass
    the gateway. Any fresh positive sample is `active`. Everything else is `unknown`, never a
    guessed idle or busy.
-3. **Activity unknown**: no backend activity probe is wired yet, so every row currently reports
-   `unknown`/`not_probed`. The top-level `activityEvidence.gateway` shows the gateway's aggregate
-   `inflight`, `ownerQueued` and maintenance state with `coverage:"gateway_admitted_only"` and
-   `perModel:false`. A non-zero count shows that the gateway is busy. A zero count does **not**
-   show that a model or the backend is idle, because direct backend traffic is invisible to it.
+3. **Backend activity probe**: for each `ready` entry with an unambiguous local loopback port,
+   the gateway probes `GET http://127.0.0.1:<port>/slots` directly (1 s timeout, no redirects,
+   512 KiB cap, never calling llama-swap `/upstream/<model>/...` so cold models are never loaded).
+   `activityEvidence.backend` reports `status` (`probed` | `partial` | `unavailable` | `not_probed`),
+   `coverage` (`all_backend_traffic` | `null`), and `observedAt`. The top-level
+   `activityEvidence.gateway` shows aggregate `inflight`, `ownerQueued`, and maintenance state with
+   `coverage:"gateway_admitted_only"` and `perModel:true` (per-model gateway samples feed each row's
+   `activity`). A non-zero gateway count marks the row `active` even if `/slots` reports zero. A
+   gateway zero alone does **not** show that a model or the backend is idle when `/slots` probing is
+   unavailable or fails closed (`unknown`/`partial_coverage`).
 4. **Experiment readiness**: prior residency, the GPU lease, maintenance and host-memory admission
    can still refuse an experiment while nothing is active. Residency and activity never authorize
    starting work, unloading, or relaxing those safeguards.
