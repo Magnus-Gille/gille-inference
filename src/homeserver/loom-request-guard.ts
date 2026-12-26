@@ -35,7 +35,13 @@ const compiled = new Map<string, string>();
 
 /** The base64 table for a format; repeated formats reuse it. */
 function constraintFor(format: ResponseFormat): string {
-  const key = JSON.stringify(format);
+  let key: string;
+  try {
+    key = JSON.stringify(format);
+  } catch (error) {
+    if (error instanceof RangeError) throw new UnsupportedSchemaError("the schema is nested too deeply");
+    throw error;
+  }
   let table = compiled.get(key);
   if (table === undefined) {
     table = Buffer.from(compileResponseFormat(format)!.table).toString("base64");

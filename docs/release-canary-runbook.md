@@ -267,9 +267,10 @@ one stream at a time and does not test images or tool calls.
 programs are in `deploy/canary/loom/qwen4-json-package/`; weights and engine are the stock files.
 
 - **Two trees.** `loomBaseline` pins a second tree and `loom.baseline: true` runs an arm on it. Both trees must
-  serve the same weights. Stage the changed tree with `scripts/stage-loom-canary.py`: it hard-links unchanged
-  files from the staged stock tree, copies the changed ones from the repository and generates the token table
-  from the package's tokenizer. Without the stock tree it downloads about 40 GB.
+  pin the same weight files. Stage the stock tree first with `scripts/stage-loom-canary.py --baseline` (about
+  40 GB when it is not on the host), then the changed one without the flag: it hard-links unchanged files from
+  the stock tree, copies the changed ones from the repository and generates the token table from the package's
+  tokenizer. It refuses to download a file that the stock tree should hold.
 - **`json` group.** Every answer must finish and satisfy its schema. The suite talks to loom-serve without the
   gateway, so `--json-constraint` sends the table that the gateway would send. After a change to
   `src/homeserver/json-constraint.ts`, run `npx tsx scripts/build-loom-json-cases.ts`.

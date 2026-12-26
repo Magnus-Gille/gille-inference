@@ -297,7 +297,7 @@ export function createCanaryProcedure(paths: CanaryPaths = DEFAULT_CANARY_PATHS)
       what = `modellen i ${resolvedPath}`;
       try {
         const c = readConfig({ ...ctx, ...(open === null ? {} : { state: open }) });
-        what = `${c.model} (${c.ticket}), armar ${c.arms.map((a) => a.label).join(", ")}, port ${c.port}${c.loom === null ? "" : `, Loom-träd ${c.loom.root} (manifest ${c.loom.manifestSha256.slice(0, 12)})`}`;
+        what = `${c.model} (${c.ticket}), armar ${c.arms.map((a) => a.label).join(", ")}, port ${c.port}${c.loom === null ? "" : `, Loom-träd ${[c.loom, c.loomBaseline].flatMap((t) => (t === null ? [] : [`${t.root} (manifest ${t.manifestSha256.slice(0, 12)})`])).join(" och jämförelseträd ")}`}`;
         win = c.windowSeconds;
         floor = c.minStartUsableGiB;
       } catch (err) {

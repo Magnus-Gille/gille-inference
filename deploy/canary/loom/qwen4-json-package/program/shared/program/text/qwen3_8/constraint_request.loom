@@ -151,8 +151,8 @@ func.def public @constraint_validate(%table: buffer) {
   %classes = view.load %header[2] : view<8xi32> -> i32
   %start = view.load %header[3] : view<8xi32> -> i32
   %words = view.load %header[4] : view<8xi32> -> i32
-  %expected_magic = scalar.constant 826493516 : i32
-  %max_states = scalar.constant 16384 : i32
+  %expected_magic = scalar.constant 843270732 : i32
+  %max_states = scalar.constant 4096 : i32
   %max_classes = scalar.constant 256 : i32
   %is_magic = scalar.cmpi eq, %magic, %expected_magic : i32
   %few_states = scalar.cmpi ule, %states, %max_states : i32
@@ -189,10 +189,11 @@ func.def public @constraint_validate(%table: buffer) {
     scf.yield %next : i1
   }
   func.call @constraint_check(%mapped) : (i1)
-  %cells_bound = scalar.assume %cells32 [range(%cells32, 1, 16384)] : i32
+  // The largest table holds 65,464 moves after its 288-byte head.
+  %cells_bound = scalar.assume %cells32 [range(%cells32, 1, 65464)] : i32
   %cells = index.cast %cells_bound : i32 to index
   %moves = buffer.view %table[%header_bytes] : buffer -> view<[%cells]xi32>
-  %next_mask = scalar.constant 32767 : i32
+  %next_mask = scalar.constant 8191 : i32
   %tail = scalar.constant 65535 : i32
   %linked = scf.for %i = [%c0 to %cells step %c1](%ok = %true : i1) -> (i1) {
     %cell = index.cast %i : index to i32

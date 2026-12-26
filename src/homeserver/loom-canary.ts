@@ -122,6 +122,12 @@ export function parseLoomArm(value: unknown, what: string): LoomArm {
   };
 }
 
+/** Two trees are comparable only when every weight file is the same; null when it is. */
+export function loomWeightsProblem(tree: LoomManifest, baseline: LoomManifest): string | null {
+  const weights = (m: LoomManifest) => m.files.filter((f) => /\.(?:gguf|safetensors)$/.test(f.path)).map((f) => `${f.path} ${f.sha256}`).sort().join("\n");
+  return weights(tree) === weights(baseline) ? null : `${LOOM_PROBLEM_PREFIX}and its baseline pin different weight files`;
+}
+
 /** Parse the pinned manifest; provenance fields used only by the stage script are ignored here. */
 export function parseLoomManifest(text: string, expectedSha256: string): LoomManifest {
   if (createHash("sha256").update(text).digest("hex") !== expectedSha256) fail("the Loom manifest sha256 does not match the config");

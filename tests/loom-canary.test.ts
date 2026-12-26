@@ -14,6 +14,7 @@ import {
   loomDeployment,
   loomLoadFailure,
   loomTreeOf,
+  loomWeightsProblem,
   parseLoomManifest,
   socketPathProblem,
   verifyLoomTree,
@@ -175,6 +176,14 @@ describe("Loom canary config", () => {
       for (const f of differing) if (f.repoFile !== undefined) expect(sha(readFileSync(f.repoFile))).toBe(f.sha256);
       expect(differing.every((f) => f.repoFile !== undefined || f.generator !== undefined)).toBe(true);
       expect(differing.some((f) => /\.gguf$|^bin\//.test(f.path))).toBe(false);
+    });
+
+    it("refuses trees whose weight files differ, also beyond the target's first shard", () => {
+      const read = (tree: { manifest: string; manifestSha256: string }) => parseLoomManifest(readFileSync(tree.manifest, "utf8"), tree.manifestSha256);
+      const [json, stock] = [read(config.loom!), read(config.loomBaseline!)];
+      expect(loomWeightsProblem(json, stock)).toBeNull();
+      const files = stock.files.map((f) => (f.path.endsWith("-00002-of-00002.gguf") ? { ...f, sha256: "0".repeat(64) } : f));
+      expect(loomWeightsProblem(json, { ...stock, files })).toMatch(/different weight files/);
     });
 
     it("keeps the suite's compiled constraints up to date with the gateway's compiler", () => {
@@ -390,5 +399,24 @@ describe("stage-loom-canary.py", () => {
     writeFileSync(join(f.repo, repoFile), "// other\n");
     expect(f.stage().status).toBe(0);
     expect(readFileSync(join(f.root, "package/a.loom"), "utf8")).toBe(program);
+  });
+
+  it("stages the baseline first and never downloads what it should hold", () => {
+    const f = fixture();
+    const pin = (path: string, text: string, more: object) => ({ path, bytes: text.length, sha256: sha(text), ...more });
+    const baselineRoot = join(f.repo, "baseline");
+    writeFileSync(join(f.repo, "source.gguf"), "weights");
+    const tree = (name: string, root: string, linkFrom: string) => {
+      const manifest = JSON.stringify({ preset: "chat", sdk: {}, files: [pin("package/w.gguf", "weights", { linkFrom, url: "https://huggingface.co/x" })] });
+      writeFileSync(join(f.repo, name), manifest);
+      return { manifest: name, manifestSha256: sha(manifest), root };
+    };
+    writeFileSync(join(f.repo, "c.json"), JSON.stringify({
+      loom: tree("m.json", f.root, join(baselineRoot, "package/w.gguf")), loomBaseline: tree("b.json", baselineRoot, join(f.repo, "source.gguf")),
+    }));
+    expect(String(f.stage().stderr)).toMatch(/stage it first with --baseline/);
+    expect(f.stage("--baseline").status).toBe(0);
+    expect(f.stage().status).toBe(0);
+    expect(readFileSync(join(f.root, "package/w.gguf"), "utf8")).toBe("weights");
   });
 });

@@ -5,10 +5,12 @@
 //   [8..71]    one byte per input byte: its class
 //   [72..]     states x (classes + 1) moves; the last column is 1 when the
 //              rule may end in that state
-// A move is zero to reject. Its low 15 bits hold the next state plus one. A
-// zero high half consumes the byte. Otherwise the move enters another rule
+// A move is zero to reject. Its low 13 bits hold the next state plus one, and
+// bits 13-15 the frames that the document needs at least after the move. A move
+// that needs more than 24 frames in total is refused, so an accepted prefix can
+// always be completed. A zero high half consumes the byte. Otherwise the move enters another rule
 // without consuming it: 65535 leaves no frame, any other value is the state to
-// return to, plus one. Bit 15 marks a rule that enters no further rules. A
+// return to, plus one. A
 // state that may end but cannot consume the byte pops a frame and retries.
 //
 // A record is 36 i32 words: [0] active, [1] state, [2] depth, [3] zero,
@@ -62,9 +64,10 @@ func.def inline @constraint_run(%table: buffer, %origin: offset, %record: view<3
   %c16_i64 = scalar.constant 16 : i64
   %low_i64 = scalar.constant 65535 : i64
   %tail = scalar.constant 65535 : i32
-  %next_mask = scalar.constant 32767 : i32
-  %leaf_bit = scalar.constant 32768 : i32
-  %leaf_limit = scalar.constant 32 : i32
+  %next_mask = scalar.constant 8191 : i32
+  %need_mask = scalar.constant 7 : i32
+  %stack_limit = scalar.constant 32 : i32
+  %c13 = scalar.constant 13 : i32
   %nest_limit = scalar.constant 24 : i32
   %false = scalar.constant false : i1
   %true = scalar.constant true : i1
@@ -135,21 +138,26 @@ func.def inline @constraint_run(%table: buffer, %origin: offset, %record: view<3
       %f_alive, %f_count, %f_pushed = scf.if %frameless -> (i1, i32, i64) {
         scf.yield %true, %count, %pushed : i1, i32, i64
       } else {
-        %leaf = scalar.andi %move, %leaf_bit : i32
-        %is_leaf = scalar.cmpi ne, %leaf, %c0 : i32
-        %limit = scf.select %is_leaf, %leaf_limit, %nest_limit : i32
-        %depth = scalar.addi %kept, %count : i32
-        %shallow = scalar.cmpi ult, %depth, %limit : i32
-        %room = scalar.cmpi ult, %count, %c4 : i32
-        %fits = scalar.andi %shallow, %room : i1
+        %held = scalar.addi %kept, %count : i32
+        %shallow = scalar.cmpi ult, %held, %stack_limit : i32
+        %few = scalar.cmpi ult, %count, %c4 : i32
+        %room = scalar.andi %shallow, %few : i1
         %return_state = scalar.subi %target, %c1 : i32
         %return64 = scalar.extui %return_state : i32 to i64
         %shifted = scalar.shli %pushed, %c16_i64 : i64
         %joined = scalar.ori %shifted, %return64 : i64
         %more = scalar.addi %count, %c1 : i32
-        scf.yield %fits, %more, %joined : i1, i32, i64
+        scf.yield %room, %more, %joined : i1, i32, i64
       }
-      scf.yield %new_at, %f_alive, %next, %kept, %f_count, %f_pushed : i32, i1, i32, i32, i32, i64
+      %need_bits = scalar.shrui %move, %c13 : i32
+      %need = scalar.andi %need_bits, %need_mask : i32
+      %needs_none = scalar.cmpi eq, %need, %c0 : i32
+      %depth = scalar.addi %kept, %count : i32
+      %total = scalar.addi %depth, %need : i32
+      %within = scalar.cmpi ule, %total, %nest_limit : i32
+      %completes = scalar.ori %needs_none, %within : i1
+      %n_ok = scalar.andi %f_alive, %completes : i1
+      scf.yield %new_at, %n_ok, %next, %kept, %f_count, %f_pushed : i32, i1, i32, i32, i32, i64
     }
     %left = scalar.subi %fuel, %c1 : i32
     %has_fuel = scalar.cmpi ne, %left, %c0 : i32

@@ -8,7 +8,7 @@
   "runtimeBin": "/home/magnus/llama.cpp/releases/74e7f44650e264c311e777cd894e24f9847dc050/bin/llama-server",
   "loom": {
     "manifest": "deploy/canary/loom/qwen4-35b-a3b-ud-q4-k-xl-json-sdk-0.3.0.json",
-    "manifestSha256": "ef39192f4b9b36b7183577879c642aceccbf21978cea8cd539e7a70851b3af54",
+    "manifestSha256": "5d5a87198eabb5211f6dfe142d6a6cd8c856f0bfb438aa7640209e065a2a0c08",
     "root": "/home/magnus/loom/qwen4-35b-a3b-ud-q4-k-xl-json-sdk-0.3.0",
     "memoryGiB": 60,
     "targetSha256": "df7f699db92f4950ec820c89925eb40d912ea6a4c3f0388610b37ffe8a9421e6"

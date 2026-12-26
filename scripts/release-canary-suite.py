@@ -44,7 +44,8 @@ loopback or IP endpoint inside a GPU window still avoids the lookup entirely.
                  with thinking; every answer must finish and satisfy its schema. --json-constraint also
                  sends the compiled table that a constrained Loom package needs (INFER-693)
   json-mixed     two constrained and two ordinary streams at once; the ordinary ones must answer 391
-  json-speed     decode tokens/s of one prompt with and without the format, reported but not judged
+  json-speed     decode tokens/s of one prompt with and without the format, reported but not judged; the
+                 streamed answers under the format must be valid
   creative       only with --creative-out: a single-file HTML animation, saved as generated output
                  and statically screened for external resources (render it in an isolated browser
                  with network blocked before calling it self-contained)
@@ -745,6 +746,7 @@ def stream_once(args, chars: int, *, messages=None, cache_prompt: bool = False, 
     usage, timings = {}, {}
     chunks = 0
     done = False
+    finish = None
     with wall_clock(args, deadline), post(args.base_url, body, request_timeout(args, deadline), args.suite_end) as resp:
         for raw in bounded_lines(resp, args, deadline):
             line = raw.decode("utf-8", "replace").strip()
@@ -767,6 +769,7 @@ def stream_once(args, chars: int, *, messages=None, cache_prompt: bool = False, 
                 timings = obj["timings"]
             for choice in obj.get("choices", []):
                 delta = choice.get("delta", {})
+                finish = choice.get("finish_reason") or finish
                 if texts is not None and isinstance(delta.get("content"), str):
                     texts.append(delta["content"])
                 if delta.get("content") or delta.get("reasoning_content"):
@@ -806,6 +809,7 @@ def stream_once(args, chars: int, *, messages=None, cache_prompt: bool = False, 
         "filler_chars": chars,
         "prompt_tokens": prompt_tokens if is_count(prompt_tokens) and prompt_tokens > 0 else None,
         "completion_tokens": completion,
+        "finish_reason": finish if isinstance(finish, str) and len(finish) <= 32 else None,
         "ttft_s": round(first - t0, 4),
         "decode_tps": round(decode_tps, 2) if decode_tps else None,
         "decode_source": source,
@@ -1160,11 +1164,16 @@ def json_fields(args, case: dict) -> dict:
     return {**fields, "constraint": case["constraint"]} if args.json_constraint else fields
 
 
+def refuse_constant(name: str):
+    """Python reads NaN and Infinity; JSON has neither."""
+    raise ValueError(f"{name} is not JSON")
+
+
 def json_verdict(case: dict, text: str, finish) -> str:
     if finish != "stop":
         return f"unfinished ({finish})"
     try:
-        value = json.loads(text)
+        value = json.loads(text, parse_constant=refuse_constant)
     except ValueError:
         return "not JSON"
     form = case["response_format"]
@@ -1242,12 +1251,20 @@ def json_checks(args, results):
     def speed():
         case = next(case for case in cases if case["name"] == "invoice")
         messages = lambda: [{"role": "user", "content": f"Note {secrets.token_hex(4)}.\n{case['prompt']} Answer as JSON."}]  # noqa: E731
-        rows = {name: [stream_once(args, 0, messages=messages(), extra={"max_tokens": args.max_tokens * 4, **extra}) for _ in range(args.speed_reps)]
-                for name, extra in (("free", {}), ("constrained", json_fields(args, case)))}
+        rows = {"free": [], "constrained": []}
+        for name, extra in (("free", {}), ("constrained", json_fields(args, case))):
+            for _ in range(args.speed_reps):
+                texts = []
+                row = stream_once(args, 0, messages=messages(), extra={"max_tokens": args.max_tokens * 4, **extra}, texts=texts)
+                if name == "constrained":
+                    row["verdict"] = json_verdict(case, "".join(texts), row["finish_reason"])
+                rows[name].append(row)
+        verdicts = [row["verdict"] for row in rows["constrained"]]
         def median(name, key):
             values = [r[key] for r in rows[name] if r[key] is not None]
             return round(statistics.median(values), 3) if values else None
-        record(results, "json-speed", all(median(name, "decode_tps") is not None for name in rows),
+        record(results, "json-speed", all(v == "valid" for v in verdicts) and all(median(name, "decode_tps") is not None for name in rows),
+               verdicts=verdicts,
                **{f"{key}_{name}": median(name, key) for name in rows for key in ("decode_tps", "ttft_s")}, runs=rows)
     run_check(results, "json-speed", speed)
 

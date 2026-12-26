@@ -57,6 +57,7 @@ import {
   loomDeployment,
   loomLoadFailure,
   loomTreeOf,
+  loomWeightsProblem,
   parseLoomManifest,
   snapshotLoomTree,
   socketGet,
@@ -461,6 +462,10 @@ async function staticProblems(
     }
     loomOk = (loomOk ?? true) && problem === null;
     if (problem !== null) problems.push(problem);
+  }
+  if (loomOk === true && config.loom !== null && config.loomBaseline !== null) {
+    const problem = loomWeightsProblem(readLoomManifest(config, config.loom, repo), readLoomManifest(config, config.loomBaseline, repo));
+    if (problem !== null) { loomOk = false; problems.push(problem); }
   }
   const hasBenchmark = config.arms.some((a) => a.benchmark !== undefined);
   let runtimeBinarySha256: string | null = null;

@@ -945,8 +945,8 @@
     },
     {
       "path": "package/program/shared/motif/sequence/qwen3_8/constraint_automaton.loom",
-      "bytes": 11773,
-      "sha256": "58c1e2c6bf92751fe9e1e32d48dd71d8a385dc9f99321e87854f1d6e37334379",
+      "bytes": 12187,
+      "sha256": "23c27f9d61be11b274bf68faf45015bc798514998e856f62dfa211e94a3071e1",
       "repoFile": "deploy/canary/loom/qwen4-json-package/program/shared/motif/sequence/qwen3_8/constraint_automaton.loom"
     },
     {
@@ -1123,8 +1123,8 @@
     },
     {
       "path": "package/program/shared/program/text/qwen3_8/constraint_request.loom",
-      "bytes": 9762,
-      "sha256": "d6dae62a9eeeb17fa635a566f5ae53808655aa86ad8c5dbbc69c2010fc94639b",
+      "bytes": 9827,
+      "sha256": "9f5111a1b4e82d6ae0414e24a02d8b24e1b35bda0f1a53bb883fd7eb4965a946",
       "repoFile": "deploy/canary/loom/qwen4-json-package/program/shared/program/text/qwen3_8/constraint_request.loom"
     },
     {

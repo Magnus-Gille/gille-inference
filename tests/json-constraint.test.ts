@@ -54,6 +54,83 @@ describe("JSON constraint compiler (INFER-694)", () => {
   });
 });
 
+describe("JSON constraint review findings (INFER-694, PR #778)", () => {
+  const compile = (schema: JsonValue) => compileResponseFormat({ type: "json_schema", json_schema: { schema } })!;
+  const LONG = "x".repeat(150_000);
+
+  it.each<[string, JsonValue]>([
+    ["a long const", { const: LONG }],
+    ["a long property name", { type: "object", properties: { [LONG]: true } }],
+    ["a repeated long literal", { anyOf: Array.from({ length: 4000 }, () => ({ $ref: "#/$defs/a" })), $defs: { a: { const: LONG } } }],
+    ["a large enum behind references", { type: "array", items: { anyOf: Array.from({ length: 3000 }, () => ({ $ref: "#/$defs/a" })) }, $defs: { a: { enum: Array.from({ length: 4000 }, (_, n) => n) } } }],
+    ["many required names", { type: "object", properties: { a: true }, required: Array.from({ length: 300_000 }, () => "a") }],
+    ["many types", { type: Array.from({ length: 300_000 }, () => "null") }],
+    ["a deeply nested const", { const: JSON.parse("[".repeat(100_000) + "]".repeat(100_000)) as JsonValue }],
+  ])("refuses %s quickly", (_name, schema) => {
+    const start = performance.now();
+    expect(() => compile(schema)).toThrow(UnsupportedSchemaError);
+    expect(performance.now() - start).toBeLessThan(1000);
+  });
+
+  it("turns a deeply nested format into a refusal, not an exception", () => {
+    const body = { response_format: { type: "json_schema", json_schema: { schema: { const: JSON.parse("[".repeat(100_000) + "]".repeat(100_000)) } } } };
+    expect(prepareLoomRequest("qwen4-35b-a3b-loom", body, new Set(["qwen4-35b-a3b-loom"]))?.param).toBe("response_format");
+  });
+
+  it.each<[JsonValue]>([
+    [{ type: "object", properties: { p: { $ref: "#name" } }, $defs: { a: { $anchor: "name", type: "string" } } }],
+    [{ $ref: "#/$defs/%E0%A4%A" }],
+    [{ $ref: `#/${"a".repeat(2000)}` }],
+    [{ type: "object", properties: { p: { $id: "other", $ref: "#/$defs/a" } }, $defs: { a: { type: "string" } } }],
+  ])("refuses the reference in %j", (schema) => expect(() => compile(schema)).toThrow(UnsupportedSchemaError));
+
+  it("resolves an escaped JSON pointer", () => {
+    expect(matches({ $ref: "#/$defs/a~1b%20c", $defs: { "a/b c": { type: "null" } } }, "null")).toBe(true);
+  });
+
+  it("never spells the tool marker, but can express it escaped", () => {
+    expect(matches(null, '{"a":"<tool_call>"}')).toBe(false);
+    expect(matches(null, '{"<tool_call>":1}')).toBe(false);
+    expect(matches(null, '{"a":"<<tool_<tool_call>"}')).toBe(false);
+    expect(matches(null, '{"a":"<<tool_call <b> <tool_call"}')).toBe(true);
+    expect(matches(null, '{"a":"\\u003ctool_call>"}')).toBe(true);
+    expect(matches({ const: "a<tool_call>" }, '"a<tool_call>"')).toBe(false);
+    expect(matches({ const: "a<tool_call>" }, '"a\\u003ctool_call>"')).toBe(true);
+    expect(matches({ type: "string", minLength: 1 }, '"x<tool_call>"')).toBe(false);
+    expect(matches({ type: "string", minLength: 1 }, '"x<b>"')).toBe(true);
+    expect(matches({ type: "string", maxLength: 20 }, '"<tool_call>"')).toBe(false);
+  });
+
+  it("never reaches a point where nothing can follow", () => {
+    const deep: JsonValue = { $ref: "#/$defs/n", $defs: { n: { type: "object", required: ["k"], properties: { k: { anyOf: [{ $ref: "#/$defs/n" }, { type: "null" }] } } } } };
+    // Every value of "p" would have to contain another one, so only documents without "p" exist.
+    const endless: JsonValue = { type: "object", properties: { a: { type: "null" }, p: { $ref: "#/$defs/n" } }, $defs: { n: { type: "object", required: ["k"], properties: { k: { $ref: "#/$defs/n" } } } } };
+    expect(() => compile({ $ref: "#/$defs/n", $defs: endless["$defs"] as JsonValue })).toThrow(/matches no document/);
+    let seed = 1;
+    const random = (n: number) => (seed = (seed * 48_271) % 2_147_483_647) % n;
+    for (const constraint of [compileResponseFormat({ type: "json_object" })!, compile(TREE), compile(deep), compile(endless), compile(PERSON)]) {
+      for (let run = 0; run < 25; run++) {
+        const matcher = new Matcher(constraint);
+        for (let step = 0; step < 400; step++) {
+          // Prefer the bytes that open new levels.
+          const order = Array.from({ length: 256 }, (_, b) => b).sort(() => random(3) - 1);
+          const wanted = random(3) > 0 ? [0x7b, 0x5b, 0x3a, 0x22, ...order] : order;
+          if (!wanted.some((byte) => matcher.accept(Uint8Array.of(byte)))) {
+            expect(matcher.complete).toBe(true);
+            break;
+          }
+        }
+      }
+    }
+    const matcher = new Matcher(compileResponseFormat({ type: "json_object" })!);
+    let levels = 0;
+    while (matcher.accept(encoder.encode('{"x":'))) levels++;
+    expect(levels).toBeGreaterThan(20);
+    expect(matcher.accept(encoder.encode(`1${"}".repeat(levels)}`)) || matcher.accept(encoder.encode(`{}${"}".repeat(levels)}`))).toBe(true);
+    expect(matcher.complete).toBe(true);
+  });
+});
+
 describe("JSON constraint limits (INFER-694)", () => {
   const compile = (schema: JsonValue) => compileResponseFormat({ type: "json_schema", json_schema: { schema } })!;
   const fields = (count: number): JsonValue => {
