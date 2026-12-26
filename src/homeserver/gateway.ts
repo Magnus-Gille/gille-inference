@@ -1,4 +1,5 @@
 import { stripToolsForToolChoiceNone, TOOL_CHOICE_NONE_CONTRACT } from "./tool-choice-none.js";
+import { LOOM_MODEL_IDS, unsupportedLoomField, unsupportedLoomMessage } from "./loom-request-guard.js";
 import { createServer, type Server, type IncomingHttpHeaders, type IncomingMessage, type ServerResponse } from "node:http";
 import { attributeGpuMemory, type GpuAttribution } from "./gpu-attribution.js";
 import { timingSafeEqual, createHash, randomUUID } from "node:crypto";
@@ -133,7 +134,7 @@ import { AudioUploadAdmission } from "./audio-upload-admission.js";
 import { parseImageRequest, isImageRequestError, IMAGE_MODEL_IDS } from "./image-request.js";
 import { autoExcludedModels, grantOnlyDenied, readAttestation, readRootOwnedFile, type PublishedAttestation } from "./grant-only-models.js";
 import { evalCpuIdentityHeaders, evalCpuMemoryRefusal, evalCpuSocketPath, readEvalCpuKey } from "./eval-cpu-lane.js";
-import { Agent as UndiciAgent } from "undici";
+import { backendInit } from "./backend-fetch.js";
 import { isSystemOneDecisionModel, parseSystemOneBody, SystemOneRequestError, SystemOneResponseError, systemOneTokenReservation,
   SYSTEMONE_MAX_BODY_BYTES,
   validateSystemOneResponse, type SystemOneRequest } from "./systemone-request.js";
@@ -1779,17 +1780,6 @@ function readEvalAttestation(cfg: HomeserverConfig, model: string): PublishedAtt
     (dir, file) => readRootOwnedFile(dir, file, cfg.modelAttestationOwnerUid ?? 0));
 }
 
-/** One keep-alive dispatcher per sidecar socket (INFER-597). */
-const evalSocketDispatchers = new Map<string, UndiciAgent>();
-function evalSocketDispatcher(socketPath: string): UndiciAgent {
-  let agent = evalSocketDispatchers.get(socketPath);
-  if (agent === undefined) {
-    agent = new UndiciAgent({ connect: { socketPath } });
-    evalSocketDispatchers.set(socketPath, agent);
-  }
-  return agent;
-}
-
 const evalLaneControllers = new WeakMap<AdmissionController, AdmissionController>();
 function evalLaneController(controller: AdmissionController, cfg: HomeserverConfig): AdmissionController {
   let lane = evalLaneControllers.get(controller);
@@ -1936,12 +1926,12 @@ async function handleEmbeddingProxy(
         return ZERO_RESULT;
       }
     }
-    const upstream = await fetch(`${cfg.embeddingBaseUrl}/embeddings`, {
+    const upstream = await fetch(`${cfg.embeddingBaseUrl}/embeddings`, backendInit({
       method: "POST",
       headers: { "content-type": "application/json", ...currentTraceHeaders() },
       body: JSON.stringify(request.upstreamBody),
       signal: AbortSignal.any([AbortSignal.timeout(cfg.callTimeoutMs), clientGone.signal]),
-    });
+    }, cfg.callTimeoutMs));
     if (!upstream.ok) {
       await upstream.body?.cancel().catch(() => undefined);
       const invalidInput = upstream.status === 400 || upstream.status === 413;
@@ -2067,15 +2057,14 @@ async function handleSystemOneProxy(
   });
   try {
     // INFER-352: the backend's HTTP answer ends this request's start lease; a failed call keeps it.
-    const upstream = await dispatchHoldingLease(startLease, () => fetch(evalSocket !== null ? "http://eval-cpu/v1/systemone" : `${cfg.lmStudioBaseUrl}/systemone`, {
+    const upstream = await dispatchHoldingLease(startLease, () => fetch(evalSocket !== null ? "http://eval-cpu/v1/systemone" : `${cfg.lmStudioBaseUrl}/systemone`, backendInit({
       method: "POST",
       headers: { "content-type": "application/json", ...currentTraceHeaders(),
         ...(evalKey !== null ? { authorization: `Bearer ${evalKey}` } : {}) },
       body: JSON.stringify(req.body),
       signal: AbortSignal.any([AbortSignal.timeout(cfg.callTimeoutMs), clientGone.signal]),
       // INFER-597: the sidecar's UNIX socket, which only root and the gateway's group can reach.
-      ...(evalSocket !== null ? { dispatcher: evalSocketDispatcher(evalSocket) } : {}),
-    } as RequestInit));
+    }, cfg.callTimeoutMs, evalSocket ?? undefined)));
     // Project a closed code only; never forward upstream messages or HTML.
     if (!upstream.ok) {
       // Only Clef's reviewed template (ubatch = ctx = contract) gives a 500 that can mean "input too large".
@@ -2572,13 +2561,13 @@ async function handleChatProxy(
         });
       }
       // INFER-352: the backend's HTTP answer ends the start lease; a failed call keeps it.
-      upstream = await dispatchHoldingLease(startLease, () => fetch(`${cfg.lmStudioBaseUrl}/chat/completions`, {
+      upstream = await dispatchHoldingLease(startLease, () => fetch(`${cfg.lmStudioBaseUrl}/chat/completions`, backendInit({
         method: "POST",
         headers: { "content-type": "application/json", ...currentTraceHeaders() },
         body: JSON.stringify(body),
         // Abort on EITHER the call timeout OR a client disconnect (whichever fires first).
         signal: AbortSignal.any([AbortSignal.timeout(cfg.callTimeoutMs), clientGone.signal]),
-      }));
+      }, cfg.callTimeoutMs)));
     } catch (err) {
     // #22: a client disconnect during the initial fetch — bill 0, record a distinct outcome, and
     // do NOT misclassify it as an upstream timeout. The client is gone, so the envelope is moot.
@@ -3401,6 +3390,10 @@ function parseDelegateBody(rawBody: string): DelegateParse {
     if (!parsed.ok) {
       return { ok: false, param: "responseFormat", message: parsed.message };
     }
+    const modelId = typeof body["modelId"] === "string" ? body["modelId"] : null;
+    if (unsupportedLoomField(modelId, { response_format: parsed.value }) !== null) {
+      return { ok: false, param: "responseFormat", message: unsupportedLoomMessage(modelId as string, "responseFormat") };
+    }
     responseFormat = parsed.value;
   }
   let learningTaskStamp: HuginRequestStamp | undefined;
@@ -3691,6 +3684,7 @@ function scheduleReviewCascadeAfterDelegate(
             temperature: 0,
             responseFormat: { type: "json_object" },
             signal: call.signal,
+            deadlineMs: cascadeCfg.timeoutMs,
             startLease: guard.hooks,
           });
           if (signal.aborted) return { ok: false, cancelled: true, latencyMs: result.durationMs };
@@ -4087,11 +4081,11 @@ async function handleAudioTranscriptionAdmitted(
 
     let upstream: Response;
     try {
-      upstream = await fetch(`${backendUrl}/inference`, {
+      upstream = await fetch(`${backendUrl}/inference`, backendInit({
         method: "POST",
         body: form,
         signal: AbortSignal.timeout(cfg.callTimeoutMs),
-      });
+      }, cfg.callTimeoutMs));
     } catch (err) {
       // Graceful degradation: reuse the same envelopes/outcomes as the chat path. Charge 0.
       const kind = classifyUpstreamError(err);
@@ -6666,7 +6660,7 @@ export async function handleRequest(
           try {
             chatModel = (await listModels()).find((candidate) =>
               !isSystemOneDecisionModel(candidate.key, autoExcludedModels(cfg)) &&
-              !isEmbeddingModel(candidate.key))?.key;
+              !LOOM_MODEL_IDS.has(candidate.key) && !isEmbeddingModel(candidate.key))?.key;
           } catch {
             chatModel = null;
           }
@@ -6720,6 +6714,14 @@ export async function handleRequest(
       // INFER-608: llama.cpp still renders tools for tool_choice "none", so call markup leaks into
       // content; remove them so the template never sees them.
       stripToolsForToolChoiceNone(parsed.obj);
+      const ignoredField = unsupportedLoomField(parsed.model, parsed.obj);
+      if (ignoredField !== null) {
+        lctx.status = 400; lctx.outcome = "bad_request"; lctx.errorClass = "invalid_request_error";
+        sendError(res, makeError("invalid_request_error", {
+          param: ignoredField, message: unsupportedLoomMessage(parsed.model as string, ignoredField),
+        }));
+        return;
+      }
       // A non-positive max_tokens (0 / negative) would collapse the quota reservation — reject
       // it outright rather than silently clamp it to the cap.
       if (parsed.requestedMax !== null && parsed.requestedMax <= 0) {

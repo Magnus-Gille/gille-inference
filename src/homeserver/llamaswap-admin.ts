@@ -14,6 +14,7 @@
  *   -c <N>  or  --ctx-size <N>
  */
 
+import { backendInit } from "./backend-fetch.js";
 import { loadConfig } from "./config.js";
 import { isLoopbackOrigin, portFromRunningRow } from "./residency-generation.js";
 import { dispatchHoldingLease } from "./host-memory-admission.js";
@@ -507,13 +508,13 @@ export async function loadModel(
       }));
       const res = await dispatchHoldingLease(lease ?? null, () => fetchWithTimeout(
         `${origin}/v1/chat/completions`,
-        {
+        backendInit({
           method: "POST",
           redirect: "manual",
           headers: { "content-type": "application/json", "content-length": once.contentLength },
           body: once.body,
           duplex: "half",
-        } as RequestInit,
+        } as RequestInit, timeoutMs),
         timeoutMs
       ));
       const durationMs = Date.now() - start;

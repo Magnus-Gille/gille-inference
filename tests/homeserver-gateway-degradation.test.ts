@@ -939,6 +939,28 @@ describe("R6 graceful degradation — upstream + streaming failures", () => {
     });
   }
 
+  it("INFER-685: refuses what a Loom entry would silently ignore, on chat and /delegate", async () => {
+    const k = mintKey({ alias: "loom-guard", tier: "owner", scope: "admin" }, DEFAULTS);
+    const model = "qwen4-35b-a3b-loom";
+    for (const [param, extra] of [
+      ["response_format", { response_format: { type: "json_object" } }],
+      ["stop", { stop: ["END"] }],
+      ["tool_choice", { tool_choice: "required", tools: [] }],
+    ] as const) {
+      const res = await chat(gatewayPort, k.plaintextKey, { model, ...extra });
+      expect([res.status, ((await res.json()) as { error: { param: string } }).error.param]).toEqual([400, param]);
+      // The llama.cpp entry keeps serving the same request.
+      const llama = await chat(gatewayPort, k.plaintextKey, { model: "qwen4-35b-a3b", ...extra });
+      expect(llama.status).toBe(200);
+      await llama.text();
+    }
+    const plain = await chat(gatewayPort, k.plaintextKey, { model, response_format: { type: "text" }, stop: null, tool_choice: "auto" });
+    expect(plain.status).toBe(200);
+    await plain.text();
+    const delegated = await delegateReq(k.plaintextKey, { prompt: "x", modelId: model, responseFormat: { type: "json_object" } });
+    expect([delegated.status, ((await delegated.json()) as { error: { param: string } }).error.param]).toEqual([400, "responseFormat"]);
+  });
+
   it("#14 /delegate missing prompt → 400 invalid_request_error param=prompt", async () => {
     const k = mintKey({ alias: "del-noprompt", tier: "owner", scope: "admin" }, DEFAULTS);
     const res = await delegateReq(k.plaintextKey, {});
@@ -1051,6 +1073,17 @@ describe("R6 graceful degradation — MCP runChatCompletion upstream failures", 
       creditLimit: rec!.creditLimit,
     };
   }
+
+  it("INFER-685: ask refuses constrained JSON on a Loom entry before it reaches the backend", async () => {
+    const k = mintKey({ alias: "mcp-loom-guard", tier: "guest", creditLimit: 1_000_000 }, DEFAULTS);
+    const cfg = { ...loadConfig(), lmStudioBaseUrl: `http://127.0.0.1:${deadPort}/v1` };
+    const controller = new AdmissionController({ maxInflight: 2, ownerQueueMaxMs: 1000, retryAfterAtCapSeconds: 2 });
+    const ask = (model: string) => runChatCompletion(makePrincipal(lookupKey(k.plaintextKey)!), cfg, controller, noopInflight, {
+      model, messages: [{ role: "user", content: "hi" }], maxTokens: 16, responseFormat: { type: "json_object" },
+    });
+    expect(await ask("qwen4-35b-a3b-loom")).toMatchObject({ ok: false, code: "invalid_request" });
+    expect(await ask("qwen4-35b-a3b")).toMatchObject({ ok: false, code: "upstream_error" });
+  });
 
   it("connection refused → ok:false upstream_error, credits reconciled to 0", async () => {
     const k = mintKey({ alias: "mcp-deg-refused", tier: "guest", creditLimit: 1_000_000 }, DEFAULTS);

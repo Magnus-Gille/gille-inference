@@ -27,6 +27,7 @@
  *  - FAIL-SAFE: an unknown/absent route escalates to a frontier model, never a blank local id.
  */
 
+import { LOOM_MODEL_IDS } from "./loom-request-guard.js";
 import { TASK_TYPES } from "./taxonomy.js";
 import type { LedgerReportRow } from "./ledger.js";
 import type { RegistryEntry } from "./scout-types.js";
@@ -300,7 +301,8 @@ export function selectRoutingEntry(
   minSamples: number,
   servableModelIds?: ReadonlySet<string>
 ): GeneratedRoutingEntry {
-  const forTypeAll = rows.filter((r) => r.taskType === taskType);
+  // INFER-685: a Loom entry is an explicit choice, so its evidence never makes it a route.
+  const forTypeAll = rows.filter((r) => r.taskType === taskType && !LOOM_MODEL_IDS.has(r.modelId));
   const forType = servableModelIds
     ? forTypeAll.filter((r) => servableModelIds.has(r.modelId))
     : forTypeAll;
