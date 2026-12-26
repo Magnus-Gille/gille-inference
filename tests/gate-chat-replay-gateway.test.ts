@@ -17,7 +17,7 @@ import {
   replayWithRetry,
   resolveReplayTarget,
 } from "../scripts/gate-chat-replay.js";
-import { CaptureSuppressionError } from "../src/homeserver/gateway-job-client.js";
+import { CaptureSuppressionError, isOwnAddress } from "../src/homeserver/gateway-job-client.js";
 
 const ROOT = resolve(import.meta.dirname, "..");
 const TSX = join(ROOT, "node_modules/tsx/dist/cli.mjs");
@@ -59,7 +59,7 @@ async function gateway(handler: (req: IncomingMessage, res: ServerResponse, body
 }
 
 function answer(res: ServerResponse, status: number, body: unknown, headers: Record<string, string> = {}): void {
-  res.writeHead(status, { "content-type": "application/json", "x-content-capture": "suppressed", ...headers });
+  res.writeHead(status, { "content-type": "application/json", "x-content-capture": "suppressed", "x-served-model": "second-model", ...headers });
   res.end(JSON.stringify(body));
 }
 const completion = (content: string) => ({ choices: [{ message: { content } }] });
@@ -157,7 +157,7 @@ describe("replay gateway target", () => {
 
 describe("checkReplayGateway", () => {
   it("sends nothing to an address of another machine", async () => {
-    await expect(checkReplayGateway({ baseUrl: "http://100.64.0.10:8080/v1", apiKey: KEY }, "m")).rejects.toThrow(/not an address of this machine/);
+    await expect(checkReplayGateway({ baseUrl: "http://100.64.0.10:8080/v1", apiKey: KEY }, "m")).rejects.toThrow(/not provably an address/);
   });
 
   it("accepts only an owner inference key for the one model", async () => {
@@ -167,6 +167,11 @@ describe("checkReplayGateway", () => {
       await expect(checkReplayGateway({ baseUrl: await gateway(refuse, true, key), apiKey: KEY }, "second-model"), JSON.stringify(key))
         .rejects.toBeInstanceOf(ReplayAuthError);
     }
+  });
+
+  it("trusts no address when the kernel lets any address be bound", async () => {
+    await expect(isOwnAddress("127.0.0.1", false)).resolves.toBe(true);
+    await expect(isOwnAddress("127.0.0.1", true)).resolves.toBe(false);
   });
 
   it("keeps the Retry-After of either check", async () => {
@@ -184,16 +189,23 @@ describe("checkReplayGateway", () => {
 });
 
 describe("replayOnce", () => {
+  it("does not score an answer that the gateway did not verify as the secondary model", async () => {
+    for (const served of ["", "other-model"]) {
+      const baseUrl = await gateway((_req, res) => answer(res, 200, completion("hi"), { "x-served-model": served }));
+      await expect(replayOnce({ baseUrl, apiKey: KEY }, "second-model", MESSAGES, 64)).rejects.toThrow(/not verified as second-model/);
+    }
+  });
+
   it("authenticates and suppresses content capture", async () => {
     let seen: { headers: IncomingMessage["headers"]; body: Record<string, unknown> } | undefined;
     const baseUrl = await gateway((req, res, body) => {
       seen = { headers: req.headers, body: JSON.parse(body) as Record<string, unknown> };
       answer(res, 200, completion("hi"));
     });
-    await expect(replayOnce({ baseUrl, apiKey: KEY }, "m", MESSAGES, 64)).resolves.toBe("hi");
+    await expect(replayOnce({ baseUrl, apiKey: KEY }, "second-model", MESSAGES, 64)).resolves.toBe("hi");
     expect(seen?.headers["authorization"]).toBe(`Bearer ${KEY}`);
     expect(seen?.headers["x-content-capture"]).toBe("none");
-    expect(seen?.body).toEqual({ model: "m", messages: MESSAGES, max_tokens: 64, temperature: 0 });
+    expect(seen?.body).toEqual({ model: "second-model", messages: MESSAGES, max_tokens: 64, temperature: 0 });
   });
 
   it("classifies missing suppression, auth failure and busy, and redacts the key", async () => {
@@ -201,15 +213,15 @@ describe("replayOnce", () => {
       res.writeHead(200, { "content-type": "application/json" });
       res.end(JSON.stringify(completion("hi")));
     });
-    await expect(replayOnce({ baseUrl: bare, apiKey: KEY }, "m", MESSAGES, 64)).rejects.toBeInstanceOf(CaptureSuppressionError);
+    await expect(replayOnce({ baseUrl: bare, apiKey: KEY }, "second-model", MESSAGES, 64)).rejects.toBeInstanceOf(CaptureSuppressionError);
 
     const denied = await gateway((_req, res) => answer(res, 401, { error: `bad key ${KEY}` }));
-    const authError = await replayOnce({ baseUrl: denied, apiKey: KEY }, "m", MESSAGES, 64).catch((e: unknown) => e);
+    const authError = await replayOnce({ baseUrl: denied, apiKey: KEY }, "second-model", MESSAGES, 64).catch((e: unknown) => e);
     expect(authError).toBeInstanceOf(ReplayAuthError);
     expect(String(authError)).not.toContain(KEY);
 
     const busy = await gateway((_req, res) => answer(res, 503, { error: "maintenance" }, { "retry-after": "7" }));
-    await expect(replayOnce({ baseUrl: busy, apiKey: KEY }, "m", MESSAGES, 64)).rejects.toMatchObject({ retryAfterMs: 7000 });
+    await expect(replayOnce({ baseUrl: busy, apiKey: KEY }, "second-model", MESSAGES, 64)).rejects.toMatchObject({ retryAfterMs: 7000 });
   });
 });
 
@@ -220,7 +232,7 @@ describe("replayOnce with a body that breaks off", () => {
       res.write("partial");
       setTimeout(() => res.destroy(), 20);
     });
-    const error = await replayOnce({ baseUrl, apiKey: KEY }, "m", MESSAGES, 64).catch((e: unknown) => e);
+    const error = await replayOnce({ baseUrl, apiKey: KEY }, "second-model", MESSAGES, 64).catch((e: unknown) => e);
     expect(error).toBeInstanceOf(type);
     if (error instanceof ReplayBusyError) expect(error.retryAfterMs).toBe(9000);
   });
@@ -231,7 +243,7 @@ it("counts a refused connection as retryable", async () => {
   await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
   const { port } = server.address() as { port: number };
   await new Promise<void>((done) => server.close(() => done()));
-  await expect(replayOnce({ baseUrl: `http://127.0.0.1:${port}/v1`, apiKey: KEY }, "m", MESSAGES, 64)).rejects.toBeInstanceOf(ReplayBusyError);
+  await expect(replayOnce({ baseUrl: `http://127.0.0.1:${port}/v1`, apiKey: KEY }, "second-model", MESSAGES, 64)).rejects.toBeInstanceOf(ReplayBusyError);
 });
 
 describe("replayWithRetry", () => {

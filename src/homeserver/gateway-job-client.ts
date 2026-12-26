@@ -112,7 +112,8 @@ export function resolveGatewayJobTarget(opts: GatewayJobTargetOptions): GatewayJ
     throw new Error(`--gateway-url is not supported by ${job}; set ${urlVar}`);
   }
   // With this Node option the global fetch may hand the key and the prompts to a proxy.
-  if (onBox && ((env["NODE_USE_ENV_PROXY"] ?? "") !== "" || /--use-env-proxy/.test(env["NODE_OPTIONS"] ?? ""))) {
+  if (onBox && ((env["NODE_USE_ENV_PROXY"] ?? "") !== "" ||
+    [env["NODE_OPTIONS"] ?? "", ...process.execArgv].some((option) => option.includes("--use-env-proxy")))) {
     throw new Error(`${job} talks to this machine only; unset NODE_USE_ENV_PROXY and --use-env-proxy`);
   }
   const rawUrl = (opts.gatewayUrlFlag ?? env[urlVar] ?? "").trim();
@@ -173,11 +174,24 @@ export interface GatewayCheck {
   retryAfterMs: number | null;
 }
 
+/** Linux can be told to let any address be bound; then a successful bind proves nothing. */
+function nonlocalBindAllowed(): boolean {
+  if (process.platform !== "linux") return false;
+  return ["ipv4", "ipv6"].some((family) => {
+    try {
+      return readFileSync(`/proc/sys/net/${family}/ip_nonlocal_bind`, "utf8").trim() !== "0";
+    } catch (err) {
+      return (err as NodeJS.ErrnoException).code !== "ENOENT"; // no such family on this kernel
+    }
+  });
+}
+
 /**
  * True when `hostname` is an address of this machine. Only a local address can be bound, and trying it
  * needs no interface listing, which the hardened unit does not allow (AF_NETLINK).
  */
-export function isOwnAddress(hostname: string): Promise<boolean> {
+export function isOwnAddress(hostname: string, nonlocalBind = nonlocalBindAllowed()): Promise<boolean> {
+  if (nonlocalBind) return Promise.resolve(false);
   return new Promise((done) => {
     const probe = createServer();
     probe.once("error", () => done(false));

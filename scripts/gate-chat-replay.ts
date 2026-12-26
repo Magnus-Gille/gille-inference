@@ -375,7 +375,7 @@ export class ReplayBusyError extends Error {
  */
 export async function checkReplayGateway(target: GatewayJobTarget, model: string): Promise<void> {
   if (!(await isOwnAddress(new URL(target.baseUrl).hostname))) {
-    throw new Error("REPLAY_GATEWAY_URL is not an address of this machine; nothing was sent to it");
+    throw new Error("REPLAY_GATEWAY_URL is not provably an address of this machine; nothing was sent to it");
   }
   const read = async <T extends GatewayCheck>(call: (signal: AbortSignal) => Promise<T>): Promise<T> => {
     let check: T;
@@ -435,6 +435,12 @@ export async function replayOnce(
         throw new ReplayBusyError(msg, parseRetryAfterMs(resp.headers.get("retry-after")));
       }
       throw new Error(msg);
+    }
+    // The gateway names the model only when it has verified it; the trend must not credit another one.
+    const served = resp.headers.get("x-served-model")?.trim() ?? "";
+    if (served !== model) {
+      void resp.body?.cancel().catch(() => undefined);
+      throw new Error(`answer not verified as ${model} (X-Served-Model: ${served.slice(0, 40) || "missing"})`);
     }
     const data = (await resp.json()) as { choices?: { message?: { content?: string } }[] };
     const content = data.choices?.[0]?.message?.content;

@@ -61,6 +61,7 @@ checks and maintenance windows therefore apply to it. It takes no GPU lease.
   `Retry-After` asks (at most two minutes). After three requests in a row that stay busy, the run
   stops and exits 1. If no request could be scored, the run writes no trend row and exits 1. The
   wrapper then pushes nothing to Heimdall, so the panel goes stale instead of repeating an old value.
+- **Wrong model.** An answer counts only when `X-Served-Model` names the secondary model.
 - **Broken connection.** If the connection breaks after the request was sent, the row counts as failed
   and is not repeated, because the gateway may already be running it.
 - **Rejected key.** A 401 or 403 stops the run at once.
