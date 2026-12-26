@@ -97,6 +97,8 @@ import { probeCodeLoopTransport } from "./code-loop-transport.js";
 import { recordRequest, recordAdmissionRejection, recordRateLimited, recordTtft, recordAudioSeconds, recordImagesGenerated, recordDegeneracyDetected, recordEmptyCompletion, recordServedModelMismatchShadow, recordReviewCascade, inflightInc, inflightDec, currentM5InflightRequests, renderMetrics } from "./metrics.js";
 import { recordFeedback } from "./feedback.js";
 import { modelEvalsPayload } from "./model-evals-portal.js";
+import { readHostDashboard } from "./host-dashboard.js";
+import { acquireHostSnapshotSlot, isHostSnapshotReader } from "./host-snapshot.js";
 import { poisonClearOnDisconnect, requestPoisonClear } from "./poison-clear.js";
 import { DegeneracyWatchdog } from "./degeneracy-watchdog.js";
 import { recordOwnerRequest, shouldCaptureOwnerContent } from "./owner-log.js";
@@ -1014,21 +1016,24 @@ function portalHtml(embeddingMediaEnabled = false): string {
 
 // ─── Voice client (INFER-610) ─────────────────────────────────────────────────────
 
-const VOICE_HTML_PATH = join(dirname(fileURLToPath(import.meta.url)), "voice.html");
-let _voicePage: { html: string; csp: string } | null = null;
+interface PinnedPage { html: string; csp: string }
+const pinnedPages = new Map<string, PinnedPage>();
 
 /**
  * The Swedish voice-assistant page (INFER-610). Static, self-contained and credential-free: the
  * caller pastes their own key and every model call goes through the ordinary authenticated routes
  * (/v1/audio/transcriptions, /v1/chat/completions, /v1/models) on this same origin.
  *
- * Its CSP allows exactly the page's own inline scripts and style block by SHA-256 (no
- * 'unsafe-inline'), because this page can hold a key and use the microphone. The hashes are computed from
- * the shipped file once, so an edit to voice.html can never drift from its policy.
+ * GET /host (INFER-601, the owner's host overview) is served the same way.
+ *
+ * The CSP allows exactly the page's own inline scripts and style block by SHA-256 (no
+ * 'unsafe-inline'), because these pages can hold a key. The hashes are computed from
+ * the shipped file once, so an edit to a page can never drift from its policy.
  */
-export function voicePage(): { html: string; csp: string } {
-  if (_voicePage !== null) return _voicePage;
-  const html = readFileSync(VOICE_HTML_PATH, "utf-8");
+function pinnedPage(file: "voice.html" | "host.html"): PinnedPage {
+  const cached = pinnedPages.get(file);
+  if (cached !== undefined) return cached;
+  const html = readFileSync(join(dirname(fileURLToPath(import.meta.url)), file), "utf-8");
   const hashesOf = (tag: "script" | "style"): string => {
     const out: string[] = [];
     for (const m of html.matchAll(new RegExp(`<${tag}\\b[^>]*>([\\s\\S]*?)<\\/${tag}>`, "g"))) {
@@ -1047,17 +1052,18 @@ export function voicePage(): { html: string; csp: string } {
     "form-action 'none'",
     "frame-ancestors 'none'",
   ].join("; ");
-  _voicePage = { html, csp };
-  return _voicePage;
+  const page = { html, csp };
+  pinnedPages.set(file, page);
+  return page;
 }
 
 /**
- * Same hardening as sendHtml, except that this one page may ask for the microphone of its own
- * origin and runs only hash-pinned scripts. connect-src stays 'self' (via default-src), so
+ * Same hardening as sendHtml, except that the page runs only hash-pinned scripts and that /voice
+ * may ask for the microphone of its own origin. connect-src stays 'self' (via default-src), so
  * captured audio can only reach this gateway's authenticated routes.
  */
-function sendVoiceHtml(res: ServerResponse): void {
-  const page = voicePage();
+function sendPinnedHtml(res: ServerResponse, file: "voice.html" | "host.html"): void {
+  const page = pinnedPage(file);
   res.writeHead(200, {
     "content-type": "text/html; charset=utf-8",
     "cache-control": "no-store",
@@ -1065,7 +1071,7 @@ function sendVoiceHtml(res: ServerResponse): void {
     "content-security-policy": page.csp,
     "x-frame-options": "DENY",
     "referrer-policy": "no-referrer",
-    "permissions-policy": "geolocation=(), camera=(), microphone=(self)",
+    "permissions-policy": `geolocation=(), camera=(), microphone=${file === "voice.html" ? "(self)" : "()"}`,
   });
   res.end(page.html);
 }
@@ -6014,11 +6020,12 @@ export async function handleRequest(
       return;
     }
 
-    // ─── Voice client page (UNauthenticated static HTML; INFER-610) ───
-    if (path === "/voice" && method === "GET") {
-      lctx.route = "/voice";
+    // ─── Voice client (INFER-610) and host overview (INFER-601) pages ───
+    // UNauthenticated static HTML without data; each page's own requests are authenticated.
+    if ((path === "/voice" || path === "/host") && method === "GET") {
+      lctx.route = path;
       if (!throttlePublic()) return;
-      sendVoiceHtml(res);
+      sendPinnedHtml(res, path === "/voice" ? "voice.html" : "host.html");
       lctx.status = 200;
       lctx.outcome = "ok";
       lctx.admission = "n/a";
@@ -7234,6 +7241,37 @@ export async function handleRequest(
       res.setHeader("cache-control", "private, no-store");
       sendJson(res, 200, report);
       lctx.status = 200; lctx.outcome = "ok"; lctx.admission = "n/a";
+      return;
+    }
+    if (path === "/ops/host" && method === "GET") {
+      // INFER-601: the data behind GET /host. Same readers as a bare key on MCP host_snapshot: a
+      // minted owner key with scope agent or admin (an OAuth token never gets past POST /mcp).
+      lctx.admission = "n/a";
+      const refuse = (): void => {
+        lctx.status = 403; lctx.outcome = "forbidden"; lctx.errorClass = "route_not_allowed";
+        sendError(res, makeError("route_not_allowed", { param: null, message: "The host overview requires a minted owner key with scope agent or admin." }));
+      };
+      if (!isHostSnapshotReader(principal)) { refuse(); return; }
+      res.setHeader("cache-control", "private, no-store");
+      const release = acquireHostSnapshotSlot();
+      if (release === null) {
+        lctx.status = 503; lctx.outcome = "busy"; lctx.errorClass = "host_snapshot_busy";
+        res.setHeader("retry-after", "5");
+        sendJson(res, 503, { status: "busy" });
+        return;
+      }
+      // Held until the response is sent, like host_snapshot.
+      res.once("close", release);
+      if (res.destroyed) release();
+      const report = await readHostDashboard();
+      // Revoked or narrowed while the files were read: the data is withheld.
+      const still = principal.revalidate?.() ?? null;
+      if (still === null || still.keyHash !== principal.keyHash || still.scope !== principal.scope) { refuse(); return; }
+      const ok = report.status === "ok";
+      sendJson(res, ok ? 200 : 503, report);
+      lctx.status = ok ? 200 : 503;
+      lctx.outcome = ok ? "ok" : "error";
+      if (!ok) lctx.errorClass = "host_observer_unavailable";
       return;
     }
     if (path === "/ops/summary" && method === "GET") {

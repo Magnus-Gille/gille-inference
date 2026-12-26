@@ -23,12 +23,15 @@ function snapshot(generated: string, alerts: object[]): void {
 function setCred(url: string): void {
   writeFileSync(join(cred, "ratatoskr"), `RATATOSKR_SEND_API_KEY=${KEY}\nRATATOSKR_OWNER_CHAT_ID=42\nM5_OBSERVE_NOTIFY_URL=${url}\n`);
 }
+// The delivery tests below are about what is sent, not when: they run with no clear delay. The delay
+// itself (INFER-601) is tested with the shipped defaults, which `run(["--clear-after", "600"])` restores.
+const NO_DELAY = ["--clear-after", "0"];
 function dry(now = "2026-12-14T23:00:00Z") {
-  return spawnSync("python3", ["-I", NOTIFY, "--dry-run", "--observer", obs, "--state", state, "--now", String(Date.parse(now) / 1000)], { encoding: "utf8" });
+  return spawnSync("python3", ["-I", NOTIFY, "--dry-run", "--observer", obs, "--state", state, "--now", String(Date.parse(now) / 1000), ...NO_DELAY], { encoding: "utf8" });
 }
 function run(args: string[] = [], now = "2026-12-14T23:00:00Z"): Promise<{ code: number; out: string }> {
   return new Promise((ok) => {
-    const p = spawn("python3", ["-I", NOTIFY, "--observer", obs, "--state", state, "--now", String(Date.parse(now) / 1000), ...args], {
+    const p = spawn("python3", ["-I", NOTIFY, "--observer", obs, "--state", state, "--now", String(Date.parse(now) / 1000), ...NO_DELAY, ...args], {
       env: { PATH: process.env.PATH ?? "", CREDENTIALS_DIRECTORY: cred },
     });
     let out = "";
@@ -425,7 +428,7 @@ describe("m5-observe notifier", () => {
       "sys.exit(g['main']())",
     ].join("\n");
     const r = await new Promise<{ code: number; out: string }>((ok) => {
-      const p = spawn("python3", ["-I", "-c", code, NOTIFY, "--observer", obs, "--state", state, "--now", String(Date.parse("2026-12-14T23:00:00Z") / 1000)], {
+      const p = spawn("python3", ["-I", "-c", code, NOTIFY, "--observer", obs, "--state", state, "--now", String(Date.parse("2026-12-14T23:00:00Z") / 1000), ...NO_DELAY], {
         env: { PATH: process.env.PATH ?? "", CREDENTIALS_DIRECTORY: cred },
       });
       let out = "";
@@ -548,5 +551,113 @@ describe("m5-observe notifier", () => {
     expect(r.code).toBe(0);
     expect(received).toHaveLength(0);
     expect(existsSync(join(state, "state.json"))).toBe(false);
+  });
+
+  describe("flapping alerts and lasting warnings (INFER-601)", () => {
+    const T0 = Date.parse("2026-12-14T12:00:00Z");
+    const iso = (min: number) => new Date(T0 + min * 60_000).toISOString().replace(".000Z", "Z");
+    /** One run `min` minutes in, on a snapshot of that minute, with the shipped delays. */
+    async function at(min: number, alerts: object[]): Promise<string[]> {
+      snapshot(iso(min), alerts);
+      const before = received.length;
+      const r = await run(["--clear-after", "600"], iso(min));
+      expect(r.code).toBe(status === 200 ? 0 : 1);
+      expect(received.length - before).toBeLessThanOrEqual(1);
+      return received.slice(before).flatMap((m) => (m.body.text as string).split("\n").slice(1));
+    }
+    const saved = () => JSON.parse(readFileSync(join(state, "state.json"), "utf8"));
+
+    itLinux("an alert that clears and comes back within the window is one notification", async () => {
+      await at(0, []);
+      expect(await at(1, [LISTENER])).toEqual([`CRITICAL: ${LISTENER.text}`]);
+      for (const [min, alerts] of [[2, []], [9, []], [10, [LISTENER]], [11, []], [20, []]] as [number, object[]][]) {
+        expect(await at(min, alerts)).toEqual([]);
+      }
+      // Gone for ten minutes since minute 11: now it is really cleared, and a new raise is news again.
+      expect(await at(21, [])).toEqual([`cleared: ${LISTENER.key}`]);
+      expect(saved().gone).toEqual({});
+      expect(await at(22, [LISTENER])).toEqual([`CRITICAL: ${LISTENER.text}`]);
+    });
+
+    itLinux("keeps the clear timer through a failed send, a truncated list and an observer outage", async () => {
+      await at(0, [LISTENER]);
+      await at(1, []);
+      status = 500;
+      await at(2, [{ ...LISTENER, key: "other", text: "other" }]);
+      status = 200;
+      expect(saved().gone).toEqual({ [LISTENER.key]: (T0 + 60_000) / 1000 });
+      expect(await at(3, [{ key: "alerts-truncated", severity: "warning", text: "x" }])).toEqual(["CRITICAL: other"]);
+      await run(["--clear-after", "600"], iso(10)); // snapshot 7 minutes old
+      expect(received.at(-1)!.body.text).toContain("the observer may be down");
+      expect(await at(11, [{ ...LISTENER, key: "other", text: "other" }])).toEqual([`cleared: ${LISTENER.key}`, "cleared: observer-stale"]);
+    });
+
+    itLinux("a clock that steps back restarts the wait instead of blocking the clear", async () => {
+      await at(0, [LISTENER]);
+      await at(60, []);
+      expect(await at(5, [])).toEqual([]);
+      expect(await at(15, [])).toEqual([`cleared: ${LISTENER.key}`]);
+    });
+
+    itLinux("pushes a warning once when it has lasted 30 minutes, through short dips, and not its end", async () => {
+      await at(0, [SWAP]);
+      expect(await at(20, [])).toEqual([]); // a dip shorter than the window does not restart the wait
+      expect(await at(29, [SWAP])).toEqual([]);
+      expect(await at(30, [SWAP])).toEqual(["warning for 30 min: swap 59 % used"]);
+      expect(await at(31, [SWAP])).toEqual([]);
+      expect(await at(32, [])).toEqual([]);
+      expect(await at(35, [SWAP])).toEqual([]);
+      expect(await at(100, [SWAP])).toEqual([]);
+      expect(await at(101, [])).toEqual([]);
+      expect(await at(111, [])).toEqual([]);
+      expect(saved().warn).toEqual({});
+    });
+
+    itLinux("never pushes a warning that was gone for the whole window before 30 minutes", async () => {
+      await at(0, [SWAP]);
+      await at(10, []);
+      await at(20, []);
+      await at(25, [SWAP]);
+      expect(await at(40, [SWAP])).toEqual([]);
+      expect(await at(55, [SWAP])).toEqual(["warning for 30 min: swap 59 % used"]);
+    });
+
+    itLinux("retries a warning whose send failed, and sends at most one digest an hour", async () => {
+      const late = { ...SWAP, key: "late", text: "late" };
+      await at(0, [SWAP]);
+      await at(10, [SWAP, late]);
+      status = 500;
+      await at(30, [SWAP, late]);
+      status = 200;
+      expect(await at(31, [SWAP, late])).toEqual(["warning for 31 min: swap 59 % used"]);
+      expect(await at(45, [SWAP, late])).toEqual([]);
+      expect(await at(90, [SWAP, late])).toEqual([]);
+      expect(await at(91, [SWAP, late])).toEqual(["warning for 81 min: late"]);
+    });
+
+    itLinux("keeps a digest within the message limits, counts the rest and follows a bounded number", async () => {
+      const many = Array.from({ length: 300 }, (_, i) => ({ key: `w${i}`, kind: "secret_in_argv", severity: "warning", text: `${i} `.padEnd(290, "ö") }));
+      await at(0, many);
+      const lines = await at(30, many);
+      expect(Buffer.byteLength(received.at(-1)!.body.text)).toBeLessThanOrEqual(3000);
+      const shown = lines.filter((l) => l.startsWith("warning for ")).length;
+      expect(shown).toBeGreaterThan(0);
+      expect(lines.at(-1)).toBe(`…and ${200 - shown} more lasting warning(s) (host_snapshot view=alerts)`);
+      expect(Object.keys(saved().warn)).toHaveLength(200);
+    });
+
+    itLinux("a critical goes first, and one that dips to a warning is not repeated as a warning", async () => {
+      await at(0, [SWAP, LISTENER]);
+      expect(await at(30, [SWAP, { ...LISTENER, severity: "warning" }, { ...LISTENER, key: "new", text: "new" }]))
+        .toEqual(["CRITICAL: new", "warning for 30 min: swap 59 % used"]);
+      expect(await at(95, [SWAP, { ...LISTENER, severity: "warning" }, { ...LISTENER, key: "new", text: "new" }])).toEqual([]);
+    });
+
+    itLinux("reads a state from before this change and ignores malformed timers", async () => {
+      writeFileSync(join(state, "state.json"), JSON.stringify({ sent: { [LISTENER.key]: iso(-5) }, gone: { [LISTENER.key]: "x" }, warn: { a: [1], b: 3 }, warned_at: true }));
+      expect(await at(0, [SWAP])).toEqual([]);
+      expect(await at(10, [SWAP])).toEqual([`cleared: ${LISTENER.key}`]);
+      expect(await at(30, [SWAP])).toEqual(["warning for 30 min: swap 59 % used"]);
+    });
   });
 });

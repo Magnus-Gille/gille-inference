@@ -855,6 +855,13 @@ EOF</pre>
           gateway wall-clock time, not a claim about GPU utilization.
         </p>
 
+        <p><strong>Host overview (owner agent/admin key):</strong></p>
+        <p>
+          Open <a href="/host" class="badge mono">/host</a> and paste the key to see memory, swap, GPU,
+          active alerts, open ports and the last 48 hours. The same data is at
+          <span class="badge mono">GET /ops/host</span>. Other keys are refused.
+        </p>
+
         <p><strong>Chat completions (streaming — recommended):</strong></p>
         <pre>curl https://inference.example.com/v1/chat/completions \
   -H "Authorization: Bearer $HS_KEY" \

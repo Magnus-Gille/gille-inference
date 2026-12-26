@@ -1,0 +1,397 @@
+<!doctype html>
+<html lang="sv">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>M5 just nu</title>
+<!--
+  INFER-601 host overview for the owner. Hand-maintained, fully self-contained (inline CSS/JS, no
+  external assets) and served unauthenticated at GET /host. The page holds no host data and no
+  credential: the owner pastes a key, and the page reads GET /ops/host on the same origin, which
+  refuses every key but a minted owner key with scope agent or admin. Every value from the host is
+  written with textContent.
+-->
+<style>
+  :root { color-scheme:light; --bg:#f6f6f5; --card:#fff; --fg:#191919; --muted:#666; --line:#e2e2e0; --grid:#ececea; --s1:#257de0;
+    --good:#0aac23; --warn:#fbb315; --crit:#dc3c3d; }
+  @media (prefers-color-scheme:dark) {
+    :root { color-scheme:dark; --bg:#101010; --card:#191919; --fg:#efefef; --muted:#9c9c9c; --line:#333; --grid:#2a2a2a; --s1:#338ced; }
+  }
+  * { box-sizing:border-box; }
+  [hidden] { display:none !important; }
+  body { margin:0; font:15px/1.45 system-ui,-apple-system,"Segoe UI",sans-serif; background:var(--bg); color:var(--fg); }
+  main { max-width:1080px; margin:0 auto; padding:16px; }
+  h1 { font-size:20px; margin:0; }
+  h2 { font-size:15px; margin:0 0 8px; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:14px; margin-bottom:12px; min-width:0; }
+  .head { display:flex; gap:8px 16px; align-items:baseline; flex-wrap:wrap; margin-bottom:12px; }
+  .muted { color:var(--muted); font-size:13px; }
+  .grow { flex:1; }
+  .verdict { display:flex; gap:10px; align-items:center; font-size:18px; font-weight:600; }
+  .mark { display:inline-flex; align-items:center; justify-content:center; width:20px; height:20px; border-radius:50%; font-size:13px; font-weight:700; flex:none; color:#191919; background:var(--line); }
+  .mark.good { background:var(--good); } .mark.warning { background:var(--warn); } .mark.critical { background:var(--crit); color:#fff; }
+  .tiles { display:grid; grid-template-columns:repeat(auto-fit,minmax(150px,1fr)); gap:12px; margin-bottom:12px; }
+  .tiles .card { margin:0; }
+  .value { font-size:26px; font-weight:600; line-height:1.2; }
+  .charts { display:grid; grid-template-columns:repeat(auto-fit,minmax(290px,1fr)); gap:12px; margin-bottom:12px; }
+  .charts .card { margin:0; position:relative; }
+  svg { display:block; width:100%; height:150px; overflow:visible; touch-action:pan-y; }
+  svg:focus-visible { outline:2px solid var(--s1); outline-offset:2px; }
+  .gridline { stroke:var(--grid); stroke-width:1; }
+  .axis { fill:var(--muted); font-size:11px; }
+  .limit { stroke:var(--muted); stroke-width:1; stroke-dasharray:4 3; }
+  .series { fill:none; stroke:var(--s1); stroke-width:2; stroke-linejoin:round; stroke-linecap:round; }
+  .dot { fill:var(--s1); stroke:var(--card); stroke-width:2; }
+  .cross { stroke:var(--muted); stroke-width:1; }
+  .tip { position:absolute; top:8px; right:14px; font-size:13px; text-align:right; pointer-events:none; }
+  .tip b { font-size:15px; }
+  ul { list-style:none; margin:0; padding:0; }
+  li { display:flex; gap:10px; padding:6px 0; border-top:1px solid var(--grid); overflow-wrap:anywhere; }
+  li:first-child { border-top:0; }
+  .scroll { overflow-x:auto; }
+  table { border-collapse:collapse; width:100%; font-size:13px; }
+  th, td { text-align:left; padding:5px 12px 5px 0; border-top:1px solid var(--grid); vertical-align:top; }
+  thead th { border-top:0; color:var(--muted); font-weight:500; white-space:nowrap; }
+  th.n, td.n { text-align:right; font-variant-numeric:tabular-nums; white-space:nowrap; }
+  label { font-size:13px; color:var(--muted); }
+  input[type=password] { width:100%; padding:10px; margin:4px 0 8px; border-radius:8px; border:1px solid var(--line); background:var(--bg); color:var(--fg); font-size:15px; }
+  button { padding:7px 12px; border:1px solid var(--line); border-radius:8px; background:var(--card); color:var(--fg); font:inherit; font-size:13px; cursor:pointer; }
+  button[aria-pressed=true] { border-color:var(--s1); box-shadow:inset 0 0 0 1px var(--s1); }
+  .row { display:flex; gap:8px; align-items:center; flex-wrap:wrap; margin-bottom:12px; }
+  .old { opacity:.55; }
+  details summary { cursor:pointer; color:var(--muted); font-size:13px; }
+</style>
+</head>
+<body>
+<main>
+  <div class="head">
+    <h1>M5 just nu</h1>
+    <span id="fresh" class="muted grow" role="status"></span>
+    <button id="reload" type="button" hidden>Uppdatera</button>
+    <button id="forget" type="button" hidden>Glöm nyckeln</button>
+  </div>
+
+  <form id="login" class="card">
+    <label for="key">Din ägarnyckel (hs_…, behörighet agent eller admin)</label>
+    <input id="key" type="password" autocomplete="off" spellcheck="false" />
+    <div class="row">
+      <button type="submit">Visa läget</button>
+      <label><input id="remember" type="checkbox" /> Kom ihåg på den här enheten</label>
+    </div>
+    <div class="muted">Nyckeln sparas annars bara i den här fliken.</div>
+  </form>
+  <p id="error" class="card" role="alert" hidden></p>
+
+  <div id="view" hidden>
+    <div class="card"><div class="verdict"><span id="vmark" class="mark"></span><span id="vtext"></span></div><ul id="notes" class="muted"></ul></div>
+    <div id="tiles" class="tiles"></div>
+    <div class="card"><h2>Aktiva larm</h2><ul id="alerts"></ul></div>
+    <div class="row" id="ranges" role="group" aria-label="Tidsperiod"></div>
+    <div id="charts" class="charts"></div>
+    <div class="card"><details><summary>Mätvärdena som tabell</summary><div id="points" class="scroll"></div></details></div>
+    <div class="card"><h2>Processer utanför övervakade tjänster</h2><div id="procs" class="scroll"></div></div>
+    <div class="card"><h2>Öppna portar</h2><div id="ports" class="scroll"></div></div>
+    <div class="card"><h2>Senaste larmändringar</h2><div id="changes" class="scroll"></div></div>
+    <div class="card"><h2>Processer som stoppats av minnesbrist</h2><div id="ooms" class="scroll"></div></div>
+  </div>
+</main>
+
+<script id="host-core">
+"use strict";
+// Pure, DOM-free: turns the /ops/host report into the strings and shapes the page draws. Kept in
+// its own script so the unit tests can run the shipped bytes.
+globalThis.HostCore = (() => {
+  const nf = (d) => new Intl.NumberFormat("sv-SE", { minimumFractionDigits: d, maximumFractionDigits: d });
+  const one = nf(1), zero = nf(0);
+  const known = (v) => typeof v === "number" && Number.isFinite(v);
+  const gib = (v) => known(v) ? one.format(v) + " GiB" : "okänt";
+  const mib = (v) => !known(v) ? "okänt" : Math.abs(v) >= 1024 ? one.format(v / 1024) + " GiB" : zero.format(v) + " MiB";
+  const count = (n, single, plural) => n + " " + (n === 1 ? single : plural);
+  function age(s) {
+    if (s < 90) return "nyss";
+    if (s < 5400) return "för " + Math.round(s / 60) + " min sedan";
+    return "för " + Math.round(s / 3600) + " h sedan";
+  }
+  function when(t) {
+    const d = new Date(typeof t === "number" ? t * 1000 : t || NaN);
+    return isNaN(d) ? "okänd tid" : d.toLocaleString("sv-SE", { weekday: "short", day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
+  }
+
+  /** The one-line answer. An old snapshot is never "fine", whatever it says. */
+  function verdict(r) {
+    const crit = r.critical_total;
+    const warn = r.alerts_total - crit;
+    if (r.stale) return { level: "critical", text: "Mätningen har stannat. Siffrorna nedan är gamla." };
+    if (crit > 0) return { level: "critical", text: count(crit, "kritiskt larm", "kritiska larm") + (warn > 0 ? " och " + count(warn, "varning", "varningar") : "") };
+    if (warn > 0) return { level: "warning", text: "Inget kritiskt, " + count(warn, "varning", "varningar") };
+    if (r.gaps.length > 0) return { level: "warning", text: "Inga larm, men underlaget är ofullständigt" };
+    return { level: "good", text: "Inga larm" };
+  }
+  const GAPS = {
+    alerts_log: "Loggen över larmändringar gick inte att läsa helt.",
+    history_log: "Historiken gick inte att läsa helt. Kurvorna kan ha luckor.",
+    history_stale: "Historiken har slutat fyllas på. Kurvorna slutar för tidigt.",
+  };
+
+  function tiles(r) {
+    const m = r.memory, g = r.gpu;
+    return [
+      { label: "Ledigt minne", value: gib(m.available_gib), note: "av " + gib(m.total_gib) },
+      { label: "Växlingsminne", value: gib(m.swap_used_gib), note: known(m.swap_used_pct) ? zero.format(m.swap_used_pct) + " % av " + gib(m.swap_total_gib) : "" },
+      { label: "GPU-minne (GTT)", value: gib(g.gtt_used_gib), note: "av " + gib(g.gtt_total_gib) },
+      { label: "GPU-belastning", value: known(g.busy_pct) ? zero.format(g.busy_pct) + " %" : "okänt", note: r.load.length ? "Systemlast " + r.load.join(" · ") : "" },
+    ];
+  }
+
+  /** A round axis maximum at or above v, in at most four steps. */
+  function niceMax(v) {
+    const step = [1, 2, 4, 5, 8, 10, 16, 20, 25, 32, 40, 50, 64, 100, 128, 200, 250, 500].find((s) => s * 4 >= v) || Math.ceil(v / 4);
+    return { max: Math.max(1, Math.ceil(v / step)) * step, step };
+  }
+
+  /**
+   * One chart as plain numbers: the points inside the range, split where samples are missing so a
+   * gap is never drawn as a line.
+   */
+  function series(r, field, hours, limit) {
+    const end = r.generated_epoch, start = end - hours * 3600, bucket = r.history.bucket_seconds;
+    const points = r.history.points.filter((p) => p.t + bucket > start && known(p[field])).map((p) => ({ t: Math.max(p.t, start), v: p[field] }));
+    const segments = [];
+    let last = null;
+    for (const p of points) {
+      if (last === null || p.t - last.t > bucket * 1.5) segments.push([]);
+      segments[segments.length - 1].push(p);
+      last = p;
+    }
+    const top = niceMax(points.reduce((a, p) => Math.max(a, p.v), known(limit) ? limit : 1));
+    return { start, end, points, segments, max: top.max, step: top.step };
+  }
+
+  const SCOPES = { all: "Alla nätverk", "lan-or-other": "Lokalt nätverk eller annat", tailnet: "Tailnet", loopback: "Bara M5 själv" };
+  const ORIGINS = { "login-session": "inloggning", tmux: "tmux", "user-manager": "användartjänst", container: "container", "system-unit": "systemtjänst", "m5-job": "köat jobb", "kernel-or-root": "systemet" };
+  const own = (table, key) => Object.prototype.hasOwnProperty.call(table, key) ? table[key] : null;
+  const from = (p) => [own(ORIGINS, p.origin) || p.origin, p.unit].filter(Boolean).join(", ") || "okänt";
+
+  function processes(r) {
+    return r.unsupervised.map((p) => [
+      p.program + " (" + p.pid + ")", p.user || "okänd", from(p), mib(p.rss_mib),
+      p.growth_mib === null ? "" : (p.growth_mib > 0 ? "+" : p.growth_mib < 0 ? "−" : "") + mib(Math.abs(p.growth_mib)) + " på " + one.format(p.growth_hours) + " h",
+      p.gpu ? "ja" : "",
+    ]);
+  }
+  /** Widest exposure first. */
+  function ports(r) {
+    const order = Object.keys(SCOPES);
+    const rank = (l) => { const i = order.indexOf(l.scope); return i < 0 ? 0 : i; };
+    return r.listeners.map((l, i) => ({ l, i })).sort((a, b) => rank(a.l) - rank(b.l) || a.i - b.i).map(({ l }) => [
+      own(SCOPES, l.scope) || l.scope, l.address, l.program || "okänt", l.user || "okänd", l.unit || "",
+      l.supervised === true ? "ja" : l.supervised === false ? "nej" : "okänt",
+    ]);
+  }
+  const changes = (r) => r.transitions.map((e) => [
+    when(e.time), e.event === "cleared" ? "upphörde" : e.severity === "critical" ? "kritiskt" : "varning", e.text,
+  ]);
+  const ooms = (r) => (r.oom_kills || []).map((e) => [when(e.time), e.program || "okänt", e.unit || "", mib(e.rss_mib)]);
+
+  return { gib, mib, age, when, verdict, GAPS, tiles, niceMax, series, processes, ports, changes, ooms };
+})();
+</script>
+<script id="host-app">
+"use strict";
+(() => {
+  const C = globalThis.HostCore;
+  const $ = (id) => document.getElementById(id);
+  const STORE = "m5host.key";
+  const SVG = "http://www.w3.org/2000/svg";
+  const REFRESH_MS = 60000;
+  const CHARTS = [
+    { field: "mem", title: "Ledigt minne", unit: "lägst per 10 min, GiB" },
+    { field: "swap", title: "Växlingsminne", unit: "högst per 10 min, GiB" },
+    { field: "gtt", title: "GPU-minne (GTT)", unit: "högst per 10 min, GiB" },
+  ];
+  let key = "", report = null, loadedAt = 0, hours = 48, seq = 0;
+
+  const el = (tag, cls, text) => {
+    const n = document.createElement(tag);
+    if (cls) n.className = cls;
+    if (text !== undefined) n.textContent = text;
+    return n;
+  };
+  const svg = (tag, attrs, text) => {
+    const n = document.createElementNS(SVG, tag);
+    for (const k in attrs) n.setAttribute(k, attrs[k]);
+    if (text !== undefined) n.textContent = text;
+    return n;
+  };
+  const MARKS = { good: "✓", warning: "!", critical: "✕" };
+  const mark = (level) => el("span", "mark " + level, MARKS[level]);
+
+  function table(target, heads, rows, empty, numeric) {
+    target.textContent = "";
+    if (rows.length === 0) { target.append(el("div", "muted", empty)); return; }
+    const t = el("table"), tr = el("tr"), body = el("tbody");
+    heads.forEach((h, i) => { const th = el("th", numeric.includes(i) ? "n" : "", h); th.scope = "col"; tr.append(th); });
+    const head = el("thead"); head.append(tr);
+    for (const r of rows) {
+      const line = el("tr");
+      r.forEach((c, i) => line.append(el("td", numeric.includes(i) ? "n" : "", c)));
+      body.append(line);
+    }
+    t.append(head, body); target.append(t);
+  }
+
+  function chart(def) {
+    const limit = def.field === "mem" ? report.memory.limit_gib : null;
+    const s = C.series(report, def.field, hours, limit);
+    const card = el("div", "card");
+    card.append(el("h2", "", def.title), el("div", "muted", def.unit));
+    if (s.points.length === 0) { card.append(el("div", "muted", "Inga mätvärden i perioden.")); return card; }
+    const W = 320, H = 150, L = 28, R = 6, T = 10, B = 20;
+    const x = (t) => L + (t - s.start) / (s.end - s.start) * (W - L - R);
+    const y = (v) => H - B - v / s.max * (H - T - B);
+    const box = svg("svg", { viewBox: `0 0 ${W} ${H}`, role: "img", tabindex: "0", "aria-label": def.title + ", senaste " + hours + " timmarna. Värdena finns i tabellen nedanför." });
+    for (let v = 0; v <= s.max; v += s.step) {
+      box.append(svg("line", { class: "gridline", x1: L, x2: W - R, y1: y(v), y2: y(v) }), svg("text", { class: "axis", x: L - 5, y: y(v) + 4, "text-anchor": "end" }, String(v)));
+    }
+    box.append(svg("text", { class: "axis", x: L, y: H - 4 }, "−" + hours + " h"), svg("text", { class: "axis", x: W - R, y: H - 4, "text-anchor": "end" }, "nu"));
+    if (limit !== null) box.append(svg("line", { class: "limit", x1: L, x2: W - R, y1: y(limit), y2: y(limit) }), svg("text", { class: "axis", x: W - R, y: y(limit) + 12, "text-anchor": "end" }, "larmgräns " + limit));
+    for (const seg of s.segments) {
+      if (seg.length === 1) box.append(svg("circle", { class: "dot", cx: x(seg[0].t), cy: y(seg[0].v), r: 4 }));
+      else box.append(svg("path", { class: "series", d: "M" + seg.map((p) => x(p.t).toFixed(1) + " " + y(p.v).toFixed(1)).join("L") }));
+    }
+    const cross = svg("line", { class: "cross", y1: T, y2: H - B }), dot = svg("circle", { class: "dot", r: 4 });
+    const tip = el("div", "tip"), strong = el("b"), at = el("div", "muted");
+    tip.append(strong, at);
+    let i = s.points.length - 1;
+    const show = (n) => {
+      i = Math.max(0, Math.min(s.points.length - 1, n));
+      const p = s.points[i];
+      cross.setAttribute("x1", x(p.t)); cross.setAttribute("x2", x(p.t));
+      dot.setAttribute("cx", x(p.t)); dot.setAttribute("cy", y(p.v));
+      strong.textContent = C.gib(p.v); at.textContent = C.when(p.t);
+      if (!cross.isConnected) box.append(cross, dot);
+      tip.hidden = false;
+    };
+    const hide = () => { cross.remove(); dot.remove(); tip.hidden = true; };
+    box.addEventListener("pointermove", (e) => {
+      const r = box.getBoundingClientRect();
+      const scale = Math.min(r.width / W, r.height / H); // the drawing is centred in its box
+      const t = s.start + ((e.clientX - r.left - (r.width - W * scale) / 2) / scale - L) / (W - L - R) * (s.end - s.start);
+      let best = 0;
+      s.points.forEach((p, n) => { if (Math.abs(p.t - t) < Math.abs(s.points[best].t - t)) best = n; });
+      show(best);
+    });
+    box.addEventListener("pointerleave", hide);
+    box.addEventListener("focus", () => show(i));
+    box.addEventListener("blur", hide);
+    box.addEventListener("keydown", (e) => {
+      if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
+      e.preventDefault(); show(i + (e.key === "ArrowLeft" ? -1 : 1));
+    });
+    hide();
+    card.append(box, tip);
+    return card;
+  }
+
+  function drawCharts() {
+    $("ranges").textContent = "";
+    for (const h of [6, 24, 48]) {
+      const b = el("button", "", h + " timmar");
+      b.type = "button"; b.setAttribute("aria-pressed", String(h === hours));
+      b.addEventListener("click", () => { hours = h; drawCharts(); $("ranges").querySelector("[aria-pressed=true]").focus(); });
+      $("ranges").append(b);
+    }
+    $("charts").replaceChildren(...CHARTS.map(chart));
+    const from = report.generated_epoch - hours * 3600;
+    table($("points"), ["Tid", "Ledigt minne", "Växlingsminne", "GPU-minne"],
+      report.history.points.filter((p) => p.t >= from).reverse().map((p) => [C.when(p.t), C.gib(p.mem), C.gib(p.swap), C.gib(p.gtt)]), "Inga mätvärden i perioden.", [1, 2, 3]);
+  }
+
+  function draw() {
+    const r = report, v = C.verdict(r);
+    $("vmark").className = "mark " + v.level; $("vmark").textContent = MARKS[v.level]; $("vtext").textContent = v.text;
+    $("notes").replaceChildren(...r.gaps.map((g) => el("li", "", C.GAPS[g] || g)));
+    $("tiles").replaceChildren(...C.tiles(r).map((t) => {
+      const c = el("div", "card"); c.append(el("div", "muted", t.label), el("div", "value", t.value), el("div", "muted", t.note)); return c;
+    }));
+    $("alerts").replaceChildren(...(r.alerts.length ? r.alerts.map((a) => {
+      const li = el("li"), box = el("div");
+      box.append(el("strong", "", a.severity === "critical" ? "Kritiskt " : "Varning "), document.createTextNode(a.text));
+      li.append(mark(a.severity), box); return li;
+    }) : [el("li", "muted", "Inga aktiva larm.")]));
+    if (r.alerts_total > r.alerts.length) $("alerts").append(el("li", "muted", "Ytterligare " + (r.alerts_total - r.alerts.length) + " larm visas inte."));
+    drawCharts();
+    table($("procs"), ["Program (pid)", "Användare", "Startad från", "Minne", "Ändring senaste dygnet", "Använder GPU"], C.processes(r), "Inga.", [3, 4]);
+    if (r.unsupervised_total > r.unsupervised.length) $("procs").append(el("div", "muted", "De " + r.unsupervised.length + " största av " + r.unsupervised_total + "."));
+    table($("ports"), ["Nås från", "Adress", "Program", "Användare", "Tjänst", "Övervakad"], C.ports(r), "Inga.", []);
+    if (r.listeners_total > r.listeners.length) $("ports").append(el("div", "muted", r.listeners.length + " av " + r.listeners_total + " visas."));
+    table($("changes"), ["Tid", "Händelse", "Larm"], C.changes(r), r.gaps.includes("alerts_log") ? "Loggen gick inte att läsa." : "Inga larmändringar.", []);
+    table($("ooms"), ["Tid", "Program", "Tjänst", "Minne"], C.ooms(r), r.oom_kills === null ? "Okänt: systemloggen gick inte att läsa." : "Inga i den lästa delen av systemloggen.", [3]);
+  }
+
+  /** The age keeps counting between refreshes, so a page that cannot refresh does not look fresh. */
+  function drawAge() {
+    if (report === null) return;
+    const s = report.age_seconds + (Date.now() - loadedAt) / 1000;
+    $("fresh").textContent = "Mätt " + C.age(s);
+    if (s > 300 && !report.stale) { report.stale = true; draw(); }
+    $("view").classList.toggle("old", report.stale);
+  }
+
+  function fail(text) { $("error").textContent = text; $("error").hidden = false; }
+  function setKey(k, remember) {
+    key = k;
+    localStorage.removeItem(STORE); sessionStorage.removeItem(STORE);
+    if (k) (remember ? localStorage : sessionStorage).setItem(STORE, k);
+  }
+  function showLogin() {
+    seq++; report = null;
+    $("login").hidden = false; $("view").hidden = true; $("reload").hidden = $("forget").hidden = true; $("fresh").textContent = "";
+  }
+
+  async function load() {
+    if (!key) return;
+    const mine = ++seq;
+    let res, body = null;
+    try {
+      res = await fetch("/ops/host", { headers: { authorization: "Bearer " + key }, cache: "no-store" });
+      body = await res.json().catch(() => null);
+    } catch {
+      if (mine === seq) fail("Gatewayen svarar inte. Försöker igen om en minut.");
+      return;
+    }
+    if (mine !== seq) return; // a newer request, or the key was forgotten meanwhile
+    if (res.status === 401 || res.status === 403) {
+      setKey("", false); showLogin();
+      fail(res.status === 401 ? "Nyckeln godkändes inte." : "Den här nyckeln får inte se läget. Det krävs en ägarnyckel med behörighet agent eller admin.");
+      return;
+    }
+    if (!res.ok || body === null || body.status !== "ok") {
+      fail(body && body.status === "unavailable" ? "Mätningen på M5 går inte att läsa: " + body.reason : body && body.status === "busy" ? "Läget hämtas redan av någon annan. Försöker igen om en minut." : "Gatewayen svarade med fel " + res.status + ".");
+      return;
+    }
+    $("error").hidden = true;
+    report = body; loadedAt = Date.now();
+    $("login").hidden = true; $("view").hidden = false; $("reload").hidden = $("forget").hidden = false;
+    draw(); drawAge();
+  }
+
+  $("login").addEventListener("submit", (e) => {
+    e.preventDefault();
+    const k = $("key").value.trim();
+    if (!k) return;
+    $("key").value = ""; $("error").hidden = true;
+    setKey(k, $("remember").checked); load();
+  });
+  $("reload").addEventListener("click", load);
+  $("forget").addEventListener("click", () => { setKey("", false); $("error").hidden = true; showLogin(); });
+  setInterval(() => { if (!document.hidden) load(); }, REFRESH_MS);
+  setInterval(drawAge, 10000);
+  document.addEventListener("visibilitychange", () => { if (!document.hidden && Date.now() - loadedAt > REFRESH_MS) load(); });
+
+  key = localStorage.getItem(STORE) || sessionStorage.getItem(STORE) || "";
+  load();
+})();
+</script>
+</body>
+</html>
