@@ -194,6 +194,8 @@ def load_state(path):
             if isinstance(st.get("hold"), list) else [],
             "gone": {k: v for k, v in gone.items() if is_count(v)},
             "warn": {k: v for k, v in warn.items() if isinstance(v, list) and len(v) == 3 and all(map(is_count, v))},
+            "digest": [x for x in st["digest"] if isinstance(x, str)][:MAX_LINES + 1]
+            if isinstance(st.get("digest"), list) else [],
             "warned_at": st["warned_at"] if is_count(st.get("warned_at")) else 0}
 
 
@@ -357,8 +359,7 @@ def plan(alerts, gen, state, host="", reinstalled=False, head=None, synthetic=Fa
             del sent[k]
     # If the send fails, nothing is marked sent, but every critical seen now is still queued, so
     # one that clears before the retry is not lost (Codex r2 on #641).
-    waiting = {"gone": {k: v for k, v in missing.items() if k in (state["sent"] if state else {})},
-               "warn": {k: list(v) for k, v in warn.items()}, "warned_at": warned_at}
+    waiting = {"gone": {k: v for k, v in missing.items() if k in (state["sent"] if state else {})}}
     unsent = dict(state.get("pending", {})) if state else {}
     lost = enqueue(unsent, [(key, line[len("CRITICAL: "):]) for line, key, is_raise in events
                             if is_raise and key not in unsent])
@@ -366,30 +367,36 @@ def plan(alerts, gen, state, host="", reinstalled=False, head=None, synthetic=Fa
                 "dropped": (state.get("dropped", 0) if state else 0) + lost, "down": False,
                 "hold": list(state.get("hold", [])) if state else [], **waiting}
     # Lasting warnings only use room that criticals and clears leave, and wait while any of those
-    # are deferred. What does not fit is counted and not repeated.
-    if not synthetic and deferred <= 0 and now - warned_at >= WARN_EVERY_S:
+    # are deferred. What does not fit is counted and not repeated. The digest's own lines are kept
+    # until a send succeeds, so a warning that ends before the retry is still reported.
+    digest = list(state.get("digest", [])) if state else []
+    if not synthetic and deferred <= 0 and not digest and now - warned_at >= WARN_EVERY_S:
         texts = {a["key"]: a.get("text") or a["key"] for a in alerts if a.get("severity") == "warning"}
         due = [k for k in texts if k in warn and not warn[k][2] and k not in sent and k not in pending
                and now - warn[k][0] >= warn_after]
         used = len(render(lines, host).encode())
-        fits = []
         for k in due:
             line = "warning for %d min: %s" % ((now - warn[k][0]) // 60, clean(texts[k]))
             size = len(line.encode()) + 1
-            if len(lines) + len(fits) >= MAX_LINES or used + size + len((MORE_WARNINGS % len(due)).encode()) + 1 > MAX_TEXT:
+            if len(lines) + len(digest) >= MAX_LINES or used + size + len((MORE_WARNINGS % len(due)).encode()) + 1 > MAX_TEXT:
                 break
-            fits.append(line)
+            digest.append(line)
             used += size
-        if fits:
-            lines += fits
-            if len(due) > len(fits):
-                lines.append(MORE_WARNINGS % (len(due) - len(fits)))
+        if digest:
+            if len(due) > len(digest):
+                digest.append(MORE_WARNINGS % (len(due) - len(digest)))
             for k in due:
                 warn[k][2] = 1
             warned_at = now
+    fallback.update(warn={k: list(v) for k, v in warn.items()}, warned_at=warned_at, digest=list(digest))
+    if digest and not synthetic and deferred <= 0 and len(lines) + len(digest) <= MAX_LINES + 1 \
+            and len("\n".join([render(lines, host)] + digest).encode()) <= MAX_TEXT:
+        lines += digest
+        digest = []
     hold = [k for k in hold if k in sent][-MAX_SENT_KEYS:]
     return lines, {"sent": sent, "pending": pending, "dropped": 0, "down": False, "hold": hold,
-                   "gone": {k: v for k, v in missing.items() if k in sent}, "warn": warn, "warned_at": warned_at}, fallback
+                   "gone": {k: v for k, v in missing.items() if k in sent}, "warn": warn, "warned_at": warned_at,
+                   "digest": digest}, fallback
 
 
 def enqueue(pending, items):

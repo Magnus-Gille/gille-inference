@@ -155,7 +155,7 @@ globalThis.HostCore = (() => {
    */
   function series(r, field, hours, limit) {
     const end = r.generated_epoch, start = end - hours * 3600, bucket = r.history.bucket_seconds;
-    const points = r.history.points.filter((p) => p.t + bucket > start && known(p[field])).map((p) => ({ t: Math.max(p.t, start), v: p[field] }));
+    const points = r.history.points.filter((p) => p.t >= start && known(p[field])).map((p) => ({ t: p.t, v: p[field] }));
     const segments = [];
     let last = null;
     for (const p of points) {
@@ -351,6 +351,7 @@ globalThis.HostCore = (() => {
 
   async function load() {
     if (!key) return;
+    $("forget").hidden = false; // a stored key can always be removed, also when nothing loads
     const mine = ++seq;
     let res, body = null;
     try {

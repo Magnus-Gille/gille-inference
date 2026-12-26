@@ -17,6 +17,7 @@
  */
 import { constants } from "node:fs";
 import { lstat, open, type FileHandle } from "node:fs/promises";
+import type { ServerResponse } from "node:http";
 import { isAbsolute, join } from "node:path";
 import type { KeyScope } from "./keystore.js";
 
@@ -251,6 +252,28 @@ export function acquireHostSnapshotSlot(): (() => void) | null {
       inFlight--;
     }
   };
+}
+
+/**
+ * A client that stops reading must not hold a host_snapshot slot: the response is destroyed after
+ * 30 s without progress, and in any case 60 s after the send began (a trickle reader cannot keep
+ * resetting an idle timer).
+ */
+export const HOST_SNAPSHOT_SEND_IDLE_MS = 30_000;
+export const HOST_SNAPSHOT_SEND_DEADLINE_MS = 60_000;
+
+/**
+ * Give a slot back once the response has finished or closed, or at the send deadline, which also
+ * destroys the response. Call it after the read has settled and before the response is written.
+ */
+export function releaseSlotWhenSent(res: ServerResponse, release: () => void, deadlineMs = HOST_SNAPSHOT_SEND_DEADLINE_MS): void {
+  if (res.closed || res.destroyed) { release(); return; }
+  const deadline = setTimeout(() => { res.destroy(); done(); }, deadlineMs);
+  deadline.unref();
+  const done = (): void => { clearTimeout(deadline); release(); };
+  res.once("finish", done);
+  res.once("close", done);
+  res.setTimeout(HOST_SNAPSHOT_SEND_IDLE_MS, () => res.destroy());
 }
 
 /** Self-contained call (tests, CLI): takes and releases a slot around the read. */

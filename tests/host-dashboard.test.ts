@@ -1,6 +1,8 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { createHash } from "node:crypto";
 import { appendFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runInNewContext } from "node:vm";
@@ -9,7 +11,7 @@ import { resetConfig } from "../src/homeserver/config.js";
 import { startGateway } from "../src/homeserver/gateway.js";
 import { bucketHistory, readHostDashboard, type HostDashboard } from "../src/homeserver/host-dashboard.js";
 import { mintKey, revokeKey, type KeyDefaults, type KeyScope, type Tier } from "../src/homeserver/keystore.js";
-import { acquireHostSnapshotSlot, HOST_SNAPSHOT_MAX_CONCURRENT } from "../src/homeserver/host-snapshot.js";
+import { acquireHostSnapshotSlot, HOST_SNAPSHOT_MAX_CONCURRENT, hostSnapshotTestHooks, releaseSlotWhenSent } from "../src/homeserver/host-snapshot.js";
 
 /**
  * INFER-601: the owner's host overview. GET /host is a page without data; GET /ops/host is the
@@ -35,8 +37,8 @@ function snapshot(extra: Record<string, unknown> = {}): Record<string, unknown> 
     ],
     processes: [
       { pid: 10, comm: "llama-server", user: "llama", origin: "system-unit", unit: "llama-swap.service", supervised: true, rss_mib: 40_000, gpu: { uses_gpu: true } },
-      { pid: 20, comm: "node", user: "magnus", origin: "tmux", unit: "tmux-spawn-1.scope", supervised: false, rss_mib: 900, gpu: null, cmd: { program: "node", argc: 3 } },
-      { pid: 30, comm: "python3", user: "magnus", origin: "login-session", unit: "session-4.scope", supervised: false, rss_mib: 3072, gpu: { uses_gpu: true, gtt_mib: 100 } },
+      { pid: 20, comm: "node", user: "magnus", origin: "tmux", unit: "tmux-spawn-1.scope", supervised: false, rss_mib: 900, start: EPOCH - 90_000, gpu: null, cmd: { program: "node", argc: 3 } },
+      { pid: 30, comm: "python3", user: "magnus", origin: "login-session", unit: "session-4.scope", supervised: false, rss_mib: 3072, start: EPOCH - 90_000, gpu: { uses_gpu: true, gtt_mib: 100 } },
     ],
     listeners: [
       { proto: "tcp", addr: "127.0.0.1", port: 8091, scope: "loopback", comm: "llama-swap", user: "llama", unit: "llama-swap.service", supervised: true, pid: 9 },
@@ -120,20 +122,44 @@ describe("host overview report", () => {
     expect(r.history.points.at(-1)).toMatchObject({ swap: 3, gtt: 71.5 });
     expect(bucketHistory([{ t: iso(EPOCH - 49 * 3600), mem_avail_gib: 1 }, { t: "x" }, null, { t: iso(EPOCH), mem_avail_gib: "9" }], EPOCH))
       .toEqual([{ t: Math.floor(EPOCH / 600) * 600, mem: null, swap: null, gtt: null }]);
+    // The chart shows whole buckets inside the range, at their own time, exactly like the table.
+    for (const hours of [6, 24, 48]) {
+      const shown = core().series(r, "mem", hours, 16).points.map((p) => p.t);
+      expect([...shown]).toEqual(r.history.points.map((p) => p.t).filter((t) => t >= EPOCH - hours * 3600));
+    }
     const s = core().series(r, "mem", 48, 16);
     expect(s.segments).toHaveLength(2);
     expect(core().series(r, "mem", 6, 16).points.length).toBeLessThanOrEqual(37);
   });
 
+  it("never compares a process with an earlier one that had its pid", async () => {
+    const proc = (start?: number) => ({ pid: 30, comm: "python3", user: "magnus", supervised: false, rss_mib: 3072, start });
+    const growth = async (start?: number) => {
+      writeFileSync(join(dir, "snapshot.json"), JSON.stringify(snapshot({ processes: [proc(start)] })));
+      const [p] = (await report()).unsupervised;
+      return [p!.growth_mib, p!.growth_hours];
+    };
+    expect(await growth(EPOCH - 90_000)).toEqual([3072 - 1025, 10]);
+    expect(await growth(EPOCH - 3600)).toEqual([3072 - (1024 + 540), 1]);
+    expect(await growth(EPOCH + 1)).toEqual([null, null]);
+    expect(await growth(undefined)).toEqual([null, null]);
+  });
+
   it("reports missing evidence instead of an empty, healthy-looking view", async () => {
     writeFileSync(join(dir, "history.jsonl"), JSON.stringify({ t: iso(EPOCH - 3600), mem_avail_gib: 30 }) + "\n{torn\n");
     expect((await report()).gaps).toEqual(["history_log", "history_stale"]);
+    writeFileSync(join(dir, "history.jsonl"), "\n");
+    expect((await report()).gaps).toEqual(["history_log"]);
     rmSync(join(dir, "history.jsonl"));
     writeFileSync(join(dir, "snapshot.json"), JSON.stringify(snapshot({ alerts: [], oom_kills: null })));
     const r = await report();
     expect(r.gaps).toEqual(["history_log"]);
     expect(r.oom_kills).toBeNull();
     expect(core().verdict(r).level).toBe("warning");
+    for (const alerts of [undefined, null, {}]) {
+      writeFileSync(join(dir, "snapshot.json"), JSON.stringify(snapshot({ alerts })));
+      expect(await readHostDashboard({ dir })).toEqual({ status: "unavailable", reason: "the snapshot has no alert list" });
+    }
     appendFileSync(join(dir, "snapshot.json"), "}");
     expect(await readHostDashboard({ dir })).toEqual({ status: "unavailable", reason: "the snapshot is not valid JSON" });
   });
@@ -245,6 +271,42 @@ describe("gateway routes", () => {
     expect(await busy.json()).toEqual({ status: "busy" });
     held.forEach((release) => release());
     expect((await get(key)).status).toBe(200);
+  });
+
+  it("keeps the slot while the files are read, also after the client has left", async () => {
+    const key = token("owner", "agent").plaintextKey;
+    const gates: (() => void)[] = [];
+    hostSnapshotTestHooks.afterSnapshotRead = () => new Promise<void>((r) => gates.push(r));
+    try {
+      const leave = new AbortController();
+      const gone = Array.from({ length: HOST_SNAPSHOT_MAX_CONCURRENT }, () =>
+        fetch(`http://127.0.0.1:${port}/ops/host`, { headers: { authorization: `Bearer ${key}` }, signal: leave.signal }).catch(() => null));
+      await vi.waitFor(() => expect(gates).toHaveLength(HOST_SNAPSHOT_MAX_CONCURRENT));
+      leave.abort();
+      await Promise.all(gone);
+      await new Promise((r) => setTimeout(r, 50));
+      expect((await get(key)).status).toBe(503);
+    } finally {
+      delete hostSnapshotTestHooks.afterSnapshotRead;
+      gates.forEach((open) => open());
+    }
+    await vi.waitFor(async () => expect((await get(key)).status).toBe(200));
+  });
+
+  it("ends a response that is not read and frees its slot at the deadline", async () => {
+    let released = 0;
+    const server = createServer((_req, res) => {
+      releaseSlotWhenSent(res, () => { released++; }, 50);
+      res.write("x"); // never ended: the client is still waiting
+    });
+    await new Promise<void>((ok) => server.listen(0, "127.0.0.1", ok));
+    try {
+      const res = await fetch(`http://127.0.0.1:${(server.address() as AddressInfo).port}/`);
+      await expect(res.text()).rejects.toThrow();
+      expect(released).toBeGreaterThan(0);
+    } finally {
+      await new Promise<void>((ok) => server.close(() => ok()));
+    }
   });
 
   it("says why when the observer has written nothing", async () => {

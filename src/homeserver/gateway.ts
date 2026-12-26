@@ -98,7 +98,7 @@ import { recordRequest, recordAdmissionRejection, recordRateLimited, recordTtft,
 import { recordFeedback } from "./feedback.js";
 import { modelEvalsPayload } from "./model-evals-portal.js";
 import { readHostDashboard } from "./host-dashboard.js";
-import { acquireHostSnapshotSlot, isHostSnapshotReader } from "./host-snapshot.js";
+import { acquireHostSnapshotSlot, isHostSnapshotReader, releaseSlotWhenSent } from "./host-snapshot.js";
 import { poisonClearOnDisconnect, requestPoisonClear } from "./poison-clear.js";
 import { DegeneracyWatchdog } from "./degeneracy-watchdog.js";
 import { recordOwnerRequest, shouldCaptureOwnerContent } from "./owner-log.js";
@@ -7260,10 +7260,17 @@ export async function handleRequest(
         sendJson(res, 503, { status: "busy" });
         return;
       }
-      // Held until the response is sent, like host_snapshot.
-      res.once("close", release);
-      if (res.destroyed) release();
-      const report = await readHostDashboard();
+      // Held until the read has settled, whatever the client does, and then until the response is
+      // sent or its deadline passes, like host_snapshot.
+      let report: Awaited<ReturnType<typeof readHostDashboard>>;
+      try {
+        report = await readHostDashboard();
+      } catch (error) {
+        release();
+        throw error;
+      }
+      releaseSlotWhenSent(res, release);
+      if (res.destroyed) { lctx.status = 499; lctx.outcome = "client_closed"; lctx.errorClass = "client_closed"; return; }
       // Revoked or narrowed while the files were read: the data is withheld.
       const still = principal.revalidate?.() ?? null;
       if (still === null || still.keyHash !== principal.keyHash || still.scope !== principal.scope) { refuse(); return; }

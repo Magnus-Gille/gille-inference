@@ -7,7 +7,7 @@
  * observer's own content-blind alert text and vetted labels.
  */
 import { join } from "node:path";
-import { HOST_SNAPSHOT_STALE_SECONDS, loadObserverSnapshot, notNewerThan, readLastLines } from "./host-snapshot.js";
+import { HOST_SNAPSHOT_STALE_SECONDS, hostSnapshotTestHooks, loadObserverSnapshot, notNewerThan, readLastLines } from "./host-snapshot.js";
 
 const HISTORY_HOURS = 48;
 /** One point per bucket holds the worst sample in it, so a short dip in free memory stays visible. */
@@ -85,14 +85,19 @@ export function bucketHistory(samples: unknown[], nowSeconds: number): HistoryPo
   return [...buckets.values()].sort((a, b) => a.t - b.t);
 }
 
-/** `pid program user` -> its oldest history sample of the last 24 h. */
-function firstSeen(samples: unknown[], nowSeconds: number): Map<string, { at: number; rss: number }> {
+/**
+ * `pid program user` -> its oldest history sample of the last 24 h, never one from before the
+ * process with that pid started (`starts`): pids are reused, and always after a reboot.
+ */
+function firstSeen(samples: unknown[], nowSeconds: number, starts: Map<number, number>): Map<string, { at: number; rss: number }> {
   const first = new Map<string, { at: number; rss: number }>();
   for (const s of samples.map(rec)) {
     const at = Date.parse(str(s["t"]) ?? "") / 1000;
-    if (!Number.isFinite(at) || at < nowSeconds - GROWTH_HOURS * 3600 || !Array.isArray(s["unsupervised"])) continue;
+    if (!Number.isFinite(at) || at < nowSeconds - GROWTH_HOURS * 3600 || at > nowSeconds || !Array.isArray(s["unsupervised"])) continue;
     for (const row of s["unsupervised"] as unknown[]) {
       if (!Array.isArray(row)) continue;
+      const start = starts.get(num(row[0]) ?? -1);
+      if (start === undefined || at < start) continue;
       const rss = num(row[3]);
       const key = JSON.stringify([row[0], row[1], row[2]]);
       const known = first.get(key);
@@ -107,6 +112,9 @@ export async function readHostDashboard(options: { dir?: string; nowMs?: number 
   const loaded = await loadObserverSnapshot({ ...options, nowMs });
   if ("problem" in loaded) return { status: "unavailable", reason: loaded.problem };
   const { dir, snap, ageSeconds, stale } = loaded;
+  // Without its alert list a snapshot cannot say that there are no alerts.
+  if (!Array.isArray(snap["alerts"])) return { status: "unavailable", reason: "the snapshot has no alert list" };
+  if (hostSnapshotTestHooks.afterSnapshotRead !== undefined) await hostSnapshotTestHooks.afterSnapshotRead();
   const [transitions, history] = await Promise.all([
     readLastLines(join(dir, "alerts.jsonl"), MAX_TRANSITIONS, notNewerThan(snap)),
     readLastLines(join(dir, "history.jsonl"), MAX_HISTORY_LINES),
@@ -119,17 +127,21 @@ export async function readHostDashboard(options: { dir?: string; nowMs?: number 
   const gaps: string[] = [];
   // No alerts log at all only means that nothing has been raised yet.
   if (transitions.status === "unreadable" || transitions.status === "partial") gaps.push("alerts_log");
-  if (history.status !== "ok") gaps.push("history_log");
+  if (history.status !== "ok" || samples.length === 0) gaps.push("history_log");
   const newest = Date.parse(str(rec(samples.at(-1))["t"]) ?? "") / 1000;
   if (samples.length > 0 && !(generated - newest <= HOST_SNAPSHOT_STALE_SECONDS)) gaps.push("history_stale");
 
   const memory = rec(snap["memory"]);
   const cards = list(snap["gpu"]);
   const alerts = list(snap["alerts"]);
-  const first = firstSeen(samples, generated);
   const loose = list(snap["processes"])
     .filter((p) => p["supervised"] !== true && num(p["pid"]) !== null)
     .sort((a, b) => (num(b["rss_mib"]) ?? 0) - (num(a["rss_mib"]) ?? 0));
+  const starts = new Map(loose.flatMap((p) => {
+    const start = num(p["start"]);
+    return start === null ? [] : [[p["pid"] as number, start] as const];
+  }));
+  const first = firstSeen(samples, generated, starts);
   const listeners = list(snap["listeners"]);
   return {
     status: "ok",

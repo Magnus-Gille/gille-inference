@@ -629,10 +629,27 @@ describe("m5-observe notifier", () => {
       status = 500;
       await at(30, [SWAP, late]);
       status = 200;
-      expect(await at(31, [SWAP, late])).toEqual(["warning for 31 min: swap 59 % used"]);
-      expect(await at(45, [SWAP, late])).toEqual([]);
-      expect(await at(90, [SWAP, late])).toEqual([]);
-      expect(await at(91, [SWAP, late])).toEqual(["warning for 81 min: late"]);
+      // The retry repeats the digest that failed, also when the warning has ended meanwhile.
+      status = 500;
+      await at(31, [late]);
+      await at(42, [late]);
+      expect(saved().warn).not.toHaveProperty(SWAP.key);
+      status = 200;
+      expect(await at(43, [late])).toEqual(["warning for 30 min: swap 59 % used"]);
+      expect(saved().digest).toEqual([]);
+      expect(await at(45, [late])).toEqual([]);
+      expect(await at(89, [late])).toEqual([]);
+      expect(await at(90, [late])).toEqual(["warning for 80 min: late"]);
+    });
+
+    itLinux("an owed digest waits while criticals fill the message, and is not lost", async () => {
+      await at(0, [SWAP]);
+      status = 500;
+      await at(30, [SWAP]);
+      status = 200;
+      const many = Array.from({ length: 12 }, (_, i) => ({ ...LISTENER, key: `c${i}`, text: `crit ${i}` }));
+      expect((await at(31, many)).join()).not.toContain("warning for");
+      expect(await at(32, many)).toEqual(["CRITICAL: crit 10", "CRITICAL: crit 11", "warning for 30 min: swap 59 % used"]);
     });
 
     itLinux("keeps a digest within the message limits, counts the rest and follows a bounded number", async () => {
