@@ -24,10 +24,10 @@
  *                  artifact, if given, is still emitted — it is an explicit inspection output, not
  *                  a ledger write.)
  *
- * Wrap in the GPU lease so the judge swaps don't thrash the serial GPU; safe to schedule nightly:
- *   cd /srv/gille-inference
- *   npx tsx src/homeserver/cli.ts gpu run --model harvest --eta 30m --purpose harvest \
- *     -- npx tsx scripts/harvest-verdicts.ts --mode shadow --n 40 --recent 24h
+ * Wrap through the admitted gateway (INFER-567 / ADR-010 — never call llama-swap directly):
+ *   cd /home/magnus/home-server-eval
+ *   HARVEST_GATEWAY_URL=http://127.0.0.1:8080/v1 HARVEST_API_KEY_FILE=/path/to/key \
+ *     npx tsx scripts/harvest-verdicts.ts --mode shadow --n 40 --recent 24h
  *
  * Every verdict is stamped with the grading-policy epoch (#217, HARVEST_JUDGE_POLICY in
  * harvest.ts + the row's effective context budget). NULL judge_policy = the pre-2026-07-11
@@ -55,11 +55,16 @@
  *        write verdicts in --mode on; shadow grades everything; set "" to disable)
  */
 import { pathToFileURL } from "node:url";
-import { appendFileSync } from "node:fs";
+import { appendFileSync, closeSync, constants as fsConstants, fstatSync, openSync, readFileSync } from "node:fs";
 import Database from "better-sqlite3";
 import { loadChatRequests, readFlag, parseWindow } from "./gate-chat-replay.js";
 import { classifyTask } from "../src/homeserver/taxonomy.js";
 import { loadConfig } from "../src/homeserver/config.js";
+import {
+  CONTENT_CAPTURE_HEADER,
+  CONTENT_CAPTURE_NONE,
+  CONTENT_CAPTURE_SUPPRESSED,
+} from "../src/homeserver/content-capture.js";
 import {
   importDelegations,
   supersedeHarvestVerdicts,
@@ -260,30 +265,170 @@ function isTransientJudgeError(msg: string): boolean {
   return /HTTP 5\d\d|HTTP 429|empty judge|aborted|ECONNRESET|fetch failed|network/i.test(msg);
 }
 
+/** Parse Retry-After header (delta-seconds only) into bounded milliseconds. */
+function parseRetryAfterMs(header: string | null): number | null {
+  if (header === null) return null;
+  const trimmed = header.trim();
+  if (!/^[0-9]{1,6}$/.test(trimmed)) return null;
+  const secs = Number(trimmed);
+  if (!Number.isSafeInteger(secs) || secs < 0) return null;
+  return Math.min(secs * 1000, 120_000);
+}
+
+/** Read an API key from a regular, non-symlink file owned by the current user with mode 0600 (no group/other bits). */
+export function readKeyFile(filePath: string): string {
+  const flags = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0);
+  let fd: number;
+  try {
+    fd = openSync(filePath, flags);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ELOOP") {
+      throw new Error("HARVEST_API_KEY_FILE must be a regular non-symlink file");
+    }
+    throw err;
+  }
+  try {
+    const st = fstatSync(fd);
+    if (!st.isFile()) {
+      throw new Error("HARVEST_API_KEY_FILE must be a regular non-symlink file");
+    }
+    if ((st.mode & 0o077) !== 0) {
+      throw new Error("HARVEST_API_KEY_FILE must have no group or other permissions (chmod 0600)");
+    }
+    if (typeof process.getuid === "function" && st.uid !== process.getuid()) {
+      throw new Error("HARVEST_API_KEY_FILE must be owned by the running user");
+    }
+    const key = readFileSync(fd, "utf8").trim();
+    if (key.length === 0 || /[\r\n]/.test(key)) {
+      throw new Error("HARVEST_API_KEY_FILE must contain exactly one non-empty line");
+    }
+    return key;
+  } finally {
+    closeSync(fd);
+  }
+}
+
+export interface HarvestTarget {
+  baseUrl: string;
+  apiKey: string;
+}
+
+/**
+ * Resolve the gateway endpoint and bearer key for harvest judge calls (INFER-567 / ADR-010).
+ * Refuses `--api-key` in argv, refuses direct backend llama-swap `:8091` or `LMSTUDIO_BASE_URL`
+ * bypasses, and requires a non-empty bearer token from `HARVEST_API_KEY` or a private `HARVEST_API_KEY_FILE`.
+ */
+export function resolveHarvestTarget(
+  args: readonly string[],
+  env: Readonly<Record<string, string | undefined>> = process.env,
+  opts?: { backendBaseUrl?: string },
+): HarvestTarget {
+  if (args.some((a) => a === "--api-key" || a.startsWith("--api-key="))) {
+    throw new Error("--api-key in argv is forbidden; set HARVEST_API_KEY or HARVEST_API_KEY_FILE");
+  }
+  const rawUrl = (readFlag([...args], "--gateway-url") ?? env["HARVEST_GATEWAY_URL"] ?? "").trim();
+  if (rawUrl === "") {
+    throw new Error(
+      "HARVEST_GATEWAY_URL (or --gateway-url) is required; direct backend LMSTUDIO_BASE_URL calls are disallowed (INFER-567 / ADR-010)",
+    );
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    throw new Error("HARVEST_GATEWAY_URL must be a valid http(s) URL");
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new Error("HARVEST_GATEWAY_URL must use http: or https:");
+  }
+  if (parsed.username !== "" || parsed.password !== "") {
+    throw new Error("HARVEST_GATEWAY_URL must not contain embedded credentials");
+  }
+  if (parsed.port === "8091") {
+    throw new Error(
+      "HARVEST_GATEWAY_URL targets direct backend port 8091; route harvest through the admitted gateway (ADR-010)",
+    );
+  }
+  const rawBackend = (opts?.backendBaseUrl ?? env["LMSTUDIO_BASE_URL"] ?? "http://127.0.0.1:1234").trim();
+  if (rawBackend !== "") {
+    try {
+      const backendOrigin = new URL(rawBackend).origin;
+      if (parsed.origin === backendOrigin) {
+        throw new Error(
+          `HARVEST_GATEWAY_URL matches direct backend origin (${backendOrigin}); route harvest through the admitted gateway (ADR-010)`,
+        );
+      }
+    } catch (err) {
+      if (err instanceof Error && err.message.includes("matches direct backend origin")) throw err;
+    }
+  }
+  const baseUrl = rawUrl.replace(/\/+$/, "");
+  const envKey = env["HARVEST_API_KEY"]?.trim();
+  const keyFile = env["HARVEST_API_KEY_FILE"]?.trim();
+  if (envKey && keyFile) {
+    throw new Error("Set either HARVEST_API_KEY or HARVEST_API_KEY_FILE, not both");
+  }
+  const apiKey = envKey ? envKey : keyFile ? readKeyFile(keyFile) : "";
+  if (apiKey === "") {
+    throw new Error("HARVEST_API_KEY or HARVEST_API_KEY_FILE is required for gateway-admitted harvest");
+  }
+  return { baseUrl, apiKey };
+}
+
+/** Fatal anti-recursion guard failure: gateway did not confirm X-Content-Capture: suppressed. */
+export class CaptureSuppressionError extends Error {}
+
 /** Starvation (finish_reason "length", no usable verdict) — retryable ONLY with a bigger budget. */
 export class JudgeStarvedError extends Error {}
+
+/** Transient HTTP busy/rate-limit error carrying an optional Retry-After delay in ms. */
+export class JudgeTransientError extends Error {
+  constructor(message: string, readonly retryAfterMs: number | null = null) {
+    super(message);
+  }
+}
 
 /** Judge response_format: {type:"json_object"} (default, grammar-constrained) or null (unconstrained). */
 type JudgeResponseFormat = { type: "json_object" } | null | undefined;
 
-async function judgeOnce(
+export async function judgeOnce(
   baseUrl: string,
   model: string,
   system: string,
   user: string,
   responseFormat: JudgeResponseFormat,
-  maxTokens: number
+  maxTokens: number,
+  apiKey: string,
 ): Promise<string> {
   const ac = new AbortController();
   const timer = setTimeout(() => ac.abort(), CALL_TIMEOUT_MS);
   try {
     const resp = await fetch(`${baseUrl}/chat/completions`, {
       method: "POST",
-      headers: { "Content-Type": "application/json", Authorization: "Bearer x" },
+      redirect: "error",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${apiKey}`,
+        // Anti-recursion guard (INFER-567): judge calls must never land in owner_request_log.
+        [CONTENT_CAPTURE_HEADER]: CONTENT_CAPTURE_NONE,
+      },
       body: JSON.stringify(buildJudgeBody(model, system, user, { responseFormat, maxTokens })),
       signal: ac.signal,
     });
-    if (!resp.ok) throw new Error(`HTTP ${resp.status}: ${(await resp.text()).slice(0, 160)}`);
+    const captureAck = resp.headers.get(CONTENT_CAPTURE_HEADER)?.trim().toLowerCase();
+    if (captureAck !== CONTENT_CAPTURE_SUPPRESSED) {
+      void resp.body?.cancel().catch(() => undefined);
+      throw new CaptureSuppressionError(
+        `gateway did not acknowledge X-Content-Capture: suppressed (HTTP ${resp.status}); aborting to prevent harvest recursion`,
+      );
+    }
+    if (!resp.ok) {
+      const retryAfterMs = resp.status === 503 || resp.status === 429 ? parseRetryAfterMs(resp.headers.get("retry-after")) : null;
+      const bodySnippet = (await resp.text()).replaceAll(apiKey, "[REDACTED]").slice(0, 160);
+      const msg = `HTTP ${resp.status}: ${bodySnippet}`;
+      if (resp.status === 503 || resp.status === 429) throw new JudgeTransientError(msg, retryAfterMs);
+      throw new Error(msg);
+    }
     const data = (await resp.json()) as JudgeChatResponse;
     const out = classifyJudgeCompletion(data);
     if (out.kind === "starved") throw new JudgeStarvedError(`judge starved (max_tokens=${maxTokens}): ${out.detail}`);
@@ -332,6 +477,7 @@ export async function judgeWithRetry(
     try {
       return await callOnce(cap(maxTokens));
     } catch (err) {
+      if (err instanceof CaptureSuppressionError) throw err;
       lastErr = err instanceof Error ? err.message : String(err);
       if (attempt < retries && err instanceof JudgeStarvedError) {
         const next = escalateJudgeMaxTokens(maxTokens);
@@ -344,7 +490,8 @@ export async function judgeWithRetry(
         throw new Error(lastErr); // escalation exhausted — a same-budget retry cannot recover
       }
       if (attempt < retries && isTransientJudgeError(lastErr)) {
-        await sleepFn(2500);
+        const delayMs = err instanceof JudgeTransientError && err.retryAfterMs !== null ? err.retryAfterMs : 2500;
+        await sleepFn(delayMs);
         continue;
       }
       throw new Error(lastErr);
@@ -354,13 +501,13 @@ export async function judgeWithRetry(
 }
 
 function judge(
-  baseUrl: string,
+  target: HarvestTarget,
   model: string,
   system: string,
   user: string,
   responseFormat: JudgeResponseFormat
 ): Promise<string> {
-  return judgeWithRetry((maxTokens) => judgeOnce(baseUrl, model, system, user, responseFormat, maxTokens), {
+  return judgeWithRetry((maxTokens) => judgeOnce(target.baseUrl, model, system, user, responseFormat, maxTokens, target.apiKey), {
     inputChars: system.length + user.length,
     ctxWindowTokens: JUDGE_CTX_WINDOW,
     charsPerToken: JUDGE_CHARS_PER_TOKEN_EST,
@@ -409,7 +556,14 @@ async function main(): Promise<void> {
   }
 
   const cfg = loadConfig();
-  const baseUrl = cfg.lmStudioBaseUrl;
+  let target: HarvestTarget;
+  try {
+    target = resolveHarvestTarget(args, process.env, { backendBaseUrl: cfg.lmStudioBaseUrl });
+  } catch (err) {
+    console.error(`[error] ${err instanceof Error ? err.message : String(err)}`);
+    process.exit(1);
+  }
+  const baseUrl = target.baseUrl;
   const excludedTaskTypes = cfg.harvestExcludedTaskTypes;
   console.error(
     `[setup] mode=${mode}${dryRun ? " (DRY-RUN — no writes)" : ""} judge=${judgeModel} ` +
@@ -549,7 +703,7 @@ async function main(): Promise<void> {
 
     let verdictStr = "SKIP";
     try {
-      const out = await judge(baseUrl, judgeModel, system, user, responseFormat);
+      const out = await judge(target, judgeModel, system, user, responseFormat);
       const v = parseJudgeVerdict(out);
       if (!v) {
         parseFails++;
@@ -576,6 +730,7 @@ async function main(): Promise<void> {
         tally.set(key, t);
       }
     } catch (err) {
+      if (err instanceof CaptureSuppressionError) throw err;
       judgeErrors++;
       verdictStr = `JUDGE-ERR ${err instanceof Error ? err.message.slice(0, 50) : ""}`;
     }

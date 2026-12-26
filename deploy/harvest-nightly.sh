@@ -7,51 +7,65 @@
 # see docs/harvest-judge-calibration-2026-07-06.md) grades whether the local model's answer
 # accomplished the task, and the verdict lands in the capability ledger. This closes the loop
 # the audit found open: the Claude->M5 mcp-ask channel records everything `unverified`, so real usage
-# never moved routing. Everything is LOCAL (owner's own consented content, judged on-box — nothing
-# leaves the machine) and free; wrapped in the GPU lease (#88) so the judge run can't thrash a live
-# owner session. Rationale: src/homeserver/harvest.ts, docs, and ~/.claude/CLAUDE.md.
+# never moved routing. Everything is LOCAL (owner's own consented content, judged via the admitted
+# gateway — nothing leaves the machine) and free (local compute). Since INFER-567 (ADR-010), judge
+# calls route through the authenticated gateway (HARVEST_GATEWAY_URL + HARVEST_API_KEY_FILE) with
+# X-Content-Capture: none / suppressed anti-recursion enforcement instead of calling llama-swap
+# directly under `gpu run`.
 #
-# SAFETY — default MODE=shadow writes outcome='unverified' rows (ZERO routing impact) so you can
-# inspect the judge on your real traffic first. When it looks trustworthy, flip to real verdicts with
-# ONE env change (no script edit):   HARVEST_MODE=on  (and, for a judgment-quality type like
-# code-review, also add `llm-judge:<judge>` to HOMESERVER_TRUSTED_JUDGMENT_VERIFIERS — #168).
-# In mode=on, broad `other` catch-all rows are EXCLUDED from verdict writing by default (a bucket of
-# unrelated prompts can't teach routing; HOMESERVER_HARVEST_EXCLUDED_TASK_TYPES="" disables). The
-# judge token budget defaults to 4000 (gpt-oss is a REASONING model — the old 600 starved it into
-# "empty judge completion" judge-errs; HARVEST_JUDGE_MAX_TOKENS overrides, starved calls retry doubled).
-# Multi-turn rows send the judge a bounded transcript of the conversation's other turns (#197;
-# since #216 that includes the assistant's post-ask [tool] activity, and the task is the last
-# GENUINE user turn — a tool result no longer poses as it). It used to grade only the last user
-# turn and falsely failed conversation-shaped answers; HARVEST_JUDGE_CONTEXT_CHARS overrides the
-# 24000-char budget, 0 restores last-turn-only.
-#
-# Verdicts are stamped with the grading-policy epoch (#217). After a judge/interpretation policy
-# bump, run scripts/harvest-verdicts.ts ONCE manually with --rejudge-existing (gpu-run-wrapped) to
-# supersede+regrade stale-epoch rows — the nightly deliberately never rejudges on its own.
-#
-# Track:  grep -E "=====|graded|ledger writes" /srv/gille-inference/data/harvest-trend.log
-# Suggested cron (after gate-chat-replay's 03:00, before nothing GPU-heavy):
-#   30 4 * * *  /home/inference/harvest-nightly.sh
+# Track:  grep -E "=====|graded|ledger writes" /home/magnus/home-server-eval/data/harvest-trend.log
+# Modes:
+#   HARVEST_MODE=shadow (default): records intended verdicts as `unverified` (zero routing impact).
+#   HARVEST_MODE=on              : writes live verdicts for non-excluded task types once calibrated.
+#   After a HARVEST_JUDGE_POLICY bump, run once with --rejudge-existing via the admitted gateway
+#   (scripts/harvest-verdicts.ts --mode "$MODE" --rejudge-existing --n "$N" --recent 24h) to
+#   supersede stale-epoch rows before resuming the nightly cron.
+# Suggested cron (after gate-chat-replay's 03:00; owner uncomments #PAUSED-INFER-563 once ready):
+#   30 4 * * *  /home/magnus/harvest-nightly.sh
 #
 set -uo pipefail
 export PATH=/usr/bin:/bin:/usr/local/bin
-REPO=/srv/gille-inference
+REPO="${HARVEST_REPO:-/home/magnus/home-server-eval}"
 LOG="$REPO/data/harvest-trend.log"
 MODE="${HARVEST_MODE:-shadow}"
 JUDGE="${HARVEST_JUDGE:-gpt-oss-120b}"
 N="${HARVEST_N:-40}"
+LOCK_DIR="${HARVEST_LOCK_DIR:-$REPO/data/.harvest-nightly.lock}"
 cd "$REPO" || exit 1
-# The judge call needs the local llama-swap endpoint. systemd loads .env for the gateway, but a bare
-# cron env does not inherit it — so pull just the one var we need from .env (no full-source, which
-# would shell-evaluate other values). EVAL_DB_PATH defaults to ./data/eval.db, correct from $REPO.
-# Codex retro (#213 follow-up): the documented HARVEST_* .env knobs were previously ignored here —
-# a serving-window change or the context kill switch set in .env silently no-oped under cron.
-# Pull an explicit allow-list of harvest knobs from .env. Semantics (codex review of the first
-# version): PRESENCE wins over content — an ambient var that is set-but-empty still beats .env;
-# an `.env` line with an empty RHS is exported as empty (it must disable the default, not silently
-# fall back to it); one matching pair of surrounding dotenv quotes is stripped without eval.
+# Refuse overlapping runs or lingering harvest/lease-waiter descendants (INFER-563 / INFER-567).
+if pgrep -f 'harvest-verdicts\.ts' >/dev/null 2>&1 || pgrep -f 'gpu run.*harvest' >/dev/null 2>&1; then
+  echo "===== $(date -u +%Y-%m-%dT%H:%M:%SZ) SKIP: prior harvest-verdicts or lease-waiter process still running =====" >> "$LOG"
+  exit 0
+fi
+# Refuse overlapping runs using kernel-released flock when available (immune to SIGKILL/OOM stale
+# locks); fall back to LOCK_DIR with dead-PID reclamation where flock is absent.
+if command -v flock >/dev/null 2>&1; then
+  exec 9>"${LOCK_DIR}.flock"
+  if ! flock -n 9; then
+    echo "===== $(date -u +%Y-%m-%dT%H:%M:%SZ) SKIP: lock held (${LOCK_DIR}.flock) =====" >> "$LOG"
+    exit 0
+  fi
+else
+  if ! mkdir "$LOCK_DIR" 2>/dev/null; then
+    _lock_pid="$(cat "$LOCK_DIR/pid" 2>/dev/null || true)"
+    if [ -n "$_lock_pid" ] && ! kill -0 "$_lock_pid" 2>/dev/null; then
+      echo "===== $(date -u +%Y-%m-%dT%H:%M:%SZ) WARN: reclaiming stale lock ($LOCK_DIR, dead pid=$_lock_pid) =====" >> "$LOG"
+      rm -rf "$LOCK_DIR"
+    fi
+    if ! mkdir "$LOCK_DIR" 2>/dev/null; then
+      echo "===== $(date -u +%Y-%m-%dT%H:%M:%SZ) SKIP: lock held ($LOCK_DIR) =====" >> "$LOG"
+      exit 0
+    fi
+  fi
+  printf '%s\n' "$$" > "$LOCK_DIR/pid"
+  trap 'rm -rf "$LOCK_DIR" 2>/dev/null || true' EXIT
+fi
+# Pull an explicit allow-list of harvest knobs from .env (no full-source eval; never LMSTUDIO_BASE_URL).
+# Semantics (codex review of #218): PRESENCE wins over content — an ambient var that is
+# set-but-empty still beats .env; an `.env` line with an empty RHS is exported as empty; one
+# matching pair of surrounding dotenv quotes is stripped without eval.
 # --- env-allowlist start ---
-for _v in LMSTUDIO_BASE_URL HARVEST_JUDGE_CONTEXT_CHARS HARVEST_JUDGE_CTX_WINDOW \
+for _v in HARVEST_GATEWAY_URL HARVEST_API_KEY_FILE HARVEST_JUDGE_CONTEXT_CHARS HARVEST_JUDGE_CTX_WINDOW \
           HARVEST_JUDGE_MAX_TOKENS HARVEST_JUDGE_CHARS_PER_TOKEN HARVEST_CALL_TIMEOUT_MS \
           HOMESERVER_HARVEST_EXCLUDED_TASK_TYPES; do
   if declare -p "$_v" >/dev/null 2>&1; then
@@ -72,16 +86,15 @@ done
 # --- env-allowlist end ---
 {
   echo "===== $(date -u +%Y-%m-%dT%H:%M:%SZ) mode=$MODE judge=$JUDGE n=$N recent=24h ====="
-  npx tsx src/homeserver/cli.ts gpu run --model "$JUDGE" --eta 30m --purpose harvest-nightly \
-    -- npx tsx scripts/harvest-verdicts.ts --mode "$MODE" --judge-model "$JUDGE" --n "$N" --recent 24h \
+  "$REPO/node_modules/.bin/tsx" scripts/harvest-verdicts.ts --mode "$MODE" --judge-model "$JUDGE" --n "$N" --recent 24h \
     2>&1 | grep -vE "punycode|trace-deprecation"
-  if [ -f /home/inference/.heimdall-push.env ]; then
+  if [ -f "$HOME/.heimdall-push.env" ]; then
     # Best-effort status panel on /services/m5-inference: shows GO / HARVEST_MORE / HOLD and the
-    # counts behind it. Plain HTTP after the GPU-leased harvest; never affects harvest success.
+    # counts behind it. Plain HTTP after the admitted harvest; never affects harvest success.
     set -a
-    . /home/inference/.heimdall-push.env
+    . "$HOME/.heimdall-push.env"
     set +a
-    npx tsx scripts/post-harvest-decision-panel.ts --db data/eval.db --harvest-log "$LOG" \
+    "$REPO/node_modules/.bin/tsx" scripts/post-harvest-decision-panel.ts --db data/eval.db --harvest-log "$LOG" \
       2>&1 | grep -vE "punycode|trace-deprecation" || true
   else
     echo "[harvest-panel] ~/.heimdall-push.env missing — skipping Heimdall push"
