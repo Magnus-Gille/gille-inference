@@ -78,7 +78,7 @@ earlier restore could not get confirmed released.
 **Shared Remote Control unit.** `claude-rc.service` (claude-op, `harden.sh`) runs with
 MemoryHigh 7G / MemoryMax 8G, no swap and `OOMPolicy=continue`.
 
-GPU work is not queued here: it still needs an exclusive maintenance window (INFER-599/563).
+GPU work is not queued here: it needs an exclusive maintenance window (`docs/gpu-window-launcher.md`, INFER-563).
 While such a window is held, no job starts, and a window cannot open while a job runs.
 
 ## Files

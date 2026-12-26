@@ -15,6 +15,7 @@
     "scripts/compare-strix-benchmarks.ts!",
     "scripts/constitutional-routing-cli.ts!",
     "scripts/ingest-model-release.ts!",
+    "scripts/maintenance-gpu.ts!",
     "scripts/maintenance-window.ts!",
     "scripts/op.ts!",
     "scripts/hackathon-diploma/make.mjs!",

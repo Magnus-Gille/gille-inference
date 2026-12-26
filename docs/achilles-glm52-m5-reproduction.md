@@ -29,16 +29,14 @@ the script intentionally makes no claim that upstream currently provides a stabl
 [`scripts/achilles-glm52-m5.sh`](../scripts/achilles-glm52-m5.sh) enforces the controls used in the
 study:
 
-- the repository's FIFO GPU lease;
-- explicit per-run systemd memory limits;
-- no more than 2 GiB process swap;
+- an exclusive maintenance window, which holds the GPU lease and fences gateway traffic;
+- explicit per-run systemd memory limits, without swap;
 - an empirical 28 GiB host-memory reserve for dense Vulkan/TTM allocations, runtime workspace,
   page tables, and production services outside the nominal expert arena;
-- llama-swap resident-model unload after acquiring the lease;
+- llama-swap resident-model unload inside the window, and restoration before it is released;
+- free memory for the run's whole memory cap plus 8 GiB, which may refuse the 90 GiB point;
 - refusal to use a large expert cache unless host RAM and TTM are large enough;
 - separately named router-weight and trained-probe predictor modes feeding plan-aware LRU;
-- an explicit acknowledgement if the production gateway remains live, because ordinary gateway
-  traffic does not participate in the batch-job GPU lease;
 - logs under `data/achilles-glm52/`, which is ignored by git.
 
 The harness does not change BIOS, TTM, GRUB, initramfs, service configuration, or model files. It
@@ -60,17 +58,18 @@ Verify all seven pinned shards once. This reads the full 237 GiB artifact:
 bash scripts/achilles-glm52-m5.sh verify
 ```
 
-**Blocked until `INFER-563`:** every non-`--dry-run` run of `baseline`, `probe-baseline`,
-`quality` and `sweep` unloads the resident model while holding only the batch GPU lease, with or
-without `--ack-live-traffic-risk` and whether or not the gateway is up. Do not run them until they
-hold a verified exclusive maintenance window through residency restoration
-([ADR-010](./adr-010-m5-host-security-ownership.md), `AGENTS.md`). `verify` and `--dry-run` stay
-allowed.
+Every measured run needs `M5_MAINTENANCE_KEY` in the environment and an owner-approved envelope. It
+goes through [`npm run maintenance:gpu`](gpu-window-launcher.md), which fences all gateway traffic,
+unloads the resident models, runs one bounded system unit and restores the residents before it
+releases the window. `--approved-residents` names the resident models the envelope allows it to
+unload (`-` for none); any other loaded model stops the run. Set `M5_GATEWAY_ORIGIN` when the gateway does not listen on
+`127.0.0.1:8080`. `verify` and `--dry-run` need neither the key nor a window. The launcher has not
+been tried live yet; its first run is the harmless one described in its runbook.
 
 Reproduce the measured raw 48-token throughput baseline at a 20 GiB expert-cache budget:
 
 ```bash
-bash scripts/achilles-glm52-m5.sh baseline --budget-gib 20 --ack-live-traffic-risk
+bash scripts/achilles-glm52-m5.sh baseline --budget-gib 20 --approved-residents model-a,model-b
 ```
 
 This selects plan-aware LRU using the model's existing router weights for gate-ahead prediction. In
@@ -107,8 +106,7 @@ at the resulting local artifact and run the separate mode:
 ```bash
 export ACHILLES_PROBE_PATH=/opt/achilles/models/glm52-probes-d3.bin
 bash scripts/achilles-glm52-m5.sh probe-baseline \
-  --budget-gib 20 \
-  --ack-live-traffic-risk
+  --budget-gib 20 --approved-residents model-a,model-b
 ```
 
 The current M5 artifact retained 61 probes and improved mean held-out recall@8 from 0.512 to 0.566,
@@ -122,7 +120,7 @@ excluded contaminated attempts, and the implementation-gap analysis.
 Run the manually serialized chat-template smoke that should answer `323`:
 
 ```bash
-bash scripts/achilles-glm52-m5.sh quality --budget-gib 20 --ack-live-traffic-risk
+bash scripts/achilles-glm52-m5.sh quality --budget-gib 20 --approved-residents model-a,model-b
 ```
 
 After the documented small-UMA / 100 GiB-TTM reconfiguration, run the measured-feasible
@@ -130,8 +128,7 @@ cold-process cache sweep:
 
 ```bash
 bash scripts/achilles-glm52-m5.sh sweep \
-  --budgets 20,60,90 \
-  --ack-live-traffic-risk
+  --budgets 20,60,90 --approved-residents model-a,model-b
 ```
 
 The 2026-07-13 sweep measured 0.592 / 0.943 / 1.221 tok/s at 20 / 60 / 90 GiB, with

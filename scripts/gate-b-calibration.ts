@@ -64,7 +64,7 @@ import {
 import { envFileValue, gatewayOriginFromEnv, parseRunning } from "../src/homeserver/gate-b-calibration.js";
 import { parseHostMemoryBudgets, readPciDeviceGttUsed } from "../src/homeserver/host-memory-admission.js";
 import { existingKeys } from "../src/homeserver/manual-promotion.js";
-import { isSystemOneDecisionModel } from "../src/homeserver/systemone-request.js";
+import { gateBWarmupRequest } from "../src/homeserver/strix-residency.js";
 import { gatewayRevisionProblem, pinnedInputsProblems, residentDriftProblem } from "../src/homeserver/release-canary.js";
 import {
   childEnvironmentWithoutMaintenanceKey,
@@ -416,25 +416,6 @@ function sleep(ms: number, signal: AbortSignal): Promise<void> {
     const onAbort = (): void => { clearTimeout(t); reject(signal.reason); };
     signal.addEventListener("abort", onAbort, { once: true });
   });
-}
-
-/**
- * The fixed, content-blind request that loads `model` and runs one real inference inside the
- * sampled window. System One decision models (INFER-558, 2026-12-11: clef-flash answered a chat
- * completion with HTTP 500 and aborted the run at step 1) get the reviewed typed /v1/systemone
- * warm-up; every other model keeps the one-token chat completion. Why not a tokenize-only load:
- * it never exercises first inference, so decode or prompt-cache pages could be missing from the
- * measured peak (Codex r1 on #595). An unknown decision model still gets a chat completion and
- * aborts safely; add it to the classifier in systemone-request.ts before it is calibrated.
- */
-export function gateBWarmupRequest(model: string): { path: string; body: Record<string, unknown> } {
-  return isSystemOneDecisionModel(model, [])
-    ? { path: "/v1/systemone", body: {
-      model,
-      state: ".",
-      questions: { warmup: { type: "noul", instructions: "Is this empty?" } },
-    } }
-    : { path: "/v1/chat/completions", body: { model, messages: [{ role: "user", content: "." }], max_tokens: 1, temperature: 0 } };
 }
 
 export function llamaSwapDeps(base: string, fetchImpl: typeof fetch): Pick<GateBDeps, "running" | "warm" | "unloadAll"> {

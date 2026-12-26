@@ -988,15 +988,13 @@ sudo m5-host-guard rollback                     # remove everything
 
 GPU evaluation envelopes that launch their model with `systemd-run --user` (for example
 `scripts/achilles-glm52-m5.sh`) lose the GPU groups and sit under the 16G login cap after apply.
-They are blocked until INFER-599 ships a launcher bound to the verified exclusive maintenance
-window and held through cleanup and restoration (AGENTS.md, INFER-563); no envelope plan replaces
-that. The one exception (owner decision 2026-12-19, INFER-637) is `npm run op -- canary`: its
-system unit holds the window itself and sets `SupplementaryGroups=render video`
-(`docs/release-canary-runbook.md`).
-`maintenance:run` closes the window when its child exits, without checking units the child started.
-A crashed child can therefore leave a unit on the GPU after the gateway fence is released. The
-INFER-599 launcher must verify that the unit is inactive before release, or keep the fence until
-expiry.
+Use `npm run maintenance:gpu` instead (INFER-599, `docs/gpu-window-launcher.md`): it opens the
+exclusive window, runs the job as a bounded system unit with `SupplementaryGroups=render video`,
+and releases the window only when the unit is proven gone. The release canary
+(`npm run op -- canary`, `docs/release-canary-runbook.md`) holds its own window and is unchanged.
+`maintenance:run` also checks before it releases: a transient system unit with the GPU groups that
+appeared inside the window, or a unit named with `--guard-unit`, keeps the fence until it is gone
+or the window expires.
 Apply refuses while a login session holds the GPU. Verify exits 3 ("GPU barrier INCOMPLETE")
 while login processes still carry the render group (log out / restart tmux) or a device stays
 world-accessible.

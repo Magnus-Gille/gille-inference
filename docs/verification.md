@@ -38,6 +38,7 @@ workflow has an unrecognized matrix. Check identity is represented by `workflowN
 | Native code-loop recovery | `Real manager and cage recovery` | `main` push, pull request |
 | Portal visual verification | `Portal desktop and mobile states` | `main` push, pull request |
 | Gate D sandbox | `Gate D sandbox (Linux)`, `Gate D sandbox (macOS)` | push to `main` and pull requests, only when Gate D sandbox paths change; the receipt is therefore not demanded offline |
+| GPU window launcher | `gpu-launcher` | `main` push, pull request |
 | Fixed host arbitration | `host-arbiter` | `main` push, pull request |
 | Observer test-host prerequisites | `native-boundary` | `main` push, pull request |
 | Observer test-host prerequisites | `preflight` | `main` push, pull request |

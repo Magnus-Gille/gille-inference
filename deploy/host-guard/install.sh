@@ -32,8 +32,8 @@
 #      llama-swap and envelope units get the GPU through their own SupplementaryGroups and
 #      DeviceAllow. Applies to new logins; existing sessions keep the groups until they end.
 #      Owner-approved GPU evaluation envelopes that launch their model with `systemd-run --user`
-#      lose the GPU after apply; a launcher bound to the verified maintenance window (start and
-#      teardown) is INFER-599, not part of this script.
+#      lose the GPU after apply; `npm run maintenance:gpu` (INFER-599) starts them as a system
+#      unit bound to the verified maintenance window. It is not part of this script.
 #      A /dev/kfd or /dev/dri/renderD* node with any "other" permission bit is narrowed to 0660,
 #      group render (owner unchanged; udev rule plus chmod), but only when llama-swap.service runs
 #      as root or has the render group. Display nodes (/dev/dri/card*) are only reported.

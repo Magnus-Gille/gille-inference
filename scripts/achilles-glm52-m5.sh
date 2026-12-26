@@ -11,7 +11,8 @@ REPO_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
 ACHILLES_BIN="${ACHILLES_BIN:-/opt/achilles/bin/achilles-arena}"
 GLM52_DIR="${GLM52_DIR:-/srv/models/glm52-achilles/UD-Q2_K_XL}"
-LLAMA_SWAP_ORIGIN="${LLAMA_SWAP_ORIGIN:-http://127.0.0.1:8091}"
+LLAMA_SWAP_ORIGIN="http://127.0.0.1:8091"
+M5_GATEWAY_ORIGIN="${M5_GATEWAY_ORIGIN:-http://127.0.0.1:8080}"
 ACHILLES_PROBE_PATH="${ACHILLES_PROBE_PATH:-/opt/achilles/models/glm52-probes-d3.bin}"
 MANIFEST="${REPO_DIR}/docs/achilles-glm52-ud-q2-k-xl.sha256"
 MODEL="${GLM52_DIR}/GLM-5.2-UD-Q2_K_XL-00001-of-00007.gguf"
@@ -24,7 +25,7 @@ fi
 
 BUDGET_GIB=20
 BUDGETS="20,60,90"
-ACK_LIVE_TRAFFIC=0
+APPROVED_RESIDENTS=""
 DRY_RUN=0
 
 # The expert arena is not the whole host-memory cost. The Vulkan dense skeleton, TTM/GTT
@@ -43,19 +44,23 @@ usage() {
   cat <<'EOF'
 Usage:
   scripts/achilles-glm52-m5.sh verify
-  scripts/achilles-glm52-m5.sh baseline [--budget-gib N] [--ack-live-traffic-risk] [--dry-run]
-  scripts/achilles-glm52-m5.sh probe-baseline [--budget-gib N] [--ack-live-traffic-risk] [--dry-run]
-  scripts/achilles-glm52-m5.sh quality  [--budget-gib N] [--ack-live-traffic-risk] [--dry-run]
-  scripts/achilles-glm52-m5.sh sweep    [--budgets A,B,...] [--ack-live-traffic-risk] [--dry-run]
+  scripts/achilles-glm52-m5.sh baseline [--budget-gib N] [--dry-run]
+  scripts/achilles-glm52-m5.sh probe-baseline [--budget-gib N] [--dry-run]
+  scripts/achilles-glm52-m5.sh quality  [--budget-gib N] [--dry-run]
+  scripts/achilles-glm52-m5.sh sweep    [--budgets A,B,...] [--dry-run]
+
+A measured run also needs --approved-residents MODEL,...|- : the resident models the owner approved
+unloading. It refuses to unload anything else, at every sweep point.
 
 Environment:
   ACHILLES_BIN       Native achilles-arena binary
   ACHILLES_PROBE_PATH Trained delta-3 probe blob used by probe-baseline
   GLM52_DIR          Directory containing all seven pinned GGUF shards
-  LLAMA_SWAP_ORIGIN  llama-swap loopback origin (default http://127.0.0.1:8091)
+  M5_GATEWAY_ORIGIN  This box's gateway (default http://127.0.0.1:8080)
+  M5_MAINTENANCE_KEY Admin key for the exclusive maintenance window (never on the command line)
 
-The acknowledgement is required when home-gateway.service is active because ordinary gateway
-traffic does not acquire the heavy-job GPU lease and can contaminate a measurement.
+Every measured run goes through `npm run maintenance:gpu` (INFER-599): it fences all gateway
+traffic, unloads the resident models, runs one supervised system unit and restores the residents.
 EOF
 }
 
@@ -83,9 +88,10 @@ if [[ "${MODE}" != "__inner" ]]; then
         BUDGETS="$2"
         shift 2
         ;;
-      --ack-live-traffic-risk)
-        ACK_LIVE_TRAFFIC=1
-        shift
+      --approved-residents)
+        [[ $# -ge 2 ]] || die "--approved-residents requires a value"
+        APPROVED_RESIDENTS="$2"
+        shift 2
         ;;
       --dry-run)
         DRY_RUN=1
@@ -158,14 +164,11 @@ preflight_run() {
   if find "${GLM52_DIR}" -maxdepth 1 -name '*.aria2' -print -quit | grep -q .; then
     die "partial .aria2 downloads remain in ${GLM52_DIR}"
   fi
-  command -v systemd-run >/dev/null || die "systemd-run is required"
+  [[ -n "${APPROVED_RESIDENTS}" ]] || die "--approved-residents is required (use - for none)"
   command -v timeout >/dev/null || die "timeout is required"
   command -v curl >/dev/null || die "curl is required"
-  command -v npx >/dev/null || die "npx is required"
-  case "${LLAMA_SWAP_ORIGIN}" in
-    http://127.0.0.1:*|http://localhost:*) ;;
-    *) die "LLAMA_SWAP_ORIGIN must be an HTTP loopback URL, got ${LLAMA_SWAP_ORIGIN}" ;;
-  esac
+  command -v node >/dev/null || die "node is required"
+  [[ -n "${M5_MAINTENANCE_KEY:-}" ]] || die "M5_MAINTENANCE_KEY is required for the exclusive window"
 
   local total_gib
   total_gib="$(host_memory_gib)"
@@ -181,10 +184,6 @@ preflight_run() {
       die "large-cache runs require at least a 90 GiB TTM limit; found ${ttm_gib} GiB"
     fi
   fi
-
-  if systemctl is-active --quiet home-gateway.service && (( ACK_LIVE_TRAFFIC == 0 )); then
-    die "home-gateway.service is active; pass --ack-live-traffic-risk or use a maintenance window"
-  fi
 }
 
 print_command() {
@@ -196,11 +195,9 @@ print_command() {
 run_inner() {
   local run_mode="$1"
   local budget="$2"
-  [[ "${ACHILLES_HARNESS_INNER:-}" == "1" ]] || die "internal mode must run through the GPU-lease wrapper"
+  [[ "${ACHILLES_HARNESS_INNER:-}" == "1" ]] || die "internal mode must run inside the maintenance:gpu unit"
   [[ "${run_mode}" == "baseline" || "${run_mode}" == "probe-baseline" || "${run_mode}" == "quality" ]] || die "invalid internal run mode: ${run_mode}"
   require_positive_integer "${budget}" "internal budget"
-  local memory_high_gib=$((budget + 12))
-  local memory_max_gib=$((budget + 16))
   local n_predict=48
   local prompt='The product of 17 and 19 is'
   local predictor_label="router-weight gate-ahead"
@@ -217,25 +214,13 @@ run_inner() {
     prompt='[gMASK]<sop><|system|>Reasoning Effort: Max<|user|>What is 17 multiplied by 19? Respond with only the integer.<|assistant|><think></think>'
   fi
 
-  curl -fsS -X POST "${LLAMA_SWAP_ORIGIN}/api/models/unload"
-  echo
-  sleep 3
-
   local running
   running="$(curl -fsS "${LLAMA_SWAP_ORIGIN}/running")"
   running_is_empty "${running}" || die "llama-swap still has a resident model: ${running}"
 
   echo "Eviction: plan-aware LRU; predictor: ${predictor_label} (--policy ${EVICTION_POLICY}, --delta 3, --fetch 8)"
 
-  local unit="achilles-glm52-${run_mode}-b${budget}-$$"
-  systemd-run --user --wait --pipe --collect \
-    --unit="${unit}" \
-    -p Type=exec \
-    -p "MemoryHigh=${memory_high_gib}G" \
-    -p "MemoryMax=${memory_max_gib}G" \
-    -p MemorySwapMax=2G \
-    --quiet \
-    env GGML_VK_VISIBLE_DEVICES=0 \
+  env GGML_VK_VISIBLE_DEVICES=0 \
     timeout --signal=TERM --kill-after=60s 45m \
     "${ACHILLES_BIN}" \
       -m "${MODEL}" \
@@ -268,20 +253,29 @@ run_one() {
   local budget="$2"
   require_positive_integer "${budget}" "budget"
 
-  local memory_high_gib=$((budget + 12))
-  local memory_max_gib=$((budget + 16))
+  # The launcher also checks free memory for the whole cap plus
+  # 8 GiB for the host, measured after the residents are unloaded.
+  local launch=(
+    node --import tsx "${REPO_DIR}/scripts/maintenance-gpu.ts"
+    --base-url "${M5_GATEWAY_ORIGIN}"
+    --ttl-seconds 4200
+    --name "achilles-${run_mode}-b${budget}"
+    --memory-high-gib "$((budget + 12))"
+    --memory-max-gib "$((budget + 16))"
+    --working-directory "${REPO_DIR}"
+    --unload-residents "${APPROVED_RESIDENTS:-APPROVED_MODELS}"
+    --
+    /usr/bin/env ACHILLES_HARNESS_INNER=1 "ACHILLES_BIN=${ACHILLES_BIN}"
+    "ACHILLES_PROBE_PATH=${ACHILLES_PROBE_PATH}" "GLM52_DIR=${GLM52_DIR}"
+    /bin/bash "${SCRIPT_DIR}/achilles-glm52-m5.sh" __inner "${run_mode}" "${budget}"
+  )
   if (( DRY_RUN == 1 )); then
     if [[ "${run_mode}" == "probe-baseline" ]]; then
       echo "Config: plan-aware LRU with trained delta-3 probe ${ACHILLES_PROBE_PATH}"
     else
       echo "Config: plan-aware LRU with router-weight gate-ahead (--policy ${EVICTION_POLICY}, --delta 3, --fetch 8)"
     fi
-    print_command \
-      npx tsx "${REPO_DIR}/src/homeserver/cli.ts" gpu run \
-      --model glm52-achilles \
-      --eta 45m \
-      --purpose "Achilles GLM-5.2 ${run_mode} budget=${budget}GiB high=${memory_high_gib}GiB max=${memory_max_gib}GiB" \
-      -- env ACHILLES_HARNESS_INNER=1 "${BASH_SOURCE[0]}" __inner "${run_mode}" "${budget}"
+    print_command "${launch[@]}"
     return
   fi
 
@@ -295,12 +289,8 @@ run_one() {
   echo "Writing run log to ${log}"
   (
     cd "${REPO_DIR}"
-    npx tsx src/homeserver/cli.ts gpu run \
-      --model glm52-achilles \
-      --eta 45m \
-      --purpose "Achilles GLM-5.2 ${run_mode} budget=${budget}GiB" \
-      -- env ACHILLES_HARNESS_INNER=1 "${BASH_SOURCE[0]}" __inner "${run_mode}" "${budget}"
-  ) 2>&1 | tee "${log}"
+    exec "${launch[@]}"
+  ) 2>&1 | tee -i "${log}"
 }
 
 if [[ "${MODE}" == "__inner" ]]; then

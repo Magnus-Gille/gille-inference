@@ -149,7 +149,8 @@ late, starts no server unless the fence the gateway granted covers the unit's la
 and re-checks the window before every server launch),
 starts servers only inside it on loopback, and releases it only after every server is proven
 stopped; if the runner dies, the gateway keeps the fence until its TTL. Every **other** GPU
-envelope launcher (for example `systemd-run --user` children) stays blocked until INFER-599.
+envelope starts through `npm run maintenance:gpu` (`docs/gpu-window-launcher.md`); `systemd-run
+--user` children stay blocked.
 
 ## Start floor
 
@@ -289,4 +290,4 @@ speculative flags.
 ## Host guard (INFER-595)
 
 See "GPU access after the host guard" above: this procedure grants itself the GPU groups inside its
-window-holding unit (owner decision 2026-12-19). Other launchers remain blocked until INFER-599.
+window-holding unit (owner decision 2026-12-19). Other GPU jobs use `docs/gpu-window-launcher.md`.

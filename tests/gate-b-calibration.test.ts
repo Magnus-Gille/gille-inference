@@ -34,7 +34,6 @@ import {
   keyCheckProblems,
   runHeadroom,
   llamaSwapDeps,
-  gateBWarmupRequest,
   readMaintenanceKey,
   selfRevoke,
   selectPairs,
@@ -45,6 +44,7 @@ import {
   checkOpeningApprovalDrift,
   evaluateOpening,
 } from "../scripts/gate-b-calibration.js";
+import { gateBWarmupRequest } from "../src/homeserver/strix-residency.js";
 import { runMaintenanceWindowCommand } from "../src/homeserver/maintenance-window-client.js";
 import { manualWarmupRequest } from "../src/homeserver/manual-promotion.js";
 
