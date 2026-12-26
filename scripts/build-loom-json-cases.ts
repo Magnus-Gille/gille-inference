@@ -22,7 +22,7 @@ const object = (properties: { [key: string]: JsonValue }, optional: string[] = [
 const SCHEMAS: Array<{ name: string; prompt: string; schema: JsonValue | null }> = [
   { name: "object", schema: null, prompt: "Describe the planet Mars as a JSON object with a few fields of your choice." },
   {
-    name: "person", schema: object({ name: text, age: integer, role: { enum: ["engineer", "nurse", "teacher"] }, email: { type: ["string", "null"] } }, ["email"]),
+    name: "person", schema: object({ name: { type: "string", minLength: 1, maxLength: 60 }, age: integer, role: { enum: ["engineer", "nurse", "teacher"] }, email: { type: ["string", "null"] } }, ["email"]),
     prompt: "Extract the person: \"Åsa Lindqvist, 41, has taught maths at a school in Umeå for ten years.\"",
   },
   {

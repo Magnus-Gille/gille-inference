@@ -1406,7 +1406,7 @@ table as `constraint`; a caller that sends `constraint` itself gets `400`. The s
 package is live, because the stock package ignores the field. The compiler accepts `type`, `properties`,
 `required`, `additionalProperties`, `items`, `minItems`, `maxItems`, `minLength`, `maxLength`, `enum`,
 `const`, `anyOf`, one-branch `allOf` and local `$ref`. It refuses every other rule (`pattern`, `format`,
-number ranges, `oneOf`) with `400`, and so does a schema whose table exceeds 256 KiB or a request that
+number ranges, `oneOf`) with `400`, and `anyOf` branches that it cannot tell apart. So does a schema whose table exceeds 256 KiB or a request that
 also offers `tools`. `max_tokens` can still cut an answer short.
 
 **Turning thinking off from pi (`INFER-678`).** pi sends no thinking field unless the model entry has

@@ -112,8 +112,15 @@ const literal = (text: () => string): Fragment => (rule, from) => {
   return at;
 };
 const bytes = (text: string): Fragment => literal(() => text);
+/** Refuses a number that JavaScript has already changed, or may have. */
+function exact(_key: string, value: unknown): unknown {
+  if (typeof value === "number" && (!Number.isFinite(value) || (Number.isInteger(value) && !Number.isSafeInteger(value)))) {
+    throw new UnsupportedSchemaError("a number in the schema is too large to be exact");
+  }
+  return value;
+}
 /** JSON text with the tool marker escaped. A "<" in JSON text is always inside a string. */
-const json = (value: JsonValue): string => JSON.stringify(value).replaceAll(TOOL_MARKER, `\\u003c${TOOL_MARKER.slice(1)}`);
+const json = (value: JsonValue): string => JSON.stringify(value, exact).replaceAll(TOOL_MARKER, `\\u003c${TOOL_MARKER.slice(1)}`);
 const repeat = (part: Fragment, minimum: number, maximum: number): Fragment => {
   let tail: Fragment = empty;
   for (let i = maximum; i > minimum; --i) {
@@ -194,6 +201,13 @@ class Compiler {
   private readonly active: string[] = [];
   private readonly space: Fragment;
   private readonly text: Fragment;
+  /** One counted character each, so that a count costs two states and not a whole character automaton. */
+  private readonly shortCharacter: Fragment;
+  private readonly countedCharacter: Fragment;
+  /** The rest of a string without a maximum, with its closing quote. */
+  private readonly tail: Fragment;
+  /** Spell the next string out, so that it can be told apart from literals beside it. */
+  private inlineText = false;
   private readonly anyValue: Fragment;
   private readonly anyObject: Fragment;
   private readonly root: JsonValue;
@@ -204,8 +218,15 @@ class Compiler {
     const space = this.reserve(true);
     const text = this.reserve(true);
     const value = this.reserve(false);
+    const [short, counted, tail] = [this.reserve(true), this.reserve(true), this.reserve(true)];
     this.define(space, alt(bytes(" "), seq(bytes("\n"), repeat(bytes(" "), 0, 32))));
     this.define(text, seq(bytes('"'), content, bytes('"')));
+    this.define(short, character);
+    this.define(counted, countedCharacter);
+    this.define(tail, seq(content, bytes('"')));
+    this.shortCharacter = this.call(short);
+    this.countedCharacter = this.call(counted);
+    this.tail = this.call(tail);
     this.space = optional(this.call(space));
     this.text = this.call(text);
     this.anyValue = this.call(value);
@@ -271,6 +292,8 @@ class Compiler {
   }
 
   private fragment(schema: JsonValue, path: string): Fragment {
+    const inlineText = this.inlineText;
+    this.inlineText = false;
     if (schema === true) return this.anyValue;
     if (schema === null || typeof schema !== "object" || Array.isArray(schema)) {
       throw new UnsupportedSchemaError(`${path}: a schema must be an object or true`);
@@ -294,7 +317,11 @@ class Compiler {
       if (!Array.isArray(branches) || branches.length === 0) throw new UnsupportedSchemaError(`${path}/${key}: expected a non-empty array`);
       this.charge(branches.length);
       if (key === "allOf" && branches.length > 1) throw new UnsupportedSchemaError(`${path}/allOf: more than one branch is not supported`);
-      return alt(...branches.map((branch, i) => this.schema(branch, `${path}/${key}/${i}`)));
+      const literals = branches.some((branch) => branch !== null && typeof branch === "object" && ("const" in branch || "enum" in branch));
+      return alt(...branches.map((branch, i) => {
+        this.inlineText = literals;
+        return this.schema(branch, `${path}/${key}/${i}`);
+      }));
     }
     const types = this.types(schema, path);
     if ("const" in schema || "enum" in schema) {
@@ -316,7 +343,7 @@ class Compiler {
       throw new UnsupportedSchemaError(`${path}: keyword "${key}" is not supported`);
     }
     if (produced.length === 0) return this.anyValue;
-    return alt(...produced.map((type) => this.typed(type, schema, path)));
+    return alt(...produced.map((type) => this.typed(type, schema, path, inlineText)));
   }
 
   private types(schema: { [key: string]: JsonValue }, path: string): TypeName[] | undefined {
@@ -331,7 +358,7 @@ class Compiler {
     return [...new Set(names as TypeName[])].filter((name) => name !== "integer" || !names.includes("number"));
   }
 
-  private typed(type: TypeName, schema: { [key: string]: JsonValue }, path: string): Fragment {
+  private typed(type: TypeName, schema: { [key: string]: JsonValue }, path: string, inlineText: boolean): Fragment {
     const bound = (key: string, fallback: number): number => {
       const value = schema[key];
       if (value === undefined) return fallback;
@@ -349,11 +376,10 @@ class Compiler {
         const minimum = bound("minLength", 0);
         const maximum = bound("maxLength", Infinity);
         if (minimum > maximum) throw new UnsupportedSchemaError(`${path}: minLength exceeds maxLength`);
-        if (minimum === 0 && maximum === Infinity) return this.text;
-        const body = maximum === Infinity
-          ? seq(repeat(countedCharacter, minimum, minimum), content)
-          : repeat(maximum < TOOL_MARKER.length ? character : countedCharacter, minimum, maximum);
-        return seq(bytes('"'), body, bytes('"'));
+        if (minimum === 0 && maximum === Infinity) return inlineText ? seq(bytes('"'), content, bytes('"')) : this.text;
+        if (maximum === Infinity) return seq(bytes('"'), repeat(this.countedCharacter, minimum, minimum), this.tail);
+        const one = maximum < TOOL_MARKER.length ? this.shortCharacter : this.countedCharacter;
+        return seq(bytes('"'), repeat(one, minimum, maximum), bytes('"'));
       }
       case "array": {
         const minimum = bound("minItems", 0);
@@ -497,7 +523,6 @@ function firstBytes(rules: Rule[]): boolean[][] {
 function determinize(rules: Rule[]): { states: DfaState[]; start: number } {
   const first = firstBytes(rules);
   const states: DfaState[] = [];
-  const entries: number[] = [];
   const pending: { rule: Rule; set: number[]; index: number }[] = [];
   const known = rules.map(() => new Map<string, number>());
   let work = 0;
@@ -518,14 +543,26 @@ function determinize(rules: Rule[]): { states: DfaState[]; start: number } {
     }
     return index;
   };
-  rules.forEach((_rule, index) => entries.push(intern(index, [0])));
+  // Rules that the document never enters take no room in the table.
+  const start = intern(0, [0]);
   for (let item = pending.pop(); item !== undefined; item = pending.pop()) {
     const { rule, set, index } = item;
     const ruleIndex = rules.indexOf(rule);
     const ranges = set.flatMap((at) => rule.nfa[at]!.ranges);
     const calls = set.flatMap((at) => rule.nfa[at]!.calls);
     const cache = new Map<string, number>();
+    // Only a byte where some edge starts or stops can behave unlike the one before it.
+    const breaks = new Uint8Array(257);
+    for (const edge of ranges) breaks[edge.low] = breaks[edge.high + 1] = 1;
+    for (const target of new Set(calls.map((edge) => edge.rule))) {
+      first[target]!.forEach((set, b) => { if (set !== (b > 0 && first[target]![b - 1])) breaks[b] = 1; });
+    }
+    const moves = states[index]!.moves;
     for (let byte = 0; byte < 256; ++byte) {
+      if (breaks[byte] === 0) {
+        if (byte > 0) moves[byte] = moves[byte - 1]!;
+        continue;
+      }
       const targets = ranges.filter((edge) => edge.low <= byte && byte <= edge.high).map((edge) => edge.target);
       const called = calls.filter((edge) => first[edge.rule]![byte]);
       if (targets.length === 0 && called.length === 0) continue;
@@ -540,11 +577,11 @@ function determinize(rules: Rule[]): { states: DfaState[]; start: number } {
         if (callee === undefined) move = intern(ruleIndex, targets) + 1;
         else {
           const target = intern(ruleIndex, called.map((edge) => edge.target));
-          move = ((target + 1) << 16) | (entries[callee]! + 1) | (rules[callee]!.leaf ? LEAF_BIT : 0);
+          move = ((target + 1) << 16) | (intern(callee, [0]) + 1) | (rules[callee]!.leaf ? LEAF_BIT : 0);
         }
         cache.set(key, move);
       }
-      states[index]!.moves[byte] = move;
+      moves[byte] = move;
     }
   }
   // Returning to a finished state is pure bookkeeping, so jump without a frame.
@@ -555,8 +592,8 @@ function determinize(rules: Rule[]): { states: DfaState[]; start: number } {
       if (target !== 0 && finished[target - 1]) state.moves[byte] = (TAIL_CALL << 16) | (move & 0xffff);
     });
   }
-  limitNesting(states, entries[0]!);
-  return { states, start: entries[0]! };
+  limitNesting(states, start);
+  return { states, start };
 }
 
 /**

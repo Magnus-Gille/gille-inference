@@ -1150,7 +1150,7 @@ def same_json(a, b) -> bool:
 
 def satisfies(value, schema: dict, root: dict) -> bool:
     """The keywords that the reviewed cases use. An unknown one is an error, never a silent pass."""
-    known = {"type", "enum", "const", "anyOf", "$ref", "$defs", "properties", "required", "additionalProperties", "items", "minItems", "maxItems"}
+    known = {"type", "enum", "const", "anyOf", "$ref", "$defs", "properties", "required", "additionalProperties", "items", "minItems", "maxItems", "minLength", "maxLength"}
     if set(schema) - known:
         raise RuntimeError(f"the validator does not know {sorted(set(schema) - known)}")
     if "$ref" in schema:
@@ -1164,6 +1164,8 @@ def satisfies(value, schema: dict, root: dict) -> bool:
     types = schema.get("type", list(JSON_TYPES))
     if not any(JSON_TYPES[t](value) for t in ([types] if isinstance(types, str) else types)):
         return False
+    if isinstance(value, str):
+        return schema.get("minLength", 0) <= len(value) <= schema.get("maxLength", math.inf)
     if isinstance(value, list):
         return schema.get("minItems", 0) <= len(value) <= schema.get("maxItems", math.inf) and \
             all(satisfies(item, schema.get("items", {}), root) for item in value)

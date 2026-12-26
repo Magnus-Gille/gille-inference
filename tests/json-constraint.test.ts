@@ -84,6 +84,49 @@ describe("JSON constraint review findings (INFER-694, PR #778)", () => {
     [{ type: "object", properties: { p: { $id: "other", $ref: "#/$defs/a" } }, $defs: { a: { type: "string" } } }],
   ])("refuses the reference in %j", (schema) => expect(() => compile(schema)).toThrow(UnsupportedSchemaError));
 
+  it("accepts ordinary length limits, and enforces them", () => {
+    const name = (keywords: JsonValue) => ({ type: "string", ...(keywords as object) }) as JsonValue;
+    const form: JsonValue = {
+      type: "object", required: Array.from({ length: 20 }, (_, i) => `f${i}`),
+      properties: Object.fromEntries(Array.from({ length: 20 }, (_, i) => [`f${i}`, name({ minLength: 1 })])),
+    };
+    expect(compile(form).table.length).toBeLessThanOrEqual(MAX_TABLE_BYTES);
+    for (const maxLength of [5, 50, 255]) {
+      expect(matches(name({ maxLength }), JSON.stringify("å".repeat(maxLength)))).toBe(true);
+      expect(matches(name({ maxLength }), JSON.stringify("å".repeat(maxLength + 1)))).toBe(false);
+    }
+    expect(matches(name({ minLength: 2 }), '"a"')).toBe(false);
+    expect(matches(name({ minLength: 2 }), '"a\\n<b>"')).toBe(true);
+    expect(matches({ type: "array", items: name({ minLength: 1, maxLength: 3 }) }, '["a", "\\u003cb"]')).toBe(true);
+  });
+
+  it("accepts an open enum", () => {
+    const open: JsonValue = { anyOf: [{ enum: ["a", "bc"] }, { type: "string" }, { type: "null" }] };
+    for (const text of ['"a"', '"bc"', '"bcd"', '"x"', '""', "null"]) expect(matches(open, text)).toBe(true);
+    expect(matches(open, '"<tool_call>"')).toBe(false);
+  });
+
+  it("refuses numbers that are no longer what the caller wrote", () => {
+    const parse = (text: string) => JSON.parse(text) as JsonValue;
+    for (const text of ['{"const":1e400}', '{"enum":[9007199254740993]}', '{"const":{"a":[-1e400]}}']) {
+      expect(() => compile(parse(text))).toThrow(/too large/);
+    }
+    const on = new Set(["qwen4-35b-a3b-loom"]);
+    const format = (text: string) => ({ response_format: { type: "json_schema", json_schema: { schema: parse(text) } } });
+    expect(prepareLoomRequest("qwen4-35b-a3b-loom", format('{"const":null}'), on)).toBeNull();
+    expect(prepareLoomRequest("qwen4-35b-a3b-loom", format('{"const":1e400}'), on)?.param).toBe("response_format");
+  });
+
+  it("remembers a refusal", () => {
+    const schema = { type: "object", properties: Object.fromEntries(Array.from({ length: 300 }, (_, i) => [`field_${i}`, { type: "null" }])) };
+    const ask = () => prepareLoomRequest("qwen4-35b-a3b-loom", { response_format: { type: "json_schema", json_schema: { schema } } }, new Set(["qwen4-35b-a3b-loom"]));
+    const refusal = ask();
+    expect(refusal?.param).toBe("response_format");
+    const start = performance.now();
+    for (let i = 0; i < 20; i++) expect(ask()).toEqual(refusal);
+    expect(performance.now() - start).toBeLessThan(100);
+  });
+
   it("recognizes a recursive definition under another spelling", () => {
     const list = (ref: string): JsonValue => ({ type: "array", items: { $ref: ref } });
     expect(matches({ $ref: "#/$defs/n", $defs: { n: list("#/$defs/%6e") } }, "[[],[[]]]")).toBe(true);

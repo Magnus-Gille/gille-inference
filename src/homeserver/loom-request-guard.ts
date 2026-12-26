@@ -32,25 +32,37 @@ function present(value: unknown): boolean {
   return value !== undefined && value !== null && value !== "";
 }
 
+/** 1e400 parses to Infinity, which would be written, and so cached, as null. */
+function finite(_key: string, value: unknown): unknown {
+  if (typeof value === "number" && !Number.isFinite(value)) throw new UnsupportedSchemaError("a number is too large");
+  return value;
+}
+
 const COMPILED_LIMIT = 32;
 /** Keyed by digest: a format can be megabytes long. */
-const compiled = new Map<string, string>();
+const compiled = new Map<string, string | UnsupportedSchemaError>();
 
-/** The base64 table for a format; repeated formats reuse it. */
+/** The base64 table for a format, or its refusal; repeated formats reuse either. */
 function constraintFor(format: ResponseFormat): string {
   let key: string;
   try {
-    key = createHash("sha256").update(JSON.stringify(format)).digest("hex");
+    key = createHash("sha256").update(JSON.stringify(format, finite)).digest("hex");
   } catch (error) {
     if (error instanceof RangeError) throw new UnsupportedSchemaError("the schema is nested too deeply");
     throw error;
   }
   let table = compiled.get(key);
   if (table === undefined) {
-    table = Buffer.from(compileResponseFormat(format)!.table).toString("base64");
+    try {
+      table = Buffer.from(compileResponseFormat(format)!.table).toString("base64");
+    } catch (error) {
+      if (!(error instanceof UnsupportedSchemaError)) throw error;
+      table = error;
+    }
     if (compiled.size >= COMPILED_LIMIT) compiled.delete(compiled.keys().next().value!);
     compiled.set(key, table);
   }
+  if (table instanceof UnsupportedSchemaError) throw table;
   return table;
 }
 
