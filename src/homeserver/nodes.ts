@@ -1,3 +1,4 @@
+import { backendInit } from "./backend-fetch.js";
 import { loadConfig, type HomeserverConfig } from "./config.js";
 import { resolveEffectiveSampling } from "../runner/sampling.js";
 import type { LocalInferenceResult } from "../runner/local-client.js";
@@ -82,7 +83,7 @@ export async function runOrinChat(
   if (!orinEnabled(cfg) || model !== cfg.orin.model) return { ok: false, error: "orin unavailable or model not allowed" };
   const started = Date.now();
   try {
-    const res = await fetch(`${cfg.orin.url}/api/chat`, {
+    const res = await fetch(`${cfg.orin.url}/api/chat`, backendInit({
       method: "POST",
       headers: { "content-type": "application/json", ...currentTraceHeaders() },
       body: JSON.stringify({
@@ -99,7 +100,7 @@ export async function runOrinChat(
         },
       }),
       signal: opts.signal,
-    });
+    }, cfg.callTimeoutMs));
     if (!res.ok) return { ok: false, error: `orin HTTP ${res.status}` };
     const body = (await res.json()) as {
       message?: { content?: string };
