@@ -104,8 +104,11 @@ const range = (low: number, high: number): Fragment => (rule, from) => {
 };
 /** Built only when it is used and one state at a time, so the state budget also bounds long literals. */
 const literal = (text: () => string): Fragment => (rule, from) => {
+  const value = text();
+  // UTF-8 is never shorter than the string, so this refuses before encoding.
+  if (value.length > rule.budget.states) throw new UnsupportedSchemaError(TOO_LARGE);
   let at = from;
-  for (const byte of new TextEncoder().encode(text())) at = range(byte, byte)(rule, at);
+  for (const byte of new TextEncoder().encode(value)) at = range(byte, byte)(rule, at);
   return at;
 };
 const bytes = (text: string): Fragment => literal(() => text);
@@ -403,8 +406,13 @@ class Compiler {
     }, bytes("}"));
   }
 
-  private reference(target: JsonValue, path: string): Fragment {
-    if (typeof target !== "string" || (target !== "#" && !target.startsWith("#/")) || target.length > MAX_REFERENCE_LENGTH) {
+  private reference(raw: JsonValue, path: string): Fragment {
+    let target: string | undefined;
+    try {
+      // One spelling per definition, or a recursive one would not be recognized.
+      if (typeof raw === "string" && raw.length <= MAX_REFERENCE_LENGTH) target = decodeURIComponent(raw);
+    } catch { /* refused below */ }
+    if (target === undefined || (target !== "#" && !target.startsWith("#/"))) {
       throw new UnsupportedSchemaError(`${path}/$ref: only "#" and "#/..." references are supported`);
     }
     // A definition expands in place so that anyOf can look inside it. Only a
@@ -431,13 +439,7 @@ class Compiler {
 
   private resolve(target: string, path: string): JsonValue {
     let value: JsonValue | undefined = this.root;
-    let pointer: string;
-    try {
-      pointer = decodeURIComponent(target);
-    } catch {
-      throw new UnsupportedSchemaError(`${path}/$ref: "${target}" is not a valid reference`);
-    }
-    for (const part of pointer.split("/").slice(1)) {
+    for (const part of target.split("/").slice(1)) {
       const key = part.replaceAll("~1", "/").replaceAll("~0", "~");
       value = value !== null && typeof value === "object" && Object.hasOwn(value, key)
         ? (value as { [key: string]: JsonValue })[key] : undefined;

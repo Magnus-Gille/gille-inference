@@ -84,6 +84,19 @@ describe("JSON constraint review findings (INFER-694, PR #778)", () => {
     [{ type: "object", properties: { p: { $id: "other", $ref: "#/$defs/a" } }, $defs: { a: { type: "string" } } }],
   ])("refuses the reference in %j", (schema) => expect(() => compile(schema)).toThrow(UnsupportedSchemaError));
 
+  it("recognizes a recursive definition under another spelling", () => {
+    const list = (ref: string): JsonValue => ({ type: "array", items: { $ref: ref } });
+    expect(matches({ $ref: "#/$defs/n", $defs: { n: list("#/$defs/%6e") } }, "[[],[[]]]")).toBe(true);
+  });
+
+  it("sends an empty or decorated text format in its plain form", () => {
+    for (const format of ["", { type: "text", json_schema: {} }]) {
+      const body: Record<string, unknown> = { response_format: format };
+      expect(prepareLoomRequest("qwen4-35b-a3b-loom", body, new Set(["qwen4-35b-a3b-loom"]))).toBeNull();
+      expect(body).toEqual({ response_format: { type: "text" } });
+    }
+  });
+
   it("resolves an escaped JSON pointer", () => {
     expect(matches({ $ref: "#/$defs/a~1b%20c", $defs: { "a/b c": { type: "null" } } }, "null")).toBe(true);
   });

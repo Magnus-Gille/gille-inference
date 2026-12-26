@@ -615,12 +615,13 @@ describe("release-canary-suite internals (INFER-546)", () => {
       "print(v('tree', {'title': 'a', 'children': [{'title': 'b', 'children': []}]}), v('tree', {'title': 'a', 'children': [{'title': 'b'}]}), sep='|')",
       "print(v('union', {'action': 'search', 'query': 'x'}), v('union', {'action': 'search', 'text': 'x'}), v('object', []), sep='|')",
       "print(v('object', '{', 'length'), v('object', 'Sure: {}'), v('object', '{\"a\": NaN}'), v('object', '{\"a\": -Infinity}'), sep='|')",
+      "print(canary.satisfies(float('inf'), {'type': 'number'}, {}), canary.satisfies(float('inf'), {'type': 'integer'}, {}), canary.satisfies(True, {'enum': [0, 1]}, {}), canary.satisfies([1.0], {'const': [1]}, {}), sep='|')",
       "try: canary.satisfies(1, {'minimum': 0}, {})\nexcept RuntimeError as e: print(e)",
     ].join("\n"));
     expect(run.stderr).toBe("");
     expect(run.stdout.trim().split("\n")).toEqual([
       "valid|breaks the schema|breaks the schema", "valid|breaks the schema", "valid|breaks the schema|breaks the schema",
-      "unfinished (length)|not JSON|not JSON|not JSON", "the validator does not know ['minimum']",
+      "unfinished (length)|not JSON|not JSON|not JSON", "False|False|False|True", "the validator does not know ['minimum']",
     ]);
   });
 });

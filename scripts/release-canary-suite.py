@@ -1127,9 +1127,25 @@ def cache_checks(args, results):
 
 
 JSON_TYPES = {"null": lambda v: v is None, "boolean": lambda v: isinstance(v, bool),
-              "integer": lambda v: isinstance(v, (int, float)) and not isinstance(v, bool) and v == int(v),
-              "number": lambda v: isinstance(v, (int, float)) and not isinstance(v, bool), "string": lambda v: isinstance(v, str),
+              "integer": lambda v: is_json_number(v) and v == int(v),
+              "number": lambda v: is_json_number(v), "string": lambda v: isinstance(v, str),
               "array": lambda v: isinstance(v, list), "object": lambda v: isinstance(v, dict)}
+
+
+def is_json_number(value) -> bool:
+    """A number that a client can hold: 1e309 is JSON, but Python reads it as infinity."""
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
+def same_json(a, b) -> bool:
+    """Equality as JSON has it: Python also says True == 1."""
+    if isinstance(a, bool) or isinstance(b, bool):
+        return a is b
+    if isinstance(a, list) and isinstance(b, list):
+        return len(a) == len(b) and all(map(same_json, a, b))
+    if isinstance(a, dict) and isinstance(b, dict):
+        return a.keys() == b.keys() and all(same_json(a[key], b[key]) for key in a)
+    return a == b
 
 
 def satisfies(value, schema: dict, root: dict) -> bool:
@@ -1142,9 +1158,9 @@ def satisfies(value, schema: dict, root: dict) -> bool:
     if "anyOf" in schema:
         return any(satisfies(value, branch, root) for branch in schema["anyOf"])
     if "const" in schema:
-        return value == schema["const"]
+        return same_json(value, schema["const"])
     if "enum" in schema:
-        return value in schema["enum"]
+        return any(same_json(value, allowed) for allowed in schema["enum"])
     types = schema.get("type", list(JSON_TYPES))
     if not any(JSON_TYPES[t](value) for t in ([types] if isinstance(types, str) else types)):
         return False

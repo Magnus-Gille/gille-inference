@@ -15,6 +15,8 @@
  * ids in LOOM_CONSTRAINED_MODEL_IDS the gateway compiles `response_format` and sets that field itself.
  */
 
+import { createHash } from "node:crypto";
+
 import { compileResponseFormat, UnsupportedSchemaError, type ResponseFormat } from "./json-constraint.js";
 
 /** Served ids whose engine is Loom. Update together with the roster. */
@@ -31,13 +33,14 @@ function present(value: unknown): boolean {
 }
 
 const COMPILED_LIMIT = 32;
+/** Keyed by digest: a format can be megabytes long. */
 const compiled = new Map<string, string>();
 
 /** The base64 table for a format; repeated formats reuse it. */
 function constraintFor(format: ResponseFormat): string {
   let key: string;
   try {
-    key = JSON.stringify(format);
+    key = createHash("sha256").update(JSON.stringify(format)).digest("hex");
   } catch (error) {
     if (error instanceof RangeError) throw new UnsupportedSchemaError("the schema is nested too deeply");
     throw error;
@@ -72,7 +75,11 @@ export function prepareLoomRequest(
   const enforce = constrainedIds.has(model) && present(format) && format!.type !== "text";
   const ignored = unsupportedLoomField(model, enforce ? { ...body, response_format: undefined } : body);
   if (ignored !== null) return { param: ignored, message: unsupportedLoomMessage(model, ignored) };
-  if (!enforce) return null;
+  if (!enforce) {
+    // The constrained package refuses any other spelling of "no format".
+    if (constrainedIds.has(model) && format !== undefined && format !== null) body["response_format"] = { type: "text" };
+    return null;
+  }
   const refuse = (message: string): LoomRefusal => ({ param: "response_format", message });
   if (Array.isArray(body["tools"]) && body["tools"].length > 0) {
     return refuse(`'${model}' cannot combine a JSON 'response_format' with 'tools'. Leave one of them out.`);

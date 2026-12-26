@@ -142,6 +142,8 @@ def main() -> int:
             source = entry["repoFile"]
             if not REPO_FILE.fullmatch(source) or ".." in source.split("/"):
                 raise SystemExit(f"unsafe repository path in the manifest: {source}")
+            if not (repo / source).resolve().is_relative_to((repo / "deploy/canary/loom").resolve()):
+                raise SystemExit(f"{source} leads out of deploy/canary/loom")
             if not matches(repo / source, size, digest):
                 raise SystemExit(f"{source} does not match its pinned size and sha256")
             action = "repo"
