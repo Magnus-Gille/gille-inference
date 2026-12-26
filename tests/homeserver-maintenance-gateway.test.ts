@@ -1,6 +1,6 @@
 import { windowHoldCovers } from "../src/homeserver/roster-change.js";
 import { describe, it, expect, beforeAll, afterAll } from "vitest";
-import { createServer, type Server, type IncomingMessage, type ServerResponse } from "node:http";
+import { createServer, request, type Server, type IncomingMessage, type ServerResponse } from "node:http";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -271,6 +271,36 @@ describe("repository-owned exclusive window API couples the fence to the GPU lea
     expect(windowLeaseReleases).toBeGreaterThan(0);
     expect((await chat(ownerKey)).status).toBe(200);
     expect((await chat(guestKey)).status).toBe(200);
+  });
+
+  it("keeps the fence when a toggle that began before the window finishes after it opened (INFER-606)", async () => {
+    // Send the headers and half the body, so the handler is waiting for the rest.
+    const toggle = request(url("/admin/maintenance"), { method: "POST", headers: auth(ownerKey) });
+    const toggled = new Promise<number>((resolve, reject) => {
+      toggle.on("response", (res) => { res.resume(); resolve(res.statusCode ?? 0); });
+      toggle.on("error", reject);
+    });
+    toggle.write('{"on":');
+    await new Promise((resolve) => setTimeout(resolve, 200));
+
+    const opened = await fetch(url("/admin/maintenance/window"), {
+      method: "POST",
+      headers: auth(ownerKey),
+      body: JSON.stringify({ action: "open", ttlSeconds: 60, drainTimeoutSeconds: 2 }),
+    });
+    expect(opened.status).toBe(201);
+    const { token } = await opened.json() as { token: string };
+    try {
+      toggle.end("false}");
+      expect(await toggled).toBe(503);
+      expect((await chat(ownerKey)).status).toBe(503);
+    } finally {
+      await fetch(url("/admin/maintenance/window"), {
+        method: "POST",
+        headers: auth(ownerKey),
+        body: JSON.stringify({ action: "close", token }),
+      });
+    }
   });
 
   it("fails closed for a wrong release token", async () => {

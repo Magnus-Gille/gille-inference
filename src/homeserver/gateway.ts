@@ -7838,7 +7838,8 @@ export async function handleRequest(
     }
     if (path === "/admin/maintenance" && method === "POST") {
       if (!requireAdmin()) return;
-      if (maintenanceWindow?.isBusy() === true) {
+      const refusedByWindow = (): boolean => {
+        if (maintenanceWindow?.isBusy() !== true) return false;
         sendError(res, makeError("server_busy", {
           message: "The server-owned exclusive maintenance window controls admission until it is restored.",
           retryAfterSeconds: 5,
@@ -7848,12 +7849,16 @@ export async function handleRequest(
         lctx.outcome = "busy";
         lctx.errorClass = "server_busy";
         lctx.admission = "n/a";
-        return;
-      }
+        return true;
+      };
+      if (refusedByWindow()) return;
       // Parse to unknown and validate the container before reading `on`: a bare `null` (or a
       // JSON array/scalar) is valid JSON, so dereferencing it directly would throw a TypeError
       // and surface as a 500 instead of the documented 400.
       const parsedBody = JSON.parse(await readBody(req)) as unknown;
+      // INFER-606: a window can open while the body is still arriving. Without this second check a
+      // late {on:false} would lift that window's fence. Nothing below awaits.
+      if (refusedByWindow()) return;
       const isPlainObject =
         typeof parsedBody === "object" && parsedBody !== null && !Array.isArray(parsedBody);
       const on = isPlainObject ? (parsedBody as { on?: unknown }).on : undefined;
