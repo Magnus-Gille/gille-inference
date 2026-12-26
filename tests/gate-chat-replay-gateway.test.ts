@@ -40,6 +40,8 @@ function tempDir(): string {
 
 async function gateway(handler: (req: IncomingMessage, res: ServerResponse, body: string) => void): Promise<string> {
   const server = createServer((req, res) => {
+    // Like the real gateway: no key, no answer. This serves the job's own check of its target.
+    if (req.method === "GET") { res.writeHead(req.headers.authorization === undefined ? 401 : 500).end(); return; }
     let body = "";
     req.on("data", (c) => (body += c));
     req.on("end", () => handler(req, res, body));
@@ -94,6 +96,14 @@ describe("replay gateway target", () => {
     expect(() => resolveReplayTarget([], { REPLAY_API_KEY: KEY })).toThrow(/REPLAY_GATEWAY_URL .* is required/);
     expect(() => resolveReplayTarget([], { ...ok, REPLAY_GATEWAY_URL: "http://localhost:8091/v1" })).toThrow(/port 8091/);
     expect(() => resolveReplayTarget([], ok, { backendBaseUrl: "http://127.0.0.1:8080/v1" })).toThrow(/backend origin/);
+    for (const spelling of ["localhost", "127.0.0.2", "[::1]"]) {
+      expect(() => resolveReplayTarget([], ok, { backendBaseUrl: `http://${spelling}:8080/v1` })).toThrow(/backend origin/);
+    }
+    for (const suffix of ["?token=abc", "#frag", "?"]) {
+      const error = (() => { try { resolveReplayTarget([], { ...ok, REPLAY_GATEWAY_URL: ok.REPLAY_GATEWAY_URL + suffix }); } catch (e) { return String(e); } return ""; })();
+      expect(error).toMatch(/query string or fragment/);
+      expect(error).not.toContain("abc");
+    }
     expect(() => resolveReplayTarget(["--api-key=x"], ok)).toThrow(/argv is forbidden/);
     expect(() => resolveReplayTarget([], { REPLAY_GATEWAY_URL: ok.REPLAY_GATEWAY_URL })).toThrow(/REPLAY_API_KEY_FILE is required/);
   });
@@ -233,6 +243,31 @@ describe("gate-chat-replay run", () => {
     expect(existsSync(join(dir, "data/trend.jsonl"))).toBe(false);
   }, 30_000);
 
+  it("sends no key and no prompt to a server that answers without a key", async () => {
+    const seen: string[] = [];
+    const server = createServer((req, res) => { seen.push(`${req.method} ${req.headers.authorization ?? "-"}`); res.writeHead(200).end("{}"); });
+    servers.push(server);
+    await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
+    const dir = tempDir();
+    const r = await runReplay(dir, seedDb(dir, 2), {
+      REPLAY_GATEWAY_URL: `http://127.0.0.1:${(server.address() as { port: number }).port}/v1`, REPLAY_API_KEY: KEY,
+    });
+    expect(r.code).toBe(1);
+    expect(r.stderr).toContain("is not the gateway");
+    expect(seen).toEqual(["GET -"]);
+  }, 30_000);
+
+  it("stops after one request when the gateway redirects, and never follows it", async () => {
+    let hits = 0;
+    let targetHits = 0;
+    const elsewhere = await gateway((_req, res) => { targetHits++; answer(res, 200, completion("x")); });
+    const gw = await gateway((_req, res) => { hits++; answer(res, 307, {}, { location: `${elsewhere}/chat/completions` }); });
+    const dir = tempDir();
+    const r = await runReplay(dir, seedDb(dir, 4), { REPLAY_GATEWAY_URL: gw, REPLAY_API_KEY: KEY });
+    expect(r.code).toBe(1);
+    expect([hits, targetHits]).toEqual([1, 0]);
+  }, 30_000);
+
   it("yields when the gateway stays busy and records no fire-rate", async () => {
     let hits = 0;
     const gw = await gateway((_req, res) => { hits++; answer(res, 503, { error: "maintenance" }, { "retry-after": "0" }); });
@@ -303,6 +338,19 @@ describe("deploy/gate-chat-replay-nightly.sh", () => {
     spawn("bash", [join(dir, "wrapper.sh")], { env: { PATH: process.env["PATH"], HOME: dir, REPLAY_REPO: dir }, stdio: "ignore" }).on("close", done);
   });
   const log = (dir: string) => readFileSync(join(dir, "data/gate-chat-replay-trend.log"), "utf8");
+
+  it("has a unit with the mounts of the isolated gateway jobs", () => {
+    const unit = readFileSync(join(ROOT, "deploy/systemd/gille-gate-chat-replay.service"), "utf8");
+    const isolation = readFileSync(join(ROOT, "scripts/service-isolation.sh"), "utf8");
+    // Every hardening line of render_common must be in the hand-written unit too.
+    const common = /render_common\(\) \{[^]*?<<'EOF'\n([^]*?)\nEOF/.exec(isolation)![1]!.split("\n").filter((l) => !l.startsWith("#"));
+    expect(common.length).toBeGreaterThan(10);
+    for (const line of [...common, "User=gille-gateway", "BindPaths=/var/lib/gille-inference/gateway/data:/home/magnus/home-server-eval/data",
+      "ExecStart=/bin/bash /home/magnus/home-server-eval/deploy/gate-chat-replay-nightly.sh"]) {
+      expect(unit.split("\n")).toContain(line);
+    }
+    expect(unit).not.toMatch(/^EnvironmentFile=.*gateway\.env/m);
+  });
 
   it("takes no GPU lease and names no backend", () => {
     const code = readFileSync(WRAPPER, "utf8").split("\n").filter((l) => !l.trimStart().startsWith("#")).join("\n");

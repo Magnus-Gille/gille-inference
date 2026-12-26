@@ -60,6 +60,7 @@ import {
   describeHttpFailure,
   parseRetryAfterMs,
   postSuppressedChat,
+  probeWithoutKey,
   resolveGatewayJobTarget,
   type GatewayJobTarget,
 } from "../src/homeserver/gateway-job-client.js";
@@ -363,6 +364,21 @@ export class ReplayBusyError extends Error {
   }
 }
 
+/** Refuse a target that is not an authenticating gateway, before it gets the key or a prompt. */
+export async function checkReplayGateway(baseUrl: string): Promise<void> {
+  let status: number;
+  try {
+    status = await probeWithoutKey(baseUrl, AbortSignal.timeout(10_000));
+  } catch (err) {
+    throw new ReplayBusyError(`gateway unreachable: ${err instanceof Error ? err.message : String(err)}`);
+  }
+  if (status === 401) return;
+  if (status === 429 || status >= 500) throw new ReplayBusyError(`gateway answered HTTP ${status} to the check`);
+  throw new Error(
+    `REPLAY_GATEWAY_URL does not refuse a request without a key (HTTP ${status}), so it is not the gateway; nothing was sent to it`,
+  );
+}
+
 /** One non-streaming chat completion through the admitted gateway. */
 export async function replayOnce(
   target: GatewayJobTarget,
@@ -409,10 +425,10 @@ const BUSY_RETRIES = 3;
 const BUSY_RETRY_DEFAULT_MS = 15_000;
 
 /** Retry a busy gateway a bounded number of times, waiting as long as its Retry-After asks. */
-export async function replayWithRetry(
-  callOnce: () => Promise<string>,
+export async function replayWithRetry<T>(
+  callOnce: () => Promise<T>,
   opts?: { retries?: number; sleep?: (ms: number) => Promise<void> },
-): Promise<string> {
+): Promise<T> {
   const retries = opts?.retries ?? BUSY_RETRIES;
   const sleep = opts?.sleep ?? sleepMs;
   for (let attempt = 0; ; attempt++) {
@@ -607,6 +623,8 @@ async function main(): Promise<void> {
   console.error(`[setup] sampled ${requests.length} real chat/ask requests with served responses (ts ${tsRange})\n`);
   if (requests.length === 0) {
     console.error("[warn] no eligible requests in the selected window — nothing to replay.");
+  } else {
+    await replayWithRetry(() => checkReplayGateway(gateway.baseUrl));
   }
 
   const results: ResultRow[] = [];

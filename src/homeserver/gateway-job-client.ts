@@ -58,6 +58,14 @@ export function readPrivateKeyFile(filePath: string, label: string): string {
   }
 }
 
+const LOOPBACK_HOST = /^(localhost|127(\.\d{1,3}){3}|\[::1\]|0\.0\.0\.0)$/i;
+
+/** Host and port of a listener; every loopback spelling is the same listener. */
+function listenerOf(url: URL): string {
+  const port = url.port || (url.protocol === "https:" ? "443" : "80");
+  return `${LOOPBACK_HOST.test(url.hostname) ? "loopback" : url.hostname.toLowerCase()}:${port}`;
+}
+
 export interface GatewayJobTargetOptions {
   /** Prefix of the job's variables: `<PREFIX>_GATEWAY_URL`, `<PREFIX>_API_KEY`, `<PREFIX>_API_KEY_FILE`. */
   envPrefix: string;
@@ -67,13 +75,13 @@ export interface GatewayJobTargetOptions {
   /** Value of `--gateway-url`, already parsed by the caller; wins over the environment. */
   gatewayUrlFlag?: string;
   env: Readonly<Record<string, string | undefined>>;
-  /** The configured model backend, whose origin is refused as a target. */
+  /** The configured model backend, whose listener is refused as a target. */
   backendBaseUrl?: string;
 }
 
 /**
  * Resolve the gateway endpoint and bearer key for a job. Refuses `--api-key` in argv, refuses the
- * llama-swap port 8091 and the LMSTUDIO_BASE_URL origin, and requires exactly one key source.
+ * llama-swap port 8091 and the LMSTUDIO_BASE_URL listener, and requires exactly one key source.
  */
 export function resolveGatewayJobTarget(opts: GatewayJobTargetOptions): GatewayJobTarget {
   const { env, job } = opts;
@@ -101,19 +109,21 @@ export function resolveGatewayJobTarget(opts: GatewayJobTargetOptions): GatewayJ
   if (parsed.username !== "" || parsed.password !== "") {
     throw new Error(`${urlVar} must not contain embedded credentials`);
   }
+  // Jobs log the URL, and `/chat/completions` is appended to it.
+  if (/[?#]/.test(rawUrl)) throw new Error(`${urlVar} must not contain a query string or fragment`);
   if (parsed.port === "8091") {
     throw new Error(`${urlVar} targets direct backend port 8091; route ${job} through the admitted gateway (ADR-010)`);
   }
   const rawBackend = (opts.backendBaseUrl ?? env["LMSTUDIO_BASE_URL"] ?? "http://127.0.0.1:1234").trim();
-  let backendOrigin: string | null = null;
+  let backend: URL | null = null;
   try {
-    backendOrigin = new URL(rawBackend).origin;
+    backend = new URL(rawBackend);
   } catch {
-    // An unset or malformed backend URL has no origin to compare with.
+    // An unset or malformed backend URL has no listener to compare with.
   }
-  if (parsed.origin === backendOrigin) {
+  if (backend !== null && listenerOf(parsed) === listenerOf(backend)) {
     throw new Error(
-      `${urlVar} matches direct backend origin (${backendOrigin}); route ${job} through the admitted gateway (ADR-010)`,
+      `${urlVar} matches direct backend origin (${backend.origin}); route ${job} through the admitted gateway (ADR-010)`,
     );
   }
   const envKey = env[keyVar]?.trim();
@@ -127,8 +137,19 @@ export function resolveGatewayJobTarget(opts: GatewayJobTargetOptions): GatewayJ
 }
 
 /**
- * POST one chat completion to the gateway with content capture suppressed. Redirects are refused so
- * the key cannot follow one. Throws CaptureSuppressionError when the gateway does not acknowledge.
+ * Ask for the model list without a key and report the status. The gateway answers 401 before it does
+ * anything else; a model backend answers without a key. A job calls this first, so that a wrong URL
+ * is found before the key or any owner content is sent to it.
+ */
+export async function probeWithoutKey(baseUrl: string, signal: AbortSignal): Promise<number> {
+  const resp = await fetch(`${baseUrl}/models`, { redirect: "manual", signal });
+  void resp.body?.cancel().catch(() => undefined);
+  return resp.status;
+}
+
+/**
+ * POST one chat completion to the gateway with content capture suppressed. A redirect is never
+ * followed and is fatal, like a missing acknowledgement: both throw CaptureSuppressionError.
  */
 export async function postSuppressedChat(
   target: GatewayJobTarget,
@@ -137,7 +158,7 @@ export async function postSuppressedChat(
 ): Promise<Response> {
   const resp = await fetch(`${target.baseUrl}/chat/completions`, {
     method: "POST",
-    redirect: "error",
+    redirect: "manual",
     headers: {
       "Content-Type": "application/json",
       Authorization: `Bearer ${target.apiKey}`,
@@ -148,7 +169,7 @@ export async function postSuppressedChat(
     signal: opts.signal,
   });
   const ack = resp.headers.get(CONTENT_CAPTURE_HEADER)?.trim().toLowerCase();
-  if (ack !== CONTENT_CAPTURE_SUPPRESSED) {
+  if (ack !== CONTENT_CAPTURE_SUPPRESSED || (resp.status >= 300 && resp.status < 400)) {
     void resp.body?.cancel().catch(() => undefined);
     throw new CaptureSuppressionError(
       `gateway did not acknowledge X-Content-Capture: suppressed (HTTP ${resp.status}); aborting to prevent ${opts.job} recursion`,
