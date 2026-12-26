@@ -1,3 +1,4 @@
+import { backendInit } from "./backend-fetch.js";
 import {
   ASK_REASONING_MAX_BYTES,
   ASK_TRUNCATION_FINISH_REASON,
@@ -76,6 +77,7 @@ import { parseMcpEnvelope, type JsonRpcRequest } from "./mcp-envelope.js";
 import { BACKEND_FAILURE_DESCRIPTORS } from "../../client/backend-failure-contract.mjs";
 import type { BackendFailureReason } from "../../client/backend-failure-contract.mjs";
 import { parseResponseFormat } from "./response-format.js";
+import { unsupportedLoomField, unsupportedLoomMessage } from "./loom-request-guard.js";
 import type { ResponseFormat } from "../runner/openrouter-client.js";
 
 /**
@@ -867,6 +869,7 @@ export type RunChatResult =
         | "memory_admission_unavailable"
         | "m5_memory_busy"
         | "model_not_allowed"
+        | "invalid_request"
         | "not_resident"
         | "upstream_error"
         | "client_closed"
@@ -906,6 +909,7 @@ const ASK_FAILURE_RETRYABLE: Partial<Record<Extract<RunChatResult, { ok: false }
   m5_memory_busy: true,
   credits_exhausted: false,
   model_not_allowed: false,
+  invalid_request: false,
   not_resident: false,
   client_closed: true,
   invalid_api_key: false,
@@ -1093,6 +1097,18 @@ export async function runChatCompletion(
       message: "Embedding models use POST /v1/embeddings instead of MCP ask.",
       traceOutcome: "bad_request",
       traceErrorClass: "model_not_allowed",
+    };
+  }
+  const ignoredField = unsupportedLoomField(args.model, { response_format: args.responseFormat });
+  if (ignoredField !== null) {
+    logInferenceFailure(400, "bad_request", "invalid_request_error", "n/a");
+    return {
+      ok: false,
+      requestId: inferenceRequestId,
+      code: "invalid_request",
+      message: unsupportedLoomMessage(args.model, ignoredField),
+      traceOutcome: "bad_request",
+      traceErrorClass: "invalid_request_error",
     };
   }
 
@@ -1498,14 +1514,14 @@ export async function runChatCompletion(
   let metricPrompt: number | null = null;
   let metricCompletion: number | null = null;
   try {
-    const upstreamPromise = dispatchHoldingLease(startLease, () => fetch(`${cfg.lmStudioBaseUrl}/chat/completions`, {
+    const upstreamPromise = dispatchHoldingLease(startLease, () => fetch(`${cfg.lmStudioBaseUrl}/chat/completions`, backendInit({
       method: "POST",
       headers: { "content-type": "application/json", ...currentTraceHeaders() },
       // #8: a single completion only — the MCP path never forwards an `n` parameter, so it cannot
       // be abused for GPU amplification / credit under-reservation.
       body: requestBody,
       signal: AbortSignal.timeout(cfg.callTimeoutMs),
-    }));
+    }, cfg.callTimeoutMs)));
     // INFER-352: dispatchHoldingLease ends the lease on the backend's HTTP answer; a failed call keeps it.
     // Dispatch has been initiated: record the exposure before awaiting the result, so it is
     // still recorded when the upstream call later fails.
