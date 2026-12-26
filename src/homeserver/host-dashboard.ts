@@ -131,8 +131,10 @@ export async function readHostDashboard(options: { dir?: string; nowMs?: number 
   const points = bucketHistory(samples, generated);
 
   const gaps: string[] = [];
-  // No alerts log at all only means that nothing has been raised yet.
-  if (transitions.status === "unreadable" || transitions.status === "partial") gaps.push("alerts_log");
+  // An empty or absent alerts log means that nothing has been raised yet, unless the snapshot or the
+  // history names an alert: then the log has been lost.
+  const raised = [snap, ...samples.map(rec)].some((s) => Array.isArray(s["alerts"]) && s["alerts"].length > 0);
+  if (transitions.status === "unreadable" || transitions.status === "partial" || (entries.length === 0 && raised)) gaps.push("alerts_log");
   if (history.status !== "ok" || samples.length === 0) gaps.push("history_log");
   const newest = Date.parse(str(rec(samples.at(-1))["t"]) ?? "") / 1000;
   if (samples.length > 0 && !(generated - newest <= HOST_SNAPSHOT_STALE_SECONDS)) gaps.push("history_stale");

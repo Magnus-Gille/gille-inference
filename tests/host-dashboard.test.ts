@@ -132,6 +132,15 @@ describe("host overview report", () => {
     expect(core().series(r, "mem", 6, 16).points.length).toBeLessThanOrEqual(37);
   });
 
+  it("notices a lost alerts log when the snapshot or the history names an alert", async () => {
+    rmSync(join(dir, "alerts.jsonl"));
+    expect((await report()).gaps).toEqual(["alerts_log"]);
+    writeFileSync(join(dir, "snapshot.json"), JSON.stringify(snapshot({ alerts: [] })));
+    expect((await report()).gaps).toEqual([]); // nothing was ever raised
+    appendFileSync(join(dir, "history.jsonl"), JSON.stringify({ t: iso(EPOCH), alerts: ["gone"] }) + "\n");
+    expect((await report()).gaps).toEqual(["alerts_log"]);
+  });
+
   it("refuses a snapshot from the future and samples newer than the snapshot", async () => {
     const at = (offset: number) => readHostDashboard({ dir, nowMs: (EPOCH + offset) * 1000 });
     expect(await at(-301)).toMatchObject({ status: "unavailable" });

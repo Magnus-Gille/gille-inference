@@ -233,10 +233,10 @@ The collector stays network-free. A separate oneshot, `m5-observe-notify.timer` 
   ("critical") stays true. The timers are in the state (`gone`, at most 200 keys; past that, or when
   the state is over three quarters of its 1 MiB limit, a clear goes out at once). `observer-stale` clears at once: it already takes 5 minutes to be raised.
 - **Lasting warnings (INFER-601):** a warning that has been listed for 30 minutes (`WARN_AFTER_S`) is
-  pushed once as `warning for N min: …`. Dips shorter than 10 minutes do not restart the wait. At most
+  pushed once as `warning for over 30 min: …`. Dips shorter than 10 minutes do not restart the wait. At most
   one digest of warnings is delivered per hour, only when no critical or clear is waiting; what does not
-  fit is counted and not repeated. A digest whose send failed is kept (`digest` in the state) and sent
-  again unchanged, also when the warning has ended meanwhile. The end of a warning is not pushed. At most 200 warnings are
+  fit is counted and not repeated. A warning that has lasted long enough is kept (`digest` in the
+  state) until it is delivered, also when it ends before that. The end of a warning is not pushed. At most 200 warnings are
   followed at a time (`warn` in the state).
 - **Why a diff, not a log:** there is no log cursor, so a torn read, a log rewrite or a clock step
   cannot skip an alert. A critical that appears and clears between two runs (about a minute) is

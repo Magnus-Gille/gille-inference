@@ -51,6 +51,7 @@ CLEAR_AFTER_S = 600     # a sent alert must be gone this long before "cleared" g
 WARN_AFTER_S = 1800     # a warning must have been listed this long before it is pushed
 WARN_EVERY_S = 3600     # at most one digest of such warnings per this many seconds
 MAX_TRACKED = 200       # keys in each of the two timers (`gone`, `warn`); they share STATE_LIMIT
+DIGEST_BYTES = 2700     # of an owed digest: with the header and the count it fits MAX_TEXT alone
 MORE_WARNINGS = "…and %d more lasting warning(s) (host_snapshot view=alerts)"
 STALE_KEY = "observer-stale"
 REINSTALL_MARKER = "reinstalled"  # see install.sh
@@ -194,8 +195,9 @@ def load_state(path):
             if isinstance(st.get("hold"), list) else [],
             "gone": {k: v for k, v in gone.items() if is_count(v)},
             "warn": {k: v for k, v in warn.items() if isinstance(v, list) and len(v) == 3 and all(map(is_count, v))},
-            "digest": [x for x in st["digest"] if isinstance(x, str)][:MAX_LINES + 1]
+            "digest": [x for x in st["digest"] if isinstance(x, str)][:MAX_LINES]
             if isinstance(st.get("digest"), list) else [],
+            "digest_more": st["digest_more"] if is_count(st.get("digest_more")) else 0,
             "warned_at": st["warned_at"] if is_count(st.get("warned_at")) else 0}
 
 
@@ -381,37 +383,35 @@ def plan(alerts, gen, state, host="", reinstalled=False, head=None, synthetic=Fa
     fallback = {"sent": dict(state["sent"]) if state else {}, "pending": unsent,
                 "dropped": (state.get("dropped", 0) if state else 0) + lost, "down": False,
                 "hold": list(state.get("hold", [])) if state else [], **waiting}
-    # Lasting warnings only use room that criticals and clears leave, and wait while any of those
-    # are deferred. What does not fit is counted and not repeated. The digest's own lines are kept
-    # until a send succeeds, so a warning that ends before the retry is still reported.
+    # A warning joins the owed digest as soon as it has lasted long enough, so one that ends before
+    # the digest may go out is still reported. Only DIGEST_BYTES and MAX_LINES of them are kept as
+    # lines; the rest are counted.
     digest = list(state.get("digest", [])) if state else []
-    if not synthetic and deferred <= 0 and not digest and now - warned_at >= WARN_EVERY_S:
-        texts = {a["key"]: a.get("text") or a["key"] for a in alerts if a.get("severity") == "warning"}
-        due = [k for k in texts if k in warn and not warn[k][2] and k not in sent and k not in pending
-               and now - warn[k][0] >= warn_after]
-        used = len(render(lines, host).encode())
-        for k in due:
-            line = "warning for %d min: %s" % ((now - warn[k][0]) // 60, clean(texts[k]))
-            size = len(line.encode()) + 1
-            if len(lines) + len(digest) >= MAX_LINES or used + size + len((MORE_WARNINGS % len(due)).encode()) + 1 > MAX_TEXT:
-                break
+    more = state.get("digest_more", 0) if state else 0
+    for a in [] if synthetic else alerts:
+        w = warn.get(a["key"])
+        if (a.get("severity") != "warning" or w is None or w[2] or a["key"] in sent or a["key"] in pending
+                or now - w[0] < warn_after):
+            continue
+        w[2] = 1
+        line = "warning for over %d min: %s" % (warn_after // 60, clean(a.get("text") or a["key"]))
+        if more or len(digest) >= MAX_LINES or len("\n".join(digest + [line]).encode()) > DIGEST_BYTES:
+            more += 1
+        else:
             digest.append(line)
-            used += size
-        if digest:
-            if len(due) > len(digest):
-                digest.append(MORE_WARNINGS % (len(due) - len(digest)))
-            for k in due:
-                warn[k][2] = 1
-    fallback.update(warn={k: list(v) for k, v in warn.items()}, warned_at=warned_at, digest=list(digest))
-    if digest and not synthetic and deferred <= 0 and len(lines) + len(digest) <= MAX_LINES + 1 \
-            and len("\n".join([render(lines, host)] + digest).encode()) <= MAX_TEXT:
-        lines += digest
-        digest = []
+    fallback.update(warn={k: list(v) for k, v in warn.items()}, warned_at=warned_at, digest=list(digest), digest_more=more)
+    # It goes out whole, at most once per WARN_EVERY_S, in room that criticals and clears leave.
+    footer = [MORE_WARNINGS % more] if more else []
+    if ((digest or more) and not synthetic and deferred <= 0 and now - warned_at >= WARN_EVERY_S
+            and len(lines) + len(digest) <= MAX_LINES
+            and len("\n".join([render(lines, host)] + digest + footer).encode()) <= MAX_TEXT):
+        lines += digest + footer
+        digest, more = [], 0
         warned_at = now  # only a delivered digest starts the hour
     hold = [k for k in hold if k in sent][-MAX_SENT_KEYS:]
     return lines, fit_state({"sent": sent, "pending": pending, "dropped": 0, "down": False, "hold": hold,
                    "gone": {k: v for k, v in missing.items() if k in sent}, "warn": warn, "warned_at": warned_at,
-                   "digest": digest}), fit_state(fallback)
+                   "digest": digest, "digest_more": more}), fit_state(fallback)
 
 
 def enqueue(pending, items):

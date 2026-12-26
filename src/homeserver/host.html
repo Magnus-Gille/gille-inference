@@ -339,10 +339,18 @@ globalThis.HostCore = (() => {
   }
 
   function fail(text) { $("error").textContent = text; $("error").hidden = false; }
+  /** Blocked browser storage throws; the key then lives in this page only and can still be forgotten. */
+  function stored(area, use) {
+    try { return use(window[area]); } catch { return null; }
+  }
+  const readKey = (area) => stored(area, (s) => s.getItem(STORE)) || "";
   function setKey(k, remember) {
+    const old = key;
     key = k; remembered = remember && k !== "";
-    localStorage.removeItem(STORE); sessionStorage.removeItem(STORE);
-    if (k) (remember ? localStorage : sessionStorage).setItem(STORE, k);
+    stored("sessionStorage", (s) => s.removeItem(STORE));
+    // Another tab may have remembered a newer key: only the key this tab gives up is removed.
+    stored("localStorage", (s) => { if (k || s.getItem(STORE) === old) s.removeItem(STORE); });
+    if (k) stored(remember ? "localStorage" : "sessionStorage", (s) => s.setItem(STORE, k));
   }
   function showLogin() {
     seq++; report = null;
@@ -369,6 +377,8 @@ globalThis.HostCore = (() => {
       return;
     }
     if (!res.ok || body === null || body.status !== "ok") {
+      // Without a readable snapshot the figures on screen are no longer current, whatever their age.
+      if (report !== null && body && body.status === "unavailable") { report.stale = true; draw(); drawAge(); }
       fail(body && body.status === "unavailable" ? "Mätningen på M5 går inte att läsa: " + body.reason : body && body.status === "busy" ? "Läget hämtas redan av någon annan. Försöker igen om en minut." : "Gatewayen svarade med fel " + res.status + ".");
       return;
     }
@@ -393,15 +403,15 @@ globalThis.HostCore = (() => {
 
   // A key forgotten or replaced in another tab is forgotten or replaced here too, view included.
   window.addEventListener("storage", (e) => {
-    if (e.storageArea !== localStorage || (e.key !== STORE && e.key !== null) || (key && !remembered)) return;
-    const now = localStorage.getItem(STORE) || "";
+    if (e.storageArea !== stored("localStorage", (s) => s) || (e.key !== STORE && e.key !== null) || (key && !remembered)) return;
+    const now = readKey("localStorage");
     if (now === key) return;
     key = now; remembered = now !== "";
     showLogin(); load();
   });
 
-  remembered = localStorage.getItem(STORE) !== null;
-  key = localStorage.getItem(STORE) || sessionStorage.getItem(STORE) || "";
+  remembered = readKey("localStorage") !== "";
+  key = readKey("localStorage") || readKey("sessionStorage");
   load();
 })();
 </script>
