@@ -540,9 +540,15 @@ snapshot is available. `gpuAttribution` (INFER-355) reports GTT memory not attri
 models, bracketed by declared peak budgets and GTT lower bounds; see `docs/observability.md`. `state: "ready"` means resident and able to accept work, **not** actively
 generating. Activity is reported separately per model and is never inferred: `idle` requires a fresh
 zero from a sample that covers all backend traffic, and anything weaker is `unknown` with a reason.
-No backend activity probe is wired yet, so rows currently report `unknown`/`not_probed`. Gateway
-admission counters appear in `activityEvidence.gateway` as aggregate, gateway-admitted-only
-observations. They can show that the gateway is busy but never that a model or the backend is idle.
+For each `ready` entry with an unambiguous local loopback port, the gateway issues a bounded
+read-only direct loopback `GET http://127.0.0.1:<port>/slots` probe (1 s timeout, `redirect: "error"`,
+512 KiB max, never calling llama-swap `/upstream/<model>/...` so no cold model is ever loaded).
+`activityEvidence.backend` summarizes probe provenance (`status`: `"probed" | "partial" | "unavailable" | "not_probed"`,
+`coverage`: `"all_backend_traffic" | null`, `observedAt`: ISO timestamp or `null`).
+Aggregate gateway admission counters appear in `activityEvidence.gateway` alongside per-model
+gateway-admitted samples (`perModel: true`), so a gateway request in flight keeps a model `active`
+even if the backend probe reports zero. A gateway zero alone still yields `unknown`/`partial_coverage`
+when the backend probe is unavailable.
 None of these fields authorizes an experiment, unload, or admission change. See
 `src/homeserver/README.md` for the read-only "is it actually working?" check. An unknown host-memory observation is returned inside `hostMemory` with
 null values, without making model residency unavailable. The additive `resourceEvidence` object
@@ -618,13 +624,17 @@ interface ResourceEvidence {
 interface ActivityEvidence {
   gateway: {
     coverage: "gateway_admitted_only";
-    perModel: false;
+    perModel: true;
     inflight: number;
     ownerQueued: number;
     maintenance: "off" | "guest" | "exclusive";
     observedAt: string;
   };
-  backend: { status: "not_probed" };
+  backend: {
+    status: "probed" | "partial" | "unavailable" | "not_probed";
+    coverage: "all_backend_traffic" | null;
+    observedAt: string | null;
+  };
 }
 
 // Successful response: { models: ResidencyModel[], hostMemory: HostMemory, resourceEvidence: ResourceEvidence, activityEvidence: ActivityEvidence }

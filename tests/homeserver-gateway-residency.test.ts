@@ -11,6 +11,9 @@ let upstream: Server;
 let upstreamPort = 0;
 let runningStatus = 200;
 let runningModels: unknown[] = [];
+let slotsResponse: Array<{ id: number; is_processing: boolean }> = [{ id: 0, is_processing: false }];
+let chatEntered: (() => void) | null = null;
+let chatGate: Promise<void> | null = null;
 let upstreamRequests: string[] = [];
 /** 1-based /running call that sends headers and then stalls its body (INFER-355 round 2). */
 let stallRunningCall: number | null = null;
@@ -65,6 +68,29 @@ function startUpstream(): Promise<void> {
       res.writeHead(runningStatus, { "content-type": "application/json" });
       res.end(runningStatus === 200 ? JSON.stringify({ running: runningModels }) : "unavailable");
       return;
+    }
+    if (path === "/slots" && req.method === "GET") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify(slotsResponse));
+      return;
+    }
+    if (path === "/v1/chat/completions" && req.method === "POST") {
+      if (chatGate !== null) {
+        const entered = chatEntered;
+        chatEntered = null;
+        entered?.();
+        void chatGate.then(() => {
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({
+            id: "cmpl-test",
+            object: "chat.completion",
+            model: "qwen-main",
+            choices: [{ index: 0, message: { role: "assistant", content: "ok" }, finish_reason: "stop" }],
+            usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
+          }));
+        });
+        return;
+      }
     }
     if (path === "/v1/models" && req.method === "GET") {
       res.writeHead(200, { "content-type": "application/json" });
@@ -149,6 +175,9 @@ beforeEach(() => {
   stalledConnectionClosed = false;
   runningStatus = 200;
   runningModels = [];
+  slotsResponse = [{ id: 0, is_processing: false }];
+  chatEntered = null;
+  chatGate = null;
   hostMemory = {
     ok: true,
     memory: {
@@ -390,8 +419,8 @@ describe("GET /models/residency", () => {
         oom: { status: "available", oomKillCount: 17, observedAt: expect.any(String) },
       },
       activityEvidence: {
-        gateway: { coverage: "gateway_admitted_only", perModel: false, inflight: 0, ownerQueued: 0, maintenance: "off", observedAt: expect.any(String) },
-        backend: { status: "not_probed" },
+        gateway: { coverage: "gateway_admitted_only", perModel: true, inflight: 0, ownerQueued: 0, maintenance: "off", observedAt: expect.any(String) },
+        backend: { status: "unavailable", coverage: null, observedAt: null },
       },
       models: [
         {
@@ -399,7 +428,7 @@ describe("GET /models/residency", () => {
           state: "ready",
           ttl: 60,
           classification: "unknown",
-          activity: { state: "unknown", reason: "not_probed", coverage: null, activeCount: null, observedAtMs: null },
+          activity: { state: "unknown", reason: "partial_coverage", coverage: null, activeCount: null, observedAtMs: null },
           lastUse: {
             ts,
             alias: "residency-owner",
@@ -447,8 +476,8 @@ describe("GET /models/residency", () => {
         oom: { status: "available", oomKillCount: 17, observedAt: expect.any(String) },
       },
       activityEvidence: {
-        gateway: { coverage: "gateway_admitted_only", perModel: false, inflight: 0, ownerQueued: 0, maintenance: "off", observedAt: expect.any(String) },
-        backend: { status: "not_probed" },
+        gateway: { coverage: "gateway_admitted_only", perModel: true, inflight: 0, ownerQueued: 0, maintenance: "off", observedAt: expect.any(String) },
+        backend: { status: "unavailable", coverage: null, observedAt: null },
       },
       models: [
         {
@@ -456,7 +485,7 @@ describe("GET /models/residency", () => {
           state: "ready",
           ttl: 60,
           classification: "ttl_retained",
-          activity: { state: "unknown", reason: "not_probed", coverage: null, activeCount: null, observedAtMs: null },
+          activity: { state: "unknown", reason: "partial_coverage", coverage: null, activeCount: null, observedAtMs: null },
           lastUse: {
             ts,
             route: "/v1/chat/completions",
@@ -467,6 +496,72 @@ describe("GET /models/residency", () => {
     });
     expect(body.models[0]?.lastUse).not.toHaveProperty("alias");
     expect(JSON.stringify(body)).not.toContain("residency-owner-secret-alias");
+  });
+
+  it("reports idle from /slots zero, active from /slots positive, and active when gateway has an in-flight request despite /slots zero (INFER-376)", async () => {
+    runningModels = [{ model: "qwen-main", state: "ready", ttl: 60, proxy: `http://127.0.0.1:${upstreamPort}` }];
+
+    // 1. Backend /slots reports all idle, gateway idle -> activity is idle with all_backend_traffic coverage.
+    slotsResponse = [{ id: 0, is_processing: false }];
+    const idleResp = await getResidency(monitorKey);
+    expect(idleResp.status).toBe(200);
+    const idleBody = await idleResp.json() as {
+      activityEvidence: { backend: { status: string; coverage: string | null }; gateway: { inflight: number; perModel: boolean } };
+      models: Array<{ activity: { state: string; reason: string | null; coverage: string | null; activeCount: number | null } }>;
+    };
+    expect(idleBody.activityEvidence.backend).toMatchObject({ status: "probed", coverage: "all_backend_traffic" });
+    expect(idleBody.activityEvidence.gateway).toMatchObject({ inflight: 0, perModel: true });
+    expect(idleBody.models[0]?.activity).toMatchObject({
+      state: "idle",
+      reason: null,
+      coverage: "all_backend_traffic",
+      activeCount: 0,
+    });
+
+    // 2. Backend /slots reports active (direct loopback bypass included) -> activity is active.
+    slotsResponse = [{ id: 0, is_processing: true }, { id: 1, is_processing: false }];
+    const busyResp = await getResidency(monitorKey);
+    expect(busyResp.status).toBe(200);
+    const busyBody = await busyResp.json() as {
+      models: Array<{ activity: { state: string; reason: string | null; coverage: string | null; activeCount: number | null } }>;
+    };
+    expect(busyBody.models[0]?.activity).toMatchObject({
+      state: "active",
+      reason: null,
+      coverage: "all_backend_traffic",
+      activeCount: 1,
+    });
+
+    // 3. Gateway has an in-flight request while backend /slots reports 0 -> positive sample wins (active).
+    slotsResponse = [{ id: 0, is_processing: false }];
+    let releaseChat!: () => void;
+    chatGate = new Promise<void>((resolve) => { releaseChat = resolve; });
+    const enteredPromise = new Promise<void>((resolve) => { chatEntered = resolve; });
+    const chatPromise = fetch(url("/v1/chat/completions"), {
+      method: "POST",
+      headers: { authorization: `Bearer ${adminKey}`, "content-type": "application/json" },
+      body: JSON.stringify({ model: "qwen-main", messages: [{ role: "user", content: "hi" }] }),
+    });
+    await enteredPromise;
+    try {
+      const gwBusyResp = await getResidency(monitorKey);
+      expect(gwBusyResp.status).toBe(200);
+      const gwBusyBody = await gwBusyResp.json() as {
+        activityEvidence: { backend: { status: string }; gateway: { inflight: number } };
+        models: Array<{ activity: { state: string; reason: string | null; activeCount: number | null } }>;
+      };
+      expect(gwBusyBody.activityEvidence.backend.status).toBe("probed");
+      expect(gwBusyBody.activityEvidence.gateway.inflight).toBe(1);
+      expect(gwBusyBody.models[0]?.activity).toMatchObject({
+        state: "active",
+        reason: null,
+        activeCount: 1,
+      });
+    } finally {
+      releaseChat();
+      await chatPromise;
+      chatGate = null;
+    }
   });
 
   it("marks missing DRM counters unknown and leaves RAM evidence available", async () => {

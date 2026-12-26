@@ -752,6 +752,15 @@ export class AdmissionController {
     }
   }
 
+  /** Read-only count of currently admitted gateway requests targeting `model`. */
+  modelInFlight(model: string): number {
+    let count = 0;
+    for (const s of this.slots.values()) {
+      if (s.model === model) count++;
+    }
+    return count;
+  }
+
   /**
    * Content-blind slot/queue summary for one caller and one already-authorized model (INFER-640,
    * INFER-666). Never returns other callers' aliases, hashes, client labels, or ungranted models.
