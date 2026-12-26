@@ -39,7 +39,9 @@ if [ "$(cat "deps/pi-$PI_VERSION/.lock" 2>/dev/null)" != "$pi_lock" ]; then
   # Its own bin directory: node_modules/.bin would put the commands of every dependency on the PATH.
   mkdir "$new/bin"
   ln -s ../node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js "$new/bin/pi"
-  [ "$(PI_OFFLINE=1 "$new/bin/pi" --version)" = "$PI_VERSION" ] || { echo "pi is not version $PI_VERSION"; exit 1; }
+  # Read, not run: this unit has internet and can write everything that is fetched.
+  [ "$(node -p 'require(process.argv[1]).version' "$PWD/$new/node_modules/@earendil-works/pi-coding-agent/package.json")" = "$PI_VERSION" ] \
+    || { echo "pi is not version $PI_VERSION"; exit 1; }
   echo "$pi_lock" > "$new/.lock"
   chmod 755 "$new"
   rm -rf "deps/pi-$PI_VERSION"

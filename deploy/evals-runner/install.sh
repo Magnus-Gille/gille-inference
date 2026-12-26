@@ -105,8 +105,9 @@ if [ ! -f "$IMAGE" ]; then
   free=$(df -B1 --output=avail /var/lib | tail -n1)
   [ "$free" -gt $(( $(numfmt --from=iec "$IMAGE_SIZE") + 5 * 1024 ** 3 )) ] || die "too little disk for $IMAGE_SIZE"
 fi
-node -e 'const [a, b] = process.versions.node.split("."); process.exit(a > 22 || (a == 22 && b >= 19) ? 0 : 1)' \
-  || die "pi needs Node 22.19 or later (found $(node --version))"
+# The units run with this PATH, which may hold another Node than root's own.
+PATH=/usr/bin:/bin node -e 'const [a, b] = process.versions.node.split("."); process.exit(a > 22 || (a == 22 && b >= 19) ? 0 : 1)' \
+  || die "pi needs Node 22.19 or later in /usr/bin (found $(PATH=/usr/bin:/bin node --version))"
 case $(systemctl show -p ActiveState --value gille-evals@run.service) in
   active|activating) die "a run is active: m5-evals pause, wait for it to end, then install" ;; esac
 echo "preflight OK: gateway $GATEWAY_ADDR, owner $OWNER, state $IMAGE_SIZE, repos $REPOS"

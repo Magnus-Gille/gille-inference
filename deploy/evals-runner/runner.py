@@ -217,9 +217,13 @@ def check():
     for name, tool in (("OpenCode", "opencode"), ("pi", "pi")):
         path = shutil.which(tool)
         # pi looks for a newer version unless told not to; it has no way out from here.
-        version = path and subprocess.run([path, "--version"], capture_output=True, text=True,
-                                          env={**environment(), "PI_OFFLINE": "1"}).stdout.strip()
-        expect(f"{name} starts ({version})", bool(version))
+        try:
+            result = subprocess.run([path or tool, "--version"], capture_output=True, text=True, timeout=60,
+                                    env={**environment(), "PI_OFFLINE": "1"})
+            version = result.stdout.strip()
+            expect(f"{name} starts ({version})", result.returncode == 0 and bool(version))
+        except (OSError, subprocess.TimeoutExpired) as error:
+            expect(f"{name} starts ({error})", False)
     return 1 if problems else 0
 
 
