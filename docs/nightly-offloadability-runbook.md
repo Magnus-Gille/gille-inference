@@ -52,7 +52,7 @@ checks and maintenance windows therefore apply to it. It takes no GPU lease.
   replay's own requests as real traffic.
 - **Busy gateway.** A 429, a 503 or a failed connection is retried three times, waiting as long as
   `Retry-After` asks (at most two minutes). After three requests in a row that stay busy, the run
-  stops and exits 1. A run with no answered request writes no trend row.
+  stops and exits 1. If no request could be scored, the run writes no trend row and exits 1.
 - **Rejected key.** A 401 or 403 stops the run at once.
 
 ## Wrapper: `deploy/gate-chat-replay-nightly.sh`

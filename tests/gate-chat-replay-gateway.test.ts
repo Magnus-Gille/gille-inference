@@ -202,6 +202,41 @@ describe("gate-chat-replay run", () => {
   }, 30_000);
 });
 
+describe("gate-chat-replay trend honesty", () => {
+  it("writes no 0% row when the few eligible requests all fail before the busy stop", async () => {
+    const gw = await gateway((_req, res) => answer(res, 503, { error: "maintenance" }, { "retry-after": "0" }));
+    const dir = tempDir();
+    const r = await runReplay(dir, seedDb(dir, 1), { REPLAY_GATEWAY_URL: gw, REPLAY_API_KEY: KEY });
+    expect(r.code).toBe(1);
+    expect(existsSync(join(dir, "data/trend.jsonl"))).toBe(false);
+  }, 30_000);
+
+  it("reports only the attempted requests' time range after an early stop", async () => {
+    let hits = 0;
+    const gw = await gateway((_req, res) => {
+      hits++;
+      if (hits === 1) answer(res, 200, completion("the served answer"));
+      else answer(res, 503, { error: "maintenance" }, { "retry-after": "0" });
+    });
+    const dir = tempDir();
+    const dbPath = seedDb(dir, 6);
+    const db = new Database(dbPath);
+    const stamp = (id: number) => new Date(Date.now() - (10 - id) * 60_000).toISOString();
+    const stamps = [1, 2, 3, 4, 5, 6].map((id) => {
+      const ts = stamp(id);
+      db.prepare("UPDATE owner_request_log SET ts = ? WHERE id = ?").run(ts, id);
+      return ts;
+    });
+    db.close();
+    const r = await runReplay(dir, dbPath, { REPLAY_GATEWAY_URL: gw, REPLAY_API_KEY: KEY });
+    expect(r.code).toBe(1);
+    // Newest first: ids 6, 5, 4 and 3 were attempted; 2 and 1 were not.
+    expect(JSON.parse(readFileSync(join(dir, "data/trend.jsonl"), "utf8"))).toMatchObject({
+      n: 1, secondaryErrors: 3, sampledFrom: stamps[2], sampledTo: stamps[5],
+    });
+  }, 30_000);
+});
+
 describe("deploy/gate-chat-replay-nightly.sh", () => {
   // pgrep sees the whole host, including replays that other test files spawn, so it is stubbed: the
   // wrapper under test is the real file with a stub directory put first on its fixed PATH.

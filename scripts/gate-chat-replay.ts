@@ -698,9 +698,12 @@ async function main(): Promise<void> {
 
   // Structured trend spine (one record per run) — the source the Heimdall offloadability
   // panel is built from. Append-only; opt-in via --trend-jsonl so ad-hoc runs don't pollute it.
-  if (stoppedBusy) process.exitCode = 1;
-  if (trendJsonlPath && stoppedBusy && ok.length === 0) {
-    console.log("trend → not written (the gateway answered no request, so there is no fire-rate)");
+  // A night without eligible traffic still writes its n=0 row; a night whose requests all failed
+  // measured nothing, and a 0% row for it would read as perfect agreement.
+  const nothingScored = requests.length > 0 && ok.length === 0;
+  if (stoppedBusy || nothingScored) process.exitCode = 1;
+  if (trendJsonlPath && nothingScored) {
+    console.log("trend → not written (no request was scored, so there is no fire-rate)");
   } else if (trendJsonlPath) {
     const record = buildTrendRecord({
       nowIso,
@@ -712,7 +715,8 @@ async function main(): Promise<void> {
       byModel: [...byModel.entries()].sort((a, b) => b[1].n - a[1].n).map(([model, e]) => ({ model, n: e.n, esc: e.esc })),
       byTaskType: [...byTaskType.entries()].sort((a, b) => b[1].n - a[1].n).map(([taskType, e]) => ({ taskType, n: e.n, esc: e.esc })),
       taskTypesFilter: taskTypesFilter ? [...taskTypesFilter] : undefined,
-      sampledTsSorted: tsSorted,
+      // Only what was attempted: an early stop must not claim coverage of unsent requests.
+      sampledTsSorted: requests.slice(0, results.length).map((r) => r.ts).sort(),
     });
     appendFileSync(trendJsonlPath, JSON.stringify(record) + "\n");
     console.log(`trend → ${trendJsonlPath} (${record.date} fire-rate ${record.fireRatePct}%)`);
