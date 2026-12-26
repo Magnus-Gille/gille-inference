@@ -1,0 +1,4 @@
+{
+  "httpIdleTimeoutMs": 1200000,
+  "retry": { "maxRetries": 10, "baseDelayMs": 2000, "maxAgentDelayMs": 10000 }
+}
