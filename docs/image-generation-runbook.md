@@ -54,9 +54,8 @@ blocked ([ADR-010](./adr-010-m5-host-security-ownership.md), `AGENTS.md`).
    Prefer the kyuz0 strix-halo toolbox container for isolation + trivial rollback. Snapshot first:
    `dpkg -l | grep -E 'rocm|amdgpu|mesa'`.
 2. **Acceptance gate (do this BEFORE committing the tier):** generate a *real FLUX image*, not just
-   `rocminfo`. **Blocked:** this pre-wiring run loads a model on the shared GPU
-   outside gateway admission, and no reviewed runner exists for it. It needs one that holds an
-   exclusive maintenance window through cleanup ([ADR-010](./adr-010-m5-host-security-ownership.md)). If #6182 reproduces → switch to the **Vulkan `sd-server` + `--vae-on-cpu`/tiled-VAE**
+   `rocminfo`. This loads a model on the shared GPU outside gateway admission, so run it only with
+   [`npm run maintenance:gpu`](./gpu-window-launcher.md) and an owner-approved envelope. If #6182 reproduces → switch to the **Vulkan `sd-server` + `--vae-on-cpu`/tiled-VAE**
    build; consider kernel 6.18.9+.
 3. **`sd-server`** (stable-diffusion.cpp; OpenAI-shaped `POST /v1/images/generations`) as
    `image-server.service` on `127.0.0.1:8093`, env `HSA_USE_SVM=0 HSA_ENABLE_SDMA=0`

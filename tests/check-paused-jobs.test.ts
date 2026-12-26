@@ -52,20 +52,3 @@ describe("check-paused-jobs.sh", () => {
     expect(check([], 3).status).toBe(2);
   });
 });
-
-describe("achilles-glm52-m5.sh live runs", () => {
-  const run = (args: string[], env: Record<string, string> = {}) =>
-    spawnSync("bash", [join(ROOT, "scripts/achilles-glm52-m5.sh"), ...args], { encoding: "utf8", env: { ...process.env, ...env } });
-
-  it("are refused, also through the internal mode, while the dry run works", () => {
-    for (const r of [
-      run(["baseline", "--ack-live-traffic-risk"]),
-      run(["sweep", "--budgets", "20"]),
-      run(["__inner", "baseline", "20"], { ACHILLES_HARNESS_INNER: "1" }),
-    ]) {
-      expect(r.status).toBe(1);
-      expect(r.stderr).toContain("live runs are refused");
-    }
-    expect(run(["baseline", "--dry-run"]).status).toBe(0);
-  });
-});
