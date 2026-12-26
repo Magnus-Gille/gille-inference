@@ -38,7 +38,8 @@ loopback or IP endpoint inside a GPU window still avoids the lookup entirely.
   parallel-<N>   opt-in: N streams released together, each told to start with its own code (an answer
                  with another stream's code is a FAIL); per-stream and aggregate tokens/s
   cache-<N>k     opt-in: a second chat turn on an N thousand token history with the prompt cache on;
-                 TTFT of both turns and the cached tokens, reported, not judged
+                 TTFT of both turns and the cached tokens; how much was cached is reported, not judged,
+                 but a missing counter or a history of another size is a FAIL
   creative       only with --creative-out: a single-file HTML animation, saved as generated output
                  and statically screened for external resources (render it in an isolated browser
                  with network blocked before calling it self-contained)
@@ -926,6 +927,9 @@ def speed_checks(args, results):
                 and isinstance(r["ttft_s"], (int, float)) and r["ttft_s"] >= 0
                 for r in runs
             )
+            # Unique prompts exist to keep caches out of the numbers, so a reused or unreported prefix
+            # invalidates them. A few template tokens before the random line may still be shared.
+            uncached = not args.unique_prompts or all(is_count(r["cache_n"]) and r["cache_n"] <= max(16, 0.02 * size) for r in runs)
             # Acceptance only from complete, valid counter pairs in every run; partial telemetry is
             # reported as coverage, never as a measured rate.
             pairs = [draft_pair(r) for r in runs]
@@ -937,8 +941,9 @@ def speed_checks(args, results):
             record(
                 results,
                 f"speed-{size}",
-                valid and len(runs) == args.speed_reps,
+                valid and uncached and len(runs) == args.speed_reps,
                 size_verified=size_ok,
+                cache_ok=uncached,
                 target_tokens=size,
                 tolerance_tokens=round(tolerance, 1),
                 last_measured_prompt_tokens=last_measured,
@@ -1083,11 +1088,15 @@ def parallel_checks(args, results):
             record(results, f"parallel-{streams}", ok,
                    aggregate_tps_median=round(statistics.median(rates), 2) if all(rates) else None,
                    stream_decode_tps_median=round(statistics.median(decode), 2) if decode else None,
+                   stream_decode_measured=f"{len(decode)}/{streams * args.speed_reps} streams",
                    ttft_s_max_median=round(statistics.median(r["ttft_s_max"] for r in rounds), 3)
                    if all(r["ttft_s_max"] is not None for r in rounds) else None,
                    foreign_code=any(r["foreign_code"] for r in rounds),
                    errors=[e for r in rounds for e in r["errors"]], runs=rounds)
         run_check(results, f"parallel-{streams}", fn)
+
+
+CACHE_TOLERANCE = 0.3  # the history is not calibrated: only its order of size matters
 
 
 def cache_checks(args, results):
@@ -1099,7 +1108,9 @@ def cache_checks(args, results):
             history += [{"role": "assistant", "content": "".join(texts)},
                         {"role": "user", "content": "Now write another story, about 150 words, about the keeper's boat."}]
             second = stream_once(args, 0, messages=history, cache_prompt=True)
-            record(results, f"cache-{k}k", True, prompt_tokens=[first["prompt_tokens"], second["prompt_tokens"]],
+            size = first["prompt_tokens"]
+            size_ok = is_count(size) and abs(size - k * 1000) <= CACHE_TOLERANCE * k * 1000
+            record(results, f"cache-{k}k", size_ok and is_count(second["cache_n"]), size_verified=size_ok, prompt_tokens=[first["prompt_tokens"], second["prompt_tokens"]],
                    ttft_s=[first["ttft_s"], second["ttft_s"]], cached_prompt_tokens=[first["cache_n"], second["cache_n"]],
                    runs=[first, second])
         run_check(results, f"cache-{k}k", fn)

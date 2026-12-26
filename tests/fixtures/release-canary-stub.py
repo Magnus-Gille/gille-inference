@@ -7,7 +7,7 @@ json_float, external_html, relative_script, data_url_html, spaced_word, trailing
 no_timings, no_reasoning_fields, blank_reasoning, huge_body, endless_stream, partial_draft,
 srcset_mixed, srcset_data, srcset_encoded, slow_headers, late_done, off_missing, bool_timings,
 long_line, wrong_model, no_model, js_data, flat_reasoning_off, flat_reasoning_high, contradicted_image,
-svg_namespace, cr_lines, crlf_lines, strict_effort (rejects reasoning_effort "off"), effort_low_only (thinks on "off", answers on "low" with max_tokens >= 512), floor_prompt (prompt_tokens >= 168), slow_image (appends each POST to <port-file>.posts), thinking_budget (empty content, reasoning only, finish_reason length, unless max_tokens >= 512). loom_crossed (loom_030, but every parallel answer starts with the first code seen), loom_fixed_seed (ignores the seed), loom_garbled (sampled answers are wrong). Mode "proxy" just records any request it receives to <port-file>.hits.
+svg_namespace, cr_lines, crlf_lines, strict_effort (rejects reasoning_effort "off"), effort_low_only (thinks on "off", answers on "low" with max_tokens >= 512), floor_prompt (prompt_tokens >= 168), slow_image (appends each POST to <port-file>.posts), thinking_budget (empty content, reasoning only, finish_reason length, unless max_tokens >= 512). loom_crossed (loom_030, but every parallel answer starts with the first code seen), loom_caching (reuses a repeated prompt even when asked not to), loom_fixed_seed (ignores the seed), loom_garbled (sampled answers are wrong). Mode "proxy" just records any request it receives to <port-file>.hits.
 """
 import base64
 import http.server
@@ -89,7 +89,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if code:
                 CODES.append(code.group(0))
             cached = 0
-            if body.get("cache_prompt") and body["messages"][0]["content"] in PROMPTS:
+            if (body.get("cache_prompt") or MODE == "loom_caching") and body["messages"][0]["content"] in PROMPTS:
                 cached = 1000
             PROMPTS.add(body["messages"][0]["content"])
             return self.stream(prompt_tokens, (CODES[0] if MODE == "loom_crossed" else CODES[-1]) if code else "", cached)

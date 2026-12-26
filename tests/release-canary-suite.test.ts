@@ -136,10 +136,19 @@ describe("release-canary-suite", () => {
     expect(run.status).toBe(1);
   }, 60_000);
 
-  it("gives every speed prompt its own first line with --unique-prompts", async () => {
-    const url = await startStub("good");
-    const run = runSuite(url, ["--only", "speed", "--unique-prompts"]);
-    expect(run.byName["speed-50"]!.passed).toBe(true);
+  it("gives every speed prompt its own first line with --unique-prompts, so a prompt cache never hits", async () => {
+    const url = await startStub("loom_caching");
+    const speed = (...extra: string[]): Result => runSuite(url, ["--only", "speed", ...CLIENT, ...extra]).byName["speed-50"]!;
+    expect(speed().cached_prompt_tokens).toEqual([0, 1000]);
+    const unique = speed("--unique-prompts");
+    expect(unique.cached_prompt_tokens).toEqual([0, 0]);
+    expect(unique.passed).toBe(true);
+  });
+
+  it("fails unique speed prompts and the cache group when the endpoint reports no cached tokens", async () => {
+    const run = runSuite(await startStub("good"), ["--only", "speed,cache", "--cache-k", "2", "--unique-prompts"]);
+    expect(run.byName["speed-50"]).toMatchObject({ passed: false, cache_ok: false, size_verified: true });
+    expect(run.byName["cache-2k"]!.passed).toBe(false);
   });
 
   it("refuses a client-clock rate from a buffered answer", async () => {

@@ -18,27 +18,15 @@
   "minStartUsableGiB": 72,
   "arms": [
     {
-      "label": "llama-prod",
+      "label": "loom-xl",
       "required": true,
-      "serverArgs": [
-        "-c",
-        "262144",
-        "-ngl",
-        "999",
-        "-ub",
-        "512",
-        "-np",
-        "2",
-        "--jinja",
-        "-fa",
-        "on",
-        "-ctk",
-        "q8_0",
-        "-ctv",
-        "q8_0",
-        "--cache-ram",
-        "16384"
-      ],
+      "serverArgs": [],
+      "loom": {
+        "contextCapacity": 262144,
+        "draftDepth": 7,
+        "rows": 4,
+        "promptCache": true
+      },
       "suiteArgs": [
         "--only",
         "text,image,long,speed,sampling,parallel,cache",
@@ -69,15 +57,28 @@
       "toolcallTrials": 2
     },
     {
-      "label": "loom-xl",
-      "required": true,
-      "serverArgs": [],
-      "loom": {
-        "contextCapacity": 262144,
-        "draftDepth": 7,
-        "rows": 4,
-        "promptCache": true
-      },
+      "label": "llama-prod",
+      "required": false,
+      "minChildSecondsLeft": 1200,
+      "serverArgs": [
+        "-c",
+        "262144",
+        "-ngl",
+        "999",
+        "-ub",
+        "512",
+        "-np",
+        "2",
+        "--jinja",
+        "-fa",
+        "on",
+        "-ctk",
+        "q8_0",
+        "-ctv",
+        "q8_0",
+        "--cache-ram",
+        "16384"
+      ],
       "suiteArgs": [
         "--only",
         "text,image,long,speed,sampling,parallel,cache",

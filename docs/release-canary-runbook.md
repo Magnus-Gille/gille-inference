@@ -247,8 +247,11 @@ quality verdicts.
 `deploy/canary/infer-537-loom-qwen4-xl.json` compares production llama.cpp (Q4_K_M, two slots, image
 projector) with the newer `loom-fun/Qwen4-35B-A3B-UD-Q4_K_XL-loom` package: text, images, speed with
 unique prompts, sampling, 2 and 4 parallel streams, a cached second turn and the tool-call gate.
-Staging it downloads about 40 GB. The production arm is NOT_QUALIFIED on the tool-call gate today
-(see `deploy/specs/qwen4-35b-a3b.yaml`), so compare the failed cases, not only the verdicts.
+Staging it downloads about 40 GB. Only the Loom arm is required, and it runs first, so the run's
+verdict speaks about the candidate. The production arm is the reference: it is NOT_QUALIFIED on the
+tool-call gate today (see `deploy/specs/qwen4-35b-a3b.yaml`), so compare the failed cases, not only the
+verdicts. It runs without production's `image_min_tokens`. Client-clock decode rates can favour Loom
+by about 3 %, because its first chunk may hold several speculative tokens.
 
 `deploy/canary/infer-537-loom-qwen4.json` compares the production llama.cpp
 text settings for `qwen4-35b-a3b` (without the image projector) with Loom on the same target weights, with and without Loom's MTP head. It measures

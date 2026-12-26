@@ -89,14 +89,14 @@ describe("Loom canary config", () => {
   it("accepts the reviewed INFER-537 candidate config: production llama.cpp against the newer package", () => {
     const c = parseCanaryConfig(readFileSync(XL_PATH, "utf8"));
     const manifest = parseLoomManifest(readFileSync(c.loom!.manifest, "utf8"), c.loom!.manifestSha256);
-    expect(c.arms.map((a) => [a.label, a.required, a.toolcallTrials])).toEqual([["llama-prod", true, 2], ["loom-xl", true, 2]]);
+    expect(c.arms.map((a) => [a.label, a.required, a.toolcallTrials])).toEqual([["loom-xl", true, 2], ["llama-prod", false, 2]]);
     expect(manifest.files.some((f) => f.sha256 === c.ggufSha256)).toBe(false);
     expect(manifest.files.some((f) => f.sha256 === c.loom!.targetSha256)).toBe(true);
     expect(c.arms[0]!.suiteArgs).toEqual(c.arms[1]!.suiteArgs);
-    const { definition } = loomDeployment("/r", manifest.preset, c.model, c.arms[1]!.loom!) as { definition: object };
+    const { definition } = loomDeployment("/r", manifest.preset, c.model, c.arms[0]!.loom!) as { definition: object };
     // Prompt caches stay at the package's own settings, so every speed prompt must be new.
     expect(definition).toEqual({ kind: "text", rows: 4, context_capacity: 262144, draft_depth: 7 });
-    expect(c.arms[1]!.suiteArgs).toContain("--unique-prompts");
+    expect(c.arms[0]!.suiteArgs).toContain("--unique-prompts");
   });
 
   it.each([
