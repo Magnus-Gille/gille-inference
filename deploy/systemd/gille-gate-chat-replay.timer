@@ -1,0 +1,10 @@
+# Stays disabled until the owner has done the restart steps in docs/nightly-offloadability-runbook.md.
+# Not persistent: a missed night is skipped instead of running at boot.
+[Unit]
+Description=Nightly offloadability replay at 03:00 UTC (INFER-565)
+
+[Timer]
+OnCalendar=*-*-* 03:00:00 UTC
+
+[Install]
+WantedBy=timers.target

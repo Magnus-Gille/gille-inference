@@ -3,6 +3,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSyn
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
+import { readHostDashboard } from "../src/homeserver/host-dashboard.js";
 
 // Behavioural test of deploy/m5-observe/collect.py (INFER-594) against a fake host tree
 // (--root): /proc entries, /proc/net/tcp, the cron spool, logind session files and a stub journalctl.
@@ -112,6 +113,20 @@ beforeEach(() => {
 afterEach(() => rmSync(root, { recursive: true, force: true }));
 
 describe("m5-observe collector", () => {
+  it("writes files the owner's host overview can read (INFER-601)", async () => {
+    const snap = collect();
+    const r = await readHostDashboard({ dir: out, nowMs: 1_765_657_200_000 });
+    if (r.status !== "ok") throw new Error(r.reason);
+    expect(r.gaps).toEqual([]);
+    expect(r.memory).toMatchObject({ available_gib: snap.memory.available_gib, limit_gib: snap.policy.mem_available_min_gib });
+    expect(r.alerts_total).toBe(snap.alerts.length);
+    expect(r.history.points).toHaveLength(1);
+    expect(r.unsupervised.find((p) => p.pid === 300)).toMatchObject({ program: "llama-server", origin: "login-session", growth_mib: 0 });
+    expect(r.unsupervised.some((p) => p.pid === 200)).toBe(false);
+    expect(r.listeners.find((l) => l.address === "tcp 100.64.0.10:18099")).toMatchObject({ scope: "tailnet", supervised: false });
+    expect(r.oom_kills?.length).toBe(snap.oom_kills.length);
+  });
+
   it("never stores a secret from argv or cron, and counts the redactions", () => {
     const snap = collect();
     const files = ["snapshot.json", "snapshot.txt", "history.jsonl", "alerts.jsonl"].map((f) => readFileSync(join(out, f), "utf8")).join("\n");

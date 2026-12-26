@@ -19,7 +19,7 @@ import { quotaScopeForPrincipal, describeQuotaFailure, type QuotaFailureDetail }
 import { reconcileCredits, recordUsage as recordCreditUsage } from "./keystore.js";
 import { reserveCreditsAndQuota } from "./credit-quota-reservation.js";
 import { recordOwnerRequest, shouldCaptureOwnerContent } from "./owner-log.js";
-import { HOST_SNAPSHOT_BUSY, hostSnapshotArgumentProblem, HOST_SNAPSHOT_TOOL, HOST_SNAPSHOT_TOOL_NAME, acquireHostSnapshotSlot, isHostSnapshotReader, readHostSnapshot } from "./host-snapshot.js";
+import { HOST_SNAPSHOT_BUSY, HOST_SNAPSHOT_SEND_DEADLINE_MS, HOST_SNAPSHOT_SEND_IDLE_MS, hostSnapshotArgumentProblem, HOST_SNAPSHOT_TOOL, HOST_SNAPSHOT_TOOL_NAME, acquireHostSnapshotSlot, isHostSnapshotReader, readHostSnapshot } from "./host-snapshot.js";
 import { isKeyedExposureFingerprintAvailable } from "./task-exposure.js";
 import {
   CONTENT_CAPTURE_NONE,
@@ -2393,14 +2393,6 @@ const HOST_SNAPSHOT_GONE = {
   text: "Client disconnected.", isError: true,
   trace: { traceOutcome: "client_closed", traceErrorClass: "client_closed" },
 };
-
-/**
- * A client that stops reading must not hold a host_snapshot slot: the response is destroyed after
- * 30 s without progress, and in any case 60 s after the send began (a trickle reader cannot keep
- * resetting an idle timer).
- */
-const HOST_SNAPSHOT_SEND_IDLE_MS = 30_000;
-const HOST_SNAPSHOT_SEND_DEADLINE_MS = 60_000;
 
 /** A lookup error fails only this item closed (logged without content), never the whole batch. */
 function safeCredentialCheck(principal: McpPrincipal): boolean {

@@ -17,6 +17,7 @@
  */
 import { constants } from "node:fs";
 import { lstat, open, type FileHandle } from "node:fs/promises";
+import type { ServerResponse } from "node:http";
 import { isAbsolute, join } from "node:path";
 import type { KeyScope } from "./keystore.js";
 
@@ -160,7 +161,7 @@ async function readWhole(path: string): Promise<FileRead> {
  * a torn or invalid line does not take one of the `n` places, nor does a record that `accept`
  * rejects (it is left out before counting).
  */
-async function readLastLines(
+export async function readLastLines(
   path: string,
   n: number,
   accept: (record: unknown) => boolean = () => true,
@@ -253,6 +254,28 @@ export function acquireHostSnapshotSlot(): (() => void) | null {
   };
 }
 
+/**
+ * A client that stops reading must not hold a host_snapshot slot: the response is destroyed after
+ * 30 s without progress, and in any case 60 s after the send began (a trickle reader cannot keep
+ * resetting an idle timer).
+ */
+export const HOST_SNAPSHOT_SEND_IDLE_MS = 30_000;
+export const HOST_SNAPSHOT_SEND_DEADLINE_MS = 60_000;
+
+/**
+ * Give a slot back once the response has finished or closed, or at the send deadline, which also
+ * destroys the response. Call it after the read has settled and before the response is written.
+ */
+export function releaseSlotWhenSent(res: ServerResponse, release: () => void, deadlineMs = HOST_SNAPSHOT_SEND_DEADLINE_MS): void {
+  if (res.closed || res.destroyed) { release(); return; }
+  const deadline = setTimeout(() => { res.destroy(); done(); }, deadlineMs);
+  deadline.unref();
+  const done = (): void => { clearTimeout(deadline); release(); };
+  res.once("finish", done);
+  res.once("close", done);
+  res.setTimeout(HOST_SNAPSHOT_SEND_IDLE_MS, () => res.destroy());
+}
+
 /** Self-contained call (tests, CLI): takes and releases a slot around the read. */
 export async function runHostSnapshot(
   args: Record<string, unknown>,
@@ -267,6 +290,57 @@ export async function runHostSnapshot(
   }
 }
 
+export interface ObserverSnapshot {
+  dir: string;
+  snap: Record<string, unknown>;
+  ageSeconds: number;
+  stale: boolean;
+}
+
+/** The observer's snapshot.json, checked for shape and age; `problem` says why there is none. */
+export async function loadObserverSnapshot(
+  options: { dir?: string; nowMs?: number } = {},
+): Promise<ObserverSnapshot | { problem: string }> {
+  const envDir = process.env["HOMESERVER_HOST_SNAPSHOT_DIR"]?.trim();
+  const rawDir = options.dir ?? (envDir ? envDir : DEFAULT_DIR);
+  // A trailing slash would make lstat follow a symlinked directory.
+  const dir = rawDir.length > 1 ? rawDir.replace(/\/+$/, "") : rawDir;
+  if (!isAbsolute(dir)) return { problem: "the observer directory is not an absolute path" };
+  try {
+    const dst = await lstat(dir);
+    if (!dst.isDirectory()) return { problem: "the observer directory is not a directory" };
+  } catch {
+    return { problem: "the observer directory does not exist" };
+  }
+  const nowMs = options.nowMs ?? Date.now();
+
+  const raw = await readWhole(join(dir, "snapshot.json"));
+  if (raw.status !== "ok") return { problem: raw.status === "absent" ? "no snapshot exists" : "the snapshot is not readable" };
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw.text);
+  } catch {
+    return { problem: "the snapshot is not valid JSON" };
+  }
+  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return { problem: "the snapshot is not an object" };
+  const snap = parsed as Record<string, unknown>;
+  if (snap["schema"] !== SCHEMA || typeof snap["generated_epoch"] !== "number") {
+    return { problem: "the snapshot has an unknown schema" };
+  }
+  const ageSeconds = Math.max(0, Math.round(nowMs / 1000 - (snap["generated_epoch"] as number)));
+  return { dir, snap, ageSeconds, stale: ageSeconds > HOST_SNAPSHOT_STALE_SECONDS };
+}
+
+/** Accepts only transitions that are not newer than the snapshot they are shown with. */
+export function notNewerThan(snap: Record<string, unknown>): ((e: unknown) => boolean) | undefined {
+  const generatedAt = typeof snap["generated_at"] === "string" ? snap["generated_at"] : "";
+  if (generatedAt === "") return undefined;
+  return (e) => {
+    const t = (e as Record<string, unknown> | null)?.["time"];
+    return typeof t !== "string" || t <= generatedAt;
+  };
+}
+
 export async function readHostSnapshot(
   args: Record<string, unknown>,
   options: { dir?: string; nowMs?: number } = {},
@@ -275,34 +349,10 @@ export async function readHostSnapshot(
   if (problem !== null) return problem;
   const view = (args["view"] ?? "summary") as View;
   const linesArg = (args["lines"] ?? 60) as number;
-  const envDir = process.env["HOMESERVER_HOST_SNAPSHOT_DIR"]?.trim();
-  const rawDir = options.dir ?? (envDir ? envDir : DEFAULT_DIR);
-  // A trailing slash would make lstat follow a symlinked directory.
-  const dir = rawDir.length > 1 ? rawDir.replace(/\/+$/, "") : rawDir;
-  if (!isAbsolute(dir)) return unavailable("the observer directory is not an absolute path");
-  try {
-    const dst = await lstat(dir);
-    if (!dst.isDirectory()) return unavailable("the observer directory is not a directory");
-  } catch {
-    return unavailable("the observer directory does not exist");
-  }
   const nowMs = options.nowMs ?? Date.now();
-
-  const raw = await readWhole(join(dir, "snapshot.json"));
-  if (raw.status !== "ok") return unavailable(raw.status === "absent" ? "no snapshot exists" : "the snapshot is not readable");
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(raw.text);
-  } catch {
-    return unavailable("the snapshot is not valid JSON");
-  }
-  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return unavailable("the snapshot is not an object");
-  const snap = parsed as Record<string, unknown>;
-  if (snap["schema"] !== SCHEMA || typeof snap["generated_epoch"] !== "number") {
-    return unavailable("the snapshot has an unknown schema");
-  }
-  const ageSeconds = Math.max(0, Math.round(nowMs / 1000 - (snap["generated_epoch"] as number)));
-  const stale = ageSeconds > HOST_SNAPSHOT_STALE_SECONDS;
+  const loaded = await loadObserverSnapshot({ ...options, nowMs });
+  if ("problem" in loaded) return unavailable(loaded.problem);
+  const { dir, snap, ageSeconds, stale } = loaded;
   const header = { generated_at: snap["generated_at"], age_seconds: ageSeconds, stale };
   const warnings: string[] = stale ? [`snapshot is ${ageSeconds}s old; the observer timer may be stopped`] : [];
   const staleNote = stale ? ` WARNING: snapshot is ${ageSeconds}s old; the observer timer may be stopped.` : "";
@@ -324,13 +374,9 @@ export async function readHostSnapshot(
   const file = view === "alerts" ? "alerts.jsonl" : "history.jsonl";
   // A transition logged by a newer run than this snapshot would contradict `current`: it is left
   // out inside the scan, so it never takes one of the `lines` places.
-  const generatedAt = typeof snap["generated_at"] === "string" ? snap["generated_at"] : "";
-  const notNewer = (e: unknown): boolean => {
-    const t = (e as Record<string, unknown> | null)?.["time"];
-    return typeof t !== "string" || t <= generatedAt;
-  };
+  const notNewer = notNewerThan(snap);
   if (hostSnapshotTestHooks.afterSnapshotRead !== undefined) await hostSnapshotTestHooks.afterSnapshotRead();
-  const recent = await readLastLines(join(dir, file), linesArg, view === "alerts" && generatedAt !== "" ? notNewer : undefined);
+  const recent = await readLastLines(join(dir, file), linesArg, view === "alerts" ? notNewer : undefined);
   // "absent" alerts log = no transition yet; an absent history or any unreadable log is reported, not hidden.
   const log = recent.status === "ok" || recent.status === "partial"
     ? { log_status: recent.status, entries: recent.lines } : { log_status: recent.status, entries: [] };

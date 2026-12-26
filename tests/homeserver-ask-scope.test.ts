@@ -225,6 +225,7 @@ describe("ask scope: HTTP routes are a closed allow-list", () => {
     ["GET", "/models/residency", undefined],
     ["POST", "/models/residency", {}],
     ["GET", "/ops/summary", undefined],
+    ["GET", "/ops/host", undefined],
     ["GET", "/metrics", undefined],
     ["POST", "/v1/code-loop", {}],
   ])("%s %s is refused with route_not_allowed", async (method, path, body) => {

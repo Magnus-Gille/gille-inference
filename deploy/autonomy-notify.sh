@@ -33,8 +33,10 @@ text="AUTONOMY[gille]: $payload"
 # The bearer key never enters a process argv (/proc/*/cmdline is readable by other local users,
 # INFER-543): the bash builtin printf feeds it to curl through a process-substitution file
 # descriptor, read with `-H @file`.
+# --fail: a rejected send (a rotated key answers 401) must fail this hook, so the tick logs it
+# instead of counting the message as delivered (INFER-618).
 jq -n --arg t "$text" --argjson c "$chat" "{chat_id:\$c,text:\$t}" |
-  curl -s -m 10 -X POST \
+  curl -sS --fail -m 10 -X POST \
     -H @<(printf 'Authorization: Bearer %s\n' "$key") \
     -H "content-type: application/json" \
     --data-binary @- \

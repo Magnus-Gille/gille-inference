@@ -1,5 +1,7 @@
-import { execFileSync } from "node:child_process";
-import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { execFileSync, spawn } from "node:child_process";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -164,5 +166,39 @@ describe("deploy/autonomy-notify.sh (INFER-543)", () => {
       chat_id: 11,
       text: 'AUTONOMY[gille]: {"summary":"legacy"}',
     });
+  });
+
+  it.each([[200, 0], [401, 22]])("with the real curl, HTTP %i exits %i and never prints the key (INFER-618)", async (status, code) => {
+    dir = mkdtempSync(join(tmpdir(), "autonomy-notify-http-"));
+    const bin = join(dir, "bin");
+    mkdirSync(bin);
+    writeFileSync(join(bin, "jq"), STUB_JQ);
+    chmodSync(join(bin, "jq"), 0o755);
+    const envFile = join(dir, "env");
+    writeFileSync(envFile, `RATATOSKR_SEND_API_KEY=${SENTINEL}\nRATATOSKR_OWNER_CHAT_ID=42\n`);
+    const server = createServer((req, res) => {
+      req.resume().on("end", () => { res.statusCode = status; res.end("{}"); });
+    });
+    await new Promise<void>((ok) => server.listen(0, "127.0.0.1", ok));
+    try {
+      const rendered = join(dir, "notify.sh");
+      const port = (server.address() as AddressInfo).port;
+      writeFileSync(rendered, readFileSync(SCRIPT, "utf8").replace("http://huginmunin:3034", `http://127.0.0.1:${port}`));
+      const { exit, out } = await new Promise<{ exit: number | null; out: string }>((ok) => {
+        const p = spawn("bash", [rendered], {
+          env: { PATH: `${bin}:${process.env.PATH ?? ""}`, GILLE_AUTONOMY_ENV_FILE: envFile, no_proxy: "*" },
+        });
+        let text = "";
+        p.stdout.on("data", (d) => (text += d));
+        p.stderr.on("data", (d) => (text += d));
+        p.on("close", (c) => ok({ exit: c, out: text }));
+        p.stdin.end('{"summary":"ok"}');
+      });
+      expect(exit).toBe(code);
+      if (status === 401) expect(out).toContain("401");
+      expect(out).not.toContain(SENTINEL);
+    } finally {
+      await new Promise<void>((ok) => server.close(() => ok()));
+    }
   });
 });

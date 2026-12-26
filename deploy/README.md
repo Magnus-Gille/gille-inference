@@ -537,7 +537,8 @@ when a notification actually fires. It preserves the live behavior: read at most
 content-blind summary JSON from stdin, prefix it with `AUTONOMY[gille]:`, and POST the owner message
 to Ratatoskr's authenticated tailnet-only `/api/send` endpoint via the resolvable `huginmunin`
 hostname. The bearer key reaches curl as a `-H @<fd>` header file from a bash builtin, never on a
-process command line (INFER-543).
+process command line (INFER-543). A rejected send (for example `401` after a key rotation) makes the
+hook exit non-zero, and the tick logs `AUTONOMY_NOTIFY_CMD failed` (INFER-618).
 
 The box-local gateway env file (`/etc/gille-inference/gateway/gateway.env` on the isolated system
 service, or `.env` on legacy installs) must set `AUTONOMY_NOTIFY_CMD` to the installed
@@ -557,7 +558,7 @@ repository, deploy output, issues, or PRs:
   `WorkingDirectory=$REMOTE_DIR` (currently `/home/magnus/home-server-eval`; isolated units load
   `/etc/gille-inference/gateway/gateway.env` via `EnvironmentFile` and `GILLE_AUTONOMY_ENV_FILE`),
   rendered at install time — see step 1 above.
-- **Pause, not stop:** set `AUTONOMY_KILL_SWITCH=on` in that `.env`. The tick still runs, still
+- **Pause, not stop:** set `AUTONOMY_KILL_SWITCH=on` in that env file. The tick still runs, still
   evaluates and records everything (demotions still apply), but performs no adopt/promote — the
   same semantics `routing-lifecycle-cli.ts watch` and the adoption watchdog already use. This is
   the reversible pause lever; no systemd changes needed, and no restart of `home-gateway.service`
