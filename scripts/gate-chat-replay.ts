@@ -24,7 +24,7 @@
  *   REPLAY_GATEWAY_URL=http://<gateway-listener>:8080/v1 REPLAY_API_KEY_FILE=/path/to/key \
  *     npx tsx scripts/gate-chat-replay.ts --n 40 --recent 24h
  *
- * Env: REPLAY_GATEWAY_URL (or --gateway-url), REPLAY_API_KEY_FILE (mode 0600) or REPLAY_API_KEY,
+ * Env: REPLAY_GATEWAY_URL (loopback or Tailscale address), REPLAY_API_KEY_FILE (mode 0600) or REPLAY_API_KEY,
  *      GATE_CALL_TIMEOUT_MS (default 600000).
  *
  * Flags:
@@ -61,6 +61,8 @@ import {
   parseRetryAfterMs,
   postSuppressedChat,
   probeWithoutKey,
+  readCaptureOptOut,
+  failedBeforeDispatch,
   resolveGatewayJobTarget,
   type GatewayJobTarget,
 } from "../src/homeserver/gateway-job-client.js";
@@ -348,7 +350,7 @@ export function resolveReplayTarget(
     envPrefix: "REPLAY",
     job: "gate-chat-replay",
     args,
-    gatewayUrlFlag: readFlag([...args], "--gateway-url"),
+    privateHostOnly: true,
     env,
     backendBaseUrl: opts?.backendBaseUrl,
   });
@@ -357,26 +359,40 @@ export function resolveReplayTarget(
 /** The gateway rejected the key (401/403): no later row can succeed, so the run must stop. */
 export class ReplayAuthError extends Error {}
 
-/** The gateway is busy, in maintenance, or unreachable; the same call may succeed later. */
+/** The gateway is busy, in maintenance, or not reachable, and the call was not run; it may succeed later. */
 export class ReplayBusyError extends Error {
   constructor(message: string, readonly retryAfterMs: number | null = null) {
     super(message);
   }
 }
 
-/** Refuse a target that is not an authenticating gateway, before it gets the key or a prompt. */
-export async function checkReplayGateway(baseUrl: string): Promise<void> {
-  let status: number;
+/**
+ * Check the target before any prompt is sent. First without the key: only an authenticating server
+ * gets it. Then with it: the gateway must advertise that it honours the content-capture opt-out.
+ */
+export async function checkReplayGateway(target: GatewayJobTarget): Promise<void> {
+  const busyAt = (status: number): boolean => status === 429 || status >= 500;
+  let bare: number;
+  let optOut: { status: number; supported: boolean };
   try {
-    status = await probeWithoutKey(baseUrl, AbortSignal.timeout(10_000));
+    bare = await probeWithoutKey(target.baseUrl, AbortSignal.timeout(10_000));
+    if (busyAt(bare)) throw new Error(`HTTP ${bare}`);
+    if (bare === 401) optOut = await readCaptureOptOut(target, AbortSignal.timeout(10_000));
+    else optOut = { status: 0, supported: false };
+    if (busyAt(optOut.status)) throw new Error(`HTTP ${optOut.status}`);
   } catch (err) {
-    throw new ReplayBusyError(`gateway unreachable: ${err instanceof Error ? err.message : String(err)}`);
+    // Both checks are reads, so any transport failure may be repeated.
+    throw new ReplayBusyError(`gateway check failed: ${err instanceof Error ? err.message : String(err)}`);
   }
-  if (status === 401) return;
-  if (status === 429 || status >= 500) throw new ReplayBusyError(`gateway answered HTTP ${status} to the check`);
-  throw new Error(
-    `REPLAY_GATEWAY_URL does not refuse a request without a key (HTTP ${status}), so it is not the gateway; nothing was sent to it`,
-  );
+  if (bare !== 401) {
+    throw new Error(`REPLAY_GATEWAY_URL does not refuse a request without a key (HTTP ${bare}), so it is not the gateway; nothing was sent to it`);
+  }
+  if (optOut.status === 401 || optOut.status === 403) throw new ReplayAuthError(`the gateway rejected the key (HTTP ${optOut.status})`);
+  if (!optOut.supported) {
+    throw new CaptureSuppressionError(
+      "the gateway does not advertise the content-capture opt-out on /portal/me (HOMESERVER_EXPOSURE_FINGERPRINT_KEY); no prompt was sent",
+    );
+  }
 }
 
 /** One non-streaming chat completion through the admitted gateway. */
@@ -397,7 +413,8 @@ export async function replayOnce(
         { signal: ac.signal, job: "gate-chat-replay", clientLabel: "gate-chat-replay" },
       );
     } catch (err) {
-      if (err instanceof CaptureSuppressionError || ac.signal.aborted) throw err;
+      // After dispatch the gateway may already be running the request: a failed row, never a repeat.
+      if (!failedBeforeDispatch(err)) throw err;
       throw new ReplayBusyError(`gateway unreachable: ${err instanceof Error ? err.message : String(err)}`);
     }
     if (!resp.ok) {
@@ -554,7 +571,7 @@ async function main(): Promise<void> {
   const n = nIdx >= 0 ? Number(args[nIdx + 1]) : 20;
   if (!Number.isInteger(n) || n <= 0) {
     console.error(
-      "usage: gate-chat-replay --n <positive-integer> [--recent <24h|7d|…> | --since <YYYY-MM-DD|ISO>] [--task-types <csv>] [--count-only] [--trend-jsonl <path>] [--gateway-url <url>]"
+      "usage: gate-chat-replay --n <positive-integer> [--recent <24h|7d|…> | --since <YYYY-MM-DD|ISO>] [--task-types <csv>] [--count-only] [--trend-jsonl <path>]"
     );
     process.exit(1);
   }
@@ -624,7 +641,7 @@ async function main(): Promise<void> {
   if (requests.length === 0) {
     console.error("[warn] no eligible requests in the selected window — nothing to replay.");
   } else {
-    await replayWithRetry(() => checkReplayGateway(gateway.baseUrl));
+    await replayWithRetry(() => checkReplayGateway(gateway));
   }
 
   const results: ResultRow[] = [];

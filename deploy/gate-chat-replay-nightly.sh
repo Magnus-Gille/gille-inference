@@ -37,9 +37,14 @@ skip() {
 
 # A replay or a lease waiter left by the pre-INFER-565 wrapper can outlive that wrapper and still
 # reach llama-swap (INFER-563), so its presence blocks a new run.
-if pgrep -f 'gate-chat-replay\.ts' >/dev/null 2>&1 || pgrep -f 'gpu run.*gate-chat-replay' >/dev/null 2>&1; then
-  skip "a prior replay or lease-waiter process is still running"
-fi
+for pattern in 'gate-chat-replay\.ts' 'gpu run.*gate-chat-replay'; do
+  pgrep -f "$pattern" >/dev/null 2>&1
+  case $? in
+    0) skip "a prior replay or lease-waiter process is still running" ;;
+    1) ;; # no match
+    *) echo "gate-chat-replay: pgrep failed, cannot rule out an old replay" >&2; exit 1 ;;
+  esac
+done
 # The kernel drops this lock only when every process that inherited fd 9 has exited, so it also
 # covers children that outlive the wrapper.
 if ! { exec 9>"$LOCK"; } 2>/dev/null; then

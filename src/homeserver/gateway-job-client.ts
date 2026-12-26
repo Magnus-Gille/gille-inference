@@ -6,7 +6,7 @@
  * errors a job must not swallow.
  */
 import { closeSync, constants as fsConstants, fstatSync, openSync, readFileSync } from "node:fs";
-import { CONTENT_CAPTURE_HEADER, CONTENT_CAPTURE_NONE, CONTENT_CAPTURE_SUPPRESSED } from "./content-capture.js";
+import { CONTENT_CAPTURE_HEADER, CONTENT_CAPTURE_NONE, CONTENT_CAPTURE_OPT_OUT_CONTRACT, CONTENT_CAPTURE_SUPPRESSED } from "./content-capture.js";
 
 export interface GatewayJobTarget {
   baseUrl: string;
@@ -66,6 +66,16 @@ function listenerOf(url: URL): string {
   return `${LOOPBACK_HOST.test(url.hostname) ? "loopback" : url.hostname.toLowerCase()}:${port}`;
 }
 
+/**
+ * True for a loopback or Tailscale (100.64.0.0/10) address literal, or localhost. The gateway listens
+ * on one of these; a public service or another LAN host never does. Same rule as gate B's.
+ */
+export function isPrivateGatewayHost(hostname: string): boolean {
+  if (LOOPBACK_HOST.test(hostname)) return hostname !== "0.0.0.0";
+  const [a, b] = /^\d{1,3}(\.\d{1,3}){3}$/.test(hostname) ? hostname.split(".").map(Number) : [];
+  return a === 100 && b !== undefined && b >= 64 && b <= 127;
+}
+
 export interface GatewayJobTargetOptions {
   /** Prefix of the job's variables: `<PREFIX>_GATEWAY_URL`, `<PREFIX>_API_KEY`, `<PREFIX>_API_KEY_FILE`. */
   envPrefix: string;
@@ -75,6 +85,8 @@ export interface GatewayJobTargetOptions {
   /** Value of `--gateway-url`, already parsed by the caller; wins over the environment. */
   gatewayUrlFlag?: string;
   env: Readonly<Record<string, string | undefined>>;
+  /** Accept only a loopback or Tailscale address (`isPrivateGatewayHost`). */
+  privateHostOnly?: boolean;
   /** The configured model backend, whose listener is refused as a target. */
   backendBaseUrl?: string;
 }
@@ -111,6 +123,9 @@ export function resolveGatewayJobTarget(opts: GatewayJobTargetOptions): GatewayJ
   }
   // Jobs log the URL, and `/chat/completions` is appended to it.
   if (/[?#]/.test(rawUrl)) throw new Error(`${urlVar} must not contain a query string or fragment`);
+  if (opts.privateHostOnly === true && !isPrivateGatewayHost(parsed.hostname)) {
+    throw new Error(`${urlVar} must be the gateway's loopback or Tailscale address; the key and owner content go nowhere else`);
+  }
   if (parsed.port === "8091") {
     throw new Error(`${urlVar} targets direct backend port 8091; route ${job} through the admitted gateway (ADR-010)`);
   }
@@ -145,6 +160,35 @@ export async function probeWithoutKey(baseUrl: string, signal: AbortSignal): Pro
   const resp = await fetch(`${baseUrl}/models`, { redirect: "manual", signal });
   void resp.body?.cancel().catch(() => undefined);
   return resp.status;
+}
+
+/**
+ * Ask the gateway, with the key, whether it honours the content-capture opt-out for this key. An older
+ * gateway ignores the header silently, so this must pass before any owner content is sent.
+ */
+export async function readCaptureOptOut(target: GatewayJobTarget, signal: AbortSignal): Promise<{ status: number; supported: boolean }> {
+  const resp = await fetch(new URL("/portal/me", target.baseUrl), {
+    redirect: "manual",
+    headers: { Authorization: `Bearer ${target.apiKey}` },
+    signal,
+  });
+  if (!resp.ok) {
+    void resp.body?.cancel().catch(() => undefined);
+    return { status: resp.status, supported: false };
+  }
+  const body = (await resp.json()) as { contentCaptureOptOut?: unknown } | null;
+  return { status: resp.status, supported: body?.contentCaptureOptOut === CONTENT_CAPTURE_OPT_OUT_CONTRACT };
+}
+
+const NOT_CONNECTED = new Set(["ECONNREFUSED", "EHOSTUNREACH", "ENETUNREACH", "ENOTFOUND", "EAI_AGAIN", "UND_ERR_CONNECT_TIMEOUT"]);
+
+/**
+ * True when a failed fetch never reached the server, so repeating it cannot run the request twice. A
+ * connection that breaks later says nothing about whether the gateway already accepted the request.
+ */
+export function failedBeforeDispatch(err: unknown): boolean {
+  const cause = err instanceof Error ? (err.cause as { code?: unknown } | undefined) : undefined;
+  return typeof cause?.code === "string" && NOT_CONNECTED.has(cause.code);
 }
 
 /**

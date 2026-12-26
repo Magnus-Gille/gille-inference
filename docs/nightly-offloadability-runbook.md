@@ -50,12 +50,17 @@ checks and maintenance windows therefore apply to it. It takes no GPU lease.
 - **No self-sampling.** Each call sends `X-Content-Capture: none`. If the gateway does not confirm
   with `suppressed`, the run aborts after that call. Otherwise the next night would sample the
   replay's own requests as real traffic.
-- **Wrong address.** Before it sends the key or a prompt, the run asks for the model list without a
-  key. Only a server that answers 401, as the gateway does, is used. A redirect is never followed.
-- **Busy gateway.** A 429, a 503 or a failed connection is retried three times, waiting as long as
+- **Wrong address.** `REPLAY_GATEWAY_URL` is read only from the settings and must be a loopback or
+  Tailscale address. Before it sends the key, the run asks for the model list without one and
+  continues only on a 401. A redirect is never followed.
+- **Before the first prompt** it also checks that `GET /portal/me` advertises
+  `contentCaptureOptOut`, so a gateway rolled back to an older release gets no prompt.
+- **Busy gateway.** A 429, a 503 or a connection that was never made is retried three times, waiting as long as
   `Retry-After` asks (at most two minutes). After three requests in a row that stay busy, the run
   stops and exits 1. If no request could be scored, the run writes no trend row and exits 1. The
   wrapper then pushes nothing to Heimdall, so the panel goes stale instead of repeating an old value.
+- **Broken connection.** If the connection breaks after the request was sent, the row counts as failed
+  and is not repeated, because the gateway may already be running it.
 - **Rejected key.** A 401 or 403 stops the run at once.
 
 ## Wrapper and unit

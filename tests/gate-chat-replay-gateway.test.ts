@@ -11,6 +11,7 @@ import {
   ReplayAuthError,
   ReplayBusyError,
   cooldownAfterRowMs,
+  readFlag,
   replayOnce,
   replayWithRetry,
   resolveReplayTarget,
@@ -38,10 +39,14 @@ function tempDir(): string {
   return d;
 }
 
-async function gateway(handler: (req: IncomingMessage, res: ServerResponse, body: string) => void): Promise<string> {
+async function gateway(handler: (req: IncomingMessage, res: ServerResponse, body: string) => void, optOut = true): Promise<string> {
   const server = createServer((req, res) => {
     // Like the real gateway: no key, no answer. This serves the job's own check of its target.
-    if (req.method === "GET") { res.writeHead(req.headers.authorization === undefined ? 401 : 500).end(); return; }
+    if (req.method === "GET") {
+      if (req.headers.authorization === undefined) res.writeHead(401).end();
+      else res.writeHead(200).end(JSON.stringify(req.url === "/portal/me" && optOut ? { contentCaptureOptOut: "content-capture-none-v1" } : {}));
+      return;
+    }
     let body = "";
     req.on("data", (c) => (body += c));
     req.on("end", () => handler(req, res, body));
@@ -108,9 +113,17 @@ describe("replay gateway target", () => {
     expect(() => resolveReplayTarget([], { REPLAY_GATEWAY_URL: ok.REPLAY_GATEWAY_URL })).toThrow(/REPLAY_API_KEY_FILE is required/);
   });
 
+  it("sends the key only to a loopback or Tailscale address", () => {
+    const at = (host: string) => () => resolveReplayTarget([], { REPLAY_GATEWAY_URL: `http://${host}:8080/v1`, REPLAY_API_KEY: KEY });
+    for (const host of ["127.0.0.1", "localhost", "[::1]", "100.64.0.1", "100.127.255.254"]) expect(at(host)).not.toThrow();
+    for (const host of ["api.example.com", "192.168.1.5", "100.63.0.1", "100.128.0.1", "0.0.0.0", "100.64.0.1.example.com"]) {
+      expect(at(host), host).toThrow(/loopback or Tailscale/);
+    }
+  });
+
   it("never echoes a key passed by mistake after a flag", () => {
-    const error = (() => { try { resolveReplayTarget(["--gateway-url", `--api-key=${KEY}`], {}); } catch (e) { return String(e); } return ""; })();
-    expect(error).toMatch(/--gateway-url: missing value/);
+    const error = (() => { try { readFlag(["--recent", `--api-key=${KEY}`], "--recent"); } catch (e) { return String(e); } return ""; })();
+    expect(error).toMatch(/--recent: missing value/);
     expect(error).not.toContain(KEY);
   });
 
@@ -160,6 +173,14 @@ describe("replayOnce with a body that breaks off", () => {
     expect(error).toBeInstanceOf(type);
     if (error instanceof ReplayBusyError) expect(error.retryAfterMs).toBe(9000);
   });
+});
+
+it("counts a refused connection as retryable", async () => {
+  const server = createServer();
+  await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
+  const { port } = server.address() as { port: number };
+  await new Promise<void>((done) => server.close(() => done()));
+  await expect(replayOnce({ baseUrl: `http://127.0.0.1:${port}/v1`, apiKey: KEY }, "m", MESSAGES, 64)).rejects.toBeInstanceOf(ReplayBusyError);
 });
 
 describe("replayWithRetry", () => {
@@ -255,6 +276,26 @@ describe("gate-chat-replay run", () => {
     expect(r.code).toBe(1);
     expect(r.stderr).toContain("is not the gateway");
     expect(seen).toEqual(["GET -"]);
+  }, 30_000);
+
+  it("sends no prompt to a gateway that does not advertise the opt-out", async () => {
+    let hits = 0;
+    const gw = await gateway((_req, res) => { hits++; answer(res, 200, completion("x")); }, false);
+    const dir = tempDir();
+    const r = await runReplay(dir, seedDb(dir, 2), { REPLAY_GATEWAY_URL: gw, REPLAY_API_KEY: KEY });
+    expect(r.code).toBe(1);
+    expect(r.stderr).toContain("no prompt was sent");
+    expect(hits).toBe(0);
+  }, 30_000);
+
+  it("does not repeat a request whose connection breaks after it was sent", async () => {
+    let hits = 0;
+    const gw = await gateway((_req, res) => { hits++; if (hits === 1) res.destroy(); else answer(res, 200, completion("the served answer")); });
+    const dir = tempDir();
+    const r = await runReplay(dir, seedDb(dir, 2), { REPLAY_GATEWAY_URL: gw, REPLAY_API_KEY: KEY });
+    expect(r.code).toBe(0);
+    expect(hits).toBe(2); // one per row
+    expect(JSON.parse(readFileSync(join(dir, "data/trend.jsonl"), "utf8"))).toMatchObject({ n: 1, secondaryErrors: 1 });
   }, 30_000);
 
   it("stops after one request when the gateway redirects, and never follows it", async () => {
@@ -389,6 +430,13 @@ describe("deploy/gate-chat-replay-nightly.sh", () => {
       holder.kill();
       await new Promise((done) => holder.once("close", done));
     }
+  });
+
+  it.skipIf(process.platform !== "linux")("does not start when pgrep cannot look", async () => {
+    const dir = fakeRepo(0);
+    writeFileSync(join(dir, "bin/pgrep"), "#!/usr/bin/env bash\nexit 3\n");
+    expect(await run(dir)).toBe(1);
+    expect(existsSync(join(dir, "data/gate-chat-replay-trend.log"))).toBe(false);
   });
 
   it.skipIf(process.platform !== "linux")("skips while an old replay or lease waiter is alive", async () => {
