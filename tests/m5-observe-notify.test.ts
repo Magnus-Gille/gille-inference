@@ -23,12 +23,15 @@ function snapshot(generated: string, alerts: object[]): void {
 function setCred(url: string): void {
   writeFileSync(join(cred, "ratatoskr"), `RATATOSKR_SEND_API_KEY=${KEY}\nRATATOSKR_OWNER_CHAT_ID=42\nM5_OBSERVE_NOTIFY_URL=${url}\n`);
 }
+// The delivery tests below are about what is sent, not when: they run with no clear delay. The delay
+// itself (INFER-601) is tested with the shipped defaults, which `run(["--clear-after", "600"])` restores.
+const NO_DELAY = ["--clear-after", "0"];
 function dry(now = "2026-12-14T23:00:00Z") {
-  return spawnSync("python3", ["-I", NOTIFY, "--dry-run", "--observer", obs, "--state", state, "--now", String(Date.parse(now) / 1000)], { encoding: "utf8" });
+  return spawnSync("python3", ["-I", NOTIFY, "--dry-run", "--observer", obs, "--state", state, "--now", String(Date.parse(now) / 1000), ...NO_DELAY], { encoding: "utf8" });
 }
 function run(args: string[] = [], now = "2026-12-14T23:00:00Z"): Promise<{ code: number; out: string }> {
   return new Promise((ok) => {
-    const p = spawn("python3", ["-I", NOTIFY, "--observer", obs, "--state", state, "--now", String(Date.parse(now) / 1000), ...args], {
+    const p = spawn("python3", ["-I", NOTIFY, "--observer", obs, "--state", state, "--now", String(Date.parse(now) / 1000), ...NO_DELAY, ...args], {
       env: { PATH: process.env.PATH ?? "", CREDENTIALS_DIRECTORY: cred },
     });
     let out = "";
@@ -425,7 +428,7 @@ describe("m5-observe notifier", () => {
       "sys.exit(g['main']())",
     ].join("\n");
     const r = await new Promise<{ code: number; out: string }>((ok) => {
-      const p = spawn("python3", ["-I", "-c", code, NOTIFY, "--observer", obs, "--state", state, "--now", String(Date.parse("2026-12-14T23:00:00Z") / 1000)], {
+      const p = spawn("python3", ["-I", "-c", code, NOTIFY, "--observer", obs, "--state", state, "--now", String(Date.parse("2026-12-14T23:00:00Z") / 1000), ...NO_DELAY], {
         env: { PATH: process.env.PATH ?? "", CREDENTIALS_DIRECTORY: cred },
       });
       let out = "";
@@ -548,5 +551,207 @@ describe("m5-observe notifier", () => {
     expect(r.code).toBe(0);
     expect(received).toHaveLength(0);
     expect(existsSync(join(state, "state.json"))).toBe(false);
+  });
+
+  describe("flapping alerts and lasting warnings (INFER-601)", () => {
+    const T0 = Date.parse("2026-12-14T12:00:00Z");
+    const iso = (min: number) => new Date(T0 + min * 60_000).toISOString().replace(".000Z", "Z");
+    /** One run `min` minutes in, on a snapshot of that minute, with the shipped delays. */
+    async function at(min: number, alerts: object[]): Promise<string[]> {
+      snapshot(iso(min), alerts);
+      const before = received.length;
+      const r = await run(["--clear-after", "600"], iso(min));
+      expect(r.code).toBe(status === 200 ? 0 : 1);
+      expect(received.length - before).toBeLessThanOrEqual(1);
+      return received.slice(before).flatMap((m) => (m.body.text as string).split("\n").slice(1));
+    }
+    const saved = () => JSON.parse(readFileSync(join(state, "state.json"), "utf8"));
+
+    itLinux("an alert that clears and comes back within the window is one notification", async () => {
+      await at(0, []);
+      expect(await at(1, [LISTENER])).toEqual([`CRITICAL: ${LISTENER.text}`]);
+      for (const [min, alerts] of [[2, []], [9, []], [10, [LISTENER]], [11, []], [20, []]] as [number, object[]][]) {
+        expect(await at(min, alerts)).toEqual([]);
+      }
+      // Gone for ten minutes since minute 11: now it is really cleared, and a new raise is news again.
+      expect(await at(21, [])).toEqual([`cleared: ${LISTENER.key}`]);
+      expect(saved().gone).toEqual({});
+      expect(await at(22, [LISTENER])).toEqual([`CRITICAL: ${LISTENER.text}`]);
+    });
+
+    itLinux("keeps the clear timer through a failed send, a truncated list and an observer outage", async () => {
+      await at(0, [LISTENER]);
+      await at(1, []);
+      status = 500;
+      await at(2, [{ ...LISTENER, key: "other", text: "other" }]);
+      status = 200;
+      expect(saved().gone).toEqual({ [LISTENER.key]: (T0 + 60_000) / 1000 });
+      expect(await at(3, [{ key: "alerts-truncated", severity: "warning", text: "x" }])).toEqual(["CRITICAL: other"]);
+      await run(["--clear-after", "600"], iso(10)); // snapshot 7 minutes old
+      expect(received.at(-1)!.body.text).toContain("the observer may be down");
+      expect(await at(11, [{ ...LISTENER, key: "other", text: "other" }])).toEqual([`cleared: ${LISTENER.key}`, "cleared: observer-stale"]);
+    });
+
+    itLinux("a clock that steps back restarts the wait instead of blocking the clear", async () => {
+      await at(0, [LISTENER]);
+      await at(60, []);
+      expect(await at(5, [])).toEqual([]);
+      expect(await at(15, [])).toEqual([`cleared: ${LISTENER.key}`]);
+    });
+
+    itLinux("pushes a warning once when it has lasted 30 minutes, through short dips, and not its end", async () => {
+      await at(0, [SWAP]);
+      expect(await at(20, [])).toEqual([]); // a dip shorter than the window does not restart the wait
+      expect(await at(29, [SWAP])).toEqual([]);
+      expect(await at(30, [SWAP])).toEqual(["warning for over 30 min: swap 59 % used"]);
+      expect(await at(31, [SWAP])).toEqual([]);
+      expect(await at(32, [])).toEqual([]);
+      expect(await at(35, [SWAP])).toEqual([]);
+      expect(await at(100, [SWAP])).toEqual([]);
+      expect(await at(101, [])).toEqual([]);
+      expect(await at(111, [])).toEqual([]);
+      expect(saved().warn).toEqual({});
+    });
+
+    itLinux("an alert back after the whole window is a new one, also when the runs in between are missing", async () => {
+      await at(0, [SWAP, LISTENER]);
+      expect(await at(30, [SWAP, LISTENER])).toEqual(["warning for over 30 min: swap 59 % used"]);
+      await at(100, []);
+      expect(await at(109, [])).toEqual([]);
+      // The send of the new critical fails once: it is still news on the retry.
+      status = 500;
+      await at(111, [SWAP, LISTENER]);
+      expect(Object.keys(saved().pending)).toEqual([LISTENER.key]);
+      expect(saved().sent).toEqual({});
+      status = 200;
+      expect(await at(112, [SWAP, LISTENER])).toEqual([`CRITICAL: ${LISTENER.text}`]);
+      expect(await at(140, [SWAP, LISTENER])).toEqual([]);
+      expect(await at(141, [SWAP, LISTENER])).toEqual(["warning for over 30 min: swap 59 % used"]);
+    });
+
+    itLinux("times alerts by when the snapshot was taken, so an old one read again proves nothing new", async () => {
+      await at(0, [SWAP, LISTENER]);
+      await at(27, [SWAP]);
+      await run(["--clear-after", "600"], iso(31)); // the snapshot of minute 27 again
+      expect(received).toHaveLength(1);
+      await at(33, [SWAP]);
+      expect(received.at(-1)!.body.text).toContain("warning for over 30 min");
+      await run(["--clear-after", "600"], iso(37.5)); // gone for 10 minutes on the clock, 6 in evidence
+      expect(received).toHaveLength(2);
+      expect(await at(38, [SWAP])).toEqual([`cleared: ${LISTENER.key}`]);
+    });
+
+    itLinux("never pushes a warning that was gone for the whole window before 30 minutes", async () => {
+      await at(0, [SWAP]);
+      await at(10, []);
+      await at(20, []);
+      await at(25, [SWAP]);
+      expect(await at(40, [SWAP])).toEqual([]);
+      expect(await at(55, [SWAP])).toEqual(["warning for over 30 min: swap 59 % used"]);
+    });
+
+    itLinux("retries a warning whose send failed, and sends at most one digest an hour", async () => {
+      const late = { ...SWAP, key: "late", text: "late" };
+      await at(0, [SWAP]);
+      await at(10, [SWAP, late]);
+      status = 500;
+      await at(30, [SWAP, late]);
+      status = 200;
+      // The retry repeats the digest that failed, also when the warning has ended meanwhile.
+      status = 500;
+      await at(31, [late]);
+      await at(42, [late]);
+      expect(saved().warn).not.toHaveProperty(SWAP.key);
+      status = 200;
+      // `late` has lasted 30 minutes too by now and shares the digest.
+      expect(await at(43, [late])).toEqual(["warning for over 30 min: swap 59 % used", "warning for over 30 min: late"]);
+      expect(saved().digest).toEqual([]);
+      // The hour counts from the delivery, not from the failed attempt.
+      const later = { ...SWAP, key: "later", text: "later" };
+      expect(await at(45, [later])).toEqual([]);
+      expect(await at(102, [later])).toEqual([]);
+      expect(await at(103, [later])).toEqual(["warning for over 30 min: later"]);
+    });
+
+    itLinux("reports a warning that lasted and ended while no digest was allowed", async () => {
+      const late = { ...SWAP, key: "late", text: "late" };
+      await at(0, [SWAP]);
+      expect(await at(30, [SWAP])).toHaveLength(1);
+      await at(35, [late]);
+      expect(await at(65, [late])).toEqual([]);
+      await at(76, []);
+      await at(87, []);
+      expect(saved().warn).toEqual({});
+      expect(await at(90, [])).toEqual(["warning for over 30 min: late"]);
+      expect(await at(151, [])).toEqual([]);
+    });
+
+    itLinux("still sends the count when only the count of an owed digest is left", async () => {
+      await at(0, []);
+      writeFileSync(join(state, "state.json"), JSON.stringify({ ...saved(), digest_more: 3 }));
+      expect(await at(61, [])).toEqual(["…and 3 more lasting warning(s) (host_snapshot view=alerts)"]);
+      expect(await at(62, [])).toEqual([]);
+    });
+
+    itLinux("never sends more than ten alert lines when an owed digest meets a new critical", async () => {
+      const ten = Array.from({ length: 10 }, (_, i) => ({ ...SWAP, key: `w${i}`, text: `w ${i}` }));
+      await at(0, ten);
+      status = 500;
+      await at(30, ten);
+      status = 200;
+      expect(await at(31, [...ten, LISTENER])).toEqual([`CRITICAL: ${LISTENER.text}`]);
+      expect(await at(32, [...ten, LISTENER])).toHaveLength(10);
+    });
+
+    itLinux("stays readable when the timers would push the state over its limit", async () => {
+      const long = (p: string, i: number) => `${p}${String(i).padStart(4, "0")}`.padEnd(67, "k");
+      const keys = Array.from({ length: 4000 }, (_, i) => long("s", i));
+      const pending = Object.fromEntries(Array.from({ length: 1700 }, (_, i) => [`p${i}`, "x".repeat(285)]));
+      const base = { sent: Object.fromEntries(keys.map((k) => [k, iso(-9)])), pending, dropped: 0, down: false, hold: keys.slice(0, 1500) };
+      writeFileSync(join(state, "state.json"), JSON.stringify(base));
+      const warnings = Array.from({ length: 200 }, (_, i) => ({ key: long("w", i), severity: "warning", text: "w" }));
+      for (const [min, code] of [[0, 500], [1, 200], [2, 200]] as const) {
+        status = code;
+        const lines = await at(min, warnings);
+        expect(lines[0]).toContain("CRITICAL: x"); // never "notifier started": the state was read
+        expect(readFileSync(join(state, "state.json")).length).toBeLessThanOrEqual(1 << 20);
+        expect(Object.keys(saved().pending).length).toBeGreaterThan(1600);
+      }
+    });
+
+    itLinux("an owed digest waits while criticals fill the message, and is not lost", async () => {
+      await at(0, [SWAP]);
+      status = 500;
+      await at(30, [SWAP]);
+      status = 200;
+      const many = Array.from({ length: 12 }, (_, i) => ({ ...LISTENER, key: `c${i}`, text: `crit ${i}` }));
+      expect((await at(31, many)).join()).not.toContain("warning for");
+      expect(await at(32, many)).toEqual(["CRITICAL: crit 10", "CRITICAL: crit 11", "warning for over 30 min: swap 59 % used"]);
+    });
+
+    itLinux("keeps a digest within the message limits, counts the rest and follows a bounded number", async () => {
+      const many = Array.from({ length: 300 }, (_, i) => ({ key: `w${i}`, kind: "secret_in_argv", severity: "warning", text: `${i} `.padEnd(290, "ö") }));
+      await at(0, many);
+      const lines = await at(30, many);
+      expect(Buffer.byteLength(received.at(-1)!.body.text)).toBeLessThanOrEqual(3000);
+      const shown = lines.filter((l) => l.startsWith("warning for over ")).length;
+      expect(shown).toBeGreaterThan(0);
+      expect(lines.at(-1)).toBe(`…and ${200 - shown} more lasting warning(s) (host_snapshot view=alerts)`);
+      expect(Object.keys(saved().warn)).toHaveLength(200);
+    });
+
+    itLinux("a critical goes first, and one that dips to a warning is not repeated as a warning", async () => {
+      await at(0, [SWAP, LISTENER]);
+      expect(await at(30, [SWAP, { ...LISTENER, severity: "warning" }, { ...LISTENER, key: "new", text: "new" }]))
+        .toEqual(["CRITICAL: new", "warning for over 30 min: swap 59 % used"]);
+      expect(await at(95, [SWAP, { ...LISTENER, severity: "warning" }, { ...LISTENER, key: "new", text: "new" }])).toEqual([]);
+    });
+
+    itLinux("reads a state from before this change and ignores malformed timers", async () => {
+      writeFileSync(join(state, "state.json"), JSON.stringify({ sent: { [LISTENER.key]: iso(-5) }, gone: { [LISTENER.key]: "x" }, warn: { a: [1], b: 3 }, warned_at: true }));
+      expect(await at(0, [SWAP])).toEqual([]);
+      expect(await at(10, [SWAP])).toEqual([`cleared: ${LISTENER.key}`]);
+      expect(await at(30, [SWAP])).toEqual(["warning for over 30 min: swap 59 % used"]);
+    });
   });
 });
