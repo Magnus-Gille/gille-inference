@@ -63,7 +63,9 @@ import {
   probeWithoutKey,
   readCaptureOptOut,
   failedBeforeDispatch,
+  isOwnAddress,
   resolveGatewayJobTarget,
+  type GatewayCheck,
   type GatewayJobTarget,
 } from "../src/homeserver/gateway-job-client.js";
 
@@ -350,7 +352,7 @@ export function resolveReplayTarget(
     envPrefix: "REPLAY",
     job: "gate-chat-replay",
     args,
-    privateHostOnly: true,
+    onBoxGatewayPort: Number(env["HOMESERVER_PORT"] ?? 8080),
     env,
     backendBaseUrl: opts?.backendBaseUrl,
   });
@@ -367,26 +369,31 @@ export class ReplayBusyError extends Error {
 }
 
 /**
- * Check the target before any prompt is sent. First without the key: only an authenticating server
- * gets it. Then with it: the gateway must advertise that it honours the content-capture opt-out.
+ * Check the target before any prompt is sent. First without the key: only this machine's own
+ * authenticating listener gets it. Then with it: the gateway must advertise the capture opt-out.
  */
 export async function checkReplayGateway(target: GatewayJobTarget): Promise<void> {
-  const busyAt = (status: number): boolean => status === 429 || status >= 500;
-  let bare: number;
-  let optOut: { status: number; supported: boolean };
-  try {
-    bare = await probeWithoutKey(target.baseUrl, AbortSignal.timeout(10_000));
-    if (busyAt(bare)) throw new Error(`HTTP ${bare}`);
-    if (bare === 401) optOut = await readCaptureOptOut(target, AbortSignal.timeout(10_000));
-    else optOut = { status: 0, supported: false };
-    if (busyAt(optOut.status)) throw new Error(`HTTP ${optOut.status}`);
-  } catch (err) {
-    // Both checks are reads, so any transport failure may be repeated.
-    throw new ReplayBusyError(`gateway check failed: ${err instanceof Error ? err.message : String(err)}`);
+  if (!(await isOwnAddress(new URL(target.baseUrl).hostname))) {
+    throw new Error("REPLAY_GATEWAY_URL is not an address of this machine; nothing was sent to it");
   }
+  const read = async <T extends GatewayCheck>(call: (signal: AbortSignal) => Promise<T>): Promise<T> => {
+    let check: T;
+    try {
+      check = await call(AbortSignal.timeout(10_000));
+    } catch (err) {
+      // Both checks are reads, so any transport failure may be repeated.
+      throw new ReplayBusyError(`gateway check failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
+    if (check.status === 429 || check.status >= 500) {
+      throw new ReplayBusyError(`gateway check failed: HTTP ${check.status}`, check.retryAfterMs);
+    }
+    return check;
+  };
+  const bare = (await read((signal) => probeWithoutKey(target.baseUrl, signal))).status;
   if (bare !== 401) {
     throw new Error(`REPLAY_GATEWAY_URL does not refuse a request without a key (HTTP ${bare}), so it is not the gateway; nothing was sent to it`);
   }
+  const optOut = await read((signal) => readCaptureOptOut(target, signal));
   if (optOut.status === 401 || optOut.status === 403) throw new ReplayAuthError(`the gateway rejected the key (HTTP ${optOut.status})`);
   if (!optOut.supported) {
     throw new CaptureSuppressionError(

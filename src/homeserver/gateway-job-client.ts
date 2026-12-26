@@ -6,6 +6,7 @@
  * errors a job must not swallow.
  */
 import { closeSync, constants as fsConstants, fstatSync, openSync, readFileSync } from "node:fs";
+import { createServer } from "node:net";
 import { CONTENT_CAPTURE_HEADER, CONTENT_CAPTURE_NONE, CONTENT_CAPTURE_OPT_OUT_CONTRACT, CONTENT_CAPTURE_SUPPRESSED } from "./content-capture.js";
 
 export interface GatewayJobTarget {
@@ -85,8 +86,11 @@ export interface GatewayJobTargetOptions {
   /** Value of `--gateway-url`, already parsed by the caller; wins over the environment. */
   gatewayUrlFlag?: string;
   env: Readonly<Record<string, string | undefined>>;
-  /** Accept only a loopback or Tailscale address (`isPrivateGatewayHost`). */
-  privateHostOnly?: boolean;
+  /**
+   * Accept only the on-box gateway: a loopback or Tailscale address with exactly this port. The job
+   * must also check `isOwnAddress` before it sends the key. `--gateway-url` is then refused.
+   */
+  onBoxGatewayPort?: number;
   /** The configured model backend, whose listener is refused as a target. */
   backendBaseUrl?: string;
 }
@@ -103,10 +107,14 @@ export function resolveGatewayJobTarget(opts: GatewayJobTargetOptions): GatewayJ
   if (opts.args.some((a) => a === "--api-key" || a.startsWith("--api-key="))) {
     throw new Error(`--api-key in argv is forbidden; set ${keyVar} or ${keyFileVar}`);
   }
+  const onBox = opts.onBoxGatewayPort !== undefined;
+  if (onBox && opts.args.some((a) => a === "--gateway-url" || a.startsWith("--gateway-url="))) {
+    throw new Error(`--gateway-url is not supported by ${job}; set ${urlVar}`);
+  }
   const rawUrl = (opts.gatewayUrlFlag ?? env[urlVar] ?? "").trim();
   if (rawUrl === "") {
     throw new Error(
-      `${urlVar} (or --gateway-url) is required; direct backend LMSTUDIO_BASE_URL calls are disallowed (ADR-010)`,
+      `${urlVar}${onBox ? "" : " (or --gateway-url)"} is required; direct backend LMSTUDIO_BASE_URL calls are disallowed (ADR-010)`,
     );
   }
   let parsed: URL;
@@ -123,7 +131,7 @@ export function resolveGatewayJobTarget(opts: GatewayJobTargetOptions): GatewayJ
   }
   // Jobs log the URL, and `/chat/completions` is appended to it.
   if (/[?#]/.test(rawUrl)) throw new Error(`${urlVar} must not contain a query string or fragment`);
-  if (opts.privateHostOnly === true && !isPrivateGatewayHost(parsed.hostname)) {
+  if (onBox && !isPrivateGatewayHost(parsed.hostname)) {
     throw new Error(`${urlVar} must be the gateway's loopback or Tailscale address; the key and owner content go nowhere else`);
   }
   if (parsed.port === "8091") {
@@ -141,6 +149,9 @@ export function resolveGatewayJobTarget(opts: GatewayJobTargetOptions): GatewayJ
       `${urlVar} matches direct backend origin (${backend.origin}); route ${job} through the admitted gateway (ADR-010)`,
     );
   }
+  if (onBox && listenerOf(parsed).replace(/^.*:/, "") !== String(opts.onBoxGatewayPort)) {
+    throw new Error(`${urlVar} must use the gateway's port ${opts.onBoxGatewayPort} (HOMESERVER_PORT)`);
+  }
   const envKey = env[keyVar]?.trim();
   const keyFile = env[keyFileVar]?.trim();
   if (envKey && keyFile) throw new Error(`Set either ${keyVar} or ${keyFileVar}, not both`);
@@ -148,7 +159,26 @@ export function resolveGatewayJobTarget(opts: GatewayJobTargetOptions): GatewayJ
   if (apiKey === "") {
     throw new Error(`${keyVar} or ${keyFileVar} is required for gateway-admitted ${job}`);
   }
+  // fetch puts a header value it rejects into its error text, and jobs log that text.
+  if (!/^[\x21-\x7e]+$/.test(apiKey)) throw new Error(`${keyVar} or ${keyFileVar} holds a malformed key`);
   return { baseUrl: rawUrl.replace(/\/+$/, ""), apiKey };
+}
+
+export interface GatewayCheck {
+  status: number;
+  retryAfterMs: number | null;
+}
+
+/**
+ * True when `hostname` is an address of this machine. Only a local address can be bound, and trying it
+ * needs no interface listing, which the hardened unit does not allow (AF_NETLINK).
+ */
+export function isOwnAddress(hostname: string): Promise<boolean> {
+  return new Promise((done) => {
+    const probe = createServer();
+    probe.once("error", () => done(false));
+    probe.listen({ host: hostname.replace(/^\[|\]$/g, ""), port: 0, exclusive: true }, () => probe.close(() => done(true)));
+  });
 }
 
 /**
@@ -156,28 +186,29 @@ export function resolveGatewayJobTarget(opts: GatewayJobTargetOptions): GatewayJ
  * anything else; a model backend answers without a key. A job calls this first, so that a wrong URL
  * is found before the key or any owner content is sent to it.
  */
-export async function probeWithoutKey(baseUrl: string, signal: AbortSignal): Promise<number> {
+export async function probeWithoutKey(baseUrl: string, signal: AbortSignal): Promise<GatewayCheck> {
   const resp = await fetch(`${baseUrl}/models`, { redirect: "manual", signal });
   void resp.body?.cancel().catch(() => undefined);
-  return resp.status;
+  return { status: resp.status, retryAfterMs: parseRetryAfterMs(resp.headers.get("retry-after")) };
 }
 
 /**
  * Ask the gateway, with the key, whether it honours the content-capture opt-out for this key. An older
  * gateway ignores the header silently, so this must pass before any owner content is sent.
  */
-export async function readCaptureOptOut(target: GatewayJobTarget, signal: AbortSignal): Promise<{ status: number; supported: boolean }> {
+export async function readCaptureOptOut(target: GatewayJobTarget, signal: AbortSignal): Promise<GatewayCheck & { supported: boolean }> {
   const resp = await fetch(new URL("/portal/me", target.baseUrl), {
     redirect: "manual",
     headers: { Authorization: `Bearer ${target.apiKey}` },
     signal,
   });
+  const check = { status: resp.status, retryAfterMs: parseRetryAfterMs(resp.headers.get("retry-after")) };
   if (!resp.ok) {
     void resp.body?.cancel().catch(() => undefined);
-    return { status: resp.status, supported: false };
+    return { ...check, supported: false };
   }
   const body = (await resp.json()) as { contentCaptureOptOut?: unknown } | null;
-  return { status: resp.status, supported: body?.contentCaptureOptOut === CONTENT_CAPTURE_OPT_OUT_CONTRACT };
+  return { ...check, supported: body?.contentCaptureOptOut === CONTENT_CAPTURE_OPT_OUT_CONTRACT };
 }
 
 const NOT_CONNECTED = new Set(["ECONNREFUSED", "EHOSTUNREACH", "ENETUNREACH", "ENOTFOUND", "EAI_AGAIN", "UND_ERR_CONNECT_TIMEOUT"]);

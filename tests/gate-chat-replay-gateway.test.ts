@@ -10,6 +10,7 @@ import {
   MAX_CONSECUTIVE_BUSY_ROWS,
   ReplayAuthError,
   ReplayBusyError,
+  checkReplayGateway,
   cooldownAfterRowMs,
   readFlag,
   replayOnce,
@@ -83,7 +84,7 @@ function runReplay(dir: string, dbPath: string, env: Record<string, string>): Pr
   return new Promise((done, reject) => {
     const child = spawn(process.execPath, [TSX, SCRIPT, "--n", "10", "--recent", "24h", "--trend-jsonl", "data/trend.jsonl"], {
       cwd: dir,
-      env: { ...inherited, EVAL_DB_PATH: dbPath, HOMESERVER_DISAGREEMENT_GATE_MODEL: "second-model", ...env },
+      env: { ...inherited, ...(env["REPLAY_GATEWAY_URL"] ? { HOMESERVER_PORT: new URL(env["REPLAY_GATEWAY_URL"]).port } : {}), EVAL_DB_PATH: dbPath, HOMESERVER_DISAGREEMENT_GATE_MODEL: "second-model", ...env },
     });
     let stdout = "";
     let stderr = "";
@@ -98,7 +99,7 @@ describe("replay gateway target", () => {
   it("requires a gateway URL and refuses the backend, argv keys and a missing key", () => {
     const ok = { REPLAY_GATEWAY_URL: "http://127.0.0.1:8080/v1/", REPLAY_API_KEY: KEY };
     expect(resolveReplayTarget([], ok)).toEqual({ baseUrl: "http://127.0.0.1:8080/v1", apiKey: KEY });
-    expect(() => resolveReplayTarget([], { REPLAY_API_KEY: KEY })).toThrow(/REPLAY_GATEWAY_URL .* is required/);
+    expect(() => resolveReplayTarget([], { REPLAY_API_KEY: KEY })).toThrow(/^REPLAY_GATEWAY_URL is required/);
     expect(() => resolveReplayTarget([], { ...ok, REPLAY_GATEWAY_URL: "http://localhost:8091/v1" })).toThrow(/port 8091/);
     expect(() => resolveReplayTarget([], ok, { backendBaseUrl: "http://127.0.0.1:8080/v1" })).toThrow(/backend origin/);
     for (const spelling of ["localhost", "127.0.0.2", "[::1]"]) {
@@ -121,6 +122,21 @@ describe("replay gateway target", () => {
     }
   });
 
+  it("accepts only the gateway's port and refuses --gateway-url", () => {
+    const env = { REPLAY_GATEWAY_URL: "http://127.0.0.1:3033/v1", REPLAY_API_KEY: KEY };
+    expect(() => resolveReplayTarget([], env)).toThrow(/gateway's port 8080/);
+    expect(() => resolveReplayTarget([], { ...env, HOMESERVER_PORT: "3033" })).not.toThrow();
+    for (const args of [["--gateway-url", "http://127.0.0.1:8080/v1"], ["--gateway-url=x"]]) {
+      expect(() => resolveReplayTarget(args, { ...env, HOMESERVER_PORT: "3033" })).toThrow(/not supported/);
+    }
+  });
+
+  it("refuses a malformed key without showing it", () => {
+    const error = (() => { try { resolveReplayTarget([], { REPLAY_GATEWAY_URL: "http://127.0.0.1:8080/v1", REPLAY_API_KEY: "part-one\npart-two" }); } catch (e) { return String(e); } return ""; })();
+    expect(error).toMatch(/malformed key/);
+    expect(error).not.toContain("part-");
+  });
+
   it("never echoes a key passed by mistake after a flag", () => {
     const error = (() => { try { readFlag(["--recent", `--api-key=${KEY}`], "--recent"); } catch (e) { return String(e); } return ""; })();
     expect(error).toMatch(/--recent: missing value/);
@@ -129,6 +145,25 @@ describe("replay gateway target", () => {
 
   it("does not take harvest's settings", () => {
     expect(() => resolveReplayTarget([], { HARVEST_GATEWAY_URL: "http://127.0.0.1:8080/v1", HARVEST_API_KEY: KEY })).toThrow(/REPLAY_GATEWAY_URL/);
+  });
+});
+
+describe("checkReplayGateway", () => {
+  it("sends nothing to an address of another machine", async () => {
+    await expect(checkReplayGateway({ baseUrl: "http://100.64.0.10:8080/v1", apiKey: KEY })).rejects.toThrow(/not an address of this machine/);
+  });
+
+  it("keeps the Retry-After of either check", async () => {
+    for (const busyWithKey of [false, true]) {
+      const server = createServer((req, res) => {
+        if ((req.headers.authorization !== undefined) === busyWithKey) res.writeHead(503, { "retry-after": "60" }).end();
+        else res.writeHead(401).end();
+      });
+      servers.push(server);
+      await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
+      const baseUrl = `http://127.0.0.1:${(server.address() as { port: number }).port}/v1`;
+      await expect(checkReplayGateway({ baseUrl, apiKey: KEY })).rejects.toMatchObject({ retryAfterMs: 60_000 });
+    }
   });
 });
 

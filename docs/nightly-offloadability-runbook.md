@@ -50,8 +50,9 @@ checks and maintenance windows therefore apply to it. It takes no GPU lease.
 - **No self-sampling.** Each call sends `X-Content-Capture: none`. If the gateway does not confirm
   with `suppressed`, the run aborts after that call. Otherwise the next night would sample the
   replay's own requests as real traffic.
-- **Wrong address.** `REPLAY_GATEWAY_URL` is read only from the settings and must be a loopback or
-  Tailscale address. Before it sends the key, the run asks for the model list without one and
+- **Wrong address.** `REPLAY_GATEWAY_URL` is read only from the settings and must be one of
+  the M5's own addresses (loopback or Tailscale) with the gateway's port (`HOMESERVER_PORT`, 8080 by
+  default), so the key never leaves the machine. Before it sends the key, the run asks for the model list without one and
   continues only on a 401. A redirect is never followed.
 - **Before the first prompt** it also checks that `GET /portal/me` advertises
   `contentCaptureOptOut`, so a gateway rolled back to an older release gets no prompt.
