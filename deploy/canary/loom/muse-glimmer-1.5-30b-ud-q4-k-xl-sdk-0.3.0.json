@@ -1,0 +1,107 @@
+{
+  "preset": "chat-64k",
+  "sdk": {
+    "version": "0.3.0",
+    "commit": "e2c41a720363911c04606ce0f4417e2d55630352",
+    "wheelUrl": "https://files.pythonhosted.org/packages/9b/c1/86a4c6bb87d11966dc53990c1063c4dde1e7f3c5cf3efb9e03d5c75c3cc5/hrx_loom-0.3.0-py3-none-manylinux_2_39_x86_64.whl",
+    "wheelSha256": "6252bb0df262351175bdb2c4aaca22ffa63d80d791659aa4d2fa5c92a0af426f"
+  },
+  "files": [
+    {
+      "path": "bin/libiree.so",
+      "bytes": 4486248,
+      "sha256": "99b699686b7a67dd44e50c1c90b7f0eb4e38cba3d494fec4f5dbcd02a1a72b3c",
+      "wheelMember": "hrx_loom-0.3.0.data/scripts/libiree.so"
+    },
+    {
+      "path": "bin/libloomc.so",
+      "bytes": 27478712,
+      "sha256": "ca096ab447d6933337cd2591175516f32569fc282b1eccb331c619b2538ec61e",
+      "wheelMember": "hrx_loom-0.3.0.data/scripts/libloomc.so"
+    },
+    {
+      "path": "bin/loom-serve",
+      "bytes": 2607256,
+      "sha256": "1db8c4d0cdf4787af6a685dd945802eb559e15e3948a931b446fb6a6570fa71d",
+      "wheelMember": "hrx_loom-0.3.0.data/scripts/loom-serve"
+    },
+    {
+      "path": "package/draft_weights.loom",
+      "bytes": 9915,
+      "sha256": "effa1f0affcf9bbd45593115b57dd4ef3bb8ce3865950368924fc356f39871e4",
+      "url": "https://huggingface.co/loom-fun/Muse-Glimmer-1.5-30B-UD-Q4_K_XL-loom/resolve/f9c2605dc4ebf74df66d73342575b9e2718769b8/draft_weights.loom"
+    },
+    {
+      "path": "package/gen/flash2.loom",
+      "bytes": 325769,
+      "sha256": "5933cb989cb65f2adb997ffda1d3b475e0bbe3e7c5e7a34cbab957b7d2224a91",
+      "url": "https://huggingface.co/loom-fun/Muse-Glimmer-1.5-30B-UD-Q4_K_XL-loom/resolve/f9c2605dc4ebf74df66d73342575b9e2718769b8/gen/flash2.loom"
+    },
+    {
+      "path": "package/llm_config.json",
+      "bytes": 28529,
+      "sha256": "bc668bf73de8ec73c46d93938c6af582322a3dda081485ef19246f5f7e0d443f",
+      "url": "https://huggingface.co/loom-fun/Muse-Glimmer-1.5-30B-UD-Q4_K_XL-loom/resolve/f9c2605dc4ebf74df66d73342575b9e2718769b8/llm_config.json"
+    },
+    {
+      "path": "package/model.json",
+      "bytes": 2052,
+      "sha256": "f0fb55350fd881bc73410d6d9f7fa734529182be220a779133dddc009762ca89",
+      "url": "https://huggingface.co/loom-fun/Muse-Glimmer-1.5-30B-UD-Q4_K_XL-loom/resolve/f9c2605dc4ebf74df66d73342575b9e2718769b8/model.json"
+    },
+    {
+      "path": "package/parameter/Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf",
+      "bytes": 15686273120,
+      "sha256": "638bff03d01a73b9a6efb869f8044e629f42664e947d1fc41956cdc192d584fa",
+      "url": "https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF/resolve/3fd47b689ebdc2e160b537717cae869a85e1811a/Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf"
+    },
+    {
+      "path": "package/parameter/dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf",
+      "bytes": 1883987232,
+      "sha256": "06617fd223cfaaa9ced6eb06d926a63e28b91f3ddfe9601de39933203f0e4be9",
+      "url": "https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF/resolve/3fd47b689ebdc2e160b537717cae869a85e1811a/dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf"
+    },
+    {
+      "path": "package/program/control.loom",
+      "bytes": 254508,
+      "sha256": "ace1cd2d7c137b3328910f40d0acde30c8eb88383c13560618a5ea30c09476a1",
+      "url": "https://huggingface.co/loom-fun/Muse-Glimmer-1.5-30B-UD-Q4_K_XL-loom/resolve/f9c2605dc4ebf74df66d73342575b9e2718769b8/program/control.loom"
+    },
+    {
+      "path": "package/program/llm.loom",
+      "bytes": 6108539,
+      "sha256": "411a6b9d0f6ca6ab568d996229ec65c04f4835a92c0a5f70c864de672519e165",
+      "url": "https://huggingface.co/loom-fun/Muse-Glimmer-1.5-30B-UD-Q4_K_XL-loom/resolve/f9c2605dc4ebf74df66d73342575b9e2718769b8/program/llm.loom"
+    },
+    {
+      "path": "package/program/prepare.loom",
+      "bytes": 19098,
+      "sha256": "8fc64a9ea4aa3cbf4ced00d31a88f33d24c852778ed2a3a5dcbbacbb21c14ab9",
+      "url": "https://huggingface.co/loom-fun/Muse-Glimmer-1.5-30B-UD-Q4_K_XL-loom/resolve/f9c2605dc4ebf74df66d73342575b9e2718769b8/program/prepare.loom"
+    },
+    {
+      "path": "package/program/service.loom",
+      "bytes": 26473,
+      "sha256": "c4ce95ba0775317e8723cbb5aad545c6d073fa336d09f5ea28b2336222d01ca7",
+      "url": "https://huggingface.co/loom-fun/Muse-Glimmer-1.5-30B-UD-Q4_K_XL-loom/resolve/f9c2605dc4ebf74df66d73342575b9e2718769b8/program/service.loom"
+    },
+    {
+      "path": "package/program/storage.loom",
+      "bytes": 12921,
+      "sha256": "d9d6e1781f0c02ef84a8caef4cdda7677a072e2ef88fa9266ca523e83b296e56",
+      "url": "https://huggingface.co/loom-fun/Muse-Glimmer-1.5-30B-UD-Q4_K_XL-loom/resolve/f9c2605dc4ebf74df66d73342575b9e2718769b8/program/storage.loom"
+    },
+    {
+      "path": "package/tokenizer.json",
+      "bytes": 13628686,
+      "sha256": "4e87a2fc776fa839fd3e6ee7f089706768090e7949ed22d06842e589bff7119f",
+      "url": "https://huggingface.co/loom-fun/Muse-Glimmer-1.5-30B-UD-Q4_K_XL-loom/resolve/f9c2605dc4ebf74df66d73342575b9e2718769b8/tokenizer.json"
+    },
+    {
+      "path": "package/weights.loom",
+      "bytes": 121,
+      "sha256": "fb3c96e131283f9f78f45b2fff79bd3b2e86f292e012f1f37d752e15edafc916",
+      "url": "https://huggingface.co/loom-fun/Muse-Glimmer-1.5-30B-UD-Q4_K_XL-loom/resolve/f9c2605dc4ebf74df66d73342575b9e2718769b8/weights.loom"
+    }
+  ]
+}
