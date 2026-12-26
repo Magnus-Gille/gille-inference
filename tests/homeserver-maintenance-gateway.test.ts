@@ -1,6 +1,7 @@
 import { windowHoldCovers } from "../src/homeserver/roster-change.js";
-import { describe, it, expect, beforeAll, afterAll } from "vitest";
-import { createServer, type Server, type IncomingMessage, type ServerResponse } from "node:http";
+import { describe, it, expect, beforeAll, afterAll, vi } from "vitest";
+import { subscribe, unsubscribe } from "node:diagnostics_channel";
+import { createServer, request, type Server, type IncomingMessage, type ServerResponse } from "node:http";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -271,6 +272,51 @@ describe("repository-owned exclusive window API couples the fence to the GPU lea
     expect(windowLeaseReleases).toBeGreaterThan(0);
     expect((await chat(ownerKey)).status).toBe(200);
     expect((await chat(guestKey)).status).toBe(200);
+  });
+
+  it.each([
+    ["off", "false}"],
+    ["guest", 'true,"mode":"guest"}'],
+    ["shorter", 'true,"mode":"exclusive","ttlSeconds":0.05}'],
+  ])("keeps the fence when a toggle (%s) that began before the window finishes after it opened (INFER-606)", async (_name, rest) => {
+    // Send the headers and half the body, then wait until the handler reads the body: it has then
+    // passed the check before the body, so only the check after it can refuse.
+    let incoming: IncomingMessage | undefined;
+    const onRequest = (message: unknown): void => {
+      const { request: req } = message as { request: IncomingMessage };
+      if (req.url === "/admin/maintenance") incoming = req;
+    };
+    subscribe("http.server.request.start", onRequest);
+    const toggle = request(url("/admin/maintenance"), { method: "POST", headers: auth(ownerKey) });
+    const toggled = new Promise<number>((resolve, reject) => {
+      toggle.on("response", (res) => { res.resume(); resolve(res.statusCode ?? 0); });
+      toggle.on("error", reject);
+    });
+    toggled.catch(() => undefined); // a failed assertion below destroys the request
+    let token = "";
+    try {
+      toggle.write('{"on":');
+      await vi.waitFor(() => expect(incoming?.listenerCount("data")).toBeGreaterThan(0), { timeout: 3_000 });
+
+      const opened = await fetch(url("/admin/maintenance/window"), {
+        method: "POST",
+        headers: auth(ownerKey),
+        body: JSON.stringify({ action: "open", ttlSeconds: 60, drainTimeoutSeconds: 2 }),
+      });
+      expect(opened.status).toBe(201);
+      token = (await opened.json() as { token: string }).token;
+      toggle.end(rest);
+      expect(await toggled).toBe(503);
+      expect((await chat(ownerKey)).status).toBe(503);
+    } finally {
+      unsubscribe("http.server.request.start", onRequest);
+      toggle.destroy();
+      await fetch(url("/admin/maintenance/window"), {
+        method: "POST",
+        headers: auth(ownerKey),
+        body: JSON.stringify({ action: "close", token }),
+      });
+    }
   });
 
   it("fails closed for a wrong release token", async () => {

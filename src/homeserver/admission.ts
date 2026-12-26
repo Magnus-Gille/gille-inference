@@ -402,6 +402,7 @@ export class AdmissionController {
    * the next read — no timer, no persistence, just a lazy check against `now()`.
    */
   private maintenanceExpiresAtMs: number | null = null;
+  private windowFenceExpiresAtMs: number | null = null;
   private ownerWaiters: Waiter[] = [];
   /** Per-key in-flight tracking for drainQueue re-check. Only populated for requests that carry a keyId. */
   private keyInflight = new Map<string, number>();
@@ -470,7 +471,7 @@ export class AdmissionController {
 
   private effectiveMaintenanceMode(): boolean {
     if (this.maintenanceSource !== null) return this.maintenanceSource.maintenanceScopeNow() !== "off";
-    if (this.startupExclusiveActive()) return true;
+    if (this.startupExclusiveActive() || this.windowFenceActive()) return true;
     if (!this.maintenanceMode) return false;
     if (this.maintenanceExpiresAtMs !== null && this.now() > this.maintenanceExpiresAtMs) {
       return false;
@@ -499,7 +500,7 @@ export class AdmissionController {
 
   private effectiveMaintenanceScope(): MaintenanceScope | "off" {
     if (this.maintenanceSource !== null) return this.maintenanceSource.maintenanceScopeNow();
-    if (this.startupExclusiveActive()) return "exclusive";
+    if (this.startupExclusiveActive() || this.windowFenceActive()) return "exclusive";
     return this.effectiveMaintenanceMode() ? this.maintenanceScope : "off";
   }
 
@@ -980,6 +981,22 @@ export class AdmissionController {
       for (const lane of this.lanes) lane.drainQueue();
     }
     return this.effectiveMaintenanceMode();
+  }
+
+  /**
+   * The exclusive window's own fence, beside the operator's `setMaintenanceMode` one, so that neither
+   * shortens or lifts the other (INFER-606). `ttlMs` is the backstop; null lifts the window's fence.
+   */
+  setWindowFence(ttlMs: number | null): void {
+    this.windowFenceExpiresAtMs = ttlMs === null ? null : this.now() + ttlMs;
+    if (ttlMs === null && this.effectiveMaintenanceScope() !== "exclusive") {
+      this.drainQueue();
+      for (const lane of this.lanes) lane.drainQueue();
+    }
+  }
+
+  private windowFenceActive(): boolean {
+    return this.windowFenceExpiresAtMs !== null && this.now() <= this.windowFenceExpiresAtMs;
   }
 
   /** Whether maintenance/bench mode is currently engaged. */

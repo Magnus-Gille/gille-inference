@@ -4,6 +4,8 @@ import { JobQueueHoldError, JobQueueHoldTooLongError, type JobQueueHold, type Jo
 
 /** Margin on the job-queue hold beyond the window's end (INFER-604). */
 const JOB_HOLD_MARGIN_S = 5;
+/** How long the fence stands at most while an ended window releases its GPU lease. */
+const CLOSE_FENCE_MS = 30_000;
 
 export interface MaintenanceGpuLease {
   release(): Promise<void>;
@@ -90,6 +92,8 @@ export class ExclusiveMaintenanceWindow {
   private readonly createToken: () => string;
   private opening = false;
   private active: ActiveWindow | null = null;
+  /** The restore of a window that has ended but still holds its fence, GPU lease or job hold. */
+  private closing: Promise<void> | null = null;
 
   constructor(
     private readonly controller: AdmissionController,
@@ -105,11 +109,11 @@ export class ExclusiveMaintenanceWindow {
   }
 
   isBusy(): boolean {
-    return this.opening || this.active !== null;
+    return this.opening || this.closing !== null || this.active !== null;
   }
 
   async open(options: MaintenanceWindowOptions): Promise<OpenMaintenanceWindowResult> {
-    if (this.opening || this.active !== null) {
+    if (this.isBusy()) {
       throw new MaintenanceWindowBusyError("an exclusive maintenance window is already active");
     }
     if (!Number.isFinite(options.ttlMs) || options.ttlMs <= 0) {
@@ -172,15 +176,19 @@ export class ExclusiveMaintenanceWindow {
       }
       // Cover both bounded drain phases as well as the requested command window. Once the drain is
       // proven, renew to the exact operator TTL so evidence and automatic restore agree.
-      this.controller.setMaintenanceMode(true, options.ttlMs + 2 * options.drainTimeoutMs, "exclusive");
+      this.controller.setWindowFence(options.ttlMs + 2 * options.drainTimeoutMs);
       fenceEngaged = true;
       await this.waitForDrain(options.drainTimeoutMs, operationAbort.signal);
       const runningModels = await this.waitForStableResidency(options.drainTimeoutMs, operationAbort.signal);
       operationAbort.signal.throwIfAborted();
+      // A slow observation can outlast the fence, and then a request may have started a model.
+      if (this.controller.maintenanceScopeNow() !== "exclusive") {
+        throw new MaintenanceWindowDrainError("the fence expired before the drain was proven; retry the window");
+      }
       // Let the manager's release timer run before the controller's lazy fallback can admit a
       // request. The extra second is only an ordering guard; evidence still names the requested
       // window deadline, and closeInternal restores both resources together.
-      this.controller.setMaintenanceMode(true, options.ttlMs + 1_000, "exclusive");
+      this.controller.setWindowFence(options.ttlMs + 1_000);
       const startedAtMs = this.now();
       // The drain may have overrun its budget (a slow last observation): the hold must still cover
       // the whole window from now, or the window is refused rather than granted short.
@@ -208,7 +216,7 @@ export class ExclusiveMaintenanceWindow {
       jobHold = null; // owned by the active window from here on
       return { token, evidence };
     } catch (error) {
-      if (fenceEngaged) this.controller.setMaintenanceMode(false);
+      if (fenceEngaged) this.controller.setWindowFence(null);
       if (jobHold !== null) await this.deps.jobHold?.release(jobHold.id);
       if (lease !== null) await lease.release();
       throw error;
@@ -227,6 +235,7 @@ export class ExclusiveMaintenanceWindow {
 
   async shutdown(): Promise<void> {
     if (this.active !== null) await this.closeInternal(this.active.token);
+    else await this.closing;
   }
 
   private async closeInternal(token: string): Promise<void> {
@@ -234,10 +243,17 @@ export class ExclusiveMaintenanceWindow {
     if (active === null || !tokensEqual(token, active.token)) return;
     this.active = null;
     clearTimeout(active.timer);
+    this.closing = this.restore(active).finally(() => { this.closing = null; });
+    await this.closing;
+  }
+
+  private async restore(active: ActiveWindow): Promise<void> {
     try {
+      // The window's fence may have a second left; it must outlast a slow lease release.
+      this.controller.setWindowFence(CLOSE_FENCE_MS);
       await active.lease.release();
     } finally {
-      this.controller.setMaintenanceMode(false);
+      this.controller.setWindowFence(null);
       // Released last: no job may start before the GPU work is fenced off again.
       if (active.jobHold !== null) await this.deps.jobHold?.release(active.jobHold.id);
     }
