@@ -40,12 +40,13 @@ function tempDir(): string {
   return d;
 }
 
-async function gateway(handler: (req: IncomingMessage, res: ServerResponse, body: string) => void, optOut = true): Promise<string> {
+async function gateway(handler: (req: IncomingMessage, res: ServerResponse, body: string) => void, optOut = true, key: Record<string, unknown> = {}): Promise<string> {
   const server = createServer((req, res) => {
     // Like the real gateway: no key, no answer. This serves the job's own check of its target.
     if (req.method === "GET") {
       if (req.headers.authorization === undefined) res.writeHead(401).end();
-      else res.writeHead(200).end(JSON.stringify(req.url === "/portal/me" && optOut ? { contentCaptureOptOut: "content-capture-none-v1" } : {}));
+      else res.writeHead(200).end(JSON.stringify(req.url === "/portal/me" && optOut
+        ? { contentCaptureOptOut: "content-capture-none-v1", tier: "owner", scope: "inference", models: ["second-model"], ...key } : {}));
       return;
     }
     let body = "";
@@ -80,7 +81,7 @@ function seedDb(dir: string, rows: number): string {
 
 function runReplay(dir: string, dbPath: string, env: Record<string, string>): Promise<{ code: number | null; stdout: string; stderr: string }> {
   mkdirSync(join(dir, "data"), { recursive: true });
-  const inherited = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith("REPLAY_")));
+  const inherited = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith("REPLAY_") && !k.startsWith("NODE_")));
   return new Promise((done, reject) => {
     const child = spawn(process.execPath, [TSX, SCRIPT, "--n", "10", "--recent", "24h", "--trend-jsonl", "data/trend.jsonl"], {
       cwd: dir,
@@ -131,6 +132,12 @@ describe("replay gateway target", () => {
     }
   });
 
+  it("refuses to run with an environment proxy for fetch", () => {
+    const env = { REPLAY_GATEWAY_URL: "http://127.0.0.1:8080/v1", REPLAY_API_KEY: KEY };
+    expect(() => resolveReplayTarget([], { ...env, NODE_USE_ENV_PROXY: "1" })).toThrow(/NODE_USE_ENV_PROXY/);
+    expect(() => resolveReplayTarget([], { ...env, NODE_OPTIONS: "--use-env-proxy" })).toThrow(/NODE_USE_ENV_PROXY/);
+  });
+
   it("refuses a malformed key without showing it", () => {
     const error = (() => { try { resolveReplayTarget([], { REPLAY_GATEWAY_URL: "http://127.0.0.1:8080/v1", REPLAY_API_KEY: "part-one\npart-two" }); } catch (e) { return String(e); } return ""; })();
     expect(error).toMatch(/malformed key/);
@@ -150,7 +157,16 @@ describe("replay gateway target", () => {
 
 describe("checkReplayGateway", () => {
   it("sends nothing to an address of another machine", async () => {
-    await expect(checkReplayGateway({ baseUrl: "http://100.64.0.10:8080/v1", apiKey: KEY })).rejects.toThrow(/not an address of this machine/);
+    await expect(checkReplayGateway({ baseUrl: "http://100.64.0.10:8080/v1", apiKey: KEY }, "m")).rejects.toThrow(/not an address of this machine/);
+  });
+
+  it("accepts only an owner inference key for the one model", async () => {
+    const refuse = () => { throw new Error("no completion expected"); };
+    await expect(checkReplayGateway({ baseUrl: await gateway(refuse), apiKey: KEY }, "second-model")).resolves.toBeUndefined();
+    for (const key of [{ tier: "guest" }, { scope: "admin" }, { models: [] }, { models: ["second-model", "other"] }]) {
+      await expect(checkReplayGateway({ baseUrl: await gateway(refuse, true, key), apiKey: KEY }, "second-model"), JSON.stringify(key))
+        .rejects.toBeInstanceOf(ReplayAuthError);
+    }
   });
 
   it("keeps the Retry-After of either check", async () => {
@@ -162,7 +178,7 @@ describe("checkReplayGateway", () => {
       servers.push(server);
       await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
       const baseUrl = `http://127.0.0.1:${(server.address() as { port: number }).port}/v1`;
-      await expect(checkReplayGateway({ baseUrl, apiKey: KEY })).rejects.toMatchObject({ retryAfterMs: 60_000 });
+      await expect(checkReplayGateway({ baseUrl, apiKey: KEY }, "m")).rejects.toMatchObject({ retryAfterMs: 60_000 });
     }
   });
 });
@@ -410,8 +426,8 @@ describe("deploy/gate-chat-replay-nightly.sh", () => {
     chmodSync(tsx, 0o755);
     return dir;
   }
-  const run = (dir: string) => new Promise<number | null>((done) => {
-    spawn("bash", [join(dir, "wrapper.sh")], { env: { PATH: process.env["PATH"], HOME: dir, REPLAY_REPO: dir }, stdio: "ignore" }).on("close", done);
+  const run = (dir: string, extra: Record<string, string> = {}) => new Promise<number | null>((done) => {
+    spawn("bash", [join(dir, "wrapper.sh")], { env: { PATH: process.env["PATH"], HOME: dir, REPLAY_REPO: dir, ...extra }, stdio: "ignore" }).on("close", done);
   });
   const log = (dir: string) => readFileSync(join(dir, "data/gate-chat-replay-trend.log"), "utf8");
 
@@ -465,6 +481,21 @@ describe("deploy/gate-chat-replay-nightly.sh", () => {
       holder.kill();
       await new Promise((done) => holder.once("close", done));
     }
+  });
+
+  it.skipIf(process.platform !== "linux")("keeps a smoke run out of the trend and Heimdall", async () => {
+    const dir = fakeRepo(0);
+    writeFileSync(join(dir, ".heimdall-push.env"), "HEIMDALL_PANELS_URL=x\n");
+    expect(await run(dir, { REPLAY_SMOKE: "1", REPLAY_N: "60" })).toBe(0);
+    expect(log(dir)).toMatch(/--n 2 .*gate-chat-replay-smoke\.jsonl/);
+    expect(log(dir)).not.toContain("ARGS scripts/post-offloadability-panel.ts");
+  });
+
+  it.skipIf(process.platform !== "linux")("fails when flock itself fails", async () => {
+    const dir = fakeRepo(0);
+    writeFileSync(join(dir, "bin/flock"), "#!/usr/bin/env bash\nexit 1\n");
+    chmodSync(join(dir, "bin/flock"), 0o755);
+    expect(await run(dir)).toBe(1);
   });
 
   it.skipIf(process.platform !== "linux")("does not start when pgrep cannot look", async () => {

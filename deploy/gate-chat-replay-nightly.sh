@@ -28,6 +28,12 @@ LOG="$REPO/data/gate-chat-replay-trend.log"
 TREND="$REPO/data/gate-chat-replay-trend.jsonl"
 LOCK="$REPO/data/.gate-chat-replay.flock"
 N="${REPLAY_N:-60}"
+# REPLAY_SMOKE=1 proves the path with two requests; it adds no trend row and pushes nothing.
+SMOKE="${REPLAY_SMOKE:-}"
+if [ -n "$SMOKE" ]; then
+  TREND="$REPO/data/gate-chat-replay-smoke.jsonl"
+  N=2
+fi
 cd "$REPO" || exit 1
 
 skip() {
@@ -51,18 +57,25 @@ if ! { exec 9>"$LOCK"; } 2>/dev/null; then
   echo "gate-chat-replay: cannot write $LOCK; on the isolated M5 start gille-gate-chat-replay.service instead" >&2
   exit 1
 fi
-flock -n 9 || skip "lock held ($LOCK)"
+flock -n -E 75 9
+case $? in
+  0) ;;
+  75) skip "lock held ($LOCK)" ;;
+  *) echo "gate-chat-replay: flock failed on $LOCK" >&2; exit 1 ;;
+esac
 
 trend_rows() { if [ -f "$TREND" ]; then wc -l < "$TREND"; else echo 0; fi; }
 
 {
-  echo "===== $(date -u +%Y-%m-%dT%H:%M:%SZ) ====="
+  echo "===== $(date -u +%Y-%m-%dT%H:%M:%SZ)${SMOKE:+ SMOKE} ====="
   rows_before="$(trend_rows)"
   "$REPO/node_modules/.bin/tsx" scripts/gate-chat-replay.ts --n "$N" --recent 24h --trend-jsonl "$TREND" \
     2>&1 | grep -vE "punycode|trace-deprecation"
   rc="${PIPESTATUS[0]}"
   [ "$rc" -eq 0 ] || echo "[replay] FAILED or stopped early (exit $rc)"
-  if [ "$(trend_rows)" -le "$rows_before" ]; then
+  if [ -n "$SMOKE" ]; then
+    echo "[post-panel] smoke run — not pushed to Heimdall"
+  elif [ "$(trend_rows)" -le "$rows_before" ]; then
     echo "[post-panel] no new trend row — skipping Heimdall push"
   elif [ -n "${HEIMDALL_PANELS_URL:-}" ] || [ -f "$HOME/.heimdall-push.env" ]; then
     if [ -z "${HEIMDALL_PANELS_URL:-}" ]; then

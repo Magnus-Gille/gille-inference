@@ -55,7 +55,8 @@ checks and maintenance windows therefore apply to it. It takes no GPU lease.
   default), so the key never leaves the machine. Before it sends the key, the run asks for the model list without one and
   continues only on a 401. A redirect is never followed.
 - **Before the first prompt** it also checks that `GET /portal/me` advertises
-  `contentCaptureOptOut`, so a gateway rolled back to an older release gets no prompt.
+  `contentCaptureOptOut`, so a gateway rolled back to an older release gets no prompt. The key
+  must be an owner key with scope `inference` and only the secondary model.
 - **Busy gateway.** A 429, a 503 or a connection that was never made is retried three times, waiting as long as
   `Retry-After` asks (at most two minutes). After three requests in a row that stay busy, the run
   stops and exits 1. If no request could be scored, the run writes no trend row and exits 1. The
@@ -104,7 +105,8 @@ Each step on the M5 needs the ticket and the owner's yes. The unit has not yet r
    sudo systemctl daemon-reload
    ```
 
-5. Run it once with `REPLAY_N=2` in `replay.env`, and read the result. Then remove `REPLAY_N`:
+5. Run it once with `REPLAY_SMOKE=1` in `replay.env`, and read the result. It sends two requests, and
+   adds nothing to the trend or to Heimdall. Then remove `REPLAY_SMOKE`:
 
    ```bash
    sudo systemctl start gille-gate-chat-replay.service

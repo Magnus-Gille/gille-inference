@@ -61,7 +61,7 @@ import {
   parseRetryAfterMs,
   postSuppressedChat,
   probeWithoutKey,
-  readCaptureOptOut,
+  readKeyCapabilities,
   failedBeforeDispatch,
   isOwnAddress,
   resolveGatewayJobTarget,
@@ -370,9 +370,10 @@ export class ReplayBusyError extends Error {
 
 /**
  * Check the target before any prompt is sent. First without the key: only this machine's own
- * authenticating listener gets it. Then with it: the gateway must advertise the capture opt-out.
+ * authenticating listener gets it. Then with it: the gateway must advertise the capture opt-out, and
+ * the key must be the job's own (owner, inference only, this one model).
  */
-export async function checkReplayGateway(target: GatewayJobTarget): Promise<void> {
+export async function checkReplayGateway(target: GatewayJobTarget, model: string): Promise<void> {
   if (!(await isOwnAddress(new URL(target.baseUrl).hostname))) {
     throw new Error("REPLAY_GATEWAY_URL is not an address of this machine; nothing was sent to it");
   }
@@ -393,12 +394,15 @@ export async function checkReplayGateway(target: GatewayJobTarget): Promise<void
   if (bare !== 401) {
     throw new Error(`REPLAY_GATEWAY_URL does not refuse a request without a key (HTTP ${bare}), so it is not the gateway; nothing was sent to it`);
   }
-  const optOut = await read((signal) => readCaptureOptOut(target, signal));
-  if (optOut.status === 401 || optOut.status === 403) throw new ReplayAuthError(`the gateway rejected the key (HTTP ${optOut.status})`);
-  if (!optOut.supported) {
+  const key = await read((signal) => readKeyCapabilities(target, signal));
+  if (key.status === 401 || key.status === 403) throw new ReplayAuthError(`the gateway rejected the key (HTTP ${key.status})`);
+  if (!key.supported) {
     throw new CaptureSuppressionError(
       "the gateway does not advertise the content-capture opt-out on /portal/me (HOMESERVER_EXPOSURE_FINGERPRINT_KEY); no prompt was sent",
     );
+  }
+  if (key.tier !== "owner" || key.scope !== "inference" || JSON.stringify(key.models) !== JSON.stringify([model])) {
+    throw new ReplayAuthError(`the key must be an owner key with scope inference, limited to ${model}; no prompt was sent`);
   }
 }
 
@@ -648,7 +652,7 @@ async function main(): Promise<void> {
   if (requests.length === 0) {
     console.error("[warn] no eligible requests in the selected window — nothing to replay.");
   } else {
-    await replayWithRetry(() => checkReplayGateway(gateway));
+    await replayWithRetry(() => checkReplayGateway(gateway, secondary));
   }
 
   const results: ResultRow[] = [];

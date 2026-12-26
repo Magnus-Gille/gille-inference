@@ -111,6 +111,10 @@ export function resolveGatewayJobTarget(opts: GatewayJobTargetOptions): GatewayJ
   if (onBox && opts.args.some((a) => a === "--gateway-url" || a.startsWith("--gateway-url="))) {
     throw new Error(`--gateway-url is not supported by ${job}; set ${urlVar}`);
   }
+  // With this Node option the global fetch may hand the key and the prompts to a proxy.
+  if (onBox && ((env["NODE_USE_ENV_PROXY"] ?? "") !== "" || /--use-env-proxy/.test(env["NODE_OPTIONS"] ?? ""))) {
+    throw new Error(`${job} talks to this machine only; unset NODE_USE_ENV_PROXY and --use-env-proxy`);
+  }
   const rawUrl = (opts.gatewayUrlFlag ?? env[urlVar] ?? "").trim();
   if (rawUrl === "") {
     throw new Error(
@@ -193,10 +197,12 @@ export async function probeWithoutKey(baseUrl: string, signal: AbortSignal): Pro
 }
 
 /**
- * Ask the gateway, with the key, whether it honours the content-capture opt-out for this key. An older
- * gateway ignores the header silently, so this must pass before any owner content is sent.
+ * Ask the gateway, with the key, whether it honours the content-capture opt-out, and what the key may
+ * do. An older gateway ignores the header silently, so this must pass before owner content is sent.
  */
-export async function readCaptureOptOut(target: GatewayJobTarget, signal: AbortSignal): Promise<GatewayCheck & { supported: boolean }> {
+export async function readKeyCapabilities(target: GatewayJobTarget, signal: AbortSignal): Promise<GatewayCheck & {
+  supported: boolean; tier?: unknown; scope?: unknown; models?: unknown;
+}> {
   const resp = await fetch(new URL("/portal/me", target.baseUrl), {
     redirect: "manual",
     headers: { Authorization: `Bearer ${target.apiKey}` },
@@ -207,8 +213,8 @@ export async function readCaptureOptOut(target: GatewayJobTarget, signal: AbortS
     void resp.body?.cancel().catch(() => undefined);
     return { ...check, supported: false };
   }
-  const body = (await resp.json()) as { contentCaptureOptOut?: unknown } | null;
-  return { ...check, supported: body?.contentCaptureOptOut === CONTENT_CAPTURE_OPT_OUT_CONTRACT };
+  const body = (await resp.json()) as { contentCaptureOptOut?: unknown; tier?: unknown; scope?: unknown; models?: unknown } | null;
+  return { ...check, tier: body?.tier, scope: body?.scope, models: body?.models, supported: body?.contentCaptureOptOut === CONTENT_CAPTURE_OPT_OUT_CONTRACT };
 }
 
 const NOT_CONNECTED = new Set(["ECONNREFUSED", "EHOSTUNREACH", "ENETUNREACH", "ENOTFOUND", "EAI_AGAIN", "UND_ERR_CONNECT_TIMEOUT"]);
