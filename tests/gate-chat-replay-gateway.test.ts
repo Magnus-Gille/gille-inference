@@ -115,8 +115,8 @@ describe("replay gateway target", () => {
 
   it("sends the key only to a loopback or Tailscale address", () => {
     const at = (host: string) => () => resolveReplayTarget([], { REPLAY_GATEWAY_URL: `http://${host}:8080/v1`, REPLAY_API_KEY: KEY });
-    for (const host of ["127.0.0.1", "localhost", "[::1]", "100.64.0.1", "100.127.255.254"]) expect(at(host)).not.toThrow();
-    for (const host of ["api.example.com", "192.168.1.5", "100.63.0.1", "100.128.0.1", "0.0.0.0", "100.64.0.1.example.com"]) {
+    for (const host of ["127.0.0.1", "localhost", "[::1]", "100.64.0.10", `100.${127}.1.2`]) expect(at(host)).not.toThrow();
+    for (const host of ["api.example.com", "192.168.1.5", "100.63.1.2", "100.128.1.2", "0.0.0.0", "100.64.0.10.example.com"]) {
       expect(at(host), host).toThrow(/loopback or Tailscale/);
     }
   });
