@@ -20,7 +20,7 @@ function check(processes: string[], { pgrepFailure = 0, ps = "echo jobuser", pro
     chmodSync(join(dir, name), 0o755);
   };
   // `pgrep -f -- PATTERN`; list lines are "PID COMMAND".
-  stub("pgrep", pgrepFailure ? `exit ${pgrepFailure}` : `out="$(grep -E -- "$3" "${dir}/list" | cut -d' ' -f1)"; [ -n "$out" ] && echo "$out"`);
+  stub("pgrep", `[ -e "${dir}/ps.failed" ] && exit 3\n` + (pgrepFailure ? `exit ${pgrepFailure}` : `out="$(grep -E -- "$3" "${dir}/list" | cut -d' ' -f1)"; [ -n "$out" ] && echo "$out"`));
   stub("ps", ps);
   // The host's own /proc mount options must not decide the result.
   stub("grep", `[ "\${!#}" = /proc/self/mountinfo ] && { echo "22 1 0:5 / /proc rw - proc proc ${proc}"; exit 0; }; exec ${GREP} "$@"`);
@@ -41,6 +41,7 @@ describe("check-paused-jobs.sh", () => {
     ["npx tsx scripts/weekly-research-sweep.ts", "weekly research sweep"],
     ["node tsx src/homeserver/deep-research-cli.ts run --query q", "deep-research run"],
     ["node tsx src/homeserver/cli.ts deep-research --query q", "deep-research run"],
+    ["node tsx cli.ts deep-research --query q", "deep-research run"],
     ["node tsx src/homeserver/cli.ts gpu run --model other --eta 5m -- sleep 1", "GPU lease holder or waiter"],
   ])("reports %s", (command, label) => {
     const r = check([`4242 ${command}`]);
@@ -61,7 +62,13 @@ describe("check-paused-jobs.sh", () => {
     expect(r).toMatchObject({ status: 1, stdout: expect.stringContaining("RUNNING pid=4242 user=unknown") });
   });
 
-  it.skipIf(process.getuid?.() === 0)("refuses to conclude anything when /proc hides other users", () => {
+  it("reports an incomplete read when the second look fails too", () => {
+    // The ps stub leaves a marker; from then on pgrep fails.
+    const r = check(["4242 node tsx scripts/gate-chat-replay.ts"], { ps: 'touch "$0.failed"; exit 1' });
+    expect(r.status).toBe(2);
+  });
+
+  it.skipIf(process.platform !== "linux" || process.getuid?.() === 0)("refuses to conclude anything when /proc hides other users", () => {
     expect(check([], { proc: "rw,hidepid=invisible" }).status).toBe(2);
   });
 });

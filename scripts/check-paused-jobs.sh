@@ -24,14 +24,17 @@ fi
 
 found=0
 check() {
-  local label="$1" pattern="$2" pids rc pid user
+  local label="$1" pattern="$2" pids again rc pid user
   pids="$(pgrep -f -- "$pattern")"
   rc=$?
   (( rc <= 1 )) || { echo "check-paused-jobs: pgrep failed (rc=$rc)" >&2; exit 2; }
   for pid in $pids; do
     if ! user="$(ps -o user= -p "$pid" 2>/dev/null)"; then
       # Gone between the two reads, or ps itself failed: only a second look tells which.
-      pgrep -f -- "$pattern" | grep -qx -- "$pid" || continue
+      again="$(pgrep -f -- "$pattern")"
+      rc=$?
+      (( rc <= 1 )) || { echo "check-paused-jobs: pgrep failed (rc=$rc)" >&2; exit 2; }
+      [[ $'\n'"$again"$'\n' == *$'\n'"$pid"$'\n'* ]] || continue
       user=unknown
     fi
     printf 'RUNNING pid=%s user=%s %s\n' "$pid" "$user" "$label"
@@ -42,7 +45,7 @@ check() {
 check "nightly replay (INFER-565)" 'gate-chat-replay(\.ts|-nightly\.sh)'
 check "nightly harvest (INFER-567)" 'harvest-(verdicts\.ts|nightly\.sh)'
 check "weekly research sweep (INFER-566)" 'weekly-research-sweep\.(ts|sh)'
-check "deep-research run (child of the sweep, or started by hand)" '(deep-research-cli\.ts run|/cli\.ts deep-research)'
+check "deep-research run (child of the sweep, or started by hand)" '(deep-research-cli\.ts run|(^|[ /])cli\.ts deep-research)'
 check "GPU lease holder or waiter (gpu run)" 'cli\.ts gpu run'
 
 (( found == 0 )) && echo "OK: no paused-job process and no gpu run process is left"

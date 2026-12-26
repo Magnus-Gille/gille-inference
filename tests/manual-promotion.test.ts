@@ -1,6 +1,6 @@
 import { spawn, spawnSync } from "node:child_process";
 import { createServer } from "node:http";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
@@ -1020,6 +1020,18 @@ describe("interrupted promotion recovery (INFER-545)", () => {
 
     const dir = mkdtempSync(join(tmpdir(), "promote-live-"));
     try {
+      const live = join(dir, "live", "config.yaml");
+      mkdirSync(join(dir, "live", "sub"), { recursive: true });
+      mkdirSync(join(dir, "other"));
+      symlinkSync(join(dir, "live"), join(dir, "other", "link"));
+      symlinkSync(join(dir, "live", "sub"), join(dir, "other", "sub"));
+      for (const exists of [false, true]) {
+        if (exists) writeFileSync(live, "models: {}\n");
+        for (const path of ["link/config.yaml", "sub/../config.yaml"]) {
+          expect(targetsLiveBackend(`${dir}/other/${path}`, ["true"], scratch, live)).toBe(true);
+        }
+        expect(targetsLiveBackend(join(dir, "other", "config.yaml"), ["true"], scratch, live)).toBe(false);
+      }
       const spec = join(dir, "spec.yaml");
       writeFileSync(spec, FULL_SPEC_TEXT);
       const env = { ...process.env };

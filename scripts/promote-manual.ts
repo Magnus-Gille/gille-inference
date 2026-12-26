@@ -111,16 +111,18 @@ export function validateSystemOneWarmupResponse(
   return validateSystemOneResponse(payload, request);
 }
 
-/** The path with symlinks resolved, also when the file itself does not exist yet. */
+/**
+ * The file the kernel would open, also when it does not exist yet. Only the native realpath follows a
+ * symlink before a later `..`; the default one drops both first.
+ */
 function canonicalPath(path: string): string {
-  const absolute = resolvePath(path);
   try {
-    return realpathSync(absolute);
+    return realpathSync.native(path);
   } catch {
     try {
-      return join(realpathSync(dirname(absolute)), basename(absolute));
+      return join(realpathSync.native(dirname(path)), basename(path));
     } catch {
-      return absolute;
+      return resolvePath(path);
     }
   }
 }
@@ -130,8 +132,12 @@ function canonicalPath(path: string): string {
  * which the warmup would make load a model (INFER-563). An unreadable URL counts as live.
  * The roster runner does not pass through here; it calls the transaction inside its own window.
  */
-export function targetsLiveBackend(configPath: string, restartCommand: readonly string[], llamaswapUrl: string): boolean {
-  const live = PROMOTION_DEFAULTS.configPath;
+export function targetsLiveBackend(
+  configPath: string,
+  restartCommand: readonly string[],
+  llamaswapUrl: string,
+  live: string = PROMOTION_DEFAULTS.configPath,
+): boolean {
   if (resolvePath(configPath) === live || canonicalPath(configPath) === canonicalPath(live)) return true;
   if (restartCommand.some((arg) => /llama-swap/.test(arg))) return true;
   return !URL.canParse(llamaswapUrl) || new URL(llamaswapUrl).port === new URL(PROMOTION_DEFAULTS.llamaswapUrl).port;
