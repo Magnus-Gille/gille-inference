@@ -30,10 +30,10 @@ describe("Loom roster spec", () => {
   it("renders the reviewed launcher call and names only files the manifest pins", () => {
     const spec = resolvedRosterSpec(SPEC, parse()) as LoomServingSpec;
     expect(renderManualEntry(spec)).toBe([
-      '  "qwen4-35b-a3b":',
+      '  "qwen4-35b-a3b-loom":',
       "    cmd: |",
       `      ${RELEASE}/loom-server.py --port \${PORT}`,
-      `      --model ${RELEASE}/tree/package/parameter/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf --served-model-name qwen4-35b-a3b`,
+      `      --model ${RELEASE}/tree/package/parameter/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf --served-model-name qwen4-35b-a3b-loom`,
       "      --ctx-size 262144 --rows 4 --draft-depth 7",
       "      --memory-gib 60",
       "    checkEndpoint: /health",

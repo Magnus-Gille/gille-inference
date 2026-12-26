@@ -351,6 +351,12 @@
         <td>~48&#8211;52<br><span style="font-size:11px;color:var(--muted)">single stream; lower per request when busy</span></td>
       </tr>
       <tr>
+        <td><span class="badge mono">qwen4-35b-a3b-loom</span></td>
+        <td>Qwen 4 35B-A3B on the AMD Loom engine &#8212; UD-Q4_K_XL, multimodal, thinking-capable, 256K context per request, up to 4 parallel requests</td>
+        <td>Under evaluation beside <span class="badge mono">qwen4-35b-a3b</span>; the id may disappear when the comparison ends. No exact token counting. Check <span class="badge mono">/v1/models</span> for live availability</td>
+        <td>~70&#8211;80<br><span style="font-size:11px;color:var(--muted)">release canary</span></td>
+      </tr>
+      <tr>
         <td><span class="badge mono">nemochonk-nano-95b-a7b</span></td>
         <td>Mistral x NVIDIA NemoChonk Nano 95B-A7B — MXFP4 MoE (7B active), 128K context, text-only (served without MTP)</td>
         <td>Explicit authenticated choice for long-context reasoning and tool-calling (tool-call gate qualified behind gateway strip-tools-v1; not valid for histories with <span class="badge mono">tool_reference</span> parts); check <span class="badge mono">/v1/models</span> for live availability</td>

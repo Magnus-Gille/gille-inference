@@ -60,14 +60,14 @@ describe("roster config", () => {
     const current = parseRosterConfig(CURRENT_TEXT);
     const spec = readFileSync(new URL(`../${current.spec}`, import.meta.url), "utf8");
     const resolved = resolvedRosterSpec(spec, current);
-    expect(resolved.gguf.startsWith("/home/magnus/models/")).toBe(true);
-    // INFER-545: the live config moves inkling-2-mini from llama.cpp to Gufo + DSpark.
-    expect(current).toMatchObject({ ticket: "INFER-545", action: "replace", grantOnly: false, maxServed: 21 });
-    expect(current.gufo?.launcherSha256).toBe(createHash("sha256").update(readFileSync(new URL("../deploy/gufo-server.sh", import.meta.url))).digest("hex"));
-    expect(resolved).toMatchObject({ runtimeKind: "gufo", key: "inkling-2-mini", ctx: 65536, sessions: 4, speculative: "dspark" });
-    const entry = renderManualEntry(resolved);
-    expect(entry).toContain("/opt/gille-inference/gufo/0.38.1-5a8127b92935/bin/gufo-server.sh --port ${PORT}");
-    expect(entry).toContain("--dspark-model /home/magnus/models/inkling-2-mini-unsloth/dspark-Inkling-2-Mini-Q8_0.gguf");
+    // INFER-537: the live config adds Qwen 4 on AMD Loom beside the llama.cpp entry.
+    expect(current).toMatchObject({ ticket: "INFER-537", action: "add", grantOnly: false, maxServed: 24 });
+    expect(current.loom?.launcherSha256).toBe(createHash("sha256").update(readFileSync(new URL("../deploy/loom-server.py", import.meta.url))).digest("hex"));
+    const manifest = readFileSync(new URL("../deploy/canary/loom/qwen4-35b-a3b-ud-q4-k-xl-sdk-0.3.0.json", import.meta.url), "utf8");
+    expect(current.loom?.manifestSha256).toBe(createHash("sha256").update(manifest).digest("hex"));
+    expect(resolved).toMatchObject({ runtimeKind: "loom", key: "qwen4-35b-a3b-loom", ctx: 262144, sessions: 4 });
+    const served = (JSON.parse(manifest) as { files: Array<{ path: string; sha256: string }> }).files.find((f) => resolved.gguf.endsWith(`/tree/${f.path}`));
+    expect(served?.sha256).toBe(current.ggufSha256);
   });
 
   it("parses the INFER-574 fixture config", () => {
