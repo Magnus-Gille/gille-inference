@@ -175,7 +175,9 @@ describe.skipIf(ROOT_SKIP)("LOCAL physical-file issuer CAS backend", () => {
       expect([stopAt,error.journalUnchanged]).toEqual([stopAt,!locked]);outcomes.add(locked);
     }
     expect(outcomes).toEqual(new Set([false,true]));
-  });
+    // One fsync-bound store per step: ~3 s on a normal CI disk, over 5 s on a slow one.
+    // Timing out here also leaks this loop into the hooks of the tests that follow.
+  },30_000);
   it("a failure after the lock is never reported as unchanged", async()=>{
     const f=await seeded();hooks.sync=p=>{if(p.endsWith('.tmp'))throw Error("synthetic fsync failure");};
     await expect(f.backend.storage.compareAndSwap(f.initial.version,{value:1},f.signal)).rejects.toMatchObject({code:'storage_outcome_unresolved',journalUnchanged:false});

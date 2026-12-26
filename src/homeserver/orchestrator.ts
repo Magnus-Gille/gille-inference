@@ -1,4 +1,5 @@
 import { autoExcludedModels } from "./grant-only-models.js";
+import { LOOM_MODEL_IDS } from "./loom-request-guard.js";
 import { loadConfig } from "./config.js";
 import { classifyTask, isKnownTaskType, taskTypeEmitsJson } from "./taxonomy.js";
 import { policyTaskTypeIdentity } from "./task-type-identity.js";
@@ -608,7 +609,8 @@ export async function currentModel(override?: string, excludedModels: readonly s
   if (override) return isSystemOneDecisionModel(override, excludedModels) || isEmbeddingModel(override) ? null : override;
   try {
     const loaded = await getLoaded();
-    return loaded.find((model) => !isSystemOneDecisionModel(model.key, excludedModels) &&
+    // INFER-685: a Loom entry is an explicit choice; it ignores fields a caller may rely on.
+    return loaded.find((model) => !isSystemOneDecisionModel(model.key, excludedModels) && !LOOM_MODEL_IDS.has(model.key) &&
       !isEmbeddingModel(model.key))?.key ?? null;
   } catch (err) {
     // A backend failure (not a genuine "no model loaded") must be visible — silently returning null
