@@ -214,9 +214,9 @@ Mid-stream failures (`stream:true`) cannot change the already-sent `200`; the ga
 ### Admission queue and `503 server_busy`
 
 - **Queueing:** Owner-lane requests that hit global capacity (`HOMESERVER_MAX_INFLIGHT`) or their own positive, tracked per-key `max_parallel` cap wait in a bounded queue (FIFO within each key) up to `HOMESERVER_OWNER_QUEUE_MAX_MS` (code default `5000` ms). While one key is capped, other keys proceed immediately whenever global slots are free. Guest requests never queue and receive an immediate `503 server_busy`. Owners with `max_parallel <= 0`, a missing/empty `keyId`, or a failed live cap lookup also reject immediately as `key_parallel_cap`. Disconnecting while queued removes the waiter without consuming a slot or counting a refusal.
-- **Timeout and `Retry-After`:** When a queued owner exceeds `HOMESERVER_OWNER_QUEUE_MAX_MS` (waiting on either a global slot or its per-key `max_parallel` cap), the gateway removes the waiter, records `owner_queue_timeout`, and returns `503 server_busy` with `Retry-After: max(1, ceil(HOMESERVER_OWNER_QUEUE_MAX_MS / 1000))`. Other rejections return `Retry-After: HOMESERVER_BUSY_RETRY_AFTER_S` (guest at capacity, failed live cap lookup, or an already-queued owner evicted at drain time because its live cap dropped to `<= 0`), `Retry-After: max(1, ceil(HOMESERVER_OWNER_QUEUE_MAX_MS / 1000))` (owner `max_parallel <= 0` or missing/empty `keyId` at cap), `Retry-After: 1` (guest per-key cap), or `Retry-After: HOMESERVER_MAINTENANCE_RETRY_AFTER_S` (maintenance).
-- **Machine-readable fields:** HTTP clients receive the OpenAI error envelope (`error.code: "server_busy"`), `Cache-Control: no-store`, the `Retry-After` header, and a closed content-blind `error.busy_reason` (`"maintenance" | "key_parallel_cap" | "at_capacity" | "owner_queue_timeout" | "lane_busy" | "upstream_busy"`). The full holder/queue occupancy view remains admin-only on `GET /admin/admission` (`rejections.byReason` also tracks `memory_admission`, `gpu_lease`, `job_key_limit`, and `job_gateway_limit`), and Prometheus `homeserver_admission_rejections_total{lane}` counts refusals by lane. MCP `ask` returns `code: "server_busy"`, `_meta.retryable: true`, and `_meta.retry_after_seconds`.
-- **Recommended client retry:** Treat `503 server_busy` as retryable backpressure (nothing ran and nothing was billed). Use a bounded retry budget with backoff starting at `Retry-After`, jitter, and an overall caller deadline; if a key repeatedly hits `busy_reason: "owner_queue_timeout"` or `"key_parallel_cap"`, reduce client/harness subagent concurrency (with `max_parallel: 1`, a harness cannot run parallel requests on one key) or raise `max_parallel` via `keys limits` / `POST /admin/keys/limits`. Before dispatching work, MCP callers can read `model_status.occupancy` (`slot_free`, `slots_max`, `slots_in_use`, `queued`, `maintenance`, `model_in_flight`, `caller_key_in_flight`, `caller_key_queued`, `caller_key_holds_slot`, `caller_key_oldest_inflight_ms`) to see whether slots are free without triggering inference or exposing other callers' aliases. Guest callers receive `null` for `slots_max`, `slots_in_use`, `queued`, and `model_in_flight`, and only `"off" | "active"` for `maintenance`, so they cannot observe owner activity or queue depth. `caller_key_*` tracks direct admitted requests only (async image worker jobs are counted in owner aggregate fields, not `caller_key_*`). Never blindly retry `402` or unknown post-dispatch/streaming outcomes.
+- **Timeout and `Retry-After`:** When a queued owner exceeds `HOMESERVER_OWNER_QUEUE_MAX_MS` (waiting on either a global slot or its per-key `max_parallel` cap), the gateway removes the waiter, records `owner_queue_timeout`, and returns `503 server_busy` with `Retry-After: max(1, ceil(HOMESERVER_OWNER_QUEUE_MAX_MS / 1000))`. Other rejections return `Retry-After: HOMESERVER_BUSY_RETRY_AFTER_S` (guest at capacity, failed live cap lookup, or an already-queued owner evicted at drain time because its live cap dropped to `<= 0`), `Retry-After: max(1, ceil(HOMESERVER_OWNER_QUEUE_MAX_MS / 1000))` (owner `max_parallel <= 0` or missing/empty `keyId` at cap), `Retry-After: 1` (guest per-key cap), `Retry-After: HOMESERVER_MAINTENANCE_RETRY_AFTER_S` (maintenance), or the remaining time of a model hold, at most 900 s (`model_hold`).
+- **Machine-readable fields:** HTTP clients receive the OpenAI error envelope (`error.code: "server_busy"`), `Cache-Control: no-store`, the `Retry-After` header, and a closed content-blind `error.busy_reason` (`"maintenance" | "model_hold" | "key_parallel_cap" | "at_capacity" | "owner_queue_timeout" | "lane_busy" | "upstream_busy"`). The full holder/queue occupancy view remains admin-only on `GET /admin/admission` (`rejections.byReason` also tracks `memory_admission`, `gpu_lease`, `job_key_limit`, and `job_gateway_limit`), and Prometheus `homeserver_admission_rejections_total{lane}` counts refusals by lane. MCP `ask` returns `code: "server_busy"`, `_meta.retryable: true`, and `_meta.retry_after_seconds`, plus `_meta.busy_reason` for `model_hold` and `upstream_busy`. For `model_hold` the message gives the latest end time; the hold can last for hours, so do not poll it. Async ask jobs report it at once as that item's error.
+- **Recommended client retry:** Treat `503 server_busy` as retryable backpressure (nothing ran and nothing was billed). Use a bounded retry budget with backoff starting at `Retry-After`, jitter, and an overall caller deadline; if a key repeatedly hits `busy_reason: "owner_queue_timeout"` or `"key_parallel_cap"`, reduce client/harness subagent concurrency (with `max_parallel: 1`, a harness cannot run parallel requests on one key) or raise `max_parallel` via `keys limits` / `POST /admin/keys/limits`. Before dispatching work, MCP callers can read `model_status.occupancy` (`slot_free`, `slots_max`, `slots_in_use`, `queued`, `maintenance`, `model_in_flight`, `caller_key_in_flight`, `caller_key_queued`, `caller_key_holds_slot`, `caller_key_oldest_inflight_ms`) to see whether slots are free without triggering inference or exposing other callers' aliases. Guest callers receive `null` for `slots_max`, `slots_in_use`, `queued`, and `model_in_flight`, and only `"off" | "active"` for `maintenance` (owners also see `"model_hold"`), so they cannot observe owner activity or queue depth. `caller_key_*` tracks direct admitted requests only (async image worker jobs are counted in owner aggregate fields, not `caller_key_*`). Never blindly retry `402` or unknown post-dispatch/streaming outcomes.
 
 ---
 
@@ -1123,6 +1123,7 @@ interface AdmissionView {
   maxInflight: number;
   inflight: number;
   maintenance: "off" | "guest" | "exclusive";
+  modelHold: ModelHold | null;      // INFER-700, see POST /admin/maintenance/model-hold
   activity: {                       // owner-vs-guest summary across GPU + linked lanes (INFER-663)
     ownerActive: boolean;           // totalOwnerInflight > 0 or any queued owner waiter (incl. linked lanes)
     guestActive: boolean;           // totalGuestInflight > 0 or any queued guest waiter (incl. linked lanes)
@@ -1160,7 +1161,7 @@ interface AdmissionView {
   rejections: {
     windowSeconds: 300;             // rolling window, 10 s buckets
     total: number;
-    byReason: Record<"maintenance" | "key_parallel_cap" | "at_capacity" | "owner_queue_timeout" | "memory_admission" | "lane_busy" | "upstream_busy" | "gpu_lease" | "job_key_limit" | "job_gateway_limit", number>;
+    byReason: Record<"maintenance" | "model_hold" | "key_parallel_cap" | "at_capacity" | "owner_queue_timeout" | "memory_admission" | "lane_busy" | "upstream_busy" | "gpu_lease" | "job_key_limit" | "job_gateway_limit", number>;
   };
   asyncJobs: {
     ask: { enabled: boolean; jobs: Array<{ id: string; state: "queued" | "running"; tasks: number; done: number; failed: number; queuePosition: number | null; createdAt: string; startedAt: string | null }> };
@@ -1170,7 +1171,8 @@ interface AdmissionView {
 }
 ```
 
-Reason classes: `maintenance` (fence engaged), `key_parallel_cap` (guest hit its `max_parallel`,
+Reason classes: `maintenance` (fence engaged), `model_hold` (a model hold is active and the request
+is from a guest or not for the held model), `key_parallel_cap` (guest hit its `max_parallel`,
 an owner key has `max_parallel <= 0`, an owner at cap lacks a non-empty `keyId`, or live cap
 lookup failed), `at_capacity` (guest with every
 slot taken), `owner_queue_timeout` (owner waited the full queue bound on a global slot or its
@@ -1189,6 +1191,38 @@ authenticated route, a call updates the key's usage counters and the request log
 admission, model or service state. Ask jobs
 omit their owner because the owner binding is a credential hash; each running task appears in
 `slots` under its key alias with route `ask`. Code-loop turns appear as `chat` slots.
+
+### GET/POST `/admin/maintenance/model-hold` (admin scope only, INFER-700)
+
+Reserves the GPU lane for one model until a deadline, so that a long owner run is not disturbed by
+model swaps. Off by default, held in memory, ends by itself.
+
+- **POST** `{ on: true, model: string, ttlSeconds: number }` sets it. `model` is one exact id from the
+  current catalogue; `ttlSeconds` is required, at most 172800 (48 h). Repeating the call for the same
+  model moves the deadline and keeps `id`; another model is `400` until the hold is lifted.
+  `{ on: false }` lifts it. While an exclusive fence is active, setting a hold is `503`.
+- **GET** and a successful **POST** answer `{ active: boolean, hold: ModelHold | null }`:
+
+```ts
+interface ModelHold {
+  id: string;            // changes when a new hold starts
+  model: string;         // in GET /admin/admission: "unknown" if no longer in the catalogue
+  startedAt: string; expiresAt: string;
+  otherInflight: number; // admitted earlier for anything but this model, or an unload being sent
+  ready: boolean;        // otherInflight === 0
+}
+```
+
+While it is active: guests get `503 server_busy` with `busy_reason: "model_hold"`, even for the held
+model, because they would take a slot. Owners are served for the held model and refused for any
+other, and for requests whose model is not known at admission (`/delegate`, images). Queued owners
+for other models are refused at once, queued image jobs wait, background measurements and `code_loop`
+do not start, and `POST /admin/models/unload`, an exclusive window and the gateway deploy are
+refused. The CPU eval lane is unaffected. Neither maintenance fence lifts the hold.
+
+Not covered: admitted requests are not aborted (wait for `ready`); a model start whose client left
+may still be pending in llama-swap (INFER-698); llama-swap's own idle unload; an automatic
+poison-clear unload; a gateway restart, which drops the hold; traffic outside the gateway.
 
 ### POST `/admin/models/{load,unload,download}` (admin scope only)
 

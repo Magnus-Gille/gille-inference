@@ -73,7 +73,7 @@ import { describeCreditBalance } from "./account-balance.js";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, join, resolve } from "node:path";
-import { AdmissionCancelled, AdmissionController, AdmissionRejected, type AdmissionState, type Lane } from "./admission.js";
+import { AdmissionCancelled, AdmissionController, AdmissionRejected, MODEL_HOLD_MAX_MS, ModelHoldConflictError, type AdmissionState, type Lane } from "./admission.js";
 import { acquireGpuLease, gpuLeaseHealth } from "./gpu-lease.js";
 import {
   ExclusiveMaintenanceWindow,
@@ -1620,7 +1620,7 @@ async function admitAndMeterLogged(
         lctx.retryAfterS = err.retryAfterSeconds;
         lctx.admission = "busy";
         recordAdmissionRejection(principal.tier);
-        sendError(res, makeError("server_busy", { retryAfterSeconds: err.retryAfterSeconds, busyReason: toBusyReason(err.reason) }));
+        sendError(res, makeError("server_busy", { message: err.clientMessage, retryAfterSeconds: err.retryAfterSeconds, busyReason: toBusyReason(err.reason) }));
         finishAdmissionTrace(lctx.outcome);
         return { admitted: false as const };
       }
@@ -4052,7 +4052,7 @@ async function handleAudioTranscriptionAdmitted(
       lctx.retryAfterS = err.retryAfterSeconds;
       lctx.admission = "busy";
       recordAdmissionRejection(principal.tier);
-      sendError(res, makeError("server_busy", { retryAfterSeconds: err.retryAfterSeconds, busyReason: toBusyReason(err.reason) }));
+      sendError(res, makeError("server_busy", { message: err.clientMessage, retryAfterSeconds: err.retryAfterSeconds, busyReason: toBusyReason(err.reason) }));
       return;
     }
     releaseReserve();
@@ -4295,6 +4295,20 @@ async function handleImageGeneration(
     sendError(res, makeError("server_busy", { retryAfterSeconds, busyReason: "maintenance" }));
     return;
   }
+  // INFER-700: an image job takes a GPU slot and names no llama-swap model, so a hold refuses it at
+  // submission, async jobs included. Jobs already queued wait in the worker.
+  if (controller.modelHoldActive()) {
+    const refusal = controller.modelHoldRejection();
+    lctx.status = 503;
+    lctx.outcome = "busy";
+    lctx.errorClass = "server_busy";
+    lctx.retryAfterS = refusal.retryAfterSeconds;
+    lctx.admission = "busy";
+    recordAdmissionRejection(principal.tier);
+    controller.recordRejection("model_hold");
+    sendError(res, makeError("server_busy", { message: refusal.clientMessage, retryAfterSeconds: refusal.retryAfterSeconds, busyReason: "model_hold" }));
+    return;
+  }
 
   // ── Reserve worst-case credits up-front (mirror audio): n × per-image price, atomically against
   //    the lifetime cap. A near-cap key is refused 402 BEFORE any work runs. ──
@@ -4418,7 +4432,7 @@ async function handleImageGeneration(
       lctx.retryAfterS = err.retryAfterSeconds;
       lctx.admission = "busy";
       recordAdmissionRejection(principal.tier);
-      sendError(res, makeError("server_busy", { retryAfterSeconds: err.retryAfterSeconds, busyReason: toBusyReason(err.reason) }));
+      sendError(res, makeError("server_busy", { message: err.clientMessage, retryAfterSeconds: err.retryAfterSeconds, busyReason: toBusyReason(err.reason) }));
       return;
     }
     releaseReserve();
@@ -4587,7 +4601,7 @@ async function handleAdminLoad(req: IncomingMessage, res: ServerResponse,
     } else if (err instanceof AdmissionRejected) {
       lctx.status = 503; lctx.outcome = "busy"; lctx.errorClass = "server_busy";
       lctx.admission = "busy"; lctx.retryAfterS = err.retryAfterSeconds;
-      sendError(res, makeError("server_busy", { retryAfterSeconds: err.retryAfterSeconds, busyReason: toBusyReason(err.reason) }));
+      sendError(res, makeError("server_busy", { message: err.clientMessage, retryAfterSeconds: err.retryAfterSeconds, busyReason: toBusyReason(err.reason) }));
     } else throw err;
   } finally {
     if (release !== undefined) {
@@ -4597,10 +4611,26 @@ async function handleAdminLoad(req: IncomingMessage, res: ServerResponse,
   }
 }
 
-async function handleAdminUnload(req: IncomingMessage, res: ServerResponse): Promise<void> {
+async function handleAdminUnload(req: IncomingMessage, res: ServerResponse, controller: AdmissionController, lctx: LogCtx): Promise<void> {
   const body = JSON.parse(await readBody(req)) as { modelKey?: string };
-  const r = await unloadModel(body.modelKey);
-  sendJson(res, r.ok ? 200 : 500, r);
+  // INFER-700: registered after the body is read and before anything is sent, so an unload and a
+  // model hold always see each other.
+  const done = controller.beginUnload();
+  if (done === null) {
+    lctx.status = 503; lctx.outcome = "busy"; lctx.errorClass = "server_busy";
+    sendError(res, makeError("server_busy", {
+      message: "A model hold is active, so no model is unloaded. Lift it first with POST /admin/maintenance/model-hold.",
+      retryAfterSeconds: controller.modelHoldRejection().retryAfterSeconds,
+      busyReason: "model_hold",
+    }));
+    return;
+  }
+  try {
+    const r = await unloadModel(body.modelKey);
+    sendJson(res, r.ok ? 200 : 500, r);
+  } finally {
+    done();
+  }
 }
 
 async function handleAdminDownload(req: IncomingMessage, res: ServerResponse): Promise<void> {
@@ -6650,6 +6680,7 @@ export async function handleRequest(
       const env = makeError(outcome.code, {
         message: quotaFailure?.message ?? outcome.message,
         ...(outcome.retryAfterSeconds === undefined ? {} : { retryAfterSeconds: outcome.retryAfterSeconds }),
+        ...(outcome.busyReason === undefined ? {} : { busyReason: outcome.busyReason }),
         ...(quotaFailure === null ? {} : { quota: quotaFailure.quota, rateLimit: quotaFailure.rateLimit }),
       });
       lctx.status = env.status; lctx.outcome = env.status === 429 ? "rate_limited" : env.status >= 500 ? "error" : "bad_request";
@@ -7539,7 +7570,7 @@ export async function handleRequest(
     }
     if (path === "/admin/models/unload" && method === "POST") {
       if (!requireAdmin()) return;
-      await handleAdminUnload(req, res);
+      await handleAdminUnload(req, res, controller, lctx);
       lctx.status = res.statusCode;
       lctx.outcome = res.statusCode < 300 ? "ok" : "error";
       lctx.admission = "n/a";
@@ -7694,7 +7725,7 @@ export async function handleRequest(
       if (!requireAdmin()) return;
       const evidence = maintenanceWindow?.status() ?? null;
       // toolChoiceNone: gateway-local capability read by the release canary (INFER-608).
-      sendJson(res, 200, { active: maintenanceWindow?.isBusy() ?? false, evidence, toolChoiceNone: TOOL_CHOICE_NONE_CONTRACT });
+      sendJson(res, 200, { active: maintenanceWindow?.isBusy() ?? false, evidence, modelHold: controller.modelHoldStatus(), toolChoiceNone: TOOL_CHOICE_NONE_CONTRACT });
       lctx.status = 200;
       lctx.outcome = "ok";
       lctx.admission = "n/a";
@@ -7751,6 +7782,10 @@ export async function handleRequest(
           res.once("close", abortOnDisconnect);
           let opened;
           try {
+            // INFER-700: open() claims the window synchronously, so this check cannot be overtaken.
+            if (controller.modelHoldActive()) {
+              throw new MaintenanceWindowBusyError("a model hold is active; lift it with POST /admin/maintenance/model-hold first");
+            }
             opened = await maintenanceWindow.open({
               ttlMs: ttlSeconds * 1_000,
               drainTimeoutMs: drainTimeoutSeconds * 1_000,
@@ -7931,6 +7966,19 @@ export async function handleRequest(
         }
         ttlMs = ttlSecondsRaw * 1000;
       }
+      // INFER-700: an exclusive fence would refuse the held run's own requests.
+      if (on && mode === "exclusive" && controller.modelHoldActive()) {
+        sendError(res, makeError("server_busy", {
+          message: "A model hold is active; lift it with POST /admin/maintenance/model-hold first.",
+          retryAfterSeconds: 5,
+          busyReason: "model_hold",
+        }));
+        lctx.status = 503;
+        lctx.outcome = "busy";
+        lctx.errorClass = "server_busy";
+        lctx.admission = "n/a";
+        return;
+      }
       const newState = controller.setMaintenanceMode(on, ttlMs, mode);
       const s = controller.snapshot();
       sendJson(res, 200, {
@@ -7943,6 +7991,55 @@ export async function handleRequest(
       lctx.status = 200;
       lctx.outcome = "ok";
       lctx.admission = "n/a";
+      return;
+    }
+
+    // INFER-700: reserve the GPU lane for one model during a long owner run. See setModelHold().
+    if (path === "/admin/maintenance/model-hold" && (method === "GET" || method === "POST")) {
+      if (!requireAdmin()) return;
+      lctx.admission = "n/a";
+      const refuse = (code: "invalid_request_error" | "server_busy", message: string, param?: string): void => {
+        const busy = code === "server_busy";
+        sendError(res, makeError(code, {
+          message,
+          ...(param === undefined ? {} : { param }),
+          ...(busy ? { retryAfterSeconds: 5, busyReason: "maintenance" as const } : {}),
+        }));
+        lctx.status = busy ? 503 : 400;
+        lctx.outcome = busy ? "busy" : "bad_request";
+        lctx.errorClass = code;
+      };
+      if (method === "POST") {
+        const parsed = JSON.parse(await readBody(req, 16 * 1024)) as unknown;
+        const body = typeof parsed === "object" && parsed !== null && !Array.isArray(parsed) ? parsed as Record<string, unknown> : {};
+        const { on, model, ttlSeconds } = body;
+        if (typeof on !== "boolean") return refuse("invalid_request_error", "Field 'on' (boolean) is required.", "on");
+        if (!on) {
+          controller.clearModelHold();
+        } else {
+          if (typeof ttlSeconds !== "number" || !Number.isFinite(ttlSeconds) || ttlSeconds <= 0 || ttlSeconds * 1000 > MODEL_HOLD_MAX_MS) {
+            return refuse("invalid_request_error", `Field 'ttlSeconds' is required and must be > 0 and at most ${MODEL_HOLD_MAX_MS / 1000}.`, "ttlSeconds");
+          }
+          // Admission compares exact ids, so a misspelt one would refuse the run it should protect.
+          if (typeof model !== "string" || !(await warmCatalogue()).has(model)) {
+            return refuse("invalid_request_error", "Field 'model' must be the exact id of a model in the current catalogue (GET /v1/models).", "model");
+          }
+          // Nothing below awaits: a window that opens later sees the hold, and one already opening is seen here.
+          if (maintenanceWindow?.isBusy() === true || controller.maintenanceScopeNow() === "exclusive") {
+            return refuse("server_busy", "An exclusive maintenance fence is active; set the model hold when it has ended.");
+          }
+          try {
+            controller.setModelHold(model, ttlSeconds * 1000);
+          } catch (error) {
+            if (!(error instanceof ModelHoldConflictError)) throw error;
+            return refuse("invalid_request_error", "A model hold for another model is active. Lift it first with {\"on\":false}.", "model");
+          }
+        }
+      }
+      const hold = controller.modelHoldStatus();
+      sendJson(res, 200, { active: hold !== null, hold });
+      lctx.status = 200;
+      lctx.outcome = "ok";
       return;
     }
 

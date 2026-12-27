@@ -43,6 +43,7 @@ export type ErrorCode =
  */
 export type BusyReason =
   | "maintenance"
+  | "model_hold"
   | "key_parallel_cap"
   | "at_capacity"
   | "owner_queue_timeout"
@@ -51,6 +52,7 @@ export type BusyReason =
 
 const BUSY_REASONS: ReadonlySet<string> = new Set<BusyReason>([
   "maintenance",
+  "model_hold",
   "key_parallel_cap",
   "at_capacity",
   "owner_queue_timeout",

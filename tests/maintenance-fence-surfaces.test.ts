@@ -3,7 +3,7 @@
  * surface that can make llama-swap start a model must be refused while such a window is open, MCP
  * tools included, and must not send the backend anything that could start one.
  */
-import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { createServer, type Server } from "node:http";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -61,7 +61,7 @@ beforeAll(async () => {
     backendCalls.push(`${req.method} ${req.url}`);
     req.resume();
     res.writeHead(200, { "content-type": "application/json" });
-    res.end(JSON.stringify(req.url === "/running" ? { running: [] } : req.url === "/v1/models" ? { data: [{ id: "m1", object: "model" }] } : {}));
+    res.end(JSON.stringify(req.url === "/running" ? { running: [] } : req.url === "/v1/models" ? { data: [{ id: "m1", object: "model" }, { id: "m2", object: "model" }] } : {}));
   });
   await new Promise<void>((done) => upstream.listen(0, "127.0.0.1", done));
   const origin = `http://127.0.0.1:${(upstream.address() as { port: number }).port}`;
@@ -157,5 +157,91 @@ describe("a System One model through MCP (INFER-606)", () => {
     expect(await (await mcp("ask", { model: "clef-flash", prompt: "hello" })).text()).toContain("model_not_allowed");
     expect(await (await mcp("tokenize", { model: "clef-flash", text: "hello" })).text()).toContain("tokenizer_unsupported");
     expect(modelCalls()).toEqual([]);
+  });
+});
+
+describe("a model hold (INFER-700)", () => {
+  const hold = (body: unknown) => post("/admin/maintenance/model-hold", body);
+  const chat = (model: string, key = headers) => fetch(`${base}/v1/chat/completions`, { method: "POST", headers: key, body: JSON.stringify({ model, messages }) });
+  let guest: Record<string, string> = {};
+
+  beforeAll(async () => {
+    const { mintKey } = await import("../src/homeserver/keystore.js");
+    const key = mintKey({ alias: "hold-guest", tier: "guest" }, { rpm: 1000, tpm: 1_000_000, dailyTokenBudget: 0, maxParallel: 2 }).plaintextKey;
+    guest = { ...headers, authorization: `Bearer ${key}` };
+  });
+  afterEach(async () => { await hold({ on: false }); });
+
+  it("is off by default and rejects a missing deadline, a long one, an unknown model and a guest", async () => {
+    expect(await (await fetch(`${base}/admin/maintenance/model-hold`, { headers })).json()).toEqual({ active: false, hold: null });
+    for (const body of [null, {}, { on: true, model: "m2" }, { on: true, model: "m2", ttlSeconds: 48 * 3600 + 1 }, { on: true, model: "nope", ttlSeconds: 60 }]) {
+      expect((await hold(body)).status).toBe(400);
+    }
+    expect((await fetch(`${base}/admin/maintenance/model-hold`, { method: "POST", headers: guest, body: "{\"on\":false}" })).status).toBe(403);
+    expect((await chat("m1", guest)).status).toBe(200);
+  });
+
+  // Every surface above asks for m1 or clef-flash, or names no model.
+  for (const [name, call] of SURFACES) {
+    it(`refuses ${name} for another model without a model-starting backend call`, async () => {
+      expect((await hold({ on: true, model: "m2", ttlSeconds: 60 })).status).toBe(200);
+      backendCalls = [];
+      const text = await (await call()).text();
+      expect(text).toContain("server_busy");
+      expect(text).toContain("long evaluation run");
+      expect(text).not.toContain("m2");
+      expect(modelCalls()).toEqual([]);
+    });
+  }
+
+  it("serves the held model to an owner and gives a guest a clear refusal, even for that model", async () => {
+    await hold({ on: true, model: "m2", ttlSeconds: 60 });
+    expect((await chat("m2")).status).toBe(200);
+    for (const model of ["m1", "m2"]) {
+      const refused = await chat(model, guest);
+      expect(refused.status).toBe(503);
+      expect(Number(refused.headers.get("retry-after"))).toBeGreaterThan(30);
+      expect(await refused.json()).toMatchObject({ error: { code: "server_busy", busy_reason: "model_hold", message: expect.stringMatching(/until \d{4}-/) } });
+    }
+    await hold({ on: false });
+    expect((await chat("m1", guest)).status).toBe(200);
+  });
+
+  it("refuses unloads, exclusive fences and a second model, and is not lifted by the guest fence", async () => {
+    const first = await (await hold({ on: true, model: "m2", ttlSeconds: 60 })).json() as { hold: { id: string; ready: boolean } };
+    expect(first.hold.ready).toBe(true);
+    backendCalls = [];
+    expect((await post("/admin/models/unload", {})).status).toBe(503);
+    expect((await post("/admin/models/unload", { modelKey: "m2" })).status).toBe(503);
+    expect(modelCalls()).toEqual([]);
+    expect((await post("/admin/maintenance/window", { action: "open", ttlSeconds: 60, drainTimeoutSeconds: 5 })).status).toBe(503);
+    expect((await post("/admin/maintenance", { on: true, mode: "exclusive", ttlSeconds: 60 })).status).toBe(503);
+    expect((await hold({ on: true, model: "m1", ttlSeconds: 60 })).status).toBe(400);
+    expect((await post("/admin/maintenance", { on: true, ttlSeconds: 60 })).status).toBe(200);
+    expect((await post("/admin/maintenance", { on: false })).status).toBe(200);
+    // Extending keeps the id, so a runner can tell its own hold from a later one.
+    expect(await (await hold({ on: true, model: "m2", ttlSeconds: 120 })).json()).toMatchObject({ active: true, hold: { id: first.hold.id } });
+    expect(await (await fetch(`${base}/admin/maintenance/window`, { headers })).json()).toMatchObject({ active: false, modelHold: { model: "m2" } });
+    expect(await (await fetch(`${base}/admin/admission`, { headers })).json()).toMatchObject({ maintenance: "off", modelHold: { id: first.hold.id, model: "m2" } });
+  });
+
+  it("cannot be set while an exclusive window is open", async () => {
+    await openWindow();
+    try {
+      expect((await hold({ on: true, model: "m2", ttlSeconds: 60 })).status).toBe(503);
+    } finally {
+      await closeWindow();
+    }
+  });
+
+  it("answers an async ask job at once instead of holding the job runner", async () => {
+    const { askJobsIdleForTests, resetAskJobsForTests } = await import("../src/homeserver/mcp.js");
+    let waits = 0;
+    resetAskJobsForTests({}, undefined, async () => { waits++; });
+    await hold({ on: true, model: "m2", ttlSeconds: 60 });
+    expect(await (await mcp("submit_batch", { tasks: [{ model: "m1", prompt: "hello" }] })).text()).toContain("job_id");
+    await askJobsIdleForTests();
+    resetAskJobsForTests();
+    expect(waits).toBe(0);
   });
 });

@@ -16,8 +16,31 @@
  * hypothetical future topology where the gateway itself owns swap.
  */
 
+import { randomUUID } from "node:crypto";
+
 export type Lane = "owner" | "guest";
 export type MaintenanceScope = "guest" | "exclusive";
+
+/** Longest model hold one call can set (INFER-700); the same admin can extend it before it ends. */
+export const MODEL_HOLD_MAX_MS = 48 * 3_600_000;
+/** Longest Retry-After on a refusal by a model hold: the hold can be lifted before its deadline. */
+const MODEL_HOLD_RETRY_AFTER_MAX_S = 900;
+
+/** Admin view of an active model hold (INFER-700). */
+export interface ModelHoldStatus {
+  /** Changes when a new hold starts, so a runner can tell that its own hold was lost. */
+  id: string;
+  model: string;
+  startedAt: string;
+  expiresAt: string;
+  /** Held slots running anything but the held model, plus unloads still being sent. */
+  otherInflight: number;
+  /** True once nothing admitted before the hold can still swap the model. */
+  ready: boolean;
+}
+
+/** A second hold was asked for while one for another model is active. */
+export class ModelHoldConflictError extends Error {}
 
 export interface AdmissionState {
   maxInflight: number;
@@ -33,11 +56,13 @@ export interface AdmissionState {
   maintenanceMode?: boolean;
   /** Which lanes the maintenance fence covers. Omitted keeps legacy guest-only behavior. */
   maintenanceScope?: MaintenanceScope;
+  /** INFER-700: only owner requests for this model are admitted. Omitted = no hold. */
+  modelHold?: { model: string; retryAfterSeconds: number };
 }
 
 /**
  * Why a request was refused as busy with a 503 (INFER-638): `server_busy`, or `m5_memory_busy`
- * for `memory_admission`. The first four come from the
+ * for `memory_admission`. The first five come from the
  * controller itself. The gateway records `memory_admission` when host-memory admission refuses a
  * model start, `lane_busy` when a single-flight lane (audio upload, embedding) is occupied, and
  * `upstream_busy` when an admitted request's backend answered 503 and the client got `server_busy`,
@@ -46,6 +71,7 @@ export interface AdmissionState {
  */
 export type AdmissionRejectionReason =
   | "maintenance"
+  | "model_hold"
   | "key_parallel_cap"
   | "at_capacity"
   | "owner_queue_timeout"
@@ -58,6 +84,7 @@ export type AdmissionRejectionReason =
 
 export const ADMISSION_REJECTION_REASONS: readonly AdmissionRejectionReason[] = Object.freeze([
   "maintenance",
+  "model_hold",
   "key_parallel_cap",
   "at_capacity",
   "owner_queue_timeout",
@@ -181,8 +208,11 @@ export interface CallerOccupancy {
   slots_in_use: number | null;
   /** Owner-only owner-queue depth; `null` for guest callers. */
   queued: number | null;
-  /** Owners see exact scope (`off` | `guest` | `exclusive`); guests see only `off` | `active`. */
-  maintenance: MaintenanceScope | "off" | "active";
+  /**
+   * Owners see the exact fence (`off` | `guest` | `exclusive`, or `model_hold` when only a model hold
+   * is active, INFER-700); guests see only `off` | `active`.
+   */
+  maintenance: MaintenanceScope | "model_hold" | "off" | "active";
   /** Owner-only active slots running this model; `null` for guest callers. */
   model_in_flight: number | null;
   /** Direct admitted requests held by this minted key (async image worker slots excluded). */
@@ -198,6 +228,8 @@ export interface AdmissionOccupancy {
   maxInflight: number;
   inflight: number;
   maintenance: MaintenanceScope | "off";
+  /** INFER-700: the active model hold, or null. */
+  modelHold: ModelHoldStatus | null;
   /** Owner-vs-guest live activity summary across GPU and linked lanes (INFER-663). */
   activity: AdmissionActivitySummary;
   slots: AdmissionSlotView[];
@@ -233,6 +265,8 @@ export const MAINTENANCE_RETRY_AFTER_DEFAULT = 30;
  * Rules (in order):
  *  0. Maintenance mode + guest → reject 503, Retry-After = maintenanceRetryAfterSeconds
  *     (issue #108: a heavy job has reserved the box; owners are unaffected and fall through).
+ *  0b. Model hold (INFER-700) + guest, or owner asking for anything but the held model → reject 503.
+ *     A request that names no model is refused too: its target is not known here.
  *  1. Per-key cap: keyInflight >= keyMaxParallel → queue for owner when keyMaxParallel > 0
  *     and keyId is non-empty (maxWaitMs = ownerQueueMaxMs); otherwise reject 503
  *     (Retry-After = ownerQueueMaxMs/1000 for owner, 1 for guest).
@@ -262,6 +296,17 @@ export function admit(
       status: 503,
       retryAfterSeconds: cfg.maintenanceRetryAfterSeconds ?? MAINTENANCE_RETRY_AFTER_DEFAULT,
       reason: "maintenance",
+      wouldSwapModel,
+    };
+  }
+
+  // Rule 0b — a model hold. Guests are refused even for the held model: they would take a slot.
+  if (state.modelHold !== undefined && (req.lane === "guest" || req.requestedModel !== state.modelHold.model)) {
+    return {
+      decision: "reject",
+      status: 503,
+      retryAfterSeconds: state.modelHold.retryAfterSeconds,
+      reason: "model_hold",
       wouldSwapModel,
     };
   }
@@ -303,6 +348,8 @@ export class AdmissionRejected extends Error {
   constructor(
     public retryAfterSeconds: number,
     public reason: AdmissionRejectionReason = "at_capacity",
+    /** Caller-safe explanation, when the default busy message would mislead. */
+    public clientMessage?: string,
   ) {
     super("server_busy");
     this.name = "AdmissionRejected";
@@ -310,7 +357,7 @@ export class AdmissionRejected extends Error {
 }
 
 function emptyRejectionCounts(): Record<AdmissionRejectionReason, number> {
-  return { maintenance: 0, key_parallel_cap: 0, at_capacity: 0, owner_queue_timeout: 0, memory_admission: 0, lane_busy: 0, upstream_busy: 0, gpu_lease: 0,
+  return { maintenance: 0, model_hold: 0, key_parallel_cap: 0, at_capacity: 0, owner_queue_timeout: 0, memory_admission: 0, lane_busy: 0, upstream_busy: 0, gpu_lease: 0,
     job_key_limit: 0, job_gateway_limit: 0 };
 }
 
@@ -403,6 +450,10 @@ export class AdmissionController {
    */
   private maintenanceExpiresAtMs: number | null = null;
   private windowFenceExpiresAtMs: number | null = null;
+  /** INFER-700. Its deadline runs on the monotonic clock; `expiresAtMs` is only for display. */
+  private modelHold: { id: string; model: string; startedAtMs: number; expiresAtMs: number; deadlineMs: number } | null = null;
+  /** Admin unloads being sent; each can evict the held model. */
+  private pendingUnloads = 0;
   private ownerWaiters: Waiter[] = [];
   /** Per-key in-flight tracking for drainQueue re-check. Only populated for requests that carry a keyId. */
   private keyInflight = new Map<string, number>();
@@ -575,7 +626,9 @@ export class AdmissionController {
     }
     if (decision.decision === "reject") {
       if (req.internalRetry !== true) this.recordRejection(decision.reason);
-      throw new AdmissionRejected(decision.retryAfterSeconds, decision.reason);
+      throw decision.reason === "model_hold"
+        ? this.modelHoldRejection(decision.retryAfterSeconds)
+        : new AdmissionRejected(decision.retryAfterSeconds, decision.reason);
     }
     // queue (owner only)
     return new Promise<() => void>((resolve, reject) => {
@@ -618,7 +671,7 @@ export class AdmissionController {
    * must run once the work settles. Every later normal acquire aborts and awaits that release.
    */
   tryAcquireBackground(abort: () => void): (() => void) | null {
-    if (this.background !== null || this.inflight !== 0 || this.ownerWaiters.length !== 0) return null;
+    if (this.modelHoldActive() || this.background !== null || this.inflight !== 0 || this.ownerWaiters.length !== 0) return null;
     this.inflight++;
     const id = this.nextOccupancyId++;
     this.slots.set(id, {
@@ -799,15 +852,17 @@ export class AdmissionController {
         if (w.keyId === keyId) callerKeyQueued++;
       }
     }
-    const slotFree = isOwner
-      ? scope !== "exclusive" && this.inflight < this.maxInflight
-      : scope === "off" && this.inflight < this.maxInflight;
+    const held = this.activeModelHold();
+    const slotFree = this.inflight < this.maxInflight && (isOwner
+      ? scope !== "exclusive" && (held === null || held.model === model)
+      : scope === "off" && held === null);
+    const fence = scope === "off" && held !== null ? "model_hold" : scope;
     return {
       slot_free: slotFree,
       slots_max: isOwner ? this.maxInflight : null,
       slots_in_use: isOwner ? this.inflight : null,
       queued: isOwner ? this.ownerWaiters.length : null,
-      maintenance: isOwner ? scope : (scope === "off" ? "off" : "active"),
+      maintenance: isOwner ? fence : (fence === "off" ? "off" : "active"),
       model_in_flight: isOwner ? modelInFlight : null,
       caller_key_in_flight: callerKeyInFlight,
       caller_key_queued: callerKeyQueued,
@@ -872,6 +927,7 @@ export class AdmissionController {
       maxInflight: this.maxInflight,
       inflight: this.inflight,
       maintenance: this.effectiveMaintenanceScope(),
+      modelHold: this.modelHoldStatus(trustedModel),
       activity: {
         ownerActive: totalOwnerInflight > 0 || totalOwnerQueued > 0,
         guestActive: totalGuestInflight > 0 || totalGuestQueued > 0,
@@ -947,6 +1003,7 @@ export class AdmissionController {
 
   private state(): AdmissionState {
     const scope = this.effectiveMaintenanceScope();
+    const held = this.activeModelHold();
     return {
       maxInflight: this.maxInflight,
       inflight: this.inflight,
@@ -954,6 +1011,7 @@ export class AdmissionController {
       activeModel: this.activeModel,
       maintenanceMode: scope !== "off",
       maintenanceScope: scope === "off" ? undefined : scope,
+      ...(held === null ? {} : { modelHold: { model: held.model, retryAfterSeconds: this.modelHoldRetryAfter(held) } }),
     };
   }
 
@@ -993,6 +1051,101 @@ export class AdmissionController {
       this.drainQueue();
       for (const lane of this.lanes) lane.drainQueue();
     }
+  }
+
+  /**
+   * INFER-700: reserve the GPU lane for one model until a deadline. From this call on, guests and owner
+   * requests for any other model are refused; owners already queued for one are refused at once and
+   * background work is aborted. Admitted requests run to completion, so the caller starts its own
+   * work only when the status says `ready`. Kept apart from both maintenance fences: neither lifts
+   * the other. Linked CPU lanes are not covered, because they never load a GPU model.
+   * Extending the active hold keeps its id; a hold for another model must be lifted first.
+   */
+  setModelHold(model: string, ttlMs: number): ModelHoldStatus {
+    if (!Number.isFinite(ttlMs) || ttlMs <= 0 || ttlMs > MODEL_HOLD_MAX_MS) {
+      throw new RangeError("a model hold needs a deadline within 48 hours");
+    }
+    const active = this.activeModelHold();
+    if (active !== null && active.model !== model) {
+      throw new ModelHoldConflictError("a model hold for another model is active");
+    }
+    const nowMs = this.now();
+    this.modelHold = {
+      id: active?.id ?? randomUUID(),
+      model,
+      startedAtMs: active?.startedAtMs ?? nowMs,
+      expiresAtMs: nowMs + ttlMs,
+      deadlineMs: this.monotonicNow() + ttlMs,
+    };
+    this.background?.abort();
+    // drainQueue() only walks the queue while a slot is free, so sweep it here.
+    const refused = this.ownerWaiters.filter((w) => w.req.requestedModel !== model);
+    this.ownerWaiters = this.ownerWaiters.filter((w) => w.req.requestedModel === model);
+    for (const w of refused) {
+      w.cleanup();
+      if (w.req.internalRetry !== true) this.recordRejection("model_hold");
+      w.reject(this.modelHoldRejection(this.modelHoldRetryAfter(this.modelHold)));
+    }
+    this.drainQueue();
+    return this.modelHoldStatus()!;
+  }
+
+  /** Lift the hold. Nothing waits on it, so nothing needs waking. */
+  clearModelHold(): void {
+    this.modelHold = null;
+  }
+
+  modelHoldActive(): boolean {
+    return this.activeModelHold() !== null;
+  }
+
+  /** The active hold, or null. A model id is shown only when `trusted` (if given) vouches for it. */
+  modelHoldStatus(trusted?: TrustedModelPredicate): ModelHoldStatus | null {
+    const held = this.activeModelHold();
+    if (held === null) return null;
+    let otherInflight = this.pendingUnloads;
+    for (const slot of this.slots.values()) if (slot.model !== held.model) otherInflight++;
+    return {
+      id: held.id,
+      model: trusted === undefined ? held.model : displayModel(held.model, trusted)!,
+      startedAt: new Date(held.startedAtMs).toISOString(),
+      expiresAt: new Date(held.expiresAtMs).toISOString(),
+      otherInflight,
+      ready: otherInflight === 0,
+    };
+  }
+
+  /** Register an operator unload before it is sent; null while a hold forbids it. Call the result when it settles. */
+  beginUnload(): (() => void) | null {
+    if (this.modelHoldActive()) return null;
+    this.pendingUnloads++;
+    let done = false;
+    return () => {
+      if (done) return;
+      done = true;
+      this.pendingUnloads--;
+    };
+  }
+
+  /** The refusal every surface gives while a hold is active. Names no model, key or project. */
+  modelHoldRejection(retryAfterSeconds?: number): AdmissionRejected {
+    const held = this.activeModelHold();
+    const until = held === null ? "" : ` until ${new Date(held.expiresAtMs).toISOString()} at the latest`;
+    return new AdmissionRejected(
+      retryAfterSeconds ?? (held === null ? 1 : this.modelHoldRetryAfter(held)),
+      "model_hold",
+      `The server is reserved for a long evaluation run${until} and does not take this request meanwhile. This is not a problem with your request.`,
+    );
+  }
+
+  private activeModelHold(): NonNullable<AdmissionController["modelHold"]> | null {
+    if (this.modelHold !== null && this.monotonicNow() >= this.modelHold.deadlineMs) this.modelHold = null;
+    return this.modelHold;
+  }
+
+  private modelHoldRetryAfter(held: NonNullable<AdmissionController["modelHold"]>): number {
+    const remaining = Math.ceil((held.deadlineMs - this.monotonicNow()) / 1000);
+    return Math.min(MODEL_HOLD_RETRY_AFTER_MAX_S, Math.max(1, remaining));
   }
 
   private windowFenceActive(): boolean {

@@ -1944,6 +1944,18 @@ describe("scripts/deploy-gateway.sh", () => {
       expect(readFileSync(join(remote, ".deployed-commit"), "utf8").trim()).toBe(headSha(src));
     });
 
+    it("refuses deploy while a model hold is active (INFER-700)", async () => {
+      const src = initSourceRepo();
+      const remote = tmpDir("dg-remote-");
+      writeFileSync(join(remote, ".deployed-commit"), "old-marker\n");
+      const refused = await runScript("deploy", src, baseEnv(remote, {
+        DEPLOY_MAINTENANCE_WINDOW_CMD: `echo '{"active":false,"modelHold":{"id":"x"}}'`,
+      }));
+      expect(refused.status).not.toBe(0);
+      expect(refused.stderr).toMatch(/refusing to deploy.*model hold is active/);
+      expect(readFileSync(join(remote, ".deployed-commit"), "utf8")).toBe("old-marker\n");
+    });
+
     it("refuses deploy when /admin/maintenance/window reports active=true, derives URL from DEPLOY_CAPABILITY_URL, and allows override", async () => {
       const src = initSourceRepo();
       const remote = tmpDir("dg-remote-");

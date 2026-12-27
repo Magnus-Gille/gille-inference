@@ -484,6 +484,7 @@ function setStatusRunning(id: string): boolean {
 function isEligibleNow(ctx: WorkerCtx, id: string): boolean {
   const spec = ctx.specs.get(id);
   if (!spec) return true;
+  if (ctx.controller.modelHoldActive()) return false; // INFER-700: every image job waits out a model hold
   return spec.submission.lane !== "guest" || !ctx.controller.isMaintenanceMode();
 }
 
@@ -553,6 +554,7 @@ async function acquireSlot(
         throw new ImageSidecarError("cancelled before dispatch", "upstream_unavailable");
       }
       if (err instanceof AdmissionRejected) {
+        if (err.reason === "model_hold") throw err; // back to the queue, see processJob
         await delay(250, signal); // slots busy; back off and retry (bounded by the job timeout)
         continue;
       }
@@ -578,6 +580,7 @@ async function processJob(ctx: WorkerCtx, id: string): Promise<void> {
   const start = Date.now();
   let release: (() => void) | null = null;
   let held = false;
+  let requeued = false;
   try {
     release = await acquireSlot(ctx, spec.abort.signal, { key: spec.submission.alias, model: spec.submission.parsed.model, lane: spec.submission.lane });
     inflightInc("owner");
@@ -591,6 +594,15 @@ async function processJob(ctx: WorkerCtx, id: string): Promise<void> {
     finalizeSuccess(ctx, id, spec, b64, Date.now() - start);
   } catch (err) {
     if (spec.cancelled) return; // cancelJob already settled the row + refund
+    // INFER-700: a model hold can last longer than the job's own timeout. The job has not started, so
+    // it keeps its reservation and its place, and runs when the hold ends.
+    if (err instanceof AdmissionRejected && err.reason === "model_hold" && !spec.timedOut) {
+      requeued = db().prepare(`UPDATE image_jobs SET status = 'queued' WHERE id = ? AND status = 'running'`).run(id).changes > 0;
+      if (requeued) {
+        ctx.queue.unshift(id);
+        return;
+      }
+    }
     const errorClass = spec.timedOut
       ? "upstream_timeout"
       : err instanceof ImageSidecarError
@@ -601,7 +613,7 @@ async function processJob(ctx: WorkerCtx, id: string): Promise<void> {
     clearTimeout(timer);
     if (release) release();
     if (held) inflightDec("owner");
-    ctx.specs.delete(id);
+    if (!requeued) ctx.specs.delete(id);
   }
 }
 

@@ -878,7 +878,7 @@ export type RunChatResult =
       /** Present when the gateway knows how long the caller should wait before retrying. */
       retryAfterSeconds?: number;
       /** Machine-readable backpressure cause for server_busy rejections. */
-      busyReason?: "upstream_busy";
+      busyReason?: "upstream_busy" | "model_hold";
       /** Sanitized backend failure detail; never contains the backend error or URL. */
       reason?: BackendFailureReason;
       /** Trust boundary that produced a sanitized reason. */
@@ -1258,8 +1258,9 @@ export async function runChatCompletion(
         ok: false,
         requestId: inferenceRequestId,
         code: "server_busy",
-        message: `The server is busy. Retry after ${err.retryAfterSeconds}s.`,
+        message: err.clientMessage ?? `The server is busy. Retry after ${err.retryAfterSeconds}s.`,
         retryAfterSeconds: err.retryAfterSeconds,
+        ...(err.reason === "model_hold" ? { busyReason: "model_hold" as const } : {}),
         traceOutcome: "busy",
         traceErrorClass: "server_busy",
       };
@@ -2213,7 +2214,7 @@ async function callTool(
       name,
       args,
       ctx.cfg,
-      () => ctx.controller.snapshot().maintenanceMode === true,
+      () => ctx.controller.snapshot().maintenanceMode === true || ctx.controller.modelHoldActive(),
       {
         authenticatedPrincipalId: ctx.principal.alias,
         feedbackOwner: executionFeedbackOwner(ctx.principal),
@@ -2976,6 +2977,8 @@ async function runAskJobTool(name: AskJobToolName, args: Record<string, unknown>
         if (lookupFailed && !entry.ok && code === "invalid_api_key") return null;
         // INFER-640: upstream 503/429 already crossed dispatch; do not auto-retry inside ask jobs.
         if (out.meta?.["busy_reason"] === "upstream_busy") return entry;
+        // INFER-700: a hold can last for hours; report it instead of holding the only job runner.
+        if (out.meta?.["busy_reason"] === "model_hold") return entry;
         if (entry.ok || code === null || !ASK_JOB_RETRY_CODES.has(code) || attempt >= ASK_JOB_MAX_RETRIES || signal.aborted || shouldStop()) {
           return entry;
         }

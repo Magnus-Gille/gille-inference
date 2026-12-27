@@ -26,7 +26,7 @@ import { isSystemOneDecisionModel } from "./systemone-request.js";
 import { grantOnlyDenied } from "./grant-only-models.js";
 import { isEmbeddingModel } from "./embedding-request.js";
 import { checkQuota, recordUsage, type QuotaDecision } from "./quota.js";
-import { classifyUpstreamError, type ErrorCode } from "./errors.js";
+import { classifyUpstreamError, toBusyReason, type BusyReason, type ErrorCode } from "./errors.js";
 import { stripToolsForToolChoiceNone } from "./tool-choice-none.js";
 
 export type PromptUtility = "apply-template" | "tokenize";
@@ -132,7 +132,7 @@ export interface PromptUtilityContext {
 
 export type PromptUtilityOutcome =
   | { ok: true; body: Record<string, unknown> }
-  | { ok: false; code: ErrorCode | "client_closed"; message: string; retryAfterSeconds?: number;
+  | { ok: false; code: ErrorCode | "client_closed"; message: string; retryAfterSeconds?: number; busyReason?: BusyReason;
       /** The failed quota decision, so the gateway answers with the shared 429 detail and headers. */
       quota?: Extract<QuotaDecision, { ok: false }> };
 
@@ -232,7 +232,11 @@ export async function runPromptUtility(kind: PromptUtility, model: string, body:
     return { ok: true, body: result };
   } catch (error) {
     if (ctx.clientClosed?.aborted === true) return fail("client_closed", "Stopped: the client disconnected.");
-    if (error instanceof AdmissionRejected) return fail("server_busy", "The server is busy; the request was not started.", error.retryAfterSeconds);
+    if (error instanceof AdmissionRejected) {
+      const busyReason = toBusyReason(error.reason);
+      return { ...fail("server_busy", error.clientMessage ?? "The server is busy; the request was not started.", error.retryAfterSeconds),
+        ...(busyReason === undefined ? {} : { busyReason }) } as PromptUtilityOutcome;
+    }
     if (error instanceof InvalidUtilityResponse) return fail("upstream_unavailable", "The model server did not return a bounded native result. No count was estimated.");
     const kindOfError = classifyUpstreamError(error);
     if (kindOfError !== null) return fail(kindOfError, kindOfError === "upstream_timeout" ? "The request timed out." : "The model backend is unavailable.");

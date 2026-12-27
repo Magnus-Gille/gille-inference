@@ -222,7 +222,8 @@ NODE_OPTIONS=--no-deprecation tsx src/homeserver/cli.ts \
 | `GET /admin/maintenance` | **admin** | Current bench/maintenance state → `{maintenance, mode, inflight, ownerQueued, maxInflight}`. `mode` is `off`, `guest`, or `exclusive`. |
 | `GET /admin/admission` | **admin** | Read-only, content-blind admission view (INFER-638 / INFER-663): top-level `activity` owner-vs-guest summary (`ownerActive`, `guestActive`, inflight/queued counts across GPU and linked lanes), each held GPU slot (alias, lane, owner-only `client` from `X-M5-Client` or first `User-Agent` token — always `null` for guests, model, route, age), the owner queue, `server_busy`/`m5_memory_busy` refusals by reason over the last 5 minutes, and active ask/image jobs across keys. `coverage:"gateway_admitted_only"`; schema in `docs/gateway-api-contract.md`. |
 | `POST /admin/maintenance` | **admin** | Toggle bench/maintenance mode: `{on: true\|false, mode?: "guest"\|"exclusive", ttlSeconds?: number}` → same status body. Default `guest` mode refuses guests while owners remain unaffected. Explicit `exclusive` mode refuses both lanes and requires `ttlSeconds`. The TTL auto-expires either mode if nobody calls `{on:false}` (#105, #196). This admission fence does not itself acquire the filesystem GPU lease or prove llama-swap idle; it is one component of the reviewed maintenance-window workflow. |
-| `GET /admin/maintenance/window` | **admin** | Content-blind status for the server-owned exclusive window. Returns `{active,evidence}` and never returns its opaque release token. |
+| `GET`/`POST /admin/maintenance/model-hold` | **admin** | Model hold for a long owner run (INFER-700): `{on:true,model,ttlSeconds}` (deadline required, at most 48 h) or `{on:false}` → `{active,hold}`. Guests and every request for another model get `503 server_busy`, `busy_reason:"model_hold"`. Schema and limits in `docs/gateway-api-contract.md`, use in "Model hold" below. |
+| `GET /admin/maintenance/window` | **admin** | Content-blind status for the server-owned exclusive window. Returns `{active,evidence,modelHold}` and never returns its opaque release token. |
 | `POST /admin/maintenance/window` | **admin** | `{action:"open",ttlSeconds,drainTimeoutSeconds?}` makes the isolated gateway identity acquire the canonical GPU lease, fences both lanes, drains admitted/queued work, and verifies a stable non-starting llama-swap snapshot before returning `{token,evidence}`. `evidence.holdModel` is always `"single"` and `evidence.jobHoldExpiresAt` is the expiry of the one confirmed job-queue hold covering the window (null when the queue is not installed); a window that one hold cannot cover is refused (INFER-604). `{action:"close",token}` releases the lease and restores admission. TTL and disconnect cleanup are independent recovery paths (#196). Its fence is separate from the one set with `POST /admin/maintenance`, which keeps its own mode and deadline when the window ends or fails to open (INFER-606). Not covered: a model start whose client left before llama-swap reported it as `starting`. |
 
 For `choice`, supply `criteria` as an object with 2–255 named options for Clef, Nimble, and Decider,
@@ -1114,7 +1115,7 @@ and never persisted); lookup is timing-safe. Each request then passes the spine:
    per-key `maxParallel`, the gateway records `owner_queue_timeout` in `GET /admin/admission`
    and returns `503 server_busy` with `Retry-After: max(1, ceil(HOMESERVER_OWNER_QUEUE_MAX_MS / 1000))`.
    HTTP clients receive `error.code: "server_busy"`, `Cache-Control: no-store`, `Retry-After`,
-   and a closed content-blind `error.busy_reason` (`"maintenance"`, `"key_parallel_cap"`,
+   and a closed content-blind `error.busy_reason` (`"maintenance"`, `"model_hold"`, `"key_parallel_cap"`,
    `"at_capacity"`, `"owner_queue_timeout"`, `"lane_busy"`, or `"upstream_busy"`; MCP `ask` also
    sets `_meta.retryable: true` and `_meta.retry_after_seconds`). Retry with bounded attempts,
    `Retry-After` backoff with jitter, and a caller deadline; with `max_parallel: 1`, harnesses
@@ -1132,6 +1133,17 @@ and never persisted); lookup is timing-safe. Each request then passes the spine:
    even if the job dies uncleanly (crash/OOM/SIGKILL) before it can call `{on:false}`, so guests
    can never be locked out forever with no recovery path. Explicit model evaluations use this around
    their ephemeral candidate-evaluation window.
+   **Model hold (INFER-700)** — for a long owner run that must keep one model loaded while the
+   gateway stays open for that run. Guest maintenance keeps guests out but lets other owner keys swap
+   the model, and any `{"on":false}` lifts it; the hold does neither. With the admin header in a
+   mode-0600 file (never the key in argv):
+   1. `curl -X POST "$GATEWAY/admin/maintenance/model-hold" -H @"$ADMIN_HEADER_FILE" -d '{"on":true,"model":"<id>","ttlSeconds":90000}'`.
+      Choose a deadline a little past the expected end. Save `hold.id`.
+   2. `GET` the same path until `hold.ready` is true, then send one request to load the model, check
+      with `model_status` that it is the resident one, and start the run.
+   3. During the run, `GET` now and then. No hold, or another `id`, means that it was lifted, expired
+      or lost in a gateway restart: set it again and treat the interval since the last check as unprotected.
+   4. `{"on":false}` when the run ends. Otherwise it ends at the deadline.
 6. **Exclusive maintenance window (#196)** — `npm run maintenance:run -- --base-url <actual-gateway-origin>
    --ttl-seconds 7200 --drain-timeout-seconds 60 --evidence data/maintenance/window.json -- <command…>`.
    The admin credential comes only from `M5_MAINTENANCE_KEY`; never place it in argv. The isolated

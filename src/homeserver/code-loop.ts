@@ -1345,6 +1345,12 @@ async function startCodeLoopInner(
     rollbackAdmission();
     return { ok: false, refusal: "lease-unavailable", message: "The GPU is busy (lease not acquired within 60s). Retry shortly." };
   }
+  // INFER-700: a fence or model hold can start while the checks and the lease above are awaited.
+  if (deps.maintenanceMode()) {
+    try { await lease.release(); } catch { /* best effort */ }
+    rollbackAdmission();
+    return { ok: false, refusal: "maintenance", message: "The box is in maintenance mode for an explicit evaluation window. Try again shortly." };
+  }
 
   const unitName = `code-loop-${workId}`;
   let cageArgv: string[];

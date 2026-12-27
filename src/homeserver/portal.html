@@ -947,6 +947,12 @@ for chunk in stream:
           already has its maximum number of parallel requests. These admin limits apply even when
           host-memory protection is off.
         </p>
+        <p>
+          During a long evaluation run the server can be reserved for one model. Other requests then get
+          <span class="badge">503 server_busy</span> with
+          <span class="badge mono">busy_reason: "model_hold"</span> at once, and the message says when the
+          reservation ends at the latest. Nothing is billed.
+        </p>
         <p><strong>Speech-to-text (transcription):</strong></p>
         <pre>curl https://inference.example.com/v1/audio/transcriptions \
   -H "Authorization: Bearer $HS_KEY" \
