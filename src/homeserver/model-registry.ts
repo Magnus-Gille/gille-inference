@@ -87,61 +87,64 @@ function hasConsistentReviewCounts(e: Record<string, unknown>): boolean {
 
 // ── Type guard ────────────────────────────────────────────────────────────────
 
+type FieldCheck = (value: unknown) => boolean;
+
+const isString: FieldCheck = (value) => typeof value === "string";
+const isNumber: FieldCheck = (value) => typeof value === "number";
+const isBoolean: FieldCheck = (value) => typeof value === "boolean";
+const isObject: FieldCheck = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
+const isNonNegative: FieldCheck = (value) => typeof value === "number" && Number.isFinite(value) && value >= 0;
+const isCount: FieldCheck = (value) => typeof value === "number" && Number.isInteger(value) && value >= 0;
+const isRate: FieldCheck = (value) => typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= 1;
+const isEvaluationId: FieldCheck = (value) =>
+  typeof value === "string" && /^[A-Za-z0-9][A-Za-z0-9._:-]{7,127}$/.test(value);
+const isStringArray: FieldCheck = (value) => Array.isArray(value) && value.every((item) => typeof item === "string");
+
+const REQUIRED_FIELDS: ReadonlyArray<readonly [keyof RegistryEntry, FieldCheck]> = [
+  ["id", isString],
+  ["quant", isString],
+  ["sizeGB", isNumber],
+  ["evaluatedAt", isString],
+  ["verdict", isString],
+  ["passRate", isNumber],
+  ["served", isBoolean],
+  ["scoresByTaskType", isObject],
+];
+
+/** Fields that older rows lack: checked only when present. */
+const OPTIONAL_FIELDS: ReadonlyArray<readonly [keyof RegistryEntry, FieldCheck]> = [
+  ["evaluationId", isEvaluationId],
+  ["probeErrors", isNonNegative],
+  ["probeTotalRuns", isNonNegative],
+  ["probeErrorRate", isRate],
+  ["probeEmptyOutputs", isNonNegative],
+  ["probeEmptyOutputRate", isRate],
+  ["probeTruncations", isNonNegative],
+  ["probeTruncationRate", isRate],
+  ["probeFinishReasons", isNonNegativeCountRecord],
+  ["codeReviewSeededBugs", isCount],
+  ["codeReviewTruePositives", isCount],
+  ["codeReviewReportedFindings", isCount],
+  ["codeReviewCleanControls", isCount],
+  ["codeReviewConfabulatedCleanControls", isCount],
+  ["codeReviewRecall", isRate],
+  ["codeReviewPrecision", isRate],
+  ["codeReviewCleanConfabulationRate", isRate],
+  ["probeBatteryVersion", isString],
+  ["corpusFingerprint", isString],
+  ["evalServingConfig", isEvalServingConfig],
+  // #176: a malformed value would otherwise reach a roster consumer and throw on `.join`.
+  ["gateFlags", isStringArray],
+];
+
 /** Minimal shape validation — rejects nulls, wrong primitive types, array scoresByTaskType. */
 export function isRegistryEntry(x: unknown): x is RegistryEntry {
-  if (x === null || typeof x !== "object" || Array.isArray(x)) return false;
+  if (!isObject(x)) return false;
   const e = x as Record<string, unknown>;
   return (
-    typeof e["id"] === "string" &&
-    typeof e["quant"] === "string" &&
-    typeof e["sizeGB"] === "number" &&
-    typeof e["evaluatedAt"] === "string" &&
-    (e["evaluationId"] === undefined ||
-      (typeof e["evaluationId"] === "string" && /^[A-Za-z0-9][A-Za-z0-9._:-]{7,127}$/.test(e["evaluationId"]))) &&
-    typeof e["verdict"] === "string" &&
-    typeof e["passRate"] === "number" &&
-    typeof e["served"] === "boolean" &&
-    e["scoresByTaskType"] !== null &&
-    !Array.isArray(e["scoresByTaskType"]) &&
-    typeof e["scoresByTaskType"] === "object" &&
-    (e["probeErrors"] === undefined || (typeof e["probeErrors"] === "number" && Number.isFinite(e["probeErrors"]) && e["probeErrors"] >= 0)) &&
-    (e["probeTotalRuns"] === undefined ||
-      (typeof e["probeTotalRuns"] === "number" && Number.isFinite(e["probeTotalRuns"]) && e["probeTotalRuns"] >= 0)) &&
-    (e["probeErrorRate"] === undefined ||
-      (typeof e["probeErrorRate"] === "number" && Number.isFinite(e["probeErrorRate"]) && e["probeErrorRate"] >= 0 && e["probeErrorRate"] <= 1)) &&
-    (e["probeEmptyOutputs"] === undefined ||
-      (typeof e["probeEmptyOutputs"] === "number" && Number.isFinite(e["probeEmptyOutputs"]) && e["probeEmptyOutputs"] >= 0)) &&
-    (e["probeEmptyOutputRate"] === undefined ||
-      (typeof e["probeEmptyOutputRate"] === "number" && Number.isFinite(e["probeEmptyOutputRate"]) && e["probeEmptyOutputRate"] >= 0 && e["probeEmptyOutputRate"] <= 1)) &&
-    (e["probeTruncations"] === undefined ||
-      (typeof e["probeTruncations"] === "number" && Number.isFinite(e["probeTruncations"]) && e["probeTruncations"] >= 0)) &&
-    (e["probeTruncationRate"] === undefined ||
-      (typeof e["probeTruncationRate"] === "number" && Number.isFinite(e["probeTruncationRate"]) && e["probeTruncationRate"] >= 0 && e["probeTruncationRate"] <= 1)) &&
-    (e["probeFinishReasons"] === undefined || isNonNegativeCountRecord(e["probeFinishReasons"])) &&
-    (e["codeReviewSeededBugs"] === undefined ||
-      (typeof e["codeReviewSeededBugs"] === "number" && Number.isInteger(e["codeReviewSeededBugs"]) && e["codeReviewSeededBugs"] >= 0)) &&
-    (e["codeReviewTruePositives"] === undefined ||
-      (typeof e["codeReviewTruePositives"] === "number" && Number.isInteger(e["codeReviewTruePositives"]) && e["codeReviewTruePositives"] >= 0)) &&
-    (e["codeReviewReportedFindings"] === undefined ||
-      (typeof e["codeReviewReportedFindings"] === "number" && Number.isInteger(e["codeReviewReportedFindings"]) && e["codeReviewReportedFindings"] >= 0)) &&
-    (e["codeReviewCleanControls"] === undefined ||
-      (typeof e["codeReviewCleanControls"] === "number" && Number.isInteger(e["codeReviewCleanControls"]) && e["codeReviewCleanControls"] >= 0)) &&
-    (e["codeReviewConfabulatedCleanControls"] === undefined ||
-      (typeof e["codeReviewConfabulatedCleanControls"] === "number" && Number.isInteger(e["codeReviewConfabulatedCleanControls"]) && e["codeReviewConfabulatedCleanControls"] >= 0)) &&
-    (e["codeReviewRecall"] === undefined ||
-      (typeof e["codeReviewRecall"] === "number" && Number.isFinite(e["codeReviewRecall"]) && e["codeReviewRecall"] >= 0 && e["codeReviewRecall"] <= 1)) &&
-    (e["codeReviewPrecision"] === undefined ||
-      (typeof e["codeReviewPrecision"] === "number" && Number.isFinite(e["codeReviewPrecision"]) && e["codeReviewPrecision"] >= 0 && e["codeReviewPrecision"] <= 1)) &&
-    (e["codeReviewCleanConfabulationRate"] === undefined ||
-      (typeof e["codeReviewCleanConfabulationRate"] === "number" && Number.isFinite(e["codeReviewCleanConfabulationRate"]) && e["codeReviewCleanConfabulationRate"] >= 0 && e["codeReviewCleanConfabulationRate"] <= 1)) &&
-    hasConsistentReviewCounts(e) &&
-    (e["probeBatteryVersion"] === undefined || typeof e["probeBatteryVersion"] === "string") &&
-    (e["corpusFingerprint"] === undefined || typeof e["corpusFingerprint"] === "string") &&
-    (e["evalServingConfig"] === undefined || isEvalServingConfig(e["evalServingConfig"])) &&
-    // #176 gateFlags is optional, but when present it must be a string[] — a malformed value would
-    // otherwise reach a roster consumer and throw on `.join`. Reject the row (fail closed) instead.
-    (e["gateFlags"] === undefined ||
-      (Array.isArray(e["gateFlags"]) && e["gateFlags"].every((f) => typeof f === "string")))
+    REQUIRED_FIELDS.every(([field, check]) => check(e[field])) &&
+    OPTIONAL_FIELDS.every(([field, check]) => e[field] === undefined || check(e[field])) &&
+    hasConsistentReviewCounts(e)
   );
 }
 

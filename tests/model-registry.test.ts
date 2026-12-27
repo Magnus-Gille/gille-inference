@@ -429,6 +429,21 @@ describe("isRegistryEntry", () => {
     })).toBe(false);
   });
 
+  it.each([
+    ...["probeErrors", "probeTotalRuns", "probeEmptyOutputs", "probeTruncations"].map((field) => [field, [0, 2.5], [-1, Infinity, "1", null]]),
+    ...["probeErrorRate", "probeEmptyOutputRate", "probeTruncationRate", "codeReviewRecall", "codeReviewPrecision", "codeReviewCleanConfabulationRate"]
+      .map((field) => [field, [0, 1], [-0.1, 1.1, NaN, "0.5", null]]),
+    ...["codeReviewSeededBugs", "codeReviewTruePositives", "codeReviewReportedFindings", "codeReviewCleanControls", "codeReviewConfabulatedCleanControls"]
+      .map((field) => [field, [0, 3], [-1, 1.5, "1", null]]),
+    ...["probeBatteryVersion", "corpusFingerprint"].map((field) => [field, ["v1"], [1, null]]),
+    ["evalServingConfig", [{ ctx: 8192, repeats: 3 }], [{ ctx: 8192 }, [], null]],
+    ["probeFinishReasons", [{}], [[], null]],
+  ] as Array<[string, unknown[], unknown[]]>)("checks %s when it is present, and only then", (field, valid, invalid) => {
+    expect(isRegistryEntry({ ...good, [field]: undefined })).toBe(true);
+    for (const value of valid) expect(isRegistryEntry({ ...good, [field]: value }), `${field}=${String(value)}`).toBe(true);
+    for (const value of invalid) expect(isRegistryEntry({ ...good, [field]: value }), `${field}=${String(value)}`).toBe(false);
+  });
+
   // #176 gateFlags: optional, but when present must be a string[] (fail closed on a malformed row).
   it("accepts an absent gateFlags", () => {
     expect(isRegistryEntry(good)).toBe(true);
