@@ -1,4 +1,5 @@
 import { M5ClientError, validateProfileConfig } from "./m5-client.mjs";
+import { adminKeyCommand, isTouchError } from "./m5-admin-touch.mjs";
 import {
   KEYCHAIN_SERVICE,
   assertSshTarget,
@@ -141,6 +142,7 @@ export async function rotateOwnerKey({
   profileConfig,
   authHelper,
   overlapSeconds = DEFAULT_OVERLAP_SECONDS,
+  yubikey = "daily",
   run = createCommandRunner(),
   fetch: fetchImpl = globalThis.fetch,
   log = () => {},
@@ -168,12 +170,15 @@ export async function rotateOwnerKey({
   step("current credential accepted", "public and tailnet");
 
   // 2. Stage an explicit owner/admin replacement; the predecessor stays active during overlap.
+  //    If the gateway requires it, this is the one step that needs a YubiKey touch (INFER-341).
   let stageOut;
   try {
-    stageOut = await liveKeyCommand(run, sshTarget, OWNER_LOGICAL_ALIAS, [
+    stageOut = await adminKeyCommand(run, sshTarget, OWNER_LOGICAL_ALIAS, [
       "stage", "--alias", OWNER_LOGICAL_ALIAS, "--tier", "owner", "--scope", "admin", "--overlap", String(overlapSeconds),
-    ]);
-  } catch {
+    ], { yubikey, log });
+  } catch (error) {
+    // These happen before anything is staged, so the generic "result unknown" advice would mislead.
+    if (isTouchError(error)) throw error;
     throw fail("stage_failed", "Staging failed or its result is unknown; run `keys rotations` on the M5 and abort any staged gateway-owner plan before retrying. Keychain unchanged.");
   }
   const staged = parseStage(stageOut);

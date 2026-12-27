@@ -15,9 +15,9 @@ import { startGateway } from "../src/homeserver/gateway.js";
  */
 
 const DEFAULTS: KeyDefaults = { rpm: 1000, tpm: 1_000_000, dailyTokenBudget: 0, maxParallel: 2 };
-const SCOPES: KeyScope[] = ["admin", "agent", "ask", "inference", "monitor", "render"];
+const SCOPES: KeyScope[] = ["admin", "agent", "ask", "inference", "monitor", "render", "maintenance"];
 
-interface Probe { name: string; method: "GET" | "POST"; path: string; body?: unknown }
+interface Probe { name: string; method: "GET" | "POST" | "DELETE"; path: string; body?: unknown }
 const ROUTES: Probe[] = [
   { name: "GET /healthz", method: "GET", path: "/healthz" },
   { name: "GET /metrics", method: "GET", path: "/metrics" },
@@ -31,6 +31,15 @@ const ROUTES: Probe[] = [
   { name: "GET /portal/capture-policy", method: "GET", path: "/portal/capture-policy" },
   { name: "GET /admin/keys", method: "GET", path: "/admin/keys" },
   { name: "POST /admin/keys", method: "POST", path: "/admin/keys", body: {} },
+  { name: "DELETE /admin/keys/:alias", method: "DELETE", path: "/admin/keys/reach-no-such-key" },
+  { name: "GET /admin/models/grant-only", method: "GET", path: "/admin/models/grant-only" },
+  { name: "GET /admin/maintenance/window", method: "GET", path: "/admin/maintenance/window" },
+  { name: "POST /admin/maintenance/window", method: "POST", path: "/admin/maintenance/window", body: {} },
+  { name: "GET /admin/maintenance", method: "GET", path: "/admin/maintenance" },
+  { name: "POST /admin/maintenance", method: "POST", path: "/admin/maintenance", body: {} },
+  { name: "POST /admin/maintenance/model-hold", method: "POST", path: "/admin/maintenance/model-hold", body: {} },
+  { name: "POST /admin/models/unload", method: "POST", path: "/admin/models/unload", body: {} },
+  { name: "POST /admin/keys/limits", method: "POST", path: "/admin/keys/limits", body: {} },
   { name: "POST /delegate", method: "POST", path: "/delegate", body: {} },
   { name: "POST /v1/chat/completions", method: "POST", path: "/v1/chat/completions", body: {} },
   { name: "POST /v1/embeddings", method: "POST", path: "/v1/embeddings", body: {} },
@@ -114,6 +123,29 @@ describe("scope narrowing order matches gateway grants (INFER-152)", () => {
       expect(NARROWER_SCOPES[from]).toContain("ask");
     }
     expect(NARROWER_SCOPES.monitor).not.toContain("ask");
+  });
+
+  it("pins the maintenance decision: window, grant-only list and health only (INFER-341)", () => {
+    expect([...reach.get("maintenance")!].sort()).toEqual([
+      "GET /admin/maintenance/window", "GET /admin/models/grant-only", "GET /healthz", "POST /admin/maintenance/window",
+    ]);
+  });
+
+  it("a maintenance key may revoke itself, and no key can create an admin key over HTTP (INFER-341)", async () => {
+    const other = mintKey({ alias: "reach-other", tier: "owner", scope: "maintenance" }, DEFAULTS).plaintextKey;
+    const revoke = (alias: string): Promise<Response> => call(other, { name: "revoke", method: "DELETE", path: `/admin/keys/${alias}` });
+    expect((await revoke("reach-maintenance")).status).toBe(403);
+    expect((await revoke("reach-other/../reach-maintenance")).status).toBe(403);
+    expect((await revoke("reach-other")).status).toBe(200);
+    expect((await revoke("reach-other")).status).toBe(401);
+
+    const mint = (scope: string): Promise<Response> =>
+      call(keys.get("admin")!, { name: "mint", method: "POST", path: "/admin/keys", body: { alias: `http-${scope}`, tier: "owner", scope } });
+    expect((await mint("admin")).status).toBe(400);
+    expect((await mint("agent")).status).toBe(201);
+    const listed = await (await call(keys.get("admin")!, { name: "list", method: "GET", path: "/admin/keys" })).text();
+    expect(listed).toContain("http-agent");
+    expect(listed).not.toContain("http-admin");
   });
 
   it("sanity: the probe table distinguishes the scopes", () => {

@@ -16,6 +16,7 @@ they can authenticate during a staged migration, but `keys inventory` flags them
 | Human owner break-glass or an operator route that genuinely requires admin | `owner/admin` | 30 days | Admin is explicit and exceptional; a new owner key defaults to `agent`. |
 | Claude, Codex, Pi, code-loop, or another bounded owner harness | `owner/agent` | 90 days | Preserves owner privacy/admission while denying `/admin/*`, `/delegate`, and `/ledger`. |
 | Heimdall or another read-only observer | `guest/monitor` | 365 days | Only successful `GET /healthz`, `/models*`, `/metrics`, `/ledger*`, and `/ops/summary` requests are allowed. |
+| Operator runner inside a maintenance window (INFER-341) | `owner/maintenance` | 1 day | Window, grant-only list and its own revocation only; can never create a key. |
 | Ordinary inference client | `guest/inference` | 365 days | No operator or evidence-reading authority. |
 
 A service that temporarily needs an existing admin-only API is still `owner/admin`, limited to 30
@@ -223,6 +224,70 @@ node client/m5-keyvault.mjs commit --m5-host m5 --alias <name>   # or abort, to 
   `ssh m5 'cat ~/key.txt' | node client/m5-keyvault.mjs import --alias <name>`. Delete the source after.
 - `gateway-owner` is refused here; use `m5 rotate-owner`.
 - Login Keychain items do not sync to iCloud and do not show in the Passwords app; use `copy` there.
+
+## YubiKey touch for admin keys (INFER-341)
+
+With `HOMESERVER_ADMIN_KEY_TOUCH=required`, the keystore creates or replaces an `admin` key only
+after one touch on an enrolled YubiKey. Off by default.
+
+**What needs a touch:** `m5 rotate-owner`, and `mint`, `rotate` or `stage` of any other admin key.
+**What does not:** deploys, rollback, nightly jobs, every other scope, and `list`, `inventory`,
+`preflight`, `commit`, `abort`, `revoke` and `restrict`. `commit` is covered by the touch at `stage`.
+`POST /admin/keys` refuses the admin scope whether or not the touch is required.
+
+**How it works.** The Mac tool runs the command as usual. If the M5 answers `admin_approval_required`,
+the tool fetches a single-use challenge (valid 3 minutes) that spells out the resolved operation,
+checks that it is the one it asked for, prints `touch the daily YubiKey now`, and runs the command again with the
+signature. Without a touch nothing changes. The approval is stored in `admin_key_challenges` with the
+signing key's name and fingerprint. A caller other than the Mac tools uses `keys authorize <command>`,
+signs the decoded `message` with `ssh-keygen -Y sign -n gille-inference-admin-key`, and passes
+`--challenge` and `--approval`.
+
+**Limits.** Root on the M5 can change the signers file, the database or the code, and so can anyone
+who can deploy the gateway. An already issued admin key works until it expires or is revoked. A
+gateway older than this feature does not enforce it. The YubiKey has no screen: touch it only when a
+rotation is expected. This stops mistakes, misread approvals and ordinary tools, not a deliberate
+bypass by someone with root.
+
+### Enrolment (once, both keys)
+
+`daily` stays with the Mac; `backup` is kept in the safe. Any FIDO2 YubiKey works; firmware older than
+5.2.3 needs `-t ecdsa-sk`.
+
+1. On the Mac, install the FIDO helper for the built-in `ssh-keygen`: `brew install openssh-sk-provider`.
+   The Mac tools find it by themselves; for the next command, set `SSH_SK_PROVIDER` to
+   `$(brew --prefix)/opt/openssh-sk-provider/lib/sk-libfido2.dylib`.
+2. Plug in one YubiKey at a time and touch it when it blinks:
+
+   ```bash
+   ssh-keygen -t ed25519-sk -O application=ssh:gille-admin -N "" -C gille-admin-daily -f ~/.ssh/gille-admin-daily
+   ssh-keygen -t ed25519-sk -O application=ssh:gille-admin -N "" -C gille-admin-backup -f ~/.ssh/gille-admin-backup
+   ```
+
+3. Save both `gille-admin-*` files (with their `.pub`) in the password manager. They hold no usable
+   secret without the YubiKey, but the YubiKey is useless without them.
+4. On the M5, with the owner's approval and the write window, create
+   `/etc/gille-inference-admin/signers` (root, 0644, in a root-owned 0755 directory). One line per key:
+   the name, then the contents of the `.pub` file. Point `HOMESERVER_ADMIN_SIGNERS_FILE` at it in
+   `gateway.env`. Leave the touch off.
+5. Prove both keys. This creates nothing:
+
+   ```bash
+   node client/m5-admin-touch.mjs test --m5-host m5
+   node client/m5-admin-touch.mjs test --m5-host m5 --yubikey backup
+   ```
+
+6. Set `HOMESERVER_ADMIN_KEY_TOUCH=required`, restart the gateway, and check `keys touch-status`. The
+   `keys` CLI reads `gateway.env` on every call. Before this step, `npm run op` must mint
+   `maintenance` keys instead of admin keys; otherwise canary, gate-b and roster runs are refused.
+
+### Lost keys
+
+- **One YubiKey:** use the other (`--yubikey backup`), remove the lost one's line from the signers file,
+  and enrol a replacement. With fewer than two lines, every admin key change is refused.
+- **Both:** existing keys, deploys and nightly jobs keep working until the owner key expires, at most
+  30 days. Enrol two new keys through root on the M5 (steps 2 to 5) before then.
+- **The Mac:** restore the `gille-admin-*` files from the password manager, or enrol again.
 
 ## Provisioning a new owner-agent profile (issue #184)
 

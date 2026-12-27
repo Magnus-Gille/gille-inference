@@ -24,6 +24,7 @@ import {
   revokeWithRetries,
   storeKeychainCredential,
 } from "./m5-provision.mjs";
+import { adminKeyCommand, assertYubikey, isTouchError } from "./m5-admin-touch.mjs";
 import { KEYCHAIN_PROMPT_TIMEOUT_MS, OWNER_LOGICAL_ALIAS, planStatusFromRotations } from "./m5-rotate-owner.mjs";
 import { M5ClientError, redactText } from "./m5-client.mjs";
 
@@ -42,8 +43,8 @@ const KEY = /(?<![A-Za-z0-9_-])hs_(?:owner|guest)_[A-Za-z0-9_-]{20,}(?![A-Za-z0-
 const SAFE_VALUE = /^[A-Za-z0-9_,.-]{1,200}$/;
 const LIMIT_FLAGS = ["ttl", "models", "credits", "rpm", "tpm", "daily", "parallel"];
 const COMMAND_FLAGS = {
-  mint: ["alias", "m5-host", "tier", "scope", ...LIMIT_FLAGS],
-  rotate: ["alias", "m5-host", "gateway-alias", "overlap", ...LIMIT_FLAGS],
+  mint: ["alias", "m5-host", "tier", "scope", "yubikey", ...LIMIT_FLAGS],
+  rotate: ["alias", "m5-host", "gateway-alias", "overlap", "yubikey", ...LIMIT_FLAGS],
   commit: ["alias", "m5-host", "plan"],
   abort: ["alias", "m5-host", "plan"],
   import: ["alias", "gateway-alias", "replace"],
@@ -53,6 +54,7 @@ const BOOLEAN_FLAGS = new Set(["replace", "next"]);
 
 const USAGE = `usage:
   m5-keyvault mint   --m5-host H --alias A --tier owner|guest --scope S [--ttl N --models a,b ...]
+                     [--yubikey daily|backup]   which key to touch, if the M5 asks (admin keys)
   m5-keyvault rotate --m5-host H --alias A [--gateway-alias G] [--overlap ${DEFAULT_OVERLAP_SECONDS}] [--ttl N ...]
   m5-keyvault commit --m5-host H --alias A [--plan P]   retire the old key once the new one is in use
   m5-keyvault abort  --m5-host H --alias A [--plan P]   withdraw the staged key; the old one stays
@@ -149,6 +151,7 @@ export function parseArgs(argv) {
     throw fail("invalid_alias", "--gateway-alias is not a gateway key name.");
   }
   if (flags.plan !== undefined && !PLAN_ID.test(flags.plan)) throw fail("invalid_args", "--plan is not a rotation plan id.");
+  if (flags.yubikey !== undefined) assertYubikey(flags.yubikey);
   if (allowed.includes("m5-host")) assertSshTarget(flags["m5-host"]);
   return { command, flags };
 }
@@ -255,6 +258,9 @@ async function abortPlan(run, host, alias, plan) {
   return planStatus(run, host, alias, plan);
 }
 
+/** Used only if the gateway requires a YubiKey touch, which it does for admin keys (INFER-341). */
+const touchOptions = (flags, out) => ({ yubikey: flags.yubikey ?? "daily", log: (line) => out(`${line}\n`) });
+
 async function mint({ run, flags, wait, now, out }) {
   const { alias, tier, scope, "m5-host": host } = flags;
   if (tier !== "owner" && tier !== "guest") throw fail("invalid_args", "mint needs --tier owner|guest.");
@@ -270,10 +276,11 @@ async function mint({ run, flags, wait, now, out }) {
   out(`minting gateway key ${gateway}; if this stops without a result, revoke that alias on the M5\n`);
   let token;
   try {
-    token = onlyKey(await liveKeyCommand(run, host, gateway, args));
+    token = onlyKey(await adminKeyCommand(run, host, gateway, args, touchOptions(flags, out)));
     if (!token.startsWith(`hs_${tier}_`)) throw fail("key_output_invalid", "The minted key has the wrong tier.");
     await store(run, alias, token, { service: VAULT_SERVICE, notes: { gateway } });
   } catch (error) {
+    if (isTouchError(error)) throw error; // refused before anything was minted
     const revoked = await revokeWithRetries(run, host, gateway, { wait });
     throw fail(
       revoked ? "mint_failed_revoked" : "mint_failed_revocation_unknown",
@@ -302,8 +309,9 @@ async function rotate({ run, flags, out }) {
   for (const name of LIMIT_FLAGS) if (flags[name] !== undefined) args.push(`--${name}`, flags[name]);
   let staged;
   try {
-    staged = await liveKeyCommand(run, host, gateway, args);
+    staged = await adminKeyCommand(run, host, gateway, args, touchOptions(flags, out));
   } catch (error) {
+    if (isTouchError(error)) throw error; // refused before anything was staged
     throw fail("stage_failed", `Staging failed or its result is unknown (${redactText(error.message)}). The current key still works. Check \`keys rotations\` on the M5 and abort any staged '${gateway}' plan before retrying.`);
   }
   const plan = /^\s*plan: (\S+)\s*$/m.exec(staged)?.[1];

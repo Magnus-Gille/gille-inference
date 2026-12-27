@@ -437,7 +437,7 @@ export type ReviewerUsefulnessAvailabilityReason =
 
 export interface ReviewerUsefulnessPrincipal {
   tier: "owner" | "guest";
-  scope: "admin" | "agent" | "ask" | "inference" | "monitor" | "render";
+  scope: "admin" | "agent" | "ask" | "inference" | "monitor" | "render" | "maintenance";
   keyHash: string | null;
   logicalAlias: string;
 }

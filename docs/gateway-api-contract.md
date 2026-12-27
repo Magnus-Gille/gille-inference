@@ -38,6 +38,7 @@ privacy/admission tier, route scope, and model allow-list:
 | Scope | `inference` | Ordinary inference only. Legacy guest-key default. |
 | Scope | `monitor` | Read-only `GET /healthz`, `/models*`, `/metrics`, `/ledger*`, and `/ops/summary`; no inference or mutation. |
 | Scope | `render` | Guest or owner (INFER-562). The krutrok render lane only: `POST /v1/render/jobs`, `GET /v1/render/jobs/{id}`, `GET …/log?offset=N`, `POST …/cancel`, `GET …/result`, plus `GET /healthz`. Closed route allow-list: every other route, including `/portal/*`, `/v1/models` and `/mcp`, returns `403 route_not_allowed`. A key sees only the jobs it submitted. Off unless `HOMESERVER_RENDER_JOBS=on`. A gateway older than this scope reads the stored value as `inference`; run `keys revoke --scope render --confirm` against the live keystore before any rollback below this version (deploy/README.md "Rollback"). API: `src/homeserver/README.md`. |
+| Scope | `maintenance` | Owner tier only (INFER-341), at most 24 hours. What the operator runners call: `GET` and `POST /admin/maintenance/window`, `GET /admin/models/grant-only`, `DELETE /admin/keys/{its own alias}` and `GET /healthz`. Closed route allow-list; it can never create a key. A gateway older than this scope reads the stored value as owner `inference`, so revoke active ones by alias before a rollback below this version. |
 
 Tier does not imply admin authority. New owner credentials default to `agent`; admin must be
 explicit. New credentials are lifetime-bounded (admin 30 days, agent and ask 90 days, inference/monitor
@@ -143,7 +144,7 @@ check one of these before sending Restricted content; the m5 client and stdio br
 automatically. This is a per-call capability advertisement; the effective-capture policy is below.
 
 **Effective capture preflight (`GET /portal/capture-policy`, INFER-344).** Authenticated, read-only,
-`Cache-Control: no-store`, content-free, and available to every scope except `monitor` and `render` (including
+`Cache-Control: no-store`, content-free, and available to every scope except `monitor`, `render` and `maintenance` (including
 the closed `ask` allow-list). It reports what the gateway would persist for the *calling* principal
 and never reads logs, keystore rows, paths or backend configuration. It is computed from the same
 `shouldCaptureOwnerContent` decision the runtime routes use, so it cannot drift from behaviour.

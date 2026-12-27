@@ -24,6 +24,7 @@ import {
   validateProfileConfig,
 } from "./m5-client.mjs";
 import { provisionProfile } from "./m5-provision.mjs";
+import { assertYubikey } from "./m5-admin-touch.mjs";
 import { parseOverlapSeconds, rotateOwnerKey } from "./m5-rotate-owner.mjs";
 import { createMcpStdioBridge, runMcpStdioBridge } from "./m5-stdio-bridge.mjs";
 import { getBuildStatus, loadBuildConfig, parseBuildArgs, runBuild } from "./m5-build.mjs";
@@ -75,6 +76,7 @@ function parseGlobalArgs(argv) {
   let noInference = false;
   let probeInferenceModel;
   let overlapRaw;
+  let yubikey;
   const positional = [];
   for (let index = 0; index < argv.length; index += 1) {
     const arg = argv[index];
@@ -169,6 +171,11 @@ function parseGlobalArgs(argv) {
       }
       overlapRaw = value;
       index += 1;
+    } else if (arg === "--yubikey") {
+      const value = argv[index + 1];
+      if (yubikey !== undefined) throw new M5ClientError("invalid_args", "--yubikey may be specified only once.");
+      yubikey = assertYubikey(value);
+      index += 1;
     } else if (arg === "--check-latest") {
       if (checkLatest) {
         throw new M5ClientError("invalid_args", "--check-latest may be specified only once.");
@@ -203,6 +210,7 @@ function parseGlobalArgs(argv) {
     noInference,
     probeInferenceModel,
     overlapRaw,
+    yubikey,
   };
 }
 
@@ -303,7 +311,7 @@ function help() {
       "m5 --profile <claude|codex> code result <work_id>",
       "m5 --profile <claude|codex> [--timeout-ms <1000-600000>] review --base <rev> --head <rev> [--model <id>]",
       "m5 --profile <name> --public-gateway-url <https-url> --m5-host <user@host> provision",
-      "m5 --profile <name> --m5-host <user@host> --auth-helper <absolute-path> [--overlap <60-86400>] rotate-owner",
+      "m5 --profile <name> --m5-host <user@host> --auth-helper <absolute-path> [--overlap <60-86400>] [--yubikey daily|backup] rotate-owner",
     ],
     credential_source: "macOS Keychain or protected Linux profile file (internal only)",
     security_boundary:
@@ -420,6 +428,7 @@ export async function main(
       noInference,
       probeInferenceModel,
       overlapRaw,
+      yubikey,
     } = parseGlobalArgs(argv);
     selectedProfileName = profile;
     const command = positional[0];
@@ -483,6 +492,9 @@ export async function main(
     if (overlapRaw !== undefined && command !== "rotate-owner") {
       throw new M5ClientError("invalid_args", "--overlap is only valid with rotate-owner.");
     }
+    if (yubikey !== undefined && command !== "rotate-owner") {
+      throw new M5ClientError("invalid_args", "--yubikey is only valid with rotate-owner.");
+    }
     if (command === "deploy-env") {
       if (positional.length !== 1) {
         throw new M5ClientError(
@@ -534,7 +546,7 @@ export async function main(
     if (command === "rotate-owner") {
       // INFER-602: owner-attended overlap rotation of the dedicated gateway-owner credential.
       if (positional.length !== 1 || publicGatewayUrl !== undefined || privateRequested || publicRequested) {
-        throw new M5ClientError("invalid_args", "rotate-owner accepts only --profile, --m5-host, --auth-helper and --overlap.");
+        throw new M5ClientError("invalid_args", "rotate-owner accepts only --profile, --m5-host, --auth-helper, --overlap and --yubikey.");
       }
       if (sshTarget === undefined) throw new M5ClientError("invalid_args", "--m5-host is required with rotate-owner.");
       if (authHelper === undefined || !isAbsolute(authHelper)) {
@@ -547,6 +559,7 @@ export async function main(
         profileConfig: rotateProfile,
         authHelper,
         overlapSeconds,
+        ...(yubikey === undefined ? {} : { yubikey }),
         fetch: fetchImpl,
         log: (line) => error.write(`m5 rotate-owner: ${line}\n`),
       });

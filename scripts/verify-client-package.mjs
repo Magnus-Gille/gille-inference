@@ -12,6 +12,7 @@ const expectedFiles = [
   "backend-failure-contract.d.mts",
   "backend-failure-contract.mjs",
   "hs.mjs",
+  "m5-admin-touch.mjs",
   "m5-client.mjs",
   "m5-build.mjs",
   "m5-build-files.py",
