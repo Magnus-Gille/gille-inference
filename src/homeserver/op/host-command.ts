@@ -9,7 +9,10 @@ import type { OpHost } from "./host.js";
 
 const USAGE = "Användning: npm run op -- host [summary|alerts|history|full] [antal rader, bara för alerts och history]";
 
-/** Exit code: 0 = shown, 1 = no snapshot or an outdated one, 2 = wrong arguments. */
+/** The files belong to the observer's account, so nothing in them may steer the owner's terminal. */
+const CONTROL_CHARACTERS = /[\u0000-\u001f\u007f-\u009f]/g;
+
+/** Exit code: 0 = shown, 1 = something is missing, outdated or incomplete, 2 = wrong arguments. */
 export async function hostCommand(
   host: Pick<OpHost, "print">,
   argv: readonly string[],
@@ -23,11 +26,13 @@ export async function hostCommand(
     return 2;
   }
   const result = await readHostSnapshot(args, options);
+  const show = (text: string): void => {
+    for (const line of text.split("\n")) host.print(line.replace(CONTROL_CHARACTERS, "?"));
+  };
   if (result.isError) {
-    host.print(result.text);
+    show(result.text);
     return 1;
   }
-  const text = view === "summary" ? result.text : JSON.stringify(result.structuredContent, null, 2);
-  for (const line of text.split("\n")) host.print(line);
-  return (result.structuredContent as { stale: boolean }).stale ? 1 : 0;
+  show(view === "summary" ? result.text : JSON.stringify(result.structuredContent, null, 2));
+  return (result.structuredContent as { warnings: string[] }).warnings.length > 0 ? 1 : 0;
 }

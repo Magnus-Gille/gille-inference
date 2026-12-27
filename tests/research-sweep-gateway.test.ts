@@ -11,6 +11,7 @@ const ROOT = resolve(import.meta.dirname, "..");
 const TSX = join(ROOT, "node_modules/tsx/dist/cli.mjs");
 const WRAPPER = join(ROOT, "deploy/research-sweep-weekly.sh");
 const UNIT = join(ROOT, "deploy/systemd/gille-research-sweep.service");
+const PANEL_UNIT = join(ROOT, "deploy/systemd/gille-research-panel.service");
 const KEY = "sweep-secret-key";
 const MODELS = ["big-model", "small-model"];
 
@@ -223,41 +224,56 @@ describe("deploy/research-sweep-weekly.sh and its unit", () => {
     copyFileSync(join(ROOT, "scripts/check-paused-jobs.sh"), join(dir, "scripts/check-paused-jobs.sh"));
     mkdirSync(join(dir, "out"));
     writeFileSync(join(dir, "out/proposals.json"), "last week");
+    writeFileSync(join(dir, "out/publish-due"), "");
     const source = readFileSync(WRAPPER, "utf8");
     const patched = source.replace("export PATH=", `export PATH=${join(dir, "bin")}:`);
     expect(patched).not.toBe(source);
     writeFileSync(join(dir, "wrapper.sh"), patched);
     mkdirSync(join(dir, "node_modules/.bin"), { recursive: true });
     const tsx = join(dir, "node_modules/.bin/tsx");
-    writeFileSync(tsx, `#!/usr/bin/env bash\necho "ARGS $* out=$RESEARCH_SWEEP_OUT key=\${RESEARCH_API_KEY-} token=\${HEIMDALL_FLEET_TOKEN-}"\nexit ${exitCode}\n`);
+    writeFileSync(tsx, `#!/usr/bin/env bash\necho "ARGS $* out=$RESEARCH_SWEEP_OUT key=\${RESEARCH_API_KEY-}"\nexit ${exitCode}\n`);
     chmodSync(tsx, 0o755);
     return dir;
   }
   const run = (dir: string, extra: Record<string, string> = {}) => new Promise<{ code: number | null; out: string }>((done) => {
     let out = "";
     const child = spawn("bash", [join(dir, "wrapper.sh")], {
-      env: { PATH: process.env["PATH"], RESEARCH_SWEEP_REPO: dir, RESEARCH_SWEEP_OUT: join(dir, "out"), RESEARCH_OUTPUT_DIR: "/s/rep", RESEARCH_API_KEY: "k", HEIMDALL_PANELS_URL: "x", HEIMDALL_FLEET_TOKEN: "t", ...extra },
+      env: { PATH: process.env["PATH"], RESEARCH_SWEEP_REPO: dir, RESEARCH_SWEEP_OUT: join(dir, "out"), RESEARCH_OUTPUT_DIR: "/s/rep", RESEARCH_API_KEY: "k", ...extra },
     });
     child.stdout.on("data", (d) => (out += d));
     child.on("close", (code) => done({ code, out }));
   });
 
-  it("publishes after success and after failure, and keeps the sweep's exit code", async () => {
+  it("asks for the panel after success and after failure, and keeps the sweep's exit code", async () => {
     for (const code of [0, 1]) {
       const dir = fakeRepo(code);
       const r = await run(dir);
       expect(existsSync(join(dir, "out/proposals.json"))).toBe(false); // last week's list
       expect(r.code).toBe(code);
-      expect(r.out).toContain(`ARGS scripts/weekly-research-sweep.ts out=${dir}/out key=k token=\n`);
-      expect(r.out).toContain(`ARGS scripts/post-research-sweep-panel.ts --in ${dir}/out/proposals.json out=${dir}/out key= token=t\n`);
+      expect(r.out).toBe(`ARGS scripts/weekly-research-sweep.ts out=${dir}/out key=k\n`);
+      expect(existsSync(join(dir, "out/publish-due"))).toBe(true);
     }
+  });
+
+  it("creates its output directory on the first run", async () => {
+    const dir = fakeRepo(0);
+    rmSync(join(dir, "out"), { recursive: true });
+    expect((await run(dir)).code).toBe(0);
+    expect(existsSync(join(dir, "out/publish-due"))).toBe(true);
+  });
+
+  it("refuses to run with the Heimdall token anywhere in its process tree", async () => {
+    const dir = fakeRepo(0);
+    expect(await run(dir, { HEIMDALL_FLEET_TOKEN: "t" })).toEqual({ code: 1, out: "" });
+    expect(existsSync(join(dir, "out/publish-due"))).toBe(false);
   });
 
   it("keeps a smoke run away from the real output and Heimdall", async () => {
     const dir = fakeRepo(0);
     const r = await run(dir, { RESEARCH_SWEEP_SMOKE: "1" });
-    expect(r.out).toBe(`ARGS scripts/weekly-research-sweep.ts --smoke out=${dir}/out key=k token=\n`);
+    expect(r.out).toBe(`ARGS scripts/weekly-research-sweep.ts --smoke out=${dir}/out key=k\n`);
     expect(existsSync(join(dir, "out/proposals.json"))).toBe(true);
+    expect(existsSync(join(dir, "out/publish-due"))).toBe(false);
   });
 
   it("skips while something from the old job is alive, and fails when it cannot look", async () => {
@@ -266,7 +282,9 @@ describe("deploy/research-sweep-weekly.sh and its unit", () => {
       "node tsx src/homeserver/deep-research-cli.ts run --query q",
       "node tsx src/homeserver/cli.ts gpu run --model research-sweep --eta 120m",
     ]) {
-      const r = await run(fakeRepo(0, running));
+      const dir = fakeRepo(0, running);
+      const r = await run(dir);
+      expect(existsSync(join(dir, "out/publish-due"))).toBe(false);
       expect(r).toMatchObject({ code: 0, out: expect.stringContaining("SKIP") });
       expect(r.out).not.toContain("ARGS");
     }
@@ -284,5 +302,16 @@ describe("deploy/research-sweep-weekly.sh and its unit", () => {
       "ExecStart=/bin/bash /home/magnus/home-server-eval/deploy/research-sweep-weekly.sh"]) {
       expect(unit).toContain(line);
     }
+  });
+
+  it("gives the Heimdall token to a unit of its own that starts when the sweep has ended", () => {
+    const sweep = readFileSync(UNIT, "utf8");
+    const panel = readFileSync(PANEL_UNIT, "utf8");
+    for (const line of ["After", "OnSuccess", "OnFailure"]) expect(sweep).toContain(`\n${line}=gille-research-panel.service\n`);
+    expect(sweep).not.toContain("research-panel.env");
+    expect(panel).toContain("\nEnvironmentFile=/etc/gille-inference/research-panel.env\n");
+    expect(panel).not.toContain("research-sweep.env");
+    const hardening = (unit: string) => unit.slice(unit.indexOf("BindReadOnlyPaths="));
+    expect(hardening(panel)).toBe(hardening(sweep));
   });
 });

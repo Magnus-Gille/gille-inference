@@ -1,0 +1,54 @@
+# Publishes the weekly research sweep to Heimdall (INFER-566). Started by gille-research-sweep.service
+# when it has ended, never by a timer. Runbook: docs/weekly-research-sweep-runbook.md.
+#
+# A unit of its own, because the sweep reads the open web and must not be able to reach the Heimdall
+# token. It shares the sweep's account to read the result, and starts when no sweep process is left.
+[Unit]
+Description=Heimdall panel for the weekly research sweep (INFER-566)
+# Without settings nothing is pushed. The wrapper leaves publish-due only for a real run.
+ConditionPathExists=/etc/gille-inference/research-panel.env
+ConditionPathExists=/var/lib/gille-research-sweep/proposals/publish-due
+
+[Service]
+Type=oneshot
+DynamicUser=true
+User=gille-research
+StateDirectory=gille-research-sweep
+StateDirectoryMode=0700
+WorkingDirectory=/home/magnus/home-server-eval
+# Not the state directory, where the sweep can write.
+Environment=HOME=/tmp
+# root:root 0600, read by systemd: HEIMDALL_PANELS_URL and HEIMDALL_FLEET_TOKEN.
+EnvironmentFile=/etc/gille-inference/research-panel.env
+ExecStartPre=/bin/rm -f /var/lib/gille-research-sweep/proposals/publish-due
+# A missing proposals.json is published as a failed sweep. The sweep unit already shows that failure.
+ExecStart=-/home/magnus/home-server-eval/node_modules/.bin/tsx scripts/post-research-sweep-panel.ts --in /var/lib/gille-research-sweep/proposals/proposals.json
+TimeoutStartSec=5min
+BindReadOnlyPaths=/home/magnus/home-server-eval
+InaccessiblePaths=-/etc/gille-inference
+InaccessiblePaths=-/var/lib/gille-inference
+InaccessiblePaths=-/home/magnus/home-server-eval/.claude
+InaccessiblePaths=-/home/magnus/home-server-eval/.codex
+InaccessiblePaths=-/home/magnus/home-server-eval/.ssh
+InaccessiblePaths=-/home/magnus/home-server-eval/.git
+InaccessiblePaths=-/home/magnus/home-server-eval/.pi-code-loop
+IPAddressDeny=localhost
+IPAddressAllow=127.0.0.53
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+PrivateDevices=true
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=tmpfs
+PrivateTmp=true
+PrivateMounts=true
+ProtectControlGroups=true
+ProtectKernelModules=true
+ProtectKernelTunables=true
+ProtectKernelLogs=true
+ProtectClock=true
+LockPersonality=true
+RestrictSUIDSGID=true
+RemoveIPC=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+UMask=0077

@@ -8,6 +8,10 @@
 Description=Weekly research sweep through the gateway (INFER-566)
 After=home-gateway.service network-online.target
 Wants=network-online.target
+# Both units run as the same account, so they must not overlap: the panel unit holds another key.
+After=gille-research-panel.service
+OnSuccess=gille-research-panel.service
+OnFailure=gille-research-panel.service
 
 [Service]
 Type=oneshot
@@ -23,7 +27,7 @@ Environment=SEARCH_PROVIDER=ddgs READER_PROVIDER=jina
 # Without these, a failed search would go to a provider that nobody has approved or set up.
 Environment=SEARCH_FALLBACK_PROVIDER=ddgs READER_FALLBACK_PROVIDER=jina
 Environment=DDGS_PYTHON=/opt/gille-research-sweep/venv/bin/python
-# root:root 0600, read by systemd: the gateway URL, the key and the Heimdall settings.
+# root:root 0600, read by systemd: the gateway URL and the key. Never the Heimdall token.
 EnvironmentFile=/etc/gille-inference/research-sweep.env
 ExecStart=/bin/bash /home/magnus/home-server-eval/deploy/research-sweep-weekly.sh
 TimeoutStartSec=6h
