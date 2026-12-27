@@ -1565,7 +1565,11 @@ non-zero so the broken runner is visible in systemd (Heimdall does not alert on 
 credential-bearing URLs must be https, or plain http to a loopback host (`127.0.0.1`, `localhost`,
 `[::1]`), without userinfo. `GATEWAY_READINESS_URL` may also be plain http to a Tailscale address that
 belongs to this machine, because the live gateway listens there. Any other plain-http gateway URL is a
-`runner-config` failure before any request, so the monitor key never leaves the machine in cleartext. The key
+`runner-config` failure before any request, so the monitor key never leaves the machine in cleartext.
+`HEIMDALL_SYNTHETIC_JOURNEYS_URL` may be plain http to Heimdall's Tailscale IPv4 address
+(`http://<address>:3033/api/synthetic-journeys`), because Heimdall serves plain http inside the tailnet,
+which encrypts it while Tailscale is up. A host name over plain http is refused (`delivery-config`, nothing sent), so use the
+address and not the MagicDNS name. The monitor key
 is sent only to `/models/residency`; public `/healthz` is called without it. Response bodies are read
 with a hard 64 KiB bound that stops the stream rather than buffering it. The
 Heimdall URL must also use the exact ingest path. Nothing from a response (model names, aliases, bodies) and no

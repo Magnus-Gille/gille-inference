@@ -6,7 +6,7 @@
  * Configuration comes only from the environment (host-owned private file, never argv):
  *   GATEWAY_READINESS_URL                gateway origin: https, or http only to loopback or this machine's own Tailscale address
  *   GATEWAY_READINESS_MONITOR_KEY        read-only monitor-scope key
- *   HEIMDALL_SYNTHETIC_JOURNEYS_URL      https://<heimdall>/api/synthetic-journeys
+ *   HEIMDALL_SYNTHETIC_JOURNEYS_URL      http://<heimdall's Tailscale IPv4 address>:3033/api/synthetic-journeys, or https; never http to a host name
  *   HEIMDALL_GATEWAY_JOURNEY_TOKEN       dedicated gateway journey credential
  *
  * Exit status: 0 when a runner-ok outcome (pass OR fail) was delivered — a failing dependency is
