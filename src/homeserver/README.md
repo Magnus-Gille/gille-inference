@@ -1106,7 +1106,7 @@ and never persisted); lookup is timing-safe. Each request then passes the spine:
 4. **Admission (two lanes)** — a single GPU-slot budget (`HOMESERVER_MAX_INFLIGHT`) is
    shared. **Guest** requests get an immediate `503 server_busy` when global slots are full
    (`Retry-After: HOMESERVER_BUSY_RETRY_AFTER_S`) or their per-key `maxParallel` is hit
-   (`Retry-After: 1`). **Owner** requests *queue* up to `HOMESERVER_OWNER_QUEUE_MAX_MS`
+   (`Retry-After: 1`); both waits grow to 30 s while the key keeps being refused. **Owner** requests *queue* up to `HOMESERVER_OWNER_QUEUE_MAX_MS`
    (code default `5000` ms) when global slots are full or their own positive, tracked per-key
    `maxParallel` cap is reached (owner preempts guest under contention; other keys are not
    blocked while global slots are free; `maxParallel <= 0` rejects immediately as

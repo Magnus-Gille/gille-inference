@@ -14,6 +14,15 @@ describe("error envelope", () => {
     expect(env.headers["Cache-Control"]).toBe("no-store");
   });
 
+  it.each(["maintenance", "model_hold", "key_parallel_cap", "at_capacity", "owner_queue_timeout", "lane_busy", "upstream_busy"] as const)(
+    "server_busy: the message says why and when to retry for %s (INFER-640)", (busyReason) => {
+      const { message } = makeError("server_busy", { retryAfterSeconds: 7, busyReason }).body.error;
+      expect(message).toMatch(/^The server is busy/);
+      expect(message).toMatch(/not a problem with your request\. Retry after 7s\.$/);
+      expect(message).not.toBe(makeError("server_busy", { retryAfterSeconds: 7 }).body.error.message);
+      expect(makeError("server_busy", { retryAfterSeconds: 7, busyReason, message: "own" }).body.error.message).toBe("own");
+    });
+
   it("server_busy: includes busy_reason only on server_busy", () => {
     const busy = makeError("server_busy", { retryAfterSeconds: 5, busyReason: "at_capacity" });
     expect(busy.body.error.busy_reason).toBe("at_capacity");

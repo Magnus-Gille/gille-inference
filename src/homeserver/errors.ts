@@ -65,6 +65,28 @@ export function toBusyReason(reason: string): BusyReason | undefined {
   return BUSY_REASONS.has(reason) ? (reason as BusyReason) : undefined;
 }
 
+/** What each busy reason means for the caller, and what to do besides waiting. Names no other caller. */
+const BUSY_EXPLANATIONS: Record<BusyReason, string> = {
+  maintenance: "The server is busy: it is reserved for maintenance and does not take this request until that ends.",
+  model_hold: "The server is busy: it is reserved for a long evaluation run and does not take this request meanwhile.",
+  key_parallel_cap: "The server is busy for your API key: the key already has as many requests running as its parallel limit allows. Wait for one of them to finish, or send fewer at once.",
+  at_capacity: "The server is busy: every slot is serving another request.",
+  owner_queue_timeout: "The server is busy: this request waited in the queue, but no slot opened in time. A retry joins the queue again; if this repeats, send fewer requests at once.",
+  lane_busy: "The server is busy: this endpoint is already processing as many requests as it can take at once.",
+  upstream_busy: "The server is busy: the model backend cannot take the request right now, for example because it is loading a model.",
+};
+
+/**
+ * The sentence a caller sees for a `server_busy` refusal (INFER-640): why it was refused, that the
+ * request itself is fine, and when to try again. Many harnesses show only this text, so it carries
+ * what `busy_reason` and `Retry-After` say. Shared by the HTTP and MCP surfaces.
+ */
+export function busyMessage(reason: BusyReason | undefined, retryAfterSeconds?: number): string {
+  const why = reason === undefined ? "The server is busy serving other requests." : BUSY_EXPLANATIONS[reason];
+  const when = retryAfterSeconds === undefined ? "Please retry after a moment." : `Retry after ${retryAfterSeconds}s.`;
+  return `${why} This is not a problem with your request. ${when}`;
+}
+
 /**
  * Closed, content-blind cause of a 502 `upstream_unavailable` (INFER-640): what the gateway itself
  * observed, never a backend message or a guess at why. `connection_failed`: no connection, so the
@@ -300,7 +322,8 @@ export function makeError(code: ErrorCode, opts: MakeErrorOptions = {}): ErrorEn
     headers,
     body: {
       error: {
-        message: opts.message ?? spec.message,
+        message: opts.message ?? (code === "server_busy" && opts.busyReason !== undefined
+          ? busyMessage(opts.busyReason, opts.retryAfterSeconds) : spec.message),
         type: spec.type,
         code,
         param: opts.param !== undefined ? opts.param : spec.param,

@@ -26,7 +26,7 @@ import { isSystemOneDecisionModel } from "./systemone-request.js";
 import { grantOnlyDenied } from "./grant-only-models.js";
 import { isEmbeddingModel } from "./embedding-request.js";
 import { checkQuota, recordUsage, type QuotaDecision } from "./quota.js";
-import { classifyUpstreamError, toBusyReason, type BusyReason, type ErrorCode } from "./errors.js";
+import { busyMessage, classifyUpstreamError, toBusyReason, type BusyReason, type ErrorCode } from "./errors.js";
 import { stripToolsForToolChoiceNone } from "./tool-choice-none.js";
 
 export type PromptUtility = "apply-template" | "tokenize";
@@ -234,7 +234,7 @@ export async function runPromptUtility(kind: PromptUtility, model: string, body:
     if (ctx.clientClosed?.aborted === true) return fail("client_closed", "Stopped: the client disconnected.");
     if (error instanceof AdmissionRejected) {
       const busyReason = toBusyReason(error.reason);
-      return { ...fail("server_busy", error.clientMessage ?? "The server is busy; the request was not started.", error.retryAfterSeconds),
+      return { ...fail("server_busy", error.clientMessage ?? busyMessage(busyReason, error.retryAfterSeconds), error.retryAfterSeconds),
         ...(busyReason === undefined ? {} : { busyReason }) } as PromptUtilityOutcome;
     }
     if (error instanceof InvalidUtilityResponse) return fail("upstream_unavailable", "The model server did not return a bounded native result. No count was estimated.");

@@ -11,7 +11,7 @@ import { isSystemOneDecisionModel } from "./systemone-request.js";
 import { grantOnlyDenied } from "./grant-only-models.js";
 import { isEmbeddingModel } from "./embedding-request.js";
 import { checkQuota, recordUsage } from "./quota.js";
-import { classifyUpstreamError } from "./errors.js";
+import { busyMessage, classifyUpstreamError, toBusyReason, type BusyReason } from "./errors.js";
 import { hasValidUtf16, parseTokenizeResponse } from "./tokenize-response.js";
 
 export const TOKENIZE_MAX_TEXT_BYTES = 16_384;
@@ -52,7 +52,7 @@ interface TokenizeContext {
   client?: string | null;
 }
 type ToolResult = { text: string; isError: boolean; structuredContent?: unknown; meta?: Record<string, unknown>; trace?: { traceOutcome: string; traceErrorClass?: string } };
-function failure(code: string, text: string, retryable = false, retryAfterSeconds?: number, traceOutcome = "error", busyReason?: "model_hold"): ToolResult {
+function failure(code: string, text: string, retryable = false, retryAfterSeconds?: number, traceOutcome = "error", busyReason?: BusyReason): ToolResult {
   return { text, isError: true, meta: { m5_code: code, retryable, ...(retryAfterSeconds === undefined ? {} : { retry_after_seconds: retryAfterSeconds }), ...(busyReason === undefined ? {} : { busy_reason: busyReason }) },
     trace: { traceOutcome, traceErrorClass: code } };
 }
@@ -145,7 +145,7 @@ export async function runTokenize(args: Record<string, unknown>, ctx: TokenizeCo
     const result = { model, ...parsed, add_special: false, parse_special: false };
     return { text: JSON.stringify(result), isError: false, structuredContent: result };
   } catch (error) {
-    if (error instanceof AdmissionRejected) return failure("server_busy", error.clientMessage ?? "The server is busy; tokenization was not started.", true, error.retryAfterSeconds, undefined, error.reason === "model_hold" ? "model_hold" : undefined);
+    if (error instanceof AdmissionRejected) return failure("server_busy", error.clientMessage ?? busyMessage(toBusyReason(error.reason), error.retryAfterSeconds), true, error.retryAfterSeconds, undefined, toBusyReason(error.reason));
     if (error instanceof InvalidTokenizeResponse) return failure("invalid_tokenizer_response", "The backend did not return a bounded native token/piece result. No token count was estimated.");
     const kind = classifyUpstreamError(error);
     if (kind !== null) return failure(kind, kind === "upstream_timeout" ? "The tokenizer request timed out." : "The tokenizer backend is unavailable.", true);
