@@ -20,7 +20,7 @@ jobs:
       ${{ (github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main') &&
           (github.event_name != 'schedule' || vars.CODE_HEALTH_COLLECTION_ENABLED == 'true') }}
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 25
     permissions:
       contents: read
       actions: read
@@ -124,7 +124,7 @@ jobs:
           success() && steps.conformance.outcome == 'success' && github.event_name != 'pull_request' &&
           ((github.event_name != 'schedule' || github.event.schedule != '47 4 * * 1' || steps.analyzer-dependencies.outcome == 'success') &&
            (github.event_name != 'workflow_dispatch' || !inputs.collect_static || steps.analyzer-dependencies.outcome == 'success'))
-        timeout-minutes: 5
+        timeout-minutes: 12
         env:
           CODE_HEALTH_GITHUB_TOKEN: ${{ github.token }}
           CODE_HEALTH_COLLECT_STATIC: ${{ (github.event_name == 'schedule' && github.event.schedule == '47 4 * * 1') || (github.event_name == 'workflow_dispatch' && inputs.collect_static) }}

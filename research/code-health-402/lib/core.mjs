@@ -386,7 +386,9 @@ export function summarizeCoverage(summary, expectedFiles) {
   const actualPaths = Object.keys(summary.files).sort();
   const expected = [...expectedFiles].sort();
   if (canonical(actualPaths) !== canonical(expected)) {
-    throw new TypeError(`coverage source inventory mismatch: expected ${expected.join(', ')}, got ${actualPaths.join(', ')}`);
+    const missing = expected.filter(file => !actualPaths.includes(file));
+    const extra = actualPaths.filter(file => !expected.includes(file));
+    throw new TypeError(`coverage source inventory mismatch: missing [${missing.join(', ')}], unexpected [${extra.join(', ')}]`);
   }
   const lines = summary.total.lines;
   if (!lines || !Number.isSafeInteger(lines.total) || !Number.isSafeInteger(lines.covered) || lines.total < 1 || lines.covered < 0 || lines.covered > lines.total) {

@@ -32,13 +32,15 @@ import {
   collect,
   collectCi,
   collectWithFallback,
+  coverageSourceFiles,
   gitWorkflowDigests,
   inferTriage,
   newCollectionRef,
   parseKnipReport,
   reportMarkdown,
-  runConcurrentStaticCollectors,
   runConcurrentStaticAndCiCollectors,
+  runConcurrentStaticCollectors,
+  runCoverageParts,
   runProcess,
 } from './collect.mjs';
 import { validateObjective } from '../../contracts/grimnir-code-health-v1/scripts/lib/code-health-objective.mjs';
@@ -485,6 +487,47 @@ test('coverage requires the declared unimported file and reconciles file totals'
   assert.deepEqual(result.profile_refs, ['ref:coverage-profile-clean']);
   assert.throws(() => summarizeCoverage({ ...summary, files: Object.fromEntries(Object.entries(summary.files).slice(0, 2)) }, files), /inventory mismatch/);
   assert.throws(() => summarizeCoverage({ ...summary, total: { lines: { total: 29, covered: 15 } } }, files), /does not equal/);
+});
+
+test('coverage scope declares every tracked TypeScript source file, imported or not', async () => {
+  const scope = JSON.parse(await readFile(path.join(ROOT, 'research/code-health-402/coverage-scope.json'), 'utf8'));
+  assert.deepEqual(coverageSourceFiles([
+    'src/a.ts', 'src/homeserver/op/b.ts', 'scripts/c.ts', 'src/types.d.ts', 'src/page.html', 'scripts/d.mjs', 'tests/a.test.ts', 'benchmarks/e.ts',
+  ], scope), ['src/a.ts', 'src/homeserver/op/b.ts', 'scripts/c.ts']);
+});
+
+test('coverage leaves out only existing test files that import no product source', async () => {
+  const scope = JSON.parse(await readFile(path.join(ROOT, 'research/code-health-402/coverage-scope.json'), 'utf8'));
+  assert.ok(scope.test_exclusions.length > 0);
+  for (const file of scope.test_exclusions) {
+    const text = await readFile(path.join(ROOT, file), 'utf8');
+    assert.doesNotMatch(text, /(?:from|import\(|import)\s*['"`][^'"`]*\/(?:src|scripts|helpers)\//, `${file} imports product source, so its coverage would be lost`);
+  }
+});
+
+test('coverage merges only when every part passed, within the target and snapshot caps', async () => {
+  const collectParts = async results => {
+    const calls = [];
+    const outcome = await runCoverageParts({
+      command: 'vitest', scratchRoot: '/scratch', now: () => 1_000,
+      runCommand: async (command, args, options) => {
+        calls.push({ step: args.find(arg => /^--(?:shard|mergeReports)=/.test(arg)), ...options });
+        return { exitCode: results[calls.length - 1] ?? 0, elapsedMs: 5 };
+      },
+    });
+    return { calls, outcome };
+  };
+  const passed = await collectParts([]);
+  assert.deepEqual(passed.calls.map(call => call.step), ['--shard=1/3', '--shard=2/3', '--shard=3/3', '--mergeReports=/scratch/blobs']);
+  assert.ok(passed.calls.every(call => call.timeoutMs === 180_000 && call.deadline === 601_000));
+  assert.equal(passed.outcome.complete, true);
+  assert.ok(passed.outcome.runs.every(run => !run.args.join(' ').includes('/scratch')), 'evidence must not retain the scratch path');
+
+  for (const [results, attempted] of [[[1], 1], [[0, 124], 2], [[0, 0, 0, 1], 4]]) {
+    const failed = await collectParts(results);
+    assert.equal(failed.calls.length, attempted, 'nothing runs after a failed part');
+    assert.equal(failed.outcome.complete, false);
+  }
 });
 
 test('Vitest top-level coverage summaries normalize absolute file keys and retain unimported files', () => {
@@ -1125,10 +1168,9 @@ test('local static collection smoke emits a truthful partial artifact', { skip: 
     assert.ok(['failed', 'unknown'].includes(result.objective.metrics.unused_candidates.status));
     const coverageMetric = result.objective.metrics.coverage;
     assert.equal(coverageMetric.status, 'measured', 'opt-in real smoke must exercise actual pinned coverage successfully');
-    assert.equal(coverageMetric.payload.covered, 186);
-    assert.equal(coverageMetric.payload.eligible, 246);
-    assert.equal(coverageMetric.payload.emitted_source_files, 3);
-    assert.equal(coverageMetric.payload.eligible_source_files, 3);
+    assert.ok(coverageMetric.payload.covered > 0);
+    assert.ok(coverageMetric.payload.eligible_source_files > 300, 'the whole product source is eligible');
+    assert.equal(coverageMetric.payload.emitted_source_files, coverageMetric.payload.eligible_source_files);
     assert.equal(coverageMetric.payload.source_inventory, 'complete-declared-inventory');
     assert.equal(result.objective.metrics.ci_first_attempt.status, 'unknown');
     assert.equal(result.objective.metrics.confirmed_regressions.status, 'unknown');
@@ -1139,16 +1181,9 @@ test('local static collection smoke emits a truthful partial artifact', { skip: 
     assert.deepEqual(manifestOnDisk, result.manifest);
     const coverageSummary = JSON.parse(await readFile(path.join(outputDir, 'evidence/coverage/coverage-summary.json'), 'utf8'));
     if (coverageSummary.files) {
-      assert.deepEqual(Object.keys(coverageSummary.files).sort(), [
-        'src/homeserver/errors.ts',
-        'src/homeserver/image-sidecar.ts',
-        'src/homeserver/task-type-identity.ts',
-      ]);
-      assert.equal(coverageSummary.total.lines.total, 246);
-      assert.equal(coverageSummary.total.lines.covered, 186);
-      assert.deepEqual(coverageSummary.files['src/homeserver/image-sidecar.ts'].lines, {
-        total: 51, covered: 0, skipped: 0, pct: 0,
-      });
+      assert.equal(Object.keys(coverageSummary.files).length, coverageMetric.payload.eligible_source_files);
+      assert.equal(coverageSummary.files['src/homeserver/image-sidecar.ts'].lines.covered, 0, 'unimported source counts as uncovered');
+      assert.equal(coverageSummary.total.lines.total, coverageMetric.payload.eligible);
     } else {
       assert.equal(result.objective.metrics.coverage.status, 'failed');
     }

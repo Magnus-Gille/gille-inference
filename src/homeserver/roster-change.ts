@@ -13,6 +13,7 @@
  * The reviewed config is deploy/roster/current.json. The spec keeps its /operator-resolve/
  * placeholders; the config maps each placeholder prefix to a real directory on the box.
  */
+import { GateBAbort } from "./gate-b-calibration.js";
 import type { GufoServingSpec, LlamaServingSpec, LoomServingSpec, ManualServingSpec } from "./manual-promotion.js";
 import { parseManualSpec } from "./manual-promotion.js";
 import { gatewayRevisionProblem, pinnedInputsProblems, residentDriftProblem } from "./release-canary.js";
@@ -387,7 +388,7 @@ export function rosterWindowTtlSeconds(nowMs: number, windowEndMs: number, windo
   const reserve = ROSTER_LIMITS.drainSeconds + ROSTER_LIMITS.endMarginSeconds;
   const ttl = Math.min(Math.floor((windowEndMs - nowMs) / 1000) - reserve, windowSeconds - reserve);
   if (!Number.isFinite(ttl) || ttl < ROSTER_LIMITS.minWorkSeconds) {
-    throw new Error("less than 23 minutes of the approved roster window remain; not starting");
+    throw new GateBAbort("less than 23 minutes of the approved roster window remain; not starting");
   }
   return ttl;
 }
