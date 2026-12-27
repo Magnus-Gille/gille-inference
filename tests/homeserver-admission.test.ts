@@ -366,7 +366,7 @@ describe("AdmissionController", () => {
       (e: unknown) => e,
     );
     expect(err).toBeInstanceOf(AdmissionRejected);
-    expect(err).toMatchObject({ reason: "owner_queue_timeout", retryAfterSeconds: 1 });
+    expect(err).toMatchObject({ reason: "owner_queue_timeout", retryAfterSeconds: 2 });
     expect(ctrl.snapshot()).toMatchObject({ inflight: 1, ownerQueued: 0 });
     expect(ctrl.occupancy().rejections.byReason.owner_queue_timeout).toBe(1);
     rel1();
@@ -904,5 +904,73 @@ describe("bench/maintenance mode (#108)", () => {
       const ownerRelease = await reconstructed.acquire(reqFor("owner"));
       ownerRelease();
     });
+  });
+});
+
+describe("Retry-After while a key keeps being refused (INFER-640)", () => {
+  const setup = (maxInflight = 1) => {
+    const clock = { ms: 0 };
+    const ctrl = new AdmissionController({
+      maxInflight, ownerQueueMaxMs: 120_000, retryAfterAtCapSeconds: 2, monotonicNow: () => clock.ms,
+    });
+    const refuse = async (keyId: string | undefined, over: Partial<AdmissionRequest> = {}): Promise<AdmissionRejected> => {
+      const err = await ctrl.acquire(reqFor("guest", { keyId, isolatedKey: keyId, ...over })).then(() => null, (e: unknown) => e);
+      expect(err).toBeInstanceOf(AdmissionRejected);
+      return err as AdmissionRejected;
+    };
+    return { clock, ctrl, refuse };
+  };
+
+  it("grows with the time the key has been turned away, up to 30 s, for a client that waits as told", async () => {
+    const { clock, ctrl, refuse } = setup();
+    await ctrl.acquire(reqFor("owner", { keyId: "owner" }));
+    const waits: number[] = [];
+    for (let i = 0; i < 8; i++) {
+      const { retryAfterSeconds } = await refuse("guest-a");
+      waits.push(retryAfterSeconds);
+      clock.ms += retryAfterSeconds * 1000;
+    }
+    expect(waits).toEqual([2, 2, 4, 8, 16, 30, 30, 30]);
+    expect((await refuse("guest-b")).retryAfterSeconds).toBe(2);
+  });
+
+  it("does not grow for a burst of parallel requests", async () => {
+    const { ctrl, refuse } = setup();
+    await ctrl.acquire(reqFor("owner", { keyId: "owner" }));
+    for (let i = 0; i < 20; i++) expect((await refuse("guest-a")).retryAfterSeconds).toBe(2);
+  });
+
+  it("starts over once the key is admitted, and after 90 s without a refusal", async () => {
+    const { clock, ctrl, refuse } = setup();
+    let release = await ctrl.acquire(reqFor("owner", { keyId: "owner" }));
+    await refuse("guest-a");
+    clock.ms += 20_000;
+    expect((await refuse("guest-a")).retryAfterSeconds).toBe(20);
+    release();
+    (await ctrl.acquire(reqFor("guest", { keyId: "guest-a", isolatedKey: "guest-a" })))();
+    release = await ctrl.acquire(reqFor("owner", { keyId: "owner" }));
+    expect((await refuse("guest-a")).retryAfterSeconds).toBe(2);
+    clock.ms += 90_001;
+    expect((await refuse("guest-a")).retryAfterSeconds).toBe(2);
+    release();
+  });
+
+  it("starts at 1 s for a guest at its own parallel cap, and never grows for a shared static key", async () => {
+    const { clock, ctrl, refuse } = setup(2);
+    const capped = { keyMaxParallel: 1, keyInflight: 1 };
+    expect(await refuse("guest-a", capped)).toMatchObject({ reason: "key_parallel_cap", retryAfterSeconds: 1 });
+    clock.ms += 10_000;
+    expect(await refuse("guest-a", capped)).toMatchObject({ reason: "key_parallel_cap", retryAfterSeconds: 10 });
+    await ctrl.acquire(reqFor("owner", { keyId: "o1" }));
+    await ctrl.acquire(reqFor("owner", { keyId: "o2" }));
+    for (let i = 0; i < 2; i++) {
+      expect((await refuse("static:user", { isolatedKey: undefined })).retryAfterSeconds).toBe(2);
+      clock.ms += 10_000;
+    }
+  });
+
+  it("says that waiting will not help a key whose parallel limit is 0", async () => {
+    const { refuse } = setup();
+    expect((await refuse("guest-a", { keyMaxParallel: 0 })).clientMessage).toMatch(/limit is 0.*Retrying will not help/);
   });
 });

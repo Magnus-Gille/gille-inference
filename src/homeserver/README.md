@@ -1106,18 +1106,18 @@ and never persisted); lookup is timing-safe. Each request then passes the spine:
 4. **Admission (two lanes)** — a single GPU-slot budget (`HOMESERVER_MAX_INFLIGHT`) is
    shared. **Guest** requests get an immediate `503 server_busy` when global slots are full
    (`Retry-After: HOMESERVER_BUSY_RETRY_AFTER_S`) or their per-key `maxParallel` is hit
-   (`Retry-After: 1`). **Owner** requests *queue* up to `HOMESERVER_OWNER_QUEUE_MAX_MS`
+   (`Retry-After: 1`); both waits grow to 30 s while a minted key keeps being refused. **Owner** requests *queue* up to `HOMESERVER_OWNER_QUEUE_MAX_MS`
    (code default `5000` ms) when global slots are full or their own positive, tracked per-key
    `maxParallel` cap is reached (owner preempts guest under contention; other keys are not
    blocked while global slots are free; `maxParallel <= 0` rejects immediately as
    `key_parallel_cap`). Disconnecting while queued removes the waiter without consuming a
    slot or counting a refusal. If the queue deadline expires on either global capacity or
    per-key `maxParallel`, the gateway records `owner_queue_timeout` in `GET /admin/admission`
-   and returns `503 server_busy` with `Retry-After: max(1, ceil(HOMESERVER_OWNER_QUEUE_MAX_MS / 1000))`.
-   HTTP clients receive `error.code: "server_busy"`, `Cache-Control: no-store`, `Retry-After`,
+   and returns `503 server_busy` with `Retry-After: HOMESERVER_BUSY_RETRY_AFTER_S`, because a
+   retry waits in the queue again. HTTP clients receive `error.code: "server_busy"`, `Cache-Control: no-store`, `Retry-After`,
    and a closed content-blind `error.busy_reason` (`"maintenance"`, `"model_hold"`, `"key_parallel_cap"`,
    `"at_capacity"`, `"owner_queue_timeout"`, `"lane_busy"`, or `"upstream_busy"`; MCP `ask` also
-   sets `_meta.retryable: true` and `_meta.retry_after_seconds`). Retry with bounded attempts,
+   sets `_meta.retryable: true`, `_meta.retry_after_seconds` and `_meta.busy_reason`). Retry with bounded attempts,
    `Retry-After` backoff with jitter, and a caller deadline; with `max_parallel: 1`, harnesses
    should serialize calls on that key rather than fanning out parallel subagents. Do not blindly
    retry `402` or unknown post-dispatch/streaming outcomes. See `docs/gateway-api-contract.md` for
@@ -1624,7 +1624,7 @@ HOMESERVER_M5_AMORTIZED_USD_PER_MTOK=0        # hardware amortization allocation
 HOMESERVER_USD_TO_SEK=10.5                    # dashboard conversion for savings panels
 HOMESERVER_MAX_INFLIGHT=2                      # GPU slot budget (concurrent requests)
 HOMESERVER_OWNER_QUEUE_MAX_MS=5000            # how long an owner may queue for a slot
-HOMESERVER_BUSY_RETRY_AFTER_S=2               # Retry-After on a guest 503 at capacity
+HOMESERVER_BUSY_RETRY_AFTER_S=2               # first Retry-After on a guest 503 at capacity, and on an owner queue timeout
 HOMESERVER_HOST_MEMORY_ADMISSION=off          # whole-host memory check before a model start (#350): off (default) | shadow (log only, never rejects) | enforce
 HOMESERVER_HOST_MEMORY_MODEL_BUDGETS_GIB=     # comma-separated modelId=peakGiB[:reclaimGiB] (decimals ok): peak host memory a start may need, and optionally a conservative lower bound on what evicting the model releases (<= peak; absent = no eviction credit); invalid entries, and every entry for a model id listed twice, are dropped and counted (never named, so pasted secret text cannot reach shared logs) at startup; check the local env file to find them; uncalibrated
 HOMESERVER_HOST_MEMORY_RESERVE_GIB=20         # host memory that must remain free after a start (INFER-604: = the job queue floor F; keep any override >= 20)

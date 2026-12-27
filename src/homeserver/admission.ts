@@ -26,6 +26,14 @@ export const MODEL_HOLD_MAX_MS = 48 * 3_600_000;
 /** Longest Retry-After on a refusal by a model hold: the hold can be lifted before its deadline. */
 const MODEL_HOLD_RETRY_AFTER_MAX_S = 900;
 
+/**
+ * Longest Retry-After on a refusal for lack of a slot (INFER-640). Below 60 s, because common SDKs
+ * ignore a longer wait and fall back to their own, much shorter, backoff.
+ */
+export const BUSY_RETRY_AFTER_MAX_S = 30;
+/** A key refused again within this time is still in the same busy spell. */
+const BUSY_SPELL_GAP_MS = 90_000;
+
 /** Admin view of an active model hold (INFER-700). */
 export interface ModelHoldStatus {
   /** Changes when a new hold starts, so a runner can tell that its own hold was lost. */
@@ -128,6 +136,12 @@ export interface AdmissionRequest {
    * non-owner lane.
    */
   client?: string | null;
+  /**
+   * Hash of the caller's own minted key, for the growing Retry-After (INFER-640). Omitted for shared
+   * static keys, whose aliases stand for several callers: a wait that grew with one caller's
+   * refusals would show them to another.
+   */
+  isolatedKey?: string;
   /** Live cap lookup for queued owner waiters when key limits change in place (INFER-641). */
   resolveKeyMaxParallel?: () => number | undefined;
   /** Occupancy-view attribution when `keyId`/`requestedModel` describe a worker, not the caller. */
@@ -269,7 +283,8 @@ export const MAINTENANCE_RETRY_AFTER_DEFAULT = 30;
  *     (issue #108: a heavy job has reserved the box; owners are unaffected and fall through).
  *  1. Per-key cap: keyInflight >= keyMaxParallel → queue for owner when keyMaxParallel > 0
  *     and keyId is non-empty (maxWaitMs = ownerQueueMaxMs); otherwise reject 503
- *     (Retry-After = ownerQueueMaxMs/1000 for owner, 1 for guest).
+ *     (Retry-After = ownerQueueMaxMs/1000 for owner, 1 for guest). The controller lengthens the
+ *     guest waits here and in rule 3 while a minted key keeps being refused (guestRetryAfter).
  *  2. Free slot (inflight < maxInflight) → admit.
  *  3. At cap + guest → reject 503, Retry-After = retryAfterAtCapSeconds.
  *  4. At cap + owner → queue, maxWaitMs = ownerQueueMaxMs.
@@ -469,6 +484,8 @@ export class AdmissionController {
   private nextOccupancyId = 1;
   /** Rejection counts in fixed time buckets; pruned to the rolling window on every write/read. */
   private rejectionBuckets: Array<{ startMs: number; counts: Record<AdmissionRejectionReason, number> }> = [];
+  /** Per minted guest key: when its current run of slot refusals began and when the last one was (monotonic). */
+  private busySpells = new Map<string, { sinceMs: number; lastMs: number }>();
   private now: () => number;
   /** Clock for the rejection window; monotonic in production, the injected clock in tests. */
   private monotonicNow: () => number;
@@ -595,7 +612,7 @@ export class AdmissionController {
         liveKeyMaxParallel = req.resolveKeyMaxParallel() ?? req.keyMaxParallel;
       } catch {
         if (req.internalRetry !== true) this.recordRejection("key_parallel_cap");
-        throw new AdmissionRejected(this.retryAfterAtCapSeconds, "key_parallel_cap");
+        throw this.unreadableCapRefusal();
       }
     }
     // INFER-528: the caller's per-key count is incremented only after its own async work (host
@@ -625,6 +642,8 @@ export class AdmissionController {
     if (decision.decision === "admit") {
       this.inflight++;
       this.incKeyInflight(req.keyId);
+      // Guests never queue, so this is the only place their busy spell can end.
+      if (req.isolatedKey !== undefined) this.busySpells.delete(req.isolatedKey);
       const id = this.nextOccupancyId++;
       this.slots.set(id, slotMeta(id, req, this.now(), false));
       return this.makeRelease(req.keyId, id);
@@ -633,7 +652,9 @@ export class AdmissionController {
       if (req.internalRetry !== true) this.recordRejection(decision.reason);
       throw decision.reason === "model_hold"
         ? this.modelHoldRefusal() ?? new AdmissionRejected(decision.retryAfterSeconds, decision.reason)
-        : new AdmissionRejected(decision.retryAfterSeconds, decision.reason);
+        : liveKeyMaxParallel <= 0 && decision.reason === "key_parallel_cap"
+          ? this.zeroCapRefusal(decision.retryAfterSeconds)
+          : new AdmissionRejected(this.guestRetryAfter(req, decision), decision.reason);
     }
     // queue (owner only)
     return new Promise<() => void>((resolve, reject) => {
@@ -649,7 +670,9 @@ export class AdmissionController {
       };
       const cancel = () => discard(new AdmissionCancelled());
       const timer = setTimeout(() => discard(
-        new AdmissionRejected(Math.max(1, Math.ceil(this.ownerQueueMaxMs / 1000)), "owner_queue_timeout"),
+        // The caller has already waited the whole queue bound and lost its place, so it is asked
+        // back soon: a retry waits in the queue, not outside it.
+        new AdmissionRejected(this.retryAfterAtCapSeconds, "owner_queue_timeout"),
       ), decision.maxWaitMs);
       waiter = {
         resolve, reject, timer,
@@ -697,6 +720,39 @@ export class AdmissionController {
     };
     this.background = { abort, drained, release };
     return release;
+  }
+
+  /**
+   * Retry-After for a guest refusal that ends when a slot opens (INFER-640). The gateway cannot know when
+   * that is, so the wait grows with how long this key has been turned away: the decision's own wait at first, then
+   * as long again as the spell has lasted, up to BUSY_RETRY_AFTER_MAX_S. Elapsed time rather than
+   * a count, so a burst of parallel requests or a client that ignores the hint is not pushed out
+   * faster than one that waits. An admitted request ends the spell. Advice only: a retry that comes
+   * early is judged like any other.
+   */
+  private guestRetryAfter(req: AdmissionRequest, decision: { retryAfterSeconds: number; reason: AdmissionRejectionReason }): number {
+    const base = decision.retryAfterSeconds;
+    if (decision.reason !== "at_capacity" && decision.reason !== "key_parallel_cap") return base;
+    if (req.lane !== "guest" || req.isolatedKey === undefined) return base;
+    const nowMs = this.monotonicNow();
+    for (const [key, spell] of this.busySpells) {
+      if (nowMs - spell.lastMs > BUSY_SPELL_GAP_MS) this.busySpells.delete(key);
+    }
+    const spell = this.busySpells.get(req.isolatedKey) ?? { sinceMs: nowMs, lastMs: nowMs };
+    spell.lastMs = nowMs;
+    this.busySpells.set(req.isolatedKey, spell);
+    return Math.max(base, Math.min(BUSY_RETRY_AFTER_MAX_S, Math.ceil((nowMs - spell.sinceMs) / 1000)));
+  }
+
+  /** A key whose parallel limit is 0 can never be admitted; the usual "wait" would mislead. */
+  private zeroCapRefusal(retryAfterSeconds: number): AdmissionRejected {
+    return new AdmissionRejected(retryAfterSeconds, "key_parallel_cap",
+      "The server is busy for your API key: the key's parallel limit is 0, so it cannot run any request. Retrying will not help until the operator raises the limit.");
+  }
+
+  private unreadableCapRefusal(): AdmissionRejected {
+    return new AdmissionRejected(this.retryAfterAtCapSeconds, "key_parallel_cap",
+      `The server is busy: it could not read the parallel limit of your API key just now. This is not a problem with your request. Retry after ${this.retryAfterAtCapSeconds}s.`);
   }
 
   private incKeyInflight(keyId: string | undefined): void {
@@ -754,7 +810,7 @@ export class AdmissionController {
           this.ownerWaiters.splice(i, 1);
           w.cleanup();
           if (w.req.internalRetry !== true) this.recordRejection("key_parallel_cap");
-          w.reject(new AdmissionRejected(this.retryAfterAtCapSeconds, "key_parallel_cap"));
+          w.reject(this.unreadableCapRefusal());
           continue;
         }
       }
@@ -762,7 +818,7 @@ export class AdmissionController {
         this.ownerWaiters.splice(i, 1);
         w.cleanup();
         if (w.req.internalRetry !== true) this.recordRejection("key_parallel_cap");
-        w.reject(new AdmissionRejected(this.retryAfterAtCapSeconds, "key_parallel_cap"));
+        w.reject(this.zeroCapRefusal(this.retryAfterAtCapSeconds));
         continue;
       }
       if (currentKeyInflight >= liveCap) {

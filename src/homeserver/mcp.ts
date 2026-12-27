@@ -42,7 +42,7 @@ import { canonicalizeModelTrusted, getTrustedCatalogue } from "./catalogue.js";
 import { identitySubject, reconcileCompletionIdentity, rosterIdentityOf } from "./served-model-identity.js";
 import { modelFailureBackoffFor } from "./model-failure-backoff-state.js";
 import type { ModelFailureBackoff } from "./model-failure-backoff.js";
-import { classifyUpstreamError, makeError } from "./errors.js";
+import { busyMessage, classifyUpstreamError, makeError, toBusyReason, type BusyReason } from "./errors.js";
 import {
   describeBlindContextAvailability,
   describeKeyScopedBlindContextAvailability,
@@ -162,7 +162,7 @@ const ASK_DESCRIPTION =
   "For grammar-constrained JSON output, explicitly pass response_format {type:'json_object'} or {type:'json_schema',json_schema:{name,schema,strict?}}; omission preserves the model's default output. " +
   "Successful calls return the model text plus structuredContent {model,text,finish_reason,truncated,metered,usage}. " +
   "A token-limit finish (finish_reason=length) returns isError:true while preserving the partial text in content and the same structuredContent; the truncated call is already metered and any retry is a new billable call. " +
-  "Any other failure returns isError:true with the reason as text and the cause in _meta {m5_code, retryable, retry_after_seconds}; rate limits also include quota details {reason, scope, window, limit, requested, counted, retry_after_seconds}. Isolated keys also receive used_before; shared static tiers do not. Retry only when retryable is true, after retry_after_seconds when given. " +
+  "Any other failure returns isError:true with the reason as text and the cause in _meta {m5_code, retryable, retry_after_seconds}, plus busy_reason for server_busy; rate limits also include quota details {reason, scope, window, limit, requested, counted, retry_after_seconds}. Isolated keys also receive used_before; shared static tiers do not. Retry only when retryable is true, after retry_after_seconds when given. " +
   "For multi-section work that must finish inside max_tokens, opt into output_profile='complete-within-budget'; it prioritizes structural completion and uses low reasoning effort on gpt-oss. " +
   "Use this liberally for bounded work to save cost and keep data local. " +
   "Call list_models for the live, content-blind ask.files capability state before using file " +
@@ -878,7 +878,7 @@ export type RunChatResult =
       /** Present when the gateway knows how long the caller should wait before retrying. */
       retryAfterSeconds?: number;
       /** Machine-readable backpressure cause for server_busy rejections. */
-      busyReason?: "upstream_busy" | "model_hold";
+      busyReason?: BusyReason;
       /** Sanitized backend failure detail; never contains the backend error or URL. */
       reason?: BackendFailureReason;
       /** Trust boundary that produced a sanitized reason. */
@@ -1227,7 +1227,7 @@ export async function runChatCompletion(
       route: "ask",
       client: principal.tier === "owner" ? (args.client ?? null) : null,
       ...(principal.keyHash !== null
-        ? { resolveKeyMaxParallel: () => lookupActiveKeyByAlias(principal.alias)?.maxParallel }
+        ? { isolatedKey: principal.keyHash, resolveKeyMaxParallel: () => lookupActiveKeyByAlias(principal.alias)?.maxParallel }
         : {}),
       ...(args.admissionInternal === true ? { internalRetry: true } : {}),
     }, args.abortSignal);
@@ -1254,13 +1254,14 @@ export async function runChatCompletion(
       // counter and logs a content-blind "/mcp/ask" busy row.
       recordAdmissionRejection(principal.tier);
       logInferenceFailure(503, "busy", "server_busy", "busy");
+      const busyReason = toBusyReason(err.reason);
       return {
         ok: false,
         requestId: inferenceRequestId,
         code: "server_busy",
-        message: err.clientMessage ?? `The server is busy. Retry after ${err.retryAfterSeconds}s.`,
+        message: err.clientMessage ?? busyMessage(busyReason, err.retryAfterSeconds),
         retryAfterSeconds: err.retryAfterSeconds,
-        ...(err.reason === "model_hold" ? { busyReason: "model_hold" as const } : {}),
+        ...(busyReason === undefined ? {} : { busyReason }),
         traceOutcome: "busy",
         traceErrorClass: "server_busy",
       };
@@ -1545,7 +1546,7 @@ export async function runChatCompletion(
         ok: false,
         requestId: inferenceRequestId,
         code: "server_busy",
-        message: `The server is busy. Retry after ${cfg.busyRetryAfterSeconds}s.`,
+        message: busyMessage("upstream_busy", cfg.busyRetryAfterSeconds),
         retryAfterSeconds: cfg.busyRetryAfterSeconds,
         busyReason: "upstream_busy",
         retryable: true,
