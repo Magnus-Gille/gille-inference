@@ -29,6 +29,7 @@ describe("ExclusiveMaintenanceWindow", () => {
     let now = 1_000;
     const window = new ExclusiveMaintenanceWindow(ctrl, {
       acquireLease: async () => ({ release: async () => { releases++; } }),
+      residencyQuietMs: 0,
       observeRunning: async () => [{ model: "m1", state: "ready", ttlSeconds: 30 }],
       now: () => now,
       sleep: async () => { now += 1; },
@@ -53,6 +54,7 @@ describe("ExclusiveMaintenanceWindow", () => {
     let now = 0;
     const window = new ExclusiveMaintenanceWindow(ctrl, {
       acquireLease: async () => ({ release: async () => { releases++; } }),
+      residencyQuietMs: 0,
       observeRunning: async () => [],
       now: () => now,
       sleep: async (ms) => { now += ms; },
@@ -70,6 +72,7 @@ describe("ExclusiveMaintenanceWindow", () => {
     let now = 0;
     const window = new ExclusiveMaintenanceWindow(ctrl, {
       acquireLease: async () => ({ release: async () => undefined }),
+      residencyQuietMs: 0,
       observeRunning: async () => [],
       now: () => now,
       sleep: async () => { now++; },
@@ -89,6 +92,7 @@ describe("ExclusiveMaintenanceWindow", () => {
     let now = 0;
     const window = new ExclusiveMaintenanceWindow(ctrl, {
       acquireLease: async () => ({ release: async () => undefined }),
+      residencyQuietMs: 0,
       observeRunning: async () => {
         calls++;
         return [{ model: "m1", state: calls === 1 ? "starting" : "ready", ttlSeconds: 30 }];
@@ -101,6 +105,42 @@ describe("ExclusiveMaintenanceWindow", () => {
     await window.close(opened.token);
   });
 
+  it("waits out an eviction and the hidden gap before an abandoned start becomes visible (INFER-698)", async () => {
+    const ctrl = controller();
+    let now = 0;
+    // What llama-swap shows after a client left during a swap from m1 to m2.
+    const residency = () => now < 3_000 ? [{ model: "m1", state: "stopping", ttlSeconds: null }]
+      : now < 4_500 ? []
+      : now < 9_000 ? [{ model: "m2", state: "starting", ttlSeconds: null }]
+      : [{ model: "m2", state: "ready", ttlSeconds: null }];
+    const window = new ExclusiveMaintenanceWindow(ctrl, {
+      acquireLease: async () => ({ release: async () => undefined }),
+      observeRunning: async () => residency(),
+      now: () => now,
+      sleep: async (ms) => { now += ms; },
+    });
+    const opened = await window.open({ ttlMs: 60_000, drainTimeoutMs: 60_000, model: "m1", purpose: "test" });
+    expect(opened.evidence.runningModels).toEqual([{ model: "m2", state: "ready", ttlSeconds: null }]);
+    expect(now).toBeGreaterThanOrEqual(11_000);
+    await window.close(opened.token);
+  });
+
+  it("refuses the window while a model is still stopping, and a drain timeout no longer than the quiet time (INFER-698)", async () => {
+    const ctrl = controller();
+    let now = 0;
+    const window = new ExclusiveMaintenanceWindow(ctrl, {
+      acquireLease: async () => ({ release: async () => undefined }),
+      observeRunning: async () => [{ model: "m1", state: "stopping", ttlSeconds: null }],
+      now: () => now,
+      sleep: async (ms) => { now += ms; },
+    });
+    await expect(window.open({ ttlMs: 60_000, drainTimeoutMs: 10_000, model: "m1", purpose: "test" }))
+      .rejects.toBeInstanceOf(MaintenanceWindowDrainError);
+    await expect(window.open({ ttlMs: 60_000, drainTimeoutMs: 2_000, model: "m1", purpose: "test" }))
+      .rejects.toBeInstanceOf(RangeError);
+    expect(ctrl.snapshot().maintenanceMode).toBe(false);
+  });
+
   it("releases the lease and restores admission when the operator disconnects during drain", async () => {
     const ctrl = controller();
     const activeRelease = await ctrl.acquire(req("owner"));
@@ -108,6 +148,7 @@ describe("ExclusiveMaintenanceWindow", () => {
     let releases = 0;
     const window = new ExclusiveMaintenanceWindow(ctrl, {
       acquireLease: async () => ({ release: async () => { releases++; } }),
+      residencyQuietMs: 0,
       observeRunning: async () => [],
       sleep: async () => { abort.abort(); },
     });
@@ -128,6 +169,7 @@ describe("ExclusiveMaintenanceWindow", () => {
     let releases = 0;
     const window = new ExclusiveMaintenanceWindow(ctrl, {
       acquireLease: async () => ({ release: async () => { releases++; } }),
+      residencyQuietMs: 0,
       observeRunning: async () => [],
     });
     await window.open({ ttlMs: 10, drainTimeoutMs: 100, model: "m1", purpose: "test" });
@@ -142,6 +184,7 @@ describe("ExclusiveMaintenanceWindow", () => {
     let finishRelease!: () => void;
     const window = new ExclusiveMaintenanceWindow(ctrl, {
       acquireLease: async () => ({ release: () => new Promise<void>((resolve) => { finishRelease = resolve; }) }),
+      residencyQuietMs: 0,
       observeRunning: async () => [],
     });
     const { token } = await window.open({ ttlMs: 60_000, drainTimeoutMs: 500, model: "m1", purpose: "test" });
@@ -167,6 +210,7 @@ describe("ExclusiveMaintenanceWindow", () => {
     let state = "starting";
     const window = new ExclusiveMaintenanceWindow(ctrl, {
       acquireLease: async () => ({ release: async () => undefined }),
+      residencyQuietMs: 0,
       observeRunning: async () => [{ model: "m1", state, ttlSeconds: null }],
       now: () => now,
       sleep: async (ms) => { now += ms; },
@@ -190,6 +234,7 @@ describe("ExclusiveMaintenanceWindow", () => {
     let reads = 0;
     const window = new ExclusiveMaintenanceWindow(ctrl, {
       acquireLease: async () => ({ release: async () => undefined }),
+      residencyQuietMs: 0,
       observeRunning: async () => { if (++reads === 2) now += 5_000; return []; },
       now: () => now,
       sleep: async (ms) => { now += ms; },
@@ -207,6 +252,7 @@ describe("ExclusiveMaintenanceWindow", () => {
     let slowRead = true;
     const window = new ExclusiveMaintenanceWindow(ctrl, {
       acquireLease: async () => ({ release: async () => { now += 5_000; seen.push(ctrl.maintenanceScopeNow()); } }),
+      residencyQuietMs: 0,
       observeRunning: async () => { if (slowRead) { now += 50_000; seen.push(ctrl.maintenanceScopeNow()); } return []; },
       now: () => now,
       sleep: async (ms) => { now += ms; },
@@ -228,6 +274,7 @@ describe("ExclusiveMaintenanceWindow", () => {
     const ctrl = new AdmissionController({ maxInflight: 1, ownerQueueMaxMs: 20, retryAfterAtCapSeconds: 1, now: () => now });
     const window = new ExclusiveMaintenanceWindow(ctrl, {
       acquireLease: async () => ({ release: async () => undefined }),
+      residencyQuietMs: 0,
       observeRunning: async () => [],
       now: () => now,
       sleep: async (ms) => { now += ms; },
@@ -249,6 +296,7 @@ describe("ExclusiveMaintenanceWindow", () => {
         onLeaseLost = options.onLeaseLost;
         return { release: async () => { releases++; } };
       },
+      residencyQuietMs: 0,
       observeRunning: async () => [],
     });
     await window.open({ ttlMs: 1_000, drainTimeoutMs: 100, model: "m1", purpose: "test" });

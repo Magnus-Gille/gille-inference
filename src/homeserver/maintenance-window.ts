@@ -6,6 +6,15 @@ import { JobQueueHoldError, JobQueueHoldTooLongError, type JobQueueHold, type Jo
 const JOB_HOLD_MARGIN_S = 5;
 /** How long the fence stands at most while an ended window releases its GPU lease. */
 const CLOSE_FENCE_MS = 30_000;
+/**
+ * How long residency must be observed unchanged, with no model starting or stopping, before the
+ * window opens (INFER-698). llama-swap finishes a swap it has begun even when the client is gone,
+ * and between accepting the request, stopping the evicted model and starting the new one `/running`
+ * shows no sign of the new model. Those gaps measured a few milliseconds; this leaves a wide margin.
+ */
+const RESIDENCY_QUIET_MS = 2_000;
+/** llama-swap states that change on their own. A `stopping` model may be making room for a start. */
+const TRANSITIONAL_STATES: ReadonlySet<string> = new Set(["starting", "stopping"]);
 
 export interface MaintenanceGpuLease {
   release(): Promise<void>;
@@ -56,6 +65,8 @@ export interface MaintenanceWindowDependencies {
    * job runs). Absent = no job queue on this host.
    */
   jobHold?: JobWindowHold;
+  /** Defaults to RESIDENCY_QUIET_MS. */
+  residencyQuietMs?: number;
   now?: () => number;
   sleep?: (ms: number) => Promise<void>;
   createToken?: () => string;
@@ -80,7 +91,7 @@ function tokensEqual(a: string, b: string): boolean {
  * Owns the process-local half of issue #196's maintenance contract. The gateway process acquires
  * the canonical filesystem lease using its isolated service identity, then engages the distinct
  * all-traffic admission fence and refuses success until admitted work has drained and llama-swap
- * reports a stable, non-starting residency snapshot. A TTL timer restores both resources even if
+ * has shown the same residency, with no model starting or stopping, for RESIDENCY_QUIET_MS. A TTL timer restores both resources even if
  * the operator client disappears.
  *
  * This class deliberately never executes the operator's command. The client process retains its
@@ -90,6 +101,7 @@ export class ExclusiveMaintenanceWindow {
   private readonly now: () => number;
   private readonly sleep: (ms: number) => Promise<void>;
   private readonly createToken: () => string;
+  private readonly residencyQuietMs: number;
   private opening = false;
   private active: ActiveWindow | null = null;
   /** The restore of a window that has ended but still holds its fence, GPU lease or job hold. */
@@ -102,6 +114,7 @@ export class ExclusiveMaintenanceWindow {
     this.now = deps.now ?? Date.now;
     this.sleep = deps.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
     this.createToken = deps.createToken ?? randomUUID;
+    this.residencyQuietMs = deps.residencyQuietMs ?? RESIDENCY_QUIET_MS;
   }
 
   status(): MaintenanceWindowEvidence | null {
@@ -121,6 +134,9 @@ export class ExclusiveMaintenanceWindow {
     }
     if (!Number.isFinite(options.drainTimeoutMs) || options.drainTimeoutMs <= 0) {
       throw new RangeError("drainTimeoutMs must be finite and greater than zero");
+    }
+    if (options.drainTimeoutMs <= this.residencyQuietMs) {
+      throw new RangeError(`the drain timeout must be longer than the ${this.residencyQuietMs / 1000}s that model residency must stay unchanged`);
     }
 
     this.opening = true;
@@ -281,19 +297,26 @@ export class ExclusiveMaintenanceWindow {
   ): Promise<Array<{ model: string; state: string; ttlSeconds: number | null }>> {
     const deadline = this.now() + timeoutMs;
     let previous: string | null = null;
+    // When the first snapshot of the current unchanged run was in hand.
+    let quietSince = 0;
     while (true) {
       signal?.throwIfAborted();
+      const askedAt = this.now();
       const snapshot = await this.deps.observeRunning();
       const canonical = JSON.stringify(
         [...snapshot].sort((a, b) => a.model.localeCompare(b.model)),
       );
-      if (!snapshot.some((entry) => entry.state === "starting") && canonical === previous) {
+      if (snapshot.some((entry) => TRANSITIONAL_STATES.has(entry.state))) {
+        previous = null;
+      } else if (canonical !== previous) {
+        previous = canonical;
+        quietSince = this.now();
+      } else if (askedAt - quietSince >= this.residencyQuietMs) {
         return JSON.parse(canonical) as Array<{ model: string; state: string; ttlSeconds: number | null }>;
       }
       if (this.now() >= deadline) {
         throw new MaintenanceWindowDrainError("llama-swap residency did not become stable before timeout");
       }
-      previous = canonical;
       await this.sleep(Math.min(100, Math.max(1, deadline - this.now())));
     }
   }
