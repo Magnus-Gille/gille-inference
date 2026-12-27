@@ -1,5 +1,8 @@
 # Deep-research benchmark — local vs Claude-harness vs Perplexity DR (2026-06-20)
 
+> **Removed tools (2026-12-27, INFER-715):** `benchmark-deep-research.ts` was a finished one-off
+> experiment and is gone from the tree. The last commit that has it is `00a1fda2`. The results here stand.
+
 _The design's Phase-5 validation gate, run for real instead of by benchmark proxy. 5 research
 questions, three systems, blind-judged by two cross-family judges._
 
