@@ -49,9 +49,16 @@ run weekly on Monday. A main-branch `workflow_dispatch` with `collect_static=tru
 independently of the schedule variable; each
 static run installs the pinned tools and invokes the collector once. The same explicit scope can be
 requested before or after an agreed simplification sprint. Complexity uses the #401 ESLint correction configuration at a
-threshold of 20 and a separate complete TypeScript executable-function inventory. Coverage uses
-the #401 two-test/three-source-file V8 profile; the declared scope includes the unimported
-`image-sidecar.ts` file. Static size and 30-day change-frequency context is reported separately
+threshold of 20 and a separate complete TypeScript executable-function inventory. Coverage
+counts every tracked TypeScript file in `src` and `scripts`, including files no test imports, as
+declared in [`coverage-scope.json`](coverage-scope.json) (`repo-typescript-lines-v2`, INFER-711).
+The suite runs in three parts whose V8 profiles are merged. This repository reads each part as one
+"selected warm target" of the contract's 180-second cap, with the 600-second snapshot cap over all of
+them; that reading awaits confirmation from the contract's owner. A part that fails or times out makes the
+slot `failed`, never a smaller number. The slow test files listed there are left out: they only start
+Python, shell or separate Node processes, which an in-process V8 profile cannot see. For the same
+reason code reached only through a child process reads as uncovered. The scope replaced the
+three-file `code-health-401-selected-typescript-scope-v1`, so the two series must not be compared. Static size and 30-day change-frequency context is reported separately
 from the five contract metrics.
 
 ## Setup, overhead, and artifacts
@@ -60,7 +67,7 @@ The static workflow records setup, conformance, dependency installation, analyze
 collector, and total pre-upload elapsed times separately. It applies a 900-second pre-upload
 budget to static runs and a 30-second pre-upload budget to metadata-only runs. Exceeding the
 workflow budget marks an otherwise valid report partial while retaining its completed inventories.
-Collector time is also recorded against its own 30-second metadata and 180-second coverage bounds.
+Collector time is also recorded against its own 30-second metadata bound and the coverage caps above.
 Artifact upload has a three-minute timeout, but its measured duration is visible only in GitHub
 Actions step timing. Therefore the recorded budget result covers pre-upload work only; end-to-end
 workflow duration including upload remains unknown until the Actions run is inspected.
@@ -69,8 +76,8 @@ For an explicit local static smoke test, install the pinned root and analyzer de
 described by the workflow, then run
 `CODE_HEALTH_REAL_SMOKE=true node --test research/code-health-402/test-producer.mjs` from the
 repository root. Ordinary `node --test research/code-health-402/test-producer.mjs` runs only the
-synthetic suite and skips the real analyzer smoke. The #401 local measurements were 7.2 seconds
-for the scoped coverage command, 1.92 seconds for corrected ESLint, and 4.4 seconds for Knip;
+synthetic suite and skips the real analyzer smoke. The whole-codebase coverage took 203
+seconds locally on four cores; the #401 local measurements were 1.92 seconds for corrected ESLint, and 4.4 seconds for Knip;
 hosted setup and GitHub API time are measured separately.
 
 Artifacts are versioned with the immutable commit SHA and retained for 30 days as bounded raw

@@ -1,15 +1,32 @@
 {
-  "version": "code-health-401-selected-typescript-scope-v1",
+  "version": "repo-typescript-lines-v2",
   "source_inventory": [
-    "src/homeserver/errors.ts",
-    "src/homeserver/task-type-identity.ts",
-    "src/homeserver/image-sidecar.ts"
+    "src/**/*.ts",
+    "scripts/**/*.ts"
+  ],
+  "source_exclusions": [
+    "**/*.d.ts"
   ],
   "test_inventory": [
-    "tests/homeserver-errors.test.ts",
-    "tests/homeserver-policy-task-type-identity.test.ts"
+    "tests/**/*.test.ts",
+    "tests/**/*.test.mjs"
   ],
+  "test_exclusions": [
+    "tests/deploy-gateway.test.ts",
+    "tests/gate-d-external-corpus.test.ts",
+    "tests/gate-d-prompt-variant.test.ts",
+    "tests/harness-session.test.ts",
+    "tests/krutrok-egress.test.ts",
+    "tests/krutrok-render.test.ts",
+    "tests/m5-build-prewarm.test.ts",
+    "tests/m5-host-guard.test.ts",
+    "tests/m5-jobs.test.ts",
+    "tests/m5-observe-notify.test.ts",
+    "tests/release-canary-suite.test.ts",
+    "tests/toolcall-agentic-gate.test.ts"
+  ],
+  "test_exclusion_reason": "These slow files only start Python, shell or separate Node processes, which an in-process V8 profile cannot see; they import no product TypeScript, so leaving them out changes no covered line.",
   "measure": "lines",
   "includes_inline_tests": false,
-  "source_inventory_policy": "complete-declared-inventory-including-unimported-source"
+  "source_inventory_policy": "complete-tracked-inventory-including-unimported-source"
 }

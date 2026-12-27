@@ -1,31 +1,26 @@
-import { defineConfig } from 'vitest/config';
+import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
+import { defineConfig } from 'vitest/config';
 
 const repoRoot = resolve(process.cwd());
 const outputDir = process.env.CODE_HEALTH_OUTPUT_DIR
   ? resolve(process.env.CODE_HEALTH_OUTPUT_DIR)
   : resolve(repoRoot, '.tmp-code-health-402');
+const scope = JSON.parse(readFileSync(new URL('./coverage-scope.json', import.meta.url), 'utf8'));
 
 export default defineConfig({
   root: repoRoot,
   test: {
     globals: true,
-    include: [
-      'tests/homeserver-errors.test.ts',
-      'tests/homeserver-policy-task-type-identity.test.ts',
-    ],
-    exclude: ['**/node_modules/**', '**/gate-d/**', '**/.claude/**', 'data/**'],
+    include: scope.test_inventory,
+    exclude: ['**/node_modules/**', '**/.claude/**', ...scope.test_exclusions],
     coverage: {
       enabled: true,
       provider: 'v8',
-      reporter: ['json-summary', 'text'],
+      reporter: ['json-summary'],
       reportsDirectory: resolve(outputDir, 'coverage'),
-      include: [
-        'src/homeserver/errors.ts',
-        'src/homeserver/task-type-identity.ts',
-        'src/homeserver/image-sidecar.ts',
-      ],
-      exclude: ['**/*.d.ts'],
+      include: scope.source_inventory,
+      exclude: scope.source_exclusions,
     },
   },
 });

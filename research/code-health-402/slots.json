@@ -27,7 +27,7 @@
       "language": "typescript",
       "platform": "linux-x64",
       "freshness_days": 10,
-      "scope_version": "code-health-401-selected-typescript-scope-v1"
+      "scope_version": "repo-typescript-lines-v2"
     },
     {
       "slot_ref": "ref:slot-ci-first-attempt",

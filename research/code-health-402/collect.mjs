@@ -48,11 +48,14 @@ const PROCESS_TIMEOUT_MS = 60_000;
 const PROCESS_STDOUT_LIMIT = 10_000_000;
 const PROCESS_STDERR_LIMIT = 1_000_000;
 const STATIC_AND_METADATA_BUDGET_MS = 30_000;
-const COVERAGE_FILES = [
-  'src/homeserver/errors.ts',
-  'src/homeserver/task-type-identity.ts',
-  'src/homeserver/image-sidecar.ts',
-];
+/**
+ * The Grimnir contract's coverage caps: per target and per snapshot. The suite runs as equal parts,
+ * each one target; a part that fails or exceeds its cap makes the whole measurement failed.
+ */
+const COVERAGE_TARGET_BUDGET_MS = 180_000;
+const COVERAGE_BUDGET_MS = 600_000;
+const COVERAGE_PARTS = 3;
+const COVERAGE_SCOPE_PATH = 'research/code-health-402/coverage-scope.json';
 const EXPECTED_JOB_REFS = [refId('job-secret-scan'), refId('job-test')];
 const JOB_NAME_TO_REF = {
   Gitleaks: refId('job-secret-scan'),
@@ -754,10 +757,43 @@ async function collectComplexity({ files, outputRoot, observedAt, collectionRef,
   return { slot: slotValue, elapsedMs: run.elapsedMs + parserElapsed, status: slotValue.status };
 }
 
+/** Every tracked TypeScript file the scope declares, so source that no test imports counts as uncovered. */
+export function coverageSourceFiles(trackedFiles, scope) {
+  const matches = (file, patterns) => patterns.some(pattern => path.posix.matchesGlob(file, pattern));
+  return trackedFiles.filter(file => matches(file, scope.source_inventory) && !matches(file, scope.source_exclusions));
+}
+
+/**
+ * Run the declared tests in parts and merge their profiles into one summary. Stops at the first part
+ * that does not pass: a partial profile is never merged into something that looks complete.
+ */
+export async function runCoverageParts({ command, scratchRoot, runCommand = runProcess, parts = COVERAGE_PARTS, now = Date.now }) {
+  const base = ['run', '--config', 'research/code-health-402/vitest.coverage.config.mjs'];
+  const blobs = path.join(scratchRoot, 'blobs');
+  const deadline = now() + COVERAGE_BUDGET_MS;
+  const steps = [
+    ...Array.from({ length: parts }, (_, index) => [
+      ...base, `--shard=${index + 1}/${parts}`, '--reporter=default', '--reporter=blob', `--outputFile.blob=${path.join(blobs, `${index + 1}.json`)}`,
+    ]),
+    [...base, `--mergeReports=${blobs}`, '--reporter=dot'],
+  ];
+  const runs = [];
+  for (const args of steps) {
+    const run = await runCommand(command, args, {
+      extraEnv: { CODE_HEALTH_OUTPUT_DIR: scratchRoot }, timeoutMs: COVERAGE_TARGET_BUDGET_MS, deadline,
+    });
+    runs.push({ ...run, args: args.map(arg => arg.replaceAll(scratchRoot, '[scratch]')) });
+    if (run.exitCode !== 0) break;
+  }
+  return { runs, complete: runs.length === steps.length && runs.every(run => run.exitCode === 0) };
+}
+
 async function collectCoverage({ outputRoot, observedAt, collectionRef, attempt, modified, evidenceRefs }) {
   const summaryPath = 'evidence/coverage/coverage-summary.json';
   const testOutputPath = 'evidence/coverage/test-output.txt';
   const scopePath = 'evidence/coverage/scope.json';
+  const scope = await readJson(path.resolve(ROOT, COVERAGE_SCOPE_PATH));
+  const expectedFiles = coverageSourceFiles(await sourceFiles(), scope);
   const vitestVersion = await verifiedToolVersion(
     'research/code-health-401/coverage-tooling/package.json',
     'node_modules/vitest/package.json',
@@ -772,30 +808,28 @@ async function collectCoverage({ outputRoot, observedAt, collectionRef, attempt,
   const outputCoverageDir = path.resolve(scratchRoot, 'coverage');
   await rm(outputCoverageDir, { recursive: true, force: true });
   const command = path.resolve(ROOT, 'node_modules/.bin/vitest');
-  const args = ['run', '--config', 'research/code-health-402/vitest.coverage.config.mjs'];
   const startedAt = isoSecond();
-  const run = await runProcess(command, args, {
-    extraEnv: { CODE_HEALTH_OUTPUT_DIR: scratchRoot },
-    timeoutMs: 180_000,
-  });
-  await writeText(outputRoot, testOutputPath, `${run.stdout}\n${run.stderr}`);
+  const { runs, complete } = await runCoverageParts({ command, scratchRoot });
+  const elapsedMs = runs.reduce((sum, run) => sum + run.elapsedMs, 0);
+  await writeText(outputRoot, testOutputPath, runs.map(run => `${run.stdout}\n${run.stderr}`).join('\n'));
   const configHash = await configDigest([
     'research/code-health-402/vitest.coverage.config.mjs',
-    'research/code-health-402/coverage-scope.json',
+    COVERAGE_SCOPE_PATH,
     'research/code-health-401/coverage-tooling/package-lock.json',
     'research/code-health-401/coverage-tooling/package.json',
     'package-lock.json',
   ], { provider: `@vitest/coverage-v8@${providerVersion}`, vitest: vitestVersion, measure: 'lines' });
   const scopeHash = digest({
-    policy: 'explicit source and test inventories declared in research/code-health-402/coverage-scope.json',
-    inventoryConstruction: 'include every declared file, including unimported source; clean profile per invocation',
+    policy: scope,
+    inventoryConstruction: 'every tracked file the scope patterns match, including unimported source; clean profile per invocation',
     inlineTests: false,
     unit: 'lines',
   });
   let summary = null;
   let error = null;
+  if (!complete) error = 'a coverage part failed or exceeded its time budget';
   try {
-    summary = normalizeCoverageSummary(await readJson(path.join(outputCoverageDir, 'coverage-summary.json')), ROOT);
+    if (complete) summary = normalizeCoverageSummary(await readJson(path.join(outputCoverageDir, 'coverage-summary.json')), ROOT);
   } catch (caught) {
     error = caught?.message ?? 'coverage summary is unavailable';
   } finally {
@@ -803,10 +837,10 @@ async function collectCoverage({ outputRoot, observedAt, collectionRef, attempt,
   }
   if (summary) await writeJson(outputRoot, summaryPath, summary);
   else await writeJson(outputRoot, summaryPath, { status: 'unavailable', reason: error ?? 'coverage summary is missing', total: null, files: null });
-  const isComplete = run.exitCode === 0 && summary !== null && !modified;
+  const isComplete = complete && summary !== null && !modified;
   let payload = null;
   if (isComplete) {
-    try { payload = summarizeCoverage(summary, COVERAGE_FILES); }
+    try { payload = summarizeCoverage(summary, expectedFiles); }
     catch (caught) { error = caught?.message ?? 'coverage inventory did not match declaration'; }
   }
   const measured = isComplete && payload !== null;
@@ -818,40 +852,43 @@ async function collectCoverage({ outputRoot, observedAt, collectionRef, attempt,
         collectionRef: runRef, attempt, toolName: 'vitest-v8',
         toolVersion: `vitest-${vitestVersion}_coverage-v8-${providerVersion}`,
         language: 'typescript', configDigestValue: configHash, scopeDigestValue: scopeHash,
-        metricVersion: 'coverage-lines-v1', scopeVersion: 'code-health-401-selected-typescript-scope-v1',
+        metricVersion: 'coverage-lines-v1', scopeVersion: scope.version,
       }),
-      population: { included_refs: [refId('inventory-coverage-typescript')], excluded_refs: [refId('scope-tests-and-unselected-source')] },
+      population: { included_refs: [refId('inventory-coverage-typescript')], excluded_refs: [refId('scope-tests-and-excluded-tests')] },
     })
     : slot({
       name: 'coverage', observedAt, status: 'failed', unit: 'lines',
-      reason: modified ? REASON_TEXT.incompleteInput : (run.exitCode !== 0 || summary === null ? REASON_TEXT.producerError : REASON_TEXT.incompleteInput),
+      reason: modified ? REASON_TEXT.incompleteInput : (!complete || summary === null ? REASON_TEXT.producerError : REASON_TEXT.incompleteInput),
     });
   await writeJson(outputRoot, 'evidence/coverage/run.json', {
-    command: ['vitest', ...args],
-    exit_code: run.exitCode,
-    elapsed_ms: run.elapsedMs,
+    elapsed_ms: elapsedMs,
     started_at: startedAt,
     summary_present: summary !== null,
-    stdout_truncated: run.stdoutTruncated,
-    stderr_truncated: run.stderrTruncated,
-    timed_out: run.timedOut,
-    spawn_error: run.errorName,
+    parts: runs.map(run => ({
+      command: ['vitest', ...run.args],
+      exit_code: run.exitCode,
+      elapsed_ms: run.elapsedMs,
+      stdout_truncated: run.stdoutTruncated,
+      stderr_truncated: run.stderrTruncated,
+      timed_out: run.timedOut,
+      spawn_error: run.errorName,
+    })),
     coverage_error: error,
-    tests: 'two declared tests in a clean, isolated V8 profile',
+    tests: 'the declared test inventory in parts, each in a clean V8 profile, merged into one summary',
     status: slotValue.status,
   });
   await writeJson(outputRoot, 'evidence/coverage/inventory.json', {
-    scope: 'research/code-health-402/coverage-scope.json',
-    eligible_source_files: COVERAGE_FILES,
+    scope: COVERAGE_SCOPE_PATH,
+    eligible_source_files: expectedFiles,
     rows: summary ? Object.entries(summary.files).map(([file, data]) => ({ path: file, lines: data.lines })) : null,
     complete_declared_inventory: measured,
   });
-  await writeJson(outputRoot, scopePath, await readJson(path.resolve(ROOT, 'research/code-health-402/coverage-scope.json')));
+  await writeJson(outputRoot, scopePath, scope);
   addArtifactRef(evidenceRefs, refId('inventory-coverage-typescript'), 'evidence/coverage/inventory.json');
   if (measured) addArtifactRef(evidenceRefs, refId('coverage-profile-clean'), summaryPath);
   addArtifactRef(evidenceRefs, runRef, testOutputPath);
-  addArtifactRef(evidenceRefs, refId('scope-tests-and-unselected-source'), scopePath);
-  return { slot: slotValue, elapsedMs: run.elapsedMs, status: slotValue.status };
+  addArtifactRef(evidenceRefs, refId('scope-tests-and-excluded-tests'), scopePath);
+  return { slot: slotValue, elapsedMs, status: slotValue.status };
 }
 
 async function sourceContext({ files, outputRoot, observedAt, deadline }) {
@@ -1253,7 +1290,7 @@ export function reportMarkdown({ objective, aggregate, sourceContextData, timing
     `Report status: ${reportStatus}`,
     `Static collection requested: ${staticRequested ? 'yes' : 'no'}`,
     `Static and metadata wall time: ${staticMetadataElapsedMs} ms / ${STATIC_AND_METADATA_BUDGET_MS} ms (${staticMetadataElapsedMs <= STATIC_AND_METADATA_BUDGET_MS ? 'within budget' : 'over budget'}).`,
-    `Scoped coverage wall time: ${coverageElapsedMs ?? 'not collected'} ms (pilot cap 180,000 ms).`,
+    `Scoped coverage wall time: ${coverageElapsedMs ?? 'not collected'} ms (pilot cap 600,000 ms).`,
     '',
     '| Metric | State | Evidence |',
     '| --- | --- | --- |',
@@ -1539,7 +1576,7 @@ export async function collect({
     measurements: timings,
     budget: {
       static_and_metadata_ms: STATIC_AND_METADATA_BUDGET_MS,
-      coverage_ms: 180_000,
+      coverage_ms: COVERAGE_BUDGET_MS,
       static_and_metadata_elapsed_ms: staticMetadataElapsedMs,
       static_and_metadata_within_budget: staticMetadataElapsedMs <= STATIC_AND_METADATA_BUDGET_MS,
       coverage_elapsed_ms: coverageElapsedMs,
