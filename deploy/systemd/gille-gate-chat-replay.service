@@ -3,8 +3,8 @@
 #
 # On the isolated host the live database is readable only by gille-gateway, below a mode-0700
 # directory, and <tree>/data is an empty root-owned mount point (scripts/service-isolation.sh). The
-# job therefore runs under that identity with the same mounts as the isolated autonomy tick. It does
-# not get gateway.env: its own settings and key are all it can use.
+# job therefore runs under that identity with the same mounts as the isolated autonomy tick. It gets
+# neither gateway.env nor the settings and key of the harvest.
 [Unit]
 Description=Nightly offloadability replay through the gateway (INFER-565)
 After=home-gateway.service
@@ -22,6 +22,8 @@ BindPaths=/var/lib/gille-inference/gateway/data:/home/magnus/home-server-eval/da
 ReadOnlyPaths=/home/magnus/home-server-eval
 ReadWritePaths=/var/lib/gille-inference/gateway/data
 InaccessiblePaths=-/etc/gille-inference/gateway/gateway.env
+InaccessiblePaths=-/etc/gille-inference/gateway/harvest.env
+InaccessiblePaths=-/etc/gille-inference/gateway/harvest.key
 InaccessiblePaths=-/home/magnus/home-server-eval/.claude
 InaccessiblePaths=-/home/magnus/home-server-eval/.codex
 InaccessiblePaths=-/home/magnus/home-server-eval/.ssh

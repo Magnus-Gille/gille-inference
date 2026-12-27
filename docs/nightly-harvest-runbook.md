@@ -15,7 +15,7 @@ gateway. **The job stays off until the owner has done the restart steps below.**
 | `scripts/harvest-verdicts.ts` | samples `owner_request_log`, calls the judge, writes the verdicts |
 | `src/homeserver/gateway-job-client.ts` | the gateway rules shared with the replay and the research sweep |
 | `scripts/post-harvest-decision-panel.ts` | pushes the `harvest-decision` panel to Heimdall |
-| `deploy/harvest-nightly.sh` | wrapper: old-job check, lock, harvest, panel |
+| `deploy/harvest-nightly.sh` | wrapper: lock, old-job check, harvest, panel |
 | `deploy/systemd/gille-harvest.{service,timer}` | the unit; 04:30 UTC, after the replay |
 
 The judge and its calibration are described in
@@ -103,6 +103,7 @@ To pause it again: `sudo systemctl disable --now gille-harvest.timer`, stop a ru
 the check in step 5.
 
 After a change of `HARVEST_JUDGE_POLICY`, old verdicts from the last 24 hours are regraded by one run with
-`HARVEST_REJUDGE=1` in the settings; then remove the line again. Do not start
+`HARVEST_REJUDGE=1` in the settings; then remove the line again. One run takes at most `HARVEST_N` rows
+(default 40), so raise it for that run if more are waiting. Do not start
 `scripts/harvest-verdicts.ts` directly: only the wrapper holds the lock, and two runs at the same time can
 give one request two verdicts.

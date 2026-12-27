@@ -53,10 +53,7 @@ async function startMockGateway(
   return `http://127.0.0.1:${addr.port}/v1`;
 }
 
-/** Runs the real script against `rows` logged requests and reads back the verifiers it wrote. */
-async function runCli(url: string, rows: number, started?: (child: ChildProcess) => void): Promise<{ code: number | null; stdout: string; stderr: string; verdicts: string[] }> {
-  const dir = makeTempDir();
-  const dbPath = join(dir, "eval.db");
+function seedRequests(dbPath: string, rows: number): void {
   const db = new Database(dbPath);
   db.exec(`CREATE TABLE owner_request_log (id INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT NOT NULL, alias TEXT NOT NULL, model TEXT,
     route TEXT NOT NULL, messages_json TEXT NOT NULL, completion TEXT NOT NULL, prompt_tokens INTEGER, completion_tokens INTEGER,
@@ -67,12 +64,18 @@ async function runCli(url: string, rows: number, started?: (child: ChildProcess)
     insert.run(new Date().toISOString(), JSON.stringify([{ role: "user", content: `prompt ${i} that is definitely long enough to pass the twenty character floor` }]), `answer ${i}`);
   }
   db.close();
+}
+
+/** Runs the real script against `rows` logged requests and reads back the verifiers it wrote. With `dbPath` it reuses an earlier run's database. */
+async function runCli(url: string, rows: number, opts: { started?: (child: ChildProcess) => void; dbPath?: string; flags?: string[] } = {}): Promise<{ code: number | null; stdout: string; stderr: string; verdicts: string[]; dbPath: string }> {
+  const dbPath = opts.dbPath ?? join(makeTempDir(), "eval.db");
+  if (opts.dbPath === undefined) seedRequests(dbPath, rows);
   const inherited = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith("HARVEST_") && !k.startsWith("NODE_")));
-  const child = spawn(join(ROOT, "node_modules/.bin/tsx"), [join(ROOT, "scripts/harvest-verdicts.ts"), "--mode", "shadow", "--n", "10", "--recent", "24h"], {
+  const child = spawn(join(ROOT, "node_modules/.bin/tsx"), [join(ROOT, "scripts/harvest-verdicts.ts"), "--mode", "shadow", "--n", "10", "--recent", "24h", ...(opts.flags ?? [])], {
     env: { ...inherited, EVAL_DB_PATH: dbPath, HARVEST_GATEWAY_URL: url, HOMESERVER_PORT: new URL(url).port, HARVEST_API_KEY: "cli-test-secret", HARVEST_CALL_TIMEOUT_MS: "5000" },
     stdio: ["ignore", "pipe", "pipe"],
   });
-  started?.(child);
+  opts.started?.(child);
   let stdout = "";
   let stderr = "";
   child.stdout.on("data", (c: Buffer) => { stdout += c.toString("utf8"); });
@@ -81,7 +84,7 @@ async function runCli(url: string, rows: number, started?: (child: ChildProcess)
   const after = new Database(dbPath, { readonly: true });
   const verdicts = (after.prepare("SELECT verifier FROM delegations").all() as { verifier: string }[]).map((v) => v.verifier);
   after.close();
-  return { code, stdout, stderr, verdicts };
+  return { code, stdout, stderr, verdicts, dbPath };
 }
 
 describe("INFER-567 harvest-verdicts gateway admission", () => {
@@ -299,10 +302,69 @@ describe("INFER-567 harvest-verdicts gateway admission", () => {
       if (hits === 1) res.writeHead(200, SUPPRESSED).end(PASS);
       else kill(); // the second answer never comes
     });
-    const killed = await runCli(held, 3, (child) => { kill = () => child.kill("SIGTERM"); });
+    const killed = await runCli(held, 3, { started: (child) => { kill = () => child.kill("SIGTERM"); } });
     expect(killed.code).not.toBe(0);
     expect(hits).toBe(2);
     expect(killed.verdicts).toHaveLength(1);
+  });
+
+  // Live verdicts as `<request id>:<policy>`, after a first run whose verdicts are then made stale.
+  const live = (dbPath: string): string[] => {
+    const db = new Database(dbPath, { readonly: true });
+    const found = db.prepare("SELECT notes, judge_policy AS policy FROM delegations WHERE superseded_at IS NULL").all() as { notes: string; policy: string }[];
+    db.close();
+    return found.map((v) => `${/#(\d+)/.exec(v.notes)![1]}:${v.policy === "old" ? "old" : "new"}`).sort();
+  };
+  // The policy is part of the id, so a row from an older policy also has another id.
+  const staleRun = async (url: string): Promise<string> => {
+    const { dbPath, code } = await runCli(url, 2);
+    expect(code).toBe(0);
+    const db = new Database(dbPath);
+    db.exec("UPDATE delegations SET judge_policy = 'old', id = id || '-old'");
+    db.close();
+    return dbPath;
+  };
+
+  it("a regrade that stops halfway has replaced only the verdicts it made", async () => {
+    let hits = 0;
+    const url = await startMockGateway((_req, res) => {
+      hits += 1;
+      if (hits <= 3) res.writeHead(200, SUPPRESSED).end(PASS);
+      else res.writeHead(401, SUPPRESSED).end("{}");
+    });
+    const dbPath = await staleRun(url);
+    expect((await runCli(url, 2, { dbPath, flags: ["--rejudge-existing"] })).code).toBe(1);
+    expect(hits).toBe(4);
+    const after = live(dbPath);
+    expect(after.map((v) => v.split(":")[0])).toEqual(["1", "2"]);
+    expect(after.map((v) => v.split(":")[1]).sort()).toEqual(["new", "old"]);
+  }, 15_000);
+
+  it("a dry run changes no verdict, also when it regrades", async () => {
+    const url = await startMockGateway((_req, res) => res.writeHead(200, SUPPRESSED).end(PASS));
+    const dbPath = await staleRun(url);
+    for (const flags of [["--dry-run"], ["--dry-run", "--rejudge-existing"]]) {
+      const r = await runCli(url, 2, { dbPath, flags });
+      expect(r.code).toBe(0);
+      expect(r.verdicts).toHaveLength(2);
+      expect(live(dbPath)).toEqual(["1:old", "2:old"]);
+    }
+  }, 15_000);
+
+  it("takes the error code from the gateway's error, not from text that mentions one", async () => {
+    const answers: [number, unknown][] = [
+      [502, { error: { message: "not upstream_model_mismatch", code: "upstream_unavailable" } }],
+      [503, makeError("m5_memory_busy").body],
+    ];
+    const url = await startMockGateway((_req, res) => {
+      const [status, body] = answers.shift()!;
+      res.writeHead(status, SUPPRESSED).end(JSON.stringify(body));
+    });
+    const call = () => judgeOnce(url, JUDGE, "sys", "usr", undefined, 256, "k");
+    const other = await call().catch((e: unknown) => e as Error);
+    expect(other).not.toBeInstanceOf(JudgeIdentityError);
+    expect(String(other)).toContain("[upstream_unavailable]");
+    await expect(call()).rejects.toThrow("[m5_memory_busy]");
   });
 
   it("honours X-Content-Capture: suppressed, redacts echoed key on error, and retries 503 using Retry-After", async () => {
@@ -388,11 +450,13 @@ describe("deploy/harvest-nightly.sh and its unit", () => {
   it("has a unit with the identity, mounts and hardening of the nightly replay", () => {
     const read = (name: string) => readFileSync(join(ROOT, "deploy/systemd", name), "utf8");
     const own = read("gille-harvest.service");
-    // Beyond the replay's unit it hides the replay's own settings and key.
-    const extra = /^InaccessiblePaths=-\/etc\/gille-inference\/gateway\/replay\.(env|key)\n/gm;
-    expect(own.match(extra)).toHaveLength(2);
-    const hardening = (unit: string) => unit.slice(unit.indexOf("TimeoutStartSec=")).replace(extra, "");
-    expect(hardening(own)).toBe(hardening(read("gille-gate-chat-replay.service")));
+    // Each unit hides the settings and key of the other.
+    const others = (job: string) => ["env", "key"].map((f) => `InaccessiblePaths=-/etc/gille-inference/gateway/${job}.${f}\n`).join("");
+    const hardening = (unit: string, other: string) => {
+      expect(unit).toContain(others(other));
+      return unit.slice(unit.indexOf("TimeoutStartSec=")).replace(others(other), "");
+    };
+    expect(hardening(own, "replay")).toBe(hardening(read("gille-gate-chat-replay.service"), "harvest"));
     for (const line of ["User=gille-gateway", "EnvironmentFile=/etc/gille-inference/gateway/harvest.env", "After=home-gateway.service gille-gate-chat-replay.service",
       "ExecStart=/bin/bash /home/magnus/home-server-eval/deploy/harvest-nightly.sh"]) {
       expect(own.split("\n")).toContain(line);
@@ -433,6 +497,8 @@ describe("deploy/harvest-nightly.sh and its unit", () => {
       expect(log(dir)).not.toContain("ARGS");
     }
     const locked = fakeRepo(0);
+    // A pgrep that would fail the run shows that the lock is tried first.
+    writeFileSync(join(locked, "bin/pgrep"), "#!/usr/bin/env bash\nexit 3\n");
     const holder = spawn("bash", ["-c", 'exec 9>"$1"; flock 9; echo held; exec sleep 30', "holder", join(locked, "data/.harvest-nightly.flock")]);
     await new Promise((done) => holder.stdout.once("data", done));
     try {

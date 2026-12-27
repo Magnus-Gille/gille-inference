@@ -73,6 +73,7 @@ import {
   JobAuthError,
   JobBusyError,
   MAX_CONSECUTIVE_BLOCKED_CALLS,
+  JobHttpError,
   callJobChat,
   checkJobGateway,
   cooldownAfterMs,
@@ -317,7 +318,7 @@ export async function judgeOnce(
     return out.content;
   }).catch((err: unknown) => {
     // With HOMESERVER_SERVED_MODEL_IDENTITY=enforce the gateway withholds the answer itself.
-    if (err instanceof Error && err.message.startsWith("HTTP 502") && err.message.includes("upstream_model_mismatch")) {
+    if (err instanceof JobHttpError && err.code === "upstream_model_mismatch") {
       throw new JudgeIdentityError(`judge not verified as ${model} (${err.message})`);
     }
     throw err;
@@ -407,8 +408,8 @@ async function main(): Promise<void> {
   // #217: regrade rows whose only live verdicts were graded under an OLDER policy epoch. The old
   // rows are superseded FIRST (audit-preserving, crash-safe: a crash between supersede and import
   // leaves the id verdict-less, which the next run simply regrades), then the new verdicts import
-  // under the current HARVEST_JUDGE_POLICY stamp. Never part of the nightly — run manually after
-  // a policy bump.
+  // under the current HARVEST_JUDGE_POLICY stamp. Off in the nightly; HARVEST_REJUDGE=1 turns it on
+  // for a run after a policy bump.
   const rejudgeExisting = args.includes("--rejudge-existing");
   // response_format {json_object} is ON by default (grammar-constrained decode — structurally
   // prevents the gpt-oss harmony 500, #166). --no-response-format sends an unconstrained call.
@@ -660,7 +661,7 @@ async function main(): Promise<void> {
       console.error(
         (consecutiveBusy > 0
           ? `[warn] gateway stayed busy for ${consecutiveBusy} requests in a row`
-          : `[warn] gateway did not verify the model of ${consecutiveUnverified} answers in a row (no matching X-Served-Model; see the runbook)`) +
+          : `[warn] gateway did not verify the model of ${consecutiveUnverified} answers in a row (no matching X-Served-Model, or upstream_model_mismatch; see the runbook)`) +
           ` — stopping; ${rows.length - i - 1} sampled requests were not judged.`,
       );
       break;
