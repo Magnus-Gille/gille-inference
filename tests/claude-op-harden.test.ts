@@ -82,6 +82,28 @@ print(tcp("127.0.0.1", 8080), tcp("203.0.113.9", 8080), tcp("127.0.0.1", 8091), 
     rmSync(dir, { recursive: true, force: true });
   });
 
+  it("leaves no scheduler that could run as the account outside the unit, and loads the rules at boot (INFER-561)", () => {
+    const start = src.indexOf('echo "== 1b.');
+    const block = src.slice(start, src.indexOf('echo "== 2.'));
+    expect(src.indexOf('sudo mv -f /etc/claude-op/firewall.nft.new')).toBeGreaterThan(start); // stops before it changes the rules
+    const dir = mkdtempSync(join(tmpdir(), "claude-op-cron-"));
+    const etc = join(dir, "etc"), spool = join(dir, "var/spool/cron");
+    mkdirSync(etc, { recursive: true });
+    mkdirSync(join(spool, "crontabs"), { recursive: true });
+    const run = () => spawnSync("bash", ["-c", `set -euo pipefail\nsudo() { "$@"; }\n${block.replaceAll("/etc/", `${etc}/`).replaceAll("/var/spool/cron", spool)}`], { encoding: "utf8" });
+    writeFileSync(join(etc, "at.deny"), "other\n");
+    for (let i = 0; i < 2; i++) expect(run()).toMatchObject({ status: 0, stderr: "" });
+    expect(readFileSync(join(etc, "cron.deny"), "utf8")).toBe("claude-op\n");
+    expect(readFileSync(join(etc, "at.deny"), "utf8")).toBe("other\nclaude-op\n");
+    writeFileSync(join(spool, "crontabs/claude-op"), "@reboot true\n");
+    expect(run()).toMatchObject({ status: 1, stdout: expect.stringContaining("has a crontab") });
+    rmSync(dir, { recursive: true, force: true });
+    const boot = heredoc("FWUNIT");
+    expect(boot).toContain("ExecStart=/usr/sbin/nft -f /etc/claude-op/firewall.nft");
+    expect(boot).toMatch(/^Before=.*\bcron\.service\b.*\bclaude-rc\.service\b/m);
+    expect(boot).toMatch(/^After=nftables\.service$/m);
+  });
+
   it("denies the account the tailscaled socket, at once and after a tailscaled restart (INFER-561)", () => {
     expect(src).toContain("if sudo test -e /run/tailscale; then sudo setfacl -m u:claude-op:--- /run/tailscale; fi");
     expect(src).toContain('"ExecStartPre=-$(command -v setfacl) -m u:claude-op:--- /run/tailscale"');

@@ -25,7 +25,7 @@ stays content-blind" and "Secrets and live state never enter Git").
 | Subscription credential | Stored by `claude auth login` under `~/.claude` of `claude-op`, the same identity that runs session tools. Filesystem ownership therefore does not protect it from an approved command. Accepted residual risk: the token is the owner's revocable subscription login, it grants no gateway, owner-key or root authority, and a deny rule blocks the direct read path. Revoke it from claude.ai account settings if a session is suspected of misuse. |
 | Isolation between sessions | `--spawn worktree --capacity 3 --no-create-session-in-dir`: every session is created on demand in its own git worktree; no session runs in the base checkout. |
 | Secrets and live state | OS permissions are the boundary, verified under the service identity at install (see "OS boundary check"). Claude Code `permissions.deny` is defence in depth only. |
-| Network | The Remote Control transport is outbound HTTPS only, with no inbound port. An OS firewall table keyed on the `claude-op` UID allows the public internet over IPv4, the local DNS stub and the gateway port, and rejects everything else: loopback, LAN, tailnet and IPv6, TCP and UDP alike (INFER-561). Tools can therefore not reach the model backend around gateway admission or the GPU lease, nor other machines at home. This is a **prerequisite** for starting the service (see "Loopback isolation"). |
+| Network | The Remote Control transport is outbound HTTPS only, with no inbound port. An OS firewall table keyed on the `claude-op` UID allows the public internet over IPv4, the local DNS stub and the gateway port, and rejects other loopback traffic, private, tailnet, link-local and multicast ranges and all IPv6, TCP and UDP alike (INFER-561). Tools can therefore not reach the model backend around gateway admission or the GPU lease, nor other machines at home. This is a **prerequisite** for starting the service (see "Loopback isolation"). |
 | Supervision | systemd **system** unit running as `claude-op` in a **dedicated** tmux socket, `Restart=always`, refusing to start unless the loopback rule is loaded. |
 
 This supervised unit, together with the per-project units below, is the **only** sanctioned Remote Control server on the M5. Do not start
@@ -572,7 +572,8 @@ if [ -e /run/tailscale ]; then
 fi
 ```
 
-`harden.sh` sets that ACL, and a drop-in for `tailscaled.service` sets it again each time tailscaled
+Set the ACL first when you follow these steps by hand:
+`sudo setfacl -m u:claude-op:--- /run/tailscale`. `harden.sh` does it, and a drop-in for `tailscaled.service` sets it again each time tailscaled
 starts. A session that needs a machine on the LAN or the tailnet cannot reach it from here: use the
 gateway, or file an `INFER` ticket.
 
@@ -585,6 +586,10 @@ Load the rule once now, before the verification below and before the first start
 ```sh
 sudo /etc/claude-op/check-firewall.sh && echo "rule loaded"
 ```
+
+`harden.sh` also installs `claude-op-firewall.service`, which loads the same file at boot before cron
+and the network, so that nothing runs as `claude-op` without the rules while `claude-rc` is down. The
+script denies the account cron, at and linger, and stops if it already has such jobs.
 
 Verify without sending an inference request. The admin identity must be able to connect to the
 backend port (this proves it is listening, so a refusal for `claude-op` means the rule and not a
@@ -769,7 +774,8 @@ change.)
 The installation is accepted only when all of these hold:
 
 1. OS boundary check prints `boundary OK`.
-2. The firewall checks print `loopback OK` and `egress OK`.
+2. The firewall checks in `harden.sh` print `loopback OK` and `egress OK`. On a host with IPv6,
+   `sudo -u claude-op curl -6 --max-time 5 https://api.anthropic.com/` fails.
 3. `/etc/claude-code/managed-settings.json`, `/etc/claude-op/rc-settings.json` and
    `/etc/claude-op/firewall.nft` are `root:root 0644`, `/etc/claude-op/check-firewall.sh` is
    `root:root 0755`, and `claude-op` cannot write any of them.

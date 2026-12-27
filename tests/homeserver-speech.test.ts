@@ -98,6 +98,11 @@ describe("POST /v1/audio/speech", () => {
     expect((await speak(k)).status).toBe(200); // 18 characters
     expect((await speak(k)).status).toBe(429);
     expect(seen).toHaveLength(2);
+    // A text that turns out too long has cost the work, so it is charged.
+    const other = key("tts", { dailyTokenBudget: 30 });
+    answer = { status: 422, body: Buffer.from("{}") };
+    expect((await speak(other)).status).toBe(400);
+    expect((await speak(other)).status).toBe(429);
   });
 
   it("only takes tts and admin keys, and is off without a socket", async () => {
