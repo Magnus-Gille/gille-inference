@@ -114,6 +114,17 @@ describe("m5-keyvault mint", () => {
   });
 });
 
+describe("m5-keyvault interruption", () => {
+  it("revokes the new key when Ctrl-C ends the Keychain step", async () => {
+    const before = process.listenerCount("SIGINT");
+    // The terminal signals the whole group: the child dies and this process gets the event.
+    const w = world({ storeFails: () => { process.emit("SIGINT"); return true; } });
+    await expect(w.exec(["mint", ...host, "--tier", "guest", "--scope", "render"])).rejects.toMatchObject({ code: "mint_failed_revoked" });
+    expect(w.state.revoked).toEqual([GATEWAY]);
+    expect(process.listenerCount("SIGINT")).toBe(before);
+  });
+});
+
 describe("m5-keyvault rotation", () => {
   it("rotates a key it minted: the current key stays until commit", async () => {
     const w = world({ items: { ...minted } });

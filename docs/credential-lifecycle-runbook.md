@@ -210,11 +210,14 @@ node client/m5-keyvault.mjs commit --m5-host m5 --alias <name>   # or abort, to 
 - `mint` requires an explicit `--scope`, because the gateway's default for an owner key is admin.
   The gateway alias is `<name>-<timestamp>`, so a failed mint revokes only the key it created. The
   alias is noted in the Keychain item, which is how `rotate` finds it; for an imported key, pass
-  `--gateway-alias` with the LOGICAL name from `keys list`.
+  `--gateway-alias` with its full LOGICAL name, or its ALIAS if it was never rotated. `keys list`
+  leaves LOGICAL blank in that case and shortens both columns, so use the name from the mint.
 - `rotate` is the staged migration above. The replacement waits in a separate Keychain service
   (`gille-inference-minted-next`) until `commit`, which works only after the consumer has made a
   successful call with it, inside the overlap (24 hours by default). The replacement gets the
   scope's maximum lifetime unless `--ttl` is given; other limits are inherited.
+- Ctrl-C during `mint` or `rotate` revokes or withdraws the new key before the tool exits. `mint` also
+  prints the gateway alias first, so a key left behind by a harder stop can be found and revoked.
 - An interrupted `commit` can be run again. A failed `rotate` leaves the current key untouched.
 - `import` takes an already minted key on stdin, for example
   `ssh m5 'cat ~/key.txt' | node client/m5-keyvault.mjs import --alias <name>`. Delete the source after.

@@ -408,7 +408,12 @@ npm run deploy:gateway -- verify                                    # also: stat
   starts at most one deploy. As in ADR-011, the tool trusts the caller that the message says yes.
 - Each run is recorded in `~/.config/m5/deploy/runs/` (commit ids and times only). `status` shows the
   last run, what is live, and the rollback command if a deploy did not finish. `abort` cleans up on
-  the Mac after a run that was killed; it never changes the M5 and refuses while a run is active.
+  the Mac after a run that was killed; it never changes the M5 and refuses while the run or the
+  deploy script it started is still active.
+- When no accepted release is live (`none`), `run` always restarts the gateway: the files may already
+  be in place while the old process still runs. The same state is seen while someone else deploys, so
+  check that first. If the broken gateway cannot accept the key check, roll back with
+  `--allow-during-maintenance`, which accepts that with a warning.
 
 The script underneath, for incidents and for hosts other than the owner's Mac:
 

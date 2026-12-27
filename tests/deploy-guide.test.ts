@@ -158,19 +158,45 @@ describe("guided gateway deploy", () => {
     // A crashed gateway cannot answer the key check; only the explicit incident flag accepts that.
     writeFileSync(join(s.home, "auth"), "3");
     await expect(s.guide(["run", s.first, "--live", "none"])).rejects.toMatchObject({ code: "KEY_REJECTED" });
-    await s.guide(["run", s.first, "--live", "none", "--allow-during-maintenance"]);
-    expect(s.journal().at(-1).event).toBe("verified");
+    // A second failure must not lose the last accepted release.
+    writeFileSync(join(s.home, "fail-deploy"), "");
+    await expect(s.guide(["run", s.second, "--live", "none", "--allow-during-maintenance"])).rejects.toMatchObject({ code: "DEPLOY_FAILED" });
+    rmSync(join(s.home, "fail-deploy"));
+    s.lines.length = 0;
+    await s.guide(["status"]);
+    expect(s.lines.join("\n")).toContain(`run ${s.first} --live none`);
+    for (const code of ["3", "4", "5"]) {
+      writeFileSync(join(s.home, "auth"), code);
+      rmSync(join(s.home, "live"), { force: true });
+      await s.guide(["run", s.first, "--live", "none", "--allow-during-maintenance"]);
+      expect(s.journal().at(-1).event).toBe("verified");
+    }
+  });
+
+  it("restarts the gateway after an unfinished deploy, where the script would see no changes", async () => {
+    const s = setup();
+    await s.guide(["run", s.second, "--live", live12(s.first)]);
+    expect(s.deployLog()[1]).toContain("force=0");
+    rmSync(join(s.home, "live"));
+    await s.guide(["run", s.second, "--live", "none"]);
+    expect(s.deployLog()[4]).toMatch(/^mode=deploy .* force=1 /);
+    expect(s.lines.join("\n")).toContain("startas om");
   });
 
   it("abort cleans up after a killed run but never interrupts a live one", async () => {
     const s = setup();
     await s.guide(["run", s.second, "--live", live12(s.first)]);
     const lock = join(s.stateDir, "lock");
-    writeFileSync(lock, String(process.pid));
+    const known = (pid: number) => ({ pid, start: execFileSync("ps", ["-o", "lstart=", "-p", String(pid)], { encoding: "utf8", env: { PATH: process.env.PATH, LC_ALL: "C", TZ: "UTC" } }).trim() });
+    const gone = { pid: spawnSync("true").pid!, start: "Mon Jan  1 00:00:00 2024" };
+    // The guide is gone but the deploy script it started still runs.
+    writeFileSync(lock, JSON.stringify([gone, known(process.pid)]));
     await expect(s.guide(["abort"])).rejects.toMatchObject({ code: "NOT_ABORTABLE" });
     await expect(s.guide(["run", s.first, "--live", live12(s.second)])).rejects.toMatchObject({ code: "LOCKED" });
-    const dead = spawnSync("true").pid!;
-    writeFileSync(lock, String(dead));
+    // A reused pid is another process, and an empty lock names none.
+    writeFileSync(lock, "");
+    await s.guide(["abort"]);
+    writeFileSync(lock, JSON.stringify([gone, { ...known(process.pid), start: gone.start }]));
     await expect(s.guide(["run", s.first, "--live", live12(s.second)])).rejects.toMatchObject({ code: "LOCKED" });
     // A run killed while it had its worktree.
     const left = mkdtempSync(join(tmpdir(), "gille-deploy-"));

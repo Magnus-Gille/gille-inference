@@ -64,7 +64,7 @@ const CONCEAL_SCRIPT = `ObjC.import('AppKit');
 const data = $.NSFileHandle.fileHandleWithStandardInput.readDataToEndOfFile;
 const s = $.NSString.alloc.initWithDataEncoding(data, $.NSUTF8StringEncoding);
 const pb = $.NSPasteboard.generalPasteboard;
-pb.clearContents;
+pb.prepareForNewContentsWithOptions(1); // this Mac only: not offered through Universal Clipboard
 pb.setStringForType(s, 'public.utf8-plain-text');
 pb.setStringForType('', 'org.nspasteboard.ConcealedType');
 String(pb.changeCount);`;
@@ -87,18 +87,26 @@ export function fingerprint(token) {
   return createHash("sha256").update(token).digest("hex").slice(0, 12);
 }
 
-/** Wait, but end early on Ctrl-C so the caller still clears the clipboard. */
-function interruptibleWait(ms) {
-  return new Promise((resolve) => {
-    const signals = ["SIGINT", "SIGTERM", "SIGHUP"];
-    const done = () => {
-      clearTimeout(timer);
-      for (const signal of signals) process.removeListener(signal, done);
-      resolve();
-    };
-    const timer = setTimeout(done, ms);
-    for (const signal of signals) process.once(signal, done);
-  });
+/**
+ * Keep running on Ctrl-C or a closed terminal while a key is half-way: the interrupted child fails,
+ * and the normal failure path revokes, withdraws or clears. `interrupted` resolves on the signal.
+ */
+async function holdSignals(body) {
+  const signals = ["SIGINT", "SIGTERM", "SIGHUP"];
+  let onSignal;
+  const interrupted = new Promise((resolve) => { onSignal = resolve; });
+  for (const signal of signals) process.on(signal, onSignal);
+  try {
+    return await body(interrupted);
+  } finally {
+    for (const signal of signals) process.removeListener(signal, onSignal);
+  }
+}
+
+async function waitOrInterrupt(ms, interrupted) {
+  let timer;
+  await Promise.race([new Promise((resolve) => { timer = setTimeout(resolve, ms); }), interrupted]);
+  clearTimeout(timer);
 }
 
 function onlyKey(text) {
@@ -199,7 +207,11 @@ async function removeNext(run, alias) {
   return result.code === 0 || result.code === 44;
 }
 
-export async function concealedCopy(run, token, seconds, { wait = interruptibleWait } = {}) {
+export function concealedCopy(run, token, seconds, options) {
+  return holdSignals((interrupted) => copyAndClear(run, token, seconds, interrupted, options));
+}
+
+async function copyAndClear(run, token, seconds, interrupted, { wait = waitOrInterrupt } = {}) {
   let set;
   try {
     set = await run("osascript", ["-l", "JavaScript", "-e", CONCEAL_SCRIPT], { input: token, timeoutMs: 10_000 });
@@ -212,7 +224,7 @@ export async function concealedCopy(run, token, seconds, { wait = interruptibleW
   }
   let result;
   try {
-    await wait(seconds * 1_000);
+    await wait(seconds * 1_000, interrupted);
   } finally {
     try {
       result = (await run("osascript", ["-l", "JavaScript", "-e", clearScript(count)], { timeoutMs: 10_000 })).stdout.trim();
@@ -255,6 +267,7 @@ async function mint({ run, flags, wait, now, out }) {
   const gateway = `${alias}-${now().toISOString().replace(/[-:]/g, "").replace(/\.\d{3}Z$/, "")}`;
   const args = ["mint", "--alias", gateway, "--tier", tier, "--scope", scope];
   for (const name of LIMIT_FLAGS) if (flags[name] !== undefined) args.push(`--${name}`, flags[name]);
+  out(`minting gateway key ${gateway}; if this stops without a result, revoke that alias on the M5\n`);
   let token;
   try {
     token = onlyKey(await liveKeyCommand(run, host, gateway, args));
@@ -277,7 +290,7 @@ async function rotate({ run, flags, out }) {
   const overlap = wholeNumber(flags.overlap, DEFAULT_OVERLAP_SECONDS, { flag: "overlap", min: 60, max: 86_400 });
   const gateway = flags["gateway-alias"] ?? (await readNotes(run, alias, VAULT_SERVICE)).gateway;
   if (!gateway) {
-    throw fail("gateway_alias_required", `Keychain does not record which gateway key '${alias}' is; pass --gateway-alias (the LOGICAL name in \`keys list\`).`);
+    throw fail("gateway_alias_required", `Keychain does not record which gateway key '${alias}' is; pass --gateway-alias: its full LOGICAL name, or its ALIAS if it was never rotated (\`keys list\` shortens both).`);
   }
   if (new RegExp(`^${OWNER_LOGICAL_ALIAS}(?:-r[0-9]+)?$`).test(gateway)) {
     throw fail("owner_key_refused", "The gateway owner key is rotated with `m5 rotate-owner`.");
@@ -411,7 +424,9 @@ export async function runKeyvault(argv, {
     out(USAGE);
     return 0;
   }
-  await COMMANDS[command]({ run, flags, readStdin, out, wait, now });
+  const execute = () => COMMANDS[command]({ run, flags, readStdin, out, wait, now });
+  // import may sit waiting for stdin and creates nothing to undo; copy holds signals itself.
+  await (command === "import" || command === "copy" ? execute() : holdSignals(execute));
   return 0;
 }
 

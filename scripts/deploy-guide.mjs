@@ -14,7 +14,7 @@
  * environment of the one `deploy` child. It is never printed, written or put in argv.
  */
 import { createHash, randomBytes } from "node:crypto";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join } from "node:path";
@@ -45,7 +45,7 @@ export const ERRORS = {
   M5_UNREACHABLE: ["M5:an svarar inte över ssh.", "Kontrollera Tailscale och `ssh m5`, och försök igen."],
   LIVE_CHANGED: ["Gatewayen kör inte längre den version som godkändes; inget ändrades.", "Kör `plan` igen och be om ett nytt ja."],
   KEY_UNAVAILABLE: ["Ägarnyckeln kunde inte läsas ur nyckelringen.", "Lås upp nyckelringen och kör `m5-auth --check --tailnet`."],
-  KEY_REJECTED: ["Gatewayen godtog inte ägarnyckeln, eller gick inte att nå.", "Kör `m5-auth --check --tailnet`; är nyckeln för gammal byts den med `m5 rotate-owner`."],
+  KEY_REJECTED: ["Gatewayen godtog inte ägarnyckeln, eller gick inte att nå.", "Kör `m5-auth --check --tailnet`; är nyckeln för gammal byts den med `m5 rotate-owner`. Är det gatewayen som är trasig: kör om med --allow-during-maintenance."],
   DRY_RUN_FAILED: ["Torrkörningen stoppades av deploy-skriptet; inget ändrades.", "Läs raderna ovan, åtgärda och kör `plan` igen."],
   CONFIRM_REQUIRED: ["Starten kräver en terminal, eller en hänvisning till Magnus ja i chatten.", "Kör i en terminal, eller ange --approved-by-chat."],
   NOT_CONFIRMED: ["Bekräftelseordet skrevs inte; inget ändrades.", "Kör `run` igen när du vill driftsätta."],
@@ -108,8 +108,9 @@ export function parseArgs(argv) {
 
 /** Collects a child's output, optionally passing it on line by line with `secret` removed. */
 function createRunner() {
-  return (command, args, { cwd, env, secret, echo } = {}) => new Promise((resolve) => {
+  return (command, args, { cwd, env, secret, echo, onSpawn } = {}) => new Promise((resolve) => {
     const child = spawn(command, args, { cwd, env, stdio: ["ignore", "pipe", "pipe"] });
+    if (child.pid) onSpawn?.(child.pid);
     let stdout = "";
     const forward = (stream, keep) => {
       stream.setEncoding("utf8");
@@ -152,9 +153,12 @@ function askInTerminal(question) {
   });
 }
 
-const alive = (pid) => {
-  try { process.kill(pid, 0); return true; } catch (error) { return error?.code === "EPERM"; }
-};
+/** A pid is reused after a while, so a process is known by its pid and start time together. */
+function identify(pid) {
+  const ps = spawnSync("ps", ["-o", "lstart=", "-p", String(pid)], { encoding: "utf8", env: { PATH: process.env.PATH, LC_ALL: "C", TZ: "UTC" } });
+  return { pid, start: ps.status === 0 ? ps.stdout.trim() : "" };
+}
+const alive = (known) => Number.isSafeInteger(known?.pid) && known.pid > 0 && Boolean(known.start) && identify(known.pid).start === known.start;
 
 /** One JSON line per step in a private directory; holds commit ids and times, never output. */
 function createState(dir) {
@@ -170,17 +174,25 @@ function createState(dir) {
     all,
     read,
     append: (id, event) => appendFileSync(join(runs, id), `${JSON.stringify(event)}\n`, { mode: 0o600 }),
-    holder() {
-      try { return Number(readFileSync(lock, "utf8")); } catch { return undefined; }
+    /** True while the guide or the deploy script it started is running. */
+    running() {
+      try {
+        const held = JSON.parse(readFileSync(lock, "utf8"));
+        return Array.isArray(held) && held.some(alive);
+      } catch {
+        return false;
+      }
     },
     acquire() {
       try {
-        writeFileSync(lock, String(process.pid), { flag: "wx", mode: 0o600 });
+        writeFileSync(lock, JSON.stringify([identify(process.pid)]), { flag: "wx", mode: 0o600 });
       } catch {
-        // A lock whose process is gone is left for `abort`, which also cleans up after it.
-        throw new GuideError("LOCKED", alive(this.holder() || -1) ? undefined : "Den tidigare körningen avbröts. Kör `abort` först.");
+        // A lock whose processes are gone is left for `abort`, which also cleans up after them.
+        throw new GuideError("LOCKED", this.running() ? undefined : "Den tidigare körningen avbröts. Kör `abort` först.");
       }
     },
+    /** The deploy script can outlive a killed guide, so the lock names it too. */
+    addProcess: (pid) => writeFileSync(lock, JSON.stringify([identify(process.pid), identify(pid)]), { mode: 0o600 }),
     release: () => rmSync(lock, { force: true }),
   };
 }
@@ -267,8 +279,7 @@ export async function runGuide(argv, {
   if (args.command === "status" || args.command === "abort") {
     const last = state.all().at(-1);
     const events = last ? state.read(last) : [];
-    const holder = state.holder();
-    const running = holder !== undefined && alive(holder);
+    const running = state.running();
     if (args.command === "abort") {
       if (running) throw new GuideError("NOT_ABORTABLE");
       for (const worktree of events.filter((event) => event.worktree).map((event) => event.worktree)) {
@@ -289,8 +300,14 @@ export async function runGuide(argv, {
     out(live === "none"
       ? "Gatewayen saknar godkänd version: en driftsättning pågår eller blev inte klar."
       : `Gatewayen kör ${live}.`);
-    if (live === "none" && !running && events[0] && events[0].live !== "none") {
-      out(`Tillbaka till den förra: npm run deploy:gateway -- run ${events[0].live} --live none`);
+    // The last release known to have been accepted, also after several failed attempts.
+    const accepted = state.all().reverse().map((name) => {
+      const run = state.read(name);
+      return run.at(-1)?.event === "verified" ? run[0].release : run[0]?.live;
+    }).find((sha) => FULL_SHA.test(sha ?? ""));
+    if (live === "none" && !running && accepted) {
+      out(`Tillbaka till den förra: npm run deploy:gateway -- run ${accepted} --live none`);
+      out("Svarar gatewayen fel eller inte alls, lägg till --allow-during-maintenance.");
     }
     return 0;
   }
@@ -315,14 +332,18 @@ export async function runGuide(argv, {
   if ((await git(["merge-base", "--is-ancestor", args.sha, "refs/remotes/origin/main"])).code !== 0) throw new GuideError("COMMIT_NOT_MERGED");
   const live = await readLive();
   if (args.command === "run" && short(live) !== args.live) throw new GuideError("LIVE_CHANGED", `Nu kör: ${short(live)}.`);
-  if (args.forceRestart) planned.DEPLOY_FORCE_RESTART = "1";
+  // After an unfinished deploy the files can already be in place while the old process still runs;
+  // the script would then skip the restart and certify the wrong process.
+  const restart = args.forceRestart || live === "none";
+  if (restart) planned.DEPLOY_FORCE_RESTART = "1";
   if (args.allowDuringMaintenance) planned.DEPLOY_ALLOW_DURING_MAINTENANCE = "1";
 
   const m5Name = host.slice(host.indexOf("@") + 1);
   const authEnv = { ...cleanEnv, GILLE_TAILSCALE_HOST: m5Name };
   const check = await run(authHelper, ["--check", "--tailnet"], { env: authEnv });
-  // Exit 3 is "gateway unreachable", which is what a rollback after a crash looks like.
-  if (check.code !== 0 && !(args.allowDuringMaintenance && check.code === 3)) {
+  // Unreachable (3), rejected (4) or inconclusive (5) is also what a broken release looks like, and
+  // rolling it back must stay possible. The deploy script still probes with the key at the end.
+  if (check.code !== 0 && !(args.allowDuringMaintenance && [3, 4, 5].includes(check.code))) {
     throw new GuideError(check.code === 1 || check.code === 127 ? "KEY_UNAVAILABLE" : "KEY_REJECTED");
   }
 
@@ -343,8 +364,9 @@ export async function runGuide(argv, {
     list("Backas bort", removed);
     if (added.length + removed.length === 0) out("Samma version som redan kör.");
   }
-  out("Ägarnyckel:   finns i nyckelringen" + (check.code === 0 ? " och godtas av gatewayen" : "; gatewayen svarar inte"));
-  if (args.forceRestart) out("Gatewayen startas om även om inget ändrats.");
+  out("Ägarnyckel:   finns i nyckelringen" + (check.code === 0 ? " och godtas av gatewayen" : "; OBS: gatewayen godtar den inte just nu eller svarar inte"));
+  if (live === "none") out("OBS: gatewayen saknar godkänd version. En annan driftsättning kan pågå; kontrollera det först.");
+  if (restart) out("Gatewayen startas om även om inget ändrats.");
   if (args.allowDuringMaintenance) out("OBS: spärren för pågående underhåll och mätningar är avstängd.");
 
   const dryRun = async (worktree) => {
@@ -394,7 +416,7 @@ export async function runGuide(argv, {
           HOMESERVER_OWNER_KEY: key,
           DEPLOY_HEALTH_TAILNET_URL: `${tailnet}/healthz`,
           DEPLOY_CAPABILITY_URL: `${tailnet}/v1/capabilities/learning-task`,
-        }, { secret: key });
+        }, { secret: key, onSpawn: state.addProcess });
         if (deployed.code !== 0) throw new GuideError("DEPLOY_FAILED", live === "none" ? undefined : `Förra versionen: ${live}`);
         phase = "deployed";
         record("deployed");
