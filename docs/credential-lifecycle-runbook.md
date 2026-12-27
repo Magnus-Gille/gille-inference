@@ -237,14 +237,17 @@ after one touch on an enrolled YubiKey. Off by default.
 
 **How it works.** The Mac tool runs the command as usual. If the M5 answers `admin_approval_required`,
 the tool fetches a single-use challenge (valid 3 minutes) that spells out the resolved operation,
-checks that it is the one it asked for, prints `touch the daily YubiKey now`, and runs the command again with the
+checks it against the flags it sent, prints the keys it replaces and `touch the daily YubiKey now`, and runs the command again with the
 signature. Without a touch nothing changes. The approval is stored in `admin_key_challenges` with the
 signing key's name and fingerprint. A caller other than the Mac tools uses `keys authorize <command>`,
 signs the decoded `message` with `ssh-keygen -Y sign -n gille-inference-admin-key`, and passes
 `--challenge` and `--approval`.
 
 **Limits.** Root on the M5 can change the signers file, the database or the code, and so can anyone
-who can deploy the gateway. An already issued admin key works until it expires or is revoked. A
+who can deploy the gateway. The `gille-gateway` account owns the database and can bypass the check too.
+A caller can also set the switch to `off` for its own process; that is logged as
+`keys.admin-without-touch`. If the switch is merely missing, admin key changes are refused once
+the touch has been required on that database. An already issued admin key works until it expires or is revoked. A
 gateway older than this feature does not enforce it. The YubiKey has no screen: touch it only when a
 rotation is expected. This stops mistakes, misread approvals and ordinary tools, not a deliberate
 bypass by someone with root.
@@ -277,8 +280,10 @@ bypass by someone with root.
    node client/m5-admin-touch.mjs test --m5-host m5 --yubikey backup
    ```
 
-6. Set `HOMESERVER_ADMIN_KEY_TOUCH=required`, restart the gateway, and check `keys touch-status`. The
-   `keys` CLI reads `gateway.env` on every call. Before this step, `npm run op` must mint
+6. Set `HOMESERVER_ADMIN_KEY_TOUCH=required`, restart the gateway, and run `keys touch-status`, which
+   must say `required`. It also records in the database that the touch is required. Run `keys` only
+   through the documented wrappers, which load `gateway.env`. To turn the touch off again, set `off`
+   there; do not remove the line. Before this step, `npm run op` must mint
    `maintenance` keys instead of admin keys; otherwise canary, gate-b and roster runs are refused.
 
 ### Lost keys

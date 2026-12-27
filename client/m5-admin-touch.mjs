@@ -56,7 +56,7 @@ export function parseChallenge(stdout) {
   return { challenge: match[1], message, operation };
 }
 
-/** True for a refusal on this side of the touch: nothing was written on the host. */
+/** True for a missing touch or a refusal by the gate: nothing was written on the host. */
 export const isTouchError = (error) => error instanceof M5ClientError && /^(?:touch|yubikey)_/.test(error.code);
 
 /** Sign with one touch. Returns the signature as base64url, which is safe as a plain argument. */
@@ -86,6 +86,9 @@ const flagValue = (args, name) => {
   return index === -1 ? undefined : args[index + 1];
 };
 
+const LIMITS = { rpm: "rpm", tpm: "tpm", daily: "dailyTokenBudget", parallel: "maxParallel", credits: "creditLimit" };
+const modelSet = (models) => [...new Set(models.map((model) => model.trim()).filter(Boolean))].sort().join(",");
+
 /** The approval request must be for the command we are running, as far as its flags say. */
 function assertSameOperation(operation, args) {
   const alias = flagValue(args, "--alias");
@@ -93,28 +96,49 @@ function assertSameOperation(operation, args) {
   const tier = flagValue(args, "--tier");
   const overlap = flagValue(args, "--overlap");
   const ttl = flagValue(args, "--ttl");
+  const models = flagValue(args, "--models");
+  const sameLimits = Object.entries(LIMITS).every(([flag, field]) => {
+    const value = flagValue(args, `--${flag}`);
+    return value === undefined || operation[field] === Number(value);
+  });
   const same = operation.action === args[0]
     && (operation.logicalAlias ?? operation.alias) === alias
     && operation.scope === "admin" && (scope === undefined || scope === "admin")
     && (tier === undefined || operation.tier === tier)
     && (overlap === undefined || operation.overlapSeconds === Number(overlap))
-    && (ttl === undefined || operation.ttlSeconds === Number(ttl));
+    && (ttl === undefined || operation.ttlSeconds === Number(ttl))
+    && (models === undefined || (Array.isArray(operation.modelAllowList) && modelSet(operation.modelAllowList) === modelSet(models.split(","))))
+    && sameLimits
+    && Array.isArray(operation.replaces) && (args[0] !== "mint" || operation.replaces.length === 0);
   if (!same) throw fail("touch_challenge_mismatch", "The M5 asked for approval of a different operation than the one requested. Nothing was signed.");
+}
+
+/** A refusal by the host's gate, which comes before anything is written. `used` is left out: that key exists. */
+const GATE_REFUSAL = /\badmin_(?:approval_(?:required|invalid|expired|mismatch)|signers_unusable): [^\n]*/;
+
+async function gatedCommand(run, sshTarget, alias, args) {
+  try {
+    return await liveKeyCommand(run, sshTarget, alias, args);
+  } catch (error) {
+    const refusal = GATE_REFUSAL.exec(error instanceof Error ? error.message : "")?.[0];
+    if (refusal === undefined) throw error;
+    throw fail("touch_refused", `The M5 refused the admin key change (${refusal}). Nothing was changed.`);
+  }
 }
 
 /** Run `keys <args>` on the host; if the host requires it, approve with one touch and run it again. */
 export async function adminKeyCommand(run, sshTarget, alias, args, options = {}) {
   try {
-    return await liveKeyCommand(run, sshTarget, alias, args);
+    return await gatedCommand(run, sshTarget, alias, args);
   } catch (error) {
     // The gate refuses before anything is written, so running the command again is safe.
     if (!/\badmin_approval_required:/.test(error instanceof Error ? error.message : "")) throw error;
   }
-  const { challenge, message, operation } = parseChallenge(await liveKeyCommand(run, sshTarget, alias, ["authorize", ...args]));
+  const { challenge, message, operation } = parseChallenge(await gatedCommand(run, sshTarget, alias, ["authorize", ...args]));
   assertSameOperation(operation, args);
-  options.log?.(`approval needed: ${operation.action} admin key '${operation.alias}', valid ${Math.round(operation.ttlSeconds / 86_400)} days`);
+  options.log?.(`approval needed: ${operation.action} admin key '${operation.alias}', valid ${Math.round(operation.ttlSeconds / 86_400)} days${operation.replaces.length > 0 ? `, replaces ${operation.replaces.join(", ")}` : ""}`);
   const approval = await signWithTouch(run, message, options);
-  return liveKeyCommand(run, sshTarget, alias, [...args, "--challenge", challenge, "--approval", approval]);
+  return gatedCommand(run, sshTarget, alias, [...args, "--challenge", challenge, "--approval", approval]);
 }
 
 /** Prove one enrolled key end to end without changing anything. */

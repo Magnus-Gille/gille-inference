@@ -870,10 +870,21 @@ gwcli keys revoke --scope render --confirm
 gwcli keys inventory --scope render          # must show no active keys
 ```
 
+**And before rolling back below the `maintenance`-scope version (INFER-341).** An older build reads a
+stored `maintenance` row as owner `inference`. Revoke every `maintenance` key the same way:
+
+```bash
+gwcli keys revoke --scope maintenance             # dry-run
+gwcli keys revoke --scope maintenance --confirm
+gwcli keys inventory --scope maintenance          # must show no active keys
+```
+
+An older build also ignores the YubiKey requirement for admin keys.
+
 Rollback floor: the first release containing the `ask` scope (the merge of the INFER-450 PR).
 Rolling back to any earlier revision requires this step. Revoked aliases stay reserved (see the
 alias note in `src/homeserver/README.md`), so after rolling forward again mint the replacement
-under a NEW alias. `keys revoke --scope` accepts only `ask` and `render`; revoke other keys by alias.
+under a NEW alias. `keys revoke --scope` accepts only `ask`, `render` and `maintenance`; revoke other keys by alias.
 
 The unit is not a git checkout, so "rollback" means **redeploy a known-good commit**, not
 `git revert` on the box:

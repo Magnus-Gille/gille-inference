@@ -6,7 +6,7 @@ import { getDb, initDb } from "../src/db.js";
 import { APPROVAL_NAMESPACE, loadSigners, parseSigners, touchRequired } from "../src/homeserver/admin-key-gate.js";
 import { cmdKeys, parseArgs } from "../src/homeserver/cli.js";
 import {
-  abortKeyRotation, authorizeAdminKeyOperation, listKeyRotations, listKeys, mintKey, revokeKey, rotateKey, stageKeyRotation,
+  abortKeyRotation, authorizeAdminKeyOperation, listKeyRotations, listKeys, mintKey, restrictKey, revokeKey, rotateKey, stageKeyRotation,
   type KeyDefaults,
 } from "../src/homeserver/keystore.js";
 import { adminKeyCommand, runAdminTouch } from "../client/m5-admin-touch.mjs";
@@ -201,6 +201,36 @@ describe("touch gate for admin keys (INFER-341)", () => {
     expect(touchRequired({})).toBe(false);
   });
 
+  it("refuses when the setting is missing after a touch has been required, and logs an explicit off", () => {
+    expect(host("touch-status")).toMatchObject({ error: "", stdout: expect.stringMatching(/required[\s\S]*daily[\s\S]*backup/) });
+    vi.stubEnv("HOMESERVER_ADMIN_KEY_TOUCH", undefined);
+    expect(host(...MINT).error).toMatch(/^admin_signers_unusable: .*load gateway\.env/);
+    expect(aliases()).toEqual([]);
+    vi.stubEnv("HOMESERVER_ADMIN_KEY_TOUCH", "off");
+    expect(host(...MINT).error).toBe("");
+    expect(vi.mocked(console.error).mock.calls.flat().join("\n")).toMatch(/keys\.admin-without-touch action=mint alias=boss/);
+  });
+
+  it("reports a host without the feature as off, not as a fault", () => {
+    vi.stubEnv("HOMESERVER_ADMIN_KEY_TOUCH", undefined);
+    vi.stubEnv("HOMESERVER_ADMIN_SIGNERS_FILE", undefined);
+    expect(host("touch-status")).toEqual({ stdout: "touch for admin keys: off\n", error: "" });
+  });
+
+  it("prints no key when authorize is asked about a key that needs no approval", () => {
+    const out = host("authorize", "mint", "--alias", "plain", "--tier", "owner", "--scope", "agent");
+    expect(out.error).toMatch(/needs no approval/);
+    expect(out.stdout.trim()).toBe("");
+    expect(aliases()).toEqual([]);
+  });
+
+  it("does not let a restricted key outlive the maintenance maximum", () => {
+    vi.stubEnv("HOMESERVER_ADMIN_KEY_TOUCH", "off");
+    mintKey({ alias: "boss", tier: "owner", scope: "admin" }, DEFAULTS);
+    expect(() => restrictKey("boss", { scope: "maintenance" })).toThrow(/at most 86400s/);
+    expect(restrictKey("boss", { scope: "maintenance", expiresInSeconds: 3_600 }).after.scope).toBe("maintenance");
+  });
+
   it("does not leave a challenge behind for an operation that would fail", () => {
     expect(() => authorizeAdminKeyOperation((authorization) => {
       stageKeyRotation("nobody", { scope: "admin" }, DEFAULTS, { authorization });
@@ -269,6 +299,31 @@ describe("Mac side of the touch gate (INFER-341)", () => {
     await expect(adminKeyCommand(garbage.run, "m5", "boss", MINT, TOUCH)).rejects.toMatchObject({ code: "touch_challenge_invalid" });
     expect([...swapped.handles, ...garbage.handles]).toEqual([]);
     expect(aliases()).toEqual([]);
+  });
+
+  it("never signs other limits or replaced keys than requested, and passes on the host's refusal", async () => {
+    const args = [...MINT, "--models", "m1", "--rpm", "5", "--credits", "10"];
+    const change = (from: RegExp, to: string) => (stdout: string): string => stdout.replace(/^message: (\S+)$/m, (_m, b64: string) => {
+      const text = Buffer.from(b64, "base64url").toString();
+      expect(text).toMatch(from);
+      return `message: ${Buffer.from(text.replace(from, to)).toString("base64url")}`;
+    });
+    for (const mangle of [
+      change(/"rpm":5/, '"rpm":999'), change(/"creditLimit":10/, '"creditLimit":0'),
+      change(/"modelAllowList":\["m1"\]/, '"modelAllowList":[]'), change(/"replaces":\[\]/, '"replaces":["victim"]'),
+    ]) {
+      const m = mac({ mangle });
+      await expect(adminKeyCommand(m.run, "m5", "boss", args, TOUCH)).rejects.toMatchObject({ code: "touch_challenge_mismatch" });
+      expect(m.handles).toEqual([]);
+    }
+    await expect(adminKeyCommand(mac({ key: stranger }).run, "m5", "boss", args, TOUCH))
+      .rejects.toMatchObject({ code: "touch_refused", message: expect.stringMatching(/admin_approval_invalid/) });
+    writeSigners(daily.line("daily"));
+    await expect(adminKeyCommand(mac().run, "m5", "boss", args, TOUCH))
+      .rejects.toMatchObject({ code: "touch_refused", message: expect.stringMatching(/admin_signers_unusable: at least 2/) });
+    expect(aliases()).toEqual([]);
+    writeSigners(daily.line("daily"), backup.line("backup"));
+    expect(await adminKeyCommand(mac().run, "m5", "boss", args, TOUCH)).toMatch(/minted owner key 'boss'/);
   });
 
   it("proves an enrolled key while the gate is still off, without creating anything", async () => {

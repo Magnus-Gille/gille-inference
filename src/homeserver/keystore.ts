@@ -4,6 +4,8 @@ import type Database from "better-sqlite3";
 import { closeReadOnlyDb, getDb, openReadOnlyDb } from "../db.js";
 import {
   AdminOperationDescribed,
+  NotAnAdminOperation,
+  rememberTouchRequired,
   consumeApproval,
   createChallenge,
   gateAdminKeyWrite,
@@ -533,6 +535,8 @@ function mintKeyAt(opts: MintOptions, defaults: KeyDefaults, now: Date, context:
         maxParallel: record.maxParallel,
         creditLimit: record.creditLimit,
       }, context.authorization);
+    } else if (context.authorization !== undefined && "describe" in context.authorization) {
+      throw new NotAnAdminOperation();
     }
     db.prepare(
       `INSERT INTO api_keys
@@ -589,18 +593,22 @@ export function authorizeAdminKeyOperation(
   attempt: (authorization: AdminKeyAuthorization) => void, now: Date = new Date()
 ): AdminKeyChallenge | null {
   const db = ksDb();
-  const notAdmin = new Error("not an admin operation");
   try {
     db.transaction(() => {
       attempt({ describe: true });
-      throw notAdmin;
+      throw new NotAnAdminOperation();
     })();
   } catch (err) {
-    if (err === notAdmin) return null;
+    if (err instanceof NotAnAdminOperation) return null;
     if (err instanceof AdminOperationDescribed) return createChallenge(db, err.operation, now);
     throw err;
   }
   return null;
+}
+
+/** Called when the setting is confirmed on the host; see {@link rememberTouchRequired}. */
+export function recordTouchRequired(): void {
+  rememberTouchRequired(ksDb());
 }
 
 /** A challenge that authorises nothing, to prove an enrolled key before the gate is switched on. */
@@ -1612,6 +1620,15 @@ export function restrictKey(alias: string, opts: RestrictKeyOptions): RestrictKe
         throw new KeyRestrictError("widening_expiry", `'${alias}': the new expiry would be later than the current one`);
       }
       newExpiry = candidate;
+    }
+
+    // No other scope is this short-lived, so a restricted admin key would far outlive the maximum.
+    if (newScope === "maintenance"
+      && (newExpiry === null || Date.parse(newExpiry) - now.getTime() > MAX_KEY_LIFETIME_SECONDS.maintenance * 1_000)) {
+      throw new KeyRestrictError(
+        "lifetime_exceeds_scope_max",
+        `'${alias}': a 'maintenance' key may live at most ${MAX_KEY_LIFETIME_SECONDS.maintenance}s; also set a shorter expiry`
+      );
     }
 
     const scopeChanged = newScope !== rec.scope;

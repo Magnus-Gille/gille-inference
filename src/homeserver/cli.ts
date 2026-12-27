@@ -38,10 +38,11 @@ import {
   type Tier,
   type InvitePublic,
   authorizeAdminKeyOperation,
+  recordTouchRequired,
   createTouchTest,
   verifyTouchTest,
 } from "./keystore.js";
-import { loadSigners, touchRequired, type AdminKeyApproval, type AdminKeyAuthorization, type AdminKeyChallenge } from "./admin-key-gate.js";
+import { SIGNERS_FILE_ENV, loadSigners, touchRequired, type AdminKeyApproval, type AdminKeyAuthorization, type AdminKeyChallenge } from "./admin-key-gate.js";
 import {
   STATIC_KEY_SWITCH_ENV,
   countStaticCredentials,
@@ -541,7 +542,9 @@ function cmdKeysTouch(sub: "authorize" | "touch-status" | "touch-test", args: Pa
   if (sub === "touch-status") {
     for (const name of Object.keys(args.flags)) throw new Error(`keys touch-status: unknown flag --${name}`);
     const required = touchRequired();
+    if (required) recordTouchRequired();
     console.log(`touch for admin keys: ${required ? "required" : "off"}`);
+    if (!required && !process.env[SIGNERS_FILE_ENV]?.trim()) return;
     for (const signer of loadSigners()) console.log(`  ${signer.name}  ${signer.type}  ${signer.fingerprint}`);
     return;
   }
@@ -975,9 +978,9 @@ export function cmdKeys(args: ParsedArgs, describe?: AdminKeyAuthorization): voi
       if (args.positional.length > 1) throw new Error("keys revoke --scope takes no alias");
       const scope = strictScopeFlag(args.flags)!;
       // Bulk revoke exists only as the rollback guard for scopes an older gateway would read as
-      // `inference` (INFER-450 ask, INFER-562 render); everything else is by alias.
-      if (scope !== "ask" && scope !== "render") {
-        throw new Error("keys revoke --scope only supports 'ask' and 'render'; revoke other keys by alias");
+      // `inference` (INFER-450 ask, INFER-562 render, INFER-341 maintenance); everything else is by alias.
+      if (scope !== "ask" && scope !== "render" && scope !== "maintenance") {
+        throw new Error("keys revoke --scope only supports 'ask', 'render' and 'maintenance'; revoke other keys by alias");
       }
       const confirm = args.flags["confirm"] === true;
       if (confirm && "dry-run" in args.flags) throw new Error("keys revoke --scope: --confirm and --dry-run are mutually exclusive");

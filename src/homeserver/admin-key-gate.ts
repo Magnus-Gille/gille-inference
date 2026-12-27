@@ -20,7 +20,10 @@ import { dirname, isAbsolute } from "node:path";
 import type Database from "better-sqlite3";
 import { SkSignatureError, parseSkPublicKey, verifySkSignature, type SkPublicKey } from "./sk-signature.js";
 
-/** `off` (default) or `required`. Anything else refuses every admin key write. */
+/**
+ * `off` or `required`; anything else refuses every admin key write. Unset means off, unless this
+ * database has already seen `required`: then the caller has not loaded the gateway environment.
+ */
 export const TOUCH_SWITCH_ENV = "HOMESERVER_ADMIN_KEY_TOUCH";
 /** Absolute path of the root-owned list of enrolled security keys. */
 export const SIGNERS_FILE_ENV = "HOMESERVER_ADMIN_SIGNERS_FILE";
@@ -84,6 +87,14 @@ export class AdminOperationDescribed extends Error {
   constructor(public operation: AdminKeyOperation) {
     super("admin operation described");
     this.name = "AdminOperationDescribed";
+  }
+}
+
+/** Thrown instead when the described operation writes a key that needs no approval. */
+export class NotAnAdminOperation extends Error {
+  constructor() {
+    super("not an admin key operation");
+    this.name = "NotAnAdminOperation";
   }
 }
 
@@ -160,8 +171,31 @@ function ensureSchema(db: Database.Database): void {
       used_at            TEXT,
       signer_name        TEXT,
       signer_fingerprint TEXT
-    )
+    );
+    CREATE TABLE IF NOT EXISTS admin_key_touch_seen (
+      id       INTEGER PRIMARY KEY CHECK (id = 1),
+      first_at TEXT NOT NULL
+    );
   `);
+}
+
+/** Remember that the touch is required here, so a process without the setting cannot skip it silently. */
+export function rememberTouchRequired(db: Database.Database): void {
+  ensureSchema(db);
+  db.prepare(`INSERT OR IGNORE INTO admin_key_touch_seen (id, first_at) VALUES (1, ?)`).run(new Date().toISOString());
+}
+
+/** With the touch not required: refuse if the setting is missing, and log if it was turned off again. */
+function checkTouchNotSkipped(db: Database.Database, operation: AdminKeyOperation): void {
+  ensureSchema(db);
+  if (db.prepare(`SELECT 1 FROM admin_key_touch_seen`).get() === undefined) return;
+  if ((process.env[TOUCH_SWITCH_ENV]?.trim() ?? "") === "") {
+    throw new AdminKeyGateError("admin_signers_unusable",
+      `a touch has been required here, but ${TOUCH_SWITCH_ENV} is not set in this environment; load gateway.env`);
+  }
+  if (operation.action !== "test") {
+    console.error(`[audit] keys.admin-without-touch action=${operation.action} alias=${operation.alias} (${TOUCH_SWITCH_ENV}=off)`);
+  }
 }
 
 /** Fixed field order comes from the keystore, which builds every operation the same way. */
@@ -236,7 +270,11 @@ export function gateAdminKeyWrite(
   db: Database.Database, operation: AdminKeyOperation, authorization: AdminKeyAuthorization | undefined,
 ): void {
   if (authorization !== undefined && "describe" in authorization) throw new AdminOperationDescribed(operation);
-  if (!touchRequired()) return;
+  if (!touchRequired()) {
+    checkTouchNotSkipped(db, operation);
+    return;
+  }
+  rememberTouchRequired(db);
   const signers = loadSigners();
   if (signers.length < MIN_ENROLLED_KEYS) {
     throw new AdminKeyGateError("admin_signers_unusable", `at least ${MIN_ENROLLED_KEYS} enrolled security keys are required`);
