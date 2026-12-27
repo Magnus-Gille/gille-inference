@@ -1055,11 +1055,11 @@ describe("INFER-655 gate-b runner approval guards", () => {
     expect(checkOpeningApprovalDrift(baseEnv, [{ model: "qwen3-30b-instruct" }], `${gatewaySha}\n`)).toBeNull();
     expect(checkOpeningApprovalDrift(baseEnv, [], `${gatewaySha}\n`)).toBeNull(); // TTL unload allowed
 
-    const restorable = { plan: { steps: [] }, budgets: new Map([["qwen3-30b-instruct", 1], ["other", 1]]) };
+    const restorable = { plan: { steps: [], roster: ["qwen3-30b-instruct", "other"] }, budgets: new Map([["qwen3-30b-instruct", 1], ["other", 1]]) };
     // A budget, or the default plan's own step for an unbudgeted model, makes the resident restorable.
-    const row = { runningModels: [{ model: "qwen3-30b-instruct", state: "ready" }] };
-    expect(unrestorableResident(row, restorable)).toBeNull();
-    expect(unrestorableResident(row, { plan: { steps: [{ kind: "unbudgeted", model: "qwen3-30b-instruct" }] }, budgets: new Map() })).toBeNull();
+    expect(unrestorableResident("qwen3-30b-instruct", restorable)).toBeNull();
+    expect(unrestorableResident(null, restorable)).toBeNull();
+    expect(unrestorableResident("qwen3-30b-instruct", { plan: { steps: [{ kind: "unbudgeted", model: "qwen3-30b-instruct" }], roster: ["qwen3-30b-instruct"] }, budgets: new Map() })).toBeNull();
 
     for (const scenario of [
       {
@@ -1074,7 +1074,7 @@ describe("INFER-655 gate-b runner approval guards", () => {
         runningModels: [{ model: "qwen3-30b-instruct", state: "ready" }],
         deployed: `${gatewaySha}\n`,
         expectText: "could not be restored",
-        inputs: { plan: { steps: [{ kind: "cycle" as const, model: "loom", cycle: 1 }] }, budgets: new Map([["loom", 1]]) },
+        inputs: { plan: { steps: [{ kind: "cycle" as const, model: "loom", cycle: 1 }], roster: ["loom", "qwen3-30b-instruct"] }, budgets: new Map([["loom", 1]]) },
       },
       {
         name: "gateway redeployed after approval",
@@ -1139,7 +1139,7 @@ describe("INFER-655 gate-b runner approval guards", () => {
       { ...baseEnv, GATE_B_APPROVED_RESIDENTS: "qwen3-30b-instruct,other" },
       { mode: "exclusive", startedAt: "2026-12-21T00:00:00Z", expiresAt: "2026-12-21T03:00:00Z", runningModels: [{ model: "qwen3-30b-instruct", state: "ready" }, { model: "other", state: "ready" }] },
       `${gatewaySha}\n`,
-      restorable,
+      { ...restorable, budgets: new Map() }, // also when a resident has no budget
     );
     expect(ambig).toMatchObject({ ok: false, refusedBeforeMutation: false });
   });
