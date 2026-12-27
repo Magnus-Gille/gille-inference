@@ -209,8 +209,8 @@ export interface CallerOccupancy {
   /** Owner-only owner-queue depth; `null` for guest callers. */
   queued: number | null;
   /**
-   * Owners see the exact fence (`off` | `guest` | `exclusive`, or `model_hold` when only a model hold
-   * is active, INFER-700); guests see only `off` | `active`.
+   * Owners see the exact fence (`off` | `guest` | `exclusive`, or `model_hold` while a model hold is
+   * active without an exclusive fence, INFER-700); guests see only `off` | `active`.
    */
   maintenance: MaintenanceScope | "model_hold" | "off" | "active";
   /** Owner-only active slots running this model; `null` for guest callers. */
@@ -632,7 +632,7 @@ export class AdmissionController {
     if (decision.decision === "reject") {
       if (req.internalRetry !== true) this.recordRejection(decision.reason);
       throw decision.reason === "model_hold"
-        ? this.modelHoldRejection(decision.retryAfterSeconds)
+        ? this.modelHoldRefusal() ?? new AdmissionRejected(decision.retryAfterSeconds, decision.reason)
         : new AdmissionRejected(decision.retryAfterSeconds, decision.reason);
     }
     // queue (owner only)
@@ -861,7 +861,7 @@ export class AdmissionController {
     const slotFree = this.inflight < this.maxInflight && (isOwner
       ? scope !== "exclusive" && (held === null || held.model === model)
       : scope === "off" && held === null);
-    const fence = scope === "off" && held !== null ? "model_hold" : scope;
+    const fence = scope !== "exclusive" && held !== null ? "model_hold" : scope;
     return {
       slot_free: slotFree,
       slots_max: isOwner ? this.maxInflight : null,
@@ -1075,24 +1075,26 @@ export class AdmissionController {
       throw new ModelHoldConflictError("a model hold for another model is active");
     }
     const nowMs = this.now();
-    this.modelHold = {
+    // Used below instead of the field: a very short hold can end before this call returns.
+    const hold = {
       id: active?.id ?? randomUUID(),
       model,
       startedAtMs: active?.startedAtMs ?? nowMs,
       expiresAtMs: nowMs + ttlMs,
       deadlineMs: this.monotonicNow() + ttlMs,
     };
+    this.modelHold = hold;
     this.background?.abort();
     // drainQueue() only walks the queue while a slot is free, so sweep it here.
     const refused = this.ownerWaiters.filter((w) => w.req.requestedModel !== model);
     this.ownerWaiters = this.ownerWaiters.filter((w) => w.req.requestedModel === model);
-    const rejection = this.modelHoldRejection(); // once: a very short hold can end during the sweep
+    const rejection = this.modelHoldRejectionOf(hold);
     for (const w of refused) {
       w.cleanup();
       if (w.req.internalRetry !== true) this.recordRejection("model_hold");
       w.reject(rejection);
     }
-    const status = this.modelHoldStatusOf(this.modelHold);
+    const status = this.modelHoldStatusOf(hold);
     this.drainQueue();
     return status;
   }
@@ -1137,14 +1139,18 @@ export class AdmissionController {
     };
   }
 
-  /** The refusal every surface gives while a hold is active. Names no model, key or project. */
-  modelHoldRejection(retryAfterSeconds?: number): AdmissionRejected {
+  /** The refusal every surface gives while a hold is active, or null without one: one read decides both. */
+  modelHoldRefusal(): AdmissionRejected | null {
     const held = this.activeModelHold();
-    const until = held === null ? "" : ` until ${new Date(held.expiresAtMs).toISOString()} at the latest`;
+    return held === null ? null : this.modelHoldRejectionOf(held);
+  }
+
+  /** Names no model, key or project. */
+  private modelHoldRejectionOf(held: NonNullable<AdmissionController["modelHold"]>): AdmissionRejected {
     return new AdmissionRejected(
-      retryAfterSeconds ?? (held === null ? 1 : this.modelHoldRetryAfter(held)),
+      this.modelHoldRetryAfter(held),
       "model_hold",
-      `The server is reserved for a long evaluation run${until} and does not take this request meanwhile. This is not a problem with your request.`,
+      `The server is reserved for a long evaluation run until ${new Date(held.expiresAtMs).toISOString()} at the latest and does not take this request meanwhile. This is not a problem with your request.`,
     );
   }
 

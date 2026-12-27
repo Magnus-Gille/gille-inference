@@ -1180,7 +1180,7 @@ per-key `max_parallel` cap), `memory_admission` (host-memory admission refused a
 `m5_memory_busy`; counted for HTTP, MCP `ask`, tokenize and prompt-utility refusals), `lane_busy`
 (single-flight audio-upload or embedding lane occupied), `upstream_busy` (an admitted chat or
 SystemOne request whose backend answered 503, or 429 on chat, returned as `server_busy`), `gpu_lease` (a code_loop start could
-not take the GPU lease; code_loop `maintenance`, `busy` and memory refusals map to the reasons above),
+not take the GPU lease; code_loop `maintenance`, `model_hold`, `busy` and memory refusals map to the reasons above),
 `job_key_limit` / `job_gateway_limit` (an async ask-job submission hit a per-credential or gateway-wide
 active or retained cap; MCP answers `job_limit`). Counts cover refusals of inference work (HTTP, MCP
 `ask`/tokenize/`submit_batch`, prompt utilities, code_loop starts)
@@ -1218,7 +1218,7 @@ While it is active: guests get `503 server_busy` with `busy_reason: "model_hold"
 model, because they would take a slot. Owners are served for the held model and refused for any
 other, and for requests whose model is not known at admission (`/delegate`, images). Queued owners
 for other models are refused at once, queued image jobs wait, background measurements and `code_loop`
-do not start, and `POST /admin/models/unload`, an exclusive window and the gateway deploy are
+do not start (`code_loop_start` answers `refusal: "model_hold"` with `retry_after_seconds`), and `POST /admin/models/unload`, an exclusive window and the gateway deploy are
 refused. The CPU eval lane is unaffected. Neither maintenance fence lifts the hold.
 
 Not covered: admitted requests are not aborted (wait for `ready`); a model start whose client left

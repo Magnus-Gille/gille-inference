@@ -22,6 +22,7 @@ const ENV: Record<string, string> = {
   HOMESERVER_KEY_DEFAULT_RPM: "1000",
   HOMESERVER_KEY_DEFAULT_TPM: "1000000",
   HOMESERVER_SYSTEMONE_MODELS: "clef-flash",
+  HOMESERVER_CODE_LOOP: "on", // its start is refused by the model hold before any cage or model work
 };
 const UNSET = ["HOMESERVER_MAINTENANCE_MODE", "HOMESERVER_STARTUP_EXCLUSIVE_UNTIL", "HOMESERVER_API_KEYS", "HOMESERVER_ADMIN_API_KEYS"];
 /** Backend reads that never start a model. */
@@ -216,7 +217,9 @@ describe("a model hold (INFER-700)", () => {
     expect((await post("/admin/models/unload", {})).status).toBe(503);
     expect((await post("/admin/models/unload", { modelKey: "m2" })).status).toBe(503);
     expect(modelCalls()).toEqual([]);
-    expect((await post("/admin/maintenance/window", { action: "open", ttlSeconds: 60, drainTimeoutSeconds: 5 })).status).toBe(503);
+    const opened = await post("/admin/maintenance/window", { action: "open", ttlSeconds: 60, drainTimeoutSeconds: 5 });
+    expect(opened.status).toBe(503);
+    expect(await opened.json()).toMatchObject({ error: { busy_reason: "model_hold" } });
     expect((await post("/admin/maintenance", { on: true, mode: "exclusive", ttlSeconds: 60 })).status).toBe(503);
     expect((await hold({ on: true, model: "m1", ttlSeconds: 60 })).status).toBe(400);
     expect((await post("/admin/maintenance", { on: true, ttlSeconds: 60 })).status).toBe(200);
@@ -231,10 +234,23 @@ describe("a model hold (INFER-700)", () => {
     catalogueDown = true;
     try {
       expect((await hold({ on: true, model: "m2", ttlSeconds: 60 })).status).toBe(502);
+      expect((await hold({ on: true, ttlSeconds: 60 })).status).toBe(400);
     } finally {
       catalogueDown = false;
     }
     expect(await (await fetch(`${base}/admin/maintenance/model-hold`, { headers })).json()).toMatchObject({ active: false });
+  });
+
+  it("gives MCP callers the reason: tokenize in _meta, code_loop_start in its refusal", async () => {
+    await hold({ on: true, model: "m2", ttlSeconds: 60 });
+    expect(await (await mcp("tokenize", { model: "m1", text: "hello" })).text()).toMatch(/"busy_reason":\s*"model_hold"/);
+    const before = await (await fetch(`${base}/admin/admission`, { headers })).json() as { rejections: { byReason: Record<string, number> } };
+    const started = await (await mcp("code_loop_start", { instruction: "x", files: [{ path: "a.txt", content: "a" }] })).text();
+    const after = await (await fetch(`${base}/admin/admission`, { headers })).json() as typeof before;
+    expect(started).toContain("model_hold");
+    expect(started).toContain("retry_after_seconds");
+    expect(after.rejections.byReason["model_hold"]).toBe((before.rejections.byReason["model_hold"] ?? 0) + 1);
+    expect(after.rejections.byReason["maintenance"]).toBe(before.rejections.byReason["maintenance"]);
   });
 
   it("cannot be set while an exclusive window is open", async () => {

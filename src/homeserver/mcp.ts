@@ -2214,13 +2214,14 @@ async function callTool(
       name,
       args,
       ctx.cfg,
-      () => ctx.controller.snapshot().maintenanceMode === true || ctx.controller.modelHoldActive(),
+      () => ctx.controller.snapshot().maintenanceMode === true,
       {
         authenticatedPrincipalId: ctx.principal.alias,
         feedbackOwner: executionFeedbackOwner(ctx.principal),
         authentication: "gateway-owner-auth",
         gatewayRequestId: ctx.gatewayRequestId,
         capabilityEpoch: ctx.learningTaskCapabilityEpoch,
+        modelHoldRefusal: () => ctx.controller.modelHoldRefusal(),
         hostMemoryAdmissionDependencies: ctx.hostMemoryAdmission,
         ...(ctx.contentCapture === "suppressed" ? { transportContentCapture: ctx.contentCapture } : {}),
       },
@@ -2261,6 +2262,7 @@ const ASK_JOB_BUSY_REASONS: ReadonlyMap<AskJobSubmitRefusal, AdmissionRejectionR
 /** INFER-638: code_loop start refusals that mean "busy", by admission reason. */
 const CODE_LOOP_BUSY_REASONS: ReadonlyMap<string, AdmissionRejectionReason> = new Map([
   ["maintenance", "maintenance"],
+  ["model_hold", "model_hold"],
   ["busy", "lane_busy"],
   ["lease-unavailable", "gpu_lease"],
   ...[...MEMORY_REFUSAL_CODES].map((code) => [code, "memory_admission"] as const),

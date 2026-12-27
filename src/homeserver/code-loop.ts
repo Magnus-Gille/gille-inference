@@ -108,7 +108,7 @@ const CODE_LOOP_CHECK_SKIP_REASONS = new Set([
   "engine-failure",
 ]);
 const CODE_LOOP_REFUSAL_ENUM = [
-  "deadline-exceeded", "disabled", "busy", "maintenance", "lease-unavailable", "cage-unavailable", "cage-transport-unavailable", "insufficient_memory", "memory_admission_unavailable", "m5_memory_busy", "invalid-request", "conflict", "admission-recovery", "content-capture-unsupported",
+  "deadline-exceeded", "disabled", "busy", "maintenance", "model_hold", "lease-unavailable", "cage-unavailable", "cage-transport-unavailable", "insufficient_memory", "memory_admission_unavailable", "m5_memory_busy", "invalid-request", "conflict", "admission-recovery", "content-capture-unsupported",
 ] as const;
 
 const CODE_LOOP_START_OUTPUT_SCHEMA = {
@@ -166,6 +166,21 @@ function failClosedIncompatibleResult(workroot: string, record: DurableCodeLoopR
   // Compact it to the existing terminal-unavailable state; even an I/O failure never exposes it.
   try { compactDurableCodeLoopRunResult(workroot, record.work_id); } catch { /* fail closed in memory */ }
   return { ...record, result: null };
+}
+
+/** The refusal while a maintenance fence or a model hold (INFER-700) keeps new runs off the GPU, else null. */
+function fenceRefusal(deps: CodeLoopDeps): Extract<CodeLoopStartResult, { ok: false }> | null {
+  const hold = deps.modelHoldRefusal?.() ?? null;
+  if (hold !== null) {
+    return {
+      ok: false,
+      refusal: "model_hold",
+      message: hold.clientMessage ?? "The server is reserved for a long evaluation run.",
+      retry_after_seconds: hold.retryAfterSeconds,
+    };
+  }
+  if (!deps.maintenanceMode()) return null;
+  return { ok: false, refusal: "maintenance", message: "The box is in maintenance mode for an explicit evaluation window. Try again shortly." };
 }
 
 export function isCodeLoopToolName(name: string): boolean {
@@ -1225,9 +1240,8 @@ async function startCodeLoopInner(
     return { ok: false, refusal: "disabled", message: "code_loop is disabled on this box (HOMESERVER_CODE_LOOP=off)." };
   }
 
-  if (deps.maintenanceMode()) {
-    return { ok: false, refusal: "maintenance", message: "The box is in maintenance mode for an explicit evaluation window. Try again shortly." };
-  }
+  const fenced = fenceRefusal(deps);
+  if (fenced !== null) return fenced;
   if (deps.codeLoopTransportProbe !== undefined) {
     const transportReady = await deps.codeLoopTransportProbe().catch(() => false);
     if (!transportReady) {
@@ -1346,10 +1360,11 @@ async function startCodeLoopInner(
     return { ok: false, refusal: "lease-unavailable", message: "The GPU is busy (lease not acquired within 60s). Retry shortly." };
   }
   // INFER-700: a fence or model hold can start while the checks and the lease above are awaited.
-  if (deps.maintenanceMode()) {
+  const fencedLate = fenceRefusal(deps);
+  if (fencedLate !== null) {
     try { await lease.release(); } catch { /* best effort */ }
     rollbackAdmission();
-    return { ok: false, refusal: "maintenance", message: "The box is in maintenance mode for an explicit evaluation window. Try again shortly." };
+    return fencedLate;
   }
 
   const unitName = `code-loop-${workId}`;

@@ -559,6 +559,11 @@ describe("startCodeLoop — refusals", () => {
     expect(released).toBe(1);
   });
 
+  it("INFER-700: a model hold is named, with its message and wait, ahead of maintenance", async () => {
+    const deps = { ...fakeDeps({ maintenance: true }), modelHoldRefusal: () => ({ clientMessage: "reserved until later", retryAfterSeconds: 900 }) };
+    expect(await startCodeLoop(req, startCfg(), deps)).toEqual({ ok: false, refusal: "model_hold", message: "reserved until later", retry_after_seconds: 900 });
+  });
+
   it("maintenance window refuses", async () => {
     const r = await startCodeLoop(req, startCfg(), fakeDeps({ maintenance: true }));
     expect(r.ok).toBe(false);

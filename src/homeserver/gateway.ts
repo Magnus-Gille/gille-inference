@@ -4283,8 +4283,12 @@ async function handleImageGeneration(
   // Guest-only maintenance keeps the existing owner behavior. Same server_busy envelope and
   // maintenance Retry-After as chat/audio admission rejection.
   const maintenance = controller.snapshot();
-  if (maintenance.maintenanceMode && (maintenance.maintenanceScope === "exclusive"
-    || (principal.tier !== "owner" && maintenance.modelHold === undefined))) {
+  // INFER-700: an image job takes a GPU slot and names no llama-swap model, so a hold refuses it at
+  // submission, async jobs included. Jobs already queued wait in the worker. Read once, so that a
+  // hold ending here leaves the guest fence in force.
+  const holdRefusal = maintenance.maintenanceScope === "exclusive" ? null : controller.modelHoldRefusal();
+  if (holdRefusal === null && maintenance.maintenanceMode
+    && (maintenance.maintenanceScope === "exclusive" || principal.tier !== "owner")) {
     const retryAfterSeconds = cfg.maintenanceRetryAfterSeconds;
     lctx.status = 503;
     lctx.outcome = "busy";
@@ -4296,18 +4300,15 @@ async function handleImageGeneration(
     sendError(res, makeError("server_busy", { retryAfterSeconds, busyReason: "maintenance" }));
     return;
   }
-  // INFER-700: an image job takes a GPU slot and names no llama-swap model, so a hold refuses it at
-  // submission, async jobs included. Jobs already queued wait in the worker.
-  if (controller.modelHoldActive()) {
-    const refusal = controller.modelHoldRejection();
+  if (holdRefusal !== null) {
     lctx.status = 503;
     lctx.outcome = "busy";
     lctx.errorClass = "server_busy";
-    lctx.retryAfterS = refusal.retryAfterSeconds;
+    lctx.retryAfterS = holdRefusal.retryAfterSeconds;
     lctx.admission = "busy";
     recordAdmissionRejection(principal.tier);
     controller.recordRejection("model_hold");
-    sendError(res, makeError("server_busy", { message: refusal.clientMessage, retryAfterSeconds: refusal.retryAfterSeconds, busyReason: "model_hold" }));
+    sendError(res, makeError("server_busy", { message: holdRefusal.clientMessage, retryAfterSeconds: holdRefusal.retryAfterSeconds, busyReason: "model_hold" }));
     return;
   }
 
@@ -4612,16 +4613,21 @@ async function handleAdminLoad(req: IncomingMessage, res: ServerResponse,
   }
 }
 
+/** A maintenance window refused because of a model hold, so the answer can name that reason (INFER-700). */
+class ModelHoldBusyError extends MaintenanceWindowBusyError {}
+
 async function handleAdminUnload(req: IncomingMessage, res: ServerResponse, controller: AdmissionController, lctx: LogCtx): Promise<void> {
   const body = JSON.parse(await readBody(req)) as { modelKey?: string };
   // INFER-700: registered after the body is read and before anything is sent, so an unload and a
   // model hold always see each other.
   const done = controller.beginUnload();
   if (done === null) {
+    const retryAfterSeconds = controller.modelHoldRefusal()?.retryAfterSeconds ?? 1;
+    lctx.retryAfterS = retryAfterSeconds;
     lctx.status = 503; lctx.outcome = "busy"; lctx.errorClass = "server_busy";
     sendError(res, makeError("server_busy", {
       message: "A model hold is active, so no model is unloaded. Lift it first with POST /admin/maintenance/model-hold.",
-      retryAfterSeconds: controller.modelHoldRejection().retryAfterSeconds,
+      retryAfterSeconds,
       busyReason: "model_hold",
     }));
     return;
@@ -7572,8 +7578,10 @@ export async function handleRequest(
     if (path === "/admin/models/unload" && method === "POST") {
       if (!requireAdmin()) return;
       await handleAdminUnload(req, res, controller, lctx);
-      lctx.status = res.statusCode;
-      lctx.outcome = res.statusCode < 300 ? "ok" : "error";
+      if (lctx.outcome !== "busy") {
+        lctx.status = res.statusCode;
+        lctx.outcome = res.statusCode < 300 ? "ok" : "error";
+      }
       lctx.admission = "n/a";
       return;
     }
@@ -7785,7 +7793,7 @@ export async function handleRequest(
           try {
             // INFER-700: open() claims the window synchronously, so this check cannot be overtaken.
             if (controller.modelHoldActive()) {
-              throw new MaintenanceWindowBusyError("a model hold is active; lift it with POST /admin/maintenance/model-hold first");
+              throw new ModelHoldBusyError("a model hold is active; lift it with POST /admin/maintenance/model-hold first");
             }
             opened = await maintenanceWindow.open({
               ttlMs: ttlSeconds * 1_000,
@@ -7823,7 +7831,7 @@ export async function handleRequest(
           lctx.outcome = "forbidden";
           lctx.errorClass = "route_not_allowed";
         } else if (error instanceof MaintenanceWindowBusyError || error instanceof MaintenanceWindowDrainError) {
-          sendError(res, makeError("server_busy", { message: error.message, retryAfterSeconds: 5, busyReason: "maintenance" }));
+          sendError(res, makeError("server_busy", { message: error.message, retryAfterSeconds: 5, busyReason: error instanceof ModelHoldBusyError ? "model_hold" : "maintenance" }));
           lctx.status = 503;
           lctx.outcome = "busy";
           lctx.errorClass = "server_busy";
@@ -8021,6 +8029,9 @@ export async function handleRequest(
           if (typeof ttlSeconds !== "number" || !Number.isFinite(ttlSeconds) || ttlSeconds <= 0 || ttlSeconds * 1000 > MODEL_HOLD_MAX_MS) {
             return refuse("invalid_request_error", `Field 'ttlSeconds' is required and must be > 0 and at most ${MODEL_HOLD_MAX_MS / 1000}.`, "ttlSeconds");
           }
+          if (typeof model !== "string" || model === "") {
+            return refuse("invalid_request_error", "Field 'model' (string) is required.", "model");
+          }
           // Admission compares exact ids, so a misspelt one would refuse the run it should protect.
           // Read it now: a cached catalogue could still list a model that has been removed.
           const served = await listModels().catch(() => null);
@@ -8031,7 +8042,7 @@ export async function handleRequest(
             sendError(res, makeError("upstream_unavailable", { message: "The model catalogue could not be read, so no hold was changed. Try again." }));
             return;
           }
-          if (typeof model !== "string" || !served.some((entry) => entry.key === model)) {
+          if (!served.some((entry) => entry.key === model)) {
             return refuse("invalid_request_error", "Field 'model' must be the exact id of a model in the current catalogue (GET /v1/models).", "model");
           }
           // Nothing below awaits: a window that opens later sees the hold, and one already opening is seen here.

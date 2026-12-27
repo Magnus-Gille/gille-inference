@@ -123,6 +123,8 @@ export interface CodeLoopGatewayContext {
   authentication: "gateway-owner-auth" | "service-auth";
   gatewayRequestId: string;
   capabilityEpoch: LearningTaskCapabilityEpoch;
+  /** INFER-700: the refusal while a model hold is active, else null. */
+  modelHoldRefusal?: CodeLoopDeps["modelHoldRefusal"];
   hostMemoryAdmissionDependencies?: Partial<HostMemoryAdmissionDeps>;
   /** #487: `X-Content-Capture: none` on the /mcp POST; equivalent to `content_capture:"none"`. */
   transportContentCapture?: "suppressed";
@@ -247,6 +249,7 @@ export function buildCodeLoopRuntime(
       ? async () => {}
       : (unit: string) => stopTransientCodeLoopUnit(unit),
     maintenanceMode,
+    ...(gatewayContext?.modelHoldRefusal === undefined ? {} : { modelHoldRefusal: gatewayContext.modelHoldRefusal }),
     growthCapBytes: GROWTH_CAP_BYTES,
     pollMs: 5_000,
     retentionTtlMs: RETENTION_TTL_MS,

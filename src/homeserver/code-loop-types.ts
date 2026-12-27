@@ -94,6 +94,7 @@ export type CodeLoopRefusal =
   | "disabled"
   | "busy"
   | "maintenance"
+  | "model_hold"
   | "lease-unavailable"
   | "cage-unavailable"
   | "cage-transport-unavailable"
@@ -361,6 +362,8 @@ export interface CodeLoopDeps {
   cleanupUnit?: (unit: string) => Promise<void>;
   /** Live maintenance-mode flag (an explicit evaluation window). */
   maintenanceMode: () => boolean;
+  /** INFER-700: the refusal while the GPU lane is reserved for one model, else null. */
+  modelHoldRefusal?: () => { clientMessage?: string; retryAfterSeconds: number } | null;
   /** Acquire the GPU lease (60 s budget); null ⇒ refuse the job (lease-unavailable). */
   acquireLease: (opts: {
     model: string;

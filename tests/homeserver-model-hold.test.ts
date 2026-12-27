@@ -56,6 +56,18 @@ describe("model hold (INFER-700)", () => {
     release();
   });
 
+  it("answers with a status when the hold ends inside the call that sets it", async () => {
+    let mono = 0;
+    const c = new AdmissionController({ maxInflight: 1, ownerQueueMaxMs: 60_000, retryAfterAtCapSeconds: 1, monotonicNow: () => (mono += 10) });
+    const release = await c.acquire(req("b"));
+    const waiting = refusal(c.acquire(req("b")));
+    expect(c.setModelHold("a", 1)).toMatchObject({ model: "a", ready: false });
+    expect((await waiting).clientMessage).toMatch(/until \d{4}-/);
+    expect(c.modelHoldStatus()).toBeNull();
+    expect(c.modelHoldRefusal()).toBeNull();
+    release();
+  });
+
   it("is what a guest is told when guest maintenance is on too", async () => {
     const { c } = setup();
     c.setMaintenanceMode(true);
@@ -92,7 +104,7 @@ describe("model hold (INFER-700)", () => {
     const { c } = setup();
     for (const ttl of [0, -1, Number.NaN, Infinity, MODEL_HOLD_MAX_MS + 1]) expect(() => c.setModelHold("a", ttl)).toThrow(RangeError);
     const { id } = c.setModelHold("a", MODEL_HOLD_MAX_MS);
-    expect(c.modelHoldRejection().retryAfterSeconds).toBe(900);
+    expect(c.modelHoldRefusal()!.retryAfterSeconds).toBe(900);
     expect(() => c.setModelHold("b", 1_000)).toThrow(ModelHoldConflictError);
     expect(c.setModelHold("a", 1_000).id).toBe(id);
   });
@@ -115,6 +127,8 @@ describe("model hold (INFER-700)", () => {
     c.setModelHold("a", 60_000);
     expect(c.callerOccupancy("k", "a", "owner")).toMatchObject({ slot_free: true, maintenance: "model_hold" });
     expect(c.callerOccupancy("k", "b", "owner").slot_free).toBe(false);
+    c.setMaintenanceMode(true);
+    expect(c.callerOccupancy("k", "b", "owner")).toMatchObject({ slot_free: false, maintenance: "model_hold" });
     expect(c.callerOccupancy("k", "a", "guest")).toMatchObject({ slot_free: false, maintenance: "active" });
   });
 });
