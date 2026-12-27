@@ -819,6 +819,12 @@ EOF</pre>
           Unstamped <span class="badge mono">/delegate</span> remains a legacy compatibility path
           and is not eligible for joined learning-task evidence.
         </p>
+        <p>
+          Stamped work that may have to wait can go to
+          <span class="badge mono">POST /delegate/jobs</span> instead (owner-admin keys). It returns a
+          receipt at once, and <span class="badge mono">GET /delegate/jobs/{id}</span> gives the state,
+          the queue and inference times, and the result for 24 hours. At most 16 active jobs per key.
+        </p>
 
         <p><strong>Gateway and code-loop transport status (no key needed):</strong></p>
         <pre>curl https://inference.example.com/healthz</pre>

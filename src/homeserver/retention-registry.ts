@@ -116,6 +116,7 @@ export interface HarvestStoreDescriptor {
 
 const POLICY_EPOCH_2026_07_20 = "2026-07-20-data-lifecycle-v1";
 const POLICY_EPOCH_2026_07_31 = "2026-07-31-m5-adoption-v1";
+const POLICY_EPOCH_2026_12_27 = "2026-12-27-delegate-jobs-v1";
 
 function retentionDaysFor(dataClass: HarvestDataClass): number {
   return RETENTION_DATA_CLASSES[dataClass].retentionDays;
@@ -377,6 +378,50 @@ export const HARVEST_STORE_REGISTRY: readonly HarvestStoreDescriptor[] = [
       "Also the authoritative store `verifyHuginAttemptReference` (issue #3) checks against — a " +
       "cross-owner acknowledgement's authenticity depends on this row still existing, so pruning " +
       "here must never race an in-flight erasure that still needs to verify a joined exposure.",
+  },
+
+  // ── delegate-jobs.ts — durable `/delegate/jobs` receipts (INFER-63). The outcome JSON is owner
+  //    content that the gateway itself forgets after 24 hours; this job is only the backstop.
+  {
+    storeId: "delegate-jobs-content",
+    mechanism: "sqlite",
+    table: "delegate_jobs",
+    classification: "content-bearing",
+    dataClass: "transient-task-artifact",
+    retentionDays: retentionDaysFor("transient-task-artifact"),
+    prunable: true,
+    pruneAction: "redact-content",
+    timestampColumn: "finished_at_ms",
+    timestampKind: "epoch-ms",
+    primaryKeyColumn: "id",
+    contentColumns: ["result_json"],
+    redactedContentValue: null,
+    ownerSource: "gille-inference",
+    sensitivity: "high",
+    policyEpoch: POLICY_EPOCH_2026_12_27,
+    purpose:
+      "The finished delegation outcome, kept so that the submitting owner key can fetch it. The " +
+      "prompt is never stored.",
+  },
+  {
+    storeId: "delegate-jobs-row",
+    mechanism: "sqlite",
+    table: "delegate_jobs",
+    classification: "content-blind",
+    dataClass: "operational-telemetry",
+    retentionDays: retentionDaysFor("operational-telemetry"),
+    prunable: true,
+    pruneAction: "delete-row",
+    timestampColumn: "finished_at_ms",
+    timestampKind: "epoch-ms",
+    primaryKeyColumn: "id",
+    contentColumns: [],
+    redactedContentValue: null,
+    ownerSource: "gille-inference",
+    sensitivity: "low",
+    policyEpoch: POLICY_EPOCH_2026_12_27,
+    purpose:
+      "Job state, timing and the content-blind admission echo, once the outcome is redacted.",
   },
 
   // ── experiment-import-store.ts — content-blind natural-key/disposition registry (issue #8). The

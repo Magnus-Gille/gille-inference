@@ -449,6 +449,13 @@ export interface HomeserverConfig {
    */
   askJobs: "on" | "off";
   /**
+   * INFER-63: durable `POST /delegate/jobs` receipts. Default "on"; "off" refuses new jobs with 404
+   * and still serves reads of accepted ones.
+   */
+  delegateJobs: "on" | "off";
+  /** How long an accepted delegate job may wait for a model slot before it fails (`queue_timeout`). */
+  delegateJobQueueMaxMs: number;
+  /**
    * Durable per-delegation savings accounting. Default "on": writes a content-blind row to
    * delegation_costs for each /delegate outcome, including zero verified savings for unverified
    * or failed local attempts.
@@ -1087,6 +1094,9 @@ export function loadConfig(): HomeserverConfig {
     ownerRequestLog:
       (process.env["HOMESERVER_OWNER_REQUEST_LOG"] ?? "on") === "off" ? "off" : "on",
     requestLog: (process.env["HOMESERVER_REQUEST_LOG"] ?? "on") === "off" ? "off" : "on",
+    delegateJobs: (process.env["HOMESERVER_DELEGATE_JOBS"] ?? "on") === "off" ? "off" : "on",
+    // The upper bound is the longest timer Node can set (about 24 days); a longer one would fire at once.
+    delegateJobQueueMaxMs: Math.min(2 ** 31 - 1, Math.max(1_000, Math.floor(envNum("HOMESERVER_DELEGATE_JOB_QUEUE_MAX_MS", 15 * 60_000)))),
     askJobs: (process.env["HOMESERVER_ASK_JOBS"] ?? "on") === "off" ? "off" : "on",
     delegationCostLog:
       (process.env["HOMESERVER_DELEGATION_COST_LOG"] ?? "on") === "off" ? "off" : "on",
