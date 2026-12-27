@@ -17,8 +17,10 @@ candidate-module loads unknown. Process-launch consumers imported from `child_pr
 coverage is proven. Reviewed data enumeration is recorded separately. The code-candidate
 domain contains Knip file and export rows; dependency rows stay in raw analyzer evidence and do not
 enter the candidate count. A complete inventory with no unresolved candidate-module references can
-qualify the graph; otherwise raw Knip rows remain investigation leads and the objective slot stays
-unknown. Confirmed regressions remain unknown until a maintainer completes a release-window survey as specified in
+qualify the graph. Until then the slot reports `graph_status: unqualified` and counts only code rows
+without a known consumer, all of them as uncertain: investigation leads, not a dead-code total or a
+trend. Rows with a known consumer and rows outside the code domain are excluded and stay in the
+evidence. Confirmed regressions remain unknown until a maintainer completes a release-window survey as specified in
 [`release-regression-record.md`](release-regression-record.md).
 
 The source-graph AST checks are part of the regular Vitest suite, which runs after dependency installation in main CI. The pre-install producer conformance suite remains dependency-free.

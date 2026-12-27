@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { readFile, mkdir, mkdtemp, realpath, rm, writeFile, stat } from 'node:fs/promises';
+import { readFile, readdir, mkdir, mkdtemp, realpath, rm, writeFile, stat } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -27,7 +27,7 @@ import {
   attachUnusedConsumerEvidence,
   buildUnusedReferenceAudit,
   packageScriptPathsForEvidence,
-  qualifiedUnusedPayload,
+  unusedCandidateOutcome,
   validateUnusedCandidateRows,
   validateUnusedScope,
 } from './lib/unused.mjs';
@@ -566,6 +566,8 @@ async function collectKnip({ outputRoot, observedAt, collectionRef, attempt, mod
     candidate_count: rows === null ? null : findings.length,
     raw_candidate_count: rows === null ? null : findings.length,
     qualified_candidate_count: isQualified ? qualifiedCandidates.length : null,
+    unqualified_candidate_count: !graphQualified && rows !== null
+      ? findings.filter(row => row.candidate_state === 'unknown-incomplete-graph').length : null,
     candidate_count_kind: 'raw-analyzer-rows-only',
     candidate_kinds: scope.candidate_kinds,
     out_of_domain_issue_kinds: scope.out_of_domain_issue_kinds,
@@ -602,11 +604,17 @@ async function collectKnip({ outputRoot, observedAt, collectionRef, attempt, mod
     dynamic_resolution_rules: scope.dynamic_resolution_rules,
   });
   const isValid = analyzerComplete && !modified;
+  const outcome = unusedCandidateOutcome({
+    rows: findings, scope, analyzerComplete, modified, graphQualified, rowsValid: candidateRowValidation.complete,
+    completeInventory: audit.complete_source_inventory,
+  });
+  const excludedRef = refId('unused-rows-with-consumers-or-out-of-domain');
   const slotValue = slot({
     name: 'unused_candidates', observedAt, unit: 'candidates',
-    status: isQualified ? 'measured' : isValid ? 'unknown' : 'failed',
-    reason: isQualified ? null : isValid ? REASON_TEXT.incompleteInput : (modified ? REASON_TEXT.incompleteInput : REASON_TEXT.producerError),
-    payload: qualifiedUnusedPayload(findings, isQualified, scope),
+    status: outcome.status,
+    reason: outcome.status === 'measured' ? null
+      : outcome.status === 'unknown' || modified ? REASON_TEXT.incompleteInput : REASON_TEXT.producerError,
+    payload: outcome.payload,
     source: isValid ? makeMetricSource({
       collectionRef: refId(`${collectionRef.slice(4)}-knip`), attempt,
       toolName: 'knip', toolVersion: knipVersion, language: 'typescript',
@@ -615,10 +623,11 @@ async function collectKnip({ outputRoot, observedAt, collectionRef, attempt, mod
     }) : null,
     population: isValid ? {
       included_refs: [refId('inventory-unused-candidates'), refId('unused-reference-audit')],
-      excluded_refs: [],
+      excluded_refs: outcome.payload?.graph_status === 'unqualified' ? [excludedRef] : [],
     } : null,
   });
   addArtifactRef(evidenceRefs, refId('inventory-unused-candidates'), findingsPath);
+  addArtifactRef(evidenceRefs, excludedRef, findingsPath);
   addArtifactRef(evidenceRefs, refId(`${collectionRef.slice(4)}-knip`), resultPath);
   addArtifactRef(evidenceRefs, refId('scope-tests-dynamic-and-operator-entrypoints'), scopePath);
   return { slot: slotValue, elapsedMs: run.elapsedMs, status: slotValue.status };
@@ -1361,6 +1370,19 @@ async function ensureArtifactOutput(outputRoot) {
   return resolved;
 }
 
+/**
+ * Index evidence files that no reference names, such as the summary of a failed coverage run. The
+ * consumer rejects a whole artifact that holds an unindexed file, which would hide the other metrics.
+ */
+export async function indexRemainingEvidence(outputRoot, evidenceRefs) {
+  const indexed = new Set(Object.values(evidenceRefs).filter(reference => reference.kind === 'artifact-file').map(reference => reference.path));
+  const entries = await readdir(path.join(outputRoot, 'evidence'), { recursive: true, withFileTypes: true });
+  const remaining = entries.filter(entry => entry.isFile())
+    .map(entry => path.relative(outputRoot, path.join(entry.parentPath, entry.name)).split(path.sep).join('/'))
+    .filter(file => !indexed.has(file)).sort();
+  for (const file of remaining) addArtifactRef(evidenceRefs, refId(`other-${file.replace(/[^a-z0-9]+/g, '-')}`), file);
+}
+
 export async function collectWithFallback({ name, unit, observedAt, outputRoot, evidenceRefs, collectMetric }) {
   const started = performance.now();
   try {
@@ -1558,6 +1580,7 @@ export async function collect({
   }
   // Also index every stable expected job identity to its run/job evidence file.
   for (const jobRef of EXPECTED_JOB_REFS) addArtifactRef(evidenceRefs, jobRef, 'evidence/ci/first-attempt-details.json');
+  await indexRemainingEvidence(outputRoot, evidenceRefs);
   await validateEvidenceIndex(outputRoot, objective, evidenceRefs);
   await writeJson(outputRoot, 'evidence-index.json', { version: '1.0', refs: evidenceRefs });
   const manifest = {
