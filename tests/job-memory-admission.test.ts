@@ -66,7 +66,7 @@ describe("job memory state", () => {
     expect(jobMemoryState(slice(0, false), slice(0, false), ledger([16]), NOW_S)).toMatchObject({ active: true, unusedBytes: 16 * GIB });
   });
 
-  it("is active on either sign alone: processes in the slice, or a running job without a ceiling", () => {
+  it("is active on either sign alone: processes in the slice, or a running job when the slice ceiling is zero", () => {
     expect(jobMemoryState(slice(1, true), slice(1, true), ledger([]), NOW_S)).toMatchObject({ active: true, unusedBytes: 0 });
     expect(jobMemoryState(slice(0, false, 0), slice(0, false, 0), ledger([8]), NOW_S)).toMatchObject({ active: true, unusedBytes: 0 });
     expect(jobMemoryState(slice(0, false), slice(0, false), ledger([]), NOW_S)).toMatchObject({ active: false, unusedBytes: 0 });
