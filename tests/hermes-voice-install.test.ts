@@ -154,6 +154,11 @@ describe.skipIf(!HAS_TIMEOUT)("tailscale serve after a port change", () => {
     expect(r.off).toEqual([]);
   });
 
+  it("lets go of the old port when someone else has taken it over", () => {
+    const theirs = { TCP: { 8446: { HTTPS: true } }, Web: { [`${DNS}:8446`]: { Handlers: { "/": { Proxy: "http://127.0.0.1:9" } } } } };
+    expect(serve(theirs, "serve_off_old", { webPort: 8447 })).toMatchObject({ status: 0, off: [] });
+  });
+
   it("reports that the old port is not clear, so that the record keeps it", () => {
     const r = serve(page(8446, 8642), "export STUCK=1\nserve_off_old || echo kept", { webPort: 8447 });
     expect(r.out).toContain("could not turn off");

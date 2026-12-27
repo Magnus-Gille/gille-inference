@@ -50,21 +50,34 @@ build_release() {  # $1 Hermes release, $2 empty target directory
   chmod -R u=rwX,go=rX "$2"
 }
 
-speaks() {  # one short text through the socket, as the gateway's own account, gives a WAV file
-  runuser -u "$GATEWAY" -- curl -fsS --max-time 30 --unix-socket "$SOCK" -H 'content-type: application/json' \
-    -d '{"input":"Installationen fungerar."}' http://gille-tts/speak 2>/dev/null | head -c 4 | grep -q '^RIFF'
+# Run a command in the background and wait for it, so that a TERM/INT/HUP trap runs at once instead
+# of after the command (the maintenance window's SIGKILL follows 3 s after its SIGTERM).
+bg_wait() { "$@" & wait $!; }
+
+window_left() {  # $1 seconds must remain of the maintenance window; without a window there is no limit
+  [[ -z ${deadline:-} ]] || (( deadline - $(date +%s%3N) >= $1 * 1000 )) || die "less than $1 s left in the maintenance window"
+}
+
+speaks() {  # one short text through the socket, as the gateway's own account, is answered with audio
+  local got
+  got=$(mktemp)
+  bg_wait runuser -u "$GATEWAY" -- curl -fsS --max-time 30 --unix-socket "$SOCK" -H 'content-type: application/json' \
+    -d '{"input":"Installationen fungerar."}' http://gille-tts/speak >"$got" 2>/dev/null || { rm -f "$got"; return 1; }
+  [[ $(head -c 4 "$got") == RIFF ]] || { rm -f "$got"; return 1; }
+  rm -f "$got"
 }
 
 verify() {
   local i
   for i in $(seq 60); do
+    window_left 45
     [[ -S $SOCK ]] && speaks && break
     systemctl is-active --quiet "$UNIT" || { echo "tts: $UNIT is not running" >&2; return 1; }
     [[ $i != 60 ]] || { echo "tts: no speech after 60 tries" >&2; return 1; }
-    sleep 1
+    bg_wait sleep 1
   done
   [[ $(stat -c '%G %a' "$(dirname "$SOCK")") == "$GATEWAY 750" ]] || { echo "tts: the socket directory is not $GATEWAY 750" >&2; return 1; }
-  if runuser -u nobody -- curl -s --max-time 5 -o /dev/null --unix-socket "$SOCK" http://gille-tts/health; then
+  if bg_wait runuser -u nobody -- curl -s --max-time 5 -o /dev/null --unix-socket "$SOCK" http://gille-tts/health; then
     echo "tts: another account can reach the socket" >&2; return 1
   fi
   echo "$UNIT speaks on $SOCK ($(systemctl show -p MemoryCurrent --value "$UNIT") bytes of memory)"
@@ -82,7 +95,7 @@ install)
   # catches operator mistakes; it is no security boundary, since the owner already has sudo.
   deadline=${M5_MAINTENANCE_CHILD_DEADLINE_AT:-}
   [[ $deadline =~ ^[0-9]{13}$ ]] || die "run install inside the maintenance window; the command is at the top of this file"
-  (( deadline - $(date +%s%3N) >= 180000 )) || die "less than 3 minutes left in the maintenance window"
+  window_left 180
   getent passwd "$GATEWAY" >/dev/null && getent group "$GATEWAY" >/dev/null || die "the gateway account $GATEWAY does not exist"
   from=$(hermes_release)
   install -d -o root -g root -m 0755 "$ROOT"
@@ -90,7 +103,10 @@ install)
   trap 'rm -rf "$new"' EXIT
   build_release "$from" "$new"
   old=$(readlink "$ROOT/current" 2>/dev/null || true)
-  old_unit=''
+  old_unit='' was_enabled=no was_active=no
+  ! systemctl is-enabled --quiet "$UNIT" 2>/dev/null || was_enabled=yes
+  ! systemctl is-active --quiet "$UNIT" || was_active=yes
+  window_left 120
   if [[ -f $UNIT_FILE ]]; then old_unit=$ROOT/previous.service; cp "$UNIT_FILE" "$old_unit"; fi
   # From here a failure or a signal puts the earlier release back, or leaves the unit stopped.
   restore() {
@@ -99,8 +115,10 @@ install)
     systemctl disable --now "$UNIT" >/dev/null 2>&1 || true
     if [[ -n $old && -d $ROOT/$old && -n $old_unit ]]; then
       ln -sfnT "$old" "$ROOT/current"; cp "$old_unit" "$UNIT_FILE"
-      systemctl daemon-reload; systemctl enable --now "$UNIT" >/dev/null 2>&1 || true
-      echo "tts: the earlier release $old is back" >&2
+      systemctl daemon-reload
+      [[ $was_enabled == no ]] || systemctl enable --quiet "$UNIT"
+      [[ $was_active == no ]] || systemctl start "$UNIT"
+      echo "tts: the earlier release $old is back (running: $was_active)" >&2
     fi
     rm -rf "$new"
     die "install failed"

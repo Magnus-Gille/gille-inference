@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { createServer, request as httpRequest, type Server } from "node:http";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { initDb } from "../src/db.js";
@@ -150,6 +150,24 @@ describe("POST /v1/audio/speech", () => {
     await vi.waitFor(() => expect(closed).toBe(before + 1));
   });
 
+  it("charges a client that leaves while its text is spoken", async () => {
+    const k = key("tts", { dailyTokenBudget: 30 });
+    answer.hang = true;
+    const before = closed;
+    const leaving = new AbortController();
+    const call = fetch(`http://127.0.0.1:${port}/v1/audio/speech`, {
+      method: "POST", signal: leaving.signal,
+      headers: { authorization: `Bearer ${k}`, "content-type": "application/json" },
+      body: JSON.stringify({ model: "piper-sv", input: TEXT }),
+    }).catch(() => undefined);
+    await vi.waitFor(() => expect(seen).toHaveLength(1));
+    leaving.abort();
+    await call;
+    await vi.waitFor(() => expect(closed).toBe(before + 1));
+    answer = { status: 200, body: WAV };
+    await vi.waitFor(async () => expect((await speak(k)).status).toBe(429));
+  });
+
   it("refuses a body over the limit", async () => {
     expect((await speak(key("tts"), { model: "piper-sv", input: "a".repeat(40_000) })).status).toBe(413);
   });
@@ -209,10 +227,33 @@ describe("deploy/tts", () => {
     expect(spawnSync("bash", ["-n", resolve("deploy/tts/install.sh")]).status).toBe(0);
   });
 
-  it("the sidecar speaks valid requests only, and stops a text that gets too long", () => {
+  it("the install check accepts a healthy sidecar's large answer and nothing else", async () => {
+    const fn = (name: string): string => new RegExp(`^${name}\\(\\) \\{(?:.* \\}$|[^]*?^\\}$)`, "m").exec(install)![0];
+    const program = `set -euo pipefail\nrunuser() { shift 3; "$@"; }\n${fn("bg_wait")}\n${fn("speaks")}\nspeaks && echo yes || echo no`;
+    const check = (): Promise<string> => new Promise((done) => {
+      const child = spawn("bash", ["-c", program], { env: { ...process.env, SOCK: join(dir, "tts.sock"), GATEWAY: "x" } });
+      let out = "";
+      child.stdout.on("data", (c: Buffer) => { out += c.toString(); });
+      child.on("close", () => done(out.trim()));
+    });
+    answer = { status: 200, body: Buffer.concat([WAV, Buffer.alloc(300_000)]) };
+    expect(await check()).toBe("yes");
+    answer = { status: 200, body: Buffer.from("not audio") };
+    expect(await check()).toBe("no");
+    answer = { status: 500, body: WAV };
+    expect(await check()).toBe("no");
+  });
+
+  it("keeps Piper's log lines about the text out of the journal", () => {
+    const server = read("deploy/tts/tts-server.py");
+    expect(server.indexOf("logging.disable(logging.CRITICAL)")).toBeGreaterThan(-1);
+    expect(server.indexOf("logging.disable(logging.CRITICAL)")).toBeLessThan(server.indexOf("PiperVoice.load("));
+  });
+
+  it("the sidecar refuses bad requests, bounds its work and stops when the client leaves", () => {
     // The server's own logic with a stand-in voice; Piper itself is not installed in CI.
     const program = `
-import importlib.util, sys, types, wave, io
+import importlib.util, sys, types, wave, io, socket, threading, http.client, time
 spec = importlib.util.spec_from_file_location("tts", sys.argv[1]); m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
 assert m.parse_request(b'{"input":"Hej"}') == ("Hej", 1.0)
 for bad in [b'', b'[]', b'{}', b'{"input":""}', b'{"input":5}', b'{"input":"a","speed":true}', b'{"input":"a","speed":3}', b'{"input":"a","speed":NaN}', b'\\xff', b'{"input":"' + b'a' * 2001 + b'"}']:
@@ -228,8 +269,35 @@ w = wave.open(io.BytesIO(m.speak(Voice(), make, "3", 2.0)))
 assert (w.getnframes(), w.getframerate(), used) == (300, 100, [0.5])
 try: m.speak(Voice(), make, "301", 1.0); raise SystemExit("no limit")
 except m.TooLong: pass
+assert m.parse_request(b'{"input":"a [[x]] b"}')[0] == "a  x  b"
+# A long sentence is cut at a pause, between words or, failing both, at the limit; nothing is lost.
+for sentence in [list("ab, cd " * 200), list("abcd " * 200), list("x" * 1000), list("kort")]:
+    pieces = list(m.split_phonemes(sentence))
+    assert sum(pieces, []) == sentence and max(map(len, pieces)) <= m.MAX_PHONEMES
+assert "".join(next(m.split_phonemes(list("ab, cd " * 200)))).endswith(",")
+class Long(Voice):
+    def phonemize(self, text): return [list("a " * 1000)]
+long = Long(); m.limit_sentences(long)
+assert len(long.phonemize("")) >= 2000 / m.MAX_PHONEMES
+# The speech stops when the client leaves.
+stopped = threading.Event()
+def synthesize(text, speed, gone):
+    for _ in range(500):
+        if gone(): stopped.set(); raise m.ClientGone
+        if text == "kort": return b"RIFF"
+        time.sleep(0.01)
+    return b"late"
+path = sys.argv[2]
+server = m.UnixServer(path, m.make_handler(synthesize, threading.Semaphore(1)))
+threading.Thread(target=server.serve_forever, daemon=True).start()
+def ask(text):
+    c = http.client.HTTPConnection("x"); c.sock = socket.socket(socket.AF_UNIX); c.sock.connect(path)
+    c.request("POST", "/speak", '{"input":"%s"}' % text); return c
+gone = ask("lang"); time.sleep(0.05); gone.sock.close()
+assert stopped.wait(5)
+assert ask("kort").getresponse().read() == b"RIFF"
 print("ok")`;
-    const r = spawnSync("python3", ["-I", "-B", "-c", program, resolve("deploy/tts/tts-server.py")], { encoding: "utf8" });
+    const r = spawnSync("python3", ["-I", "-B", "-c", program, resolve("deploy/tts/tts-server.py"), join(dir, "py.sock")], { encoding: "utf8" });
     expect(r.stderr).toBe("");
     expect(r.stdout.trim()).toBe("ok");
   });

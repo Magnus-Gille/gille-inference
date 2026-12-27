@@ -4780,7 +4780,7 @@ async function handleAudioTranscriptionAdmitted(
 
 /**
  * Handle POST /v1/audio/speech (INFER-706). Metered through the ordinary spine with one character
- * counted as one token; a failed call costs nothing. Text and audio are never logged or captured.
+ * counted as one token; a failed call costs nothing unless the client itself left. Text and audio are never logged or captured.
  */
 async function handleSpeech(
   req: IncomingMessage,
@@ -4821,7 +4821,12 @@ async function handleSpeech(
     const clientGone = new AbortController();
     const onClose = (): void => { if (!res.writableEnded) clientGone.abort(); };
     res.once("close", onClose);
+    const spoken: MeteredResult = { ...ZERO_RESULT, totalTokens: speech.input.length, canonicalModel: SPEECH_MODEL };
+    let dispatched = false;
     try {
+      if (res.destroyed) clientGone.abort(); // it left while the request was queued
+      clientGone.signal.throwIfAborted();
+      dispatched = true;
       const audio = await synthesizeSpeech(cfg.ttsSocket, speech, AbortSignal.any([AbortSignal.timeout(SPEECH_TIMEOUT_MS), clientGone.signal]));
       res.writeHead(200, {
         "content-type": "audio/wav",
@@ -4829,13 +4834,14 @@ async function handleSpeech(
         "x-content-type-options": "nosniff",
       });
       res.end(audio);
-      return { ...ZERO_RESULT, totalTokens: speech.input.length, canonicalModel: SPEECH_MODEL };
+      return spoken;
     } catch (err) {
       if (clientGone.signal.aborted) {
         lctx.status = 499;
         lctx.outcome = "client_closed";
         lctx.errorClass = "client_closed";
-        return ZERO_RESULT;
+        // Charged once the sidecar had the text, so leaving early is no way around the key's limits.
+        return dispatched ? spoken : ZERO_RESULT;
       }
       if (err instanceof SpeechBackendError && err.kind === "busy") {
         lctx.retryAfterS = cfg.busyRetryAfterSeconds;

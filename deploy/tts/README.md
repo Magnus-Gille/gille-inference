@@ -3,6 +3,7 @@
 `POST /v1/audio/speech` turns Swedish text into a WAV file. A client calls the gateway with a key
 of scope `tts`; the gateway calls a Piper sidecar on the CPU over a UNIX socket. The sidecar has no
 network, no GPU and no account of its own, and neither part logs or stores the text or the audio.
+Long sentences are spoken in pieces, which keeps the sidecar's memory below about 650 MB.
 The route is off until `HOMESERVER_TTS_SOCKET` is set. Hermes is not changed: its own Piper, its
 toolsets and `launch.py` stay as they are, and Edge TTS stays off.
 

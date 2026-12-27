@@ -13,7 +13,9 @@ Usage: tts-server.py --voice <voice.onnx> --socket <path> [--threads 2]
 import argparse
 import io
 import json
+import logging
 import os
+import select
 import socket
 import sys
 import threading
@@ -23,10 +25,17 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 MAX_BODY_BYTES = 32 * 1024
 MAX_CHARS = 2000
 MAX_AUDIO_SECONDS = 300
+# Piper speaks one sentence at a time and its memory grows with the longest one, so a longer
+# sentence is cut into pieces (counted in phonemes, since "99" is two characters but ten sounds).
+MAX_PHONEMES = 150
 SOCKET_TIMEOUT_S = 30
 
 
 class TooLong(Exception):
+    pass
+
+
+class ClientGone(Exception):
     pass
 
 
@@ -41,11 +50,32 @@ def parse_request(body):
         return None
     if isinstance(speed, bool) or not isinstance(speed, (int, float)) or not 0.5 <= speed <= 2:
         return None
-    return text, float(speed)
+    # Piper reads [[...]] as raw phonemes; here it is ordinary text.
+    return text.replace("[[", " ").replace("]]", " "), float(speed)
 
 
-def speak(voice, make_config, text, speed):
-    """The whole text as one WAV file. Stops at MAX_AUDIO_SECONDS, so memory stays bounded."""
+def split_phonemes(phonemes):
+    """One sentence as pieces of at most MAX_PHONEMES, cut at a pause or else between words."""
+    while len(phonemes) > MAX_PHONEMES:
+        cut = MAX_PHONEMES
+        for marks in (",;:", " "):
+            found = [i for i in range(MAX_PHONEMES // 2, MAX_PHONEMES) if phonemes[i] in marks]
+            if found:
+                cut = found[-1] + 1
+                break
+        yield phonemes[:cut]
+        phonemes = phonemes[cut:]
+    yield phonemes
+
+
+def limit_sentences(voice):
+    """Make voice.synthesize speak long sentences in pieces."""
+    phonemize = voice.phonemize
+    voice.phonemize = lambda text: [piece for sentence in phonemize(text) for piece in split_phonemes(sentence)]
+
+
+def speak(voice, make_config, text, speed, gone=lambda: False):
+    """The whole text as one WAV file. Stops at MAX_AUDIO_SECONDS, or when the client has gone."""
     rate = voice.config.sample_rate
     out = io.BytesIO()
     frames = 0
@@ -60,6 +90,8 @@ def speak(voice, make_config, text, speed):
             if frames > MAX_AUDIO_SECONDS * rate:
                 raise TooLong
             wav.writeframes(pcm)
+            if gone():
+                raise ClientGone
     if frames == 0:
         raise ValueError("no audio")
     return out.getvalue()
@@ -81,6 +113,11 @@ def make_handler(synthesize, gate):
                 self.send_header("connection", "close")
             self.end_headers()
             self.wfile.write(body)
+
+        def _client_gone(self):
+            """The gateway sends one request and waits, so readable here means that it closed."""
+            readable, _, _ = select.select([self.connection], [], [], 0)
+            return bool(readable) and self.connection.recv(1, socket.MSG_PEEK) == b""
 
         def _refuse(self, status, reason):
             self.close_connection = True
@@ -105,14 +142,19 @@ def make_handler(synthesize, gate):
             if not gate.acquire(timeout=SOCKET_TIMEOUT_S):
                 return self._refuse(503, "busy")
             try:
-                audio = synthesize(*request)
+                if self._client_gone():
+                    raise ClientGone
+                audio = synthesize(*request, self._client_gone)
+            except (ClientGone, OSError):
+                self.close_connection = True
+                return None
             except TooLong:
                 return self._refuse(422, "too long")
             except Exception:  # noqa: BLE001 - never echo internals or content
                 return self._refuse(500, "synthesis failed")
             finally:
                 gate.release()
-            self._send(200, audio, "audio/wav")
+            return self._send(200, audio, "audio/wav")
 
     return Handler
 
@@ -139,6 +181,7 @@ def main(argv):
     parser.add_argument("--threads", type=int, default=2)
     args = parser.parse_args(argv)
 
+    logging.disable(logging.CRITICAL)  # Piper logs characters that it cannot speak
     import onnxruntime  # noqa: PLC0415 - imported late so --help works without it
     from piper import PiperVoice, SynthesisConfig  # noqa: PLC0415
 
@@ -147,12 +190,15 @@ def main(argv):
     options = onnxruntime.SessionOptions()
     options.intra_op_num_threads = args.threads
     options.inter_op_num_threads = 1
+    options.enable_cpu_mem_arena = False  # give memory back between texts
     voice.session = onnxruntime.InferenceSession(args.voice, sess_options=options, providers=["CPUExecutionProvider"])
 
-    def synthesize(text, speed):
-        return speak(voice, SynthesisConfig, text, speed)
+    limit_sentences(voice)
 
-    synthesize("Klar.", 1.0)  # the first request does not pay for the warm-up
+    def synthesize(text, speed, gone):
+        return speak(voice, SynthesisConfig, text, speed, gone)
+
+    synthesize("Klar.", 1.0, lambda: False)  # the first request does not pay for the warm-up
     server = UnixServer(args.socket, make_handler(synthesize, threading.Semaphore(1)))
     print("tts sidecar ready", file=sys.stderr, flush=True)
     server.serve_forever()
