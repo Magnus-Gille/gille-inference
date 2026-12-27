@@ -2,6 +2,19 @@ import { identifyKeyFileRoot, isStableKeyFileTree, type KeyFileRoot } from "./bl
 import { randomBytes, createHash, timingSafeEqual } from "node:crypto";
 import type Database from "better-sqlite3";
 import { closeReadOnlyDb, getDb, openReadOnlyDb } from "../db.js";
+import {
+  AdminOperationDescribed,
+  NotAnAdminOperation,
+  rememberTouchRequired,
+  touchRequired,
+  touchSettingMissing,
+  consumeApproval,
+  createChallenge,
+  gateAdminKeyWrite,
+  type AdminKeyApproval,
+  type AdminKeyAuthorization,
+  type AdminKeyChallenge,
+} from "./admin-key-gate.js";
 import { isSystemOneDecisionModel } from "./systemone-request.js";
 import { isEmbeddingModel } from "./embedding-request.js";
 
@@ -27,11 +40,14 @@ export type Tier = "owner" | "guest";
  *   enforced as a closed route allow-list in the gateway (INFER-450)
  * - render: the krutrok render-job lane (/v1/render/jobs*) and GET /healthz, nothing else; a
  *   closed route allow-list in the gateway (INFER-562). Allowed on guest and owner keys.
+ * - maintenance: the operator runners' own calls (the exclusive maintenance window, the grant-only
+ *   list, revoking the key itself) and GET /healthz, nothing else; a closed route allow-list in the
+ *   gateway (INFER-341). Owner keys only. It can never create a key.
  *
  * Existing rows predate this column. A null stored scope is interpreted as the
  * legacy-compatible default for its tier (owner→admin, guest→inference).
  */
-export type KeyScope = "admin" | "agent" | "ask" | "inference" | "monitor" | "render";
+export type KeyScope = "admin" | "agent" | "ask" | "inference" | "monitor" | "render" | "maintenance";
 
 /**
  * Maximum lifetime for newly minted credentials. Existing rows with no expiry remain readable so
@@ -44,6 +60,7 @@ export const MAX_KEY_LIFETIME_SECONDS: Readonly<Record<KeyScope, number>> = Obje
   inference: 365 * 24 * 60 * 60,
   monitor: 365 * 24 * 60 * 60,
   render: 90 * 24 * 60 * 60,
+  maintenance: 24 * 60 * 60,
 });
 
 export interface ApiKeyRecord {
@@ -199,7 +216,7 @@ function legacyScopeForTier(tier: Tier): KeyScope {
 function storedScope(tier: Tier, value: string | null): KeyScope {
   if (value === null) return legacyScopeForTier(tier);
   if (value === "inference" || value === "monitor" || value === "render") return value;
-  if (tier === "owner" && (value === "admin" || value === "agent" || value === "ask")) return value;
+  if (tier === "owner" && (value === "admin" || value === "agent" || value === "ask" || value === "maintenance")) return value;
   // A malformed or tier-incompatible stored value must not expand authority.
   return "inference";
 }
@@ -424,12 +441,20 @@ export function hashKey(plaintext: string): string {
 
 // ─── Mint ─────────────────────────────────────────────────────────────────────────
 
-export function mintKey(opts: MintOptions, defaults: KeyDefaults): MintResult {
-  return mintKeyAt(opts, defaults, new Date());
+export function mintKey(opts: MintOptions, defaults: KeyDefaults, authorization?: AdminKeyAuthorization): MintResult {
+  return mintKeyAt(opts, defaults, new Date(), { action: "mint", replaces: [], overlapSeconds: null, authorization });
+}
+
+/** What an admin approval needs to know about the operation around the key write (INFER-341). */
+interface MintContext {
+  action: "mint" | "rotate" | "stage";
+  replaces: string[];
+  overlapSeconds: number | null;
+  authorization: AdminKeyAuthorization | undefined;
 }
 
 /** Internal clock-injected mint used to keep staged plan and replacement timestamps coherent. */
-function mintKeyAt(opts: MintOptions, defaults: KeyDefaults, now: Date): MintResult {
+function mintKeyAt(opts: MintOptions, defaults: KeyDefaults, now: Date, context: MintContext): MintResult {
   if (opts.systemOneModelAllowList !== undefined &&
       (!Array.isArray(opts.systemOneModelAllowList) ||
         new Set(opts.systemOneModelAllowList).size !== opts.systemOneModelAllowList.length ||
@@ -490,7 +515,31 @@ function mintKeyAt(opts: MintOptions, defaults: KeyDefaults, now: Date): MintRes
     useCount: 0,
   };
 
-  try {
+  const write = db.transaction((): void => {
+    // Every path that creates a key ends here, with the resolved scope, so this one check covers
+    // mint, rotate and stage, including a scope inherited from the previous key.
+    if (record.scope === "admin") {
+      gateAdminKeyWrite(db, {
+        action: context.action,
+        alias: record.alias,
+        logicalAlias: record.logicalAlias,
+        replaces: context.replaces,
+        tier: record.tier,
+        scope: record.scope,
+        ttlSeconds,
+        overlapSeconds: context.overlapSeconds,
+        modelAllowList: record.modelAllowList,
+        systemOneModelAllowList: record.systemOneModelAllowList,
+        embeddingModelAllowList: record.embeddingModelAllowList,
+        rpm: record.rpm,
+        tpm: record.tpm,
+        dailyTokenBudget: record.dailyTokenBudget,
+        maxParallel: record.maxParallel,
+        creditLimit: record.creditLimit,
+      }, context.authorization);
+    } else if (context.authorization !== undefined && "describe" in context.authorization) {
+      throw new NotAnAdminOperation();
+    }
     db.prepare(
       `INSERT INTO api_keys
          (alias, key_hash, tier, scope, model_allow_list, system_one_model_allow_list, embedding_model_allow_list, rpm, tpm, daily_token_budget,
@@ -521,6 +570,9 @@ function mintKeyAt(opts: MintOptions, defaults: KeyDefaults, now: Date): MintRes
       lastUsedAt: record.lastUsedAt,
       useCount: record.useCount,
     });
+  });
+  try {
+    write();
   } catch (err) {
     // Translate ONLY the known UNIQUE-constraint collision into a typed, clean error so the
     // gateway can return a 409 without leaking the raw SQLite string. Anything else rethrows.
@@ -532,6 +584,52 @@ function mintKeyAt(opts: MintOptions, defaults: KeyDefaults, now: Date): MintRes
   }
 
   return { plaintextKey, record: toPublic(record) };
+}
+
+/**
+ * Resolve an admin key operation without performing it and store a challenge for it (INFER-341).
+ * `attempt` must call mintKey, rotateKey or stageKeyRotation with the authorization it is given.
+ * Returns null when the operation would not create an admin key; it is rolled back either way.
+ */
+export function authorizeAdminKeyOperation(
+  attempt: (authorization: AdminKeyAuthorization) => void, now: Date = new Date()
+): AdminKeyChallenge | null {
+  const db = ksDb();
+  try {
+    db.transaction(() => {
+      attempt({ describe: true });
+      throw new NotAnAdminOperation();
+    })();
+  } catch (err) {
+    if (err instanceof NotAnAdminOperation) return null;
+    if (err instanceof AdminOperationDescribed) {
+      // Outside the rolled-back transaction, so it sticks even if the write is then refused.
+      if (touchRequired()) rememberTouchRequired(db);
+      return createChallenge(db, err.operation, now);
+    }
+    throw err;
+  }
+  return null;
+}
+
+/** The touch setting as admin key writes see it. Reading `required` also records it in the database. */
+export function touchState(): "required" | "off" | "missing" {
+  const db = ksDb();
+  if (touchRequired()) {
+    rememberTouchRequired(db);
+    return "required";
+  }
+  return touchSettingMissing(db) ? "missing" : "off";
+}
+
+/** A challenge that authorises nothing, to prove an enrolled key before the gate is switched on. */
+export function createTouchTest(): AdminKeyChallenge {
+  return createChallenge(ksDb(), { action: "test" });
+}
+
+export function verifyTouchTest(approval: AdminKeyApproval): { signer: string; fingerprint: string } {
+  const db = ksDb();
+  return db.transaction(() => consumeApproval(db, { action: "test" }, approval))();
 }
 
 // ─── Lookup (timing-safe) ──────────────────────────────────────────────────────────
@@ -652,7 +750,8 @@ export function nextFreeAlias(
 export function rotateKey(
   logicalAlias: string,
   opts: Partial<Omit<MintOptions, "alias" | "logicalAlias">>,
-  defaults: KeyDefaults
+  defaults: KeyDefaults,
+  authorization?: AdminKeyAuthorization
 ): RotateResult {
   const db = ksDb();
 
@@ -712,7 +811,7 @@ export function rotateKey(
 
     // Inherit from the current key; explicit opts win (nullish-coalescing preserves a 0 limit).
     // Credits start fresh (creditsUsed=0 via mintKey); ttl is NOT inherited.
-    const minted = mintKey(
+    const minted = mintKeyAt(
       {
         alias: newAlias,
         logicalAlias,
@@ -728,7 +827,9 @@ export function rotateKey(
         creditLimit: opts.creditLimit ?? current?.creditLimit,
         ttlSeconds: opts.ttlSeconds,
       },
-      defaults
+      defaults,
+      new Date(),
+      { action: "rotate", replaces: revokedAliases, overlapSeconds: null, authorization }
     );
 
     return { ...minted, newAlias, revokedAliases };
@@ -819,7 +920,7 @@ export function stageKeyRotation(
   logicalAlias: string,
   opts: Partial<Omit<MintOptions, "alias" | "logicalAlias">>,
   defaults: KeyDefaults,
-  lifecycle: { now?: Date; overlapSeconds?: number } = {}
+  lifecycle: { now?: Date; overlapSeconds?: number; authorization?: AdminKeyAuthorization } = {}
 ): StageKeyRotationResult {
   const db = ksDb();
   const now = lifecycle.now ?? new Date();
@@ -885,7 +986,13 @@ export function stageKeyRotation(
         ttlSeconds: replacementTtl,
       },
       defaults,
-      now
+      now,
+      {
+        action: "stage",
+        replaces: active.map(({ rec }) => rec.alias),
+        overlapSeconds,
+        authorization: lifecycle.authorization,
+      }
     );
     const plan: KeyRotationPlan = {
       planId: `rot_${randomBytes(12).toString("base64url")}`,
@@ -1404,15 +1511,16 @@ export function buildCredentialPlan(report: CredentialInventoryReport): Credenti
  * `agent`, `inference` and `ask` cannot read) is incomparable with them, and `monitor` reaches
  * none of `ask`'s routes, so `→monitor` is only a narrowing from `admin`, and `monitor→ask` is not.
  * `render` (INFER-562: the render-job lane plus /healthz) is reached otherwise only by `admin`, so
- * `→render` is only a narrowing from `admin`.
+ * `→render` is only a narrowing from `admin`. The same holds for `maintenance` (INFER-341).
  */
 export const NARROWER_SCOPES: Readonly<Record<KeyScope, readonly KeyScope[]>> = Object.freeze({
-  admin: Object.freeze(["agent", "ask", "inference", "monitor", "render"] as KeyScope[]),
+  admin: Object.freeze(["agent", "ask", "inference", "monitor", "render", "maintenance"] as KeyScope[]),
   agent: Object.freeze(["ask", "inference"] as KeyScope[]),
   ask: Object.freeze([] as KeyScope[]),
   inference: Object.freeze(["ask"] as KeyScope[]),
   monitor: Object.freeze([] as KeyScope[]),
   render: Object.freeze([] as KeyScope[]),
+  maintenance: Object.freeze([] as KeyScope[]),
 });
 
 export function isScopeNarrowing(from: KeyScope, to: KeyScope): boolean {
@@ -1503,8 +1611,8 @@ export function restrictKey(alias: string, opts: RestrictKeyOptions): RestrictKe
       }
       // `ask` is owner-only: a tier-incompatible stored scope silently reads back as
       // `inference`, so narrowing a guest key to it would widen it. Refuse instead.
-      if (opts.scope === "ask" && rec.tier !== "owner") {
-        throw new KeyRestrictError("tier_incompatible", `'${alias}': scope 'ask' is owner-only; this key is ${rec.tier}-tier`);
+      if ((opts.scope === "ask" || opts.scope === "maintenance") && rec.tier !== "owner") {
+        throw new KeyRestrictError("tier_incompatible", `'${alias}': scope '${opts.scope}' is owner-only; this key is ${rec.tier}-tier`);
       }
       newScope = opts.scope;
     }
@@ -1523,6 +1631,15 @@ export function restrictKey(alias: string, opts: RestrictKeyOptions): RestrictKe
         throw new KeyRestrictError("widening_expiry", `'${alias}': the new expiry would be later than the current one`);
       }
       newExpiry = candidate;
+    }
+
+    // No other scope is this short-lived, so a restricted admin key would far outlive the maximum.
+    if (newScope === "maintenance"
+      && (newExpiry === null || Date.parse(newExpiry) - now.getTime() > MAX_KEY_LIFETIME_SECONDS.maintenance * 1_000)) {
+      throw new KeyRestrictError(
+        "lifetime_exceeds_scope_max",
+        `'${alias}': a 'maintenance' key may live at most ${MAX_KEY_LIFETIME_SECONDS.maintenance}s; also set a shorter expiry`
+      );
     }
 
     const scopeChanged = newScope !== rec.scope;

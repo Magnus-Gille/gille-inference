@@ -339,7 +339,7 @@ describe("m5 rotate-owner CLI wiring", () => {
     const error = sink();
     let received: Record<string, unknown> | undefined;
     const code = await main(
-      ["--profile", "codex", "--m5-host", "m5", "--auth-helper", "/opt/m5-auth", "--overlap", "900", "rotate-owner"],
+      ["--profile", "codex", "--m5-host", "m5", "--auth-helper", "/opt/m5-auth", "--overlap", "900", "--yubikey", "backup", "rotate-owner"],
       {
         output,
         error,
@@ -351,7 +351,7 @@ describe("m5 rotate-owner CLI wiring", () => {
       },
     );
     expect(code).toBe(0);
-    expect(received).toMatchObject({ sshTarget: "m5", authHelper: "/opt/m5-auth", overlapSeconds: 900 });
+    expect(received).toMatchObject({ sshTarget: "m5", authHelper: "/opt/m5-auth", overlapSeconds: 900, yubikey: "backup" });
     expect(JSON.parse(output.text)).toEqual({ status: "rotated", replacement_alias: "gateway-owner-r4" });
   });
 
@@ -365,6 +365,8 @@ describe("m5 rotate-owner CLI wiring", () => {
     expect(await run(["--profile", "codex", "--m5-host", "m5", "--auth-helper", "m5-auth", "rotate-owner"])).not.toBe(0);
     expect(await run(["--profile", "codex", "--overlap", "900", "doctor"])).not.toBe(0);
     expect(await run(["--profile", "codex", "--auth-helper", "/opt/m5-auth", "rotate-owner"])).not.toBe(0);
+    expect(await run(["--profile", "codex", "--yubikey", "backup", "doctor"])).not.toBe(0);
+    expect(await run(["--profile", "codex", "--m5-host", "m5", "--auth-helper", "/opt/m5-auth", "--yubikey", "spare", "rotate-owner"])).not.toBe(0);
   });
 });
 

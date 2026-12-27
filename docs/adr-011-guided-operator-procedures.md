@@ -135,6 +135,10 @@ anything is printed.
   (`scripts/deploy-guide.mjs`): the same plan/run/status/abort shape and chat approval, but outside
   this framework, because it runs on the Mac, needs no root and mints no key.
 
+- INFER-341 adds an owner-only `maintenance` scope for the keys these procedures mint, so that they
+  need no admin key and no YubiKey touch. The procedures switch to it once a gateway that knows the
+  scope is live; an older one would refuse the mint.
+
 ## Rejected alternatives
 
 - **A better runbook or a shell script:** still blind, without state or checks between steps.

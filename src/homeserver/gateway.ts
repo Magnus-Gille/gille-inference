@@ -5221,10 +5221,20 @@ async function handleKeysMint(
       && body.scope !== "ask"
       && body.scope !== "inference"
       && body.scope !== "monitor"
-      && body.scope !== "render")
+      && body.scope !== "render"
+      && body.scope !== "maintenance")
   ) {
     sendError(res, makeError("invalid_request_error", {
-      message: "Require 'alias' and 'tier' (owner|guest); optional 'scope' is admin|agent|ask|inference|monitor|render.",
+      message: "Require 'alias' and 'tier' (owner|guest); optional 'scope' is agent|ask|inference|monitor|render|maintenance.",
+    }));
+    return;
+  }
+  // INFER-341: a stolen admin key must not be able to create further admin keys. They come only
+  // from the operator CLI on the host, where the touch gate applies.
+  if (body.scope === "admin") {
+    sendError(res, makeError("invalid_request_error", {
+      param: "scope",
+      message: "Admin keys cannot be created over HTTP; use the keys CLI on the gateway host.",
     }));
     return;
   }
@@ -6189,6 +6199,13 @@ function imageJobsView(
   return { enabled: true, total: list.total, jobs: list.jobs.map((j) => ({ ...j, model: trusted(j.model) ? j.model : "unknown" })) };
 }
 
+/** INFER-341: the closed route list of a `maintenance` key. The alias must match byte for byte. */
+function maintenanceRouteAllowed(method: string, path: string, ownAlias: string): boolean {
+  if (path === "/healthz" || path === "/admin/models/grant-only") return method === "GET";
+  if (path === "/admin/maintenance/window") return method === "GET" || method === "POST";
+  return method === "DELETE" && path === `/admin/keys/${encodeURIComponent(ownAlias)}`;
+}
+
 export async function handleRequest(
   req: IncomingMessage,
   res: ServerResponse,
@@ -6285,6 +6302,22 @@ export async function handleRequest(
         makeError("route_not_allowed", {
           param: null,
           message: "This is a render-only key (allowed: POST /v1/render/jobs, GET /v1/render/jobs/{id}[/log|/result], POST /v1/render/jobs/{id}/cancel and GET /healthz).",
+        })
+      );
+      return;
+    }
+
+    // INFER-341: the `maintenance` scope is a CLOSED route allow-list: what the operator runners
+    // call during an exclusive window. It may revoke itself and no other key, and can never mint.
+    if (principal?.scope === "maintenance" && !maintenanceRouteAllowed(method, path, principal.alias)) {
+      lctx.status = 403;
+      lctx.outcome = "forbidden";
+      lctx.errorClass = "route_not_allowed";
+      sendError(
+        res,
+        makeError("route_not_allowed", {
+          param: null,
+          message: "This is a maintenance-only key (allowed: GET and POST /admin/maintenance/window, GET /admin/models/grant-only, DELETE /admin/keys/{its own alias} and GET /healthz).",
         })
       );
       return;
@@ -6933,6 +6966,9 @@ export async function handleRequest(
       }
       return true;
     };
+
+    // Routes a `maintenance` key may also use; its closed allow-list has already been enforced.
+    const requireMaintenance = (): boolean => principal.scope === "maintenance" || requireAdmin();
 
     // ─── Owner-only, content-blind task exposure lookup (#257) ───
     // A real minted owner-admin key is required. Agent scope deliberately retains owner-content
@@ -8255,7 +8291,7 @@ export async function handleRequest(
     }
     if (path.startsWith("/admin/keys/") && method === "DELETE") {
       lctx.route = "/admin/keys/:alias";
-      if (!requireAdmin()) return;
+      if (!requireMaintenance()) return;
       const alias = decodePathSegmentOrSend(path.slice("/admin/keys/".length), res, lctx);
       if (alias === null) return;
       const ok = revokeKey(alias);
@@ -8274,7 +8310,7 @@ export async function handleRequest(
     // INFER-607: the running grant-only policy, for the roster runner's preflight. Admin only, reads
     // the loaded config and nothing else (no backend request, no catalogue read).
     if (path === "/admin/models/grant-only" && method === "GET") {
-      if (!requireAdmin()) return;
+      if (!requireMaintenance()) return;
       sendJson(res, 200, { grantOnlyModels: [...(cfg.grantOnlyModels ?? [])] });
       lctx.status = 200;
       lctx.outcome = "ok";
@@ -8287,7 +8323,7 @@ export async function handleRequest(
     // to the lease directory. The opaque release token is returned only to this admin caller and
     // is never included in logs or the status response.
     if (path === "/admin/maintenance/window" && method === "GET") {
-      if (!requireAdmin()) return;
+      if (!requireMaintenance()) return;
       const evidence = maintenanceWindow?.status() ?? null;
       // toolChoiceNone: gateway-local capability read by the release canary (INFER-608).
       sendJson(res, 200, { active: maintenanceWindow?.isBusy() ?? false, evidence, modelHold: controller.modelHoldStatus(), toolChoiceNone: TOOL_CHOICE_NONE_CONTRACT });
@@ -8297,7 +8333,7 @@ export async function handleRequest(
       return;
     }
     if (path === "/admin/maintenance/window" && method === "POST") {
-      if (!requireAdmin()) return;
+      if (!requireMaintenance()) return;
       if (maintenanceWindow === undefined) {
         sendError(res, makeError("internal_error"));
         lctx.status = 500;

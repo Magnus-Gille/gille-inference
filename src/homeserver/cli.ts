@@ -37,7 +37,12 @@ import {
   type KeyScope,
   type Tier,
   type InvitePublic,
+  authorizeAdminKeyOperation,
+  touchState,
+  createTouchTest,
+  verifyTouchTest,
 } from "./keystore.js";
+import { SIGNERS_FILE_ENV, loadSigners, type AdminKeyApproval, type AdminKeyAuthorization, type AdminKeyChallenge } from "./admin-key-gate.js";
 import {
   STATIC_KEY_SWITCH_ENV,
   countStaticCredentials,
@@ -207,16 +212,17 @@ export function strictScopeFlag(flags: Record<string, string | boolean>): KeySco
   if (!("scope" in flags)) return undefined;
   const value = flags["scope"];
   if (typeof value !== "string") {
-    throw new Error("keys: --scope requires a value (admin|agent|ask|inference|monitor|render)");
+    throw new Error("keys: --scope requires a value (admin|agent|ask|inference|monitor|render|maintenance)");
   }
-  if (value !== "admin" && value !== "agent" && value !== "ask" && value !== "inference" && value !== "monitor" && value !== "render") {
-    throw new Error("keys: --scope must be admin|agent|ask|inference|monitor|render");
+  if (value !== "admin" && value !== "agent" && value !== "ask" && value !== "inference" && value !== "monitor" && value !== "render" && value !== "maintenance") {
+    throw new Error("keys: --scope must be admin|agent|ask|inference|monitor|render|maintenance");
   }
   return value;
 }
 
 const KEY_MUTATION_FLAGS = new Set([
   "alias", "tier", "scope", "models", "rpm", "tpm", "daily", "parallel", "credits", "ttl",
+  "challenge", "approval",
 ]);
 
 /**
@@ -502,12 +508,71 @@ function printStaticInventory(report: {
   );
 }
 
-export function cmdKeys(args: ParsedArgs): void {
+/** `--challenge` and `--approval` travel together; one without the other is a mistake. */
+function approvalFlags(flags: Record<string, string | boolean>): AdminKeyApproval | undefined {
+  const { challenge, approval } = flags;
+  if (challenge === undefined && approval === undefined) return undefined;
+  if (typeof challenge !== "string" || typeof approval !== "string") {
+    throw new Error("keys: --challenge and --approval must be given together, each with a value");
+  }
+  return { challengeId: challenge, signature: approval };
+}
+
+function printChallenge(challenge: AdminKeyChallenge): void {
+  console.log(`challenge: ${challenge.challengeId}`);
+  console.log(`expires: ${challenge.expiresAt}`);
+  console.log(`message: ${Buffer.from(challenge.message).toString("base64url")}`);
+}
+
+/** Touch approval of admin key changes (INFER-341): `authorize`, `touch-status`, `touch-test`. */
+function cmdKeysTouch(sub: "authorize" | "touch-status" | "touch-test", args: ParsedArgs): void {
+  if (sub === "authorize") {
+    const action = args.positional[1];
+    if ((action !== "mint" && action !== "rotate" && action !== "stage") || args.positional.length !== 2) {
+      throw new Error("usage: keys authorize mint|rotate|stage --alias A [the same flags as the command itself]");
+    }
+    if (approvalFlags(args.flags) !== undefined) throw new Error("keys authorize takes no --challenge or --approval");
+    const challenge = authorizeAdminKeyOperation((authorization) =>
+      cmdKeys({ positional: [action], flags: args.flags }, authorization));
+    if (challenge === null) throw new Error("keys authorize: this operation creates no admin key, so it needs no approval");
+    printChallenge(challenge);
+    return;
+  }
+  loadConfig(); // reads .env, like every other keys command
+  if (sub === "touch-status") {
+    for (const name of Object.keys(args.flags)) throw new Error(`keys touch-status: unknown flag --${name}`);
+    const state = touchState();
+    if (state === "missing") {
+      throw new Error("the touch has been required here, but its setting is not loaded in this environment, so admin key changes are refused; load gateway.env");
+    }
+    console.log(`touch for admin keys: ${state}`);
+    if (state === "off" && !process.env[SIGNERS_FILE_ENV]?.trim()) return;
+    for (const signer of loadSigners()) console.log(`  ${signer.name}  ${signer.type}  ${signer.fingerprint}`);
+    return;
+  }
+  for (const name of Object.keys(args.flags)) {
+    if (name !== "challenge" && name !== "approval") throw new Error(`keys touch-test: unknown flag --${name}`);
+  }
+  const approval = approvalFlags(args.flags);
+  if (approval === undefined) {
+    printChallenge(createTouchTest());
+    return;
+  }
+  const { signer, fingerprint } = verifyTouchTest(approval);
+  console.log(`✓ touch verified for '${signer}' (${fingerprint}); nothing was changed`);
+}
+
+export function cmdKeys(args: ParsedArgs, describe?: AdminKeyAuthorization): void {
   const sub = args.positional[0];
 
   // Inventory is deliberately separate from every mutating command: it must remain usable when
   // the production database is mounted read-only. Static fallback credentials are only COUNTED
   // (never returned), using the same environment/.env path the gateway uses to read the lists.
+  if (sub === "authorize" || sub === "touch-status" || sub === "touch-test") {
+    cmdKeysTouch(sub, args);
+    return;
+  }
+
   if (sub === "inventory") {
     const allowed = new Set(["all", "stale-days", "json", "static", "plan", "scope"]);
     for (const name of Object.keys(args.flags)) {
@@ -692,6 +757,8 @@ export function cmdKeys(args: ParsedArgs): void {
   }
 
   const cfg = loadConfig();
+  const approval = sub === "mint" || sub === "rotate" || sub === "stage" ? approvalFlags(args.flags) : undefined;
+  const authorization = describe ?? (approval ? { approval } : undefined);
 
   if (sub === "mint") {
     assertKnownKeyMutationFlags(args.flags, "mint");
@@ -699,7 +766,7 @@ export function cmdKeys(args: ParsedArgs): void {
     const tier = typeof args.flags["tier"] === "string" ? (args.flags["tier"] as string) : undefined;
     const scope = strictScopeFlag(args.flags);
     if (!alias || (tier !== "owner" && tier !== "guest")) {
-      throw new Error("usage: keys mint --alias A --tier owner|guest [--scope admin|agent|ask|inference] [--models a,b] [--rpm N] [--tpm N] [--daily N] [--parallel N] [--credits N] [--ttl S]");
+      throw new Error("usage: keys mint --alias A --tier owner|guest [--scope admin|agent|ask|inference|monitor|render|maintenance] [--models a,b] [--rpm N] [--tpm N] [--daily N] [--parallel N] [--credits N] [--ttl S]");
     }
     const models =
       typeof args.flags["models"] === "string"
@@ -720,7 +787,8 @@ export function cmdKeys(args: ParsedArgs): void {
           creditLimit: strictNumFlag(args.flags, "credits"),
           ttlSeconds: strictNumFlag(args.flags, "ttl"),
         },
-        cfg.keyDefaults
+        cfg.keyDefaults,
+        authorization
       );
     } catch (err) {
       // #99: the alias is the PRIMARY KEY, so a revoked row still owns the name and re-minting
@@ -746,7 +814,7 @@ export function cmdKeys(args: ParsedArgs): void {
     const scopeRaw = strictScopeFlag(args.flags);
     if (!alias) {
       throw new Error(
-        "usage: keys rotate --alias A [--tier owner|guest] [--scope admin|agent|ask|inference] [--models a,b] [--rpm N] [--tpm N] [--daily N] [--parallel N] [--credits N] [--ttl S]\n" +
+        "usage: keys rotate --alias A [--tier owner|guest] [--scope admin|agent|ask|inference|monitor|render|maintenance] [--models a,b] [--rpm N] [--tpm N] [--daily N] [--parallel N] [--credits N] [--ttl S]\n" +
           "  Revokes the active key(s) for A and mints a fresh one, inheriting tier+scope+limits from\n" +
           "  the current key (override with flags). --tier is required only for a brand-new name."
       );
@@ -771,7 +839,8 @@ export function cmdKeys(args: ParsedArgs): void {
         creditLimit: strictNumFlag(args.flags, "credits"),
         ttlSeconds: strictNumFlag(args.flags, "ttl"),
       },
-      cfg.keyDefaults
+      cfg.keyDefaults,
+      authorization
     );
     console.log(`✓ rotated '${alias}' → new active key '${newAlias}'`);
     console.log(
@@ -791,7 +860,7 @@ export function cmdKeys(args: ParsedArgs): void {
     const scope = strictScopeFlag(args.flags);
     if (!alias) {
       throw new Error(
-        "usage: keys stage --alias A [--scope admin|agent|ask|inference|monitor|render] [--overlap S] " +
+        "usage: keys stage --alias A [--scope admin|agent|ask|inference|monitor|render|maintenance] [--overlap S] " +
         "[--ttl S] [limit overrides]\n" +
         "  Mints a replacement while the current credential remains active for a bounded overlap."
       );
@@ -816,7 +885,7 @@ export function cmdKeys(args: ParsedArgs): void {
         ttlSeconds: strictNumFlag(args.flags, "ttl"),
       },
       cfg.keyDefaults,
-      { overlapSeconds: strictNumFlag(args.flags, "overlap") }
+      { overlapSeconds: strictNumFlag(args.flags, "overlap"), ...(authorization ? { authorization } : {}) }
     );
     console.log(`✓ staged '${alias}' → replacement '${staged.newAlias}'`);
     console.log(`  plan: ${staged.plan.planId}`);
@@ -911,9 +980,9 @@ export function cmdKeys(args: ParsedArgs): void {
       if (args.positional.length > 1) throw new Error("keys revoke --scope takes no alias");
       const scope = strictScopeFlag(args.flags)!;
       // Bulk revoke exists only as the rollback guard for scopes an older gateway would read as
-      // `inference` (INFER-450 ask, INFER-562 render); everything else is by alias.
-      if (scope !== "ask" && scope !== "render") {
-        throw new Error("keys revoke --scope only supports 'ask' and 'render'; revoke other keys by alias");
+      // `inference` (INFER-450 ask, INFER-562 render, INFER-341 maintenance); everything else is by alias.
+      if (scope !== "ask" && scope !== "render" && scope !== "maintenance") {
+        throw new Error("keys revoke --scope only supports 'ask', 'render' and 'maintenance'; revoke other keys by alias");
       }
       const confirm = args.flags["confirm"] === true;
       if (confirm && "dry-run" in args.flags) throw new Error("keys revoke --scope: --confirm and --dry-run are mutually exclusive");
@@ -1385,8 +1454,10 @@ async function main(): Promise<void> {
           "  tsx src/homeserver/cli.ts keys files --alias claude-connector --roots /home/magnus/blind-context/gille-inference   # ask files grant (INFER-524)\n" +
           "  tsx src/homeserver/cli.ts keys inventory --stale-days 30 [--scope ask | --plan | --static] [--json]   # --static is counts only and takes no --scope\n" +
           "  tsx src/homeserver/cli.ts keys restrict --alias harness --scope agent --expires-in 2592000 [--dry-run]\n" +
-          "  tsx src/homeserver/cli.ts keys revoke --scope ask [--confirm]   # ask ONLY; dry-run unless --confirm; REQUIRED before rolling the gateway back below the ask-scope version\n" +
+          "  tsx src/homeserver/cli.ts keys revoke --scope ask [--confirm]   # ask, render or maintenance ONLY; dry-run unless --confirm; REQUIRED before rolling the gateway back below the version that added the scope\n" +
           "  tsx src/homeserver/cli.ts keys stage --alias harness --scope agent --overlap 3600\n" +
+          "  tsx src/homeserver/cli.ts keys authorize stage --alias gateway-owner --scope admin   # challenge for a security-key touch (INFER-341)\n" +
+          "  tsx src/homeserver/cli.ts keys touch-status | keys touch-test   # is the touch gate on; prove an enrolled key\n" +
           "  tsx src/homeserver/cli.ts keys preflight --plan rot_...\n" +
           "  tsx src/homeserver/cli.ts keys commit --plan rot_...\n" +
           "  tsx src/homeserver/cli.ts keys invite --credits 500000 --tier guest --model qwen3\n" +
