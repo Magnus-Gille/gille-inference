@@ -93,6 +93,32 @@ export function classifyModelActivity(
   return unknownActivity("stale");
 }
 
+/** The per-model sample map of a running snapshot taken with the backend activity probe. */
+export interface ActivitySampleSource {
+  readonly activitySamplesByModel: Readonly<Record<string, readonly ModelActivitySample[]>>;
+}
+
+/**
+ * Every activity sample known for one model: the backend's own, plus the gateway's in-flight count
+ * read at `nowMs` when the caller has one. All surfaces build their samples here, so they cannot
+ * disagree about what counts as evidence.
+ */
+export function activitySamplesFor(
+  source: ActivitySampleSource | null,
+  model: string,
+  gatewayInFlight: number | null,
+  nowMs: number,
+): ModelActivitySample[] {
+  const backend = source !== null && Object.hasOwn(source.activitySamplesByModel, model)
+    ? source.activitySamplesByModel[model]!
+    : [];
+  return gatewayInFlight === null ? [...backend] : [...backend, {
+    coverage: "gateway_admitted_only",
+    activeCount: Math.max(0, Math.floor(gatewayInFlight)),
+    observedAtMs: nowMs,
+  }];
+}
+
 /** Separately supplied, content-blind facts keyed by the sanitized model name. */
 export interface ModelResidencyFacts {
   readonly lastUseAtMsByModel: Readonly<Record<string, NumericFact>>;

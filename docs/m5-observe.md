@@ -114,7 +114,8 @@ write, and that an unlisted account (`nobody`) cannot read.
 - **Owner in a browser**: the gateway page `/host` (INFER-601), with a minted owner key of scope
   `agent` or `admin`. The page itself holds no data; it reads `GET /ops/host`, a fixed selection of
   the snapshot, `alerts.jsonl` and `history.jsonl` (worst sample per 10 minutes over 48 h). Missing
-  or stopped files are named on the page and never shown as "no alerts".
+  or stopped files are named on the page and never shown as "no alerts". "Laddade modeller" comes from the
+  gateway itself, not from the observer (INFER-376).
 - **Cloud threads and any MCP client with an owner key**: the gateway MCP tool `host_snapshot`
   (`view`: `summary` text report, `full` JSON, `alerts`, `history`; `lines` for the last two). It
   is visible to a minted owner key with scope `agent` or `admin`, and to an owner-consented

@@ -9,7 +9,7 @@ import { runInNewContext } from "node:vm";
 import { initDb } from "../src/db.js";
 import { resetConfig } from "../src/homeserver/config.js";
 import { startGateway } from "../src/homeserver/gateway.js";
-import { bucketHistory, readHostDashboard, type HostDashboard } from "../src/homeserver/host-dashboard.js";
+import { bucketHistory, readHostDashboard, type HostDashboard, type HostModel } from "../src/homeserver/host-dashboard.js";
 import { mintKey, revokeKey, type KeyDefaults, type KeyScope, type Tier } from "../src/homeserver/keystore.js";
 import { acquireHostSnapshotSlot, HOST_SNAPSHOT_MAX_CONCURRENT, hostSnapshotTestHooks, releaseSlotWhenSent } from "../src/homeserver/host-snapshot.js";
 
@@ -74,6 +74,7 @@ interface Core {
   tiles(r: HostDashboard): { label: string; value: string; note: string }[];
   niceMax(v: number): { max: number; step: number };
   series(r: HostDashboard, field: string, hours: number, limit: number | null): { points: { t: number; v: number }[]; segments: unknown[][]; max: number };
+  models(r: { models?: HostModel[] | null }): string[][];
   processes(r: HostDashboard): string[][];
   ports(r: HostDashboard): string[][];
   changes(r: HostDashboard): string[][];
@@ -246,6 +247,15 @@ describe("host overview page (host-core)", () => {
     expect(c.verdict({ ...r, gaps: ["history_log"] }).level).toBe("warning");
   });
 
+  it("shows a loaded model as working, resting or unknown (INFER-376)", () => {
+    const m = (activity: HostModel["activity"], active_count: number | null, state = "ready"): HostModel => ({ model: "m", state, activity, active_count });
+    expect(plain(core().models({ models: [m("active", 2), m("idle", 0), m("unknown", null, "starting"), m("unknown", null, "constructor")] }))).toEqual([
+      ["m", "laddad", "arbetar (2 anrop)"], ["m", "laddad", "vilar"], ["m", "laddas", "okänt"], ["m", "constructor", "okänt"],
+    ]);
+    expect(plain(core().models({ models: null }))).toEqual([]);
+    expect(plain(core().models({}))).toEqual([]);
+  });
+
   it("picks round axis steps that cover the data", () => {
     for (const v of [0, 0.4, 3, 17, 71.5, 124.9, 900]) {
       const { max, step } = core().niceMax(v);
@@ -307,6 +317,33 @@ describe("gateway routes", () => {
     const gone = token("owner", "admin");
     revokeKey(gone.record.alias);
     expect((await get(gone.plaintextKey)).status).toBe(401);
+  });
+
+  it("adds the loaded models and whether each works, and says null when it cannot know (INFER-376)", async () => {
+    const key = token("owner", "agent").plaintextKey;
+    const models = async () => (await (await get(key)).json() as { models: unknown }).models;
+    expect(await models()).toBeNull(); // nothing answers for the backend
+    let processing = true;
+    const backend = createServer((req, res) => {
+      const own = `http://127.0.0.1:${(backend.address() as AddressInfo).port}`;
+      res.setHeader("content-type", "application/json");
+      res.end(JSON.stringify(req.url === "/slots" ? [{ id: 0, is_processing: processing, prompt: "private" }] : { running: [
+        { model: "a", state: "ready", ttl: 60, proxy: own, cmd: "private-command" }, { model: "b", state: "starting", ttl: 60 },
+      ] }));
+    });
+    await new Promise<void>((ok) => backend.listen(0, "127.0.0.1", ok));
+    try {
+      vi.stubEnv("LLAMASWAP_BASE_URL", `http://127.0.0.1:${(backend.address() as AddressInfo).port}`);
+      resetConfig();
+      const b = { model: "b", state: "starting", activity: "unknown", active_count: null };
+      expect(await models()).toEqual([{ model: "a", state: "ready", activity: "active", active_count: 1 }, b]);
+      processing = false;
+      expect(await models()).toEqual([{ model: "a", state: "ready", activity: "idle", active_count: 0 }, b]);
+    } finally {
+      vi.stubEnv("LLAMASWAP_BASE_URL", "");
+      resetConfig();
+      await new Promise<void>((ok) => backend.close(() => ok()));
+    }
   });
 
   it("is bounded together with host_snapshot, and frees its slot after each response", async () => {

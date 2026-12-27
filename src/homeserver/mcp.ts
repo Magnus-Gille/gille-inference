@@ -11,7 +11,9 @@ import { autoExcludedModels, grantOnlyDenied } from "./grant-only-models.js";
 import type { ServerResponse } from "node:http";
 import { createHash, randomUUID } from "node:crypto";
 import { clampMaxTokensForModel, maxTokensLimitForModel, maxTokensTier, reservationMaxTokens, type HomeserverConfig } from "./config.js";
-import { getRunningSnapshot, listModels } from "./model-admin.js";
+import { getRunningSnapshot, getRunningSnapshotWithActivity, listModels } from "./model-admin.js";
+import type { RunningSnapshotEntry } from "./model-admin.js";
+import { activitySamplesFor, classifyModelActivity, type ActivitySampleSource } from "./model-residency.js";
 import { admitHostMemoryWithLease, dispatchHoldingLease, hostMemoryAdmissionActive, type HostMemoryAdmissionDeps, type StartLease } from "./host-memory-admission.js";
 import { AdmissionCancelled, AdmissionController, AdmissionRejected, type AdmissionRejectionReason, type Lane } from "./admission.js";
 import { recordUsage, releaseQuotaReservation, type QuotaReservation } from "./quota.js";
@@ -602,7 +604,7 @@ function toolDefs(principal: McpPrincipal, cfg: HomeserverConfig, userAgent?: st
     },
     {
       name: "model_status",
-      description: "Observe one granted model's residency, live content-blind slot/queue occupancy (including this caller's direct slot/queue counts; async image worker jobs excluded; guests do not see owner queue depth, global counts, or per-model activity), and this caller's configured limits without loading a model or running inference. Loadability, swap cost and protection remain unknown when not proven.",
+      description: "Observe one granted model's residency, live content-blind slot/queue occupancy (including this caller's direct slot/queue counts; async image worker jobs excluded; guests do not see owner queue depth, global counts, or per-model activity), and this caller's configured limits without loading a model or running inference. A resident model is loaded, not necessarily generating: only activity.state says active, idle or unknown (owner keys; null for guests), and unknown never means free. Neither residency nor activity says that it is safe to start an experiment. Loadability, swap cost and protection remain unknown when not proven.",
       inputSchema: { type: "object", properties: { model: { type: "string" } }, required: ["model"], additionalProperties: false },
     },
     {
@@ -1976,10 +1978,19 @@ async function callTool(
         grantOnlyDenied(model, ctx.cfg.grantOnlyModels, ctx.principal.modelAllowList)) return denied();
     let residency: "resident" | "not_resident" | "unknown" | "unavailable";
     let diagnosticCode: "backend_observation_unavailable" | undefined;
+    // Per-model activity is owner-only, like occupancy.model_in_flight, so guests cause no probe.
+    const seesActivity = ctx.principal.tier === "owner";
+    let activitySource: ActivitySampleSource | null = null;
     try {
       const observed = (await listModels()).find((candidate) => candidate.key === model);
       if (!granted && observed === undefined) return denied();
-      const running = (await getRunningSnapshot()).find((candidate) => candidate.model === model);
+      let entries: RunningSnapshotEntry[];
+      if (seesActivity) {
+        const snapshot = await getRunningSnapshotWithActivity(undefined, { onlyModel: model });
+        activitySource = snapshot;
+        entries = snapshot.running;
+      } else entries = await getRunningSnapshot();
+      const running = entries.find((candidate) => candidate.model === model);
       // Not-ready is not evidence of free memory: loading/unloading may still
       // hold resources. Only a ready entry or an absent running entry is decisive.
       residency = observed === undefined ? "unknown"
@@ -2001,6 +2012,11 @@ async function callTool(
       model,
       ctx.principal.tier === "owner" ? "owner" : "guest",
     );
+    const nowMs = Date.now();
+    const activity = classifyModelActivity(
+      activitySamplesFor(activitySource, model, occupancy.model_in_flight, nowMs), nowMs);
+    // A model that is not loaded has nothing to be active or idle, unless the gateway is starting it.
+    const showActivity = seesActivity && (residency !== "not_resident" || activity.state === "active");
     const modelOutputLimit = maxTokensLimitForModel(ctx.cfg, model);
     const defaultMaxOutputTokens = Math.min(Math.max(Math.floor(ctx.cfg.perRequestMaxTokens), 1), modelOutputLimit);
     const maxOutputTokens = Math.max(Math.floor(maxTokensTier(ctx.principal) === "owner"
@@ -2009,6 +2025,10 @@ async function callTool(
     const structuredContent = {
       model, checked_at: new Date().toISOString(), source: "backend_catalogue_running_snapshot",
       residency, inference: "not_checked", loadable_now: "unknown", swap_cost_ms: null, protected: "unknown",
+      activity: !showActivity ? null : {
+        state: activity.state, reason: activity.reason, coverage: activity.coverage, active_count: activity.activeCount,
+        observed_at: activity.observedAtMs === null ? null : new Date(activity.observedAtMs).toISOString(),
+      },
       occupancy,
       limits: {
         scope: quotaScopeForPrincipal(ctx.principal),

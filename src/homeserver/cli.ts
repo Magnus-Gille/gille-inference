@@ -374,6 +374,9 @@ export interface ResidencyOutputRow {
   classification: ModelResidencyDiagnostic["classification"];
   /** `active`, `idle`, or `unknown:<reason>` (INFER-376). Separate from STATE: ready ≠ busy. */
   activity: string;
+  /** The traffic the activity verdict covers, and when it was observed (ISO); null when unknown. */
+  activityCoverage: ModelResidencyDiagnostic["activity"]["coverage"];
+  activityObservedAt: string | null;
   lastUse: Pick<LatestSuccessfulModelUse, "ts" | "route" | "outcome"> | null;
 }
 
@@ -394,6 +397,10 @@ export function extractResidencyOutput(
         : diagnostic.activity.state === "unknown"
           ? `unknown:${diagnostic.activity.reason ?? "invalid"}`
           : diagnostic.activity.state,
+      activityCoverage: diagnostic.activity?.coverage ?? null,
+      activityObservedAt: diagnostic.activity?.observedAtMs == null
+        ? null
+        : new Date(diagnostic.activity.observedAtMs).toISOString(),
       lastUse:
         use === undefined || use === null
           ? null
@@ -407,7 +414,7 @@ export function formatResidencyOutput(rows: readonly ResidencyOutputRow[], json 
   if (json) return JSON.stringify(rows, null, 2);
   if (rows.length === 0) return "No running models.";
 
-  const header = "MODEL\tSTATE\tTTL\tCLASSIFICATION\tACTIVITY\tLAST_USE_TS\tLAST_USE_ROUTE\tLAST_USE_OUTCOME";
+  const header = "MODEL\tSTATE\tTTL\tCLASSIFICATION\tACTIVITY\tLAST_USE_TS\tLAST_USE_ROUTE\tLAST_USE_OUTCOME\tACTIVITY_COVERAGE\tACTIVITY_OBSERVED_AT";
   const lines = rows.map((row) => {
     const lastUse = row.lastUse;
     return [
@@ -419,14 +426,17 @@ export function formatResidencyOutput(rows: readonly ResidencyOutputRow[], json 
       lastUse === null ? "null" : String(lastUse.ts),
       lastUse === null ? "null" : lastUse.route,
       lastUse === null ? "null" : lastUse.outcome,
+      row.activityCoverage ?? "null",
+      row.activityObservedAt ?? "null",
     ].join("\t");
   });
-  const note = "Note: STATE ready means loaded, not generating. ACTIVITY is observed separately; unknown never means free.";
+  const note = "Note: STATE ready means loaded, not generating. ACTIVITY is observed separately; unknown never means free, and no value means safe to start an experiment.";
   return [header, ...lines, "", note].join("\n");
 }
 
-async function cmdResidency(args: ParsedArgs): Promise<void> {
-  const running = await modelAdmin.getRunningSnapshot();
+export async function cmdResidency(args: ParsedArgs): Promise<void> {
+  const snapshot = await modelAdmin.getRunningSnapshotWithActivity();
+  const running = snapshot.running;
   const models = [...new Set(running.map((entry) => entry.model))];
   const uses = await Promise.all(
     models.map(async (model) => [model, getLatestSuccessfulModelUse("m5", model)] as const)
@@ -437,8 +447,9 @@ async function cmdResidency(args: ParsedArgs): Promise<void> {
       uses.flatMap(([model, use]) => (use === null ? [] : [[model, use.ts]]))
     ),
     lifecycleStartAtMsByModel: getCurrentModelLifecycleStartAtMsByModel(models),
-    // No request-log row can establish current activity; absence is intentionally unknown.
+    // No request-log row can establish current activity: only the backend's own slots can.
     activeCountByModel: {},
+    activitySamplesByModel: snapshot.activitySamplesByModel,
   };
   const diagnostics = diagnoseModelResidency({ running, facts, nowMs: Date.now() });
   console.log(formatResidencyOutput(extractResidencyOutput(diagnostics, lastUseByModel), args.flags["json"] === true));

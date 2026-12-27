@@ -99,7 +99,7 @@ import { probeCodeLoopTransport } from "./code-loop-transport.js";
 import { recordRequest, recordAdmissionRejection, recordRateLimited, recordTtft, recordAudioSeconds, recordImagesGenerated, recordDegeneracyDetected, recordEmptyCompletion, recordServedModelMismatchShadow, recordReviewCascade, inflightInc, inflightDec, currentM5InflightRequests, lastM5InferenceAt, isCodeLoopActive, renderMetrics } from "./metrics.js";
 import { recordFeedback } from "./feedback.js";
 import { modelEvalsPayload } from "./model-evals-portal.js";
-import { readHostDashboard } from "./host-dashboard.js";
+import { readHostDashboard, type HostModel } from "./host-dashboard.js";
 import { acquireHostSnapshotSlot, isHostSnapshotReader, releaseSlotWhenSent } from "./host-snapshot.js";
 import { poisonClearOnDisconnect, requestPoisonClear } from "./poison-clear.js";
 import { DegeneracyWatchdog } from "./degeneracy-watchdog.js";
@@ -126,7 +126,7 @@ import { queryLatestSuccessfulM5InferenceAt } from "./inference-freshness.js";
 import { getDb } from "../db.js";
 import { handleOAuthRequest, isOAuthAccessToken, OAUTH_PUBLIC_PATHS, protectedResourceMetadataUrl, resolveAccessToken } from "./oauth.js";
 import { getCurrentModelLifecycleStartAtMsByModel } from "./model-lifecycle.js";
-import { diagnoseModelResidency, type ModelActivitySample, type ModelResidencyDiagnostic, type ModelResidencyFacts } from "./model-residency.js";
+import { activitySamplesFor, classifyModelActivity, diagnoseModelResidency, type ModelActivitySample, type ModelResidencyDiagnostic, type ModelResidencyFacts } from "./model-residency.js";
 import { startModelLifecycleObserver } from "./model-lifecycle-observer.js";
 import { canonicalizeModelFromTrustedCatalogue, canonicalizeModelTrusted, getTrustedCatalogue, peekTrustedCatalogue, warmCatalogue } from "./catalogue.js";
 import { modelFailureBackoffFor } from "./model-failure-backoff-state.js";
@@ -852,15 +852,8 @@ async function readModelResidency(
     const backendSamples = Object.hasOwn(snapshot.activitySamplesByModel, model)
       ? snapshot.activitySamplesByModel[model]!
       : [];
-    const samples: ModelActivitySample[] = [...backendSamples];
     const gwActive = readModelInFlight === undefined ? null : Math.max(0, Math.floor(readModelInFlight(model)));
-    if (gwActive !== null) {
-      samples.push({
-        coverage: "gateway_admitted_only",
-        activeCount: gwActive,
-        observedAtMs: nowMs,
-      });
-    }
+    const samples = activitySamplesFor(snapshot, model, gwActive, nowMs);
     if (samples.length > 0) activitySamplesByModel[model] = samples;
     const backendSample = backendSamples[0];
     if (backendSample !== undefined) activeCountByModel[model] = backendSample.activeCount;
@@ -977,6 +970,25 @@ async function readModelResidency(
     backend: snapshot.backendActivity,
   };
   return { models: modelsOutput, hostMemory, gpuAttribution, resourceEvidence, activityEvidence };
+}
+
+/** Bound on the live model observation behind GET /ops/host; past it the models are unknown. */
+const HOST_MODELS_TIMEOUT_MS = 2_500;
+
+/** Loaded models and whether each is working, for GET /ops/host (INFER-376); null when unknown. */
+async function readHostModels(readModelInFlight: (model: string) => number): Promise<HostModel[] | null> {
+  try {
+    const snapshot = await getRunningSnapshotWithActivity(AbortSignal.timeout(HOST_MODELS_TIMEOUT_MS));
+    const nowMs = Date.now();
+    return [...new Map(snapshot.running.map((entry) => [entry.model, entry])).values()].map(({ model, state }) => {
+      const activity = classifyModelActivity(activitySamplesFor(snapshot, model, readModelInFlight(model), nowMs), nowMs);
+      return { model, state, activity: activity.state, active_count: activity.activeCount };
+    });
+  } catch (error) {
+    // The page shows "unknown"; the log keeps only the error class, never a backend message.
+    console.warn("[ops-host] model observation failed", error instanceof Error ? error.name : "unknown");
+    return null;
+  }
 }
 
 // ─── Portal HTML (self-service invite → key page) ──────────────────────────────────
@@ -7332,8 +7344,9 @@ export async function handleRequest(
       // Held until the read has settled, whatever the client does, and then until the response is
       // sent or its deadline passes, like host_snapshot.
       let report: Awaited<ReturnType<typeof readHostDashboard>>;
+      let models: HostModel[] | null;
       try {
-        report = await readHostDashboard();
+        [report, models] = await Promise.all([readHostDashboard(), readHostModels((model) => controller.modelInFlight(model))]);
       } catch (error) {
         release();
         throw error;
@@ -7344,7 +7357,7 @@ export async function handleRequest(
       const still = principal.revalidate?.() ?? null;
       if (still === null || still.keyHash !== principal.keyHash || still.scope !== principal.scope) { refuse(); return; }
       const ok = report.status === "ok";
-      sendJson(res, ok ? 200 : 503, report);
+      sendJson(res, ok ? 200 : 503, ok ? { ...report, models } : report);
       lctx.status = ok ? 200 : 503;
       lctx.outcome = ok ? "ok" : "error";
       if (!ok) lctx.errorClass = "host_observer_unavailable";
