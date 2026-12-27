@@ -137,9 +137,16 @@ export async function enumerateWorkflowRuns({ fetcher = fetch, token, owner, rep
   };
 }
 
-export async function getFirstAttempt({ fetcher = fetch, token, owner, repo, runId, deadline = Number.POSITIVE_INFINITY }) {
+/**
+ * `listedRun` is the run's row from the run list. A completed run that was never retried is described
+ * there as attempt 1 already, so its separate metadata request is skipped; its jobs still come from attempt 1.
+ */
+export async function getFirstAttempt({ fetcher = fetch, token, owner, repo, runId, listedRun = null, deadline = Number.POSITIVE_INFINITY }) {
   const prefix = `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/actions/runs/${encodeURIComponent(runId)}`;
-  const attempt = await fetchJsonWithRetry(fetcher, apiUrl(`${prefix}/attempts/1`), authOptions(token), { deadline });
+  const listedIsFirstAttempt = listedRun?.run_attempt === 1 && listedRun.status === 'completed' && Number(listedRun.id) === Number(runId);
+  const attempt = listedIsFirstAttempt
+    ? listedRun
+    : await fetchJsonWithRetry(fetcher, apiUrl(`${prefix}/attempts/1`), authOptions(token), { deadline });
   if (attempt.run_attempt !== 1) throw new TypeError(`Actions API returned attempt ${attempt.run_attempt} for requested attempt 1`);
   const jobs = await listPages(fetcher, token, `${prefix}/attempts/1/jobs`, { filter: 'all' }, 'jobs', 100, deadline);
   return {

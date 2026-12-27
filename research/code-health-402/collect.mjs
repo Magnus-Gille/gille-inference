@@ -48,13 +48,13 @@ const PROCESS_TIMEOUT_MS = 60_000;
 const PROCESS_STDOUT_LIMIT = 10_000_000;
 const PROCESS_STDERR_LIMIT = 1_000_000;
 const STATIC_AND_METADATA_BUDGET_MS = 30_000;
+const CI_ATTEMPT_POOL_WIDTH = 8;
 /**
- * The Grimnir contract's coverage caps: per target and per snapshot. The suite runs as equal parts,
- * each one target; a part that fails or exceeds its cap makes the whole measurement failed.
+ * The Grimnir contract's coverage caps: per target and per snapshot. The suite runs as the
+ * targets declared in the coverage scope, one part of the suite each; a part that fails or exceeds its cap makes the whole measurement failed.
  */
 const COVERAGE_TARGET_BUDGET_MS = 180_000;
 const COVERAGE_BUDGET_MS = 600_000;
-const COVERAGE_PARTS = 3;
 const COVERAGE_SCOPE_PATH = 'research/code-health-402/coverage-scope.json';
 const EXPECTED_JOB_REFS = [refId('job-secret-scan'), refId('job-test')];
 const JOB_NAME_TO_REF = {
@@ -767,22 +767,22 @@ export function coverageSourceFiles(trackedFiles, scope) {
  * Run the declared tests in parts and merge their profiles into one summary. Stops at the first part
  * that does not pass: a partial profile is never merged into something that looks complete.
  */
-export async function runCoverageParts({ command, scratchRoot, runCommand = runProcess, parts = COVERAGE_PARTS, now = Date.now }) {
+export async function runCoverageParts({ command, scratchRoot, targets, runCommand = runProcess, now = Date.now }) {
   const base = ['run', '--config', 'research/code-health-402/vitest.coverage.config.mjs'];
   const blobs = path.join(scratchRoot, 'blobs');
   const deadline = now() + COVERAGE_BUDGET_MS;
   const steps = [
-    ...Array.from({ length: parts }, (_, index) => [
-      ...base, `--shard=${index + 1}/${parts}`, '--reporter=default', '--reporter=blob', `--outputFile.blob=${path.join(blobs, `${index + 1}.json`)}`,
-    ]),
-    [...base, `--mergeReports=${blobs}`, '--reporter=dot'],
+    ...targets.map((target, index) => ({ target, args: [
+      ...base, `--shard=${index + 1}/${targets.length}`, '--reporter=default', '--reporter=blob', `--outputFile.blob=${path.join(blobs, `${index + 1}.json`)}`,
+    ] })),
+    { target: null, args: [...base, `--mergeReports=${blobs}`, '--reporter=dot'] },
   ];
   const runs = [];
-  for (const args of steps) {
+  for (const { target, args } of steps) {
     const run = await runCommand(command, args, {
       extraEnv: { CODE_HEALTH_OUTPUT_DIR: scratchRoot }, timeoutMs: COVERAGE_TARGET_BUDGET_MS, deadline,
     });
-    runs.push({ ...run, args: args.map(arg => arg.replaceAll(scratchRoot, '[scratch]')) });
+    runs.push({ ...run, target, args: args.map(arg => arg.replaceAll(scratchRoot, '[scratch]')) });
     if (run.exitCode !== 0) break;
   }
   return { runs, complete: runs.length === steps.length && runs.every(run => run.exitCode === 0) };
@@ -809,7 +809,7 @@ async function collectCoverage({ outputRoot, observedAt, collectionRef, attempt,
   await rm(outputCoverageDir, { recursive: true, force: true });
   const command = path.resolve(ROOT, 'node_modules/.bin/vitest');
   const startedAt = isoSecond();
-  const { runs, complete } = await runCoverageParts({ command, scratchRoot });
+  const { runs, complete } = await runCoverageParts({ command, scratchRoot, targets: scope.targets });
   const elapsedMs = runs.reduce((sum, run) => sum + run.elapsedMs, 0);
   await writeText(outputRoot, testOutputPath, runs.map(run => `${run.stdout}\n${run.stderr}`).join('\n'));
   const configHash = await configDigest([
@@ -865,6 +865,7 @@ async function collectCoverage({ outputRoot, observedAt, collectionRef, attempt,
     started_at: startedAt,
     summary_present: summary !== null,
     parts: runs.map(run => ({
+      target: run.target,
       command: ['vitest', ...run.args],
       exit_code: run.exitCode,
       elapsed_ms: run.elapsedMs,
@@ -1047,10 +1048,19 @@ export async function gitWorkflowDigests(commits, {
   return result;
 }
 
+/** What the report must say about the CI collection, whatever state its slot ended in. */
+export function ciDiagnostics(ci) {
+  return [
+    ...(ci.status === 'measured' ? [] : [`CI collection state: ${ci.status}.`]),
+    ...(ci.unreadRuns > 0 ? [`First-attempt evidence is missing for ${ci.unreadRuns} of ${ci.selectedRuns} CI runs; they count as unknown.`] : []),
+  ];
+}
+
 export async function collectCi({
   outputRoot, observedAt, collectionRef, attempt, token, evidenceRefs, deadline,
   enumerateRuns = enumerateWorkflowRuns,
   fetchFirstAttempt = getFirstAttempt,
+  attemptPoolWidth = CI_ATTEMPT_POOL_WIDTH,
   workflowDigestForCommit = gitWorkflowDigest,
 }) {
   const inventoryPath = 'evidence/ci/inventory.json';
@@ -1135,7 +1145,7 @@ export async function collectCi({
           attemptResults[index] = {
             ok: true,
             attempt: await fetchFirstAttempt({
-              token, owner: 'Magnus-Gille', repo: 'gille-inference', runId: run.id, deadline: collectionDeadline,
+              token, owner: 'Magnus-Gille', repo: 'gille-inference', runId: run.id, listedRun: run, deadline: collectionDeadline,
             }),
           };
         } catch (error) {
@@ -1144,7 +1154,7 @@ export async function collectCi({
       }
     };
     await Promise.all(Array.from(
-      { length: Math.min(4, selectedForAttempts.length) },
+      { length: Math.min(attemptPoolWidth, selectedForAttempts.length) },
       () => fetchAttemptWorker(),
     ));
     for (let index = 0; index < selectedForAttempts.length; index += 1) {
@@ -1191,7 +1201,7 @@ export async function collectCi({
     });
     await writeJson(outputRoot, detailsPath, {
       first_attempts: complete.evidence.runs,
-      retry_policy: 'always request attempt 1; latest attempt is retained as context only',
+      retry_policy: 'jobs always come from attempt 1; status and conclusion come from the run list for a completed run that was never retried, otherwise from attempt 1; latest attempt is retained as context only',
       provider_conclusion_mapping: {
         success: 'success',
         failure: 'failure',
@@ -1230,6 +1240,7 @@ export async function collectCi({
       const runId = Number(run.run_ref.match(/gha-run-(\d+)-attempt-1/)?.[1]);
       if (Number.isSafeInteger(runId) && runId > 0) addRef(evidenceRefs, run.run_ref, { kind: 'github-run', run_id: runId, attempt: 1 });
     }
+    const readCounts = { unreadRuns: attemptErrors.length, selectedRuns: selectedForAttempts.length };
     if (unclassifiableFailures.length > 0) {
       return {
         slot: slot({
@@ -1238,9 +1249,10 @@ export async function collectCi({
         }),
         elapsedMs: Math.round(performance.now() - began),
         status: 'unknown',
+        ...readCounts,
       };
     }
-    return { slot: slotValue, elapsedMs: Math.round(performance.now() - began), status: 'measured' };
+    return { slot: slotValue, elapsedMs: Math.round(performance.now() - began), status: 'measured', ...readCounts };
   } catch (error) {
     await writeJson(outputRoot, inventoryPath, {
       status: 'failed',
@@ -1474,7 +1486,7 @@ export async function collect({
     ci = await collectCi({ outputRoot, observedAt, collectionRef, attempt, token, evidenceRefs, deadline: pilotDeadline });
   }
   timings.push({ name: 'GitHub Actions 28-day first-attempt cohort', elapsed_ms: ci.elapsedMs, status: ci.status });
-  if (ci.status !== 'measured') errors.push(`CI collection state: ${ci.status}.`);
+  errors.push(...ciDiagnostics(ci));
   const staticMetadataElapsedMs = Math.round(performance.now() - pilotStarted);
   if (staticMetadataElapsedMs > STATIC_AND_METADATA_BUDGET_MS) errors.push(`Static and metadata collection exceeded the ${STATIC_AND_METADATA_BUDGET_MS} ms pilot budget.`);
 

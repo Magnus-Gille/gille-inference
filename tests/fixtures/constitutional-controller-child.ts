@@ -43,7 +43,9 @@ const controller = new ConstitutionalRoutingController(
     }),
   },
   undefined,
-  { durationMs: 150 },
+  // Short enough for the parent to wait out the stopped child's lease, long enough that a busy
+  // machine does not expire it between two renewals (INFER-713).
+  { durationMs: 5_000 },
 );
 controller.begin(plan);
 process.stdout.write("WATCHING\n");
