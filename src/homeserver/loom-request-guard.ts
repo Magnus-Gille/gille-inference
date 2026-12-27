@@ -13,11 +13,15 @@
  *
  * INFER-694: a package that enforces an output constraint takes it compiled, in `constraint`. For the
  * ids in LOOM_CONSTRAINED_MODEL_IDS the gateway compiles `response_format` and sets that field itself.
+ *
+ * INFER-701: a later package also takes a forced tool call that way. For the ids in
+ * LOOM_TOOL_CHOICE_MODEL_IDS the gateway compiles `tools` when `tool_choice` demands a call.
  */
 
 import { createHash } from "node:crypto";
 
-import { compileResponseFormat, UnsupportedSchemaError, type ResponseFormat } from "./json-constraint.js";
+import { compileResponseFormat, UnsupportedSchemaError, type JsonValue, type ResponseFormat } from "./json-constraint.js";
+import { compileToolChoice, type FunctionTool, type ToolChoice } from "./tool-call-constraint.js";
 
 /** Served ids whose engine is Loom. Update together with the roster. */
 export const LOOM_MODEL_IDS: ReadonlySet<string> = new Set(["qwen4-35b-a3b-loom"]);
@@ -27,6 +31,12 @@ export const LOOM_MODEL_IDS: ReadonlySet<string> = new Set(["qwen4-35b-a3b-loom"
  * live: the stock package ignores the field, so an id listed too early would lose the guarantee.
  */
 export const LOOM_CONSTRAINED_MODEL_IDS: ReadonlySet<string> = new Set<string>();
+
+/**
+ * Loom ids whose installed package enforces a forced tool call (INFER-701). Empty until the package in
+ * deploy/canary/loom/qwen4-tools-package is live. That package also enforces JSON formats.
+ */
+export const LOOM_TOOL_CHOICE_MODEL_IDS: ReadonlySet<string> = new Set<string>();
 
 function present(value: unknown): boolean {
   return value !== undefined && value !== null && value !== "";
@@ -39,14 +49,14 @@ function finite(_key: string, value: unknown): unknown {
 }
 
 const COMPILED_LIMIT = 32;
-/** Keyed by digest: a format can be megabytes long. */
+/** Keyed by digest: a format or a list of tools can be megabytes long. */
 const compiled = new Map<string, string | UnsupportedSchemaError>();
 
-/** The base64 table for a format, or its refusal; repeated formats reuse either. */
-function constraintFor(format: ResponseFormat): string {
+/** The base64 table for a format or a forced call, or its refusal; repeated requests reuse either. */
+function constraintFor(source: { format: ResponseFormat } | { choice: ToolChoice }): string {
   let key: string;
   try {
-    key = createHash("sha256").update(JSON.stringify(format, finite)).digest("hex");
+    key = createHash("sha256").update(JSON.stringify(source, finite)).digest("hex");
   } catch (error) {
     if (error instanceof RangeError) throw new UnsupportedSchemaError("the schema is nested too deeply");
     throw error;
@@ -54,7 +64,8 @@ function constraintFor(format: ResponseFormat): string {
   let table = compiled.get(key);
   if (table === undefined) {
     try {
-      table = Buffer.from(compileResponseFormat(format)!.table).toString("base64");
+      const constraint = "format" in source ? compileResponseFormat(source.format)! : compileToolChoice(source.choice);
+      table = Buffer.from(constraint.table).toString("base64");
     } catch (error) {
       if (!(error instanceof UnsupportedSchemaError)) throw error;
       table = error;
@@ -71,26 +82,71 @@ export interface LoomRefusal {
   message: string;
 }
 
+/** Whether `tool_choice` demands a call. */
+function forcesCall(choice: unknown): boolean {
+  return choice === "required"
+    || (typeof choice === "object" && choice !== null && (choice as { type?: unknown }).type === "function");
+}
+
+/** Compiles the call that `tool_choice` demands into `constraint`, or says why it cannot be enforced. */
+function prepareToolChoice(model: string, body: Record<string, unknown>): LoomRefusal | null {
+  const refuse = (param: string, message: string): LoomRefusal => ({ param, message });
+  const entries = body["tools"];
+  if (!Array.isArray(entries) || entries.length === 0) return refuse("tools", "'tool_choice' demands a call, but 'tools' is empty.");
+  const tools: FunctionTool[] = [];
+  const names = new Set<string>();
+  for (const entry of entries as Array<{ type?: unknown; function?: { name?: unknown; parameters?: unknown; strict?: unknown } | null } | null>) {
+    const name = entry?.function?.name;
+    if (entry?.type !== "function" || typeof name !== "string") return refuse("tools", `'${model}' can only be made to call tools of type 'function'.`);
+    // The package has the same rule.
+    if (!/^[A-Za-z0-9_.-]{1,128}$/.test(name)) return refuse("tools", "A tool name must be 1 to 128 letters, digits, '_', '-' or '.'.");
+    if (names.has(name)) return refuse("tools", `The tool '${name}' is listed twice.`);
+    names.add(name);
+    const { parameters, strict } = entry.function!;
+    tools.push({ name, strict: strict === true, ...(parameters !== undefined && parameters !== null ? { parameters: parameters as JsonValue } : {}) });
+  }
+  const choice = body["tool_choice"] as "required" | { function?: { name?: unknown } | null };
+  let choices = tools;
+  if (choice !== "required") {
+    choices = tools.filter((tool) => tool.name === choice.function?.name);
+    if (choices.length === 0) return refuse("tool_choice", "'tool_choice' names a function that is not in 'tools'.");
+  }
+  try {
+    body["constraint"] = constraintFor({ choice: { tools: choices, parallel: choice === "required" && body["parallel_tool_calls"] !== false } });
+  } catch (error) {
+    if (!(error instanceof UnsupportedSchemaError)) throw error;
+    return refuse("tools", `'${model}' cannot enforce this call: ${error.message}`);
+  }
+  return null;
+}
+
 /**
  * Prepares a chat request for a Loom entry, or says why it cannot be served as asked. A JSON format is
- * compiled into `constraint` where the package enforces it. A caller never supplies `constraint`.
+ * or a forced tool call is compiled into `constraint` where the package enforces it. A caller never supplies `constraint`.
  */
 export function prepareLoomRequest(
   model: string | null, body: Record<string, unknown>,
   constrainedIds: ReadonlySet<string> = LOOM_CONSTRAINED_MODEL_IDS,
+  toolChoiceIds: ReadonlySet<string> = LOOM_TOOL_CHOICE_MODEL_IDS,
 ): LoomRefusal | null {
   if (model === null || !LOOM_MODEL_IDS.has(model)) return null;
   if (body["constraint"] !== undefined) {
-    return { param: "constraint", message: "'constraint' is set by the gateway. Send 'response_format' instead." };
+    return { param: "constraint", message: "'constraint' is set by the gateway. Send 'response_format' or 'tool_choice' instead." };
   }
   const format = body["response_format"] as { type?: unknown; json_schema?: { schema?: unknown } | null } | null | undefined;
   const enforce = constrainedIds.has(model) && present(format) && format!.type !== "text";
-  const ignored = unsupportedLoomField(model, enforce ? { ...body, response_format: undefined } : body);
+  const forced = toolChoiceIds.has(model) && forcesCall(body["tool_choice"]);
+  if (enforce && forced) {
+    return { param: "response_format", message: `'${model}' cannot combine a JSON 'response_format' with a forced tool call. Leave one of them out.` };
+  }
+  const ignored = unsupportedLoomField(model, {
+    ...body, ...(enforce ? { response_format: undefined } : {}), ...(forced ? { tool_choice: undefined } : {}),
+  });
   if (ignored !== null) return { param: ignored, message: unsupportedLoomMessage(model, ignored) };
   if (!enforce) {
     // The constrained package refuses any other spelling of "no format".
-    if (constrainedIds.has(model) && format !== undefined && format !== null) body["response_format"] = { type: "text" };
-    return null;
+    if ((constrainedIds.has(model) || toolChoiceIds.has(model)) && format !== undefined && format !== null) body["response_format"] = { type: "text" };
+    return forced ? prepareToolChoice(model, body) : null;
   }
   const refuse = (message: string): LoomRefusal => ({ param: "response_format", message });
   if (Array.isArray(body["tools"]) && body["tools"].length > 0) {
@@ -100,7 +156,7 @@ export function prepareLoomRequest(
     return refuse("'response_format' must be text, json_object, or json_schema with a schema.");
   }
   try {
-    body["constraint"] = constraintFor(format as ResponseFormat);
+    body["constraint"] = constraintFor({ format: format as ResponseFormat });
   } catch (error) {
     if (!(error instanceof UnsupportedSchemaError)) throw error;
     return refuse(`'${model}' cannot enforce this schema: ${error.message}`);

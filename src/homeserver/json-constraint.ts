@@ -13,6 +13,8 @@ export class UnsupportedSchemaError extends Error {}
 export type JsonValue = null | boolean | number | string | JsonValue[] | { [key: string]: JsonValue };
 
 export const TABLE_MAGIC = 0x32434a4c; // "LJC2"
+/** Marks a table for a tool call, so that a package without tool support refuses it. */
+export const TOOL_TABLE_MAGIC = 0x3243544c; // "LTC2"
 export const HEADER_WORDS = 8;
 const STACK_DEPTH = 32;
 /** Frames of nested values. The rest of the stack holds the strings and spaces inside them. */
@@ -26,7 +28,8 @@ const MAX_NFA_STATES = 65_536;
 const MAX_SCHEMA_NODES = 4096;
 const MAX_SCHEMA_DEPTH = 64;
 const MAX_SUBSET_WORK = 2_000_000;
-const TOO_LARGE = "the schema is too large to enforce";
+const MAX_MERGE_WORK = 10_000_000;
+export const TOO_LARGE = "the schema is too large to enforce";
 const MAX_REFERENCE_LENGTH = 1024;
 /** Set in a move while compiling: the entered rule enters no further rules. */
 const LEAF_BIT = 0x8000;
@@ -45,27 +48,27 @@ export interface Constraint {
   readonly classes: number;
 }
 
-interface NfaState {
+export interface NfaState {
   epsilon: number[];
   ranges: { low: number; high: number; target: number }[];
   calls: { rule: number; target: number }[];
 }
-interface Rule {
+export interface Rule {
   leaf: boolean;
   nfa: NfaState[];
   end: number;
   /** NFA states left, shared by every rule of one schema. */
   budget: { states: number };
 }
-type Fragment = (rule: Rule, from: number) => number;
+export type Fragment = (rule: Rule, from: number) => number;
 
-const ANNOTATIONS = new Set([
+export const ANNOTATIONS = new Set([
   "$schema", "$comment", "$anchor", "$defs", "definitions", "title", "description", "default",
   "examples", "deprecated", "readOnly", "writeOnly",
 ]);
-const TYPES = ["null", "boolean", "integer", "number", "string", "array", "object"] as const;
-type TypeName = (typeof TYPES)[number];
-const KEYWORDS: Record<TypeName, readonly string[]> = {
+export const TYPES = ["null", "boolean", "integer", "number", "string", "array", "object"] as const;
+export type TypeName = (typeof TYPES)[number];
+export const KEYWORDS: Record<TypeName, readonly string[]> = {
   null: [], boolean: [], integer: [], number: [],
   string: ["minLength", "maxLength"],
   array: ["items", "minItems", "maxItems"],
@@ -73,13 +76,13 @@ const KEYWORDS: Record<TypeName, readonly string[]> = {
 };
 const MAX_REPEAT = 256;
 
-function newState(rule: Rule): number {
+export function newState(rule: Rule): number {
   if (--rule.budget.states < 0) throw new UnsupportedSchemaError(TOO_LARGE);
   rule.nfa.push({ epsilon: [], ranges: [], calls: [] });
   return rule.nfa.length - 1;
 }
-const seq = (...parts: Fragment[]): Fragment => (rule, from) => parts.reduce((at, part) => part(rule, at), from);
-const alt = (...parts: Fragment[]): Fragment => (rule, from) => {
+export const seq = (...parts: Fragment[]): Fragment => (rule, from) => parts.reduce((at, part) => part(rule, at), from);
+export const alt = (...parts: Fragment[]): Fragment => (rule, from) => {
   const end = newState(rule);
   for (const part of parts) {
     // A fresh entry keeps a loop inside one alternative from re-entering the others.
@@ -89,15 +92,15 @@ const alt = (...parts: Fragment[]): Fragment => (rule, from) => {
   }
   return end;
 };
-const empty: Fragment = (_rule, from) => from;
-const optional = (part: Fragment): Fragment => alt(empty, part);
-const star = (part: Fragment): Fragment => (rule, from) => {
+export const empty: Fragment = (_rule, from) => from;
+export const optional = (part: Fragment): Fragment => alt(empty, part);
+export const star = (part: Fragment): Fragment => (rule, from) => {
   const loop = newState(rule);
   rule.nfa[from]!.epsilon.push(loop);
   rule.nfa[part(rule, loop)]!.epsilon.push(loop);
   return loop;
 };
-const range = (low: number, high: number): Fragment => (rule, from) => {
+export const range = (low: number, high: number): Fragment => (rule, from) => {
   const target = newState(rule);
   rule.nfa[from]!.ranges.push({ low, high, target });
   return target;
@@ -111,7 +114,7 @@ const literal = (text: () => string): Fragment => (rule, from) => {
   for (const byte of new TextEncoder().encode(value)) at = range(byte, byte)(rule, at);
   return at;
 };
-const bytes = (text: string): Fragment => literal(() => text);
+export const bytes = (text: string): Fragment => literal(() => text);
 /** Refuses a number that JavaScript has already changed, or may have. */
 function exact(_key: string, value: unknown): unknown {
   if (typeof value === "number" && (!Number.isFinite(value) || (Number.isInteger(value) && !Number.isSafeInteger(value)))) {
@@ -119,9 +122,9 @@ function exact(_key: string, value: unknown): unknown {
   }
   return value;
 }
-/** JSON text with the tool marker escaped. A "<" in JSON text is always inside a string. */
-const json = (value: JsonValue): string => JSON.stringify(value, exact).replaceAll(TOOL_MARKER, `\\u003c${TOOL_MARKER.slice(1)}`);
-const repeat = (part: Fragment, minimum: number, maximum: number): Fragment => {
+/** JSON text with the marker escaped. A "<" in JSON text is always inside a string. */
+const json = (value: JsonValue, marker: string): string => JSON.stringify(value, exact).replaceAll(marker, `\\u003c${marker.slice(1)}`);
+export const repeat = (part: Fragment, minimum: number, maximum: number): Fragment => {
   let tail: Fragment = empty;
   for (let i = maximum; i > minimum; --i) {
     const next = tail;
@@ -150,7 +153,8 @@ const ascii = (...except: number[]): Fragment => {
   }
   return alt(...parts);
 };
-const beyondAscii = alt(
+/** One character of two to four bytes. */
+export const multibyte: readonly Fragment[] = [
   seq(range(0xc2, 0xdf), continuation),
   seq(range(0xe0, 0xe0), range(0xa0, 0xbf), continuation),
   seq(range(0xe1, 0xec), continuation, continuation),
@@ -159,6 +163,9 @@ const beyondAscii = alt(
   seq(range(0xf0, 0xf0), range(0x90, 0xbf), continuation, continuation),
   seq(range(0xf1, 0xf3), continuation, continuation, continuation),
   seq(range(0xf4, 0xf4), range(0x80, 0x8f), continuation, continuation),
+];
+const beyondAscii = alt(
+  ...multibyte,
   seq(bytes("\\"), alt(...[...'"\\/bfnrt'].map(bytes))),
   seq(
     bytes("\\u"),
@@ -172,33 +179,34 @@ const beyondAscii = alt(
 const character = alt(ascii(), beyondAscii);
 /** Used where only a count is tracked: "<" must be escaped, so no marker can form. */
 const countedCharacter = alt(ascii(LESS_THAN), beyondAscii);
-/** Any characters that do not spell the tool marker. */
-const content: Fragment = (rule, from) => {
+/** Any characters that do not spell the marker, which holds one "<", at its start. */
+const contentWithout = (marker: string): Fragment => (rule, from) => {
   const end = newState(rule);
   const loop = newState(rule);
   // State i has just read the first i characters of the marker. Only its first character is "<".
-  const progress = Array.from({ length: TOOL_MARKER.length }, (_, i) => (i === 0 ? loop : newState(rule)));
+  const progress = Array.from({ length: marker.length }, (_, i) => (i === 0 ? loop : newState(rule)));
   rule.nfa[from]!.epsilon.push(loop);
   // Shared, so that these sequences exist once and not once per state.
   const other = newState(rule);
   rule.nfa[beyondAscii(rule, other)]!.epsilon.push(loop);
   progress.forEach((at, i) => {
-    const next = TOOL_MARKER.charCodeAt(i);
+    const next = marker.charCodeAt(i);
     rule.nfa[at]!.epsilon.push(end, other);
     rule.nfa[at]!.ranges.push({ low: LESS_THAN, high: LESS_THAN, target: progress[1]! });
-    if (i > 0 && i + 1 < TOOL_MARKER.length) rule.nfa[at]!.ranges.push({ low: next, high: next, target: progress[i + 1]! });
+    if (i > 0 && i + 1 < marker.length) rule.nfa[at]!.ranges.push({ low: next, high: next, target: progress[i + 1]! });
     rule.nfa[ascii(...(i === 0 ? [next] : [LESS_THAN, next]))(rule, at)]!.epsilon.push(loop);
   });
   return end;
 };
 
-class Compiler {
+/** Compiles one schema. `marker` is the text that must never appear unescaped inside a string. */
+export class Compiler {
   readonly rules: Rule[] = [];
   private readonly budget = { states: MAX_NFA_STATES };
   private nodes = 0;
-  private depth = 0;
-  private readonly references = new Map<string, number>();
-  private readonly active: string[] = [];
+  protected depth = 0;
+  protected readonly references = new Map<string, number>();
+  protected readonly active: string[] = [];
   private readonly space: Fragment;
   private readonly text: Fragment;
   /** One counted character each, so that a count costs two states and not a whole character automaton. */
@@ -210,10 +218,16 @@ class Compiler {
   private inlineText = false;
   private readonly anyValue: Fragment;
   private readonly anyObject: Fragment;
-  private readonly root: JsonValue;
+  /** Changed between tools, whose schemas each resolve their own references. */
+  protected root: JsonValue;
+  private readonly marker: string;
+  private readonly content: Fragment;
 
-  constructor(root: JsonValue) {
+  constructor(root: JsonValue, marker: string = TOOL_MARKER) {
     this.root = root;
+    this.marker = marker;
+    const content = contentWithout(marker);
+    this.content = content;
     this.rules.push({ leaf: false, nfa: [], end: 0, budget: this.budget }); // The document, filled in last.
     const space = this.reserve(true);
     const text = this.reserve(true);
@@ -241,16 +255,16 @@ class Compiler {
     this.define(0, format === "json_object" ? this.anyObject : this.schema(this.root, "#"));
   }
 
-  private reserve(leaf: boolean): number {
+  protected reserve(leaf: boolean): number {
     this.rules.push({ leaf, nfa: [], end: 0, budget: this.budget });
     return this.rules.length - 1;
   }
-  private define(index: number, body: Fragment): void {
+  protected define(index: number, body: Fragment): void {
     const rule = this.rules[index]!;
     newState(rule);
     rule.end = body(rule, 0);
   }
-  private call(target: number): Fragment {
+  protected call(target: number): Fragment {
     return (rule, from) => {
       const end = newState(rule);
       rule.nfa[from]!.calls.push({ rule: target, target: end });
@@ -277,12 +291,12 @@ class Compiler {
   }
 
   /** Counts the parts of the schema as they expand, before any work is done for each of them. */
-  private charge(parts: number): void {
+  protected charge(parts: number): void {
     this.nodes += parts;
     if (this.nodes > MAX_SCHEMA_NODES) throw new UnsupportedSchemaError(TOO_LARGE);
   }
 
-  private schema(schema: JsonValue, path: string): Fragment {
+  protected schema(schema: JsonValue, path: string): Fragment {
     this.charge(1);
     if (this.depth >= MAX_SCHEMA_DEPTH) throw new UnsupportedSchemaError(TOO_LARGE);
     ++this.depth;
@@ -332,7 +346,7 @@ class Compiler {
       this.charge(values.length);
       const allowed = values.filter((value) => types === undefined || types.some((type) => hasType(value, type)));
       if (allowed.length === 0) throw new UnsupportedSchemaError(`${path}/${key}: no value matches "type"`);
-      return alt(...allowed.map((value) => literal(() => json(value))));
+      return alt(...allowed.map((value) => literal(() => json(value, this.marker))));
     }
     // An untyped schema with keywords for one type also admits every other
     // type. Producing just that type keeps the result valid.
@@ -346,7 +360,7 @@ class Compiler {
     return alt(...produced.map((type) => this.typed(type, schema, path, inlineText)));
   }
 
-  private types(schema: { [key: string]: JsonValue }, path: string): TypeName[] | undefined {
+  protected types(schema: { [key: string]: JsonValue }, path: string): TypeName[] | undefined {
     if (!("type" in schema)) return undefined;
     const value = schema["type"]!;
     const names = Array.isArray(value) ? value : [value];
@@ -376,9 +390,9 @@ class Compiler {
         const minimum = bound("minLength", 0);
         const maximum = bound("maxLength", Infinity);
         if (minimum > maximum) throw new UnsupportedSchemaError(`${path}: minLength exceeds maxLength`);
-        if (minimum === 0 && maximum === Infinity) return inlineText ? seq(bytes('"'), content, bytes('"')) : this.text;
+        if (minimum === 0 && maximum === Infinity) return inlineText ? seq(bytes('"'), this.content, bytes('"')) : this.text;
         if (maximum === Infinity) return seq(bytes('"'), repeat(this.countedCharacter, minimum, minimum), this.tail);
-        const one = maximum < TOOL_MARKER.length ? this.shortCharacter : this.countedCharacter;
+        const one = maximum < this.marker.length ? this.shortCharacter : this.countedCharacter;
         return seq(bytes('"'), repeat(one, minimum, maximum), bytes('"'));
       }
       case "array": {
@@ -410,7 +424,7 @@ class Compiler {
     }
     const members = names.map((name) => ({
       required: required.includes(name),
-      body: seq(literal(() => `${json(name)}:`), this.space, this.schema(properties[name]!, `${path}/properties/${name}`), this.space),
+      body: seq(literal(() => `${json(name, this.marker)}:`), this.space, this.schema(properties[name]!, `${path}/properties/${name}`), this.space),
     }));
     const comma = seq(bytes(","), this.space);
     return seq(bytes("{"), this.space, (rule, from) => {
@@ -432,7 +446,8 @@ class Compiler {
     }, bytes("}"));
   }
 
-  private reference(raw: JsonValue, path: string): Fragment {
+  /** The one spelling of a reference that is used to look it up. */
+  protected target(raw: JsonValue | undefined, path: string): string {
     let target: string | undefined;
     try {
       // One spelling per definition, or a recursive one would not be recognized.
@@ -441,6 +456,11 @@ class Compiler {
     if (target === undefined || (target !== "#" && !target.startsWith("#/"))) {
       throw new UnsupportedSchemaError(`${path}/$ref: only "#" and "#/..." references are supported`);
     }
+    return target;
+  }
+
+  private reference(raw: JsonValue, path: string): Fragment {
+    const target = this.target(raw, path);
     // A definition expands in place so that anyOf can look inside it. Only a
     // definition that contains itself needs a rule and the return stack.
     if (!this.active.includes(target)) {
@@ -463,7 +483,7 @@ class Compiler {
     return this.call(index);
   }
 
-  private resolve(target: string, path: string): JsonValue {
+  protected resolve(target: string, path: string): JsonValue {
     let value: JsonValue | undefined = this.root;
     for (const part of target.split("/").slice(1)) {
       const key = part.replaceAll("~1", "/").replaceAll("~0", "~");
@@ -475,7 +495,7 @@ class Compiler {
   }
 }
 
-function hasType(value: JsonValue, type: TypeName): boolean {
+export function hasType(value: JsonValue, type: TypeName): boolean {
   switch (type) {
     case "null": return value === null;
     case "array": return Array.isArray(value);
@@ -656,7 +676,49 @@ function limitNesting(states: DfaState[], start: number): void {
   }
 }
 
-function encode({ states, start }: { states: DfaState[]; start: number }): Constraint {
+/**
+ * Merges states that behave alike, which saves room when many parts of a table repeat. Each round can
+ * be as little as one step along a long literal, so past the work limit the states stay as they are.
+ */
+function minimize({ states, start }: { states: DfaState[]; start: number }): { states: DfaState[]; start: number } {
+  // Bytes that behave alike in every state need only one look.
+  const columns = new Map<string, number>();
+  for (let byte = 0; byte < 256; ++byte) {
+    const key = states.map((state) => state.moves[byte]).join();
+    if (!columns.has(key)) columns.set(key, byte);
+  }
+  const looks = [...columns.values()];
+  let group: number[] = states.map((state) => (state.accept ? 1 : 0));
+  /** The move with its states replaced by their groups. */
+  const grouped = (move: number): number => {
+    if (move === 0) return 0;
+    const back = move >>> 16;
+    return ((back === 0 || back === TAIL_CALL ? back : group[back - 1]! + 1) << 16)
+      | (move & 0xffff & ~NEXT_MASK) | (group[(move & NEXT_MASK) - 1]! + 1);
+  };
+  let work = 0;
+  for (let count = new Set(group).size; ;) {
+    work += states.length * looks.length;
+    if (work > MAX_MERGE_WORK) return { states, start };
+    const known = new Map<string, number>();
+    const next = states.map((state, index) => {
+      const key = `${group[index]}:${looks.map((byte) => grouped(state.moves[byte]!)).join()}`;
+      let found = known.get(key);
+      if (found === undefined) known.set(key, found = known.size);
+      return found;
+    });
+    group = next;
+    if (known.size === count) break;
+    count = known.size;
+  }
+  const merged: DfaState[] = [];
+  states.forEach((state, index) => {
+    if (group[index] === merged.length) merged.push({ accept: state.accept, moves: state.moves.map(grouped) });
+  });
+  return { states: merged, start: group[start]! };
+}
+
+function encode({ states, start }: { states: DfaState[]; start: number }, magic: number): Constraint {
   // Bytes that behave alike in every state share one column.
   const columns = new Map<string, number>();
   const classOf = new Uint8Array(256);
@@ -677,7 +739,7 @@ function encode({ states, start }: { states: DfaState[]; start: number }): Const
   if (words * 4 > MAX_TABLE_BYTES) throw new UnsupportedSchemaError(TOO_LARGE);
   const table = new Uint8Array(words * 4);
   const view = new DataView(table.buffer);
-  [TABLE_MAGIC, states.length, classes, start, words].forEach((word, i) => view.setUint32(i * 4, word, true));
+  [magic, states.length, classes, start, words].forEach((word, i) => view.setUint32(i * 4, word, true));
   table.set(classOf, HEADER_WORDS * 4);
   states.forEach((state, row) => {
     const origin = (HEADER_WORDS + 64 + row * stride) * 4;
@@ -685,6 +747,11 @@ function encode({ states, start }: { states: DfaState[]; start: number }): Const
     view.setInt32(origin + classes * 4, state.accept ? 1 : 0, true);
   });
   return { table, states: states.length, classes };
+}
+
+export function buildTable(compiler: Compiler, magic: number, minimal = false): Constraint {
+  const automaton = determinize(compiler.rules);
+  return encode(minimal ? minimize(automaton) : automaton, magic);
 }
 
 export type ResponseFormat =
@@ -698,7 +765,7 @@ export function compileResponseFormat(format: ResponseFormat): Constraint | unde
   try {
     const compiler = new Compiler(format.type === "json_schema" ? format.json_schema.schema : true);
     compiler.compile(format.type);
-    return encode(determinize(compiler.rules));
+    return buildTable(compiler, TABLE_MAGIC);
   } catch (error) {
     // The compiler is recursive: a deeply nested schema or literal can exhaust the call stack.
     if (error instanceof RangeError) throw new UnsupportedSchemaError(TOO_LARGE);

@@ -1,9 +1,12 @@
 """Writes the token text table that output constraints use.
 
-Usage: constraint_vocabulary.py tokenizer.json constraint_vocabulary.loom
+Usage: constraint_vocabulary.py tokenizer.json constraint_vocabulary.loom [--tool-call]
 
 Reads a Hugging Face byte-level BPE tokenizer. Added (control) tokens get no
-text, so a constrained answer can never select them as content.
+text, so a constrained answer can never select them as content. With --tool-call
+the tokens <tool_call> and </tool_call> get the bytes 0xff and 0xfe, which are in
+no UTF-8 text and which src/homeserver/tool-call-constraint.ts uses for them. No
+other token keeps those bytes.
 """
 
 import json
@@ -15,6 +18,8 @@ HEADER = """\
 // of padding, then the bytes. Control tokens have no text. Generated from the
 // package tokenizer by constraint_vocabulary.py.
 """
+
+TOOL_CALL_BYTES = {"<tool_call>": b"\xff", "</tool_call>": b"\xfe"}
 
 TRAILER = """
 func.def public @qwen38_constraint_vocabulary() -> (buffer) {
@@ -43,6 +48,13 @@ def main():
         for piece, i in tokenizer["model"]["vocab"].items()
         if i not in added
     }
+    if "--tool-call" in sys.argv[3:]:
+        tags = {t["content"]: t["id"] for t in tokenizer["added_tokens"] if t["content"] in TOOL_CALL_BYTES}
+        if len(tags) != len(TOOL_CALL_BYTES):
+            raise SystemExit("the tokenizer lacks the tool call tokens")
+        # A byte-level vocabulary has a token for every byte, but these two are never text.
+        text = {i: piece for i, piece in text.items() if not {0xFF, 0xFE} & set(piece)}
+        text.update({tags[tag]: value for tag, value in TOOL_CALL_BYTES.items()})
     offsets, data = [0], bytearray()
     for i in range(max(max(text), max(added)) + 1):
         data += text.get(i, b"")

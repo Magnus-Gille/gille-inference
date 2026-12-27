@@ -1,0 +1,391 @@
+// Host side of the per-row output constraints
+// (shared/motif/sequence/qwen3_8/constraint.loom).
+//
+// A request carries its compiled automaton in the "constraint" field, as
+// base64. The options packet is the 24-byte sampling record, optionally
+// followed by {request i64, mode i32, table bytes i32} and the table. Binding
+// a row copies that tail into the control state; encoding uploads it once.
+//
+// The control area starts with two words, the last uploaded flag and whether
+// the vocabulary is on the device, then 262,160 bytes for each of the first 64
+// residents.
+
+func.decl import("json") @members(%text: buffer) -> (buffer, i32, i64)
+
+func.decl import("json") @unescape(%source: buffer, %offset: i64, %length: i64, %target: buffer, %target_offset: i64) -> (i64)
+
+func.decl import("input") @require(%condition: i32, %diagnostic: buffer)
+
+func.decl @option_key(%source: buffer, %begin: i64, %length: i64) -> (buffer)
+
+func.decl @chat_equal(%a: buffer, %b: buffer) -> (i1)
+
+func.decl @constraint_decode(%text: buffer, %length: i64) -> (buffer)
+
+func.decl @constraint_validate(%table: buffer)
+
+func.decl @qwen38_constraint_vocabulary() -> (buffer)
+
+func.decl @qwen38.control_constraints(%state: buffer) -> (offset, index)
+
+func.decl pure @qwen38_packet_constraint_origin(%capacity: index) -> (offset)
+
+func.decl @qwen38_constraint_slot_origin(%capacity: index, %row: index) -> (offset)
+
+func.decl pure @qwen38.transfer_bytes() -> (offset)
+
+func.def public pure @constraint_table_capacity() -> (i64) {
+  %bytes = scalar.constant 262144 : i64
+  func.return %bytes : i64
+}
+
+func.def public pure inline @qwen38_constraint_control_bytes(%rows: index) -> (offset) {
+  %limit = index.constant 64 : index
+  %held = index.min %rows, %limit : index
+  %stride = index.constant 262160 : offset
+  %slots = index.scale %held, %stride : index, offset -> offset
+  %header = index.constant 8 : offset
+  %bytes = index.add %header, %slots : offset
+  func.return %bytes : offset
+}
+
+// Accepts response_format only as {"type": "text"} or with a constraint: the
+// program does not compile schemas, and ignoring one would break its promise.
+func.def @constraint_format_is_text(%source: buffer, %begin: i64, %length: i64, %type: i64) -> (i1) {
+  %object_type = scalar.constant 2 : i64
+  %is_object = scalar.cmpi eq, %type, %object_type : i64
+  %false = scalar.constant false : i1
+  %result = scf.if %is_object -> (i1) {
+    %c0_i64 = scalar.constant 0 : i64
+    %origin = index.constant 0 : offset
+    %bounded = scalar.assume %length [range(%length, 0, 2147483647)] : i64
+    %bytes = index.cast %bounded : i64 to offset
+    %begin_bound = scalar.assume %begin [range(%begin, 0, 9223372036854775807)] : i64
+    %begin_offset = index.cast %begin_bound : i64 to offset
+    %text = buffer.alloca<private> align(8) %bytes : buffer
+    buffer.copy %source[%begin_offset], %text[%origin], %bytes
+    %fields, %kind, %count = func.call @members(%text) : (buffer) -> (buffer, i32, i64)
+    %one64 = scalar.constant 1 : i64
+    %single = scalar.cmpi eq, %count, %one64 : i64
+    %is_text = scf.if %single -> (i1) {
+      %record = buffer.view %fields[%origin] : buffer -> view<1x5xi64>
+      %key_begin = view.load %record[0, 0] : view<1x5xi64> -> i64
+      %key_length = view.load %record[0, 1] : view<1x5xi64> -> i64
+      %value_begin = view.load %record[0, 2] : view<1x5xi64> -> i64
+      %value_length = view.load %record[0, 3] : view<1x5xi64> -> i64
+      %value_type = view.load %record[0, 4] : view<1x5xi64> -> i64
+      %key = func.call @option_key(%text, %key_begin, %key_length) : (buffer, i64, i64) -> (buffer)
+      %type_key = buffer.constant utf8("type") : buffer
+      %named = func.call @chat_equal(%key, %type_key) : (buffer, buffer) -> (i1)
+      %string = scalar.cmpi eq, %value_type, %c0_i64 : i64
+      %readable = scalar.andi %named, %string : i1
+      %plain = scf.if %readable -> (i1) {
+        %value = func.call @option_key(%text, %value_begin, %value_length) : (buffer, i64, i64) -> (buffer)
+        %text_name = buffer.constant utf8("text") : buffer
+        %equal = func.call @chat_equal(%value, %text_name) : (buffer, buffer) -> (i1)
+        scf.yield %equal : i1
+      } else {
+        scf.yield %false : i1
+      }
+      scf.yield %plain : i1
+    } else {
+      scf.yield %false : i1
+    }
+    scf.yield %is_text : i1
+  } else {
+    scf.yield %false : i1
+  }
+  func.return %result : i1
+}
+
+// True for an array with at least one element, however it is spaced.
+func.def @constraint_array_filled(%source: buffer, %begin: i64, %length: i64) -> (i1) {
+  %c0_i64 = scalar.constant 0 : i64
+  %origin = index.constant 0 : offset
+  %bounded = scalar.assume %length [range(%length, 0, 2147483647)] : i64
+  %bytes = index.cast %bounded : i64 to offset
+  %begin_bound = scalar.assume %begin [range(%begin, 0, 9223372036854775807)] : i64
+  %begin_offset = index.cast %begin_bound : i64 to offset
+  %text = buffer.alloca<private> align(8) %bytes : buffer
+  buffer.copy %source[%begin_offset], %text[%origin], %bytes
+  %fields, %kind, %count = func.call @members(%text) : (buffer) -> (buffer, i32, i64)
+  %result = scalar.cmpi ne, %count, %c0_i64 : i64
+  func.return %result : i1
+}
+
+// Extends a sampling record with the request's constraint.
+func.def public @qwen38_constraint_options(%configuration: buffer, %request: buffer, %nonce: i64) -> (buffer) {
+  %origin = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c0_i64 = scalar.constant 0 : i64
+  %null_type = scalar.constant 6 : i64
+  %array_type = scalar.constant 3 : i64
+  %false = scalar.constant false : i1
+  %true = scalar.constant true : i1
+  %fields, %type, %count = func.call @members(%request) : (buffer) -> (buffer, i32, i64)
+  %bounded_count = scalar.assume %count [range(%count, 0, 2147483647)] : i64
+  %extent = index.cast %bounded_count : i64 to index
+  %records = buffer.view %fields[%origin] : buffer -> view<[%extent]x5xi64>
+  %constraint_key = buffer.constant utf8("constraint") : buffer
+  %format_key = buffer.constant utf8("response_format") : buffer
+  %tools_key = buffer.constant utf8("tools") : buffer
+  %result, %found, %needs, %tools = scf.for %i = [%c0 to %extent step %c1](%held = %configuration : buffer, %found = %false : i1, %needs = %false : i1, %tools = %false : i1) -> (buffer, i1, i1, i1) {
+    %key_begin = view.load %records[%i, 0] : view<[%extent]x5xi64> -> i64
+    %key_length = view.load %records[%i, 1] : view<[%extent]x5xi64> -> i64
+    %value_begin = view.load %records[%i, 2] : view<[%extent]x5xi64> -> i64
+    %value_length = view.load %records[%i, 3] : view<[%extent]x5xi64> -> i64
+    %value_type = view.load %records[%i, 4] : view<[%extent]x5xi64> -> i64
+    %key = func.call @option_key(%request, %key_begin, %key_length) : (buffer, i64, i64) -> (buffer)
+    %present = scalar.cmpi ne, %value_type, %null_type : i64
+    %named_constraint = func.call @chat_equal(%key, %constraint_key) : (buffer, buffer) -> (i1)
+    %named_format = func.call @chat_equal(%key, %format_key) : (buffer, buffer) -> (i1)
+    %named_tools = func.call @chat_equal(%key, %tools_key) : (buffer, buffer) -> (i1)
+    %is_constraint = scalar.andi %named_constraint, %present : i1
+    %is_format = scalar.andi %named_format, %present : i1
+    %array = scalar.cmpi eq, %value_type, %array_type : i64
+    %lists = scalar.andi %named_tools, %array : i1
+    %offers = scf.if %lists -> (i1) {
+      %filled = func.call @constraint_array_filled(%request, %value_begin, %value_length) : (buffer, i64, i64) -> (i1)
+      scf.yield %filled : i1
+    } else {
+      scf.yield %false : i1
+    }
+    %next = scf.if %is_constraint -> (buffer) {
+      %string = scalar.cmpi eq, %value_type, %c0_i64 : i64
+      %once = scalar.xori %found, %true : i1
+      %valid = scalar.andi %string, %once : i1
+      %valid32 = scalar.extui %valid : i1 to i32
+      %type_error = buffer.constant utf8("constraint must be one base64 string") : buffer
+      func.call @require(%valid32, %type_error) : (i32, buffer)
+      %bounded = scalar.assume %value_length [range(%value_length, 0, 2147483647)] : i64
+      %storage_bytes = index.cast %bounded : i64 to offset
+      %storage = buffer.alloca<private> align(8) %storage_bytes : buffer
+      %encoded_length = func.call @unescape(%request, %value_begin, %value_length, %storage, %c0_i64) : (buffer, i64, i64, buffer, i64) -> (i64)
+      %table = func.call @constraint_decode(%storage, %encoded_length) : (buffer, i64) -> (buffer)
+      func.call @constraint_validate(%table) : (buffer)
+      %table_bytes = buffer.length %table
+      %prefix = index.constant 40 : offset
+      %packet_bytes = index.add %prefix, %table_bytes : offset
+      %packet = buffer.alloca<private> align(8) %packet_bytes : buffer
+      %sampling_bytes = index.constant 24 : offset
+      buffer.copy %configuration[%origin], %packet[%origin], %sampling_bytes
+      %requests = buffer.view %packet[%sampling_bytes] : buffer -> view<1xi64>
+      view.store %nonce, %requests[0] : i64, view<1xi64>
+      %mode_origin = index.constant 32 : offset
+      %modes = buffer.view %packet[%mode_origin] : buffer -> view<2xi32>
+      %one = scalar.constant 1 : i32
+      %length32 = index.cast %table_bytes : offset to i32
+      view.store %one, %modes[0] : i32, view<2xi32>
+      view.store %length32, %modes[1] : i32, view<2xi32>
+      buffer.copy %table[%origin], %packet[%prefix], %table_bytes
+      scf.yield %packet : buffer
+    } else {
+      scf.yield %held : buffer
+    }
+    %format_needs = scf.if %is_format -> (i1) {
+      %text = func.call @constraint_format_is_text(%request, %value_begin, %value_length, %value_type) : (buffer, i64, i64, i64) -> (i1)
+      %structured = scalar.xori %text, %true : i1
+      scf.yield %structured : i1
+    } else {
+      scf.yield %false : i1
+    }
+    %next_found = scalar.ori %found, %is_constraint : i1
+    %next_needs = scalar.ori %needs, %format_needs : i1
+    %next_tools = scalar.ori %tools, %offers : i1
+    scf.yield %next, %next_found, %next_needs, %next_tools : buffer, i1, i1, i1
+  }
+  %unneeded = scalar.xori %needs, %true : i1
+  %satisfied = scalar.ori %unneeded, %found : i1
+  %satisfied32 = scalar.extui %satisfied : i1 to i32
+  %format_error = buffer.constant utf8("response_format needs a compiled constraint") : buffer
+  func.call @require(%satisfied32, %format_error) : (i32, buffer)
+  // A table describes either a document or a tool call, never a choice of both.
+  scf.if %found {
+    %magic_origin = index.constant 40 : offset
+    %head = buffer.view %result[%magic_origin] : buffer -> view<1xi32>
+    %magic = view.load %head[0] : view<1xi32> -> i32
+    %tool_magic = scalar.constant 843273292 : i32
+    %calls = scalar.cmpi eq, %magic, %tool_magic : i32
+    %differs = scalar.xori %tools, %calls : i1
+    %apart = scalar.xori %differs, %true : i1
+    %apart32 = scalar.extui %apart : i1 to i32
+    %tools_error = buffer.constant utf8("tools go together with a tool call constraint and with no other") : buffer
+    func.call @require(%apart32, %tools_error) : (i32, buffer)
+    %document = scalar.xori %calls, %true : i1
+    %single = scalar.ori %document, %unneeded : i1
+    %single32 = scalar.extui %single : i1 to i32
+    %single_error = buffer.constant utf8("a tool call constraint cannot enforce response_format") : buffer
+    func.call @require(%single32, %single_error) : (i32, buffer)
+    // tool_choice "none" removes <tool_call>, the only token that could begin the call.
+    %policy = buffer.view %configuration[%origin] : buffer -> view<6xi32>
+    %flags = view.load %policy[3] : view<6xi32> -> i32
+    %none_flag = scalar.constant 2 : i32
+    %zero = scalar.constant 0 : i32
+    %none_bits = scalar.andi %flags, %none_flag : i32
+    %callable = scalar.cmpi eq, %none_bits, %zero : i32
+    %possible = scalar.ori %document, %callable : i1
+    %possible32 = scalar.extui %possible : i1 to i32
+    %none_error = buffer.constant utf8("a tool call constraint cannot go with tool_choice none") : buffer
+    func.call @require(%possible32, %none_error) : (i32, buffer)
+  }
+  func.return %result : buffer
+}
+
+func.def @constraint_control_origin(%base: offset, %row: index) -> (offset) {
+  %header = index.constant 8 : offset
+  %first = index.add %base, %header : offset
+  %stride = index.constant 262160 : offset
+  %relative = index.scale %row, %stride : index, offset -> offset
+  %origin = index.add %first, %relative : offset
+  func.return %origin : offset
+}
+
+func.def public @qwen38_constraint_bind(%state: buffer, %row: i32, %options: buffer) {
+  %limit = scalar.constant 64 : i32
+  %has_slot = scalar.cmpi ult, %row, %limit : i32
+  %bytes = buffer.length %options
+  %sampling_bytes = index.constant 24 : offset
+  %constrained = index.cmp ugt, %bytes, %sampling_bytes : offset
+  %true = scalar.constant true : i1
+  %free = scalar.xori %constrained, %true : i1
+  %valid = scalar.ori %has_slot, %free : i1
+  %valid32 = scalar.extui %valid : i1 to i32
+  %error = buffer.constant utf8("only the first 64 rows accept a constraint") : buffer
+  func.call @require(%valid32, %error) : (i32, buffer)
+  scf.if %has_slot {
+    %base, %rows = func.call @qwen38.control_constraints(%state) : (buffer) -> (offset, index)
+    %row_bound = scalar.assume %row [range(%row, 0, 63)] : i32
+    %row_index = index.cast %row_bound : i32 to index
+    %target = func.call @constraint_control_origin(%base, %row_index) : (offset, index) -> (offset)
+    scf.if %constrained {
+      %tail = index.sub %bytes, %sampling_bytes : offset
+      buffer.copy %options[%sampling_bytes], %state[%target], %tail
+    } else {
+      %key_bytes = index.constant 16 : offset
+      %zero = scalar.constant 0 : i32
+      buffer.fill %zero, %state[%target], %key_bytes : i32
+    }
+  }
+  func.return
+}
+
+func.def @constraint_transfer(%table: view<79x5xi64>, %slot_value: index, %begin: offset, %length: i64) {
+  %slot = index.assume %slot_value [range(%slot_value, 0, 78)] : index
+  %binding = scalar.constant 0 : i64
+  %position = index.cast %begin : offset to i64
+  view.store %binding, %table[%slot, 0] : i64, view<79x5xi64>
+  view.store %position, %table[%slot, 1] : i64, view<79x5xi64>
+  view.store %binding, %table[%slot, 2] : i64, view<79x5xi64>
+  view.store %position, %table[%slot, 3] : i64, view<79x5xi64>
+  view.store %length, %table[%slot, 4] : i64, view<79x5xi64>
+  func.return
+}
+
+// Writes the constraint region of the host packet and its upload records.
+// Returns true when a row of this epoch is constrained.
+func.def public @qwen38_constraint_encode(%control_state: buffer, %metadata: buffer, %capacity: index, %plan: buffer, %count: index) -> (i1) {
+  %origin = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c64 = index.constant 64 : index
+  %zero = scalar.constant 0 : i32
+  %one = scalar.constant 1 : i32
+  %zero64 = scalar.constant 0 : i64
+  %false = scalar.constant false : i1
+  %state_bytes = buffer.length %control_state
+  %transfer_bytes = func.call pure @qwen38.transfer_bytes() : () -> (offset)
+  %transfer_origin = index.sub %state_bytes, %transfer_bytes : offset
+  %transfers = buffer.view %control_state[%transfer_origin] : buffer -> view<79x5xi64>
+  // Ranges are ordered by target: the packet ranges precede the two inputs.
+  %first_transfer = index.constant 11 : index
+  %transfer_count = index.constant 77 : index
+  scf.for %i = [%first_transfer to %transfer_count step %c1] {
+    func.call @constraint_transfer(%transfers, %i, %origin, %zero64) : (view<79x5xi64>, index, offset, i64)
+  }
+  %base, %rows = func.call @qwen38.control_constraints(%control_state) : (buffer) -> (offset, index)
+  %uploaded = buffer.view %control_state[%base] : buffer -> view<2xi32>
+  %requests = buffer.view %plan[%origin] : buffer -> view<[%count]x9xi32>
+  %key_bytes = index.constant 16 : offset
+  // Neither copy of the packet starts with known contents. A key that no
+  // request has makes every row upload its own before it is first read.
+  %history = view.load %uploaded[0] : view<2xi32> -> i32
+  %unused = scalar.cmpi eq, %history, %zero : i32
+  scf.if %unused {
+    %absent_key = scalar.constant -1 : i32
+    scf.for %i = [%c0 to %c64 step %c1] {
+      %target = func.call @qwen38_constraint_slot_origin(%capacity, %i) : (index, index) -> (offset)
+      buffer.fill %absent_key, %metadata[%target], %key_bytes : i32
+    }
+  }
+  %any = scf.for %i = [%c0 to %count step %c1](%any = %false : i1) -> (i1) {
+    %row32 = view.load %requests[%i, 3] : view<[%count]x9xi32> -> i32
+    %row_limit = scalar.constant 64 : i32
+    %has_slot = scalar.cmpi ult, %row32, %row_limit : i32
+    %next = scf.if %has_slot -> (i1) {
+      %row_bound = scalar.assume %row32 [range(%row32, 0, 63)] : i32
+      %row = index.cast %row_bound : i32 to index
+      %source = func.call @constraint_control_origin(%base, %row) : (offset, index) -> (offset)
+      %target = func.call @qwen38_constraint_slot_origin(%capacity, %row) : (index, index) -> (offset)
+      %wanted = buffer.view %control_state[%source] : buffer -> view<2xi64>
+      %held = buffer.view %metadata[%target] : buffer -> view<2xi64>
+      %w0 = view.load %wanted[0] : view<2xi64> -> i64
+      %w1 = view.load %wanted[1] : view<2xi64> -> i64
+      %h0 = view.load %held[0] : view<2xi64> -> i64
+      %h1 = view.load %held[1] : view<2xi64> -> i64
+      %d0 = scalar.cmpi ne, %w0, %h0 : i64
+      %d1 = scalar.cmpi ne, %w1, %h1 : i64
+      %changed = scalar.ori %d0, %d1 : i1
+      %constrained = scalar.cmpi ne, %w1, %zero64 : i64
+      scf.if %changed {
+        %fields_origin = index.constant 12 : offset
+        %length_origin = index.add %source, %fields_origin : offset
+        %length_view = buffer.view %control_state[%length_origin] : buffer -> view<1xi32>
+        %table_bytes = view.load %length_view[0] : view<1xi32> -> i32
+        %table_bound = scalar.assume %table_bytes [range(%table_bytes, 0, 262144)] : i32
+        %table_extent = index.cast %table_bound : i32 to offset
+        %extent = index.add %key_bytes, %table_extent : offset
+        buffer.copy %control_state[%source], %metadata[%target], %extent
+        %slot_base = index.constant 13 : index
+        %slot = index.add %slot_base, %row : index
+        %length = index.cast %extent : offset to i64
+        func.call @constraint_transfer(%transfers, %slot, %target, %length) : (view<79x5xi64>, index, offset, i64)
+      }
+      %joined = scalar.ori %any, %constrained : i1
+      scf.yield %joined : i1
+    } else {
+      scf.yield %any : i1
+    }
+    scf.yield %next : i1
+  }
+  %region = func.call pure @qwen38_packet_constraint_origin(%capacity) : (index) -> (offset)
+  // Word 0 keeps the flag plus one, so zero means that nothing was sent.
+  %flag = scalar.extui %any : i1 to i32
+  %marker = scalar.addi %flag, %one : i32
+  %previous = view.load %uploaded[0] : view<2xi32> -> i32
+  %moves = scalar.cmpi ne, %previous, %marker : i32
+  scf.if %moves {
+    %flag_view = buffer.view %metadata[%region] : buffer -> view<1xi32>
+    view.store %flag, %flag_view[0] : i32, view<1xi32>
+    view.store %marker, %uploaded[0] : i32, view<2xi32>
+    %slot = index.constant 11 : index
+    %length = scalar.constant 4 : i64
+    func.call @constraint_transfer(%transfers, %slot, %region, %length) : (view<79x5xi64>, index, offset, i64)
+  }
+  // The vocabulary follows the first constrained request.
+  %sent = view.load %uploaded[1] : view<2xi32> -> i32
+  %absent = scalar.cmpi eq, %sent, %zero : i32
+  %loads = scalar.andi %any, %absent : i1
+  scf.if %loads {
+    %vocabulary = func.call @qwen38_constraint_vocabulary() : () -> (buffer)
+    %bytes = buffer.length %vocabulary
+    %header = index.constant 64 : offset
+    %target = index.add %region, %header : offset
+    buffer.copy %vocabulary[%origin], %metadata[%target], %bytes
+    view.store %one, %uploaded[1] : i32, view<2xi32>
+    %slot = index.constant 12 : index
+    %length = index.cast %bytes : offset to i64
+    func.call @constraint_transfer(%transfers, %slot, %target, %length) : (view<79x5xi64>, index, offset, i64)
+  }
+  func.return %any : i1
+}
