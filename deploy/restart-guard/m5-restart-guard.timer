@@ -1,0 +1,10 @@
+[Unit]
+Description=Run m5-restart-guard every minute (INFER-681)
+
+[Timer]
+OnActiveSec=5s
+OnUnitInactiveSec=60s
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target

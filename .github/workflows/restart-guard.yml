@@ -1,0 +1,34 @@
+name: Restart guard
+
+# INFER-681: a library upgrade must not restart the gateway, and a busy M5 must not reboot at night.
+# Uses the real needrestart and systemd.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: restart-guard-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  restart-guard:
+    # The M5's Ubuntu release, with the same needrestart and systemd.
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Prerequisites
+        run: |
+          systemctl --version | head -n 1
+          sudo -n apt-get update -qq
+          sudo -n env NEEDRESTART_SUSPEND=1 apt-get install --no-install-recommends -y -qq needrestart
+          dpkg-query -W needrestart
+      - name: Install, upgrade a library, hold, remove
+        run: sudo -n --preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT bash tests/restart-guard/run.sh

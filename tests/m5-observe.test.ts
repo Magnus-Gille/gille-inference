@@ -1091,4 +1091,43 @@ describe("m5-observe collector", () => {
       expect(snap.alerts.find((a: any) => a.key === "tailscale-serve:8446")).toMatchObject({ severity: "critical" });
     });
   });
+
+  describe("INFER-681: overdue restarts from m5-restart-guard", () => {
+    const now = 1765657200;
+    const day = 86400;
+    const state = (over: Record<string, unknown> = {}) => put("/run/m5-restart-guard/state.json", JSON.stringify({
+      schema: "m5-restart-guard/v1", generated_at: now, busy: [], deferred: [], reboot_required_since: null, started_at: now, scan_at: now, limit_s: 7 * day, ...over,
+    }));
+    const found = (snap: any) => snap.alerts.filter((a: any) => a.key.startsWith("restart-")).map((a: any) => `${a.severity} ${a.key}`);
+
+    it("says nothing where the guard is not installed, and warns when an installed guard is silent", () => {
+      expect(found(collect())).toEqual([]);
+      put("/etc/systemd/system/m5-restart-guard.timer", "");
+      expect(found(collect())).toEqual(["warning restart-guard"]);
+    });
+
+    it("shows what waits and why, and warns only past the limit", () => {
+      state({ busy: ["model-hold"], deferred: [{ unit: "home-gateway.service", since: now - 7 * day }], reboot_required_since: now - day });
+      let snap = collect();
+      expect(found(snap)).toEqual([]);
+      expect(snap.summary_text).toContain("waiting for a planned restart: home-gateway.service (7.0 d), reboot of the M5 (1.0 d); held back by model-hold");
+      state({ deferred: [{ unit: "home-gateway.service", since: now - 7 * day - 1 }], reboot_required_since: now - 8 * day });
+      snap = collect();
+      expect(found(snap).sort()).toEqual(["warning restart-overdue:home-gateway.service", "warning restart-overdue:host"]);
+    });
+
+    it("does not warn about a first scan that failed until a day has passed", () => {
+      state({ scan_at: null, started_at: now - day });
+      expect(found(collect())).toEqual([]);
+    });
+
+    it.each([
+      { generated_at: now - 601 }, { schema: "x" }, { deferred: [{ unit: 1, since: now }] }, { busy: "no" }, { limit_s: 0 },
+      { reboot_required_since: "x" }, { started_at: null },
+      { scan_at: null, started_at: now - day - 1 }, { scan_at: now - day - 1 },
+    ])("warns when the state cannot be trusted: %j", (over) => {
+      state(over);
+      expect(found(collect())).toEqual(["warning restart-guard"]);
+    });
+  });
 });

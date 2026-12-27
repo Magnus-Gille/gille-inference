@@ -22,6 +22,7 @@ const REQUIRED_WORKFLOWS = [
   ['producer-channel.yml', 'Native producer channel', ['producer-channel']],
   ['proxy-activity.yml', 'Pinned proxy activity fixture', ['proxy-activity']],
   ['portal-visual.yml', 'Portal visual verification', ['portal-visual']],
+  ['restart-guard.yml', 'Restart guard', ['restart-guard']],
   ['runtime-producer-channel.yml', 'C++ runtime producer channel', ['runtime-producer-channel']],
 ];
 const CLIENT_WORKFLOW = ['client-compatibility.yml', 'Client compatibility', ['client']];
@@ -46,6 +47,7 @@ const EXPECTED_CHECKS = [
   ['Native producer channel', 'producer-channel', 'producer-channel'],
   ['Pinned proxy activity fixture', 'proxy-activity', 'proxy-activity'],
   ['Portal visual verification', 'portal-visual', 'Portal desktop and mobile states'],
+  ['Restart guard', 'restart-guard', 'restart-guard'],
   ['C++ runtime producer channel', 'runtime-producer-channel', 'runtime-producer-channel'],
 ];
 const COMMANDS = [

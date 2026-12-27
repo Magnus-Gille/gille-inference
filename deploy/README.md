@@ -1227,5 +1227,7 @@ repository's open issues.
 - [`ONBOARDING.md`](./ONBOARDING.md) — what you send a friend.
 - [`SLA.md`](./SLA.md) — the published best-effort service level.
 - [`../src/homeserver/README.md`](../src/homeserver/README.md) — component internals + full gateway API table.
+- [`../docs/m5-restart-guard.md`](../docs/m5-restart-guard.md) — planned restarts after package updates
+  (`deploy/restart-guard/`, INFER-681).
 - [`../docs/m5-observe.md`](../docs/m5-observe.md) — read-only host observer (`deploy/m5-observe/`,
   INFER-594): what runs where, listeners, memory/GPU, OOM kills; installed by the owner as root.

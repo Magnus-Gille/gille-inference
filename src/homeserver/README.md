@@ -1144,6 +1144,9 @@ and never persisted); lookup is timing-safe. Each request then passes the spine:
    3. During the run, `GET` now and then. No hold, or another `id`, means that it was lifted, expired
       or lost in a gateway restart: set it again and treat the interval since the last check as unprotected.
    4. `{"on":false}` when the run ends. Otherwise it ends at the deadline.
+
+   The hold also keeps the M5 from its nightly planned reboot, once `m5-restart-guard` is installed
+   (INFER-681, `docs/m5-restart-guard.md`).
 6. **Exclusive maintenance window (#196)** — `npm run maintenance:run -- --base-url <actual-gateway-origin>
    --ttl-seconds 7200 --drain-timeout-seconds 60 --evidence data/maintenance/window.json -- <command…>`.
    The admin credential comes only from `M5_MAINTENANCE_KEY`; never place it in argv. The isolated

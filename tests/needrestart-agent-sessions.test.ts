@@ -45,7 +45,7 @@ function restarts(units: string[]): Record<string, boolean> {
   );
 }
 
-describe("needrestart overrides for agent sessions (INFER-681) and queue jobs (INFER-682)", () => {
+describe("needrestart overrides for agent sessions, queue jobs and inference (INFER-681, INFER-682)", () => {
   it("leaves every agent unit and its guard running after a package upgrade", () => {
     const units = [
       "agy-rc-mariefred.service",
@@ -78,20 +78,45 @@ describe("needrestart overrides for agent sessions (INFER-681) and queue jobs (I
     });
   });
 
+  it("leaves inference, evaluations, windows and renders running (INFER-681)", () => {
+    const units = [
+      "home-gateway.service",
+      "llama-swap.service",
+      "gille-eval-cpu@josev-2b.service",
+      "gille-evals@run.service",
+      "gille-evals-gw.service",
+      "gille-evals-fetch.service",
+      "canary-20261220t213000z.service",
+      "gate-b-20261211t213622z.service",
+      "roster-20261211t213622z.service",
+      "gille-gpu-loom-1a2b.service",
+      "krutrok-render-dispatch.service",
+      "krutrok-render-ab12-s1.service",
+      "krutrok-gpufence-ab12.service",
+    ];
+    expect(restarts(units)).toEqual(Object.fromEntries(units.map((u) => [u, false])));
+  });
+
   it("still restarts everything else, and keeps the stock overrides", () => {
     expect(
       restarts([
         "ssh.service",
-        "home-gateway.service",
-        "llama-swap.service",
+        "tailscaled.service",
+        "m5-observe.service",
+        "home-gateway-x.service",
+        "gille-research-panel.service",
+        "canary.service",
         "claude-rcx.service",
         "my-claude-rc.service",
         "dbus.service",
       ]),
     ).toEqual({
       "ssh.service": true,
-      "home-gateway.service": true,
-      "llama-swap.service": true,
+      "tailscaled.service": true,
+      "m5-observe.service": true,
+      "home-gateway-x.service": true,
+      "gille-research-panel.service": true,
+      "canary.service": true,
       "claude-rcx.service": true,
       "my-claude-rc.service": true,
       "dbus.service": false,

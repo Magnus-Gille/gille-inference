@@ -5,7 +5,7 @@
  */
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { createServer, type Server } from "node:http";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { initDb } from "../src/db.js";
@@ -78,6 +78,7 @@ beforeAll(async () => {
   headers = { authorization: `Bearer ${key}`, "content-type": "application/json", accept: "application/json, text/event-stream" };
   const { startGateway } = await import("../src/homeserver/gateway.js");
   const handle = await startGateway({
+    activityFile: { path: join(dir, "activity.json"), intervalMs: 20 },
     maintenanceWindowDependencies: { acquireLease: async () => ({ release: async () => {} }), observeRunning: async () => [] },
   });
   base = `http://127.0.0.1:${handle.port}`;
@@ -229,6 +230,24 @@ describe("a model hold (INFER-700)", () => {
     expect(await (await hold({ on: true, model: "m2", ttlSeconds: 120 })).json()).toMatchObject({ active: true, hold: { id: first.hold.id } });
     expect(await (await fetch(`${base}/admin/maintenance/window`, { headers })).json()).toMatchObject({ active: false, modelHold: { model: "m2" } });
     expect(await (await fetch(`${base}/admin/admission`, { headers })).json()).toMatchObject({ maintenance: "off", modelHold: { id: first.hold.id, model: "m2" } });
+  });
+
+  it("shows in the activity file that planned restarts are decided on, as an exclusive window does (INFER-681)", async () => {
+    const published = () => JSON.parse(readFileSync(join(dir, "activity.json"), "utf8")) as Record<string, unknown>;
+    await vi.waitFor(() => expect(published()).toMatchObject({ model_hold: false, maintenance: "off", inflight: 0, queued: 0, async_jobs: 0 }));
+    await hold({ on: true, model: "m2", ttlSeconds: 60 });
+    await vi.waitFor(() => expect(published()).toMatchObject({ model_hold: true }));
+    await hold({ on: false });
+    const { setCodeLoopActive } = await import("../src/homeserver/metrics.js");
+    setCodeLoopActive(true);
+    await vi.waitFor(() => expect(published()).toMatchObject({ async_jobs: 1 }));
+    setCodeLoopActive(false);
+    const before = Date.now();
+    expect((await chat("m1")).status).toBe(200);
+    await vi.waitFor(() => expect(published()["last_inference_at_ms"]).toBeGreaterThanOrEqual(before));
+    await openWindow();
+    await vi.waitFor(() => expect(published()).toMatchObject({ model_hold: false, maintenance: "exclusive" }));
+    await closeWindow();
   });
 
   it("is not set on a stale catalogue when the current one cannot be read", async () => {

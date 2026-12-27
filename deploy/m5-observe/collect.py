@@ -1310,6 +1310,72 @@ def tailscale_serve_state(ctx):
     return {"status": "ok", "generated_at": int(gen), "ports": ports}
 
 
+RESTART_GUARD_PATH = "/run/m5-restart-guard/state.json"
+RESTART_GUARD_TIMER = "/etc/systemd/system/m5-restart-guard.timer"
+RESTART_GUARD_MAX_AGE_S = 600
+
+
+def restart_guard_state(ctx):
+    """What m5-restart-guard (INFER-681) says waits for a restart. `absent`: not installed."""
+    def bad(reason):
+        return {"status": "error", "reason": reason}
+    try:
+        fd = os.open(ctx.p(RESTART_GUARD_PATH), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return bad("no state file") if os.path.exists(ctx.p(RESTART_GUARD_TIMER)) else {"status": "absent"}
+    except OSError:
+        return bad("unreadable or symlink")
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > 262144:
+            return bad("not a bounded regular file")
+        doc = json.loads(os.read(fd, 262145))
+    except (OSError, ValueError, RecursionError):
+        return bad("invalid JSON")
+    finally:
+        os.close(fd)
+
+    def when(v):
+        return isinstance(v, int) and not isinstance(v, bool) and 0 <= v <= ctx.now + 5
+    if not isinstance(doc, dict) or doc.get("schema") != "m5-restart-guard/v1":
+        return bad("unexpected schema")
+    if not when(doc.get("generated_at")) or ctx.now - doc["generated_at"] > RESTART_GUARD_MAX_AGE_S:
+        return bad("stale state")
+    deferred, busy, limit = doc.get("deferred"), doc.get("busy"), doc.get("limit_s")
+    if (not isinstance(deferred, list) or len(deferred) > 200 or not isinstance(busy, list) or len(busy) > 100
+            or not all(isinstance(b, str) for b in busy) or not _int_in(limit, 1, 366 * 86400)
+            or not all(isinstance(d, dict) and isinstance(d.get("unit"), str) and when(d.get("since")) for d in deferred)
+            or not all(doc.get(k) is None or when(doc[k]) for k in ("reboot_required_since", "scan_at"))
+            or not when(doc.get("started_at"))):
+        return bad("invalid fields")
+    return {"status": "ok", "generated_at": doc["generated_at"], "limit_s": limit, "scan_at": doc.get("scan_at"),
+            "started_at": doc["started_at"],
+            "busy": [label(b, 80) for b in busy],
+            "deferred": [{"unit": label(d["unit"], 80), "since": d["since"]} for d in deferred],
+            "reboot_required_since": doc.get("reboot_required_since")}
+
+
+def restart_guard_alerts(ctx, rg):
+    def alert(key, kind, text):
+        return {"key": key, "kind": kind, "severity": "warning", "text": text}
+    if rg["status"] == "absent":
+        return []
+    if rg["status"] != "ok":
+        return [alert("restart-guard", "observer", "restart guard state unusable (%s); overdue restarts are not shown" % rg["reason"])]
+    out = []
+    if ctx.now - (rg["started_at"] if rg["scan_at"] is None else rg["scan_at"]) > 86400:
+        out.append(alert("restart-guard", "observer", "restart guard has not been able to list services on old libraries for a day"))
+    limit = rg["limit_s"]
+    for d in rg["deferred"]:
+        if ctx.now - d["since"] > limit:
+            out.append(alert("restart-overdue:" + d["unit"], "restart_overdue",
+                             "%s has run on replaced libraries for over %d days; it needs a planned restart" % (d["unit"], limit // 86400)))
+    if rg["reboot_required_since"] is not None and ctx.now - rg["reboot_required_since"] > limit:
+        out.append(alert("restart-overdue:host", "restart_overdue",
+                         "the M5 has waited over %d days for a planned reboot" % (limit // 86400)))
+    return out
+
+
 def collect(ctx):
     pol = load_policy(ctx)
     budgets = {e["unit"]: e["rss_mib"] for e in pol["unit_rss_budgets"]}
@@ -1523,6 +1589,8 @@ def collect(ctx):
                     "severity": a.get("severity") or "critical",
                     "text": text,
                 })
+    restart_guard = restart_guard_state(ctx)
+    alerts.extend(restart_guard_alerts(ctx, restart_guard))
     # Which proof clears a raised isolation alert: a notifier-account target if one was opened
     # (pid 1 alone says nothing about that account), otherwise any conclusive run.
     notify_ok = any(x["user"] == NOTIFY_ACCOUNT and x["mem"] == "blocked" and x["environ"] == "blocked"
@@ -1709,6 +1777,7 @@ def collect(ctx):
         "user_units": user_units(ctx),
         "isolation": iso,
         "tailscale_serve": ts_serve,
+        "restart_guard": restart_guard,
         "policy": {k: v for k, v in pol.items() if not k.startswith("_")},
     }
 
@@ -1805,6 +1874,17 @@ def summary_text(s):
             lines.append("tailscale serve (from host-guard, nft does not apply): " + ", ".join(parts))
         elif ts.get("status") == "error":
             lines.append("tailscale serve: incomplete (%s)" % (ts.get("reason") or "error"))
+    rg = s.get("restart_guard")
+    if isinstance(rg, dict) and rg.get("status") == "ok":
+        def days(t):
+            return "%.1f d" % (max(0, rg["generated_at"] - t) / 86400)
+        waits = ["%s (%s)" % (d["unit"], days(d["since"])) for d in rg["deferred"]]
+        if rg["reboot_required_since"] is not None:
+            waits.append("reboot of the M5 (%s)" % days(rg["reboot_required_since"]))
+        lines.append("waiting for a planned restart: %s; %s" % (
+            ", ".join(waits) or "nothing", "held back by " + ", ".join(rg["busy"]) if rg["busy"] else "M5 idle"))
+    elif isinstance(rg, dict) and rg.get("status") == "error":
+        lines.append("waiting for a planned restart: unknown (%s)" % rg["reason"])
     if s["sessions"]:
         lines.append("sessions:")
         for x in s["sessions"]:
