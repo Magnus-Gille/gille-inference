@@ -52,12 +52,16 @@ jobs:
           GITLEAKS_ENABLE_UPLOAD_ARTIFACT: 'false'
 
       # The action's push mode scans the event range. Re-run its pinned
-      # Gitleaks binary over every reachable ref so an older or merged commit
-      # cannot escape the initial/revalidation push gate.
-      - name: Scan all reachable push history
+      # Gitleaks binary over the pushed branch's whole history, merged commits
+      # included, so an older commit cannot escape the push gate. Every other
+      # branch is scanned on every push by secret-scan-branches.yml.
+      - name: Scan the pushed branch's whole history
         if: github.event_name == 'push'
         shell: bash
-        run: gitleaks detect --config .gitleaks.toml --source . --log-opts='--all' --redact
+        # Gitleaks reports "no leaks" when git fails, so prove first that git can read the history.
+        run: |
+          git log HEAD -p -U0 > /dev/null
+          gitleaks detect --config .gitleaks.toml --source . --log-opts='HEAD' --redact
 
       - name: Verify the gitleaks configuration rejects a synthetic secret
         shell: bash

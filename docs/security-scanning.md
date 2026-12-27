@@ -1,15 +1,30 @@
 # Secret scanning
 
-CI runs Gitleaks on every pull request and push. Pull requests use the
-action's precise PR-commit range. Pushes also run `--log-opts='--all'` after
-the action, over every reachable commit, so initial scans and revalidation
-cover the full graph. The checkout always has full history. A detected leak
-fails the job.
+Gitleaks runs in two places, always on a checkout with full history:
 
-Run the same full-history scan locally with an installed Gitleaks 8.24.3:
+- **`CI / Gitleaks`** is the gate. A pull request is scanned over its own commits. A push to `main`
+  is scanned over the whole history of `main`, merged commits included.
+- **`Secret scan of all branches`** runs on every push to any branch and scans every branch and tag
+  with all history. A finding fails that job and its summary names the commit, file, rule and
+  branch, never the text. The job can therefore be red on a commit whose own code is clean: read
+  the branch name first.
+
+They were one scan until 2026-12-27 (INFER-716). A harmless string on an unmerged branch then
+turned `main` red for days.
+
+Known limits:
+
+- Some pushes start no workflow: a branch cut before that date (GitHub uses the workflow files of
+  the pushed commit), a `[skip ci]` commit and a push made with `GITHUB_TOKEN`. The next ordinary
+  push scans what they left behind.
+- The scan uses the ignore list of the pushed branch, so an old branch can report a finding that
+  `main` has already accepted.
+- Text added only while resolving a merge is not in `git log -p`, and neither scan sees it.
+
+Run the all-branches scan locally with Gitleaks 8.30.1 installed:
 
 ```bash
-gitleaks detect --config .gitleaks.toml --source . --log-opts='--all' --redact
+scripts/scan-branch-secrets.sh .
 ```
 
 The CI job also creates an uncommitted, invented test marker and checks that

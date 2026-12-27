@@ -41,7 +41,7 @@ import {
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(HERE, '../..');
 const CONTRACT_ROOT = path.resolve(ROOT, 'contracts/grimnir-code-health-v1');
-const EXPECTED_CI_WORKFLOW_DIGEST = '407d5fa03b87292bb20e3cfc06188f6f7a0f32ec2fdbbb5ef18fdee1ddc5132a';
+const EXPECTED_CI_WORKFLOW_DIGEST = '641cf10fb3d1b8bb01c43195eea17ebf6a4d297ae631c482e24a35ff66c5eb48';
 const EXPECTED_VENDOR_PROVENANCE_SHA256 = '92e9f60f34a8d279c6ad4d017a1adfa017bc79a814babee77b2ad82580cbe65f';
 const COMPLEXITY_THRESHOLD = 20;
 const PROCESS_TIMEOUT_MS = 60_000;
