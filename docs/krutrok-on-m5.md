@@ -93,7 +93,7 @@ The policy is kept true over time, not only at install:
   listing recorded right after the install (rules, order, user, DNS exceptions), the resolvers
   and default gateways are still the ones the rules were generated for, the `nftables.conf`
   include is the last statement of that file, every IPv4 route other than the default lies inside a refused range, and
-  `krutrok` is in no group besides `krutrok` and `users` and has no sudo rule, crontab, linger or SSH login.
+  `krutrok` is in no group besides `krutrok` and `users` and has no sudo rule, crontab or linger, and the sshd drop-in that denies it is present.
 - `krutrok-egress-check.timer` runs `/usr/local/sbin/krutrok-egress-watchdog` every 2 minutes.
   If the gate fails, it closes admission (removes the marker), stops every session scope in
   `krutrok.slice` and kills every process of the verified UID while that UID still belongs to
@@ -316,7 +316,7 @@ ones it did not create). A deploy key is kept, made root-only first; the toolcha
 **Accepted residual risks (step 1):** the mirror's route check skips default routes, so a VPN or
 policy-routing default could carry it to public addresses outside the denied ranges (none on the
 M5; private, tailnet and local addresses stay denied at packet level); the mirror has no
-size limit, but git packs it after a fetch (a full disk makes jobs wait and be rejected, never production); a cancel in the last
+size limit, but it is packed after a job when git finds it due (a full disk makes jobs wait and be rejected, never production); a cancel in the last
 seconds of packaging may still deliver the result. Follow-ups in INFER-564. A route added between two mirror runs is
 caught at the next run; a dispatcher killed outright leaves its units unmonitored until systemd
 restarts it (5 s), when it stops them. Job code can change its own later jobs' results through the

@@ -2,7 +2,8 @@
 # Mirror of the krutrok repo for the render runner (INFER-562). Runs as krutrok-mirror in its
 # sandbox unit (internet only), never as root and never on job content.
 #
-#   mirror.sh MIRROR KEYDIR fetch          fetch every branch from origin, then pack if git finds it due
+#   mirror.sh MIRROR KEYDIR fetch          fetch every branch from origin
+#   mirror.sh MIRROR KEYDIR gc             pack the mirror if git finds it due
 #   mirror.sh MIRROR KEYDIR has SHA        exit 0 if the commit is present
 #   mirror.sh MIRROR KEYDIR resolve BRANCH print the commit of the branch
 #   mirror.sh MIRROR KEYDIR archive SHA    write `git archive` of the commit to stdout
@@ -20,12 +21,14 @@ if [ -r "$keys/deploy_key" ]; then
 fi
 case $cmd in
 fetch)
-  # git starts its automatic gc in the background, where systemd kills it as soon as the fetch
-  # returns and the unit ends: the mirror was never packed and kept growing (INFER-564). So it runs
-  # here in the foreground. A gc that fails costs only space, never the job.
-  timeout 280 git -C "$m" -c gc.auto=0 -c maintenance.auto=false fetch --quiet --prune --no-tags origin '+refs/heads/*:refs/heads/*'
-  timeout 280 git -C "$m" -c gc.autoDetach=false gc --auto --quiet || echo "mirror: gc failed; it is tried again after the next fetch" >&2
+  # The dispatcher runs one mirror unit at a time, so a lock or temporary pack that is here now was
+  # left by a unit that was killed. A left packed-refs.lock would make later fetches fail for good.
+  find "$m/" -type f \( -name '*.lock' -o -name gc.pid -o -path '*/objects/pack/tmp_*' \) -delete
+  timeout -k 10 280 git -C "$m" -c gc.auto=0 -c maintenance.auto=false fetch --quiet --prune --no-tags origin '+refs/heads/*:refs/heads/*'
   ;;
+# git would start this in the background after a fetch, where systemd kills it as soon as the fetch
+# returns and its unit ends: the mirror was never packed and kept growing (INFER-564).
+gc) timeout -k 10 280 git -C "$m" -c gc.autoDetach=false -c pack.threads=2 -c pack.windowMemory=256m gc --auto --quiet ;;
 has) [[ $4 =~ ^[0-9a-f]{40}$ ]] && git -C "$m" cat-file -e "$4^{commit}" ;;
 resolve) git -C "$m" check-ref-format "refs/heads/$4" && git -C "$m" rev-parse --verify --quiet "refs/heads/$4^{commit}" ;;
 archive) [[ $4 =~ ^[0-9a-f]{40}$ ]] && git -C "$m" archive --format=tar "$4" ;;

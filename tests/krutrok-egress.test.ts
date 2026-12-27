@@ -78,11 +78,17 @@ printf '%s\\n' "default via 10.0.0.1 dev eth0" "10.0.0.0/24 dev eth0 proto kerne
   "100.64.0.0/10 dev tailscale0" "local 127.0.0.1 dev lo table local" \${STUB_EXTRA_ROUTE:+"$STUB_EXTRA_ROUTE"}
 `,
   // Answers from the drop-in, as an sshd_config with the usual Include would.
+  // Long after the denyusers line, like the real one, so that a reader that stops early is seen.
   sshd: `#!/bin/bash
-conf="$KRUTROK_EGRESS_PREFIX/etc/ssh/sshd_config.d/49-krutrok.conf"
-case $1 in
-  -t) [ -z "\${STUB_SSHD_INVALID:-}" ] ;;
-  -T) echo "port 22"; [ -n "\${STUB_SSHD_NO_INCLUDE:-}" ] || sed -n 's/^DenyUsers/denyusers/p' "$conf" ;;
+root=$KRUTROK_EGRESS_PREFIX
+conf="$root/etc/ssh/sshd_config.d/49-krutrok.conf"
+[ -d "$root/run/sshd" ] || { echo "Missing privilege separation directory" >&2; exit 255; }
+case "$*" in
+  -t) [ -z "\${STUB_SSHD_INVALID:-}" ] || [ ! -e "$conf" ] ;;
+  "-T -C user=krutrok,host="*)
+    [ "\${STUB_SSHD_ONLY_LOCAL:-}" = 1 ] && [[ $* != *addr=127.0.0.1 ]] || sed -n 's/^DenyUsers/denyusers/p' "$conf"
+    for i in $(seq 1 2000); do echo "option$i some-value-to-fill-the-pipe-buffer"; done ;;
+  *) exit 2 ;;
 esac
 `,
   tailscale: "#!/bin/bash\necho 100.64.0.10\n",
@@ -241,23 +247,36 @@ describe.skipIf(!HAS_FLOCK)("krutrok egress install.sh", () => {
 
   it("closes SSH to krutrok, checks that sshd really denies it, and undoes it on remove", () => {
     const dropin = join(prefix, "etc/ssh/sshd_config.d/49-krutrok.conf");
-    for (const env of [{ STUB_SSHD_INVALID: "1" }, { STUB_SSHD_NO_INCLUDE: "1" }]) {
+    const log = () => (existsSync(join(state, "log")) ? readFileSync(join(state, "log"), "utf8") : "");
+    const failing = [{ STUB_SSHD_INVALID: "1" }, { STUB_SSHD_ONLY_LOCAL: "1" }];
+    for (const env of failing) {
       expect(run("install", env).status).not.toBe(0);
       expect(existsSync(dropin)).toBe(false);
       expect(existsSync(join(etc(), "verified"))).toBe(false);
     }
+    expect(run("install").status).toBe(0); // sshd idle (socket activation): nothing to reload
+    expect(log()).not.toContain("reload");
+    expect(readFileSync(dropin, "utf8")).toMatch(/^DenyUsers krutrok$/m);
+    // A later failure keeps the drop-in that already worked.
+    for (const env of failing) {
+      expect(run("install", env).status).not.toBe(0);
+      expect(readFileSync(dropin, "utf8")).toMatch(/^DenyUsers krutrok$/m);
+    }
     writeFileSync(join(state, "active.ssh.service"), "");
     expect(run("install").status).toBe(0);
-    expect(readFileSync(dropin, "utf8")).toMatch(/^DenyUsers krutrok$/m);
-    expect(readFileSync(join(state, "log"), "utf8")).toContain("reload ssh.service");
+    expect(log()).toContain("reload ssh.service");
     const gate = join(prefix, "usr/local/sbin/krutrok-egress-check");
     const env = { ...process.env, PATH: `${join(dir, "bin")}:/usr/bin:/bin`, STUB_STATE: state };
     expect(spawnSync(gate, [], { env }).status).toBe(0);
-    rmSync(dropin);
+    rmSync(join(prefix, "etc/ssh/sshd_config.d"), { recursive: true });
     expect(spawnSync(gate, [], { env }).status).not.toBe(0);
+    expect(run("install").stderr).toContain("cannot deny krutrok");
+    mkdirSync(join(prefix, "etc/ssh/sshd_config.d"));
     expect(run("install").status).toBe(0);
+    rmSync(join(state, "log"));
     expect(run("remove").status).toBe(0);
     expect(existsSync(dropin)).toBe(false);
+    expect(log()).toContain("reload ssh.service");
   });
 
   it("appends the include on its own line when nftables.conf lacks a final newline", () => {
