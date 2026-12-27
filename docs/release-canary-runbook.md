@@ -264,25 +264,34 @@ one stream at a time and does not test images or tool calls.
 
 ### Loom results per model (INFER-537)
 
-Measured on the M5 with the 0.3.0 packages, each against the production entry in the same window. Weights and
-slot counts differ between the arms, so the numbers compare whole configurations, not engines alone.
+Measured on the M5 with the 0.3.0 packages, each against a llama.cpp reference in the same window. Weights and
+slot counts differ between the arms, so the numbers compare whole configurations, not engines alone. The Glimmer
+reference is text-only: production also loads the image projector, so its memory figure is not production's.
 Decode is tok/s for one stream with 16K tokens in; `turn 2` is the time to first token of a second chat turn on a
 20K history.
 
 | Model | Run | Decode | First token, 16K | Turn 2 | Peak GPU memory | Verdict |
 | --- | --- | --- | --- | --- | --- | --- |
-| `qwen4-35b-a3b` | 2026-12-26 | 82 against 46 | 4.2 against 16.0 s | 0.08 against 0.25 s | 59.7 against 27.4 GiB | served as `qwen4-35b-a3b-loom` |
+| `qwen4-35b-a3b` | `canary-20261226t153632z` | 82 against 46 | 4.2 against 16.0 s | 0.08 against 0.25 s | 59.7 against 27.4 GiB | NO-GO |
 | `nemochonk-nano-95b-a7b` | `canary-20261226t223751z` | 70.4 against 19.8 | 6.5 against 42.4 s | 6.1 against 0.5 s | 59.2 against 57.6 GiB | NO-GO |
 | `muse-glimmer-1.5-30b` | `canary-20261226t231417z` | 23.4 against 14.0 | 29.6 against 48.4 s | 38.4 against 1.7 s | 23.3 against 18.6 GiB | NO-GO |
 
+- **Verdict and rollout.** All three are NO-GO because `tool_choice_required` failed. On the owner's confirmation the Qwen 4
+  package was still added beside production as `qwen4-35b-a3b-loom`; being served does not make it qualified.
 - **Demanded tool calls.** No package honours `tool_choice: required` (0 of 2). For Qwen 4 llama.cpp fails it
   too; for the other two it is a loss against production.
 - **Prompt cache.** The NemoChonk and Glimmer packages reused 5,632 and 512 of about 20,400 cached tokens. A long
-  chat that resends its history is therefore slower on Loom than in production, whatever the decode rate says.
+  chat that resends its history therefore waits longer for its first token. Calculated from this table, not
+  measured: Loom still finishes first when the answer exceeds about 155 tokens on NemoChonk and 1,280 on Glimmer.
 - **Images.** The Glimmer package reads none; production does.
 - **Open.** In NemoChonk's `parallel-*` checks 8 of 18 answers lacked their code, and all 8 stopped at the 1,024
   token cap. A cap that the reasoning used up is likely but unproven. Glimmer's `speed-100` failed on both
   engines because its chat template alone exceeds the target size.
+
+After the rollout, `qwen4-35b-a3b-loom` and `qwen4-35b-a3b` were compared on 108 tasks with equal sampling
+(2026-12-26). Both passed 108, Loom in 31.7 min and llama.cpp in 55 min. The test hit its ceiling, so it rules out a
+large quality loss, not a small one. A 65-minute mixed text load through the gateway (2026-12-27, 49 requests, no
+tools, images or long inputs) gave no engine error or restart, and GPU memory grew 0.4 GiB after the first 15 minutes.
 
 Measure again when a package version changes one of these points.
 

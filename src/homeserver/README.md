@@ -1396,10 +1396,8 @@ first token at 16K, and used 59.7 against 27.4 GiB of GPU memory. Both engines f
 `apply-template`. It is not a route and not a default. Before the add, give it a host-memory budget in
 `HOMESERVER_HOST_MEMORY_MODEL_BUDGETS_GIB` when admission is `enforce` or `HOMESERVER_HOST_MEMORY_JOB_ENFORCE`
 is `on`; without one its starts are refused (`budget_unknown`), always under `enforce` and otherwise while a
-batch job runs. Side by side on 108 tasks with equal sampling (2026-12-26) both entries passed 108, Loom in
-31.7 min and llama.cpp in 55 min; the test hit its ceiling, so it rules out a large quality loss, not a small one.
-A 65-minute mixed text load through the gateway (49 requests, no tools, images or long inputs) gave no engine error or
-restart, and GPU memory grew 0.4 GiB after the first 15 minutes. Request defaults differ between the two entries: Loom uses the model's own temperature 1.0,
+batch job runs. Quality and load
+results are in the [canary runbook](../../docs/release-canary-runbook.md#loom-results-per-model-infer-537). Request defaults differ between the two entries: Loom uses the model's own temperature 1.0,
 `top_p` 0.95 and `top_k` 20, llama.cpp its built-in values unless the GGUF names others. A comparison must
 send `temperature`, `top_p` and `top_k` explicitly to both, and `min_p: 0` to llama.cpp, because this
 Loom package lists no `min_p`. The package also ignores `response_format`, `stop`, `min_p`, repetition penalties and
