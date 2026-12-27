@@ -25,6 +25,8 @@ if [ -z "${HEALTH_URL:-}" ]; then
   [ -n "$ts_ip" ] || { echo "Set HEALTH_URL (no Tailscale IPv4 found)"; exit 1; }
   HEALTH_URL="http://${ts_ip}:${GATEWAY_PORT}/healthz"
 fi
+# INFER-561: private, tailnet, link-local and multicast networks (the same list as in project-rc.sh).
+BLOCKED_V4='10.0.0.0/8, 100.64.0.0/10, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/4, 255.255.255.255'
 CO_UID=$(id -u claude-op)
 CO_GID=$(id -g claude-op)
 CO_HOME=/home/claude-op
@@ -139,6 +141,10 @@ fi
 if sudo test -d /etc/claude-code/managed-settings.d && [ -n "$(sudo ls -A /etc/claude-code/managed-settings.d)" ]; then
   echo "ABORT: /etc/claude-code/managed-settings.d has drop-ins; review and merge them by hand"; exit 1
 fi
+# The firewall lets DNS through to the local stub only.
+while read -r n; do
+  [ "$n" = 127.0.0.53 ] || [ "$n" = 127.0.0.54 ] || { echo "ABORT: resolver '$n' is not the systemd-resolved stub"; exit 1; }
+done < <(awk '$1 == "nameserver" {print $2}' /etc/resolv.conf | grep . || echo none)
 sudo install -d -o root -g root -m 0755 /etc/claude-op /etc/claude-code
 sudo tee /etc/claude-op/firewall.nft.new >/dev/null <<NFT
 table inet claude_op
@@ -146,7 +152,12 @@ delete table inet claude_op
 table inet claude_op {
   chain out {
     type filter hook output priority 0; policy accept;
-    meta skuid "claude-op" oifname "lo" tcp dport != ${GATEWAY_PORT} reject
+    meta skuid "claude-op" ip daddr { 127.0.0.53, 127.0.0.54 } meta l4proto { tcp, udp } th dport 53 accept
+    meta skuid "claude-op" oifname "lo" tcp dport ${GATEWAY_PORT} accept
+    meta skuid "claude-op" oifname "lo" reject
+    meta skuid "claude-op" fib daddr type local reject
+    meta skuid "claude-op" ip daddr { ${BLOCKED_V4} } reject
+    meta skuid "claude-op" meta nfproto ipv6 reject
   }
 }
 NFT
@@ -166,11 +177,19 @@ sudo mv -f /etc/claude-op/firewall.nft.new /etc/claude-op/firewall.nft
 sudo tee /etc/claude-op/check-firewall.sh.new >/dev/null <<CHK
 #!/bin/sh
 set -eu
-GATEWAY_PORT=${GATEWAY_PORT}
 uid=\$(id -u claude-op)
 /usr/sbin/nft -f /etc/claude-op/firewall.nft
-/usr/sbin/nft list chain inet claude_op out \\
-  | grep -Eq "meta skuid (\\"claude-op\\"|\$uid) oifname \\"lo\\" tcp dport != \$GATEWAY_PORT reject"
+# nft prints the account as a name or as a number, and may add "with icmp ..." to a reject.
+rules=\$(/usr/sbin/nft list chain inet claude_op out)
+for rule in 'oifname "lo" tcp dport ${GATEWAY_PORT} accept' 'oifname "lo" reject' 'fib daddr type local reject' \\
+  'ip daddr \{ 10\.0\.0\.0/8, .* reject' '(meta nfproto ipv6 reject|reject with icmpv6 port-unreachable)'; do
+  echo "\$rules" | grep -Eq "meta skuid (\\"claude-op\\"|\$uid) \$rule( with .*)?\$" || { echo "missing rule: \$rule" >&2; exit 1; }
+done
+# tailscaled opens connections as root for any local user who can reach its socket.
+if [ -e /run/tailscale ]; then
+  getfacl -cp /run/tailscale 2>/dev/null | grep -Eqx "user:(claude-op|\$uid):---" \\
+    || { echo "/run/tailscale lacks the ACL that denies claude-op the tailscaled socket" >&2; exit 1; }
+fi
 CHK
 sudo chmod 0755 /etc/claude-op/check-firewall.sh.new
 sudo mv -f /etc/claude-op/check-firewall.sh.new /etc/claude-op/check-firewall.sh
@@ -204,7 +223,18 @@ sudo chown root:root /etc/claude-op/* "$MS"
 sudo chmod 0644 /etc/claude-op/firewall.nft /etc/claude-op/rc-settings.json "$MS"
 sudo chmod 0755 /etc/claude-op/check-firewall.sh
 
-echo "== 3. Load and verify the loopback rule"
+echo "== 3. Load and verify the firewall"
+# The ACL is lost when tailscaled restarts and recreates its directory, so a drop-in sets it again.
+command -v setfacl >/dev/null && command -v getfacl >/dev/null || { echo "ABORT: setfacl/getfacl missing (apt install acl)"; exit 1; }
+if systemctl cat tailscaled.service >/dev/null 2>&1 || sudo test -e /run/tailscale; then
+  sudo install -d -m 0755 /etc/systemd/system/tailscaled.service.d
+  printf '%s\n' '# INFER-561: claude-op may not use the tailscaled LocalAPI (deploy/claude-op/harden.sh).' \
+    '[Service]' "ExecStartPre=-$(command -v setfacl) -m u:claude-op:--- /run/tailscale" \
+    | sudo tee /etc/systemd/system/tailscaled.service.d/49-claude-op-no-localapi.conf >/dev/null
+  sudo chmod 0644 /etc/systemd/system/tailscaled.service.d/49-claude-op-no-localapi.conf
+  sudo systemctl daemon-reload
+fi
+if sudo test -e /run/tailscale; then sudo setfacl -m u:claude-op:--- /run/tailscale; fi
 sudo /etc/claude-op/check-firewall.sh
 echo "rule loaded"
 timeout 3 bash -c "exec 3<>/dev/tcp/127.0.0.1/$BACKEND_PORT" \
@@ -224,6 +254,17 @@ esac
 sudo -n -u claude-op curl -fsS --max-time 5 -o /dev/null "$HEALTH_URL" \
   || { echo "ABORT: gateway not reachable as claude-op at $HEALTH_URL"; exit 1; }
 echo "loopback OK"
+# 100.100.100.100 is Tailscale's own service address: a tailnet target that exists on every node.
+set +e
+err=$(sudo -n -u claude-op timeout 3 bash -c 'exec 3<>/dev/tcp/100.100.100.100/80' 2>&1); rc=$?; set -e
+case "$rc $err" in
+  0\ *) echo "ABORT: the tailnet is reachable as claude-op"; exit 1 ;;
+  *"Connection refused"*) ;;
+  *) echo "INCONCLUSIVE: tailnet probe rc=$rc"; exit 1 ;;
+esac
+sudo -n -u claude-op curl -sS --max-time 15 -o /dev/null https://api.anthropic.com/ \
+  || { echo "ABORT: claude-op cannot reach the internet; Remote Control needs it"; exit 1; }
+echo "egress OK"
 
 echo "== 4. Stop the earlier user-level or manual server (all checks passed)"
 legacy=$CO_HOME/.config/systemd/user/claude-rc.service
