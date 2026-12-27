@@ -621,6 +621,25 @@ describe.skipIf(!HAS_TOOLS)("krutrok render runner (INFER-562)", () => {
     }
   });
 
+  it("packs the mirror before the fetch returns, and keeps a fetch whose gc fails", () => {
+    const mirror = join(T, "state/mirror.git");
+    // Every fetch leaves a pack, and more than two are due for gc.
+    sh(`git -C ${mirror} config fetch.unpackLimit 1 && git -C ${mirror} config gc.autoPackLimit 2`);
+    const packs = () => readdirSync(join(mirror, "objects/pack")).filter((f) => f.endsWith(".pack")).length;
+    const fetch = (n: number) => {
+      sh(`cd ${origin} && echo ${n} >n.txt && git add . && git -c user.name=t -c user.email=t@t commit -qm ${n}`);
+      sh(`bash ${join(DIR, "mirror.sh")} ${mirror} ${join(T, "etc")} fetch`);
+      expect(sh(`git -C ${mirror} rev-parse main`)).toBe(sh(`git -C ${origin} rev-parse main`));
+    };
+    for (let n = 0; n < 5; n++) {
+      fetch(n);
+      expect(packs()).toBeLessThanOrEqual(2);
+    }
+    sh(`git -C ${mirror} config gc.pruneExpire not-a-date`);
+    for (let n = 5; n < 8; n++) fetch(n);
+    expect(packs()).toBeGreaterThan(2);
+  });
+
   it("applies an unpushed patch inside the sandbox", () => {
     const patch = "diff --git a/file.txt b/file.txt\n--- a/file.txt\n+++ b/file.txt\n@@ -1 +1 @@\n-base\n+patched\n";
     const id = spec({ commit: head(), steps: [{ argv: ["sh", "-c", "cat file.txt"] }] }, patch);

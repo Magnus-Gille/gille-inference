@@ -62,6 +62,7 @@ esac
 case $1 in
   daemon-reload) ;;
   enable) shift; [ "$1" = --now ] && [ -n "\${STUB_TIMER_FAIL:-}" ] && exit 1; now=0; for u; do case $u in --now) now=1 ;; *) touch "$STUB_STATE/enabled.$u"; if [ $now = 1 ]; then touch "$STUB_STATE/active.$u"; fi ;; esac; done ;;
+  reload) echo "reload $2" >>"$STUB_STATE/log" ;;
   restart) touch "$STUB_STATE/active.$2"; nft -f "$KRUTROK_EGRESS_PREFIX/etc/krutrok-egress/egress.nft" ;;
   is-enabled) [ "$2" = --quiet ] && shift; [ -f "$STUB_STATE/enabled.$2" ] ;;
   is-active) [ "$2" = --quiet ] && shift; [ -f "$STUB_STATE/active.$2" ] ;;
@@ -75,6 +76,14 @@ esac
 [ "$*" = "-4 route show default" ] && { echo "default via 10.0.0.1 dev eth0 proto dhcp"; exit 0; }
 printf '%s\\n' "default via 10.0.0.1 dev eth0" "10.0.0.0/24 dev eth0 proto kernel scope link" \\
   "100.64.0.0/10 dev tailscale0" "local 127.0.0.1 dev lo table local" \${STUB_EXTRA_ROUTE:+"$STUB_EXTRA_ROUTE"}
+`,
+  // Answers from the drop-in, as an sshd_config with the usual Include would.
+  sshd: `#!/bin/bash
+conf="$KRUTROK_EGRESS_PREFIX/etc/ssh/sshd_config.d/49-krutrok.conf"
+case $1 in
+  -t) [ -z "\${STUB_SSHD_INVALID:-}" ] ;;
+  -T) echo "port 22"; [ -n "\${STUB_SSHD_NO_INCLUDE:-}" ] || sed -n 's/^DenyUsers/denyusers/p' "$conf" ;;
+esac
 `,
   tailscale: "#!/bin/bash\necho 100.64.0.10\n",
   sysctl: '#!/bin/bash\necho "${STUB_TIOCSTI:-0}"\n',
@@ -142,7 +151,7 @@ beforeEach(() => {
     chmodSync(join(dir, "bin", name), 0o755);
   }
   writeFileSync(join(dir, "resolv.conf"), "nameserver 127.0.0.53\noptions edns0\n");
-  mkdirSync(join(prefix, "etc"), { recursive: true });
+  mkdirSync(join(prefix, "etc/ssh/sshd_config.d"), { recursive: true });
   writeFileSync(join(prefix, "etc/nftables.conf"), "flush ruleset\ntable inet filter {\n}\n");
 });
 
@@ -228,6 +237,27 @@ describe.skipIf(!HAS_FLOCK)("krutrok egress install.sh", () => {
     expect(readFileSync(join(prefix, "etc/cron.deny"), "utf8")).toBe("");
     expect(existsSync(join(prefix, "etc/systemd/system/tailscaled.service.d/krutrok-no-localapi.conf"))).toBe(false);
     expect(existsSync(join(prefix, "etc/polkit-1/rules.d/49-krutrok-no-linger.rules"))).toBe(false);
+  });
+
+  it("closes SSH to krutrok, checks that sshd really denies it, and undoes it on remove", () => {
+    const dropin = join(prefix, "etc/ssh/sshd_config.d/49-krutrok.conf");
+    for (const env of [{ STUB_SSHD_INVALID: "1" }, { STUB_SSHD_NO_INCLUDE: "1" }]) {
+      expect(run("install", env).status).not.toBe(0);
+      expect(existsSync(dropin)).toBe(false);
+      expect(existsSync(join(etc(), "verified"))).toBe(false);
+    }
+    writeFileSync(join(state, "active.ssh.service"), "");
+    expect(run("install").status).toBe(0);
+    expect(readFileSync(dropin, "utf8")).toMatch(/^DenyUsers krutrok$/m);
+    expect(readFileSync(join(state, "log"), "utf8")).toContain("reload ssh.service");
+    const gate = join(prefix, "usr/local/sbin/krutrok-egress-check");
+    const env = { ...process.env, PATH: `${join(dir, "bin")}:/usr/bin:/bin`, STUB_STATE: state };
+    expect(spawnSync(gate, [], { env }).status).toBe(0);
+    rmSync(dropin);
+    expect(spawnSync(gate, [], { env }).status).not.toBe(0);
+    expect(run("install").status).toBe(0);
+    expect(run("remove").status).toBe(0);
+    expect(existsSync(dropin)).toBe(false);
   });
 
   it("appends the include on its own line when nftables.conf lacks a final newline", () => {

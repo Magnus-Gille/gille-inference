@@ -73,7 +73,8 @@ The policy is kept true over time, not only at install:
   the gate fails if that ACL entry is missing. Docker's socket is already closed by the
   group check. Install also puts `krutrok` in `/etc/cron.deny` (and `/etc/at.deny` where `at` is
   installed, or refuses if an allow file lists it), installs a polkit rule so `krutrok` cannot
-  enable linger for itself, and the watchdog removes any crontab and linger when it closes
+  enable linger for itself, adds `DenyUsers krutrok` as an sshd drop-in (checked in the configuration
+  sshd really uses; Tailscale SSH, if it were turned on, does not read it), and the watchdog removes any crontab and linger when it closes
   admission.
 - Install and the launcher require `dev.tty.legacy_tiocsti=0`, so a session cannot inject
   keystrokes into the owner's terminal, which it shares.
@@ -92,7 +93,7 @@ The policy is kept true over time, not only at install:
   listing recorded right after the install (rules, order, user, DNS exceptions), the resolvers
   and default gateways are still the ones the rules were generated for, the `nftables.conf`
   include is the last statement of that file, every IPv4 route other than the default lies inside a refused range, and
-  `krutrok` is in no group besides `krutrok` and `users` and has no sudo rule, crontab or linger.
+  `krutrok` is in no group besides `krutrok` and `users` and has no sudo rule, crontab, linger or SSH login.
 - `krutrok-egress-check.timer` runs `/usr/local/sbin/krutrok-egress-watchdog` every 2 minutes.
   If the gate fails, it closes admission (removes the marker), stops every session scope in
   `krutrok.slice` and kills every process of the verified UID while that UID still belongs to
@@ -132,8 +133,8 @@ nft rules are gone until the next watchdog tick (at most about 2 minutes), which
 admission and stops all `krutrok` work. In that window a session keeps its scope filter, which
 refuses the backend (bound to `127.0.0.1`), the gateway (tailnet address) and private ranges, but
 cannot restrict ports, so services listening on all addresses are reachable through the resolver
-stub address. Every process of `krutrok`, however it was started (for example over SSH, if the
-account had a key), is subject to the nft rules; the watchdog kills processes outside a session
+stub address. Every process of `krutrok`, however it was started (for example with `sudo -u
+krutrok`), is subject to the nft rules; the watchdog kills processes outside a session
 scope at its next tick, so launcher-only admission is enforced by that periodic cleanup, not
 before such a process starts. If the UID of `krutrok` is reassigned, the watchdog stops only the session scopes,
 never another account's processes. The router's own public address and any port forwards it
@@ -172,7 +173,7 @@ and remove flows against stubbed root commands.
 Re-run `install.sh install` after a change of DNS resolvers, default gateway or routes; the gate
 stops `krutrok` work until then.
 
-`remove` takes out `krutrok`'s lines from `cron.deny` and `at.deny`, the polkit rule, the
+`remove` takes out `krutrok`'s lines from `cron.deny` and `at.deny`, the sshd drop-in, the polkit rule, the
 `tailscaled` drop-in and the ACL, whether or not they predated the install. The first watchdog
 tick after boot runs after `network-online.target` and at least 2 minutes after boot, so a slow
 DHCP does not close admission.
@@ -314,8 +315,8 @@ ones it did not create). A deploy key is kept, made root-only first; the toolcha
 
 **Accepted residual risks (step 1):** the mirror's route check skips default routes, so a VPN or
 policy-routing default could carry it to public addresses outside the denied ranges (none on the
-M5; private, tailnet and local addresses stay denied at packet level); the mirror's growth is not
-budgeted (a full disk makes jobs wait and be rejected, never production); a cancel in the last
+M5; private, tailnet and local addresses stay denied at packet level); the mirror has no
+size limit, but git packs it after a fetch (a full disk makes jobs wait and be rejected, never production); a cancel in the last
 seconds of packaging may still deliver the result. Follow-ups in INFER-564. A route added between two mirror runs is
 caught at the next run; a dispatcher killed outright leaves its units unmonitored until systemd
 restarts it (5 s), when it stops them. Job code can change its own later jobs' results through the

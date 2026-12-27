@@ -628,7 +628,7 @@ phase_source() {  # resolve $1 in the mirror (fetching when needed) and write th
   if [[ $want =~ ^[0-9a-f]{40}$ ]] && mirror_unit has 60 has "$want" </dev/null >/dev/null 2>&1; then
     echo "$want" >"$SPOOL/$id/commit"; return 0
   fi
-  mirror_unit fetch 300 fetch </dev/null 2>&1 | append_log || { echo "cannot fetch the krutrok repo" >"$SPOOL/$id/why"; return 1; }
+  mirror_unit fetch 600 fetch </dev/null 2>&1 | append_log || { echo "cannot fetch the krutrok repo" >"$SPOOL/$id/why"; return 1; }
   if [[ $want =~ ^[0-9a-f]{40}$ ]]; then
     mirror_unit has 60 has "$want" </dev/null >/dev/null 2>&1 || { echo "commit $want is not in the repo" >"$SPOOL/$id/why"; return 1; }
     echo "$want" >"$SPOOL/$id/commit"

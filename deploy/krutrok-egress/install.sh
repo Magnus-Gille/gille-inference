@@ -25,7 +25,8 @@
 #   /usr/local/sbin/krutrok-egress-check the gate: admission marker present, live rules equal
 #                                        expected.txt, resolvers, gateways and UID unchanged, the
 #                                        include line present, no IPv4 route outside the refused
-#                                        ranges, krutrok has no extra group, sudo, cron or linger
+#                                        ranges, krutrok has no extra group, sudo, cron, linger or SSH
+#   49-krutrok.conf in sshd_config.d     DenyUsers krutrok, so sshd is no second way in (INFER-564)
 #   krutrok-egress.service               loads the rules at boot; stopping it (also when
 #                                        nftables.service stops) stops every krutrok process
 #   krutrok-egress-check.timer           runs the gate every 2 minutes; on failure it stops
@@ -56,6 +57,8 @@ SUBID_FILES="$P/etc/subuid $P/etc/subgid"
 TS_RUN=$P/run/tailscale
 POLKIT_RULE=$P/etc/polkit-1/rules.d/49-krutrok-no-linger.rules
 TS_DROPIN=$P/etc/systemd/system/tailscaled.service.d/krutrok-no-localapi.conf
+SSHD_D=$P/etc/ssh/sshd_config.d
+SSHD_DROPIN=$SSHD_D/49-krutrok.conf
 CRON_ALLOW=$P/etc/cron.allow CRON_DENY=$P/etc/cron.deny AT_ALLOW=$P/etc/at.allow AT_DENY=$P/etc/at.deny
 RESOLV=${KRUTROK_RESOLV_CONF:-/etc/resolv.conf}
 GATEWAY_PORT=${GATEWAY_PORT:-8080}
@@ -170,6 +173,9 @@ for pair in "$CRON_ALLOW $CRON_DENY" "$AT_ALLOW $AT_DENY"; do
   if [ -e "\$1" ]; then ! grep -qx $USER_NAME "\$1" || fail "$USER_NAME is allowed in \$1"
   elif [ -e "\$2" ] || [ "\$2" = $CRON_DENY ]; then grep -qx $USER_NAME "\$2" || fail "$USER_NAME is not denied in \$2"; fi
 done
+if [ -d $SSHD_D ]; then
+  grep -qx 'DenyUsers $USER_NAME' $SSHD_DROPIN 2>/dev/null || fail "$SSHD_DROPIN does not deny $USER_NAME"
+fi
 if [ -e $TS_RUN ]; then
   getfacl -p $TS_RUN 2>/dev/null | grep -qx "user:\$(cat $ETC/uid.txt):---\|user:$USER_NAME:---" \\
     || fail "$TS_RUN lacks the ACL that denies $USER_NAME the tailscaled socket"
@@ -431,6 +437,35 @@ deny_schedulers() {  # $1 = add|drop. krutrok may not schedule cron or at jobs.
   fi
 }
 
+sshd_reload() {  # an inactive sshd (socket activation) reads its configuration when it starts
+  local u
+  for u in ssh.service sshd.service; do
+    if systemctl is-active --quiet "$u"; then sudo systemctl reload "$u"; return; fi
+  done
+}
+
+sshd_deny() {  # $1 = add|drop. krutrok may not log in through sshd; the owner uses krutrok-session.
+  if [ "$1" = add ]; then
+    # Without the drop-in directory only an sshd that is not installed is accepted.
+    if ! sudo test -d "$SSHD_D"; then
+      ! command -v sshd >/dev/null || die "sshd is installed but $SSHD_D is missing; cannot deny $USER_NAME"
+      return 0
+    fi
+    printf '%s\n' "# INFER-564: $USER_NAME has no SSH login (deploy/krutrok-egress/install.sh)." \
+      "DenyUsers $USER_NAME" | sudo tee "$SSHD_DROPIN" >/dev/null
+    sudo chmod 0644 "$SSHD_DROPIN"
+    sudo mkdir -p "$P/run/sshd"  # sshd -t and -T need it; it is missing while sshd is idle
+    sudo sshd -t || { sudo rm -f "$SSHD_DROPIN"; die "the sshd configuration would be invalid; drop-in removed"; }
+    # The effective answer: a drop-in that sshd_config does not include would change nothing.
+    sudo sshd -T -C "user=$USER_NAME,host=localhost,addr=127.0.0.1" | grep -Eqi "^denyusers (.* )?$USER_NAME( |\$)" \
+      || { sudo rm -f "$SSHD_DROPIN"; die "sshd does not deny $USER_NAME; drop-in removed"; }
+    sshd_reload || die "cannot reload sshd"
+  elif sudo test -e "$SSHD_DROPIN"; then
+    sudo rm -f "$SSHD_DROPIN"
+    sshd_reload || echo "WARNING: could not reload sshd; it denies $USER_NAME until its next reload" >&2
+  fi
+}
+
 tailscale_socket() {  # $1 = add|drop. tailscaled's LocalAPI can open connections as root for any
   # local user (tailscale nc), outside the uid rules and the scope filter; krutrok may not reach it.
   # ExecStartPre runs after systemd recreates RuntimeDirectory and before the socket exists; its
@@ -641,6 +676,7 @@ install)
   id -u "$USER_NAME" | sudo tee "$ETC/uid.txt" >/dev/null
   edit_nftables_conf add
   deny_schedulers add
+  sshd_deny add
   linger_rule add
   tailscale_socket add
   write_gate "$(paste -sd' ' - <<<"$resolvers")"
@@ -682,6 +718,7 @@ remove)
   done
   edit_nftables_conf drop
   deny_schedulers drop
+  sshd_deny drop
   linger_rule drop
   tailscale_socket drop
   for u in "${UNITS[@]}"; do sudo rm -f "$UNIT_DIR/$u"; done
