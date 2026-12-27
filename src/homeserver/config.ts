@@ -1,3 +1,4 @@
+import { parseSpeechSocket } from "./speech.js";
 import { loadRenderJobsConfig, type RenderJobsConfig } from "./render-jobs.js";
 import { parseGpuModelGttMinBytes, parseGpuUnattributedBaselineBytes } from "./gpu-attribution.js";
 import { loadEnv } from "../env.js";
@@ -495,6 +496,8 @@ export interface HomeserverConfig {
   trustedProxies: string[];
   /** OAuth 2.1 layer for POST /mcp (INFER-518). Off unless HOMESERVER_OAUTH=on. */
   oauth: OAuthConfig;
+  /** `HOMESERVER_TTS_SOCKET` (INFER-706): the speech sidecar's UNIX socket. Empty = POST /v1/audio/speech is off. */
+  ttsSocket: string;
   /** krutrok render-job lane (INFER-562). Off unless HOMESERVER_RENDER_JOBS=on. */
   renderJobs: RenderJobsConfig;
   /**
@@ -1109,6 +1112,7 @@ export function loadConfig(): HomeserverConfig {
       (process.env["HOMESERVER_ACCESS_LOG_HEALTHZ"] ?? "off") === "on" ? "on" : "off",
     redeemRpm: envNum("HOMESERVER_REDEEM_RPM", 10),
     oauth: loadOAuthConfig(process.env),
+    ttsSocket: parseSpeechSocket(process.env["HOMESERVER_TTS_SOCKET"]),
     renderJobs: loadRenderJobsConfig(process.env),
     publicWindowMs: envNum("HOMESERVER_PUBLIC_WINDOW_MS", 600_000),
     feedbackRpm: envNum("HOMESERVER_FEEDBACK_RPM", 5),

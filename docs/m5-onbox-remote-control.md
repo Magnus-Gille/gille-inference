@@ -25,7 +25,7 @@ stays content-blind" and "Secrets and live state never enter Git").
 | Subscription credential | Stored by `claude auth login` under `~/.claude` of `claude-op`, the same identity that runs session tools. Filesystem ownership therefore does not protect it from an approved command. Accepted residual risk: the token is the owner's revocable subscription login, it grants no gateway, owner-key or root authority, and a deny rule blocks the direct read path. Revoke it from claude.ai account settings if a session is suspected of misuse. |
 | Isolation between sessions | `--spawn worktree --capacity 3 --no-create-session-in-dir`: every session is created on demand in its own git worktree; no session runs in the base checkout. |
 | Secrets and live state | OS permissions are the boundary, verified under the service identity at install (see "OS boundary check"). Claude Code `permissions.deny` is defence in depth only. |
-| Network | The Remote Control transport is outbound HTTPS only, with no inbound port. An OS firewall rule keyed on the `claude-op` UID rejects loopback TCP except the gateway port, so tools cannot reach the model backend around gateway admission or the GPU lease. This is a **prerequisite** for starting the service (see "Loopback isolation"). |
+| Network | The Remote Control transport is outbound HTTPS only, with no inbound port. An OS firewall table keyed on the `claude-op` UID allows the public internet over IPv4, the local DNS stub and the gateway port, and rejects other loopback traffic, private, tailnet, link-local and multicast ranges and all IPv6, TCP and UDP alike (INFER-561). Tools can therefore not reach the model backend around gateway admission or the GPU lease, nor other machines at home. This is a **prerequisite** for starting the service (see "Loopback isolation"). |
 | Supervision | systemd **system** unit running as `claude-op` in a **dedicated** tmux socket, `Restart=always`, refusing to start unless the loopback rule is loaded. |
 
 This supervised unit, together with the per-project units below, is the **only** sanctioned Remote Control server on the M5. Do not start
@@ -542,7 +542,12 @@ delete table inet claude_op
 table inet claude_op {
   chain out {
     type filter hook output priority 0; policy accept;
-    meta skuid "claude-op" oifname "lo" tcp dport != 8080 reject
+    meta skuid "claude-op" ip daddr { 127.0.0.53, 127.0.0.54 } meta l4proto { tcp, udp } th dport 53 accept
+    meta skuid "claude-op" oifname "lo" tcp dport 8080 accept
+    meta skuid "claude-op" oifname "lo" reject
+    meta skuid "claude-op" fib daddr type local reject
+    meta skuid "claude-op" ip daddr { 10.0.0.0/8, 100.64.0.0/10, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/4, 255.255.255.255 } reject
+    meta skuid "claude-op" meta nfproto ipv6 reject
   }
 }
 ```
@@ -552,13 +557,25 @@ table inet claude_op {
 ```sh
 #!/bin/sh
 set -eu
-GATEWAY_PORT=8080   # must match firewall.nft
 uid=$(id -u claude-op)
 /usr/sbin/nft -f /etc/claude-op/firewall.nft
-# nft prints skuid numerically by default; accept either form
-/usr/sbin/nft list chain inet claude_op out \
-  | grep -Eq "meta skuid (\"claude-op\"|$uid) oifname \"lo\" tcp dport != $GATEWAY_PORT reject"
+# nft prints the account as a name or as a number, and may add "with icmp ..." to a reject.
+rules=$(/usr/sbin/nft list chain inet claude_op out)
+for rule in 'oifname "lo" tcp dport 8080 accept' 'oifname "lo" reject' 'fib daddr type local reject' \
+  'ip daddr \{ 10\.0\.0\.0/8, .* reject' '(meta nfproto ipv6 reject|reject with icmpv6 port-unreachable)'; do
+  echo "$rules" | grep -Eq "meta skuid (\"claude-op\"|$uid) $rule( with .*)?$" || { echo "missing rule: $rule" >&2; exit 1; }
+done
+# tailscaled opens connections as root for any local user who can reach its socket.
+if [ -e /run/tailscale ]; then
+  getfacl -cp /run/tailscale 2>/dev/null | grep -Eqx "user:(claude-op|$uid):---" \
+    || { echo "/run/tailscale lacks the ACL that denies claude-op the tailscaled socket" >&2; exit 1; }
+fi
 ```
+
+Set the ACL first when you follow these steps by hand:
+`sudo setfacl -m u:claude-op:--- /run/tailscale`. `harden.sh` does it, and a drop-in for `tailscaled.service` sets it again each time tailscaled
+starts. A session that needs a machine on the LAN or the tailnet cannot reach it from here: use the
+gateway, or file an `INFER` ticket.
 
 Deleting the table while the service runs (for example `nft flush ruleset` or an `nftables`
 restart) removes the rule until the next start of `claude-rc`. Stop `claude-rc` **before** such
@@ -569,6 +586,10 @@ Load the rule once now, before the verification below and before the first start
 ```sh
 sudo /etc/claude-op/check-firewall.sh && echo "rule loaded"
 ```
+
+`harden.sh` also installs `claude-op-firewall.service`, which loads the same file at boot before cron
+and the network, so that nothing runs as `claude-op` without the rules while `claude-rc` is down. The
+script denies the account cron, at and linger, and stops if it already has such jobs.
 
 Verify without sending an inference request. The admin identity must be able to connect to the
 backend port (this proves it is listening, so a refusal for `claude-op` means the rule and not a
@@ -753,7 +774,8 @@ change.)
 The installation is accepted only when all of these hold:
 
 1. OS boundary check prints `boundary OK`.
-2. Loopback check prints `loopback OK` and exits 0.
+2. The firewall checks in `harden.sh` print `loopback OK` and `egress OK`. On a host with IPv6,
+   `sudo -u claude-op curl -6 --max-time 5 https://api.anthropic.com/` fails.
 3. `/etc/claude-code/managed-settings.json`, `/etc/claude-op/rc-settings.json` and
    `/etc/claude-op/firewall.nft` are `root:root 0644`, `/etc/claude-op/check-firewall.sh` is
    `root:root 0755`, and `claude-op` cannot write any of them.
@@ -765,7 +787,7 @@ The installation is accepted only when all of these hold:
 6. After `sudo systemctl restart claude-rc` the host reappears as a Remote Control environment.
 7. Stop `claude-rc`, temporarily rename `/etc/claude-op/firewall.nft`, and confirm
    `sudo systemctl start claude-rc` fails; restore the file and confirm it starts and
-   `sudo nft list table inet claude_op` shows the rule.
+   `sudo nft list table inet claude_op` shows the rules.
 8. As `claude-op` inside a session, `ps -eo user= | sort -u` prints only `claude-op` (user names
    only, never command lines).
 

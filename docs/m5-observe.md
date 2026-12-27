@@ -46,6 +46,9 @@ The snapshot contains:
   window still drives its alert, count in `oom_kills_in_window`) in the last 24 h across reboots,
   with victim, uid, cgroup/unit and anon RSS. If the journal cannot be read, active OOM alerts are
   kept and an `observer` alert says so.
+- **jobs**: the heavy-job queue ([`m5-jobs.md`](m5-jobs.md)) from its public ledger: running and
+  waiting entries (project, reserved GiB, times) and why the first one waits. `status` is `absent`
+  when the queue is not installed, `stale` or `error` when the ledger cannot be used.
 - **sessions** (logind's state files in `/run/systemd/sessions`, what `loginctl show-session` reports), **tmux servers**, **cron** entries (a validated schedule and the program name only,
   paused `#PAUSED…` lines marked), enabled **user-manager units** per home.
 

@@ -477,6 +477,43 @@ describe("m5-observe collector", () => {
     expect(cleared[0]).toContain("line1?line2?line3");
   });
 
+  it("INFER-604: the snapshot shows what the job queue runs, what waits and why", () => {
+    const NOW = 1765657200;
+    const GIB = 1024 ** 3;
+    expect(collect().jobs).toEqual({ status: "absent" });
+    const doc = {
+      schema: "m5-jobs-ledger/v1", generated_at: NOW - 5,
+      running: [{ kind: "job", id: "x", project: "dronelab", class: "project", state: "running", mem_bytes: 32 * GIB, started_at: NOW - 60, deadline: NOW + 3600, unit: "m5job-dronelab-x.service" }],
+      queue: [{ position: 1, kind: "lease", id: "y", project: "krrender", class: "project", mem_bytes: 16 * GIB, enqueued_at: NOW - 30 }, "junk"],
+      holds: [], next: "y", blocked: "no_free_slot",
+    };
+    put("/run/m5-jobs/public/ledger.json", JSON.stringify(doc));
+    const snap = collect();
+    expect(snap.jobs).toEqual({
+      status: "ok",
+      running: [{ project: "dronelab", kind: "job", class: "project", mem_gib: 32, started_at: NOW - 60, deadline: NOW + 3600, state: "running" }],
+      queue: [{ project: "krrender", kind: "lease", class: "project", mem_gib: 16, enqueued_at: NOW - 30 }],
+      queued_total: 1, holds: 0, blocked: "no_free_slot",
+    });
+    expect(snap.summary_text).toContain("heavy jobs: running dronelab 32.0 GiB until 2025-12-13T21:20Z; waiting krrender 16.0 GiB since 2025-12-13T20:19Z (reason: no_free_slot)");
+    put("/run/m5-jobs/public/ledger.json", JSON.stringify({ ...doc, blocked: "fence:host_memory" }));
+    expect(collect().summary_text).toContain("(reason: fence:host_memory)");
+    // Numbers no clock or machine can have, and text that could break the report, are dropped.
+    const huge = "9".repeat(400);
+    put("/run/m5-jobs/public/ledger.json", JSON.stringify({ ...doc, blocked: "a\nb",
+      running: [{ ...doc.running[0], project: "x\u001b[2J", mem_bytes: "MEM", started_at: 1e300, deadline: "DEADLINE" }] })
+      .replace('"MEM"', huge).replace('"DEADLINE"', huge));
+    const odd = collect().jobs;
+    expect(odd.running[0]).toMatchObject({ project: "?", mem_gib: null, started_at: null, deadline: null });
+    expect(odd.blocked).toBe("?");
+    put("/run/m5-jobs/public/ledger.json", JSON.stringify({ ...doc, generated_at: NOW - 600 }));
+    expect(collect().jobs).toEqual({ status: "stale" });
+    put("/run/m5-jobs/public/ledger.json", "{");
+    const broken = collect();
+    expect(broken.jobs).toEqual({ status: "error" });
+    expect(broken.summary_text).toContain("heavy jobs: unknown (queue ledger error)");
+  });
+
   it("INFER-604: job-queue units count as supervised only when a fresh ledger lists them at their exact path", () => {
     const NOW = 1765657200;
     const ledger = (generated: number) => JSON.stringify({ schema: "m5-jobs-ledger/v1", generated_at: generated,

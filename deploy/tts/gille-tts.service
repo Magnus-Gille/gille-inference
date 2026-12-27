@@ -1,0 +1,53 @@
+# Swedish text-to-speech sidecar (INFER-706). Installed by deploy/tts/install.sh; do not edit by hand.
+#
+# CPU only and without any network: it serves on /run/gille-tts/tts.sock, in a directory that only
+# root and the gateway's group can enter (Group=, RuntimeDirectoryMode=, UMask=). That group could
+# also read what the gateway's group can read, so those trees are made inaccessible here.
+[Unit]
+Description=Gille Swedish text-to-speech sidecar (CPU, Piper)
+
+[Service]
+Type=simple
+DynamicUser=yes
+User=gille-tts
+Group=gille-gateway
+RuntimeDirectory=gille-tts
+RuntimeDirectoryMode=0750
+UMask=0007
+ExecStart=/opt/gille-tts/current/python/bin/python3 -I /opt/gille-tts/current/tts-server.py --voice /opt/gille-tts/current/voice/sv-se-nst-medium.onnx --socket /run/gille-tts/tts.sock --threads 2
+Environment=OMP_NUM_THREADS=2
+Environment=OPENBLAS_NUM_THREADS=1
+Restart=on-failure
+RestartSec=5
+Nice=5
+CPUQuota=200%
+MemoryMax=1G
+MemorySwapMax=0
+OOMPolicy=stop
+TasksMax=64
+NoNewPrivileges=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+PrivateTmp=true
+PrivateDevices=true
+PrivateNetwork=true
+ProtectSystem=strict
+ProtectHome=true
+InaccessiblePaths=-/etc/gille-inference -/var/lib/gille-inference -/run/home-gateway -/run/user -/srv
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+SystemCallArchitectures=native
+RestrictAddressFamilies=AF_UNIX
+IPAddressDeny=any
+
+[Install]
+WantedBy=multi-user.target

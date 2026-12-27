@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 
 // Static contract checks for deploy/claude-op/harden.sh (INFER-540). The script needs root on the
 // host, so these tests only guard its structure: each heredoc holds exactly the file it writes.
@@ -26,7 +26,7 @@ describe("claude-op harden.sh", () => {
   it("writes only nft syntax into the firewall rule", () => {
     const body = heredoc("NFT");
     expect(body.split("\n")[0]).toBe("table inet claude_op");
-    expect(body).toContain('meta skuid "claude-op" oifname "lo" tcp dport != ${GATEWAY_PORT} reject');
+    expect(body).toContain('meta skuid "claude-op" oifname "lo" tcp dport ${GATEWAY_PORT} accept\n    meta skuid "claude-op" oifname "lo" reject');
     expect(body).not.toMatch(/\b(sudo|systemctl|mv|cmp|echo)\b/);
   });
 
@@ -34,6 +34,80 @@ describe("claude-op harden.sh", () => {
     const body = heredoc("CHK");
     expect(body.startsWith("#!/bin/sh\nset -eu\n")).toBe(true);
     expect(body).not.toMatch(/\b(sudo|systemctl|chmod|mv)\b/);
+  });
+
+  // INFER-561: the real rules and the real start check, in a network namespace of their own.
+  const root = (cmd: string): boolean => spawnSync("unshare", ["-n", "sh", "-c", cmd]).status === 0;
+  it.skipIf(!root("ip link set lo up && nft list ruleset"))("lets the account reach the gateway and the internet, and nothing local", () => {
+    const blocked = /^BLOCKED_V4='(.+)'$/m.exec(src)![1]!;
+    expect(/^BLOCKED_V4='(.+)'$/m.exec(readFileSync("deploy/claude-op/project-rc.sh", "utf8"))![1]).toBe(blocked);
+    const dir = mkdtempSync(join(tmpdir(), "claude-op-nft-"));
+    const uid = "64123";
+    const fill = (text: string): string => text.replaceAll("${GATEWAY_PORT}", "8080").replaceAll("${BLOCKED_V4}", blocked);
+    writeFileSync(join(dir, "firewall.nft"), fill(heredoc("NFT")).replaceAll('"claude-op"', uid));
+    writeFileSync(join(dir, "check.sh"), fill(heredoc("CHK")).replace(/\\([$\\`])/g, "$1")
+      .replaceAll("/etc/claude-op/", `${dir}/`).replace("$(id -u claude-op)", uid).replaceAll("/run/tailscale", `${dir}/tailscale`));
+    writeFileSync(join(dir, "probe.py"), `
+import errno, os, socket, sys
+servers = []
+for port in (8080, 8091):
+    s = socket.socket(); s.bind(("0.0.0.0", port)); s.listen(); servers.append(s)
+os.setuid(int(sys.argv[1]))
+def tcp(host, port):
+    try:
+        s = socket.socket(socket.AF_INET6 if ":" in host else socket.AF_INET); s.settimeout(0.3)
+        s.connect((host, port)); return "open"
+    except TimeoutError: return "sent"
+    except OSError as e: return errno.errorcode[e.errno]
+def udp(host, port):
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try: s.sendto(b"x", (host, port)); return "sent"
+    except OSError as e: return errno.errorcode[e.errno]
+print(tcp("127.0.0.1", 8080), tcp("203.0.113.9", 8080), tcp("127.0.0.1", 8091), tcp("203.0.113.9", 8091),
+      tcp("198.51.100.7", 443), tcp("192.168.1.9", 443), tcp("100.64.0.10", 22), tcp("2001:db8::7", 443),
+      udp("127.0.0.53", 53), udp("127.0.0.1", 9), udp("198.51.100.7", 443), udp("192.168.1.9", 53), udp("100.64.0.10", 53))
+`);
+    const run = (user: string, check: string): string => execFileSync("unshare", ["-n", "sh", "-ec", `
+      ip link set lo up; ip link add d0 type veth peer name d1; ip addr add 203.0.113.9/24 dev d0; ip link set d1 up; ip link set d0 up
+      ip route add default via 203.0.113.1; ip -6 addr add 2001:db8::9/64 dev d0 nodad && ip -6 route add default dev d0 || true
+      ${check}; python3 -I ${dir}/probe.py ${user}`], { encoding: "utf8" }).trim();
+    const no = "ECONNREFUSED"; // a kernel without IPv6 says EAFNOSUPPORT for that one probe
+    // UDP that a rule rejects fails with EPERM in the sender.
+    expect(run(uid, `sh ${dir}/check.sh`).replace("EAFNOSUPPORT", no)).toBe(`open open ${no} ${no} sent ${no} ${no} ${no} sent EPERM sent EPERM EPERM`);
+    expect(run("65534", `sh ${dir}/check.sh`)).toMatch(/^open open open open sent sent sent/); // others are not affected
+    // The start check refuses a file in which one of the rules is gone.
+    const rules = readFileSync(join(dir, "firewall.nft"), "utf8");
+    writeFileSync(join(dir, "firewall.nft"), rules.replace(/^.*nfproto ipv6 reject\n/m, ""));
+    expect(() => run(uid, `sh ${dir}/check.sh`)).toThrow(/missing rule: .*ipv6/);
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("leaves no scheduler that could run as the account outside the unit, and loads the rules at boot (INFER-561)", () => {
+    const start = src.indexOf('echo "== 1b.');
+    const block = src.slice(start, src.indexOf('echo "== 2.'));
+    expect(src.indexOf('sudo mv -f /etc/claude-op/firewall.nft.new')).toBeGreaterThan(start); // stops before it changes the rules
+    const dir = mkdtempSync(join(tmpdir(), "claude-op-cron-"));
+    const etc = join(dir, "etc"), spool = join(dir, "var/spool/cron");
+    mkdirSync(etc, { recursive: true });
+    mkdirSync(join(spool, "crontabs"), { recursive: true });
+    const run = () => spawnSync("bash", ["-c", `set -euo pipefail\nsudo() { "$@"; }\n${block.replaceAll("/etc/", `${etc}/`).replaceAll("/var/spool/cron", spool)}`], { encoding: "utf8" });
+    writeFileSync(join(etc, "at.deny"), "other\n");
+    for (let i = 0; i < 2; i++) expect(run()).toMatchObject({ status: 0, stderr: "" });
+    expect(readFileSync(join(etc, "cron.deny"), "utf8")).toBe("claude-op\n");
+    expect(readFileSync(join(etc, "at.deny"), "utf8")).toBe("other\nclaude-op\n");
+    writeFileSync(join(spool, "crontabs/claude-op"), "@reboot true\n");
+    expect(run()).toMatchObject({ status: 1, stdout: expect.stringContaining("has a crontab") });
+    rmSync(dir, { recursive: true, force: true });
+    const boot = heredoc("FWUNIT");
+    expect(boot).toContain("ExecStart=/usr/sbin/nft -f /etc/claude-op/firewall.nft");
+    expect(boot).toMatch(/^Before=.*\bcron\.service\b.*\bclaude-rc\.service\b/m);
+    expect(boot).toMatch(/^After=nftables\.service$/m);
+  });
+
+  it("denies the account the tailscaled socket, at once and after a tailscaled restart (INFER-561)", () => {
+    expect(src).toContain("if sudo test -e /run/tailscale; then sudo setfacl -m u:claude-op:--- /run/tailscale; fi");
+    expect(src).toContain('"ExecStartPre=-$(command -v setfacl) -m u:claude-op:--- /run/tailscale"');
+    expect(src.indexOf("setfacl -m u:claude-op:--- /run/tailscale; fi")).toBeLessThan(src.indexOf("sudo /etc/claude-op/check-firewall.sh\n"));
   });
 
   it("keeps the unit's isolation and firewall gate", () => {

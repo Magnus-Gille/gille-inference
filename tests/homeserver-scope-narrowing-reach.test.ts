@@ -15,7 +15,7 @@ import { startGateway } from "../src/homeserver/gateway.js";
  */
 
 const DEFAULTS: KeyDefaults = { rpm: 1000, tpm: 1_000_000, dailyTokenBudget: 0, maxParallel: 2 };
-const SCOPES: KeyScope[] = ["admin", "agent", "ask", "inference", "monitor", "render", "maintenance"];
+const SCOPES: KeyScope[] = ["admin", "agent", "ask", "inference", "monitor", "render", "tts", "maintenance"];
 
 interface Probe { name: string; method: "GET" | "POST" | "DELETE"; path: string; body?: unknown }
 const ROUTES: Probe[] = [
@@ -43,6 +43,7 @@ const ROUTES: Probe[] = [
   { name: "POST /delegate", method: "POST", path: "/delegate", body: {} },
   { name: "POST /v1/chat/completions", method: "POST", path: "/v1/chat/completions", body: {} },
   { name: "POST /v1/embeddings", method: "POST", path: "/v1/embeddings", body: {} },
+  { name: "POST /v1/audio/speech", method: "POST", path: "/v1/audio/speech", body: {} },
   { name: "POST /v1/render/jobs", method: "POST", path: "/v1/render/jobs", body: {} },
   { name: "GET /v1/render/jobs/:id", method: "GET", path: "/v1/render/jobs/r-000000000000-20261210t000000-00000000" },
 ];
