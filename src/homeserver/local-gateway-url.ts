@@ -1,4 +1,4 @@
-/** Approved gateway address for lab-only Halogen runs (#323). No I/O here. */
+/** Approved gateway address for operator tools that send the admin credential (#323). No I/O here. */
 import { networkInterfaces } from "node:os";
 
 function defaultLocalAddresses(): string[] {

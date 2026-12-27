@@ -1,5 +1,9 @@
 # FRAMES oracle diagnostic — where is the local deep-research gap? (2026-06-22)
 
+> **Removed tools (2026-12-27, INFER-715):** `frames-eval.ts`, `frames-regrade.ts` and
+> `frames-numeric-rederive.ts` were finished one-off experiments
+> and are gone from the tree. The last commit that has them is `00a1fda2`. The results here stand.
+
 **Question:** the deep-research pipeline trails Claude by ~0.4–0.5 on our blind judge. Is the
 bottleneck **retrieval**, **reading**, **multi-hop reasoning**, or **synthesis**? Prior work tuned
 *synthesis* (distill / reground / brain swap) and a bigger local brain (gpt-oss-120b) made it *worse* —

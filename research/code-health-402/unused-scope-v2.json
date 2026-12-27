@@ -20,7 +20,6 @@
   "required_operator_roots": [
     "scripts/qualify-m3.ts",
     "scripts/export-m5-adoption-evidence.ts",
-    "scripts/run-halogen-compatibility.ts",
     "scripts/retention-cli.ts",
     "scripts/gate-c-loadtest.mjs",
     "scripts/monitor-mcp.mjs"
@@ -28,9 +27,8 @@
   "operator_root_evidence": [
     { "root": "scripts/qualify-m3.ts", "source": "tests/qualify-m3-cli.test.ts", "line": 19, "pattern": "scripts/qualify-m3.ts" },
     { "root": "scripts/export-m5-adoption-evidence.ts", "source": "tests/homeserver-adoption-evidence-bundle.test.ts", "line": 11, "pattern": "export-m5-adoption-evidence.js" },
-    { "root": "scripts/run-halogen-compatibility.ts", "source": "tests/halogen-runtime-cli.test.ts", "line": 16, "pattern": "run-halogen-compatibility.ts" },
     { "root": "scripts/retention-cli.ts", "source": "scripts/retention-cli.ts", "line": 3, "pattern": "retention-cli.ts — the IO composition root" },
-    { "root": "scripts/gate-c-loadtest.mjs", "source": "docs/migration-go-no-go-plan.md", "line": 135, "pattern": "scripts/gate-c-loadtest.mjs" },
+    { "root": "scripts/gate-c-loadtest.mjs", "source": "docs/migration-go-no-go-plan.md", "line": 138, "pattern": "scripts/gate-c-loadtest.mjs" },
     { "root": "scripts/monitor-mcp.mjs", "source": "deploy/README.md", "line": 169, "pattern": "scripts/monitor-mcp.mjs" }
   ],
   "consumer_entry_globs": {
@@ -65,9 +63,6 @@
     "tests/homeserver-m3-qualification.test.ts",
     "tests/qualify-m3-cli.test.ts",
     "tests/homeserver-adoption-evidence-bundle.test.ts",
-    "tests/halogen-host-operations.test.ts",
-    "tests/halogen-host-operations-cleanup.test.ts",
-    "tests/halogen-runtime-cli.test.ts",
     "tests/homeserver-retention-registry.test.ts",
     "tests/homeserver-retention-enforcement.test.ts"
   ],

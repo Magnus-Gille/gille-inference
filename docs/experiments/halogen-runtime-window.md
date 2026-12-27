@@ -3,6 +3,9 @@
 Status: **closed** (2026-12-25). The candidate was not adopted; see
 [the decision](halogen-flash-next.md). Do not open a new window from this document.
 
+The scripts, modules, tests and fixtures named below were removed on 2026-12-27 (INFER-715). The last
+commit that has them is `00a1fda2`.
+
 This is the first, non-production load gate for [#317](https://github.com/Magnus-Gille/gille-inference/issues/317).
 It does not promote the model, expose an endpoint, or qualify agent usefulness.
 

@@ -9,6 +9,9 @@
 > selected S1-Hybrid as the production steady state; local L1 is now a re-testable option rather
 > than the assumed destination. See [`architecture.md`](./architecture.md).
 
+> **Removed tools (2026-12-27, INFER-715):** the `t2-*.ts` scripts named below were finished one-off experiments
+> and are gone from the tree. The last commit that has them is `00a1fda2`. The results here stand.
+
 This is the concrete, runnable form of RQ6 (how much of usage can be offloaded) and RQ7 (how should the orchestrator route). It is a **gate-based** plan: each gate is a set of tests with a pass threshold; passing a gate unlocks a migration state. On every fail there is a **way forward** — a direction (architecture or implementation change), deliberately left as a direction to be designed when we actually hit it.
 
 ---

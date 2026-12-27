@@ -3,7 +3,7 @@
  *
  * Two tiers of matching:
  *   1. normalizeAnswer + looseAnswerMatch  (deterministic, numeric-aware, word-level substring)
- *   2. Falls through to LLM judge in frames-eval.ts if tier-1 returns false
+ *   2. Falls through to the caller's LLM judge if tier-1 returns false
  *
  * Deliberately avoids any imports beyond Node builtins so it is unit-testable offline.
  */

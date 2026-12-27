@@ -24,7 +24,7 @@ import {
 } from "../src/homeserver/gpu-window-launcher.js";
 import { unitIsGone } from "../src/homeserver/gpu-unit-guard.js";
 import { captureCommand, localUnitReader } from "../src/homeserver/gpu-unit-reader.js";
-import { parseGatewayBaseUrl } from "../src/homeserver/halogen-gateway-url.js";
+import { parseGatewayBaseUrl } from "../src/homeserver/local-gateway-url.js";
 import { childEnvironmentWithoutMaintenanceKey } from "../src/homeserver/maintenance-window-client.js";
 import { loadModels, runningSnapshot, unloadAll } from "../src/homeserver/strix-residency.js";
 

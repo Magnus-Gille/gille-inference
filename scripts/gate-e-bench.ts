@@ -692,7 +692,7 @@ async function runA2D1Task(
   const corpus = loadCorpus(task.corpusRef);
   const sources = corpusSourcesToSources(corpus.sources);
 
-  // Build stub search/reader from the frozen corpus (same pattern as frames-eval.ts)
+  // Build stub search/reader from the frozen corpus
   const stubSearch = {
     name: "frozen-frames-corpus",
     async search(_q: string) {
