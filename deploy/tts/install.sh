@@ -110,7 +110,7 @@ install)
   if [[ -f $UNIT_FILE ]]; then old_unit=$ROOT/previous.service; cp "$UNIT_FILE" "$old_unit"; fi
   # From here a failure or a signal puts the earlier release back, or leaves the unit stopped.
   restore() {
-    trap - EXIT TERM INT HUP; set +e   # go through every step
+    trap - EXIT; trap '' TERM INT HUP; set +e   # go through every step, also after a second signal
     journalctl -u "$UNIT" -n 20 --no-pager >&2 || true
     systemctl disable --now "$UNIT" >/dev/null 2>&1 || true
     if [[ -n $old && -d $ROOT/$old && -n $old_unit ]]; then

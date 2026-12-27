@@ -68,7 +68,7 @@ export function parseSpeechRequest(value: unknown): SpeechRequest | { param: str
 }
 
 export class SpeechBackendError extends Error {
-  constructor(readonly kind: "busy" | "unavailable") {
+  constructor(readonly kind: "busy" | "too_long" | "unavailable") {
     super(`speech sidecar ${kind}`);
     this.name = "SpeechBackendError";
   }
@@ -84,7 +84,7 @@ export async function synthesizeSpeech(socketPath: string, req: SpeechRequest, s
   }, SPEECH_TIMEOUT_MS, socketPath));
   if (resp.status !== 200 || resp.body === null) {
     await resp.body?.cancel().catch(() => undefined);
-    throw new SpeechBackendError(resp.status === 503 ? "busy" : "unavailable");
+    throw new SpeechBackendError(resp.status === 503 ? "busy" : resp.status === 422 ? "too_long" : "unavailable");
   }
   const chunks: Uint8Array[] = [];
   let total = 0;

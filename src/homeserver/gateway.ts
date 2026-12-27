@@ -4848,6 +4848,10 @@ async function handleSpeech(
         refuse(makeError("server_busy", { retryAfterSeconds: cfg.busyRetryAfterSeconds, busyReason: "upstream_busy" }), "upstream_unavailable", "server_busy");
         return ZERO_RESULT;
       }
+      if (err instanceof SpeechBackendError && err.kind === "too_long") {
+        refuse(makeError("invalid_request_error", { param: "input", message: "input is more than 5 minutes of speech." }), "bad_request", "invalid_request_error");
+        return spoken; // the work was done
+      }
       const kind = err instanceof SpeechBackendError ? "upstream_unavailable" : classifyUpstreamError(err);
       if (kind === null) throw err;
       refuse(projectUpstreamError(kind, cfg.busyRetryAfterSeconds), kind, kind);

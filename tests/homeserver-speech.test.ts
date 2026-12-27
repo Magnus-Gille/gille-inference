@@ -126,7 +126,7 @@ describe("POST /v1/audio/speech", () => {
 
   it("maps sidecar faults without passing its body on", async () => {
     const k = key("tts");
-    for (const [status, body, expected] of [[503, "x", 503], [400, "secret", 502], [200, "not audio", 502]] as const) {
+    for (const [status, body, expected] of [[503, "x", 503], [400, "secret", 502], [422, "secret", 400], [200, "not audio", 502]] as const) {
       answer = { status, body: Buffer.from(body) };
       const r = await speak(k);
       expect(r.status).toBe(expected);

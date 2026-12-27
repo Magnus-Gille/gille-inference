@@ -1038,7 +1038,8 @@ Any other field or value gives `400 invalid_request_error`; a body over 32 KiB g
 answer is the whole file, `audio/wav` (mono, 16-bit, 22.05 kHz), with `Cache-Control: no-store`.
 
 One character counts as one token against the key's rpm, tpm, daily and credit limits; a failed call
-costs nothing, but a call that the client abandons while it is spoken is charged. Speech runs on the CPU in two slots of its own, so it never takes the GPU slot, but it
+costs nothing, except that a call the client abandons while it is spoken, or a text that gives more than
+5 minutes of audio (`400`), is charged. Speech runs on the CPU in two slots of its own, so it never takes the GPU slot, but it
 is refused during a maintenance window like other inference. When the sidecar is busy the answer is
 `503 server_busy`, when it is down `502`, and after 60 seconds `504`. Text and audio are never
 logged or stored, also for owner keys. The model is not listed in `/v1/models`.
