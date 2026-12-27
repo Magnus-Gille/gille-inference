@@ -96,7 +96,7 @@ import { sweepCodeLoopSandboxes } from "./code-loop.js";
 import { gatewayRelease } from "./gateway-release.js";
 import { stopTransientCodeLoopUnit } from "./code-loop-cage.js";
 import { probeCodeLoopTransport } from "./code-loop-transport.js";
-import { recordRequest, recordAdmissionRejection, recordRateLimited, recordTtft, recordAudioSeconds, recordImagesGenerated, recordDegeneracyDetected, recordEmptyCompletion, recordServedModelMismatchShadow, recordReviewCascade, inflightInc, inflightDec, currentM5InflightRequests, lastM5InferenceAt, renderMetrics } from "./metrics.js";
+import { recordRequest, recordAdmissionRejection, recordRateLimited, recordTtft, recordAudioSeconds, recordImagesGenerated, recordDegeneracyDetected, recordEmptyCompletion, recordServedModelMismatchShadow, recordReviewCascade, inflightInc, inflightDec, currentM5InflightRequests, lastM5InferenceAt, isCodeLoopActive, renderMetrics } from "./metrics.js";
 import { recordFeedback } from "./feedback.js";
 import { modelEvalsPayload } from "./model-evals-portal.js";
 import { readHostDashboard } from "./host-dashboard.js";
@@ -5120,7 +5120,9 @@ export function startGateway(
     const lanes = occupancy.lanes.reduce((sum, lane) => ({ inflight: sum.inflight + lane.inflight, queued: sum.queued + lane.queuedTotal }), { inflight: 0, queued: 0 });
     let asyncJobs: number | null = null;
     try {
-      asyncJobs = (askJobs.store?.activeAcrossOwners().length ?? 0) + (cfg.imageUrl !== "" ? listActiveImageJobs(0).total : 0);
+      asyncJobs = (askJobs.store?.activeAcrossOwners().length ?? 0) + (cfg.imageUrl !== "" ? listActiveImageJobs(0).total : 0)
+        // A code_loop run can work for a long time without a request to a model.
+        + (isCodeLoopActive() ? 1 : 0);
     } catch { /* unknown: the reader treats null as busy */ }
     return {
       lastInferenceAtMs: lastM5InferenceAt(),

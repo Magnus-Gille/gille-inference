@@ -69,16 +69,19 @@ stage() {
 put() { install -D -o root -g root -m "$1" "$STAGE/$2" "$3"; }
 
 verify() {
-  local fail=0 f u env
-  while read -r f u; do
-    cmp -s "$STAGE/$f" "$u" || { echo "DIFFERS from $SHA: $u"; fail=1; }
+  local fail=0 f u mode env
+  while read -r f u mode; do
+    if [ -L "$u" ] || ! cmp -s "$STAGE/$f" "$u"; then echo "DIFFERS from $SHA: $u"; fail=1
+    elif [ "$(stat -c '%u:%g %a' "$u")" != "0:0 $mode" ]; then echo "$u is not root's with mode $mode"; fail=1; fi
   done <<EOT
-m5-restart-guard.py $BIN
-m5-restart-guard.service $UNITS/m5-restart-guard.service
-m5-restart-guard.timer $UNITS/m5-restart-guard.timer
-50-m5-restart-guard.conf $DROPIN
-90-inference.conf $NRCONF
+m5-restart-guard.py $BIN 755
+m5-restart-guard.service $UNITS/m5-restart-guard.service 644
+m5-restart-guard.timer $UNITS/m5-restart-guard.timer 644
+50-m5-restart-guard.conf $DROPIN 644
+90-inference.conf $NRCONF 644
 EOT
+  # What follows runs the program, and needrestart runs its configuration as code: only the reviewed ones.
+  [ "$fail" = 0 ] || return 1
   for u in m5-restart-guard.service m5-restart-guard.timer; do
     [ -z "$(systemctl show -p DropInPaths --value "$u")" ] || { echo "$u has drop-ins"; fail=1; }
     [ "$(systemctl show -p NeedDaemonReload --value "$u")" = no ] || { echo "$u needs daemon-reload"; fail=1; }
@@ -122,9 +125,12 @@ case $cmd in
     # The drop-in goes first: Brokkr's job cannot start without the files the guard writes.
     rm -f "$DROPIN"
     rmdir "$(dirname "$DROPIN")" 2>/dev/null || true
-    owner_systemctl daemon-reload
-    systemctl disable --now m5-restart-guard.timer
-    systemctl stop m5-restart-guard.service
+    owner_systemctl daemon-reload || echo "WARNING: $OWNER's user manager did not reload; if it runs, run 'systemctl --user daemon-reload' there, or $BROKKR fails" >&2
+    # Either may be missing after an interrupted installation, or when this is run again.
+    for u in m5-restart-guard.timer m5-restart-guard.service; do
+      systemctl disable --now "$u" 2>/dev/null || true
+      ! systemctl is-active --quiet "$u" || die "$u is still active; nothing more was removed"
+    done
     rm -f "$UNITS/m5-restart-guard.service" "$UNITS/m5-restart-guard.timer" "$BIN" "$NRCONF"
     systemctl daemon-reload
     rm -rf /run/m5-restart-guard /var/lib/m5-restart-guard

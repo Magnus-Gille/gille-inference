@@ -61,6 +61,20 @@ bash "$installer" install "$sha" "$repo"
 bash "$installer" verify "$sha" "$repo" | grep -qx 'verify OK'
 [ "$(night)" = reboot ] || fail 'an idle M5 must keep its nightly restart'
 
+echo '== verify never runs a program or configuration that is not the reviewed one'
+bin=/usr/local/libexec/m5-restart-guard; nrconf=/etc/needrestart/conf.d/90-inference.conf
+for f in "$bin" "$nrconf"; do
+  cp -p "$f" /root/saved
+  if [ "$f" = "$bin" ]; then printf '#!/bin/sh\ntouch /root/ran\n' > "$f"; else echo 'system("touch /root/ran");' >> "$f"; fi
+  ! bash "$installer" verify "$sha" "$repo" || fail "verify accepted a changed $f"
+  cp -p /root/saved "$f"
+  chmod 0666 "$f"
+  ! bash "$installer" verify "$sha" "$repo" || fail "verify accepted a writable $f"
+  cp -p /root/saved "$f"
+done
+[ ! -e /root/ran ] || fail 'verify ran a changed file'
+bash "$installer" verify "$sha" "$repo" | grep -qx 'verify OK'
+
 echo '== a library upgrade'
 pid() { systemctl show -p MainPID --value "$1"; }
 before="$(pid home-gateway) $(pid llama-swap)"; ordinary=$(pid ci-ordinary)
@@ -108,6 +122,8 @@ rm -r /run/m5-restart-guard
 
 echo '== remove'
 bash "$installer" remove
+bash "$installer" remove  # again, with nothing left
+[ ! -e "$bin" ] && [ ! -e "$nrconf" ] || fail 'remove left files behind'
 [ "$(night)" = reboot ] || fail 'remove must give Brokkr its job back'
 [ "$(pid home-gateway) $(pid llama-swap)" = "$before" ] || fail 'a service was restarted along the way'
 echo 'restart guard OK'

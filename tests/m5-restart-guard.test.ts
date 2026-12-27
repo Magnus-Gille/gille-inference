@@ -150,6 +150,45 @@ describe("m5-restart-guard: services on old libraries", () => {
     expect(existsSync(join(root, "run/reboot-required"))).toBe(true);
   });
 
+  it("takes its own request back when nothing waits any more, and leaves the packages' requests", () => {
+    stale("home-gateway.service");
+    at(NOW);
+    expect(at(NOW + 3 * DAY).restart_due).toBe(true);
+    stale();
+    expect(at(NOW + 3 * DAY + 3600)).toMatchObject({ restart_due: false, reboot_required_since: null });
+    expect([existsSync(join(root, "run/reboot-required")), existsSync(join(root, "run/reboot-required.pkgs"))]).toEqual([false, false]);
+
+    put("run/reboot-required", "x");
+    stale("home-gateway.service");
+    at(NOW + 4 * DAY);
+    at(NOW + 7 * DAY);
+    stale();
+    at(NOW + 7 * DAY + 3600);
+    expect(existsSync(join(root, "run/reboot-required"))).toBe(true);
+
+    put("run/reboot-required.pkgs", "libc6\nm5-restart-guard\n");
+    at(NOW + 7 * DAY + 3660);
+    expect(get("run/reboot-required.pkgs")).toBe("libc6\n");
+    expect(existsSync(join(root, "run/reboot-required"))).toBe(true);
+  });
+
+  it("tries again after ten minutes when a scan failed", () => {
+    put("nr", "");
+    at(NOW, "needrestart did not list services (exit 0)\n");
+    stale();
+    expect(at(NOW + 599).scan_at).toBeNull();
+    expect(at(NOW + 600)).toMatchObject({ started_at: NOW, scan_at: NOW + 600 });
+  });
+
+  it("dates the state after a slow scan, not before it", () => {
+    put("bin/needrestart", "#!/bin/sh\nsleep 2\necho NEEDRESTART-VER: 3.11\n", 0o755);
+    const t = Date.now();
+    put("run/home-gateway/activity.json", "{}");
+    const r = spawnSync("python3", ["-I", GUARD, "update", "--root", root, "--bin", `${join(root, "bin")}:/usr/bin:/bin`], { encoding: "utf8" });
+    expect(r.status).toBe(0);
+    expect(JSON.parse(get("run/m5-restart-guard/state.json")).generated_at * 1000).toBeGreaterThanOrEqual(t + 1000);
+  });
+
   it("never asks for a restart because of an agent session", () => {
     stale("agy-rc-mariefred.service");
     at(NOW);
@@ -166,7 +205,7 @@ describe("m5-restart-guard: services on old libraries", () => {
     put("proc/sys/kernel/random/boot_id", "boot-2\n");
     rmSync(join(root, "run/reboot-required"));
     stale();
-    expect(at(NOW + 3700)).toMatchObject({ scan_at: NOW + 3700, deferred: [], reboot_required_since: null });
+    expect(at(NOW + 3700)).toMatchObject({ started_at: NOW + 3700, scan_at: NOW + 3700, deferred: [], reboot_required_since: null });
   });
 });
 

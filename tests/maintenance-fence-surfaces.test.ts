@@ -238,6 +238,10 @@ describe("a model hold (INFER-700)", () => {
     await hold({ on: true, model: "m2", ttlSeconds: 60 });
     await vi.waitFor(() => expect(published()).toMatchObject({ model_hold: true }));
     await hold({ on: false });
+    const { setCodeLoopActive } = await import("../src/homeserver/metrics.js");
+    setCodeLoopActive(true);
+    await vi.waitFor(() => expect(published()).toMatchObject({ async_jobs: 1 }));
+    setCodeLoopActive(false);
     const before = Date.now();
     expect((await chat("m1")).status).toBe(200);
     await vi.waitFor(() => expect(published()["last_inference_at_ms"]).toBeGreaterThanOrEqual(before));

@@ -1345,9 +1345,11 @@ def restart_guard_state(ctx):
     if (not isinstance(deferred, list) or len(deferred) > 200 or not isinstance(busy, list) or len(busy) > 100
             or not all(isinstance(b, str) for b in busy) or not _int_in(limit, 1, 366 * 86400)
             or not all(isinstance(d, dict) and isinstance(d.get("unit"), str) and when(d.get("since")) for d in deferred)
-            or not all(doc.get(k) is None or when(doc[k]) for k in ("reboot_required_since", "scan_at"))):
+            or not all(doc.get(k) is None or when(doc[k]) for k in ("reboot_required_since", "scan_at"))
+            or not when(doc.get("started_at"))):
         return bad("invalid fields")
     return {"status": "ok", "generated_at": doc["generated_at"], "limit_s": limit, "scan_at": doc.get("scan_at"),
+            "started_at": doc["started_at"],
             "busy": [label(b, 80) for b in busy],
             "deferred": [{"unit": label(d["unit"], 80), "since": d["since"]} for d in deferred],
             "reboot_required_since": doc.get("reboot_required_since")}
@@ -1361,7 +1363,7 @@ def restart_guard_alerts(ctx, rg):
     if rg["status"] != "ok":
         return [alert("restart-guard", "observer", "restart guard state unusable (%s); overdue restarts are not shown" % rg["reason"])]
     out = []
-    if rg["scan_at"] is None or ctx.now - rg["scan_at"] > 86400:
+    if ctx.now - (rg["started_at"] if rg["scan_at"] is None else rg["scan_at"]) > 86400:
         out.append(alert("restart-guard", "observer", "restart guard has not been able to list services on old libraries for a day"))
     limit = rg["limit_s"]
     for d in rg["deferred"]:

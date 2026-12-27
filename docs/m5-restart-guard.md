@@ -23,8 +23,8 @@ The reboot is what gives every service the new libraries, so there is one planne
 
 `m5-restart-guard` never restarts or stops anything itself.
 
-**Busy** is any of: a request open or queued; inference in the last 15 minutes; an unfinished `ask` or
-image job; a model hold; a guest or exclusive maintenance fence; an active `gille-evals@*`,
+**Busy** is any of: a request open or queued; inference in the last 15 minutes; an unfinished `ask`,
+image or `code_loop` job; a model hold; a guest or exclusive maintenance fence; an active `gille-evals@*`,
 `gille-evals-fetch`, `canary-*`, `gate-b-*`, `roster-*`, `gille-gpu-*`, `m5job-*`, `krutrok-render-*` or
 `krutrok-gpufence-*` unit; gateway or unit state that cannot be read.
 
@@ -40,6 +40,7 @@ image job; a model hold; a guest or exclusive maintenance fence; an active `gill
 
 - After **3 days** on old libraries, `m5-restart-guard` sets `/run/reboot-required`, as Ubuntu's own
   packages do, and names itself in `/run/reboot-required.pkgs`. Many updates (libc, the kernel) set it at once.
+  It takes its own request back if the services have been restarted in another way, such as a deploy.
 - After **7 days**, for a service or a pending reboot, `m5-observe` raises the warning `restart_overdue`,
   which is pushed to the owner. Work is never interrupted by force; a person decides.
 - Agent sessions (`claude-rc*`, `agy-rc-*`) are listed and warned about in the same way, but never ask

@@ -38,6 +38,8 @@ QUIET_S = 15 * 60           # no inference for this long before the M5 counts as
 ACTIVITY_MAX_AGE_S = 90     # the gateway writes every 15 s
 STATE_MAX_AGE_S = 180       # this program runs every minute
 SCAN_EVERY_S = 3600
+SCAN_RETRY_S = 600          # after a scan that failed
+SCAN_TIMEOUT_S = 100        # with the minute between runs, still within STATE_MAX_AGE_S
 
 # Long-running services excluded in deploy/needrestart/90-inference.conf. Their age asks for a restart.
 PROTECTED = ("home-gateway.service", "llama-swap.service", "gille-eval-cpu@*.service")
@@ -156,7 +158,7 @@ def units_busy(host):
 
 def scan(host):
     """Services that still map a replaced library, from needrestart in list mode, or None."""
-    rc, out = host.run(["needrestart", "-b", "-l", "-r", "l"], 180)
+    rc, out = host.run(["needrestart", "-b", "-l", "-r", "l"], SCAN_TIMEOUT_S)
     lines = out.splitlines()
     # Its version line comes first: without it, no list means "failed", not "nothing to restart".
     if rc != 0 or not any(x.startswith("NEEDRESTART-VER:") for x in lines):
@@ -182,7 +184,9 @@ def load_memory(host, boot):
     since = {u: t for u, t in m.get("since", {}).items() if UNIT_RE.match(u) and is_int(t)}
     return {
         "boot_id": boot,
+        "started_at": m["started_at"] if is_int(m.get("started_at")) else None,
         "since": since,
+        "flag_ours": m.get("flag_ours") is True,
         "flag_since": m["flag_since"] if is_int(m.get("flag_since")) else None,
         "scan_at": m["scan_at"] if is_int(m.get("scan_at")) else None,
         "tried_at": m["tried_at"] if is_int(m.get("tried_at")) else None,
@@ -190,7 +194,7 @@ def load_memory(host, boot):
 
 
 def request_restart(host):
-    """Set the flag that Ubuntu's own packages set, naming this program as the reason."""
+    """Set the flag that Ubuntu's own packages set, naming this program as the reason. True if it was not set."""
     pkgs = host.p(FLAG + ".pkgs")
     fd = os.open(pkgs, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o644)
     with os.fdopen(fd, "r+") as f:
@@ -199,13 +203,37 @@ def request_restart(host):
             f.write(("" if not text or text.endswith("\n") else "\n") + FLAG_PKG + "\n")
     if not os.path.lexists(host.p(FLAG)):
         host.write(FLAG, "*** System restart required ***\n", 0o644)
+        return True
+    return False
+
+
+def withdraw_restart(host, flag_ours):
+    """Nothing waits any more, for example after a deploy: take back this program's request, never another's."""
+    pkgs = host.p(FLAG + ".pkgs")
+    try:
+        fd = os.open(pkgs, os.O_RDONLY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        return
+    with os.fdopen(fd) as f:
+        names = f.read(1 << 20).splitlines()
+    if FLAG_PKG not in names:
+        return
+    others = [n for n in names if n != FLAG_PKG]
+    if others:
+        host.write(FLAG + ".pkgs", "\n".join(others) + "\n", 0o644)
+        return
+    os.unlink(pkgs)
+    if flag_ours and os.path.lexists(host.p(FLAG)):
+        os.unlink(host.p(FLAG))
 
 
 def update(host):
     now = int(host.now())
     mem = load_memory(host, boot_id(host))
+    mem["started_at"] = min(mem["started_at"] or now, now)
+    wait = SCAN_EVERY_S if mem["scan_at"] == mem["tried_at"] else SCAN_RETRY_S
     # A clock set back must not stop the scans.
-    if mem["tried_at"] is None or not 0 <= now - mem["tried_at"] < SCAN_EVERY_S:
+    if mem["tried_at"] is None or not 0 <= now - mem["tried_at"] < wait:
         mem["tried_at"] = now
         units = scan(host)
         if units is not None:
@@ -213,14 +241,18 @@ def update(host):
             mem["since"] = {u: min(mem["since"].get(u, now), now) for u in units}
     due = any(matches(u, PROTECTED) and now - t >= REQUEST_AFTER_S for u, t in mem["since"].items())
     failed = False
-    if due:
-        try:
-            request_restart(host)
-        except OSError as e:
-            failed = True
-            print("cannot set the reboot-required flag: %s" % e.__class__.__name__, file=sys.stderr)
+    try:
+        if due:
+            mem["flag_ours"] = request_restart(host) or mem["flag_ours"]
+        else:
+            withdraw_restart(host, mem["flag_ours"])
+            mem["flag_ours"] = False
+    except OSError as e:
+        failed = True
+        print("cannot change the reboot-required flag: %s" % e.__class__.__name__, file=sys.stderr)
     flagged = os.path.lexists(host.p(FLAG))
     mem["flag_since"] = (min(mem["flag_since"] or now, now)) if flagged else None
+    now = int(host.now())  # the scan took time; the state is as old as the checks below
     busy = gateway_busy(host) + units_busy(host)
     host.write(MEMORY, json.dumps(mem) + "\n", 0o600)
     # The order matters: the state that `allow` calls fresh never comes before the mode that goes with it.
@@ -233,6 +265,7 @@ def update(host):
                      for u, t in sorted(mem["since"].items())],
         "reboot_required_since": mem["flag_since"],
         "restart_due": due,
+        "started_at": mem["started_at"],
         "scan_at": mem["scan_at"],
         "limit_s": LIMIT_S,
     }) + "\n", 0o644)

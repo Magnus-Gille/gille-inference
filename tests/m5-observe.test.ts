@@ -1096,7 +1096,7 @@ describe("m5-observe collector", () => {
     const now = 1765657200;
     const day = 86400;
     const state = (over: Record<string, unknown> = {}) => put("/run/m5-restart-guard/state.json", JSON.stringify({
-      schema: "m5-restart-guard/v1", generated_at: now, busy: [], deferred: [], reboot_required_since: null, scan_at: now, limit_s: 7 * day, ...over,
+      schema: "m5-restart-guard/v1", generated_at: now, busy: [], deferred: [], reboot_required_since: null, started_at: now, scan_at: now, limit_s: 7 * day, ...over,
     }));
     const found = (snap: any) => snap.alerts.filter((a: any) => a.key.startsWith("restart-")).map((a: any) => `${a.severity} ${a.key}`);
 
@@ -1116,9 +1116,15 @@ describe("m5-observe collector", () => {
       expect(found(snap).sort()).toEqual(["warning restart-overdue:home-gateway.service", "warning restart-overdue:host"]);
     });
 
+    it("does not warn about a first scan that failed until a day has passed", () => {
+      state({ scan_at: null, started_at: now - day });
+      expect(found(collect())).toEqual([]);
+    });
+
     it.each([
       { generated_at: now - 601 }, { schema: "x" }, { deferred: [{ unit: 1, since: now }] }, { busy: "no" }, { limit_s: 0 },
-      { reboot_required_since: "x" }, { scan_at: null }, { scan_at: now - day - 1 },
+      { reboot_required_since: "x" }, { started_at: null },
+      { scan_at: null, started_at: now - day - 1 }, { scan_at: now - day - 1 },
     ])("warns when the state cannot be trusted: %j", (over) => {
       state(over);
       expect(found(collect())).toEqual(["warning restart-guard"]);
