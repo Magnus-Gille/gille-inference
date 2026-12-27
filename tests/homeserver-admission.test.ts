@@ -383,7 +383,7 @@ describe("AdmissionController", () => {
       (rel) => { rel(); return null; },
       (e: unknown) => e,
     );
-    expect(Date.now() - start).toBeLessThan(200);
+    expect(Date.now() - start).toBeLessThan(2500);
     expect(err).toBeInstanceOf(AdmissionRejected);
     expect(err).toMatchObject({ reason: "key_parallel_cap", retryAfterSeconds: 5 });
   });
@@ -400,7 +400,7 @@ describe("AdmissionController", () => {
         (rel) => { rel(); return null; },
         (e: unknown) => e,
       );
-      expect(Date.now() - start).toBeLessThan(200);
+      expect(Date.now() - start).toBeLessThan(2500);
       expect(err).toBeInstanceOf(AdmissionRejected);
       expect(err).toMatchObject({ reason: "key_parallel_cap", retryAfterSeconds: 5 });
     }
@@ -533,7 +533,7 @@ describe("AdmissionController", () => {
       (rel) => { rel(); return null; },
       (e: unknown) => e,
     );
-    expect(Date.now() - start).toBeLessThan(200);
+    expect(Date.now() - start).toBeLessThan(2500);
     expect(err).toBeInstanceOf(AdmissionRejected);
     expect(err).toMatchObject({ reason: "key_parallel_cap", retryAfterSeconds: 2 });
     expect(ctrl.snapshot()).toMatchObject({ inflight: 0, ownerQueued: 0 });

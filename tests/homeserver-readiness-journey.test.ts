@@ -3,6 +3,7 @@
  * Pins the closed Heimdall synthetic-journey-outcome v1 shape, the runner-vs-dependency split,
  * the content-free guarantee, and idempotent same-attempt delivery retry.
  */
+import { readFileSync } from "node:fs";
 import { describe, expect, it, vi } from "vitest";
 import {
   JOURNEY_ID, STEP_IDS, boundedJson, deliverOutcome, runReadinessAttempt, safeGatewayOrigin, validateOutcome,
@@ -174,6 +175,29 @@ describe("runReadinessAttempt", () => {
     expect(safeGatewayOrigin(undefined)).toBeNull();
     const o = await runReadinessAttempt({ ...BASE, gatewayUrl: "http://127.0.0.1:8080", now: clock(), fetchFn: router(healthy) });
     expect(o.outcome).toBe("pass");
+  });
+
+  it("accepts plain http to this machine's own Tailscale address, where the live gateway listens (INFER-250)", async () => {
+    const gatewayUrl = "http://100.64.0.1:8080";
+    const own = await runReadinessAttempt({ ...BASE, gatewayUrl, now: clock(), fetchFn: router(healthy), ownAddress: async () => true });
+    expect(own.outcome).toBe("pass");
+
+    const fetchFn = vi.fn() as unknown as typeof fetch;
+    const other = await runReadinessAttempt({ ...BASE, gatewayUrl, now: clock(), fetchFn, ownAddress: async () => false });
+    expect(other).toMatchObject({ runner_outcome: "failed", error_class: "runner-config" });
+    expect(fetchFn).not.toHaveBeenCalled();
+    for (const url of ["http://100.128.0.1:8080", "http://user:pass@100.64.0.1:8080"]) expect(safeGatewayOrigin(url)).toBeNull();
+    const delivery = await deliverOutcome(own, { url: "http://100.64.0.1/api/synthetic-journeys", token: "t", fetchFn });
+    expect(delivery).toMatchObject({ delivered: false, error: "delivery-config" });
+  });
+
+  it("runs in a unit with the same isolation as the other Heimdall poster", () => {
+    const unit = (name: string) => readFileSync(new URL(`../deploy/systemd/${name}.service`, import.meta.url), "utf8");
+    const readiness = unit("gille-gateway-readiness-journey");
+    const panel = unit("gille-research-panel");
+    expect(readiness).toContain(panel.slice(panel.indexOf("BindReadOnlyPaths=")).trimEnd());
+    expect(readiness).toContain("\nDynamicUser=true\n");
+    expect(readiness).not.toMatch(/^User=magnus$/m);
   });
 
   it("classifies an oversized residency body as invalid-response", async () => {

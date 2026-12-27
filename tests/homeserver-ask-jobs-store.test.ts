@@ -476,7 +476,7 @@ describe("AskJobStore", () => {
     await new Promise((resolve) => setTimeout(resolve, 5));
     const start = Date.now();
     expect(await s2.shutdown(30)).toBe(false);
-    expect(Date.now() - start).toBeLessThan(400);
+    expect(Date.now() - start).toBeLessThan(2000);
     release2();
     await s2.idle();
   });

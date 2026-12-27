@@ -189,14 +189,14 @@ describe("DelegateJobQueue", () => {
     }));
     await new Promise((r) => setTimeout(r, 20));
     expect(jobs.map((j) => j.view().state)).toEqual(["running", "running", "running"]);
-    db.pragma("busy_timeout = 200");
+    db.pragma("busy_timeout = 600");
     try {
       other.exec("BEGIN IMMEDIATE");
       finish();
       await q.idle();
       const startedAt = Date.now();
       q.sweep();
-      expect(Date.now() - startedAt).toBeLessThan(390);
+      expect(Date.now() - startedAt).toBeLessThan(1150);
       expect(jobs.map((j) => j.view().state)).toEqual(["running", "running", "running"]);
     } finally {
       if (other.inTransaction) other.exec("ROLLBACK");

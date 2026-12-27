@@ -66,6 +66,7 @@ TABLE=hermes_voice
 PORT=8642
 WEB_PORT=8446     # phone page (INFER-617): tailscale serve on the tailnet; Funnel cannot publish 8446
 WEB=$ETC/web
+SERVED=$ETC/served   # "<web port> <tailnet IP> <API port> <gateway port>" of the last install (root-owned)
 GATEWAY_PORT=8080
 BACKEND_PORT=8091
 LIVE_TREE=/home/magnus/home-server-eval   # constants: every action (staged or not) must agree
@@ -130,10 +131,10 @@ elif [ "$ACTION" = install ] || [ "$ACTION" = plan ]; then
     bash "$STAGE/src/deploy/hermes-voice/install.sh" "$ACTION" "$ACCEPTED_SHA"
 fi
 
-serve_off() {  # best effort: turn off only this script's three mounts on $WEB_PORT
-  local m
+serve_off() {  # best effort: turn off only this script's three mounts on port $1 (default $WEB_PORT)
+  local m port=${1:-$WEB_PORT}
   command -v tailscale >/dev/null || return 0
-  for m in /hermes /stt /; do timeout 10 tailscale serve --https="$WEB_PORT" --set-path "$m" off >/dev/null 2>&1 || true; done
+  for m in /hermes /stt /; do timeout 10 tailscale serve --https="$port" --set-path "$m" off >/dev/null 2>&1 || true; done
 }
 
 # The phone page is served by tailscaled on https://<M5 MagicDNS name>:$WEB_PORT (INFER-617), and
@@ -163,10 +164,32 @@ case $ARCH in
 esac
 PY_URL=https://github.com/astral-sh/python-build-standalone/releases/download/$PBS_TAG/cpython-$PY_FULL+$PBS_TAG-$ARCH-unknown-linux-gnu-install_only_stripped.tar.gz
 PYV="$PY_FULL (pinned build $PBS_TAG, bundled in the release)"
-# The release path names every build input (Hermes commit, Python build, lock files, voice), so a
-# changed pin builds a new release instead of reusing an old one.
+# What the build account runs. $0 release, $1 repo, $2 commit, $3 Python URL, $4 voice URL,
+# $5-$7 voice hashes, $8 Python hash.
+# shellcheck disable=SC2016
+BUILD_SCRIPT='cd "$0"
+git init -q src && git -C src fetch -q --depth 1 "$1" "$2" && git -C src -c advice.detachedHead=false checkout -q FETCH_HEAD
+[ "$(git -C src rev-parse HEAD)" = "$2" ] || { echo "commit mismatch"; exit 1; }
+rm -rf src/.git
+curl -fsSL --max-time 300 -o python.tgz "$3"
+echo "$8  python.tgz" | sha256sum -c --quiet
+tar -xzf python.tgz --no-same-owner python/
+rm python.tgz
+[ -x python/bin/python3 ]
+python/bin/python3 -I -m venv venv
+venv/bin/pip install -q --no-deps --require-hashes -r hermes.txt -r piper.txt -r build.txt
+venv/bin/pip install -q --no-deps --no-build-isolation -e src
+venv/bin/pip check
+mkdir voices
+curl -fsSL --max-time 300 -o voices/voice.tgz "$4"
+echo "$5  voices/voice.tgz" | sha256sum -c --quiet
+tar -xzf voices/voice.tgz -C voices sv-se-nst-medium.onnx sv-se-nst-medium.onnx.json MODEL_CARD
+rm voices/voice.tgz
+printf "%s  voices/sv-se-nst-medium.onnx\n%s  voices/sv-se-nst-medium.onnx.json\n" "$6" "$7" | sha256sum -c --quiet'
+# The release path names every build input (Hermes commit, Python build, lock files, voice, build
+# script), so a changed input builds a new release instead of reusing an old one.
 if [ -n "${HV_STAGED_DIR:-}" ]; then
-BUILD_ID=$( { printf '%s\n' "$HERMES_COMMIT" "$PY_URL" "$PY_SHA256" "$VOICE_URL" "$VOICE_TGZ_SHA256" "$VOICE_ONNX_SHA256" "$VOICE_JSON_SHA256"
+BUILD_ID=$( { printf '%s\n' "$HERMES_COMMIT" "$PY_URL" "$PY_SHA256" "$VOICE_URL" "$VOICE_TGZ_SHA256" "$VOICE_ONNX_SHA256" "$VOICE_JSON_SHA256" "$BUILD_SCRIPT"
               cat "$HERE"/requirements/{hermes,piper,build}.txt; } | sha256sum | cut -c1-16)
 RELEASE=$OPT/${HERMES_COMMIT:0:12}-py$PY_FULL-$BUILD_ID
 else
@@ -174,7 +197,33 @@ else
   RELEASE=$(systemctl show -p ExecStart --value "$UNIT" 2>/dev/null | sed -n 's#.*path=\(/opt/hermes-voice/[^ ;]*\)/venv/bin/python .*#\1#p' | head -n1)
   [[ $RELEASE =~ ^/opt/hermes-voice/[0-9a-f]{12}-py[0-9.]+-[0-9a-f]{16}$ ]] || RELEASE=$OPT/not-installed
 fi
-MARKER=$RELEASE.complete   # root-owned, in root-only $OPT, written only after the smoke test passed
+MARKER=$RELEASE.complete   # root-owned, in root-owned $OPT, written only after the smoke test passed
+
+release_ready() {  # the marker alone is not enough: an interrupted cleanup can leave it without a tree
+  [ -f "$MARKER" ] && [ ! -L "$MARKER" ] && [ -d "$RELEASE" ] && [ -x "$RELEASE/venv/bin/python" ]
+}
+
+drop_release() {  # marker first, so an interruption leaves an incomplete tree, never a marker without one
+  rm -f "$1.complete" && rm -rf "$1"
+}
+
+prune_releases() {  # keep the current release and the one used most recently before it
+  local path name keep='' newest=''
+  local re='^[0-9a-f]{12}-py[0-9.]+-[0-9a-f]{16}$'
+  for path in "$OPT"/*.complete; do
+    name=$(basename "$path" .complete)
+    [[ $name =~ $re ]] && [ "$OPT/$name" != "$RELEASE" ] && [ -d "$OPT/$name" ] || continue
+    if [ -z "$newest" ] || [ "$path" -nt "$newest" ]; then newest=$path keep=$OPT/$name; fi
+  done
+  for path in "$OPT"/*; do
+    name=$(basename "$path" .complete)
+    [[ $name =~ $re ]] || continue
+    case $OPT/$name in "$RELEASE"|"$keep") continue ;; esac
+    [ -e "$path" ] || continue   # already removed together with its marker or tree
+    drop_release "$OPT/$name" || return 1
+    echo "removed old release $name"
+  done
+}
 
 account_ok() {  # the account exists and has no group, shell, password or sudo
   id "$ACCT" >/dev/null 2>&1 || return 1
@@ -198,16 +247,37 @@ check_clients() {
   CLIENT_IPS=$(printf '%s\n' $CLIENT_IPS | sort -u | xargs)
 }
 
-serve_check() {  # prints problems with $WEB_PORT: foreign handlers, Funnel, and (with "full") missing mounts
+read_served() {  # what the last install served; before the record existed the ports were 8446, 8642 and 8080
+  OLD_WEB_PORT=8446 OLD_IP=$TS_IP OLD_PORT=8642 OLD_GW=8080
+  [ -f "$SERVED" ] || return 0
+  local line; line=$(cat "$SERVED" 2>/dev/null || true)
+  [[ $line =~ ^([0-9]{1,5})\ ([0-9.]{7,15})\ ([0-9]{1,5})\ ([0-9]{1,5})$ ]] || {
+    echo "NOTE: $SERVED is damaged; assuming the original ports"; return 0; }   # never blocks remove
+  OLD_WEB_PORT=${BASH_REMATCH[1]} OLD_IP=${BASH_REMATCH[2]} OLD_PORT=${BASH_REMATCH[3]} OLD_GW=${BASH_REMATCH[4]}
+}
+
+serve_off_old() {  # after a port change: turn off our page on the port the last install used
+  [ "$OLD_WEB_PORT" != "$WEB_PORT" ] || return 0
+  local other
+  if other=$(serve_check "" "$OLD_WEB_PORT") && [ -z "$other" ]; then serve_off "$OLD_WEB_PORT"
+  else echo "NOTE: old tailscale serve port $OLD_WEB_PORT holds other entries (${other:-status unreadable}); left as is: tailscale serve status"; fi
+}
+
+# Prints problems with port $2 (default $WEB_PORT): foreign handlers, Funnel, and (with "full")
+# missing mounts. Handlers of the last install count as ours, but not as present.
+serve_check() {
   local st; st=$(timeout 10 tailscale serve status --json 2>/dev/null) || return 1
-  printf '%s' "$st" | MODE=${1:-} WEB_PORT=$WEB_PORT WEB=$WEB TS_IP=$TS_IP PORT=$PORT GW=$GATEWAY_PORT HOSTPORT="$TS_DNS:$WEB_PORT" python3 -I -c '
+  printf '%s' "$st" | MODE=${1:-} WEB_PORT=${2:-$WEB_PORT} OLD_IP=$OLD_IP OLD_PORT=$OLD_PORT OLD_GW=$OLD_GW WEB=$WEB TS_IP=$TS_IP PORT=$PORT GW=$GATEWAY_PORT HOSTPORT="$TS_DNS:${2:-$WEB_PORT}" python3 -I -c '
 import json, os, sys
 raw = sys.stdin.read().strip()
 cfg = json.loads(raw) if raw else {}
 e = os.environ
-mine = {"/": {"Path": e["WEB"]},
-        "/hermes": {"Proxy": "http://%s:%s/v1" % (e["TS_IP"], e["PORT"])},
-        "/stt": {"Proxy": "http://%s:%s/v1/audio/transcriptions" % (e["TS_IP"], e["GW"])}}
+def mounts(ip, port, gw):
+    return {"/": {"Path": e["WEB"]},
+            "/hermes": {"Proxy": "http://%s:%s/v1" % (ip, port)},
+            "/stt": {"Proxy": "http://%s:%s/v1/audio/transcriptions" % (ip, gw)}}
+mine = mounts(e["TS_IP"], e["PORT"], e["GW"])
+old = mounts(e["OLD_IP"], e["OLD_PORT"], e["OLD_GW"])
 bad = []
 for hp, on in (cfg.get("AllowFunnel") or {}).items():
     if on and hp.endswith(":" + e["WEB_PORT"]):
@@ -222,11 +292,11 @@ if tcp is not None:
             continue
         for mount, h in (web.get("Handlers") or {}).items():
             h = {k: v for k, v in h.items() if v}
-            if mine.get(mount) != h:
+            if h not in (mine.get(mount), old.get(mount)):
                 bad.append("%s%s" % (hp, mount))
             elif hp != e["HOSTPORT"]:
                 stale.append("%s%s" % (hp, mount))  # ours under an old MagicDNS name (rename)
-            else:
+            elif mine[mount] == h:
                 seen[mount] = True
 if e["MODE"] == "stale":
     bad = stale
@@ -234,6 +304,8 @@ if e["MODE"] == "full":
     bad += ["missing:%s" % m for m in sorted(mine) if m not in seen]
 print(" ".join(bad))'
 }
+
+read_served
 
 preflight() {
   echo "== Preflight (read-only)"
@@ -266,7 +338,7 @@ preflight() {
 if [ "$ACTION" = plan ]; then
   preflight
   if id "$ACCT" >/dev/null 2>&1; then account_ok; echo "account $ACCT exists"; else echo "would create system account $ACCT"; fi
-  [ -d "$RELEASE" ] && echo "release $RELEASE present" || echo "would build $RELEASE (network: github.com, pypi)"
+  release_ready && echo "release $RELEASE present" || echo "would build $RELEASE (network: github.com, pypi)"
   [ -f "$IMAGE" ] && echo "image $IMAGE present" || echo "would create $IMAGE_SIZE image $IMAGE"
   [ -f "$SECRETS" ] && echo "keys present ($SECRETS)" || echo "would mint 2 guest keys (hermes: qwen4-35b-a3b,whisper-1; client: whisper-1)"
   echo "would install $UNIT_FILE (API server on $TS_IP:$PORT for CLIENT_IPS, egress only $TS_IP:$GATEWAY_PORT)"
@@ -281,8 +353,11 @@ if [ "$ACTION" = remove ]; then
   # Then the phone page, best effort: needs Tailscale up; never blocks the stop above.
   if [ -z "$TS_IP" ] || ! command -v python3 >/dev/null; then
     echo "NOTE: Tailscale or python3 unavailable; turn the page off later: tailscale serve --https=$WEB_PORT off"
-  elif other=$(serve_check) && [ -z "$other" ]; then serve_off
-  else echo "NOTE: tailscale serve port $WEB_PORT holds other entries (${other:-status unreadable}); left as is: tailscale serve status"; fi
+  else
+    if other=$(serve_check) && [ -z "$other" ]; then serve_off
+    else echo "NOTE: tailscale serve port $WEB_PORT holds other entries (${other:-status unreadable}); left as is: tailscale serve status"; fi
+    serve_off_old
+  fi
   nft delete table inet $TABLE 2>/dev/null || true
   nft delete table inet ${TABLE}_in 2>/dev/null || true
   rm -f "$UNIT_FILE" "$GUARD_FILE"; systemctl daemon-reload
@@ -434,7 +509,7 @@ check_clients
 preflight
 exec 8>/run/lock/hermes-voice-install.lock
 flock -n 8 || die "another install is running"
-trap 'echo "aborting: stopping $UNIT"; serve_off; systemctl disable --now "$UNIT" "$GUARD" 2>/dev/null || true; rm -rf "${STAGE:-/nonexistent}"' EXIT
+trap 'echo "aborting: stopping $UNIT"; serve_off; serve_off_old; systemctl disable --now "$UNIT" "$GUARD" 2>/dev/null || true; rm -rf "${STAGE:-/nonexistent}"' EXIT
 systemctl disable --now "$UNIT" "$GUARD" 2>/dev/null || true
 
 echo "== 1. Accounts"
@@ -502,10 +577,10 @@ install -d -o "$ACCT" -g "$ACCT" -m 0700 "$HOME_DIR"
 echo "state OK ($(df -h --output=size "$STATE" | tail -n1 | tr -d ' '))"
 
 echo "== 3. Build Hermes $HERMES_COMMIT (as $BUILD_ACCT, then owned by root)"
-if [ ! -f "$MARKER" ] || [ -L "$MARKER" ]; then
+if ! release_ready; then
   # Built at its final path (venvs are not relocatable) while the unit is stopped. A tree without
   # its .complete marker (an interrupted or failed earlier run) is deleted and rebuilt.
-  rm -rf "$RELEASE"; rm -f "$MARKER"
+  drop_release "$RELEASE"
   install -d -m 0755 "$OPT"
   install -d -o "$BUILD_ACCT" -g "$BUILD_ACCT" -m 0755 "$RELEASE"
   install -m 0644 "$HERE"/requirements/{hermes,piper,build}.txt "$RELEASE/"
@@ -516,27 +591,7 @@ if [ ! -f "$MARKER" ] || [ -L "$MARKER" ]; then
     -p PrivateDevices=yes -p ReadWritePaths="$RELEASE" -p MemoryMax=4G -p InaccessiblePaths=-/run/tailscale \
     -p "IPAddressDeny=127.0.0.0/8 10.0.0.0/8 100.64.0.0/10 169.254.0.0/16 172.16.0.0/12 192.168.0.0/16 224.0.0.0/4 ::/0" \
     -p "IPAddressAllow=127.0.0.53 127.0.0.54" \
-    /bin/bash -euo pipefail -c '
-      cd "$0"
-      git init -q src && git -C src fetch -q --depth 1 "$1" "$2" && git -C src -c advice.detachedHead=false checkout -q FETCH_HEAD
-      [ "$(git -C src rev-parse HEAD)" = "$2" ] || { echo "commit mismatch"; exit 1; }
-      rm -rf src/.git
-      curl -fsSL --max-time 300 -o python.tgz "$3"
-      echo "$8  python.tgz" | sha256sum -c --quiet
-      tar -xzf python.tgz --no-same-owner python/
-      rm python.tgz
-      [ -x python/bin/python3 ]
-      python/bin/python3 -I -m venv venv
-      venv/bin/pip install -q --no-deps --require-hashes -r hermes.txt -r piper.txt -r build.txt
-      venv/bin/pip install -q --no-deps --no-build-isolation -e src
-      venv/bin/pip check
-      mkdir voices
-      curl -fsSL --max-time 300 -o voices/voice.tgz "$4"
-      echo "$5  voices/voice.tgz" | sha256sum -c --quiet
-      tar -xzf voices/voice.tgz -C voices sv-se-nst-medium.onnx sv-se-nst-medium.onnx.json MODEL_CARD
-      rm voices/voice.tgz
-      printf "%s  voices/sv-se-nst-medium.onnx\n%s  voices/sv-se-nst-medium.onnx.json\n" "$6" "$7" | sha256sum -c --quiet
-    ' "$RELEASE" "$HERMES_REPO" "$HERMES_COMMIT" "$PY_URL" "$VOICE_URL" "$VOICE_TGZ_SHA256" "$VOICE_ONNX_SHA256" "$VOICE_JSON_SHA256" "$PY_SHA256" \
+    /bin/bash -euo pipefail -c "$BUILD_SCRIPT" "$RELEASE" "$HERMES_REPO" "$HERMES_COMMIT" "$PY_URL" "$VOICE_URL" "$VOICE_TGZ_SHA256" "$VOICE_ONNX_SHA256" "$VOICE_JSON_SHA256" "$PY_SHA256" \
     || { rm -rf "$RELEASE"; die "build failed"; }
 fi
 # Always (an interrupted earlier run may have stopped between build and chown).
@@ -544,8 +599,8 @@ chown -R root:root "$RELEASE"; chmod -R go-w "$RELEASE"
 # Upstream code never runs as root: the smoke test runs as nobody, without network.
 systemd-run --wait --pipe --collect --quiet --uid=65534 --gid=65534 -p IPAddressDeny=any -p ProtectSystem=strict \
   -p PrivateTmp=yes -E HOME=/nonexistent "$RELEASE/venv/bin/python" -I -c 'import piper, aiohttp, gateway.platforms.api_server' \
-  || { rm -rf "$RELEASE"; rm -f "$MARKER"; die "release smoke test failed; removed, run install again"; }
-[ -f "$MARKER" ] || : > "$MARKER"
+  || { drop_release "$RELEASE"; die "release smoke test failed; removed, run install again"; }
+touch "$MARKER"   # its time is when the release was last installed (prune_releases)
 echo "release OK ($RELEASE)"
 
 echo "== 4. Config and keys"
@@ -800,6 +855,8 @@ echo "== 7. Phone page (INFER-617)"
 install -d -m 0755 -o root -g root "$WEB"
 install -m 0644 -o root -g root "$HERE/web/index.html" "$WEB/index.html.new"; mv "$WEB/index.html.new" "$WEB/index.html"
 printf '%s\n' "$OWNER_LOGIN" > "$ETC/owner.new"; chmod 0644 "$ETC/owner.new"; mv "$ETC/owner.new" "$ETC/owner"
+serve_off_old
+printf '%s\n' "$WEB_PORT $TS_IP $PORT $GATEWAY_PORT" > "$SERVED.new"; chmod 0644 "$SERVED.new"; mv "$SERVED.new" "$SERVED"
 serve_off   # preflight proved port $WEB_PORT holds nothing foreign; re-adding is version-independent
 tailscale serve --bg --https="$WEB_PORT" --set-path / "$WEB" >/dev/null
 tailscale serve --bg --https="$WEB_PORT" --set-path /hermes "http://$TS_IP:$PORT/v1" >/dev/null
@@ -809,6 +866,7 @@ stale=$(serve_check stale || true)
 [ -z "$stale" ] || echo "NOTE: old serve entries from before a rename (harmless, unreachable name): $stale. Clear with tailscale serve get-config/set-config if wanted."
 systemctl enable "$UNIT"
 trap 'rm -rf "${STAGE:-/nonexistent}"' EXIT
+prune_releases || echo "NOTE: old releases in $OPT could not be removed; the installation itself is complete"
 echo "== Done. Hermes API server: http://$TS_IP:$PORT/v1 (direct clients: ${CLIENT_IPS:-none})."
 echo "   Phone page: $WEB_ORIGIN/  (tailnet only)"
 echo "   Pair the phone: sudo bash /root/hermes-voice-install.sh pair   (QR code; owner's tailnet login: $OWNER_LOGIN)"
