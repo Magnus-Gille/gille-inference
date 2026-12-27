@@ -49,6 +49,8 @@ ExecStart=/bin/sh -c 'echo "$BROKKR_GUARDED_REBOOT_MODE" >> /opt/ci/nights'
 UNIT
 install -o "$OWNER" -m 0644 /dev/null /opt/ci/nights
 as_owner systemctl --user daemon-reload
+# The timer runs it once a minute; this test runs it faster than systemd's start limit allows.
+guard_now() { systemctl reset-failed m5-restart-guard.service; systemctl start m5-restart-guard.service; }
 night() { : > /opt/ci/nights; as_owner systemctl --user start brokkr-guarded-reboot.service || true; cat /opt/ci/nights; }
 [ "$(night)" = reboot ] || fail 'the stand-in does not run'
 
@@ -69,7 +71,7 @@ DEBIAN_FRONTEND=noninteractive needrestart -l -r a
 
 echo '== the guard, inside its own unit, sees them'
 rm /var/lib/m5-restart-guard/memory.json
-systemctl start m5-restart-guard.service
+guard_now
 /usr/local/libexec/m5-restart-guard status | tee /tmp/status
 grep -q 'old libraries: home-gateway.service' /tmp/status && grep -q 'old libraries: llama-swap.service' /tmp/status || fail 'not listed'
 [ ! -e /run/reboot-required ] || rm /run/reboot-required
@@ -81,19 +83,19 @@ m = json.load(open(p))
 m["since"] = {u: t - 3 * 86400 for u, t in m["since"].items()}
 json.dump(m, open(p, "w"))
 PY
-systemctl start m5-restart-guard.service
+guard_now
 [ -e /run/reboot-required ] && grep -qx m5-restart-guard /run/reboot-required.pkgs || fail 'no restart requested'
 [ "$(night)" = reboot ] || fail 'an idle M5 must take the restart it asked for'
 
 echo '== a model hold, then a dead guard'
-touch /opt/ci/hold; sleep 2; systemctl start m5-restart-guard.service
+touch /opt/ci/hold; sleep 2; guard_now
 [ "$(night)" = report ] || fail 'a held M5 must not reboot'
 rm /opt/ci/hold; sleep 2
 systemd-run --quiet --unit=canary-ci sleep 600
-systemctl start m5-restart-guard.service
+guard_now
 [ "$(night)" = report ] || fail 'a running window must hold the reboot back'
 systemctl stop canary-ci m5-restart-guard.timer
-systemctl start m5-restart-guard.service
+guard_now
 [ "$(night)" = reboot ] || fail 'idle again'
 python3 - <<'PY'
 import json
