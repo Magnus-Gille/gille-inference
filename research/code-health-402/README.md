@@ -35,10 +35,12 @@ slot instead of a truncated measurement. Workflow-version checks resolve every d
 against its local Git tree in one batch, then hash each unique workflow blob; missing objects use
 the existing local resolver and fail closed if still unavailable. This reduces repeated Git
 process launches without changing run selection or workflow digest checks. After cohort selection,
-first-attempt and job retrieval use a fixed four-run pool. Per-run API calls remain sequential and
+first-attempt and job retrieval use a fixed eight-run pool. A completed run that was never retried is already described
+as attempt 1 by the run list, so only its jobs are requested; other runs also request the metadata of
+attempt 1. Per-run API calls remain sequential and
 retain the existing retry, page, timeout, and shared deadline limits; results and errors are written
 in enumeration order. Runs that cannot start before the deadline remain represented with unknown
-attempt evidence. The collector does not overlap these requests with static analysis or coverage.
+attempt evidence, and the report's diagnostics say how many are missing. The collector does not overlap these requests with static analysis or coverage.
 
 Scheduled collection is skipped unless the repository Actions variable
 `CODE_HEALTH_COLLECTION_ENABLED` is the exact string `true`. Pull requests still run only synthetic
@@ -52,9 +54,9 @@ requested before or after an agreed simplification sprint. Complexity uses the #
 threshold of 20 and a separate complete TypeScript executable-function inventory. Coverage
 counts every tracked TypeScript file in `src` and `scripts`, including files no test imports, as
 declared in [`coverage-scope.json`](coverage-scope.json) (`repo-typescript-lines-v2`, INFER-711).
-The suite runs in three parts whose V8 profiles are merged. This repository reads each part as one
-"selected warm target" of the contract's 180-second cap, with the 600-second snapshot cap over all of
-them; that reading awaits confirmation from the contract's owner. A part that fails or times out makes the
+The suite runs in three parts whose V8 profiles are merged. Each part is
+declared as its own target in that file, so the contract's 180-second cap applies per part and the
+600-second snapshot cap to all of them together (confirmed by the contract's owner). A part that fails or times out makes the
 slot `failed`, never a smaller number. The slow test files listed there are left out: they only start
 Python, shell or separate Node processes, which an in-process V8 profile cannot see. For the same
 reason code reached only through a child process reads as uncovered. The scope replaced the

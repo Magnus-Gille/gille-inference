@@ -26,6 +26,11 @@
     "tests/toolcall-agentic-gate.test.ts"
   ],
   "test_exclusion_reason": "These slow files only start Python, shell or separate Node processes, which an in-process V8 profile cannot see; they import no product TypeScript, so leaving them out changes no covered line.",
+  "targets": [
+    "vitest-suite-part-1-of-3",
+    "vitest-suite-part-2-of-3",
+    "vitest-suite-part-3-of-3"
+  ],
   "measure": "lines",
   "includes_inline_tests": false,
   "source_inventory_policy": "complete-tracked-inventory-including-unimported-source"

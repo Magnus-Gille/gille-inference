@@ -506,10 +506,11 @@ test('coverage leaves out only existing test files that import no product source
 });
 
 test('coverage merges only when every part passed, within the target and snapshot caps', async () => {
+  const scope = JSON.parse(await readFile(path.join(ROOT, 'research/code-health-402/coverage-scope.json'), 'utf8'));
   const collectParts = async results => {
     const calls = [];
     const outcome = await runCoverageParts({
-      command: 'vitest', scratchRoot: '/scratch', now: () => 1_000,
+      command: 'vitest', scratchRoot: '/scratch', targets: scope.targets, now: () => 1_000,
       runCommand: async (command, args, options) => {
         calls.push({ step: args.find(arg => /^--(?:shard|mergeReports)=/.test(arg)), ...options });
         return { exitCode: results[calls.length - 1] ?? 0, elapsedMs: 5 };
@@ -521,6 +522,7 @@ test('coverage merges only when every part passed, within the target and snapsho
   assert.deepEqual(passed.calls.map(call => call.step), ['--shard=1/3', '--shard=2/3', '--shard=3/3', '--mergeReports=/scratch/blobs']);
   assert.ok(passed.calls.every(call => call.timeoutMs === 180_000 && call.deadline === 601_000));
   assert.equal(passed.outcome.complete, true);
+  assert.deepEqual(passed.outcome.runs.map(run => run.target), ['vitest-suite-part-1-of-3', 'vitest-suite-part-2-of-3', 'vitest-suite-part-3-of-3', null]);
   assert.ok(passed.outcome.runs.every(run => !run.args.join(' ').includes('/scratch')), 'evidence must not retain the scratch path');
 
   for (const [results, attempted] of [[[1], 1], [[0, 124], 2], [[0, 0, 0, 1], 4]]) {
@@ -617,6 +619,21 @@ test('CI requests attempt one and never substitutes a successful rerun', async (
   const firstAttempt = await getFirstAttempt({ fetcher, token: 'test-token', owner: 'Magnus-Gille', repo: 'gille-inference', runId: 44, deadline: Date.now() + 1000 });
   assert.ok(requested.every(route => route.includes('/attempts/1')));
   assert.equal(firstAttempt.runAttempt, 1);
+
+  // Only a completed, never retried run is described by its own list row; anything else asks for attempt 1.
+  for (const [listed, metadataRequests] of [
+    [{ run_attempt: 1, status: 'completed', conclusion: 'failure' }, 0],
+    [{ run_attempt: 2, status: 'completed', conclusion: 'success' }, 1],
+    [{ run_attempt: 1, status: 'in_progress', conclusion: null }, 1],
+    [{ id: 45, run_attempt: 1, status: 'completed', conclusion: 'success' }, 1],
+  ]) {
+    requested.length = 0;
+    const attempt = await getFirstAttempt({ fetcher, token: 'test-token', owner: 'Magnus-Gille', repo: 'gille-inference', runId: 44, listedRun: { id: 44, ...listed }, deadline: Date.now() + 1000 });
+    assert.equal(requested.filter(route => route.endsWith('/attempts/1')).length, metadataRequests);
+    assert.equal(requested.filter(route => route.endsWith('/attempts/1/jobs')).length, 1);
+    assert.equal(attempt.conclusion, 'failure', 'a later success never replaces the first attempt');
+    assert.equal(attempt.jobs.length, 2);
+  }
 
   const run = makeRun(44, { run_attempt: 2, conclusion: 'success' });
   const evidence = await buildFirstAttemptEvidence({
@@ -883,6 +900,7 @@ test('CI attempt pool is bounded, preserves enumeration order, and keeps failure
   ];
   let active = 0;
   let maximumActive = 0;
+  const attemptPoolWidth = 4;
   let startCount = 0;
   let signalFourStarted;
   const fourStarted = new Promise(resolve => { signalFourStarted = resolve; });
@@ -913,6 +931,7 @@ test('CI attempt pool is bounded, preserves enumeration order, and keeps failure
       attempt: 1,
       token: 'synthetic-test-token',
       evidenceRefs: {},
+      attemptPoolWidth,
       deadline: Date.now() + 10_000,
       enumerateRuns: async () => ({
         totalCount: runs.length, pageCount: 1, windowCount: runs.length, windowRuns: runs,
@@ -989,6 +1008,8 @@ test('CI attempt pool is bounded, preserves enumeration order, and keeps failure
     ], 'rejected null and ordinary API errors remain visible in enumeration order');
     assert.equal(inventory.attempt_evidence_complete, false);
     assert.equal(inventory.denominator, 4);
+    assert.equal(result.unreadRuns, 2, 'the report can say how many runs are missing');
+    assert.equal(result.selectedRuns, 6);
   } finally {
     releasePending = true;
     for (const release of gates.values()) release();
