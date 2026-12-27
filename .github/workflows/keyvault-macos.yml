@@ -1,0 +1,26 @@
+name: Keyvault macOS
+
+# INFER-588: m5-keyvault against a real Keychain and clipboard, with invented keys.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: keyvault-macos-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  keyvault-macos:
+    runs-on: macos-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Mint, rotate, commit, abort, import and copy with invented keys
+        run: bash tests/keyvault-macos/run.sh

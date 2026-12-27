@@ -22,6 +22,7 @@ const REQUIRED_WORKFLOWS = [
   ['producer-channel.yml', 'Native producer channel', ['producer-channel']],
   ['proxy-activity.yml', 'Pinned proxy activity fixture', ['proxy-activity']],
   ['portal-visual.yml', 'Portal visual verification', ['portal-visual']],
+  ['keyvault-macos.yml', 'Keyvault macOS', ['keyvault-macos']],
   ['restart-guard.yml', 'Restart guard', ['restart-guard']],
   ['runtime-producer-channel.yml', 'C++ runtime producer channel', ['runtime-producer-channel']],
 ];
