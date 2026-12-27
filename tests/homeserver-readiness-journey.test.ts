@@ -178,7 +178,7 @@ describe("runReadinessAttempt", () => {
   });
 
   it("accepts plain http to this machine's own Tailscale address, where the live gateway listens (INFER-250)", async () => {
-    const gatewayUrl = "http://100.64.0.1:8080";
+    const gatewayUrl = "http://100.64.0.0:8080";
     const own = await runReadinessAttempt({ ...BASE, gatewayUrl, now: clock(), fetchFn: router(healthy), ownAddress: async () => true });
     expect(own.outcome).toBe("pass");
 
@@ -186,8 +186,8 @@ describe("runReadinessAttempt", () => {
     const other = await runReadinessAttempt({ ...BASE, gatewayUrl, now: clock(), fetchFn, ownAddress: async () => false });
     expect(other).toMatchObject({ runner_outcome: "failed", error_class: "runner-config" });
     expect(fetchFn).not.toHaveBeenCalled();
-    for (const url of ["http://100.128.0.1:8080", "http://user:pass@100.64.0.1:8080"]) expect(safeGatewayOrigin(url)).toBeNull();
-    const delivery = await deliverOutcome(own, { url: "http://100.64.0.1/api/synthetic-journeys", token: "t", fetchFn });
+    for (const url of ["http://100.128.0.1:8080", "http://user:pass@100.64.0.0:8080"]) expect(safeGatewayOrigin(url)).toBeNull();
+    const delivery = await deliverOutcome(own, { url: "http://100.64.0.0/api/synthetic-journeys", token: "t", fetchFn });
     expect(delivery).toMatchObject({ delivered: false, error: "delivery-config" });
   });
 

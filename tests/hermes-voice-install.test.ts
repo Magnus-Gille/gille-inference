@@ -12,7 +12,7 @@ const RELEASES = ["aaaaaaaaaaaa", "bbbbbbbbbbbb", "cccccccccccc", "dddddddddddd"
 const [CURRENT, PREVIOUS, OLD, HALF] = RELEASES as [string, string, string, string];
 // The serve functions use timeout(1); macOS has none, CI and the M5 run Linux.
 const HAS_TIMEOUT = spawnSync("timeout", ["--version"]).status === 0;
-const IP = "100.64.0.1";
+const IP = "100.64.0.0";
 const DNS = "m5.example.ts.net";
 
 function fn(name: string): string {
