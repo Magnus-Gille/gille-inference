@@ -230,9 +230,10 @@ manifest under `deploy/canary/loom/`, the manifest's sha256, the staged tree and
   are not available for Loom. Its prefix, session and checkpoint caches are off, because the suite
   repeats one prompt; `cached_prompt_tokens` must be 0 for every speed run on both engines. "Load s"
   stops at `/health` 200 and may not cover the same work on both engines.
-- **Sampling.** The first config sets `--temperature 0` on every request, because Loom's Qwen4 package decodes greedily by
-  default and its publisher marks sampled decoding on Strix Halo as failing. Speed under
-  production-style sampling stays unmeasured.
+- **Sampling.** The first config sets `--temperature 0` on every request, because the Q4_K_M
+  package it tests decodes greedily by default and its publisher marks sampled decoding on Strix Halo as
+  failing. The later UD-Q4_K_XL package samples; its config tests that
+  in the `sampling` group.
 - **Approval.** The owner's ask must name loom-serve, the staged tree and the manifest sha256, not only
   llama-server. The llama.cpp build is identified by its release path; its bundle hash is recorded
   only for `benchmark` arms.
@@ -260,6 +261,30 @@ by about 3 %, because its first chunk may hold several speculative tokens.
 `deploy/canary/infer-537-loom-qwen4.json` compares the production llama.cpp
 text settings for `qwen4-35b-a3b` (without the image projector) with Loom on the same target weights, with and without Loom's MTP head. It measures
 one stream at a time and does not test images or tool calls.
+
+### Loom results per model (INFER-537)
+
+Measured on the M5 with the 0.3.0 packages, each against the production entry in the same window. Weights and
+slot counts differ between the arms, so the numbers compare whole configurations, not engines alone.
+Decode is tok/s for one stream with 16K tokens in; `turn 2` is the time to first token of a second chat turn on a
+20K history.
+
+| Model | Run | Decode | First token, 16K | Turn 2 | Peak GPU memory | Verdict |
+| --- | --- | --- | --- | --- | --- | --- |
+| `qwen4-35b-a3b` | 2026-12-26 | 82 against 46 | 4.2 against 16.0 s | 0.08 against 0.25 s | 59.7 against 27.4 GiB | served as `qwen4-35b-a3b-loom` |
+| `nemochonk-nano-95b-a7b` | `canary-20261226t223751z` | 70.4 against 19.8 | 6.5 against 42.4 s | 6.1 against 0.5 s | 59.2 against 57.6 GiB | NO-GO |
+| `muse-glimmer-1.5-30b` | `canary-20261226t231417z` | 23.4 against 14.0 | 29.6 against 48.4 s | 38.4 against 1.7 s | 23.3 against 18.6 GiB | NO-GO |
+
+- **Demanded tool calls.** No package honours `tool_choice: required` (0 of 2). For Qwen 4 llama.cpp fails it
+  too; for the other two it is a loss against production.
+- **Prompt cache.** The NemoChonk and Glimmer packages reused 5,632 and 512 of about 20,400 cached tokens. A long
+  chat that resends its history is therefore slower on Loom than in production, whatever the decode rate says.
+- **Images.** The Glimmer package reads none; production does.
+- **Open.** In NemoChonk's `parallel-*` checks 8 of 18 answers lacked their code, and all 8 stopped at the 1,024
+  token cap. A cap that the reasoning used up is likely but unproven. Glimmer's `speed-100` failed on both
+  engines because its chat template alone exceeds the target size.
+
+Measure again when a package version changes one of these points.
 
 ### JSON formats on a changed package (INFER-693)
 

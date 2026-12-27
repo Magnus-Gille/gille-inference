@@ -661,7 +661,7 @@ the gateway, so the same **credit metering** (`reserveCredits`/`reconcileCredits
   128 KiB of pieces; malformed/unsupported replies return an error, never a partial estimate.
   Calls share key RPM, concurrency, maintenance and host-memory admission, and may load a model
   through llama-swap. Cold starts can take several minutes; the native request, including model
-  loading and response-body consumption, uses `HOMESERVER_CALL_TIMEOUT_MS` (default 600,000 ms),
+  loading and response-body consumption, uses `HOMESERVER_CALL_TIMEOUT_MS` (code default 600,000 ms),
   just like the configured upstream call deadline. Set the caller's MCP timeout to accommodate
   that wait; smaller configured gateway deadlines still abort and release admission normally.
   The stock `m5 ... mcp` stdio bridge still has a 30-second upstream deadline and does not accept
@@ -1086,7 +1086,8 @@ and never persisted); lookup is timing-safe. Each request then passes the spine:
    budgeted owner keys and `/v1/delegate` keep the ordinary ceiling. Such a request reserves only the
    ordinary ceiling against TPM up front and is reconciled to actual usage afterwards; a stream
    without a usage frame is billed at the ordinary ceiling, not the uplifted allowance.
-   `HOMESERVER_CALL_TIMEOUT_MS` (default 600 s) still bounds every call, including one whose backend
+   `HOMESERVER_CALL_TIMEOUT_MS` (code default 600 s; the live value is host configuration and can differ, so
+   read that one setting before proposing a change) still bounds every call, including one whose backend
    stays silent until it is done (`INFER-688`), so a long completion at
    ~30 tok/s needs a raised timeout or a streaming client that reaches it before the deadline. An omitted `max_tokens` uses the
    fleet default for every caller, which keeps credit reservations for ordinary calls small.
@@ -1395,7 +1396,10 @@ first token at 16K, and used 59.7 against 27.4 GiB of GPU memory. Both engines f
 `apply-template`. It is not a route and not a default. Before the add, give it a host-memory budget in
 `HOMESERVER_HOST_MEMORY_MODEL_BUDGETS_GIB` when admission is `enforce` or `HOMESERVER_HOST_MEMORY_JOB_ENFORCE`
 is `on`; without one its starts are refused (`budget_unknown`), always under `enforce` and otherwise while a
-batch job runs. Request defaults differ between the two entries: Loom uses the model's own temperature 1.0,
+batch job runs. Side by side on 108 tasks with equal sampling (2026-12-26) both entries passed 108, Loom in
+31.7 min and llama.cpp in 55 min; the test hit its ceiling, so it rules out a large quality loss, not a small one.
+A 65-minute mixed text load through the gateway (49 requests, no tools, images or long inputs) gave no engine error or
+restart, and GPU memory grew 0.4 GiB after the first 15 minutes. Request defaults differ between the two entries: Loom uses the model's own temperature 1.0,
 `top_p` 0.95 and `top_k` 20, llama.cpp its built-in values unless the GGUF names others. A comparison must
 send `temperature`, `top_p` and `top_k` explicitly to both, and `min_p: 0` to llama.cpp, because this
 Loom package lists no `min_p`. The package also ignores `response_format`, `stop`, `min_p`, repetition penalties and
