@@ -187,8 +187,6 @@ describe("runReadinessAttempt", () => {
     expect(other).toMatchObject({ runner_outcome: "failed", error_class: "runner-config" });
     expect(fetchFn).not.toHaveBeenCalled();
     for (const url of ["http://100.128.0.1:8080", "http://user:pass@100.64.0.0:8080"]) expect(safeGatewayOrigin(url)).toBeNull();
-    const delivery = await deliverOutcome(own, { url: "http://100.64.0.0/api/synthetic-journeys", token: "t", fetchFn });
-    expect(delivery).toMatchObject({ delivered: false, error: "delivery-config" });
   });
 
   it("runs in a unit with the same isolation as the other Heimdall poster", () => {
@@ -314,6 +312,19 @@ describe("deliverOutcome", () => {
     const fetchFn = vi.fn(async () => { throw new TypeError("down"); }) as unknown as typeof fetch;
     const r = await deliverOutcome(o, { url: URL_, token: TOKEN, fetchFn, sleep: async () => {} });
     expect(r).toEqual({ delivered: false, attempts: 3, error: "delivery-transport" });
+  });
+
+  it("delivers over plain http to a Tailscale address, where Heimdall listens (INFER-250)", async () => {
+    const o = await outcome();
+    const seen: string[] = [];
+    const fetchFn = (async (url: string | URL | Request) => { seen.push(String(url)); return new Response(null, { status: 202 }); }) as typeof fetch;
+    const url = "http://100.64.0.10:3033/api/synthetic-journeys";
+    expect(await deliverOutcome(o, { url, token: TOKEN, fetchFn })).toMatchObject({ delivered: true, attempts: 1 });
+    expect(seen).toEqual([url]);
+    for (const refused of ["http://huginmunin:3033", "http://192.168.1.10:3033", "http://100.128.0.1:3033", "http://100.64.0.10.example.test:3033", "http://u:p@100.64.0.10:3033"]) {
+      expect(await deliverOutcome(o, { url: `${refused}/api/synthetic-journeys`, token: TOKEN, fetchFn })).toMatchObject({ attempts: 0, error: "delivery-config" });
+    }
+    expect(seen).toHaveLength(1);
   });
 
   it("refuses plain-http (non-loopback) and wrong-path delivery URLs before sending the token", async () => {
