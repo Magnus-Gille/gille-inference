@@ -125,6 +125,20 @@ describe("ExclusiveMaintenanceWindow", () => {
     await window.close(opened.token);
   });
 
+  it("does not count a wall-clock step as quiet time (INFER-698)", async () => {
+    let elapsed = 0;
+    const window = new ExclusiveMaintenanceWindow(controller(), {
+      acquireLease: async () => ({ release: async () => undefined }),
+      observeRunning: async () => [],
+      now: () => elapsed + (elapsed >= 100 ? 5_000 : 0), // the wall clock jumps forward 5 s
+      monotonicNow: () => elapsed,
+      sleep: async (ms) => { elapsed += ms; },
+    });
+    const opened = await window.open({ ttlMs: 60_000, drainTimeoutMs: 60_000, model: "m1", purpose: "test" });
+    expect(elapsed).toBeGreaterThanOrEqual(2_000);
+    await window.close(opened.token);
+  });
+
   it("refuses the window while a model is still stopping, and a drain timeout no longer than the quiet time (INFER-698)", async () => {
     const ctrl = controller();
     let now = 0;

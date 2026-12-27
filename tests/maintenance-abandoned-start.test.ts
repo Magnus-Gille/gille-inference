@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { createServer, type Server } from "node:http";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -6,8 +6,16 @@ import { join } from "node:path";
 import { initDb } from "../src/db.js";
 import { resetConfig } from "../src/homeserver/config.js";
 
+// A .env in the working directory could point this test at a real backend.
+vi.mock("../src/env.js", () => ({ loadEnv: () => undefined }));
+// The real client would pause the job queue of a host that runs m5-jobd.
+vi.mock("../src/homeserver/job-window-hold.js", async (original) => ({
+  ...await original<typeof import("../src/homeserver/job-window-hold.js")>(),
+  SocketJobWindowHold: class { async hold() { return null; } async release() {} },
+}));
+
 /**
- * INFER-698 with the gateway's real window wiring: its own /running reader, GPU lease and job hold.
+ * INFER-698 with the gateway's real window wiring: its own /running reader and GPU lease.
  * The stub behaves as llama-swap v227, v242 and v262 were observed to: once a swap has begun it is
  * finished although the client is gone, and until the new model starts only the evicted one shows.
  */

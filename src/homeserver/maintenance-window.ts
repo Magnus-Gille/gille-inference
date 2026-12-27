@@ -68,6 +68,8 @@ export interface MaintenanceWindowDependencies {
   /** Defaults to RESIDENCY_QUIET_MS. */
   residencyQuietMs?: number;
   now?: () => number;
+  /** Elapsed time for the quiet period, unaffected by clock adjustments. Defaults to `now` when that is injected. */
+  monotonicNow?: () => number;
   sleep?: (ms: number) => Promise<void>;
   createToken?: () => string;
 }
@@ -102,6 +104,7 @@ export class ExclusiveMaintenanceWindow {
   private readonly sleep: (ms: number) => Promise<void>;
   private readonly createToken: () => string;
   private readonly residencyQuietMs: number;
+  private readonly monotonicNow: () => number;
   private opening = false;
   private active: ActiveWindow | null = null;
   /** The restore of a window that has ended but still holds its fence, GPU lease or job hold. */
@@ -112,6 +115,7 @@ export class ExclusiveMaintenanceWindow {
     private readonly deps: MaintenanceWindowDependencies,
   ) {
     this.now = deps.now ?? Date.now;
+    this.monotonicNow = deps.monotonicNow ?? deps.now ?? (() => performance.now());
     this.sleep = deps.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
     this.createToken = deps.createToken ?? randomUUID;
     this.residencyQuietMs = deps.residencyQuietMs ?? RESIDENCY_QUIET_MS;
@@ -301,7 +305,7 @@ export class ExclusiveMaintenanceWindow {
     let quietSince = 0;
     while (true) {
       signal?.throwIfAborted();
-      const askedAt = this.now();
+      const askedAt = this.monotonicNow();
       const snapshot = await this.deps.observeRunning();
       const canonical = JSON.stringify(
         [...snapshot].sort((a, b) => a.model.localeCompare(b.model)),
@@ -310,7 +314,7 @@ export class ExclusiveMaintenanceWindow {
         previous = null;
       } else if (canonical !== previous) {
         previous = canonical;
-        quietSince = this.now();
+        quietSince = this.monotonicNow();
       } else if (askedAt - quietSince >= this.residencyQuietMs) {
         return JSON.parse(canonical) as Array<{ model: string; state: string; ttlSeconds: number | null }>;
       }

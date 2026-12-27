@@ -496,12 +496,13 @@ export const DEFAULT_START_LEASE_TTL_MS = 10 * 60_000;
 /**
  * How long a lease outlives a call that ended without an answer (INFER-691). llama-swap drops an
  * abandoned request that is still queued, but finishes a swap it has begun: it stops the evicted
- * models (`/running` shows only those, as `stopping`), then starts the requested one. The lease
- * covers that hidden phase and the load itself. llama-swap gives each at most `healthCheckTimeout`
- * (900 s in deploy/llama-swap-config.yaml), so the bound is that limit plus the usual grace. It
+ * models (`/running` shows only those, as `stopping`), then starts the requested one. llama-swap
+ * gives each phase at most `healthCheckTimeout` (900 s in deploy/llama-swap-config.yaml), so the
+ * bound is twice that plus the usual grace. Both phases count: m5-jobd reads only the published
+ * leases, not `/running`, so the lease is all it sees of a model that is still loading. The bound
  * does not depend on the call timeout, which can be hours.
  */
-export const ABANDONED_START_LEASE_MS = 15 * 60_000 + 30_000;
+export const ABANDONED_START_LEASE_MS = 2 * 15 * 60_000 + 30_000;
 
 /** Held by one request between an admitted start and the backend's answer. Release is idempotent. */
 export interface StartLease {

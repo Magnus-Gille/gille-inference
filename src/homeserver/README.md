@@ -1162,8 +1162,9 @@ and never persisted); lookup is timing-safe. Each request then passes the spine:
    held leases not debited because their model shows `ready` are logged as `suppressedLeaseBytes`,
    and the residency recheck as `revalidation`). One
    decision mutex covers the observations, the decision and lease creation. A lease ends when the
-   backend answers the request (or the request leaves before dispatch; a call that fails after
-   dispatch keeps it, since the start may be queued) or at the call timeout plus 30 s; a lease
+   backend answers the request (or the request leaves before dispatch) or at the call timeout plus
+   30 s; a call that fails after dispatch keeps it for at most 30 min 30 s from then, since
+   llama-swap may still finish the start (INFER-691); a lease
    is not debited while `/running` shows its model `starting` or `ready`. Internal starters hold a lease too
    (INFER-556): the orchestrator's primary, shadow-lane and disagreement calls and the review cascade
    release it when the response headers arrive (one attempt, no SDK retries or redirects), and admin
