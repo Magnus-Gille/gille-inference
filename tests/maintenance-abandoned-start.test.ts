@@ -1,9 +1,9 @@
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { createServer, type Server } from "node:http";
-import { mkdtempSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { initDb } from "../src/db.js";
+import { closeDb, initDb } from "../src/db.js";
 import { resetConfig } from "../src/homeserver/config.js";
 
 // A .env in the working directory could point this test at a real backend.
@@ -30,6 +30,7 @@ const chatSeen = new Promise<void>((resolve) => { chatReceived = resolve; });
 let port = 0;
 let stop: (() => Promise<void>) | null = null;
 let ownerKey = "";
+let dir = "";
 const previousEnv = { ...process.env };
 
 function residency(): Array<{ model: string; state: string }> {
@@ -41,7 +42,7 @@ function residency(): Array<{ model: string; state: string }> {
 }
 
 beforeAll(async () => {
-  const dir = mkdtempSync(join(tmpdir(), "hs-abandoned-start-"));
+  dir = mkdtempSync(join(tmpdir(), "hs-abandoned-start-"));
   initDb(join(dir, "test.db"));
   upstream = createServer((req, res) => {
     req.resume();
@@ -62,6 +63,9 @@ beforeAll(async () => {
     HOMESERVER_HOST: "127.0.0.1",
     HOMESERVER_PORT: "0",
     HOMESERVER_GPU_LEASE_DIR: join(dir, "leases"),
+    // Never the host's own GPU lock or code-loop workroot.
+    HOMESERVER_GPU_LOCK_FILE: join(dir, "gpu.flock"),
+    HOMESERVER_CODE_LOOP: "off",
   });
   for (const key of ["LLAMASWAP_BASE_URL", "HOMESERVER_API_KEYS", "HOMESERVER_ADMIN_API_KEYS", "HOMESERVER_MAINTENANCE_MODE",
     "HOMESERVER_STARTUP_EXCLUSIVE_UNTIL", "HOMESERVER_HOST_MEMORY_ADMISSION", "HOMESERVER_HOST_MEMORY_JOB_ENFORCE"]) delete process.env[key];
@@ -77,6 +81,8 @@ afterAll(async () => {
   await stop?.();
   upstream.closeAllConnections();
   await new Promise<void>((resolve) => upstream.close(() => resolve()));
+  closeDb();
+  rmSync(dir, { recursive: true, force: true });
   for (const key of Object.keys(process.env)) if (!(key in previousEnv)) delete process.env[key];
   Object.assign(process.env, previousEnv);
   resetConfig();

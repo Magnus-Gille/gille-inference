@@ -1163,8 +1163,9 @@ and never persisted); lookup is timing-safe. Each request then passes the spine:
    and the residency recheck as `revalidation`). One
    decision mutex covers the observations, the decision and lease creation. A lease ends when the
    backend answers the request (or the request leaves before dispatch) or at the call timeout plus
-   30 s; a call that fails after dispatch keeps it for at most 30 min 30 s from then, since
-   llama-swap may still finish the start (INFER-691); a lease
+   30 s; a call that fails after dispatch keeps it, since llama-swap may still finish the
+   start, for at most twice `HOMESERVER_BACKEND_START_TIMEOUT_S` plus 30 s from then when that is set
+   (INFER-691); a lease
    is not debited while `/running` shows its model `starting` or `ready`. Internal starters hold a lease too
    (INFER-556): the orchestrator's primary, shadow-lane and disagreement calls and the review cascade
    release it when the response headers arrive (one attempt, no SDK retries or redirects), and admin
@@ -1610,6 +1611,7 @@ HOMESERVER_GPU_UNATTRIBUTED_BASELINE_GIB=4    # INFER-355: GTT not attributed to
 HOMESERVER_GPU_MODEL_GTT_MIN_GIB=             # INFER-355: optional modelId=gttMinGiB lower bounds on GTT a settled resident model holds; tighten the gpuAttribution upper bound (diagnostic only; undeclared = 0 credit)
 HOMESERVER_GPU_SERVING_PCI_ADDRESS=           # INFER-355: PCI address of the GPU that serves the models (e.g. 0000:c1:00.0; stable across reboots, unlike cardN). GPU attribution reads GTT only from /sys/bus/pci/devices/<address>/mem_info_gtt_used; unset = gpuAttribution stays unknown (gtt_device_unbound). First identify the DRM device llama-swap's runtime actually uses (e.g. the card/render node in its backend config or the /dev/dri node it holds open), then copy only the final PCI component of readlink -f /sys/class/drm/<that node>/device. On a single-GPU host every DRM node resolves to the same address.
 HOMESERVER_HOST_MEMORY_RETRY_AFTER_SECONDS=30 # Retry-After on 503 insufficient_memory
+HOMESERVER_BACKEND_START_TIMEOUT_S=           # INFER-691: the live llama-swap healthCheckTimeout in seconds; bounds the start lease of a call that ended without an answer. Unset = lease keeps the call timeout + 30 s
 HOMESERVER_HOST_MEMORY_JOB_ENFORCE=off        # INFER-604: on = while m5-jobd jobs run (or their state is unknown) every refused model start is enforced as 503 m5_memory_busy, even in shadow; also debits job memory (anon+shmem of /m5jobs.slice, capped by the ledger) and publishes the start fence. Before on: every served model needs a budget, and refresh-isolation --service gateway must have rendered RuntimeDirectory=home-gateway
 HOMESERVER_MAINTENANCE_MODE=off               # boot in bench/maintenance mode (guests refused) — #108
 # HOMESERVER_STARTUP_EXCLUSIVE_UNTIL=<canonical UTC ISO timestamp, at most 30 minutes ahead>

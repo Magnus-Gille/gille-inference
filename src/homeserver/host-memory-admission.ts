@@ -62,6 +62,11 @@ export interface HostMemoryAdmissionConfig {
    */
   jobEnforce?: boolean;
   /**
+   * `HOMESERVER_BACKEND_START_TIMEOUT_S`: the live llama-swap `healthCheckTimeout`, which bounds how
+   * long an abandoned call keeps its start lease (INFER-691). Unset: the lease keeps its deadline.
+   */
+  backendStartTimeoutSeconds?: number;
+  /**
    * Where the INFER-604 start fence is published (fixed: the path m5-jobd reads); set to
    * /run/home-gateway/start-leases.json when `jobEnforce` is on. Unset or empty: not published.
    */
@@ -468,7 +473,7 @@ export interface HostMemoryAdmissionDeps {
   leases?: StartLeaseRegistry;
   /**
    * Lease lifetime while the call is unanswered: the caller's whole upstream call deadline. A call
-   * that ends without an answer cuts it to ABANDONED_START_LEASE_MS (INFER-691).
+   * that ends without an answer cuts it to the abandoned-start bound, if one is set (INFER-691).
    * Defaults to DEFAULT_START_LEASE_TTL_MS.
    */
   leaseTtlMs?: number;
@@ -497,12 +502,22 @@ export const DEFAULT_START_LEASE_TTL_MS = 10 * 60_000;
  * How long a lease outlives a call that ended without an answer (INFER-691). llama-swap drops an
  * abandoned request that is still queued, but finishes a swap it has begun: it stops the evicted
  * models (`/running` shows only those, as `stopping`), then starts the requested one. llama-swap
- * gives each phase at most `healthCheckTimeout` (900 s in deploy/llama-swap-config.yaml), so the
- * bound is twice that plus the usual grace. Both phases count: m5-jobd reads only the published
- * leases, not `/running`, so the lease is all it sees of a model that is still loading. The bound
- * does not depend on the call timeout, which can be hours.
+ * gives each phase at most `healthCheckTimeout`, so the bound is twice that plus the usual grace.
+ * Both phases count: m5-jobd reads only the published
+ * leases, not `/running`, so the lease is all it sees of a model that is still loading. Undefined
+ * when the operator has not declared the timeout: the lease then keeps its call deadline.
  */
-export const ABANDONED_START_LEASE_MS = 2 * 15 * 60_000 + 30_000;
+export function abandonedStartLeaseMs(backendStartTimeoutSeconds: number | undefined): number | undefined {
+  return backendStartTimeoutSeconds === undefined ? undefined : 2 * backendStartTimeoutSeconds * 1000 + START_LEASE_GRACE_MS;
+}
+
+/** Parse `HOMESERVER_BACKEND_START_TIMEOUT_S`: whole seconds from 1 to 86400, otherwise undefined. */
+export function parseBackendStartTimeoutSeconds(raw: string | undefined): number | undefined {
+  const text = raw?.trim() ?? "";
+  if (!/^\d{1,5}$/.test(text)) return undefined;
+  const seconds = Number(text);
+  return seconds >= 1 && seconds <= 86_400 ? seconds : undefined;
+}
 
 /** Held by one request between an admitted start and the backend's answer. Release is idempotent. */
 export interface StartLease {
@@ -510,7 +525,8 @@ export interface StartLease {
   release(): void;
   /**
    * The call was sent and ended without an answer: keep the lease for at most
-   * ABANDONED_START_LEASE_MS from now. Never extends it; a no-op after `release()` or a first call.
+   * the registry's abandoned-start bound from now (none: its own deadline). Never extends it; a
+   * no-op after `release()` or a first call.
    */
   abandon(): void;
 }
@@ -545,7 +561,11 @@ export class StartLeaseRegistry {
   private tail: Promise<void> = Promise.resolve();
   private readonly listeners = new Set<() => void>();
 
-  constructor(private readonly now: () => number = () => performance.now()) {}
+  constructor(
+    private readonly now: () => number = () => performance.now(),
+    /** From abandonedStartLeaseMs(); undefined keeps an abandoned lease to its deadline. */
+    private readonly abandonedLeaseMs?: number,
+  ) {}
 
   /** Called after a lease is added or released (INFER-604: republish the start-lease file). */
   onChange(listener: () => void): () => void {
@@ -652,7 +672,8 @@ export class StartLeaseRegistry {
         const entry = entries.get(token);
         if (entry === undefined || entry.abandoned) return;
         entry.abandoned = true;
-        const bound = this.now() + ABANDONED_START_LEASE_MS;
+        if (this.abandonedLeaseMs === undefined) return;
+        const bound = this.now() + this.abandonedLeaseMs;
         if (bound >= entry.expiresAt) return;
         entry.expiresAt = bound;
         if (entry.start) this.changed();
@@ -672,7 +693,7 @@ const processStartLeases = new StartLeaseRegistry();
  * backend's HTTP answer arrives, when building the call throws before anything was sent, or when
  * the call fails in a way that proves nothing was sent (refused or unreachable connection, invalid
  * URL, connect timeout). Any other rejected call (client gone, timeout, reset) keeps it, because
- * llama-swap may already have begun the start, but only for ABANDONED_START_LEASE_MS (INFER-691).
+ * llama-swap may already have begun the start, but only for the abandoned-start bound (INFER-691).
  */
 export function dispatchHoldingLease<T>(lease: StartLease | null, dispatch: () => Promise<T>): Promise<T> {
   let pending: Promise<T>;

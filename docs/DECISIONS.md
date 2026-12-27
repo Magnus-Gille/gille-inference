@@ -356,20 +356,23 @@ the shadow report tallies `creditGeneration` and decisions with `unprovenResiden
 
 **Update 2026-12-27: an abandoned call's lease is bounded by the start, not the call (INFER-691).**
 A call that was sent and ended without an answer (client gone, timeout, reset) now keeps its lease
-for at most `ABANDONED_START_LEASE_MS` (30 min 30 s) from that moment, instead of the caller's
-timeout plus 30 s. With a four-hour call timeout the old rule could refuse starts, and hold back
+for at most twice the declared backend start timeout plus 30 s from that moment, instead of the
+caller's timeout plus 30 s. The operator declares the live `healthCheckTimeout` in
+`HOMESERVER_BACKEND_START_TIMEOUT_S` (900 gives 30 min 30 s); without it the old deadline stays. With a four-hour call timeout the old rule could refuse starts, and hold back
 batch jobs through the published fence, for four hours. A call still waiting keeps the full
 deadline, and abandoning never extends a lease.
 
 Checked with llama-swap v227, v242 and v262 and stub models: an abandoned request that is still
 queued behind a busy model is dropped and starts nothing. One whose swap has begun is finished: the
 evicted model shows `stopping`, with no row for the requested model, then the requested model shows
-`starting` and `ready`. llama-swap allows each of the two phases its whole `healthCheckTimeout`
-(900 s), so the bound is twice that plus the usual grace. WHY NOT end the lease when the model is seen `ready`: only a snapshot
+`starting` and `ready`. llama-swap allows each of the two phases its whole `healthCheckTimeout`,
+so the bound is twice that plus the usual grace. WHY NOT end the lease when the model is seen `ready`: only a snapshot
 taken after the call was abandoned would prove it, which needs a second rule for little gain while
 `ready` already suppresses the debit. WHY NOT one phase only (first version): `m5-jobd` reads the
 published leases and never `/running`, so a slow stop followed by a slow load could outlive the
-lease and let a job start on memory the model was still taking (Codex round 1 on #784).
+lease and let a job start on memory the model was still taking (Codex round 1 on #784). WHY NOT a
+built-in 900 s: the tracked llama-swap config is only a mirror, and a longer live timeout would end
+the lease during a load (round 2).
 
 ## ADR-009: owner diff review goes through a client-side `m5 review` helper (INFER-249)
 

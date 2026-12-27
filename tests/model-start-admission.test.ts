@@ -6,7 +6,6 @@ import {
   NO_START_LEASE,
   START_LEASE_GRACE_MS,
   StartLeaseRegistry,
-  ABANDONED_START_LEASE_MS,
   startLeaseGuard,
   type HostMemoryAdmissionConfig,
 } from "../src/homeserver/host-memory-admission.js";
@@ -166,11 +165,11 @@ describe("startLeaseGuard", () => {
   });
   it("settle after an unanswered dispatch bounds the lease by the start, not the call (INFER-691)", () => {
     let now = 0;
-    const leases = new StartLeaseRegistry(() => now);
+    const leases = new StartLeaseRegistry(() => now, 10_000);
     const guard = startLeaseGuard(leases.acquire("a", 4 * 3_600_000));
     guard.hooks!.dispatched();
     guard.settle();
-    now = ABANDONED_START_LEASE_MS - 1;
+    now = 9_999;
     expect(leases.active()).toHaveLength(1);
     now += 1;
     expect(leases.active()).toHaveLength(0);

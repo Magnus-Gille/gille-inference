@@ -4,7 +4,8 @@ import {
   admitHostMemoryWithLease,
   StartLeaseRegistry,
   type StartLease,
-  ABANDONED_START_LEASE_MS,
+  abandonedStartLeaseMs,
+  parseBackendStartTimeoutSeconds,
   dispatchHoldingLease,
   decideHostMemoryAdmission,
   parseHostMemoryBudgets,
@@ -1082,8 +1083,10 @@ describe("start leases (INFER-352, ADR-008)", () => {
 
   it("an abandoned call keeps its lease for the start bound, not for the whole call timeout (INFER-691)", async () => {
     const fourHours = 4 * 3_600_000;
+    const bound = abandonedStartLeaseMs(900)!;
+    expect(bound).toBe(1_830_000); // eviction and load may each take the backend's whole timeout
     let now = 0;
-    const registry = new StartLeaseRegistry(() => now);
+    const registry = new StartLeaseRegistry(() => now, bound);
     let changes = 0;
     registry.onChange(() => { changes++; });
     const debit = async () => (await admitHostMemoryWithLease(conf("enforce"), "b", deps(registry, () => [], 85))).rejection;
@@ -1091,23 +1094,34 @@ describe("start leases (INFER-352, ADR-008)", () => {
     now = 60_000;
     await expect(dispatchHoldingLease(lease, async () => { throw new DOMException("gone", "AbortError"); })).rejects.toThrow("gone");
     expect(changes).toBe(2); // acquired, then republished for m5-jobd with the shorter expiry
-    expect(registry.startLeases()[0]!.expiresAtMs - Date.now()).toBeLessThanOrEqual(ABANDONED_START_LEASE_MS);
+    expect(registry.startLeases()[0]!.expiresAtMs - Date.now()).toBeLessThanOrEqual(bound);
     now = 120_000;
     lease.abandon(); // a second report does not restart the clock
-    now = 60_000 + ABANDONED_START_LEASE_MS - 1;
+    now = 60_000 + bound - 1;
     expect(await debit()).toMatchObject({ reason: "insufficient_memory" });
     now += 1;
     expect(await debit()).toBeNull();
   });
 
-  it("a call still waiting keeps its lease to the call deadline, and abandoning never extends one (INFER-691)", () => {
+  it("without a declared backend timeout an abandoned lease keeps its deadline (INFER-691)", () => {
     let now = 0;
-    const registry = new StartLeaseRegistry(() => now);
+    const registry = new StartLeaseRegistry(() => now, abandonedStartLeaseMs(parseBackendStartTimeoutSeconds(undefined)));
+    registry.acquire("a", 4 * 3_600_000).abandon();
+    now = 4 * 3_600_000 - 1;
+    expect(registry.active()).toHaveLength(1);
+    expect(["900", " 1 ", "0", "-5", "1.5", "15m", "86401", ""].map(parseBackendStartTimeoutSeconds))
+      .toEqual([900, 1, undefined, undefined, undefined, undefined, undefined, undefined]);
+  });
+
+  it("a call still waiting keeps its lease to the call deadline, and abandoning never extends one (INFER-691)", () => {
+    const bound = abandonedStartLeaseMs(900)!;
+    let now = 0;
+    const registry = new StartLeaseRegistry(() => now, bound);
     registry.acquire("waiting", 4 * 3_600_000);
     registry.acquire("short", 1_000).abandon();
     now = 1_000;
     expect(registry.active().map((l) => l.model)).toEqual(["waiting"]);
-    now = ABANDONED_START_LEASE_MS + 1;
+    now = bound + 1;
     expect(registry.active().map((l) => l.model)).toEqual(["waiting"]);
   });
 });
