@@ -1,4 +1,4 @@
-import { afterEach, beforeAll, describe, expect, it } from "vitest";
+import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -77,8 +77,7 @@ describe("DelegateJobQueue", () => {
     const log: string[] = [];
     const hold = await c.acquire({ lane: "owner", requestedModel: null, keyMaxParallel: 4, keyInflight: 0, keyId: "interactive" });
     const jobs = ["a", "b", "c"].map((n) => submit(q, c, log, n));
-    await new Promise((r) => setTimeout(r, 10));
-    expect(c.snapshot().ownerQueued).toBe(1);
+    await vi.waitFor(() => expect(c.snapshot().ownerQueued).toBe(1), { timeout: 2000 });
     // Past the ordinary owner queue bound: the oldest job keeps its turn.
     await new Promise((r) => setTimeout(r, 60));
     hold();
@@ -189,14 +188,14 @@ describe("DelegateJobQueue", () => {
     }));
     await new Promise((r) => setTimeout(r, 20));
     expect(jobs.map((j) => j.view().state)).toEqual(["running", "running", "running"]);
-    db.pragma("busy_timeout = 200");
+    db.pragma("busy_timeout = 600");
     try {
       other.exec("BEGIN IMMEDIATE");
       finish();
       await q.idle();
       const startedAt = Date.now();
       q.sweep();
-      expect(Date.now() - startedAt).toBeLessThan(390);
+      expect(Date.now() - startedAt).toBeLessThan(1150);
       expect(jobs.map((j) => j.view().state)).toEqual(["running", "running", "running"]);
     } finally {
       if (other.inTransaction) other.exec("ROLLBACK");

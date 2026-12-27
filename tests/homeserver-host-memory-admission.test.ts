@@ -564,18 +564,27 @@ describe("admitHostMemory orchestration", () => {
 
   it("an expired residency observation is cancelled, and both observations share one deadline", async () => {
     let seen: AbortSignal | undefined;
-    const started = Date.now();
-    const r = await admitHostMemory(base("enforce"), "big", { leases: new StartLeaseRegistry(),
-      getRunning: (signal) => { seen = signal; return new Promise(() => {}); },
-      readMemory: () => new Promise(() => {}),
-      log: () => {},
-      observationTimeoutMs: 60,
-    }, "big");
-    const elapsed = Date.now() - started;
-    expect(r).toMatchObject({ code: "memory_admission_unavailable" });
-    expect(seen?.aborted).toBe(true);
-    // One shared budget: well under two full deadlines even with timer slack.
-    expect(elapsed).toBeLessThan(110);
+    let settled = false;
+    // Fake time: the answer comes at the one shared deadline, however slow the runner is. With a
+    // deadline per observation it would take 120 ms.
+    vi.useFakeTimers();
+    try {
+      const pending = admitHostMemory(base("enforce"), "big", { leases: new StartLeaseRegistry(),
+        getRunning: (signal) => { seen = signal; return new Promise(() => {}); },
+        readMemory: () => new Promise(() => {}),
+        log: () => {},
+        observationTimeoutMs: 60,
+      }, "big").finally(() => { settled = true; });
+      await vi.advanceTimersByTimeAsync(59);
+      expect(settled).toBe(false);
+      expect(seen?.aborted).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(settled).toBe(true);
+      expect(seen?.aborted).toBe(true);
+      expect(await pending).toMatchObject({ code: "memory_admission_unavailable" });
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("a completed observation is not aborted", async () => {
@@ -600,27 +609,30 @@ describe("admitHostMemory orchestration", () => {
   it("observations that never settle are bounded by the deadline", async () => {
     const never = <T>(): Promise<T> => new Promise<T>(() => {});
     const logs: Record<string, unknown>[] = [];
-    const started = Date.now();
-    const shadow = await admitHostMemory(base("shadow"), "big", { leases: new StartLeaseRegistry(),
-      getRunning: () => never(),
-      readMemory: () => never(),
-      log: (rec) => logs.push(rec),
-      observationTimeoutMs: 25,
-    }, "big");
-    expect(shadow).toBeNull();
-    expect(logs[0]).toMatchObject({ residencyKnown: false, reason: "host_memory_unknown" });
-    expect(String(logs[0]!["residencyError"])).toContain("timed out");
-    // The residency read used the whole budget, so the memory read is skipped, not granted more.
-    expect(String(logs[0]!["memoryError"])).toMatch(/timed out|deadline exhausted/);
-    // Enforce fails closed on the same condition instead of hanging.
-    const enforce = await admitHostMemory(base("enforce"), "big", { leases: new StartLeaseRegistry(),
-      getRunning: () => never(),
-      readMemory: () => never(),
-      log: () => {},
-      observationTimeoutMs: 25,
-    }, "big");
-    expect(enforce).toMatchObject({ code: "memory_admission_unavailable", reason: "host_memory_unknown" });
-    expect(Date.now() - started).toBeLessThan(2000);
+    const admitHung = async (mode: "shadow" | "enforce") => {
+      let settled = false;
+      const pending = admitHostMemory(base(mode), "big", { leases: new StartLeaseRegistry(),
+        getRunning: () => never(),
+        readMemory: () => never(),
+        log: (rec) => logs.push(rec),
+        observationTimeoutMs: 25,
+      }, "big").finally(() => { settled = true; });
+      await vi.advanceTimersByTimeAsync(25);
+      expect(settled).toBe(true);
+      return pending;
+    };
+    vi.useFakeTimers();
+    try {
+      expect(await admitHung("shadow")).toBeNull();
+      expect(logs[0]).toMatchObject({ residencyKnown: false, reason: "host_memory_unknown" });
+      expect(String(logs[0]!["residencyError"])).toContain("timed out");
+      // The residency read used the whole budget, so the memory read is skipped, not granted more.
+      expect(String(logs[0]!["memoryError"])).toMatch(/timed out|deadline exhausted/);
+      // Enforce fails closed on the same condition instead of hanging.
+      expect(await admitHung("enforce")).toMatchObject({ code: "memory_admission_unavailable", reason: "host_memory_unknown" });
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 
@@ -845,23 +857,23 @@ describe("start leases (INFER-352, ADR-008)", () => {
     let unblock!: () => void;
     const holder = leases.exclusive(() => new Promise<void>((resolve) => { unblock = resolve; }));
     const readMemory = vi.fn(async () => ({ ok: true as const, memory: mem(128, 100) }));
-    let spy: { mockRestore: () => void } | null = null;
-    // The residency read "takes" 20 ms, after 45 ms of the 60 ms budget went to waiting.
-    const getRunning = async () => {
-      const after = Date.now() + 20;
-      spy = vi.spyOn(Date, "now").mockImplementation(() => after);
+    // Fake time: the residency read "takes" 20 ms, after 45 ms of the 60 ms budget went to waiting.
+    const getRunning = vi.fn(async () => {
+      vi.setSystemTime(Date.now() + 20);
       return [] as never;
-    };
+    });
+    vi.useFakeTimers();
     try {
       const pending = admitHostMemoryWithLease(conf("enforce"), "a", { ...deps(leases), getRunning, readMemory, observationTimeoutMs: 60 });
-      await new Promise((resolve) => setTimeout(resolve, 45));
+      await vi.advanceTimersByTimeAsync(45);
       unblock();
       await holder;
       const result = await pending;
+      expect(getRunning).toHaveBeenCalled();
       expect(result.rejection).toMatchObject({ code: "insufficient_memory", reason: "admission_busy" });
       expect(readMemory).not.toHaveBeenCalled();
     } finally {
-      spy?.mockRestore();
+      vi.useRealTimers();
     }
   });
 

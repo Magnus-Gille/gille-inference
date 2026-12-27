@@ -1,3 +1,5 @@
+# Reports one content-free gateway/model readiness attempt to Heimdall (INFER-250).
+# Settings and rollback: src/homeserver/README.md, "Heimdall readiness journey".
 [Unit]
 Description=Report gateway/model readiness journey outcome to Heimdall (content-free)
 After=network-online.target home-gateway.service
@@ -5,19 +7,45 @@ Wants=network-online.target
 
 [Service]
 Type=oneshot
-User=magnus
-# Host-owned private file (mode 0600) with GATEWAY_READINESS_URL, GATEWAY_READINESS_MONITOR_KEY,
-# HEIMDALL_SYNTHETIC_JOURNEYS_URL and HEIMDALL_GATEWAY_JOURNEY_TOKEN. Never committed.
-EnvironmentFile=/etc/gille-inference/readiness-journey.env
+# A temporary account: it can read neither the live database nor any other key.
+DynamicUser=true
+User=gille-readiness
 WorkingDirectory=/home/magnus/home-server-eval
-# ProtectHome=read-only makes ~/.npm read-only; point npm's cache/logs at the private /tmp and
-# turn off the update notifier so npx does not warn on log writes (INFER-517; confirm at install).
-Environment=npm_config_cache=/tmp/npm-cache npm_config_update_notifier=false
-ExecStart=/usr/bin/npx --no-install tsx scripts/post-readiness-journey.ts
+Environment=HOME=/tmp
+# root:root 0600, read by systemd: GATEWAY_READINESS_URL (the gateway's Tailscale address),
+# GATEWAY_READINESS_MONITOR_KEY, HEIMDALL_SYNTHETIC_JOURNEYS_URL and HEIMDALL_GATEWAY_JOURNEY_TOKEN.
+EnvironmentFile=/etc/gille-inference/readiness-journey.env
+# With these, Node could hand the monitor key to a proxy.
+UnsetEnvironment=NODE_USE_ENV_PROXY NODE_OPTIONS
+ExecStart=/home/magnus/home-server-eval/node_modules/.bin/tsx scripts/post-readiness-journey.ts
 TimeoutStartSec=60
+BindReadOnlyPaths=/home/magnus/home-server-eval
+InaccessiblePaths=-/etc/gille-inference
+InaccessiblePaths=-/var/lib/gille-inference
+InaccessiblePaths=-/home/magnus/home-server-eval/.claude
+InaccessiblePaths=-/home/magnus/home-server-eval/.codex
+InaccessiblePaths=-/home/magnus/home-server-eval/.ssh
+InaccessiblePaths=-/home/magnus/home-server-eval/.git
+InaccessiblePaths=-/home/magnus/home-server-eval/.pi-code-loop
+IPAddressDeny=localhost
+IPAddressAllow=127.0.0.53
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+PrivateDevices=true
 NoNewPrivileges=true
-PrivateTmp=true
 ProtectSystem=strict
-ProtectHome=read-only
+ProtectHome=tmpfs
+PrivateTmp=true
+PrivateMounts=true
+ProtectControlGroups=true
+ProtectKernelModules=true
+ProtectKernelTunables=true
+ProtectKernelLogs=true
+ProtectClock=true
+LockPersonality=true
+RestrictSUIDSGID=true
+RemoveIPC=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+UMask=0077
 
 # No [Install]: inert until the owner installs it together with the timer.

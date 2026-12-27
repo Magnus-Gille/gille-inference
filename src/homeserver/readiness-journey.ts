@@ -23,6 +23,7 @@
  * (gateway/model not ready). Missing or partial evidence never passes.
  */
 import { randomBytes } from "node:crypto";
+import { isOwnAddress, isPrivateGatewayHost } from "./gateway-job-client.js";
 
 export const JOURNEY_ID = "gateway-model-readiness";
 export const PRODUCER = "gille-inference";
@@ -100,7 +101,7 @@ export function validateOutcome(value: JourneyOutcome): string[] {
 }
 
 export interface ReadinessOptions {
-  /** Gateway origin: https, or plain http only to loopback (e.g. http://127.0.0.1:8080). */
+  /** Gateway origin: https, or plain http only to loopback or this machine's own Tailscale address. */
   gatewayUrl: string | undefined;
   /** Read-only monitor-scope key (never logged, never in the outcome). */
   monitorKey: string | undefined;
@@ -109,6 +110,8 @@ export interface ReadinessOptions {
   /** Injectable clock (ms) and fetch for tests. */
   now?: () => number;
   fetchFn?: typeof fetch;
+  /** Injectable check that an address belongs to this machine, for tests. */
+  ownAddress?: (hostname: string) => Promise<boolean>;
   /** Fixed attempt id, so a retried delivery re-sends the identical document. */
   attemptId?: string;
 }
@@ -230,6 +233,10 @@ export async function runReadinessAttempt(opts: ReadinessOptions): Promise<Journ
   const origin = safeGatewayOrigin(opts.gatewayUrl);
   if (origin === null) return runnerFailure("runner-config");
   if (!opts.monitorKey) return runnerFailure("runner-config");
+  const { protocol, hostname } = new URL(origin);
+  if (protocol === "http:" && !LOOPBACK_HOSTS.has(hostname) && !(await (opts.ownAddress ?? isOwnAddress)(hostname))) {
+    return runnerFailure("runner-config");
+  }
 
   const fetchFn = opts.fetchFn ?? fetch;
   const timeoutMs = opts.timeoutMs ?? 5000;
@@ -300,11 +307,16 @@ function credentialSafeUrl(u: URL): boolean {
   return transportOk && u.username === "" && u.password === "";
 }
 
-/** Gateway origin for the monitor key, or null when the URL is unusable or unsafe. */
+/**
+ * Gateway origin for the monitor key, or null when the URL is unusable or unsafe. The live gateway
+ * listens on the machine's Tailscale address over plain http, so a Tailscale address literal is
+ * accepted too; runReadinessAttempt sends nothing there unless the address is this machine's own.
+ */
 export function safeGatewayOrigin(raw: string | undefined): string | null {
   try {
     const u = new URL(raw ?? "");
-    return credentialSafeUrl(u) ? u.origin : null;
+    const tailnetHttp = u.protocol === "http:" && u.username === "" && u.password === "" && isPrivateGatewayHost(u.hostname);
+    return credentialSafeUrl(u) || tailnetHttp ? u.origin : null;
   } catch {
     return null;
   }
