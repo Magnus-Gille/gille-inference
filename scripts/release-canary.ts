@@ -1256,7 +1256,7 @@ export async function main(): Promise<void> {
     }
   }
   const fetchImpl = boundFetch([inputs.gatewayOrigin, LLAMASWAP_ORIGIN, canaryOrigin(config)]);
-  // The mode is compared only on a complete, admin, no-window status: an unreadable status stops
+  // The mode is compared only on a complete, authorized, no-window status: an unreadable status stops
   // preflight instead of silently meaning "raw" (INFER-608, runbook).
   const startCheck = await checkKey(inputs.gatewayOrigin, apiKey, fetchImpl);
   const modeCheck = startToolChoiceNoneCheck(keyCheckProblems(startCheck), startCheck, process.env["CANARY_TOOL_CHOICE_NONE"]);
