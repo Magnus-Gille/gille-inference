@@ -11,7 +11,7 @@ import { spawnSync } from "node:child_process";
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { readProposals, buildFailPanel } from "../scripts/post-research-sweep-panel.js";
+import { readProposals, buildFailPanel, sweepOutcome } from "../scripts/post-research-sweep-panel.js";
 import { PANEL_ID_RE } from "../src/homeserver/heimdall-push.js";
 
 const REPO_ROOT = resolve(__dirname, "..");
@@ -108,6 +108,25 @@ describe("buildFailPanel", () => {
   });
 });
 
+describe("sweepOutcome", () => {
+  const outcome = (MONITOR_SERVICE_RESULT?: string, MONITOR_EXIT_STATUS?: string, MONITOR_EXIT_CODE = "exited") => sweepOutcome({ MONITOR_SERVICE_RESULT, MONITOR_EXIT_CODE, MONITOR_EXIT_STATUS });
+  it("reads the file only after a sweep that worked, or when started by hand", () => {
+    expect(outcome("success", "0")).toBe("read-file");
+    expect(outcome()).toBe("read-file");
+  });
+  it("pushes nothing after a skipped run or a smoke run", () => {
+    expect(outcome("success", "75")).toBe("nothing-to-push");
+    expect(outcome("exit-code", "76")).toBe("nothing-to-push");
+  });
+  it("reports a failed sweep without reading the file", () => {
+    expect(outcome("exit-code", "1")).toEqual({ failed: expect.stringContaining("exit-code, exit 1") });
+    expect(outcome("timeout", "TERM", "killed")).toEqual({ failed: expect.stringContaining("timeout") });
+    expect(outcome("success", "TERM", "killed")).toEqual({ failed: expect.stringContaining("was stopped") });
+    expect(outcome("start-limit-hit", "75")).toEqual({ failed: expect.stringContaining("start-limit-hit") });
+    expect(outcome("resources")).toEqual({ failed: expect.stringContaining("resources") });
+  });
+});
+
 describe("post-research-sweep-panel CLI (acceptance, #200)", () => {
   it("does not crash on a missing proposals.json — prints a status=fail panel instead", () => {
     const dir = mkdtempSync(join(tmpdir(), "hs-research-panel-cli-test-"));
@@ -123,5 +142,17 @@ describe("post-research-sweep-panel CLI (acceptance, #200)", () => {
     const parsed = JSON.parse(res.stdout);
     expect(parsed.kind).toBe("status");
     expect(parsed.state).toBe("fail");
+  });
+
+  it("does not show last week's list after a failed sweep", () => {
+    const path = join(mkdtempSync(join(tmpdir(), "hs-research-panel-cli-test-")), "proposals.json");
+    writeFileSync(path, JSON.stringify({ generatedAt: "2026-07-05T06:00:00Z", proposals: [
+      { title: "Last week", idea: "i", rationale: "r", expectedGain: "speed", effort: "M", sources: [] }] }));
+    const res = spawnSync(process.execPath, [TSX, SCRIPT, "--dry-run", "--in", path], {
+      cwd: REPO_ROOT, encoding: "utf8", timeout: 30_000,
+      env: { ...process.env, MONITOR_SERVICE_RESULT: "resources" },
+    });
+    expect(JSON.parse(res.stdout)).toMatchObject({ kind: "status", state: "fail" });
+    expect(res.stdout).not.toContain("Last week");
   });
 });

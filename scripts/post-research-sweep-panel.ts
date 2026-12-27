@@ -13,6 +13,8 @@
  *
  * USAGE   tsx scripts/post-research-sweep-panel.ts [--in <proposals.json>] [--dry-run]
  * ENV     HEIMDALL_PANELS_URL, HEIMDALL_FLEET_TOKEN, RESEARCH_SWEEP_PROPOSALS
+ *         MONITOR_SERVICE_RESULT, MONITOR_EXIT_CODE, MONITOR_EXIT_STATUS: set by systemd when the sweep unit started this one
+ * EXIT    0 = pushed (also a status=fail panel) or nothing to push, 1 = the push failed
  */
 import { existsSync, readFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
@@ -70,6 +72,23 @@ export function buildFailPanel(reason: string): StatusPanel {
   };
 }
 
+/**
+ * How the sweep unit ended, from systemd's MONITOR_* variables; the exit codes are explained in
+ * deploy/research-sweep-weekly.sh. After a failure the file on disk is never read: it can be last
+ * week's, if the sweep failed before its wrapper ran. Started by hand (no variables): "read-file".
+ */
+export function sweepOutcome(env: NodeJS.ProcessEnv): "nothing-to-push" | "read-file" | { failed: string } {
+  const result = env["MONITOR_SERVICE_RESULT"];
+  if (result === undefined) return "read-file";
+  const status = env["MONITOR_EXIT_STATUS"];
+  // All three must agree: a stopped sweep also has the result "success", and a start that never got as
+  // far as the wrapper can still carry the exit status of the run before.
+  const ended = `${result} ${env["MONITOR_EXIT_CODE"]} ${status}`;
+  if (ended === "success exited 0") return "read-file";
+  if (ended === "success exited 75" || ended === "exit-code exited 76") return "nothing-to-push";
+  return { failed: `the sweep failed or was stopped (${result}${status ? `, exit ${status}` : ""}) — read its journal: journalctl -u gille-research-sweep` };
+}
+
 /** Read + validate the proposals file. Never throws — every failure becomes a ReadProposalsResult. */
 export function readProposals(path: string): ReadProposalsResult {
   if (!existsSync(path)) {
@@ -111,7 +130,12 @@ async function main(): Promise<void> {
   const inIdx = args.indexOf("--in");
   const path = (inIdx >= 0 ? args[inIdx + 1] : undefined) ?? process.env["RESEARCH_SWEEP_PROPOSALS"] ?? DEFAULT_IN;
 
-  const result = readProposals(path);
+  const outcome = sweepOutcome(process.env);
+  if (outcome === "nothing-to-push") {
+    console.log("[research-panel] the sweep was skipped or was a smoke run: nothing to push");
+    return;
+  }
+  const result: ReadProposalsResult = outcome === "read-file" ? readProposals(path) : { ok: false, reason: outcome.failed };
   if (!result.ok) console.error(`[research-panel] ${result.reason}`);
   const panel: PanelPayload = result.ok ? buildProposalsPanel(result.file.proposals, result.file.generatedAt) : buildFailPanel(result.reason);
 
@@ -129,7 +153,6 @@ async function main(): Promise<void> {
       ? `[research-panel] pushed ${result.file.proposals.length} proposal(s) (HTTP ${r.status})`
       : `[research-panel] pushed fail-status panel (HTTP ${r.status})`
   );
-  if (!result.ok) process.exitCode = 1; // panel landed on the dashboard, but still signal failure to the caller
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

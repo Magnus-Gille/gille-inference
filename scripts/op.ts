@@ -6,6 +6,7 @@
  *   npm run op -- list
  *   npm run op -- <procedure> plan|run|status|stop|finish|abort
  *   npm run op -- keys [sweep]
+ *   npm run op -- host [summary|alerts|history|full] [lines]   what runs on the M5 (read-only, INFER-594)
  *
  * The tool verifies the checkout, checks the host, asks for sudo once, mints a short-lived key
  * that it never sees (root writes it to /run/m5-op, systemd hands it to the unit with
@@ -19,6 +20,7 @@ import { fileURLToPath } from "node:url";
 import { ACTIONS, Engine, type Action } from "../src/homeserver/op/engine.js";
 import { COMMON_ERRORS, OpError, describeError } from "../src/homeserver/op/errors.js";
 import { realHost, type OpHost } from "../src/homeserver/op/host.js";
+import { hostCommand } from "../src/homeserver/op/host-command.js";
 import { keysCommand } from "../src/homeserver/op/keys-command.js";
 import { procedures } from "../src/homeserver/op/registry.js";
 
@@ -36,6 +38,7 @@ function usage(host: OpHost): void {
   host.print("  npm run op -- <uppgift> finish           vänta, verifiera, återkalla nyckeln, visa resultatet");
   host.print("  npm run op -- <uppgift> abort            städa från vilket läge som helst");
   host.print("  npm run op -- keys [sweep]               visa (eller städa) kortlivade op-nycklar");
+  host.print("  npm run op -- host [summary|alerts|history|full] [rader]   vad som körs på M5:an just nu (läser bara)");
   host.print("Agentstart efter ägarens ja i chatten (INFER-655, bara uppgifter som tillåter det):");
   host.print("  npm run op -- <uppgift> run --approved-by-chat <ref> --not-after <UTC> --residents <m1,m2|-> --expect runner=<sha12> --expect k=v ... [--no-wait]");
 }
@@ -125,6 +128,9 @@ export async function main(argv: string[], host: OpHost = realHost()): Promise<n
   }
   if (first === "keys") {
     return keysCommand(host, all, second === "sweep");
+  }
+  if (first === "host") {
+    return hostCommand(host, argv.slice(1));
   }
   const proc = all.find((p) => p.name === first);
   const hasRunOnlyFlags = parsed !== null && (parsed.agentApproval !== undefined || parsed.noWait === true);

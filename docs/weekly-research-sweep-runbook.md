@@ -16,8 +16,9 @@ gateway. **The job stays off until the owner has done the restart steps below.**
 | `src/homeserver/deep-research-cli.ts` | the research pipeline, run inside the sweep's own process |
 | `src/homeserver/gateway-job-client.ts` | the gateway rules shared with the nightly replay |
 | `scripts/post-research-sweep-panel.ts` | pushes the `research-proposals` panel to Heimdall |
-| `deploy/research-sweep-weekly.sh` | wrapper: old-job check, sweep, panel |
+| `deploy/research-sweep-weekly.sh` | wrapper: old-job check, sweep |
 | `deploy/systemd/gille-research-sweep.{service,timer}` | the unit; Sundays 06:00 UTC |
+| `deploy/systemd/gille-research-panel.service` | started when the sweep has ended; publishes the panel |
 
 The query set is bilingual and rotates by ISO week (`RESEARCH_SWEEP_MAX_QUERIES` per run, 6 by
 default), so all themes are covered over a few weeks.
@@ -53,6 +54,16 @@ reason `RESEARCH_GATEWAY_URL` must be the gateway's Tailscale address.
 
 The journal gets stages, counts and error classes, not the model's search queries or page addresses.
 The search helper is a separate process and gets no key or token.
+
+The Heimdall token is not in the sweep unit at all. A second unit, `gille-research-panel.service`, has it
+and starts when every process of the sweep is gone, also after a failed sweep. The two units conflict, so
+they never run at the same time. systemd tells the panel unit how the sweep ended: a failed sweep is
+always shown as failed, and smoke runs and skipped runs publish nothing. The sweep refuses to start if the
+token is in its own settings.
+
+If the push fails, the panel unit fails and the next weekly run publishes again; the list itself is still
+in `proposals/`. The panel unit cannot be started by hand, because it would not know how the sweep ended.
+A smoke run that is stopped or times out is also shown as a failed sweep.
 
 Search queries go to the search engines behind `ddgs`, and page addresses go to `r.jina.ai`, as before.
 
@@ -94,13 +105,16 @@ Each step on the M5 needs the ticket and the owner's yes. The unit has not yet r
    | `RESEARCH_GATEWAY_URL` | The gateway's Tailscale listener, ending in `/v1`. |
    | `RESEARCH_API_KEY` | The key above. |
    | `HOMESERVER_PORT` | Only if the gateway does not listen on 8080. |
-   | `HEIMDALL_PANELS_URL`, `HEIMDALL_FLEET_TOKEN` | Same values as the other panel jobs use. Optional; without them nothing is pushed. The address must not be on loopback. |
 
-5. Install the unit and the timer, without enabling the timer:
+   To publish the panel, put `HEIMDALL_PANELS_URL` and `HEIMDALL_FLEET_TOKEN` in a file of their own,
+   `/etc/gille-inference/research-panel.env`, also `root:root` 0600, with the same values as the other
+   panel jobs use. The address must not be on loopback. Without that file nothing is pushed.
+
+5. Install the units and the timer, without enabling the timer:
 
    ```bash
    cd /home/magnus/home-server-eval/deploy/systemd
-   sudo install -o root -g root -m 0644 gille-research-sweep.service gille-research-sweep.timer /etc/systemd/system/
+   sudo install -o root -g root -m 0644 gille-research-sweep.service gille-research-panel.service gille-research-sweep.timer /etc/systemd/system/
    sudo systemctl daemon-reload
    ```
 
@@ -109,8 +123,11 @@ Each step on the M5 needs the ticket and the owner's yes. The unit has not yet r
 
    ```bash
    sudo systemctl start gille-research-sweep.service
-   sudo journalctl -u gille-research-sweep.service -n 60
+   sudo journalctl -u gille-research-sweep.service -u gille-research-panel.service -n 60
    ```
+
+   With Heimdall settings in place, the panel unit must have started afterwards and logged "nothing to
+   push". That proves that systemd links the two units as intended, which has not been tried yet.
 
 7. `sudo systemctl enable --now gille-research-sweep.timer` starts the weekly runs.
 

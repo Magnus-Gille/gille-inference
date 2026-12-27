@@ -11,6 +11,7 @@ const ROOT = resolve(import.meta.dirname, "..");
 const TSX = join(ROOT, "node_modules/tsx/dist/cli.mjs");
 const WRAPPER = join(ROOT, "deploy/research-sweep-weekly.sh");
 const UNIT = join(ROOT, "deploy/systemd/gille-research-sweep.service");
+const PANEL_UNIT = join(ROOT, "deploy/systemd/gille-research-panel.service");
 const KEY = "sweep-secret-key";
 const MODELS = ["big-model", "small-model"];
 
@@ -236,26 +237,33 @@ describe("deploy/research-sweep-weekly.sh and its unit", () => {
   const run = (dir: string, extra: Record<string, string> = {}) => new Promise<{ code: number | null; out: string }>((done) => {
     let out = "";
     const child = spawn("bash", [join(dir, "wrapper.sh")], {
-      env: { PATH: process.env["PATH"], RESEARCH_SWEEP_REPO: dir, RESEARCH_SWEEP_OUT: join(dir, "out"), RESEARCH_OUTPUT_DIR: "/s/rep", RESEARCH_API_KEY: "k", HEIMDALL_PANELS_URL: "x", ...extra },
+      env: { PATH: process.env["PATH"], RESEARCH_SWEEP_REPO: dir, RESEARCH_SWEEP_OUT: join(dir, "out"), RESEARCH_OUTPUT_DIR: "/s/rep", RESEARCH_API_KEY: "k", ...extra },
     });
     child.stdout.on("data", (d) => (out += d));
     child.on("close", (code) => done({ code, out }));
   });
 
-  it("publishes after success and after failure, and keeps the sweep's exit code", async () => {
-    for (const code of [0, 1]) {
+  it("removes last week's list and passes on how the sweep ended", async () => {
+    for (const [code, seen] of [[0, 0], [1, 1], [75, 1], [76, 1]] as const) {
       const dir = fakeRepo(code);
       const r = await run(dir);
       expect(existsSync(join(dir, "out/proposals.json"))).toBe(false); // last week's list
-      expect(r.code).toBe(code);
-      expect(r.out).toContain(`ARGS scripts/weekly-research-sweep.ts out=${dir}/out key=k`);
-      expect(r.out).toContain(`ARGS scripts/post-research-sweep-panel.ts --in ${dir}/out/proposals.json out=${dir}/out key=\n`);
+      expect(r.code).toBe(seen);
+      expect(r.out).toBe(`ARGS scripts/weekly-research-sweep.ts out=${dir}/out key=k\n`);
     }
   });
 
+  it("refuses to run with the Heimdall token anywhere in its process tree", async () => {
+    const dir = fakeRepo(0);
+    expect(await run(dir, { HEIMDALL_FLEET_TOKEN: "t" })).toEqual({ code: 1, out: "" });
+  });
+
   it("keeps a smoke run away from the real output and Heimdall", async () => {
+    expect((await run(fakeRepo(1), { RESEARCH_SWEEP_SMOKE: "1" })).code).toBe(76);
+    expect(await run(fakeRepo(0), { RESEARCH_SWEEP_SMOKE: "1", HEIMDALL_FLEET_TOKEN: "t" })).toEqual({ code: 76, out: "" });
     const dir = fakeRepo(0);
     const r = await run(dir, { RESEARCH_SWEEP_SMOKE: "1" });
+    expect(r.code).toBe(75);
     expect(r.out).toBe(`ARGS scripts/weekly-research-sweep.ts --smoke out=${dir}/out key=k\n`);
     expect(existsSync(join(dir, "out/proposals.json"))).toBe(true);
   });
@@ -266,8 +274,9 @@ describe("deploy/research-sweep-weekly.sh and its unit", () => {
       "node tsx src/homeserver/deep-research-cli.ts run --query q",
       "node tsx src/homeserver/cli.ts gpu run --model research-sweep --eta 120m",
     ]) {
-      const r = await run(fakeRepo(0, running));
-      expect(r).toMatchObject({ code: 0, out: expect.stringContaining("SKIP") });
+      const dir = fakeRepo(0, running);
+      const r = await run(dir);
+      expect(r).toMatchObject({ code: 75, out: expect.stringContaining("SKIP") });
       expect(r.out).not.toContain("ARGS");
     }
     const dir = fakeRepo(0);
@@ -284,5 +293,21 @@ describe("deploy/research-sweep-weekly.sh and its unit", () => {
       "ExecStart=/bin/bash /home/magnus/home-server-eval/deploy/research-sweep-weekly.sh"]) {
       expect(unit).toContain(line);
     }
+  });
+
+  it("gives the Heimdall token to a unit of its own that starts when the sweep has ended", () => {
+    const sweep = readFileSync(UNIT, "utf8");
+    const panel = readFileSync(PANEL_UNIT, "utf8");
+    for (const line of ["Conflicts", "After", "OnSuccess", "OnFailure"]) expect(sweep).toContain(`\n${line}=gille-research-panel.service\n`);
+    expect(sweep).toContain("\nSuccessExitStatus=75\n");
+    expect(sweep).not.toContain("research-panel.env");
+    // systemd checks conditions as root, so none may point where the sweep can write.
+    expect(panel).not.toMatch(/^Condition.*\/var\/lib/m);
+    expect(panel).not.toContain("ExecStart=-");
+    expect(panel).toContain("\nRefuseManualStart=yes\n");
+    expect(panel).toContain("\nEnvironmentFile=/etc/gille-inference/research-panel.env\n");
+    expect(panel).not.toContain("research-sweep.env");
+    const hardening = (unit: string) => unit.slice(unit.indexOf("BindReadOnlyPaths="));
+    expect(hardening(panel)).toBe(hardening(sweep));
   });
 });
