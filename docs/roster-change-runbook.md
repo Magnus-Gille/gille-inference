@@ -26,7 +26,7 @@ cd ~/repos/gille-inference && git checkout main && git pull --ff-only && npm ci
 npm run op -- roster run
 ```
 
-The tool checks the checkout and the box and asks for the sudo password. It mints a short-lived admin key
+The tool checks the checkout and the box and asks for the sudo password. It mints a short-lived maintenance key
 `op-roster-<run>-k<n>` (2 h) that nobody sees, and dry-runs the runner as root in the unit's exact
 environment. Then it asks the owner to type `roster`, starts the transient root unit and waits.
 When the unit has exited, it verifies the receipt, revokes the key and prints the result block for

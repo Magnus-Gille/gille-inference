@@ -3,7 +3,7 @@
  * INFER-583 LFM3-1.7B).
  *
  * One command for the owner: `npm run op -- roster run`. The engine verifies the checkout, mints a
- * short-lived admin key, dry-runs the runner in the unit's exact identity (root), asks for one typed
+ * short-lived maintenance key, dry-runs the runner in the unit's exact identity (root), asks for one typed
  * confirmation, starts the unit, waits for it and finishes (verify, revoke) in the same command.
  * The runner (scripts/roster-change.ts) opens the exclusive maintenance window itself, applies the
  * reviewed spec in deploy/roster/current.json with promote-manual's transaction (rollback on any
@@ -155,7 +155,7 @@ export function createRosterProcedure(paths: RosterPaths = DEFAULT_ROSTER_PATHS)
     name: "roster",
     title: "Modelländring i llama-swap (GPU-fönster med återställning, INFER-607)",
     confirmWord: "roster",
-    key: { scope: "admin", ttlSeconds: KEY_TTL_SECONDS, credential: "maintenance-key" },
+    key: { scope: "maintenance", ttlSeconds: KEY_TTL_SECONDS, credential: "maintenance-key" },
     keyMinRemainingAtStartSeconds: MAX_WINDOW_SECONDS - 120 + STOP_TIMEOUT_SECONDS + KEY_MARGIN_SECONDS,
     minStopTimeoutSeconds: STOP_TIMEOUT_SECONDS,
     finishAfterStart: true,
@@ -178,13 +178,13 @@ export function createRosterProcedure(paths: RosterPaths = DEFAULT_ROSTER_PATHS)
           root: ["grep -E '<HOMESERVER_HOST|PORT|GPU-adress>' gateway.env", "ss -ltnpH", "cat /proc/<lyssnar-pid>/cgroup"],
         },
         {
-          title: `Kortlivad admin-nyckel op-roster-<körning>-k<n>, giltig ${KEY_TTL_SECONDS / 3600} h, skrivs av root till /run/m5-op/<körning>/maintenance-key.`,
-          why: "Runnern måste öppna underhållsfönstret (admin). Nyckeln visas aldrig och återkallas efter verifierat slut.",
-          root: [`/bin/sh -s -- mint <körning> <alias> admin ${KEY_TTL_SECONDS} maintenance-key   (rotskriptet)`],
+          title: `Kortlivad maintenance-nyckel op-roster-<körning>-k<n>, giltig ${KEY_TTL_SECONDS / 3600} h, skrivs av root till /run/m5-op/<körning>/maintenance-key.`,
+          why: "Runnern måste öppna underhållsfönstret. Nyckeln visas aldrig och återkallas efter verifierat slut.",
+          root: [`/bin/sh -s -- mint <körning> <alias> maintenance ${KEY_TTL_SECONDS} maintenance-key   (rotskriptet)`],
         },
         {
-          title: "Torrkörning som root i enhetens exakta miljö, med --check-key (GET /admin/maintenance/window, och för grant-only en chattförfrågan som gatewayen ska neka med 403).",
-          why: "Bevisar admin-scope, att inget fönster är aktivt, GGUF-hashen, runtime-versionen, rättigheter och att rostern tillåter ändringen innan något startas.",
+          title: "Torrkörning som root i enhetens exakta miljö, med --check-key (GET /admin/maintenance/window, och för grant-only GET /admin/models/grant-only).",
+          why: "Bevisar att nyckeln når underhållsrutterna, att inget fönster är aktivt, GGUF-hashen, runtime-versionen, rättigheter och att rostern tillåter ändringen innan något startas.",
           root: ["systemd-run --unit=<körning>-dryrun --pipe --wait --collect --uid=root -p LoadCredential=maintenance-key:… node --import tsx scripts/roster-change.ts --dry-run --check-key"],
         },
         { title: "Du skriver roster för att starta.", why: "En enda medveten bekräftelse." },
@@ -286,9 +286,9 @@ export function createRosterProcedure(paths: RosterPaths = DEFAULT_ROSTER_PATHS)
         return { lines: [`Torrkörningen gav ingen läsbar JSON (exit ${result.code}).`], problems: ["ogiltig utdata från torrkörningen"] };
       }
       const keyCheck = (r["keyCheck"] ?? null) as { httpStatus?: unknown; windowActive?: unknown } | null;
-      if (keyCheck?.httpStatus === 403) return { lines: ["Nyckelkontroll: 403 (inte admin)."], problems: [], keyCode: "KEY_AGENT_SCOPE" };
+      if (keyCheck?.httpStatus === 403) return { lines: ["Nyckelkontroll: 403 (nyckeln saknar maintenance-scope)."], problems: [], keyCode: "KEY_AGENT_SCOPE" };
       if (keyCheck?.httpStatus === 401) return { lines: ["Nyckelkontroll: 401 (avvisad)."], problems: [], keyCode: "KEY_REJECTED" };
-      if (keyCheck?.httpStatus === 200 && keyCheck.windowActive === true) return { lines: ["Nyckelkontroll: admin OK, men ett fönster är aktivt."], problems: [], keyCode: "WINDOW_ACTIVE" };
+      if (keyCheck?.httpStatus === 200 && keyCheck.windowActive === true) return { lines: ["Nyckelkontroll: OK, men ett fönster är aktivt."], problems: [], keyCode: "WINDOW_ACTIVE" };
       if (keyCheck?.httpStatus !== 200 || keyCheck.windowActive !== false) problems.push(`nyckelkontrollen gick inte igenom (HTTP ${v(keyCheck?.httpStatus ?? "inget svar")})`);
       const protectedUnits = Array.isArray(r["protected"]) ? (r["protected"] as Array<{ unit?: unknown; activeState?: unknown }>) : [];
       if (r["dryRun"] !== true) problems.push("dryRun saknas");
@@ -329,7 +329,7 @@ export function createRosterProcedure(paths: RosterPaths = DEFAULT_ROSTER_PATHS)
 
       const startMs = ctx.host.now();
       const out = [
-        "Nyckel: admin bekräftad, inget fönster aktivt.",
+        "Nyckel: bekräftad, inget fönster aktivt.",
         `Ändring: ${v(r["action"])} ${v(r["model"])}, GGUF-hash OK: ${v(r["ggufSha256Ok"] === true)}, runtime OK: ${v(r["runtimeCommitOk"] === true)}, modeller i rostern nu: ${v(r["rosterSize"])}.`,
         `Användbart minne: ${v(r["usableGiB"])} GiB. Runner ${v(ctx.state.sha.slice(0, 12))}.`,
         `Om du startar nu: M5:ans modeller är upptagna för alla andra från ca ${v(swedishTime(startMs))} till senast ${v(swedishTime(startMs + (windowSeconds() - 120) * 1000))} (svensk tid), oftast bara några minuter. Nyckeln gäller till ${v(ctx.state.keyExpiresAt === null ? "-" : swedishTime(ctx.state.keyExpiresAt))}.`,
@@ -436,7 +436,7 @@ export function createRosterRecoverProcedure(paths: RosterPaths = DEFAULT_ROSTER
     name: "roster-rec",
     title: "Återställ avbruten modelländring i exklusivt GPU-fönster (INFER-620)",
     confirmWord: "recover",
-    key: { scope: "admin", ttlSeconds: KEY_TTL_SECONDS, credential: "maintenance-key" },
+    key: { scope: "maintenance", ttlSeconds: KEY_TTL_SECONDS, credential: "maintenance-key" },
     keyMinRemainingAtStartSeconds: winSeconds - 120 + STOP_TIMEOUT_SECONDS + KEY_MARGIN_SECONDS,
     minStopTimeoutSeconds: STOP_TIMEOUT_SECONDS,
     finishAfterStart: true,
@@ -446,8 +446,8 @@ export function createRosterRecoverProcedure(paths: RosterPaths = DEFAULT_ROSTER
       { title: "Kontrollera checkouten (ren, mergad på origin/main, node_modules = lockfil). Ändrar inget.", why: "Enheten kör koden härifrån som root; fel kod ska stoppas innan något händer." },
       { title: "Läsande kontroller utan sudo: skyddade tjänster, minne ≥ 8 GiB, oom_kill, inga andra roster-, canary- eller gate-b-enheter.", why: "Återställningen får bara starta på en frisk box." },
       { title: "Gatewayens adress och GPU-adress till ~/roster (0700/0600) och lyssnarkontroll. Ändrar inget på boxen.", why: "Lyssnaren ska vara gatewayens egen innan nyckeln används.", root: ["grep -E '<HOMESERVER_HOST|PORT|GPU-adress>' gateway.env", "ss -ltnpH", "cat /proc/<lyssnar-pid>/cgroup"] },
-      { title: `Kortlivad admin-nyckel op-roster-rec-<körning>-k<n>, giltig ${KEY_TTL_SECONDS / 3600} h, skrivs av root till /run/m5-op/<körning>/maintenance-key.`, why: "Runnern måste öppna underhållsfönstret (admin). Nyckeln visas aldrig och återkallas efter verifierat slut." },
-      { title: "Torrkörning som root med --recover --dry-run --check-key.", why: "Kontrollerar admin-scope, att inget fönster är aktivt och att promote.pending + säkerhetskopia finns innan något startas." },
+      { title: `Kortlivad maintenance-nyckel op-roster-rec-<körning>-k<n>, giltig ${KEY_TTL_SECONDS / 3600} h, skrivs av root till /run/m5-op/<körning>/maintenance-key.`, why: "Runnern måste öppna underhållsfönstret. Nyckeln visas aldrig och återkallas efter verifierat slut." },
+      { title: "Torrkörning som root med --recover --dry-run --check-key.", why: "Kontrollerar att nyckeln når underhållsrutterna, att inget fönster är aktivt och att promote.pending + säkerhetskopia finns innan något startas." },
       { title: "Du skriver recover för att starta.", why: "Endast ägaren får bekräfta en återställning (ingen agentstart)." },
       { title: `Start av <körning>.service: öppnar exklusivt fönster (${winSeconds / 60} min), kör promote-manual --recover under lås, återladdar förra modellen och släpper fönstret först när allt är bevisat.`, why: "Löser INFER-563/INFER-620: llama-swap startas aldrig om utanför ett verifierat exklusivt fönster." },
       { title: "Verifierar receipt.json, återkallar nyckeln och skriver ut resultatet.", why: "Nyckeln återkallas först när sluttillståndet är bevisat." },
@@ -500,9 +500,9 @@ export function createRosterRecoverProcedure(paths: RosterPaths = DEFAULT_ROSTER
         return { lines: [`Torrkörningen gav ingen läsbar JSON (exit ${result.code}).`], problems: ["ogiltig utdata från torrkörningen"] };
       }
       const keyCheck = (r["keyCheck"] ?? null) as { httpStatus?: unknown; windowActive?: unknown } | null;
-      if (keyCheck?.httpStatus === 403) return { lines: ["Nyckelkontroll: 403 (inte admin)."], problems: [], keyCode: "KEY_AGENT_SCOPE" };
+      if (keyCheck?.httpStatus === 403) return { lines: ["Nyckelkontroll: 403 (nyckeln saknar maintenance-scope)."], problems: [], keyCode: "KEY_AGENT_SCOPE" };
       if (keyCheck?.httpStatus === 401) return { lines: ["Nyckelkontroll: 401 (avvisad)."], problems: [], keyCode: "KEY_REJECTED" };
-      if (keyCheck?.httpStatus === 200 && keyCheck.windowActive === true) return { lines: ["Nyckelkontroll: admin OK, men ett fönster är aktivt."], problems: [], keyCode: "WINDOW_ACTIVE" };
+      if (keyCheck?.httpStatus === 200 && keyCheck.windowActive === true) return { lines: ["Nyckelkontroll: OK, men ett fönster är aktivt."], problems: [], keyCode: "WINDOW_ACTIVE" };
       if (keyCheck?.httpStatus !== 200 || keyCheck.windowActive !== false) problems.push(`nyckelkontrollen gick inte igenom (HTTP ${v(keyCheck?.httpStatus ?? "inget svar")})`);
       const protectedUnits = Array.isArray(r["protected"]) ? (r["protected"] as Array<{ unit?: unknown; activeState?: unknown }>) : [];
       if (r["dryRun"] !== true) problems.push("dryRun saknas");
@@ -522,7 +522,7 @@ export function createRosterRecoverProcedure(paths: RosterPaths = DEFAULT_ROSTER
 
       const startMs = ctx.host.now();
       const out = [
-        "Nyckel: admin bekräftad, inget fönster aktivt.",
+        "Nyckel: bekräftad, inget fönster aktivt.",
         `Återställning: promote.pending finns, säkerhetskopia ${v(r["backupId"] ?? "-")} finns på disk.`,
         `Användbart minne: ${v(r["usableGiB"])} GiB. Runner ${v(ctx.state.sha.slice(0, 12))}.`,
         `Om du startar nu: M5:ans modeller är upptagna för alla andra från ca ${v(swedishTime(startMs))} till senast ${v(swedishTime(startMs + (winSeconds - 120) * 1000))} (svensk tid), oftast bara några minuter.`,

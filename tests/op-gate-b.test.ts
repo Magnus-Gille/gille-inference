@@ -54,7 +54,8 @@ describe("op gate-b happy path", () => {
     expect(host.keyFiles.size).toBe(0);
     expect(host.activeKeys()).toHaveLength(1);
     const key = host.keys.get(host.activeKeys()[0]!)!;
-    expect(key.scope).toBe("admin");
+    expect(key.scope).toBe("maintenance");
+    expect(host.out.join("\n")).not.toMatch(/\badmin\b(?!\/)/);
     // Lifetimes: runtime < window end < key expiry with margin.
     const windowEnd = Date.parse(argv[argv.indexOf("--window-end") + 1]!);
     expect(windowEnd - host.t).toBe(WINDOW_SECONDS * 1000);

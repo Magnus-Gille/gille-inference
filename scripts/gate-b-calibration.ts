@@ -21,12 +21,12 @@
  * and redirects are refused.
  *
  * --check-key (with --dry-run) adds exactly one gateway request, GET /admin/maintenance/window, to
- * prove the key has admin scope and that no window is active. Nothing is loaded or changed.
+ * prove the key has maintenance (or admin) scope and that no window is active. Nothing is loaded or changed.
  *
  * ENV (all optional except a key for a real run)
  *   CREDENTIALS_DIRECTORY     systemd LoadCredential= directory; `maintenance-key` there wins
  *                             (the INFER-577 operator tool delivers the key this way)
- *   M5_MAINTENANCE_KEY        owner/admin gateway key (never in argv); fallback when no credential
+ *   M5_MAINTENANCE_KEY        owner maintenance or admin gateway key (never in argv); fallback when no credential
  *   GATE_B_KEY_ALIAS          op-gate-b-* alias of a short-lived key; revoked by the runner itself
  *                             over HTTP after a verified, released run
  *   LLAMASWAP_CONFIG          roster source; the runbook points it at a sanitized owner snapshot
@@ -131,7 +131,7 @@ export const SELF_REVOKE_ALIAS = /^op-gate-b-[a-z0-9-]{1,40}-k[0-9]{1,4}$/;
 
 export interface KeyCheck {
   httpStatus: number | null;
-  /** True when the gateway answered 200, which it does only for admin scope. */
+  /** True when the gateway answered 200, which it does only for maintenance and admin scope. */
   admin: boolean;
   windowActive: boolean | null;
   error: string | null;
@@ -139,7 +139,7 @@ export interface KeyCheck {
   toolChoiceNone?: string | null;
 }
 
-/** One read-only GET /admin/maintenance/window: proves admin scope and that no window is active. */
+/** One read-only GET /admin/maintenance/window: proves maintenance or admin scope and that no window is active. */
 export async function checkKey(gatewayOrigin: string, apiKey: string, fetchImpl: typeof fetch): Promise<KeyCheck> {
   try {
     assertKeyShape(apiKey);
@@ -161,7 +161,7 @@ export async function checkKey(gatewayOrigin: string, apiKey: string, fetchImpl:
 }
 
 export function keyCheckProblems(check: KeyCheck): string[] {
-  if (check.httpStatus === 403) return ["the key is not admin scope (HTTP 403)"];
+  if (check.httpStatus === 403) return ["the key has neither maintenance nor admin scope (HTTP 403)"];
   if (check.httpStatus === 401) return ["the key was rejected (HTTP 401)"];
   if (check.httpStatus === null) return [`the key check failed: ${check.error ?? "unknown"}`];
   if (check.httpStatus !== 200) return [`the key check returned HTTP ${check.httpStatus}`];

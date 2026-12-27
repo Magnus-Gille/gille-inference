@@ -97,7 +97,7 @@ Deviation from the envelope text: the watch runs inside the `gate-b-` unit inste
 
 Gate B runs through the guided operator tool ([ADR-011](./adr-011-guided-operator-procedures.md),
 INFER-577). It verifies the checkout, checks the host, writes the sanitized snapshot to `~/gate-b/`
-itself, mints a short-lived admin key that is never shown (root writes it to `/run/m5-op/`, systemd
+itself, mints a short-lived maintenance key that is never shown (root writes it to `/run/m5-op/`, systemd
 hands it to the unit with `LoadCredential=`), dry-runs the runner in the unit's exact environment
 with `--check-key`, and starts the unit after you type `gate-b`. Run everything as `magnus` in
 `~/repos/gille-inference`:
