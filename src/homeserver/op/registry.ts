@@ -11,11 +11,13 @@ import { createRosterProcedure, createRosterRecoverProcedure } from "./procedure
 export interface ProcedureOptions {
   /** Reviewed canary config path (repo-relative, already validated by op.ts). */
   canaryConfigPath?: string;
+  /** Comma-separated models gate B measures instead of its default plan (validated by op.ts). */
+  gateBModels?: string;
 }
 
 export function procedures(options: ProcedureOptions = {}): Procedure[] {
   const canaryPaths = options.canaryConfigPath === undefined
     ? DEFAULT_CANARY_PATHS
     : { ...DEFAULT_CANARY_PATHS, config: options.canaryConfigPath, explicitConfig: true };
-  return [createGateBProcedure(), createCanaryProcedure(canaryPaths), createRosterProcedure(), createRosterRecoverProcedure()];
+  return [createGateBProcedure(undefined, options.gateBModels), createCanaryProcedure(canaryPaths), createRosterProcedure(), createRosterRecoverProcedure()];
 }

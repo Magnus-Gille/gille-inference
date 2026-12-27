@@ -43,6 +43,7 @@ import {
   gateBApprovalPinProblems,
   checkOpeningApprovalDrift,
   evaluateOpening,
+  unrestorableResident,
 } from "../scripts/gate-b-calibration.js";
 import { gateBWarmupRequest } from "../src/homeserver/strix-residency.js";
 import { runMaintenanceWindowCommand } from "../src/homeserver/maintenance-window-client.js";
@@ -67,6 +68,21 @@ describe("buildGateBPlan", () => {
     const exactly39 = Array.from({ length: 22 }, (_, i) => `m${i}`);
     expect(buildGateBPlan({ roster: [...BIG, ...exactly39.slice(0, 20)], budgeted: new Set(BIG), pairs: [["gpt-oss-120b", "qwen35-122b-a10b"], ["gpt-oss-120b", "qwen35-122b-a10b"]] }).loads).toBe(39);
     expect(() => buildGateBPlan({ roster: [...BIG, ...exactly39.slice(0, 21)], budgeted: new Set(BIG), pairs: [["gpt-oss-120b", "qwen35-122b-a10b"], ["gpt-oss-120b", "qwen35-122b-a10b"]] })).toThrow(/39 plus one restoration/);
+  });
+
+  it("measures only the chosen budgeted models when they are named (INFER-690)", () => {
+    const roster = [...BIG, "loom", "new-model"];
+    const budgeted = new Set([...BIG, "loom"]);
+    const plan = buildGateBPlan({ roster, budgeted, only: ["loom", "gpt-oss-120b"] });
+    expect(plan.steps.map((s) => s.model)).toEqual([...Array(5).fill("loom"), ...Array(5).fill("gpt-oss-120b")]);
+    expect(plan.loads).toBe(10);
+    expect(plan.unbudgeted).toEqual(["new-model"]); // still reported, not measured
+    expect(() => buildGateBPlan({ roster, budgeted, only: ["new-model"] })).toThrow(/no declared budget/);
+    expect(() => buildGateBPlan({ roster, budgeted, only: ["gone"] })).toThrow(/not in the live roster/);
+    expect(() => buildGateBPlan({ roster, budgeted, only: ["loom", "loom"] })).toThrow(/once each/);
+    expect(() => buildGateBPlan({ roster, budgeted, only: [] })).toThrow(/once each/);
+    // The big three need not be on the roster when they are not measured.
+    expect(buildGateBPlan({ roster: ["loom"], budgeted: new Set(["loom"]), only: ["loom"] }).loads).toBe(5);
   });
 
   it("fails closed outside the roster or the envelope", () => {
@@ -985,6 +1001,15 @@ describe("selectPairs (INFER-558, 2026-12-19)", () => {
     expect(explicit.plan.pairs).toEqual([["gpt-oss-120b", "qwen35-122b-a10b"]]);
     expect(explicit.requiredUsableBytes).toBe((74 + 94 + 8) * 1024 ** 3);
   });
+  it("--models sizes the headroom by the chosen models, and refuses an empty or repeated choice (INFER-690)", () => {
+    const config = ["models:", '  "qwen35-122b-a10b":', '  "loom":', ""].join("\n");
+    const chosen = planFromSnapshot(config, "qwen35-122b-a10b=91:61,loom=69", ["--models", "loom"]);
+    expect(chosen.plan.big).toEqual(["loom"]);
+    expect(chosen.requiredUsableBytes).toBe((69 + 8) * 1024 ** 3);
+    expect(() => planFromSnapshot(config, "loom=69", ["--models"])).toThrow(/needs a value/);
+    expect(() => planFromSnapshot(config, "loom=69", ["--models", "loom", "--models", "loom"])).toThrow(/once/);
+    expect(() => planFromSnapshot(config, "loom=69", ["--models", "loom,"])).toThrow(/not in the live roster/);
+  });
   it("honours explicit choices either way", () => {
     expect(selectPairs(["--pair", "a:b"], false)).toEqual([["a", "b"]]);
     expect(selectPairs(["--no-pairs"], true)).toEqual([]);
@@ -1030,18 +1055,33 @@ describe("INFER-655 gate-b runner approval guards", () => {
     expect(checkOpeningApprovalDrift(baseEnv, [{ model: "qwen3-30b-instruct" }], `${gatewaySha}\n`)).toBeNull();
     expect(checkOpeningApprovalDrift(baseEnv, [], `${gatewaySha}\n`)).toBeNull(); // TTL unload allowed
 
+    const restorable = { plan: { steps: [], roster: ["qwen3-30b-instruct", "other"] }, budgets: new Map([["qwen3-30b-instruct", 1], ["other", 1]]) };
+    // A budget, or the default plan's own step for an unbudgeted model, makes the resident restorable.
+    expect(unrestorableResident("qwen3-30b-instruct", restorable)).toBeNull();
+    expect(unrestorableResident(null, restorable)).toBeNull();
+    expect(unrestorableResident("qwen3-30b-instruct", { plan: { steps: [{ kind: "unbudgeted", model: "qwen3-30b-instruct" }], roster: ["qwen3-30b-instruct"] }, budgets: new Map() })).toBeNull();
+
     for (const scenario of [
       {
         name: "two residents with unapproved extra",
         runningModels: [{ model: "qwen3-30b-instruct", state: "ready" }, { model: "unexpected-model", state: "ready" }],
         deployed: `${gatewaySha}\n`,
         expectText: "unexpected-model",
+        inputs: restorable,
+      },
+      {
+        name: "resident without a budget outside the plan (INFER-690)",
+        runningModels: [{ model: "qwen3-30b-instruct", state: "ready" }],
+        deployed: `${gatewaySha}\n`,
+        expectText: "could not be restored",
+        inputs: { plan: { steps: [{ kind: "cycle" as const, model: "loom", cycle: 1 }], roster: ["loom", "qwen3-30b-instruct"] }, budgets: new Map([["loom", 1]]) },
       },
       {
         name: "gateway redeployed after approval",
         runningModels: [{ model: "qwen3-30b-instruct", state: "ready" }],
         deployed: `${"1".repeat(40)}\n`,
         expectText: "redeployed",
+        inputs: restorable,
       },
     ]) {
       const calls: string[] = [];
@@ -1075,7 +1115,7 @@ describe("INFER-655 gate-b runner approval guards", () => {
           now: () => Date.parse("2026-12-21T00:00:00Z"),
           canReleaseWindow: () => refusedBeforeMutation,
           runChild: async (_cmd, opened) => {
-            const opening = evaluateOpening(baseEnv, opened, scenario.deployed);
+            const opening = evaluateOpening(baseEnv, opened, scenario.deployed, scenario.inputs);
             if (!opening.ok) {
               refusedBeforeMutation = opening.refusedBeforeMutation;
               reason = opening.reason;
@@ -1099,6 +1139,7 @@ describe("INFER-655 gate-b runner approval guards", () => {
       { ...baseEnv, GATE_B_APPROVED_RESIDENTS: "qwen3-30b-instruct,other" },
       { mode: "exclusive", startedAt: "2026-12-21T00:00:00Z", expiresAt: "2026-12-21T03:00:00Z", runningModels: [{ model: "qwen3-30b-instruct", state: "ready" }, { model: "other", state: "ready" }] },
       `${gatewaySha}\n`,
+      { ...restorable, budgets: new Map() }, // also when a resident has no budget
     );
     expect(ambig).toMatchObject({ ok: false, refusedBeforeMutation: false });
   });

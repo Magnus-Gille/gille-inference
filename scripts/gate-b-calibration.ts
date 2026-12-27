@@ -9,8 +9,11 @@
  * under --out-dir; only the aggregate table is meant for INFER-352.
  *
  * USAGE
- *   npx tsx scripts/gate-b-calibration.ts --dry-run [--pair a:b ...] [--no-pairs]
- *   npx tsx scripts/gate-b-calibration.ts --window-end <ISO-8601 UTC> [--out-root <dir>] [--pair a:b ...] [--no-pairs]
+ *   npx tsx scripts/gate-b-calibration.ts --dry-run [--models a,b] [--pair a:b ...] [--no-pairs]
+ *   npx tsx scripts/gate-b-calibration.ts --window-end <ISO-8601 UTC> [--out-root <dir>] [--models a,b] [--pair a:b ...] [--no-pairs]
+ *
+ * --models a,b measures five cycles of exactly those budgeted models instead of the default plan
+ * (INFER-690), for example to replace an estimated budget with a measured one.
  *
  * --dry-run sends no request to the gateway or llama-swap: it reads the llama-swap config, the
  * gateway env file, one host-memory sample and `systemctl show` of the protected units, and prints
@@ -97,6 +100,14 @@ export function selectPairs(args: readonly string[], evictsBeforeLoad: boolean):
   if (args.includes("--no-pairs")) return [];
   if (explicit.length > 0) return parsePairs(explicit);
   return evictsBeforeLoad ? DEFAULT_PAIRS : [];
+}
+
+/** The models named with `--models a,b`, or undefined for the default plan (INFER-690). */
+export function selectModels(args: readonly string[]): string[] | undefined {
+  const raw = flags("--models", args);
+  if (raw.length === 0) return undefined;
+  if (raw.length > 1) throw new Error("--models may be given once");
+  return raw[0]!.split(",");
 }
 
 export const LLAMASWAP_ORIGIN = "http://127.0.0.1:8091";
@@ -325,7 +336,8 @@ export function planFromSnapshot(config: string, rawBudgets: string | undefined,
   if (parsed.invalid.length > 0) throw new Error("the budget list has invalid entries");
   const evictsBeforeLoad = false;
   const pairs = selectPairs(args, evictsBeforeLoad);
-  const plan = buildGateBPlan({ roster: existingKeys(config), budgeted: new Set(parsed.budgets.keys()), pairs });
+  const only = selectModels(args);
+  const plan = buildGateBPlan({ roster: existingKeys(config), budgeted: new Set(parsed.budgets.keys()), pairs, ...(only === undefined ? {} : { only }) });
   return {
     plan,
     parsed,
@@ -524,6 +536,21 @@ export function checkOpeningApprovalDrift(
 }
 
 /**
+ * The opening resident must be restorable: it has a declared budget, or the plan measures it on its
+ * own. With `--models` neither may hold, and the run would then unload it, refuse to reload it and
+ * keep the window to its TTL (INFER-690, independent review of PR #805). Refused before any unload.
+ * Judged only for the one ready roster resident: an unclear opening keeps holding the window.
+ */
+export function unrestorableResident(
+  resident: string | null,
+  inputs: { plan: Pick<GateBPlan, "steps" | "roster">; budgets: ReadonlyMap<string, number> },
+): string | null {
+  if (resident === null || !inputs.plan.roster.includes(resident) || inputs.budgets.has(resident)
+    || inputs.plan.steps.some((step) => step.kind !== "pair" && step.model === resident)) return null;
+  return `the resident ${resident} has no declared budget and is not in the plan, so it could not be restored; nothing was unloaded`;
+}
+
+/**
  * Shared production opening check (INFER-655): runs approval drift BEFORE residentToRestore()
  * so an unapproved multi-resident snapshot refuses cleanly and releases the unused window.
  */
@@ -531,11 +558,15 @@ export function evaluateOpening(
   env: NodeJS.ProcessEnv,
   opened: MaintenanceWindowOpeningEvidence,
   deployedText: string | null,
+  inputs: Parameters<typeof unrestorableResident>[1],
 ): { ok: true; restored: string | null } | { ok: false; reason: string; refusedBeforeMutation: boolean } {
   const approvalDrift = checkOpeningApprovalDrift(env, opened.runningModels, deployedText);
   if (approvalDrift !== null) return { ok: false, reason: approvalDrift, refusedBeforeMutation: true };
   try {
-    return { ok: true, restored: residentToRestore(opened) };
+    const restored = residentToRestore(opened);
+    const unrestorable = unrestorableResident(restored, inputs);
+    if (unrestorable !== null) return { ok: false, reason: unrestorable, refusedBeforeMutation: true };
+    return { ok: true, restored };
   } catch (err) {
     return { ok: false, reason: err instanceof Error ? err.message : String(err), refusedBeforeMutation: false };
   }
@@ -552,7 +583,7 @@ async function main(): Promise<void> {
   const protectedNow = await readProtected(inputs.protectedUnits);
   const sample = await readSample(inputs.gpuPci);
   const summary = {
-    plan: { steps: inputs.plan.steps, loads: inputs.plan.loads, unbudgeted: inputs.plan.unbudgeted, roster: inputs.plan.roster, pairs: inputs.plan.pairs },
+    plan: { steps: inputs.plan.steps, loads: inputs.plan.loads, unbudgeted: inputs.plan.unbudgeted, cycled: inputs.plan.big, roster: inputs.plan.roster, pairs: inputs.plan.pairs },
     // How a pair's need is counted (INFER-624); default pairs are skipped while it is the sum
     // (selectPairs); choose pairs explicitly with --pair a:b.
     pairBudgetRule: "sum (eviction is not verified against the running llama-swap)",
@@ -647,7 +678,7 @@ async function main(): Promise<void> {
         runChild: async (_command, opened, windowSignal, childDeadlineAt) => {
           let deployedNow: string | null = null;
           try { deployedNow = readFileSync(join(liveTree, ".deployed-commit"), "utf8"); } catch { deployedNow = null; }
-          const opening = evaluateOpening(process.env, opened, deployedNow);
+          const opening = evaluateOpening(process.env, opened, deployedNow, inputs);
           if (!opening.ok) {
             refusedBeforeMutation = opening.refusedBeforeMutation;
             startError = opening.reason;
