@@ -24,10 +24,11 @@
  *                  artifact, if given, is still emitted — it is an explicit inspection output, not
  *                  a ledger write.)
  *
- * Wrap through the admitted gateway (INFER-567 / ADR-010 — never call llama-swap directly):
- *   cd /home/magnus/home-server-eval
- *   HARVEST_GATEWAY_URL=http://127.0.0.1:8080/v1 HARVEST_API_KEY_FILE=/path/to/key \
- *     npx tsx scripts/harvest-verdicts.ts --mode shadow --n 40 --recent 24h
+ * The judge is called through this machine's authenticated, admitted gateway (INFER-567 / ADR-010),
+ * never through llama-swap. The rules are those of the nightly replay: the target and the key are
+ * checked before any prompt is sent, and a verdict counts only when the gateway confirms which model
+ * gave it. On the isolated M5 it runs as deploy/systemd/gille-harvest.service; runbook:
+ * docs/nightly-harvest-runbook.md.
  *
  * Every verdict is stamped with the grading-policy epoch (#217, HARVEST_JUDGE_POLICY in
  * harvest.ts + the row's effective context budget). NULL judge_policy = the pre-2026-07-11
@@ -39,7 +40,10 @@
  * Flags: --mode shadow|on  --n <int>  --recent <24h|7d|…>  --since <YYYY-MM-DD|ISO>
  *        --judge-model <id>  --no-response-format  --rejudge-existing  --dry-run
  *        --write-jsonl <path>
- * Env:   HARVEST_JUDGE_MAX_TOKENS (default 4000 — the judge is a REASONING model; 600 starved it,
+ * Exit:  1 after an early stop or when no judge call succeeded; what was graded is still written.
+ * Env:   HARVEST_GATEWAY_URL (this machine's gateway, ending in /v1), HARVEST_API_KEY_FILE (mode
+ *        0600) or HARVEST_API_KEY, HOMESERVER_PORT (default 8080)
+ *        HARVEST_JUDGE_MAX_TOKENS (default 4000 — the judge is a REASONING model; 600 starved it,
  *        see HARVEST_JUDGE_MAX_TOKENS_DEFAULT in harvest.ts; a starved call auto-retries doubled)
  *        HARVEST_JUDGE_CONTEXT_CHARS (default 24000 — #197: multi-turn rows send the judge a
  *        bounded transcript of the conversation's OTHER turns (since #216 incl. the assistant's
@@ -62,10 +66,14 @@ import { classifyTask } from "../src/homeserver/taxonomy.js";
 import { loadConfig } from "../src/homeserver/config.js";
 import {
   CaptureSuppressionError,
-  describeHttpFailure,
-  parseRetryAfterMs,
-  postSuppressedChat,
+  JobAuthError,
+  JobBusyError,
+  MAX_CONSECUTIVE_BLOCKED_CALLS,
+  callJobChat,
+  checkJobGateway,
+  cooldownAfterMs,
   resolveGatewayJobTarget,
+  retryWhileBusy,
   type GatewayJobTarget,
 } from "../src/homeserver/gateway-job-client.js";
 import {
@@ -254,8 +262,9 @@ export function planRowAction(p: {
 }
 
 /**
- * Transient errors worth retrying AT THE SAME BUDGET: swap-in-progress 503s, network blips, empty
- * completions, and — as a backstop — any residual HTTP 5xx. The judge sends response_format
+ * Transient errors worth retrying AT THE SAME BUDGET: empty completions and — as a backstop — any
+ * residual HTTP 5xx. A busy gateway (JobBusyError) is retried too, after its Retry-After. A timeout or
+ * a connection that breaks after the request was sent is not: the gateway may still be running it. The judge sends response_format
  * {json_object} by default (grammar-constrained decode), which STRUCTURALLY prevents the gpt-oss
  * harmony/PEG format-500 that used to hit ~1/3 of requests (#166); `--no-response-format`
  * re-exposes the raw flakiness for the reliability experiment. TOKEN STARVATION is handled
@@ -265,10 +274,10 @@ export function planRowAction(p: {
  * just keeps the sample yield high.
  */
 function isTransientJudgeError(msg: string): boolean {
-  return /HTTP 5\d\d|HTTP 429|empty judge|aborted|ECONNRESET|fetch failed|network/i.test(msg);
+  return /HTTP 5\d\d|empty judge/i.test(msg);
 }
 
-export { CaptureSuppressionError };
+export { CaptureSuppressionError, JobAuthError, JobBusyError };
 export type HarvestTarget = GatewayJobTarget;
 
 /** Resolve the gateway endpoint and bearer key for harvest judge calls (INFER-567 / ADR-010). */
@@ -281,7 +290,7 @@ export function resolveHarvestTarget(
     envPrefix: "HARVEST",
     job: "harvest",
     args,
-    gatewayUrlFlag: readFlag([...args], "--gateway-url"),
+    onBoxGatewayPort: Number(env["HOMESERVER_PORT"] ?? 8080),
     env,
     backendBaseUrl: opts?.backendBaseUrl,
   });
@@ -290,16 +299,13 @@ export function resolveHarvestTarget(
 /** Starvation (finish_reason "length", no usable verdict) — retryable ONLY with a bigger budget. */
 export class JudgeStarvedError extends Error {}
 
-/** Transient HTTP busy/rate-limit error carrying an optional Retry-After delay in ms. */
-export class JudgeTransientError extends Error {
-  constructor(message: string, readonly retryAfterMs: number | null = null) {
-    super(message);
-  }
-}
+/** The gateway did not confirm which model judged. One can be a glitch; several mean a setup fault. */
+export class JudgeIdentityError extends Error {}
 
 /** Judge response_format: {type:"json_object"} (default, grammar-constrained) or null (unconstrained). */
 type JudgeResponseFormat = { type: "json_object" } | null | undefined;
 
+/** One judge call through the admitted gateway, never captured into owner_request_log. */
 export async function judgeOnce(
   baseUrl: string,
   model: string,
@@ -309,30 +315,19 @@ export async function judgeOnce(
   maxTokens: number,
   apiKey: string,
 ): Promise<string> {
-  const ac = new AbortController();
-  const timer = setTimeout(() => ac.abort(), CALL_TIMEOUT_MS);
-  try {
-    // Anti-recursion guard (INFER-567): judge calls must never land in owner_request_log.
-    const resp = await postSuppressedChat(
-      { baseUrl, apiKey },
-      buildJudgeBody(model, system, user, { responseFormat, maxTokens }),
-      { signal: ac.signal, job: "harvest" },
-    );
-    if (!resp.ok) {
-      const msg = await describeHttpFailure(resp, apiKey);
-      if (resp.status === 503 || resp.status === 429) {
-        throw new JudgeTransientError(msg, parseRetryAfterMs(resp.headers.get("retry-after")));
-      }
-      throw new Error(msg);
+  const body = buildJudgeBody(model, system, user, { responseFormat, maxTokens });
+  return callJobChat({ baseUrl, apiKey }, body, { job: "harvest", timeoutMs: CALL_TIMEOUT_MS }, async (resp) => {
+    // The ledger names this model as the verifier, so it must really be the one that judged.
+    const served = resp.headers.get("x-served-model")?.trim() ?? "";
+    if (served !== model) {
+      void resp.body?.cancel().catch(() => undefined);
+      throw new JudgeIdentityError(`judge not verified as ${model} (X-Served-Model: ${served.slice(0, 40) || "missing"})`);
     }
-    const data = (await resp.json()) as JudgeChatResponse;
-    const out = classifyJudgeCompletion(data);
+    const out = classifyJudgeCompletion((await resp.json()) as JudgeChatResponse);
     if (out.kind === "starved") throw new JudgeStarvedError(`judge starved (max_tokens=${maxTokens}): ${out.detail}`);
     if (out.kind === "empty") throw new Error("empty judge completion");
     return out.content;
-  } finally {
-    clearTimeout(timer);
-  }
+  });
 }
 
 /** Yield stats surfaced in the run summary — how often the budget escalation actually fired. */
@@ -344,7 +339,8 @@ export const judgeRetryStats = { starvedEscalations: 0 };
  *   - starved   → retry ONLY if escalateJudgeMaxTokens yields a strictly BIGGER budget; at/above
  *                 the cap it fails fast instead of re-running a deterministic starvation (and an
  *                 operator's above-cap override is never lowered).
- *   - transient → retry at the SAME budget after a short sleep (swap 503s, network blips).
+ *   - busy      → retry at the SAME budget, waiting as long as the gateway's Retry-After asks.
+ *   - transient → retry at the SAME budget after a short sleep.
  *   - anything else → throw immediately.
  */
 export async function judgeWithRetry(
@@ -373,7 +369,13 @@ export async function judgeWithRetry(
     try {
       return await callOnce(cap(maxTokens));
     } catch (err) {
-      if (err instanceof CaptureSuppressionError) throw err;
+      // No repeat can cure these, and an unsuppressed call must never be repeated.
+      if (err instanceof CaptureSuppressionError || err instanceof JobAuthError || err instanceof JudgeIdentityError) throw err;
+      if (err instanceof JobBusyError) {
+        if (attempt >= retries) throw err; // keeps its type: the run stops after several in a row
+        await sleepFn(cooldownAfterMs(err));
+        continue;
+      }
       lastErr = err instanceof Error ? err.message : String(err);
       if (attempt < retries && err instanceof JudgeStarvedError) {
         const next = escalateJudgeMaxTokens(maxTokens);
@@ -386,8 +388,7 @@ export async function judgeWithRetry(
         throw new Error(lastErr); // escalation exhausted — a same-budget retry cannot recover
       }
       if (attempt < retries && isTransientJudgeError(lastErr)) {
-        const delayMs = err instanceof JudgeTransientError && err.retryAfterMs !== null ? err.retryAfterMs : 2500;
-        await sleepFn(delayMs);
+        await sleepFn(2500);
         continue;
       }
       throw new Error(lastErr);
@@ -514,10 +515,18 @@ async function main(): Promise<void> {
       "\n"
   );
 
+  // Before the first prompt, and only when there is something to grade.
+  if (rows.length > 0) await retryWhileBusy(() => checkJobGateway(target, [judgeModel], "HARVEST_GATEWAY_URL"));
+
   const records: ImportableDelegation[] = [];
   const rejudgedIds: number[] = [];
   const retiredIds: number[] = [];
   let judgeErrors = 0;
+  let judgeAnswers = 0;
+  let gatewayBusy = 0;
+  let consecutiveBusy = 0;
+  let consecutiveUnverified = 0;
+  let stoppedEarly = false;
   let parseFails = 0;
   let skippedExisting = 0;
   let skippedStalePolicy = 0;
@@ -598,8 +607,12 @@ async function main(): Promise<void> {
     const { system, user } = buildJudgePrompt(taskType, lastUser, r.completion, context || undefined);
 
     let verdictStr = "SKIP";
+    let cooldownMs = 0;
     try {
       const out = await judge(target, judgeModel, system, user, responseFormat);
+      judgeAnswers++;
+      consecutiveBusy = 0;
+      consecutiveUnverified = 0;
       const v = parseJudgeVerdict(out);
       if (!v) {
         parseFails++;
@@ -626,11 +639,28 @@ async function main(): Promise<void> {
         tally.set(key, t);
       }
     } catch (err) {
-      if (err instanceof CaptureSuppressionError) throw err;
-      judgeErrors++;
+      if (err instanceof CaptureSuppressionError || err instanceof JobAuthError) throw err;
+      consecutiveBusy = err instanceof JobBusyError ? consecutiveBusy + 1 : 0;
+      consecutiveUnverified = err instanceof JudgeIdentityError ? consecutiveUnverified + 1 : 0;
+      cooldownMs = cooldownAfterMs(err);
+      // A busy gateway says nothing about the judge, whose error rate the decision panel weighs.
+      if (err instanceof JobBusyError) gatewayBusy++;
+      else judgeErrors++;
       verdictStr = `JUDGE-ERR ${err instanceof Error ? err.message.slice(0, 50) : ""}`;
     }
     console.error(`[${i + 1}/${rows.length}] #${r.id} ${taskType.padEnd(16)} served=${model.padEnd(22)} → ${verdictStr}`);
+    if (consecutiveBusy >= MAX_CONSECUTIVE_BLOCKED_CALLS || consecutiveUnverified >= MAX_CONSECUTIVE_BLOCKED_CALLS) {
+      stoppedEarly = true;
+      console.error(
+        (consecutiveBusy > 0
+          ? `[warn] gateway stayed busy for ${consecutiveBusy} requests in a row`
+          : `[warn] gateway did not verify the model of ${consecutiveUnverified} answers in a row (no matching X-Served-Model; see the runbook)`) +
+          ` — stopping; ${rows.length - i - 1} sampled requests were not judged.`,
+      );
+      break;
+    }
+    // The last retry's Retry-After also covers the next row, which is a new request to the same gateway.
+    if (cooldownMs > 0 && i < rows.length - 1) await sleep(cooldownMs);
   }
 
   // ── Write (unless dry-run) ──
@@ -670,7 +700,7 @@ async function main(): Promise<void> {
     `sampled / graded .......... ${rows.length} / ${records.length}  (already-harvested ${skippedExisting}, ` +
       `self-grade ${skippedSelfGrade}, excluded-type ${skippedExcludedType}, judge-err ${judgeErrors}, ` +
       `parse-fail ${parseFails}, starved-retries ${judgeRetryStats.starvedEscalations}, ` +
-      `input-too-large ${inputTooLarge}, stale-policy ${skippedStalePolicy}, rejudged ${rejudgedIds.length}, ` +
+      `gateway-busy ${gatewayBusy}, input-too-large ${inputTooLarge}, stale-policy ${skippedStalePolicy}, rejudged ${rejudgedIds.length}, ` +
       `retired-excluded ${retiredIds.length}, with-context ${contextGraded} [real-history ${realHistoryGraded}])`
   );
   console.log(`per (task_type, model) verdicts:`);
@@ -697,6 +727,7 @@ async function main(): Promise<void> {
     console.log(`      re-run --mode on when the judge looks trustworthy on your real traffic.`);
   }
   console.log("====================================================================");
+  if (stoppedEarly || (judgeAnswers === 0 && judgeErrors + gatewayBusy > 0)) process.exitCode = 1;
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
