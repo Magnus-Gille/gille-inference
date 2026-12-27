@@ -354,6 +354,22 @@ differ or a resident is ready, then absent, then ready again; the ports are boun
 configured llama-swap origin and the URL that answered `/running` (after redirects) are loopback;
 the shadow report tallies `creditGeneration` and decisions with `unprovenResidents`.
 
+**Update 2026-12-27: an abandoned call's lease is bounded by the start, not the call (INFER-691).**
+A call that was sent and ended without an answer (client gone, timeout, reset) now keeps its lease
+for at most `ABANDONED_START_LEASE_MS` (15 min 30 s) from that moment, instead of the caller's
+timeout plus 30 s. With a four-hour call timeout the old rule could refuse starts, and hold back
+batch jobs through the published fence, for four hours. A call still waiting keeps the full
+deadline, and abandoning never extends a lease.
+
+Checked with llama-swap v227, v242 and v262 and stub models: an abandoned request that is still
+queued behind a busy model is dropped and starts nothing. One whose swap has begun is finished: the
+evicted model shows `stopping`, with no row for the requested model, then the requested model shows
+`starting` and `ready`. The bound covers a start that uses llama-swap's whole `healthCheckTimeout`
+(900 s) plus the usual grace. WHY NOT end the lease when the model is seen `ready`: only a snapshot
+taken after the call was abandoned would prove it, which needs a second rule for little gain while
+`ready` already suppresses the debit. WHY NOT add the eviction's own limit on top: a stop takes
+seconds in practice, and the bound would double for every ordinary abandoned call.
+
 ## ADR-009: owner diff review goes through a client-side `m5 review` helper (INFER-249)
 
 **Decision:** Read-only review of a diff from an owner repository reaches the M5 only through

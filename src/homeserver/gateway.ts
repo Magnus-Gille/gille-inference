@@ -4945,7 +4945,8 @@ export function startGateway(
     // Ports are parsed only when the residency generation uses them (INFER-557).
     getRunning: (signal) => getRunningSnapshot(signal, { withPorts: cfg.hostMemoryAdmission.residencyGeneration === "procfs" }),
     // INFER-352: one start-lease registry for every admission path of this gateway. A lease the
-    // holder never releases ends with its call: the upstream call timeout plus a margin.
+    // holder never releases ends with its call: the upstream call timeout plus a margin, or
+    // ABANDONED_START_LEASE_MS after a call that ended without an answer (INFER-691).
     leases: startLeaseRegistry,
     // INFER-604: publish cold starts for the job queue's start fence when configured.
     ...(startLeaseFile === undefined ? {} : { startLeaseFile }),
