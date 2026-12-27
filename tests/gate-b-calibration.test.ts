@@ -43,6 +43,7 @@ import {
   gateBApprovalPinProblems,
   checkOpeningApprovalDrift,
   evaluateOpening,
+  unrestorableResident,
 } from "../scripts/gate-b-calibration.js";
 import { gateBWarmupRequest } from "../src/homeserver/strix-residency.js";
 import { runMaintenanceWindowCommand } from "../src/homeserver/maintenance-window-client.js";
@@ -1054,18 +1055,33 @@ describe("INFER-655 gate-b runner approval guards", () => {
     expect(checkOpeningApprovalDrift(baseEnv, [{ model: "qwen3-30b-instruct" }], `${gatewaySha}\n`)).toBeNull();
     expect(checkOpeningApprovalDrift(baseEnv, [], `${gatewaySha}\n`)).toBeNull(); // TTL unload allowed
 
+    const restorable = { plan: { steps: [] }, budgets: new Map([["qwen3-30b-instruct", 1], ["other", 1]]) };
+    // A budget, or the default plan's own step for an unbudgeted model, makes the resident restorable.
+    const row = { runningModels: [{ model: "qwen3-30b-instruct", state: "ready" }] };
+    expect(unrestorableResident(row, restorable)).toBeNull();
+    expect(unrestorableResident(row, { plan: { steps: [{ kind: "unbudgeted", model: "qwen3-30b-instruct" }] }, budgets: new Map() })).toBeNull();
+
     for (const scenario of [
       {
         name: "two residents with unapproved extra",
         runningModels: [{ model: "qwen3-30b-instruct", state: "ready" }, { model: "unexpected-model", state: "ready" }],
         deployed: `${gatewaySha}\n`,
         expectText: "unexpected-model",
+        inputs: restorable,
+      },
+      {
+        name: "resident without a budget outside the plan (INFER-690)",
+        runningModels: [{ model: "qwen3-30b-instruct", state: "ready" }],
+        deployed: `${gatewaySha}\n`,
+        expectText: "could not be restored",
+        inputs: { plan: { steps: [{ kind: "cycle" as const, model: "loom", cycle: 1 }] }, budgets: new Map([["loom", 1]]) },
       },
       {
         name: "gateway redeployed after approval",
         runningModels: [{ model: "qwen3-30b-instruct", state: "ready" }],
         deployed: `${"1".repeat(40)}\n`,
         expectText: "redeployed",
+        inputs: restorable,
       },
     ]) {
       const calls: string[] = [];
@@ -1099,7 +1115,7 @@ describe("INFER-655 gate-b runner approval guards", () => {
           now: () => Date.parse("2026-12-21T00:00:00Z"),
           canReleaseWindow: () => refusedBeforeMutation,
           runChild: async (_cmd, opened) => {
-            const opening = evaluateOpening(baseEnv, opened, scenario.deployed);
+            const opening = evaluateOpening(baseEnv, opened, scenario.deployed, scenario.inputs);
             if (!opening.ok) {
               refusedBeforeMutation = opening.refusedBeforeMutation;
               reason = opening.reason;
@@ -1123,6 +1139,7 @@ describe("INFER-655 gate-b runner approval guards", () => {
       { ...baseEnv, GATE_B_APPROVED_RESIDENTS: "qwen3-30b-instruct,other" },
       { mode: "exclusive", startedAt: "2026-12-21T00:00:00Z", expiresAt: "2026-12-21T03:00:00Z", runningModels: [{ model: "qwen3-30b-instruct", state: "ready" }, { model: "other", state: "ready" }] },
       `${gatewaySha}\n`,
+      restorable,
     );
     expect(ambig).toMatchObject({ ok: false, refusedBeforeMutation: false });
   });

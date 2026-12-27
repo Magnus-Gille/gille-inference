@@ -114,7 +114,8 @@ npm run op -- gate-b abort     # from any state: graceful stop, report, revoke, 
 ```
 
 To replace an estimated budget with a measured one, name the models (INFER-690). The run then does
-five cycles of exactly those and nothing else, and each must already have a declared budget:
+five cycles of exactly those and nothing else, and each must already have a declared budget. It refuses
+before unloading anything if the model that is loaded has no budget and is not in the list:
 
 ```bash
 npm run op -- gate-b run --models qwen4-35b-a3b-loom,nemochonk-nano-95b-a7b,qwen4-35b-a3b

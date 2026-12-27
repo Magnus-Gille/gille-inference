@@ -536,6 +536,20 @@ export function checkOpeningApprovalDrift(
 }
 
 /**
+ * The opening resident must be restorable: it has a declared budget, or the plan measures it on its
+ * own. With `--models` neither may hold, and the run would then unload it, refuse to reload it and
+ * keep the window to its TTL (INFER-690, independent review of PR #805). Refused before any unload.
+ */
+export function unrestorableResident(
+  opened: Pick<MaintenanceWindowOpeningEvidence, "runningModels">,
+  inputs: { plan: Pick<GateBPlan, "steps">; budgets: ReadonlyMap<string, number> },
+): string | null {
+  const row = opened.runningModels.find(({ model }) => !inputs.budgets.has(model)
+    && !inputs.plan.steps.some((step) => step.kind !== "pair" && step.model === model));
+  return row === undefined ? null : `the resident ${row.model} has no declared budget and is not in the plan, so it could not be restored; nothing was unloaded`;
+}
+
+/**
  * Shared production opening check (INFER-655): runs approval drift BEFORE residentToRestore()
  * so an unapproved multi-resident snapshot refuses cleanly and releases the unused window.
  */
@@ -543,9 +557,12 @@ export function evaluateOpening(
   env: NodeJS.ProcessEnv,
   opened: MaintenanceWindowOpeningEvidence,
   deployedText: string | null,
+  inputs: Parameters<typeof unrestorableResident>[1],
 ): { ok: true; restored: string | null } | { ok: false; reason: string; refusedBeforeMutation: boolean } {
   const approvalDrift = checkOpeningApprovalDrift(env, opened.runningModels, deployedText);
   if (approvalDrift !== null) return { ok: false, reason: approvalDrift, refusedBeforeMutation: true };
+  const unrestorable = unrestorableResident(opened, inputs);
+  if (unrestorable !== null) return { ok: false, reason: unrestorable, refusedBeforeMutation: true };
   try {
     return { ok: true, restored: residentToRestore(opened) };
   } catch (err) {
@@ -659,7 +676,7 @@ async function main(): Promise<void> {
         runChild: async (_command, opened, windowSignal, childDeadlineAt) => {
           let deployedNow: string | null = null;
           try { deployedNow = readFileSync(join(liveTree, ".deployed-commit"), "utf8"); } catch { deployedNow = null; }
-          const opening = evaluateOpening(process.env, opened, deployedNow);
+          const opening = evaluateOpening(process.env, opened, deployedNow, inputs);
           if (!opening.ok) {
             refusedBeforeMutation = opening.refusedBeforeMutation;
             startError = opening.reason;

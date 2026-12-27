@@ -417,6 +417,9 @@ describe("op building blocks", () => {
     expect(errorCode(silent)).toBe("APPROVAL_MISMATCH");
     // The open run keeps its choice: another one is refused before sudo, none resumes it.
     const sudoBefore = silent.sudoValidations;
+    silent.out = [];
+    expect(await withModels(silent, undefined).dispatch("plan")).toBe(0);
+    expect(silent.out.join("\n")).toContain(`Mäter bara ${models}`);
     expect(await withModels(silent, "gpt-oss-120b").dispatch("run")).toBe(1);
     expect(errorCode(silent)).toBe("MODELS_MISMATCH");
     expect(silent.sudoValidations).toBe(sudoBefore);

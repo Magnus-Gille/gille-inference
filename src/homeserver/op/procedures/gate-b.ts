@@ -28,6 +28,7 @@ import type { ErrorEntry } from "../errors.js";
 import { OpError } from "../errors.js";
 import type { CommandResult } from "../host.js";
 import { swedishTime, v } from "../journal.js";
+import { openRun } from "../state.js";
 import type { DryRunReport, FinishReport, PlanStep, Procedure, ProcedureContext } from "../procedure.js";
 import { GATE_B_ROSTER_PATTERN, rootResult, rootScript } from "../root-script.js";
 import { showUnit, type UnitSpec } from "../systemd.js";
@@ -122,7 +123,7 @@ export function createGateBProcedure(paths: GateBPaths = DEFAULT_GATE_B_PATHS, m
   };
 
   /** The run's own choice, saved when it was created; an open run is never re-bound to another one. */
-  const modelsOf = (ctx: ProcedureContext): string | null => {
+  const modelsOf = (ctx: Pick<ProcedureContext, "state">): string | null => {
     const saved = ctx.state.data["models"];
     const bound = typeof saved === "string" && saved !== "" ? saved : null;
     if (models !== undefined && models !== bound) throw new OpError("MODELS_MISMATCH", [`körningen: ${v(bound ?? "standardplanen")}`, `angivet: ${v(models)}`]);
@@ -187,48 +188,52 @@ export function createGateBProcedure(paths: GateBPaths = DEFAULT_GATE_B_PATHS, m
     errors: GATE_B_ERRORS,
     ...(models === undefined ? {} : { planRunArgs: ["--models", models], initialData: { models } }),
 
-    planSteps: () => [
-      ...(models === undefined ? [] : [{ title: `Mäter bara ${v(models)}, fem laddningar var, i stället för standardplanen.`, why: "Ersätter en uppskattad budget med en mätt (INFER-690)." }]),
-      { title: "Kontrollera checkouten (ren, mergad på origin/main, node_modules = lockfil). Ändrar inget.", why: "Enheten kör koden härifrån; fel kod ska stoppas innan något händer." },
-      { title: "Läsande kontroller utan sudo: systemd-version, skyddade tjänster, gatewayens MainPID, minne ≥ 8 GiB, oom_kill, live-release, inga andra gate-b-enheter.", why: "Gate B får bara starta på en frisk box." },
-      {
-        title: "Sanerad snapshot till ~/gate-b (0700/0600) och lyssnarkontroll.",
-        why: "Runnern får bara roster-id:n och fyra gateway-inställningar, aldrig hemligheter; nyckeln får bara gå till gatewayens egen lyssnare.",
-        root: [
-          `/bin/sh -s -- snapshot-config ${paths.liveConfig}   (rotskriptet: engångsläsning → sha256sum + grep -E '${ROSTER_PATTERN}')`,
-          `grep -E '${GATEWAY_INPUTS_PATTERN}' ${paths.gatewayEnv}`,
-          "ss -ltnpH",
-          "cat /proc/<lyssnar-pid>/cgroup",
-        ],
-      },
-      {
-        title: `Kortlivad admin-nyckel op-gate-b-<körning>-k<n>, giltig ${KEY_TTL_SECONDS / 3600} h, skrivs av root till /run/m5-op/<körning>/maintenance-key.`,
-        why: "Gate B måste öppna underhållsfönstret (admin). Nyckeln visas aldrig och återkallas efter verifierat slut.",
-        root: ["/bin/sh -s -- mint <körning> <alias> admin 14400 maintenance-key   (rotskriptet)"],
-      },
-      {
-        title: "Torrkörning i enhetens exakta identitet och miljö, med --check-key (en GET /admin/maintenance/window).",
-        why: "Bevisar admin-scope, att inget fönster är aktivt, roster, ≤ 39 laddningar, tjänster och release innan något startas.",
-        root: ["systemd-run --unit=<körning>-dryrun --pipe --wait --collect --uid=magnus -p LoadCredential=maintenance-key:/run/m5-op/<körning>/maintenance-key … node --import tsx scripts/gate-b-calibration.ts --dry-run --check-key"],
-      },
-      { title: "Du skriver gate-b för att starta.", why: "En enda medveten bekräftelse." },
-      {
-        title: `Start av <körning>.service: RuntimeMaxSec=${RUNTIME_MAX_SECONDS}s, TimeoutStopSec=${STOP_TIMEOUT_SECONDS / 60}min, KillMode=mixed, NoNewPrivileges, nyckeln via LoadCredential; källfilen tas bort när enheten är aktiv.`,
-        why: "Runnern mäter, återställer residenten och släpper fönstret själv; fönstret slutar senast 3 h efter start.",
-        root: ["systemd-run --unit=<körning> … --window-end <start+3h> --out-root ~/gate-b/runs/<körning>", "/bin/sh -s -- remove-key <körning> maintenance-key"],
-      },
-      { title: "status: enhetens läge och journalen (bara runnerns egna rader), ingen pager.", why: "Följa körningen utan att läsa systemd-utdata." },
-      {
-        title: "finish: väntar på exit, kontrollerar receipt.json (fönster släppt, resident återställd) och llama-swap /running, återkallar sedan nyckeln och skriver ut tabellen för INFER-352.",
-        why: "Nyckeln återkallas först när sluttillståndet är bevisat.",
-        root: ["/bin/sh -s -- inventory", "/bin/sh -s -- revoke op-gate-b-<körning>-k<n>", "/bin/sh -s -- remove-run <körning>"],
-      },
-      {
-        title: "abort (från vilket läge som helst): stoppar enheten snällt, rapporterar fönster och resident, återkallar alla op-gate-b-* och tömmer /run/m5-op.",
-        why: "Inga föräldralösa nycklar, enheter eller filer. Verktyget laddar aldrig modeller själv (INFER-563); ett fönster som hålls släpps av servern vid sin TTL.",
-        root: ["systemctl stop <körning>.service", "/bin/sh -s -- revoke <alias>"],
-      },
-    ] satisfies PlanStep[],
+    planSteps: (ctx) => {
+      const open = openRun(ctx.host, "gate-b");
+      const chosen = open === null ? (models ?? null) : modelsOf({ state: open });
+      return [
+        ...(chosen === null ? [] : [{ title: `Mäter bara ${v(chosen)}, fem laddningar var, i stället för standardplanen.`, why: "Ersätter en uppskattad budget med en mätt (INFER-690)." }]),
+        { title: "Kontrollera checkouten (ren, mergad på origin/main, node_modules = lockfil). Ändrar inget.", why: "Enheten kör koden härifrån; fel kod ska stoppas innan något händer." },
+        { title: "Läsande kontroller utan sudo: systemd-version, skyddade tjänster, gatewayens MainPID, minne ≥ 8 GiB, oom_kill, live-release, inga andra gate-b-enheter.", why: "Gate B får bara starta på en frisk box." },
+        {
+          title: "Sanerad snapshot till ~/gate-b (0700/0600) och lyssnarkontroll.",
+          why: "Runnern får bara roster-id:n och fyra gateway-inställningar, aldrig hemligheter; nyckeln får bara gå till gatewayens egen lyssnare.",
+          root: [
+            `/bin/sh -s -- snapshot-config ${paths.liveConfig}   (rotskriptet: engångsläsning → sha256sum + grep -E '${ROSTER_PATTERN}')`,
+            `grep -E '${GATEWAY_INPUTS_PATTERN}' ${paths.gatewayEnv}`,
+            "ss -ltnpH",
+            "cat /proc/<lyssnar-pid>/cgroup",
+          ],
+        },
+        {
+          title: `Kortlivad admin-nyckel op-gate-b-<körning>-k<n>, giltig ${KEY_TTL_SECONDS / 3600} h, skrivs av root till /run/m5-op/<körning>/maintenance-key.`,
+          why: "Gate B måste öppna underhållsfönstret (admin). Nyckeln visas aldrig och återkallas efter verifierat slut.",
+          root: ["/bin/sh -s -- mint <körning> <alias> admin 14400 maintenance-key   (rotskriptet)"],
+        },
+        {
+          title: "Torrkörning i enhetens exakta identitet och miljö, med --check-key (en GET /admin/maintenance/window).",
+          why: "Bevisar admin-scope, att inget fönster är aktivt, roster, ≤ 39 laddningar, tjänster och release innan något startas.",
+          root: ["systemd-run --unit=<körning>-dryrun --pipe --wait --collect --uid=magnus -p LoadCredential=maintenance-key:/run/m5-op/<körning>/maintenance-key … node --import tsx scripts/gate-b-calibration.ts --dry-run --check-key"],
+        },
+        { title: "Du skriver gate-b för att starta.", why: "En enda medveten bekräftelse." },
+        {
+          title: `Start av <körning>.service: RuntimeMaxSec=${RUNTIME_MAX_SECONDS}s, TimeoutStopSec=${STOP_TIMEOUT_SECONDS / 60}min, KillMode=mixed, NoNewPrivileges, nyckeln via LoadCredential; källfilen tas bort när enheten är aktiv.`,
+          why: "Runnern mäter, återställer residenten och släpper fönstret själv; fönstret slutar senast 3 h efter start.",
+          root: ["systemd-run --unit=<körning> … --window-end <start+3h> --out-root ~/gate-b/runs/<körning>", "/bin/sh -s -- remove-key <körning> maintenance-key"],
+        },
+        { title: "status: enhetens läge och journalen (bara runnerns egna rader), ingen pager.", why: "Följa körningen utan att läsa systemd-utdata." },
+        {
+          title: "finish: väntar på exit, kontrollerar receipt.json (fönster släppt, resident återställd) och llama-swap /running, återkallar sedan nyckeln och skriver ut tabellen för INFER-352.",
+          why: "Nyckeln återkallas först när sluttillståndet är bevisat.",
+          root: ["/bin/sh -s -- inventory", "/bin/sh -s -- revoke op-gate-b-<körning>-k<n>", "/bin/sh -s -- remove-run <körning>"],
+        },
+        {
+          title: "abort (från vilket läge som helst): stoppar enheten snällt, rapporterar fönster och resident, återkallar alla op-gate-b-* och tömmer /run/m5-op.",
+          why: "Inga föräldralösa nycklar, enheter eller filer. Verktyget laddar aldrig modeller själv (INFER-563); ett fönster som hålls släpps av servern vid sin TTL.",
+          root: ["systemctl stop <körning>.service", "/bin/sh -s -- revoke <alias>"],
+        },
+      ] satisfies PlanStep[];
+    },
 
     async preflight(ctx) {
       const out: string[] = [];
