@@ -383,6 +383,40 @@ revoke the backing key.
 
 ### Deploying
 
+From the owner's Mac, use the guided form (INFER-578). It needs no exported variables and no
+`npm ci`, and it works from any checkout of this repository:
+
+```bash
+npm run deploy:gateway -- plan <accepted-full-sha>                  # changes nothing
+npm run deploy:gateway -- run <accepted-full-sha> --live <sha12>    # the line plan prints
+npm run deploy:gateway -- verify                                    # also: status, abort
+```
+
+`scripts/deploy-guide.mjs` wraps the deploy script described below; it does not replace any of it.
+
+- It accepts only a full SHA on `origin/main`, creates a temporary worktree at exactly that commit,
+  and starts that release's own `scripts/deploy-gateway.sh` from its root, so the source-identity
+  gate and the immutable payload apply as usual.
+- `--live` names the release that `plan` showed as running (`none` when the marker is missing). `run`
+  refuses if another release is live, and checks again right before it starts.
+- It reads the owner key from Keychain through `m5-auth` and puts it only in the environment of the
+  one `deploy` child. The dry run and `verify` never get it, and it is removed from any output.
+  `DEPLOY_*` variables from the calling shell are ignored; `--force-restart` and
+  `--allow-during-maintenance` are the explicit forms of the two overrides.
+- `run` asks for a typed word. An agent on the Mac passes `--approved-by-chat <message-id>` instead,
+  naming the owner's own message that approves this release after seeing the plan. One message
+  starts at most one deploy. As in ADR-011, the tool trusts the caller that the message says yes.
+- Each run is recorded in `~/.config/m5/deploy/runs/` (commit ids and times only). `status` shows the
+  last run, what is live, and the rollback command if a deploy did not finish. `abort` cleans up on
+  the Mac after a run that was killed; it never changes the M5 and refuses while the run or the
+  deploy script it started is still active.
+- When no accepted release is live (`none`), `run` always restarts the gateway: the files may already
+  be in place while the old process still runs. The same state is seen while someone else deploys, so
+  check that first. If the broken gateway cannot accept the key check, roll back with
+  `--allow-during-maintenance`, which accepts that with a warning.
+
+The script underneath, for incidents and for hosts other than the owner's Mac:
+
 ```bash
 # from a clean checkout of canonical/main (or a worktree of the exact commit you intend to ship)
 scripts/deploy-gateway.sh deploy <accepted-full-sha>

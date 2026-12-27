@@ -131,7 +131,9 @@ anything is printed.
 - Units that use a key must read it from `$CREDENTIALS_DIRECTORY/<credential>`; gate B's runner
   does, and still accepts `M5_MAINTENANCE_KEY` for other callers.
 - Mac-side deploys (`scripts/deploy-gateway.sh` with the Keychain helper) are not changed by this
-  decision; moving them into a procedure is a separate ticket.
+  decision. INFER-578 adds the Mac-side counterpart, `npm run deploy:gateway`
+  (`scripts/deploy-guide.mjs`): the same plan/run/status/abort shape and chat approval, but outside
+  this framework, because it runs on the Mac, needs no root and mints no key.
 
 ## Rejected alternatives
 
