@@ -1218,7 +1218,7 @@ test('evidence that no reference names is indexed, so one failed metric cannot g
     await indexRemainingEvidence(outputRoot, refs);
     assert.deepEqual(refs, {
       'ref:scope': { kind: 'artifact-file', path: 'evidence/coverage/scope.json' },
-      'ref:other-evidence-coverage-coverage-summary-json': { kind: 'artifact-file', path: 'evidence/coverage/coverage-summary.json' },
+      [`ref:other-evidence-${createHash('sha256').update('evidence/coverage/coverage-summary.json').digest('hex').slice(0, 32)}`]: { kind: 'artifact-file', path: 'evidence/coverage/coverage-summary.json' },
     });
   } finally { await rm(outputRoot, { recursive: true, force: true }); }
 });
@@ -1280,6 +1280,12 @@ test('local static collection smoke emits a truthful partial artifact', { skip: 
     for (const reference of new Set(JSON.stringify(result.objective).match(/ref:[a-z0-9][a-z0-9-]*/g) ?? [])) {
       assert.ok(index.refs[reference], `missing evidence-index reference ${reference}`);
     }
+    const indexed = new Set(Object.values(index.refs).map(record => record.path));
+    const evidenceFiles = (await readdir(path.join(outputDir, 'evidence'), { recursive: true, withFileTypes: true }))
+      .filter(entry => entry.isFile())
+      .map(entry => path.relative(outputDir, path.join(entry.parentPath, entry.name)));
+    assert.deepEqual(evidenceFiles.filter(file => !indexed.has(file)), ['evidence/overhead.json'],
+      'only the overhead record, which is written last, may stay outside the index');
     for (const record of Object.values(index.refs)) {
       if (record.kind === 'artifact-file') await readFile(path.join(outputDir, record.path));
       else if (record.kind === 'source') assert.ok(Number.isSafeInteger(record.line) && record.line > 0);

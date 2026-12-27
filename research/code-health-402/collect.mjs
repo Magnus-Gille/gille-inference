@@ -559,6 +559,10 @@ async function collectKnip({ outputRoot, observedAt, collectionRef, attempt, mod
   }) === 'complete';
   const candidateScopeQualified = analyzerComplete && candidateRowValidation.complete;
   const isQualified = !modified && graphQualified && candidateScopeQualified;
+  const outcome = unusedCandidateOutcome({
+    rows: findings, scope, analyzerComplete, modified, graphQualified, rowsValid: candidateRowValidation.complete,
+    completeInventory: audit.complete_source_inventory,
+  });
   const findingsEvidence = {
     status: !analyzerComplete ? 'failed' : !graphQualified ? 'complete-unqualified-graph'
       : !candidateRowValidation.complete ? 'complete-invalid-candidate-evidence' : 'complete-qualified-graph',
@@ -566,8 +570,7 @@ async function collectKnip({ outputRoot, observedAt, collectionRef, attempt, mod
     candidate_count: rows === null ? null : findings.length,
     raw_candidate_count: rows === null ? null : findings.length,
     qualified_candidate_count: isQualified ? qualifiedCandidates.length : null,
-    unqualified_candidate_count: !graphQualified && rows !== null
-      ? findings.filter(row => row.candidate_state === 'unknown-incomplete-graph').length : null,
+    unqualified_candidate_count: outcome.payload?.graph_status === 'unqualified' ? outcome.payload.candidate_count : null,
     candidate_count_kind: 'raw-analyzer-rows-only',
     candidate_kinds: scope.candidate_kinds,
     out_of_domain_issue_kinds: scope.out_of_domain_issue_kinds,
@@ -604,10 +607,6 @@ async function collectKnip({ outputRoot, observedAt, collectionRef, attempt, mod
     dynamic_resolution_rules: scope.dynamic_resolution_rules,
   });
   const isValid = analyzerComplete && !modified;
-  const outcome = unusedCandidateOutcome({
-    rows: findings, scope, analyzerComplete, modified, graphQualified, rowsValid: candidateRowValidation.complete,
-    completeInventory: audit.complete_source_inventory,
-  });
   const excludedRef = refId('unused-rows-with-consumers-or-out-of-domain');
   const slotValue = slot({
     name: 'unused_candidates', observedAt, unit: 'candidates',
@@ -1380,7 +1379,7 @@ export async function indexRemainingEvidence(outputRoot, evidenceRefs) {
   const remaining = entries.filter(entry => entry.isFile())
     .map(entry => path.relative(outputRoot, path.join(entry.parentPath, entry.name)).split(path.sep).join('/'))
     .filter(file => !indexed.has(file)).sort();
-  for (const file of remaining) addArtifactRef(evidenceRefs, refId(`other-${file.replace(/[^a-z0-9]+/g, '-')}`), file);
+  for (const file of remaining) addArtifactRef(evidenceRefs, refId(`other-evidence-${createHash('sha256').update(file).digest('hex').slice(0, 32)}`), file);
 }
 
 export async function collectWithFallback({ name, unit, observedAt, outputRoot, evidenceRefs, collectMetric }) {
