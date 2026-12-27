@@ -64,7 +64,7 @@ function start(url: string, command: string[]): { child: ChildProcess; done: Pro
   let output = "";
   child.stdout!.on("data", (c) => (output += String(c)));
   child.stderr!.on("data", (c) => (output += String(c)));
-  return { child, done: new Promise((r) => child.once("close", (code) => r(code))), output: () => output };
+  return { child, done: new Promise((r) => child.once("close", (code) => { children.splice(children.indexOf(child), 1); r(code); })), output: () => output };
 }
 
 async function until(what: string, check: () => boolean): Promise<void> {
@@ -118,16 +118,19 @@ describe("maintenance:run and signals", () => {
     expect(events).toEqual(["open", "close window-token"]);
   }, 30_000);
 
-  it.each(SIGNALS)("still restores admission when %s arrives after the command has ended", async (signal) => {
+  it.each(SIGNALS)("still restores admission when %s arrives twice after the command has ended", async (signal) => {
     const events: string[] = [];
     let answer = (): void => undefined;
     const held = new Promise<void>((done) => { answer = done; });
     const url = await gateway(events, { onClose: () => held });
     const run = start(url, ["/bin/bash", "-c", "exit 7"]);
     await until("the close request arrives", () => events.length === 2);
-    run.child.kill(signal);
-    // Without a handler the signal ends the wrapper at once, long before this.
-    await new Promise((done) => setTimeout(done, 200));
+    // Twice, since a handler that is used up by the first signal is not enough. Without a handler the
+    // signal ends the wrapper at once, long before each pause is over.
+    for (let i = 0; i < 2; i++) {
+      run.child.kill(signal);
+      await new Promise((done) => setTimeout(done, 200));
+    }
     answer();
     expect(await run.done, run.output()).toBe(7);
     expect(run.output()).toContain('"restored":true');
