@@ -143,6 +143,7 @@ const ttftHistogram: HistogramState = {
 // No per-user labels — lane is "owner"|"guest" (or "unknown"), content-blind by construction.
 let inflightTotal = 0;
 let inflightM5 = 0;
+let lastM5InferenceAtMs: number | null = null;
 const inflightByLane: Map<string, number> = new Map();
 // Whether the gauge has ever been touched — so renderMetrics() stays "" on a truly empty registry
 // (the gauge can legitimately read 0 after balanced acquire/release, which must still render).
@@ -248,7 +249,7 @@ export function recordReviewCascade(row: {
 export function inflightInc(lane: string | null | undefined, node: "m5" | "orin" = "m5"): void {
   inflightTouched = true;
   inflightTotal++;
-  if (node === "m5") inflightM5++;
+  if (node === "m5") { inflightM5++; lastM5InferenceAtMs = Date.now(); }
   const l = sanitizeLabel(lane && lane.trim() !== "" ? lane : "unknown");
   inflightByLane.set(l, (inflightByLane.get(l) ?? 0) + 1);
 }
@@ -257,7 +258,7 @@ export function inflightInc(lane: string | null | undefined, node: "m5" | "orin"
 export function inflightDec(lane: string | null | undefined, node: "m5" | "orin" = "m5"): void {
   inflightTouched = true;
   inflightTotal = Math.max(0, inflightTotal - 1);
-  if (node === "m5") inflightM5 = Math.max(0, inflightM5 - 1);
+  if (node === "m5") { inflightM5 = Math.max(0, inflightM5 - 1); lastM5InferenceAtMs = Date.now(); }
   const l = sanitizeLabel(lane && lane.trim() !== "" ? lane : "unknown");
   const next = (inflightByLane.get(l) ?? 0) - 1;
   if (next <= 0) inflightByLane.delete(l);
@@ -267,6 +268,11 @@ export function inflightDec(lane: string | null | undefined, node: "m5" | "orin"
 /** Current aggregate inference activity for the small operator summary. */
 export function currentM5InflightRequests(): number {
   return inflightM5;
+}
+
+/** When an M5 request last started or ended in this process, or null (INFER-681). */
+export function lastM5InferenceAt(): number | null {
+  return lastM5InferenceAtMs;
 }
 
 /**
@@ -594,6 +600,7 @@ export function resetMetrics(): void {
   ttftHistogram.count.clear();
   inflightTotal = 0;
   inflightM5 = 0;
+  lastM5InferenceAtMs = null;
   inflightByLane.clear();
   inflightTouched = false;
 }

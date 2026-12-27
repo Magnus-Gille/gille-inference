@@ -88,6 +88,7 @@ import { createAccessLogger, setDefaultLogger, defaultLogger } from "./access-lo
 import { readUpstreamGenerations } from "./residency-generation.js";
 import { SocketJobWindowHold } from "./job-window-hold.js";
 import { StartLeaseFile } from "./start-lease-file.js";
+import { startGatewayActivityPublisher } from "./activity-file.js";
 import { abandonedStartLeaseMs, admitHostMemoryWithLease, dispatchHoldingLease, createModelStartAdmission, hostMemoryAdmissionActive, startLeaseGuard, StartLeaseRegistry, HostMemoryAdmissionError, readHostMemory, readPciDeviceGttUsed, readOomKillCount, type HostMemoryAdmissionDeps, type HostMemoryAdmissionMode, type HostMemoryReadResult, type ModelStartAdmission, type StartLease } from "./host-memory-admission.js";
 import { matchPromptUtilityRoute, runPromptUtility } from "./prompt-utils.js";
 import { handleMcpPost, isAdoptionEvidenceToolCall, isCodeLoopOwner, openAskJobs, type AskJobStoreHandle } from "./mcp.js";
@@ -95,7 +96,7 @@ import { sweepCodeLoopSandboxes } from "./code-loop.js";
 import { gatewayRelease } from "./gateway-release.js";
 import { stopTransientCodeLoopUnit } from "./code-loop-cage.js";
 import { probeCodeLoopTransport } from "./code-loop-transport.js";
-import { recordRequest, recordAdmissionRejection, recordRateLimited, recordTtft, recordAudioSeconds, recordImagesGenerated, recordDegeneracyDetected, recordEmptyCompletion, recordServedModelMismatchShadow, recordReviewCascade, inflightInc, inflightDec, currentM5InflightRequests, renderMetrics } from "./metrics.js";
+import { recordRequest, recordAdmissionRejection, recordRateLimited, recordTtft, recordAudioSeconds, recordImagesGenerated, recordDegeneracyDetected, recordEmptyCompletion, recordServedModelMismatchShadow, recordReviewCascade, inflightInc, inflightDec, currentM5InflightRequests, lastM5InferenceAt, renderMetrics } from "./metrics.js";
 import { recordFeedback } from "./feedback.js";
 import { modelEvalsPayload } from "./model-evals-portal.js";
 import { readHostDashboard } from "./host-dashboard.js";
@@ -4850,6 +4851,8 @@ export interface GatewayComposition {
   maintenanceWindowDependencies?: MaintenanceWindowDependencies;
   /** Test seam for the bounded, content-free dedicated user-bus transport probe. */
   codeLoopTransportProbe?: () => Promise<boolean>;
+  /** Test seam for the activity file (INFER-681). Production uses the RuntimeDirectory, every 15 s. */
+  activityFile?: { path: string; intervalMs: number };
 }
 
 export interface GatewayRegistryInitializers {
@@ -5111,6 +5114,27 @@ export function startGateway(
   const modelLifecycleObserver = startModelLifecycleObserver();
   // INFER-573: async ask jobs belong to this gateway instance (memory only, swept on a timer).
   const askJobs = openAskJobs();
+  // INFER-681: tells m5-restart-guard whether a planned restart would interrupt work.
+  const activityPublisher = startGatewayActivityPublisher(() => {
+    const occupancy = controller.occupancy();
+    const lanes = occupancy.lanes.reduce((sum, lane) => ({ inflight: sum.inflight + lane.inflight, queued: sum.queued + lane.queuedTotal }), { inflight: 0, queued: 0 });
+    let asyncJobs: number | null = null;
+    try {
+      asyncJobs = (askJobs.store?.activeAcrossOwners().length ?? 0) + (cfg.imageUrl !== "" ? listActiveImageJobs(0).total : 0);
+    } catch { /* unknown: the reader treats null as busy */ }
+    return {
+      lastInferenceAtMs: lastM5InferenceAt(),
+      // Slots and the in-flight gauge cover different stages of a request, so take the larger.
+      inflight: Math.max(occupancy.inflight + lanes.inflight, currentM5InflightRequests()),
+      queued: occupancy.queuedTotal + lanes.queued,
+      asyncJobs,
+      modelHold: occupancy.modelHold !== null,
+      maintenance: occupancy.maintenance,
+    };
+  }, composition.activityFile ?? {});
+  if (activityPublisher === null) {
+    console.log("[activity-file] no runtime directory; gateway activity is not published (INFER-681)");
+  }
 
   const server: Server = createServer((req, res) => {
     void handleRequest(
@@ -5167,6 +5191,7 @@ export function startGateway(
             if (imageWorker) imageWorker.stop();
             if (codeLoopSweepTimer !== null) clearInterval(codeLoopSweepTimer);
             clearInterval(rosterProposalExpiryTimer);
+            activityPublisher?.stop();
             modelLifecycleObserver.stop();
             // Stop accepting new HTTP connections BEFORE draining async ask jobs (INFER-575),
             // and bound lingering keep-alive/streaming sockets so systemd shutdown never hangs.

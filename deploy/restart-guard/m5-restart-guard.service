@@ -1,0 +1,32 @@
+[Unit]
+Description=Show what waits for a restart and whether the M5 is busy (INFER-681)
+Documentation=https://github.com/Magnus-Gille/gille-inference/blob/main/docs/m5-restart-guard.md
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/libexec/m5-restart-guard update
+# Root: needrestart reads every process's maps, and the reboot-required flag is root's.
+RuntimeDirectory=m5-restart-guard
+RuntimeDirectoryMode=0755
+RuntimeDirectoryPreserve=yes
+StateDirectory=m5-restart-guard
+StateDirectoryMode=0700
+# No ProtectHome, PrivateTmp or PrivateDevices: needrestart compares mapped files with those on disk and
+# would take a hidden file for a replaced one.
+ProtectSystem=strict
+ReadWritePaths=/run
+PrivateNetwork=yes
+RestrictAddressFamilies=AF_UNIX AF_NETLINK
+NoNewPrivileges=yes
+CapabilityBoundingSet=CAP_DAC_READ_SEARCH CAP_DAC_OVERRIDE CAP_SYS_PTRACE
+ProtectClock=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictRealtime=yes
+LockPersonality=yes
+UMask=0022
+Nice=10
+IOSchedulingClass=idle
+CPUQuota=100%
+MemoryMax=512M
+TimeoutStartSec=4min

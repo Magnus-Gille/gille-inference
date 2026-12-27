@@ -715,8 +715,10 @@ queue job, so
 [`deploy/needrestart/90-agent-sessions.conf`](../deploy/needrestart/90-agent-sessions.conf) excludes
 `claude-rc*` and `agy-rc-*` and
 [`deploy/needrestart/90-m5-jobs.conf`](../deploy/needrestart/90-m5-jobs.conf) excludes transient
-queue jobs (`m5job-*`, `INFER-682`) from those restarts. All other services restart as before,
-including `m5-jobd.service`. Reboots and `project-rc.sh add` still end open sessions.
+queue jobs (`m5job-*`, `INFER-682`) from those restarts. The gateway, the model servers and running
+evaluations are excluded too, with a limit on how long: [`m5-restart-guard.md`](m5-restart-guard.md). All
+other services restart as before, including `m5-jobd.service`. Reboots and `project-rc.sh add` still end
+open sessions.
 
 Install (root, restarts nothing), from a checkout at the accepted commit:
 
