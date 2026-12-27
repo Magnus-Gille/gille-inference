@@ -31,6 +31,7 @@ const previousEnv = new Map<string, string | undefined>();
 let dir = "";
 let upstream: Server;
 let backendCalls: string[] = [];
+let catalogueDown = false;
 let base = "";
 let stopGateway: (() => Promise<void>) | null = null;
 let headers: Record<string, string> = {};
@@ -60,6 +61,7 @@ beforeAll(async () => {
   upstream = createServer((req, res) => {
     backendCalls.push(`${req.method} ${req.url}`);
     req.resume();
+    if (catalogueDown && req.url === "/v1/models") { res.writeHead(500); res.end(); return; }
     res.writeHead(200, { "content-type": "application/json" });
     res.end(JSON.stringify(req.url === "/running" ? { running: [] } : req.url === "/v1/models" ? { data: [{ id: "m1", object: "model" }, { id: "m2", object: "model" }] } : {}));
   });
@@ -223,6 +225,16 @@ describe("a model hold (INFER-700)", () => {
     expect(await (await hold({ on: true, model: "m2", ttlSeconds: 120 })).json()).toMatchObject({ active: true, hold: { id: first.hold.id } });
     expect(await (await fetch(`${base}/admin/maintenance/window`, { headers })).json()).toMatchObject({ active: false, modelHold: { model: "m2" } });
     expect(await (await fetch(`${base}/admin/admission`, { headers })).json()).toMatchObject({ maintenance: "off", modelHold: { id: first.hold.id, model: "m2" } });
+  });
+
+  it("is not set on a stale catalogue when the current one cannot be read", async () => {
+    catalogueDown = true;
+    try {
+      expect((await hold({ on: true, model: "m2", ttlSeconds: 60 })).status).toBe(502);
+    } finally {
+      catalogueDown = false;
+    }
+    expect(await (await fetch(`${base}/admin/maintenance/model-hold`, { headers })).json()).toMatchObject({ active: false });
   });
 
   it("cannot be set while an exclusive window is open", async () => {

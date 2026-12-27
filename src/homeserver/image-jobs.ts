@@ -622,12 +622,14 @@ function finalizeSuccess(ctx: WorkerCtx, id: string, spec: JobSpec, b64: string[
   const delivered = b64.length;
   const charged = delivered * sub.creditsPerImage;
   const resultPath = writeResult(ctx.cfg, id, b64);
+  // The time to fetch the result counts from now: a paused job can finish long after its submission.
   const won = db()
     .prepare(
-      `UPDATE image_jobs SET status = 'succeeded', credits_charged = @charged, result_path = @resultPath
+      `UPDATE image_jobs SET status = 'succeeded', credits_charged = @charged, result_path = @resultPath,
+         expires_at = MAX(expires_at, @resultExpiresAt)
        WHERE id = @id AND status = 'running'`
     )
-    .run({ id, charged, resultPath }).changes > 0;
+    .run({ id, charged, resultPath, resultExpiresAt: Date.now() + ctx.cfg.imageResultTtlMs }).changes > 0;
   if (!won) {
     deleteResult(resultPath); // cancel won the race — discard the bytes, refund already done
     return;

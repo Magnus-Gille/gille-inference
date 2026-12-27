@@ -44,6 +44,27 @@ describe("model hold (INFER-700)", () => {
     (await held)();
   });
 
+  it("settles every refused waiter when the hold ends during the sweep", async () => {
+    let mono = 0;
+    let step = 0;
+    const c = new AdmissionController({ maxInflight: 1, ownerQueueMaxMs: 60_000, retryAfterAtCapSeconds: 1, monotonicNow: () => (mono += step) });
+    const release = await c.acquire(req("b"));
+    const waiting = [refusal(c.acquire(req("b"))), refusal(c.acquire(req(null))), refusal(c.acquire(req("c")))];
+    step = 1; // every clock read moves time on, so a 2 ms hold ends mid-sweep
+    c.setModelHold("a", 2);
+    expect((await Promise.all(waiting)).map((e) => e.reason)).toEqual(["model_hold", "model_hold", "model_hold"]);
+    release();
+  });
+
+  it("is what a guest is told when guest maintenance is on too", async () => {
+    const { c } = setup();
+    c.setMaintenanceMode(true);
+    c.setModelHold("a", 60_000);
+    expect((await refusal(c.acquire(req("b", { lane: "guest" })))).reason).toBe("model_hold");
+    c.setWindowFence(1_000);
+    expect((await refusal(c.acquire(req("a")))).reason).toBe("maintenance");
+  });
+
   it("aborts background work and starts none", async () => {
     const { c } = setup();
     let aborted = 0;

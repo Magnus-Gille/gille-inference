@@ -1199,7 +1199,8 @@ model swaps. Off by default, held in memory, ends by itself.
 
 - **POST** `{ on: true, model: string, ttlSeconds: number }` sets it. `model` is one exact id from the
   current catalogue; `ttlSeconds` is required, at most 172800 (48 h). Repeating the call for the same
-  model moves the deadline and keeps `id`; another model is `400` until the hold is lifted.
+  model moves the deadline and keeps `id`; another model is `400` until the hold is lifted,
+  and `502` means that the catalogue could not be read and nothing changed.
   `{ on: false }` lifts it. While an exclusive fence is active, setting a hold is `503`.
 - **GET** and a successful **POST** answer `{ active: boolean, hold: ModelHold | null }`:
 
@@ -1222,7 +1223,8 @@ refused. The CPU eval lane is unaffected. Neither maintenance fence lifts the ho
 
 Not covered: admitted requests are not aborted (wait for `ready`); a model start whose client left
 may still be pending in llama-swap (INFER-698); llama-swap's own idle unload; an automatic
-poison-clear unload; a gateway restart, which drops the hold; traffic outside the gateway.
+poison-clear unload; a gateway restart, which drops the hold;
+a hold set after a running deploy made its check, so agree on deploys before a long run; traffic outside the gateway.
 
 ### POST `/admin/models/{load,unload,download}` (admin scope only)
 

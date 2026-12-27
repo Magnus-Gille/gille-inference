@@ -263,10 +263,10 @@ export const MAINTENANCE_RETRY_AFTER_DEFAULT = 30;
  * THE admission decision. Pure: same inputs → same output.
  *
  * Rules (in order):
- *  0. Maintenance mode + guest → reject 503, Retry-After = maintenanceRetryAfterSeconds
- *     (issue #108: a heavy job has reserved the box; owners are unaffected and fall through).
- *  0b. Model hold (INFER-700) + guest, or owner asking for anything but the held model → reject 503.
+ *  0. Model hold (INFER-700) + guest, or owner asking for anything but the held model → reject 503.
  *     A request that names no model is refused too: its target is not known here.
+ *  0b. Maintenance mode + guest → reject 503, Retry-After = maintenanceRetryAfterSeconds
+ *     (issue #108: a heavy job has reserved the box; owners are unaffected and fall through).
  *  1. Per-key cap: keyInflight >= keyMaxParallel → queue for owner when keyMaxParallel > 0
  *     and keyId is non-empty (maxWaitMs = ownerQueueMaxMs); otherwise reject 503
  *     (Retry-After = ownerQueueMaxMs/1000 for owner, 1 for guest).
@@ -284,7 +284,23 @@ export function admit(
     state.activeModel !== null &&
     req.requestedModel !== state.activeModel;
 
-  // Rule 0 — guest maintenance turns guests away; an explicitly owner-approved exclusive
+  // Rule 0 — a model hold, ahead of guest maintenance so that its longer wait is the one reported.
+  // Guests are refused even for the held model: they would take a slot.
+  if (
+    state.modelHold !== undefined &&
+    state.maintenanceScope !== "exclusive" &&
+    (req.lane === "guest" || req.requestedModel !== state.modelHold.model)
+  ) {
+    return {
+      decision: "reject",
+      status: 503,
+      retryAfterSeconds: state.modelHold.retryAfterSeconds,
+      reason: "model_hold",
+      wouldSwapModel,
+    };
+  }
+
+  // Rule 0b — guest maintenance turns guests away; an explicitly owner-approved exclusive
   // window turns every inference lane away. The latter is intentionally a distinct state so a
   // benchmark can prove that owner traffic cannot change model residency underneath it.
   if (
@@ -296,17 +312,6 @@ export function admit(
       status: 503,
       retryAfterSeconds: cfg.maintenanceRetryAfterSeconds ?? MAINTENANCE_RETRY_AFTER_DEFAULT,
       reason: "maintenance",
-      wouldSwapModel,
-    };
-  }
-
-  // Rule 0b — a model hold. Guests are refused even for the held model: they would take a slot.
-  if (state.modelHold !== undefined && (req.lane === "guest" || req.requestedModel !== state.modelHold.model)) {
-    return {
-      decision: "reject",
-      status: 503,
-      retryAfterSeconds: state.modelHold.retryAfterSeconds,
-      reason: "model_hold",
       wouldSwapModel,
     };
   }
@@ -1081,13 +1086,15 @@ export class AdmissionController {
     // drainQueue() only walks the queue while a slot is free, so sweep it here.
     const refused = this.ownerWaiters.filter((w) => w.req.requestedModel !== model);
     this.ownerWaiters = this.ownerWaiters.filter((w) => w.req.requestedModel === model);
+    const rejection = this.modelHoldRejection(); // once: a very short hold can end during the sweep
     for (const w of refused) {
       w.cleanup();
       if (w.req.internalRetry !== true) this.recordRejection("model_hold");
-      w.reject(this.modelHoldRejection(this.modelHoldRetryAfter(this.modelHold)));
+      w.reject(rejection);
     }
+    const status = this.modelHoldStatusOf(this.modelHold);
     this.drainQueue();
-    return this.modelHoldStatus()!;
+    return status;
   }
 
   /** Lift the hold. Nothing waits on it, so nothing needs waking. */
@@ -1102,7 +1109,10 @@ export class AdmissionController {
   /** The active hold, or null. A model id is shown only when `trusted` (if given) vouches for it. */
   modelHoldStatus(trusted?: TrustedModelPredicate): ModelHoldStatus | null {
     const held = this.activeModelHold();
-    if (held === null) return null;
+    return held === null ? null : this.modelHoldStatusOf(held, trusted);
+  }
+
+  private modelHoldStatusOf(held: NonNullable<AdmissionController["modelHold"]>, trusted?: TrustedModelPredicate): ModelHoldStatus {
     let otherInflight = this.pendingUnloads;
     for (const slot of this.slots.values()) if (slot.model !== held.model) otherInflight++;
     return {

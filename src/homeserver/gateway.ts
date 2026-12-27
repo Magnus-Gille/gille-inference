@@ -4283,7 +4283,8 @@ async function handleImageGeneration(
   // Guest-only maintenance keeps the existing owner behavior. Same server_busy envelope and
   // maintenance Retry-After as chat/audio admission rejection.
   const maintenance = controller.snapshot();
-  if (maintenance.maintenanceMode && (principal.tier !== "owner" || maintenance.maintenanceScope === "exclusive")) {
+  if (maintenance.maintenanceMode && (maintenance.maintenanceScope === "exclusive"
+    || (principal.tier !== "owner" && maintenance.modelHold === undefined))) {
     const retryAfterSeconds = cfg.maintenanceRetryAfterSeconds;
     lctx.status = 503;
     lctx.outcome = "busy";
@@ -8021,7 +8022,16 @@ export async function handleRequest(
             return refuse("invalid_request_error", `Field 'ttlSeconds' is required and must be > 0 and at most ${MODEL_HOLD_MAX_MS / 1000}.`, "ttlSeconds");
           }
           // Admission compares exact ids, so a misspelt one would refuse the run it should protect.
-          if (typeof model !== "string" || !(await warmCatalogue()).has(model)) {
+          // Read it now: a cached catalogue could still list a model that has been removed.
+          const served = await listModels().catch(() => null);
+          if (served === null) {
+            lctx.status = 502;
+            lctx.outcome = "upstream_unavailable";
+            lctx.errorClass = "upstream_unavailable";
+            sendError(res, makeError("upstream_unavailable", { message: "The model catalogue could not be read, so no hold was changed. Try again." }));
+            return;
+          }
+          if (typeof model !== "string" || !served.some((entry) => entry.key === model)) {
             return refuse("invalid_request_error", "Field 'model' must be the exact id of a model in the current catalogue (GET /v1/models).", "model");
           }
           // Nothing below awaits: a window that opens later sees the hold, and one already opening is seen here.

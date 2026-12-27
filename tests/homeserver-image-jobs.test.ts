@@ -353,8 +353,10 @@ describe("image_jobs — maintenance mode pauses queued GUEST jobs (#108 follow-
     await new Promise((r) => setTimeout(r, 400));
     expect((await getImageJob(v.id, who))?.status).toBe("queued");
     expect(controller.modelHoldStatus()).toMatchObject({ ready: true });
+    getDb().prepare("UPDATE image_jobs SET expires_at = 1 WHERE id = ?").run(v.id); // the pause outlasted the TTL
     controller.clearModelHold();
     expect(await waitForStatus(v.id, who, "succeeded")).toBe("succeeded");
+    expect((await getImageJob(v.id, who))?.expiresAt).toBeGreaterThan(Date.now());
   });
 
   it("cancelling a guest job paused for maintenance still cancels + refunds promptly", async () => {
