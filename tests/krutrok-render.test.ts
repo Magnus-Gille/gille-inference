@@ -642,12 +642,20 @@ describe.skipIf(!HAS_TOOLS)("krutrok render runner (INFER-562)", () => {
     job(4);
     sh(`git -C ${mirror} pack-refs --all && git -C ${origin} branch -D gone`);
     writeFileSync(join(mirror, "packed-refs.lock"), "");
-    writeFileSync(join(packDir, "tmp_pack_x"), "x");
+    // The names git uses while it receives a pack and while it repacks.
+    for (const f of ["tmp_pack_x", ".tmp-1-pack-x.pack"]) writeFileSync(join(packDir, f), "x");
     job(5);
-    expect(readdirSync(packDir)).not.toContain("tmp_pack_x");
+    expect(readdirSync(packDir).filter((f) => /^\.?tmp/.test(f))).toEqual([]);
+    const gcRuns = () => units().filter((u) => u[0]!.endsWith("-gc")).length;
+    const before = gcRuns();
+    writeFileSync(join(T, "meminfo"), "MemTotal: 100000000 kB\nMemAvailable: 2000000 kB\n");
+    job(6); // too little memory to spare: the job runs, the packing waits
+    expect(gcRuns()).toBe(before);
+    writeFileSync(join(T, "meminfo"), "MemTotal: 100000000 kB\nMemAvailable: 90000000 kB\n");
     sh(`git -C ${mirror} config gc.pruneExpire not-a-date`);
-    for (let n = 6; n < 9; n++) job(n);
+    for (let n = 7; n < 10; n++) job(n);
     expect(packs()).toBeGreaterThan(2);
+    expect(gcRuns()).toBe(before + 1); // one failure, then a pause
   }, 60_000);
 
   it("applies an unpushed patch inside the sandbox", () => {

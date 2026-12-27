@@ -612,8 +612,7 @@ run_job() {
     mv -f "$jd/result.tar.partial" "$jd/result.tar"
   fi
   finish "$final" "$detail"
-  # After the job has its result, so it costs the job neither time nor success; still in its slot.
-  mirror_unit gc 300 gc </dev/null >/dev/null 2>&1 || log "$id: cannot pack the mirror; the next job tries again"
+  mirror_gc
   lease_drop  # the job is over: free the shared slot before the (possibly slow) cache pruning
   prune
 }
@@ -648,6 +647,21 @@ phase_package() {  # out/ as a tar into result.tar.partial; any write error fail
   job_unit pkg 600 -- "$LIB/sandbox.sh" package "$MNT" "$SPEC_MNT/persist.txt" "$MAX_ENTRIES" \
     </dev/null 2> >(head -c 2000 >"$SPOOL/$id/pkg.err") \
     | { if head -c $((RESULT_MAX + 1)) >"$jd/result.tar.partial"; then cat >/dev/null; else cat >/dev/null; exit 1; fi; }
+}
+
+mirror_gc() {
+  # After the job has its result, so it costs the job neither time nor success, but still in its
+  # slot. Packing needs memory and briefly a second copy on disk, so production's reserves come
+  # first, and after a failure it leaves the slot alone for six hours.
+  local failed=$STATE/mirror-gc.failed
+  [ -z "$(find "$failed" -mmin -360 2>/dev/null)" ] || return 0
+  [ "$(mem_avail_kb)" -ge $((MEMORY_RESERVE_KB + 4 * 1024 * 1024)) ] || return 0
+  [ "$(disk_free_kb)" -ge $((DISK_RESERVE_KB + $(du -sk "$MIRROR" | cut -f1))) ] || return 0
+  if mirror_unit gc 300 gc </dev/null >/dev/null 2>&1; then rm -f -- "$failed"
+  else
+    log "$id: cannot pack the mirror; tried again in six hours"
+    : >"$failed"
+  fi
 }
 
 prune() {  # finished jobs after KEEP_HOURS, stale incoming files, the oldest caches beyond MAX_CACHES

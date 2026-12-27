@@ -451,7 +451,7 @@ sshd_deny() {  # $1 = add|drop. krutrok may not log in through sshd; the owner u
     sudo test -d "$SSHD_D" || die "sshd is installed but $SSHD_D is missing; cannot deny $USER_NAME"
     # sshd -t and -T need this directory; it is missing while a socket-activated sshd is idle.
     sudo test -d "$P/run/sshd" || sudo install -d -o root -g root -m 0755 "$P/run/sshd"
-    sudo sshd -t || die "the sshd configuration is already invalid; nothing changed"
+    sudo sshd -t || die "the sshd configuration is already invalid; it is unchanged"
     ! sudo grep -qx "DenyUsers $USER_NAME" "$SSHD_DROPIN" 2>/dev/null || had=1
     # Complete before it gets its name: sshd includes *.conf only, and a half-written file could
     # keep it from starting.
@@ -469,7 +469,7 @@ sshd_deny() {  # $1 = add|drop. krutrok may not log in through sshd; the owner u
     done
     sshd_reload || die "cannot reload sshd"
   elif sudo test -e "$SSHD_DROPIN"; then
-    sudo rm -f "$SSHD_DROPIN"
+    sudo rm -f "$SSHD_DROPIN" "$SSHD_DROPIN.new"
     sshd_reload || echo "WARNING: could not reload sshd; it denies $USER_NAME until its next reload" >&2
   fi
 }
