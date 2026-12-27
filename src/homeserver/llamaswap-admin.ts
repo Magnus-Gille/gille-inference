@@ -306,9 +306,11 @@ async function probeLocalSlotsActiveCount(port: number, signal?: AbortSignal): P
  * Return a sanitized `/running` snapshot paired with direct loopback `/slots` activity probes for
  * ready entries (INFER-376). Never probes llama-swap `/upstream/<model>/...` (which could load a
  * cold model), never probes non-ready entries, and never leaks ports, URLs, commands, or params.
+ * With `onlyModel`, only that model's entries are probed and `backendActivity` describes them alone.
  */
 export async function getRunningSnapshotWithActivity(
   signal?: AbortSignal,
+  options: { onlyModel?: string } = {},
 ): Promise<RunningSnapshotWithActivity> {
   const origin = getOrigin();
   const { entries: rawEntries, finalUrl } = await fetchRunningWithUrl(origin, signal);
@@ -319,7 +321,8 @@ export async function getRunningSnapshotWithActivity(
   }));
   const activitySamplesByModel: RunningSnapshotWithActivity["activitySamplesByModel"] = Object.create(null);
   const readyIndices = rawEntries
-    .map((entry, idx) => (entry.state === "ready" ? idx : -1))
+    .map((entry, idx) => (
+      entry.state === "ready" && (options.onlyModel === undefined || entry.model === options.onlyModel) ? idx : -1))
     .filter((idx) => idx >= 0);
 
   if (readyIndices.length === 0) {

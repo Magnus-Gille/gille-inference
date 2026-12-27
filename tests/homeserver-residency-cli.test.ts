@@ -1,5 +1,13 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { closeDb, initDb } from "../src/db.js";
+import { resetConfig } from "../src/homeserver/config.js";
 import {
+  cmdResidency,
   extractResidencyOutput,
   formatResidencyOutput,
   type ResidencyOutputRow,
@@ -41,6 +49,8 @@ describe("residency CLI extraction and formatting", () => {
         ttl: 60,
         classification: "ttl_retained",
         activity: "unknown:not_probed",
+        activityCoverage: null,
+        activityObservedAt: null,
         lastUse: {
           ts: 123,
           route: "/v1/chat/completions",
@@ -50,6 +60,8 @@ describe("residency CLI extraction and formatting", () => {
     ]);
     expect(Object.keys(rows[0] ?? {}).sort()).toEqual([
       "activity",
+      "activityCoverage",
+      "activityObservedAt",
       "classification",
       "lastUse",
       "model",
@@ -72,6 +84,8 @@ describe("residency CLI extraction and formatting", () => {
         ttl: null,
         classification: "unknown",
         activity: "unknown:not_probed",
+        activityCoverage: null,
+        activityObservedAt: null,
         lastUse: null,
       },
     ];
@@ -92,5 +106,52 @@ describe("residency CLI extraction and formatting", () => {
       { ...base, model: "c", activity: { state: "unknown", reason: "partial_coverage", coverage: null, activeCount: null, observedAtMs: null } },
     ], {});
     expect(rows.map((r) => r.activity)).toEqual(["active", "idle", "unknown:partial_coverage"]);
+    expect(rows.map((r) => [r.activityCoverage, r.activityObservedAt])).toEqual([
+      ["all_backend_traffic", "1970-01-01T00:00:00.001Z"], ["all_backend_traffic", "1970-01-01T00:00:00.001Z"], [null, null],
+    ]);
+    const text = formatResidencyOutput(rows);
+    expect(text).toContain("\tall_backend_traffic\t1970-01-01T00:00:00.001Z");
+    expect(text).toContain("no value means safe to start an experiment");
+  });
+});
+
+describe("residency CLI command", () => {
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    vi.restoreAllMocks();
+    resetConfig();
+  });
+
+  it("asks the backend's own slots, so a loaded model is idle or active instead of never probed", async () => {
+    let processing = false;
+    const paths: string[] = [];
+    const server = createServer((req, res) => {
+      paths.push(`${req.method} ${req.url}`);
+      const port = (server.address() as AddressInfo).port;
+      res.setHeader("content-type", "application/json");
+      res.end(JSON.stringify(req.url === "/slots"
+        ? [{ id: 0, is_processing: processing }]
+        : { running: [{ model: "qwen-main", state: "ready", ttl: 60, proxy: `http://127.0.0.1:${port}` }] }));
+    });
+    await new Promise<void>((ok) => server.listen(0, "127.0.0.1", ok));
+    const dir = mkdtempSync(join(tmpdir(), "residency-cli-"));
+    initDb(join(dir, "test.db"));
+    vi.stubEnv("LLAMASWAP_BASE_URL", `http://127.0.0.1:${(server.address() as AddressInfo).port}`);
+    resetConfig();
+    const log = vi.spyOn(console, "log").mockImplementation(() => undefined);
+    try {
+      for (const expected of ["idle", "active"]) {
+        processing = expected === "active";
+        await cmdResidency({ positional: [], flags: { json: true } });
+        const [row] = JSON.parse(log.mock.lastCall![0] as string) as ResidencyOutputRow[];
+        expect(row).toMatchObject({ model: "qwen-main", state: "ready", activity: expected, activityCoverage: "all_backend_traffic" });
+        expect(Date.parse(row!.activityObservedAt!)).toBeGreaterThan(0);
+      }
+      expect(new Set(paths)).toEqual(new Set(["GET /running", "GET /slots"]));
+    } finally {
+      closeDb();
+      await new Promise<void>((ok) => server.close(() => ok()));
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

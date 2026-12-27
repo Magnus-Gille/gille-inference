@@ -84,6 +84,13 @@ describe("INFER-376 direct loopback /slots backend activity probe", () => {
     expect(serialized).not.toContain(String(idleSlot.port));
     expect(serialized).not.toContain(String(busySlot.port));
     expect(serialized).not.toContain("proxy");
+
+    // Asked about one model, it reads that model's slots only and still lists every entry.
+    const one = await getRunningSnapshotWithActivity(undefined, { onlyModel: "busy-model" });
+    expect(slotCalls).toBe(3);
+    expect(one.running).toHaveLength(3);
+    expect(Object.keys(one.activitySamplesByModel)).toEqual(["busy-model"]);
+    expect(one.backendActivity.status).toBe("probed");
   });
 
   it("fails closed on 501 --no-slots, empty arrays, invalid JSON, non-boolean is_processing, redirects (verified unfollowed), and oversized bodies", async () => {

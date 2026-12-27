@@ -85,6 +85,7 @@
   <div id="view" hidden>
     <div class="card"><div class="verdict"><span id="vmark" class="mark"></span><span id="vtext"></span></div><ul id="notes" class="muted"></ul></div>
     <div id="tiles" class="tiles"></div>
+    <div class="card"><h2>Laddade modeller</h2><div id="models" class="scroll"></div></div>
     <div class="card"><h2>Aktiva larm</h2><ul id="alerts"></ul></div>
     <div class="row" id="ranges" role="group" aria-label="Tidsperiod"></div>
     <div id="charts" class="charts"></div>
@@ -193,12 +194,18 @@ globalThis.HostCore = (() => {
       l.supervised === true ? "ja" : l.supervised === false ? "nej" : "okänt",
     ]);
   }
+  /** Loaded is not working: a model can sit in memory for a long time after its last answer. */
+  const STATES = { ready: "laddad", starting: "laddas", stopping: "stängs av" };
+  const models = (r) => (r.models || []).map((m) => [
+    m.model, own(STATES, m.state) || m.state,
+    m.activity === "active" ? "arbetar" + (known(m.active_count) ? " (" + count(m.active_count, "anrop", "anrop") + ")" : "") : m.activity === "idle" ? "vilar" : "okänt",
+  ]);
   const changes = (r) => r.transitions.map((e) => [
     when(e.time), e.event === "cleared" ? "upphörde" : e.severity === "critical" ? "kritiskt" : "varning", e.text,
   ]);
   const ooms = (r) => (r.oom_kills || []).map((e) => [when(e.time), e.program || "okänt", e.unit || "", mib(e.rss_mib)]);
 
-  return { gib, mib, age, when, verdict, GAPS, tiles, niceMax, series, processes, ports, changes, ooms };
+  return { gib, mib, age, when, verdict, GAPS, tiles, niceMax, series, models, processes, ports, changes, ooms };
 })();
 </script>
 <script id="host-app">
@@ -326,6 +333,7 @@ globalThis.HostCore = (() => {
     }) : [el("li", "muted", "Inga aktiva larm.")]));
     if (r.alerts_total > r.alerts.length) $("alerts").append(el("li", "muted", "Ytterligare " + (r.alerts_total - r.alerts.length) + " larm visas inte."));
     drawCharts();
+    table($("models"), ["Modell", "I minnet", "Just nu"], C.models(r), Array.isArray(r.models) ? "Ingen modell är laddad." : "Okänt: gatewayen kunde inte läsa vilka modeller som är laddade.", []);
     table($("procs"), ["Program (pid)", "Användare", "Startad från", "Minne", "Ändring senaste dygnet", "Använder GPU"], C.processes(r), r.unsupervised === null ? "Okänt: listan saknas i mätningen." : "Inga.", [3, 4]);
     if (r.unsupervised && r.unsupervised_total > r.unsupervised.length) $("procs").append(el("div", "muted", "De " + r.unsupervised.length + " största av " + r.unsupervised_total + "."));
     table($("ports"), ["Nås från", "Adress", "Program", "Användare", "Tjänst", "Övervakad"], C.ports(r), r.listeners === null ? "Okänt: listan saknas i mätningen." : "Inga.", []);
@@ -363,7 +371,7 @@ globalThis.HostCore = (() => {
   }
   function showLogin() {
     seq++; report = null;
-    for (const id of ["notes", "tiles", "alerts", "ranges", "charts", "points", "procs", "ports", "changes", "ooms", "vtext"]) $(id).replaceChildren();
+    for (const id of ["notes", "tiles", "models", "alerts", "ranges", "charts", "points", "procs", "ports", "changes", "ooms", "vtext"]) $(id).replaceChildren();
     $("login").hidden = false; $("view").hidden = true; $("reload").hidden = $("forget").hidden = true; $("fresh").textContent = "";
   }
 

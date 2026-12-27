@@ -66,6 +66,17 @@ export interface HostDashboard {
   oom_kills: { time: string | null; program: string | null; unit: string | null; rss_mib: number | null }[] | null;
 }
 
+/**
+ * A loaded model, added to the report by the gateway from its own live observation (INFER-376), not
+ * from the observer's files. `state` "ready" means loaded; `activity` says whether it is working.
+ */
+export interface HostModel {
+  model: string;
+  state: string;
+  activity: "active" | "idle" | "unknown";
+  active_count: number | null;
+}
+
 export type HostDashboardResult = HostDashboard | { status: "unavailable"; reason: string };
 
 const minOf = (a: number | null, b: number | null): number | null => (a === null ? b : b === null ? a : Math.min(a, b));

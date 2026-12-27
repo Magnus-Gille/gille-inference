@@ -65,7 +65,7 @@ const unknownActivity = (reason: ModelActivityUnknownReason): ModelActivity =>
 /**
  * Decide active / idle / unknown from explicit samples. Never infers idleness:
  *  - any fresh sample with positive activity is `active` (positive evidence is sufficient
- *    whatever its coverage);
+ *    whatever its coverage), reported with the all-backend count when there is one;
  *  - `idle` needs a fresh zero from a sample that covers all backend traffic;
  *  - everything else is `unknown` with a reason. A fresh gateway-only zero is
  *    `partial_coverage`, because direct backend consumers are invisible to it.
@@ -85,12 +85,42 @@ export function classifyModelActivity(
   const supported = (state: "active" | "idle", s: ModelActivitySample): ModelActivity =>
     ({ state, reason: null, coverage: s.coverage, activeCount: s.activeCount, observedAtMs: s.observedAtMs });
   const positive = fresh.filter((s) => s.activeCount > 0);
-  if (positive.length > 0) return supported("active", newest(positive));
+  if (positive.length > 0) {
+    // The gateway's count is a subset of the backend's, so the full count wins although it is older.
+    const complete = positive.filter((s) => s.coverage === "all_backend_traffic");
+    return supported("active", newest(complete.length > 0 ? complete : positive));
+  }
   const completeZero = fresh.filter((s) => s.coverage === "all_backend_traffic");
   if (completeZero.length > 0) return supported("idle", newest(completeZero));
   if (fresh.length > 0) return unknownActivity("partial_coverage");
   if (valid.some((s) => s.observedAtMs > nowMs)) return unknownActivity("future");
   return unknownActivity("stale");
+}
+
+/** The per-model sample map of a running snapshot taken with the backend activity probe. */
+export interface ActivitySampleSource {
+  readonly activitySamplesByModel: Readonly<Record<string, readonly ModelActivitySample[]>>;
+}
+
+/**
+ * Every activity sample known for one model: the backend's own, plus the gateway's in-flight count
+ * read at `nowMs` when the caller has one. All surfaces build their samples here, so they cannot
+ * disagree about what counts as evidence.
+ */
+export function activitySamplesFor(
+  source: ActivitySampleSource | null,
+  model: string,
+  gatewayInFlight: number | null,
+  nowMs: number,
+): ModelActivitySample[] {
+  const backend = source !== null && Object.hasOwn(source.activitySamplesByModel, model)
+    ? source.activitySamplesByModel[model]!
+    : [];
+  return gatewayInFlight === null ? [...backend] : [...backend, {
+    coverage: "gateway_admitted_only",
+    activeCount: Math.max(0, Math.floor(gatewayInFlight)),
+    observedAtMs: nowMs,
+  }];
 }
 
 /** Separately supplied, content-blind facts keyed by the sanitized model name. */

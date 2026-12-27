@@ -197,7 +197,7 @@ NODE_OPTIONS=--no-deprecation tsx src/homeserver/cli.ts \
 | `GET /models` | user | Models on disk + loaded. Decision and embedding models appear only when enabled and explicitly granted to guest keys. |
 | `GET /models/residency` | **admin or monitor** | Read-only, content-blind model-residency diagnostics. Admin output may include the safe `lastUse.alias`; monitor output omits `alias`. Snapshot failure returns HTTP `503 {status:"unavailable",resourceEvidence:{...}}` with no `models` array. Only safe model/state/TTL/classification/activity/last-use fields and aggregate gateway counters are returned — never content, tokens, keys, hashes, raw backend commands, or backend addresses/IPs. |
 | `GET /ops/summary` | **admin or monitor** | Small, durable M5 activity summary for Heimdall: current in-flight count, last-use time, trailing-24-hour and seven-day request/time totals, plus seven UTC-calendar days newest-first. Counts only admitted M5 compute rows and excludes the outer `/mcp` transport row, so one MCP ask is never counted twice. Includes the content-blind `filterEpoch` (`m5-admitted-compute-v2`) so pre-epoch route-only history is treated as a historical break. No aliases, keys, tokens, content, or per-model dimensions. |
-| `GET /ops/host` | **minted owner key, scope `agent` or `admin`** | The data behind `/host` (INFER-601): a closed projection of the M5 observer's files (`docs/m5-observe.md`), read from `HOMESERVER_HOST_SNAPSHOT_DIR`. `200 {status:"ok", generated_at, age_seconds, stale, gaps, memory, gpu, load, alerts, alerts_total, critical_total, transitions, history, unsupervised, listeners, oom_kills}`; `history.points` is one point per 10 min over 48 h (lowest free memory, highest swap and GTT); `gaps` names missing evidence, and `unsupervised` or `listeners` is `null` when the snapshot lacks that list. `503 {status:"unavailable", reason}` without a readable snapshot, `503 {status:"busy"}` when the two slots shared with MCP `host_snapshot` are taken. `403` for every other key, including static admin, monitor and guest keys. `private, no-store`. |
+| `GET /ops/host` | **minted owner key, scope `agent` or `admin`** | The data behind `/host` (INFER-601): a closed projection of the M5 observer's files (`docs/m5-observe.md`), read from `HOMESERVER_HOST_SNAPSHOT_DIR`. `200 {status:"ok", generated_at, age_seconds, stale, gaps, memory, gpu, load, alerts, alerts_total, critical_total, transitions, history, unsupervised, listeners, oom_kills}`; `history.points` is one point per 10 min over 48 h (lowest free memory, highest swap and GTT); `gaps` names missing evidence, and `unsupervised` or `listeners` is `null` when the snapshot lacks that list. `models` is the exception: the gateway observes it live (loaded models with `state`, `activity` and `active_count`, INFER-376), and it is `null` when it could not. `503 {status:"unavailable", reason}` without a readable snapshot, `503 {status:"busy"}` when the two slots shared with MCP `host_snapshot` are taken. `403` for every other key, including static admin, monitor and guest keys. `private, no-store`. |
 | `GET /ops/incidents?from=EPOCH_MS&to=EPOCH_MS&limit=N` | **minted owner-admin** | Read-only, content-blind retained request metadata for a window up to 24 hours and 500 rows. Other scopes, static-admin, and implicit legacy admin callers are denied. Responses explicitly report retained-row coverage and do not establish causality. See the [reliability diagnostics guide](../../docs/reliability-diagnostics.md). |
 | `scripts/export-m5-adoption-evidence.ts` | local operator | Read-only JSON evidence bundle for an exact full-UTC-day `[from, throughExclusive)` window. Uses the shared `m5-admitted-compute-v2` predicate, UTC-day/tier/route/node/model and exclusion reconciliation, closed adoption dimensions, a bounded current M5 task×model×verifier×source×outcome matrix, exclusive delegation state counts, current/stale/missing judge-policy coverage, cost/attribution/calibration coverage, finite privacy buckets, evidence-only maturity labels, explicit threshold states, promotion readiness, and a deterministic next action. Refuses active WAL/live snapshots and missing schema; writes only to stdout. |
 | `GET /ledger` | **admin or monitor** | The learning report + recent delegations (`recent[]` rows carry `id`, #227). Read-only monitors (e.g. Heimdall) via `HOMESERVER_MONITOR_API_KEYS`. |
@@ -299,9 +299,13 @@ maintenance change):
    `GET /admin/admission` (admin) shows the owner-vs-guest `activity` summary plus which alias,
    owner-only `client`, model and route hold those slots, who is queued, and why recent requests
    were refused busy; same `gateway_admitted_only` coverage.
-3. For a definitive idle answer before an experiment, an operator on the host reads the backend's
-   own slot or processing state (for example llama-server `/slots` `is_processing`) for each resident
-   model and records the observation time. Do not probe through a route that can load a model.
+3. The same verdict is on the other surfaces: MCP `model_status` (`activity`, owner keys, one
+   model), the host CLI `residency` (columns `ACTIVITY`, `ACTIVITY_COVERAGE`,
+   `ACTIVITY_OBSERVED_AT`) and the page `/host` ("Laddade modeller"). The CLI has no gateway
+   counts, so it rests on the backend's slots alone.
+4. Only when `activity` is `unknown` does an operator on the host need to read the backend's own slot
+   state (for example llama-server `/slots` `is_processing`) and record the observation time. Do not
+   probe through a route that can load a model.
 
 **Credits vs. daily budget.** `creditLimit` is a **lifetime, non-resetting** total-token cap
 (0 = unlimited) — when `creditsUsed >= creditLimit` the key is refused with `402
@@ -549,8 +553,10 @@ the gateway, so the same **credit metering** (`reserveCredits`/`reconcileCredits
   `caller_key_in_flight`, `caller_key_queued`, `caller_key_holds_slot`,
   `caller_key_oldest_inflight_ms` — async image worker jobs excluded; guests receive `null` for
   aggregate/queue/per-model fields and only `"off" | "active"` for `maintenance`; never other
-  callers' aliases, hashes, client labels, or ungranted models), plus the caller's configured
-  limits. This is read-only: it does not load or infer with the model. Unknown snapshot facts stay
+  callers' aliases, hashes, client labels, or ungranted models), `activity` (whether the loaded model
+  is working: `state` `active`, `idle` or `unknown` with `reason`, `coverage`, `active_count`,
+  `observed_at`; `null` for guests and for a model that is not loaded and has no admitted request), plus the caller's configured
+  limits. `resident` never means busy. This is read-only: it does not load or infer with the model. Unknown snapshot facts stay
   `unknown`; see the [reliability diagnostics guide](../../docs/reliability-diagnostics.md).
 
 - `ask` optional `require_resident` (`boolean`) — when `true`, re-checks the backend running

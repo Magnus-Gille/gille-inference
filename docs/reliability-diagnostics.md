@@ -72,6 +72,12 @@ keeps its existing schema; use `model_status` for this runtime observation.
 
 A loading or unloading model has unknown residency; only a ready model is reported resident.
 
+`resident` does not mean busy. `activity` says whether the model is working: `active`, `idle` (a
+fresh zero from the backend's own slots, which also see callers that bypass the gateway) or `unknown`
+with a reason. Treat `unknown` as unknown, never as free. `activity` is `null` for guests and for a
+model that is not loaded and has no admitted request. An idle model is still not permission to start an experiment: the GPU
+lease, maintenance and memory admission decide that.
+
 ## Completions without text
 
 An agent harness can show a finished turn with no text as "completed". The gateway separates the

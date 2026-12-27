@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createServer, type Server } from "node:http";
+import type { AddressInfo } from "node:net";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -17,6 +18,10 @@ let ownerUnlimited: string;
 let guest: string;
 let second: string;
 let runningState: string | undefined;
+/** What the backend's own /slots says; undefined: the running row has no port to ask. */
+let slots: unknown;
+let slotReads: number;
+let runningFails: boolean;
 let holdNext: boolean;
 let notifyHeld: (() => void) | undefined;
 let releaseHeld: (() => void) | undefined;
@@ -31,14 +36,20 @@ beforeEach(async () => {
   failStatus = 500;
   attempts = 0;
   runningState = undefined;
+  slots = undefined;
+  slotReads = 0;
+  runningFails = false;
   holdNext = false;
   notifyHeld = undefined;
   releaseHeld = undefined;
   backend = createServer((req, res) => {
     res.setHeader("content-type", "application/json");
     if (req.method === "GET") {
+      if (req.url === "/slots") { slotReads++; res.end(JSON.stringify(slots)); return; }
+      if (req.url === "/running" && runningFails) { res.statusCode = 500; res.end("{}"); return; }
       res.end(JSON.stringify(req.url === "/running" ? { running: runningState === undefined ? [] : [
-        { model: "fixture-model", state: runningState, cmd: "private-backend-command" },
+        { model: "fixture-model", state: runningState, cmd: "private-backend-command",
+          ...(slots === undefined ? {} : { proxy: `http://127.0.0.1:${(backend.address() as AddressInfo).port}` }) },
       ] } : {
         data: [{ id: "fixture-model" }, { id: "other-model" }],
       }));
@@ -252,6 +263,53 @@ describe("reliability failure evidence and operator access", () => {
       expect(JSON.stringify(observation)).not.toContain("private-backend-command");
     }
     expect(attempts).toBe(0);
+  });
+
+  it("says in model_status whether a resident model is working, and never guesses (INFER-376)", async () => {
+    const status = async (key = agent, model = "fixture-model") => (await (await fetch(`${base}/mcp`, {
+      method: "POST", headers: { authorization: `Bearer ${key}`, "content-type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 5, method: "tools/call", params: { name: "model_status", arguments: { model } } }),
+    })).json()).result.structuredContent;
+    const observed_at = new Date(now).toISOString();
+    const unknown = (reason: string) => ({ state: "unknown", reason, coverage: null, active_count: null, observed_at: null });
+
+    expect(await status()).toMatchObject({ residency: "not_resident", activity: null });
+
+    runningState = "ready";
+    slots = [{ id: 0, is_processing: false }];
+    expect(await status()).toMatchObject({ residency: "resident", activity: {
+      state: "idle", reason: null, coverage: "all_backend_traffic", active_count: 0, observed_at } });
+
+    // Work that bypasses the gateway: its own count is zero, the backend's slot is not.
+    slots = [{ id: 0, is_processing: true }, { id: 1, is_processing: false }];
+    expect(await status()).toMatchObject({ residency: "resident", occupancy: { model_in_flight: 0 }, activity: {
+      state: "active", coverage: "all_backend_traffic", active_count: 1, observed_at } });
+
+    // Another model's status does not read this model's slots, and a guest causes no read at all.
+    const before = slotReads;
+    expect(await status(agent, "other-model")).toMatchObject({ residency: "not_resident", activity: null });
+    expect(await status(guest)).toMatchObject({ residency: "resident", activity: null });
+    expect(slotReads).toBe(before);
+
+    slots = { error: "private-backend-detail" };
+    expect(await status()).toMatchObject({ residency: "resident", activity: unknown("partial_coverage") });
+    runningState = "starting";
+    expect(await status()).toMatchObject({ residency: "unknown", activity: unknown("partial_coverage") });
+    runningFails = true;
+    expect(await status()).toMatchObject({ residency: "unavailable", activity: unknown("partial_coverage") });
+    runningFails = false;
+
+    // A request that the gateway has admitted is work, also before the model is loaded.
+    runningState = undefined;
+    const held = new Promise<void>((resolve) => { notifyHeld = resolve; });
+    holdNext = true;
+    const request = chat(second);
+    await held;
+    expect(await status()).toMatchObject({ residency: "not_resident", activity: {
+      state: "active", coverage: "gateway_admitted_only", active_count: 1 } });
+    releaseHeld?.();
+    releaseHeld = undefined;
+    await request;
   });
 
   it("reports content-blind live occupancy in model_status and busy_reason + no-store on HTTP 503 server_busy", async () => {
