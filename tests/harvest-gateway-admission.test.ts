@@ -1,11 +1,12 @@
 import { describe, it, expect, afterEach } from "vitest";
 import { createServer, type Server } from "node:http";
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
-import { execFileSync, spawn } from "node:child_process";
+import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import Database from "better-sqlite3";
 import { CaptureSuppressionError, JobAuthError, JobBusyError, JudgeIdentityError, judgeOnce, judgeWithRetry, resolveHarvestTarget } from "../scripts/harvest-verdicts.js";
+import { makeError } from "../src/homeserver/errors.js";
 import { parseLatestHarvestRun } from "../scripts/post-harvest-decision-panel.js";
 
 const ROOT = join(__dirname, "..");
@@ -53,7 +54,7 @@ async function startMockGateway(
 }
 
 /** Runs the real script against `rows` logged requests and reads back the verifiers it wrote. */
-async function runCli(url: string, rows: number): Promise<{ code: number | null; stdout: string; stderr: string; verdicts: string[] }> {
+async function runCli(url: string, rows: number, started?: (child: ChildProcess) => void): Promise<{ code: number | null; stdout: string; stderr: string; verdicts: string[] }> {
   const dir = makeTempDir();
   const dbPath = join(dir, "eval.db");
   const db = new Database(dbPath);
@@ -71,6 +72,7 @@ async function runCli(url: string, rows: number): Promise<{ code: number | null;
     env: { ...inherited, EVAL_DB_PATH: dbPath, HARVEST_GATEWAY_URL: url, HOMESERVER_PORT: new URL(url).port, HARVEST_API_KEY: "cli-test-secret", HARVEST_CALL_TIMEOUT_MS: "5000" },
     stdio: ["ignore", "pipe", "pipe"],
   });
+  started?.(child);
   let stdout = "";
   let stderr = "";
   child.stdout.on("data", (c: Buffer) => { stdout += c.toString("utf8"); });
@@ -252,16 +254,55 @@ describe("INFER-567 harvest-verdicts gateway admission", () => {
     expect(r.verdicts).toHaveLength(1);
   });
 
-  it("writes no verdict from an unconfirmed judge, and stops after three", async () => {
+  it("gives no summary to publish when the gateway was busy for every row", async () => {
+    const url = await startMockGateway((_req, res) => res.writeHead(503, { ...SUPPRESSED, "retry-after": "0" }).end("{}"));
+    const r = await runCli(url, 1);
+    expect(r.code).toBe(1);
+    expect(r.stdout).not.toContain("sampled / graded");
+  });
+
+  const { "x-served-model": _served, ...unnamed } = SUPPRESSED;
+  it.each([
+    ["another model", 200, { ...SUPPRESSED, "x-served-model": "another-model" }, PASS],
+    ["no model", 200, unnamed, PASS],
+    ["an answer that the gateway withholds", 502, unnamed, JSON.stringify(makeError("upstream_model_mismatch").body)],
+  ] as const)("writes no verdict from an unconfirmed judge (%s), and stops after three", async (_what, status, headers, body) => {
     let hits = 0;
     const url = await startMockGateway((_req, res) => {
       hits += 1;
-      res.writeHead(200, { ...SUPPRESSED, "x-served-model": "another-model" }).end(PASS);
+      res.writeHead(status, headers).end(body);
     });
     const r = await runCli(url, 5);
     expect(r.code).toBe(1);
     expect(hits).toBe(3);
     expect(r.verdicts).toEqual([]);
+  });
+
+  it("keeps earlier verdicts when the key stops working", async () => {
+    let hits = 0;
+    const url = await startMockGateway((_req, res) => {
+      hits += 1;
+      if (hits === 1) res.writeHead(200, SUPPRESSED).end(PASS);
+      else res.writeHead(401, SUPPRESSED).end("{}");
+    });
+    const rejected = await runCli(url, 3);
+    expect(rejected.code).toBe(1);
+    expect(hits).toBe(2);
+    expect(rejected.verdicts).toHaveLength(1);
+  });
+
+  it("keeps earlier verdicts when the run is killed", async () => {
+    let hits = 0;
+    let kill = (): void => undefined;
+    const held = await startMockGateway((_req, res) => {
+      hits += 1;
+      if (hits === 1) res.writeHead(200, SUPPRESSED).end(PASS);
+      else kill(); // the second answer never comes
+    });
+    const killed = await runCli(held, 3, (child) => { kill = () => child.kill("SIGTERM"); });
+    expect(killed.code).not.toBe(0);
+    expect(hits).toBe(2);
+    expect(killed.verdicts).toHaveLength(1);
   });
 
   it("honours X-Content-Capture: suppressed, redacts echoed key on error, and retries 503 using Retry-After", async () => {
@@ -347,7 +388,10 @@ describe("deploy/harvest-nightly.sh and its unit", () => {
   it("has a unit with the identity, mounts and hardening of the nightly replay", () => {
     const read = (name: string) => readFileSync(join(ROOT, "deploy/systemd", name), "utf8");
     const own = read("gille-harvest.service");
-    const hardening = (unit: string) => unit.slice(unit.indexOf("TimeoutStartSec="));
+    // Beyond the replay's unit it hides the replay's own settings and key.
+    const extra = /^InaccessiblePaths=-\/etc\/gille-inference\/gateway\/replay\.(env|key)\n/gm;
+    expect(own.match(extra)).toHaveLength(2);
+    const hardening = (unit: string) => unit.slice(unit.indexOf("TimeoutStartSec=")).replace(extra, "");
     expect(hardening(own)).toBe(hardening(read("gille-gate-chat-replay.service")));
     for (const line of ["User=gille-gateway", "EnvironmentFile=/etc/gille-inference/gateway/harvest.env", "After=home-gateway.service gille-gate-chat-replay.service",
       "ExecStart=/bin/bash /home/magnus/home-server-eval/deploy/harvest-nightly.sh"]) {
@@ -366,11 +410,19 @@ describe("deploy/harvest-nightly.sh and its unit", () => {
 
   onLinux("keeps a smoke run out of the ledger, Heimdall and the panel's view of the log", async () => {
     const dir = fakeRepo(0);
+    const summary = (n: number) => `sampled / graded .......... ${n} / ${n}  (judge-err 0, parse-fail 0)\n`;
+    const real = `===== 2026-12-26T04:30:00Z mode=shadow judge=${JUDGE} n=40 recent=24h =====\n${summary(33)}`;
+    writeFileSync(join(dir, "data/harvest-trend.log"), real);
     expect(await run(dir, { HARVEST_SMOKE: "1", HARVEST_N: "40" })).toBe(0);
     expect(log(dir)).toContain("--n 2 --recent 24h --dry-run\n");
     expect(log(dir)).not.toContain("ARGS scripts/post-harvest-decision-panel.ts");
-    const summary = "sampled / graded .......... 2 / 2  (judge-err 0, parse-fail 0)\n";
-    expect(parseLatestHarvestRun(log(dir) + summary)).toBeNull();
+    expect(parseLatestHarvestRun(log(dir) + summary(2))?.graded).toBe(33);
+  });
+
+  onLinux("passes a regrade on, and takes 0 as off", async () => {
+    const dir = fakeRepo(0);
+    expect(await run(dir, { HARVEST_REJUDGE: "1", HARVEST_SMOKE: "0" })).toBe(0);
+    expect(log(dir)).toContain("--n 40 --recent 24h --rejudge-existing\n");
   });
 
   onLinux("skips while an old harvest or lease waiter is alive or the lock is held, and fails when it cannot look", async () => {
@@ -386,6 +438,9 @@ describe("deploy/harvest-nightly.sh and its unit", () => {
     try {
       expect(await run(locked)).toBe(0);
       expect(log(locked)).toContain("SKIP: lock held");
+      // The skipped start must not cut the running harvest's block in two.
+      const header = `===== 2026-12-27T04:30:00Z mode=shadow judge=${JUDGE} n=40 recent=24h =====\n`;
+      expect(parseLatestHarvestRun(`${header}${log(locked).slice(log(locked).indexOf("[harvest]"))}sampled / graded .......... 40 / 30  (judge-err 10, parse-fail 0)\n`)?.graded).toBe(30);
       expect(log(locked)).not.toContain("ARGS");
     } finally {
       holder.kill();

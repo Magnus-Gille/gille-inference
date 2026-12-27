@@ -3,7 +3,7 @@
 #
 # Same identity, mounts and hardening as gille-gate-chat-replay.service, for the same reason: only
 # gille-gateway can read the live database. Unlike the replay it also writes verdicts to that database.
-# It does not get gateway.env: its own settings and key are all it can use.
+# It gets neither gateway.env nor the settings and key of the replay.
 [Unit]
 Description=Nightly harvest of real traffic into the capability ledger (INFER-567)
 # Waits for a replay that is still running, so that the two do not swap models back and forth.
@@ -22,6 +22,8 @@ BindPaths=/var/lib/gille-inference/gateway/data:/home/magnus/home-server-eval/da
 ReadOnlyPaths=/home/magnus/home-server-eval
 ReadWritePaths=/var/lib/gille-inference/gateway/data
 InaccessiblePaths=-/etc/gille-inference/gateway/gateway.env
+InaccessiblePaths=-/etc/gille-inference/gateway/replay.env
+InaccessiblePaths=-/etc/gille-inference/gateway/replay.key
 InaccessiblePaths=-/home/magnus/home-server-eval/.claude
 InaccessiblePaths=-/home/magnus/home-server-eval/.codex
 InaccessiblePaths=-/home/magnus/home-server-eval/.ssh

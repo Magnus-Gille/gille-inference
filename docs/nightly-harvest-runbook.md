@@ -27,11 +27,16 @@ It follows the rules of the nightly replay; [its runbook](./nightly-offloadabili
 reaches the model", explains them: own address only, a check of target and key before the first prompt,
 no content capture, bounded retries, and no GPU lease. What differs:
 
-- After three rows in a row where the gateway stays busy, the run stops and exits 1. The verdicts it
-  already has are still written; the next night does not grade those rows again.
-- A verdict counts only when `X-Served-Model` names the judge, because the ledger stores that model as
-  the verifier. Three unverified answers in a row stop the run.
-- A rejected key or a missing capture confirmation stops the run at once, and nothing is written.
+- Each verdict is written as soon as it is made. A run that stops early, hits its time limit or is
+  stopped by hand keeps what it has, and those rows are not graded again.
+- After three rows in a row where the gateway stays busy, the run stops and exits 1. If it was busy for
+  every row, nothing is pushed to Heimdall. The run also exits 1 when no judge call succeeded.
+- A verdict counts only when the gateway confirms that the judge model answered, because the ledger
+  stores that model as the verifier. Three unconfirmed answers in a row stop the run.
+- Only a busy gateway is asked again, and a judge that ran out of tokens gets one call with a larger
+  budget at a time, up to a limit. After any other error the row is skipped, because the judge may
+  already have run.
+- A rejected key or a missing capture confirmation stops the run at once.
 
 ## The unit
 
@@ -88,8 +93,8 @@ Each step on the M5 needs the ticket and the owner's yes. The unit has not yet r
    sudo tail -n 40 /var/lib/gille-inference/gateway/data/harvest-trend.log
    ```
 
-   If the log says `sampled / graded` with 0 sampled, the run proved nothing about the gateway; repeat
-   it on a day with traffic.
+   The test is good only if the last `sampled / graded` line shows at least 1 graded. Otherwise it
+   proved nothing about the judge; repeat it on a day with traffic.
 8. `sudo systemctl enable --now gille-harvest.timer` starts the nightly runs.
 
 `HARVEST_MODE=on` is a separate owner decision.
@@ -97,6 +102,7 @@ Each step on the M5 needs the ticket and the owner's yes. The unit has not yet r
 To pause it again: `sudo systemctl disable --now gille-harvest.timer`, stop a running service, and repeat
 the check in step 5.
 
-After a change of `HARVEST_JUDGE_POLICY`, old verdicts are regraded with
-`scripts/harvest-verdicts.ts --rejudge-existing`. The unit does not do that. It needs a run of its own
-under the same account, with its own yes.
+After a change of `HARVEST_JUDGE_POLICY`, old verdicts from the last 24 hours are regraded by one run with
+`HARVEST_REJUDGE=1` in the settings; then remove the line again. Do not start
+`scripts/harvest-verdicts.ts` directly: only the wrapper holds the lock, and two runs at the same time can
+give one request two verdicts.

@@ -283,12 +283,15 @@ export async function postSuppressedChat(
 }
 
 /**
- * A failed response as `HTTP <status>: <snippet>`, with the key removed before the text is cut.
+ * A failed response as `HTTP <status>: <snippet>`, with the key removed before the text is cut. An
+ * error code that the cut would lose follows in brackets, so that a caller can still tell errors apart.
  * Never rejects: the caller classifies by status, so a body that breaks off must not hide it.
  */
 export async function describeHttpFailure(resp: Response, apiKey: string): Promise<string> {
-  const text = await resp.text().catch(() => "(response body unreadable)");
-  return `HTTP ${resp.status}: ${text.replaceAll(apiKey, "[REDACTED]").slice(0, 160)}`;
+  const text = (await resp.text().catch(() => "(response body unreadable)")).replaceAll(apiKey, "[REDACTED]");
+  const snippet = text.slice(0, 160);
+  const code = /"code"\s*:\s*"([a-z_]{1,64})"/.exec(text)?.[1];
+  return `HTTP ${resp.status}: ${snippet}${code === undefined || snippet.includes(code) ? "" : ` [${code}]`}`;
 }
 
 /** The gateway rejected the key (401/403), or the key is not the job's own: no later call can succeed. */
