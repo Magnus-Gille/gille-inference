@@ -914,7 +914,7 @@ describe("Retry-After while a key keeps being refused (INFER-640)", () => {
       maxInflight, ownerQueueMaxMs: 120_000, retryAfterAtCapSeconds: 2, monotonicNow: () => clock.ms,
     });
     const refuse = async (keyId: string | undefined, over: Partial<AdmissionRequest> = {}): Promise<AdmissionRejected> => {
-      const err = await ctrl.acquire(reqFor("guest", { keyId, ...over })).then(() => null, (e: unknown) => e);
+      const err = await ctrl.acquire(reqFor("guest", { keyId, isolatedKey: keyId, ...over })).then(() => null, (e: unknown) => e);
       expect(err).toBeInstanceOf(AdmissionRejected);
       return err as AdmissionRejected;
     };
@@ -947,7 +947,7 @@ describe("Retry-After while a key keeps being refused (INFER-640)", () => {
     clock.ms += 20_000;
     expect((await refuse("guest-a")).retryAfterSeconds).toBe(20);
     release();
-    (await ctrl.acquire(reqFor("guest", { keyId: "guest-a" })))();
+    (await ctrl.acquire(reqFor("guest", { keyId: "guest-a", isolatedKey: "guest-a" })))();
     release = await ctrl.acquire(reqFor("owner", { keyId: "owner" }));
     expect((await refuse("guest-a")).retryAfterSeconds).toBe(2);
     clock.ms += 90_001;
@@ -955,7 +955,7 @@ describe("Retry-After while a key keeps being refused (INFER-640)", () => {
     release();
   });
 
-  it("starts at 1 s for a guest at its own parallel cap, and never grows without a key id", async () => {
+  it("starts at 1 s for a guest at its own parallel cap, and never grows for a shared static key", async () => {
     const { clock, ctrl, refuse } = setup(2);
     const capped = { keyMaxParallel: 1, keyInflight: 1 };
     expect(await refuse("guest-a", capped)).toMatchObject({ reason: "key_parallel_cap", retryAfterSeconds: 1 });
@@ -964,7 +964,7 @@ describe("Retry-After while a key keeps being refused (INFER-640)", () => {
     await ctrl.acquire(reqFor("owner", { keyId: "o1" }));
     await ctrl.acquire(reqFor("owner", { keyId: "o2" }));
     for (let i = 0; i < 2; i++) {
-      expect((await refuse(undefined)).retryAfterSeconds).toBe(2);
+      expect((await refuse("static:user", { isolatedKey: undefined })).retryAfterSeconds).toBe(2);
       clock.ms += 10_000;
     }
   });

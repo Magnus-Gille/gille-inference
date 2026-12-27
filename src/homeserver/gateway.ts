@@ -1580,7 +1580,7 @@ async function admitAndMeterLogged(
           route: admissionRoute ?? surface,
           client,
           ...(principal.keyHash !== null
-            ? { resolveKeyMaxParallel: () => lookupActiveKeyByAlias(principal.alias)?.maxParallel }
+            ? { isolatedKey: principal.keyHash, resolveKeyMaxParallel: () => lookupActiveKeyByAlias(principal.alias)?.maxParallel }
             : {}),
         }, admissionGone.signal),
       );
@@ -4035,7 +4035,7 @@ async function handleAudioTranscriptionAdmitted(
       route: "audio",
       client: extractOwnerClientLabel(req.headers, principal.tier),
       ...(principal.keyHash !== null
-        ? { resolveKeyMaxParallel: () => lookupActiveKeyByAlias(principal.alias)?.maxParallel }
+        ? { isolatedKey: principal.keyHash, resolveKeyMaxParallel: () => lookupActiveKeyByAlias(principal.alias)?.maxParallel }
         : {}),
     });
     const waited = Date.now() - admitStart;
@@ -4417,7 +4417,7 @@ async function handleImageGeneration(
       route: "image",
       client: extractOwnerClientLabel(req.headers, principal.tier),
       ...(principal.keyHash !== null
-        ? { resolveKeyMaxParallel: () => lookupActiveKeyByAlias(principal.alias)?.maxParallel }
+        ? { isolatedKey: principal.keyHash, resolveKeyMaxParallel: () => lookupActiveKeyByAlias(principal.alias)?.maxParallel }
         : {}),
       displayModel: parsed.model,
     });
@@ -4585,7 +4585,7 @@ async function handleAdminLoad(req: IncomingMessage, res: ServerResponse,
       client: extractOwnerClientLabel(req.headers, principal.tier),
       keyMaxParallel: principal.maxParallel, keyInflight: keyInflight.get(principal.alias) ?? 0,
       ...(principal.keyHash !== null
-        ? { resolveKeyMaxParallel: () => lookupActiveKeyByAlias(principal.alias)?.maxParallel }
+        ? { isolatedKey: principal.keyHash, resolveKeyMaxParallel: () => lookupActiveKeyByAlias(principal.alias)?.maxParallel }
         : {}) });
     lctx.admission = "admitted";
     incInflight(principal.alias);

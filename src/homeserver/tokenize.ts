@@ -109,7 +109,7 @@ export async function runTokenize(args: Record<string, unknown>, ctx: TokenizeCo
       keyInflight: ctx.inflight.current(principal.alias), keyId: principal.alias, route: "tokenize",
       client: principal.tier === "owner" ? (ctx.client ?? null) : null,
       ...(principal.keyHash !== null
-        ? { resolveKeyMaxParallel: () => lookupActiveKeyByAlias(principal.alias)?.maxParallel }
+        ? { isolatedKey: principal.keyHash, resolveKeyMaxParallel: () => lookupActiveKeyByAlias(principal.alias)?.maxParallel }
         : {}) });
     ctx.inflight.inc(principal.alias); counted = true;
     const admission = await admitHostMemoryWithLease(cfg.hostMemoryAdmission, model, ctx.hostMemoryAdmission ?? { getRunning: getRunningSnapshot });

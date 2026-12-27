@@ -136,6 +136,12 @@ export interface AdmissionRequest {
    * non-owner lane.
    */
   client?: string | null;
+  /**
+   * Hash of the caller's own minted key, for the growing Retry-After (INFER-640). Omitted for shared
+   * static keys, whose aliases stand for several callers: a wait that grew with one caller's
+   * refusals would show them to another.
+   */
+  isolatedKey?: string;
   /** Live cap lookup for queued owner waiters when key limits change in place (INFER-641). */
   resolveKeyMaxParallel?: () => number | undefined;
   /** Occupancy-view attribution when `keyId`/`requestedModel` describe a worker, not the caller. */
@@ -278,7 +284,7 @@ export const MAINTENANCE_RETRY_AFTER_DEFAULT = 30;
  *  1. Per-key cap: keyInflight >= keyMaxParallel → queue for owner when keyMaxParallel > 0
  *     and keyId is non-empty (maxWaitMs = ownerQueueMaxMs); otherwise reject 503
  *     (Retry-After = ownerQueueMaxMs/1000 for owner, 1 for guest). The controller lengthens the
- *     guest waits here and in rule 3 while a key keeps being refused (slotRetryAfter).
+ *     guest waits here and in rule 3 while a minted key keeps being refused (guestRetryAfter).
  *  2. Free slot (inflight < maxInflight) → admit.
  *  3. At cap + guest → reject 503, Retry-After = retryAfterAtCapSeconds.
  *  4. At cap + owner → queue, maxWaitMs = ownerQueueMaxMs.
@@ -478,7 +484,7 @@ export class AdmissionController {
   private nextOccupancyId = 1;
   /** Rejection counts in fixed time buckets; pruned to the rolling window on every write/read. */
   private rejectionBuckets: Array<{ startMs: number; counts: Record<AdmissionRejectionReason, number> }> = [];
-  /** Per key: when its current run of slot refusals began and when the last one was (monotonic). */
+  /** Per minted guest key: when its current run of slot refusals began and when the last one was (monotonic). */
   private busySpells = new Map<string, { sinceMs: number; lastMs: number }>();
   private now: () => number;
   /** Clock for the rejection window; monotonic in production, the injected clock in tests. */
@@ -636,6 +642,8 @@ export class AdmissionController {
     if (decision.decision === "admit") {
       this.inflight++;
       this.incKeyInflight(req.keyId);
+      // Guests never queue, so this is the only place their busy spell can end.
+      if (req.isolatedKey !== undefined) this.busySpells.delete(req.isolatedKey);
       const id = this.nextOccupancyId++;
       this.slots.set(id, slotMeta(id, req, this.now(), false));
       return this.makeRelease(req.keyId, id);
@@ -646,7 +654,7 @@ export class AdmissionController {
         ? this.modelHoldRefusal() ?? new AdmissionRejected(decision.retryAfterSeconds, decision.reason)
         : liveKeyMaxParallel <= 0 && decision.reason === "key_parallel_cap"
           ? this.zeroCapRefusal(decision.retryAfterSeconds)
-          : new AdmissionRejected(this.slotRetryAfter(req, decision.reason, decision.retryAfterSeconds), decision.reason);
+          : new AdmissionRejected(this.guestRetryAfter(req, decision), decision.reason);
     }
     // queue (owner only)
     return new Promise<() => void>((resolve, reject) => {
@@ -664,8 +672,7 @@ export class AdmissionController {
       const timer = setTimeout(() => discard(
         // The caller has already waited the whole queue bound and lost its place, so it is asked
         // back soon: a retry waits in the queue, not outside it.
-        new AdmissionRejected(
-          this.slotRetryAfter(req, "owner_queue_timeout", this.retryAfterAtCapSeconds), "owner_queue_timeout"),
+        new AdmissionRejected(this.retryAfterAtCapSeconds, "owner_queue_timeout"),
       ), decision.maxWaitMs);
       waiter = {
         resolve, reject, timer,
@@ -716,23 +723,24 @@ export class AdmissionController {
   }
 
   /**
-   * Retry-After for a refusal that ends when a slot opens (INFER-640). The gateway cannot know when
-   * that is, so the wait grows with how long this key has been turned away: `base` at first, then
+   * Retry-After for a guest refusal that ends when a slot opens (INFER-640). The gateway cannot know when
+   * that is, so the wait grows with how long this key has been turned away: the decision's own wait at first, then
    * as long again as the spell has lasted, up to BUSY_RETRY_AFTER_MAX_S. Elapsed time rather than
    * a count, so a burst of parallel requests or a client that ignores the hint is not pushed out
    * faster than one that waits. An admitted request ends the spell. Advice only: a retry that comes
    * early is judged like any other.
    */
-  private slotRetryAfter(req: AdmissionRequest, reason: AdmissionRejectionReason, base: number): number {
-    if (reason !== "at_capacity" && reason !== "key_parallel_cap" && reason !== "owner_queue_timeout") return base;
-    if (req.keyId === undefined || req.keyId === "" || req.internalRetry === true) return base;
+  private guestRetryAfter(req: AdmissionRequest, decision: { retryAfterSeconds: number; reason: AdmissionRejectionReason }): number {
+    const base = decision.retryAfterSeconds;
+    if (decision.reason !== "at_capacity" && decision.reason !== "key_parallel_cap") return base;
+    if (req.lane !== "guest" || req.isolatedKey === undefined) return base;
     const nowMs = this.monotonicNow();
     for (const [key, spell] of this.busySpells) {
       if (nowMs - spell.lastMs > BUSY_SPELL_GAP_MS) this.busySpells.delete(key);
     }
-    const spell = this.busySpells.get(req.keyId) ?? { sinceMs: nowMs, lastMs: nowMs };
+    const spell = this.busySpells.get(req.isolatedKey) ?? { sinceMs: nowMs, lastMs: nowMs };
     spell.lastMs = nowMs;
-    this.busySpells.set(req.keyId, spell);
+    this.busySpells.set(req.isolatedKey, spell);
     return Math.max(base, Math.min(BUSY_RETRY_AFTER_MAX_S, Math.ceil((nowMs - spell.sinceMs) / 1000)));
   }
 
@@ -749,7 +757,6 @@ export class AdmissionController {
 
   private incKeyInflight(keyId: string | undefined): void {
     if (keyId === undefined) return;
-    this.busySpells.delete(keyId);
     this.keyInflight.set(keyId, (this.keyInflight.get(keyId) ?? 0) + 1);
   }
 

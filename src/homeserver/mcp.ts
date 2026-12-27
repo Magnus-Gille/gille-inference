@@ -1227,7 +1227,7 @@ export async function runChatCompletion(
       route: "ask",
       client: principal.tier === "owner" ? (args.client ?? null) : null,
       ...(principal.keyHash !== null
-        ? { resolveKeyMaxParallel: () => lookupActiveKeyByAlias(principal.alias)?.maxParallel }
+        ? { isolatedKey: principal.keyHash, resolveKeyMaxParallel: () => lookupActiveKeyByAlias(principal.alias)?.maxParallel }
         : {}),
       ...(args.admissionInternal === true ? { internalRetry: true } : {}),
     }, args.abortSignal);

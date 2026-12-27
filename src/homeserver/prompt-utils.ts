@@ -191,7 +191,7 @@ export async function runPromptUtility(kind: PromptUtility, model: string, body:
       keyInflight: ctx.inflight.current(principal.alias), keyId: principal.alias, route: `prompt_${kind}`,
       client: principal.tier === "owner" ? (ctx.client ?? null) : null,
       ...(principal.keyHash !== undefined && principal.keyHash !== null
-        ? { resolveKeyMaxParallel: () => lookupActiveKeyByAlias(principal.alias)?.maxParallel }
+        ? { isolatedKey: principal.keyHash, resolveKeyMaxParallel: () => lookupActiveKeyByAlias(principal.alias)?.maxParallel }
         : {}) });
     ctx.inflight.inc(principal.alias); counted = true;
     const admission = await admitHostMemoryWithLease(cfg.hostMemoryAdmission, model, ctx.hostMemoryAdmission ?? { getRunning: getRunningSnapshot });
