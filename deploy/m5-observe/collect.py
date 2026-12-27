@@ -1205,7 +1205,7 @@ def read_jobs_ledger(ctx):
         if not stat.S_ISREG(st.st_mode) or st.st_size > (1 << 20):
             return "error", None
         doc = json.loads(os.read(fd, (1 << 20) + 1))
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         return "error", None
     finally:
         os.close(fd)
@@ -1217,8 +1217,13 @@ def read_jobs_ledger(ctx):
     return ("ok", doc) if ctx.now - gen <= 60 else ("stale", None)
 
 
+def _in_range(v, top):
+    """A plain number from 0 to top; NaN, infinities and huge integers are not."""
+    return not isinstance(v, bool) and isinstance(v, (int, float)) and 0 <= v <= top
+
+
 def _is_time(v):
-    return not isinstance(v, bool) and isinstance(v, (int, float)) and math.isfinite(v)
+    return _in_range(v, 10 ** 11)
 
 
 def _dicts(v):
@@ -1254,10 +1259,15 @@ def jobs_view(status, doc):
     def item(r, times):
         mem = r.get("mem_bytes")
         out = {"project": word(r.get("project")), "kind": word(r.get("kind")), "class": word(r.get("class")),
-               "mem_gib": round(mem / (1 << 30), 1) if _is_time(mem) else None}
+               "mem_gib": round(mem / (1 << 30), 1) if _in_range(mem, 1 << 50) else None}
         out.update((k, int(r[k]) if _is_time(r.get(k)) else None) for k in times)
         return out
 
+    blocked = doc.get("blocked")
+    if isinstance(blocked, str) and blocked.startswith("fence:"):  # held back at the start check itself
+        blocked = "fence:" + word(blocked[len("fence:"):])
+    elif blocked is not None:
+        blocked = word(blocked)
     running, queue, holds = _dicts(doc.get("running")), _dicts(doc.get("queue")), _dicts(doc.get("holds"))
     return {
         "status": status,
@@ -1265,7 +1275,7 @@ def jobs_view(status, doc):
         "queue": [item(r, ("enqueued_at",)) for r in queue[:MAX_JOBS_SHOWN]],
         "queued_total": len(queue),
         "holds": len(holds),
-        "blocked": None if doc.get("blocked") is None else word(doc["blocked"]),
+        "blocked": blocked,
     }
 
 

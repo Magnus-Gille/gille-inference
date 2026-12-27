@@ -496,6 +496,16 @@ describe("m5-observe collector", () => {
       queued_total: 1, holds: 0, blocked: "no_free_slot",
     });
     expect(snap.summary_text).toContain("heavy jobs: running dronelab 32.0 GiB until 2025-12-13T21:20Z; waiting krrender 16.0 GiB since 2025-12-13T20:19Z (reason: no_free_slot)");
+    put("/run/m5-jobs/public/ledger.json", JSON.stringify({ ...doc, blocked: "fence:host_memory" }));
+    expect(collect().summary_text).toContain("(reason: fence:host_memory)");
+    // Numbers no clock or machine can have, and text that could break the report, are dropped.
+    const huge = "9".repeat(400);
+    put("/run/m5-jobs/public/ledger.json", JSON.stringify({ ...doc, blocked: "a\nb",
+      running: [{ ...doc.running[0], project: "x\u001b[2J", mem_bytes: "MEM", started_at: 1e300, deadline: "DEADLINE" }] })
+      .replace('"MEM"', huge).replace('"DEADLINE"', huge));
+    const odd = collect().jobs;
+    expect(odd.running[0]).toMatchObject({ project: "?", mem_gib: null, started_at: null, deadline: null });
+    expect(odd.blocked).toBe("?");
     put("/run/m5-jobs/public/ledger.json", JSON.stringify({ ...doc, generated_at: NOW - 600 }));
     expect(collect().jobs).toEqual({ status: "stale" });
     put("/run/m5-jobs/public/ledger.json", "{");

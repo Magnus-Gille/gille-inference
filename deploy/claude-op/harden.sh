@@ -287,7 +287,7 @@ Type=oneshot
 RemainAfterExit=yes
 ExecStart=/usr/sbin/nft -f /etc/claude-op/firewall.nft
 [Install]
-WantedBy=multi-user.target
+WantedBy=multi-user.target nftables.service
 FWUNIT
 sudo chmod 0644 /etc/systemd/system/claude-op-firewall.service
 sudo systemctl daemon-reload
