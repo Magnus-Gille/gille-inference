@@ -1,4 +1,3 @@
-import type { ServerResponse } from "node:http";
 import type { QuotaFailureDetail } from "./quota-error.js";
 
 /**
@@ -420,7 +419,10 @@ export function classifyUpstreamError(err: unknown): UpstreamErrorKind | null {
 }
 
 /** Write an ErrorEnvelope to a ServerResponse, applying all envelope headers. */
-export function sendError(res: ServerResponse, env: ErrorEnvelope): void {
+export function sendError(
+  res: { writeHead(status: number, headers?: Record<string, string>): unknown; end(payload?: string): unknown },
+  env: ErrorEnvelope,
+): void {
   res.writeHead(env.status, env.headers);
   res.end(JSON.stringify(env.body));
 }

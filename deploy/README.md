@@ -1237,6 +1237,8 @@ The ones that shape best-effort behaviour:
 | `HOMESERVER_PORT` | `8080` | gateway configured listen port |
 | `HOMESERVER_MAX_INFLIGHT` | `2` | global GPU slots; guests get `503` past this |
 | `HOMESERVER_OWNER_QUEUE_MAX_MS` | `5000` | how long an owner request may queue before `503` |
+| `HOMESERVER_DELEGATE_JOBS` | `on` | `off` refuses new `POST /delegate/jobs`; accepted jobs can still be read |
+| `HOMESERVER_DELEGATE_JOB_QUEUE_MAX_MS` | `900000` | how long an accepted delegate job may wait for a slot before it fails with `queue_timeout` |
 | `HOMESERVER_BUSY_RETRY_AFTER_S` | `2` | `Retry-After` seconds on `503` |
 | `HOMESERVER_PER_REQUEST_MAX_TOKENS` | `12288` | fleet default and ordinary-model hard `max_tokens` cap |
 | `HOMESERVER_MODEL_MAX_TOKENS` | `vibethinker-3b=32768` | comma-separated exact-model explicit-request ceilings; omitted requests still use the fleet default |

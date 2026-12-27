@@ -399,6 +399,7 @@ logging, authorization, quota, admission and billing apply. See [reliability dia
 | POST | `/v1/systemone` | owner key or guest key explicitly granted the model | Typed decision API for explicitly enabled llama-swap models. Credits, quota, GPU queue, and host-memory admission match chat; an empty guest model allow-list does not grant decision models. 256 KiB UTF-8 JSON body limit (262,144 bytes including state, questions and formatting), text/JSON-object state, 1–16 schema-valid `noul`/`choice`/`score` questions, no images or streaming. Nimble checks every complete prompt against its input bound before scoring. The default bound is 8,192 tokens: one shared reservation for Clef and one per question for Nimble/Decider; Nimble alone accepts optional `input_token_limit` from 1–8,192. Successful native usage is billed according to the adapter contract; failures bill zero. See [customer contract](systemone-customer-access.md). |
 | POST | `/v1/embeddings` | owner or guest key with exact model access | OpenAI-shaped vectors for enabled `embeddinggemma-2`. Text: one string or 1–16 strings, 32 KiB body cap. With `HOMESERVER_EMBEDDING_MEDIA_ENABLED=true` and verified projector: bounded wrapped text/image/audio/video inputs, 8 MiB body cap (details below). Optional `dimensions` 128/256/512/768, `encoding_format:"float"` or `"base64"`, and `user`. Uses ordinary admission, quota and credits; bills successful upstream `usage.prompt_tokens`, failures zero. An owner with an empty ordinary allow-list has access by default; an owner with a restricted list needs the exact model ID or explicit embedding grant. An empty ordinary guest model list does not grant embedding access. No streaming, chat or MCP `ask`. |
 | POST | `/delegate` | owner-admin | Ledger-gated one-shot delegation (record; verify only if a verifier is configured) |
+| POST, GET | `/delegate/jobs`, `/delegate/jobs/{id}` | owner-admin | Durable receipt for stamped `/delegate` work before any queue wait, then its state, timing and outcome (INFER-63) |
 | GET | `/admin/admission` | admin scope | Read-only, content-blind admission view (INFER-638): who holds the GPU slots, the owner queue, recent busy refusals by reason, and active async jobs. See below. |
 | POST | `/admin/models/load` | admin scope | Load a model (modelKey **syntax** validated) |
 | POST | `/admin/models/unload` | admin scope | Unload one/all models |
@@ -710,7 +711,8 @@ match on an exact identity. The table stores only the closed stamp/echo and requ
 raw or rendered prompt content. An exact `/delegate` retry returns `200` with the stored echo,
 `outcome:"error"`, and `learningTaskAdmission:{recovered:true,outcomeAvailable:false}` without
 another model call: Hugin can preserve the admission join, but v1 does not pretend the unavailable
-original delegation result was recovered. The durable claim is the conservative "execution may
+original delegation result was recovered. (An identity admitted through `POST /delegate/jobs` keeps
+its outcome for 24 hours; see that section.) The durable claim is the conservative "execution may
 have begun" boundary: once it exists, a later delegate/ledger exception never deletes it, because
 that exception can occur after inference. A mutated identity returns `409 learning_task_conflict`.
 `code_loop_start` normally recovers an exact previous durable result/echo before the shared guard.
@@ -1116,6 +1118,72 @@ explicitly ineligible for joined learning-task evidence.
 `costTrace.verifiedSavings*` is zero unless the local verifier returns `pass`; see
 `docs/delegation-cost-accounting.md` for the accounting rules and env knobs.
 
+### POST `/delegate/jobs` and GET `/delegate/jobs/{id}` (owner-admin only, INFER-63)
+
+Admit-then-queue for **stamped** `/delegate` work. The caller gets a durable receipt before any
+queue wait, model load or inference, so a short admission timeout can be kept apart from a longer
+execution budget. The request body, the validation, the orchestration and the outcome body are those
+of `POST /delegate`; `learningTaskStamp` is required (`400`, `param:"learningTaskStamp"`). The
+synchronous route is unchanged.
+
+| Answer to POST | Meaning |
+|---|---|
+| `202` | Admitted. The LearningTask admission and the job were committed together before this answer. |
+| `200`, `replayed:true` | Exact retry: the job this identity already has, in its current state. Nothing new runs, even after a restart. |
+| `200`, `learningTaskAdmission.recovered:true` | The identity was first used on `POST /delegate`; same recovery answer as there. |
+| `409 learning_task_conflict` | The identity is bound to a different request. |
+| `402`, `429` | Credit or quota limit. |
+| `502 upstream_unavailable` | The model backend did not answer a bounded (1.5 s) status read. |
+| `503 server_busy` | `busy_reason` is `maintenance`, `model_hold`, `key_parallel_cap`, `job_key_limit` (16 active jobs per key) or `job_gateway_limit` (32 in all). |
+
+A `4xx`/`5xx` answer never claims the identity: the same request can be sent again. If the caller
+loses the connection and does not know the answer, it repeats the exact request.
+
+`GET /delegate/jobs/{id}` returns the job to the key alias that submitted it. For every other key an
+existing job and an unknown one give the same `404`. All answers are `Cache-Control: no-store`.
+
+```ts
+interface DelegateJob {
+  jobId: string;
+  state: "queued" | "running" | "completed" | "failed";
+  statusPath: string;                 // "/delegate/jobs/<jobId>"
+  replayed?: boolean;                 // POST only
+  inferenceMayHaveStarted: boolean;   // false = no model call was made for this job
+  timing: {
+    acceptedAt: string; startedAt: string | null; finishedAt: string | null;
+    queueWaitMs: number | null;       // receipt → GPU slot (or → end, if it never got one)
+    executionMs: number | null;       // GPU slot → end: memory admission, inference, verification, fallback
+    inferenceMs: number | null;       // the outcome's local model call; null when it reported none
+    modelLoadMs: null;                // not observable apart from the model call
+    modelLoadIncludedIn: "inferenceMs";
+    totalMs: number | null;           // receipt → end
+  };
+  error: { code: "queue_timeout" | "credential_not_authorized" | "interrupted"
+               | "memory_refused" | "internal_error"; message: string } | null;
+  result: DelegationOutcome | null;   // the body POST /delegate would have returned
+  resultExpiresAt: string | null; resultExpired: boolean;
+  learningTaskGatewayEcho: LearningTaskGatewayEcho;
+}
+```
+
+- `completed` means that the gateway produced a `DelegationOutcome`. Read `result.outcome` and
+  `result.escalate` for the verdict, exactly as with the synchronous route.
+- `failed` is final for that identity. A new run needs a new attempt with a new stamp. It is safe
+  from double inference when `inferenceMayHaveStarted` is `false`.
+- A job waits for the ordinary owner slot. One job per key competes at a time, in the order they
+  were accepted. It fails with `queue_timeout` after `HOMESERVER_DELEGATE_JOB_QUEUE_MAX_MS`
+  (default 15 minutes). An exclusive maintenance window or a model hold makes it wait.
+- The submitting key is checked again when the job's turn comes. A revoked, expired or narrowed key
+  gives `credential_not_authorized`. Credits and quota are reserved at the receipt, settled to real
+  usage, and refunded for a job that did not run.
+- The caller's connection does not matter after the receipt. The prompt is never stored, so a
+  gateway stop ends unfinished jobs as `interrupted`; they are not run again by themselves.
+- The outcome is owner content. It is kept for 24 hours and then removed from the job row. After
+  that `resultExpired` is `true`, and the ledger row remains the evidence.
+- An exact retry on the synchronous `POST /delegate` returns the stored outcome when the job has one,
+  else its recovery answer with `learningTaskAdmission.jobId`.
+- There is no cancel. `HOMESERVER_DELEGATE_JOBS=off` refuses new jobs with `404`; reads keep working.
+
 ### GET `/admin/admission` (admin scope only, INFER-638 / INFER-663)
 
 Answers "why is the gateway busy?" and "is it my own traffic or a guest?" without exposing content.
@@ -1173,6 +1241,7 @@ interface AdmissionView {
   asyncJobs: {
     ask: { enabled: boolean; jobs: Array<{ id: string; state: "queued" | "running"; tasks: number; done: number; failed: number; queuePosition: number | null; createdAt: string; startedAt: string | null }> };
     image: { enabled: boolean; total: number; jobs: Array<{ id: string; key: string | null; model: string; state: string; n: number; createdAt: string }> }; // oldest 50 of `total`
+    delegate: { enabled: boolean; jobs: Array<{ id: string; state: "queued" | "running"; createdAt: string; startedAt: string | null }> };
     notCovered: Array<{ store: string; reason: string }>; // currently code_loop and render
   };
 }
@@ -1248,7 +1317,7 @@ a hold set after a running deploy made its check, so agree on deploys before a l
 1. **Liveness:** `GET /healthz` before routing to the M5 node.
 2. **Capability check:** `GET /ledger` (verdict per task_type) + `GET /models` (loaded/vision/tool-use) decide *whether* the M5 can take a sub-task. `delegate-local` → send it; `escalate-frontier` → keep it on a frontier model; `explore` → send a probe.
 3. **Dispatch:**
-   - **Ledger-gated sub-tasks** (nightly local work, verifiable one-shots) → stamped `POST /delegate` (admin-scope owner key). Attach the current preflight and stamp plus a `verifier` spec (and optionally `modelId`/`frontierModelId`) so the run is joinable and records a real `pass`/`fail` verdict; pass `delegatorModelId` so savings are estimated against the actual cloud brain. An unstamped call remains a legacy compatibility path and is not eligible for joined learning-task evidence. Omit the verifier and the run records `unverified`; a later trusted grade becomes capability evidence only through the gateway/repo's defined evidence-import path. Hugin may retain its operational outcome, but must not create a competing capability ledger. Verified savings stays zero until trusted evidence lands.
+   - **Ledger-gated sub-tasks** (nightly local work, verifiable one-shots) → stamped `POST /delegate` (admin-scope owner key). Attach the current preflight and stamp plus a `verifier` spec (and optionally `modelId`/`frontierModelId`) so the run is joinable and records a real `pass`/`fail` verdict; pass `delegatorModelId` so savings are estimated against the actual cloud brain. An unstamped call remains a legacy compatibility path and is not eligible for joined learning-task evidence. When the queue may outlast the caller's timeout, send the same body to `POST /delegate/jobs` and poll the job instead. Omit the verifier and the run records `unverified`; a later trusted grade becomes capability evidence only through the gateway/repo's defined evidence-import path. Hugin may retain its operational outcome, but must not create a competing capability ledger. Verified savings stays zero until trusted evidence lands.
    - **Raw inference** (chat, streaming, agent inner loops) → `POST /v1/chat/completions`.
 4. **Backpressure:** honor `429` (quota) and `503` + `Retry-After` (owner preemption) — surface as a route-elsewhere or retry signal, never a hard error to the user.
 
