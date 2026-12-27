@@ -65,11 +65,11 @@ class Host:
         return self.root + path
 
     def run(self, argv, timeout):
-        """(exit code, stdout); a missing program or a timeout gives (None, "")."""
+        """(exit code, stdout); a missing program or a timeout gives (None, ""). Errors go to the journal."""
         env = {"PATH": self.path, "LC_ALL": "C", "HOME": "/", "DEBIAN_FRONTEND": "noninteractive"}
         try:
             r = subprocess.run(["/usr/bin/env", *argv], env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                               stderr=subprocess.DEVNULL, timeout=timeout)
+                               timeout=timeout)
         except (OSError, subprocess.SubprocessError):
             return None, ""
         return r.returncode, r.stdout.decode("utf-8", "replace")
@@ -160,6 +160,7 @@ def scan(host):
     lines = out.splitlines()
     # Its version line comes first: without it, no list means "failed", not "nothing to restart".
     if rc != 0 or not any(x.startswith("NEEDRESTART-VER:") for x in lines):
+        print("needrestart did not list services (%s)" % ("no answer" if rc is None else "exit %d" % rc), file=sys.stderr)
         return None
     units = {x.split(":", 1)[1].strip() for x in lines if x.startswith("NEEDRESTART-SVC:")}
     return sorted(u for u in units if UNIT_RE.match(u) and matches(u, PROTECTED + AGENTS))
@@ -265,7 +266,10 @@ def status(host):
         print("old libraries: %s for %s" % (d["unit"], age(d["since"])))
     if s["reboot_required_since"] is not None:
         print("restart pending for %s" % age(s["reboot_required_since"]))
-    print("last library scan: " + ("never" if s["scan_at"] is None else age(s["scan_at"]) + " ago"))
+    if s["scan_at"] is None:
+        print("last library scan: never (see journalctl -u m5-restart-guard)")
+        return 1
+    print("last library scan: %s ago" % age(s["scan_at"]))
     return 0
 
 
