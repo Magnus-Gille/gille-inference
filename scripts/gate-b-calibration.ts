@@ -9,8 +9,11 @@
  * under --out-dir; only the aggregate table is meant for INFER-352.
  *
  * USAGE
- *   npx tsx scripts/gate-b-calibration.ts --dry-run [--pair a:b ...] [--no-pairs]
- *   npx tsx scripts/gate-b-calibration.ts --window-end <ISO-8601 UTC> [--out-root <dir>] [--pair a:b ...] [--no-pairs]
+ *   npx tsx scripts/gate-b-calibration.ts --dry-run [--models a,b] [--pair a:b ...] [--no-pairs]
+ *   npx tsx scripts/gate-b-calibration.ts --window-end <ISO-8601 UTC> [--out-root <dir>] [--models a,b] [--pair a:b ...] [--no-pairs]
+ *
+ * --models a,b measures five cycles of exactly those budgeted models instead of the default plan
+ * (INFER-690), for example to replace an estimated budget with a measured one.
  *
  * --dry-run sends no request to the gateway or llama-swap: it reads the llama-swap config, the
  * gateway env file, one host-memory sample and `systemctl show` of the protected units, and prints
@@ -97,6 +100,14 @@ export function selectPairs(args: readonly string[], evictsBeforeLoad: boolean):
   if (args.includes("--no-pairs")) return [];
   if (explicit.length > 0) return parsePairs(explicit);
   return evictsBeforeLoad ? DEFAULT_PAIRS : [];
+}
+
+/** The models named with `--models a,b`, or undefined for the default plan (INFER-690). */
+export function selectModels(args: readonly string[]): string[] | undefined {
+  const raw = flags("--models", args);
+  if (raw.length === 0) return undefined;
+  if (raw.length > 1) throw new Error("--models may be given once");
+  return raw[0]!.split(",");
 }
 
 export const LLAMASWAP_ORIGIN = "http://127.0.0.1:8091";
@@ -325,7 +336,8 @@ export function planFromSnapshot(config: string, rawBudgets: string | undefined,
   if (parsed.invalid.length > 0) throw new Error("the budget list has invalid entries");
   const evictsBeforeLoad = false;
   const pairs = selectPairs(args, evictsBeforeLoad);
-  const plan = buildGateBPlan({ roster: existingKeys(config), budgeted: new Set(parsed.budgets.keys()), pairs });
+  const only = selectModels(args);
+  const plan = buildGateBPlan({ roster: existingKeys(config), budgeted: new Set(parsed.budgets.keys()), pairs, ...(only === undefined ? {} : { only }) });
   return {
     plan,
     parsed,
@@ -552,7 +564,7 @@ async function main(): Promise<void> {
   const protectedNow = await readProtected(inputs.protectedUnits);
   const sample = await readSample(inputs.gpuPci);
   const summary = {
-    plan: { steps: inputs.plan.steps, loads: inputs.plan.loads, unbudgeted: inputs.plan.unbudgeted, roster: inputs.plan.roster, pairs: inputs.plan.pairs },
+    plan: { steps: inputs.plan.steps, loads: inputs.plan.loads, unbudgeted: inputs.plan.unbudgeted, cycled: inputs.plan.big, roster: inputs.plan.roster, pairs: inputs.plan.pairs },
     // How a pair's need is counted (INFER-624); default pairs are skipped while it is the sum
     // (selectPairs); choose pairs explicitly with --pair a:b.
     pairBudgetRule: "sum (eviction is not verified against the running llama-swap)",

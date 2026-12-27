@@ -113,6 +113,17 @@ npm run op -- gate-b finish    # waits for exit, verifies window and resident, r
 npm run op -- gate-b abort     # from any state: graceful stop, report, revoke, clean /run
 ```
 
+To replace an estimated budget with a measured one, name the models (INFER-690). The run then does
+five cycles of exactly those and nothing else, and each must already have a declared budget:
+
+```bash
+npm run op -- gate-b run --models qwen4-35b-a3b-loom,nemochonk-nano-95b-a7b,qwen4-35b-a3b
+```
+
+An agent start then also needs `--expect models=<the same list>`. The load is one short request, so
+a model that grows with use (Loom allocates sessions on demand) can need more than its row shows;
+compare with the peak from a load test before lowering a budget.
+
 If the checkout is not a clean, merged commit with matching `node_modules`, `run` refuses and
 prints the two commands to fix it. Every failure prints a code, what it means and what to do next.
 A run that stopped on a safety rule still needs a new owner confirmation before any retry.

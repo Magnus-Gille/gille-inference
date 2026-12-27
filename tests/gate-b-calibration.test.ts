@@ -69,6 +69,21 @@ describe("buildGateBPlan", () => {
     expect(() => buildGateBPlan({ roster: [...BIG, ...exactly39.slice(0, 21)], budgeted: new Set(BIG), pairs: [["gpt-oss-120b", "qwen35-122b-a10b"], ["gpt-oss-120b", "qwen35-122b-a10b"]] })).toThrow(/39 plus one restoration/);
   });
 
+  it("measures only the chosen budgeted models when they are named (INFER-690)", () => {
+    const roster = [...BIG, "loom", "new-model"];
+    const budgeted = new Set([...BIG, "loom"]);
+    const plan = buildGateBPlan({ roster, budgeted, only: ["loom", "gpt-oss-120b"] });
+    expect(plan.steps.map((s) => s.model)).toEqual([...Array(5).fill("loom"), ...Array(5).fill("gpt-oss-120b")]);
+    expect(plan.loads).toBe(10);
+    expect(plan.unbudgeted).toEqual(["new-model"]); // still reported, not measured
+    expect(() => buildGateBPlan({ roster, budgeted, only: ["new-model"] })).toThrow(/no declared budget/);
+    expect(() => buildGateBPlan({ roster, budgeted, only: ["gone"] })).toThrow(/not in the live roster/);
+    expect(() => buildGateBPlan({ roster, budgeted, only: ["loom", "loom"] })).toThrow(/once each/);
+    expect(() => buildGateBPlan({ roster, budgeted, only: [] })).toThrow(/once each/);
+    // The big three need not be on the roster when they are not measured.
+    expect(buildGateBPlan({ roster: ["loom"], budgeted: new Set(["loom"]), only: ["loom"] }).loads).toBe(5);
+  });
+
   it("fails closed outside the roster or the envelope", () => {
     expect(() => buildGateBPlan({ roster: ["mellum"], budgeted: new Set() })).toThrow(/not in the live roster/);
     expect(() => buildGateBPlan({ roster: BIG, budgeted: new Set(BIG), pairs: [["gpt-oss-120b", "nope"]] })).toThrow(/pair/);
@@ -984,6 +999,15 @@ describe("selectPairs (INFER-558, 2026-12-19)", () => {
     const explicit = planFromSnapshot(config, budgets, ["--pair", "gpt-oss-120b:qwen35-122b-a10b"]);
     expect(explicit.plan.pairs).toEqual([["gpt-oss-120b", "qwen35-122b-a10b"]]);
     expect(explicit.requiredUsableBytes).toBe((74 + 94 + 8) * 1024 ** 3);
+  });
+  it("--models sizes the headroom by the chosen models, and refuses an empty or repeated choice (INFER-690)", () => {
+    const config = ["models:", '  "qwen35-122b-a10b":', '  "loom":', ""].join("\n");
+    const chosen = planFromSnapshot(config, "qwen35-122b-a10b=91:61,loom=69", ["--models", "loom"]);
+    expect(chosen.plan.big).toEqual(["loom"]);
+    expect(chosen.requiredUsableBytes).toBe((69 + 8) * 1024 ** 3);
+    expect(() => planFromSnapshot(config, "loom=69", ["--models"])).toThrow(/needs a value/);
+    expect(() => planFromSnapshot(config, "loom=69", ["--models", "loom", "--models", "loom"])).toThrow(/once/);
+    expect(() => planFromSnapshot(config, "loom=69", ["--models", "loom,"])).toThrow(/not in the live roster/);
   });
   it("honours explicit choices either way", () => {
     expect(selectPairs(["--pair", "a:b"], false)).toEqual([["a", "b"]]);

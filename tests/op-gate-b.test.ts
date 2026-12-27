@@ -393,6 +393,43 @@ describe("op building blocks", () => {
     expectClean(host);
   });
 
+  it("binds a run to the models named with --models, in the plan, the unit and the approval (INFER-690)", async () => {
+    const models = "qwen4-35b-a3b-loom,nemochonk-nano-95b-a7b";
+    const withModels = (host: FakeM5, chosen: string | undefined, extra: Partial<EngineOptions> = {}): Engine =>
+      new Engine(createGateBProcedure(undefined, chosen), { host, repo: REPO, node: NODE, pollMs: 1_000, progressMs: 60_000, ...extra });
+    const plan = { steps: [], loads: 10, unbudgeted: [], cycled: models.split(","), roster: ["qwen3-30b-instruct", "gpt-oss-120b"] };
+    const approved = { runner: SHA.slice(0, 12), config: CONFIG_SHA.slice(0, 12), loads: "10", gateway: LIVE.slice(0, 12), models };
+    const approval = (ref: string, expect: Record<string, string>) => ({ agentApproval: { ref, expect, notAfter: NOT_AFTER, residents: "qwen3-30b-instruct" } });
+
+    const host = new FakeM5();
+    host.answer = null;
+    host.dryRunExtra = { plan };
+    expect(await withModels(host, models, approval("cmsg_models1", approved)).dispatch("run")).toBe(0);
+    const argv = host.units.get(startedUnit(host))!.argv;
+    expect(argv[argv.indexOf("--models") + 1]).toBe(models);
+
+    // An approval that does not name the models does not cover them.
+    const { models: _omitted, ...unnamed } = approved;
+    const silent = new FakeM5();
+    silent.answer = null;
+    silent.dryRunExtra = { plan };
+    expect(await withModels(silent, models, approval("cmsg_models2", unnamed)).dispatch("run")).toBe(1);
+    expect(errorCode(silent)).toBe("APPROVAL_MISMATCH");
+    // The open run keeps its choice: another one is refused before sudo, none resumes it.
+    const sudoBefore = silent.sudoValidations;
+    expect(await withModels(silent, "gpt-oss-120b").dispatch("run")).toBe(1);
+    expect(errorCode(silent)).toBe("MODELS_MISMATCH");
+    expect(silent.sudoValidations).toBe(sudoBefore);
+    expect(await withModels(silent, undefined, approval("cmsg_models3", approved)).dispatch("run")).toBe(0);
+    expect(silent.units.get(startedUnit(silent))!.argv).toContain(models);
+
+    // A runner that planned something else starts nothing.
+    const other = new FakeM5();
+    other.dryRunExtra = { plan: { ...plan, cycled: ["gpt-oss-120b"] } };
+    expect(await withModels(other, models).dispatch("run")).toBe(1);
+    expect(other.activeUnits()).toEqual([]);
+  });
+
   it("refuses agent start when any approved fact differs, the approval expired, or the ref was already used", async () => {
     const approved = { runner: SHA.slice(0, 12), config: CONFIG_SHA.slice(0, 12), loads: "19", gateway: LIVE.slice(0, 12) };
     for (const bad of [
