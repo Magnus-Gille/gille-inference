@@ -68,5 +68,12 @@ expect "copy filled the clipboard" "$(pbpaste)" "$a"
 wait "$copy"
 expect "copy cleared the clipboard" "$(pbpaste)" ""
 
+vault copy --alias ci-test --clear-after 8 &
+copy=$!
+sleep 4
+printf other | pbcopy
+wait "$copy"
+expect "copy left a newer clipboard alone" "$(pbpaste)" other
+
 if grep -qE 'hs_guest_' "$work/output"; then echo "FAIL: a key was printed" >&2; exit 1; fi
 echo "ok: no key was printed"

@@ -16,6 +16,7 @@ function world(opts: {
   items?: Record<string, Item>;
   used?: boolean;
   storeFails?: (service: string) => boolean;
+  clipboard?: string;
   dropWrites?: (service: string) => boolean;
   remote?: Partial<Record<string, (args: string[]) => Reply>>;
 } = {}) {
@@ -55,7 +56,7 @@ function world(opts: {
       const text = args.includes("-w") ? `${item.token}\n` : `attributes:\n    "icmt"<blob>=${item.comment ? `"${item.comment}"` : "<NULL>"}\n`;
       return { code: 0, stdout: options.captureStdout === false ? "" : text, stderr: "" };
     }
-    if (command === "osascript") return { code: 0, stdout: "42\n", stderr: "" };
+    if (command === "osascript") return { code: 0, stdout: input ? "42\n" : `${opts.clipboard ?? "cleared"}\n`, stderr: "" };
     throw new Error(`unexpected ${command}`);
   };
   let output = "";
@@ -196,6 +197,8 @@ describe("m5-keyvault import, copy and arguments", () => {
     expect(osa.map((call) => call.input)).toEqual([OLD, ""]);
     expect(osa[1].args.join(" ")).toContain("=== 42");
     w.assertNoLeak();
+    const stuck = world({ items: { ...minted }, clipboard: "failed" });
+    await expect(stuck.exec(["copy", "--alias", "krutrok-render"])).rejects.toMatchObject({ code: "clipboard_not_cleared" });
   });
 
   it("rejects unsafe or misplaced arguments without echoing them", () => {

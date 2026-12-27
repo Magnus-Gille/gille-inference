@@ -69,10 +69,15 @@ pb.setStringForType(s, 'public.utf8-plain-text');
 pb.setStringForType('', 'org.nspasteboard.ConcealedType');
 String(pb.changeCount);`;
 
+// JXA returns an NSInteger as a string, so compare as numbers; then confirm that it was cleared.
 const clearScript = (count) => `ObjC.import('AppKit');
 const pb = $.NSPasteboard.generalPasteboard;
-if (pb.changeCount === ${count}) { pb.clearContents; }
-'ok';`;
+let result = 'changed';
+if (Number(pb.changeCount) === ${count}) {
+  pb.clearContents;
+  result = Number(pb.changeCount) === ${count} ? 'failed' : 'cleared';
+}
+result;`;
 
 function fail(code, message) {
   return new M5ClientError(code, message);
@@ -205,17 +210,20 @@ export async function concealedCopy(run, token, seconds, { wait = interruptibleW
   if (set.code !== 0 || !Number.isSafeInteger(count)) {
     throw fail("clipboard_failed", "Could not confirm the clipboard; clear it by copying something else.");
   }
-  let cleared = false;
+  let result;
   try {
     await wait(seconds * 1_000);
   } finally {
     try {
-      cleared = (await run("osascript", ["-l", "JavaScript", "-e", clearScript(count)], { timeoutMs: 10_000 })).code === 0;
+      result = (await run("osascript", ["-l", "JavaScript", "-e", clearScript(count)], { timeoutMs: 10_000 })).stdout.trim();
     } catch {
       // Reported below.
     }
   }
-  if (!cleared) throw fail("clipboard_not_cleared", "The key may still be on the clipboard; copy something else now.");
+  if (result !== "cleared" && result !== "changed") {
+    throw fail("clipboard_not_cleared", "The key may still be on the clipboard; copy something else now.");
+  }
+  return result;
 }
 
 async function planStatus(run, host, alias, plan) {
@@ -385,8 +393,8 @@ async function copy({ run, flags, wait, out }) {
   const seconds = wholeNumber(flags["clear-after"], 30, { flag: "clear-after", min: 5, max: 300 });
   const token = await readKey(run, flags.alias, flags.next ? NEXT_SERVICE : VAULT_SERVICE);
   out(`copying '${flags.alias}' (fingerprint ${fingerprint(token)}) for ${seconds} s; paste it now\n`);
-  await concealedCopy(run, token, seconds, { wait });
-  out("✓ clipboard cleared, unless something else was copied meanwhile\n");
+  const result = await concealedCopy(run, token, seconds, { wait });
+  out(result === "cleared" ? "✓ clipboard cleared\n" : "✓ something else was copied meanwhile; that was left in place\n");
 }
 
 const COMMANDS = { mint, rotate, commit, abort, import: importKey, copy };

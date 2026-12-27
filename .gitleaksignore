@@ -16,3 +16,6 @@ d793381e4338a8d7fbe27d3bbb1bddb712995551:tests/m5-observe.test.ts:generic-api-ke
 # roster test that reads it. A public model name, not a credential.
 05fb5181faa872dd3b13de6c2be10201c7c2dccc:deploy/specs/qwen4-35b-a3b-loom.yaml:generic-api-key:18
 05fb5181faa872dd3b13de6c2be10201c7c2dccc:tests/roster-change.test.ts:generic-api-key:68
+# INFER-588: the word "key" in a workflow file name, followed by the next file name in the same
+# list. Not a secret; the follow-up commit reorders the list. This covers only that historical line.
+25b12f8f6b0a7af88ed6152e690e5625dd300a3a:tests/verify-local.test.ts:generic-api-key:9

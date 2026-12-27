@@ -6,7 +6,7 @@ import { buildManifest, parseWorkflowJobs, runChecks, validateReceipt } from '..
 
 function workflowFixtureRoot(root = fs.mkdtempSync(path.join(os.tmpdir(), 'verify-local-fixture-'))) {
   fs.mkdirSync(path.join(root, '.github/workflows'), { recursive: true });
-  for (const file of ['accounted-host-policy.yml','ci.yml','cgroup-stop-proof.yml','code-health.yml','code-loop-recovery.yml','dependency-compatibility.yml','evals-runner.yml','gate-d-sandbox.yml','gpu-launcher.yml','host-arbiter.yml','keyvault-macos.yml','m5-observe-isolation.yml','observer-test-host.yml','producer-activity.yml','producer-channel.yml','proxy-activity.yml','portal-visual.yml','restart-guard.yml','runtime-producer-channel.yml'])
+  for (const file of ['accounted-host-policy.yml','ci.yml','cgroup-stop-proof.yml','code-health.yml','code-loop-recovery.yml','dependency-compatibility.yml','evals-runner.yml','gate-d-sandbox.yml','gpu-launcher.yml','host-arbiter.yml','m5-observe-isolation.yml','observer-test-host.yml','producer-activity.yml','producer-channel.yml','proxy-activity.yml','portal-visual.yml','restart-guard.yml','runtime-producer-channel.yml','keyvault-macos.yml'])
     fs.copyFileSync(path.join(process.cwd(), `.github/workflows/${file}`), path.join(root, `.github/workflows/${file}`));
   return root;
 }
