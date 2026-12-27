@@ -44,7 +44,7 @@ check() {
 
 check "nightly replay (INFER-565)" 'gate-chat-replay(\.ts|-nightly\.sh)'
 check "nightly harvest (INFER-567)" 'harvest-(verdicts\.ts|nightly\.sh)'
-check "weekly research sweep (INFER-566)" '(weekly-research-sweep\.(ts|sh)|research-sweep-weekly\.sh)'
+check "weekly research sweep (INFER-566)" 'weekly-research-sweep\.(ts|sh)'
 check "deep-research run (child of the sweep, or started by hand)" '(deep-research-cli\.ts run|(^|[ /])cli\.ts deep-research)'
 check "GPU lease holder or waiter (gpu run)" 'cli\.ts gpu run'
 

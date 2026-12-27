@@ -51,6 +51,9 @@ The sweep reads text from the open web. It therefore runs as a temporary account
 closed to it except for the DNS stub, so it cannot reach the model backend on `127.0.0.1`. For the same
 reason `RESEARCH_GATEWAY_URL` must be the gateway's Tailscale address.
 
+The journal gets stages, counts and error classes, not the model's search queries or page addresses.
+The search helper is a separate process and gets no key or token.
+
 Search queries go to the search engines behind `ddgs`, and page addresses go to `r.jina.ai`, as before.
 
 Results stay in `/var/lib/gille-research-sweep/`: `proposals/` has the lists, `reports/` the full
@@ -75,8 +78,12 @@ Each step on the M5 needs the ticket and the owner's yes. The unit has not yet r
 
    ```bash
    sudo python3 -m venv /opt/gille-research-sweep/venv
-   sudo /opt/gille-research-sweep/venv/bin/pip install 'ddgs==9.16.1'
+   sudo /opt/gille-research-sweep/venv/bin/pip install --require-hashes --only-binary :all: \
+     -r /home/magnus/home-server-eval/deploy/research-sweep/requirements.txt
    ```
+
+   The file locks every package by hash, and only prebuilt packages are accepted, so no downloaded code
+   runs during the install.
 
 4. Mint an owner key of its own with scope `inference`, limited to the sweep's models, with an expiry.
    Put the settings in `/etc/gille-inference/research-sweep.env`, `root:root`, mode 0600. systemd reads

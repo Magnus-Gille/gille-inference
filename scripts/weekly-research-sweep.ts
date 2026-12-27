@@ -37,8 +37,8 @@ import { pathToFileURL } from "node:url";
 
 import { loadConfig } from "../src/homeserver/config.js";
 import { buildResearchDeps, runCli } from "../src/homeserver/deep-research-cli.js";
-import { loadDeepResearchConfig } from "../src/homeserver/deep-research-config.js";
-import type { ChatFn, ResearchDepth } from "../src/homeserver/deep-research-types.js";
+import { loadDeepResearchConfig, type DeepResearchConfig } from "../src/homeserver/deep-research-config.js";
+import type { ChatFn, ResearchDepth, ResearchDeps } from "../src/homeserver/deep-research-types.js";
 import {
   CaptureSuppressionError,
   JobAuthError,
@@ -229,6 +229,29 @@ export function makeSweepChat(
   return { forModel, stopped: () => stop };
 }
 
+/**
+ * The pipeline's ports for one sweep. The pipeline's own log carries model-written queries and page
+ * addresses, which do not belong in the system journal, so stages and error classes are logged instead.
+ */
+function sweepDeps(config: DeepResearchConfig, chat: SweepChat): ResearchDeps {
+  const deps = buildResearchDeps(config, { brain: "local" }, { localChat: chat.forModel });
+  const logged = async <T>(what: string, call: Promise<T>): Promise<T> => {
+    try {
+      return await call;
+    } catch (err) {
+      const code = (err as { code?: unknown } | null)?.code;
+      log(`  ${what} failed (${typeof code === "string" || typeof code === "number" ? code : err instanceof Error ? err.name : "unknown"})`);
+      throw err;
+    }
+  };
+  return {
+    ...deps,
+    search: { name: deps.search.name, search: (query) => logged("search", deps.search.search(query)) },
+    read: { name: deps.read.name, read: (url) => logged("page read", deps.read.read(url)) },
+    onProgress: (p) => log(`  ${p.stage} ${p.iteration}: ${p.detail}`),
+  };
+}
+
 /** A summary shorter than this means the query found no sources or its last model call failed. */
 const MIN_SUMMARY_CHARS = 200;
 
@@ -279,8 +302,6 @@ async function main(): Promise<void> {
   clearStaleOutput(OUT_DIR);
 
   const target = resolveSweepTarget(args, process.env, { backendBaseUrl: loadConfig().lmStudioBaseUrl });
-  // The search helper is a child process and must not inherit the key.
-  delete process.env["RESEARCH_API_KEY"];
   const config = loadDeepResearchConfig();
   log(`research sweep — week ${week}, ${queries.length} queries, synth=${config.synthModel}, endpoint=${target.baseUrl}`);
   const models = [...new Set([config.plannerModel, config.distillModel, config.synthModel])];
@@ -295,7 +316,7 @@ async function main(): Promise<void> {
       const out = await runCli(
         { query: q.query, depth, brain: "local", nowIso: new Date().toISOString() },
         // No ledger: this job must not need write access to the live database.
-        { deps: buildResearchDeps(config, { brain: "local" }, { log: (m) => log(`  ${m}`), localChat: chat.forModel }) },
+        { deps: sweepDeps(config, chat) },
       );
       const text = readFileSync(out.popularPath, "utf8");
       if (text.trim().length >= MIN_SUMMARY_CHARS) {
@@ -334,6 +355,8 @@ async function main(): Promise<void> {
   // Dated copy, so earlier weeks stay readable.
   writeFileSync(join(OUT_DIR, `m5-research-sweep-${nowIso.slice(0, 10)}.md`), md);
   log(`wrote proposals.json + proposals.md to ${OUT_DIR}. Run post-research-sweep-panel.ts to publish.`);
+  // The panel reports an empty list as a failed sweep; a smoke run has only this exit code.
+  if (proposals.length === 0) process.exitCode = 1;
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

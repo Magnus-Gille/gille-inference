@@ -39,7 +39,6 @@ describe("check-paused-jobs.sh", () => {
     ["node tsx scripts/gate-chat-replay.ts --n 60", "nightly replay"],
     ["bash /home/x/harvest-nightly.sh", "nightly harvest"],
     ["npx tsx scripts/weekly-research-sweep.ts", "weekly research sweep"],
-    ["bash /srv/app/deploy/research-sweep-weekly.sh", "weekly research sweep"],
     ["node tsx src/homeserver/deep-research-cli.ts run --query q", "deep-research run"],
     ["node tsx src/homeserver/cli.ts deep-research --query q", "deep-research run"],
     ["node tsx cli.ts deep-research --query q", "deep-research run"],

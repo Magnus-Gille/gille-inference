@@ -1,7 +1,7 @@
 /** INFER-566: the weekly research sweep reaches models only through the admitted gateway. */
 import { afterEach, describe, expect, it } from "vitest";
 import { spawn } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -73,7 +73,7 @@ async function runSweep(url: string, env: Record<string, string> = {}, args: str
   const dir = tempDir();
   mkdirSync(join(dir, "out"));
   writeFileSync(join(dir, "out/proposals.json"), '{"proposals":[{"title":"last week"}]}');
-  writeFileSync(join(dir, "search.sh"), `#!/usr/bin/env bash\necho "key=\${RESEARCH_API_KEY-unset}" >> "${dir}/search.env"\necho '[{"url":"https://example.com/a","title":"A","snippet":"s"}]'\n`);
+  writeFileSync(join(dir, "search.sh"), `#!/usr/bin/env bash\necho "\${RESEARCH_API_KEY-unset} \${HEIMDALL_FLEET_TOKEN-unset}" >> "${dir}/search.env"\necho '[{"url":"https://example.com/a","title":"A","snippet":"s"}]'\n`);
   chmodSync(join(dir, "search.sh"), 0o755);
   const reader = createServer((_req, res) => res.end(`Draft models help. ${"Page text. ".repeat(100)}`));
   servers.push(reader);
@@ -83,10 +83,10 @@ async function runSweep(url: string, env: Record<string, string> = {}, args: str
     const child = spawn(process.execPath, [TSX, join(ROOT, "scripts/weekly-research-sweep.ts"), ...args], {
       cwd: dir,
       env: {
-        ...inherited, RESEARCH_GATEWAY_URL: url, HOMESERVER_PORT: new URL(url).port, RESEARCH_API_KEY: KEY,
+        ...inherited, RESEARCH_GATEWAY_URL: url, HOMESERVER_PORT: new URL(url).port, RESEARCH_API_KEY: KEY, HEIMDALL_FLEET_TOKEN: "fleet-secret",
         RESEARCH_PLANNER_MODEL: "big-model", RESEARCH_SYNTH_MODEL: "big-model", RESEARCH_DISTILL_MODEL: "small-model",
         RESEARCH_SWEEP_OUT: join(dir, "out"), RESEARCH_OUTPUT_DIR: join(dir, "reports"),
-        SEARCH_PROVIDER: "ddgs", DDGS_PYTHON: "bash", DDGS_SCRIPT: join(dir, "search.sh"),
+        SEARCH_PROVIDER: "ddgs", SEARCH_FALLBACK_PROVIDER: "ddgs", DDGS_PYTHON: "bash", DDGS_SCRIPT: join(dir, "search.sh"),
         READER_PROVIDER: "jina", JINA_BASE_URL: `http://127.0.0.1:${(reader.address() as { port: number }).port}`, ...env,
       },
     });
@@ -148,8 +148,10 @@ describe("weekly-research-sweep run", () => {
       expect(c.headers["x-content-capture"]).toBe("none");
     }
     expect(readFileSync(join(r.dir, "out/proposals.json"), "utf8")).toContain("Try a draft model");
-    expect(readFileSync(join(r.dir, "search.env"), "utf8")).toBe("key=unset\n");
+    expect(readFileSync(join(r.dir, "search.env"), "utf8")).toBe("unset unset\n");
     expect(r.output).not.toContain(KEY);
+    // The journal gets no model-written query and no page address.
+    expect(r.output).not.toMatch(/"llama\.cpp"|example\.com/);
     // The job needs no database: nothing but its own output is written.
     expect(readdirSync(r.dir).sort()).toEqual(["out", "reports", "search.env", "search.sh"]);
   });
@@ -171,10 +173,27 @@ describe("weekly-research-sweep run", () => {
     expect(calls).toHaveLength(0);
   });
 
+  it("does not repeat a page whose call failed, and repeats a malformed answer once", async () => {
+    const isDistill = (c: Call): boolean => c.prompt.includes('"tier"');
+    for (const [status, expected] of [[402, 1], [200, 2]] as const) {
+      const { url, calls } = await gateway((c, res) => (isDistill(c) ? answer(res, status, "not json") : playRoles(c, res)));
+      expect((await runSweep(url)).code).toBe(1);
+      expect(calls.filter(isDistill), String(status)).toHaveLength(expected);
+    }
+  });
+
+  it("fails when the last answer holds no proposals", async () => {
+    const { url } = await gateway((c, res) => (c.prompt.includes('"expectedGain"') ? answer(res, 200, "no list here") : playRoles(c, res)));
+    const r = await runSweep(url);
+    expect(r.output).toContain("parsed 0 proposal(s)");
+    expect(r.code).toBe(1);
+  });
+
   it("makes no proposals out of a week without sources", async () => {
     const { url, calls } = await gateway(playRoles);
     const r = await runSweep(url, { DDGS_PYTHON: "false" });
     expect(r.code).toBe(1);
+    expect(r.output).toContain("search failed (1)");
     expect(r.output).toContain("no research summaries collected");
     expect(calls.some((c) => c.prompt.includes('"expectedGain"'))).toBe(false);
   });
@@ -184,8 +203,13 @@ describe("deploy/research-sweep-weekly.sh and its unit", () => {
   function fakeRepo(exitCode: number, running = ""): string {
     const dir = tempDir();
     mkdirSync(join(dir, "bin"));
-    writeFileSync(join(dir, "bin/pgrep"), `#!/usr/bin/env bash\ngrep -qE -- "$2" <<< ${JSON.stringify(running)}\n`);
-    chmodSync(join(dir, "bin/pgrep"), 0o755);
+    writeFileSync(join(dir, "bin/pgrep"), `#!/usr/bin/env bash\ngrep -qE -- "$3" <<< ${JSON.stringify(running)} && echo 4242\n`);
+    writeFileSync(join(dir, "bin/ps"), "#!/usr/bin/env bash\necho someone\n");
+    for (const name of ["pgrep", "ps"]) chmodSync(join(dir, "bin", name), 0o755);
+    mkdirSync(join(dir, "scripts"));
+    copyFileSync(join(ROOT, "scripts/check-paused-jobs.sh"), join(dir, "scripts/check-paused-jobs.sh"));
+    mkdirSync(join(dir, "out"));
+    writeFileSync(join(dir, "out/proposals.json"), "last week");
     const source = readFileSync(WRAPPER, "utf8");
     const patched = source.replace("export PATH=", `export PATH=${join(dir, "bin")}:`);
     expect(patched).not.toBe(source);
@@ -199,7 +223,7 @@ describe("deploy/research-sweep-weekly.sh and its unit", () => {
   const run = (dir: string, extra: Record<string, string> = {}) => new Promise<{ code: number | null; out: string }>((done) => {
     let out = "";
     const child = spawn("bash", [join(dir, "wrapper.sh")], {
-      env: { PATH: process.env["PATH"], RESEARCH_SWEEP_REPO: dir, RESEARCH_SWEEP_OUT: "/s/out", RESEARCH_OUTPUT_DIR: "/s/rep", RESEARCH_API_KEY: "k", HEIMDALL_PANELS_URL: "x", ...extra },
+      env: { PATH: process.env["PATH"], RESEARCH_SWEEP_REPO: dir, RESEARCH_SWEEP_OUT: join(dir, "out"), RESEARCH_OUTPUT_DIR: "/s/rep", RESEARCH_API_KEY: "k", HEIMDALL_PANELS_URL: "x", ...extra },
     });
     child.stdout.on("data", (d) => (out += d));
     child.on("close", (code) => done({ code, out }));
@@ -207,16 +231,20 @@ describe("deploy/research-sweep-weekly.sh and its unit", () => {
 
   it("publishes after success and after failure, and keeps the sweep's exit code", async () => {
     for (const code of [0, 1]) {
-      const r = await run(fakeRepo(code));
+      const dir = fakeRepo(code);
+      const r = await run(dir);
+      expect(existsSync(join(dir, "out/proposals.json"))).toBe(false); // last week's list
       expect(r.code).toBe(code);
-      expect(r.out).toContain("ARGS scripts/weekly-research-sweep.ts out=/s/out key=k");
-      expect(r.out).toContain("ARGS scripts/post-research-sweep-panel.ts --in /s/out/proposals.json out=/s/out key=\n");
+      expect(r.out).toContain(`ARGS scripts/weekly-research-sweep.ts out=${dir}/out key=k`);
+      expect(r.out).toContain(`ARGS scripts/post-research-sweep-panel.ts --in ${dir}/out/proposals.json out=${dir}/out key=\n`);
     }
   });
 
   it("keeps a smoke run away from the real output and Heimdall", async () => {
-    const r = await run(fakeRepo(0), { RESEARCH_SWEEP_SMOKE: "1" });
-    expect(r.out).toBe("ARGS scripts/weekly-research-sweep.ts --smoke out=/s/out-smoke key=k\n");
+    const dir = fakeRepo(0);
+    const r = await run(dir, { RESEARCH_SWEEP_SMOKE: "1" });
+    expect(r.out).toBe(`ARGS scripts/weekly-research-sweep.ts --smoke out=${dir}/out-smoke key=k\n`);
+    expect(existsSync(join(dir, "out/proposals.json"))).toBe(true);
   });
 
   it("skips while something from the old job is alive, and fails when it cannot look", async () => {
