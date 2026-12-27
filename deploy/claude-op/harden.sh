@@ -275,6 +275,8 @@ sudo tee /etc/systemd/system/claude-op-firewall.service >/dev/null <<'FWUNIT'
 [Unit]
 Description=Firewall for the claude-op account (INFER-561)
 After=nftables.service
+# A restart of nftables flushes every table, so load this one again afterwards.
+PartOf=nftables.service
 Before=network-pre.target cron.service atd.service claude-rc.service
 Wants=network-pre.target
 DefaultDependencies=no
