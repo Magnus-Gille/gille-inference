@@ -52,8 +52,8 @@ interface TokenizeContext {
   client?: string | null;
 }
 type ToolResult = { text: string; isError: boolean; structuredContent?: unknown; meta?: Record<string, unknown>; trace?: { traceOutcome: string; traceErrorClass?: string } };
-function failure(code: string, text: string, retryable = false, retryAfterSeconds?: number, traceOutcome = "error"): ToolResult {
-  return { text, isError: true, meta: { m5_code: code, retryable, ...(retryAfterSeconds === undefined ? {} : { retry_after_seconds: retryAfterSeconds }) },
+function failure(code: string, text: string, retryable = false, retryAfterSeconds?: number, traceOutcome = "error", busyReason?: "model_hold"): ToolResult {
+  return { text, isError: true, meta: { m5_code: code, retryable, ...(retryAfterSeconds === undefined ? {} : { retry_after_seconds: retryAfterSeconds }), ...(busyReason === undefined ? {} : { busy_reason: busyReason }) },
     trace: { traceOutcome, traceErrorClass: code } };
 }
 class InvalidTokenizeResponse extends Error {}
@@ -145,7 +145,7 @@ export async function runTokenize(args: Record<string, unknown>, ctx: TokenizeCo
     const result = { model, ...parsed, add_special: false, parse_special: false };
     return { text: JSON.stringify(result), isError: false, structuredContent: result };
   } catch (error) {
-    if (error instanceof AdmissionRejected) return failure("server_busy", "The server is busy; tokenization was not started.", true, error.retryAfterSeconds);
+    if (error instanceof AdmissionRejected) return failure("server_busy", error.clientMessage ?? "The server is busy; tokenization was not started.", true, error.retryAfterSeconds, undefined, error.reason === "model_hold" ? "model_hold" : undefined);
     if (error instanceof InvalidTokenizeResponse) return failure("invalid_tokenizer_response", "The backend did not return a bounded native token/piece result. No token count was estimated.");
     const kind = classifyUpstreamError(error);
     if (kind !== null) return failure(kind, kind === "upstream_timeout" ? "The tokenizer request timed out." : "The tokenizer backend is unavailable.", true);

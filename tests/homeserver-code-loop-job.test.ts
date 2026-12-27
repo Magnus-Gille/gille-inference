@@ -547,6 +547,23 @@ describe("startCodeLoop — refusals", () => {
     const r = await startCodeLoop(req, startCfg({ enabled: false }), fakeDeps());
     expect(r).toEqual({ ok: false, refusal: "disabled", message: expect.any(String) });
   });
+  it("INFER-700: refuses and gives the GPU lease back when a fence starts during the lease wait", async () => {
+    let fenced = false;
+    let released = 0;
+    const deps = {
+      ...fakeDeps(),
+      maintenanceMode: () => fenced,
+      acquireLease: async () => { fenced = true; return { release: async () => { released++; } }; },
+    };
+    expect(await startCodeLoop(req, startCfg(), deps)).toMatchObject({ ok: false, refusal: "maintenance" });
+    expect(released).toBe(1);
+  });
+
+  it("INFER-700: a model hold is named, with its message and wait, ahead of maintenance", async () => {
+    const deps = { ...fakeDeps({ maintenance: true }), modelHoldRefusal: () => ({ clientMessage: "reserved until later", retryAfterSeconds: 900 }) };
+    expect(await startCodeLoop(req, startCfg(), deps)).toEqual({ ok: false, refusal: "model_hold", message: "reserved until later", retry_after_seconds: 900 });
+  });
+
   it("maintenance window refuses", async () => {
     const r = await startCodeLoop(req, startCfg(), fakeDeps({ maintenance: true }));
     expect(r.ok).toBe(false);

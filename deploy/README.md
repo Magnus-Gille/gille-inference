@@ -421,7 +421,7 @@ deployment it did not actually probe):
 | `DEPLOY_PUBLIC_HTTP_URL` / `DEPLOY_PUBLIC_HTTPS_URL` | Required credential-free public-edge verification origins. Export the private live hostname locally; public examples use `inference.example.com`. |
 | `HOMESERVER_OWNER_KEY` (or the var named by `DEPLOY_CAPABILITY_KEY_ENV`) | An owner-tier, **admin-scoped** bearer key (required for `GET /admin/maintenance/window`; non-admin keys get HTTP 403). Read from the environment; never printed, logged, or passed on the command line. |
 | `DEPLOY_MAINTENANCE_WINDOW_URL` | Optional `http(s)` override for `GET /admin/maintenance/window` (otherwise derived from `DEPLOY_CAPABILITY_URL`'s origin). |
-| `DEPLOY_ALLOW_DURING_MAINTENANCE` | Set to `1` only for explicit incident containment (including rollback when a crashed gateway cannot answer `/admin/maintenance/window`). Downgrades active canary/gate-b/roster unit matches, active window state, and maintenance probe failures to warnings (INFER-657). |
+| `DEPLOY_ALLOW_DURING_MAINTENANCE` | Set to `1` only for explicit incident containment (including rollback when a crashed gateway cannot answer `/admin/maintenance/window`). Downgrades active canary/gate-b/roster unit matches, active window state, an active model hold (INFER-700), and maintenance probe failures to warnings (INFER-657). The check runs once, before the sync: do not start a long run or set a hold while a deploy is running. |
 
 `DEPLOY_HEALTH_LOCAL_URL` has **no default** (issue #30 — the gateway binds only the tailnet
 interface, so a default loopback probe could never legitimately answer); set it explicitly only if

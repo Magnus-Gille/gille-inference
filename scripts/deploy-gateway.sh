@@ -528,11 +528,14 @@ import json, sys
 data = json.load(sys.stdin)
 if not isinstance(data, dict) or not isinstance(data.get("active"), bool):
     sys.exit(2)
-print("true" if data["active"] else "false")
+# INFER-700: a restart would end the held run and drop its hold. Older gateways lack the field.
+print("true" if data["active"] else "hold" if data.get("modelHold") is not None else "false")
 ' <<< "$body" 2>/dev/null)"; then
       reasons+=("maintenance window endpoint returned invalid JSON")
     elif [ "$active_state" = "true" ]; then
       reasons+=("exclusive maintenance window is active")
+    elif [ "$active_state" = "hold" ]; then
+      reasons+=("model hold is active for a long owner run")
     fi
   fi
 

@@ -94,6 +94,7 @@ export type CodeLoopRefusal =
   | "disabled"
   | "busy"
   | "maintenance"
+  | "model_hold"
   | "lease-unavailable"
   | "cage-unavailable"
   | "cage-transport-unavailable"
@@ -251,7 +252,7 @@ export type CodeLoopStartResult =
       ok: false;
       refusal: CodeLoopRefusal;
       message: string;
-      /** INFER-604: the admission's wait for a retryable memory refusal (clamped by the gateway). */
+      /** Wait for a retryable memory refusal (INFER-604) or a model hold (INFER-700), clamped by the gateway. */
       retry_after_seconds?: number;
       /** Present only when an exact admission exists but its durable work record does not. */
       recovered_admission?: true;
@@ -361,6 +362,8 @@ export interface CodeLoopDeps {
   cleanupUnit?: (unit: string) => Promise<void>;
   /** Live maintenance-mode flag (an explicit evaluation window). */
   maintenanceMode: () => boolean;
+  /** INFER-700: the refusal while the GPU lane is reserved for one model, else null. */
+  modelHoldRefusal?: () => { clientMessage?: string; retryAfterSeconds: number } | null;
   /** Acquire the GPU lease (60 s budget); null ⇒ refuse the job (lease-unavailable). */
   acquireLease: (opts: {
     model: string;
