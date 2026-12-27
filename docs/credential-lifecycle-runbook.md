@@ -246,8 +246,8 @@ signs the decoded `message` with `ssh-keygen -Y sign -n gille-inference-admin-ke
 **Limits.** Root on the M5 can change the signers file, the database or the code, and so can anyone
 who can deploy the gateway. The `gille-gateway` account owns the database and can bypass the check too.
 A caller can also set the switch to `off` for its own process; that prints
-`keys.admin-without-touch` in its own output and leaves no other record. If the switch is merely missing, admin key changes are refused once
-the touch has been required on that database. An already issued admin key works until it expires or is revoked. A
+`keys.admin-without-touch` in its own output and leaves no other record. If the switch is merely missing, admin key changes are refused
+once `keys touch-status`, `keys authorize` or an approved change has recorded that the touch is required. An already issued admin key works until it expires or is revoked. A
 gateway older than this feature does not enforce it. The YubiKey has no screen: touch it only when a
 rotation is expected. This stops mistakes, misread approvals and ordinary tools, not a deliberate
 bypass by someone with root.
