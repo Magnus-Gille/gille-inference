@@ -1189,31 +1189,48 @@ MODEL_SERVERS = frozenset(("llama-server", "llama-cli", "llama-bench", "llama-sw
 LEASE_UNIT_PATTERNS = {"krrender": "krutrok-render-*.service"}
 
 
-def jobs_ledger(ctx):
-    """What the M5 job queue (INFER-604) says is running: {(slice, unit)} for jobs and
-    {(slice, pattern)} for leases. Missing, stale or malformed ledger: nothing is vouched for."""
+def read_jobs_ledger(ctx):
+    """The M5 job queue's ledger (INFER-604) as (status, document). Status: "ok"; "absent" (the queue
+    is not installed); "stale" (the daemon no longer writes it); "error" (unreadable, malformed or
+    from the future). The document is None unless the status is "ok"."""
     path = ctx.p("/run/m5-jobs/public/ledger.json")
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return "absent", None
     except OSError:
-        return set(), set()
+        return "error", None
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode) or st.st_size > (1 << 20):
-            return set(), set()
+            return "error", None
         doc = json.loads(os.read(fd, (1 << 20) + 1))
     except (OSError, ValueError):
-        return set(), set()
+        return "error", None
     finally:
         os.close(fd)
     if not isinstance(doc, dict) or doc.get("schema") != "m5-jobs-ledger/v1":
-        return set(), set()
+        return "error", None
     gen = doc.get("generated_at")
-    if isinstance(gen, bool) or not isinstance(gen, (int, float)) or not math.isfinite(gen) or not (-5 <= ctx.now - gen <= 60):
-        return set(), set()
+    if not _is_time(gen) or gen - ctx.now > 5:
+        return "error", None
+    return ("ok", doc) if ctx.now - gen <= 60 else ("stale", None)
+
+
+def _is_time(v):
+    return not isinstance(v, bool) and isinstance(v, (int, float)) and math.isfinite(v)
+
+
+def _dicts(v):
+    return [x for x in v if isinstance(x, dict)] if isinstance(v, list) else []
+
+
+def jobs_ledger(doc):
+    """What the ledger says is running: {(slice, unit)} for jobs and {(slice, pattern)} for leases.
+    No usable ledger: nothing is vouched for."""
     units, leases = set(), set()
-    for r in doc.get("running") or []:
-        if not isinstance(r, dict) or not isinstance(r.get("project"), str):
+    for r in _dicts((doc or {}).get("running")):
+        if not isinstance(r.get("project"), str):
             continue
         sl = "m5jobs-%s.slice" % r["project"]
         if r.get("kind") == "job" and isinstance(r.get("unit"), str):
@@ -1221,6 +1238,35 @@ def jobs_ledger(ctx):
         elif r.get("kind") == "lease" and r["project"] in LEASE_UNIT_PATTERNS:
             leases.add((sl, LEASE_UNIT_PATTERNS[r["project"]]))
     return units, leases
+
+
+MAX_JOBS_SHOWN = 50
+
+
+def jobs_view(status, doc):
+    """The queue for the snapshot: who runs, who waits and why. Project names, sizes and times only."""
+    if doc is None:
+        return {"status": status}
+
+    def word(v):
+        return v if isinstance(v, str) and safe_name(v) else "?"
+
+    def item(r, times):
+        mem = r.get("mem_bytes")
+        out = {"project": word(r.get("project")), "kind": word(r.get("kind")), "class": word(r.get("class")),
+               "mem_gib": round(mem / (1 << 30), 1) if _is_time(mem) else None}
+        out.update((k, int(r[k]) if _is_time(r.get(k)) else None) for k in times)
+        return out
+
+    running, queue, holds = _dicts(doc.get("running")), _dicts(doc.get("queue")), _dicts(doc.get("holds"))
+    return {
+        "status": status,
+        "running": [dict(item(r, ("started_at", "deadline")), state=word(r.get("state"))) for r in running[:MAX_JOBS_SHOWN]],
+        "queue": [item(r, ("enqueued_at",)) for r in queue[:MAX_JOBS_SHOWN]],
+        "queued_total": len(queue),
+        "holds": len(holds),
+        "blocked": None if doc.get("blocked") is None else word(doc["blocked"]),
+    }
 
 
 def supervised(cgroup, unit, pol, jobs=(frozenset(), frozenset())):
@@ -1380,7 +1426,8 @@ def collect(ctx):
     pol = load_policy(ctx)
     budgets = {e["unit"]: e["rss_mib"] for e in pol["unit_rss_budgets"]}
     approved, budgeted, unit_rss = {}, {}, {}  # by pid, by pid, by unit: [total KiB, processes]
-    jobs = jobs_ledger(ctx)
+    ledger_status, ledger = read_jobs_ledger(ctx)
+    jobs = jobs_ledger(ledger)
     uids = uid_map(ctx)
     clk = os.sysconf("SC_CLK_TCK") if hasattr(os, "sysconf") else 100
     bt = boot_time(ctx)
@@ -1778,6 +1825,7 @@ def collect(ctx):
         "isolation": iso,
         "tailscale_serve": ts_serve,
         "restart_guard": restart_guard,
+        "jobs": jobs_view(ledger_status, ledger),
         "policy": {k: v for k, v in pol.items() if not k.startswith("_")},
     }
 
@@ -1885,6 +1933,17 @@ def summary_text(s):
             ", ".join(waits) or "nothing", "held back by " + ", ".join(rg["busy"]) if rg["busy"] else "M5 idle"))
     elif isinstance(rg, dict) and rg.get("status") == "error":
         lines.append("waiting for a planned restart: unknown (%s)" % rg["reason"])
+    jobs = s.get("jobs") or {}
+    if jobs.get("status") == "ok":
+        def entry(r, what, t):
+            return "%s %s GiB%s" % (r["project"], "?" if r["mem_gib"] is None else r["mem_gib"],
+                                    "" if t is None else " %s %s" % (what, time.strftime("%Y-%m-%dT%H:%MZ", time.gmtime(t))))
+        lines.append("heavy jobs: running %s; waiting %s%s" % (
+            ", ".join(entry(r, "until", r["deadline"]) for r in jobs["running"]) or "none",
+            ", ".join(entry(r, "since", r["enqueued_at"]) for r in jobs["queue"]) or "none",
+            " (reason: %s)" % jobs["blocked"] if jobs["queue"] and jobs["blocked"] else ""))
+    elif jobs.get("status") in ("stale", "error"):
+        lines.append("heavy jobs: unknown (queue ledger %s)" % jobs["status"])
     if s["sessions"]:
         lines.append("sessions:")
         for x in s["sessions"]:
