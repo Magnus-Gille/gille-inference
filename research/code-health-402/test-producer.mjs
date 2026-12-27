@@ -98,7 +98,7 @@ async function listFiles(directory, prefix = '') {
 
 test('vendored contract provenance pins the frozen revision and every copied file', async () => {
   const provenance = await checkVendorContract();
-  assert.equal(provenance.source_revision, '7df005ce952a52816597d9888da977d689a631fd');
+  assert.equal(provenance.source_revision, '0a36a7ae506326d4e7caf0765fe96c4930d89107');
   assert.equal(provenance.source_repository, 'Magnus-Gille/grimnir');
   assert.equal(provenance.files.length, 10);
   for (const item of provenance.files) assert.match(item.sha256, /^[a-f0-9]{64}$/);
