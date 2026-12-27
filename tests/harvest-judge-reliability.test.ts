@@ -10,7 +10,7 @@ import {
   HARVEST_JUDGE_CTX_WINDOW_TOKENS_DEFAULT,
 } from "../src/homeserver/harvest.js";
 import { loadConfig, resetConfig, DEFAULT_HARVEST_EXCLUDED_TASK_TYPES } from "../src/homeserver/config.js";
-import { judgeWithRetry, JudgeStarvedError, judgeRetryStats } from "../scripts/harvest-verdicts.js";
+import { JobBusyError, judgeWithRetry, JudgeStarvedError, judgeRetryStats } from "../scripts/harvest-verdicts.js";
 
 /**
  * Root-cause coverage for the 2026-07-08/09 nightly harvest "judge-err: empty judge completion"
@@ -131,13 +131,13 @@ describe("judgeWithRetry (the retry loop itself — codex review finding #2)", (
   });
 
   /** Fake judgeOnce: consumes `script` outcomes in order; records the budget of every attempt. */
-  const scripted = (script: ("starved" | "transient" | "ok")[], budgets: number[]) => {
+  const scripted = (script: ("starved" | "busy" | "ok")[], budgets: number[]) => {
     let i = 0;
     return async (maxTokens: number): Promise<string> => {
       budgets.push(maxTokens);
       const step = script[Math.min(i++, script.length - 1)];
       if (step === "starved") throw new JudgeStarvedError(`judge starved (max_tokens=${maxTokens})`);
-      if (step === "transient") throw new Error("HTTP 503: swap in progress");
+      if (step === "busy") throw new JobBusyError("HTTP 503: swap in progress");
       return '{"verdict":"pass","score":1,"reason":"ok"}';
     };
   };
@@ -154,9 +154,9 @@ describe("judgeWithRetry (the retry loop itself — codex review finding #2)", (
     expect(judgeRetryStats.starvedEscalations).toBe(1);
   });
 
-  it("a transient error retries at the SAME budget; a later starvation still escalates", async () => {
+  it("a busy gateway is asked again at the SAME budget; a later starvation still escalates", async () => {
     const budgets: number[] = [];
-    await judgeWithRetry(scripted(["transient", "starved", "ok"], budgets), {
+    await judgeWithRetry(scripted(["busy", "starved", "ok"], budgets), {
       initialMaxTokens: 4000,
       sleep: noSleep,
     });
@@ -186,10 +186,10 @@ describe("judgeWithRetry (the retry loop itself — codex review finding #2)", (
     expect(budgets).toEqual([HARVEST_JUDGE_MAX_TOKENS_CAP + 4000]);
   });
 
-  it("exhausted transient retries surface the last error", async () => {
+  it("exhausted busy retries surface the last error", async () => {
     const budgets: number[] = [];
     await expect(
-      judgeWithRetry(scripted(["transient", "transient", "transient", "transient"], budgets), {
+      judgeWithRetry(scripted(["busy", "busy", "busy", "busy"], budgets), {
         retries: 3,
         initialMaxTokens: 4000,
         sleep: noSleep,
@@ -198,7 +198,7 @@ describe("judgeWithRetry (the retry loop itself — codex review finding #2)", (
     expect(budgets).toEqual([4000, 4000, 4000, 4000]);
   });
 
-  it("a non-transient error is not retried", async () => {
+  it.each(["HTTP 401: unauthorized", "HTTP 500: x", "HTTP 502: x", "HTTP 504: x", "empty judge completion", "This operation was aborted"])("does not repeat a call after %s", async (message) => {
     const budgets: number[] = [];
     let calls = 0;
     await expect(
@@ -206,11 +206,11 @@ describe("judgeWithRetry (the retry loop itself — codex review finding #2)", (
         async (mt: number) => {
           budgets.push(mt);
           calls++;
-          throw new Error("HTTP 401: unauthorized");
+          throw new Error(message);
         },
         { initialMaxTokens: 4000, sleep: noSleep }
       )
-    ).rejects.toThrow(/401/);
+    ).rejects.toThrow(message);
     expect(calls).toBe(1);
   });
 

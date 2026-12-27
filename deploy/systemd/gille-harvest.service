@@ -1,0 +1,49 @@
+# Nightly harvest (INFER-567) on the isolated M5. Runbook and install steps:
+# docs/nightly-harvest-runbook.md. deploy-gateway.sh does not install this unit.
+#
+# Same identity, mounts and hardening as gille-gate-chat-replay.service, for the same reason: only
+# gille-gateway can read the live database. Unlike the replay it also writes verdicts to that database.
+# It gets neither gateway.env nor the settings and key of the replay.
+[Unit]
+Description=Nightly harvest of real traffic into the capability ledger (INFER-567)
+# Waits for a replay that is still running, so that the two do not swap models back and forth.
+After=home-gateway.service gille-gate-chat-replay.service
+
+[Service]
+Type=oneshot
+User=gille-gateway
+Group=gille-gateway
+WorkingDirectory=/home/magnus/home-server-eval
+EnvironmentFile=/etc/gille-inference/gateway/harvest.env
+ExecStart=/bin/bash /home/magnus/home-server-eval/deploy/harvest-nightly.sh
+TimeoutStartSec=4h
+BindReadOnlyPaths=/home/magnus/home-server-eval
+BindPaths=/var/lib/gille-inference/gateway/data:/home/magnus/home-server-eval/data
+ReadOnlyPaths=/home/magnus/home-server-eval
+ReadWritePaths=/var/lib/gille-inference/gateway/data
+InaccessiblePaths=-/etc/gille-inference/gateway/gateway.env
+InaccessiblePaths=-/etc/gille-inference/gateway/replay.env
+InaccessiblePaths=-/etc/gille-inference/gateway/replay.key
+InaccessiblePaths=-/home/magnus/home-server-eval/.claude
+InaccessiblePaths=-/home/magnus/home-server-eval/.codex
+InaccessiblePaths=-/home/magnus/home-server-eval/.ssh
+InaccessiblePaths=-/home/magnus/home-server-eval/.git
+InaccessiblePaths=-/home/magnus/home-server-eval/.pi-code-loop
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+PrivateDevices=true
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=tmpfs
+PrivateTmp=true
+PrivateMounts=true
+ProtectControlGroups=true
+ProtectKernelModules=true
+ProtectKernelTunables=true
+ProtectKernelLogs=true
+ProtectClock=true
+LockPersonality=true
+RestrictSUIDSGID=true
+RemoveIPC=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+UMask=0077

@@ -1,103 +1,97 @@
 #!/usr/bin/env bash
 #
-# Nightly HARVEST: turn REAL delegation traffic into REAL capability evidence.
+# Nightly harvest: turns real delegation traffic into capability evidence, via
+# scripts/harvest-verdicts.ts. Runbook: docs/nightly-harvest-runbook.md.
 #
-# For each recent (prompt, answer) pair in owner_request_log, a CALIBRATED local judge (gpt-oss-120b
-# — response_format {json_object} makes it reliable + it grades every model incl. qwen-coder's own;
-# see docs/harvest-judge-calibration-2026-07-06.md) grades whether the local model's answer
-# accomplished the task, and the verdict lands in the capability ledger. This closes the loop
-# the audit found open: the Claude->M5 mcp-ask channel records everything `unverified`, so real usage
-# never moved routing. Everything is LOCAL (owner's own consented content, judged via the admitted
-# gateway — nothing leaves the machine) and free (local compute). Since INFER-567 (ADR-010), judge
-# calls route through the authenticated gateway (HARVEST_GATEWAY_URL + HARVEST_API_KEY_FILE) with
-# X-Content-Capture: none / suppressed anti-recursion enforcement instead of calling llama-swap
-# directly under `gpu run`.
+# A calibrated local judge (docs/harvest-judge-calibration-2026-07-06.md) grades recent answers from
+# owner_request_log, and the verdicts land in the capability ledger. Everything stays on this machine.
+# The judge is called through the authenticated, admitted gateway with X-Content-Capture: none
+# (INFER-567 / ADR-010). The job takes no GPU lease and never calls llama-swap.
 #
-# Track:  grep -E "=====|graded|ledger writes" /home/magnus/home-server-eval/data/harvest-trend.log
+# On the isolated M5 it runs as deploy/systemd/gille-harvest.service: the owner account can neither
+# read the live database nor write $REPO/data there, so a crontab entry of the owner fails.
+#
+# Required settings, in the environment (the unit reads /etc/gille-inference/gateway/harvest.env):
+#   HARVEST_GATEWAY_URL    the gateway listener, ending in /v1
+#   HARVEST_API_KEY_FILE   mode-0600 file holding an owner inference key for the judge model only
+#
 # Modes:
-#   HARVEST_MODE=shadow (default): records intended verdicts as `unverified` (zero routing impact).
-#   HARVEST_MODE=on              : writes live verdicts for non-excluded task types once calibrated.
-#   After a HARVEST_JUDGE_POLICY bump, run once with --rejudge-existing via the admitted gateway
-#   (scripts/harvest-verdicts.ts --mode "$MODE" --rejudge-existing --n "$N" --recent 24h) to
-#   supersede stale-epoch rows before resuming the nightly cron.
-# Suggested cron (after gate-chat-replay's 03:00; owner uncomments #PAUSED-INFER-563 once ready):
-#   30 4 * * *  /home/magnus/harvest-nightly.sh
+#   HARVEST_MODE=shadow (default): records intended verdicts as `unverified` (no routing impact).
+#   HARVEST_MODE=on              : writes live verdicts; a separate owner decision.
+#   HARVEST_REJUDGE=1            : also regrades verdicts from an older HARVEST_JUDGE_POLICY.
+#   HARVEST_SMOKE=1              : judges two rows, writes no ledger row and pushes nothing.
+#
+# Heimdall settings (optional): HEIMDALL_PANELS_URL and HEIMDALL_FLEET_TOKEN in the same place. The
+# push is best-effort. A run without a summary pushes nothing, so the panel goes stale instead of
+# repeating the run before.
 #
 set -uo pipefail
 export PATH=/usr/bin:/bin:/usr/local/bin
 REPO="${HARVEST_REPO:-/home/magnus/home-server-eval}"
 LOG="$REPO/data/harvest-trend.log"
+LOCK="$REPO/data/.harvest-nightly.flock"
 MODE="${HARVEST_MODE:-shadow}"
 JUDGE="${HARVEST_JUDGE:-gpt-oss-120b}"
 N="${HARVEST_N:-40}"
-LOCK_DIR="${HARVEST_LOCK_DIR:-$REPO/data/.harvest-nightly.lock}"
+SMOKE=""
+if [ "${HARVEST_SMOKE:-0}" = 1 ]; then
+  SMOKE=1
+  N=2
+fi
+REJUDGE=""
+[ "${HARVEST_REJUDGE:-0}" != 1 ] || REJUDGE=1
 cd "$REPO" || exit 1
-# Refuse overlapping runs or lingering harvest/lease-waiter descendants (INFER-563 / INFER-567).
-if pgrep -f 'harvest-verdicts\.ts' >/dev/null 2>&1 || pgrep -f 'gpu run.*harvest' >/dev/null 2>&1; then
-  echo "===== $(date -u +%Y-%m-%dT%H:%M:%SZ) SKIP: prior harvest-verdicts or lease-waiter process still running =====" >> "$LOG"
+
+# Not a "=====" line: a run may be writing its own block, and the panel splits the log at those.
+skip() {
+  echo "[harvest] $(date -u +%Y-%m-%dT%H:%M:%SZ) SKIP: $1" >> "$LOG"
   exit 0
+}
+
+# The kernel drops this lock only when every process that inherited fd 9 has exited, so it also
+# covers children that outlive the wrapper.
+if ! { exec 9>"$LOCK"; } 2>/dev/null; then
+  echo "harvest: cannot write $LOCK; on the isolated M5 start gille-harvest.service instead" >&2
+  exit 1
 fi
-# Refuse overlapping runs using kernel-released flock when available (immune to SIGKILL/OOM stale
-# locks); fall back to LOCK_DIR with dead-PID reclamation where flock is absent.
-if command -v flock >/dev/null 2>&1; then
-  exec 9>"${LOCK_DIR}.flock"
-  if ! flock -n 9; then
-    echo "===== $(date -u +%Y-%m-%dT%H:%M:%SZ) SKIP: lock held (${LOCK_DIR}.flock) =====" >> "$LOG"
-    exit 0
-  fi
-else
-  if ! mkdir "$LOCK_DIR" 2>/dev/null; then
-    _lock_pid="$(cat "$LOCK_DIR/pid" 2>/dev/null || true)"
-    if [ -n "$_lock_pid" ] && ! kill -0 "$_lock_pid" 2>/dev/null; then
-      echo "===== $(date -u +%Y-%m-%dT%H:%M:%SZ) WARN: reclaiming stale lock ($LOCK_DIR, dead pid=$_lock_pid) =====" >> "$LOG"
-      rm -rf "$LOCK_DIR"
-    fi
-    if ! mkdir "$LOCK_DIR" 2>/dev/null; then
-      echo "===== $(date -u +%Y-%m-%dT%H:%M:%SZ) SKIP: lock held ($LOCK_DIR) =====" >> "$LOG"
-      exit 0
-    fi
-  fi
-  printf '%s\n' "$$" > "$LOCK_DIR/pid"
-  trap 'rm -rf "$LOCK_DIR" 2>/dev/null || true' EXIT
-fi
-# Pull an explicit allow-list of harvest knobs from .env (no full-source eval; never LMSTUDIO_BASE_URL).
-# Semantics (codex review of #218): PRESENCE wins over content — an ambient var that is
-# set-but-empty still beats .env; an `.env` line with an empty RHS is exported as empty; one
-# matching pair of surrounding dotenv quotes is stripped without eval.
-# --- env-allowlist start ---
-for _v in HARVEST_GATEWAY_URL HARVEST_API_KEY_FILE HARVEST_JUDGE_CONTEXT_CHARS HARVEST_JUDGE_CTX_WINDOW \
-          HARVEST_JUDGE_MAX_TOKENS HARVEST_JUDGE_CHARS_PER_TOKEN HARVEST_CALL_TIMEOUT_MS \
-          HOMESERVER_HARVEST_EXCLUDED_TASK_TYPES; do
-  if declare -p "$_v" >/dev/null 2>&1; then
-    # presence test compatible with bash 3.2 (macOS) — [[ -v ]] needs 4.2+
-    export "$_v=${!_v}"
-    continue
-  fi
-  _line="$(grep -E "^${_v}=" "$REPO/.env" 2>/dev/null | head -1)"
-  if [ -n "$_line" ]; then
-    _val="${_line#*=}"
-    case "$_val" in
-      '"'*'"') _val="${_val#\"}"; _val="${_val%\"}" ;;
-      "'"*"'") _val="${_val#\'}"; _val="${_val%\'}" ;;
-    esac
-    export "$_v=$_val"
-  fi
+flock -n -E 75 9
+case $? in
+  0) ;;
+  75) skip "lock held ($LOCK)" ;;
+  *) echo "harvest: flock failed on $LOCK" >&2; exit 1 ;;
+esac
+
+# A harvest or a lease waiter left by the old wrapper can outlive that wrapper and still reach
+# llama-swap (INFER-563), so its presence blocks a new run.
+for pattern in 'harvest-verdicts\.ts' 'gpu run.*harvest'; do
+  pgrep -f "$pattern" >/dev/null 2>&1
+  case $? in
+    0) skip "a prior harvest or lease-waiter process is still running" ;;
+    1) ;; # no match
+    *) echo "harvest: pgrep failed, cannot rule out an old harvest" >&2; exit 1 ;;
+  esac
 done
-# --- env-allowlist end ---
+
+summaries() { grep -c '^sampled / graded ' "$LOG" 2>/dev/null || true; }
+
 {
-  echo "===== $(date -u +%Y-%m-%dT%H:%M:%SZ) mode=$MODE judge=$JUDGE n=$N recent=24h ====="
+  # post-harvest-decision-panel.ts parses this line; with SMOKE in it, it is not taken for a real run.
+  echo "===== $(date -u +%Y-%m-%dT%H:%M:%SZ)${SMOKE:+ SMOKE} mode=$MODE judge=$JUDGE n=$N recent=24h ====="
+  before="$(summaries)"
   "$REPO/node_modules/.bin/tsx" scripts/harvest-verdicts.ts --mode "$MODE" --judge-model "$JUDGE" --n "$N" --recent 24h \
-    2>&1 | grep -vE "punycode|trace-deprecation"
-  if [ -f "$HOME/.heimdall-push.env" ]; then
-    # Best-effort status panel on /services/m5-inference: shows GO / HARVEST_MORE / HOLD and the
-    # counts behind it. Plain HTTP after the admitted harvest; never affects harvest success.
-    set -a
-    . "$HOME/.heimdall-push.env"
-    set +a
+    ${REJUDGE:+--rejudge-existing} ${SMOKE:+--dry-run} 2>&1 | grep -vE "punycode|trace-deprecation"
+  rc="${PIPESTATUS[0]}"
+  [ "$rc" -eq 0 ] || echo "[harvest] FAILED or stopped early (exit $rc)"
+  if [ -n "$SMOKE" ]; then
+    echo "[harvest-panel] smoke run — not pushed to Heimdall"
+  elif [ "$(summaries)" -le "$before" ]; then
+    echo "[harvest-panel] no summary from this run — skipping Heimdall push"
+  elif [ -n "${HEIMDALL_PANELS_URL:-}" ]; then
     "$REPO/node_modules/.bin/tsx" scripts/post-harvest-decision-panel.ts --db data/eval.db --harvest-log "$LOG" \
       2>&1 | grep -vE "punycode|trace-deprecation" || true
   else
-    echo "[harvest-panel] ~/.heimdall-push.env missing — skipping Heimdall push"
+    echo "[harvest-panel] no Heimdall settings — skipping Heimdall push"
   fi
   echo
 } >> "$LOG" 2>&1
+exit "$rc"

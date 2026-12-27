@@ -1,0 +1,10 @@
+# Stays disabled until the owner has done the restart steps in docs/nightly-harvest-runbook.md.
+# Not persistent: a missed night is skipped instead of running at boot.
+[Unit]
+Description=Nightly harvest at 04:30 UTC (INFER-567)
+
+[Timer]
+OnCalendar=*-*-* 04:30:00 UTC
+
+[Install]
+WantedBy=timers.target

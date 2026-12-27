@@ -283,12 +283,27 @@ export async function postSuppressedChat(
 }
 
 /**
- * A failed response as `HTTP <status>: <snippet>`, with the key removed before the text is cut.
+ * A failed response as `HTTP <status>: <snippet>`, with the key removed before the text is cut, and the
+ * gateway's own error code, which the cut would often lose.
  * Never rejects: the caller classifies by status, so a body that breaks off must not hide it.
  */
-export async function describeHttpFailure(resp: Response, apiKey: string): Promise<string> {
-  const text = await resp.text().catch(() => "(response body unreadable)");
-  return `HTTP ${resp.status}: ${text.replaceAll(apiKey, "[REDACTED]").slice(0, 160)}`;
+async function describeHttpFailure(resp: Response, apiKey: string): Promise<{ message: string; code: string | null }> {
+  const text = (await resp.text().catch(() => "(response body unreadable)")).replaceAll(apiKey, "[REDACTED]");
+  let code: string | null = null;
+  try {
+    const value = (JSON.parse(text) as { error?: { code?: unknown } } | null)?.error?.code;
+    if (typeof value === "string" && /^[a-z0-9_]{1,64}$/.test(value)) code = value;
+  } catch {
+    // Not JSON, so not an error from the gateway itself.
+  }
+  return { message: `HTTP ${resp.status}: ${text.slice(0, 160)}${code === null ? "" : ` [${code}]`}`, code };
+}
+
+/** Any other failed response: the call may have run, so it is not repeated. */
+export class JobHttpError extends Error {
+  constructor(message: string, readonly status: number, readonly code: string | null) {
+    super(message);
+  }
 }
 
 /** The gateway rejected the key (401/403), or the key is not the job's own: no later call can succeed. */
@@ -359,12 +374,12 @@ export async function callJobChat<T>(
       throw new JobBusyError(`gateway unreachable: ${err instanceof Error ? err.message : String(err)}`);
     }
     if (!resp.ok) {
-      const msg = await describeHttpFailure(resp, target.apiKey);
+      const { message: msg, code } = await describeHttpFailure(resp, target.apiKey);
       if (resp.status === 401 || resp.status === 403) throw new JobAuthError(msg);
       if (resp.status === 429 || resp.status === 503) {
         throw new JobBusyError(msg, parseRetryAfterMs(resp.headers.get("retry-after")));
       }
-      throw new Error(msg);
+      throw new JobHttpError(msg, resp.status, code);
     }
     return await read(resp);
   } finally {
