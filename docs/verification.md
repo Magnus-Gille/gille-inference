@@ -45,6 +45,7 @@ workflow has an unrecognized matrix. Check identity is represented by `workflowN
 | Native producer activity | `cpp-activity` | `main` push, pull request |
 | Native producer channel | `producer-channel` | `main` push, pull request |
 | Pinned proxy activity fixture | `proxy-activity` | `main` push, pull request |
+| Restart guard | `restart-guard` | `main` push, pull request |
 | C++ runtime producer channel | `runtime-producer-channel` | `main` push, pull request |
 
 If `.github/workflows/client-compatibility.yml` exists at the invoked revision, the manifest adds
