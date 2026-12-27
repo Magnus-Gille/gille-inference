@@ -293,6 +293,7 @@ describe("maintenance window holds the job queue (INFER-604)", () => {
   const ctrl = () => new AdmissionController({ maxInflight: 1, ownerQueueMaxMs: 20, retryAfterAtCapSeconds: 1 });
   const base = (hold: JobWindowHold, events: string[]) => ({
     acquireLease: async () => ({ release: async () => { events.push("gpu-release"); } }),
+    residencyQuietMs: 0,
     observeRunning: async () => [],
     jobHold: hold,
     sleep: async () => {},
@@ -346,6 +347,7 @@ describe("maintenance window holds the job queue (INFER-604)", () => {
       now: () => now,
       // Only the second (stabilising) residency observation is slow: residency is proven stable,
       // but it ends 9 s after a 1 s drain budget, so only the post-drain hold check can refuse.
+      residencyQuietMs: 0,
       observeRunning: async () => { calls += 1; if (calls === 2) now += 9_000; return []; },
     });
     await expect(w.open({ ttlMs: 60_000, drainTimeoutMs: 1_000, model: "m", purpose: "t" })).rejects.toThrow(/job-queue hold/);

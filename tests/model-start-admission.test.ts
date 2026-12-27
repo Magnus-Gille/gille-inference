@@ -163,6 +163,17 @@ describe("startLeaseGuard", () => {
     guard.hooks!.answered();
     expect(h.leases.size).toBe(0);
   });
+  it("settle after an unanswered dispatch bounds the lease by the start, not the call (INFER-691)", () => {
+    let now = 0;
+    const leases = new StartLeaseRegistry(() => now, 10_000);
+    const guard = startLeaseGuard(leases.acquire("a", 4 * 3_600_000));
+    guard.hooks!.dispatched();
+    guard.settle();
+    now = 9_999;
+    expect(leases.active()).toHaveLength(1);
+    now += 1;
+    expect(leases.active()).toHaveLength(0);
+  });
   it("gives no hooks without a real lease, so the transport keeps its retries", () => {
     expect(startLeaseGuard(undefined).hooks).toBeUndefined();
     expect(startLeaseGuard(null).hooks).toBeUndefined();

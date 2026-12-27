@@ -141,6 +141,7 @@ beforeAll(async () => {
   const handle = await gw.startGateway({
     maintenanceWindowDependencies: {
       acquireLease: async () => ({ release: async () => {} }),
+      residencyQuietMs: 0,
       observeRunning: async () => [{ model: "m1", state: "ready", ttlSeconds: 30 }],
     },
   });
@@ -192,6 +193,7 @@ describe("startup exclusive maintenance fence", () => {
     const restarted = await gw.startGateway({
       maintenanceWindowDependencies: {
         acquireLease: async () => ({ release: async () => {} }),
+        residencyQuietMs: 0,
         observeRunning: async () => [{ model: "m1", state: "ready", ttlSeconds: 30 }],
       },
     });
@@ -213,6 +215,7 @@ describe("startup exclusive maintenance fence", () => {
     const restored = await gw.startGateway({
       maintenanceWindowDependencies: {
         acquireLease: async () => ({ release: async () => {} }),
+        residencyQuietMs: 0,
         observeRunning: async () => [{ model: "m1", state: "ready", ttlSeconds: 30 }],
       },
     });

@@ -62,6 +62,11 @@ export interface HostMemoryAdmissionConfig {
    */
   jobEnforce?: boolean;
   /**
+   * `HOMESERVER_BACKEND_START_TIMEOUT_S`: the live llama-swap `healthCheckTimeout`, which bounds how
+   * long an abandoned call keeps its start lease (INFER-691). Unset: the lease keeps its deadline.
+   */
+  backendStartTimeoutSeconds?: number;
+  /**
    * Where the INFER-604 start fence is published (fixed: the path m5-jobd reads); set to
    * /run/home-gateway/start-leases.json when `jobEnforce` is on. Unset or empty: not published.
    */
@@ -467,7 +472,8 @@ export interface HostMemoryAdmissionDeps {
   /** Start-lease registry (INFER-352). Defaults to the process-wide registry. */
   leases?: StartLeaseRegistry;
   /**
-   * Lease lifetime when nothing releases it earlier: the caller's whole upstream call deadline.
+   * Lease lifetime while the call is unanswered: the caller's whole upstream call deadline. A call
+   * that ends without an answer cuts it to the abandoned-start bound, if one is set (INFER-691).
    * Defaults to DEFAULT_START_LEASE_TTL_MS.
    */
   leaseTtlMs?: number;
@@ -492,10 +498,37 @@ export interface HostMemoryAdmissionDeps {
 /** Fallback lease lifetime; gateway callers pass their configured call timeout instead. */
 export const DEFAULT_START_LEASE_TTL_MS = 10 * 60_000;
 
+/**
+ * How long a lease outlives a call that ended without an answer (INFER-691). llama-swap drops an
+ * abandoned request that is still queued, but finishes a swap it has begun: it stops the evicted
+ * models (`/running` shows only those, as `stopping`), then starts the requested one. llama-swap
+ * gives each phase at most `healthCheckTimeout`, so the bound is twice that plus the usual grace.
+ * Both phases count: m5-jobd reads only the published
+ * leases, not `/running`, so the lease is all it sees of a model that is still loading. Undefined
+ * when the operator has not declared the timeout: the lease then keeps its call deadline.
+ */
+export function abandonedStartLeaseMs(backendStartTimeoutSeconds: number | undefined): number | undefined {
+  return backendStartTimeoutSeconds === undefined ? undefined : 2 * backendStartTimeoutSeconds * 1000 + START_LEASE_GRACE_MS;
+}
+
+/** Parse `HOMESERVER_BACKEND_START_TIMEOUT_S`: whole seconds from 1 to 86400, otherwise undefined. */
+export function parseBackendStartTimeoutSeconds(raw: string | undefined): number | undefined {
+  const text = raw?.trim() ?? "";
+  if (!/^\d{1,5}$/.test(text)) return undefined;
+  const seconds = Number(text);
+  return seconds >= 1 && seconds <= 86_400 ? seconds : undefined;
+}
+
 /** Held by one request between an admitted start and the backend's answer. Release is idempotent. */
 export interface StartLease {
   readonly model: string;
   release(): void;
+  /**
+   * The call was sent and ended without an answer: keep the lease for at most
+   * the registry's abandoned-start bound from now (none: its own deadline). Never extends it; a
+   * no-op after `release()` or a first call.
+   */
+  abandon(): void;
 }
 
 interface LeaseEntry {
@@ -503,6 +536,7 @@ interface LeaseEntry {
   expiresAt: number;
   /** False for a request that found its model resident: it starts nothing unless evicted meanwhile. */
   start: boolean;
+  abandoned?: true;
 }
 
 /** A published cold start (INFER-604 start fence): wall-clock expiry in ms. */
@@ -515,7 +549,8 @@ export interface PublishedStart {
  * Process-local start leases plus the decision mutex that linearizes snapshot, memory read and
  * lease creation (ADR-008). One entry per request, never one per model, so concurrent requests for
  * the same model cannot overwrite each other. A lease ends when its holder releases it (pre-dispatch
- * exit, the backend's HTTP answer, or a proven-not-sent failure) or at its deadline. A `ready`
+ * exit, the backend's HTTP answer, or a proven-not-sent failure) or at its deadline, which moves
+ * closer when the call is abandoned (INFER-691). A `ready`
  * observation never ends a lease: it cannot show that this particular request was served, so it
  * only keeps the lease from being debited while the model is visibly resident (round 11).
  */
@@ -526,7 +561,11 @@ export class StartLeaseRegistry {
   private tail: Promise<void> = Promise.resolve();
   private readonly listeners = new Set<() => void>();
 
-  constructor(private readonly now: () => number = () => performance.now()) {}
+  constructor(
+    private readonly now: () => number = () => performance.now(),
+    /** From abandonedStartLeaseMs(); undefined keeps an abandoned lease to its deadline. */
+    private readonly abandonedLeaseMs?: number,
+  ) {}
 
   /** Called after a lease is added or released (INFER-604: republish the start-lease file). */
   onChange(listener: () => void): () => void {
@@ -629,6 +668,16 @@ export class StartLeaseRegistry {
         entries.delete(token);
         if (entry.start) this.changed();
       },
+      abandon: () => {
+        const entry = entries.get(token);
+        if (entry === undefined || entry.abandoned) return;
+        entry.abandoned = true;
+        if (this.abandonedLeaseMs === undefined) return;
+        const bound = this.now() + this.abandonedLeaseMs;
+        if (bound >= entry.expiresAt) return;
+        entry.expiresAt = bound;
+        if (entry.start) this.changed();
+      },
     };
   }
 
@@ -643,8 +692,8 @@ const processStartLeases = new StartLeaseRegistry();
  * Dispatch the backend call that may start a leased model (INFER-352). The lease ends only when the
  * backend's HTTP answer arrives, when building the call throws before anything was sent, or when
  * the call fails in a way that proves nothing was sent (refused or unreachable connection, invalid
- * URL, connect timeout). Any other rejected call (client gone, timeout, reset) keeps it: llama-swap may already have accepted the
- * start, so the lease waits for `ready` or its deadline.
+ * URL, connect timeout). Any other rejected call (client gone, timeout, reset) keeps it, because
+ * llama-swap may already have begun the start, but only for the abandoned-start bound (INFER-691).
  */
 export function dispatchHoldingLease<T>(lease: StartLease | null, dispatch: () => Promise<T>): Promise<T> {
   let pending: Promise<T>;
@@ -660,8 +709,9 @@ export function dispatchHoldingLease<T>(lease: StartLease | null, dispatch: () =
       return value;
     },
     (err: unknown) => {
-      // A failure that proves nothing reached the backend ends the lease; ambiguous ones keep it.
+      // A failure that proves nothing reached the backend ends the lease; ambiguous ones shorten it.
       if (provenNotSent(err)) lease?.release();
+      else lease?.abandon();
       throw err;
     },
   );
@@ -1271,7 +1321,7 @@ export class HostMemoryAdmissionError extends Error {
 }
 
 /** Lease handed out when admission is off: there is nothing to release. */
-export const NO_START_LEASE: StartLease = Object.freeze({ model: "", release: () => {} });
+export const NO_START_LEASE: StartLease = Object.freeze({ model: "", release: () => {}, abandon: () => {} });
 
 export interface ModelStartOptions {
   /** A context-changing reload: the requested model's own residency earns no shortcut or credit. */
@@ -1290,8 +1340,7 @@ export const START_LEASE_GRACE_MS = 30_000;
 /**
  * Called immediately before any operation that could start the selected local model. Resolves to
  * the start lease the caller must hold until the backend answers (INFER-556): release it on the
- * backend's HTTP answer or when leaving before dispatch, and keep it on an ambiguous failure so it
- * runs to its deadline. Throws HostMemoryAdmissionError on an enforced refusal. Never null: in off
+ * backend's HTTP answer or when leaving before dispatch, and abandon it on an ambiguous failure. Throws HostMemoryAdmissionError on an enforced refusal. Never null: in off
  * mode it returns NO_START_LEASE.
  */
 export type ModelStartAdmission = (model: string, options?: ModelStartOptions) => Promise<StartLease>;
@@ -1348,8 +1397,8 @@ export interface StartLeaseHooks {
  * dispatchHoldingLease. Pass `hooks` to the backend call's transport; it is undefined when there is
  * no real lease (admission off or not wired), so the caller's transport keeps its normal retries.
  * Call `settle()` in a `finally`: it releases the lease when nothing was dispatched (cancel, thrown
- * setup, a request that could not even be built) and otherwise leaves it to `answered()` or to its
- * deadline, because a sent request whose answer never came may already have started the model.
+ * setup, a request that could not even be built) and otherwise, unless `answered()` already released
+ * it, abandons it: a sent request whose answer never came may already have started the model.
  */
 export function startLeaseGuard(lease: StartLease | null | undefined): {
   hooks: StartLeaseHooks | undefined;
@@ -1364,7 +1413,7 @@ export function startLeaseGuard(lease: StartLease | null | undefined): {
       dispatched: () => { dispatched = true; },
       answered: () => { lease.release(); },
     },
-    settle: () => { if (!dispatched) lease.release(); },
+    settle: () => { if (dispatched) lease.abandon(); else lease.release(); },
   };
 }
 

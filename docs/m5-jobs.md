@@ -144,7 +144,10 @@ After the gateway is deployed at a commit that contains INFER-604 PR 2:
    `HOMESERVER_HOST_MEMORY_RESERVE_GIB` unset (default 20) or at least 20.
 2. `sudo scripts/service-isolation.sh refresh-isolation --service gateway --ack-service-restart`
    renders `RuntimeDirectory=home-gateway` (mode 0700) for the start-fence file.
-3. Set `HOMESERVER_HOST_MEMORY_JOB_ENFORCE=on` in `gateway.env` and restart `home-gateway`.
+3. Set `HOMESERVER_BACKEND_START_TIMEOUT_S` in `gateway.env` to the `healthCheckTimeout` of the live
+   llama-swap config, and update it whenever that changes. Without it a call that ended without an
+   answer can hold back jobs and model starts for the whole call timeout (INFER-691). Then set
+   `HOMESERVER_HOST_MEMORY_JOB_ENFORCE=on` and restart `home-gateway`.
 4. `sudo scripts/service-isolation.sh verify --service gateway` fails if step 2 is missing.
 
 Then a model start that would not fit while a job runs gets `503 m5_memory_busy` with a
