@@ -276,7 +276,7 @@ Decode is tok/s for one stream with 16K tokens in; `turn 2` is the time to first
 | `nemochonk-nano-95b-a7b` | `canary-20261226t223751z` | 70.4 against 19.8 | 6.5 against 42.4 s | 6.1 against 0.5 s | 59.2 against 57.6 GiB | NO-GO |
 | `muse-glimmer-1.5-30b` | `canary-20261226t231417z` | 23.4 against 14.0 | 29.6 against 48.4 s | 38.4 against 1.7 s | 23.3 against 18.6 GiB | NO-GO |
 
-- **Verdict and rollout.** All three are NO-GO because `tool_choice_required` failed. On the owner's confirmation the Qwen 4
+- **Verdict and rollout.** All three are NO-GO: each failed `tool_choice_required`, and NemoChonk also `parallel-*`. On the owner's confirmation the Qwen 4
   package was still added beside production as `qwen4-35b-a3b-loom`; being served does not make it qualified.
 - **Demanded tool calls.** No package honours `tool_choice: required` (0 of 2). For Qwen 4 llama.cpp fails it
   too; for the other two it is a loss against production.
