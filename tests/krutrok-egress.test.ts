@@ -87,7 +87,7 @@ case "$*" in
   -t) [ -z "\${STUB_SSHD_INVALID:-}" ] || [ ! -e "$conf" ] ;;
   "-T -C user=krutrok,host="*)
     [ "\${STUB_SSHD_ONLY_LOCAL:-}" = 1 ] && [[ $* != *addr=127.0.0.1 ]] || sed -n 's/^DenyUsers/denyusers/p' "$conf"
-    for i in $(seq 1 2000); do echo "option$i some-value-to-fill-the-pipe-buffer"; done ;;
+    seq -f "option%g some-value-to-fill-the-pipe-buffer" 2000 ;;
   *) exit 2 ;;
 esac
 `,
@@ -277,7 +277,7 @@ describe.skipIf(!HAS_FLOCK)("krutrok egress install.sh", () => {
     expect(run("remove").status).toBe(0);
     expect(existsSync(dropin)).toBe(false);
     expect(log()).toContain("reload ssh.service");
-  });
+  }, 30_000); // eight runs of the installer
 
   it("appends the include on its own line when nftables.conf lacks a final newline", () => {
     writeFileSync(join(prefix, "etc/nftables.conf"), "flush ruleset");
