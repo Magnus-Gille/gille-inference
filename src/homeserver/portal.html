@@ -527,6 +527,11 @@
       Where your <span class="badge mono">/v1/models</span> lists it, <span class="badge mono">model=pianissimo-sv</span>
       selects Klang Pianissimo instead: a fast Swedish-only model that runs on the CPU, billed the same way.
     </p>
+    <p style="margin-top:10px;font-size:12.5px">
+      <strong>Text-to-speech:</strong> <span class="badge mono">piper-sv</span> &#8212; one Swedish voice on
+      the CPU, at <span class="badge mono">POST /v1/audio/speech</span>. It needs a separate speech-only key
+      and answers 404 until the owner has turned it on.
+    </p>
     <p style="margin-top:4px;font-size:12.5px">
       <strong>Sharing the box:</strong> one machine, one GPU &#8212; requests are handled roughly one at a time,
       and only one model is loaded at a time, so if people use different models the box swaps them in and out
@@ -958,6 +963,15 @@ for chunk in stream:
           <span class="badge">503 server_busy</span> with
           <span class="badge mono">busy_reason: "model_hold"</span> at once, and the message says when the
           reservation ends at the latest. Nothing is billed.
+        </p>
+        <p><strong>Text-to-speech (needs a speech-only key):</strong></p>
+        <pre>curl https://inference.example.com/v1/audio/speech \
+  -H "Authorization: Bearer $HS_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"model": "piper-sv", "input": "Hej!"}' -o hej.wav</pre>
+        <p>
+          Up to 2,000 characters per request, answered as one WAV file. Optional:
+          <span class="badge mono">speed</span> (0.5&#8211;2). One character counts as one token.
         </p>
         <p><strong>Speech-to-text (transcription):</strong></p>
         <pre>curl https://inference.example.com/v1/audio/transcriptions \

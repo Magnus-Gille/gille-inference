@@ -21,7 +21,7 @@ Per **ADR-004** (`docs/adr-004-m5-routing-ownership.md`): Hugin owns *macro*-rou
 | Both first-class variables | Requires `M5_OPENAI_BASE_URL=$M5_GATEWAY_URL/v1`. |
 | Empty, path/query/fragment gateway, non-HTTP(S) gateway, or an inconsistent pair | Fails closed before reading or emitting the bearer token. |
 - **Bind / authentication:** a keyless gateway may bind loopback for local setup, but every protected route always requires a valid bearer credential, including when the keystore is empty or the last key is revoked or expires. A non-loopback bind still fails startup with no configured or minted key. Mint the first credential directly through the local CLI; new owner keys default to `agent`, so pass `--scope admin` when HTTP operator routes are required. There is no anonymous HTTP bootstrap route.
-- **Content type:** `application/json` for all bodies and responses (except `/v1/chat/completions` streaming, which is `text/event-stream`, and the render lane's `GET /v1/render/jobs/{id}/log` (`text/plain`) and `GET /v1/render/jobs/{id}/result` (`application/x-tar`)).
+- **Content type:** `application/json` for all bodies and responses (except `/v1/chat/completions` streaming, which is `text/event-stream`, and the render lane's `GET /v1/render/jobs/{id}/log` (`text/plain`) and `GET /v1/render/jobs/{id}/result` (`application/x-tar`), and `POST /v1/audio/speech`, which answers `audio/wav`).
 
 ## Auth model
 
@@ -38,6 +38,7 @@ privacy/admission tier, route scope, and model allow-list:
 | Scope | `inference` | Ordinary inference only. Legacy guest-key default. |
 | Scope | `monitor` | Read-only `GET /healthz`, `/models*`, `/metrics`, `/ledger*`, and `/ops/summary`; no inference or mutation. |
 | Scope | `render` | Guest or owner (INFER-562). The krutrok render lane only: `POST /v1/render/jobs`, `GET /v1/render/jobs/{id}`, `GET …/log?offset=N`, `POST …/cancel`, `GET …/result`, plus `GET /healthz`. Closed route allow-list: every other route, including `/portal/*`, `/v1/models` and `/mcp`, returns `403 route_not_allowed`. A key sees only the jobs it submitted. Off unless `HOMESERVER_RENDER_JOBS=on`. A gateway older than this scope reads the stored value as `inference`; run `keys revoke --scope render --confirm` against the live keystore before any rollback below this version (deploy/README.md "Rollback"). API: `src/homeserver/README.md`. |
+| Scope | `tts` | Guest or owner (INFER-706), at most 90 days. `POST /v1/audio/speech` and `GET /healthz` only. Closed route allow-list: every other route returns `403 route_not_allowed`. A gateway older than this scope reads the stored value as `inference`, so revoke active ones (`keys revoke --scope tts --confirm`) before a rollback below this version. |
 | Scope | `maintenance` | Owner tier only (INFER-341), at most 24 hours. What the operator runners call: `GET` and `POST /admin/maintenance/window`, `GET /admin/models/grant-only`, `DELETE /admin/keys/{its own alias}` and `GET /healthz`. Closed route allow-list; it can never create a key. A gateway older than this scope reads the stored value as owner `inference`, so revoke active ones (`keys revoke --scope maintenance`) before a rollback below this version. |
 
 Tier does not imply admin authority. New owner credentials default to `agent`; admin must be
@@ -132,7 +133,7 @@ lookups then report `coverage.keyed_fingerprints.unmatchable_rows_present: true`
 
 Surfaces that cannot honour the opt-out **refuse** it rather than capture content: any other
 non-read request carrying `X-Content-Capture: none` (`/delegate`, `/v1/embeddings`,
-`/v1/systemone`, `/v1/audio/transcriptions`, `/v1/images/generations`, admin routes, …) gets
+`/v1/systemone`, `/v1/audio/transcriptions`, `/v1/audio/speech`, `/v1/images/generations`, admin routes, …) gets
 `400 invalid_request_error` (`param: "x-content-capture"`) and is not processed. `GET`/`HEAD`
 requests ignore the header. Guest keys are content-blind already; the header is accepted and
 echoed for them.
@@ -144,7 +145,7 @@ check one of these before sending Restricted content; the m5 client and stdio br
 automatically. This is a per-call capability advertisement; the effective-capture policy is below.
 
 **Effective capture preflight (`GET /portal/capture-policy`, INFER-344).** Authenticated, read-only,
-`Cache-Control: no-store`, content-free, and available to every scope except `monitor`, `render` and `maintenance` (including
+`Cache-Control: no-store`, content-free, and available to every scope except `monitor`, `render`, `tts` and `maintenance` (including
 the closed `ask` allow-list). It reports what the gateway would persist for the *calling* principal
 and never reads logs, keystore rows, paths or backend configuration. It is computed from the same
 `shouldCaptureOwnerContent` decision the runtime routes use, so it cannot drift from behaviour.
@@ -1018,6 +1019,29 @@ Sampling controls (`temperature`, `top_p`, plus llama.cpp extensions `top_k` and
 **Errors:** unknown model → `400 model_not_found` (`param: "model"`); `max_tokens <= 0` → `400 invalid_request_error` (`param: "max_tokens"`); an invalid `X-Content-Capture` value → `400 invalid_request_error` (`param: "x-content-capture"`).
 
 `X-Content-Capture: none` stores metadata only for this call and is echoed as `X-Content-Capture: suppressed`; see *Per-call content-capture opt-out*.
+
+### POST `/v1/audio/speech`
+
+Swedish text to speech (INFER-706), in the shape of OpenAI's route. Needs a key of scope `tts` (or
+`admin`); any other key gets `403 route_not_allowed`. Off unless `HOMESERVER_TTS_SOCKET` is set
+(then `404`). Setup: `deploy/tts/README.md`.
+
+| Field | Required | Value |
+|---|---|---|
+| `model` | yes | `piper-sv` |
+| `input` | yes | The text, at most 2,000 characters |
+| `voice` | no | `nst`, the only voice |
+| `response_format` | no | `wav`, the only format |
+| `speed` | no | 0.5 to 2, default 1 |
+
+Any other field or value gives `400 invalid_request_error`; a body over 32 KiB gives `413`. The
+answer is the whole file, `audio/wav` (mono, 16-bit, 22.05 kHz), with `Cache-Control: no-store`.
+
+One character counts as one token against the key's rpm, tpm, daily and credit limits; a failed call
+costs nothing. Speech runs on the CPU in two slots of its own, so it never takes the GPU slot, but it
+is refused during a maintenance window like other inference. When the sidecar is busy the answer is
+`503 server_busy`, when it is down `502`, and after 60 seconds `504`. Text and audio are never
+logged or stored, also for owner keys. The model is not listed in `/v1/models`.
 
 ### POST `/v1/images/generations`
 

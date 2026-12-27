@@ -109,7 +109,7 @@ npx tsx src/homeserver/cli.ts keys inventory --scope ask          # must show no
 Rollback floor: the first release containing the `ask` scope (the merge of the INFER-450 PR).
 Rolling back to any earlier revision requires this step. Revoked aliases stay reserved (see the
 alias note in `src/homeserver/README.md`), so after rolling forward again mint the replacement
-under a NEW alias. `keys revoke --scope` accepts only `ask`, `render` and `maintenance`; revoke other keys by alias.
+under a NEW alias. `keys revoke --scope` accepts only `ask`, `render`, `tts` and `maintenance`; revoke other keys by alias.
 
 ## Staged consumer migration
 

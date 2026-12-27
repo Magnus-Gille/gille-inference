@@ -879,12 +879,21 @@ gwcli keys revoke --scope maintenance --confirm
 gwcli keys inventory --scope maintenance          # must show no active keys
 ```
 
+**And before rolling back below the `tts`-scope version (INFER-706).** An older build reads a stored
+`tts` row as `inference`:
+
+```bash
+gwcli keys revoke --scope tts             # dry-run
+gwcli keys revoke --scope tts --confirm
+gwcli keys inventory --scope tts          # must show no active keys
+```
+
 An older build also ignores the YubiKey requirement for admin keys.
 
 Rollback floor: the first release containing the `ask` scope (the merge of the INFER-450 PR).
 Rolling back to any earlier revision requires this step. Revoked aliases stay reserved (see the
 alias note in `src/homeserver/README.md`), so after rolling forward again mint the replacement
-under a NEW alias. `keys revoke --scope` accepts only `ask`, `render` and `maintenance`; revoke other keys by alias.
+under a NEW alias. `keys revoke --scope` accepts only `ask`, `render`, `tts` and `maintenance`; revoke other keys by alias.
 
 The unit is not a git checkout, so "rollback" means **redeploy a known-good commit**, not
 `git revert` on the box:
@@ -1006,6 +1015,13 @@ image and Piper with a Swedish voice. A phone page (INFER-617) is served by `tai
 tailnet HTTPS port 8446 (owner's tailnet login only) and needs no host-guard port; direct API clients (`CLIENT_IPS`) need
 `ALLOW_TCP="22 8080 8642"` in the host guard below.
 Runbook, threat model and owner steps: [`deploy/hermes-voice/README.md`](hermes-voice/README.md).
+
+### Text to speech (INFER-706)
+
+`deploy/tts/install.sh` (owner-run root) installs `gille-tts.service`: a Swedish Piper voice on the CPU,
+without network, on a UNIX socket that only root and the gateway's group can reach. The gateway serves it as
+`POST /v1/audio/speech` to `tts`-scoped keys once `HOMESERVER_TTS_SOCKET` is set. It copies Python, Piper and the
+voice from the Hermes release above. Owner steps: [`deploy/tts/README.md`](tts/README.md).
 
 ### Eval replays (INFER-677)
 

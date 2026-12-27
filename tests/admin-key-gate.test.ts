@@ -90,7 +90,7 @@ describe("touch gate for admin keys (INFER-341)", () => {
   });
 
   it("leaves every other scope, and abort and revoke, without a touch", () => {
-    for (const scope of ["agent", "ask", "inference", "monitor", "render", "maintenance"] as const) {
+    for (const scope of ["agent", "ask", "inference", "monitor", "render", "tts", "maintenance"] as const) {
       mintKey({ alias: `k-${scope}`, tier: "owner", scope }, DEFAULTS);
     }
     rotateKey("k-agent", {}, DEFAULTS);

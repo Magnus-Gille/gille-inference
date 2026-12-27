@@ -212,10 +212,10 @@ export function strictScopeFlag(flags: Record<string, string | boolean>): KeySco
   if (!("scope" in flags)) return undefined;
   const value = flags["scope"];
   if (typeof value !== "string") {
-    throw new Error("keys: --scope requires a value (admin|agent|ask|inference|monitor|render|maintenance)");
+    throw new Error("keys: --scope requires a value (admin|agent|ask|inference|monitor|render|tts|maintenance)");
   }
-  if (value !== "admin" && value !== "agent" && value !== "ask" && value !== "inference" && value !== "monitor" && value !== "render" && value !== "maintenance") {
-    throw new Error("keys: --scope must be admin|agent|ask|inference|monitor|render|maintenance");
+  if (value !== "admin" && value !== "agent" && value !== "ask" && value !== "inference" && value !== "monitor" && value !== "render" && value !== "tts" && value !== "maintenance") {
+    throw new Error("keys: --scope must be admin|agent|ask|inference|monitor|render|tts|maintenance");
   }
   return value;
 }
@@ -766,7 +766,7 @@ export function cmdKeys(args: ParsedArgs, describe?: AdminKeyAuthorization): voi
     const tier = typeof args.flags["tier"] === "string" ? (args.flags["tier"] as string) : undefined;
     const scope = strictScopeFlag(args.flags);
     if (!alias || (tier !== "owner" && tier !== "guest")) {
-      throw new Error("usage: keys mint --alias A --tier owner|guest [--scope admin|agent|ask|inference|monitor|render|maintenance] [--models a,b] [--rpm N] [--tpm N] [--daily N] [--parallel N] [--credits N] [--ttl S]");
+      throw new Error("usage: keys mint --alias A --tier owner|guest [--scope admin|agent|ask|inference|monitor|render|tts|maintenance] [--models a,b] [--rpm N] [--tpm N] [--daily N] [--parallel N] [--credits N] [--ttl S]");
     }
     const models =
       typeof args.flags["models"] === "string"
@@ -814,7 +814,7 @@ export function cmdKeys(args: ParsedArgs, describe?: AdminKeyAuthorization): voi
     const scopeRaw = strictScopeFlag(args.flags);
     if (!alias) {
       throw new Error(
-        "usage: keys rotate --alias A [--tier owner|guest] [--scope admin|agent|ask|inference|monitor|render|maintenance] [--models a,b] [--rpm N] [--tpm N] [--daily N] [--parallel N] [--credits N] [--ttl S]\n" +
+        "usage: keys rotate --alias A [--tier owner|guest] [--scope admin|agent|ask|inference|monitor|render|tts|maintenance] [--models a,b] [--rpm N] [--tpm N] [--daily N] [--parallel N] [--credits N] [--ttl S]\n" +
           "  Revokes the active key(s) for A and mints a fresh one, inheriting tier+scope+limits from\n" +
           "  the current key (override with flags). --tier is required only for a brand-new name."
       );
@@ -860,7 +860,7 @@ export function cmdKeys(args: ParsedArgs, describe?: AdminKeyAuthorization): voi
     const scope = strictScopeFlag(args.flags);
     if (!alias) {
       throw new Error(
-        "usage: keys stage --alias A [--scope admin|agent|ask|inference|monitor|render|maintenance] [--overlap S] " +
+        "usage: keys stage --alias A [--scope admin|agent|ask|inference|monitor|render|tts|maintenance] [--overlap S] " +
         "[--ttl S] [limit overrides]\n" +
         "  Mints a replacement while the current credential remains active for a bounded overlap."
       );
@@ -981,8 +981,8 @@ export function cmdKeys(args: ParsedArgs, describe?: AdminKeyAuthorization): voi
       const scope = strictScopeFlag(args.flags)!;
       // Bulk revoke exists only as the rollback guard for scopes an older gateway would read as
       // `inference` (INFER-450 ask, INFER-562 render, INFER-341 maintenance); everything else is by alias.
-      if (scope !== "ask" && scope !== "render" && scope !== "maintenance") {
-        throw new Error("keys revoke --scope only supports 'ask', 'render' and 'maintenance'; revoke other keys by alias");
+      if (scope !== "ask" && scope !== "render" && scope !== "tts" && scope !== "maintenance") {
+        throw new Error("keys revoke --scope only supports 'ask', 'render', 'tts' and 'maintenance'; revoke other keys by alias");
       }
       const confirm = args.flags["confirm"] === true;
       if (confirm && "dry-run" in args.flags) throw new Error("keys revoke --scope: --confirm and --dry-run are mutually exclusive");
@@ -1454,7 +1454,7 @@ async function main(): Promise<void> {
           "  tsx src/homeserver/cli.ts keys files --alias claude-connector --roots /home/magnus/blind-context/gille-inference   # ask files grant (INFER-524)\n" +
           "  tsx src/homeserver/cli.ts keys inventory --stale-days 30 [--scope ask | --plan | --static] [--json]   # --static is counts only and takes no --scope\n" +
           "  tsx src/homeserver/cli.ts keys restrict --alias harness --scope agent --expires-in 2592000 [--dry-run]\n" +
-          "  tsx src/homeserver/cli.ts keys revoke --scope ask [--confirm]   # ask, render or maintenance ONLY; dry-run unless --confirm; REQUIRED before rolling the gateway back below the version that added the scope\n" +
+          "  tsx src/homeserver/cli.ts keys revoke --scope ask [--confirm]   # ask, render, tts or maintenance ONLY; dry-run unless --confirm; REQUIRED before rolling the gateway back below the version that added the scope\n" +
           "  tsx src/homeserver/cli.ts keys stage --alias harness --scope agent --overlap 3600\n" +
           "  tsx src/homeserver/cli.ts keys authorize stage --alias gateway-owner --scope admin   # challenge for a security-key touch (INFER-341)\n" +
           "  tsx src/homeserver/cli.ts keys touch-status | keys touch-test   # is the touch gate on; prove an enrolled key\n" +

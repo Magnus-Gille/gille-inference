@@ -11,7 +11,7 @@ import { OpError } from "./errors.js";
 import type { OpHost } from "./host.js";
 import { rootResult, rootScript } from "./root-script.js";
 
-export type KeyScope = "admin" | "agent" | "ask" | "inference" | "monitor" | "render" | "maintenance";
+export type KeyScope = "admin" | "agent" | "ask" | "inference" | "monitor" | "render" | "tts" | "maintenance";
 
 export interface KeyNeed {
   scope: KeyScope;
