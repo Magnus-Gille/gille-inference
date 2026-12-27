@@ -1430,6 +1430,16 @@ package is live, because the stock package ignores the field. The compiler accep
 number ranges, `oneOf`) with `400`, and `anyOf` branches that it cannot tell apart. So does a schema whose table exceeds 256 KiB or a request that
 also offers `tools`. `max_tokens` can still cut an answer short.
 
+Forced tool calls on Loom (`INFER-701`, off): for ids in `LOOM_TOOL_CHOICE_MODEL_IDS` the chat route compiles
+`tools` into the same kind of table when `tool_choice` is `required` or names a function. The set is empty
+until the package in `deploy/canary/loom/qwen4-tools-package` is live, and an id in it belongs in
+`LOOM_CONSTRAINED_MODEL_IDS` too. Every finished answer is then a call to an offered tool. A named function
+gives one call; `required` may give several unless `parallel_tool_calls` is `false`. With `strict: true` the
+arguments satisfy the schema, or the request gets `400`. Without it, a rule that cannot be enforced is left
+to the model, and a list of tools that is too large for the table loses first the rules for values and then
+those for parameter names. A forced call cannot be combined with a JSON `response_format`. `max_tokens` can
+cut the answer off before the call is complete.
+
 **Turning thinking off from pi (`INFER-678`).** pi sends no thinking field unless the model entry has
 `"compat": { "thinkingFormat": "qwen-chat-template" }`, so `--thinking off` alone changes nothing.
 Set it for `qwen38-27b`, `qwen4-35b-a3b`, `ornith-1.5-35b` and `gemma4`; the owner template is
