@@ -20,6 +20,8 @@ Environment=HOME=/var/lib/gille-research-sweep
 Environment=RESEARCH_SWEEP_OUT=/var/lib/gille-research-sweep/proposals
 Environment=RESEARCH_OUTPUT_DIR=/var/lib/gille-research-sweep/reports
 Environment=SEARCH_PROVIDER=ddgs READER_PROVIDER=jina
+# Without these, a failed search would go to a provider that nobody has approved or set up.
+Environment=SEARCH_FALLBACK_PROVIDER=ddgs READER_FALLBACK_PROVIDER=jina
 Environment=DDGS_PYTHON=/opt/gille-research-sweep/venv/bin/python
 # root:root 0600, read by systemd: the gateway URL, the key and the Heimdall settings.
 EnvironmentFile=/etc/gille-inference/research-sweep.env

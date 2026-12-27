@@ -7,7 +7,7 @@
 # never calls llama-swap. It runs as deploy/systemd/gille-research-sweep.service, which sets the output
 # directories and keeps two runs from overlapping; output goes to the journal.
 #
-# RESEARCH_SWEEP_SMOKE=1 proves the path with one short query, writes to a directory of its own and
+# RESEARCH_SWEEP_SMOKE=1 proves the path with one short query, writes to directories of its own and
 # pushes nothing.
 #
 set -uo pipefail
@@ -29,7 +29,6 @@ elif grep -qE '^RUNNING .*(research|gpu run)' <<<"$left"; then
 fi
 
 if [ -n "${RESEARCH_SWEEP_SMOKE:-}" ]; then
-  export RESEARCH_SWEEP_OUT="$RESEARCH_SWEEP_OUT-smoke" RESEARCH_OUTPUT_DIR="$RESEARCH_OUTPUT_DIR-smoke"
   exec "$TSX" scripts/weekly-research-sweep.ts --smoke
 fi
 

@@ -18,7 +18,7 @@
  *
  * USAGE   tsx scripts/weekly-research-sweep.ts [--dry-run] [--smoke] [--max N]
  *   --dry-run  print the query set; run no research and no synthesis.
- *   --smoke    one query at quick depth, to prove the path.
+ *   --smoke    one query at quick depth, to prove the path; writes to directories ending in -smoke.
  *
  * ENV
  *   RESEARCH_GATEWAY_URL   the gateway listener, ending in /v1 (loopback or Tailscale address)
@@ -37,6 +37,7 @@ import { pathToFileURL } from "node:url";
 
 import { loadConfig } from "../src/homeserver/config.js";
 import { buildResearchDeps, runCli } from "../src/homeserver/deep-research-cli.js";
+import { SYNTHESIS_FAILED_BODY } from "../src/homeserver/deep-research.js";
 import { loadDeepResearchConfig, type DeepResearchConfig } from "../src/homeserver/deep-research-config.js";
 import type { ChatFn, ResearchDepth, ResearchDeps } from "../src/homeserver/deep-research-types.js";
 import {
@@ -54,7 +55,7 @@ import {
 } from "../src/homeserver/gateway-job-client.js";
 import { parseProposals, type ResearchProposal } from "../src/homeserver/research-proposals.js";
 
-const OUT_DIR = process.env["RESEARCH_SWEEP_OUT"] ?? "./data/research-sweep";
+const BASE_OUT_DIR = process.env["RESEARCH_SWEEP_OUT"] ?? "./data/research-sweep";
 const CALL_TIMEOUT_MS = Number(process.env["RESEARCH_CALL_TIMEOUT_MS"] ?? 600_000);
 const SYNTH_MAX_TOKENS = Number(process.env["SYNTH_MAX_TOKENS"] ?? 4000);
 
@@ -164,6 +165,19 @@ export function resolveSweepTarget(
   });
 }
 
+/** What went wrong with a call, without any text from a response body: the system journal is shared. */
+function callFailureClass(err: unknown): string {
+  if (err instanceof CaptureSuppressionError) return err.message; // fixed text and a status
+  const status = err instanceof Error ? /^HTTP \d{3}/.exec(err.message)?.[0] : undefined;
+  if (status !== undefined) return status;
+  return err instanceof JobBusyError ? "gateway unreachable" : errorClass(err);
+}
+
+function errorClass(err: unknown): string {
+  const code = (err as { code?: unknown } | null)?.code;
+  return typeof code === "string" || typeof code === "number" ? String(code) : err instanceof Error ? err.name : "unknown";
+}
+
 export interface SweepChat {
   forModel: (model: string) => ChatFn;
   /** Why no further call will be made; null while the gateway is usable. */
@@ -220,10 +234,11 @@ export function makeSweepChat(
       consecutiveBusy = err instanceof JobBusyError ? consecutiveBusy + 1 : 0;
       cooldownMs = cooldownAfterMs(err);
       const fatal = err instanceof CaptureSuppressionError || err instanceof JobAuthError;
-      if (err instanceof Error && (fatal || consecutiveBusy >= MAX_CONSECUTIVE_BLOCKED_CALLS)) stop = err;
+      const failure = new Error(callFailureClass(err));
+      if (fatal || consecutiveBusy >= MAX_CONSECUTIVE_BLOCKED_CALLS) stop = failure;
       // The pipeline drops the reason of a failed call, so it is logged here.
-      log(`  ${model} call failed: ${err instanceof Error ? err.message : String(err)}`);
-      throw err;
+      log(`  ${model} call failed: ${failure.message}`);
+      throw failure;
     }
   };
   return { forModel, stopped: () => stop };
@@ -235,24 +250,26 @@ export function makeSweepChat(
  */
 function sweepDeps(config: DeepResearchConfig, chat: SweepChat): ResearchDeps {
   const deps = buildResearchDeps(config, { brain: "local" }, { localChat: chat.forModel });
-  const logged = async <T>(what: string, call: Promise<T>): Promise<T> => {
+  const logged = async <T>(what: string, call: () => Promise<T>): Promise<T> => {
+    // The pipeline goes on after a failed call; without a gateway nothing more is fetched for it.
+    const stopped = chat.stopped();
+    if (stopped !== null) throw stopped;
     try {
-      return await call;
+      return await call();
     } catch (err) {
-      const code = (err as { code?: unknown } | null)?.code;
-      log(`  ${what} failed (${typeof code === "string" || typeof code === "number" ? code : err instanceof Error ? err.name : "unknown"})`);
+      log(`  ${what} failed (${errorClass(err)})`);
       throw err;
     }
   };
   return {
     ...deps,
-    search: { name: deps.search.name, search: (query) => logged("search", deps.search.search(query)) },
-    read: { name: deps.read.name, read: (url) => logged("page read", deps.read.read(url)) },
+    search: { name: deps.search.name, search: (query) => logged("search", () => deps.search.search(query)) },
+    read: { name: deps.read.name, read: (url) => logged("page read", () => deps.read.read(url)) },
     onProgress: (p) => log(`  ${p.stage} ${p.iteration}: ${p.detail}`),
   };
 }
 
-/** A summary shorter than this means the query found no sources or its last model call failed. */
+/** A summary shorter than this means that its last model call failed. */
 const MIN_SUMMARY_CHARS = 200;
 
 /**
@@ -296,10 +313,14 @@ async function main(): Promise<void> {
     return;
   }
 
+  // A smoke run never touches the weekly results, however it is started.
+  const suffix = smoke ? "-smoke" : "";
+  const outDir = `${BASE_OUT_DIR}${suffix}`;
+
   // Invalidate any previous run's output BEFORE attempting this one (#230 review) — a fail panel
   // must reflect THIS run's failure, not stale prior success.
-  mkdirSync(OUT_DIR, { recursive: true });
-  clearStaleOutput(OUT_DIR);
+  mkdirSync(outDir, { recursive: true });
+  clearStaleOutput(outDir);
 
   const target = resolveSweepTarget(args, process.env, { backendBaseUrl: loadConfig().lmStudioBaseUrl });
   const config = loadDeepResearchConfig();
@@ -314,19 +335,21 @@ async function main(): Promise<void> {
     log(`── researching [${q.lang}] ${q.theme} ──`);
     try {
       const out = await runCli(
-        { query: q.query, depth, brain: "local", nowIso: new Date().toISOString() },
+        { query: q.query, depth, brain: "local", nowIso: new Date().toISOString(), outputDir: `${config.outputDir}${suffix}` },
         // No ledger: this job must not need write access to the live database.
         { deps: sweepDeps(config, chat) },
       );
       const text = readFileSync(out.popularPath, "utf8");
-      if (text.trim().length >= MIN_SUMMARY_CHARS) {
+      // The pipeline writes a summary even of a report that failed, so its length alone proves nothing.
+      const synthesized = !readFileSync(out.reportPath, "utf8").includes(SYNTHESIS_FAILED_BODY);
+      if (out.stats.claimsExtracted > 0 && synthesized && text.trim().length >= MIN_SUMMARY_CHARS) {
         summaries.push({ theme: q.theme, query: q.query, text });
         log(`  collected ${out.popularPath}`);
       } else {
         log(`  no usable summary in ${out.popularPath}`);
       }
     } catch (err) {
-      log(`  research failed: ${err instanceof Error ? err.message : String(err)}`);
+      log(`  research failed (${errorClass(err)})`);
     }
     const stopped = chat.stopped();
     if (stopped !== null) throw new Error(`stopping the sweep, the gateway cannot be used: ${stopped.message}`);
@@ -349,12 +372,12 @@ async function main(): Promise<void> {
 
   // 3) Write artifacts (proposals.json for the panel; markdown for people).
   const nowIso = new Date().toISOString();
-  writeFileSync(join(OUT_DIR, "proposals.json"), JSON.stringify({ generatedAt: nowIso, week, queries, proposals }, null, 2));
+  writeFileSync(join(outDir, "proposals.json"), JSON.stringify({ generatedAt: nowIso, week, queries, proposals }, null, 2));
   const md = renderProposalsMarkdown(proposals, nowIso);
-  writeFileSync(join(OUT_DIR, "proposals.md"), md);
+  writeFileSync(join(outDir, "proposals.md"), md);
   // Dated copy, so earlier weeks stay readable.
-  writeFileSync(join(OUT_DIR, `m5-research-sweep-${nowIso.slice(0, 10)}.md`), md);
-  log(`wrote proposals.json + proposals.md to ${OUT_DIR}. Run post-research-sweep-panel.ts to publish.`);
+  writeFileSync(join(outDir, `m5-research-sweep-${nowIso.slice(0, 10)}.md`), md);
+  log(`wrote proposals.json + proposals.md to ${outDir}. Run post-research-sweep-panel.ts to publish.`);
   // The panel reports an empty list as a failed sweep; a smoke run has only this exit code.
   if (proposals.length === 0) process.exitCode = 1;
 }

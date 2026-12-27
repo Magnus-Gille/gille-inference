@@ -147,13 +147,14 @@ describe("weekly-research-sweep run", () => {
       expect(c.headers.authorization).toBe(`Bearer ${KEY}`);
       expect(c.headers["x-content-capture"]).toBe("none");
     }
-    expect(readFileSync(join(r.dir, "out/proposals.json"), "utf8")).toContain("Try a draft model");
+    expect(readFileSync(join(r.dir, "out-smoke/proposals.json"), "utf8")).toContain("Try a draft model");
+    expect(readFileSync(join(r.dir, "out/proposals.json"), "utf8")).toContain("last week"); // a smoke run leaves it
     expect(readFileSync(join(r.dir, "search.env"), "utf8")).toBe("unset unset\n");
     expect(r.output).not.toContain(KEY);
     // The journal gets no model-written query and no page address.
     expect(r.output).not.toMatch(/"llama\.cpp"|example\.com/);
     // The job needs no database: nothing but its own output is written.
-    expect(readdirSync(r.dir).sort()).toEqual(["out", "reports", "search.env", "search.sh"]);
+    expect(readdirSync(r.dir).sort()).toEqual(["out", "out-smoke", "reports-smoke", "search.env", "search.sh"]);
   });
 
   it("stops after one call, without last week's result, when the gateway would store the prompts", async () => {
@@ -162,6 +163,7 @@ describe("weekly-research-sweep run", () => {
     expect(r.code).toBe(1);
     expect(r.output).toContain("stopping the sweep");
     expect(calls).toHaveLength(1);
+    expect(existsSync(join(r.dir, "search.env"))).toBe(false); // no search after the fatal answer
     expect(existsSync(join(r.dir, "out/proposals.json"))).toBe(false);
   });
 
@@ -179,6 +181,17 @@ describe("weekly-research-sweep run", () => {
       const { url, calls } = await gateway((c, res) => (isDistill(c) ? answer(res, status, "not json") : playRoles(c, res)));
       expect((await runSweep(url)).code).toBe(1);
       expect(calls.filter(isDistill), String(status)).toHaveLength(expected);
+    }
+  });
+
+  it("makes no proposals out of a failed report or a report without claims, and logs no response text", async () => {
+    for (const [marker, status, content] of [["DISTILLED NOTES", 500, "leaked-body"], ['"tier"', 200, '{"tier":"primary","claims":[]}']] as const) {
+      const { url, calls } = await gateway((c, res) => (c.prompt.includes(marker) ? answer(res, status, content) : playRoles(c, res)));
+      const r = await runSweep(url);
+      expect(r.code, marker).toBe(1);
+      expect(calls.some((c) => c.prompt.includes('"expectedGain"')), marker).toBe(false);
+      expect(r.output).not.toContain("leaked-body");
+      if (status === 500) expect(r.output).toContain("big-model call failed: HTTP 500");
     }
   });
 
@@ -243,7 +256,7 @@ describe("deploy/research-sweep-weekly.sh and its unit", () => {
   it("keeps a smoke run away from the real output and Heimdall", async () => {
     const dir = fakeRepo(0);
     const r = await run(dir, { RESEARCH_SWEEP_SMOKE: "1" });
-    expect(r.out).toBe(`ARGS scripts/weekly-research-sweep.ts --smoke out=${dir}/out-smoke key=k\n`);
+    expect(r.out).toBe(`ARGS scripts/weekly-research-sweep.ts --smoke out=${dir}/out key=k\n`);
     expect(existsSync(join(dir, "out/proposals.json"))).toBe(true);
   });
 
@@ -267,7 +280,7 @@ describe("deploy/research-sweep-weekly.sh and its unit", () => {
     const isolation = readFileSync(join(ROOT, "scripts/service-isolation.sh"), "utf8");
     const common = /render_common\(\) \{[^]*?<<'EOF'\n([^]*?)\nEOF/.exec(isolation)![1]!.split("\n").filter((l) => !l.startsWith("#"));
     expect(common.length).toBeGreaterThan(10);
-    for (const line of [...common, "DynamicUser=true", "IPAddressDeny=localhost", "InaccessiblePaths=-/var/lib/gille-inference", "InaccessiblePaths=-/etc/gille-inference",
+    for (const line of [...common, "DynamicUser=true", "IPAddressDeny=localhost", "Environment=SEARCH_FALLBACK_PROVIDER=ddgs READER_FALLBACK_PROVIDER=jina", "InaccessiblePaths=-/var/lib/gille-inference", "InaccessiblePaths=-/etc/gille-inference",
       "ExecStart=/bin/bash /home/magnus/home-server-eval/deploy/research-sweep-weekly.sh"]) {
       expect(unit).toContain(line);
     }

@@ -44,6 +44,9 @@ import {
 } from "./citation-verifier.js";
 import type { ReportCitationCheck } from "./deep-research-types.js";
 
+/** Stands in for the report body when synthesis gave nothing usable. */
+export const SYNTHESIS_FAILED_BODY = "_Synthesis failed; sources and extracted claims are listed below._";
+
 // ─── Per-stage token budgets (bounded calls; §4c) ───────────────────────────────
 const TOK = { plan: 1500, distill: 1400, gap: 900, verify: 700, synth: 6000, popular: 4000 };
 
@@ -763,7 +766,7 @@ export async function runResearch(req: ResearchRequest, deps: ResearchDeps): Pro
 
   // Fix 4: empty/short synth body fallback
   let body = rawBody.trim().length < 200
-    ? "_Synthesis failed; sources and extracted claims are listed below._"
+    ? SYNTHESIS_FAILED_BODY
     : rawBody;
 
   // Stage 6b: GROUNDING-REPAIR (reground) — bounded loop that re-grounds unsupported sentences.
