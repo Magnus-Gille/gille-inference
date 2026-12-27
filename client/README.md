@@ -363,3 +363,9 @@ capacity without a worktree snapshot or gateway credential. Inspect free bytes a
 reported warning threshold before a large build. New builds below the reported minimum fail
 with `build_capacity_low`; idle target directories are reclaimable after seven days, while
 whole idle worktrees retain the fourteen-day policy. See the [build guide](https://github.com/Magnus-Gille/gille-inference/blob/main/docs/m5-remote-build.md).
+
+## m5-keyvault (operator, macOS, repository checkout only)
+
+`client/m5-keyvault.mjs` mints, rotates, imports and copies gateway keys through the Mac's login
+Keychain without showing them (INFER-588). It is not part of the published package. See the
+[credential runbook](https://github.com/Magnus-Gille/gille-inference/blob/main/docs/credential-lifecycle-runbook.md).

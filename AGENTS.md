@@ -190,7 +190,8 @@ MCP-restart caveat. Facts that must not drift:
   live tree is a plain rsync'd copy, not a git checkout. `/srv/gille-inference` does not exist on
   the box; do not target it.
 - Deploy only with `scripts/deploy-gateway.sh deploy <accepted-full-sha>` (`dry-run` and `verify`
-  exist). It binds the invoked checkout and the caller's worktree/HEAD to the explicit release
+  exist), directly or through its guided Mac wrapper `npm run deploy:gateway` (INFER-578). The
+  script binds the invoked checkout and the caller's worktree/HEAD to the explicit release
   SHA, ships a `git archive` of that commit rather than worktree bytes, and fails closed on any
   mismatch or failed probe. Preserve that outer source-identity gate and immutable-payload
   boundary in addition to every existing check.

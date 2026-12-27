@@ -192,6 +192,35 @@ requires `401` for the retired credential on both paths. Any failure before comm
 plan and, once Keychain has changed, restores the prior value. Output is a sanitized JSON summary
 (aliases, plan id, new expiry, statuses); neither credential is printed, logged, or placed in argv.
 
+## Keys for other consumers, kept in the Mac's Keychain (INFER-588)
+
+`client/m5-keyvault.mjs` mints or rotates any other gateway key from the owner's Mac and stores it
+straight in the login Keychain (service `gille-inference-minted`). The key is never shown, written
+to a file or put in argv; output holds only a short fingerprint.
+
+```bash
+node client/m5-keyvault.mjs mint --m5-host m5 --alias <name> --tier guest --scope render --ttl 7776000
+node client/m5-keyvault.mjs copy --alias <name>          # concealed clipboard, cleared after 30 s
+
+node client/m5-keyvault.mjs rotate --m5-host m5 --alias <name>   # the current key keeps working
+node client/m5-keyvault.mjs copy --alias <name> --next           # hand over the replacement
+node client/m5-keyvault.mjs commit --m5-host m5 --alias <name>   # or abort, to withdraw it
+```
+
+- `mint` requires an explicit `--scope`, because the gateway's default for an owner key is admin.
+  The gateway alias is `<name>-<timestamp>`, so a failed mint revokes only the key it created. The
+  alias is noted in the Keychain item, which is how `rotate` finds it; for an imported key, pass
+  `--gateway-alias` with the LOGICAL name from `keys list`.
+- `rotate` is the staged migration above. The replacement waits in a separate Keychain service
+  (`gille-inference-minted-next`) until `commit`, which works only after the consumer has made a
+  successful call with it, inside the overlap (24 hours by default). The replacement gets the
+  scope's maximum lifetime unless `--ttl` is given; other limits are inherited.
+- An interrupted `commit` can be run again. A failed `rotate` leaves the current key untouched.
+- `import` takes an already minted key on stdin, for example
+  `ssh m5 'cat ~/key.txt' | node client/m5-keyvault.mjs import --alias <name>`. Delete the source after.
+- `gateway-owner` is refused here; use `m5 rotate-owner`.
+- Login Keychain items do not sync to iCloud and do not show in the Passwords app; use `copy` there.
+
 ## Provisioning a new owner-agent profile (issue #184)
 
 A missing named profile (for example the `codex` credential in issue #242) is repaired through

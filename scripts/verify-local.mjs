@@ -48,6 +48,7 @@ const EXPECTED_CHECKS = [
   ['Native producer channel', 'producer-channel', 'producer-channel'],
   ['Pinned proxy activity fixture', 'proxy-activity', 'proxy-activity'],
   ['Portal visual verification', 'portal-visual', 'Portal desktop and mobile states'],
+  ['Keyvault macOS', 'keyvault-macos', 'keyvault-macos'],
   ['Restart guard', 'restart-guard', 'restart-guard'],
   ['C++ runtime producer channel', 'runtime-producer-channel', 'runtime-producer-channel'],
 ];

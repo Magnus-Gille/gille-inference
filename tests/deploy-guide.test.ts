@@ -1,0 +1,205 @@
+import { afterEach, describe, expect, it } from "vitest";
+import { execFileSync, spawnSync } from "node:child_process";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { ERRORS, parseArgs, runGuide } from "../scripts/deploy-guide.mjs";
+
+// Real git and real child processes; `ssh`, `tailscale`, `m5-auth` and the release's deploy script
+// are stand-ins, so nothing here can reach the M5 or a Keychain.
+const KEY = ["hs", "owner", "never-print-this-value"].join("_");
+const dirs: string[] = [];
+afterEach(() => { while (dirs.length) rmSync(dirs.pop()!, { recursive: true, force: true }); });
+
+const DEPLOY_STUB = `#!/usr/bin/env bash
+set -eu
+{ echo "mode=$1 sha=\${2:-} cwd=$(pwd -P) head=$(git rev-parse HEAD) umask=$(umask) key=\${HOMESERVER_OWNER_KEY:-none} health=\${DEPLOY_HEALTH_TAILNET_URL:-none} http=\${DEPLOY_PUBLIC_HTTP_URL:-none} force=\${DEPLOY_FORCE_RESTART:-0} stray=\${DEPLOY_CAPABILITY_KEY_ENV:-none}"; } >> "$HOME/deploy.log"
+[ ! -e "$HOME/fail-$1" ] || { echo "stopped by the script"; exit 1; }
+if [ "$1" = deploy ]; then
+  echo "leaky line: $HOMESERVER_OWNER_KEY"
+  echo "$2" > "$HOME/live"
+fi
+echo "$1 ok"
+`;
+
+function setup() {
+  const home = realpathSync(mkdtempSync(join(tmpdir(), "deploy-guide-")));
+  dirs.push(home);
+  const bin = join(home, "bin");
+  const repo = join(home, "repo");
+  mkdirSync(bin);
+  const tool = (name: string, body: string) => {
+    writeFileSync(join(bin, name), `#!/usr/bin/env bash\n${body}`);
+    chmodSync(join(bin, name), 0o755);
+  };
+  tool("ssh", 'echo ssh >> "$HOME/ssh.log"; [ ! -e "$HOME/ssh-down" ] || exit 255\ncat "$HOME/live" 2>/dev/null || echo none\n');
+  tool("tailscale", "echo 100.64.0.10\n");
+  tool("m5-auth", `if [ "\${1:-}" = --check ]; then exit "$(cat "$HOME/auth" 2>/dev/null || echo 0)"; fi\nprintf %s ${KEY}\n`);
+  const git = (...args: string[]) => execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@example.com", ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
+  const origin = join(home, "origin.git");
+  git("init", "-q", "--bare", "-b", "main", origin);
+  git("clone", "-q", origin, repo);
+  mkdirSync(join(repo, "scripts"));
+  writeFileSync(join(repo, "scripts", "deploy-gateway.sh"), DEPLOY_STUB, { mode: 0o755 });
+  const commit = (title: string) => {
+    git("-C", repo, "add", "-A");
+    git("-C", repo, "commit", "-q", "--allow-empty", "-m", title);
+    return git("-C", repo, "rev-parse", "HEAD");
+  };
+  git("-C", repo, "checkout", "-q", "-B", "main");
+  const first = commit("first release");
+  const second = commit("second release");
+  git("-C", repo, "push", "-q", "origin", "main");
+  const unmerged = commit("not merged");
+  writeFileSync(join(home, "live"), `${first}\n`);
+  const lines: string[] = [];
+  const stateDir = join(home, "state");
+  const guide = (argv: string[], options: { ask?: () => Promise<string | undefined> } = {}) => runGuide(
+    argv[0] === "plan" || argv[0] === "run" ? [...argv, "--auth-helper", join(bin, "m5-auth")] : argv,
+    {
+      out: (line: string) => lines.push(line),
+      ask: options.ask ?? (async () => "driftsätt"),
+      repo,
+      stateDir,
+      configLoader: () => ({ version: 1, profiles: { codex: { publicGatewayUrl: "https://inference.example.test" } } }),
+      env: { PATH: `${bin}:${process.env.PATH}`, HOME: home, DEPLOY_CAPABILITY_KEY_ENV: "STRAY", DEPLOY_REMOTE_HOST: "" },
+    },
+  );
+  const deployLog = () => (existsSync(join(home, "deploy.log")) ? readFileSync(join(home, "deploy.log"), "utf8").trim().split("\n") : []);
+  const journal = () => readdirSync(join(stateDir, "runs")).sort().flatMap((name) => readFileSync(join(stateDir, "runs", name), "utf8").trim().split("\n").map((line) => JSON.parse(line)));
+  const worktrees = () => git("-C", repo, "worktree", "list").split("\n").length;
+  return { home, repo, first, second, unmerged, lines, stateDir, guide, deployLog, journal, worktrees };
+}
+
+const modes = (log: string[]) => log.map((line) => line.split(" ")[0].slice(5));
+const live12 = (sha: string) => sha.slice(0, 12);
+
+describe("guided gateway deploy", () => {
+  it("plan runs only the dry run, without the key, and prints the exact next command", async () => {
+    const s = setup();
+    await s.guide(["plan", s.second]);
+    expect(modes(s.deployLog())).toEqual(["dry-run"]);
+    expect(s.deployLog()[0]).toContain("key=none");
+    const text = s.lines.join("\n");
+    expect(text).toContain("second release");
+    expect(text).toContain(`run ${s.second} --live ${live12(s.first)}`);
+    expect(s.worktrees()).toBe(1);
+  });
+
+  it("run deploys from a worktree at the release, gives the key to that child only, and hides it", async () => {
+    const s = setup();
+    await s.guide(["run", s.second, "--live", live12(s.first)]);
+    const log = s.deployLog();
+    expect(modes(log)).toEqual(["dry-run", "deploy", "verify"]);
+    const deploy = log[1];
+    expect(deploy).toContain(`head=${s.second}`);
+    expect(deploy).not.toContain(`cwd=${s.repo} `);
+    expect(deploy).toContain("umask=0022");
+    expect(deploy).toContain(`key=${KEY}`);
+    expect(deploy).toContain("health=http://100.64.0.10:8080/healthz http=http://inference.example.test");
+    expect(deploy).toContain("stray=none");
+    expect(log[0]).toContain("key=none");
+    expect(log[2]).toContain("key=none");
+    expect(s.lines.join("\n")).toContain("leaky line: [REDACTED]");
+    expect(s.lines.join("\n") + JSON.stringify(s.journal())).not.toContain(KEY);
+    expect(s.journal().map((event) => event.event)).toEqual(["prepared", "deploying", "deployed", "verified"]);
+    expect(s.worktrees()).toBe(1);
+    expect(existsSync(join(s.stateDir, "lock"))).toBe(false);
+  });
+
+  it("stops before the M5 changes when a check fails", async () => {
+    const s = setup();
+    const refuses = (argv: string[], code: string, options = {}) => expect(s.guide(argv, options), code).rejects.toMatchObject({ code });
+    const run = ["run", s.second, "--live", live12(s.first)];
+    await refuses(["run", s.unmerged, "--live", live12(s.first)], "COMMIT_NOT_MERGED");
+    await refuses(["run", "f".repeat(40), "--live", live12(s.first)], "COMMIT_UNKNOWN");
+    await refuses(["run", s.second, "--live", live12(s.second)], "LIVE_CHANGED");
+    await refuses(run, "NOT_CONFIRMED", { ask: async () => "ja" });
+    await refuses(run, "CONFIRM_REQUIRED", { ask: async () => undefined });
+    // Someone else deploys while the question is open.
+    await refuses(run, "LIVE_CHANGED", { ask: async () => { writeFileSync(join(s.home, "live"), s.second); return "driftsätt"; } });
+    writeFileSync(join(s.home, "live"), s.first);
+    writeFileSync(join(s.home, "auth"), "4");
+    await refuses(run, "KEY_REJECTED");
+    writeFileSync(join(s.home, "auth"), "1");
+    await refuses(run, "KEY_UNAVAILABLE");
+    writeFileSync(join(s.home, "auth"), "0");
+    writeFileSync(join(s.home, "fail-dry-run"), "");
+    await refuses(run, "DRY_RUN_FAILED");
+    writeFileSync(join(s.home, "ssh-down"), "");
+    await refuses(run, "M5_UNREACHABLE");
+    expect(modes(s.deployLog())).not.toContain("deploy");
+    expect(s.worktrees()).toBe(1);
+  });
+
+  it("lets one chat approval start one deploy; a refusal does not use it up", async () => {
+    const s = setup();
+    const approved = ["--approved-by-chat", "cmsg_example123"];
+    const ask = async () => { throw new Error("must not ask"); };
+    writeFileSync(join(s.home, "fail-dry-run"), "");
+    await expect(s.guide(["run", s.second, "--live", live12(s.first), ...approved], { ask })).rejects.toMatchObject({ code: "DRY_RUN_FAILED" });
+    rmSync(join(s.home, "fail-dry-run"));
+    await s.guide(["run", s.second, "--live", live12(s.first), ...approved], { ask });
+    await expect(s.guide(["run", s.first, "--live", live12(s.second), ...approved], { ask })).rejects.toMatchObject({ code: "APPROVAL_USED" });
+    expect(JSON.stringify(s.journal())).not.toContain("cmsg_example123");
+  });
+
+  it("reports a failed deploy and offers the previous release", async () => {
+    const s = setup();
+    writeFileSync(join(s.home, "fail-deploy"), "");
+    await expect(s.guide(["run", s.second, "--live", live12(s.first)])).rejects.toMatchObject({ code: "DEPLOY_FAILED" });
+    expect(s.journal().at(-1).event).toBe("failed");
+    rmSync(join(s.home, "live"));
+    s.lines.length = 0;
+    await s.guide(["status"]);
+    expect(s.lines.join("\n")).toContain("misslyckades");
+    expect(s.lines.join("\n")).toContain(`run ${s.first} --live none`);
+    rmSync(join(s.home, "fail-deploy"));
+    // A crashed gateway cannot answer the key check; only the explicit incident flag accepts that.
+    writeFileSync(join(s.home, "auth"), "3");
+    await expect(s.guide(["run", s.first, "--live", "none"])).rejects.toMatchObject({ code: "KEY_REJECTED" });
+    await s.guide(["run", s.first, "--live", "none", "--allow-during-maintenance"]);
+    expect(s.journal().at(-1).event).toBe("verified");
+  });
+
+  it("abort cleans up after a killed run but never interrupts a live one", async () => {
+    const s = setup();
+    await s.guide(["run", s.second, "--live", live12(s.first)]);
+    const lock = join(s.stateDir, "lock");
+    writeFileSync(lock, String(process.pid));
+    await expect(s.guide(["abort"])).rejects.toMatchObject({ code: "NOT_ABORTABLE" });
+    await expect(s.guide(["run", s.first, "--live", live12(s.second)])).rejects.toMatchObject({ code: "LOCKED" });
+    const dead = spawnSync("true").pid!;
+    writeFileSync(lock, String(dead));
+    await expect(s.guide(["run", s.first, "--live", live12(s.second)])).rejects.toMatchObject({ code: "LOCKED" });
+    // A run killed while it had its worktree.
+    const left = mkdtempSync(join(tmpdir(), "gille-deploy-"));
+    dirs.push(left);
+    execFileSync("git", ["-C", s.repo, "worktree", "add", "--quiet", "--detach", join(left, "release"), s.first]);
+    const outside = join(s.home, "release");
+    mkdirSync(outside);
+    const event = (worktree: string) => JSON.stringify({ event: "prepared", at: "2099-01-01T00:00:00.000Z", release: s.first, live: s.second, worktree });
+    writeFileSync(join(s.stateDir, "runs", "2099.jsonl"), `${event(join(left, "release"))}\n${event(outside)}\n{"half`);
+    await s.guide(["abort"]);
+    expect(existsSync(left)).toBe(false);
+    expect(existsSync(outside)).toBe(true);
+    expect(existsSync(lock)).toBe(false);
+    expect(s.worktrees()).toBe(1);
+  });
+
+  it("verify checks the live release without the key", async () => {
+    const s = setup();
+    await s.guide(["verify"]);
+    expect(s.deployLog()).toHaveLength(1);
+    expect(s.deployLog()[0]).toMatch(new RegExp(`mode=verify .*head=${s.first}.* key=none`));
+  });
+
+  it("parses strictly", () => {
+    const sha = "a".repeat(40);
+    for (const argv of [["run", sha], ["run", sha, "--live", "main"], ["plan", "abc"], ["plan", sha, "extra"], ["plan", sha, "--live", "none"], ["status", sha],
+      ["deploy", sha], ["run", sha, "--live", "none", "--live", "none"], ["run", sha, "--live", "none", "--approved-by-chat", "ja"]]) {
+      expect(() => parseArgs(argv), argv.join(" ")).toThrow("USAGE");
+    }
+    for (const [meaning, next] of Object.values(ERRORS)) expect(meaning && next).toBeTruthy();
+  });
+});
