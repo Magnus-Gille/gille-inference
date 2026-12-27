@@ -94,14 +94,16 @@ function prepareToolChoice(model: string, body: Record<string, unknown>): LoomRe
   const entries = body["tools"];
   if (!Array.isArray(entries) || entries.length === 0) return refuse("tools", "'tool_choice' demands a call, but 'tools' is empty.");
   const tools: FunctionTool[] = [];
+  const names = new Set<string>();
   for (const entry of entries as Array<{ type?: unknown; function?: { name?: unknown; parameters?: unknown; strict?: unknown } | null } | null>) {
     const name = entry?.function?.name;
     if (entry?.type !== "function" || typeof name !== "string") return refuse("tools", `'${model}' can only be made to call tools of type 'function'.`);
     // The package has the same rule.
     if (!/^[A-Za-z0-9_.-]{1,128}$/.test(name)) return refuse("tools", "A tool name must be 1 to 128 letters, digits, '_', '-' or '.'.");
-    if (tools.some((tool) => tool.name === name)) return refuse("tools", `The tool '${name}' is listed twice.`);
+    if (names.has(name)) return refuse("tools", `The tool '${name}' is listed twice.`);
+    names.add(name);
     const { parameters, strict } = entry.function!;
-    tools.push({ name, strict: strict === true, ...(present(parameters) ? { parameters: parameters as JsonValue } : {}) });
+    tools.push({ name, strict: strict === true, ...(parameters !== undefined && parameters !== null ? { parameters: parameters as JsonValue } : {}) });
   }
   const choice = body["tool_choice"] as "required" | { function?: { name?: unknown } | null };
   let choices = tools;
@@ -143,7 +145,7 @@ export function prepareLoomRequest(
   if (ignored !== null) return { param: ignored, message: unsupportedLoomMessage(model, ignored) };
   if (!enforce) {
     // The constrained package refuses any other spelling of "no format".
-    if (constrainedIds.has(model) && format !== undefined && format !== null) body["response_format"] = { type: "text" };
+    if ((constrainedIds.has(model) || toolChoiceIds.has(model)) && format !== undefined && format !== null) body["response_format"] = { type: "text" };
     return forced ? prepareToolChoice(model, body) : null;
   }
   const refuse = (message: string): LoomRefusal => ({ param: "response_format", message });

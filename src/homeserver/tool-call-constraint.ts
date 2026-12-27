@@ -118,6 +118,9 @@ class ToolCompiler extends Compiler {
   private readonly functionClose: Fragment;
   private readonly anyText: Fragment;
   private readonly countedCall: Fragment;
+  /** Set by texts(): whether null itself is allowed, and whether some text is not a fixed literal. */
+  private admitsNull = false;
+  private freeText = false;
 
   constructor(level: Level) {
     super(true, PARAMETER_END);
@@ -205,7 +208,8 @@ class ToolCompiler extends Compiler {
 
   /** The end of the opening tag, the value and the end tag. */
   private value(schema: JsonValue, path: string, strict: boolean): Fragment {
-    const key = JSON.stringify(schema);
+    // What a loose tool is let off with must not reach a strict one.
+    const key = `${strict ? "strict" : "loose"}:${JSON.stringify(schema)}`;
     let fragment = this.values.get(key);
     if (fragment === undefined) {
       const rules = this.rules.length;
@@ -230,7 +234,11 @@ class ToolCompiler extends Compiler {
     if (hints.json && !hints.text) {
       return this.shared(false, seq(bytes(">\n"), this.schema(schema, path), closing, bytes("\n")));
     }
+    this.admitsNull = this.freeText = false;
     const options = this.texts(schema, path, hints, true, 0);
+    if (hints.null && this.freeText && !this.admitsNull) {
+      throw new UnsupportedSchemaError(`${path}: the engine would read the text "null" as null, which the schema does not allow`);
+    }
     if (options.length === 0) {
       throw new UnsupportedSchemaError(`${path}: the engine reads this parameter as text, which the schema does not allow`);
     }
@@ -245,7 +253,11 @@ class ToolCompiler extends Compiler {
   private texts(schema: JsonValue, path: string, hints: Hints, alone: boolean, depth: number): Fragment[] {
     this.charge(1);
     if (depth > 16) throw new UnsupportedSchemaError(TOO_LARGE);
-    if (schema === true) return [textToEnd];
+    const anything = (): Fragment[] => {
+      this.admitsNull = true;
+      return [textToEnd];
+    };
+    if (schema === true) return anything();
     if (!isObject(schema)) throw new UnsupportedSchemaError(`${path}: a schema must be an object or true`);
     const keys = Object.keys(schema).filter((key) => !ANNOTATIONS.has(key));
     const only = (key: string): void => {
@@ -254,10 +266,7 @@ class ToolCompiler extends Compiler {
     };
     if ("$ref" in schema) {
       only("$ref");
-      const target = schema["$ref"];
-      if (typeof target !== "string" || !target.startsWith("#/")) {
-        throw new UnsupportedSchemaError(`${path}/$ref: only "#/..." references are supported`);
-      }
+      const target = this.target(schema["$ref"], path);
       return this.texts(this.resolve(target, path), target, hints, alone, depth + 1);
     }
     for (const key of ["anyOf", "allOf"] as const) {
@@ -278,7 +287,10 @@ class ToolCompiler extends Compiler {
       if (!Array.isArray(values)) throw new UnsupportedSchemaError(`${path}/enum: expected an array`);
       this.charge(values.length);
       return values.filter((value) => types === undefined || types.some((type) => hasType(value, type))).flatMap((value) => {
-        if (value === null) return hints.null ? [nullText] : [];
+        if (value === null) {
+          this.admitsNull = true;
+          return hints.null ? [nullText] : [];
+        }
         if (typeof value !== "string" || !writable(value) || (hints.null && value.trim() === "null")) return [];
         return [seq(bytes(value), closing)];
       });
@@ -289,10 +301,16 @@ class ToolCompiler extends Compiler {
       if (key === "type" || produced.some((type) => KEYWORDS[type].includes(key))) continue;
       throw new UnsupportedSchemaError(`${path}: keyword "${key}" is not supported`);
     }
-    if (produced.length === 0) return [textToEnd];
+    if (produced.length === 0) return anything();
     const options: Fragment[] = [];
-    if (produced.includes("null") && hints.null) options.push(nullText);
-    if (produced.includes("string")) options.push(this.string(schema, path, alone && options.length === 0));
+    if (produced.includes("null")) {
+      this.admitsNull = true;
+      if (hints.null) options.push(nullText);
+    }
+    if (produced.includes("string")) {
+      this.freeText = true;
+      options.push(this.string(schema, path, alone && options.length === 0));
+    }
     return options;
   }
 

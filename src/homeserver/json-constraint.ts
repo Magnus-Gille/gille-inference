@@ -28,6 +28,7 @@ const MAX_NFA_STATES = 65_536;
 const MAX_SCHEMA_NODES = 4096;
 const MAX_SCHEMA_DEPTH = 64;
 const MAX_SUBSET_WORK = 2_000_000;
+const MAX_MERGE_WORK = 10_000_000;
 export const TOO_LARGE = "the schema is too large to enforce";
 const MAX_REFERENCE_LENGTH = 1024;
 /** Set in a move while compiling: the entered rule enters no further rules. */
@@ -445,7 +446,8 @@ export class Compiler {
     }, bytes("}"));
   }
 
-  private reference(raw: JsonValue, path: string): Fragment {
+  /** The one spelling of a reference that is used to look it up. */
+  protected target(raw: JsonValue | undefined, path: string): string {
     let target: string | undefined;
     try {
       // One spelling per definition, or a recursive one would not be recognized.
@@ -454,6 +456,11 @@ export class Compiler {
     if (target === undefined || (target !== "#" && !target.startsWith("#/"))) {
       throw new UnsupportedSchemaError(`${path}/$ref: only "#" and "#/..." references are supported`);
     }
+    return target;
+  }
+
+  private reference(raw: JsonValue, path: string): Fragment {
+    const target = this.target(raw, path);
     // A definition expands in place so that anyOf can look inside it. Only a
     // definition that contains itself needs a rule and the return stack.
     if (!this.active.includes(target)) {
@@ -669,7 +676,10 @@ function limitNesting(states: DfaState[], start: number): void {
   }
 }
 
-/** Merges states that behave alike, which saves room when many parts of a table repeat. */
+/**
+ * Merges states that behave alike, which saves room when many parts of a table repeat. Each round can
+ * be as little as one step along a long literal, so past the work limit the states stay as they are.
+ */
 function minimize({ states, start }: { states: DfaState[]; start: number }): { states: DfaState[]; start: number } {
   // Bytes that behave alike in every state need only one look.
   const columns = new Map<string, number>();
@@ -686,7 +696,10 @@ function minimize({ states, start }: { states: DfaState[]; start: number }): { s
     return ((back === 0 || back === TAIL_CALL ? back : group[back - 1]! + 1) << 16)
       | (move & 0xffff & ~NEXT_MASK) | (group[(move & NEXT_MASK) - 1]! + 1);
   };
+  let work = 0;
   for (let count = new Set(group).size; ;) {
+    work += states.length * looks.length;
+    if (work > MAX_MERGE_WORK) return { states, start };
     const known = new Map<string, number>();
     const next = states.map((state, index) => {
       const key = `${group[index]}:${looks.map((byte) => grouped(state.moves[byte]!)).join()}`;

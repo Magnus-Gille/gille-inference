@@ -92,6 +92,37 @@ describe("forced tool call compiler (INFER-701)", () => {
     expect(accepts([{ name: "f" }], call("f", {}))).toBe(true);
   });
 
+  it("keeps what a loose tool is let off with away from a strict one", () => {
+    const code: JsonValue = { type: "string", pattern: "^[0-9]+$" };
+    const [loose, strict] = [{ ...tool({ code }, ["code"], false), name: "loose" }, { ...tool({ code }), name: "exact" }];
+    expect(() => compileToolChoice({ tools: [loose!, strict!], parallel: false })).toThrow(UnsupportedSchemaError);
+    expect(() => compileToolChoice({ tools: [strict!, loose!], parallel: false })).toThrow(UnsupportedSchemaError);
+  });
+
+  it.each<[JsonValue]>([
+    [{ anyOf: [{ type: "string", minLength: 1 }, { type: ["string", "null"], enum: ["a"] }] }],
+    [{ anyOf: [{ type: "string" }, { type: ["string", "null"], enum: ["a"] }] }],
+    [{ anyOf: [{ type: "string", minLength: 1, maxLength: 5 }, { type: ["string", "null"], const: "a" }] }],
+  ])("refuses %j, where the text null would be read as null", (schema) => {
+    expect(() => accepts([tool({ p: schema })], "")).toThrow(UnsupportedSchemaError);
+  });
+
+  it("reads an escaped reference as JSON pointers do", () => {
+    const tools: FunctionTool[] = [{ name: "f", strict: true, parameters: {
+      type: "object", required: ["p"], properties: { p: { $ref: "#/$defs/a%20b" } },
+      $defs: { "a b": { enum: ["right"] }, "a%20b": { enum: ["wrong"] } },
+    } }];
+    expect(accepts(tools, call("f", { p: "right" }))).toBe(true);
+    expect(accepts(tools, call("f", { p: "wrong" }))).toBe(false);
+  });
+
+  it("does not stall on a long literal", () => {
+    const every = Array.from({ length: 94 }, (_, i) => String.fromCharCode(0x21 + i)).filter((c) => c !== "a").join("");
+    const started = performance.now();
+    expect(() => compileToolChoice({ tools: [tool({ a: { const: "a".repeat(3500) }, b: { const: every } })], parallel: false })).toThrow(UnsupportedSchemaError);
+    expect(performance.now() - started).toBeLessThan(10_000);
+  });
+
   it("gives up the arguments of loose tools before the call when a table is too large", () => {
     const many = (strict: boolean): FunctionTool[] => Array.from({ length: 60 }, (_, i) => ({
       name: `tool_${i}`, strict,
@@ -136,6 +167,12 @@ describe("forced tool calls in the gateway (INFER-701)", () => {
     expect(matcherOf(named).accept(encode(call("f", {})))).toBe(false);
   });
 
+  it("sends the package the one spelling of no format that it accepts", () => {
+    const body: Record<string, unknown> = { tools: [definition("f")], tool_choice: "required", response_format: { type: "text", extra: 1 } };
+    expect(prepareLoomRequest(MODEL, body, new Set(), ids)).toBeNull();
+    expect(body["response_format"]).toEqual({ type: "text" });
+  });
+
   it("leaves a free choice alone", () => {
     for (const choice of [undefined, null, "auto", "none"]) {
       const body: Record<string, unknown> = { tools: [definition("f")], tool_choice: choice };
@@ -150,6 +187,7 @@ describe("forced tool calls in the gateway (INFER-701)", () => {
     [{ tool_choice: "required", tools: [null] }, "tools"],
     [{ tool_choice: "required", tools: [{ type: "web_search" }] }, "tools"],
     [{ tool_choice: "required", tools: [definition("a b")] }, "tools"],
+    [{ tool_choice: "required", tools: [{ type: "function", function: { name: "f", strict: true, parameters: "" } }] }, "tools"],
     [{ tool_choice: "required", tools: [definition("f"), definition("f")] }, "tools"],
     [{ tool_choice: "required", tools: [{ type: "function", function: { name: "f", strict: true, parameters: { type: "object", properties: { a: { type: "string", format: "date" } } } } }] }, "tools"],
     [{ tool_choice: { type: "function", function: { name: "g" } }, tools: [definition("f")] }, "tool_choice"],

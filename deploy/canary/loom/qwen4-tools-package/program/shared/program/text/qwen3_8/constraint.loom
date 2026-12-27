@@ -98,6 +98,21 @@ func.def @constraint_format_is_text(%source: buffer, %begin: i64, %length: i64, 
   func.return %result : i1
 }
 
+// True for an array with at least one element, however it is spaced.
+func.def @constraint_array_filled(%source: buffer, %begin: i64, %length: i64) -> (i1) {
+  %c0_i64 = scalar.constant 0 : i64
+  %origin = index.constant 0 : offset
+  %bounded = scalar.assume %length [range(%length, 0, 2147483647)] : i64
+  %bytes = index.cast %bounded : i64 to offset
+  %begin_bound = scalar.assume %begin [range(%begin, 0, 9223372036854775807)] : i64
+  %begin_offset = index.cast %begin_bound : i64 to offset
+  %text = buffer.alloca<private> align(8) %bytes : buffer
+  buffer.copy %source[%begin_offset], %text[%origin], %bytes
+  %fields, %kind, %count = func.call @members(%text) : (buffer) -> (buffer, i32, i64)
+  %result = scalar.cmpi ne, %count, %c0_i64 : i64
+  func.return %result : i1
+}
+
 // Extends a sampling record with the request's constraint.
 func.def public @qwen38_constraint_options(%configuration: buffer, %request: buffer, %nonce: i64) -> (buffer) {
   %origin = index.constant 0 : offset
@@ -128,11 +143,14 @@ func.def public @qwen38_constraint_options(%configuration: buffer, %request: buf
     %named_tools = func.call @chat_equal(%key, %tools_key) : (buffer, buffer) -> (i1)
     %is_constraint = scalar.andi %named_constraint, %present : i1
     %is_format = scalar.andi %named_format, %present : i1
-    %two64 = scalar.constant 2 : i64
-    %listed = scalar.cmpi ugt, %value_length, %two64 : i64
     %array = scalar.cmpi eq, %value_type, %array_type : i64
-    %nonempty = scalar.andi %array, %listed : i1
-    %offers = scalar.andi %named_tools, %nonempty : i1
+    %lists = scalar.andi %named_tools, %array : i1
+    %offers = scf.if %lists -> (i1) {
+      %filled = func.call @constraint_array_filled(%request, %value_begin, %value_length) : (buffer, i64, i64) -> (i1)
+      scf.yield %filled : i1
+    } else {
+      scf.yield %false : i1
+    }
     %next = scf.if %is_constraint -> (buffer) {
       %string = scalar.cmpi eq, %value_type, %c0_i64 : i64
       %once = scalar.xori %found, %true : i1
@@ -199,6 +217,17 @@ func.def public @qwen38_constraint_options(%configuration: buffer, %request: buf
     %single32 = scalar.extui %single : i1 to i32
     %single_error = buffer.constant utf8("a tool call constraint cannot enforce response_format") : buffer
     func.call @require(%single32, %single_error) : (i32, buffer)
+    // tool_choice "none" removes <tool_call>, the only token that could begin the call.
+    %policy = buffer.view %configuration[%origin] : buffer -> view<6xi32>
+    %flags = view.load %policy[3] : view<6xi32> -> i32
+    %none_flag = scalar.constant 2 : i32
+    %zero = scalar.constant 0 : i32
+    %none_bits = scalar.andi %flags, %none_flag : i32
+    %callable = scalar.cmpi eq, %none_bits, %zero : i32
+    %possible = scalar.ori %document, %callable : i1
+    %possible32 = scalar.extui %possible : i1 to i32
+    %none_error = buffer.constant utf8("a tool call constraint cannot go with tool_choice none") : buffer
+    func.call @require(%possible32, %none_error) : (i32, buffer)
   }
   func.return %result : buffer
 }
