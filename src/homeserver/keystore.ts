@@ -6,6 +6,8 @@ import {
   AdminOperationDescribed,
   NotAnAdminOperation,
   rememberTouchRequired,
+  touchRequired,
+  touchSettingMissing,
   consumeApproval,
   createChallenge,
   gateAdminKeyWrite,
@@ -600,15 +602,24 @@ export function authorizeAdminKeyOperation(
     })();
   } catch (err) {
     if (err instanceof NotAnAdminOperation) return null;
-    if (err instanceof AdminOperationDescribed) return createChallenge(db, err.operation, now);
+    if (err instanceof AdminOperationDescribed) {
+      // Outside the rolled-back transaction, so it sticks even if the write is then refused.
+      if (touchRequired()) rememberTouchRequired(db);
+      return createChallenge(db, err.operation, now);
+    }
     throw err;
   }
   return null;
 }
 
-/** Called when the setting is confirmed on the host; see {@link rememberTouchRequired}. */
-export function recordTouchRequired(): void {
-  rememberTouchRequired(ksDb());
+/** The touch setting as admin key writes see it. Reading `required` also records it in the database. */
+export function touchState(): "required" | "off" | "missing" {
+  const db = ksDb();
+  if (touchRequired()) {
+    rememberTouchRequired(db);
+    return "required";
+  }
+  return touchSettingMissing(db) ? "missing" : "off";
 }
 
 /** A challenge that authorises nothing, to prove an enrolled key before the gate is switched on. */

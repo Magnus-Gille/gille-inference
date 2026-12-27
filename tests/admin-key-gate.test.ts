@@ -205,10 +205,17 @@ describe("touch gate for admin keys (INFER-341)", () => {
     expect(host("touch-status")).toMatchObject({ error: "", stdout: expect.stringMatching(/required[\s\S]*daily[\s\S]*backup/) });
     vi.stubEnv("HOMESERVER_ADMIN_KEY_TOUCH", undefined);
     expect(host(...MINT).error).toMatch(/^admin_signers_unusable: .*load gateway\.env/);
+    expect(host("touch-status")).toMatchObject({ stdout: "\n", error: expect.stringMatching(/not loaded/) });
     expect(aliases()).toEqual([]);
     vi.stubEnv("HOMESERVER_ADMIN_KEY_TOUCH", "off");
     expect(host(...MINT).error).toBe("");
     expect(vi.mocked(console.error).mock.calls.flat().join("\n")).toMatch(/keys\.admin-without-touch action=mint alias=boss/);
+  });
+
+  it("remembers the requirement from the first approval request, even if it is never used", () => {
+    expect(host("authorize", ...MINT).error).toBe("");
+    vi.stubEnv("HOMESERVER_ADMIN_KEY_TOUCH", undefined);
+    expect(host(...MINT).error).toMatch(/load gateway\.env/);
   });
 
   it("reports a host without the feature as off, not as a fault", () => {

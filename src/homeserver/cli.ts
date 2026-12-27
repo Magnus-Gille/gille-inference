@@ -38,11 +38,11 @@ import {
   type Tier,
   type InvitePublic,
   authorizeAdminKeyOperation,
-  recordTouchRequired,
+  touchState,
   createTouchTest,
   verifyTouchTest,
 } from "./keystore.js";
-import { SIGNERS_FILE_ENV, loadSigners, touchRequired, type AdminKeyApproval, type AdminKeyAuthorization, type AdminKeyChallenge } from "./admin-key-gate.js";
+import { SIGNERS_FILE_ENV, loadSigners, type AdminKeyApproval, type AdminKeyAuthorization, type AdminKeyChallenge } from "./admin-key-gate.js";
 import {
   STATIC_KEY_SWITCH_ENV,
   countStaticCredentials,
@@ -541,10 +541,12 @@ function cmdKeysTouch(sub: "authorize" | "touch-status" | "touch-test", args: Pa
   loadConfig(); // reads .env, like every other keys command
   if (sub === "touch-status") {
     for (const name of Object.keys(args.flags)) throw new Error(`keys touch-status: unknown flag --${name}`);
-    const required = touchRequired();
-    if (required) recordTouchRequired();
-    console.log(`touch for admin keys: ${required ? "required" : "off"}`);
-    if (!required && !process.env[SIGNERS_FILE_ENV]?.trim()) return;
+    const state = touchState();
+    if (state === "missing") {
+      throw new Error("the touch has been required here, but its setting is not loaded in this environment, so admin key changes are refused; load gateway.env");
+    }
+    console.log(`touch for admin keys: ${state}`);
+    if (state === "off" && !process.env[SIGNERS_FILE_ENV]?.trim()) return;
     for (const signer of loadSigners()) console.log(`  ${signer.name}  ${signer.type}  ${signer.fingerprint}`);
     return;
   }
@@ -1452,7 +1454,7 @@ async function main(): Promise<void> {
           "  tsx src/homeserver/cli.ts keys files --alias claude-connector --roots /home/magnus/blind-context/gille-inference   # ask files grant (INFER-524)\n" +
           "  tsx src/homeserver/cli.ts keys inventory --stale-days 30 [--scope ask | --plan | --static] [--json]   # --static is counts only and takes no --scope\n" +
           "  tsx src/homeserver/cli.ts keys restrict --alias harness --scope agent --expires-in 2592000 [--dry-run]\n" +
-          "  tsx src/homeserver/cli.ts keys revoke --scope ask [--confirm]   # ask ONLY; dry-run unless --confirm; REQUIRED before rolling the gateway back below the ask-scope version\n" +
+          "  tsx src/homeserver/cli.ts keys revoke --scope ask [--confirm]   # ask, render or maintenance ONLY; dry-run unless --confirm; REQUIRED before rolling the gateway back below the version that added the scope\n" +
           "  tsx src/homeserver/cli.ts keys stage --alias harness --scope agent --overlap 3600\n" +
           "  tsx src/homeserver/cli.ts keys authorize stage --alias gateway-owner --scope admin   # challenge for a security-key touch (INFER-341)\n" +
           "  tsx src/homeserver/cli.ts keys touch-status | keys touch-test   # is the touch gate on; prove an enrolled key\n" +

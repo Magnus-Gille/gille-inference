@@ -185,15 +185,21 @@ export function rememberTouchRequired(db: Database.Database): void {
   db.prepare(`INSERT OR IGNORE INTO admin_key_touch_seen (id, first_at) VALUES (1, ?)`).run(new Date().toISOString());
 }
 
-/** With the touch not required: refuse if the setting is missing, and log if it was turned off again. */
-function checkTouchNotSkipped(db: Database.Database, operation: AdminKeyOperation): void {
+/** True when the touch has been required on this database, but this process has no setting for it. */
+export function touchSettingMissing(db: Database.Database): boolean {
   ensureSchema(db);
-  if (db.prepare(`SELECT 1 FROM admin_key_touch_seen`).get() === undefined) return;
-  if ((process.env[TOUCH_SWITCH_ENV]?.trim() ?? "") === "") {
+  return (process.env[TOUCH_SWITCH_ENV]?.trim() ?? "") === ""
+    && db.prepare(`SELECT 1 FROM admin_key_touch_seen`).get() !== undefined;
+}
+
+/** With the touch not required: refuse if the setting is missing, and warn if it was turned off again. */
+function checkTouchNotSkipped(db: Database.Database, operation: AdminKeyOperation): void {
+  if (touchSettingMissing(db)) {
     throw new AdminKeyGateError("admin_signers_unusable",
       `a touch has been required here, but ${TOUCH_SWITCH_ENV} is not set in this environment; load gateway.env`);
   }
-  if (operation.action !== "test") {
+  const seen = db.prepare(`SELECT 1 FROM admin_key_touch_seen`).get() !== undefined;
+  if (seen && operation.action !== "test") {
     console.error(`[audit] keys.admin-without-touch action=${operation.action} alias=${operation.alias} (${TOUCH_SWITCH_ENV}=off)`);
   }
 }
