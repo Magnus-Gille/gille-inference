@@ -224,7 +224,6 @@ describe("deploy/research-sweep-weekly.sh and its unit", () => {
     copyFileSync(join(ROOT, "scripts/check-paused-jobs.sh"), join(dir, "scripts/check-paused-jobs.sh"));
     mkdirSync(join(dir, "out"));
     writeFileSync(join(dir, "out/proposals.json"), "last week");
-    writeFileSync(join(dir, "out/publish-due"), "");
     const source = readFileSync(WRAPPER, "utf8");
     const patched = source.replace("export PATH=", `export PATH=${join(dir, "bin")}:`);
     expect(patched).not.toBe(source);
@@ -244,36 +243,28 @@ describe("deploy/research-sweep-weekly.sh and its unit", () => {
     child.on("close", (code) => done({ code, out }));
   });
 
-  it("asks for the panel after success and after failure, and keeps the sweep's exit code", async () => {
-    for (const code of [0, 1]) {
+  it("removes last week's list and passes on how the sweep ended", async () => {
+    for (const [code, seen] of [[0, 0], [1, 1], [75, 1], [76, 1]] as const) {
       const dir = fakeRepo(code);
       const r = await run(dir);
       expect(existsSync(join(dir, "out/proposals.json"))).toBe(false); // last week's list
-      expect(r.code).toBe(code);
+      expect(r.code).toBe(seen);
       expect(r.out).toBe(`ARGS scripts/weekly-research-sweep.ts out=${dir}/out key=k\n`);
-      expect(existsSync(join(dir, "out/publish-due"))).toBe(true);
     }
-  });
-
-  it("creates its output directory on the first run", async () => {
-    const dir = fakeRepo(0);
-    rmSync(join(dir, "out"), { recursive: true });
-    expect((await run(dir)).code).toBe(0);
-    expect(existsSync(join(dir, "out/publish-due"))).toBe(true);
   });
 
   it("refuses to run with the Heimdall token anywhere in its process tree", async () => {
     const dir = fakeRepo(0);
     expect(await run(dir, { HEIMDALL_FLEET_TOKEN: "t" })).toEqual({ code: 1, out: "" });
-    expect(existsSync(join(dir, "out/publish-due"))).toBe(false);
   });
 
   it("keeps a smoke run away from the real output and Heimdall", async () => {
+    expect((await run(fakeRepo(1), { RESEARCH_SWEEP_SMOKE: "1" })).code).toBe(76);
     const dir = fakeRepo(0);
     const r = await run(dir, { RESEARCH_SWEEP_SMOKE: "1" });
+    expect(r.code).toBe(75);
     expect(r.out).toBe(`ARGS scripts/weekly-research-sweep.ts --smoke out=${dir}/out key=k\n`);
     expect(existsSync(join(dir, "out/proposals.json"))).toBe(true);
-    expect(existsSync(join(dir, "out/publish-due"))).toBe(false);
   });
 
   it("skips while something from the old job is alive, and fails when it cannot look", async () => {
@@ -284,8 +275,7 @@ describe("deploy/research-sweep-weekly.sh and its unit", () => {
     ]) {
       const dir = fakeRepo(0, running);
       const r = await run(dir);
-      expect(existsSync(join(dir, "out/publish-due"))).toBe(false);
-      expect(r).toMatchObject({ code: 0, out: expect.stringContaining("SKIP") });
+      expect(r).toMatchObject({ code: 75, out: expect.stringContaining("SKIP") });
       expect(r.out).not.toContain("ARGS");
     }
     const dir = fakeRepo(0);
@@ -307,8 +297,12 @@ describe("deploy/research-sweep-weekly.sh and its unit", () => {
   it("gives the Heimdall token to a unit of its own that starts when the sweep has ended", () => {
     const sweep = readFileSync(UNIT, "utf8");
     const panel = readFileSync(PANEL_UNIT, "utf8");
-    for (const line of ["After", "OnSuccess", "OnFailure"]) expect(sweep).toContain(`\n${line}=gille-research-panel.service\n`);
+    for (const line of ["Conflicts", "After", "OnSuccess", "OnFailure"]) expect(sweep).toContain(`\n${line}=gille-research-panel.service\n`);
+    expect(sweep).toContain("\nSuccessExitStatus=75\n");
     expect(sweep).not.toContain("research-panel.env");
+    // systemd checks conditions as root, so none may point where the sweep can write.
+    expect(panel).not.toMatch(/^Condition.*\/var\/lib/m);
+    expect(panel).not.toContain("ExecStart=-");
     expect(panel).toContain("\nEnvironmentFile=/etc/gille-inference/research-panel.env\n");
     expect(panel).not.toContain("research-sweep.env");
     const hardening = (unit: string) => unit.slice(unit.indexOf("BindReadOnlyPaths="));

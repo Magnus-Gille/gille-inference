@@ -12,14 +12,16 @@
 #
 # This process tree reads the open web, so it must never hold the Heimdall token: a parent's environment
 # can be read by every process of the same user. gille-research-panel.service publishes the result
-# afterwards, and only when this wrapper left the file `publish-due`.
+# afterwards. It is told how this unit ended, so the exit codes matter:
+#   0   a list was written: publish it
+#   75  skipped, or a smoke run that worked: publish nothing (counts as success in the unit)
+#   76  a smoke run that failed: publish nothing
+#   other, or killed: publish that the sweep failed
 #
 set -uo pipefail
 export PATH=/usr/bin:/bin:/usr/local/bin
 REPO="${RESEARCH_SWEEP_REPO:-/home/magnus/home-server-eval}"
 : "${RESEARCH_SWEEP_OUT:?set by the unit}" "${RESEARCH_OUTPUT_DIR:?set by the unit}"
-DUE="$RESEARCH_SWEEP_OUT/publish-due"
-rm -f -- "$DUE" || exit 1
 if [ -n "${HEIMDALL_FLEET_TOKEN:-}" ]; then
   echo "research-sweep: HEIMDALL_FLEET_TOKEN belongs in research-panel.env, not in this unit" >&2
   exit 1
@@ -35,18 +37,18 @@ if [ $? -gt 1 ]; then
   exit 1
 elif grep -qE '^RUNNING .*(research|gpu run)' <<<"$left"; then
   echo "research-sweep: SKIP: a prior sweep, research run or lease waiter is still running"
-  exit 0
+  exit 75
 fi
 
 if [ -n "${RESEARCH_SWEEP_SMOKE:-}" ]; then
-  exec "$TSX" scripts/weekly-research-sweep.ts --smoke
+  "$TSX" scripts/weekly-research-sweep.ts --smoke && exit 75
+  exit 76
 fi
 
-# A sweep that fails before its first line must not leave last week's list to be published again.
+# Exit 0 must mean that this run wrote the list, so last week's goes first.
 rm -f -- "$RESEARCH_SWEEP_OUT/proposals.json" || exit 1
-# Set before the sweep, so that a failed or killed sweep is published as a failure.
-mkdir -p -- "$RESEARCH_SWEEP_OUT" && : > "$DUE" || exit 1
 "$TSX" scripts/weekly-research-sweep.ts
 rc=$?
 [ "$rc" -eq 0 ] || echo "research-sweep: FAILED or stopped early (exit $rc)" >&2
+[ "$rc" -eq 75 ] || [ "$rc" -eq 76 ] && rc=1 # reserved for the cases above
 exit "$rc"

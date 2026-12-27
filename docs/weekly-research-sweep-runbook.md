@@ -56,8 +56,13 @@ The journal gets stages, counts and error classes, not the model's search querie
 The search helper is a separate process and gets no key or token.
 
 The Heimdall token is not in the sweep unit at all. A second unit, `gille-research-panel.service`, has it
-and starts when every process of the sweep is gone, also after a failed sweep. Smoke runs and skipped
-runs publish nothing. The sweep refuses to start if the token is in its own settings.
+and starts when every process of the sweep is gone, also after a failed sweep. The two units conflict, so
+they never run at the same time. systemd tells the panel unit how the sweep ended: a failed sweep is
+always shown as failed, and smoke runs and skipped runs publish nothing. The sweep refuses to start if the
+token is in its own settings.
+
+If the push fails, the panel unit fails. Start it again by hand to retry, but not while a sweep is running,
+because that stops the sweep.
 
 Search queries go to the search engines behind `ddgs`, and page addresses go to `r.jina.ai`, as before.
 
@@ -117,8 +122,11 @@ Each step on the M5 needs the ticket and the owner's yes. The unit has not yet r
 
    ```bash
    sudo systemctl start gille-research-sweep.service
-   sudo journalctl -u gille-research-sweep.service -n 60
+   sudo journalctl -u gille-research-sweep.service -u gille-research-panel.service -n 60
    ```
+
+   With Heimdall settings in place, the panel unit must have started afterwards and logged "nothing to
+   push". That proves that systemd links the two units as intended, which has not been tried yet.
 
 7. `sudo systemctl enable --now gille-research-sweep.timer` starts the weekly runs.
 
