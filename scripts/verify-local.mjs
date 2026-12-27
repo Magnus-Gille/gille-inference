@@ -25,10 +25,13 @@ const REQUIRED_WORKFLOWS = [
   ['keyvault-macos.yml', 'Keyvault macOS', ['keyvault-macos']],
   ['restart-guard.yml', 'Restart guard', ['restart-guard']],
   ['runtime-producer-channel.yml', 'C++ runtime producer channel', ['runtime-producer-channel']],
+  ['secret-scan-branches.yml', 'Secret scan of all branches', ['all-branches']],
 ];
 const CLIENT_WORKFLOW = ['client-compatibility.yml', 'Client compatibility', ['client']];
 // Workflows that run only when their own paths change.
 const PATH_FILTERED_WORKFLOWS = new Map([['gate-d-sandbox.yml', 'Gate D'], ['keyvault-macos.yml', 'Keyvault']]);
+// Scans every branch on every push, so it has no branch filter and no pull-request run.
+const ALL_BRANCHES_WORKFLOW = 'secret-scan-branches.yml';
 const CODE_HEALTH_SCHEDULES = ['17 4 * * *', '47 4 * * 1'];
 const EXPECTED_CHECKS = [
   ['Accounted host policy', 'accounted-host-policy', 'accounted-host-policy'],
@@ -51,6 +54,7 @@ const EXPECTED_CHECKS = [
   ['Portal visual verification', 'portal-visual', 'Portal desktop and mobile states'],
   ['Keyvault macOS', 'keyvault-macos', 'keyvault-macos'],
   ['Restart guard', 'restart-guard', 'restart-guard'],
+  ['Secret scan of all branches', 'all-branches', 'Secrets on any branch'],
   ['C++ runtime producer channel', 'runtime-producer-channel', 'runtime-producer-channel'],
 ];
 const COMMANDS = [
@@ -104,12 +108,21 @@ function workflowInfo(root, definition) {
   const jobs = parseWorkflowJobs(source);
   if (file === CLIENT_WORKFLOW[0]) validateClientCompatibilityMatrix(source, jobs);
   if (file === 'dependency-compatibility.yml') validateDependencyCompatibilityWorkflow(source);
-  const expectedTriggers = file === 'code-health.yml' ? ['pull_request', 'schedule', 'workflow_dispatch'] : ['push', 'pull_request'];
+  const expectedTriggers = file === 'code-health.yml' ? ['pull_request', 'schedule', 'workflow_dispatch']
+    : file === ALL_BRANCHES_WORKFLOW ? ['push'] : ['push', 'pull_request'];
   for (const trigger of expectedTriggers) {
     if (!new RegExp(`^  ${trigger}:\\s*$`, 'm').test(source)) throw new Error(`${file} is missing expected ${trigger} trigger`);
   }
   if (file === 'ci.yml' && !/branches:\s*\[main,\s*aider-eval\/base\]/.test(source)) throw new Error('ci.yml push branch coverage changed');
-  if (file !== 'ci.yml' && file !== 'code-health.yml' && !/branches:\s*\[main\]/.test(source)) throw new Error(`${file} push branch coverage changed`);
+  if (file === ALL_BRANCHES_WORKFLOW) {
+    if (!/^on:\n  push:\n\n?permissions:/m.test(source) || /^\s+(?:- )?["']?(?:if|continue-on-error)["']?\s*:/m.test(source)) throw new Error(`${file} must run on every push`);
+    // A shallow checkout would scan one commit and still pass.
+    if (!source.includes('          fetch-depth: 0\n')) throw new Error(`${file} must check out all history`);
+    for (const command of ['scripts/verify-branch-secret-scan.sh', 'scripts/scan-branch-secrets.sh .']) {
+      if (!source.includes(`        run: ${command}\n`)) throw new Error(`${file} no longer runs ${command}`);
+    }
+  }
+  if (file !== 'ci.yml' && file !== 'code-health.yml' && file !== ALL_BRANCHES_WORKFLOW && !/branches:\s*\[main\]/.test(source)) throw new Error(`${file} push branch coverage changed`);
   if (file === 'code-health.yml') {
     for (const fragment of ["'17 4 * * *'", "'47 4 * * 1'", "vars.CODE_HEALTH_COLLECTION_ENABLED == 'true'", "github.ref == 'refs/heads/main'", 'collect_static:']) {
       if (!source.includes(fragment)) throw new Error(`code-health.yml expected gate/input missing: ${fragment}`);
@@ -209,6 +222,7 @@ function conditionsFor(workflow, job) {
     push: [], pull_request: ['conformance-only'], schedule: CODE_HEALTH_SCHEDULES,
     workflow_dispatch: ['main-only', 'collect_static input; default true'],
   };
+  if (workflow.file === ALL_BRANCHES_WORKFLOW) return { push: ['all branches'], pull_request: [] };
   if (workflow.file === 'ci.yml') return { push: ['main', 'aider-eval/base'], pull_request: ['all branches'] };
   if (workflow.file === 'proxy-activity.yml') return { push: ['main'], pull_request: ['all branches'] };
   if (workflow.file === 'client-compatibility.yml') return { push: ['main'], pull_request: ['all branches'] };
@@ -218,6 +232,8 @@ function conditionsFor(workflow, job) {
 function applies(workflow, event, branch, schedule) {
   // The invocation does not say which files changed, so its receipt cannot be demanded.
   if (PATH_FILTERED_WORKFLOWS.has(workflow.file)) return false;
+  // A finding here can belong to another branch, so it does not decide this revision's receipt.
+  if (workflow.file === ALL_BRANCHES_WORKFLOW) return false;
   if (workflow.file === 'code-health.yml') {
     if (event === 'pull_request') return true;
     if (event === 'schedule') return CODE_HEALTH_SCHEDULES.includes(schedule);
