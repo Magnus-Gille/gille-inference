@@ -204,19 +204,27 @@ release_ready() {  # the marker alone is not enough: an interrupted cleanup can 
 }
 
 drop_release() {  # marker first, so an interruption leaves an incomplete tree, never a marker without one
-  rm -f "$1.complete" && rm -rf "$1"
+  rm -f "$1.complete" "$1.used" && rm -rf "$1"
 }
 
-prune_releases() {  # keep the current release and the one used most recently before it
+mark_used() {  # $1 passed verification: its .used time orders the releases for prune_releases
+  [ ! -d "$1" ] || touch "$1.used"
+}
+
+prune_releases() {  # keep the current release and the last one before it that passed verification
   local path name keep='' newest=''
   local re='^[0-9a-f]{12}-py[0-9.]+-[0-9a-f]{16}$'
-  for path in "$OPT"/*.complete; do
-    name=$(basename "$path" .complete)
-    [[ $name =~ $re ]] && [ "$OPT/$name" != "$RELEASE" ] && [ -d "$OPT/$name" ] || continue
-    if [ -z "$newest" ] || [ "$path" -nt "$newest" ]; then newest=$path keep=$OPT/$name; fi
+  local kind
+  for kind in used complete; do   # without any verified release, the last one that was built
+    [ -z "$keep" ] || break
+    for path in "$OPT"/*."$kind"; do
+      name=$(basename "$path" ".$kind")
+      [[ $name =~ $re ]] && [ "$OPT/$name" != "$RELEASE" ] && [ -d "$OPT/$name" ] || continue
+      if [ -z "$newest" ] || [ "$path" -nt "$newest" ]; then newest=$path keep=$OPT/$name; fi
+    done
   done
   for path in "$OPT"/*; do
-    name=$(basename "$path" .complete)
+    name=$(basename "$path"); name=${name%.complete}; name=${name%.used}
     [[ $name =~ $re ]] || continue
     case $OPT/$name in "$RELEASE"|"$keep") continue ;; esac
     [ -e "$path" ] || continue   # already removed together with its marker or tree
@@ -256,15 +264,20 @@ read_served() {  # what the last install served; before the record existed the p
   OLD_WEB_PORT=${BASH_REMATCH[1]} OLD_IP=${BASH_REMATCH[2]} OLD_PORT=${BASH_REMATCH[3]} OLD_GW=${BASH_REMATCH[4]}
 }
 
-serve_off_old() {  # after a port change: turn off our page on the port the last install used
+serve_off_old() {  # after a port change: turn off our page on the old port; fails when it may still be there
   [ "$OLD_WEB_PORT" != "$WEB_PORT" ] || return 0
   local other
-  if other=$(serve_check "" "$OLD_WEB_PORT") && [ -z "$other" ]; then serve_off "$OLD_WEB_PORT"
+  if other=$(serve_check "" "$OLD_WEB_PORT") && [ -z "$other" ]; then
+    serve_off "$OLD_WEB_PORT"
+    other=$(serve_check ours "$OLD_WEB_PORT") && [ -z "$other" ] && return 0
+    echo "NOTE: could not turn off the page on old tailscale serve port $OLD_WEB_PORT: tailscale serve status"
   else echo "NOTE: old tailscale serve port $OLD_WEB_PORT holds other entries (${other:-status unreadable}); left as is: tailscale serve status"; fi
+  return 1
 }
 
 # Prints problems with port $2 (default $WEB_PORT): foreign handlers, Funnel, and (with "full")
-# missing mounts. Handlers of the last install count as ours, but not as present.
+# missing mounts. Handlers of the last install count as ours, but not as present. "ours" prints our
+# handlers that serve_off can turn off.
 serve_check() {
   local st; st=$(timeout 10 tailscale serve status --json 2>/dev/null) || return 1
   printf '%s' "$st" | MODE=${1:-} WEB_PORT=${2:-$WEB_PORT} OLD_IP=$OLD_IP OLD_PORT=$OLD_PORT OLD_GW=$OLD_GW WEB=$WEB TS_IP=$TS_IP PORT=$PORT GW=$GATEWAY_PORT HOSTPORT="$TS_DNS:${2:-$WEB_PORT}" python3 -I -c '
@@ -285,7 +298,7 @@ for hp, on in (cfg.get("AllowFunnel") or {}).items():
 tcp = (cfg.get("TCP") or {}).get(e["WEB_PORT"])
 if tcp is not None and {k for k, v in tcp.items() if v} != {"HTTPS"}:
     bad.append("tcp:%s %s" % (e["WEB_PORT"], sorted(tcp)))
-seen, stale = {}, []
+seen, stale, ours = {}, [], []
 if tcp is not None:
     for hp, web in (cfg.get("Web") or {}).items():
         if not hp.endswith(":" + e["WEB_PORT"]):
@@ -296,10 +309,14 @@ if tcp is not None:
                 bad.append("%s%s" % (hp, mount))
             elif hp != e["HOSTPORT"]:
                 stale.append("%s%s" % (hp, mount))  # ours under an old MagicDNS name (rename)
-            elif mine[mount] == h:
-                seen[mount] = True
+            else:
+                ours.append("%s%s" % (hp, mount))
+                if mine[mount] == h:
+                    seen[mount] = True
 if e["MODE"] == "stale":
     bad = stale
+if e["MODE"] == "ours":
+    bad = ours
 if e["MODE"] == "full":
     bad += ["missing:%s" % m for m in sorted(mine) if m not in seen]
 print(" ".join(bad))'
@@ -353,10 +370,11 @@ if [ "$ACTION" = remove ]; then
   # Then the phone page, best effort: needs Tailscale up; never blocks the stop above.
   if [ -z "$TS_IP" ] || ! command -v python3 >/dev/null; then
     echo "NOTE: Tailscale or python3 unavailable; turn the page off later: tailscale serve --https=$WEB_PORT off"
+    [ "$OLD_WEB_PORT" = "$WEB_PORT" ] || echo "NOTE: and on its old port: tailscale serve --https=$OLD_WEB_PORT off"
   else
     if other=$(serve_check) && [ -z "$other" ]; then serve_off
     else echo "NOTE: tailscale serve port $WEB_PORT holds other entries (${other:-status unreadable}); left as is: tailscale serve status"; fi
-    serve_off_old
+    serve_off_old || true
   fi
   nft delete table inet $TABLE 2>/dev/null || true
   nft delete table inet ${TABLE}_in 2>/dev/null || true
@@ -509,7 +527,12 @@ check_clients
 preflight
 exec 8>/run/lock/hermes-voice-install.lock
 flock -n 8 || die "another install is running"
-trap 'echo "aborting: stopping $UNIT"; serve_off; serve_off_old; systemctl disable --now "$UNIT" "$GUARD" 2>/dev/null || true; rm -rf "${STAGE:-/nonexistent}"' EXIT
+trap 'echo "aborting: stopping $UNIT"; serve_off; serve_off_old || true; systemctl disable --now "$UNIT" "$GUARD" 2>/dev/null || true; rm -rf "${STAGE:-/nonexistent}"' EXIT
+# The unit is enabled only after a finished install, so the release it runs now passed verification.
+if systemctl is-enabled --quiet "$UNIT" 2>/dev/null; then
+  running=$(systemctl show -p ExecStart --value "$UNIT" | sed -n 's#.*path=\(/opt/hermes-voice/[0-9a-z.-]*\)/venv/bin/python .*#\1#p' | head -n1)
+  [ -z "$running" ] || mark_used "$running"
+fi
 systemctl disable --now "$UNIT" "$GUARD" 2>/dev/null || true
 
 echo "== 1. Accounts"
@@ -600,7 +623,7 @@ chown -R root:root "$RELEASE"; chmod -R go-w "$RELEASE"
 systemd-run --wait --pipe --collect --quiet --uid=65534 --gid=65534 -p IPAddressDeny=any -p ProtectSystem=strict \
   -p PrivateTmp=yes -E HOME=/nonexistent "$RELEASE/venv/bin/python" -I -c 'import piper, aiohttp, gateway.platforms.api_server' \
   || { drop_release "$RELEASE"; die "release smoke test failed; removed, run install again"; }
-touch "$MARKER"   # its time is when the release was last installed (prune_releases)
+[ -f "$MARKER" ] || : > "$MARKER"
 echo "release OK ($RELEASE)"
 
 echo "== 4. Config and keys"
@@ -855,8 +878,10 @@ echo "== 7. Phone page (INFER-617)"
 install -d -m 0755 -o root -g root "$WEB"
 install -m 0644 -o root -g root "$HERE/web/index.html" "$WEB/index.html.new"; mv "$WEB/index.html.new" "$WEB/index.html"
 printf '%s\n' "$OWNER_LOGIN" > "$ETC/owner.new"; chmod 0644 "$ETC/owner.new"; mv "$ETC/owner.new" "$ETC/owner"
-serve_off_old
-printf '%s\n' "$WEB_PORT $TS_IP $PORT $GATEWAY_PORT" > "$SERVED.new"; chmod 0644 "$SERVED.new"; mv "$SERVED.new" "$SERVED"
+# While the old port is not confirmed clear, the record keeps it, so the next install or remove tries again.
+if serve_off_old; then
+  printf '%s\n' "$WEB_PORT $TS_IP $PORT $GATEWAY_PORT" > "$SERVED.new"; chmod 0644 "$SERVED.new"; mv "$SERVED.new" "$SERVED"
+fi
 serve_off   # preflight proved port $WEB_PORT holds nothing foreign; re-adding is version-independent
 tailscale serve --bg --https="$WEB_PORT" --set-path / "$WEB" >/dev/null
 tailscale serve --bg --https="$WEB_PORT" --set-path /hermes "http://$TS_IP:$PORT/v1" >/dev/null
@@ -866,6 +891,7 @@ stale=$(serve_check stale || true)
 [ -z "$stale" ] || echo "NOTE: old serve entries from before a rename (harmless, unreachable name): $stale. Clear with tailscale serve get-config/set-config if wanted."
 systemctl enable "$UNIT"
 trap 'rm -rf "${STAGE:-/nonexistent}"' EXIT
+mark_used "$RELEASE"
 prune_releases || echo "NOTE: old releases in $OPT could not be removed; the installation itself is complete"
 echo "== Done. Hermes API server: http://$TS_IP:$PORT/v1 (direct clients: ${CLIENT_IPS:-none})."
 echo "   Phone page: $WEB_ORIGIN/  (tailnet only)"

@@ -45,8 +45,8 @@ function addTree(name: string): void {
   writeFileSync(join(bin, "python"), "#!/bin/sh\n");
   chmodSync(join(bin, "python"), 0o755);
 }
-function addMarker(name: string, usedAt: number): void {
-  const marker = join(opt, `${name}.complete`);
+function addMarker(name: string, usedAt: number, kind = "complete"): void {
+  const marker = join(opt, `${name}.${kind}`);
   writeFileSync(marker, "");
   utimesSync(marker, usedAt, usedAt);
 }
@@ -89,6 +89,17 @@ describe("releases", () => {
     expect(bash(["drop_release", "prune_releases"], "prune_releases")).toEqual({ status: 0, out: "" });
   });
 
+  it("prefers a release that passed verification over a newer one that did not", () => {
+    for (const [name, builtAt] of [[CURRENT, 4000], [HALF, 3000], [PREVIOUS, 1000]] as const) {
+      addTree(name);
+      addMarker(name, builtAt);
+    }
+    // HALF was built and then failed verification; PREVIOUS ran until then.
+    expect(bash(["mark_used"], `mark_used "$OPT/${PREVIOUS}"; mark_used "$RELEASE"; mark_used "$OPT/not-there"`).status).toBe(0);
+    expect(bash(["drop_release", "prune_releases"], "prune_releases").out.trim()).toBe(`removed old release ${HALF}`);
+    expect(readdirSync(opt).filter((name) => !name.endsWith(".complete") && !name.endsWith(".used")).sort()).toEqual([CURRENT, PREVIOUS].sort());
+  });
+
   it("gives a changed build script a new build id", () => {
     const line = /BUILD_ID=\$\([^]*?cut -c1-16\)/.exec(SCRIPT)![0];
     const env = Object.fromEntries(["HERMES_COMMIT", "PY_URL", "PY_SHA256", "VOICE_URL", "VOICE_TGZ_SHA256", "VOICE_ONNX_SHA256", "VOICE_JSON_SHA256"].map((k) => [k, "x"]));
@@ -115,7 +126,7 @@ describe.skipIf(!HAS_TIMEOUT)("tailscale serve after a port change", () => {
     mkdirSync(join(dir, "bin"), { recursive: true });
     writeFileSync(join(dir, "status.json"), JSON.stringify(status));
     rmSync(join(dir, "log"), { force: true });
-    writeFileSync(join(dir, "bin/tailscale"), `#!/bin/bash\nif [ "$2" = status ]; then cat "${dir}/status.json"; else echo "$*" >>"${dir}/log"; fi\n`);
+    writeFileSync(join(dir, "bin/tailscale"), `#!/bin/bash\nif [ "$2" = status ]; then cat "${dir}/status.json"; else echo "$*" >>"${dir}/log"; [ -n "\${STUCK:-}" ] || echo '{}' >"${dir}/status.json"; fi\n`);
     chmodSync(join(dir, "bin/tailscale"), 0o755);
     if (opts.served !== undefined) writeFileSync(join(dir, "served"), opts.served);
     const r = bash(SERVE, `read_served\n${body}`, {
@@ -138,9 +149,16 @@ describe.skipIf(!HAS_TIMEOUT)("tailscale serve after a port change", () => {
 
   it("leaves the old port alone when it also holds someone else's entry", () => {
     const r = serve(page(8446, 8642, { "/other": { Proxy: "http://127.0.0.1:9" } }), "serve_off_old", { webPort: 8447 });
-    expect(r.status).toBe(0);
+    expect(r.status).toBe(1);
     expect(r.out).toContain("/other");
     expect(r.off).toEqual([]);
+  });
+
+  it("reports that the old port is not clear, so that the record keeps it", () => {
+    const r = serve(page(8446, 8642), "export STUCK=1\nserve_off_old || echo kept", { webPort: 8447 });
+    expect(r.out).toContain("could not turn off");
+    expect(r.out).toContain("kept");
+    expect(SCRIPT).toMatch(/if serve_off_old; then\n  printf .*> "\$SERVED\.new"/);
   });
 
   it("recognises its own entries after the API port changed, but does not count them as served", () => {

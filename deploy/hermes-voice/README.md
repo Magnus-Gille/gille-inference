@@ -17,7 +17,7 @@ narrow, capped sandbox and a scoped guest key, never a general account on the bo
 | Gateway key | guest, `scope=inference`, models `qwen4-35b-a3b,whisper-1`, 90 days. Guest traffic is content-blind (no owner content log) |
 | Tools | `toolsets: []`, API-server toolset `[memory]`; terminal, file, code execution, browser, web, delegation, cron, skills, MCP disabled. `/etc/hermes-voice/config.yaml` is root-owned and bind-mounted read-only over `$HERMES_HOME/config.yaml` |
 | Disk | 2 GiB ext4 image `/var/lib/hermes-voice.img` mounted `nosuid,nodev,noexec` at `/var/lib/hermes-voice`; the agent's only persistent writable path (`ProtectSystem=strict`, `ProtectHome=yes`). `/tmp` (256 MiB), `/var/tmp` (64 MiB) and a private `/dev/shm` (64 MiB, `PrivateIPC`) are RAM-backed and counted in the memory cap. Host UNIX sockets that could carry traffic out (systemd-resolved, D-Bus, snapd, tailscaled) are hidden. Abstract-namespace UNIX sockets cannot be hidden without a private network namespace; none on the M5 is known to carry traffic out. `/var/lib`, `/opt`, `/srv`, `/mnt` and `/media` are empty in the unit except the release (read-only) and the state |
-| Code | Hermes `f97608f` (tag `v2026.9.24`) on its own pinned CPython 3.13.18 (python-build-standalone `20261211`, x86_64 only, SHA-256 pinned; Hermes needs 3.11–3.13 and the M5's Ubuntu 26.04 ships only 3.14), dependencies hash-locked from upstream `uv.lock` (`requirements/`), editable install of a root-owned source tree under `/opt/hermes-voice/<commit>-py<version>-<build id>` (the build id hashes every pin and the build script, so a changed input builds a new release; a finished `install` keeps the current release and the one used before it, and deletes older ones) (upstream refuses wheel builds). Built by the separate locked account `hermes-voice-build` with network, then owned by root |
+| Code | Hermes `f97608f` (tag `v2026.9.24`) on its own pinned CPython 3.13.18 (python-build-standalone `20261211`, x86_64 only, SHA-256 pinned; Hermes needs 3.11–3.13 and the M5's Ubuntu 26.04 ships only 3.14), dependencies hash-locked from upstream `uv.lock` (`requirements/`), editable install of a root-owned source tree under `/opt/hermes-voice/<commit>-py<version>-<build id>` (the build id hashes every pin and the build script, so a changed input builds a new release; a finished `install` keeps the current release and the last one before it that passed verification, and deletes the others) (upstream refuses wheel builds). Built by the separate locked account `hermes-voice-build` with network, then owned by root |
 | TTS | Piper 1.8.0 (CPU) with `sv-se-nst-medium` (CC0, KBLab/NST), pinned by SHA-256; `tts.provider: piper`. `edge-tts` is not installed, so nothing goes to Microsoft's cloud. With the chat-only surface nothing on the server speaks to the client yet: the client runs Piper itself (below) |
 | Caps | `MemoryHigh=3G`, `MemoryMax=4G`, no swap, `CPUQuota=400%`, `TasksMax=256`, `OOMScoreAdjust=800` |
 
@@ -139,7 +139,8 @@ drop-ins named `49-hermes-voice*`.
   clears them.
 - `install` records the ports it serves in `/etc/hermes-voice/served`. If a later version uses other
   ports, `install` and `remove` turn off the page on the old one, unless that port also holds entries
-  that are not this page's; then they name them and leave it.
+  that are not this page's; then they name them and leave it. The old
+  port stays in the record until it is clear, so the next run tries again.
 - `install` records the owner's tailnet login in `/etc/hermes-voice/owner`; `verify` and `pair` use
   it. `OWNER_LOGIN=<login>` on `install` overrides it (needed on a tagged node).
 - `install` re-renders the client allow-list from `CLIENT_IPS` each run: re-running it without the
