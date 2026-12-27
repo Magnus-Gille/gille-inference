@@ -42,7 +42,7 @@ const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(HERE, '../..');
 const CONTRACT_ROOT = path.resolve(ROOT, 'contracts/grimnir-code-health-v1');
 const EXPECTED_CI_WORKFLOW_DIGEST = '641cf10fb3d1b8bb01c43195eea17ebf6a4d297ae631c482e24a35ff66c5eb48';
-const EXPECTED_VENDOR_PROVENANCE_SHA256 = '92e9f60f34a8d279c6ad4d017a1adfa017bc79a814babee77b2ad82580cbe65f';
+const EXPECTED_VENDOR_PROVENANCE_SHA256 = '56e42194e78510563d50e5102176680a3033f606b0fdb644498b2ace06299d2e';
 const COMPLEXITY_THRESHOLD = 20;
 const PROCESS_TIMEOUT_MS = 60_000;
 const PROCESS_STDOUT_LIMIT = 10_000_000;
@@ -1280,7 +1280,7 @@ export async function checkVendorContract(contractRoot = CONTRACT_ROOT) {
   if (digest(provenanceBytes) !== EXPECTED_VENDOR_PROVENANCE_SHA256) throw new Error('vendored contract provenance digest mismatch');
   const manifest = JSON.parse(provenanceBytes.toString('utf8'));
   if (manifest.contract_version !== '1.0' || manifest.source_repository !== 'Magnus-Gille/grimnir'
-    || manifest.source_revision !== '7df005ce952a52816597d9888da977d689a631fd' || manifest.files.length !== 10) {
+    || manifest.source_revision !== '0a36a7ae506326d4e7caf0765fe96c4930d89107' || manifest.files.length !== 10) {
     throw new Error('vendored contract provenance does not identify the frozen shared contract');
   }
   for (const item of manifest.files) {

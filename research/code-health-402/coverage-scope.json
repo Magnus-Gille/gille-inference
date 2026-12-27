@@ -15,6 +15,7 @@
     "tests/deploy-gateway.test.ts",
     "tests/gate-d-external-corpus.test.ts",
     "tests/gate-d-prompt-variant.test.ts",
+    "tests/gate-d-sandbox.test.ts",
     "tests/harness-session.test.ts",
     "tests/krutrok-egress.test.ts",
     "tests/krutrok-render.test.ts",
