@@ -14,7 +14,8 @@ StateDirectoryMode=0700
 # No ProtectHome, PrivateTmp or PrivateDevices: needrestart compares mapped files with those on disk and
 # would take a hidden file for a replaced one.
 ProtectSystem=strict
-ReadWritePaths=/run
+# /tmp: needrestart makes a temporary directory there when a Python or Ruby service runs.
+ReadWritePaths=/run /tmp
 PrivateNetwork=yes
 RestrictAddressFamilies=AF_UNIX AF_NETLINK
 NoNewPrivileges=yes

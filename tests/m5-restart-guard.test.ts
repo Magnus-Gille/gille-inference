@@ -28,9 +28,9 @@ function guard(command: string, now = NOW) {
   const r = spawnSync("python3", ["-I", GUARD, command, "--root", root, "--bin", `${join(root, "bin")}:/usr/bin:/bin`, "--now", String(now)], { encoding: "utf8" });
   return { code: r.status, out: r.stdout, err: r.stderr };
 }
-function update(now = NOW): any {
+function update(now = NOW, err = ""): any {
   const r = guard("update", now);
-  expect(r.err).toBe("");
+  expect(r.err).toBe(err);
   expect(r.code).toBe(0);
   return JSON.parse(get("run/m5-restart-guard/state.json"));
 }
@@ -121,7 +121,7 @@ describe("m5-restart-guard: busy or idle", () => {
 });
 
 describe("m5-restart-guard: services on old libraries", () => {
-  const at = (t: number) => { activity({}, t); return update(t); };
+  const at = (t: number, err = "") => { activity({}, t); return update(t, err); };
 
   it("remembers since when, scans once an hour, and lists only the excluded services", () => {
     stale("home-gateway.service", "claude-rc-dronelab.service", "docker.service", "ssh.service");
@@ -162,11 +162,22 @@ describe("m5-restart-guard: services on old libraries", () => {
     put("run/reboot-required", "x");
     at(NOW);
     put("nr", "");
-    expect(at(NOW + 3600)).toMatchObject({ scan_at: NOW, deferred: [{ since: NOW }], reboot_required_since: NOW });
+    expect(at(NOW + 3600, "needrestart did not list services (exit 0)\n")).toMatchObject({ scan_at: NOW, deferred: [{ since: NOW }], reboot_required_since: NOW });
     put("proc/sys/kernel/random/boot_id", "boot-2\n");
     rmSync(join(root, "run/reboot-required"));
     stale();
     expect(at(NOW + 3700)).toMatchObject({ scan_at: NOW + 3700, deferred: [], reboot_required_since: null });
+  });
+});
+
+describe("m5-restart-guard: status", () => {
+  it("fails until a library scan has worked, so that the installer notices", () => {
+    put("nr", "");
+    update(NOW, "needrestart did not list services (exit 0)\n");
+    expect(guard("status")).toMatchObject({ code: 1, out: expect.stringContaining("last library scan: never") });
+    stale();
+    update(NOW + 3600);
+    expect(guard("status", NOW + 3600).code).toBe(0);
   });
 });
 
