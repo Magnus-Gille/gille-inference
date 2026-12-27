@@ -57,15 +57,15 @@ import { classifyTask, isKnownTaskType, TASK_TYPES } from "../src/homeserver/tax
 import { loadConfig } from "../src/homeserver/config.js";
 import {
   CaptureSuppressionError,
-  describeHttpFailure,
-  parseRetryAfterMs,
-  postSuppressedChat,
-  probeWithoutKey,
-  readKeyCapabilities,
-  failedBeforeDispatch,
-  isOwnAddress,
+  JobAuthError,
+  JobBusyError,
+  MAX_CONSECUTIVE_BLOCKED_CALLS,
+  callJobChat,
+  checkJobGateway,
+  cooldownAfterMs,
   resolveGatewayJobTarget,
-  type GatewayCheck,
+  retryWhileBusy,
+  sleepMs,
   type GatewayJobTarget,
 } from "../src/homeserver/gateway-job-client.js";
 
@@ -363,52 +363,17 @@ export function resolveReplayTarget(
   });
 }
 
-/** The gateway rejected the key (401/403): no later row can succeed, so the run must stop. */
-export class ReplayAuthError extends Error {}
+// The shared job rules under the replay's own names.
+export {
+  JobAuthError as ReplayAuthError,
+  JobBusyError as ReplayBusyError,
+  cooldownAfterMs as cooldownAfterRowMs,
+  retryWhileBusy as replayWithRetry,
+};
 
-/** The gateway is busy, in maintenance, or not reachable, and the call was not run; it may succeed later. */
-export class ReplayBusyError extends Error {
-  constructor(message: string, readonly retryAfterMs: number | null = null) {
-    super(message);
-  }
-}
-
-/**
- * Check the target before any prompt is sent. First without the key: only this machine's own
- * authenticating listener gets it. Then with it: the gateway must advertise the capture opt-out, and
- * the key must be the job's own (owner, inference only, this one model).
- */
-export async function checkReplayGateway(target: GatewayJobTarget, model: string): Promise<void> {
-  if (!(await isOwnAddress(new URL(target.baseUrl).hostname))) {
-    throw new Error("REPLAY_GATEWAY_URL is not provably an address of this machine; nothing was sent to it");
-  }
-  const read = async <T extends GatewayCheck>(call: (signal: AbortSignal) => Promise<T>): Promise<T> => {
-    let check: T;
-    try {
-      check = await call(AbortSignal.timeout(10_000));
-    } catch (err) {
-      // Both checks are reads, so any transport failure may be repeated.
-      throw new ReplayBusyError(`gateway check failed: ${err instanceof Error ? err.message : String(err)}`);
-    }
-    if (check.status === 429 || check.status >= 500) {
-      throw new ReplayBusyError(`gateway check failed: HTTP ${check.status}`, check.retryAfterMs);
-    }
-    return check;
-  };
-  const bare = (await read((signal) => probeWithoutKey(target.baseUrl, signal))).status;
-  if (bare !== 401) {
-    throw new Error(`REPLAY_GATEWAY_URL does not refuse a request without a key (HTTP ${bare}), so it is not the gateway; nothing was sent to it`);
-  }
-  const key = await read((signal) => readKeyCapabilities(target, signal));
-  if (key.status === 401 || key.status === 403) throw new ReplayAuthError(`the gateway rejected the key (HTTP ${key.status})`);
-  if (!key.supported) {
-    throw new CaptureSuppressionError(
-      "the gateway does not advertise the content-capture opt-out on /portal/me (HOMESERVER_EXPOSURE_FINGERPRINT_KEY); no prompt was sent",
-    );
-  }
-  if (key.tier !== "owner" || key.scope !== "inference" || JSON.stringify(key.models) !== JSON.stringify([model])) {
-    throw new ReplayAuthError(`the key must be an owner key with scope inference, limited to ${model}; no prompt was sent`);
-  }
+/** Check the target and the replay's own key before any prompt is sent. */
+export function checkReplayGateway(target: GatewayJobTarget, model: string): Promise<void> {
+  return checkJobGateway(target, [model], "REPLAY_GATEWAY_URL");
 }
 
 /** The gateway did not confirm which model answered. One can be a glitch; several mean a setup fault. */
@@ -421,29 +386,8 @@ export async function replayOnce(
   messages: ChatMsg[],
   maxTokens: number,
 ): Promise<string> {
-  const ac = new AbortController();
-  const timer = setTimeout(() => ac.abort(), CALL_TIMEOUT_MS);
-  try {
-    let resp: Response;
-    try {
-      resp = await postSuppressedChat(
-        target,
-        { model, messages, max_tokens: maxTokens, temperature: 0 },
-        { signal: ac.signal, job: "gate-chat-replay", clientLabel: "gate-chat-replay" },
-      );
-    } catch (err) {
-      // After dispatch the gateway may already be running the request: a failed row, never a repeat.
-      if (!failedBeforeDispatch(err)) throw err;
-      throw new ReplayBusyError(`gateway unreachable: ${err instanceof Error ? err.message : String(err)}`);
-    }
-    if (!resp.ok) {
-      const msg = await describeHttpFailure(resp, target.apiKey);
-      if (resp.status === 401 || resp.status === 403) throw new ReplayAuthError(msg);
-      if (resp.status === 429 || resp.status === 503) {
-        throw new ReplayBusyError(msg, parseRetryAfterMs(resp.headers.get("retry-after")));
-      }
-      throw new Error(msg);
-    }
+  const body = { model, messages, max_tokens: maxTokens, temperature: 0 };
+  return callJobChat(target, body, { job: "gate-chat-replay", timeoutMs: CALL_TIMEOUT_MS }, async (resp) => {
     // The gateway names the model only when it has verified it; the trend must not credit another one.
     const served = resp.headers.get("x-served-model")?.trim() ?? "";
     if (served !== model) {
@@ -456,40 +400,11 @@ export async function replayOnce(
     // answer — scoring it as max disagreement would inflate the fire-rate. Surface it as an error.
     if (typeof content !== "string" || content.trim() === "") throw new Error("empty secondary completion");
     return content;
-  } finally {
-    clearTimeout(timer);
-  }
-}
-
-const sleepMs = (ms: number): Promise<void> => new Promise((done) => setTimeout(done, ms));
-
-const BUSY_RETRIES = 3;
-const BUSY_RETRY_DEFAULT_MS = 15_000;
-
-/** Retry a busy gateway a bounded number of times, waiting as long as its Retry-After asks. */
-export async function replayWithRetry<T>(
-  callOnce: () => Promise<T>,
-  opts?: { retries?: number; sleep?: (ms: number) => Promise<void> },
-): Promise<T> {
-  const retries = opts?.retries ?? BUSY_RETRIES;
-  const sleep = opts?.sleep ?? sleepMs;
-  for (let attempt = 0; ; attempt++) {
-    try {
-      return await callOnce();
-    } catch (err) {
-      if (!(err instanceof ReplayBusyError) || attempt >= retries) throw err;
-      await sleep(err.retryAfterMs ?? BUSY_RETRY_DEFAULT_MS);
-    }
-  }
-}
-
-/** How long to wait before the next request after a row ended with `err`; 0 unless the gateway was busy. */
-export function cooldownAfterRowMs(err: unknown): number {
-  return err instanceof ReplayBusyError ? (err.retryAfterMs ?? BUSY_RETRY_DEFAULT_MS) : 0;
+  });
 }
 
 /** The run stops after this many rows in a row that stay busy through every retry, or whose model is unverified. */
-export const MAX_CONSECUTIVE_BLOCKED_ROWS = 3;
+export const MAX_CONSECUTIVE_BLOCKED_ROWS = MAX_CONSECUTIVE_BLOCKED_CALLS;
 
 /** Max tokens the secondary may generate — a served response longer than this can't be compared
  *  fairly (the secondary would be budget-truncated → phantom disagreement), so such rows are skipped. */
@@ -666,7 +581,7 @@ async function main(): Promise<void> {
   if (requests.length === 0) {
     console.error("[warn] no eligible requests in the selected window — nothing to replay.");
   } else {
-    await replayWithRetry(() => checkReplayGateway(gateway, secondary));
+    await retryWhileBusy(() => checkReplayGateway(gateway, secondary));
   }
 
   const results: ResultRow[] = [];
@@ -684,17 +599,17 @@ async function main(): Promise<void> {
     let row: ResultRow;
     let cooldownMs = 0;
     try {
-      const secondaryOut = await replayWithRetry(() => replayOnce(gateway, secondary, toReplayMessages(r.messages), budget));
+      const secondaryOut = await retryWhileBusy(() => replayOnce(gateway, secondary, toReplayMessages(r.messages), budget));
       const d = gateDecision(r.completion, secondaryOut, threshold);
       row = { id: r.id, servedModel: r.model, taskType, score: d.score, wouldEscalate: d.disagree, secondaryError: null, wallMs: Date.now() - w0 };
       consecutiveBusy = 0;
       consecutiveUnverified = 0;
     } catch (err) {
       // Neither can be cured by the next row, and an unsuppressed call must never be repeated.
-      if (err instanceof CaptureSuppressionError || err instanceof ReplayAuthError) throw err;
-      consecutiveBusy = err instanceof ReplayBusyError ? consecutiveBusy + 1 : 0;
+      if (err instanceof CaptureSuppressionError || err instanceof JobAuthError) throw err;
+      consecutiveBusy = err instanceof JobBusyError ? consecutiveBusy + 1 : 0;
       consecutiveUnverified = err instanceof ReplayIdentityError ? consecutiveUnverified + 1 : 0;
-      cooldownMs = cooldownAfterRowMs(err);
+      cooldownMs = cooldownAfterMs(err);
       row = { id: r.id, servedModel: r.model, taskType, score: 0, wouldEscalate: false, secondaryError: err instanceof Error ? err.message.slice(0, 80) : String(err), wallMs: Date.now() - w0 };
     }
     results.push(row);
