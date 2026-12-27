@@ -1048,6 +1048,14 @@ export async function gitWorkflowDigests(commits, {
   return result;
 }
 
+/** What the report must say about the CI collection, whatever state its slot ended in. */
+export function ciDiagnostics(ci) {
+  return [
+    ...(ci.status === 'measured' ? [] : [`CI collection state: ${ci.status}.`]),
+    ...(ci.unreadRuns > 0 ? [`First-attempt evidence is missing for ${ci.unreadRuns} of ${ci.selectedRuns} CI runs; they count as unknown.`] : []),
+  ];
+}
+
 export async function collectCi({
   outputRoot, observedAt, collectionRef, attempt, token, evidenceRefs, deadline,
   enumerateRuns = enumerateWorkflowRuns,
@@ -1193,7 +1201,7 @@ export async function collectCi({
     });
     await writeJson(outputRoot, detailsPath, {
       first_attempts: complete.evidence.runs,
-      retry_policy: 'always request attempt 1; latest attempt is retained as context only',
+      retry_policy: 'jobs always come from attempt 1; status and conclusion come from the run list for a completed run that was never retried, otherwise from attempt 1; latest attempt is retained as context only',
       provider_conclusion_mapping: {
         success: 'success',
         failure: 'failure',
@@ -1232,6 +1240,7 @@ export async function collectCi({
       const runId = Number(run.run_ref.match(/gha-run-(\d+)-attempt-1/)?.[1]);
       if (Number.isSafeInteger(runId) && runId > 0) addRef(evidenceRefs, run.run_ref, { kind: 'github-run', run_id: runId, attempt: 1 });
     }
+    const readCounts = { unreadRuns: attemptErrors.length, selectedRuns: selectedForAttempts.length };
     if (unclassifiableFailures.length > 0) {
       return {
         slot: slot({
@@ -1240,12 +1249,10 @@ export async function collectCi({
         }),
         elapsedMs: Math.round(performance.now() - began),
         status: 'unknown',
+        ...readCounts,
       };
     }
-    return {
-      slot: slotValue, elapsedMs: Math.round(performance.now() - began), status: 'measured',
-      unreadRuns: attemptErrors.length, selectedRuns: selectedForAttempts.length,
-    };
+    return { slot: slotValue, elapsedMs: Math.round(performance.now() - began), status: 'measured', ...readCounts };
   } catch (error) {
     await writeJson(outputRoot, inventoryPath, {
       status: 'failed',
@@ -1479,8 +1486,7 @@ export async function collect({
     ci = await collectCi({ outputRoot, observedAt, collectionRef, attempt, token, evidenceRefs, deadline: pilotDeadline });
   }
   timings.push({ name: 'GitHub Actions 28-day first-attempt cohort', elapsed_ms: ci.elapsedMs, status: ci.status });
-  if (ci.status !== 'measured') errors.push(`CI collection state: ${ci.status}.`);
-  if (ci.unreadRuns > 0) errors.push(`First-attempt evidence is missing for ${ci.unreadRuns} of ${ci.selectedRuns} CI runs; they count as unknown.`);
+  errors.push(...ciDiagnostics(ci));
   const staticMetadataElapsedMs = Math.round(performance.now() - pilotStarted);
   if (staticMetadataElapsedMs > STATIC_AND_METADATA_BUDGET_MS) errors.push(`Static and metadata collection exceeded the ${STATIC_AND_METADATA_BUDGET_MS} ms pilot budget.`);
 

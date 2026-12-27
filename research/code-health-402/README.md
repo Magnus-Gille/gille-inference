@@ -56,7 +56,7 @@ counts every tracked TypeScript file in `src` and `scripts`, including files no 
 declared in [`coverage-scope.json`](coverage-scope.json) (`repo-typescript-lines-v2`, INFER-711).
 The suite runs in three parts whose V8 profiles are merged. Each part is
 declared as its own target in that file, so the contract's 180-second cap applies per part and the
-600-second snapshot cap to all of them together (confirmed by the contract's owner). A part that fails or times out makes the
+600-second snapshot cap to all of them together (clarified by the contract's owner in Magnus-Gille/grimnir#251). A part that fails or times out makes the
 slot `failed`, never a smaller number. The slow test files listed there are left out: they only start
 Python, shell or separate Node processes, which an in-process V8 profile cannot see. For the same
 reason code reached only through a child process reads as uncovered. The scope replaced the
