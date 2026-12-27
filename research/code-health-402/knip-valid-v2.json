@@ -18,6 +18,7 @@
     "scripts/maintenance-gpu.ts!",
     "scripts/maintenance-window.ts!",
     "scripts/op.ts!",
+    "scripts/deploy-guide.mjs!",
     "scripts/hackathon-diploma/make.mjs!",
     "scripts/real-agent-benchmark.ts!",
     "scripts/stage-model-release.ts!",

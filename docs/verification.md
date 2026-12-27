@@ -45,7 +45,7 @@ workflow has an unrecognized matrix. Check identity is represented by `workflowN
 | Native producer activity | `cpp-activity` | `main` push, pull request |
 | Native producer channel | `producer-channel` | `main` push, pull request |
 | Pinned proxy activity fixture | `proxy-activity` | `main` push, pull request |
-| Keyvault macOS | `keyvault-macos` | `main` push, pull request |
+| Keyvault macOS | `keyvault-macos` | push to `main` and pull requests, only when the client's `m5-*.mjs` files or its own test change |
 | Restart guard | `restart-guard` | `main` push, pull request |
 | C++ runtime producer channel | `runtime-producer-channel` | `main` push, pull request |
 

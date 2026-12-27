@@ -5,7 +5,12 @@ name: Keyvault macOS
 on:
   push:
     branches: [main]
+    paths: &paths
+      - 'client/m5-*.mjs'
+      - 'tests/keyvault-macos/**'
+      - '.github/workflows/keyvault-macos.yml'
   pull_request:
+    paths: *paths
 
 permissions:
   contents: read

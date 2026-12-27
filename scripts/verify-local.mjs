@@ -27,7 +27,8 @@ const REQUIRED_WORKFLOWS = [
   ['runtime-producer-channel.yml', 'C++ runtime producer channel', ['runtime-producer-channel']],
 ];
 const CLIENT_WORKFLOW = ['client-compatibility.yml', 'Client compatibility', ['client']];
-const PATH_FILTERED_WORKFLOW = 'gate-d-sandbox.yml';
+// Workflows that run only when their own paths change.
+const PATH_FILTERED_WORKFLOWS = new Map([['gate-d-sandbox.yml', 'Gate D'], ['keyvault-macos.yml', 'Keyvault']]);
 const CODE_HEALTH_SCHEDULES = ['17 4 * * *', '47 4 * * 1'];
 const EXPECTED_CHECKS = [
   ['Accounted host policy', 'accounted-host-policy', 'accounted-host-policy'],
@@ -202,7 +203,8 @@ function validateClientCompatibilityMatrix(source, jobs) {
 }
 
 function conditionsFor(workflow, job) {
-  if (workflow.file === PATH_FILTERED_WORKFLOW) return { push: ['main; Gate D paths only'], pull_request: ['all branches; Gate D paths only'] };
+  const filtered = PATH_FILTERED_WORKFLOWS.get(workflow.file);
+  if (filtered) return { push: [`main; ${filtered} paths only`], pull_request: [`all branches; ${filtered} paths only`] };
   if (workflow.file === 'code-health.yml') return {
     push: [], pull_request: ['conformance-only'], schedule: CODE_HEALTH_SCHEDULES,
     workflow_dispatch: ['main-only', 'collect_static input; default true'],
@@ -215,7 +217,7 @@ function conditionsFor(workflow, job) {
 
 function applies(workflow, event, branch, schedule) {
   // The invocation does not say which files changed, so its receipt cannot be demanded.
-  if (workflow.file === PATH_FILTERED_WORKFLOW) return false;
+  if (PATH_FILTERED_WORKFLOWS.has(workflow.file)) return false;
   if (workflow.file === 'code-health.yml') {
     if (event === 'pull_request') return true;
     if (event === 'schedule') return CODE_HEALTH_SCHEDULES.includes(schedule);
@@ -249,8 +251,8 @@ export function buildManifest({ root = process.cwd(), event = 'pull_request', br
       const active = applies(workflow, event, branch, schedule);
       let status = active ? 'unavailable' : 'not-applicable';
       let reason = active ? 'hosted-check-not-run-by-local-verifier' : 'event-or-branch-condition-not-matched';
-      if (workflow.file === PATH_FILTERED_WORKFLOW && (event === 'push' || event === 'pull_request')) {
-        reason = 'path-filtered; hosted-check-required-only-when-gate-d-paths-change';
+      if (PATH_FILTERED_WORKFLOWS.has(workflow.file) && (event === 'push' || event === 'pull_request')) {
+        reason = `path-filtered; hosted-check-required-only-when-${PATH_FILTERED_WORKFLOWS.get(workflow.file).toLowerCase().replaceAll(' ', '-')}-paths-change`;
       } else if (workflow.file === 'code-health.yml' && event === 'pull_request') {
         status = 'conformance-only';
         reason = 'pull-request-runs-conformance-only; report-only-metrics-unavailable';
