@@ -88,7 +88,7 @@ import { createAccessLogger, setDefaultLogger, defaultLogger } from "./access-lo
 import { readUpstreamGenerations } from "./residency-generation.js";
 import { SocketJobWindowHold } from "./job-window-hold.js";
 import { StartLeaseFile } from "./start-lease-file.js";
-import { admitHostMemoryWithLease, dispatchHoldingLease, createModelStartAdmission, hostMemoryAdmissionActive, startLeaseGuard, StartLeaseRegistry, HostMemoryAdmissionError, readHostMemory, readPciDeviceGttUsed, readOomKillCount, type HostMemoryAdmissionDeps, type HostMemoryAdmissionMode, type HostMemoryReadResult, type ModelStartAdmission, type StartLease } from "./host-memory-admission.js";
+import { abandonedStartLeaseMs, admitHostMemoryWithLease, dispatchHoldingLease, createModelStartAdmission, hostMemoryAdmissionActive, startLeaseGuard, StartLeaseRegistry, HostMemoryAdmissionError, readHostMemory, readPciDeviceGttUsed, readOomKillCount, type HostMemoryAdmissionDeps, type HostMemoryAdmissionMode, type HostMemoryReadResult, type ModelStartAdmission, type StartLease } from "./host-memory-admission.js";
 import { matchPromptUtilityRoute, runPromptUtility } from "./prompt-utils.js";
 import { handleMcpPost, isAdoptionEvidenceToolCall, isCodeLoopOwner, openAskJobs, type AskJobStoreHandle } from "./mcp.js";
 import { sweepCodeLoopSandboxes } from "./code-loop.js";
@@ -4970,7 +4970,7 @@ export function startGateway(
     setDefaultLogger(createAccessLogger(() => { /* no-op */ }));
   }
 
-  const startLeaseRegistry = new StartLeaseRegistry();
+  const startLeaseRegistry = new StartLeaseRegistry(undefined, abandonedStartLeaseMs(cfg.hostMemoryAdmission.backendStartTimeoutSeconds));
   const startLeaseFile = cfg.hostMemoryAdmission.startLeasesFile === undefined ? undefined
     : new StartLeaseFile(cfg.hostMemoryAdmission.startLeasesFile, cfg.hostMemoryAdmission.modelBudgetBytes);
   if (startLeaseFile !== undefined) {
@@ -4982,7 +4982,8 @@ export function startGateway(
     // Ports are parsed only when the residency generation uses them (INFER-557).
     getRunning: (signal) => getRunningSnapshot(signal, { withPorts: cfg.hostMemoryAdmission.residencyGeneration === "procfs" }),
     // INFER-352: one start-lease registry for every admission path of this gateway. A lease the
-    // holder never releases ends with its call: the upstream call timeout plus a margin.
+    // holder never releases ends with its call: the upstream call timeout plus a margin, or
+    // the abandoned-start bound after a call that ended without an answer (INFER-691).
     leases: startLeaseRegistry,
     // INFER-604: publish cold starts for the job queue's start fence when configured.
     ...(startLeaseFile === undefined ? {} : { startLeaseFile }),

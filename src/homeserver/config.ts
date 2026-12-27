@@ -23,6 +23,7 @@ import {
 } from "./served-model-identity.js";
 import {
   PCI_ADDRESS,
+  parseBackendStartTimeoutSeconds,
   parseHostMemoryBudgets,
   parseHostMemoryMode,
   type HostMemoryAdmissionConfig,
@@ -679,6 +680,7 @@ function envNum(name: string, fallback: number): number {
 let hostMemoryBudgetsWarned = false;
 let gpuGttMinWarned = false;
 let gpuServingCardWarned = false;
+let backendStartTimeoutWarned = false;
 
 function loadHostMemoryAdmissionConfig(): HostMemoryAdmissionConfig {
   const { budgets, reclaim, invalid } = parseHostMemoryBudgets(process.env["HOMESERVER_HOST_MEMORY_MODEL_BUDGETS_GIB"]);
@@ -700,6 +702,12 @@ function loadHostMemoryAdmissionConfig(): HostMemoryAdmissionConfig {
     gpuServingCardWarned = true;
     console.warn("[gpu-attribution] ignoring HOMESERVER_GPU_SERVING_PCI_ADDRESS: expected a PCI address like 0000:c1:00.0");
   }
+  const startTimeoutRaw = process.env["HOMESERVER_BACKEND_START_TIMEOUT_S"];
+  const backendStartTimeoutSeconds = parseBackendStartTimeoutSeconds(startTimeoutRaw);
+  if ((startTimeoutRaw?.trim() ?? "") !== "" && backendStartTimeoutSeconds === undefined && !backendStartTimeoutWarned) {
+    backendStartTimeoutWarned = true;
+    console.warn("[host-memory-admission] ignoring HOMESERVER_BACKEND_START_TIMEOUT_S: expected whole seconds from 1 to 86400");
+  }
   const reserveGib = envNum("HOMESERVER_HOST_MEMORY_RESERVE_GIB", 20);
   const retryAfter = envNum("HOMESERVER_HOST_MEMORY_RETRY_AFTER_SECONDS", 30);
   return {
@@ -712,6 +720,7 @@ function loadHostMemoryAdmissionConfig(): HostMemoryAdmissionConfig {
     gpuModelGttMinBytes: gttMin,
     ...(servingPci === undefined ? {} : { gpuServingPciAddress: servingPci }),
     residencyGeneration: parseResidencyGeneration(process.env["HOMESERVER_HOST_MEMORY_RESIDENCY_GENERATION"]),
+    ...(backendStartTimeoutSeconds === undefined ? {} : { backendStartTimeoutSeconds }),
     ...loadJobEnforceConfig(),
   };
 }

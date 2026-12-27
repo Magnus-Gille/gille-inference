@@ -77,6 +77,7 @@ beforeAll(async () => {
   const handle = await gw.startGateway({
     maintenanceWindowDependencies: {
       acquireLease: async () => ({ release: async () => { windowLeaseReleases++; } }),
+      residencyQuietMs: 0,
       observeRunning: async () => [{ model: "m1", state: "ready", ttlSeconds: 30 }],
     },
   });

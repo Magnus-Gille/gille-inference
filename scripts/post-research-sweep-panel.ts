@@ -4,8 +4,7 @@
  *
  * Reads the synthesized proposals (data/research-sweep/proposals.json, written by
  * weekly-research-sweep.ts) and pushes a `research-proposals` table panel to Heimdall on service
- * `m5-inference` (renders on /services/m5-inference). The full reports are surfaced separately on
- * Heimdall's /read page via the mimir inbox sync. BEST-EFFORT (shares heimdall-push).
+ * `m5-inference` (renders on /services/m5-inference). BEST-EFFORT (shares heimdall-push).
  *
  * #200: a missing proposals.json (the sweep aborted before writing output — e.g. the search/reader
  * prerequisite failed) or a file with zero proposals is NOT treated as "nothing to push" anymore —
@@ -76,7 +75,7 @@ export function readProposals(path: string): ReadProposalsResult {
   if (!existsSync(path)) {
     return {
       ok: false,
-      reason: `no proposals file at ${path} — the sweep produced no output (check the search/reader prerequisite).`,
+      reason: `no proposals file at ${path} — the sweep produced no output (read the job's log: gateway, or the search/reader prerequisite).`,
     };
   }
   let raw: string;

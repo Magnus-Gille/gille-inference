@@ -44,6 +44,9 @@ import {
 } from "./citation-verifier.js";
 import type { ReportCitationCheck } from "./deep-research-types.js";
 
+/** Stands in for the report body when synthesis gave nothing usable. */
+export const SYNTHESIS_FAILED_BODY = "_Synthesis failed; sources and extracted claims are listed below._";
+
 // ─── Per-stage token budgets (bounded calls; §4c) ───────────────────────────────
 const TOK = { plan: 1500, distill: 1400, gap: 900, verify: 700, synth: 6000, popular: 4000 };
 
@@ -512,6 +515,19 @@ async function callStage(
   validate: (text: string) => boolean,
   stats: ResearchStats
 ): Promise<string> {
+  return (await callStageOrNull(deps, taskType, chat, req, maxTokens, validate, stats)) ?? "";
+}
+
+/** `callStage`, but null when the call itself failed, so that a caller can tell it from a bad answer. */
+async function callStageOrNull(
+  deps: ResearchDeps,
+  taskType: string,
+  chat: ChatFn,
+  req: { system: string; prompt: string },
+  maxTokens: number,
+  validate: (text: string) => boolean,
+  stats: ResearchStats
+): Promise<string | null> {
   const started = Date.now();
   let resp: Awaited<ReturnType<ChatFn>>;
   try {
@@ -536,7 +552,7 @@ async function callStage(
       errorClass,
     };
     deps.recordLedger?.(rec);
-    return "";
+    return null;
   }
   const latencyMs = Date.now() - started;
   stats.totalCompletionTokens += resp.completionTokens;
@@ -647,7 +663,7 @@ export async function runResearch(req: ResearchRequest, deps: ResearchDeps): Pro
     progress("distill", iter, `distilling ${sources.length} sources`);
     for (const src of sources) {
       const dReq = buildDistillPrompt(src, cfg.distillMaxChars);
-      const dText = await callStage(
+      const dText = await callStageOrNull(
         deps,
         "source-distill",
         chat.distiller,
@@ -656,9 +672,10 @@ export async function runResearch(req: ResearchRequest, deps: ResearchDeps): Pro
         (t) => parseDistill(t, src.id) !== null,
         stats
       );
-      let note = parseDistill(dText, src.id);
-      if (!note || note.claims.length === 0) {
-        // retry once (the "reject + retry, don't trust" rule)
+      let note = dText === null ? null : parseDistill(dText, src.id);
+      if (dText !== null && (!note || note.claims.length === 0)) {
+        // retry once (the "reject + retry, don't trust" rule); a failed call is not repeated, since the
+        // server may still be running it and the chat client has its own retry policy
         const rText = await callStage(
           deps,
           "source-distill",
@@ -749,7 +766,7 @@ export async function runResearch(req: ResearchRequest, deps: ResearchDeps): Pro
 
   // Fix 4: empty/short synth body fallback
   let body = rawBody.trim().length < 200
-    ? "_Synthesis failed; sources and extracted claims are listed below._"
+    ? SYNTHESIS_FAILED_BODY
     : rawBody;
 
   // Stage 6b: GROUNDING-REPAIR (reground) — bounded loop that re-grounds unsupported sentences.

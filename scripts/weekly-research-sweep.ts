@@ -4,39 +4,59 @@
  *
  * Goal: surface newly-published techniques for running the SMARTEST models as FAST as possible on
  * THIS box (AMD Strix Halo / Radeon 8060S, llama.cpp-Vulkan, quantization, speculative decoding,
- * MoE serving, long context). Uses the box's OWN local inference for everything — the deep-research
- * harness with the LOCAL brain (RESEARCH_BRAIN unset / --brain local), endpoint = llama-swap :8091.
- * No frontier tokens are spent.
+ * MoE serving, long context). It uses only local models; no frontier tokens are spent.
  *
- * Pipeline: for each curated bilingual query → `deep-research-cli.ts run --brain local` → collect
- * the popular summaries → one LOCAL synthesis pass → a structured "stuff we should try" proposal
- * list (proposals.json + proposals.md + a consolidated report.md). The wrapper then publishes the
- * proposals to Heimdall (post-research-sweep-panel.ts) and rsyncs the report to the /read inbox.
+ * Every model call goes through the authenticated, admitted gateway (INFER-566 / ADR-010), never to
+ * llama-swap, so the sweep takes no GPU lease and yields to other traffic and maintenance windows.
+ * Each call sends X-Content-Capture: none, and the run stops if the gateway does not confirm it: a
+ * captured sweep would be sampled as real owner traffic by the nightly replay.
  *
- * USAGE   tsx scripts/weekly-research-sweep.ts [--dry-run] [--max N]
- *   --dry-run  print the query set + planned commands; run no research and no synthesis.
+ * Pipeline: for each curated bilingual query → the deep-research pipeline, in this process, with the
+ * local brain → collect the popular summaries → one synthesis pass → a structured "stuff we should
+ * try" proposal list (proposals.json + proposals.md). deploy/research-sweep-weekly.sh then publishes
+ * the proposals to Heimdall (post-research-sweep-panel.ts). Runbook: docs/weekly-research-sweep-runbook.md.
+ *
+ * USAGE   tsx scripts/weekly-research-sweep.ts [--dry-run] [--smoke] [--max N]
+ *   --dry-run  print the query set; run no research and no synthesis.
+ *   --smoke    one query at quick depth, to prove the path; writes to directories ending in -smoke.
  *
  * ENV
- *   RESEARCH_GATEWAY_URL   http://127.0.0.1:8091/v1   (local llama-swap; no auth)
- *   RESEARCH_SYNTH_MODEL   qwen3-coder-next-80b       (synthesis model)
- *   RESEARCH_PLANNER_MODEL / RESEARCH_DISTILL_MODEL    (passed through to the deep-research CLI)
+ *   RESEARCH_GATEWAY_URL   the gateway listener, ending in /v1 (loopback or Tailscale address)
+ *   RESEARCH_API_KEY_FILE  mode-0600 file holding the job's own key, or RESEARCH_API_KEY
+ *   RESEARCH_PLANNER_MODEL / RESEARCH_DISTILL_MODEL / RESEARCH_SYNTH_MODEL   (see deep-research-config)
  *   SEARCH_PROVIDER        ddgs    READER_PROVIDER  jina   (see runbook prerequisite)
  *   RESEARCH_SWEEP_MAX_QUERIES  6   (cap queries per run; rotates weekly by ISO-week)
  *   RESEARCH_SWEEP_OUT     ./data/research-sweep
- *   RESEARCH_OUTPUT_DIR    ./data/research   (where the CLI writes per-query reports)
+ *   RESEARCH_OUTPUT_DIR    ./data/research   (per-query reports)
+ *   RESEARCH_CALL_TIMEOUT_MS  600000
  *   SYNTH_MAX_TOKENS       4000
  */
-import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 
+import { loadConfig } from "../src/homeserver/config.js";
+import { buildResearchDeps, runCli } from "../src/homeserver/deep-research-cli.js";
+import { SYNTHESIS_FAILED_BODY } from "../src/homeserver/deep-research.js";
+import { loadDeepResearchConfig, type DeepResearchConfig } from "../src/homeserver/deep-research-config.js";
+import type { ChatFn, ResearchDepth, ResearchDeps } from "../src/homeserver/deep-research-types.js";
+import {
+  CaptureSuppressionError,
+  JobAuthError,
+  JobBusyError,
+  MAX_CONSECUTIVE_BLOCKED_CALLS,
+  callJobChat,
+  checkJobGateway,
+  cooldownAfterMs,
+  resolveGatewayJobTarget,
+  retryWhileBusy,
+  sleepMs,
+  type GatewayJobTarget,
+} from "../src/homeserver/gateway-job-client.js";
 import { parseProposals, type ResearchProposal } from "../src/homeserver/research-proposals.js";
 
-const GATEWAY_URL = (process.env["RESEARCH_GATEWAY_URL"] ?? "http://127.0.0.1:8091/v1").replace(/\/$/, "");
-const SYNTH_MODEL = process.env["RESEARCH_SYNTH_MODEL"] ?? "qwen3-coder-next-80b";
-const OUT_DIR = process.env["RESEARCH_SWEEP_OUT"] ?? "./data/research-sweep";
-const RESEARCH_DIR = process.env["RESEARCH_OUTPUT_DIR"] ?? "./data/research";
+const BASE_OUT_DIR = process.env["RESEARCH_SWEEP_OUT"] ?? "./data/research-sweep";
+const CALL_TIMEOUT_MS = Number(process.env["RESEARCH_CALL_TIMEOUT_MS"] ?? 600_000);
 const SYNTH_MAX_TOKENS = Number(process.env["SYNTH_MAX_TOKENS"] ?? 4000);
 
 const log = (m: string): void => console.log(`[sweep ${new Date().toISOString()}] ${m}`);
@@ -129,69 +149,128 @@ export function buildSynthPrompt(summaries: { theme: string; query: string; text
   ].join("\n");
 }
 
-interface ResearchRunOutput {
-  slug: string;
-  reportPath?: string;
-  popularPath?: string;
+/** The gateway and key for the sweep's calls (INFER-566 / ADR-010). */
+export function resolveSweepTarget(
+  args: readonly string[],
+  env: Readonly<Record<string, string | undefined>> = process.env,
+  opts?: { backendBaseUrl?: string },
+): GatewayJobTarget {
+  return resolveGatewayJobTarget({
+    envPrefix: "RESEARCH",
+    job: "research-sweep",
+    args,
+    onBoxGatewayPort: Number(env["HOMESERVER_PORT"] ?? 8080),
+    env,
+    backendBaseUrl: opts?.backendBaseUrl,
+  });
+}
+
+/** What went wrong with a call, without any text from a response body: the system journal is shared. */
+function callFailureClass(err: unknown): string {
+  if (err instanceof CaptureSuppressionError) return err.message; // fixed text and a status
+  const status = err instanceof Error ? /^HTTP \d{3}/.exec(err.message)?.[0] : undefined;
+  if (status !== undefined) return status;
+  return err instanceof JobBusyError ? "gateway unreachable" : errorClass(err);
+}
+
+function errorClass(err: unknown): string {
+  const code = (err as { code?: unknown } | null)?.code;
+  return typeof code === "string" || typeof code === "number" ? String(code) : err instanceof Error ? err.name : "unknown";
+}
+
+export interface SweepChat {
+  forModel: (model: string) => ChatFn;
+  /** Why no further call will be made; null while the gateway is usable. */
+  stopped: () => Error | null;
 }
 
 /**
- * Turn a spawnSync result into a human-readable failure reason, or "" on success (pure — testable).
- * Previously only `res.status` was checked, so a spawn-level failure (`res.error` — e.g. `npx`
- * missing from PATH, a real prerequisite gap) logged as a bare "exit null:" with the actual cause
- * silently dropped (#200), and a non-zero exit with no captured stderr logged as an empty message.
+ * The sweep's model calls. The research pipeline turns a failed call into an empty stage and carries
+ * on, so a fault that no later call can cure is remembered here: later calls then fail at once, and
+ * the sweep stops when it sees `stopped()`.
  */
-export function describeSpawnFailure(res: { error?: Error; status: number | null; stderr?: string }): string {
-  if (res.error) return `could not launch deep-research: ${res.error.message}`;
-  if (res.status !== 0) {
-    const stderr = (res.stderr ?? "").trim().slice(-300);
-    return `deep-research exited ${res.status}${stderr ? `: ${stderr}` : " (no stderr captured)"}`;
-  }
-  return "";
-}
-
-/** Run the deep-research CLI for one query (local brain). Returns parsed stdout JSON or null. */
-function runDeepResearch(query: string): ResearchRunOutput | null {
-  const env = {
-    ...process.env,
-    RESEARCH_GATEWAY_URL: GATEWAY_URL,
-    RESEARCH_GATEWAY_API_KEY: "",
-  };
-  const res = spawnSync(
-    "npx",
-    ["tsx", "src/homeserver/deep-research-cli.ts", "run", "--query", query, "--depth", "thorough", "--brain", "local"],
-    { env, encoding: "utf8", maxBuffer: 64 * 1024 * 1024 }
-  );
-  const failure = describeSpawnFailure(res);
-  if (failure) {
-    log(`  ${failure}`);
-    return null;
-  }
-  // The CLI prints a JSON line with slug/reportPath/popularPath — find the last JSON object in stdout.
-  for (const line of (res.stdout ?? "").trim().split("\n").reverse()) {
-    const s = line.trim();
-    if (!s.startsWith("{")) continue;
+export function makeSweepChat(
+  target: GatewayJobTarget,
+  opts: { timeoutMs?: number; sleep?: (ms: number) => Promise<void> } = {},
+): SweepChat {
+  let stop: Error | null = null;
+  let consecutiveBusy = 0;
+  let cooldownMs = 0;
+  const sleep = opts.sleep ?? sleepMs;
+  const forModel = (model: string): ChatFn => async (req) => {
+    if (stop !== null) throw stop;
+    // The last Retry-After of a call that stayed busy also covers the next call to the same gateway.
+    if (cooldownMs > 0) await sleep(cooldownMs);
+    cooldownMs = 0;
+    const body = {
+      model,
+      messages: [
+        ...(req.system ? [{ role: "system", content: req.system }] : []),
+        { role: "user", content: req.prompt },
+      ],
+      max_tokens: req.maxTokens,
+      temperature: req.temperature ?? 0,
+    };
     try {
-      const o = JSON.parse(s) as ResearchRunOutput;
-      if (o.slug) return o;
-    } catch {
-      /* not the JSON line */
+      const answer = await retryWhileBusy(
+        () => callJobChat(target, body, { job: "research-sweep", timeoutMs: opts.timeoutMs ?? CALL_TIMEOUT_MS }, async (resp) => {
+          const data = (await resp.json()) as {
+            model?: string;
+            choices?: { message?: { content?: string } }[];
+            usage?: { prompt_tokens?: number; completion_tokens?: number };
+          };
+          return {
+            text: data.choices?.[0]?.message?.content ?? "",
+            promptTokens: data.usage?.prompt_tokens ?? 0,
+            completionTokens: data.usage?.completion_tokens ?? 0,
+            model: data.model || model,
+          };
+        }),
+        { sleep },
+      );
+      consecutiveBusy = 0;
+      return answer;
+    } catch (err) {
+      consecutiveBusy = err instanceof JobBusyError ? consecutiveBusy + 1 : 0;
+      cooldownMs = cooldownAfterMs(err);
+      const fatal = err instanceof CaptureSuppressionError || err instanceof JobAuthError;
+      const failure = new Error(callFailureClass(err));
+      if (fatal || consecutiveBusy >= MAX_CONSECUTIVE_BLOCKED_CALLS) stop = failure;
+      // The pipeline drops the reason of a failed call, so it is logged here.
+      log(`  ${model} call failed: ${failure.message}`);
+      throw failure;
     }
-  }
-  return null;
+  };
+  return { forModel, stopped: () => stop };
 }
 
-async function synthChat(prompt: string): Promise<string> {
-  const resp = await fetch(`${GATEWAY_URL}/chat/completions`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ model: SYNTH_MODEL, messages: [{ role: "user", content: prompt }], max_tokens: SYNTH_MAX_TOKENS, temperature: 0.2 }),
-    signal: AbortSignal.timeout(600_000),
-  });
-  if (!resp.ok) throw new Error(`synth HTTP ${resp.status}: ${(await resp.text()).slice(0, 200)}`);
-  const data = (await resp.json()) as { choices?: Array<{ message?: { content?: string } }> };
-  return data.choices?.[0]?.message?.content ?? "";
+/**
+ * The pipeline's ports for one sweep. The pipeline's own log carries model-written queries and page
+ * addresses, which do not belong in the system journal, so stages and error classes are logged instead.
+ */
+function sweepDeps(config: DeepResearchConfig, chat: SweepChat): ResearchDeps {
+  const deps = buildResearchDeps(config, { brain: "local" }, { localChat: chat.forModel });
+  const logged = async <T>(what: string, call: () => Promise<T>): Promise<T> => {
+    // The pipeline goes on after a failed call; without a gateway nothing more is fetched for it.
+    const stopped = chat.stopped();
+    if (stopped !== null) throw stopped;
+    try {
+      return await call();
+    } catch (err) {
+      log(`  ${what} failed (${errorClass(err)})`);
+      throw err;
+    }
+  };
+  return {
+    ...deps,
+    search: { name: deps.search.name, search: (query) => logged("search", () => deps.search.search(query)) },
+    read: { name: deps.read.name, read: (url) => logged("page read", () => deps.read.read(url)) },
+    onProgress: (p) => log(`  ${p.stage} ${p.iteration}: ${p.detail}`),
+  };
 }
+
+/** A summary shorter than this means that its last model call failed. */
+const MIN_SUMMARY_CHARS = 200;
 
 /**
  * Delete a previous run's proposals.json from outDir, if present (#230 review). Without this, a
@@ -223,35 +302,57 @@ async function main(): Promise<void> {
   const args = process.argv.slice(2);
   const dryRun = args.includes("--dry-run");
   const maxIdx = args.indexOf("--max");
-  const maxQueries = Number((maxIdx >= 0 ? args[maxIdx + 1] : undefined) ?? process.env["RESEARCH_SWEEP_MAX_QUERIES"] ?? 6);
+  const smoke = args.includes("--smoke");
+  const maxQueries = smoke ? 1 : Number((maxIdx >= 0 ? args[maxIdx + 1] : undefined) ?? process.env["RESEARCH_SWEEP_MAX_QUERIES"] ?? 6);
+  const depth: ResearchDepth = smoke ? "quick" : "thorough";
   const week = isoWeek(new Date());
   const queries = selectQueries(maxQueries, week);
-
-  mkdirSync(OUT_DIR, { recursive: true });
-  log(`research sweep — week ${week}, ${queries.length} queries, synth=${SYNTH_MODEL}, endpoint=${GATEWAY_URL}`);
 
   if (dryRun) {
     for (const q of queries) console.log(`DRY-RUN [${q.lang}] ${q.theme}: ${q.query}`);
     return;
   }
 
+  // A smoke run never touches the weekly results, however it is started.
+  const suffix = smoke ? "-smoke" : "";
+  const outDir = `${BASE_OUT_DIR}${suffix}`;
+
   // Invalidate any previous run's output BEFORE attempting this one (#230 review) — a fail panel
   // must reflect THIS run's failure, not stale prior success.
-  clearStaleOutput(OUT_DIR);
+  mkdirSync(outDir, { recursive: true });
+  clearStaleOutput(outDir);
+
+  const target = resolveSweepTarget(args, process.env, { backendBaseUrl: loadConfig().lmStudioBaseUrl });
+  const config = loadDeepResearchConfig();
+  log(`research sweep — week ${week}, ${queries.length} queries, synth=${config.synthModel}, endpoint=${target.baseUrl}`);
+  const models = [...new Set([config.plannerModel, config.distillModel, config.synthModel])];
+  await retryWhileBusy(() => checkJobGateway(target, models, "RESEARCH_GATEWAY_URL"));
+  const chat = makeSweepChat(target);
 
   // 1) Run deep-research per query, collect popular summaries.
   const summaries: { theme: string; query: string; text: string }[] = [];
   for (const q of queries) {
     log(`── researching [${q.lang}] ${q.theme} ──`);
-    const out = runDeepResearch(q.query);
-    if (!out) continue;
-    const popularPath = out.popularPath ?? join(RESEARCH_DIR, out.slug, "popular.md");
-    if (existsSync(popularPath)) {
-      summaries.push({ theme: q.theme, query: q.query, text: readFileSync(popularPath, "utf8") });
-      log(`  collected ${popularPath}`);
-    } else {
-      log(`  no popular.md at ${popularPath}`);
+    try {
+      const out = await runCli(
+        { query: q.query, depth, brain: "local", nowIso: new Date().toISOString(), outputDir: `${config.outputDir}${suffix}` },
+        // No ledger: this job must not need write access to the live database.
+        { deps: sweepDeps(config, chat) },
+      );
+      const text = readFileSync(out.popularPath, "utf8");
+      // The pipeline writes a summary even of a report that failed, so its length alone proves nothing.
+      const synthesized = !readFileSync(out.reportPath, "utf8").includes(SYNTHESIS_FAILED_BODY);
+      if (out.stats.claimsExtracted > 0 && synthesized && text.trim().length >= MIN_SUMMARY_CHARS) {
+        summaries.push({ theme: q.theme, query: q.query, text });
+        log(`  collected ${out.popularPath}`);
+      } else {
+        log(`  no usable summary in ${out.popularPath}`);
+      }
+    } catch (err) {
+      log(`  research failed (${errorClass(err)})`);
     }
+    const stopped = chat.stopped();
+    if (stopped !== null) throw new Error(`stopping the sweep, the gateway cannot be used: ${stopped.message}`);
   }
 
   if (summaries.length === 0) {
@@ -260,19 +361,25 @@ async function main(): Promise<void> {
   }
 
   // 2) One LOCAL synthesis pass → proposals.
-  log(`synthesizing proposals from ${summaries.length} summaries via ${SYNTH_MODEL} …`);
-  const raw = await synthChat(buildSynthPrompt(summaries));
-  const proposals = parseProposals(raw);
+  log(`synthesizing proposals from ${summaries.length} summaries via ${config.synthModel} …`);
+  const answer = await chat.forModel(config.synthModel)({
+    prompt: buildSynthPrompt(summaries),
+    maxTokens: SYNTH_MAX_TOKENS,
+    temperature: 0.2,
+  });
+  const proposals = parseProposals(answer.text);
   log(`parsed ${proposals.length} proposal(s).`);
 
-  // 3) Write artifacts (proposals.json for the panel; markdown for /read).
+  // 3) Write artifacts (proposals.json for the panel; markdown for people).
   const nowIso = new Date().toISOString();
-  writeFileSync(join(OUT_DIR, "proposals.json"), JSON.stringify({ generatedAt: nowIso, week, queries, proposals }, null, 2));
+  writeFileSync(join(outDir, "proposals.json"), JSON.stringify({ generatedAt: nowIso, week, queries, proposals }, null, 2));
   const md = renderProposalsMarkdown(proposals, nowIso);
-  writeFileSync(join(OUT_DIR, "proposals.md"), md);
-  // /read-friendly copy: lowercase-kebab filename, no frontmatter (handled by the wrapper rsync).
-  writeFileSync(join(OUT_DIR, `m5-research-sweep-${nowIso.slice(0, 10)}.md`), md);
-  log(`wrote proposals.json + proposals.md to ${OUT_DIR}. Run post-research-sweep-panel.ts to publish.`);
+  writeFileSync(join(outDir, "proposals.md"), md);
+  // Dated copy, so earlier weeks stay readable.
+  writeFileSync(join(outDir, `m5-research-sweep-${nowIso.slice(0, 10)}.md`), md);
+  log(`wrote proposals.json + proposals.md to ${outDir}. Run post-research-sweep-panel.ts to publish.`);
+  // The panel reports an empty list as a failed sweep; a smoke run has only this exit code.
+  if (proposals.length === 0) process.exitCode = 1;
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

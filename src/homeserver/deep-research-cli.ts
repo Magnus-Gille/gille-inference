@@ -97,11 +97,16 @@ export function applyChatParams(fn: ChatFn, opts: { temperature?: number; minTok
 export function buildResearchDeps(
   config: DeepResearchConfig,
   req: { brain?: BrainMode; sensitive?: boolean; mode?: ResearchMode },
-  opts: { log?: (m: string) => void; recordLedger?: ResearchDeps["recordLedger"] } = {}
+  opts: {
+    log?: (m: string) => void;
+    recordLedger?: ResearchDeps["recordLedger"];
+    /** Replaces the plain client for local calls (a scheduled job's admitted gateway client). */
+    localChat?: (model: string) => ChatFn;
+  } = {}
 ): ResearchDeps {
   const wantHybrid =
     !req.sensitive && (req.brain === "hybrid" || (req.brain === undefined && config.brain === "hybrid"));
-  const local = (model: string): ChatFn => makeChatFn(config.gatewayUrl, config.gatewayApiKey, model);
+  const local = opts.localChat ?? ((model: string): ChatFn => makeChatFn(config.gatewayUrl, config.gatewayApiKey, model));
   const hybrid = (model: string): ChatFn => makeChatFn(config.hybridBaseUrl, config.hybridApiKey, model);
 
   if (req.mode === "agent") {

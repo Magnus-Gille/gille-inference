@@ -1,0 +1,57 @@
+# Weekly research sweep (INFER-566). Runbook and install steps: docs/weekly-research-sweep-runbook.md.
+# deploy-gateway.sh does not install this unit.
+#
+# The sweep reads text from the open web, so unlike the nightly replay it gets an identity of its own
+# that can read neither the live database nor any other key. Loopback is closed except for the local
+# DNS stub, so it cannot reach the model backend; the gateway listens on the Tailscale address.
+[Unit]
+Description=Weekly research sweep through the gateway (INFER-566)
+After=home-gateway.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+DynamicUser=true
+User=gille-research
+StateDirectory=gille-research-sweep
+StateDirectoryMode=0700
+WorkingDirectory=/home/magnus/home-server-eval
+Environment=HOME=/var/lib/gille-research-sweep
+Environment=RESEARCH_SWEEP_OUT=/var/lib/gille-research-sweep/proposals
+Environment=RESEARCH_OUTPUT_DIR=/var/lib/gille-research-sweep/reports
+Environment=SEARCH_PROVIDER=ddgs READER_PROVIDER=jina
+# Without these, a failed search would go to a provider that nobody has approved or set up.
+Environment=SEARCH_FALLBACK_PROVIDER=ddgs READER_FALLBACK_PROVIDER=jina
+Environment=DDGS_PYTHON=/opt/gille-research-sweep/venv/bin/python
+# root:root 0600, read by systemd: the gateway URL, the key and the Heimdall settings.
+EnvironmentFile=/etc/gille-inference/research-sweep.env
+ExecStart=/bin/bash /home/magnus/home-server-eval/deploy/research-sweep-weekly.sh
+TimeoutStartSec=6h
+BindReadOnlyPaths=/home/magnus/home-server-eval
+InaccessiblePaths=-/etc/gille-inference
+InaccessiblePaths=-/var/lib/gille-inference
+InaccessiblePaths=-/home/magnus/home-server-eval/.claude
+InaccessiblePaths=-/home/magnus/home-server-eval/.codex
+InaccessiblePaths=-/home/magnus/home-server-eval/.ssh
+InaccessiblePaths=-/home/magnus/home-server-eval/.git
+InaccessiblePaths=-/home/magnus/home-server-eval/.pi-code-loop
+IPAddressDeny=localhost
+IPAddressAllow=127.0.0.53
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+PrivateDevices=true
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=tmpfs
+PrivateTmp=true
+PrivateMounts=true
+ProtectControlGroups=true
+ProtectKernelModules=true
+ProtectKernelTunables=true
+ProtectKernelLogs=true
+ProtectClock=true
+LockPersonality=true
+RestrictSUIDSGID=true
+RemoveIPC=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+UMask=0077

@@ -24,7 +24,7 @@ const ENV: Record<string, string> = {
   HOMESERVER_SYSTEMONE_MODELS: "clef-flash",
   HOMESERVER_CODE_LOOP: "on", // its start is refused by the model hold before any cage or model work
 };
-const UNSET = ["HOMESERVER_MAINTENANCE_MODE", "HOMESERVER_STARTUP_EXCLUSIVE_UNTIL", "HOMESERVER_API_KEYS", "HOMESERVER_ADMIN_API_KEYS"];
+const UNSET = ["HOMESERVER_CODE_LOOP_RUNTIME_WORKROOT", "HOMESERVER_MAINTENANCE_MODE", "HOMESERVER_STARTUP_EXCLUSIVE_UNTIL", "HOMESERVER_API_KEYS", "HOMESERVER_ADMIN_API_KEYS"];
 /** Backend reads that never start a model. */
 const READ_ONLY = new Set(["GET /running", "GET /v1/models"]);
 
@@ -56,7 +56,7 @@ const SURFACES: Array<[string, () => Promise<Response>]> = [
 ];
 
 beforeAll(async () => {
-  for (const key of [...Object.keys(ENV), ...UNSET, "LMSTUDIO_BASE_URL", "LLAMASWAP_BASE_URL"]) previousEnv.set(key, process.env[key]);
+  for (const key of [...Object.keys(ENV), ...UNSET, "HOMESERVER_CODE_LOOP_WORKROOT", "HOMESERVER_IMAGE_URL", "HOMESERVER_IMAGE_RESULT_DIR", "LMSTUDIO_BASE_URL", "LLAMASWAP_BASE_URL"]) previousEnv.set(key, process.env[key]);
   dir = mkdtempSync(join(tmpdir(), "hs-fence-surfaces-"));
   initDb(join(dir, "test.db"));
   upstream = createServer((req, res) => {
@@ -68,7 +68,8 @@ beforeAll(async () => {
   });
   await new Promise<void>((done) => upstream.listen(0, "127.0.0.1", done));
   const origin = `http://127.0.0.1:${(upstream.address() as { port: number }).port}`;
-  Object.assign(process.env, ENV, { LMSTUDIO_BASE_URL: `${origin}/v1`, LLAMASWAP_BASE_URL: origin });
+  // Startup sweeps the code_loop workroot, so it must never be a real one.
+  Object.assign(process.env, ENV, { HOMESERVER_CODE_LOOP_WORKROOT: join(dir, "code-loop-work"), HOMESERVER_IMAGE_URL: origin, HOMESERVER_IMAGE_RESULT_DIR: join(dir, "images"), LMSTUDIO_BASE_URL: `${origin}/v1`, LLAMASWAP_BASE_URL: origin });
   for (const key of UNSET) delete process.env[key];
   resetConfig();
 
@@ -251,6 +252,33 @@ describe("a model hold (INFER-700)", () => {
     expect(started).toContain("retry_after_seconds");
     expect(after.rejections.byReason["model_hold"]).toBe((before.rejections.byReason["model_hold"] ?? 0) + 1);
     expect(after.rejections.byReason["maintenance"]).toBe(before.rejections.byReason["maintenance"]);
+  });
+
+  it("refuses an async image job, and leaves guest maintenance in force when it ends", async () => {
+    const image = () => fetch(`${base}/v1/images/generations`, { method: "POST", headers: guest, body: JSON.stringify({ model: "image-balanced", prompt: "a boat" }) });
+    await post("/admin/maintenance", { on: true, ttlSeconds: 60 });
+    try {
+      await hold({ on: true, model: "m2", ttlSeconds: 60 });
+      expect(await (await image()).json()).toMatchObject({ error: { busy_reason: "model_hold" } });
+      await hold({ on: false });
+      expect(await (await image()).json()).toMatchObject({ error: { busy_reason: "maintenance" } });
+    } finally {
+      await post("/admin/maintenance", { on: false });
+    }
+  });
+
+  it("logs a refused unload as busy, not as an error", async () => {
+    await hold({ on: true, model: "m2", ttlSeconds: 60 });
+    const log = vi.spyOn(process.stdout, "write");
+    try {
+      await post("/admin/models/unload", { modelKey: "m2" });
+      await vi.waitFor(() => {
+        const line = log.mock.calls.map((c) => String(c[0])).find((l) => l.includes("\"route\":\"/admin/models/unload\""));
+        expect(JSON.parse(line ?? "{}")).toMatchObject({ status: 503, outcome: "busy", retryAfterS: 60 });
+      });
+    } finally {
+      log.mockRestore();
+    }
   });
 
   it("cannot be set while an exclusive window is open", async () => {

@@ -462,9 +462,16 @@ export class FallbackSearchProvider implements SearchProvider {
 /** Runs the `ddgs_search.py` helper: (python, [script, query, max]) → stdout JSON. Injectable. */
 export type SearchShellRunner = (python: string, args: string[]) => Promise<string>;
 
+/** All that the search helper gets: it parses pages from the open web, so no key or token is passed on. */
+function searchHelperEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const names = ["PATH", "HOME", "LANG", "LC_ALL", "TMPDIR", "SSL_CERT_FILE", "SSL_CERT_DIR", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
+    "http_proxy", "https_proxy", "all_proxy", "no_proxy", "DDGS_PROXY", "VIRTUAL_ENV", "PYTHONPATH"];
+  return Object.fromEntries(names.flatMap((name) => (env[name] === undefined ? [] : [[name, env[name]]])));
+}
+
 const defaultDdgsRunner: SearchShellRunner = async (python, args) => {
   // execFile with an ARG ARRAY (never a shell string) → the query is a single argv slot, no injection.
-  const { stdout } = await execFileAsync(python, args, { timeout: 30_000, maxBuffer: 8_000_000 });
+  const { stdout } = await execFileAsync(python, args, { timeout: 30_000, maxBuffer: 8_000_000, env: searchHelperEnv(process.env) });
   return stdout;
 };
 
@@ -509,10 +516,10 @@ export class DdgsProvider implements SearchProvider {
       throw new Error(`ddgs returned non-JSON output for query: ${query}`);
     }
     if (!Array.isArray(rows)) throw new Error(`ddgs returned a non-array body for query: ${query}`);
-    // Filter BEFORE the cap so url-less rows don't shrink the result count below resultsPerQuery.
+    // Filter BEFORE the cap so unusable rows don't shrink the result count below resultsPerQuery.
     return rows
       .map((r) => ({ url: r.url ?? "", title: r.title ?? "", snippet: r.snippet ?? "" }))
-      .filter((h) => h.url)
+      .filter((h) => /^https?:\/\//i.test(h.url)) // some engines return a relative redirect path
       .slice(0, this.resultsPerQuery);
   }
 }

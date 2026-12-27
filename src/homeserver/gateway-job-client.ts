@@ -1,5 +1,6 @@
 /**
- * Shared client rules for scheduled jobs (harvest, gate-chat-replay) that need local inference.
+ * Shared client rules for scheduled jobs (harvest, gate-chat-replay, research sweep) that need local
+ * inference.
  *
  * ADR-010: such a job calls the authenticated, admitted gateway, never the model backend directly.
  * This module resolves and validates that target, reads the key from a private file, and defines the
@@ -7,6 +8,7 @@
  */
 import { closeSync, constants as fsConstants, fstatSync, openSync, readFileSync } from "node:fs";
 import { createServer } from "node:net";
+import { Agent, fetch as undiciFetch } from "undici";
 import { CONTENT_CAPTURE_HEADER, CONTENT_CAPTURE_NONE, CONTENT_CAPTURE_OPT_OUT_CONTRACT, CONTENT_CAPTURE_SUPPRESSED } from "./content-capture.js";
 
 export interface GatewayJobTarget {
@@ -243,6 +245,12 @@ export function failedBeforeDispatch(err: unknown): boolean {
 }
 
 /**
+ * A non-streaming completion sends its headers when generation finishes. Node's own fetch gives up on
+ * them after 300 s, below the jobs' call timeouts, so here only the caller's signal ends the wait.
+ */
+const patientDispatcher = new Agent({ headersTimeout: 0, bodyTimeout: 0 });
+
+/**
  * POST one chat completion to the gateway with content capture suppressed. A redirect is never
  * followed and is fatal, like a missing acknowledgement: both throw CaptureSuppressionError.
  */
@@ -251,8 +259,9 @@ export async function postSuppressedChat(
   body: unknown,
   opts: { signal: AbortSignal; job: string; clientLabel?: string },
 ): Promise<Response> {
-  const resp = await fetch(`${target.baseUrl}/chat/completions`, {
+  const resp = (await undiciFetch(`${target.baseUrl}/chat/completions`, {
     method: "POST",
+    dispatcher: patientDispatcher,
     redirect: "manual",
     headers: {
       "Content-Type": "application/json",
@@ -262,7 +271,7 @@ export async function postSuppressedChat(
     },
     body: JSON.stringify(body),
     signal: opts.signal,
-  });
+  })) as unknown as Response;
   const ack = resp.headers.get(CONTENT_CAPTURE_HEADER)?.trim().toLowerCase();
   if (ack !== CONTENT_CAPTURE_SUPPRESSED || (resp.status >= 300 && resp.status < 400)) {
     void resp.body?.cancel().catch(() => undefined);
@@ -280,4 +289,115 @@ export async function postSuppressedChat(
 export async function describeHttpFailure(resp: Response, apiKey: string): Promise<string> {
   const text = await resp.text().catch(() => "(response body unreadable)");
   return `HTTP ${resp.status}: ${text.replaceAll(apiKey, "[REDACTED]").slice(0, 160)}`;
+}
+
+/** The gateway rejected the key (401/403), or the key is not the job's own: no later call can succeed. */
+export class JobAuthError extends Error {}
+
+/** The gateway is busy, in maintenance, or not reachable, and the call was not run; it may succeed later. */
+export class JobBusyError extends Error {
+  constructor(message: string, readonly retryAfterMs: number | null = null) {
+    super(message);
+  }
+}
+
+/**
+ * Check the target before any prompt is sent. First without the key: only this machine's own
+ * authenticating listener gets it. Then with it: the gateway must advertise the capture opt-out, and
+ * the key must be the job's own (owner, inference only, exactly these models).
+ */
+export async function checkJobGateway(target: GatewayJobTarget, models: readonly string[], urlVar: string): Promise<void> {
+  if (!(await isOwnAddress(new URL(target.baseUrl).hostname))) {
+    throw new Error(`${urlVar} is not provably an address of this machine; nothing was sent to it`);
+  }
+  const read = async <T extends GatewayCheck>(call: (signal: AbortSignal) => Promise<T>): Promise<T> => {
+    let check: T;
+    try {
+      check = await call(AbortSignal.timeout(10_000));
+    } catch (err) {
+      // Both checks are reads, so any transport failure may be repeated.
+      throw new JobBusyError(`gateway check failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
+    if (check.status === 429 || check.status >= 500) {
+      throw new JobBusyError(`gateway check failed: HTTP ${check.status}`, check.retryAfterMs);
+    }
+    return check;
+  };
+  const bare = (await read((signal) => probeWithoutKey(target.baseUrl, signal))).status;
+  if (bare !== 401) {
+    throw new Error(`${urlVar} does not refuse a request without a key (HTTP ${bare}), so it is not the gateway; nothing was sent to it`);
+  }
+  const key = await read((signal) => readKeyCapabilities(target, signal));
+  if (key.status === 401 || key.status === 403) throw new JobAuthError(`the gateway rejected the key (HTTP ${key.status})`);
+  if (!key.supported) {
+    throw new CaptureSuppressionError(
+      "the gateway does not advertise the content-capture opt-out on /portal/me (HOMESERVER_EXPOSURE_FINGERPRINT_KEY); no prompt was sent",
+    );
+  }
+  const allowed = Array.isArray(key.models) ? [...key.models].sort() : key.models;
+  if (key.tier !== "owner" || key.scope !== "inference" || JSON.stringify(allowed) !== JSON.stringify([...new Set(models)].sort())) {
+    throw new JobAuthError(`the key must be an owner key with scope inference, limited to ${models.join(", ")}; no prompt was sent`);
+  }
+}
+
+/** One suppressed chat completion; `read` gets the successful response and is covered by the timeout. */
+export async function callJobChat<T>(
+  target: GatewayJobTarget,
+  body: unknown,
+  opts: { job: string; timeoutMs: number },
+  read: (resp: Response) => Promise<T>,
+): Promise<T> {
+  const ac = new AbortController();
+  const timer = setTimeout(() => ac.abort(), opts.timeoutMs);
+  try {
+    let resp: Response;
+    try {
+      resp = await postSuppressedChat(target, body, { signal: ac.signal, job: opts.job, clientLabel: opts.job });
+    } catch (err) {
+      // After dispatch the gateway may already be running the request: a failed call, never a repeat.
+      if (!failedBeforeDispatch(err)) throw err;
+      throw new JobBusyError(`gateway unreachable: ${err instanceof Error ? err.message : String(err)}`);
+    }
+    if (!resp.ok) {
+      const msg = await describeHttpFailure(resp, target.apiKey);
+      if (resp.status === 401 || resp.status === 403) throw new JobAuthError(msg);
+      if (resp.status === 429 || resp.status === 503) {
+        throw new JobBusyError(msg, parseRetryAfterMs(resp.headers.get("retry-after")));
+      }
+      throw new Error(msg);
+    }
+    return await read(resp);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export const sleepMs = (ms: number): Promise<void> => new Promise((done) => setTimeout(done, ms));
+
+const BUSY_RETRIES = 3;
+const BUSY_RETRY_DEFAULT_MS = 15_000;
+
+/** A job stops after this many calls in a row that stay busy through every retry. */
+export const MAX_CONSECUTIVE_BLOCKED_CALLS = 3;
+
+/** Retry a busy gateway a bounded number of times, waiting as long as its Retry-After asks. */
+export async function retryWhileBusy<T>(
+  callOnce: () => Promise<T>,
+  opts?: { retries?: number; sleep?: (ms: number) => Promise<void> },
+): Promise<T> {
+  const retries = opts?.retries ?? BUSY_RETRIES;
+  const sleep = opts?.sleep ?? sleepMs;
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await callOnce();
+    } catch (err) {
+      if (!(err instanceof JobBusyError) || attempt >= retries) throw err;
+      await sleep(err.retryAfterMs ?? BUSY_RETRY_DEFAULT_MS);
+    }
+  }
+}
+
+/** How long to wait before the next call after one ended with `err`; 0 unless the gateway was busy. */
+export function cooldownAfterMs(err: unknown): number {
+  return err instanceof JobBusyError ? (err.retryAfterMs ?? BUSY_RETRY_DEFAULT_MS) : 0;
 }

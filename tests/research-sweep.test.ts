@@ -1,4 +1,4 @@
-/** Pure-helper tests for weekly-research-sweep.ts (no network/spawn). */
+/** Pure-helper tests for weekly-research-sweep.ts; its gateway path is in research-sweep-gateway.test.ts. */
 import { describe, it, expect } from "vitest";
 import { existsSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -8,7 +8,6 @@ import {
   isoWeek,
   buildSynthPrompt,
   renderProposalsMarkdown,
-  describeSpawnFailure,
   clearStaleOutput,
   QUERY_SET,
 } from "../scripts/weekly-research-sweep.js";
@@ -66,25 +65,6 @@ describe("renderProposalsMarkdown", () => {
   });
   it("handles the empty case", () => {
     expect(renderProposalsMarkdown([], "2026-06-29T00:00:00Z")).toContain("No proposals");
-  });
-});
-
-describe("describeSpawnFailure", () => {
-  it("surfaces a spawn-level error (e.g. npx missing from PATH) instead of swallowing it (#200)", () => {
-    const reason = describeSpawnFailure({ error: new Error("spawn npx ENOENT"), status: null });
-    expect(reason).toContain("spawn npx ENOENT");
-  });
-  it("includes captured stderr when the subprocess ran but exited non-zero", () => {
-    const reason = describeSpawnFailure({ status: 1, stderr: "search provider not configured: SEARCH_PROVIDER unset" });
-    expect(reason).toContain("1");
-    expect(reason).toContain("SEARCH_PROVIDER unset");
-  });
-  it("flags a non-zero exit with no captured stderr rather than going silent", () => {
-    const reason = describeSpawnFailure({ status: 1, stderr: "" });
-    expect(reason.toLowerCase()).toContain("no stderr");
-  });
-  it("returns empty string on success", () => {
-    expect(describeSpawnFailure({ status: 0, stderr: "" })).toBe("");
   });
 });
 
