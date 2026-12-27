@@ -604,7 +604,7 @@ function toolDefs(principal: McpPrincipal, cfg: HomeserverConfig, userAgent?: st
     },
     {
       name: "model_status",
-      description: "Observe one granted model's residency, live content-blind slot/queue occupancy (including this caller's direct slot/queue counts; async image worker jobs excluded; guests do not see owner queue depth, global counts, or per-model activity), and this caller's configured limits without loading a model or running inference. A resident model is loaded, not necessarily generating: only activity.state says active, idle or unknown (owner keys; null for guests), and unknown never means free. Neither residency nor activity says that it is safe to start an experiment. Loadability, swap cost and protection remain unknown when not proven.",
+      description: "Observe one granted model's residency, live content-blind slot/queue occupancy (including this caller's direct slot/queue counts; async image worker jobs excluded; guests do not see owner queue depth, global counts, or per-model activity), and this caller's configured limits without loading a model or running inference. A resident model is loaded, not necessarily generating: only activity.state says active, idle or unknown (owner keys; activity is null for guests, and for a model that is not loaded and has no admitted request), and unknown never means free. Neither residency nor activity says that it is safe to start an experiment. Loadability, swap cost and protection remain unknown when not proven.",
       inputSchema: { type: "object", properties: { model: { type: "string" } }, required: ["model"], additionalProperties: false },
     },
     {

@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  activitySamplesFor,
   MODEL_ACTIVITY_MAX_AGE_MS,
   classifyModelActivity,
   diagnoseModelResidency,
@@ -276,5 +277,20 @@ describe("resident vs actively serving (INFER-376)", () => {
   it("defaults to unknown/not_probed when no activity samples are supplied", () => {
     const [d] = diagnose([entry()]);
     expect(d?.activity).toEqual({ state: "unknown", reason: "not_probed", coverage: null, activeCount: null, observedAtMs: null });
+  });
+});
+
+describe("activity evidence from two sources (INFER-376)", () => {
+  const backend = (activeCount: number) => ({
+    activitySamplesByModel: { m: [{ coverage: "all_backend_traffic" as const, activeCount, observedAtMs: 990 }] },
+  });
+  const classify = (count: number) => classifyModelActivity(activitySamplesFor(backend(count), "m", 1, 1_000), 1_000);
+
+  it("reports the backend's full count, not the gateway's later and narrower one", () => {
+    expect(classify(2)).toMatchObject({ state: "active", coverage: "all_backend_traffic", activeCount: 2, observedAtMs: 990 });
+  });
+
+  it("does not let a backend zero hide a request that the gateway has admitted", () => {
+    expect(classify(0)).toMatchObject({ state: "active", coverage: "gateway_admitted_only", activeCount: 1 });
   });
 });

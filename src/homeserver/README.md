@@ -555,7 +555,7 @@ the gateway, so the same **credit metering** (`reserveCredits`/`reconcileCredits
   aggregate/queue/per-model fields and only `"off" | "active"` for `maintenance`; never other
   callers' aliases, hashes, client labels, or ungranted models), `activity` (whether the loaded model
   is working: `state` `active`, `idle` or `unknown` with `reason`, `coverage`, `active_count`,
-  `observed_at`; `null` for guests and for a model that is not loaded), plus the caller's configured
+  `observed_at`; `null` for guests and for a model that is not loaded and has no admitted request), plus the caller's configured
   limits. `resident` never means busy. This is read-only: it does not load or infer with the model. Unknown snapshot facts stay
   `unknown`; see the [reliability diagnostics guide](../../docs/reliability-diagnostics.md).
 
