@@ -106,6 +106,10 @@ write, and that an unlisted account (`nobody`) cannot read.
 - **On-box Remote Control** (`claude-op`): `cat /var/lib/m5-observe/snapshot.txt` or read
   `snapshot.json`.
 - **Owner on the Mac**: `ssh m5 cat /var/lib/m5-observe/snapshot.txt`.
+- **Owner on the M5**: `npm run op -- host` in `~/repos/gille-inference` prints the text report with
+  its age; `host alerts [lines]`, `host history [lines]` and `host full` print JSON. It uses the same
+  code as the `host_snapshot` tool below, but needs no gateway, key or sudo. It exits 1 when there is
+  no snapshot or it is older than 300 s.
 - **Owner in a browser**: the gateway page `/host` (INFER-601), with a minted owner key of scope
   `agent` or `admin`. The page itself holds no data; it reads `GET /ops/host`, a fixed selection of
   the snapshot, `alerts.jsonl` and `history.jsonl` (worst sample per 10 minutes over 48 h). Missing
