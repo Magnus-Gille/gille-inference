@@ -8,6 +8,8 @@ import {
   attachUnusedConsumerEvidence,
   buildUnusedReferenceAudit,
   qualifiedUnusedPayload,
+  unqualifiedUnusedPayload,
+  unusedCandidateOutcome,
   validateUnusedScope,
 } from '../research/code-health-402/lib/unused.mjs';
 
@@ -111,6 +113,33 @@ it('source audit retains operator, test, benchmark, and gate references and keep
   assert.equal(candidates[1].candidate_state, 'unknown-incomplete-graph');
   assert.equal(qualifiedUnusedPayload(candidates, audit.graph_qualified, scope), null,
     'unresolved dynamic references must never become a measured zero');
+  assert.deepEqual(unqualifiedUnusedPayload([...candidates, { kind: 'dependencies', candidate_state: 'out-of-code-candidate-domain' }], scope), {
+    graph_status: 'unqualified', candidate_count: 1, validated_count: 0, false_positive_count: 0, uncertain_count: 1,
+    owner_validation_refs: [], graph_qualification_ref: null,
+  }, 'only the row without a known consumer counts, and only as uncertain');
+  assert.equal(unqualifiedUnusedPayload([...candidates, { kind: 'files', candidate_state: 'unknown-invalid-candidate-evidence' }], scope), null,
+    'a row without valid evidence withholds the count');
+});
+
+it('gives a candidate count only for a complete run over a clean inventory with valid rows', () => {
+  const scope = { candidate_kinds: ['files', 'exports'] };
+  const open = { kind: 'files', candidate_state: 'unknown-incomplete-graph' };
+  const complete = { rows: [open], scope, analyzerComplete: true, modified: false, graphQualified: false, rowsValid: true, completeInventory: true };
+  const measured = unusedCandidateOutcome(complete);
+  assert.equal(measured.status, 'measured');
+  assert.equal(measured.payload.graph_status, 'unqualified');
+  assert.equal(measured.payload.uncertain_count, 1);
+  for (const graphQualified of [false, true]) {
+    for (const [change, status] of [
+      [{ analyzerComplete: false, rows: [] }, 'failed'],
+      [{ modified: true }, 'failed'],
+      [{ rowsValid: false }, 'unknown'],
+      [{ completeInventory: false }, 'unknown'],
+    ]) assert.deepEqual(unusedCandidateOutcome({ ...complete, graphQualified, ...change }), { status, payload: null });
+  }
+  const qualified = unusedCandidateOutcome({ ...complete, graphQualified: true, rows: [{ ...open, candidate_state: 'candidate-in-qualified-graph' }] });
+  assert.equal(qualified.payload.graph_status, 'qualified');
+  assert.equal(qualified.payload.candidate_count, 1);
 });
 
 it('namespace imports retain candidate exports and never increase the qualified count', async () => {

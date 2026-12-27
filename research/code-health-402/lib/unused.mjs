@@ -466,7 +466,7 @@ export async function buildUnusedReferenceAudit({ scope, files, completeInventor
       ? 'The tracked source inventory is not a clean immutable worktree.'
       : uniqueUnknowns.length === 0
         ? 'All declared roots and source-reference classes were inventoried; no unresolved candidate-module references remain.'
-        : uniqueUnknowns.length + ' unresolved dynamic or candidate-module references remain; candidate rows stay unknown.',
+        : uniqueUnknowns.length + ' unresolved dynamic or candidate-module references remain; candidate rows stay uncertain.',
   };
 }
 
@@ -541,6 +541,35 @@ export function validateUnusedCandidateRows(rows) {
       reason: row.candidate_evidence_issue,
     }));
   return { complete: invalidRows.length === 0, invalid_count: invalidRows.length, invalid_rows: invalidRows };
+}
+
+/**
+ * Raw candidates of a complete analyzer run over a graph that still has unresolved consumers. They are
+ * leads to investigate, never a dead-code total, so every one is uncertain. Rows with a known consumer
+ * and rows outside the code domain are left out and stay in the evidence.
+ */
+export function unqualifiedUnusedPayload(rows, scope) {
+  if (!Array.isArray(rows) || !Array.isArray(scope?.candidate_kinds) || scope.candidate_kinds.length === 0
+    || rows.some(row => row.candidate_state === 'unknown-invalid-candidate-evidence')) return null;
+  const count = rows.filter(row => scope.candidate_kinds.includes(row.kind)
+    && row.candidate_state === 'unknown-incomplete-graph').length;
+  return {
+    graph_status: 'unqualified',
+    candidate_count: count,
+    validated_count: 0,
+    false_positive_count: 0,
+    uncertain_count: count,
+    owner_validation_refs: [],
+    graph_qualification_ref: null,
+  };
+}
+
+/** Only a complete analyzer run over a clean, complete inventory with valid rows gives a count. */
+export function unusedCandidateOutcome({ rows, scope, analyzerComplete, modified, graphQualified, rowsValid, completeInventory }) {
+  if (!analyzerComplete || modified) return { status: 'failed', payload: null };
+  if (!rowsValid || !completeInventory) return { status: 'unknown', payload: null };
+  const payload = graphQualified ? qualifiedUnusedPayload(rows, true, scope) : unqualifiedUnusedPayload(rows, scope);
+  return { status: payload ? 'measured' : 'unknown', payload };
 }
 
 export function qualifiedUnusedPayload(rows, graphQualified, scope) {

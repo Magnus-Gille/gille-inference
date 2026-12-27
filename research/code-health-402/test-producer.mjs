@@ -33,6 +33,7 @@ import {
   collect,
   collectCi,
   collectWithFallback,
+  indexRemainingEvidence,
   coverageSourceFiles,
   gitWorkflowDigests,
   inferTriage,
@@ -1207,6 +1208,21 @@ test('CI-only collection keeps static slots uncollected and uses the shared pilo
   }
 });
 
+test('evidence that no reference names is indexed, so one failed metric cannot get the artifact rejected', async () => {
+  const outputRoot = await mkdtemp(path.join(os.tmpdir(), 'code-health-remaining-'));
+  try {
+    await mkdir(path.join(outputRoot, 'evidence/coverage'), { recursive: true });
+    await writeFile(path.join(outputRoot, 'evidence/coverage/coverage-summary.json'), '{}');
+    await writeFile(path.join(outputRoot, 'evidence/coverage/scope.json'), '{}');
+    const refs = { 'ref:scope': { kind: 'artifact-file', path: 'evidence/coverage/scope.json' } };
+    await indexRemainingEvidence(outputRoot, refs);
+    assert.deepEqual(refs, {
+      'ref:scope': { kind: 'artifact-file', path: 'evidence/coverage/scope.json' },
+      [`ref:other-evidence-${createHash('sha256').update('evidence/coverage/coverage-summary.json').digest('hex').slice(0, 32)}`]: { kind: 'artifact-file', path: 'evidence/coverage/coverage-summary.json' },
+    });
+  } finally { await rm(outputRoot, { recursive: true, force: true }); }
+});
+
 test('local static collection smoke emits a truthful partial artifact', { skip: process.env.CODE_HEALTH_REAL_SMOKE !== 'true' }, async () => {
   const temp = await mkdtemp(path.join(os.tmpdir(), 'code-health-402-report-'));
   const outputDir = path.join(temp, 'artifact');
@@ -1235,7 +1251,11 @@ test('local static collection smoke emits a truthful partial artifact', { skip: 
     } else {
       assert.equal(complexityMetric.payload, null, 'an unavailable complexity slot must not carry a measured payload');
     }
-    assert.ok(['failed', 'unknown'].includes(result.objective.metrics.unused_candidates.status));
+    const unusedMetric = result.objective.metrics.unused_candidates;
+    assert.equal(unusedMetric.status, 'measured');
+    assert.equal(unusedMetric.payload.graph_status, 'unqualified');
+    assert.ok(unusedMetric.payload.candidate_count > 0);
+    assert.equal(unusedMetric.payload.uncertain_count, unusedMetric.payload.candidate_count);
     const coverageMetric = result.objective.metrics.coverage;
     assert.equal(coverageMetric.status, 'measured', 'opt-in real smoke must exercise actual pinned coverage successfully');
     assert.ok(coverageMetric.payload.covered > 0);
@@ -1260,6 +1280,12 @@ test('local static collection smoke emits a truthful partial artifact', { skip: 
     for (const reference of new Set(JSON.stringify(result.objective).match(/ref:[a-z0-9][a-z0-9-]*/g) ?? [])) {
       assert.ok(index.refs[reference], `missing evidence-index reference ${reference}`);
     }
+    const indexed = new Set(Object.values(index.refs).map(record => record.path));
+    const evidenceFiles = (await readdir(path.join(outputDir, 'evidence'), { recursive: true, withFileTypes: true }))
+      .filter(entry => entry.isFile())
+      .map(entry => path.relative(outputDir, path.join(entry.parentPath, entry.name)));
+    assert.deepEqual(evidenceFiles.filter(file => !indexed.has(file)), ['evidence/overhead.json'],
+      'only the overhead record, which is written last, may stay outside the index');
     for (const record of Object.values(index.refs)) {
       if (record.kind === 'artifact-file') await readFile(path.join(outputDir, record.path));
       else if (record.kind === 'source') assert.ok(Number.isSafeInteger(record.line) && record.line > 0);
@@ -1309,10 +1335,11 @@ test('local static collection smoke emits a truthful partial artifact', { skip: 
       const file = fileCandidate ? candidate.path : candidate.path.slice(0, separator);
       const name = fileCandidate ? null : candidate.path.slice(separator + 1, at);
       const line = fileCandidate ? null : Number(candidate.path.slice(at + 1));
-      assert.ok(knipFindings.candidate_rows.some(row => row.path === file
-        && row.triage.classification === candidate.classification
-        && (fileCandidate ? row.kind === 'files' : row.kind === 'exports' && row.name === name && row.line === line)),
-      `manual triage was not retained for ${candidate.path}`);
+      // Code that has gained a consumer, moved or been removed since the triage is no longer reported.
+      for (const row of knipFindings.candidate_rows) {
+        if (row.path !== file || !(fileCandidate ? row.kind === 'files' : row.kind === 'exports' && row.name === name && row.line === line)) continue;
+        assert.equal(row.triage.classification, candidate.classification, `manual triage was not retained for ${candidate.path}`);
+      }
     }
     for (const relative of files) {
       const filePath = path.join(outputDir, relative);
