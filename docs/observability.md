@@ -235,9 +235,9 @@ collapse to a bounded bucket and missing evidence remains unknown rather than ze
 emits one deterministic smallest next action: `improve_agent_access`, `repair_measurement`,
 `keep_routing_shadow`, or `propose_separately_reviewed_lane_promotion`.
 
-## 4. `owner_request_log` (SQLite) — the ONLY content sink, owner-only
+## 4. `owner_request_log` (SQLite) — the ONLY content log, owner-only
 
-`src/homeserver/owner-log.ts`. This is the **only** place request/response content is captured, and
+`src/homeserver/owner-log.ts`. This is the **only** log that captures request/response content, and
 it is captured **only** for the operator's own real, deliberately-minted owner keys. The guard is:
 
 ```
@@ -252,6 +252,13 @@ does not change this guard or widen content capture. A caller may also opt out p
 content readers skip it; see `docs/gateway-api-contract.md`. MCP `ask` owner opt-in native reasoning
 (`#441`) is returned separately and is not added to any content log, metrics, request log or
 delegation evidence; the existing prompt and final-answer logging contract is unchanged.
+
+One store outside this log holds model output for delivery, not for logging: `delegate_jobs.result_json`
+keeps the outcome of an accepted `POST /delegate/jobs` job for 24 hours, so that its submitter can
+fetch it (INFER-63). It never holds the prompt, only the submitting principal can read it, and it
+applies to every owner/admin caller of that route, static admin keys included.
+`HOMESERVER_OWNER_REQUEST_LOG=off` does not turn it off; `HOMESERVER_DELEGATE_JOBS=off` does, for new
+jobs. A request that asks for `X-Content-Capture: none` is refused on that route.
 
 ## Trusted-catalogue model labels
 

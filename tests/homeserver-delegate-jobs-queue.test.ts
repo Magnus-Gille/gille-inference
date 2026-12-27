@@ -3,7 +3,7 @@ import { mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
-import { initDb } from "../src/db.js";
+import { getDb, initDb } from "../src/db.js";
 import { AdmissionController } from "../src/homeserver/admission.js";
 import {
   DEFAULT_DELEGATE_JOB_LIMITS,
@@ -57,9 +57,9 @@ function submit(q: DelegateJobQueue, c: AdmissionController, log: string[], name
       await new Promise((r) => setTimeout(r, 5));
       log.push(`end ${name}`);
       release();
-      return { ok: true, outcome: { name } };
+      return { ok: true, outcome: { name }, usage: { quotaTokens: 0, creditTokens: 0 } };
     },
-    abandon: (code) => { abandoned.push(code); },
+    abandoned: (code) => { abandoned.push(code); },
     ...over,
   }));
   if (out.kind !== "accepted") throw new Error(out.kind);
@@ -151,6 +151,51 @@ describe("DelegateJobQueue", () => {
     expect(b.abandoned).toEqual(["interrupted"]);
     expect(q.capacityRefusal("p")).toBe("closing");
     expect(c.snapshot().inflight).toBe(0);
+  });
+
+  it("keeps an outcome it could not store, and stores it at the next sweep", async () => {
+    const q = queue({ maxActivePerPrincipal: 1 });
+    getDb().exec("CREATE TRIGGER broken BEFORE UPDATE OF state ON delegate_jobs WHEN NEW.state = 'completed' BEGIN SELECT RAISE(ABORT, 'disk'); END");
+    let job: ReturnType<typeof submit>;
+    try {
+      job = submit(q, controller(), [], "a");
+      await q.idle();
+      q.sweep();
+      expect(job.view().state).toBe("running");
+      expect(q.capacityRefusal("p")).toBe("job_key_limit");
+    } finally {
+      getDb().exec("DROP TRIGGER broken");
+    }
+    q.sweep();
+    expect(job.view()).toMatchObject({ state: "completed", result: { name: "a" } });
+    expect(q.capacityRefusal("p")).toBeNull();
+  });
+
+  it("leaves no receipt when the job cannot be set up", async () => {
+    const q = queue();
+    const request = admission("p-setup");
+    const reservation = { keyHash: null, creditsReserved: 0, quota: { alias: "p-setup", eventId: "e", reservedDaily: 0, day: "2026-12-27" } };
+    expect(() => q.submit(request, reservation, () => { throw new Error("setup"); })).toThrow("setup");
+    expect(q.activeCount()).toBe(0);
+    expect(getDb().prepare("SELECT COUNT(*) AS n FROM delegate_jobs WHERE principal_id = 'p-setup'").get()).toEqual({ n: 0 });
+    expect(getDb().prepare("SELECT COUNT(*) AS n FROM learning_task_admissions WHERE principal_id = 'p-setup'").get()).toEqual({ n: 0 });
+  });
+
+  it("does not spin when the owner queue has no waiting time", async () => {
+    const q = queue({ queueMaxMs: 350 });
+    const c = controller({ ownerQueueMaxMs: 0 });
+    const hold = await c.acquire({ lane: "owner", requestedModel: null, keyMaxParallel: 4, keyInflight: 0, keyId: "x" });
+    let asked = 0;
+    submit(q, c, [], "a", {
+      acquire: (signal) => {
+        asked++;
+        return c.acquire({ lane: "owner", requestedModel: null, keyMaxParallel: 4, keyInflight: 0, keyId: "p", internalRetry: true }, signal);
+      },
+    });
+    await q.idle();
+    hold();
+    expect(asked).toBeGreaterThan(1);
+    expect(asked).toBeLessThan(8);
   });
 
   it("treats a failed key lookup as not authorized and a thrown run as a possible inference", async () => {

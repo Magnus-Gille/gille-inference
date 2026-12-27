@@ -36,12 +36,14 @@ of that registry; if the two drift, the registry (and its own unit tests) win.
 | `delegations-evidence` | `delegations` (sqlite) | content-blind (post-redaction) | operational-telemetry | 183d | delete-row |
 | `task-exposure-events` | `task_exposure_events` (sqlite) | content-blind | operational-telemetry | 183d | delete-row |
 | `learning-task-admissions` | `learning_task_admissions` (sqlite) | content-blind | operational-telemetry | 183d | delete-row |
+| `delegate-jobs-content` | `delegate_jobs` (sqlite) | content-bearing | transient-task-artifact | 30d (the gateway itself clears it after 24 h) | redact-content (`result_json`) |
+| `delegate-jobs-row` | `delegate_jobs` (sqlite) | content-blind (post-redaction) | operational-telemetry | 183d | delete-row |
 | `experiment-import-records` | `experiment_import_records` (sqlite) | content-blind | operational-telemetry | 183d | delete-row |
 | `evidence-identity-snapshots` | `evidence_identity_snapshots` (sqlite) | content-blind | operational-telemetry | 183d | delete-row |
 | `code-loop-workspace` | `<workroot>/.code-loop-state-v1/*.json` (filesystem) | content-bearing | transient-task-artifact | 30d | delete-file (by mtime only, content never opened) |
 | `gille-accounting-events` | `gille_accounting_events` / `gille_accounting_partitions` (sqlite) | content-blind | operational-telemetry | 183d | **none — never pruned by this job** |
 
-The `delegations` and `owner_request_log` tables each appear TWICE: once for their content
+The `delegations`, `owner_request_log` and `delegate_jobs` tables each appear TWICE: once for their content
 column(s) on the shorter 30-day transient-artifact window, once for the remaining (now
 content-blind) row on the longer 183-day operational-telemetry window. This directly implements
 grimnir's own "M5 capability ledger" row: *"Verdict and routing evidence use the

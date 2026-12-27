@@ -206,6 +206,7 @@ import {
   getDelegateJob,
   getDelegateJobByAdmission,
   type DelegateJobRunner,
+  type DelegateJobUsage,
   type DelegateJobSubmission,
 } from "./delegate-jobs.js";
 import {
@@ -492,10 +493,16 @@ function settlePostAdmissionUsage(input: {
   creditReserved: boolean;
   reservedCredits: number;
   actualCredits: number;
+  /** Set when the caller settles the reservations itself, together with its own durable state. */
+  settleUsage?: ((usage: DelegateJobUsage) => void) | undefined;
 }): void {
   input.release();
   decInflight(input.principal.alias);
   inflightDec(input.principal.tier, input.node);
+  if (input.settleUsage !== undefined) {
+    input.settleUsage({ quotaTokens: input.quotaUsage, creditTokens: input.actualCredits });
+    return;
+  }
   recordUsage(input.principal.alias, input.quotaUsage, Date.now(), input.quotaReservation);
   if (input.principal.keyHash !== null) {
     if (input.creditReserved) {
@@ -1704,6 +1711,7 @@ async function runAdmitted(input: {
   reservation: QuotaReservation;
   creditReserved: boolean;
   creditReserve: number;
+  settleUsage?: (usage: DelegateJobUsage) => void;
 }): Promise<void> {
   const { res, principal, lctx, surface, handler, release, reservation, creditReserved, creditReserve } = input;
   incInflight(principal.alias);
@@ -1764,6 +1772,7 @@ async function runAdmitted(input: {
       creditReserved,
       reservedCredits: creditReserve,
       actualCredits: actualCreditTokens,
+      settleUsage: input.settleUsage,
     });
     if (principal.keyHash !== null) creditsCharged = actualCreditTokens;
     // M3: feed the credits charged for this request into the metrics record site.
@@ -4138,6 +4147,7 @@ function delegateJobRunner(job: {
       lctx.admission = "admitted";
       const sink = new CapturedJsonResponse();
       let refusedBeforeInference = false;
+      let usage: DelegateJobUsage = { quotaTokens: 0, creditTokens: 0 };
       const trace = beginGatewayTrace({}, cfg.tracing, { taskType: "delegation", lane: "default", retryOrdinal: 0 });
       try {
         await trace.run(() => runAdmitted({
@@ -4149,6 +4159,7 @@ function delegateJobRunner(job: {
           reservation: job.reservation,
           creditReserved: job.creditReserved,
           creditReserve: job.estTokens,
+          settleUsage: (actual) => { usage = actual; },
           handler: () => handleDelegate(params, sink, job.effectiveMax, principal.alias, principal.keyHash !== null,
             cfg, controller, lctx, job.feedbackOwner, job.hostMemoryDeps, {
               gatewayEcho: job.admission.gatewayEcho,
@@ -4167,15 +4178,13 @@ function delegateJobRunner(job: {
       trace.finish({ outcome: lctx.outcome, errorClass: traceErrorClassForOutcome(lctx.outcome, lctx.errorClass) });
       emitRequestTelemetry(lctx, cfg);
       if (lctx.outcome === "memory_refused") {
-        return { ok: false, code: "memory_refused", inferenceMayHaveStarted: !refusedBeforeInference };
+        return { ok: false, code: "memory_refused", inferenceMayHaveStarted: !refusedBeforeInference, usage };
       }
       return sink.statusCode === 200
-        ? { ok: true, outcome: JSON.parse(sink.payload) as Record<string, unknown> }
-        : { ok: false, code: "internal_error", inferenceMayHaveStarted: true };
+        ? { ok: true, outcome: JSON.parse(sink.payload) as Record<string, unknown>, usage }
+        : { ok: false, code: "internal_error", inferenceMayHaveStarted: true, usage };
     },
-    abandon: (code, queueWaitMs) => {
-      if (job.creditReserved) reconcileCredits(principal.keyHash!, job.estTokens, 0);
-      recordUsage(principal.alias, 0, Date.now(), job.reservation);
+    abandoned: (code, queueWaitMs) => {
       const lctx = newLog(queueWaitMs);
       lctx.status = 503;
       lctx.outcome = "job_not_run";

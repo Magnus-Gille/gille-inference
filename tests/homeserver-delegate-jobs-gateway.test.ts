@@ -398,6 +398,61 @@ describe("POST /delegate/jobs", () => {
     expect(inferenceCalls).toBe(2);
   });
 
+  it("settles usage exactly once when the outcome cannot be stored", async () => {
+    const owner = mintOwner({ creditLimit: 1_000_000 });
+    const alias = mods.ks.lookupKey(owner.plaintextKey)!.alias;
+    const used = () => ({
+      credits: mods.ks.lookupKey(owner.plaintextKey)!.creditsUsed,
+      daily: (getDb().prepare("SELECT tokens FROM key_usage_daily WHERE alias = ?").get(alias) as { tokens: number }).tokens,
+    });
+    const breakWrites = () => getDb().exec("CREATE TRIGGER broken BEFORE UPDATE OF state ON delegate_jobs WHEN NEW.state = 'completed' BEGIN SELECT RAISE(ABORT, 'disk'); END");
+    const heal = () => getDb().exec("DROP TRIGGER IF EXISTS broken");
+    const run = async (): Promise<string> => {
+      const calls = inferenceCalls;
+      const { jobId } = await (await post("/delegate/jobs", owner, await stamped(owner))).json() as { jobId: string };
+      await until(() => inferenceCalls, (n) => n === calls + 1);
+      return jobId;
+    };
+    const reservation = (id: string) => (getDb().prepare("SELECT credits_reserved AS n FROM delegate_jobs WHERE id = ?").get(id) as { n: number }).n;
+    // Earlier, legitimate usage that a second refund would eat into.
+    getDb().prepare("UPDATE api_keys SET credits_used = 5000 WHERE alias = ?").run(alias);
+    getDb().prepare("INSERT INTO key_usage_daily (alias, day, tokens) VALUES (?, ?, 5000)").run(alias, new Date().toISOString().slice(0, 10));
+    try {
+      breakWrites();
+      const lost = await run();
+      await stop();
+      // Not settled apart from the outcome: the whole reservation is still held.
+      expect(used()).toEqual({ credits: 5000 + reservation(lost), daily: 5000 + reservation(lost) });
+      heal();
+      await start();
+      expect(await read(owner, lost)).toMatchObject({ state: "failed", error: { code: "interrupted" }, inferenceMayHaveStarted: true });
+      expect(used()).toEqual({ credits: 5000, daily: 5000 });
+
+      breakWrites();
+      const kept = await run();
+      await until(() => getDb().prepare("SELECT COUNT(*) AS n FROM request_log WHERE alias = ? AND route = '/delegate'").get(alias) as { n: number }, (r) => r.n === 2);
+      heal();
+      await stop();
+      await start();
+      expect(await read(owner, kept)).toMatchObject({ state: "completed", result: { output: ANSWER } });
+      expect(used()).toEqual({ credits: 5007, daily: 5007 });
+    } finally {
+      heal();
+    }
+  });
+
+  it("bounds the queue limit to a timer Node can keep", async () => {
+    const { loadConfig } = await import("../src/homeserver/config.js");
+    process.env["HOMESERVER_DELEGATE_JOB_QUEUE_MAX_MS"] = "2592000000";
+    mods.resetConfig();
+    try {
+      expect(loadConfig().delegateJobQueueMaxMs).toBe(2_147_483_647);
+    } finally {
+      delete process.env["HOMESERVER_DELEGATE_JOB_QUEUE_MAX_MS"];
+      mods.resetConfig();
+    }
+  });
+
   it("stores no prompt, and forgets the outcome when it expires", async () => {
     const owner = mintOwner();
     const secret = `prompt-marker-${randomUUID()}`;

@@ -1095,7 +1095,8 @@ export function loadConfig(): HomeserverConfig {
       (process.env["HOMESERVER_OWNER_REQUEST_LOG"] ?? "on") === "off" ? "off" : "on",
     requestLog: (process.env["HOMESERVER_REQUEST_LOG"] ?? "on") === "off" ? "off" : "on",
     delegateJobs: (process.env["HOMESERVER_DELEGATE_JOBS"] ?? "on") === "off" ? "off" : "on",
-    delegateJobQueueMaxMs: Math.max(1_000, Math.floor(envNum("HOMESERVER_DELEGATE_JOB_QUEUE_MAX_MS", 15 * 60_000))),
+    // The upper bound is the longest timer Node can set (about 24 days); a longer one would fire at once.
+    delegateJobQueueMaxMs: Math.min(2 ** 31 - 1, Math.max(1_000, Math.floor(envNum("HOMESERVER_DELEGATE_JOB_QUEUE_MAX_MS", 15 * 60_000)))),
     askJobs: (process.env["HOMESERVER_ASK_JOBS"] ?? "on") === "off" ? "off" : "on",
     delegationCostLog:
       (process.env["HOMESERVER_DELEGATION_COST_LOG"] ?? "on") === "off" ? "off" : "on",

@@ -10,7 +10,7 @@ import {
   type LearningTaskAdmissionClaim,
 } from "./learning-task-admission-store.js";
 import type { LearningTaskGatewayEcho } from "./learning-task-contract.js";
-import { recordUsage, type QuotaReservation } from "./quota.js";
+import { prepareQuotaStore, recordUsage, type QuotaReservation } from "./quota.js";
 import { runOutsideTrace } from "./tracing.js";
 
 /**
@@ -24,6 +24,8 @@ import { runOutsideTrace } from "./tracing.js";
  *  - The job row is metadata plus, once finished, the outcome JSON (owner content) for
  *    `resultTtlMs`. The PROMPT is never persisted. A job that was queued or running when the
  *    gateway stopped therefore ends as `failed`/`interrupted`; it is never run again by itself.
+ *  - The row owns the job's credit and quota reservation. Its end and the settlement of that
+ *    reservation commit together, so neither a failed write nor a crash can settle it twice.
  *  - `inferenceMayHaveStarted` is conservative: false means no model call was made for the job.
  */
 
@@ -69,9 +71,18 @@ const SHUTDOWN_DRAIN_MS = 10_000;
 const RETRY_MIN_MS = 100;
 const RETRY_MAX_MS = 2_000;
 
-export type DelegateJobRunResult =
+/** What a job really used, to replace its reservation. */
+export interface DelegateJobUsage {
+  quotaTokens: number;
+  creditTokens: number;
+}
+
+const NO_USAGE: DelegateJobUsage = { quotaTokens: 0, creditTokens: 0 };
+
+export type DelegateJobRunResult = { usage: DelegateJobUsage } & (
   | { ok: true; outcome: Record<string, unknown> }
-  | { ok: false; code: "memory_refused" | "internal_error"; inferenceMayHaveStarted: boolean };
+  | { ok: false; code: "memory_refused" | "internal_error"; inferenceMayHaveStarted: boolean }
+);
 
 /**
  * The gateway's side of one job. It must not close over the submitting request: a job outlives it,
@@ -82,13 +93,13 @@ export interface DelegateJobRunner {
   authorized(): boolean;
   /** Ask for a GPU slot; resolves with its release. */
   acquire(signal: AbortSignal): Promise<() => void>;
-  /** Run the delegation on the granted slot. Owns the release and all credit/quota settlement. */
+  /** Run the delegation on the granted slot. Owns the release; the queue settles the returned usage. */
   execute(release: () => void, queueWaitMs: number): Promise<DelegateJobRunResult>;
-  /** The job ends without a slot: refund its reservations. */
-  abandon(code: DelegateJobErrorCode, queueWaitMs: number): void;
+  /** The job ended without a run: log it. The queue refunds the reservation. */
+  abandoned(code: DelegateJobErrorCode, queueWaitMs: number): void;
 }
 
-/** Enough of the reservations to refund them after a restart, when no in-memory handle is left. */
+/** The credits (0 when none were reserved) and quota a job holds until its end is stored. */
 export interface DelegateJobReservation {
   keyHash: string | null;
   creditsReserved: number;
@@ -234,7 +245,16 @@ interface LiveJob {
   id: string;
   principalId: string;
   acceptedAtMs: number;
+  reservation: DelegateJobReservation;
   runner: DelegateJobRunner;
+}
+
+/** How a job ended, kept in memory until it is stored. */
+interface EndedJob {
+  job: Pick<LiveJob, "id" | "principalId" | "reservation">;
+  end: JobEnd;
+  usage: DelegateJobUsage;
+  finishedAtMs: number;
 }
 
 /** The jobs of ONE gateway instance. */
@@ -243,6 +263,8 @@ export class DelegateJobQueue {
   private readonly pumps = new Set<string>();
   private readonly work = new Set<Promise<void>>();
   private readonly active = new Map<string, number>();
+  /** Jobs whose end could not be written yet. They still count as active, which bounds them. */
+  private readonly unstored = new Set<EndedJob>();
   private readonly closing = new AbortController();
   private readonly sweepTimer: NodeJS.Timeout;
 
@@ -267,16 +289,22 @@ export class DelegateJobQueue {
     const orphans = db.prepare(`SELECT * FROM delegate_jobs WHERE state IN ('queued', 'running')`).all() as JobRow[];
     let ended = 0;
     for (const row of orphans) {
-      // State change and refund commit together: a crash here can neither lose nor repeat a refund.
-      db.transaction(() => {
-        if (!this.settle(row.id, { state: "failed", code: "interrupted" })) return;
-        ended++;
-        if (row.key_hash !== null && row.credits_reserved > 0) reconcileCredits(row.key_hash, row.credits_reserved, 0);
-        // The in-memory minute window did not survive the restart; only the daily counter did.
-        recordUsage(row.principal_id, 0, Date.now(), {
-          alias: row.principal_id, eventId: "", reservedDaily: row.quota_reserved_daily, day: row.quota_day,
-        });
-      }).immediate();
+      const stored = this.store({
+        job: {
+          id: row.id,
+          principalId: row.principal_id,
+          reservation: {
+            keyHash: row.key_hash,
+            creditsReserved: row.credits_reserved,
+            // The in-memory minute window did not survive the restart; only the daily counter did.
+            quota: { alias: row.principal_id, eventId: "", reservedDaily: row.quota_reserved_daily, day: row.quota_day },
+          },
+        },
+        end: { state: "failed", code: "interrupted" },
+        usage: NO_USAGE,
+        finishedAtMs: Date.now(),
+      });
+      if (stored) ended++;
     }
     this.sweep();
     return ended;
@@ -313,13 +341,15 @@ export class DelegateJobQueue {
   submit(
     admission: Omit<LearningTaskAdmission, "admissionRecordId">,
     reservation: DelegateJobReservation,
-    /** Called once, after the receipt is committed. */
+    /** Called inside the receipt's transaction, so that a throw leaves no job. Must do nothing else. */
     createRunner: (admission: LearningTaskAdmission) => DelegateJobRunner,
   ): DelegateJobSubmission {
     const db = getDb();
     ensureSchema(db);
     const id = randomUUID();
     const acceptedAtMs = Date.now();
+    let runner: DelegateJobRunner;
+    let job: DelegateJobView;
     const committed = db.transaction((): LearningTaskAdmissionClaim => {
       const claim = claimLearningTaskAdmission(admission, db);
       if (claim.kind !== "claimed") return claim;
@@ -342,22 +372,26 @@ export class DelegateJobQueue {
         quotaReservedDaily: reservation.quota.reservedDaily,
         echo: JSON.stringify(claim.record.gatewayEcho),
       });
+      runner = createRunner(claim.record);
+      job = getDelegateJob(admission.principalId, id, db, acceptedAtMs)!;
       return claim;
     }).immediate();
     if (committed.kind !== "claimed") return committed;
-    // Read before the pump starts, so the receipt always says `queued`.
-    const job = getDelegateJob(admission.principalId, id, db, acceptedAtMs)!;
 
     this.active.set(admission.principalId, (this.active.get(admission.principalId) ?? 0) + 1);
     const queue = this.waiting.get(admission.principalId) ?? [];
-    queue.push({ id, principalId: admission.principalId, acceptedAtMs, runner: createRunner(committed.record) });
+    queue.push({ id, principalId: admission.principalId, acceptedAtMs, reservation, runner: runner! });
     this.waiting.set(admission.principalId, queue);
     this.pump(admission.principalId);
-    return { kind: "accepted", job };
+    return { kind: "accepted", job: job! };
   }
 
-  /** Forget outcomes past their retention. The content-blind row stays. */
+  /**
+   * Store the ends that could not be stored before, then forget outcomes past their retention. The
+   * content-blind row stays.
+   */
   sweep(now = Date.now()): void {
+    for (const ended of [...this.unstored]) this.finish(ended);
     const db = getDb();
     ensureSchema(db);
     db.prepare(`UPDATE delegate_jobs SET result_json = NULL WHERE result_json IS NOT NULL AND result_expires_at_ms <= ?`).run(now);
@@ -375,6 +409,7 @@ export class DelegateJobQueue {
     const drained = await Promise.race([this.idle().then(() => true), timeout]);
     clearTimeout(timer);
     if (!drained) console.warn("delegate job: shutdown drain timed out with a job still running");
+    for (const ended of [...this.unstored]) this.finish(ended);
   }
 
   /** Resolves when no job is queued or running. */
@@ -421,12 +456,14 @@ export class DelegateJobQueue {
         else if (expiry.signal.aborted) refusal = "queue_timeout";
         else if (!isAuthorized(job.runner)) refusal = "credential_not_authorized";
         else {
+          const askedAtMs = Date.now();
           try {
             release = await job.runner.acquire(signal);
           } catch (error) {
             if (error instanceof AdmissionRejected) {
-              // A full owner-queue wait already passed; every other refusal answered at once.
+              // After a real owner-queue wait, ask again at once. That queue can also be set to (almost) 0.
               if (error.reason !== "owner_queue_timeout") await pause(error.retryAfterSeconds * 1000, signal);
+              else if (Date.now() - askedAtMs < RETRY_MIN_MS) await pause(RETRY_MIN_MS, signal);
             } else if (!(error instanceof AdmissionCancelled)) throw error;
           }
         }
@@ -459,12 +496,13 @@ export class DelegateJobQueue {
       refusal = "internal_error";
     }
     release?.();
+    const finishedAtMs = Date.now();
+    this.finish({ job, end: { state: "failed", code: refusal! }, usage: NO_USAGE, finishedAtMs });
     try {
-      job.runner.abandon(refusal!, Date.now() - job.acceptedAtMs);
+      job.runner.abandoned(refusal!, finishedAtMs - job.acceptedAtMs);
     } catch {
-      console.warn("delegate job: reservation refund failed", { reason: "internal_error" });
+      console.warn("delegate job: request log failed", { reason: "internal_error" });
     }
-    this.finish(job, { state: "failed", code: refusal! });
   }
 
   private async run(job: LiveJob, release: () => void, queueWaitMs: number): Promise<void> {
@@ -472,44 +510,65 @@ export class DelegateJobQueue {
     try {
       result = await job.runner.execute(release, queueWaitMs);
     } catch {
-      result = { ok: false, code: "internal_error", inferenceMayHaveStarted: true };
+      result = { ok: false, code: "internal_error", inferenceMayHaveStarted: true, usage: NO_USAGE };
     }
-    this.finish(job, result.ok
-      ? { state: "completed", outcome: result.outcome }
-      : { state: "failed", code: result.code, inferenceMayHaveStarted: result.inferenceMayHaveStarted });
+    this.finish({
+      job,
+      end: result.ok
+        ? { state: "completed", outcome: result.outcome }
+        : { state: "failed", code: result.code, inferenceMayHaveStarted: result.inferenceMayHaveStarted },
+      usage: result.usage,
+      finishedAtMs: Date.now(),
+    });
   }
 
-  private finish(job: LiveJob, end: JobEnd): void {
-    const left = (this.active.get(job.principalId) ?? 1) - 1;
-    if (left > 0) this.active.set(job.principalId, left);
-    else this.active.delete(job.principalId);
+  /** Store how a job ended, or keep it for the next sweep. Until then the job reads as unfinished. */
+  private finish(ended: EndedJob): void {
     try {
-      this.settle(job.id, end);
+      this.store(ended);
     } catch {
-      // The row stays unfinished and is ended as `interrupted` at the next start.
-      console.warn("delegate job: outcome could not be stored", { reason: "internal_error" });
+      // If the gateway stops before a retry succeeds, the next start ends the job as `interrupted`.
+      if (!this.unstored.has(ended)) console.warn("delegate job: outcome could not be stored yet", { reason: "internal_error" });
+      this.unstored.add(ended);
+      return;
     }
+    this.unstored.delete(ended);
+    const { principalId } = ended.job;
+    const left = (this.active.get(principalId) ?? 1) - 1;
+    if (left > 0) this.active.set(principalId, left);
+    else this.active.delete(principalId);
   }
 
-  private settle(id: string, end: JobEnd): boolean {
-    const now = Date.now();
+  /**
+   * End the job and settle its reservation in ONE transaction. False when it had already ended, in
+   * which case nothing is settled again.
+   */
+  private store({ job, end, usage, finishedAtMs }: EndedJob): boolean {
     const completed = end.state === "completed";
-    return getDb().prepare(`
-      UPDATE delegate_jobs
-         SET state = @state, error_code = @code, finished_at_ms = @now, inference_ms = @inferenceMs,
-             result_json = @result, result_expires_at_ms = @expires,
-             inference_may_have_started = COALESCE(@started, inference_may_have_started)
-       WHERE id = @id AND state IN ('queued', 'running')
-    `).run({
-      id,
-      now,
-      state: end.state,
-      code: completed ? null : end.code,
-      inferenceMs: completed ? measuredInferenceMs(end.outcome) : null,
-      result: completed ? JSON.stringify(end.outcome) : null,
-      expires: completed ? now + this.limits.resultTtlMs : null,
-      started: !completed && end.inferenceMayHaveStarted !== undefined ? Number(end.inferenceMayHaveStarted) : null,
-    }).changes === 1;
+    const { keyHash, creditsReserved, quota } = job.reservation;
+    prepareQuotaStore();
+    return getDb().transaction((): boolean => {
+      const changed = getDb().prepare(`
+        UPDATE delegate_jobs
+           SET state = @state, error_code = @code, finished_at_ms = @finishedAtMs, inference_ms = @inferenceMs,
+               result_json = @result, result_expires_at_ms = @expires,
+               inference_may_have_started = COALESCE(@started, inference_may_have_started)
+         WHERE id = @id AND state IN ('queued', 'running')
+      `).run({
+        id: job.id,
+        finishedAtMs,
+        state: end.state,
+        code: completed ? null : end.code,
+        inferenceMs: completed ? measuredInferenceMs(end.outcome) : null,
+        result: completed ? JSON.stringify(end.outcome) : null,
+        expires: completed ? finishedAtMs + this.limits.resultTtlMs : null,
+        started: !completed && end.inferenceMayHaveStarted !== undefined ? Number(end.inferenceMayHaveStarted) : null,
+      }).changes === 1;
+      if (!changed) return false;
+      if (keyHash !== null) reconcileCredits(keyHash, creditsReserved, usage.creditTokens);
+      recordUsage(job.principalId, usage.quotaTokens, finishedAtMs, quota);
+      return true;
+    }).immediate();
   }
 }
 
