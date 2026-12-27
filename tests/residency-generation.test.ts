@@ -189,6 +189,27 @@ describe("eviction credit with a residency generation (INFER-557)", () => {
     held2.release();
   });
 
+  it("a held lease for a ready model with an unavailable identity is debited", async () => {
+    // As above: 80 free, b needs 60 with reserve, so r's 30 GiB lease decides.
+    const c: HostMemoryAdmissionConfig = { ...conf, modelBudgetBytes: new Map([["b", 50 * GIB], ["r", 30 * GIB]]), modelReclaimBytes: new Map() };
+    const s = setup([g(null), g(null)], undefined, 80);
+    const held = s.deps.leases.acquire("r", 60_000);
+    const refused = await admitHostMemoryWithLease(c, "b", s.deps);
+    expect(refused.rejection).toMatchObject({ reason: "insufficient_memory" });
+    expect(s.logs[0]).toMatchObject({ leaseDebitBytes: 30 * GIB, suppressedLeaseBytes: 0, inFlightDebitBytes: 30 * GIB });
+    held.release();
+  });
+
+  it("a held lease for a model that is stopping is debited", async () => {
+    const c: HostMemoryAdmissionConfig = { ...conf, modelBudgetBytes: new Map([["b", 50 * GIB], ["r", 30 * GIB]]), modelReclaimBytes: new Map() };
+    const s = setup([g("boot:10:100")], [{ model: "r", state: "stopping", ttlSeconds: null, port: 9001 }], 80);
+    const held = s.deps.leases.acquire("r", 60_000);
+    const refused = await admitHostMemoryWithLease(c, "b", s.deps);
+    expect(refused.rejection).toMatchObject({ reason: "insufficient_memory" });
+    expect(s.logs[0]).toMatchObject({ leaseDebitBytes: 30 * GIB, suppressedLeaseBytes: 0 });
+    held.release();
+  });
+
   it("a port change in the closing snapshot is a reload: no credit, debited once", async () => {
     const s = setup([g("boot:10:100"), g("boot:10:100")]);
     let call = 0;

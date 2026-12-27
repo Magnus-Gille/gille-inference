@@ -5,9 +5,11 @@ import { join } from "node:path";
 import { closeDb, initDb } from "../src/db.js";
 import {
   checkQuota,
+  checkRateWindow,
   recordUsage,
   releaseQuotaReservation,
   resetQuotaWindows,
+  resetRateWindows,
   snapshotQuota,
   type QuotaLimits,
 } from "../src/homeserver/quota.js";
@@ -275,5 +277,31 @@ describe("quota sliding windows", () => {
     expect(snap.dailyUsed).toBe(0);
     const second = checkQuota(a, limits, 400, T0 + 2);
     expect(second.ok).toBe(true);
+  });
+});
+
+describe("retry-after is the time until the oldest event leaves the window", () => {
+  it("for the per-key rpm window", () => {
+    const a = alias();
+    const limits: QuotaLimits = { rpm: 2, tpm: 1_000_000, dailyTokenBudget: 0 };
+    checkQuota(a, limits, 1, T0);
+    checkQuota(a, limits, 1, T0 + 10_000);
+    expect(checkQuota(a, limits, 1, T0 + 20_500)).toMatchObject({ ok: false, reason: "rpm", retryAfterSeconds: 40 });
+    expect(snapshotQuota(a, limits, T0 + 59_999).resetSeconds).toBe(1);
+  });
+
+  it("for a per-bucket rate window", () => {
+    resetRateWindows();
+    expect(checkRateWindow("ip", 2, 60_000, T0)).toEqual({ ok: true, retryAfterSeconds: 0 });
+    expect(checkRateWindow("ip", 2, 60_000, T0 + 10_000).ok).toBe(true);
+    expect(checkRateWindow("ip", 2, 60_000, T0 + 20_500)).toEqual({ ok: false, retryAfterSeconds: 40 });
+    // Another bucket is unaffected, and a refused call is not counted.
+    expect(checkRateWindow("other", 2, 60_000, T0 + 20_500).ok).toBe(true);
+    expect(checkRateWindow("ip", 2, 60_000, T0 + 60_000).ok).toBe(true);
+    expect(checkRateWindow("ip", 2, 60_000, T0 + 60_001)).toEqual({ ok: false, retryAfterSeconds: 10 });
+  });
+
+  it("a limit of zero disables the bucket throttle", () => {
+    for (let i = 0; i < 5; i++) expect(checkRateWindow("off", 0, 60_000, T0)).toEqual({ ok: true, retryAfterSeconds: 0 });
   });
 });

@@ -182,6 +182,50 @@ describe("staged credential rotation (#152)", () => {
     expect(listKeyRotations()[0]?.status).toBe("aborted");
   });
 
+  it("refuses a second staged rotation for the same key and keeps the first one usable", () => {
+    const now = new Date("2026-08-01T10:00:00.000Z");
+    mintKey({ alias: "twice", tier: "owner", scope: "agent" }, DEFAULTS);
+    const first = stageKeyRotation("twice", {}, DEFAULTS, { now, overlapSeconds: 3_600 });
+
+    expect(() => stageKeyRotation("twice", {}, DEFAULTS, { now, overlapSeconds: 3_600 }))
+      .toThrow(/already has staged plan/);
+    expect(listKeyRotations().map((r) => r.planId)).toEqual([first.plan.planId]);
+    expect(lookupKey(first.plaintextKey, now)?.alias).toBe(first.newAlias);
+  });
+
+  it("cannot commit an aborted, already committed or unknown plan", () => {
+    const at = (minute: number): Date => new Date(Date.UTC(2026, 7, 1, 10, minute));
+    const old = mintKey({ alias: "settled", tier: "owner", scope: "agent" }, DEFAULTS);
+    const aborted = stageKeyRotation("settled", {}, DEFAULTS, { now: at(0), overlapSeconds: 3_600 });
+    recordKeyUse(aborted.newAlias, at(1));
+    preflightKeyRotation(aborted.plan.planId, at(2));
+    abortKeyRotation(aborted.plan.planId, at(3));
+
+    expect(() => commitKeyRotation(aborted.plan.planId, at(4))).toThrow(/plan is not staged/);
+    expect(lookupKey(old.plaintextKey, at(5))?.alias).toBe("settled");
+
+    const committed = stageKeyRotation("settled", {}, DEFAULTS, { now: at(6), overlapSeconds: 3_600 });
+    recordKeyUse(committed.newAlias, at(7));
+    preflightKeyRotation(committed.plan.planId, at(8));
+    commitKeyRotation(committed.plan.planId, at(9));
+    expect(() => commitKeyRotation(committed.plan.planId, at(10))).toThrow(/plan is not staged/);
+    expect(() => commitKeyRotation("no-such-plan", at(10))).toThrow(/plan is not staged/);
+  });
+
+  it("cannot abort a committed plan, so the live key is never revoked by a late abort", () => {
+    const at = (minute: number): Date => new Date(Date.UTC(2026, 7, 1, 10, minute));
+    mintKey({ alias: "live", tier: "owner", scope: "agent" }, DEFAULTS);
+    const staged = stageKeyRotation("live", {}, DEFAULTS, { now: at(0), overlapSeconds: 3_600 });
+    recordKeyUse(staged.newAlias, at(1));
+    preflightKeyRotation(staged.plan.planId, at(2));
+    commitKeyRotation(staged.plan.planId, at(3));
+
+    expect(() => abortKeyRotation(staged.plan.planId, at(4))).toThrow(/plan is not staged/);
+    expect(() => abortKeyRotation("no-such-plan", at(4))).toThrow(/plan is not staged/);
+    expect(lookupKey(staged.plaintextKey, at(5))?.alias).toBe(staged.newAlias);
+    expect(listKeyRotations()[0]?.status).toBe("committed");
+  });
+
   it("fails commit atomically if the replacement is no longer active", () => {
     const old = mintKey({ alias: "claude", tier: "owner", scope: "agent" }, DEFAULTS);
     const staged = stageKeyRotation("claude", {}, DEFAULTS, {
