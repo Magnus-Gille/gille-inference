@@ -61,8 +61,9 @@ they never run at the same time. systemd tells the panel unit how the sweep ende
 always shown as failed, and smoke runs and skipped runs publish nothing. The sweep refuses to start if the
 token is in its own settings.
 
-If the push fails, the panel unit fails. Start it again by hand to retry, but not while a sweep is running,
-because that stops the sweep.
+If the push fails, the panel unit fails and the next weekly run publishes again; the list itself is still
+in `proposals/`. The panel unit cannot be started by hand, because it would not know how the sweep ended.
+A smoke run that is stopped or times out is also shown as a failed sweep.
 
 Search queries go to the search engines behind `ddgs`, and page addresses go to `r.jina.ai`, as before.
 

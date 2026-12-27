@@ -22,11 +22,13 @@ set -uo pipefail
 export PATH=/usr/bin:/bin:/usr/local/bin
 REPO="${RESEARCH_SWEEP_REPO:-/home/magnus/home-server-eval}"
 : "${RESEARCH_SWEEP_OUT:?set by the unit}" "${RESEARCH_OUTPUT_DIR:?set by the unit}"
+fail=1
+[ -z "${RESEARCH_SWEEP_SMOKE:-}" ] || fail=76
 if [ -n "${HEIMDALL_FLEET_TOKEN:-}" ]; then
   echo "research-sweep: HEIMDALL_FLEET_TOKEN belongs in research-panel.env, not in this unit" >&2
-  exit 1
+  exit "$fail"
 fi
-cd "$REPO" || exit 1
+cd "$REPO" || exit "$fail"
 TSX="$REPO/node_modules/.bin/tsx"
 
 # A sweep, one of its research children or a lease waiter left by the old wrapper can outlive that
@@ -34,7 +36,7 @@ TSX="$REPO/node_modules/.bin/tsx"
 left="$(bash scripts/check-paused-jobs.sh)"
 if [ $? -gt 1 ]; then
   echo "research-sweep: cannot rule out an old sweep" >&2
-  exit 1
+  exit "$fail"
 elif grep -qE '^RUNNING .*(research|gpu run)' <<<"$left"; then
   echo "research-sweep: SKIP: a prior sweep, research run or lease waiter is still running"
   exit 75
@@ -42,7 +44,7 @@ fi
 
 if [ -n "${RESEARCH_SWEEP_SMOKE:-}" ]; then
   "$TSX" scripts/weekly-research-sweep.ts --smoke && exit 75
-  exit 76
+  exit "$fail"
 fi
 
 # Exit 0 must mean that this run wrote the list, so last week's goes first.

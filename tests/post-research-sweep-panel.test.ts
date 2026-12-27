@@ -109,7 +109,7 @@ describe("buildFailPanel", () => {
 });
 
 describe("sweepOutcome", () => {
-  const outcome = (MONITOR_SERVICE_RESULT?: string, MONITOR_EXIT_STATUS?: string) => sweepOutcome({ MONITOR_SERVICE_RESULT, MONITOR_EXIT_STATUS });
+  const outcome = (MONITOR_SERVICE_RESULT?: string, MONITOR_EXIT_STATUS?: string, MONITOR_EXIT_CODE = "exited") => sweepOutcome({ MONITOR_SERVICE_RESULT, MONITOR_EXIT_CODE, MONITOR_EXIT_STATUS });
   it("reads the file only after a sweep that worked, or when started by hand", () => {
     expect(outcome("success", "0")).toBe("read-file");
     expect(outcome()).toBe("read-file");
@@ -120,7 +120,9 @@ describe("sweepOutcome", () => {
   });
   it("reports a failed sweep without reading the file", () => {
     expect(outcome("exit-code", "1")).toEqual({ failed: expect.stringContaining("exit-code, exit 1") });
-    expect(outcome("timeout", "TERM")).toEqual({ failed: expect.stringContaining("timeout") });
+    expect(outcome("timeout", "TERM", "killed")).toEqual({ failed: expect.stringContaining("timeout") });
+    expect(outcome("success", "TERM", "killed")).toEqual({ failed: expect.stringContaining("was stopped") });
+    expect(outcome("start-limit-hit", "75")).toEqual({ failed: expect.stringContaining("start-limit-hit") });
     expect(outcome("resources")).toEqual({ failed: expect.stringContaining("resources") });
   });
 });

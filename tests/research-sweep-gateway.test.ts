@@ -260,6 +260,7 @@ describe("deploy/research-sweep-weekly.sh and its unit", () => {
 
   it("keeps a smoke run away from the real output and Heimdall", async () => {
     expect((await run(fakeRepo(1), { RESEARCH_SWEEP_SMOKE: "1" })).code).toBe(76);
+    expect(await run(fakeRepo(0), { RESEARCH_SWEEP_SMOKE: "1", HEIMDALL_FLEET_TOKEN: "t" })).toEqual({ code: 76, out: "" });
     const dir = fakeRepo(0);
     const r = await run(dir, { RESEARCH_SWEEP_SMOKE: "1" });
     expect(r.code).toBe(75);
@@ -303,6 +304,7 @@ describe("deploy/research-sweep-weekly.sh and its unit", () => {
     // systemd checks conditions as root, so none may point where the sweep can write.
     expect(panel).not.toMatch(/^Condition.*\/var\/lib/m);
     expect(panel).not.toContain("ExecStart=-");
+    expect(panel).toContain("\nRefuseManualStart=yes\n");
     expect(panel).toContain("\nEnvironmentFile=/etc/gille-inference/research-panel.env\n");
     expect(panel).not.toContain("research-sweep.env");
     const hardening = (unit: string) => unit.slice(unit.indexOf("BindReadOnlyPaths="));

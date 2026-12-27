@@ -2,10 +2,11 @@
 # when it has ended, never by a timer; systemd tells it how the sweep ended. Runbook: docs/weekly-research-sweep-runbook.md.
 #
 # A unit of its own, because the sweep reads the open web and must not be able to reach the Heimdall
-# token. It shares the sweep's account to read the result, so the units conflict: starting this one by
-# hand stops a sweep that is running. After a failed push it can be started again by hand.
+# token. It shares the sweep's account to read the result, so the units conflict and never overlap.
 [Unit]
 Description=Heimdall panel for the weekly research sweep (INFER-566)
+# Started by hand it would not know how the sweep ended, and would stop a sweep that is running.
+RefuseManualStart=yes
 # Without settings nothing is pushed.
 ConditionPathExists=/etc/gille-inference/research-panel.env
 

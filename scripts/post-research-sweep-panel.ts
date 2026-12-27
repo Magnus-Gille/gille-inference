@@ -13,7 +13,7 @@
  *
  * USAGE   tsx scripts/post-research-sweep-panel.ts [--in <proposals.json>] [--dry-run]
  * ENV     HEIMDALL_PANELS_URL, HEIMDALL_FLEET_TOKEN, RESEARCH_SWEEP_PROPOSALS
- *         MONITOR_SERVICE_RESULT, MONITOR_EXIT_STATUS: set by systemd when the sweep unit started this one
+ *         MONITOR_SERVICE_RESULT, MONITOR_EXIT_CODE, MONITOR_EXIT_STATUS: set by systemd when the sweep unit started this one
  * EXIT    0 = pushed (also a status=fail panel) or nothing to push, 1 = the push failed
  */
 import { existsSync, readFileSync } from "node:fs";
@@ -79,10 +79,14 @@ export function buildFailPanel(reason: string): StatusPanel {
  */
 export function sweepOutcome(env: NodeJS.ProcessEnv): "nothing-to-push" | "read-file" | { failed: string } {
   const result = env["MONITOR_SERVICE_RESULT"];
+  if (result === undefined) return "read-file";
   const status = env["MONITOR_EXIT_STATUS"];
-  if (status === "75" || status === "76") return "nothing-to-push";
-  if (result === undefined || result === "success") return "read-file";
-  return { failed: `the sweep failed (${result}${status ? `, exit ${status}` : ""}) — read its journal: journalctl -u gille-research-sweep` };
+  // All three must agree: a stopped sweep also has the result "success", and a start that never got as
+  // far as the wrapper can still carry the exit status of the run before.
+  const ended = `${result} ${env["MONITOR_EXIT_CODE"]} ${status}`;
+  if (ended === "success exited 0") return "read-file";
+  if (ended === "success exited 75" || ended === "exit-code exited 76") return "nothing-to-push";
+  return { failed: `the sweep failed or was stopped (${result}${status ? `, exit ${status}` : ""}) — read its journal: journalctl -u gille-research-sweep` };
 }
 
 /** Read + validate the proposals file. Never throws — every failure becomes a ReadProposalsResult. */
