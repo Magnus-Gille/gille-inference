@@ -15,7 +15,7 @@
  */
 import { createHash, randomBytes } from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
-import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join } from "node:path";
 import { createInterface } from "node:readline";
@@ -158,7 +158,13 @@ function identify(pid) {
   const ps = spawnSync("ps", ["-o", "lstart=", "-p", String(pid)], { encoding: "utf8", env: { PATH: process.env.PATH, LC_ALL: "C", TZ: "UTC" } });
   return { pid, start: ps.status === 0 ? ps.stdout.trim() : "" };
 }
-const alive = (known) => Number.isSafeInteger(known?.pid) && known.pid > 0 && Boolean(known.start) && identify(known.pid).start === known.start;
+function alive(known) {
+  if (!Number.isSafeInteger(known?.pid) || known.pid <= 0) return false;
+  try { process.kill(known.pid, 0); } catch (error) { if (error?.code !== "EPERM") return false; }
+  // The pid is in use. Only a different start time proves that it is another process.
+  const { start } = identify(known.pid);
+  return !start || !known.start || start === known.start;
+}
 
 /** One JSON line per step in a private directory; holds commit ids and times, never output. */
 function createState(dir) {
@@ -192,7 +198,14 @@ function createState(dir) {
       }
     },
     /** The deploy script can outlive a killed guide, so the lock names it too. */
-    addProcess: (pid) => writeFileSync(lock, JSON.stringify([identify(process.pid), identify(pid)]), { mode: 0o600 }),
+    addProcess(pid) {
+      try {
+        writeFileSync(`${lock}.new`, JSON.stringify([identify(process.pid), identify(pid)]), { mode: 0o600 });
+        renameSync(`${lock}.new`, lock);
+      } catch {
+        // The deploy already runs; it must be waited for, also without this extra note.
+      }
+    },
     release: () => rmSync(lock, { force: true }),
   };
 }

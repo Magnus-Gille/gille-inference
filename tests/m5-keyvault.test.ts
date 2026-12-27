@@ -123,6 +123,18 @@ describe("m5-keyvault interruption", () => {
     expect(w.state.revoked).toEqual([GATEWAY]);
     expect(process.listenerCount("SIGINT")).toBe(before);
   });
+
+  it("does not hold Ctrl-C during commit, so a cancelled commit cannot go on to retire the old key", async () => {
+    const before = process.listenerCount("SIGINT");
+    const during: number[] = [];
+    const w = world({ items: { ...minted }, remote: { rotations: () => {
+      during.push(process.listenerCount("SIGINT"));
+      return { code: 0, stdout: `${PLAN}  krutrok  krutrok-r2  ${w.state.plan}  pending\n` };
+    } } });
+    await w.exec(["rotate", ...host]);
+    await w.exec(["commit", ...host]);
+    expect(during).toEqual([before, before]);
+  });
 });
 
 describe("m5-keyvault rotation", () => {

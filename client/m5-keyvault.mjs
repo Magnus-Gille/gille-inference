@@ -425,8 +425,9 @@ export async function runKeyvault(argv, {
     return 0;
   }
   const execute = () => COMMANDS[command]({ run, flags, readStdin, out, wait, now });
-  // import may sit waiting for stdin and creates nothing to undo; copy holds signals itself.
-  await (command === "import" || command === "copy" ? execute() : holdSignals(execute));
+  // Only these two leave a new key behind. Elsewhere Ctrl-C must stop at once: commit in particular
+  // may not go on to retire the old key, and both commit and abort can simply be run again.
+  await (command === "mint" || command === "rotate" ? holdSignals(execute) : execute());
   return 0;
 }
 
