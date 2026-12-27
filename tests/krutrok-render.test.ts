@@ -621,6 +621,43 @@ describe.skipIf(!HAS_TOOLS)("krutrok render runner (INFER-562)", () => {
     }
   });
 
+  it("packs the mirror after a job, clears what a killed git left, and keeps the job when gc fails", () => {
+    const mirror = join(T, "state/mirror.git");
+    // Every fetch leaves a pack, and more than two are due for gc.
+    sh(`git -C ${mirror} config fetch.unpackLimit 1 && git -C ${mirror} config gc.autoPackLimit 2`);
+    const packDir = join(mirror, "objects/pack");
+    const packs = () => readdirSync(packDir).filter((f) => f.endsWith(".pack")).length;
+    const job = (n: number) => {
+      sh(`cd ${origin} && echo ${n} >n.txt && git add . && git -c user.name=t -c user.email=t@t commit -qm ${n}`);
+      const id = spec({ commit: "main", steps: [{ argv: ["sh", "-c", "true"] }] });
+      dispatch();
+      expect(status(id)).toMatchObject({ state: "done", commit: head() });
+    };
+    for (let n = 0; n < 4; n++) {
+      job(n);
+      expect(packs()).toBeLessThanOrEqual(2);
+    }
+    // A branch that is packed and then deleted: pruning it needs packed-refs.lock.
+    sh(`git -C ${origin} branch gone`);
+    job(4);
+    sh(`git -C ${mirror} pack-refs --all && git -C ${origin} branch -D gone`);
+    writeFileSync(join(mirror, "packed-refs.lock"), "");
+    // The names git uses while it receives a pack and while it repacks.
+    for (const f of ["tmp_pack_x", ".tmp-1-pack-x.pack"]) writeFileSync(join(packDir, f), "x");
+    job(5);
+    expect(readdirSync(packDir).filter((f) => /^\.?tmp/.test(f))).toEqual([]);
+    const gcRuns = () => units().filter((u) => u[0]!.endsWith("-gc")).length;
+    const before = gcRuns();
+    writeFileSync(join(T, "meminfo"), "MemTotal: 100000000 kB\nMemAvailable: 2000000 kB\n");
+    job(6); // too little memory to spare: the job runs, the packing waits
+    expect(gcRuns()).toBe(before);
+    writeFileSync(join(T, "meminfo"), "MemTotal: 100000000 kB\nMemAvailable: 90000000 kB\n");
+    sh(`git -C ${mirror} config gc.pruneExpire not-a-date`);
+    for (let n = 7; n < 10; n++) job(n);
+    expect(packs()).toBeGreaterThan(2);
+    expect(gcRuns()).toBe(before + 1); // one failure, then a pause
+  }, 60_000);
+
   it("applies an unpushed patch inside the sandbox", () => {
     const patch = "diff --git a/file.txt b/file.txt\n--- a/file.txt\n+++ b/file.txt\n@@ -1 +1 @@\n-base\n+patched\n";
     const id = spec({ commit: head(), steps: [{ argv: ["sh", "-c", "cat file.txt"] }] }, patch);
