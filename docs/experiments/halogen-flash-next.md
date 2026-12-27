@@ -3,6 +3,9 @@
 Status: **closed, not adopted** (2026-12-25, INFER-317 and INFER-333). Do not stage, run or
 extend this candidate. Everything below is the historical experiment contract.
 
+The scripts, modules, tests and fixtures named below were removed on 2026-12-27 (INFER-715). The last
+commit that has them is `00a1fda2`.
+
 What was shown: the synthetic compatibility gate passed on 2026-09-20 (5/5 rows, no network,
 clean restoration). With Halogen, agent usefulness, throughput and contexts beyond 32K were never
 measured on the M5. The earlier llama.cpp HOLD for this model (INFER-317) is unchanged.

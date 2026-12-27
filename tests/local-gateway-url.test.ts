@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { parseGatewayBaseUrl } from "../src/homeserver/halogen-gateway-url.js";
+import { parseGatewayBaseUrl } from "../src/homeserver/local-gateway-url.js";
 
 const LOCAL = ["127.0.0.1", "198.51.100.23"];
 

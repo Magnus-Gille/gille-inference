@@ -1,5 +1,8 @@
 # Deep-Research Distillation Ablation — findings (2026-06-22, all-nighter)
 
+> **Removed tools (2026-12-27, INFER-715):** `dr-ablation-judge.ts` and `dr-ablation-tongyi.ts` were finished one-off
+> experiments and are gone from the tree. The last commit that has them is `00a1fda2`. The results here stand.
+
 **Question:** decompose the quality gap to Claude in local deep-research. Is the bottleneck the
 distillation step, the synthesis brain, or their interaction — and can a *free* local config match Claude?
 

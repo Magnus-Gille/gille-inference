@@ -8,8 +8,8 @@ can be idle. Conversely, an empty gateway queue cannot prove that a direct backe
 It is operator tooling, not a gateway route, permission grant, GPU lease, or automatic installer.
 The read-only activity diagnostic below samples configured runtime schedulers and the GPU mutex.
 It is not a complete host collector. A separately reviewed, approved host adapter must provide
-the remaining observations and installation operations below. Existing private rollout packets and
-the Halogen evaluation runner retain their original rules; this code does not widen them.
+the remaining observations and installation operations below. Existing private rollout packets
+retain their original rules; this code does not widen them.
 
 `install-backend-inventory.ts` and `install-coverage.ts` now define the accepted inventory,
 receipt reconciliation and bounded adapter interface for that missing coverage. They do not supply

@@ -9,7 +9,7 @@ manifest and an evidence index. All references resolve within the artifact or to
 path and line or numeric GitHub Actions run ID. The artifact contains JSON and Markdown evidence,
 not executable files or absolute paths. Analyzer diagnostics are sanitized to repository-relative
 paths. `unused_candidates` uses the versioned `knip-consumer-audited-v2` scope in
-[`unused-scope-v2.json`](unused-scope-v2.json): it adds the six omitted operator roots and
+[`unused-scope-v2.json`](unused-scope-v2.json): it adds the five omitted operator roots and
 includes tests, benchmark tools, and gate tooling as consumers. The source-linked reference audit
 uses a complete tracked source inventory for those consumers and keeps unresolved or computed
 candidate-module loads unknown. Process-launch consumers imported from `child_process` or

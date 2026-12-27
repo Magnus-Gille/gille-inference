@@ -4,6 +4,10 @@ _Goal (overnight assignment): improve the local-first deep-research agent using 
 compute. First-principles, test new models, validate every experiment. Branch:
 `m5/deep-research-improvements`._
 
+> **Removed tools (2026-12-27, INFER-715):** `dr-experiment.ts`, `dr-final-benchmark.ts`,
+> `dr-judge-reports.ts`, `dr-matcher-diag.ts` and `dr-thinking-budget-probe.ts` were finished one-off experiments
+> and are gone from the tree. The last commit that has them is `00a1fda2`. The results here stand.
+
 Prior state (the 3-way benchmark, `docs/deep-research-benchmark-2026-06-20.md`): **Local 3.00 <
 Claude-harness 3.86 < Perplexity DR 4.58** (1–5, blind Opus-4.8 + o4-mini). Local's weakest judged
 dimension was **citation_quality 2.2/5** — *below* its own deterministic precision metric. The
