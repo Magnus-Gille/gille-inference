@@ -229,14 +229,14 @@ describe("deploy/research-sweep-weekly.sh and its unit", () => {
     writeFileSync(join(dir, "wrapper.sh"), patched);
     mkdirSync(join(dir, "node_modules/.bin"), { recursive: true });
     const tsx = join(dir, "node_modules/.bin/tsx");
-    writeFileSync(tsx, `#!/usr/bin/env bash\necho "ARGS $* out=$RESEARCH_SWEEP_OUT key=\${RESEARCH_API_KEY-}"\nexit ${exitCode}\n`);
+    writeFileSync(tsx, `#!/usr/bin/env bash\necho "ARGS $* out=$RESEARCH_SWEEP_OUT key=\${RESEARCH_API_KEY-} token=\${HEIMDALL_FLEET_TOKEN-}"\nexit ${exitCode}\n`);
     chmodSync(tsx, 0o755);
     return dir;
   }
   const run = (dir: string, extra: Record<string, string> = {}) => new Promise<{ code: number | null; out: string }>((done) => {
     let out = "";
     const child = spawn("bash", [join(dir, "wrapper.sh")], {
-      env: { PATH: process.env["PATH"], RESEARCH_SWEEP_REPO: dir, RESEARCH_SWEEP_OUT: join(dir, "out"), RESEARCH_OUTPUT_DIR: "/s/rep", RESEARCH_API_KEY: "k", HEIMDALL_PANELS_URL: "x", ...extra },
+      env: { PATH: process.env["PATH"], RESEARCH_SWEEP_REPO: dir, RESEARCH_SWEEP_OUT: join(dir, "out"), RESEARCH_OUTPUT_DIR: "/s/rep", RESEARCH_API_KEY: "k", HEIMDALL_PANELS_URL: "x", HEIMDALL_FLEET_TOKEN: "t", ...extra },
     });
     child.stdout.on("data", (d) => (out += d));
     child.on("close", (code) => done({ code, out }));
@@ -248,15 +248,15 @@ describe("deploy/research-sweep-weekly.sh and its unit", () => {
       const r = await run(dir);
       expect(existsSync(join(dir, "out/proposals.json"))).toBe(false); // last week's list
       expect(r.code).toBe(code);
-      expect(r.out).toContain(`ARGS scripts/weekly-research-sweep.ts out=${dir}/out key=k`);
-      expect(r.out).toContain(`ARGS scripts/post-research-sweep-panel.ts --in ${dir}/out/proposals.json out=${dir}/out key=\n`);
+      expect(r.out).toContain(`ARGS scripts/weekly-research-sweep.ts out=${dir}/out key=k token=\n`);
+      expect(r.out).toContain(`ARGS scripts/post-research-sweep-panel.ts --in ${dir}/out/proposals.json out=${dir}/out key= token=t\n`);
     }
   });
 
   it("keeps a smoke run away from the real output and Heimdall", async () => {
     const dir = fakeRepo(0);
     const r = await run(dir, { RESEARCH_SWEEP_SMOKE: "1" });
-    expect(r.out).toBe(`ARGS scripts/weekly-research-sweep.ts --smoke out=${dir}/out key=k\n`);
+    expect(r.out).toBe(`ARGS scripts/weekly-research-sweep.ts --smoke out=${dir}/out key=k token=\n`);
     expect(existsSync(join(dir, "out/proposals.json"))).toBe(true);
   });
 
