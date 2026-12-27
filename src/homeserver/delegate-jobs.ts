@@ -391,7 +391,7 @@ export class DelegateJobQueue {
    * content-blind row stays.
    */
   sweep(now = Date.now()): void {
-    for (const ended of [...this.unstored]) this.finish(ended);
+    if (!this.storeLate()) return;
     const db = getDb();
     ensureSchema(db);
     db.prepare(`UPDATE delegate_jobs SET result_json = NULL WHERE result_json IS NOT NULL AND result_expires_at_ms <= ?`).run(now);
@@ -409,7 +409,7 @@ export class DelegateJobQueue {
     const drained = await Promise.race([this.idle().then(() => true), timeout]);
     clearTimeout(timer);
     if (!drained) console.warn("delegate job: shutdown drain timed out with a job still running");
-    for (const ended of [...this.unstored]) this.finish(ended);
+    this.storeLate();
   }
 
   /** Resolves when no job is queued or running. */
@@ -522,21 +522,32 @@ export class DelegateJobQueue {
     });
   }
 
+  /**
+   * Try again to store what could not be stored. False when the database is locked: each attempt then
+   * blocks the whole gateway for SQLite's busy timeout, so one attempt is enough.
+   */
+  private storeLate(): boolean {
+    for (const ended of [...this.unstored]) if (this.finish(ended) === "locked") return false;
+    return true;
+  }
+
   /** Store how a job ended, or keep it for the next sweep. Until then the job reads as unfinished. */
-  private finish(ended: EndedJob): void {
+  private finish(ended: EndedJob): "stored" | "locked" | "failed" {
     try {
       this.store(ended);
-    } catch {
+    } catch (error) {
       // If the gateway stops before a retry succeeds, the next start ends the job as `interrupted`.
       if (!this.unstored.has(ended)) console.warn("delegate job: outcome could not be stored yet", { reason: "internal_error" });
       this.unstored.add(ended);
-      return;
+      const code = (error as { code?: unknown } | null)?.code;
+      return typeof code === "string" && code.startsWith("SQLITE_BUSY") ? "locked" : "failed";
     }
     this.unstored.delete(ended);
     const { principalId } = ended.job;
     const left = (this.active.get(principalId) ?? 1) - 1;
     if (left > 0) this.active.set(principalId, left);
     else this.active.delete(principalId);
+    return "stored";
   }
 
   /**

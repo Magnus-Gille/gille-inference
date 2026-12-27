@@ -3,6 +3,7 @@ import { mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
+import Database from "better-sqlite3";
 import { getDb, initDb } from "../src/db.js";
 import { AdmissionController } from "../src/homeserver/admission.js";
 import {
@@ -169,6 +170,41 @@ describe("DelegateJobQueue", () => {
     q.sweep();
     expect(job.view()).toMatchObject({ state: "completed", result: { name: "a" } });
     expect(q.capacityRefusal("p")).toBeNull();
+  });
+
+  it("tries only once per sweep while another process holds the database lock", async () => {
+    const q = queue();
+    const c = controller({ maxInflight: 3 });
+    const db = getDb();
+    const timeout = db.pragma("busy_timeout", { simple: true }) as number;
+    const other = new Database(db.name);
+    let finish: () => void = () => {};
+    const gate = new Promise<void>((resolve) => { finish = resolve; });
+    const jobs = ["a", "b", "c"].map((name) => submit(q, c, [], name, {
+      execute: async (release) => {
+        await gate;
+        release();
+        return { ok: true, outcome: { name }, usage: { quotaTokens: 0, creditTokens: 0 } };
+      },
+    }));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(jobs.map((j) => j.view().state)).toEqual(["running", "running", "running"]);
+    db.pragma("busy_timeout = 200");
+    try {
+      other.exec("BEGIN IMMEDIATE");
+      finish();
+      await q.idle();
+      const startedAt = Date.now();
+      q.sweep();
+      expect(Date.now() - startedAt).toBeLessThan(390);
+      expect(jobs.map((j) => j.view().state)).toEqual(["running", "running", "running"]);
+    } finally {
+      if (other.inTransaction) other.exec("ROLLBACK");
+      other.close();
+      db.pragma(`busy_timeout = ${timeout}`);
+    }
+    q.sweep();
+    expect(jobs.map((j) => j.view().state)).toEqual(["completed", "completed", "completed"]);
   });
 
   it("leaves no receipt when the job cannot be set up", async () => {
