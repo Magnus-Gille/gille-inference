@@ -1187,7 +1187,7 @@ async function mainRecover(args: string[]): Promise<void> {
   if (!endStateVerified || result.verdict !== "GO") process.exitCode = 1;
 }
 
-async function main(): Promise<void> {
+export async function main(): Promise<void> {
   const args = process.argv.slice(2);
   if (args.includes("--recover")) return mainRecover(args);
   const inputs = readInputs(args);

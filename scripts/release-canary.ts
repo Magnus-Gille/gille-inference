@@ -42,6 +42,7 @@ import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 
 import {
+  GateBAbort,
   envFileValue,
   errorText,
   gatewayOriginFromEnv,
@@ -142,7 +143,7 @@ export function windowTtlSeconds(nowMs: number, windowEndMs: number, windowSecon
   const left = Math.floor((windowEndMs - nowMs) / 1000) - DRAIN_TIMEOUT_S - END_MARGIN_S;
   const ttl = Math.min(left, windowSeconds - DRAIN_TIMEOUT_S - END_MARGIN_S);
   if (!Number.isFinite(ttl) || ttl - CLEANUP_RESERVE_S < MIN_WORK_S) {
-    throw new Error("less than 20 minutes of the approved canary window remain; not starting");
+    throw new GateBAbort("less than 20 minutes of the approved canary window remain; not starting");
   }
   return ttl;
 }
@@ -1178,7 +1179,7 @@ export async function runCanaryArmLoop(opts: {
 
 // ─── Main ────────────────────────────────────────────────────────────────────────────────
 
-async function main(): Promise<void> {
+export async function main(): Promise<void> {
   const args = process.argv.slice(2);
   const inputs = readInputs(args);
   const { config } = inputs;
