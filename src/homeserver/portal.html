@@ -317,12 +317,6 @@
         <td>~30</td>
       </tr>
       <tr>
-        <td><span class="badge mono">qwen35-122b-a10b</span></td>
-        <td>Qwen3.5-122B-A10B — large MoE served reasoning-off (Q4_K_M)</td>
-        <td>High-precision review and triage where stable direct answers matter more than latency</td>
-        <td>~26</td>
-      </tr>
-      <tr>
         <td><span class="badge mono">muse-glimmer-30b</span></td>
         <td>Meta Muse Glimmer 30B — reasoning model with DFlash draft decoding</td>
         <td>Grounded code/data canary with an explicit verifier; not a broad chat default</td>
@@ -355,7 +349,7 @@
       <tr>
         <td><span class="badge mono">qwen4-35b-a3b-loom</span></td>
         <td>Qwen 4 35B-A3B on the AMD Loom engine &#8212; UD-Q4_K_XL, multimodal, thinking-capable, 256K context per request, up to 4 parallel requests</td>
-        <td>Under evaluation beside <span class="badge mono">qwen4-35b-a3b</span>; the id may disappear when the comparison ends. No exact token counting, JSON-constrained output, <span class="badge mono">stop</span> or forced tool calls (answered with 400; use <span class="badge mono">qwen4-35b-a3b</span> for JSON and stop). Check <span class="badge mono">/v1/models</span> for live availability</td>
+        <td>Under evaluation beside <span class="badge mono">qwen4-35b-a3b</span>; the id may disappear when the comparison ends. Enforces JSON with <span class="badge mono">response_format</span> (describe the fields in the prompt too) and forced tool calls with <span class="badge mono">tool_choice</span>, unless <span class="badge mono">max_tokens</span> cuts the answer off; what it cannot enforce at the moment is answered with 400. No exact token counting and no <span class="badge mono">stop</span> (400; use <span class="badge mono">qwen4-35b-a3b</span>). Check <span class="badge mono">/v1/models</span> for live availability</td>
         <td>~70&#8211;80<br><span style="font-size:11px;color:var(--muted)">release canary</span></td>
       </tr>
       <tr>
@@ -363,6 +357,12 @@
         <td>Mistral x NVIDIA NemoChonk Nano 95B-A7B — MXFP4 MoE (7B active), 128K context, text-only (served without MTP)</td>
         <td>Explicit authenticated choice for long-context reasoning and tool-calling (tool-call gate qualified behind gateway strip-tools-v1; not valid for histories with <span class="badge mono">tool_reference</span> parts); check <span class="badge mono">/v1/models</span> for live availability</td>
         <td>~20<br><span style="font-size:11px;color:var(--muted)">served canary</span></td>
+      </tr>
+      <tr>
+        <td><span class="badge mono">nemochonk-nano-95b-a7b-gufo</span></td>
+        <td>NemoChonk Nano 95B-A7B on the Gufo engine &#8212; UD-Q4_K_XL with MTP speculation, multimodal, 128K context per request, up to 4 parallel requests</td>
+        <td>Under evaluation beside <span class="badge mono">nemochonk-nano-95b-a7b</span>; the id may disappear when the comparison ends. Text, images, JSON and tool calls (passes the tool-call gate). Always thinks: set <span class="badge mono">reasoning_effort</span> to <span class="badge mono">low</span> for shorter waits. A JSON schema must have an object at its root, and a <span class="badge mono">strict</span> one must require every property. Check <span class="badge mono">/v1/models</span> for live availability</td>
+        <td>~87&#8211;92<br><span style="font-size:11px;color:var(--muted)">measured before release</span></td>
       </tr>
       <tr>
         <td><span class="badge mono">flint</span></td>
@@ -494,10 +494,9 @@
       Context window: 131,072 tokens for <span class="badge mono">mellum</span>,
       <span class="badge mono">gemma4</span>, <span class="badge mono">qwen36-a3b</span>,
       <span class="badge mono">qwen3-30b-instruct</span>,
-      <span class="badge mono">qwen3-coder-next-80b</span>, <span class="badge mono">qwen4-35b-a3b</span>, and <span class="badge mono">nemochonk-nano-95b-a7b</span>; <span class="badge mono">vibethinker-3b</span>,
+      <span class="badge mono">qwen3-coder-next-80b</span>, <span class="badge mono">qwen4-35b-a3b</span>, <span class="badge mono">nemochonk-nano-95b-a7b</span>, and <span class="badge mono">nemochonk-nano-95b-a7b-gufo</span>; <span class="badge mono">vibethinker-3b</span>,
       <span class="badge mono">gpt-oss-120b</span>, <span class="badge mono">qwen38-27b</span>,
-      <span class="badge mono">ornith-1.5-35b</span>, and <span class="badge mono">inkling-2-mini</span> provide 65,536 per request;
-      <span class="badge mono">qwen35-122b-a10b</span> provides 32,768. The
+      <span class="badge mono">ornith-1.5-35b</span>, and <span class="badge mono">inkling-2-mini</span> provide 65,536 per request. The
       <span class="badge mono">flint</span> configuration uses 262,144 tokens. Prompt and completion tokens share that window; the output limits documented below
       still apply. VibeThinker works best on
       answer-verifiable reasoning with sampling enabled: <span class="badge mono">temperature: 1.0</span>,
@@ -514,9 +513,8 @@
       <span class="badge mono">muse-glimmer-30b</span> and
       <span class="badge mono">nemotron-3.5-lightning-30b-a3b</span> are reversible canaries;
       Glimmer production delegation requires a grounded task and explicit deterministic verifier,
-      while Nemotron is served reasoning-off. <span class="badge mono">ornith-1.5-35b</span> and
-      <span class="badge mono">qwen35-122b-a10b</span> are explicit authenticated choices, not
-      automatic routes. Canary speeds above are directional measurements rather than a capacity guarantee.
+      while Nemotron is served reasoning-off. <span class="badge mono">ornith-1.5-35b</span> is an explicit authenticated choice, not
+      an automatic route. Canary speeds above are directional measurements rather than a capacity guarantee.
     </p>
     <p style="margin-top:10px;font-size:12.5px">
       <strong>Speech-to-text:</strong> <span class="badge mono">whisper-1</span>
@@ -850,6 +848,17 @@ EOF</pre>
           per-model detail is exposed. This powers the &#8220;Served so far&#8221; card above.
         </p>
 
+        <p><strong>Energy use (your own key):</strong></p>
+        <pre>curl "https://inference.example.com/v1/api-keys/me/usage?start_date=2026-12-01&amp;end_date=2026-12-31" \
+  -H "Authorization: Bearer $HS_KEY"</pre>
+        <p>
+          Returns your requests, tokens, energy (kWh) and CO&#8322;e, in total, per day and per model, for at
+          most 90 days. Chat and embedding responses carry the same figures for each request in
+          <span class="badge mono">usage.emissions</span>, in the format published by Berget AI. Energy is
+          measured on the processor, not at the wall; the manufacturing part of CO&#8322;e is a rough estimate.
+          <a href="https://github.com/Magnus-Gille/gille-inference/blob/main/docs/energy-methodology.md">How it is calculated</a>.
+        </p>
+
         <p><strong>Grant-only policy (admin key):</strong></p>
         <pre>printf 'Authorization: Bearer %s\n' "$HS_ADMIN_KEY" \
   | curl -H @- https://inference.example.com/admin/models/grant-only</pre>
@@ -866,6 +875,11 @@ EOF</pre>
           Returns current M5 request activity plus a content-blind, newest-first seven-day history.
           It includes no content, identity, key, token, or per-model fields. Reported request time is
           gateway wall-clock time, not a claim about GPU utilization.
+        </p>
+        <p>
+          With the same key, <span class="badge mono">GET /ops/queue</span> lists the known running and
+          waiting jobs on the M5, what holds them back and when the test queue is planned to open or
+          close. It names no caller, key or content, and says which sources it could not read.
         </p>
 
         <p><strong>Host overview (owner agent/admin key):</strong></p>

@@ -38,6 +38,11 @@ export interface HostMemoryAdmissionConfig {
    * gives no eviction credit.
    */
   modelReclaimBytes: ReadonlyMap<string, number>;
+  /**
+   * `HOMESERVER_RESIDENT_SETS` (INFER-746): models llama-swap keeps loaded together. A resident that stays
+   * loaded beside the requested model is not evicted, so it gives no eviction credit.
+   */
+  residentSets?: ReadonlyArray<readonly string[]>;
   reserveBytes: number;
   retryAfterSeconds: number;
   /** GTT allowance not attributed to resident models before an out-of-band tenant is flagged (INFER-355). */
@@ -141,6 +146,16 @@ export interface HostMemoryDecision {
 
 const GIB = 1024 ** 3;
 
+/** What evicting `resident` for `requested` releases: nothing when some set lets both stay loaded. */
+function reclaimFor(
+  config: Pick<HostMemoryAdmissionConfig, "modelReclaimBytes" | "residentSets">,
+  requested: string,
+  resident: string,
+): number {
+  if (config.residentSets?.some((set) => set.includes(requested) && set.includes(resident)) === true) return 0;
+  return config.modelReclaimBytes.get(resident) ?? 0;
+}
+
 export function parseHostMemoryMode(raw: string | undefined): HostMemoryAdmissionMode {
   return raw === "shadow" || raw === "enforce" ? raw : "off";
 }
@@ -231,7 +246,7 @@ export function decideHostMemoryAdmission(input: {
   requestedModel: string;
   running: Array<{ model: string; state: string }> | null;
   memory: HostMemorySnapshot | null;
-  config: Pick<HostMemoryAdmissionConfig, "modelBudgetBytes" | "modelReclaimBytes" | "reserveBytes">;
+  config: Pick<HostMemoryAdmissionConfig, "modelBudgetBytes" | "modelReclaimBytes" | "residentSets" | "reserveBytes">;
   /** Live start leases, own model included (INFER-352). */
   leases?: readonly ActiveStartLease[];
   /**
@@ -291,7 +306,7 @@ export function decideHostMemoryAdmission(input: {
   for (const r of (input.creditRunning !== undefined ? input.creditRunning : running) ?? []) {
     if (r.model !== requestedModel && r.state === "ready" && !credited.has(r.model)) {
       credited.add(r.model);
-      credit += config.modelReclaimBytes.get(r.model) ?? 0;
+      credit += reclaimFor(config, requestedModel, r.model);
     }
   }
   const usable = usableAvailable(memory);
@@ -1050,7 +1065,7 @@ export async function admitHostMemoryWithLease(
       let generationSnapshot: RunningSnapshotEntry[] | null = null;
       const heldModels = new Set(leases.map((lease) => lease.model));
       const mayEarnCredit = (running ?? []).some((r) => r.model !== model && r.state === "ready"
-        && ((config.modelReclaimBytes.get(r.model) ?? 0) > 0 || heldModels.has(r.model)));
+        && (reclaimFor(config, model, r.model) > 0 || heldModels.has(r.model)));
       const mandatoryReserveMs = Math.floor(budgetMs * GENERATION_MANDATORY_RESERVE_FRACTION);
       if (readGenerations !== undefined && mayEarnCredit) {
         try {
@@ -1193,7 +1208,7 @@ export async function admitHostMemoryWithLease(
             }
             if (ok) proven.push(r);
             else {
-              creditDeniedBytes += config.modelReclaimBytes.get(r.model) ?? 0;
+              creditDeniedBytes += reclaimFor(config, model, r.model);
               if (!reloaded.has(r.model)) unprovenResidents += 1;
             }
           }

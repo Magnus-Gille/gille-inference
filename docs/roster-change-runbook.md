@@ -26,7 +26,7 @@ cd ~/repos/gille-inference && git checkout main && git pull --ff-only && npm ci
 npm run op -- roster run
 ```
 
-The tool checks the checkout and the box and asks for the sudo password. It mints a short-lived admin key
+The tool checks the checkout and the box and asks for the sudo password. It mints a short-lived maintenance key
 `op-roster-<run>-k<n>` (2 h) that nobody sees, and dry-runs the runner as root in the unit's exact
 environment. Then it asks the owner to type `roster`, starts the transient root unit and waits.
 When the unit has exited, it verifies the receipt, revokes the key and prints the result block for
@@ -41,13 +41,13 @@ Inside the unit the runner:
    `chmod go-w ~/models/qwen4-35b-a3b/Qwen4-35B-A3B-Q8_0.gguf`). It re-checks the GGUF hash, the runtime's `--version`, that
    `gateway.env` lists the key in `HOMESERVER_GRANT_ONLY_MODELS` when the config says
    `grantOnly: true` (last assignment, as systemd reads it), and that the **running** gateway hides
-   the key: the admin-only `GET /admin/models/grant-only` must list it. That endpoint returns the
+   the key: the maintenance- or admin-scope `GET /admin/models/grant-only` must list it. That endpoint returns the
    gateway's loaded list and reads nothing else, so the check sends no backend request and cannot
    load a model (also in the dry run). An older gateway answers 404 and the run is refused. Finally the listeners on the gateway
    port and 8091 must belong to home-gateway and llama-swap.
 1. Opens the exclusive maintenance window (config: 30–60 minutes; the TTL ends 3 minutes before
    the approved end, after the GGUF hash) and drains for at most 60 s.
-2. Refuses, without changing anything, unless at most one model was ready and `/running`
+2. Refuses, without changing anything, unless at most one model was ready (or models that one resident set holds, see below) and `/running`
    matches the window's evidence.
 3. Removes any old attestation for the key, then starts the change only if at least 1,250 s of
    the window are left (the worst case of every
@@ -57,7 +57,7 @@ Inside the unit the runner:
    restarts the service. If another promote-manual holds the lock, it stops without touching
    llama-swap and keeps the fence.
 4. Unloads everything, reloads the model that was ready before (2-token request), and proves that
-   llama-swap's residency is exactly that model, ready.
+   llama-swap's residency is exactly that model (or those models), ready.
 5. Checks oom_kill and the guarded units (home-gateway, cloudflared, claude-rc unchanged;
    llama-swap active).
 6. Writes `/etc/gille-inference/attestations/<key>.json` right after a successful transaction
@@ -76,6 +76,74 @@ Evidence (`plan.json`, `window.json`, `receipt.json`, `summary.md`) is written b
 path the operator account controls, and `op` reads it without sudo. The attestation states the
 hash that was verified at promotion time; it does not re-hash the file later.
 
+## Removing an entry (INFER-750)
+
+`npm run op -- roster remove` takes one entry out of the roster. Its config is
+`deploy/roster/remove.json` (`ticket`, `action: "remove"`, `model`, `windowSeconds`), so `current.json`
+keeps describing the entry it last changed. The window, key, dry run, confirmation (type `remove`),
+backup, rollback, restoration and `roster recover` are the same as for a change. What differs:
+
+- **It refuses before anything changes** when the entry is missing or ambiguous, when it is the only
+  one, when any other line of the live config that is not a comment still names the model or one of its
+  aliases (a preload hook, a group, or a path with a directory named exactly like the model; the error
+  gives the line), or when the model itself is loaded: residency must be the same
+  afterwards, so load another model or let it idle out first. It does not check whether another entry
+  uses the same weight files; check that before deleting them.
+- **Success means** that llama-swap lists exactly the models it listed before, without this one. Any
+  other list restores the backup. The model's attestation is deleted only after that.
+- **It deletes no files.** Weights and runtime stay until the owner approves the deletion in a separate
+  step. Until then the way back is a new `add` with a reviewed spec. Write it from the old entry in
+  `<backupId>.yaml` beside the live config (the receipt and summary name it). Never copy that file back
+  or restart by hand (INFER-563).
+- **If only the attestation is left** (the receipt says `promoted: true`, `attestationRemoved: false`, or
+  the runner died before writing a receipt and the entry is already gone from the live config),
+  a rerun refuses because the entry is already gone. Run `op roster remove abort`, then delete
+  `/etc/gille-inference/attestations/<model>.json` as root with the owner's approval.
+- Remove the model's `HOMESERVER_HOST_MEMORY_MODEL_BUDGETS_GIB` entry afterwards; a budget for a model
+  that is not served is harmless but misleading.
+
+An agent start after the owner's yes uses these facts and no `spec`, `gguf` or `runtime`:
+
+```bash
+npm run op -- roster remove run --approved-by-chat <msg-ref> --not-after <UTC> --residents <models|-> \
+  --expect runner=<sha12> --expect model=<key> --expect action=remove \
+  --expect config=<sha12 of deploy/roster/remove.json> --expect gateway=<first 12 of .deployed-commit>
+```
+
+## Models that stay loaded together (INFER-746)
+
+`npm run op -- roster residents` changes which models llama-swap keeps loaded at the same time, and their
+idle timeouts. Its config is `deploy/roster/residents.json`:
+
+- `sets`: lists of 2–3 served models that may be loaded together. Put the heaviest set first: the run proves
+  that one. A model outside every set still runs alone and evicts the others. `[]` removes the sets again.
+- `ttl`: new idle timeouts in seconds for the named entries; `0` never unloads by itself. A model that leaves the
+  sets must get another value.
+- `minFreeGib`: usable host memory that must be left while the first set is loaded.
+
+The window, key, dry run, confirmation (type `residents`), backup, rollback, restoration and `roster recover`
+are the same as for a change. The differences:
+
+- Inside the transaction the runner loads every model of the first set, lets them all compute at once, and
+  requires all of them still ready with `minFreeGib` left. Otherwise the old config returns. When the config
+  already says the same, nothing is written, but the proof still runs. If it fails then, there is no older config to return to: the sets
+  stay until a run with `"sets": []` takes them away. The proof is one
+  short request per model: it does not show the memory of long prompts or how much slower they get.
+- The gateway has its own copy of the sets (`HOMESERVER_RESIDENT_SETS`). **To add a set**, run this first and
+  change the gateway after it. **To take one away**, change the gateway first **and restart it**. The dry run refuses while
+  `gateway.env` still names the set, but it cannot see a missing restart. Between the two steps of adding a set,
+  the gateway's memory check still counts on an eviction that no longer happens, so do them close together.
+- With sets in place, every roster run accepts and restores two loaded models if one set holds both. When
+  the sets go away, only the chat model is loaded again.
+- It writes a marked `routing:` block just above `models:` and refuses a config that groups models in any
+  other way, or where the block was edited by hand.
+- A later `replace` of a member writes the `ttl` of its spec again: run this once more afterwards.
+  `roster remove` refuses a model that a set still names.
+- Release canaries, Gate B and `scripts/evaluate-model.ts` still handle only one loaded model.
+
+The way back is a pull request with `"sets": []` and the old `ttl` values (today `1800`), run the same way.
+An agent start uses the facts `runner`, `action=residents`, `config` and `gateway`.
+
 ## Gufo entries (INFER-545)
 
 A Gufo spec goes through the same run. Its config has `gufo` pins instead of `runtimeCommit`:
@@ -84,6 +152,11 @@ A Gufo spec goes through the same run. Its config has `gufo` pins instead of `ru
   release directory in the spec's `runtime_bin`, and they are the `runtime` fact of an agent start.
 - `launcherSha256` and `envSha256`: the installed `gufo-server.sh` and `gufo-runtime.env`.
 - `draftSha256` and `mmprojSha256`: required exactly when the spec has a draft model or a projector.
+- `shardSha256s`: required exactly when `gguf` names the first shard of a split model (`-00001-of-000NN.gguf`).
+  It lists the other shards in order; `ggufSha256` pins the first. Gufo opens them all by itself.
+
+Gufo 0.38.1 speculates with `speculative: dspark`, 0.45.0 with `speculative: mtp`; `draft_model` names the
+drafter for either.
 
 The runtime must already be installed with `scripts/stage-gufo-runtime.sh install`
 ([deploy/README.md](../deploy/README.md)); that step touches no service and needs no window. The runner
@@ -117,8 +190,72 @@ as long as hashing any GGUF of that size). It executes nothing of it in its chec
 probe, the image probe (with `image: true`), the shared 180 s deadline and the rollback work as for
 Gufo, and a Loom entry cannot be grant-only yet for the same reason.
 
+For an id in `LOOM_MODEL_IDS` the attestation has a second use (INFER-701): the gateway enforces JSON formats
+and forced tool calls only while it names a manifest in `LOOM_CONSTRAINT_MANIFESTS`. Change the entry only through
+this runner. Deploy the gateway first and change the entry after it; to go back, change the entry first. A gateway
+older than INFER-701 sends `/delegate` task types that imply JSON to this entry without a table, and the changed
+package refuses them. Until both are in place, JSON formats and forced calls get `400`. The run's own tool-call probe
+sends no table, so afterwards send one `json_schema` request and one forced call through the gateway.
+
+INFER-745 replaces the package's server with one that has a repaired prefix cache and adds the optional spec fields
+`prefill_capacity` and `prefix_cache_capacity`. Its manifest must be in the running gateway's
+`LOOM_CONSTRAINT_MANIFESTS` before the entry changes, and the full-memory run in
+[release-canary-runbook.md](./release-canary-runbook.md) must have passed as defined there. To go back, run `op roster run` from a clean checkout of
+`3c555149` (`git checkout --detach 3c555149 && npm ci`): that commit is on `main`, and its config and spec are the
+entry served before. No revert PR is needed first, but `main` must follow. The earlier release
+(`…-tools-sdk-0.3.0-6a12716d98d2`, with its own launcher) stays on disk until the owner says otherwise.
+
+To return to the stock package, restore this config and the spec from commit `9ddee873` with action `replace`, and
+keep its release directory (`…-123d03a713ca`) on disk until the owner says otherwise.
+
 The rollback spec is the model's llama.cpp spec; keep its weights on disk until the owner says
 otherwise.
+
+## Nimble on Loom, and back (INFER-731)
+
+`bespoke-nimble-9b` is a System One decision model and goes through the same run. Its two configs lie
+beside `current.json`; copy the wanted one to `deploy/roster/current.json` in a pull request first.
+
+- [`nimble-loom.json`](../deploy/roster/nimble-loom.json) has `loom` pins like a chat model. The release holds
+  our adapter, the tokenizer files, the model programs and the weights. `launcherSha256` is
+  `deploy/loom-nimble-server.py`, installed under the usual name `loom-server.py`. The spec also names `python`,
+  the environment of the installed PyTorch release. It is not re-hashed: the run requires that only root can
+  change any file of that release, which must stay installed for it.
+- [`nimble-pytorch.json`](../deploy/roster/nimble-pytorch.json) is the way back. Its `native` pins name the commit
+  the release was installed from (the `runtime` fact of an agent start) and the hash of the adapter script;
+  `ggufSha256` pins the adapter weights. The helpers, the environment and base weights inside the release are not
+  re-hashed; the run requires that only root can change them.
+  The script lies apart from the release, under `/opt/gille-systemone-adapters/sha256-<its SHA256>/`. The older copy
+  inside the release refuses `input_token_limit` and is not used.
+
+A replacement writes only the fields of the spec. For Nimble the dry run refuses when the live entry has others
+(`liveEntryDroppedFields`). Before the first switch, prove that the way back describes today's entry. `op` reads only `current.json`, so
+call the runner itself, as root with the owner's yes, from the clean checkout. It needs no key and changes nothing:
+
+```bash
+sudo /usr/bin/env HOME="$HOME" "$(command -v node)" --import tsx scripts/roster-change.ts --dry-run --config deploy/roster/nimble-pytorch.json
+```
+
+Anything but `liveEntryMatchesSpec: true` and `ready: true` stops the switch.
+
+Stage and install the Loom release before the run. Neither step touches a service or needs a window:
+
+```bash
+M=deploy/canary/loom/bespoke-nimble-9b-q8-sdk-0.3.0.json
+python3 -I scripts/stage-loom-canary.py --manifest $M <manifest-sha256> <staging-dir>
+sudo /usr/bin/python3 -I scripts/install-loom-runtime.py install <staging-dir> $M <manifest-sha256> \
+  deploy/loom-nimble-server.py <launcher-sha256> <release-dir>
+```
+
+The model programs and the GGUF are linked from local copies made with
+[`experiments/loom-nimble`](../experiments/loom-nimble/README.md) and
+[`scripts/nimble-convert-gguf.py`](nimble-llamacpp-plan.md). Then run `<release-dir>/loom-server.py --python
+<python> --check` as the service account: it loads the tokenizer without a GPU and prints `ready`.
+
+The warm-up sends one typed question and checks the probabilities. There is no other probe, so
+afterwards send one call with several questions and `input_token_limit` through the gateway, and check
+that `usage` counts the shared text once. A request that hangs in Loom ends after 120 s and the entry starts again.
+If the process is stuck inside the GPU driver it cannot be stopped until the driver lets go, and answers 503 until then.
 
 ## Agent start after the owner's yes in chat (INFER-671)
 

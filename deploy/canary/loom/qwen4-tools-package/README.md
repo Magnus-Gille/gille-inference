@@ -9,7 +9,8 @@ package is used as it is. They let a request's constraint describe a tool call, 
   `scripts/loom-constraint-vocabulary.py tokenizer.json constraint_vocabulary.loom --tool-call`.
 - The package accepts a second table type, `LTC2`, together with `tools`. The JSON package refuses it.
 
-There is no manifest and no canary configuration here yet. They follow once the JSON package has passed its
-measurement (INFER-693), because both rest on the same mechanism.
+`../qwen4-35b-a3b-ud-q4-k-xl-tools-sdk-0.3.0.json` pins every file and `../../infer-701-loom-qwen4-tools.json`
+measures the package. After a change here, update the file's hash in the first and `manifestSha256` in the
+second. The stager generates the token table.
 
 The new files are under this repository's MIT License, like the other `constraint*.loom` files.

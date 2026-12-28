@@ -15,7 +15,7 @@ decision on INFER-352.
    (budgets and serving GPU PCI address), the live release (`.deployed-commit`) and the protected
    units (`home-gateway`, `llama-swap`, `cloudflared` by default) with `systemctl show`.
 2. Plans: every roster model without a budget once, five cycles of each big model
-   (qwen3-coder-next-80b, gpt-oss-120b, qwen35-122b-a10b), then up to six pairwise swaps chosen
+   (qwen3-coder-next-80b, gpt-oss-120b), then up to six pairwise swaps chosen
    with `--pair a:b` (none by default while a pair counts both budgets; see "Memory headroom"). The plan fails closed above 39 loads; the 40th is reserved for restoration.
 3. Talks only to the gateway's own configured listener (`HOMESERVER_HOST`/`HOMESERVER_PORT` from
    the snapshot, loopback or a Tailscale address only; default `127.0.0.1:8080`) and llama-swap at
@@ -97,7 +97,7 @@ Deviation from the envelope text: the watch runs inside the `gate-b-` unit inste
 
 Gate B runs through the guided operator tool ([ADR-011](./adr-011-guided-operator-procedures.md),
 INFER-577). It verifies the checkout, checks the host, writes the sanitized snapshot to `~/gate-b/`
-itself, mints a short-lived admin key that is never shown (root writes it to `/run/m5-op/`, systemd
+itself, mints a short-lived maintenance key that is never shown (root writes it to `/run/m5-op/`, systemd
 hands it to the unit with `LoadCredential=`), dry-runs the runner in the unit's exact environment
 with `--check-key`, and starts the unit after you type `gate-b`. Run everything as `magnus` in
 `~/repos/gille-inference`:

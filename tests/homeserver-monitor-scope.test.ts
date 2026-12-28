@@ -322,6 +322,18 @@ describe("read-only monitor scope (#35)", () => {
     expect(JSON.stringify(body)).not.toMatch(/alias|key_hash|prompt|response|content/i);
   });
 
+  it("INFER-753: monitor key CAN read the content-blind queue; others cannot", async () => {
+    const res = await fetch(url("/ops/queue"), { headers: auth(MONITOR_KEY) });
+    expect(res.status).toBe(200);
+    expect(res.headers.get("cache-control")).toBe("private, no-store");
+    const body = (await res.json()) as Record<string, unknown>;
+    // No observer runs here: its queues are unknown, not empty.
+    expect(body).toMatchObject({ schema: "m5-queue/v1", items: [], total: 0, modelCalls: { running: 0, waiting: 0 }, blocks: [], unknown: ["jobs", "evals"] });
+    expect((await fetch(url("/ops/queue"), { method: "POST", headers: auth(MONITOR_KEY) })).status).toBe(403);
+    expect((await fetch(url("/ops/queue"), { headers: auth(USER_KEY) })).status).toBe(403);
+    expect((await fetch(url("/ops/queue"))).status).toBe(401);
+  });
+
   it("guest/user and anonymous callers cannot read the usage summary", async () => {
     expect((await fetch(url("/ops/summary"), { headers: auth(USER_KEY) })).status).toBe(403);
     expect((await fetch(url("/ops/summary"))).status).toBe(401);

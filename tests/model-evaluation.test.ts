@@ -367,6 +367,28 @@ describe("manual model evaluation", () => {
     expect(events).toEqual(["open", "append", "restore-start", "restore-finish", "close"]);
   });
 
+  it("evaluates nothing when two models are loaded, because only one can be restored (INFER-746)", async () => {
+    const candidate = manualCandidateForArtifact({
+      evaluationId: "manual-eval-two-residents", modelId: "manual/model", quant: "Q4_K_M",
+      artifactPath: "/home/magnus/models/manual/model.gguf", modelsDir: "/home/magnus/models", sizeBytes: 1024,
+    });
+    let evaluated = false;
+    await expect(runProtectedEvaluation(candidate, {
+      apiKey: "admin-key", baseUrl: "http://gateway", ttlSeconds: 900, drainTimeoutSeconds: 60,
+      preflight: () => undefined,
+      evaluate: async () => { evaluated = true; return buildRegistryEntry(candidate, "winner", summary(0.8, 30)); },
+      append: () => {},
+      runWindow: async (_plan, deps) => {
+        await deps.runChild(["manual-model-evaluation"], {
+          mode: "exclusive", startedAt: "now", expiresAt: "later",
+          runningModels: ["chat", "decision"].map((model) => ({ model, state: "ready", ttlSeconds: 0 })),
+        }, new AbortController().signal);
+        throw new Error("unreachable");
+      },
+    })).rejects.toThrow(/ambiguous serial-GPU residency/);
+    expect(evaluated).toBe(false);
+  });
+
   it("refuses a failed llama-swap unload instead of starting a competing evaluator", async () => {
     const controller = new AbortController();
     await expect(quiesceLlamaSwapForEvaluation(controller.signal, {

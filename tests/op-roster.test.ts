@@ -4,7 +4,7 @@ import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 
 import { Engine, type Action, type EngineOptions } from "../src/homeserver/op/engine.js";
-import { createRosterProcedure, createRosterRecoverProcedure, KEY_TTL_SECONDS, MAX_WINDOW_SECONDS, STOP_TIMEOUT_SECONDS } from "../src/homeserver/op/procedures/roster.js";
+import { createRosterProcedure, createRosterRecoverProcedure, createRosterRemoveProcedure, createRosterResidentsProcedure, KEY_TTL_SECONDS, MAX_WINDOW_SECONDS, STOP_TIMEOUT_SECONDS } from "../src/homeserver/op/procedures/roster.js";
 import { main as opMain } from "../scripts/op.js";
 import { listRuns } from "../src/homeserver/op/state.js";
 import type { CommandResult, RunOptions } from "../src/homeserver/op/host.js";
@@ -47,14 +47,14 @@ class RosterM5 extends FakeM5 {
     const keyFile = this.keyFileFor(args);
     const secret = keyFile === null ? undefined : this.keyFiles.get(keyFile);
     const key = [...this.keys.values()].find((k) => k.secret === secret);
-    const status = key === undefined || key.status !== "active" ? 401 : key.scope === "admin" ? 200 : 403;
+    const status = key === undefined || key.status !== "active" ? 401 : key.scope === "maintenance" ? 200 : 403;
     const report = {
       dryRun: true,
       backendRequests: 0,
       gatewayRequests: 2,
       grantOnlyLive: status === 200,
       ready: status === 200 && !this.windowActive,
-      problems: status === 200 ? [] : [`the key is not admin scope (HTTP ${status})`],
+      problems: status === 200 ? [] : [`the key is not maintenance scope (HTTP ${status})`],
       keyCheck: { httpStatus: status, admin: status === 200, windowActive: status === 200 ? this.windowActive : null, error: null },
       ticket: "INFER-574",
       action: "add",
@@ -418,7 +418,7 @@ class RosterRecoverM5 extends FakeM5 {
     const keyFile = this.keyFileFor(args);
     const secret = keyFile === null ? undefined : this.keyFiles.get(keyFile);
     const key = [...this.keys.values()].find((k) => k.secret === secret);
-    const status = key === undefined || key.status !== "active" ? 401 : key.scope === "admin" ? 200 : 403;
+    const status = key === undefined || key.status !== "active" ? 401 : key.scope === "maintenance" ? 200 : 403;
     const report = {
       dryRun: true,
       mode: "recover",
@@ -428,7 +428,7 @@ class RosterRecoverM5 extends FakeM5 {
       backupId: "manual-promotion-backup-20261223T115000Z-abcdef12",
       backupExists: true,
       ready: status === 200 && !this.windowActive,
-      problems: status === 200 ? [] : [`the key is not admin scope (HTTP ${status})`],
+      problems: status === 200 ? [] : [`the key is not maintenance scope (HTTP ${status})`],
       keyCheck: { httpStatus: status, admin: status === 200, windowActive: status === 200 ? this.windowActive : null, error: null },
       gatewayOrigin: "http://127.0.0.1:8080",
       runnerRelease: SHA,
@@ -488,6 +488,155 @@ class RosterRecoverM5 extends FakeM5 {
     unit.result = clean ? "success" : "exit-code";
   }
 }
+
+describe("op roster remove (INFER-750)", () => {
+  const REMOVE = readFileSync(new URL("../deploy/roster/remove.json", import.meta.url), "utf8");
+  const REMOVE_SHA256 = createHash("sha256").update(REMOVE).digest("hex");
+  const removeEngine = (host: FakeM5, extra: Partial<EngineOptions> = {}) =>
+    new Engine(createRosterRemoveProcedure(), { host, repo: REPO, node: NODE, pollMs: 1_000, progressMs: 60_000, ...extra });
+  const removeHost = (): RosterM5 => {
+    const host = new RosterM5();
+    host.answer = "remove";
+    host.files.set(`${REPO}/deploy/roster/remove.json`, { text: REMOVE, mode: 0o644 });
+    host.dryRun = {
+      ticket: "INFER-750", action: "remove", model: "qwen35-122b-a10b", mode: "remove", removable: true, gatewayRequests: 1,
+      configSha256: REMOVE_SHA256, specSha256: undefined, ggufSha256Ok: undefined, runtimeCommitOk: undefined, grantOnlyLive: undefined,
+    };
+    host.receipt = { attestationWritten: false, attestationRemoved: true, promoteOk: true };
+    return host;
+  };
+
+  it("runs the removal as root with its own config, one confirmation and a verified finish", async () => {
+    const host = removeHost();
+    finishOnWait(host);
+    expect(await removeEngine(host).dispatch("run")).toBe(0);
+    const [unitName, unit] = [...host.units.entries()].find(([n]) => !n.endsWith("-dryrun.service"))!;
+    expect(unitName).toBe("roster-rm-20261211t020000z.service");
+    expect(unit.argv.slice(unit.argv.indexOf("scripts/roster-change.ts"))).toEqual([
+      "scripts/roster-change.ts", "--remove", "--config", "deploy/roster/remove.json",
+      "--window-end", "2026-12-11T02:30:00Z", "--run-id", "roster-rm-20261211t020000z",
+    ]);
+    expect(unit.argv).toContain(`Environment=ROSTER_APPROVED_CONFIG_SHA12=${REMOVE_SHA256.slice(0, 12)}`);
+    expect(unit.argv.some((a) => a.startsWith("Environment=ROSTER_APPROVED_SPEC_SHA12="))).toBe(false);
+    const text = host.out.join("\n");
+    expect(text).toContain("ta bort qwen35-122b-a10b");
+    expect(text).toContain("OK  den borttagna modellens attestering är också borta");
+    expect(text).toContain("Resultat: GO");
+    expect(host.activeKeys()).toEqual([]);
+    // `roster` never adopts a `roster-rm` run.
+    expect(listRuns(host, "roster-rm")).toHaveLength(1);
+    expect(listRuns(host, "roster")).toEqual([]);
+  });
+
+  it("starts after a chat approval only when model, action, config and gateway match", async () => {
+    const approved = { runner: SHA.slice(0, 12), model: "qwen35-122b-a10b", action: "remove", config: REMOVE_SHA256.slice(0, 12), gateway: LIVE.slice(0, 12) };
+    const start = async (ref: string, expected: Record<string, string>): Promise<{ code: number; host: RosterM5 }> => {
+      const host = removeHost();
+      host.answer = null;
+      finishOnWait(host);
+      const code = await removeEngine(host, { agentApproval: { ref, expect: expected, notAfter: NOT_AFTER, residents: "qwen3-30b-instruct" } }).dispatch("run");
+      return { code, host };
+    };
+    expect((await start("cmsg_rm_ok", approved)).code).toBe(0);
+    for (const patch of [{ model: "other" }, { action: "replace" }, { config: "0".repeat(12) }, { gateway: "0".repeat(12) }]) {
+      const { code, host } = await start("cmsg_rm_bad", { ...approved, ...patch });
+      expect(code).toBe(1);
+      expect(errorCode(host)).toBe("APPROVAL_MISMATCH");
+      expect(host.activeUnits()).toEqual([]);
+    }
+  });
+
+  it("stops before the start when the live config cannot lose the entry, and does not finish with the attestation left", async () => {
+    const refused = removeHost();
+    refused.dryRun = { ...refused.dryRun, removable: false };
+    expect(await removeEngine(refused).dispatch("run")).toBe(1);
+    expect(errorCode(refused)).toBe("DRY_RUN_FAILED");
+    const left = removeHost();
+    left.receipt = { attestationWritten: false, attestationRemoved: false, promoteOk: true };
+    finishOnWait(left);
+    expect(await removeEngine(left).dispatch("run")).toBe(1);
+    expect(errorCode(left)).toBe("FINISH_NOT_VERIFIED");
+  });
+
+  it("leaves another procedure's key alone on abort", async () => {
+    const host = removeHost();
+    host.receipt = { attestationWritten: false, attestationRemoved: false, promoteOk: true };
+    finishOnWait(host, { clean: false });
+    expect(await removeEngine(host).dispatch("run")).toBe(1);
+    expect(host.activeKeys()).toHaveLength(1);
+    await act(host, "abort"); // `op roster abort`
+    expect(host.activeKeys()).toHaveLength(1);
+    expect(await removeEngine(host).dispatch("abort")).toBe(0);
+    expect(host.activeKeys()).toEqual([]);
+  });
+
+  it("is reached with `op roster remove`, and its plan changes nothing", async () => {
+    const host = removeHost();
+    expect(await opMain(["roster", "remove", "plan"], host)).toBe(0);
+    expect(host.out.join("\n")).toContain("--remove --dry-run --check-key");
+    expect(host.units.size).toBe(0);
+  });
+});
+
+describe("op roster residents (INFER-746)", () => {
+  const TEXT = readFileSync(new URL("../deploy/roster/residents.json", import.meta.url), "utf8");
+  const SHA256 = createHash("sha256").update(TEXT).digest("hex");
+  const residentsHost = (dryRun: Record<string, unknown> = {}, receipt: Record<string, unknown> = {}): RosterM5 => {
+    const host = new RosterM5();
+    host.answer = "residents";
+    host.files.set(`${REPO}/deploy/roster/residents.json`, { text: TEXT, mode: 0o644 });
+    host.dryRun = {
+      ticket: "INFER-746", action: "residents", model: "qwen4-35b-a3b-loom+bespoke-nimble-9b", mode: "residents", applicable: true, liveSets: "none", gatewayRequests: 1,
+      configSha256: SHA256, specSha256: undefined, ggufSha256Ok: undefined, runtimeCommitOk: undefined, grantOnlyLive: undefined, ...dryRun,
+    };
+    host.receipt = { attestationWritten: false, residentsProven: true, promoteOk: true, ...receipt };
+    finishOnWait(host);
+    return host;
+  };
+  const residentsEngine = (host: FakeM5, extra: Partial<EngineOptions> = {}) =>
+    new Engine(createRosterResidentsProcedure(), { host, repo: REPO, node: NODE, pollMs: 1_000, progressMs: 60_000, ...extra });
+
+  it("runs as root with its own config, one confirmation and a verified finish", async () => {
+    const host = residentsHost();
+    expect(await residentsEngine(host).dispatch("run")).toBe(0);
+    const unit = [...host.units.entries()].find(([n]) => !n.endsWith("-dryrun.service"))![1];
+    expect(unit.argv.slice(unit.argv.indexOf("scripts/roster-change.ts"))).toEqual([
+      "scripts/roster-change.ts", "--residents", "--config", "deploy/roster/residents.json",
+      "--window-end", "2026-12-11T02:30:00Z", "--run-id", "roster-res-20261211t020000z",
+    ]);
+    const text = host.out.join("\n");
+    expect(text).toContain("laddade ihop blir qwen4-35b-a3b-loom+bespoke-nimble-9b, nu none");
+    expect(text).toContain("Resultat: GO");
+    expect(host.activeKeys()).toEqual([]);
+    expect(listRuns(host, "roster")).toEqual([]);
+  });
+
+  it("does not start when the live config cannot take the change, nor finish without the proof", async () => {
+    const refused = residentsHost({ applicable: false });
+    expect(await residentsEngine(refused).dispatch("run")).toBe(1);
+    expect(errorCode(refused)).toBe("DRY_RUN_FAILED");
+    const unproven = residentsHost({}, { residentsProven: false });
+    expect(await residentsEngine(unproven).dispatch("run")).toBe(1);
+    expect(errorCode(unproven)).toBe("FINISH_NOT_VERIFIED");
+  });
+
+  it("starts after a chat approval only when action, config and gateway match", async () => {
+    const approved = { runner: SHA.slice(0, 12), action: "residents", config: SHA256.slice(0, 12), gateway: LIVE.slice(0, 12) };
+    for (const [patch, code] of [[{}, 0], [{ config: "0".repeat(12) }, 1]] as const) {
+      const host = residentsHost();
+      host.answer = null;
+      const agentApproval = { ref: "cmsg_res", expect: { ...approved, ...patch }, notAfter: NOT_AFTER, residents: "qwen3-30b-instruct" };
+      expect(await residentsEngine(host, { agentApproval }).dispatch("run")).toBe(code);
+    }
+  });
+
+  it("is reached with `op roster residents`, and its plan changes nothing", async () => {
+    const host = residentsHost();
+    expect(await opMain(["roster", "residents", "plan"], host)).toBe(0);
+    expect(host.out.join("\n")).toContain("--residents --dry-run --check-key");
+    expect(host.units.size).toBe(0);
+  });
+});
 
 describe("op roster recover (INFER-620)", () => {
   const recoverEngine = (host: FakeM5) =>

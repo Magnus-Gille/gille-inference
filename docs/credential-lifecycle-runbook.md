@@ -15,7 +15,7 @@ they can authenticate during a staged migration, but `keys inventory` flags them
 |---|---|---:|---|
 | Human owner break-glass or an operator route that genuinely requires admin | `owner/admin` | 30 days | Admin is explicit and exceptional; a new owner key defaults to `agent`. |
 | Claude, Codex, Pi, code-loop, or another bounded owner harness | `owner/agent` | 90 days | Preserves owner privacy/admission while denying `/admin/*`, `/delegate`, and `/ledger`. |
-| Heimdall or another read-only observer | `guest/monitor` | 365 days | Only successful `GET /healthz`, `/models*`, `/metrics`, `/ledger*`, and `/ops/summary` requests are allowed. |
+| Heimdall or another read-only observer | `guest/monitor` | 365 days | Only successful `GET /healthz`, `/models*`, `/metrics`, `/ledger*`, `/ops/summary`, and `/ops/queue` requests are allowed. |
 | Operator runner inside a maintenance window (INFER-341) | `owner/maintenance` | 1 day | Window, grant-only list and its own revocation only; can never create a key. |
 | Ordinary inference client | `guest/inference` | 365 days | No operator or evidence-reading authority. |
 
@@ -283,8 +283,8 @@ bypass by someone with root.
 6. Set `HOMESERVER_ADMIN_KEY_TOUCH=required`, restart the gateway, and run `keys touch-status`, which
    must say `required`. It also records in the database that the touch is required. Run `keys` only
    through the documented wrappers, which load `gateway.env`. To turn the touch off again, set `off`
-   there; do not remove the line. Before this step, `npm run op` must mint
-   `maintenance` keys instead of admin keys; otherwise canary, gate-b and roster runs are refused.
+   there; do not remove the line. `npm run op` mints
+   `maintenance` keys, so canary, gate-b and roster runs need no touch.
 
 ### Lost keys
 

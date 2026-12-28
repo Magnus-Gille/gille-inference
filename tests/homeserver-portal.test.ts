@@ -810,7 +810,6 @@ describe("portal page content", () => {
     expect(body).toContain("vibethinker-3b");
     expect(body).toContain("qwen3-coder-next-80b");
     expect(body).toContain("gpt-oss-120b");
-    expect(body).toContain("qwen35-122b-a10b");
     expect(body).toContain("muse-glimmer-30b");
     expect(body).toContain("muse-glimmer-1.5-30b");
     expect(body).toContain("nemotron-3.5-lightning-30b-a3b");

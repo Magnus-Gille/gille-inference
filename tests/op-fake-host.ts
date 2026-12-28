@@ -305,13 +305,13 @@ export class FakeM5 implements OpHost {
     const alias = [...this.keys.entries()].find(([, k]) => k.secret === secret)?.[0];
     const key = alias === undefined ? undefined : this.keys.get(alias);
     if (args.includes("--pipe")) {
-      const status = key === undefined || key.status !== "active" ? 401 : key.scope === "admin" ? 200 : 403;
+      const status = key === undefined || key.status !== "active" ? 401 : key.scope === "maintenance" ? 200 : 403;
       const report = {
         dryRun: true,
         backendRequests: 0,
         gatewayRequests: 1,
         ready: status === 200 && !this.windowActive,
-        problems: status === 200 ? [] : [`the key is not admin scope (HTTP ${status})`],
+        problems: status === 200 ? [] : [`the key is not maintenance scope (HTTP ${status})`],
         keyCheck: { httpStatus: status, admin: status === 200, windowActive: status === 200 ? this.windowActive : null, error: null },
         plan: { steps: [], loads: 19, unbudgeted: ["qwen3-30b-instruct"], roster: ["qwen3-30b-instruct", "gpt-oss-120b"] },
         liveConfigSha256: CONFIG_SHA,
