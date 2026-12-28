@@ -10,7 +10,8 @@ and starts the next. It changes no roster entry and sends nothing to the gateway
 `--check` tests the paths and the Python environment and stops; run it before the window opens.
 `summary.json` is written after every step, and one failing adapter does not stop the other. Answers go to `<arm>.jsonl`, in the format that
 `scripts/decision-sv-eval.ts score` reads. All input is synthetic. Load times are not comparable between
-the two: the GGUF was read just before, for its hash, and the other weights may come from disk.
+the two: the GGUF was read just before, for its hash, and the other weights may come from disk. The
+llama.cpp adapter also answers one request by itself before it is ready, so compare load + first call.
 """
 
 from __future__ import annotations
@@ -86,13 +87,17 @@ class MemoryWatch:
         return {"host_peak_mib": self.start_available - self.available_low, "gpu_peak_mib": self.gpu_high - self.start_gpu,
                 "start_available_mib": self.start_available, "start_gpu_mib": self.start_gpu}
 
-    def wait_until_released(self, seconds: float = 60) -> None:
-        """Memory of a stopped model comes back with a delay, and the next arm must not get the blame or the credit."""
+    def wait_until_released(self, seconds: float = 60) -> int:
+        """Memory of a stopped model comes back with a delay. Returns the host memory still missing: other
+        programs may have taken it, so only GPU memory stops the next arm."""
         deadline = time.monotonic() + seconds
         while gpu_mib() > self.start_gpu + 512 or available_mib() < self.start_available - 1024:
             if time.monotonic() > deadline:
-                raise RuntimeError("memory from the previous adapter was not released")
+                if gpu_mib() > self.start_gpu + 512:
+                    raise RuntimeError("GPU memory from the previous adapter was not released")
+                break
             time.sleep(0.5)
+        return self.start_available - available_mib()
 
 
 def port_is_free(port: int) -> bool:
@@ -112,7 +117,7 @@ def start(command: list[str], port: int, log: Path, cache: Path) -> tuple[subpro
     # Its own process group, so that stop() also reaches a server behind a wrapper script.
     with log.open("wb") as output:
         child = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=output, stderr=output, start_new_session=True,
-                                 env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "XDG_CACHE_HOME": str(cache)})
+                                 env=adapter_environment(cache))
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     try:
         while time.perf_counter() - started < START_SECONDS:
@@ -181,7 +186,7 @@ def speed(port: int, filler: str, calls: int, cell_seconds: float, arm_seconds: 
             row: dict[str, Any] = {"target_tokens": tokens, "questions": count}
             rows.append(row)
             if time.monotonic() > deadline:
-                row["skipped"] = "out of time"
+                row["skipped"] = "out of time or after a timeout"
                 continue
             characters = max(0, int((tokens - overhead[count]) / per_character))
             try:
@@ -193,6 +198,8 @@ def speed(port: int, filler: str, calls: int, cell_seconds: float, arm_seconds: 
                     times.append(elapsed)
             except (OSError, ValueError, KeyError) as error:
                 row["error"] = str(error)
+                if isinstance(error, TimeoutError) or isinstance(getattr(error, "reason", None), TimeoutError):
+                    deadline = 0  # the adapter still works on that call, so the next one would wait for it
             else:
                 row.update({"prompt_tokens": round(usage["input_tokens"] / count), "calls": len(times), "usage": usage,
                             "median_ms": round(statistics.median(times), 1), "max_ms": round(max(times), 1)})
@@ -244,10 +251,33 @@ def problems(args: argparse.Namespace) -> list[str]:
     return found
 
 
-def python_problem(python: Path) -> str | None:
-    """The PyTorch adapter needs these packages and the base model in the offline cache of HF_HOME."""
-    code = f"import torch, transformers, peft; from huggingface_hub import snapshot_download as s; s({BASE_MODEL[0]!r}, revision={BASE_MODEL[1]!r}, local_files_only=True)"
-    result = subprocess.run([str(python), "-c", code], capture_output=True, text=True, timeout=120, check=False)
+def adapter_environment(cache: Path) -> dict[str, str]:
+    return {**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "XDG_CACHE_HOME": str(cache), "HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1"}
+
+
+# Everything the PyTorch adapter loads, short of the GPU: packages, tokenizer, prompt helpers, base weights.
+ENVIRONMENT_CHECK = """
+import json, sys
+from pathlib import Path
+import peft, torch, transformers
+from huggingface_hub import snapshot_download
+checkpoint, repo, revision = sys.argv[1:]
+sys.path.insert(0, checkpoint)
+import inference, serving_schema
+transformers.AutoTokenizer.from_pretrained(checkpoint)
+base = Path(snapshot_download(repo, revision=revision, local_files_only=True))
+index = json.loads((base / "model.safetensors.index.json").read_text())
+sizes = [(base / name).stat().st_size for name in ("config.json", *set(index["weight_map"].values()))]
+if sum(sizes) < index["metadata"]["total_size"]:
+    raise RuntimeError("the base weights are incomplete")
+"""
+
+
+def python_problem(python: Path, checkpoint: Path, cache: Path) -> str | None:
+    if "HF_HOME" not in os.environ:
+        return "HF_HOME is not set"
+    result = subprocess.run([str(python), "-c", ENVIRONMENT_CHECK, str(checkpoint), *BASE_MODEL], capture_output=True, text=True,
+                            timeout=180, check=False, env=adapter_environment(cache))
     return None if result.returncode == 0 else "the runtime Python is not ready: " + (result.stderr.strip().splitlines() or ["no message"])[-1]
 
 
@@ -267,7 +297,7 @@ def main() -> None:
     args = parser.parse_args()
     found = problems(args)
     if args.check and not found:
-        found = [problem for problem in (python_problem(args.runtime_python),) if problem]
+        found = [problem for problem in (python_problem(args.runtime_python, args.checkpoint, args.out / "cache"),) if problem]
     if found:
         parser.error("; ".join(found))
     if args.check:
@@ -298,7 +328,7 @@ def main() -> None:
         arm: dict[str, Any] = {"speed": []}
         summary["arms"][name] = arm
         try:
-            memory.wait_until_released()
+            arm["host_missing_before_mib"] = memory.wait_until_released()
             memory.reset()
             child, load_seconds = start(command, args.port, args.out / f"{name}.log", args.out / "cache")
             try:

@@ -1,6 +1,7 @@
 """The Nimble comparison driver against two small stand-ins for the adapters (INFER-731)."""
 
 import hashlib
+import importlib.util
 import json
 import shutil
 import socket
@@ -9,8 +10,12 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
+_SPEC = importlib.util.spec_from_file_location("nimble_bench", ROOT / "scripts/nimble-bench.py")
+bench = importlib.util.module_from_spec(_SPEC)
+_SPEC.loader.exec_module(bench)
 
 # Answers with a fixed probability and counts tokens like a prompt that lists every question.
 ADAPTER = '''
@@ -91,6 +96,57 @@ class NimbleBenchTest(unittest.TestCase):
         cells = summary["arms"]["pytorch"]["speed"]
         self.assertEqual([(cell["target_tokens"], cell["questions"]) for cell in cells if "error" in cell], [(7500, 16)])
         self.assertEqual(summary["comparison"]["answers"], 210)
+
+    def test_check_needs_a_complete_offline_environment(self):
+        packages = self.root / "packages"
+        base = self.root / "base"
+        for name in ("torch", "transformers", "peft", "huggingface_hub", "inference", "serving_schema"):
+            (packages / name).mkdir(parents=True)
+            (packages / name / "__init__.py").write_text({
+                "transformers": "class AutoTokenizer:\n    from_pretrained = staticmethod(print)\n",
+                "huggingface_hub": f"def snapshot_download(*args, **kwargs): return {str(base)!r}\n"}.get(name, ""))
+        base.mkdir()
+        (base / "config.json").write_text("{}")
+        (base / "model.safetensors.index.json").write_text(json.dumps({"metadata": {"total_size": 4}, "weight_map": {"a": "one", "b": "two"}}))
+        (base / "one").write_bytes(b"1234")
+        (base / "two").symlink_to(self.root / "gone")
+        environment = {"PYTHONPATH": str(packages), "HF_HOME": str(self.root)}
+        problem = lambda: bench.python_problem(Path(sys.executable), self.root, self.root / "cache")
+        with mock.patch.dict("os.environ", environment):
+            self.assertIn("two", problem())
+            (self.root / "gone").write_bytes(b"5678")
+            self.assertIsNone(problem())
+            (base / "config.json").write_text("")
+            (base / "one").write_bytes(b"")
+            (self.root / "gone").write_bytes(b"5")
+            self.assertIn("incomplete", problem())
+        with mock.patch.dict("os.environ"):
+            bench.os.environ.pop("HF_HOME", None)
+            self.assertEqual(problem(), "HF_HOME is not set")
+
+    def test_only_gpu_memory_stops_the_next_adapter(self):
+        with mock.patch.object(bench, "available_mib", return_value=50_000), mock.patch.object(bench, "gpu_mib", return_value=100):
+            memory = bench.MemoryWatch()
+        with mock.patch.object(bench, "available_mib", return_value=48_000), mock.patch.object(bench, "gpu_mib", return_value=100):
+            self.assertEqual(memory.wait_until_released(0.1), 2000)
+        with mock.patch.object(bench, "available_mib", return_value=50_000), mock.patch.object(bench, "gpu_mib", return_value=9000):
+            with self.assertRaisesRegex(RuntimeError, "GPU memory"):
+                memory.wait_until_released(0.1)
+
+    def test_a_timeout_ends_the_speed_table(self):
+        calls = []
+        def post(_port, body):
+            calls.append(body)
+            if len(calls) > 9:
+                raise TimeoutError("timed out")
+            return {"usage": {"input_tokens": (len(body["state"]) + 100) * len(body["questions"])}}, 1.0
+        rows = []
+        with mock.patch.object(bench, "post", post):
+            bench.speed(1, "x" * 60_000, 1, 15, 60, rows, lambda: None)
+        self.assertEqual(len(calls), 10)
+        self.assertEqual([("median_ms" in row, "error" in row, "skipped" in row) for row in rows[:3]],
+                         [(True, False, False), (False, True, False), (False, False, True)])
+        self.assertTrue(all("skipped" in row for row in rows[2:]))
 
     def test_refuses_wrong_inputs_before_it_starts_anything(self):
         with socket.socket() as busy:

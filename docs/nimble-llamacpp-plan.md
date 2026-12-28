@@ -85,14 +85,21 @@ Each step needs the M5 write lock. Steps 3 and 5 also need the owner's typed lin
    - the time to load, the first call after load, and peak memory
 
    The old adapter looks up its base model in the Hugging Face cache, so set `HF_HOME` for the driver to
-   one that holds the pinned revision. Run the same command with `--check` first, without a window:
+   one that holds the pinned revision. Check the driver first, without a window and without a model:
+
+   ```bash
+   /usr/bin/env HF_HOME=<cache> /usr/bin/python3 <checkout>/scripts/nimble-bench.py --check \
+     --runtime-python <python> --checkpoint <package> --gguf <gguf> --gguf-sha256 <sha256> \
+     --llama-server <llama-server> --out <new directory>
+   ```
+
+   Then run it in the window: the same command without `--check`, after the launcher's `--`. This
+   unloads the listed models and closes the gateway until it is done.
 
    ```bash
    npm run maintenance:gpu -- --base-url http://<gateway-listener>:8080 --name nimble \
      --ttl-seconds 3600 --memory-max-gib 40 --unload-residents <approved models> \
-     --evidence data/maintenance/nimble.json -- /usr/bin/env HF_HOME=<cache> /usr/bin/python3 \
-     <checkout>/scripts/nimble-bench.py --runtime-python <python> --checkpoint <package> \
-     --gguf <gguf> --gguf-sha256 <sha256> --llama-server <llama-server> --out <new directory>
+     --evidence data/maintenance/nimble.json -- <the command above without --check>
    ```
 4. **Decide.** Proposed limits, to be confirmed before the measurement: at least twice as fast for
    three questions, no slower for one; the same top answer in at least 207 of 210 questions, median
