@@ -11,12 +11,26 @@ import { mintKey } from "../src/homeserver/keystore.js";
 import { getRequestLog } from "../src/homeserver/request-log.js";
 
 // The real sensor file is read too fast to show what waits for a reading, so a test can slow it down.
-const sensor = vi.hoisted(() => ({ delayMs: 0 }));
+const sensor = vi.hoisted(() => {
+  const waiting = new Set<() => void>();
+  return {
+    delayMs: 0,
+    get pending(): number { return waiting.size; },
+    release(): void { for (const go of waiting) go(); },
+    wait(): Promise<void> {
+      return new Promise((resolve) => {
+        const go = (): void => { clearTimeout(timer); waiting.delete(go); resolve(); };
+        const timer = setTimeout(go, sensor.delayMs);
+        waiting.add(go);
+      });
+    },
+  };
+});
 vi.mock("node:fs/promises", async (importOriginal) => {
   const original = await importOriginal<typeof import("node:fs/promises")>();
   const readFile = async (...args: Parameters<typeof original.readFile>) => {
     if (sensor.delayMs > 0 && String(args[0]).endsWith("power1_average")) {
-      await new Promise((resolve) => setTimeout(resolve, sensor.delayMs));
+      await sensor.wait();
     }
     return original.readFile(...args);
   };
@@ -96,7 +110,7 @@ describe("energy through the gateway (INFER-747)", () => {
     await vi.waitFor(() => expect(getRequestLog(20).find((row) => row.alias === alias)?.energyKwh).toBe(emissions.energy_kwh));
   });
 
-  it("frees the slot before the closing reading, so one call at a time is never refused as busy", async () => {
+  it("frees the slot at once, so one call at a time is never refused as busy", async () => {
     const key = mintKey({ alias: "sequential", tier: "guest" }, { ...LIMITS, maxParallel: 1 }).plaintextKey;
     failing = true;
     sensor.delayMs = 100;
@@ -111,6 +125,30 @@ describe("energy through the gateway (INFER-747)", () => {
     } finally {
       failing = false;
       sensor.delayMs = 0;
+    }
+  });
+
+  it.each([
+    ["chat", "/v1/chat/completions", { model: "m1", messages: [{ role: "user", content: "hej" }] }],
+    ["stream", "/v1/chat/completions", { model: "m1", stream: true, messages: [{ role: "user", content: "hej" }] }],
+    ["failed", "/v1/chat/completions", { model: "m1", messages: [{ role: "user", content: "hej" }] }],
+  ])("never lets a response wait for the sensor (%s)", async (kind, path, body) => {
+    const { plaintextKey } = mintKey({ alias: `slow-sensor-${kind}`, tier: "guest" }, LIMITS);
+    failing = kind === "failed";
+    await vi.waitFor(() => expect(sensor.pending).toBe(0));
+    sensor.delayMs = 60_000;
+    try {
+      await vi.waitFor(() => expect(sensor.pending).toBe(1), { timeout: 3000 });
+      const res = await call(path, plaintextKey, body);
+      await res.text();
+      expect(res.status).toBe(failing ? 502 : 200);
+      // The row is written after everything else, so nothing in the request waited.
+      await vi.waitFor(() => expect(getRequestLog(5).some((row) => row.alias === `slow-sensor-${kind}`)).toBe(true));
+      expect(sensor.pending).toBe(1); // and the reading is still not there
+    } finally {
+      failing = false;
+      sensor.delayMs = 0;
+      sensor.release();
     }
   });
 

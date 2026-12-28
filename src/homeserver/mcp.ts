@@ -1702,7 +1702,7 @@ export async function runChatCompletion(
     }
     throw err;
   } finally {
-    const energy = energyHandle === undefined ? null : await energyMeter()?.finish(energyHandle) ?? null;
+    const energy = energyHandle === undefined ? null : energyMeter()?.end(energyHandle) ?? null;
     release();
     inflight.dec(principal.alias);
     inflightDec(principal.tier);

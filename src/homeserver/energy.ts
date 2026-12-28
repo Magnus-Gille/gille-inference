@@ -13,12 +13,12 @@ import { StringDecoder } from "node:string_decoder";
 import type Database from "better-sqlite3";
 import { getDb } from "../db.js";
 
-const SAMPLE_INTERVAL_MS = 1_000;
-/** Readings further apart than this are not joined into one measured stretch. */
-const MAX_GAP_MS = 5_000;
-/** A slow sensor may delay a response by at most this much. */
-const FINAL_SAMPLE_WAIT_MS = 250;
-const FLUSH_EVERY_SAMPLES = 60;
+/** While something runs. A response never waits for a reading, so its last stretch relies on these. */
+const BUSY_SAMPLE_INTERVAL_MS = 250;
+const IDLE_SAMPLE_INTERVAL_MS = 1_000;
+/** An older reading is not used: the requests active since then become unmeasured. */
+const MAX_GAP_MS = 2_000;
+const FLUSH_INTERVAL_MS = 60_000;
 const MAX_PARTIAL_LINE_CHARS = 1024 * 1024;
 const WATT_MS_PER_KWH = 3.6e9;
 const SECONDS_PER_YEAR = 365.25 * 86_400;
@@ -144,8 +144,6 @@ export class EnergyMeter {
   private segmentStart: number;
   private last: { at: number; watts: number } | null = null;
   private inFlight: Promise<void> | null = null;
-  /** The current read has already kept one response waiting; no other waits for it. */
-  private stalled = false;
   private host: HostEnergy = { energyKwh: 0, activeKwh: 0, measuredMs: 0 };
 
   constructor(
@@ -157,6 +155,10 @@ export class EnergyMeter {
   ) {
     this.segmentStart = this.now();
     if (initialWatts !== null) this.last = { at: this.segmentStart, watts: initialWatts };
+  }
+
+  get busy(): boolean {
+    return this.active.size > 0;
   }
 
   begin(): EnergyHandle {
@@ -172,11 +174,14 @@ export class EnergyMeter {
     this.inFlight ??= this.readWatts()
       .catch(() => null)
       .then((watts) => this.apply(watts))
-      .finally(() => { this.inFlight = null; this.stalled = false; });
+      .finally(() => { this.inFlight = null; });
     return this.inFlight;
   }
 
-  /** Stop counting. The stretch since the last reading uses that reading. Idempotent. */
+  /**
+   * Stop counting, without waiting for the sensor: the stretch since the last reading uses that
+   * reading. Idempotent.
+   */
   end(handle: EnergyHandle): EnergyReading | null {
     if (!handle.ended) {
       const at = this.now();
@@ -188,21 +193,6 @@ export class EnergyMeter {
       this.active.delete(handle);
     }
     return handle.complete ? { energyKwh: handle.wattMs / WATT_MS_PER_KWH, shareMs: handle.shareMs } : null;
-  }
-
-  /** Like `end`, with a fresh reading first, so that a short request is not judged by an idle one. */
-  async finish(handle: EnergyHandle): Promise<EnergyReading | null> {
-    if (!handle.ended && !this.stalled) {
-      let timer: NodeJS.Timeout | undefined;
-      await Promise.race([
-        this.sample(),
-        new Promise<void>((resolve) => {
-          timer = setTimeout(() => { this.stalled = true; resolve(); }, FINAL_SAMPLE_WAIT_MS);
-        }),
-      ]);
-      clearTimeout(timer);
-    }
-    return this.end(handle);
   }
 
   /** Host energy since the previous call. */
@@ -284,12 +274,12 @@ export function startEnergyMeter(cfg: EnergyConfig): { stop: () => void } {
       console.warn("[energy] host total not saved:", error instanceof Error ? error.name : "unknown");
     }
   };
-  let samples = 0;
+  let ticks = 0;
   const timer = setInterval(() => {
-    void meter.sample();
-    samples += 1;
-    if (samples % FLUSH_EVERY_SAMPLES === 0) flush();
-  }, SAMPLE_INTERVAL_MS);
+    ticks += 1;
+    if (meter.busy || ticks % (IDLE_SAMPLE_INTERVAL_MS / BUSY_SAMPLE_INTERVAL_MS) === 0) void meter.sample();
+    if (ticks % (FLUSH_INTERVAL_MS / BUSY_SAMPLE_INTERVAL_MS) === 0) flush();
+  }, BUSY_SAMPLE_INTERVAL_MS);
   timer.unref();
   return {
     stop: () => {
@@ -387,16 +377,16 @@ export class EmissionsInjector extends Transform {
   /** Inside a line too long to hold: passed through until it ends. */
   private oversized = false;
 
-  constructor(private readonly finish: () => Promise<ApiEmissions | null>) {
+  constructor(private readonly finish: () => ApiEmissions | null) {
     super();
   }
 
-  private async line(line: string): Promise<string> {
+  private line(line: string): string {
     if (!mayCarryUsage(line)) return line;
     try {
       const body = JSON.parse(line.slice(5)) as unknown;
       if (!isFinalUsageChunk(body)) return line;
-      const emissions = await this.finish();
+      const emissions = this.finish();
       if (emissions === null) return line;
       const eol = /\r?\n$/.exec(line)?.[0] ?? "";
       return `data: ${JSON.stringify({ ...body, usage: { ...body.usage, emissions } })}${eol}`;
@@ -424,26 +414,15 @@ export class EmissionsInjector extends Transform {
     return lines;
   }
 
-  private forward(text: string, final: boolean, callback: TransformCallback): void {
-    const lines = this.completeLines(text, final);
-    const done = (out: string): void => callback(null, out === "" ? undefined : out);
-    // Ordinary chunks go out at once, so that a stream cut short keeps its order.
-    if (!lines.some((line) => line.whole && mayCarryUsage(line.text))) {
-      done(lines.map((line) => line.text).join(""));
-      return;
-    }
-    void (async () => {
-      let out = "";
-      for (const line of lines) out += line.whole ? await this.line(line.text) : line.text;
-      return out;
-    })().then(done);
+  private rewrite(text: string, final: boolean): string {
+    return this.completeLines(text, final).map((line) => (line.whole ? this.line(line.text) : line.text)).join("");
   }
 
   override _transform(chunk: Buffer, _encoding: BufferEncoding, callback: TransformCallback): void {
-    this.forward(this.decoder.write(chunk), false, callback);
+    callback(null, this.rewrite(this.decoder.write(chunk), false));
   }
 
   override _flush(callback: TransformCallback): void {
-    this.forward(this.decoder.end(), true, callback);
+    callback(null, this.rewrite(this.decoder.end(), true));
   }
 }

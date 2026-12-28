@@ -43,7 +43,9 @@ requests or models.
 
 ## What the sensor covers
 
-The gateway reads amdgpu's `power1_average` once a second, and at the start and end of a request. The
+The gateway reads amdgpu's `power1_average` four times a second while anything runs, otherwise once a
+second, and when a request starts. A response never waits for a reading: the stretch after the last
+one uses that reading, normally at most a quarter of a second old. The
 [kernel documentation](https://docs.kernel.org/gpu/amdgpu/thermal.html) defines it as the average power
 of the SoC, which on an APU includes the CPU.
 
@@ -59,10 +61,9 @@ computer. Nothing is added to make up for it. There is no data-centre cooling, s
 - Equal shares ignore that one request may work the GPU harder than another at the same time.
 - Work outside the gateway (backups, builds, rendering) is charged to whichever requests are active.
 - Requests shorter than about a second are uncertain, because the sensor value is itself an average.
-- A request that gave up its slot can keep its share until its closing reading arrives, normally at
-  once and at most 250 ms. The total is unaffected.
+  The first one after an idle period is likely to come out too low.
 - When no request is active the energy belongs to nobody. It shows only in the host total.
-- If a reading fails, or readings are more than 5 seconds apart, the request is unmeasured and gets no
+- If a reading fails, or readings are more than 2 seconds apart, the request is unmeasured and gets no
   `emissions` object. Nothing is filled in.
 
 ## Embodied carbon

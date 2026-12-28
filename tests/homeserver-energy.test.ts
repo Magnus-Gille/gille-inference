@@ -38,7 +38,7 @@ describe("EnergyMeter", () => {
     await to(1000);
     await to(2000, 90);
     await to(3000, 90);
-    const reading = await meter.finish(handle);
+    const reading = meter.end(handle);
     expect(joules(reading!.energyKwh)).toBeCloseTo(60 + 90, 6);
     expect(reading!.shareMs).toBe(2000);
     const host = meter.takeHostEnergy();
@@ -57,9 +57,9 @@ describe("EnergyMeter", () => {
     const b = meter.begin();
     await to(1000);
     await to(3000);
-    const first = await meter.finish(a);
+    const first = meter.end(a);
     await to(4000);
-    const second = await meter.finish(b);
+    const second = meter.end(b);
     expect(joules(first!.energyKwh)).toBeCloseTo(80 + 80, 6);
     expect(joules(second!.energyKwh)).toBeCloseTo(80 + 80, 6);
     expect(first!.shareMs + second!.shareMs).toBe(4000);
@@ -87,34 +87,32 @@ describe("EnergyMeter", () => {
     const handle = meter.begin();
     await to(0);
     await run(to);
-    expect(await meter.finish(handle)).toBeNull();
+    expect(meter.end(handle)).toBeNull();
   });
 
-  it("does not let a stuck sensor hold a response", async () => {
-    let calls = 0;
-    const meter = new EnergyMeter(cfg, () => (calls++ === 0 ? Promise.resolve(40) : new Promise(() => {})));
-    await meter.sample();
-    const handle = meter.begin();
-    expect(await meter.finish(handle)).not.toBeNull();
-    // Only the first response waits for it.
-    const next = meter.begin();
-    const start = performance.now();
-    await meter.finish(next);
-    expect(performance.now() - start).toBeLessThan(100);
+  it("uses the last reading when the sensor is stuck, but not once it is too old", () => {
+    const clock = { ms: 0 };
+    const meter = new EnergyMeter(cfg, () => new Promise(() => {}), () => clock.ms, 40);
+    const first = meter.begin();
+    const second = meter.begin();
+    clock.ms = 2000;
+    expect(joules(meter.end(first)!.energyKwh)).toBeCloseTo(40, 6);
+    clock.ms = 2001;
+    expect(meter.end(second)).toBeNull();
+    expect(meter.busy).toBe(false);
   });
 });
 
 describe("a slow start", () => {
-  it("judges a short request by a reading at its end, not only at its start", async () => {
+  it("follows the readings taken while the request runs, not only the one at its start", async () => {
     const { meter, to, clock } = meterAt(10);
     await to(0);
     const handle = meter.begin();
     await to(0);
-    const end = to(900, 100);
-    const reading = await meter.finish(handle);
-    await end;
-    expect(clock.ms).toBe(900);
-    expect(joules(reading!.energyKwh)).toBeCloseTo(0.9 * 55, 6);
+    await to(250, 50);
+    await to(500, 90);
+    clock.ms = 600;
+    expect(joules(meter.end(handle)!.energyKwh)).toBeCloseTo(0.25 * 30 + 0.25 * 70 + 0.1 * 90, 6);
   });
 });
 
@@ -152,7 +150,7 @@ describe("EmissionsInjector", () => {
   async function run(chunks: string[], result: ApiEmissions | null = emissions): Promise<{ out: string; calls: number }> {
     let calls = 0;
     let out = "";
-    const stream = new EmissionsInjector(async () => { calls += 1; return result; });
+    const stream = new EmissionsInjector(() => { calls += 1; return result; });
     stream.on("data", (chunk: Buffer) => { out += chunk.toString("utf8"); });
     const ended = new Promise((resolve) => stream.on("end", resolve));
     for (const chunk of chunks) stream.write(Buffer.from(chunk, "utf8"));
@@ -180,7 +178,7 @@ describe("EmissionsInjector", () => {
   });
 
   it("sends ordinary chunks on in the same turn", () => {
-    const stream = new EmissionsInjector(async () => emissions);
+    const stream = new EmissionsInjector(() => emissions);
     stream.write('data: {"choices":[]}\n\n');
     expect(String(stream.read())).toBe('data: {"choices":[]}\n\n');
   });
