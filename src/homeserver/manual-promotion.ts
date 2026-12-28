@@ -728,7 +728,8 @@ export function replaceEntryBlock(configText: string, key: string, block: string
  * locator as a replacement. Refuses to empty the map, and refuses while any other line that is not a
  * comment still names the key or one of the entry's own aliases (a preload hook, a group member), or
  * uses a YAML anchor the entry defines: the rest of the config would then point at something gone.
- * It does not look for shared weight files; deleting files is a separate step with its own check.
+ * It does not look for shared weight files; deleting files is a separate step with its own check. But
+ * a path of another entry with a directory named exactly like the key also refuses, on the safe side.
  */
 export function removeEntryBlock(configText: string, key: string): string {
   const located = locateEntry(configText, key);
@@ -736,20 +737,22 @@ export function removeEntryBlock(configText: string, key: string): string {
   let { end } = located;
   // The locator leaves trailing comments to the next entry. One indented deeper than an entry header
   // belongs to this entry; left behind it could become part of the previous entry's `cmd: |` text.
-  for (let i = end; i < lines.length && /^\s*(?:#.*)?$/.test(lines[i] as string); i += 1) {
+  for (let i = end; i < lines.length && /^(?:\s*|\s{3,}#.*)$/.test(lines[i] as string); i += 1) {
     if (/^\s{3,}#/.test(lines[i] as string)) end = i + 1;
   }
   const result = spliceEntry(lines, start, end, []);
   const code = (text: string[]): string[] => text.filter((line) => !/^\s*#/.test(line));
   const block = code(lines.slice(start, end));
   const rest = code(result.split("\n"));
-  const named = (name: string): boolean => {
+  const lineNaming = (name: string): string | undefined => {
     const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
     const mention = new RegExp(`(?<![A-Za-z0-9._-])${escaped}(?![A-Za-z0-9._-])`);
-    return rest.some((line) => mention.test(line));
+    return rest.find((line) => mention.test(line));
   };
-  if ([key, ...entryAliases(block)].some(named)) {
-    fail(`the config still names '${key}' or one of its aliases outside its own entry — refusing to remove it`);
+  const naming = [key, ...entryAliases(block)].map(lineNaming).find((line) => line !== undefined);
+  if (naming !== undefined) {
+    // A directory with the model's name counts too; the line number tells the operator which it is.
+    fail(`the config still names '${key}' or one of its aliases outside its own entry (line ${lines.indexOf(naming) + 1}) — refusing to remove it`);
   }
   const anchors = block.flatMap((line) => [...line.matchAll(/(?:^|[\s:,[{])&([A-Za-z0-9_-]+)/g)].map((m) => m[1] as string));
   if (anchors.some((anchor) => rest.some((line) => new RegExp(`\\*${anchor}(?![A-Za-z0-9_-])`).test(line)))) {

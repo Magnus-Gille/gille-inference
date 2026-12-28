@@ -1347,6 +1347,13 @@ describe("removing an entry (INFER-750)", () => {
     expect(removeEntryBlock(text, "gone-1")).toBe('models:\n  "keep-a":\n    cmd: |\n      /bin/a\n\n  # next\n  keep-b:\n    cmd: x\n');
   });
 
+  it("leaves the next entry's comments, and names the line that blocks a removal", () => {
+    const text = TWO.replace("  # b\n", "  # b\n      # detail about b\n");
+    expect(removeEntryBlock(text, "gone-1")).toContain("  # b\n      # detail about b\n  keep-b:");
+    const shared = TWO.replace("/models/a.gguf", "/models/gone-1/a.gguf");
+    expect(() => removeEntryBlock(shared, "gone-1")).toThrow(/\(line 5\)/);
+  });
+
   it("restarts once and succeeds when exactly the other models are listed", async () => {
     const h = removalDeps();
     await expect(applyManualRemoval("gone-1", h.deps)).resolves.toMatchObject({ key: "gone-1", restored: false });
