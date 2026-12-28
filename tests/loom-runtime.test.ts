@@ -234,6 +234,7 @@ require("node:http").createServer((q, r) => {
   let body = ""; q.on("data", (c) => body += c); q.on("end", () => {
     const mode = JSON.parse(body).mode;
     if (mode === "error") { r.statusCode = 400; return r.end('{"error":1}'); }
+    if (mode === "busy") { r.statusCode = 503; return r.end('{"error":1}'); }
     if (mode === "hang") { log("hanging"); r.on("close", () => log("cancelled")); return; }
     r.setHeader("content-type", "text/event-stream");
     r.write("data: 1\\n\\n");
@@ -307,7 +308,7 @@ describe("loom-server.py", () => {
   }, 30_000);
 
   it.each(["closed", "retiring"])("exits when a model that was ready stops serving while its process lives on: %s (INFER-745)", async (how) => {
-    const s = await launch(false, undefined, [], (text) => text.replace("LOST_SECONDS = 30", "LOST_SECONDS = 3"));
+    const s = await launch(false, undefined, [], (text) => text.replace("LOST_SECONDS = 120", "LOST_SECONDS = 3"));
     const pid = serverPid(s.log());
     await new Promise((r) => setTimeout(r, 2500)); // one status check sees the model ready
     expect(s.child.exitCode).toBeNull();
@@ -316,6 +317,23 @@ describe("loom-server.py", () => {
     expect(s.stderr()).toMatch(how === "closed" ? /no longer ready: no answer/ : /no longer ready: retiring/);
     expect(alive(pid)).toBe(false);
   }, 30_000);
+
+  it("exits when a model that says it is ready refuses every request, but not over a single refusal (INFER-745)", async () => {
+    const s = await launch(false, undefined, [], (text) => text.replace("REFUSED_SECONDS = 30", "REFUSED_SECONDS = 1"));
+    for (const mode of ["busy", "busy", "error", "busy", "busy"]) expect((await chat(s.url, mode)).status).toBe(mode === "busy" ? 503 : 400);
+    await new Promise((r) => setTimeout(r, 4500));
+    expect(s.child.exitCode).toBeNull();
+    const stop = new AbortController();
+    const running = chat(s.url, "hang", stop.signal).catch(() => null);
+    await until(() => s.log().includes("hanging"));
+    expect((await chat(s.url, "busy")).status).toBe(503);
+    await new Promise((r) => setTimeout(r, 4500));
+    expect(s.child.exitCode).toBeNull(); // a running request is never ended for this
+    stop.abort();
+    await running;
+    expect(await s.exited).toBe(1);
+    expect(s.stderr()).toMatch(/refuses every request/);
+  }, 40_000);
 
   it("refuses a body without a length or over the limit before it reaches the engine", async () => {
     const s = await launch();

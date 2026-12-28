@@ -53,6 +53,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
         content = body["messages"][-1]["content"]
         text = content if isinstance(content, str) else json.dumps(content)
         prompt_tokens = max(1, len(text) // 4)
+        if MODE == "refused":
+            data = b'{"error":{"message":"text service is stopping"}}'
+            self.send_response(503)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+            return
         if MODE == "tiny_prompt":
             prompt_tokens = 12
         if MODE == "floor_prompt":

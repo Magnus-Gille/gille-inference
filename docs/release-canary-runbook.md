@@ -488,12 +488,17 @@ its process lived on. The run kept no answer text, so the cause is unknown. A re
 with AMD's released 0.3.0: with the budget spent, a fifth concurrent request makes the server double its rows, that
 growth never finishes, and every request hangs. `max_sessions` prevents it, and the launcher and the canary now set it to
 `rows`. That run never had more than four requests at once, so this does not explain it. The launcher therefore also
-exits when a model that was ready has not been ready for 30 s, and llama-swap starts it again on the next request.
+exits, so that llama-swap can start the model again, when a ready model has not been ready for 120 s, or has refused
+every request for 30 s. Both rules are tested against a stand-in server only, not against the real fault.
 
-**Full-memory run, `infer-745-loom-qwen4-full-memory.json` (prepared, not run).** The same arms and checks without the speed
-cases, with a budget of 44 GiB, below what `loom-dense` used. It shows whether that setting survives a spent budget, and
-the suite now keeps the text and time of HTTP errors. Read the arm's memory series first: if it never came near 44 GiB,
-the run proves nothing. `loom-dense` must keep answering through its last case. `loom-fixed` is there to repeat the fault.
+**Full-memory run, `infer-745-loom-qwen4-full-memory.json` (prepared, not run).** The same arms with a budget of 40 GiB,
+well below what `loom-dense` used, 100K prompts and a round of six streams, two more than `rows`. The suite now keeps the
+text and time of HTTP errors, and `loom-status.jsonl` holds the engine's own status every 5 s.
+
+- **Valid only if memory ran out:** the peak must reach about 40 GiB. Otherwise the run says nothing.
+- **Pass:** every suite check of `loom-dense` passes, and its tool-call gate fails nothing but `tool_choice_required`.
+  The overall verdict is then still NO-GO, for that one reason. Speed and waits may be worse than at 60 GiB.
+- **Read as well:** whether `/v1/status` answers in time during a 100K read, and what it says when `loom-fixed` stops.
 
 ## Adding the next model
 

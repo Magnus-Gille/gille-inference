@@ -516,6 +516,22 @@ def model_identity_check(args, results) -> None:
            accepted=sorted(accepted), observed=observed, responses_without_model=missing, unexpected=unexpected)
 
 
+def http_error_fields(exc: Exception) -> dict:
+    """When a request was refused and what the server said; nothing for other errors."""
+    if not isinstance(exc, urllib.error.HTTPError):
+        return {}
+    try:
+        body = exc.read(2000).decode("utf-8", "replace")
+    except Exception:  # noqa: BLE001 - the answer may be cut off or already closed
+        body = None
+    return {"at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "body": body}
+
+
+def worker_error(exc: Exception) -> str:
+    fields = http_error_fields(exc)
+    return f"{type(exc).__name__}: {exc}"[:300] + (f" at {fields['at']}: {(fields['body'] or '')[:300]}" if fields else "")
+
+
 def run_check(results, name, fn):
     if time.monotonic() >= results_suite_end(results):
         record(results, name, False, error="not run: suite deadline reached", limit="suite_deadline")
@@ -524,12 +540,7 @@ def run_check(results, name, fn):
         fn()
     except Exception as exc:  # transport or protocol failure is a FAIL, never a skip
         extra = {"limit": exc.limit} if isinstance(exc, ResponseLimit) else {}
-        if isinstance(exc, urllib.error.HTTPError):
-            extra["at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-            try:
-                extra["body"] = exc.read(2000).decode("utf-8", "replace")
-            except Exception:  # noqa: BLE001 - the answer may be cut off or already closed
-                extra["body"] = None
+        extra.update(http_error_fields(exc))
         record(results, name, False, error=f"{type(exc).__name__}: {exc}"[:500], **extra)
 
 
@@ -1078,7 +1089,7 @@ def parallel_worker(args, code: str, barrier, conn) -> None:
         run = stream_once(args, 4000, messages=[{"role": "user", "content": content}], texts=texts)
         conn.send({"run": run, "start": start, "end": time.monotonic(), "text": "".join(texts), "models": args.observed_models})
     except Exception as exc:  # noqa: BLE001 - reported by the parent as a failed stream
-        conn.send({"error": f"{type(exc).__name__}: {exc}"[:300]})
+        conn.send({"error": worker_error(exc)})
     finally:
         conn.close()
 
@@ -1365,7 +1376,7 @@ def json_worker(args, case, conn) -> None:
             verdict = case_verdict(case, data)
         conn.send({"verdict": verdict, "models": args.observed_models})
     except Exception as exc:  # noqa: BLE001 - reported by the parent as a failed stream
-        conn.send({"verdict": f"{type(exc).__name__}: {exc}"[:300], "models": {}})
+        conn.send({"verdict": worker_error(exc), "models": {}})
     finally:
         conn.close()
 

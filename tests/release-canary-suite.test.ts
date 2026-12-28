@@ -61,6 +61,14 @@ describe("release-canary-suite", () => {
     expect(run.byName["speed-50"]!.draft_acceptance).toBe(0.7);
   });
 
+  it("keeps the text and time of a refused request, also from a stream's own process (INFER-745)", async () => {
+    const url = await startStub("refused");
+    const run = runSuite(url, ["--only", "text,parallel", "--parallel", "2", "--unique-prompts"]);
+    expect(run.byName["text-arith"]).toMatchObject({ passed: false, at: expect.stringMatching(/Z$/), body: expect.stringContaining("text service is stopping") });
+    expect(run.byName["parallel-2"]!.passed).toBe(false);
+    expect(JSON.stringify(run.byName["parallel-2"])).toContain("text service is stopping");
+  });
+
   it.each([
     ["stream_error", "speed-50"],
     ["no_done", "speed-50"],

@@ -58,6 +58,7 @@ import {
   loomArgv,
   loomDeployment,
   loomLoadFailure,
+  loomStatusLine,
   loomTreeOf,
   loomWeightsProblem,
   parseLoomManifest,
@@ -128,6 +129,7 @@ const END_MARGIN_S = 120;
 const MIN_WORK_S = 20 * 60;
 const SAMPLE_MS = 2_000;
 const HEALTH_TIMEOUT_MS = 10 * 60_000;
+const LOOM_STATUS_INTERVAL_MS = 5_000;
 const SERVER_STOP_GRACE_MS = 30_000;
 
 function log(message: string): void {
@@ -1026,6 +1028,7 @@ export async function runArm(
   }
   const server = start(argv, join(dir, "server.log"), env);
   let relay: Server | null = null;
+  let statusTimer: NodeJS.Timeout | null = null;
   tracker.serverPid = server.child.pid ?? null;
   servers.add(server);
   try {
@@ -1049,6 +1052,19 @@ export async function runArm(
     }
     result.loadSeconds = (Date.now() - t0) / 1000;
     log(`arm ${arm.label}: server healthy after ${result.loadSeconds.toFixed(0)} s`);
+    if (arm.loom !== undefined) {
+      // The engine can stop serving while its process lives on; its own account of that is the only trace (INFER-745).
+      let asking = false;
+      statusTimer = setInterval(() => {
+        if (asking) return;
+        asking = true;
+        const asked = Date.now();
+        void socketGet(loomSocket, "/v1/status").then((text) => {
+          appendFileSync(join(dir, "loom-status.jsonl"), loomStatusLine(new Date(asked).toISOString(), Date.now() - asked, text), { mode: 0o600 });
+        }).catch(() => {}).finally(() => { asking = false; });
+      }, LOOM_STATUS_INTERVAL_MS);
+      statusTimer.unref();
+    }
     if (arm.benchmark !== undefined && !signal.aborted) {
       const provenancePath = join(dir, "provenance.json");
       const provenance = buildCanaryArmProvenance({ config, arm, runtimeBinarySha256: inputs.runtimeBinarySha256!, runtimeBundleSha256: inputs.runtimeBundleSha256, kernel: kernelRelease() });
@@ -1090,6 +1106,7 @@ export async function runArm(
   } catch (err) {
     result.error = errorText(err);
   } finally {
+    if (statusTimer !== null) clearInterval(statusTimer);
     const finalRss = readProcStatusRssBytes(tracker.serverPid);
     if (finalRss !== null) tracker.peakServerRss = Math.max(tracker.peakServerRss ?? 0, finalRss);
     tracker.serverPid = null;

@@ -271,6 +271,16 @@ export function loomLoadFailure(statusText: string): string | null {
   }
 }
 
+/** One line of loom-status.jsonl: what the engine said about itself, and how long it took to answer. */
+export function loomStatusLine(at: string, milliseconds: number, statusText: string | null): string {
+  let model: unknown = null;
+  try {
+    const { registration, error, status } = (JSON.parse(statusText ?? "") as { data: Array<{ loom: Record<string, unknown> }> }).data[0]!.loom;
+    model = { registration, error, status };
+  } catch { /* no answer, or not a status document */ }
+  return `${JSON.stringify({ at, milliseconds, answered: statusText !== null, model })}\n`;
+}
+
 /** GET over the arm's UNIX socket; null while the server is not listening yet. */
 export function socketGet(socketPath: string, path: string, timeoutMs = 5_000): Promise<string | null> {
   return new Promise((done) => {
