@@ -6,7 +6,7 @@
   "ggufSha256": "df7f699db92f4950ec820c89925eb40d912ea6a4c3f0388610b37ffe8a9421e6",
   "loom": {
     "manifestSha256": "e7b8fa65faaa3cc7f71b70f88b2c3814e29c44aab873d6051fe51a5fc69868cd",
-    "launcherSha256": "28845aead8c85fe2b70e48e22a8da1311839551a3310c531d7bf1377ef8bfec9"
+    "launcherSha256": "0873f8d0fbc702fdb099348de111b807e199349d500e0a2b5d2d6d9ced71ac3c"
   },
   "windowSeconds": 1800,
   "maxServed": 26,

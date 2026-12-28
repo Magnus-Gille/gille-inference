@@ -21,7 +21,7 @@ process relays only GET /health, GET /slots and POST /v1/chat/completions on loo
 loom-serve keeps running after a failed model load, so the launcher watches /v1/status and exits
 instead of waiting out llama-swap's timeout. It can also stop serving later while its process lives on
 (INFER-745), so the launcher exits, and llama-swap starts it again on the next request, when a model that was
-ready has not been ready for LOST_SECONDS, or when it has refused every request for REFUSED_SECONDS. The child dies with the launcher, also on SIGKILL.
+ready has not been ready for LOST_SECONDS, or when it refuses even a one-token request after a row of refusals. The child dies with the launcher, also on SIGKILL.
 """
 from __future__ import annotations
 
@@ -87,8 +87,8 @@ class Relay(http.server.ThreadingHTTPServer):
                 self.refused_since = time.monotonic()
             self.refused += 1
 
-    def refuses_everything(self) -> bool:
-        """At least 3 refusals in a row over REFUSED_SECONDS, and no request that a restart would end."""
+    def suspect(self) -> bool:
+        """At least 3 refusals in a row, the first REFUSED_SECONDS ago, and no request that a restart would end."""
         with self.lock:
             return self.refused >= 3 and self.active == 0 and time.monotonic() - self.refused_since >= REFUSED_SECONDS
 
@@ -216,6 +216,21 @@ def registration(sock: str) -> tuple[str, str]:
         connection.close()
 
 
+def refuses(sock: str, model: str) -> bool:
+    """Whether the server also refuses the smallest request, so that its refusals were not about their size."""
+    connection = UnixConnection(sock, timeout=30)
+    try:
+        connection.request("POST", "/v1/chat/completions", headers={"Content-Type": "application/json"}, body=json.dumps(
+            {"model": model, "messages": [{"role": "user", "content": "."}], "max_tokens": 1}))
+        return connection.getresponse().status == 503
+    except TimeoutError:
+        return False  # busy or stuck, but not refusing
+    except (OSError, http.client.HTTPException):
+        return True
+    finally:
+        connection.close()
+
+
 def die_with(parent: int) -> None:
     LIBC.prctl(PR_SET_PDEATHSIG, signal.SIGKILL, 0, 0, 0)
     if os.getppid() != parent:  # the launcher died before the line above took effect
@@ -300,11 +315,15 @@ def main() -> int:
                     print(f"loom-server: the model failed: {error[:300]}", file=sys.stderr, flush=True)
                     code = 1
                     break
-                if last_ready is not None and relay.refuses_everything():
-                    print("loom-server: the model refuses every request", file=sys.stderr, flush=True)
-                    code = 1
-                    break
+                if last_ready is not None and relay.suspect():
+                    if refuses(sock, args.served_model_name):
+                        print("loom-server: the model refuses every request", file=sys.stderr, flush=True)
+                        code = 1
+                        break
+                    relay.answered(200)
                 if phase == "ready":
+                    if last_ready is None:
+                        relay.answered(200)  # refusals while loading say nothing
                     last_ready = time.monotonic()
                 elif last_ready is not None and time.monotonic() - last_ready >= LOST_SECONDS:
                     print(f"loom-server: the model is no longer ready: {phase or 'no answer'}", file=sys.stderr, flush=True)

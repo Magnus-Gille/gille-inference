@@ -488,8 +488,8 @@ its process lived on. The run kept no answer text, so the cause is unknown. A re
 with AMD's released 0.3.0: with the budget spent, a fifth concurrent request makes the server double its rows, that
 growth never finishes, and every request hangs. `max_sessions` prevents it, and the launcher and the canary now set it to
 `rows`. That run never had more than four requests at once, so this does not explain it. The launcher therefore also
-exits, so that llama-swap can start the model again, when a ready model has not been ready for 120 s, or has refused
-every request for 30 s. Both rules are tested against a stand-in server only, not against the real fault.
+exits, so that llama-swap can start the model again, when a ready model has not been ready for 120 s, or refuses
+even a one-token request after a row of refusals. Both rules are tested against a stand-in server only, not against the real fault.
 
 **Full-memory run, `infer-745-loom-qwen4-full-memory.json` (prepared, not run).** The same arms with a budget of 40 GiB,
 well below what `loom-dense` used, 100K prompts and a round of six streams, two more than `rows`. The suite now keeps the

@@ -227,14 +227,15 @@ const failed = fs.existsSync(process.env.HOME + "/fail");
 const lost = () => { try { return fs.readFileSync(process.env.HOME + "/lost", "utf8"); } catch { return ""; } };
 require("node:http").createServer((q, r) => {
   if (lost() === "closed") return q.socket.destroy();
-  if (q.url === "/v1/status" && lost()) return r.end(JSON.stringify({ data: [{ loom: { registration: lost() } }] }));
+  if (q.url === "/v1/status" && lost() && lost() !== "refusing") return r.end(JSON.stringify({ data: [{ loom: { registration: lost() } }] }));
   if (q.url === "/v1/status") return r.end(JSON.stringify({ data: [{ loom: failed ? { registration: "failed", error: { message: "no such device" } } : { registration: "ready" } }] }));
   if (q.url === "/health") { r.statusCode = failed ? 503 : 200; return r.end("{}"); }
   if (q.url !== "/v1/chat/completions") { log("reached " + q.url); return r.end("{}"); }
   let body = ""; q.on("data", (c) => body += c); q.on("end", () => {
     const mode = JSON.parse(body).mode;
     if (mode === "error") { r.statusCode = 400; return r.end('{"error":1}'); }
-    if (mode === "busy") { r.statusCode = 503; return r.end('{"error":1}'); }
+    if (JSON.parse(body).max_tokens === 1) log("smallest request");
+    if (mode === "busy" || lost() === "refusing") { r.statusCode = 503; return r.end('{"error":1}'); }
     if (mode === "hang") { log("hanging"); r.on("close", () => log("cancelled")); return; }
     r.setHeader("content-type", "text/event-stream");
     r.write("data: 1\\n\\n");
@@ -318,15 +319,19 @@ describe("loom-server.py", () => {
     expect(alive(pid)).toBe(false);
   }, 30_000);
 
-  it("exits when a model that says it is ready refuses every request, but not over a single refusal (INFER-745)", async () => {
+  it("exits when a model that says it is ready refuses even the smallest request, not over refusals of large ones (INFER-745)", async () => {
     const s = await launch(false, undefined, [], (text) => text.replace("REFUSED_SECONDS = 30", "REFUSED_SECONDS = 1"));
-    for (const mode of ["busy", "busy", "error", "busy", "busy"]) expect((await chat(s.url, mode)).status).toBe(mode === "busy" ? 503 : 400);
-    await new Promise((r) => setTimeout(r, 4500));
+    const refused = async (): Promise<void> => { for (let i = 0; i < 3; i += 1) expect((await chat(s.url, "busy")).status).toBe(503); };
+    await new Promise((r) => setTimeout(r, 2500));
+    await refused();
+    await until(() => s.log().includes("smallest request"));
+    await new Promise((r) => setTimeout(r, 2500));
     expect(s.child.exitCode).toBeNull();
     const stop = new AbortController();
     const running = chat(s.url, "hang", stop.signal).catch(() => null);
     await until(() => s.log().includes("hanging"));
-    expect((await chat(s.url, "busy")).status).toBe(503);
+    writeFileSync(join(s.state, "lost"), "refusing");
+    await refused();
     await new Promise((r) => setTimeout(r, 4500));
     expect(s.child.exitCode).toBeNull(); // a running request is never ended for this
     stop.abort();
