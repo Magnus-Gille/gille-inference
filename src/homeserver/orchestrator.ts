@@ -835,7 +835,9 @@ async function delegateImpl(
   const wantedFormat = resolveResponseFormat(taskType, task.responseFormat, cfg.autoJsonResponseFormat);
   const modelId = nodeId === "orin" ? cfg.orin.model :
     await currentModel(task.modelId ?? routedModelId, autoExcludedModels(cfg), (model) =>
-      loomCanServe(cfg, model, { response_format: wantedFormat, min_p: task.minP }));
+      loomCanServe(cfg, model, {
+        response_format: wantedFormat, temperature: task.temperature, top_p: task.topP, top_k: task.topK, min_p: task.minP, seed: task.seed,
+      }));
   if (nodeId === "orin" && (!task.modelId || task.modelId !== cfg.orin.model || !orinAllowsTask(taskType, cfg))) {
     return finishNoLocalEscalation({
       delegated: false,
