@@ -308,6 +308,23 @@ Before the first run, from a checkout of the approved commit and each on the own
    into `/opt/gille-inference/gufo/0.45.0-1a01863b63d4/bin`. It stands beside 0.38.1, which Inkling keeps:
    Gufo 0.40 removed Inkling's DSpark drafter. Compare the env file's sha256 with the config before installing.
 
+Measured 2026-12-28 (`canary-20261228t153206z`). Every check passed: 34 on Gufo, 5 on the reference.
+
+| | Gufo 0.45.0, UD-Q4_K_XL, MTP | llama.cpp `87a9305f`, MXFP4 |
+| --- | --- | --- |
+| Decode, prose 4K / 16K | 91.5 / 86.7 tok/s | 20.1 / 19.8 tok/s |
+| Decode, code 4K / 16K | 86.8 / 92.3 tok/s | 20.1 / 19.8 tok/s |
+| First token, prose 4K / 16K | 1.8 / 7.0 s | 10.6 / 42.1 s |
+| Peak GPU memory | 66.1 GiB | 57.5 GiB |
+| Load | 24 s | 28 s |
+
+- Medians of three requests on Gufo (single requests ranged from 75 to 95 tok/s); one request each on llama.cpp.
+  The arms differ in weights and reasoning effort, and llama.cpp ran without MTP, so the gap is not the engine's alone.
+- Two and four streams with prompts of about 870 tokens gave 118 and 159 tok/s, counted over the whole round,
+  prefill included.
+- The second turn of a 20K conversation waited 0.3 s instead of 9.0 s, also with four conversations taking turns.
+- A JSON format cost 9 % (94.8 to 86.5 tok/s). Lowest usable host memory was 41.6 GiB, from about 113 before the load. The tool-call gate is QUALIFIED.
+
 ### Loom results per model (INFER-537)
 
 Measured on the M5 with the 0.3.0 packages, each against a llama.cpp reference in the same window. Weights and

@@ -19,17 +19,18 @@ const servedModelIds = [
   "qwen4-35b-a3b",
   "qwen4-35b-a3b-loom",
   "nemochonk-nano-95b-a7b",
+  "nemochonk-nano-95b-a7b-gufo",
   "ornith-1.5-35b",
 ] as const;
 
 describe("production roster documentation", () => {
-  it("advertises the 15 chat and 3 decision models in both operator-facing truth surfaces", () => {
+  it("advertises the 16 chat and 3 decision models in both operator-facing truth surfaces", () => {
     const portalRoster = portal.match(/WHAT'S RUNNING[\s\S]*?NEW MODEL EVALUATIONS/)?.[0] ?? "";
     const readmeRoster = readme.match(/### Production text roster[\s\S]*?## Coordinating heavy GPU jobs/)?.[0] ?? "";
 
     expect(portalRoster).not.toBe("");
     expect(readmeRoster).not.toBe("");
-    expect(readmeRoster).toContain("18 entries: the fifteen chat models");
+    expect(readmeRoster).toContain("19 entries: the sixteen chat models");
     for (const modelId of servedModelIds) {
       expect(portalRoster, `portal roster is missing ${modelId}`).toContain(modelId);
       expect(readmeRoster, `homeserver README roster is missing ${modelId}`).toContain(modelId);

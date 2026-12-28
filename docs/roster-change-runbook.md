@@ -110,6 +110,11 @@ A Gufo spec goes through the same run. Its config has `gufo` pins instead of `ru
   release directory in the spec's `runtime_bin`, and they are the `runtime` fact of an agent start.
 - `launcherSha256` and `envSha256`: the installed `gufo-server.sh` and `gufo-runtime.env`.
 - `draftSha256` and `mmprojSha256`: required exactly when the spec has a draft model or a projector.
+- `shardSha256s`: required exactly when `gguf` names the first shard of a split model (`-00001-of-000NN.gguf`).
+  It lists the other shards in order; `ggufSha256` pins the first. Gufo opens them all by itself.
+
+Gufo 0.38.1 speculates with `speculative: dspark`, 0.45.0 with `speculative: mtp`; `draft_model` names the
+drafter for either.
 
 The runtime must already be installed with `scripts/stage-gufo-runtime.sh install`
 ([deploy/README.md](../deploy/README.md)); that step touches no service and needs no window. The runner

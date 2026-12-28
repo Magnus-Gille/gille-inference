@@ -17,7 +17,7 @@
  */
 import { GateBAbort } from "./gate-b-calibration.js";
 import type { GufoServingSpec, LlamaServingSpec, LoomServingSpec, ManualServingSpec } from "./manual-promotion.js";
-import { parseManualSpec } from "./manual-promotion.js";
+import { ggufShards, parseManualSpec } from "./manual-promotion.js";
 import { gatewayRevisionProblem, pinnedInputsProblems, residentDriftProblem } from "./release-canary.js";
 
 /**
@@ -33,6 +33,8 @@ export interface GufoPins {
   /** Required exactly when the spec has a draft model or a projector. */
   draftSha256?: string;
   mmprojSha256?: string;
+  /** Shards 2..n of a split GGUF, in order (INFER-730); `ggufSha256` pins the first. */
+  shardSha256s?: string[];
 }
 
 /**
@@ -198,9 +200,15 @@ function parseGufoPins(raw: unknown): GufoPins {
   if (typeof raw !== "object" || raw === null || Array.isArray(raw)) fail("gufo must be an object");
   const pins = raw as Record<string, unknown>;
   const required = ["imageSha256", "launcherSha256", "envSha256"];
-  const known = new Set([...required, "draftSha256", "mmprojSha256"]);
+  const known = new Set([...required, "draftSha256", "mmprojSha256", "shardSha256s"]);
   for (const [name, value] of Object.entries(pins)) {
     if (!known.has(name)) fail(`unknown field gufo.${name}`);
+    if (name === "shardSha256s") {
+      if (!Array.isArray(value) || value.length < 1 || value.length > 19 || !value.every((v) => typeof v === "string" && /^[0-9a-f]{64}$/.test(v))) {
+        fail("gufo.shardSha256s must be 1–19 sha256 values of 64 lowercase hex");
+      }
+      continue;
+    }
     if (typeof value !== "string" || !/^[0-9a-f]{64}$/.test(value)) fail(`gufo.${name} must be 64 lowercase hex`);
   }
   for (const name of required) if (pins[name] === undefined) fail(`gufo.${name} is required`);
@@ -365,6 +373,12 @@ export function resolvedRosterSpec(specText: string, config: RosterConfig): Rost
     if (digest12 === undefined || !pins.imageSha256.startsWith(digest12)) fail("runtime_bin is not the release directory of gufo.imageSha256");
     if ((spec.draftModel !== null) !== (pins.draftSha256 !== undefined)) fail("gufo.draftSha256 is required exactly when the spec has a draft model");
     if ((spec.mmproj !== null) !== (pins.mmprojSha256 !== undefined)) fail("gufo.mmprojSha256 is required exactly when the spec has an mmproj");
+    // Gufo opens the other shards by itself, so an unpinned one would be served unverified.
+    // It accepts split names of any width; ggufShards knows only the usual five digits, so the rest are refused.
+    const split = /-\d+-of-\d+\.gguf$/;
+    if (split.test(spec.gguf) && !/-00001-of-(?!00000)\d{5}\.gguf$/.test(spec.gguf)) fail("gguf must name the first shard of a split model, as -00001-of-000NN.gguf");
+    if ([spec.draftModel, spec.mmproj].some((p) => p !== null && split.test(p))) fail("draft_model and mmproj must not be split files");
+    if (ggufShards(spec.gguf).length - 1 !== (pins.shardSha256s?.length ?? 0)) fail("gufo.shardSha256s must pin every shard after the first, and nothing else");
     userPaths = artifactPaths(spec).filter((p) => p !== spec.runtimeBin);
   } else {
     if (spec.lora !== null) fail("a LoRA spec cannot go through the roster lane yet");
@@ -389,6 +403,7 @@ export function artifactPaths(spec: RosterServingSpec): string[] {
     spec.runtimeBin,
     ...(spec.mmproj === null ? [] : [spec.mmproj]),
     ...("runtimeKind" in spec && spec.draftModel !== null ? [spec.draftModel] : []),
+    ...("runtimeKind" in spec ? ggufShards(spec.gguf).slice(1) : []),
   ];
 }
 
