@@ -59,6 +59,13 @@ const COMMIT = "74e7f44650e264c311e777cd894e24f9847dc050";
 describe("roster config", () => {
   it("parses the reviewed live config and resolves its spec", () => {
     const current = parseRosterConfig(CURRENT_TEXT);
+    // INFER-731: Nimble goes from PyTorch to Loom. tests/loom-nimble-release.test.ts covers its pins.
+    expect(CURRENT_TEXT).toBe(readFileSync(new URL("../deploy/roster/nimble-loom.json", import.meta.url), "utf8"));
+    expect(resolvedRosterSpec(readFileSync(new URL(`../${current.spec}`, import.meta.url), "utf8"), current)).toMatchObject({ key: "bespoke-nimble-9b", api: "systemone" });
+  });
+
+  it("still resolves the reviewed Qwen 4 on Loom config (INFER-745)", () => {
+    const current = parseRosterConfig(readFileSync(new URL("./fixtures/roster-infer-745.json", import.meta.url), "utf8"));
     const spec = readFileSync(new URL(`../${current.spec}`, import.meta.url), "utf8");
     const resolved = resolvedRosterSpec(spec, current);
     // INFER-745: the config serves Qwen 4 on AMD Loom from the constraint package with the repaired prefix cache.

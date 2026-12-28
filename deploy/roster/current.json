@@ -1,12 +1,12 @@
 {
-  "ticket": "INFER-745",
+  "ticket": "INFER-731",
   "action": "replace",
-  "spec": "deploy/specs/qwen4-35b-a3b-loom.yaml",
+  "spec": "deploy/specs/bespoke-nimble-9b-loom.yaml",
   "resolve": {},
-  "ggufSha256": "df7f699db92f4950ec820c89925eb40d912ea6a4c3f0388610b37ffe8a9421e6",
+  "ggufSha256": "581570422601c2b1d7e4ca215bde8b24c9b6925307f6cf08c616e1999b1ae17a",
   "loom": {
-    "manifestSha256": "e7b8fa65faaa3cc7f71b70f88b2c3814e29c44aab873d6051fe51a5fc69868cd",
-    "launcherSha256": "920fe9c2586f1119652be31c8053bef1b5c8b5a04a39757ddf2a6edd158c8e3d"
+    "manifestSha256": "dc5b48ee54507fd145acde75f82c2ec922c7984e673a383bfa1488306c8214db",
+    "launcherSha256": "6169c26781c8ed8793ef5a59c6b46231e4ef8c8db7c85a1dd11a410b18243db7"
   },
   "windowSeconds": 1800,
   "maxServed": 26,
