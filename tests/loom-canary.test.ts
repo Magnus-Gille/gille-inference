@@ -1,3 +1,4 @@
+import { createServer, type ServerResponse } from "node:http";
 import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, statSync, symlinkSync, writeFileSync } from "node:fs";
@@ -17,6 +18,8 @@ import {
   loomTreeOf,
   loomWeightsProblem,
   parseLoomManifest,
+  startLoomRelay,
+  stopLoomRelay,
   socketPathProblem,
   verifyLoomTree,
   type LoomManifest,
@@ -101,7 +104,7 @@ describe("Loom canary config", () => {
     expect(c.arms[0]!.suiteArgs).toEqual(c.arms[1]!.suiteArgs);
     const { definition } = loomDeployment("/r", manifest.preset, c.model, c.arms[0]!.loom!) as { definition: object };
     // Prompt caches stay at the package's own settings, so every speed prompt must be new.
-    expect(definition).toEqual({ kind: "text", rows: 4, max_sessions: 4, context_capacity: 262144, draft_depth: 7 });
+    expect(definition).toEqual({ kind: "text", rows: 4, context_capacity: 262144, draft_depth: 7 });
     expect(c.arms[0]!.suiteArgs).toContain("--unique-prompts");
   });
 
@@ -356,6 +359,61 @@ describe("Loom arm against a stand-in server", () => {
     expect(hits).not.toContain("register");
     expect(statSync(dir).mode & 0o777).toBe(0o700);
   }, 60_000);
+
+  it("lets at most `rows` requests into the engine and starts the next when one ends or leaves (INFER-745)", async () => {
+    const socket = join(mkdtempSync(join(tmpdir(), "loom-relay-")), "s");
+    const held: ServerResponse[] = [];
+    let inside = 0;
+    let most = 0;
+    const engine = createServer((q, r) => {
+      if (q.method === "GET") return r.end(JSON.stringify({ data: [{ loom: { status: { active_requests: inside, queued_requests: 0 } } }] }));
+      most = Math.max(most, (inside += 1));
+      q.resume();
+      held.push(r);
+      // As the engine: a request whose client left keeps its row for a while.
+      r.on("close", () => { if (r.writableFinished) inside -= 1; else setTimeout(() => { inside -= 1; }, 2_000); });
+    });
+    await new Promise<void>((done) => engine.listen(socket, done));
+    const relay = await startLoomRelay(5929, socket, 2);
+    const post = (signal?: AbortSignal, body = "{}"): Promise<string | null> =>
+      fetch("http://127.0.0.1:5929/v1/chat/completions", { method: "POST", body, ...(signal === undefined ? {} : { signal }) }).then((r) => r.text(), () => null);
+    const reached = async (n: number): Promise<void> => { for (let i = 0; i < 300 && held.length < n; i += 1) await new Promise((r) => setTimeout(r, 20)); expect(held.length).toBe(n); };
+    const [leave, waiter] = [new AbortController(), new AbortController()];
+    const first = [post(leave.signal), post()];
+    await reached(2);
+    const rest = [post(waiter.signal, JSON.stringify({ x: "a".repeat(900_000) })), post(), post()];
+    await new Promise((r) => setTimeout(r, 300));
+    expect(held.length).toBe(2);
+    expect((await fetch("http://127.0.0.1:5929/health")).status).toBe(200); // never waits
+    waiter.abort(); // leaves while it waits: never reaches the engine
+    leave.abort();
+    await reached(3);
+    held.slice(1, 3).forEach((r) => r.end("ok"));
+    await reached(4);
+    held[3]!.end("ok");
+    expect((await Promise.all([...first, ...rest])).filter((x) => x !== null)).toHaveLength(3);
+    expect(most).toBe(2);
+    // Steady requests of 0.6 s are both recent and counted: the place of one that left must still come back.
+    held.length = 0;
+    const gone = new AbortController();
+    void post(gone.signal);
+    await reached(1);
+    gone.abort();
+    let on = true;
+    const steady = [1, 2, 3].map(async () => { while (on) await post(); });
+    const answer = setInterval(() => { for (const r of held.slice(1)) if (!r.writableEnded) setTimeout(() => r.end("ok"), 600); }, 100);
+    for (let i = 0; i < 400 && inside < 2; i += 1) await new Promise((r) => setTimeout(r, 20));
+    await new Promise((r) => setTimeout(r, 4_000));
+    let both = 0;
+    for (let i = 0; i < 50; i += 1) { both += Number(inside === 2); await new Promise((r) => setTimeout(r, 20)); }
+    on = false;
+    await Promise.all(steady);
+    clearInterval(answer);
+    expect(both).toBeGreaterThan(25);
+    expect(most).toBe(2);
+    await stopLoomRelay(relay);
+    engine.close();
+  }, 20_000);
 
   it("stops at once with the reason when the model fails to load", async () => {
     const t = stagedTree(fakeServer(`

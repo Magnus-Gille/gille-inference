@@ -232,8 +232,6 @@ export function loomDeployment(root: string, preset: string, model: string, arm:
     definition: {
       kind: "text",
       rows: arm.rows,
-      // As deploy/loom-server.py: rows may otherwise grow, which can hang once the budget is spent (INFER-745).
-      max_sessions: arm.rows,
       context_capacity: arm.contextCapacity,
       draft_depth: arm.draftDepth,
       ...(arm.prefillCapacity === undefined ? {} : { prefill_capacity: arm.prefillCapacity }),
@@ -265,7 +263,7 @@ export function loomLoadFailure(statusText: string): string | null {
     const failed = parsed.data?.find((m) => m.loom?.registration === "failed");
     if (failed === undefined) return null;
     const message = failed.loom?.error?.message;
-    return typeof message === "string" ? message.slice(0, 300) : "no reason given";
+    return typeof message === "string" ? message.slice(0, 4000) : "no reason given";
   } catch {
     return null;
   }
@@ -296,31 +294,102 @@ export function socketGet(socketPath: string, path: string, timeoutMs = 5_000): 
   });
 }
 
-/** Loopback relay to the arm's socket. Everything except the two test routes is refused. */
-export function startLoomRelay(port: number, socketPath: string): Promise<Server> {
+/** How many requests the engine itself counts, running and queued; null without an answer. */
+async function engineLoad(socketPath: string): Promise<number | null> {
+  try {
+    const { status } = (JSON.parse((await socketGet(socketPath, "/v1/status", 2_000)) ?? "") as { data: Array<{ loom: { status: Record<string, unknown> } }> }).data[0]!.loom;
+    const load = Number(status["active_requests"]) + Number(status["queued_requests"]);
+    return Number.isInteger(load) ? load : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Loopback relay to the arm's socket. Everything except the two test routes is refused. As in
+ * deploy/loom-server.py, at most `rows` chat requests are in the engine at once and the rest wait
+ * here in order; one whose client left counts until the engine has let go of it.
+ */
+export function startLoomRelay(port: number, socketPath: string, rows: number): Promise<Server> {
+  /** When each request in the engine got its place. */
+  const inside = new Map<object, number>();
+  const waiting: Array<() => void> = [];
+  let leaving = 0;
+  let heldSince = 0;
+  const givePlaces = (): void => {
+    while (waiting.length > 0 && inside.size < rows && heldSince === 0) {
+      const start = waiting.shift()!;
+      inside.set(start, Date.now());
+      start();
+    }
+  };
+  // The same rule and times as leave_when_settled in deploy/loom-server.py.
+  const leaveWhenSettled = async (start: () => void): Promise<void> => {
+    const began = Date.now();
+    let holdAt = began + 2_000;
+    leaving += 1;
+    while (server.listening) {
+      const asked = Date.now();
+      const load = await engineLoad(socketPath);
+      const recent = [...inside.values()].filter((since) => since > asked - 1_000).length;
+      if (Date.now() - began >= 120_000 || (load !== null && load + recent < inside.size)) break;
+      if (heldSince > 0 && asked > heldSince + 1_000) heldSince = 0;
+      else if (heldSince === 0 && asked >= holdAt) {
+        heldSince = Date.now();
+        holdAt = asked + 10_000;
+      }
+      givePlaces();
+      await new Promise((done) => setTimeout(done, 50));
+    }
+    leaving -= 1;
+    if (leaving === 0) heldSince = 0;
+    inside.delete(start);
+    givePlaces();
+  };
   const server = createServer((req, res) => {
     const refuse = (status: number): void => {
       res.writeHead(status, { "content-type": "application/json", connection: "close" });
       res.end("{}");
     };
-    const allowed = (req.method === "GET" && req.url === "/health") || (req.method === "POST" && req.url === "/v1/chat/completions");
-    if (!allowed) return refuse(404);
-    if (Number(req.headers["content-length"] ?? 0) > MAX_RELAY_BODY_BYTES) return refuse(413);
+    const chat = req.method === "POST" && req.url === "/v1/chat/completions";
+    if (!chat && !(req.method === "GET" && req.url === "/health")) return refuse(404);
     const headers: Record<string, string> = { host: "localhost" };
-    for (const name of ["content-type", "content-length", "transfer-encoding", "accept"]) {
+    for (const name of ["content-type", "accept"]) {
       const value = req.headers[name];
       if (typeof value === "string") headers[name] = value;
     }
-    const upstream = request({ socketPath, path: req.url, method: req.method, headers }, (answer) => {
-      res.writeHead(answer.statusCode ?? 502, { "content-type": answer.headers["content-type"] ?? "application/json" });
-      res.flushHeaders();
-      answer.on("error", () => res.destroy());
-      answer.pipe(res);
+    const forward = (body: Buffer | null, ended: (complete: boolean) => void): void => {
+      let complete = false;
+      if (body !== null) headers["content-length"] = String(body.length);
+      const upstream = request({ socketPath, path: req.url, method: req.method, headers }, (answer) => {
+        res.writeHead(answer.statusCode ?? 502, { "content-type": answer.headers["content-type"] ?? "application/json" });
+        res.flushHeaders();
+        answer.on("error", () => res.destroy());
+        answer.on("end", () => { complete = answer.complete; });
+        answer.pipe(res);
+      });
+      upstream.on("error", () => { if (res.headersSent) res.destroy(); else refuse(503); });
+      upstream.on("close", () => ended(complete));
+      // A client that gives up (deadline, stop rule) must also end the generation upstream.
+      res.on("close", () => upstream.destroy());
+      upstream.end(body ?? undefined);
+    };
+    if (!chat) return forward(null, () => {});
+    // Read before it waits, so that a client that leaves is noticed also behind a large body.
+    const chunks: Buffer[] = [];
+    let size = 0;
+    req.on("data", (chunk: Buffer) => {
+      size += chunk.length;
+      if (size <= MAX_RELAY_BODY_BYTES) chunks.push(chunk);
     });
-    upstream.on("error", () => { if (res.headersSent) res.destroy(); else refuse(503); });
-    // A client that gives up (deadline, stop rule) must also end the generation upstream.
-    res.on("close", () => upstream.destroy());
-    req.pipe(upstream);
+    req.on("end", () => {
+      if (size > MAX_RELAY_BODY_BYTES) return refuse(413);
+      if (res.destroyed) return;
+      const start = (): void => forward(Buffer.concat(chunks), (complete) => { if (complete) { inside.delete(start); givePlaces(); } else void leaveWhenSettled(start); });
+      waiting.push(start);
+      givePlaces();
+      res.on("close", () => { const i = waiting.indexOf(start); if (i >= 0) waiting.splice(i, 1); });
+    });
   });
   return new Promise((done, reject) => {
     server.once("error", reject);

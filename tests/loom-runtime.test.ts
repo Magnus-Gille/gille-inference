@@ -225,10 +225,14 @@ log("argv " + JSON.stringify(process.argv.slice(2)));
 log("deployment " + fs.readFileSync(arg("--model"), "utf8"));
 const failed = fs.existsSync(process.env.HOME + "/fail");
 const lost = () => { try { return fs.readFileSync(process.env.HOME + "/lost", "utf8"); } catch { return ""; } };
+// With the file "slow", lets go of a request 2.5 s after it ended, as the engine can with one whose client left.
+let inside = 0;
+const load = () => ({ status: { active_requests: inside, queued_requests: 0 } });
 require("node:http").createServer((q, r) => {
+  if (q.method === "POST") { inside += 1; log("inside " + inside); r.on("close", () => setTimeout(() => { inside -= 1; log("let go"); }, fs.existsSync(process.env.HOME + "/slow") ? 2500 : 0)); }
   if (lost() === "closed") return q.socket.destroy();
   if (q.url === "/v1/status" && lost() && lost() !== "refusing") return r.end(JSON.stringify({ data: [{ loom: { registration: lost() } }] }));
-  if (q.url === "/v1/status") return r.end(JSON.stringify({ data: [{ loom: failed ? { registration: "failed", error: { message: "no such device" } } : { registration: "ready" } }] }));
+  if (q.url === "/v1/status") return r.end(JSON.stringify({ data: [{ loom: failed ? { registration: "failed", error: { message: "no such device" } } : { registration: "ready", ...load() } }] }));
   if (q.url === "/health") { r.statusCode = failed ? 503 : 200; return r.end("{}"); }
   if (q.url !== "/v1/chat/completions") { log("reached " + q.url); return r.end("{}"); }
   let body = ""; q.on("data", (c) => body += c); q.on("end", () => {
@@ -292,8 +296,8 @@ describe("loom-server.py", () => {
     const argv = JSON.parse(/^argv (.*)$/m.exec(s.log())![1]!) as string[];
     expect(argv.filter((a) => a.startsWith("--listen"))).toEqual([expect.stringMatching(/^--listen=unix:/)]);
     const deployment = JSON.parse(/^deployment (.*)$/m.exec(s.log())![1]!) as Record<string, unknown>;
-    expect(deployment).toMatchObject({ name: "m", model: { preset: "chat" }, definition: { rows: 2, max_sessions: 2, context_capacity: 8192, draft_depth: 7 } });
-    expect(Object.keys(deployment["definition"] as object)).toEqual(["kind", "rows", "max_sessions", "context_capacity", "draft_depth"]);
+    expect(deployment).toMatchObject({ name: "m", model: { preset: "chat" }, definition: { rows: 2, context_capacity: 8192, draft_depth: 7 } });
+    expect(Object.keys(deployment["definition"] as object)).toEqual(["kind", "rows", "context_capacity", "draft_depth"]);
     for (const [method, path] of [["POST", "/v1/models/unregister"], ["GET", "/v1/status"], ["GET", "/v1/models"], ["POST", "/health"], ["GET", "/v1/chat/completions"], ["POST", "/v1/chat/completions?x=/v1/models/drain"]] as const) {
       expect((await fetch(`${s.url}${path}`, { method, ...(method === "POST" ? { body: "{}" } : {}) })).status).toBe(404);
     }
@@ -370,6 +374,31 @@ describe("loom-server.py", () => {
     await until(async () => (await busy()) === 0);
   }, 30_000);
 
+  it("keeps requests beyond its rows out of the engine until one is free, and drops those whose client left (INFER-745)", async () => {
+    const s = await launch();
+    writeFileSync(join(s.state, "slow"), "");
+    const count = (what: string): number => s.log().split(what).length - 1;
+    const aborts = [1, 2, 3, 4].map(() => new AbortController());
+    const calls: Array<Promise<unknown>> = [];
+    for (const [i, a] of aborts.entries()) {
+      calls.push(chat(s.url, "hang", a.signal).catch(() => null));
+      if (i < 2) await until(() => count("hanging") === i + 1); // two rows: both taken
+    }
+    await new Promise((r) => setTimeout(r, 1000));
+    expect(count("hanging")).toBe(2);
+    aborts[2]!.abort(); // leaves while it waits: never reaches the engine
+    await new Promise((r) => setTimeout(r, 1000));
+    aborts[0]!.abort();
+    await until(() => count("hanging") === 3);
+    aborts[1]!.abort();
+    aborts[3]!.abort();
+    await Promise.all(calls);
+    await until(() => count("cancelled") === 3);
+    expect(count("hanging")).toBe(3);
+    expect(s.log()).not.toContain("inside 3"); // the engine lets go 2.5 s after the client left
+    expect(await (await chat(s.url, "stream")).text()).toContain("[DONE]");
+  }, 30_000);
+
   it("refuses to announce weights its package does not hold", async () => {
     const s = await launch(true, "package/parameter/other.gguf");
     expect(await s.exited).toBe(2);
@@ -394,4 +423,31 @@ describe("loom-server.py", () => {
       await until(() => !alive(pid));
     }
   }, 30_000);
+
+  // Stand-in engine: counts a request on arrival and lets go of one whose client left after 0.3 s.
+  it.each([["steady requests under a second", 0.6, 0], ["a slow status answer", 0.6, 1.2]])("gives a departed request's place back, and never one too many, with %s", (_, seconds, delay) => {
+    const r = spawnSync("python3", ["-I", "-c", `
+import importlib.util, sys, threading, time
+spec = importlib.util.spec_from_file_location("launcher", sys.argv[1]); launcher = importlib.util.module_from_spec(spec); spec.loader.exec_module(launcher)
+seconds, delay = float(sys.argv[2]), float(sys.argv[3])
+lock, inside, most = threading.Lock(), 0, 0
+def add(n):
+    global inside, most
+    with lock:
+        inside += n; most = max(most, inside)
+def load(_):
+    count = inside; time.sleep(delay); return count
+def client():
+    while True:
+        place = relay.ask_for_place(); place.given.wait(); add(1); time.sleep(seconds); add(-1); relay.leave(place)
+launcher.engine_load = load
+relay = launcher.Relay(0, "/none", 4)
+gone = relay.ask_for_place(); add(1)
+for _ in range(8): threading.Thread(target=client, daemon=True).start()
+threading.Timer(0.3, add, [-1]).start()
+settle = threading.Thread(target=relay.leave_when_settled, args=(gone,), daemon=True); settle.start(); settle.join(25)
+time.sleep(1); print(settle.is_alive(), most)
+`, LAUNCHER, String(seconds), String(delay)], { encoding: "utf8" });
+    expect(r.stdout.trim(), r.stderr).toBe("False 4");
+  }, 40_000);
 });

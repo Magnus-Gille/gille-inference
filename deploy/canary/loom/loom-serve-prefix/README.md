@@ -47,6 +47,9 @@ python3 -I deploy/canary/loom/loom-serve-prefix/load-check.py <manifest.json> <w
 
 It loads the real package without a GPU and compares how far the release and the new build get.
 
+It does not compile the GPU kernels. `compile-check.c` does that, also without a GPU, for one program and one set of
+config values at a time. Run it when a deployment setting that reaches the package changes.
+
 ## Builds
 
 | File on the M5 | sha256 | Result |
