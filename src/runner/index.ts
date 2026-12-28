@@ -117,7 +117,12 @@ function parseArgs(argv: string[]): {
         temperatureFloor = false;
         break;
       default:
-        console.warn(`Unknown argument: ${arg}`);
+        // Fail closed (INFER-722): an unknown option or stray word — wherever it stands, also
+        // next to --dry-run — must stop the run here, before the batch summary is printed, the
+        // database is opened, or a model is called. Warn-and-continue could start paid calls
+        // from a misspelling like --dryrun.
+        console.error(`Error: unknown argument: ${arg}`);
+        process.exit(1);
     }
   }
 
