@@ -128,7 +128,8 @@ export interface GufoServingSpec {
   mmproj: string | null;
   ctx: number;
   sessions: number;
-  speculative: "off" | "dspark";
+  /** `mtp` needs Gufo 0.45 (INFER-730); `dspark` exists only before 0.40. */
+  speculative: "off" | "dspark" | "mtp";
   draftModel: string | null;
   /** Prompt-cache RAM budget; 0 disables it. */
   cacheRamMib: number;
@@ -468,10 +469,10 @@ function parseGufoSpec(raw: Map<string, string>): GufoServingSpec {
   }
   if ((raw.get("api") ?? "chat") !== "chat") fail("gufo runtime serves the chat API only");
   const speculative = raw.get("speculative");
-  if (speculative !== "off" && speculative !== "dspark") fail("spec field 'speculative' must be 'off' or 'dspark'");
+  if (speculative !== "off" && speculative !== "dspark" && speculative !== "mtp") fail("spec field 'speculative' must be 'off', 'dspark' or 'mtp'");
   const draft = raw.get("draft_model");
-  if ((speculative === "dspark") !== (draft !== undefined)) {
-    fail("spec field 'draft_model' is required with speculative: dspark and forbidden otherwise");
+  if ((speculative !== "off") !== (draft !== undefined)) {
+    fail("spec field 'draft_model' is required with speculative: dspark or mtp and forbidden otherwise");
   }
   const mmproj = raw.get("mmproj");
   return {
@@ -524,6 +525,16 @@ function parseLoomSpec(raw: Map<string, string>): LoomServingSpec {
   };
 }
 
+/**
+ * All files of a served GGUF, in order. The engines are given the first shard of a split model and
+ * open the others beside it, so whoever checks or pins the model must cover every one.
+ */
+export function ggufShards(first: string): string[] {
+  const m = /^(.*)-00001-of-(\d{5})\.gguf$/.exec(first);
+  if (m === null) return [first];
+  return Array.from({ length: Number(m[2]) }, (_, i) => `${m[1]}-${String(i + 1).padStart(5, "0")}-of-${m[2]}.gguf`);
+}
+
 /** Paths a spec requires on disk before the roster may be touched. */
 function requiredArtifacts(spec: ManualServingSpec): Array<readonly [string, string]> {
   if ("runtimeKind" in spec && spec.runtimeKind === "native") {
@@ -537,6 +548,7 @@ function requiredArtifacts(spec: ManualServingSpec): Array<readonly [string, str
   if ("runtimeKind" in spec) {
     const paths: Array<readonly [string, string]> = [["runtime launcher", spec.runtimeBin], ["served GGUF", spec.gguf]];
     if (spec.runtimeKind === "loom") return paths;
+    for (const shard of ggufShards(spec.gguf).slice(1)) paths.push(["served GGUF shard", shard]);
     if (spec.mmproj !== null) paths.push(["served mmproj", spec.mmproj]);
     if (spec.draftModel !== null) paths.push(["draft model", spec.draftModel]);
     return paths;
@@ -567,7 +579,7 @@ export function renderManualEntry(spec: ManualServingSpec): string {
     if (spec.mmproj !== null) lines.push(`      --mmproj ${spec.mmproj}`);
     lines.push(
       spec.draftModel !== null
-        ? `      --speculative dspark --dspark-model ${spec.draftModel}`
+        ? `      --speculative ${spec.speculative} --${spec.speculative}-model ${spec.draftModel}`
         : "      --speculative off",
     );
     lines.push(`      --cache-ram-bytes ${spec.cacheRamMib * 1024 * 1024}`);

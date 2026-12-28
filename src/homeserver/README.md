@@ -1314,10 +1314,11 @@ profile configuration, diagnostics, and transport behavior.
 
 llama-swap serves one model at a time. The production roster, including `qwen4-35b-a3b` and `nemochonk-nano-95b-a7b` once authenticated `GET /v1/models`
 readback confirms each entry (`qwen4-35b-a3b` approved 2026-12-04; `nemochonk-nano-95b-a7b` rollout pending `op roster`), has
-19 entries: the sixteen chat models below plus three separately gated System One entries. The chat roster IDs are `mellum`,
+20 entries: the seventeen chat models below plus three separately gated System One entries. The chat roster IDs are `mellum`,
 `qwen3-30b-instruct`, `gemma4`, `qwen36-a3b`, `vibethinker-3b`,
 `qwen3-coder-next-80b`, `gpt-oss-120b`, `qwen35-122b-a10b`, `muse-glimmer-30b`, `muse-glimmer-1.5-30b`,
-`nemotron-3.5-lightning-30b-a3b`, `qwen38-27b`, `qwen4-35b-a3b`, `qwen4-35b-a3b-loom` (not live until readback confirms it), `nemochonk-nano-95b-a7b`, and `ornith-1.5-35b`.
+`nemotron-3.5-lightning-30b-a3b`, `qwen38-27b`, `qwen4-35b-a3b`, `qwen4-35b-a3b-loom` (not live until readback confirms it), `nemochonk-nano-95b-a7b`,
+`nemochonk-nano-95b-a7b-gufo` (not live until readback confirms it), and `ornith-1.5-35b`.
 The additional ordinary chat entry `flint` uses the official
 Recursive Flint 40B-A2.5B INT4/Q4_1 model at revision
 `9c47151036bc2c34331142dda04488bceab2bc9f` with GGUF SHA-256
@@ -1520,6 +1521,18 @@ trials, median 5.0 steps, `parallel_calls` 3/3) behind the gateway's `strip-tool
 default or enforced route; availability is conditional on live `GET /v1/models` readback after
 `npm run op -- roster run`. A model being present in this roster
 does not make it a default or an enforced route.
+`nemochonk-nano-95b-a7b-gufo` (`INFER-730`; spec
+[`deploy/specs/nemochonk-nano-95b-a7b-gufo.yaml`](../../deploy/specs/nemochonk-nano-95b-a7b-gufo.yaml)) is the
+same model as UD-Q4_K_XL on Gufo 0.45.0 with MTP, meant to stand beside `nemochonk-nano-95b-a7b` for a quality
+comparison and conditional on live `GET /v1/models` readback. It has 131,072 context per request, up to 4
+parallel requests, and reads images. In the measurement `canary-20261228t153206z` it decoded 87–92 tok/s against 20,
+with 1.8 against 10.6 s to the first token at 4K and 7.0 against 42.1 s at 16K, and used 66.1 against 57.5 GiB
+of GPU memory. JSON formats and forced tool calls were valid in every case and the tool-call gate is QUALIFIED.
+The two entries use different weight files, so the speeds say nothing about answer quality. Thinking cannot be
+turned off: `reasoning_effort` takes `low`, `high` (the default) or `max`, and asking for no thinking gives `low`.
+Read in Gufo's source, not tested: a JSON schema whose root is an array, and a `strict` schema with an optional
+property, are answered with `400`. It is not a route and not a default. Before the add, give it a host-memory budget as
+for the Loom entry above; without one its starts are refused under `enforce` and while a batch job runs.
 `inkling-2-mini` (Thinking Machines Inkling 2 Mini, 26B-A3.4B looped MoE, Unsloth UD-Q4_K_XL plus
 BF16 projector; spec [`deploy/specs/inkling-2-mini.yaml`](../../deploy/specs/inkling-2-mini.yaml)) runs on the
 Gufo engine (INFER-545), not llama.cpp: a digest-pinned, read-only Nix closure under `/nix/store`, started

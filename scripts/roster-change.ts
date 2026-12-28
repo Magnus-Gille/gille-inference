@@ -61,6 +61,7 @@ import {
 } from "../src/homeserver/gate-b-calibration.js";
 import {
   existingKeys,
+  ggufShards,
   modelsIsLastTopLevel,
   PROMOTION_DEFAULTS,
   PromotionRolledBackError,
@@ -250,6 +251,7 @@ export async function gufoPinProblems(
     ["Gufo env file", envFile, pins.envSha256],
     ...(spec.draftModel === null ? [] : [["draft model", spec.draftModel, pins.draftSha256] as const]),
     ...(spec.mmproj === null ? [] : [["mmproj", spec.mmproj, pins.mmprojSha256] as const]),
+    ...ggufShards(spec.gguf).slice(1).map((path, i) => [`GGUF shard ${i + 2}`, path, pins.shardSha256s?.[i]] as const),
   ];
   try {
     accessSync(spec.runtimeBin, constants.X_OK);
@@ -332,7 +334,7 @@ async function staticProblems(inputs: Inputs): Promise<{ problems: string[]; fac
   /** Every artifact is a regular file that no one else can write; nothing else is hashed. */
   let filesSafe = true;
   const pathsOk = problems.length === beforeDirs;
-  for (const [label, path] of [["GGUF", spec.gguf], ["runtime binary", spec.runtimeBin], ...(isLoom || spec.mmproj === null ? [] : [["mmproj", spec.mmproj] as const]), ...(isGufo && spec.draftModel !== null ? [["draft model", spec.draftModel] as const] : [])] as const) {
+  for (const [label, path] of [["GGUF", spec.gguf], ["runtime binary", spec.runtimeBin], ...(isLoom || spec.mmproj === null ? [] : [["mmproj", spec.mmproj] as const]), ...(isGufo && spec.draftModel !== null ? [["draft model", spec.draftModel] as const] : []), ...(isGufo ? ggufShards(spec.gguf).slice(1).map((path, i) => [`GGUF shard ${i + 2}`, path] as const) : [])] as const) {
     let fileSafe = false;
     try {
       const st = lstatSync(path);
