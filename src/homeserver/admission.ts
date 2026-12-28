@@ -1184,7 +1184,9 @@ export class AdmissionController {
     clearTimeout(this.guestWake);
     if (on && ttlMs !== undefined && this.gpuLanes().length > 0) {
       // Guests can wait in a GPU lane, and a fence that expires tells nobody.
-      this.guestWake = setTimeout(() => { for (const lane of this.gpuLanes()) lane.drainQueue(); }, ttlMs + 1);
+      this.guestWake = setTimeout(() => { for (const lane of this.gpuLanes()) lane.drainQueue(); },
+        // Past the deadline by a margin: the timer and the fence read different clocks. Capped at setTimeout's limit.
+        Math.min(ttlMs + 50, 2 ** 31 - 1));
       this.guestWake.unref();
     }
     if (!on) {
