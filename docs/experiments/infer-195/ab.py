@@ -17,13 +17,14 @@ UNIT = "infer-195-restore"
 ORDER = "ABBABAAB"
 CPU = "/sys/devices/system/cpu/cpufreq"
 HOLD = "/admin/maintenance/model-hold"
-# One line per second: watts, highest temperature, mean MHz. Plain reads, no root.
+# One line per second: watts, highest temperature, mean MHz, GPU memory. Plain reads, no root.
 SAMPLER = r"""
 while :; do
  w=; for d in /sys/class/hwmon/hwmon*; do [ "$(cat $d/name)" = amdgpu ] && w=$(cat $d/power1_average $d/power1_input 2>/dev/null | head -1); done
  t=$(cat /sys/class/hwmon/hwmon*/temp*_input 2>/dev/null | sort -n | tail -1)
  f=$(cat /sys/devices/system/cpu/cpu*/cpufreq/scaling_cur_freq | awk '{s+=$1} END {print s/NR/1000}')
- echo "$w $t $f"; sleep 1
+ g=$(cat /sys/class/drm/card*/device/mem_info_gtt_used | head -1)
+ echo "$w $t $f $g"; sleep 1
 done"""
 
 
@@ -48,10 +49,14 @@ class M5:
         return r.stdout.strip()
 
     def http(self, path, body=None, timeout=30):
-        req = urllib.request.Request(self.a.gateway + path, None if body is None else json.dumps(body).encode(),
-                                     {"Authorization": self.auth, "Content-Type": "application/json",
-                                      "X-Content-Capture": "none", "X-M5-Client": "infer-195"})
-        return urllib.request.urlopen(req, timeout=timeout)
+        head = {"Authorization": self.auth, "Content-Type": "application/json", "X-M5-Client": "infer-195"}
+        if path == "/v1/chat/completions":  # the gateway answers 400 to this header on admin POSTs
+            head["X-Content-Capture"] = "none"
+        req = urllib.request.Request(self.a.gateway + path, None if body is None else json.dumps(body).encode(), head)
+        try:
+            return urllib.request.urlopen(req, timeout=timeout)
+        except urllib.error.HTTPError as e:
+            raise Stop(f"{path} answered {e.code}: {e.read(400).decode(errors='replace')}") from None
 
     def api(self, path, body=None):
         with self.http(path, body) as r:
@@ -129,15 +134,15 @@ class Sampler:
         for line in self.p.stdout:
             try:
                 v = [float(x) for x in line.split()]
-                if len(v) == 3:
-                    self.rows.append((time.monotonic(), v[0] / 1e6, v[1] / 1000, v[2]))
+                if len(v) == 4:
+                    self.rows.append((time.monotonic(), v[0] / 1e6, v[1] / 1000, v[2], v[3] / 2**30))
             except ValueError:
                 pass
 
     def since(self, t):
         r = [x for x in self.rows if x[0] >= t]
         return dict(watts=round(st.mean(x[1] for x in r), 1), max_c=max(x[2] for x in r),
-                    mhz=round(st.mean(x[3] for x in r))) if r else {}
+                    mhz=round(st.mean(x[3] for x in r)), min_gtt_gib=round(min(x[4] for x in r), 1)) if r else {}
 
     def close(self):
         self.p.terminate()
