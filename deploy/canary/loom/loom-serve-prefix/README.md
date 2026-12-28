@@ -21,22 +21,39 @@ end. Glimmer then reuses 512 tokens and NemoChonk 5,632, whatever the length of 
 
 ## Build
 
-Ubuntu 24.04, clang 18.1.3, about two minutes on four cores. The result needs glibc 2.38 or newer. The AMD GPU
-driver is part of the default build and needs no ROCm SDK.
+Ubuntu 24.04, clang 20.1.2, about 15 minutes on four cores. The result needs glibc 2.38 or newer. The AMD GPU
+driver is part of the default build and needs no ROCm SDK. `LOOM_IMPORT_CXX` is off by default, but the Qwen 4 package
+compiles a `.cxx` file when it loads. clang 18 cannot build that importer against libstdc++ 13.
 
 ```bash
 git clone https://github.com/ROCm/hrx-system && cd hrx-system
 git checkout -b backport v0.3.0
 git cherry-pick b9fb1cf5c 470725d68 4abd15388
-python3 dev.py cmake setup && python3 dev.py cmake configure
+python3 dev.py cmake setup
+python3 dev.py cmake configure -DCMAKE_C_COMPILER=clang-20 -DCMAKE_CXX_COMPILER=clang++-20 \
+  -DLOOM_IMPORT_CXX=ON "-DCMAKE_EXE_LINKER_FLAGS=-static-libstdc++ -static-libgcc"
 python3 dev.py cmake build loom-serve
-strip -o loom-serve-0.3.0-prefix build/cmake/loom/src/loom/tools/loom-serve/loom-serve
+strip -o loom-serve-0.3.0-prefix-r2 build/cmake/loom/src/loom/tools/loom-serve/loom-serve
 ```
 
 The manifest pins the exact binary. A rebuild has not been shown to be byte-identical, so a new build needs a new pin.
 
-## Checked
+## Check every build before pinning it
 
-On a CPU only, with Loom's own small test model: after other prompts had filled the cache, a second turn with changed
-history reused 608 of 661 tokens, against 32 of 661 on the released server. The project's prefix and cache tests pass.
-Not checked: a GPU, real weights, speed.
+```bash
+python3 -I deploy/canary/loom/loom-serve-prefix/load-check.py <manifest.json> <workdir> \
+  <loom-serve from the hrx_loom 0.3.0 wheel> <new loom-serve>
+```
+
+It loads the real package without a GPU and compares how far the release and the new build get.
+
+## Builds
+
+| File on the M5 | sha256 | Result |
+| --- | --- | --- |
+| `loom-serve-0.3.0-prefix` | `8abc4c36…08bf` | Do not use. Built without the C++ importer, so it could not load Qwen 4 on the M5 (2026-12-28). |
+| `loom-serve-0.3.0-prefix-r2` | `bb45f0ad…6f5e` | Gets as far as the release with the Qwen 4 and Glimmer packages. |
+
+On a CPU, with Loom's own small test model: after other prompts had filled the cache, a second turn with changed
+history reused 608 of 661 tokens in both builds, against 32 of 661 on the released server.
+Not checked: kernels on a GPU, real weights, speed.

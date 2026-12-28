@@ -403,7 +403,7 @@ Meta's drafter.
   three upstream commits and the build steps. Model programs and weights are those of the stock Loom package.
 - **Different weights.** Loom runs UD-Q4_K_XL and its own drafter, llama.cpp Meta's INT4-Q4_K. That gap covers engine,
   quantization and drafter together. Only `llama-draft6` against `llama-prod` isolates one change.
-- **Staging.** Put the pinned build at `/home/magnus/loom/build/loom-serve-0.3.0-prefix` (mode 0555) first; the
+- **Staging.** Put the pinned build at `/home/magnus/loom/build/loom-serve-0.3.0-prefix-r2` (mode 0555) first; the
   stager links it. The package download is about 18 GB.
 - **`--speed-tasks story,code`.** A drafter guesses code better than prose, and INFER-647 measured prose only.
   `speed-code-*` holds the code answers.

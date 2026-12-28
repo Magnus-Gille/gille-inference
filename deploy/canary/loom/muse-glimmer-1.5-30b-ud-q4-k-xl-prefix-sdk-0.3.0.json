@@ -8,9 +8,9 @@
   "files": [
     {
       "path": "bin/loom-serve",
-      "bytes": 20323544,
-      "sha256": "8abc4c36ae08f85326b3908d08aa69a9ccab51f2e95cd596f345f67f251c08bf",
-      "linkFrom": "/home/magnus/loom/build/loom-serve-0.3.0-prefix"
+      "bytes": 29568656,
+      "sha256": "bb45f0ad9d2d9dc9bae6470026c28f99413944ae5fac60739c15ae3ffbd06f5e",
+      "linkFrom": "/home/magnus/loom/build/loom-serve-0.3.0-prefix-r2"
     },
     {
       "path": "package/draft_weights.loom",
