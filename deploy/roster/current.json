@@ -1,12 +1,12 @@
 {
-  "ticket": "INFER-745",
+  "ticket": "INFER-701",
   "action": "replace",
   "spec": "deploy/specs/qwen4-35b-a3b-loom.yaml",
   "resolve": {},
   "ggufSha256": "df7f699db92f4950ec820c89925eb40d912ea6a4c3f0388610b37ffe8a9421e6",
   "loom": {
-    "manifestSha256": "00280e852cfabbe8b494c2571907bbfc775a0c25698f491ecb795b51a626941a",
-    "launcherSha256": "f819467d4f316f2a7d3bff4bfed588e22a4ae69b894e664eb79620dedf50a3f3"
+    "manifestSha256": "6a12716d98d2fc8a634c99d99dd64cb9f521e26d1815c18cfe1eadc28fa2366b",
+    "launcherSha256": "46c14f7d9f658528617d9be3b4ef72522e8a923ae28e032775c827680cec6fd8"
   },
   "windowSeconds": 1800,
   "maxServed": 24,

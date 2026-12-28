@@ -412,7 +412,7 @@ Meta's drafter.
   Compare `prompt_tokens` before any time to first token: sizes are accepted within 15 %, so engines can differ.
 - **Not covered.** Images and forced tool calls, which the Glimmer package lacks.
 
-`deploy/canary/infer-745-loom-qwen4-cache.json` (INFER-745, prepared, not run) looks for the settings that stop Qwen 4
+`deploy/canary/infer-745-loom-qwen4-cache.json` (INFER-745) looks for the settings that stop Qwen 4
 on Loom from rereading long conversations. Same package and weights in every Loom arm:
 
 | Arm | Server | Saved prefixes | Prefill step |
@@ -435,6 +435,25 @@ on Loom from rereading long conversations. Same package and weights in every Loo
 - **Order.** The arms that answer the question come first, and their deadlines leave `llama-prod` room to start even when
   both use all of theirs. `loom-fixed` runs only if time remains. In `loom-dense` the JSON and forced cases run last, so
   a slow run loses those and keeps the cache results; the guard has then not passed.
+
+**First run, `canary-20261228t142330z` (2026-12-28).** The bug is confirmed and the repair is unmeasured: the pinned
+server build could not load the package (`input format 'cxx' is not linked into this tool`), so `loom-dense` and
+`loom-fixed` never served. Seconds to the first token of the next question, at 12K / 40K tokens:
+
+| Case | Loom 0.3.0 | llama.cpp |
+| --- | --- | --- |
+| History sent back unchanged, with or without thinking | 0.08 / 0.08 | 0.24 / 0.27 |
+| Reasoning left out | 3.36 / 6.75 | 0.61 / 0.72 |
+| Five conversations take turns (median) | 3.35 / 11.07 | 0.31 / 0.47 |
+| Same question again | 3.27 / 6.76 | 0.07 / 0.09 |
+
+All but the five conversations are single follow-ups. Loom reads a new prompt faster: 4.2 s against 16.0 s at 16K, and
+27.1 s at 100K. Peak GPU memory was 60.4 against 27.4 GiB.
+
+**Second run, `infer-745-loom-qwen4-cache-r2.json` (prepared, not run).** Only the two repaired arms, with a new server
+build in a new tree, against the numbers above. Both arms run the JSON, forced and tool-call checks, so either setting
+can be chosen. On a CPU, with the real package and sparse weights, the new build with these settings gets as far as
+AMD's released server does: both stop where the kernels need a GPU. The build goes to `/home/magnus/loom/build/loom-serve-0.3.0-prefix-r2`.
 
 ## Adding the next model
 

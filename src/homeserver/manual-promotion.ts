@@ -52,8 +52,6 @@ const SPEC_FIELDS = new Set([
   "draft_model",
   "draft_depth",
   "memory_gib",
-  "prefill_capacity",
-  "prefix_cache_capacity",
   "image",
   "ttl",
 ]);
@@ -158,10 +156,6 @@ export interface LoomServingSpec {
   draftDepth: number;
   /** Shared budget for weights, KV state and workspace. */
   memoryGib: number;
-  /** Prompt tokens read per step, and so how often a prefix can be saved (INFER-745); null keeps the package's own. */
-  prefillCapacity: number | null;
-  /** Saved prompt prefixes; null keeps the server's own choice of at most 2. */
-  prefixCacheCapacity: number | null;
   /** The package preset takes image input, and the promotion must prove it. */
   image: boolean;
   ttl: number;
@@ -444,8 +438,7 @@ export function parseManualSpec(text: string): ManualServingSpec {
 }
 
 const OTHER_ENGINE_FIELDS = [
-  "sessions", "speculative", "draft_model", "server_script", "checkpoint", "llama_server", "draft_depth", "memory_gib", "prefill_capacity",
-  "prefix_cache_capacity", "image",
+  "sessions", "speculative", "draft_model", "server_script", "checkpoint", "llama_server", "draft_depth", "memory_gib", "image",
 ] as const;
 
 const GUFO_FIELDS = new Set([
@@ -502,11 +495,10 @@ function parseGufoSpec(raw: Map<string, string>): GufoServingSpec {
 const LOOM_FIELDS = [
   "key", "runtime_kind", "runtime_bin", "gguf", "ctx", "sessions", "draft_depth", "memory_gib", "image", "ttl",
 ] as const;
-const LOOM_OPTIONAL_FIELDS = ["prefill_capacity", "prefix_cache_capacity"] as const;
 
 function parseLoomSpec(raw: Map<string, string>): LoomServingSpec {
   for (const field of raw.keys()) {
-    if (field !== "api" && !([...LOOM_FIELDS, ...LOOM_OPTIONAL_FIELDS] as readonly string[]).includes(field)) fail(`field '${field}' is not supported by the loom runtime`);
+    if (field !== "api" && !(LOOM_FIELDS as readonly string[]).includes(field)) fail(`field '${field}' is not supported by the loom runtime`);
   }
   for (const field of LOOM_FIELDS) {
     if (!raw.has(field)) fail(`missing required spec field '${field}'`);
@@ -527,8 +519,6 @@ function parseLoomSpec(raw: Map<string, string>): LoomServingSpec {
     draftDepth: int("draft_depth", 0, 7),
     // The llama-swap unit is capped at 96 GiB; the rest is for the host side of the engine.
     memoryGib: int("memory_gib", 8, 88),
-    prefillCapacity: raw.has("prefill_capacity") ? int("prefill_capacity", 64, 32_768) : null,
-    prefixCacheCapacity: raw.has("prefix_cache_capacity") ? int("prefix_cache_capacity", 1, 64) : null,
     image: image === "true",
     ttl: int("ttl", 60, 86400),
   };
@@ -592,9 +582,7 @@ export function renderManualEntry(spec: ManualServingSpec): string {
       `      ${spec.runtimeBin} --port \${PORT}`,
       `      --model ${spec.gguf} --served-model-name ${spec.key}`,
       `      --ctx-size ${spec.ctx} --rows ${spec.sessions} --draft-depth ${spec.draftDepth}`,
-      `      --memory-gib ${spec.memoryGib}` +
-        (spec.prefillCapacity === null ? "" : ` --prefill-capacity ${spec.prefillCapacity}`) +
-        (spec.prefixCacheCapacity === null ? "" : ` --prefix-cache-capacity ${spec.prefixCacheCapacity}`),
+      `      --memory-gib ${spec.memoryGib}`,
       "    checkEndpoint: /health",
       `    ttl: ${spec.ttl}`,
       "",

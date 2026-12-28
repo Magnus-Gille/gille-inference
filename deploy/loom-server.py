@@ -213,8 +213,6 @@ def main() -> int:
     parser.add_argument("--rows", type=bounded(1, 8), required=True, help="requests decoded together")
     parser.add_argument("--draft-depth", type=bounded(0, 7), required=True, help="0 turns speculation off")
     parser.add_argument("--memory-gib", type=bounded(8, 88), required=True, help="weights, KV state and workspace")
-    parser.add_argument("--prefill-capacity", type=bounded(64, 32768), help="prompt tokens read per step; default: the package's")
-    parser.add_argument("--prefix-cache-capacity", type=bounded(1, 64), help="saved prompt prefixes; default: the server's choice")
     args = parser.parse_args()
     if re.fullmatch(r"[a-z0-9][a-z0-9.-]{0,63}", args.served_model_name) is None:
         parser.error("--served-model-name must be a roster key")
@@ -232,13 +230,11 @@ def main() -> int:
     private = Path(tempfile.mkdtemp(prefix="loom-"))
     sock = str(private / "s")
     deployment = private / "deployment.json"
-    cache = {"prefill_capacity": args.prefill_capacity, "prefix_cache_capacity": args.prefix_cache_capacity}
     deployment.write_text(json.dumps({
         "name": args.served_model_name,
         "model": {"path": str(release / "tree/package/model.json"), "preset": preset},
         "definition": {
             "kind": "text", "rows": args.rows, "context_capacity": args.ctx_size, "draft_depth": args.draft_depth,
-            **{name: value for name, value in cache.items() if value is not None},
         },
     }))
 
