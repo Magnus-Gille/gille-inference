@@ -62,6 +62,8 @@ REFUSED_SECONDS = 30
 # prompt is tokenized.
 SETTLE_SECONDS = 1.0
 SETTLE_LIMIT_SECONDS = 120
+HOLD_AFTER_SECONDS = 2
+HOLD_EVERY_SECONDS = 10
 PR_SET_PDEATHSIG = 1
 LIBC = ctypes.CDLL(None, use_errno=True)
 
@@ -94,6 +96,7 @@ class Relay(http.server.ThreadingHTTPServer):
         self.active, self.lock, self.stopping = 0, threading.Lock(), False
         self.inside: set[Place] = set()
         self.waiting: collections.deque[Place] = collections.deque()
+        self.leaving, self.held_since = 0, 0.0
         self.refused, self.refused_since = 0, 0.0
 
     def answered(self, status: int) -> None:
@@ -128,7 +131,7 @@ class Relay(http.server.ThreadingHTTPServer):
             self.give_places()
 
     def give_places(self) -> None:
-        while self.waiting and len(self.inside) < self.rows:
+        while self.waiting and len(self.inside) < self.rows and not self.held_since:
             place = self.waiting.popleft()
             place.since = time.monotonic()
             self.inside.add(place)
@@ -138,18 +141,32 @@ class Relay(http.server.ThreadingHTTPServer):
         """For a request that did not end by itself: the engine drops it later, and has its row until then.
 
         The place is free once a request more fits beside those the engine counts, those that got their
-        place too recently to be surely in that count, and the places that are free already.
+        place too recently to be surely in that count, and the places that are free already. Steady short
+        requests are in both numbers, so now and then new ones are held until the count is exact.
         """
-        give_up_at = time.monotonic() + SETTLE_LIMIT_SECONDS
+        began = time.monotonic()
+        hold_at = began + HOLD_AFTER_SECONDS
+        with self.lock:
+            self.leaving += 1
         while not self.stopping:
+            asked = time.monotonic()
             load = engine_load(self.upstream)
             with self.lock:
-                now = time.monotonic()
-                recent = sum(now - other.since < SETTLE_SECONDS for other in self.inside)
-                if now >= give_up_at or (load is not None and load + recent < len(self.inside)):
-                    break
+                recent = sum(other.since > asked - SETTLE_SECONDS for other in self.inside)
+                if time.monotonic() - began >= SETTLE_LIMIT_SECONDS or (load is not None and load + recent < len(self.inside)):
+                    self.inside.discard(place)
+                    self.leaving -= 1
+                    if not self.leaving:
+                        self.held_since = 0.0
+                    self.give_places()
+                    return
+                if self.held_since and asked > self.held_since + SETTLE_SECONDS:
+                    self.held_since = 0.0  # that count was exact, and there was still no room
+                elif not self.held_since and asked >= hold_at:
+                    self.held_since = time.monotonic()
+                    hold_at = asked + HOLD_EVERY_SECONDS
+                self.give_places()
             time.sleep(0.05)
-        self.leave(place)
 
     def handle_error(self, request, client_address) -> None:  # noqa: ANN001 - stdlib signature
         # A client that hung up is normal; the default handler prints a traceback per request.

@@ -314,22 +314,37 @@ export function startLoomRelay(port: number, socketPath: string, rows: number): 
   /** When each request in the engine got its place. */
   const inside = new Map<object, number>();
   const waiting: Array<() => void> = [];
-  const enter = (start: () => void): void => { inside.set(start, Date.now()); start(); };
-  const leave = (start: () => void): void => {
-    inside.delete(start);
-    const next = waiting.shift();
-    if (next !== undefined) enter(next);
+  let leaving = 0;
+  let heldSince = 0;
+  const givePlaces = (): void => {
+    while (waiting.length > 0 && inside.size < rows && heldSince === 0) {
+      const start = waiting.shift()!;
+      inside.set(start, Date.now());
+      start();
+    }
   };
-  // The place is free once a request more fits beside those the engine counts and those too recent to be surely in that count.
+  // The same rule and times as leave_when_settled in deploy/loom-server.py.
   const leaveWhenSettled = async (start: () => void): Promise<void> => {
-    const giveUpAt = Date.now() + 120_000;
-    while (server.listening && Date.now() < giveUpAt) {
+    const began = Date.now();
+    let holdAt = began + 2_000;
+    leaving += 1;
+    while (server.listening) {
+      const asked = Date.now();
       const load = await engineLoad(socketPath);
-      const recent = [...inside.values()].filter((since) => Date.now() - since < 1_000).length;
-      if (load !== null && load + recent < inside.size) break;
+      const recent = [...inside.values()].filter((since) => since > asked - 1_000).length;
+      if (Date.now() - began >= 120_000 || (load !== null && load + recent < inside.size)) break;
+      if (heldSince > 0 && asked > heldSince + 1_000) heldSince = 0;
+      else if (heldSince === 0 && asked >= holdAt) {
+        heldSince = Date.now();
+        holdAt = asked + 10_000;
+      }
+      givePlaces();
       await new Promise((done) => setTimeout(done, 50));
     }
-    leave(start);
+    leaving -= 1;
+    if (leaving === 0) heldSince = 0;
+    inside.delete(start);
+    givePlaces();
   };
   const server = createServer((req, res) => {
     const refuse = (status: number): void => {
@@ -370,9 +385,9 @@ export function startLoomRelay(port: number, socketPath: string, rows: number): 
     req.on("end", () => {
       if (size > MAX_RELAY_BODY_BYTES) return refuse(413);
       if (res.destroyed) return;
-      const start = (): void => forward(Buffer.concat(chunks), (complete) => { if (complete) leave(start); else void leaveWhenSettled(start); });
-      if (inside.size < rows) return enter(start);
+      const start = (): void => forward(Buffer.concat(chunks), (complete) => { if (complete) { inside.delete(start); givePlaces(); } else void leaveWhenSettled(start); });
       waiting.push(start);
+      givePlaces();
       res.on("close", () => { const i = waiting.indexOf(start); if (i >= 0) waiting.splice(i, 1); });
     });
   });

@@ -393,6 +393,24 @@ describe("Loom arm against a stand-in server", () => {
     held[3]!.end("ok");
     expect((await Promise.all([...first, ...rest])).filter((x) => x !== null)).toHaveLength(3);
     expect(most).toBe(2);
+    // Steady requests of 0.6 s are both recent and counted: the place of one that left must still come back.
+    held.length = 0;
+    const gone = new AbortController();
+    void post(gone.signal);
+    await reached(1);
+    gone.abort();
+    let on = true;
+    const steady = [1, 2, 3].map(async () => { while (on) await post(); });
+    const answer = setInterval(() => { for (const r of held.slice(1)) if (!r.writableEnded) setTimeout(() => r.end("ok"), 600); }, 100);
+    for (let i = 0; i < 400 && inside < 2; i += 1) await new Promise((r) => setTimeout(r, 20));
+    await new Promise((r) => setTimeout(r, 4_000));
+    let both = 0;
+    for (let i = 0; i < 50; i += 1) { both += Number(inside === 2); await new Promise((r) => setTimeout(r, 20)); }
+    on = false;
+    await Promise.all(steady);
+    clearInterval(answer);
+    expect(both).toBeGreaterThan(25);
+    expect(most).toBe(2);
     await stopLoomRelay(relay);
     engine.close();
   }, 20_000);

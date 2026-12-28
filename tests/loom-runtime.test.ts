@@ -423,4 +423,31 @@ describe("loom-server.py", () => {
       await until(() => !alive(pid));
     }
   }, 30_000);
+
+  // Stand-in engine: counts a request on arrival and lets go of one whose client left after 0.3 s.
+  it.each([["steady requests under a second", 0.6, 0], ["a slow status answer", 0.6, 1.2]])("gives a departed request's place back, and never one too many, with %s", (_, seconds, delay) => {
+    const r = spawnSync("python3", ["-I", "-c", `
+import importlib.util, sys, threading, time
+spec = importlib.util.spec_from_file_location("launcher", sys.argv[1]); launcher = importlib.util.module_from_spec(spec); spec.loader.exec_module(launcher)
+seconds, delay = float(sys.argv[2]), float(sys.argv[3])
+lock, inside, most = threading.Lock(), 0, 0
+def add(n):
+    global inside, most
+    with lock:
+        inside += n; most = max(most, inside)
+def load(_):
+    count = inside; time.sleep(delay); return count
+def client():
+    while True:
+        place = relay.ask_for_place(); place.given.wait(); add(1); time.sleep(seconds); add(-1); relay.leave(place)
+launcher.engine_load = load
+relay = launcher.Relay(0, "/none", 4)
+gone = relay.ask_for_place(); add(1)
+for _ in range(8): threading.Thread(target=client, daemon=True).start()
+threading.Timer(0.3, add, [-1]).start()
+settle = threading.Thread(target=relay.leave_when_settled, args=(gone,), daemon=True); settle.start(); settle.join(25)
+time.sleep(1); print(settle.is_alive(), most)
+`, LAUNCHER, String(seconds), String(delay)], { encoding: "utf8" });
+    expect(r.stdout.trim(), r.stderr).toBe("False 4");
+  }, 40_000);
 });
