@@ -468,10 +468,32 @@ server build could not load the package (`input format 'cxx' is not linked into 
 All but the five conversations are single follow-ups. Loom reads a new prompt faster: 4.2 s against 16.0 s at 16K, and
 27.1 s at 100K. Peak GPU memory was 60.4 against 27.4 GiB.
 
-**Second run, `infer-745-loom-qwen4-cache-r2.json` (prepared, not run).** Only the two repaired arms, with a new server
-build in a new tree, against the numbers above. Both arms run the JSON, forced and tool-call checks, so either setting
-can be chosen. On a CPU, with the real package and sparse weights, the new build with these settings gets as far as
-AMD's released server does: both stop where the kernels need a GPU. The build goes to `/home/magnus/loom/build/loom-serve-0.3.0-prefix-r2`.
+**Second run, `infer-745-loom-qwen4-cache-r2.json`, `canary-20261228t160858z` (2026-12-28).** Only the two repaired arms,
+with a new server build in a new tree. The repair works. Seconds to the first token of the next question, at 12K / 40K:
+
+| Case | `loom-dense` | `loom-fixed` |
+| --- | --- | --- |
+| History sent back unchanged | 0.08 / 0.08 | 0.15 / 0.08 |
+| Reasoning kept | 0.08 / 0.08 | 0.09 / 0.16 |
+| Reasoning left out | 1.32 / 2.47 | 3.40 / 2.35 |
+| Five conversations take turns (longest) | 1.33 / 2.48 | 3.43 / 2.36 |
+| Same question again | 1.16 / 2.32 | 3.36 / 2.29 |
+
+`loom-dense` is within 2 s of llama.cpp except for the same question at 40K (2.23 s longer, one measurement). First read
+and decode speed match the first run's Loom. All its JSON and forced cases passed. The verdict was NO-GO: the tool-call
+gate's `tool_choice_required` sends no table past the gateway, which is expected here. Peak GPU memory was 48.5 GiB.
+
+`loom-fixed` peaked at 61.6 GiB, at its budget, and from the first JSON case answered every request with 503 at once while
+its process lived on. The run kept no answer text, so the cause is unknown. A related fault is reproduced on a CPU, also
+with AMD's released 0.3.0: with the budget spent, a fifth concurrent request makes the server double its rows, that
+growth never finishes, and every request hangs. `max_sessions` prevents it, and the launcher and the canary now set it to
+`rows`. That run never had more than four requests at once, so this does not explain it. The launcher therefore also
+exits when a model that was ready has not been ready for 30 s, and llama-swap starts it again on the next request.
+
+**Full-memory run, `infer-745-loom-qwen4-full-memory.json` (prepared, not run).** The same arms and checks without the speed
+cases, with a budget of 44 GiB, below what `loom-dense` used. It shows whether that setting survives a spent budget, and
+the suite now keeps the text and time of HTTP errors. Read the arm's memory series first: if it never came near 44 GiB,
+the run proves nothing. `loom-dense` must keep answering through its last case. `loom-fixed` is there to repeat the fault.
 
 ## Adding the next model
 

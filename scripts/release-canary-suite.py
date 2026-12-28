@@ -524,6 +524,12 @@ def run_check(results, name, fn):
         fn()
     except Exception as exc:  # transport or protocol failure is a FAIL, never a skip
         extra = {"limit": exc.limit} if isinstance(exc, ResponseLimit) else {}
+        if isinstance(exc, urllib.error.HTTPError):
+            extra["at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+            try:
+                extra["body"] = exc.read(2000).decode("utf-8", "replace")
+            except Exception:  # noqa: BLE001 - the answer may be cut off or already closed
+                extra["body"] = None
         record(results, name, False, error=f"{type(exc).__name__}: {exc}"[:500], **extra)
 
 

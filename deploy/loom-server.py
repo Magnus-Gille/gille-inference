@@ -19,7 +19,9 @@ process relays only GET /health, GET /slots and POST /v1/chat/completions on loo
   * the client going away ends the generation upstream, and a cut-off answer stays cut off.
 
 loom-serve keeps running after a failed model load, so the launcher watches /v1/status and exits
-instead of waiting out llama-swap's timeout. The child dies with the launcher, also on SIGKILL.
+instead of waiting out llama-swap's timeout. It can also stop serving later while its process lives on
+(INFER-745), so the launcher exits when a model that was ready has not been ready for LOST_SECONDS, and
+llama-swap starts it again on the next request. The child dies with the launcher, also on SIGKILL.
 """
 from __future__ import annotations
 
@@ -47,6 +49,7 @@ DEVICE = "amdgpu://?completion_spin_ns=4294967295"
 MAX_BODY_BYTES = 8 * 1024 * 1024
 STATE_DIR = "/var/lib/gille-inference/llama-swap/loom"
 STOP_GRACE_SECONDS = 8
+LOST_SECONDS = 30
 PR_SET_PDEATHSIG = 1
 LIBC = ctypes.CDLL(None, use_errno=True)
 
@@ -213,6 +216,8 @@ def main() -> int:
     parser.add_argument("--rows", type=bounded(1, 8), required=True, help="requests decoded together")
     parser.add_argument("--draft-depth", type=bounded(0, 7), required=True, help="0 turns speculation off")
     parser.add_argument("--memory-gib", type=bounded(8, 88), required=True, help="weights, KV state and workspace")
+    parser.add_argument("--prefill-capacity", type=bounded(64, 32768), help="prompt tokens read per step; default: the package's")
+    parser.add_argument("--prefix-cache-capacity", type=bounded(1, 64), help="saved prompt prefixes; default: the server's choice")
     args = parser.parse_args()
     if re.fullmatch(r"[a-z0-9][a-z0-9.-]{0,63}", args.served_model_name) is None:
         parser.error("--served-model-name must be a roster key")
@@ -230,11 +235,17 @@ def main() -> int:
     private = Path(tempfile.mkdtemp(prefix="loom-"))
     sock = str(private / "s")
     deployment = private / "deployment.json"
+    cache = {"prefill_capacity": args.prefill_capacity, "prefix_cache_capacity": args.prefix_cache_capacity}
     deployment.write_text(json.dumps({
         "name": args.served_model_name,
         "model": {"path": str(release / "tree/package/model.json"), "preset": preset},
         "definition": {
-            "kind": "text", "rows": args.rows, "context_capacity": args.ctx_size, "draft_depth": args.draft_depth,
+            "kind": "text", "rows": args.rows,
+            # Without a ceiling a fifth request makes the server double its rows, and with the memory budget
+            # spent that growth never finishes: every request hangs (INFER-745). Extra requests queue instead.
+            "max_sessions": args.rows,
+            "context_capacity": args.ctx_size, "draft_depth": args.draft_depth,
+            **{name: value for name, value in cache.items() if value is not None},
         },
     }))
 
@@ -252,7 +263,7 @@ def main() -> int:
         stdin=subprocess.DEVNULL, preexec_fn=lambda: die_with(launcher),
     )
     threading.Thread(target=relay.serve_forever, daemon=True).start()
-    code, next_check = 0, 0.0
+    code, next_check, last_ready = 0, 0.0, None
     try:
         while not stopping.wait(0.2):
             if child.poll() is not None:
@@ -264,6 +275,12 @@ def main() -> int:
                 phase, error = registration(sock)
                 if phase == "failed":
                     print(f"loom-server: the model failed: {error[:300]}", file=sys.stderr, flush=True)
+                    code = 1
+                    break
+                if phase == "ready":
+                    last_ready = time.monotonic()
+                elif last_ready is not None and time.monotonic() - last_ready >= LOST_SECONDS:
+                    print(f"loom-server: the model is no longer ready: {phase or 'no answer'}", file=sys.stderr, flush=True)
                     code = 1
                     break
     finally:

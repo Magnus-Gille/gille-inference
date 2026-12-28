@@ -100,7 +100,7 @@ describe("Loom canary config", () => {
     expect(c.arms[0]!.suiteArgs).toEqual(c.arms[1]!.suiteArgs);
     const { definition } = loomDeployment("/r", manifest.preset, c.model, c.arms[0]!.loom!) as { definition: object };
     // Prompt caches stay at the package's own settings, so every speed prompt must be new.
-    expect(definition).toEqual({ kind: "text", rows: 4, context_capacity: 262144, draft_depth: 7 });
+    expect(definition).toEqual({ kind: "text", rows: 4, max_sessions: 4, context_capacity: 262144, draft_depth: 7 });
     expect(c.arms[0]!.suiteArgs).toContain("--unique-prompts");
   });
 
@@ -172,6 +172,15 @@ describe("Loom canary config", () => {
     // Comparable with the first run's live and llama.cpp arms, and both settings are fully checked.
     for (const arm of c.arms) expect([arm.suiteArgs, arm.toolcallTrials]).toEqual([first.arms[1]!.suiteArgs, 2]);
     expect(fixed!.minChildSecondsLeft).toBe(1400);
+  });
+
+  it("INFER-745: the full-memory run repeats the second run's arms with a budget they must exhaust", () => {
+    const second = parseCanaryConfig(readFileSync("deploy/canary/infer-745-loom-qwen4-cache-r2.json", "utf8"));
+    const c = parseCanaryConfig(readFileSync("deploy/canary/infer-745-loom-qwen4-full-memory.json", "utf8"));
+    // The second run's smaller peak was 48.5 GiB.
+    expect(c.loom).toEqual({ ...second.loom!, memoryGiB: 44 });
+    expect(c.arms.map((a) => [a.label, a.loom])).toEqual(second.arms.map((a) => [a.label, a.loom]));
+    for (const arm of c.arms) expect(arm.suiteArgs.join(" ")).toMatch(/^--only text,parallel,cache,json,forced --json-constraint .*--cache-k 12,40 --cache-clients 5/);
   });
 
   it("INFER-744: compares production Glimmer, its drafter and Loom with the repaired prefix cache", () => {

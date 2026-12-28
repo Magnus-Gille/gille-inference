@@ -232,11 +232,13 @@ export function loomDeployment(root: string, preset: string, model: string, arm:
     definition: {
       kind: "text",
       rows: arm.rows,
+      // As deploy/loom-server.py: rows may otherwise grow, which can hang once the budget is spent (INFER-745).
+      max_sessions: arm.rows,
       context_capacity: arm.contextCapacity,
       draft_depth: arm.draftDepth,
       ...(arm.prefillCapacity === undefined ? {} : { prefill_capacity: arm.prefillCapacity }),
       ...(arm.prefixCacheCapacity === undefined ? {} : { prefix_cache_capacity: arm.prefixCacheCapacity }),
-      ...(arm.promptCache ? {} : { max_sessions: arm.rows, prefix_cache_capacity: 0, session_cache_capacity: 0, checkpoint_capacity: 0 }),
+      ...(arm.promptCache ? {} : { prefix_cache_capacity: 0, session_cache_capacity: 0, checkpoint_capacity: 0 }),
     },
   };
 }
