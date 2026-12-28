@@ -61,6 +61,19 @@ describe("roster config", () => {
     const current = parseRosterConfig(CURRENT_TEXT);
     const spec = readFileSync(new URL(`../${current.spec}`, import.meta.url), "utf8");
     const resolved = resolvedRosterSpec(spec, current);
+    // INFER-745: the config serves Qwen 4 on AMD Loom from the constraint package with the repaired prefix cache.
+    expect(current).toMatchObject({ ticket: "INFER-745", action: "replace", grantOnly: false, maxServed: 26 });
+    expect(current.loom?.launcherSha256).toBe(createHash("sha256").update(readFileSync(new URL("../deploy/loom-server.py", import.meta.url))).digest("hex"));
+    const manifest = readFileSync(new URL("../deploy/canary/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-prefix-r2-sdk-0.3.0.json", import.meta.url), "utf8");
+    expect(current.loom?.manifestSha256).toBe(createHash("sha256").update(manifest).digest("hex"));
+    expect(resolved).toMatchObject({ runtimeKind: "loom", key: "qwen4-35b-a3b-loom", ctx: 262144, sessions: 4 });
+    const served = (JSON.parse(manifest) as { files: Array<{ path: string; sha256: string }> }).files.find((f) => resolved.gguf.endsWith(`/tree/${f.path}`));
+    expect(served?.sha256).toBe(current.ggufSha256);
+  });
+
+  it("still resolves the reviewed NemoChonk on Gufo config (INFER-730)", () => {
+    const current = parseRosterConfig(readFileSync(new URL("./fixtures/roster-infer-730.json", import.meta.url), "utf8"));
+    const resolved = resolvedRosterSpec(readFileSync(new URL(`../${current.spec}`, import.meta.url), "utf8"), current);
     // INFER-730: NemoChonk on Gufo beside its llama.cpp entry, from the files that were measured.
     expect(current).toMatchObject({ ticket: "INFER-730", action: "add", grantOnly: false, maxServed: 26 });
     expect(current.gufo?.launcherSha256).toBe(createHash("sha256").update(readFileSync(new URL("../deploy/gufo-server.sh", import.meta.url))).digest("hex"));
@@ -69,18 +82,6 @@ describe("roster config", () => {
     const { weights, mtp, mmproj, imageSha256, envSha256 } = canary.gufo;
     expect(current.ggufSha256).toBe(weights[0]!.sha256);
     expect(current.gufo).toMatchObject({ imageSha256, envSha256, draftSha256: mtp.sha256, mmprojSha256: mmproj.sha256, shardSha256s: [weights[1]!.sha256] });
-  });
-
-  it("still resolves the reviewed Loom config (INFER-701)", () => {
-    const current = parseRosterConfig(readFileSync(new URL("./fixtures/roster-infer-701.json", import.meta.url), "utf8"));
-    const resolved = resolvedRosterSpec(readFileSync(new URL(`../${current.spec}`, import.meta.url), "utf8"), current);
-    expect(current).toMatchObject({ ticket: "INFER-701", action: "replace", grantOnly: false, maxServed: 24 });
-    expect(current.loom?.launcherSha256).toBe(createHash("sha256").update(readFileSync(new URL("../deploy/loom-server.py", import.meta.url))).digest("hex"));
-    const manifest = readFileSync(new URL("../deploy/canary/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-sdk-0.3.0.json", import.meta.url), "utf8");
-    expect(current.loom?.manifestSha256).toBe(createHash("sha256").update(manifest).digest("hex"));
-    expect(resolved).toMatchObject({ runtimeKind: "loom", key: "qwen4-35b-a3b-loom", ctx: 262144, sessions: 4 });
-    const served = (JSON.parse(manifest) as { files: Array<{ path: string; sha256: string }> }).files.find((f) => resolved.gguf.endsWith(`/tree/${f.path}`));
-    expect(served?.sha256).toBe(current.ggufSha256);
   });
 
   it("parses the INFER-574 fixture config", () => {

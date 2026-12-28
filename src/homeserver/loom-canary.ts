@@ -232,11 +232,13 @@ export function loomDeployment(root: string, preset: string, model: string, arm:
     definition: {
       kind: "text",
       rows: arm.rows,
+      // As deploy/loom-server.py: rows may otherwise grow, which can hang once the budget is spent (INFER-745).
+      max_sessions: arm.rows,
       context_capacity: arm.contextCapacity,
       draft_depth: arm.draftDepth,
       ...(arm.prefillCapacity === undefined ? {} : { prefill_capacity: arm.prefillCapacity }),
       ...(arm.prefixCacheCapacity === undefined ? {} : { prefix_cache_capacity: arm.prefixCacheCapacity }),
-      ...(arm.promptCache ? {} : { max_sessions: arm.rows, prefix_cache_capacity: 0, session_cache_capacity: 0, checkpoint_capacity: 0 }),
+      ...(arm.promptCache ? {} : { prefix_cache_capacity: 0, session_cache_capacity: 0, checkpoint_capacity: 0 }),
     },
   };
 }
@@ -267,6 +269,16 @@ export function loomLoadFailure(statusText: string): string | null {
   } catch {
     return null;
   }
+}
+
+/** One line of loom-status.jsonl: what the engine said about itself, and how long it took to answer. */
+export function loomStatusLine(at: string, milliseconds: number, statusText: string | null): string {
+  let model: unknown = null;
+  try {
+    const { registration, error, status } = (JSON.parse(statusText ?? "") as { data: Array<{ loom: Record<string, unknown> }> }).data[0]!.loom;
+    model = { registration, error, status };
+  } catch { /* no answer, or not a status document */ }
+  return `${JSON.stringify({ at, milliseconds, answered: statusText !== null, model })}\n`;
 }
 
 /** GET over the arm's UNIX socket; null while the server is not listening yet. */
