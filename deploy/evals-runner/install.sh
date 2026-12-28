@@ -27,8 +27,8 @@ SOURCE_REPO=https://github.com/Magnus-Gille/gille-inference.git
 LIVE_TREE=/home/magnus/home-server-eval
 LIVE_DB=/var/lib/gille-inference/gateway/data/eval.db
 MODELS=qwen4-35b-a3b,muse-glimmer-1.5-30b,nemochonk-nano-95b-a7b
-# For model tests (MODEL_TESTS in runner.py). A separate key, so that replays, which run model-written
-# code, keep the narrow one.
+# For model tests (MODEL_TESTS in runner.py). A separate key, so that the one replays use stays as
+# narrow as it is and need not be replaced.
 TEST_MODELS=$MODELS,nemochonk-nano-95b-a7b-gufo,qwen38-27b,qwen4-35b-a3b-loom,mellum,clef-flash,vibethinker-3b
 KEY_TTL=7776000   # 90 days
 # Defaults for the M5; CI installs with other values.
@@ -112,12 +112,49 @@ if [ ! -f "$IMAGE" ]; then
   free=$(df -B1 --output=avail /var/lib | tail -n1)
   [ "$free" -gt $(( $(numfmt --from=iec "$IMAGE_SIZE") + 5 * 1024 ** 3 )) ] || die "too little disk for $IMAGE_SIZE"
 fi
-case $(systemctl show -p ActiveState --value gille-evals@run.service) in
-  active|activating) die "a run is active: m5-evals pause, wait for it to end, then install" ;; esac
+run_active() { case $(systemctl show -p ActiveState --value gille-evals@run.service) in active|activating) ;; *) return 1 ;; esac; }
+ACTIVE="a run is active: m5-evals pause, wait for it to end, then install"
+! run_active || die "$ACTIVE"
 echo "preflight OK: gateway $GATEWAY_ADDR, owner $OWNER, state $IMAGE_SIZE, repos $REPOS"
 [ "$ACTION" = install ] || exit 0
+# First, so that a failed mint leaves the installed queue as it was.
+echo "== Keys"
+install -d -m 0700 "$ETC"
+provide_key() {   # file in $ETC, key file to use instead of minting, alias prefix, models
+  local alias
+  if [ -n "$2" ]; then install -m 0600 "$2" "$ETC/$1"; rm -f "$ETC/$1.models"; return; fi
+  if [ -f "$ETC/$1" ]; then
+    echo "$1 kept"
+    # A key keeps the models it was minted with. No record: minted before this was written down.
+    [ ! -f "$ETC/$1.models" ] || [ "$(cat "$ETC/$1.models")" = "$4" ] \
+      || echo "NOTE: $1 is for $(cat "$ETC/$1.models"), this version wants $4: rotate it (README, \"Keys\")"
+    return
+  fi
+  # Owner tier because guests are refused instead of queued and see no occupancy; scope inference
+  # because the runner needs nothing else. Same mint sandbox as deploy/hermes-voice/install.sh.
+  alias=$3-$(date -u +%Y%m%d%H%M)
+  ( umask 077
+    systemd-run --wait --pipe --collect --quiet --uid=gille-gateway --gid=gille-gateway \
+      -p ProtectHome=tmpfs -p BindReadOnlyPaths="$LIVE_TREE" -p WorkingDirectory="$LIVE_TREE" \
+      -p BindPaths="$(dirname "$LIVE_DB"):$LIVE_TREE/data" \
+      -p NoNewPrivileges=yes -p PrivateTmp=yes -p ProtectSystem=strict -p ReadWritePaths="$(dirname "$LIVE_DB")" \
+      -p EnvironmentFile=-/etc/gille-inference/gateway/gateway.env -p UMask=0077 -p PrivateNetwork=yes \
+      -p PrivateDevices=yes -p CapabilityBoundingSet= -p RestrictSUIDSGID=yes \
+      /usr/bin/env EVAL_DB_PATH="$LIVE_DB" HOME=/tmp "$LIVE_TREE/node_modules/.bin/tsx" src/homeserver/cli.ts \
+        keys mint --alias "$alias" --tier owner --scope inference --models "$4" \
+        --rpm 600 --tpm 0 --daily 0 --parallel 2 --ttl "$KEY_TTL" \
+      | grep -Eo '^ *hs_owner_[A-Za-z0-9_-]{43} *$' | tr -d ' \n' > "$ETC/$1.new" ) \
+    || { rm -f "$ETC/$1.new"; die "could not mint $1; if keys list shows $alias, revoke it"; }
+  echo "$4" > "$ETC/$1.models"
+  mv "$ETC/$1.new" "$ETC/$1"
+  echo "minted $alias (90 days)"
+}
+provide_key key "$KEY_FILE" gille-evals "$MODELS"
+provide_key model-test-key "$TEST_KEY_FILE" gille-evals-models "$TEST_MODELS"
+
 # No plan may start until the new install is fetched and verified.
 systemctl stop gille-evals.timer 2>/dev/null || true
+! run_active || { systemctl start gille-evals.timer; die "$ACTIVE"; }   # started since the preflight
 
 echo "== Accounts"
 for a in "$ACCT" "$FETCH"; do
@@ -165,40 +202,6 @@ for u in gille-evals@.service gille-evals.timer gille-evals-gw.socket gille-eval
     -e "s|@GATEWAY_IP@|$GATEWAY_IP|" -e "s|@REPOS@|$REPOS|" "$SRC/$u" > "$UNITS/$u.new"
   chmod 0644 "$UNITS/$u.new"; mv "$UNITS/$u.new" "$UNITS/$u"
 done
-
-echo "== Keys"
-install -d -m 0700 "$ETC"
-provide_key() {   # file in $ETC, key file to use instead of minting, alias prefix, models
-  local alias
-  if [ -n "$2" ]; then install -m 0600 "$2" "$ETC/$1"; return; fi
-  if [ -f "$ETC/$1" ]; then
-    echo "$1 kept"
-    # A key keeps the models it was minted with. No record: minted before this was written down.
-    [ ! -f "$ETC/$1.models" ] || [ "$(cat "$ETC/$1.models")" = "$4" ] \
-      || echo "NOTE: $1 is for $(cat "$ETC/$1.models"), this version wants $4: rotate it (README, \"Keys\")"
-    return
-  fi
-  # Owner tier because guests are refused instead of queued and see no occupancy; scope inference
-  # because the runner needs nothing else. Same mint sandbox as deploy/hermes-voice/install.sh.
-  alias=$3-$(date -u +%Y%m%d%H%M)
-  ( umask 077
-    systemd-run --wait --pipe --collect --quiet --uid=gille-gateway --gid=gille-gateway \
-      -p ProtectHome=tmpfs -p BindReadOnlyPaths="$LIVE_TREE" -p WorkingDirectory="$LIVE_TREE" \
-      -p BindPaths="$(dirname "$LIVE_DB"):$LIVE_TREE/data" \
-      -p NoNewPrivileges=yes -p PrivateTmp=yes -p ProtectSystem=strict -p ReadWritePaths="$(dirname "$LIVE_DB")" \
-      -p EnvironmentFile=-/etc/gille-inference/gateway/gateway.env -p UMask=0077 -p PrivateNetwork=yes \
-      -p PrivateDevices=yes -p CapabilityBoundingSet= -p RestrictSUIDSGID=yes \
-      /usr/bin/env EVAL_DB_PATH="$LIVE_DB" HOME=/tmp "$LIVE_TREE/node_modules/.bin/tsx" src/homeserver/cli.ts \
-        keys mint --alias "$alias" --tier owner --scope inference --models "$4" \
-        --rpm 600 --tpm 0 --daily 0 --parallel 2 --ttl "$KEY_TTL" \
-      | grep -Eo '^ *hs_owner_[A-Za-z0-9_-]{43} *$' | tr -d ' \n' > "$ETC/$1.new" ) \
-    || { rm -f "$ETC/$1.new"; die "could not mint $1; if keys list shows $alias, revoke it"; }
-  echo "$4" > "$ETC/$1.models"
-  mv "$ETC/$1.new" "$ETC/$1"
-  echo "minted $alias (90 days)"
-}
-provide_key key "$KEY_FILE" gille-evals "$MODELS"
-provide_key model-test-key "$TEST_KEY_FILE" gille-evals-models "$TEST_MODELS"
 
 echo "== Start"
 systemctl daemon-reload

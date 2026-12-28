@@ -82,10 +82,11 @@ sudo bash /root/evals-runner-install.sh install <sha>
 | `key` | `gille-evals-<time>` | replays | `MODELS` |
 | `model-test-key` | `gille-evals-models-<time>` | model tests | `TEST_MODELS` |
 
-They are separate because replays run model-written code and should not hold the wider one. Decision
-models (`/v1/systemone`) need no other scope: being on the list is enough. When a key is refused, only
-its own plans wait. A key keeps the models it was minted with; `install` says when a list has changed.
-To rotate: delete the file, install again, then revoke the old alias.
+A script is given only its own key, so replays do not get the wider list. Both keys are in the unit's one
+credential directory, though: see "Known limits". Decision models (`/v1/systemone`) need no other scope:
+being on the list is enough. When a key is refused, only its own plans wait. `install` needs both to be
+accepted, so rotate an expired one first. A key keeps the models it was minted with; `install` says when
+the list has changed since (not for a key from before INFER-748). To rotate: delete the file, install again, then revoke the old alias.
 
 **Remove.** `install.sh remove` stops everything and removes the units. Then revoke both keys
 (`keys revoke --alias <alias>`). To delete the data too, disable and delete
@@ -127,7 +128,6 @@ credential.
 ## Known limits
 
 - Refusal of `--sandbox`-less replays checks the argument, and of other start scripts the path, not what
-  the staged evals commit does.
-  Whoever may stage a checkout decides what runs in the unit.
+  the staged evals commit does. Whoever may stage a checkout decides what runs in the unit.
 - The runner process itself holds the keys and sees the mirrors. A bug in the evals sandbox exposes
-  both to a trial, though still without internet.
+  them to a trial, including the wider model list, though still without internet.
