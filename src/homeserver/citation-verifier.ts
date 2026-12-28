@@ -113,9 +113,80 @@ function direction(tokens: string[]): "up" | "down" | "mixed" | "none" {
   return "none";
 }
 
-/** A token is "numeric" if it is composed purely of digits (numbers are kept atomic upstream). */
-function isNumericToken(t: string): boolean {
-  return /^[0-9]+$/.test(t);
+/**
+ * One normalized token with its numeric value. `text` is exactly the token `normalizeForMatch`
+ * yields for it; `value` is the number's VALUE when the token is purely numeric — decimal-aware,
+ * so "3.2" → 3.2 (NOT 32) and "2,500,000" → 2500000 — and `null` for every other token.
+ *
+ * This exists because `normalizeForMatch` collapses digit separators and so CANNOT carry decimal
+ * information ("3.2" and "32" normalize to the same token). Matching that compares numbers by
+ * their collapsed token text accepts a claim of "32 percent" from a source saying "3.2 percent"
+ * (INFER-724). `findSpan` therefore compares numbers by VALUE via these tokens; the exported
+ * `normalizeForMatch` output is deliberately unchanged.
+ */
+interface MatchToken {
+  text: string;
+  value: number | null;
+}
+
+/** Tokenize like `normalizeForMatch(...).split(" ")`, additionally computing each numeric token's value. */
+function tokenizeWithValues(s: string): MatchToken[] {
+  const lower = s.toLowerCase();
+  const out: MatchToken[] = [];
+  let text = "";
+  let numericRaw = ""; // digits of the current numeric token, plus "." for each decimal point consumed
+  let hasDigits = false;
+  let hasLetters = false;
+
+  const isDigit = (c: string | undefined): boolean => c !== undefined && c >= "0" && c <= "9";
+
+  const flush = (): void => {
+    if (text.length === 0) return;
+    let value: number | null = null;
+    if (hasDigits && !hasLetters) {
+      // "," between digits is a thousands separator: it does not change the value.
+      let raw = numericRaw.replace(/,/g, "");
+      // A "." between digits is a decimal point — but only ONE: two or more dots are European
+      // thousands separators ("1.234.567" → 1234567, matching normalizeForMatch's collapsed token).
+      if ((raw.match(/\./g) ?? []).length >= 2) raw = raw.replace(/\./g, "");
+      value = Number(raw);
+    }
+    out.push({ text, value });
+    text = "";
+    numericRaw = "";
+    hasDigits = false;
+    hasLetters = false;
+  };
+
+  for (let i = 0; i < lower.length; i++) {
+    const ch = lower[i]!;
+    const isAlnum = (ch >= "a" && ch <= "z") || isDigit(ch);
+    if (isAlnum) {
+      text += ch;
+      if (isDigit(ch)) {
+        hasDigits = true;
+        numericRaw += ch;
+      } else {
+        hasLetters = true;
+      }
+    } else if ((ch === "." || ch === ",") && isDigit(lower[i - 1]) && isDigit(lower[i + 1])) {
+      // Digit-group separator BETWEEN two digits: part of the current numeric token, not a
+      // boundary — mirrors normalizeForMatch's atomic-number merge. "," adds nothing to the
+      // value (thousands); "." is recorded and interpreted at flush time (decimal vs European).
+      if (ch === ".") numericRaw += ".";
+    } else {
+      flush();
+    }
+  }
+  flush();
+  return out;
+}
+
+/** Ordered numeric values of a token list (tokens whose value is null are not numbers). */
+function numericValuesOf(tokens: MatchToken[]): number[] {
+  const out: number[] = [];
+  for (const t of tokens) if (t.value !== null) out.push(t.value);
+  return out;
 }
 
 /** Distinct non-stopword tokens in a needle — the actual claim content. */
@@ -198,14 +269,16 @@ export interface SpanMatch {
  *     BIGRAM (consecutive token-pair) multiset overlap, which preserves adjacency — an inversion
  *     or a swapped content word breaks the bigrams it touches. Take the best window.
  *  5. GUARDS applied to the best window, independent of the ratio:
- *       - Numeric exact-match (#1): every purely-numeric needle token must appear verbatim in
- *         the best window; a fabricated quantity therefore can never resolve.
+ *       - Numeric exact-match (#1): every number in the needle must have the same VALUE as a
+ *         number in the best window — compared by numeric value, not by collapsed token text, so
+ *         "3.2" ≠ "32" in both directions and a fabricated quantity can never resolve.
  *       - Negation polarity (#2): if exactly one of {needle, best window} is negated, reject.
  *     matched = bestRatio >= threshold AND both guards pass.
  */
 export function findSpan(needle: string, haystack: string, threshold: number): SpanMatch {
-  const needleTokens = tokenize(needle);
-  if (needleTokens.length === 0) return { matched: false, ratio: 0 };
+  const needleToks = tokenizeWithValues(needle);
+  if (needleToks.length === 0) return { matched: false, ratio: 0 };
+  const needleTokens = needleToks.map((t) => t.text);
 
   // ── (2) Exact normalized-substring fast path, recovering the original haystack slice. ──
   const exact = locateNormalizedSubstring(needle, haystack);
@@ -219,8 +292,9 @@ export function findSpan(needle: string, haystack: string, threshold: number): S
   }
 
   // ── (4) Sliding token-window BIGRAM overlap over the haystack. ──
-  const hayTokens = tokenize(haystack);
-  if (hayTokens.length === 0) return { matched: false, ratio: 0 };
+  const hayToks = tokenizeWithValues(haystack);
+  if (hayToks.length === 0) return { matched: false, ratio: 0 };
+  const hayTokens = hayToks.map((t) => t.text);
 
   const winSize = needleTokens.length;
   let bestRatio = 0;
@@ -239,13 +313,17 @@ export function findSpan(needle: string, haystack: string, threshold: number): S
     }
   }
 
-  const bestWindowTokens = hayTokens.slice(bestStart, bestEnd);
+  const bestWindowToks = hayToks.slice(bestStart, bestEnd);
+  const bestWindowTokens = bestWindowToks.map((t) => t.text);
   const span = bestWindowTokens.join(" ");
 
-  // ── (5a) Numeric exact-match guard: a fabricated number must never pass on prose overlap. ──
-  const windowNumeric = new Set(bestWindowTokens.filter(isNumericToken));
-  for (const t of needleTokens) {
-    if (isNumericToken(t) && !windowNumeric.has(t)) {
+  // ── (5a) Numeric exact-match guard, BY VALUE: a fabricated or mis-scaled number must never
+  // pass on prose overlap. Normalization collapses "3.2" and "32" to the same token, so token
+  // text cannot be compared here; the guard compares numeric VALUES instead (INFER-724). ──
+  const needleNums = numericValuesOf(needleToks);
+  const windowNums = numericValuesOf(bestWindowToks);
+  for (const v of needleNums) {
+    if (!windowNums.includes(v)) {
       return { matched: false, span, ratio: bestRatio };
     }
   }
@@ -269,26 +347,91 @@ export function findSpan(needle: string, haystack: string, threshold: number): S
 
 /**
  * Return the original-`haystack` slice corresponding to a normalized-substring match of
- * `needle`, or null if `needle`'s normalized form is not a substring of `haystack`'s. We walk
- * the haystack building its normalized form while remembering each normalized char's origin
- * index, so we can map the normalized match window back to a real slice (trimmed of edge
+ * `needle`, or null if no occurrence of `needle`'s normalized form is numerically faithful.
+ * We walk the haystack building its normalized form while remembering each normalized char's
+ * origin index, so we can map the normalized match window back to a real slice (trimmed of edge
  * whitespace introduced by normalization).
+ *
+ * Normalization collapses digit separators, so the FIRST occurrence of the normalized needle is
+ * not necessarily faithful: "32 percent" (needle "3.2 percent") occurs inside a source that says
+ * "32 percent", and "5 percent" occurs inside "15 percent" (INFER-724). Every occurrence is
+ * therefore validated with `occurrenceIsNumericSafe` before its slice is returned; occurrences
+ * that fail are skipped and the scan continues, so a wrong number in one place of the source
+ * cannot mask the right number in another.
  */
 function locateNormalizedSubstring(needle: string, haystack: string): string | null {
   const nNeedle = normalizeForMatch(needle);
   if (nNeedle.length === 0) return null;
 
   const { normalized, origin } = normalizeWithOrigin(haystack);
-  const idx = normalized.indexOf(nNeedle);
-  if (idx === -1) return null;
+  const needleNums = numericValuesOf(tokenizeWithValues(needle));
 
-  // Map [idx, idx+len) in normalized space back to original-string indices.
-  const startNorm = idx;
-  const endNorm = idx + nNeedle.length - 1;
-  const startOrig = origin[startNorm];
-  const endOrig = origin[endNorm];
-  if (startOrig === undefined || endOrig === undefined) return null;
-  return haystack.slice(startOrig, endOrig + 1);
+  let idx = normalized.indexOf(nNeedle);
+  while (idx !== -1) {
+    const startOrig = origin[idx];
+    const endOrig = origin[idx + nNeedle.length - 1];
+    if (
+      startOrig !== undefined &&
+      endOrig !== undefined &&
+      occurrenceIsNumericSafe(nNeedle, needleNums, haystack, startOrig, endOrig)
+    ) {
+      // Map [startOrig, endOrig] back to the original string (trimmed of edge whitespace).
+      return haystack.slice(startOrig, endOrig + 1);
+    }
+    idx = normalized.indexOf(nNeedle, idx + 1);
+  }
+  return null;
+}
+
+/**
+ * Is this normalized-substring occurrence at [startOrig, endOrig] of `haystack` numerically
+ * faithful to `needle`? Two checks, both about numbers matching as WHOLE values:
+ *
+ *  1. Whole-number edges: a number at either edge of the needle must not be EMBEDDED in a larger
+ *     haystack number — "5" must not match inside "15", "3.2" must not match inside "13.2". A
+ *     digit adjacent across a "," / "." that is itself digit-flanked is still part of a number
+ *     ("3.2" / "3,2"), so such adjacency embeds too.
+ *  2. Value equality: every number in the needle must equal the number in the SAME PLACE in the
+ *     matched source slice — compared by numeric value ("3.2" ≠ "32", in both directions), since
+ *     normalization alone cannot distinguish them.
+ */
+function occurrenceIsNumericSafe(
+  nNeedle: string,
+  needleNums: number[],
+  haystack: string,
+  startOrig: number,
+  endOrig: number
+): boolean {
+  const isDigitAt = (i: number): boolean => {
+    const c = haystack[i];
+    return c !== undefined && c >= "0" && c <= "9";
+  };
+  // True when haystack[i] is a digit, or a digit-separator ("."/",") that a digit flanks — i.e.
+  // haystack[i] is part of a number rather than a free-standing character.
+  const partOfNumberBefore = (i: number): boolean => {
+    const c = haystack[i];
+    if (c === undefined) return false;
+    if (c >= "0" && c <= "9") return true;
+    return (c === "." || c === ",") && isDigitAt(i - 1);
+  };
+  const partOfNumberAfter = (i: number): boolean => {
+    const c = haystack[i];
+    if (c === undefined) return false;
+    if (c >= "0" && c <= "9") return true;
+    return (c === "." || c === ",") && isDigitAt(i + 1);
+  };
+
+  const first = nNeedle[0]!;
+  const last = nNeedle[nNeedle.length - 1]!;
+  if (first >= "0" && first <= "9" && partOfNumberBefore(startOrig - 1)) return false;
+  if (last >= "0" && last <= "9" && partOfNumberAfter(endOrig + 1)) return false;
+
+  const sliceNums = numericValuesOf(tokenizeWithValues(haystack.slice(startOrig, endOrig + 1)));
+  if (sliceNums.length !== needleNums.length) return false;
+  for (let i = 0; i < needleNums.length; i++) {
+    if (needleNums[i] !== sliceNums[i]) return false;
+  }
+  return true;
 }
 
 /**
