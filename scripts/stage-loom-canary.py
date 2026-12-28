@@ -14,7 +14,10 @@ The free-space floor is checked against the bytes still to write before the firs
 A config with a second tree (loomBaseline) needs both staged. Stage that one first, with --baseline: the
 changed tree then links its unchanged files instead of downloading them again.
 
+A release that no canary measures (Nimble, INFER-731) is staged from its manifest alone, with --manifest.
+
 Usage: stage-loom-canary.py [--repo DIR] [--min-free-gb 60] [--dry-run] [--baseline] CONFIG
+       stage-loom-canary.py [--repo DIR] [--min-free-gb 60] [--dry-run] --manifest FILE SHA256 ROOT
 """
 from __future__ import annotations
 
@@ -30,7 +33,7 @@ import urllib.request
 import zipfile
 from pathlib import Path, PurePosixPath
 
-REPO_FILE = re.compile(r"deploy/canary/loom/[A-Za-z0-9._/-]+")
+REPO_FILE = re.compile(r"deploy/canary/loom/[A-Za-z0-9._/-]+|scripts/systemone-[a-z-]+\.py")
 # Script, the staged file it reads, and its options.
 GENERATORS = {
     "constraint-vocabulary": ("scripts/loom-constraint-vocabulary.py", "package/tokenizer.json", ()),
@@ -113,7 +116,8 @@ def generate(repo: Path, root: Path, name: str, partial: Path) -> None:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("config")
+    parser.add_argument("config", nargs="?")
+    parser.add_argument("--manifest", nargs=3, metavar=("FILE", "SHA256", "ROOT"))
     parser.add_argument("--repo", default=str(Path(__file__).resolve().parent.parent))
     parser.add_argument("--min-free-gb", type=float, default=60.0)
     parser.add_argument("--dry-run", action="store_true", help="report what is present, linkable or missing; write nothing")
@@ -121,7 +125,12 @@ def main() -> int:
     args = parser.parse_args()
 
     repo = Path(args.repo)
-    config = json.loads((repo / args.config).read_text())
+    if (args.config is None) == (args.manifest is None) or (args.manifest and args.baseline):
+        parser.error("give either a config or --manifest")
+    if args.manifest:
+        config = {"loom": dict(zip(("manifest", "manifestSha256", "root"), args.manifest))}
+    else:
+        config = json.loads((repo / args.config).read_text())
     if args.baseline and "loomBaseline" not in config:
         raise SystemExit("the config has no loomBaseline")
     loom = config["loomBaseline" if args.baseline else "loom"]
@@ -146,8 +155,9 @@ def main() -> int:
             source = entry["repoFile"]
             if not REPO_FILE.fullmatch(source) or ".." in source.split("/"):
                 raise SystemExit(f"unsafe repository path in the manifest: {source}")
-            if not (repo / source).resolve().is_relative_to((repo / "deploy/canary/loom").resolve()):
-                raise SystemExit(f"{source} leads out of deploy/canary/loom")
+            home = "scripts" if source.startswith("scripts/") else "deploy/canary/loom"
+            if not (repo / source).resolve().is_relative_to((repo / home).resolve()):
+                raise SystemExit(f"{source} leads out of {home}")
             if not matches(repo / source, size, digest):
                 raise SystemExit(f"{source} does not match its pinned size and sha256")
             action = "repo"
