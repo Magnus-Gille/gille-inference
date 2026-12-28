@@ -127,7 +127,7 @@ sends no table, so afterwards send one `json_schema` request and one forced call
 INFER-745 replaces the package's server with one that has a repaired prefix cache and adds the optional spec fields
 `prefill_capacity` and `prefix_cache_capacity`. Its manifest must be in the running gateway's
 `LOOM_CONSTRAINT_MANIFESTS` before the entry changes. To go back, run `op roster run` from a clean checkout of
-`4bc1c5e4` (`git checkout --detach 4bc1c5e4 && npm ci`): that commit is on `main`, and its config and spec are the
+`e5a6e683` (`git checkout --detach e5a6e683 && npm ci`): that commit is on `main`, and its config and spec are the
 entry served before. No revert PR is needed first, but `main` must follow. The earlier release
 (`…-tools-sdk-0.3.0-6a12716d98d2`, with its own launcher) stays on disk until the owner says otherwise.
 
