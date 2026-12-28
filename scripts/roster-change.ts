@@ -645,12 +645,19 @@ export interface RosterWindowRunResult {
   anomaly: string | null;
   attestationWritten: boolean;
   attestationRemoved: boolean;
+  /** Backup of the config before a change that went through; null when nothing was written or it rolled back. */
+  backupId: string | null;
   keySelfRevoked: boolean;
   startError: string | null;
   closeError: string | null;
   childError: string | null;
   promoteError: string | null;
   windowEvidence: Awaited<ReturnType<typeof runMaintenanceWindowCommand>> | null;
+}
+
+async function listedModels(fetchImpl: typeof fetch): Promise<unknown[]> {
+  const body = (await (await fetchImpl(`${LLAMASWAP_ORIGIN}/v1/models`, { signal: AbortSignal.timeout(10_000) })).json()) as { data?: Array<{ id?: unknown }> };
+  return (body.data ?? []).map((m) => m.id);
 }
 
 export async function executeRosterWindow(
@@ -678,6 +685,7 @@ export async function executeRosterWindow(
   let anomaly: string | null = null;
   let attestationWritten = false;
   let attestationRemoved = false;
+  let backupId: string | null = null;
   let windowEvidence: Awaited<ReturnType<typeof runMaintenanceWindowCommand>> | null = null;
   const checkHost = async (): Promise<void> => {
     try {
@@ -713,6 +721,7 @@ export async function executeRosterWindow(
     if (residency.length > 0) throw new Error(`residency differs from the window's evidence: ${residency.join("; ")}`);
     // Residency must be the same afterwards, and a removed model cannot be loaded again.
     if (change === null && target === key) throw new GateBAbort(`${key} is loaded; not removing it until another model is loaded or none is`);
+    if (change === null && !(await listedModels(fetchImpl)).includes(key)) throw new GateBAbort(`llama-swap does not list ${key}; it does not run the config on disk`);
     if (change?.config.requireToolChoiceNoneStrip === true) {
       const res = await fetchImpl(`${gatewayOrigin}/admin/maintenance/window`, {
         headers: { authorization: `Bearer ${apiKey}` },
@@ -745,12 +754,13 @@ export async function executeRosterWindow(
     if (change !== null) deps.removeAttestation(key);
     try {
       if (change === null) {
-        await deps.removeTransactionally(key, { restartCommand: RESTART });
+        backupId = (await deps.removeTransactionally(key, { restartCommand: RESTART })).backupPath;
         promoted = promoteOk = true;
         deps.log(`${key} removed from the roster`);
       } else {
         const result = await deps.promoteTransactionally(change.spec, { replace: change.config.action === "replace", restartCommand: RESTART, maxServed: change.config.maxServed });
         promoted = result.unchanged !== true;
+        backupId = result.backupPath === "" ? null : result.backupPath;
         promoteOk = true;
         deps.log(result.unchanged === true ? "the live entry already matches the spec; nothing changed" : `${key} promoted and warmed up`);
       }
@@ -786,9 +796,9 @@ export async function executeRosterWindow(
     if (recoveryNeeded) throw new Error("an interrupted promotion left its recovery record; not touching llama-swap further");
     residencyRead = false;
     await unloadAll(fetchImpl, deps.sleep, deps.now);
-    const listed = (await (await fetchImpl(`${LLAMASWAP_ORIGIN}/v1/models`, { signal: AbortSignal.timeout(10_000) })).json()) as { data?: Array<{ id?: unknown }> };
+    const listed = await listedModels(fetchImpl);
     if (target !== null) {
-      if (!(listed.data ?? []).some((m) => m.id === target)) throw new Error(`${target} is no longer in the roster; cannot restore it`);
+      if (!listed.includes(target)) throw new Error(`${target} is no longer in the roster; cannot restore it`);
       await restoreModel(target, fetchImpl);
     }
     residency = residencyMatches(await readResidency(fetchImpl), target);
@@ -854,6 +864,7 @@ export async function executeRosterWindow(
     anomaly,
     attestationWritten,
     attestationRemoved,
+    backupId,
     keySelfRevoked,
     startError,
     closeError,
@@ -985,9 +996,9 @@ export async function executeRosterRecoverWindow(
     if (recoveryNeeded) throw new Error("an interrupted promotion left its recovery record; not touching llama-swap further");
     residencyRead = false;
     await unloadAll(fetchImpl, deps.sleep, deps.now);
-    const listed = (await (await fetchImpl(`${LLAMASWAP_ORIGIN}/v1/models`, { signal: AbortSignal.timeout(10_000) })).json()) as { data?: Array<{ id?: unknown }> };
+    const listed = await listedModels(fetchImpl);
     if (target !== null) {
-      if (!(listed.data ?? []).some((m) => m.id === target)) throw new Error(`${target} is no longer in the roster; cannot restore it`);
+      if (!listed.includes(target)) throw new Error(`${target} is no longer in the roster; cannot restore it`);
       await restoreModel(target, fetchImpl);
     }
     residency = residencyMatches(await readResidency(fetchImpl), target);
@@ -1425,7 +1436,7 @@ async function runWindow(
   void _omitWindowEvidence;
   writeEvidence(join(outDir, "receipt.json"), `${JSON.stringify({ ...summary, ttlSeconds: params.ttlSeconds, ...receiptFields }, null, 2)}\n`);
   writeEvidence(join(outDir, "summary.md"), renderRosterSummary({
-    config: params.config, model, verdict: result.verdict, promoted: result.promoted, rolledBack: result.rolledBack,
+    config: params.config, model, backupId: result.backupId, verdict: result.verdict, promoted: result.promoted, rolledBack: result.rolledBack,
     restore: result.restoreTarget, residency: result.residency, windowClosed: result.windowClosed,
     closeError: result.closeError, anomaly: result.anomaly,
     startError: result.startError ?? result.promoteError ?? result.childError,

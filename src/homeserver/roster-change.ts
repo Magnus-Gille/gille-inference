@@ -600,6 +600,7 @@ export function renderRosterSummary(input: {
   closeError: string | null;
   anomaly: string | null;
   startError: string | null;
+  backupId?: string | null;
 }): string {
   const out = [
     `# Roster change ${input.model} (${input.config.ticket})`,
@@ -612,6 +613,7 @@ export function renderRosterSummary(input: {
     `- Restored resident: ${input.restore ?? "none was loaded"}`,
     `- Window released: ${input.windowClosed ? "yes" : "NO"}${input.closeError === null ? "" : ` (${input.closeError})`}`,
   ];
+  if (input.backupId) out.push(`- Config before the change: ${input.backupId}.yaml`);
   if (input.startError !== null) out.push(`- Did not start: ${input.startError}`);
   if (input.anomaly !== null) out.push(`- Host anomaly: ${input.anomaly}`);
   if (input.residency.length > 0) out.push(`- Residency problems: ${input.residency.join("; ")}`);

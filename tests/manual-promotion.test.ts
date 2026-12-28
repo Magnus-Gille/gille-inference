@@ -1330,6 +1330,23 @@ describe("removing an entry (INFER-750)", () => {
     expect(() => removeEntryBlock(TWO.replaceAll("keep-b", "gone-1-q8"), "gone-1")).not.toThrow();
   });
 
+  it("refuses while the config uses the entry's aliases or anchors", () => {
+    const withAlias = (aliases: string): string => TWO.replace('  "gone-1":\n', `  "gone-1":\n${aliases}`);
+    const group = "groups:\n  g:\n    members: [keep-a, big]\n";
+    for (const aliases of ["    aliases: [big]\n", '    aliases:\n      - "big"\n', "    aliases:\n    - other\n    - big # old name\n"]) {
+      expect(() => removeEntryBlock(group + withAlias(aliases), "gone-1")).toThrow(/one of its aliases/);
+      expect(() => removeEntryBlock(withAlias(aliases), "gone-1")).not.toThrow();
+    }
+    const anchored = TWO.replace("    cmd: |\n      /bin/llama-server -m /models/gone-1.gguf", "    cmd: &c /bin/x");
+    expect(() => removeEntryBlock(anchored.replace("cmd: /bin/llama-server\n", "cmd: *c\n"), "gone-1")).toThrow(/anchor/);
+    expect(() => removeEntryBlock(anchored, "gone-1")).not.toThrow();
+  });
+
+  it("takes the entry's own trailing comments with it, never into the previous command", () => {
+    const text = 'models:\n  "keep-a":\n    cmd: |\n      /bin/a\n  "gone-1":\n    cmd: |\n      /bin/b\n\n      # --flag\n\n  # next\n  keep-b:\n    cmd: x\n';
+    expect(removeEntryBlock(text, "gone-1")).toBe('models:\n  "keep-a":\n    cmd: |\n      /bin/a\n\n  # next\n  keep-b:\n    cmd: x\n');
+  });
+
   it("restarts once and succeeds when exactly the other models are listed", async () => {
     const h = removalDeps();
     await expect(applyManualRemoval("gone-1", h.deps)).resolves.toMatchObject({ key: "gone-1", restored: false });

@@ -726,19 +726,53 @@ export function replaceEntryBlock(configText: string, key: string, block: string
 /**
  * Remove exactly one entry block from the top-level `models:` map (INFER-750). Pure. Uses the same
  * locator as a replacement. Refuses to empty the map, and refuses while any other line that is not a
- * comment still names the key (a preload hook, a group member, an alias or another entry's file path):
- * the rest of the config would then point at a model that is gone.
+ * comment still names the key or one of the entry's own aliases (a preload hook, a group member), or
+ * uses a YAML anchor the entry defines: the rest of the config would then point at something gone.
+ * It does not look for shared weight files; deleting files is a separate step with its own check.
  */
 export function removeEntryBlock(configText: string, key: string): string {
-  const { lines, start, end } = locateEntry(configText, key);
+  const located = locateEntry(configText, key);
+  const { lines, start } = located;
+  let { end } = located;
+  // The locator leaves trailing comments to the next entry. One indented deeper than an entry header
+  // belongs to this entry; left behind it could become part of the previous entry's `cmd: |` text.
+  for (let i = end; i < lines.length && /^\s*(?:#.*)?$/.test(lines[i] as string); i += 1) {
+    if (/^\s{3,}#/.test(lines[i] as string)) end = i + 1;
+  }
   const result = spliceEntry(lines, start, end, []);
-  const escaped = key.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  const mention = new RegExp(`(?<![A-Za-z0-9._-])${escaped}(?![A-Za-z0-9._-])`);
-  if (result.split("\n").some((line) => !/^\s*#/.test(line) && mention.test(line))) {
-    fail(`the config still names '${key}' outside its own entry — refusing to remove it`);
+  const code = (text: string[]): string[] => text.filter((line) => !/^\s*#/.test(line));
+  const block = code(lines.slice(start, end));
+  const rest = code(result.split("\n"));
+  const named = (name: string): boolean => {
+    const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const mention = new RegExp(`(?<![A-Za-z0-9._-])${escaped}(?![A-Za-z0-9._-])`);
+    return rest.some((line) => mention.test(line));
+  };
+  if ([key, ...entryAliases(block)].some(named)) {
+    fail(`the config still names '${key}' or one of its aliases outside its own entry — refusing to remove it`);
+  }
+  const anchors = block.flatMap((line) => [...line.matchAll(/(?:^|[\s:,[{])&([A-Za-z0-9_-]+)/g)].map((m) => m[1] as string));
+  if (anchors.some((anchor) => rest.some((line) => new RegExp(`\\*${anchor}(?![A-Za-z0-9_-])`).test(line)))) {
+    fail(`the config still uses a YAML anchor defined in '${key}' — refusing to remove it`);
   }
   if (existingKeys(result).size === 0) fail(`'${key}' is the only entry — refusing to empty the roster`);
   return result;
+}
+
+/** The names in an entry's own `aliases:` list, in flow or block style. */
+function entryAliases(block: string[]): string[] {
+  const at = block.findIndex((line) => /^\s+["']?aliases["']?:/.test(line));
+  if (at === -1) return [];
+  const header = block[at] as string;
+  const indent = header.search(/\S/);
+  const list = [header.slice(header.indexOf(":") + 1)];
+  // List items may sit at the header's own indent; the next key there ends the list.
+  for (const line of block.slice(at + 1)) {
+    const depth = line.search(/\S/);
+    if (depth !== -1 && (depth < indent || (depth === indent && !/^\s*[-\]]/.test(line)))) break;
+    list.push(line);
+  }
+  return list.flatMap((line) => line.replace(/\s#.*$/, "").match(/[A-Za-z0-9._/:-]*[A-Za-z0-9][A-Za-z0-9._/:-]*/g) ?? []);
 }
 
 function locateEntry(configText: string, key: string): { lines: string[]; start: number; end: number } {

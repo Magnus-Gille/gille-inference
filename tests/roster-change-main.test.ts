@@ -202,6 +202,33 @@ describe("roster-change --remove (INFER-750)", () => {
   });
 });
 
+describe("roster-change --remove real run, before the window (INFER-750)", () => {
+  const TWO = `${LIVE_TEXT}  "gone-1":\n    cmd: /bin/gone\n    ttl: 60\n`;
+  const start = (leftMs = 1800_000): Promise<void> => runMain("--remove", "--window-end", utc(Date.now() + leftMs), "--run-id", "r1");
+  beforeEach(() => {
+    put(join(host.root, "roster.json"), JSON.stringify({ ticket: "INFER-750", action: "remove", model: "gone-1", windowSeconds: 1800 }));
+    put(LIVE_CONFIG, TWO);
+  });
+  afterEach(() => put(LIVE_CONFIG, LIVE_TEXT));
+
+  it.each<[string, () => void, number, RegExp]>([
+    ["another config than the approved one", () => {
+      vi.stubEnv("ROSTER_APPROVED_RUNNER", RUNNER_COMMIT);
+      vi.stubEnv("ROSTER_APPROVED_CONFIG_SHA12", "0".repeat(12));
+    }, 1800_000, /config changed since/],
+    ["too little time left", () => {}, 600_000, /less than 23 minutes/],
+    ["an entry that is gone", () => put(LIVE_CONFIG, LIVE_TEXT), 1800_000, /exactly one entry 'gone-1', found 0/],
+  ])("refuses %s with a NO-GO receipt and no window", async (_name, disturb, left, want) => {
+    disturb();
+    await expect(start(left)).rejects.toThrow(want);
+    expect(receipts()).toEqual([expect.objectContaining({
+      mode: "remove", verdict: "NO-GO", windowOpened: false, windowClosed: true, mutated: false, attestationRemoved: false,
+      startError: expect.stringMatching(want) as string,
+    })]);
+    expect(gateway.requests).toEqual(["GET /admin/maintenance/window"]);
+  });
+});
+
 describe("roster-change real run, before the window", () => {
   const end = (): string => utc(Date.now() + 1800_000);
 

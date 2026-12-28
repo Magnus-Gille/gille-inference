@@ -199,8 +199,9 @@ describe("removal config (INFER-750)", () => {
     expect(rosterApprovalPinProblems(env, { ...inputs, configSha256: "d".repeat(64) }, "a".repeat(40), true)).not.toEqual([]);
     const summary = renderRosterSummary({
       config: parseRosterRemoveConfig(TEXT), model: "qwen35-122b-a10b", verdict: "GO", promoted: true, rolledBack: false,
-      restore: null, residency: [], windowClosed: true, closeError: null, anomaly: null, startError: null,
+      restore: null, residency: [], windowClosed: true, closeError: null, anomaly: null, startError: null, backupId: "manual-promotion-backup-x",
     });
+    expect(summary).toContain("- Config before the change: manual-promotion-backup-x.yaml");
     expect(summary).toContain("- Action: remove (weights and runtime stay on disk)");
     expect(summary).toContain("- Removed: yes");
   });
@@ -842,10 +843,10 @@ describe("executeRosterWindow state machine (INFER-609)", () => {
   });
 
   it("removes an entry, then its attestation, and restores the model that was loaded (INFER-750)", async () => {
-    const h = harness({ removeModel: "gone-1", modelsListed: [PREV_MODEL] });
+    const h = harness({ removeModel: "gone-1", modelsListed: [PREV_MODEL, "gone-1"] });
     const res = await h.run();
     expect(res).toMatchObject({
-      verdict: "GO", promoted: true, promoteOk: true, attestationWritten: false, attestationRemoved: true,
+      verdict: "GO", promoted: true, promoteOk: true, attestationWritten: false, attestationRemoved: true, backupId: "b",
       restoreTarget: PREV_MODEL, residency: [], residencyRead: true, windowClosed: true, keySelfRevoked: true,
     });
     expect(h.removeTransactionally).toHaveBeenCalledWith("gone-1", { restartCommand: ["/usr/bin/systemctl", "restart", "llama-swap"] });
@@ -863,16 +864,24 @@ describe("executeRosterWindow state machine (INFER-609)", () => {
     expect(h.getReleased()).toBe(true);
   });
 
+  it("does not start a removal of a model that llama-swap does not list (INFER-750)", async () => {
+    const h = harness({ removeModel: "gone-1", modelsListed: [PREV_MODEL] });
+    const res = await h.run();
+    expect(res).toMatchObject({ verdict: "NO-GO", mutated: false, windowClosed: true });
+    expect(res.childError).toContain("does not list gone-1");
+    expect(h.removeTransactionally).not.toHaveBeenCalled();
+  });
+
   it("keeps the attestation when a removal rolls back, and is NO-GO when it cannot be deleted (INFER-750)", async () => {
-    const back = harness({ removeModel: "gone-1", modelsListed: [PREV_MODEL], remove: async () => { throw new PromotionRolledBackError("restored"); } });
+    const back = harness({ removeModel: "gone-1", modelsListed: [PREV_MODEL, "gone-1"], remove: async () => { throw new PromotionRolledBackError("restored"); } });
     expect(await back.run()).toMatchObject({ verdict: "NO-GO", rolledBack: true, promoted: false, windowClosed: true, residency: [] });
     expect(back.removeAttestation).not.toHaveBeenCalled();
-    const stuck = harness({ removeModel: "gone-1", modelsListed: [PREV_MODEL], removeAttestation: () => { throw new Error("EROFS"); } });
+    const stuck = harness({ removeModel: "gone-1", modelsListed: [PREV_MODEL, "gone-1"], removeAttestation: () => { throw new Error("EROFS"); } });
     expect(await stuck.run()).toMatchObject({ verdict: "NO-GO", promoted: true, attestationRemoved: false });
   });
 
   it("retains the window when an interrupted removal leaves its recovery record (INFER-750)", async () => {
-    const h = harness({ removeModel: "gone-1", remove: async () => { throw new Error("crash"); }, pendingAfterFail: true, windowActiveAfter: true });
+    const h = harness({ removeModel: "gone-1", modelsListed: [PREV_MODEL, "gone-1"], remove: async () => { throw new Error("crash"); }, pendingAfterFail: true, windowActiveAfter: true });
     expect(await h.run()).toMatchObject({ verdict: "NO-GO", recoveryNeeded: true, windowClosed: false });
     expect(h.events).not.toContain("unload");
   });

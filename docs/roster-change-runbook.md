@@ -84,13 +84,19 @@ keeps describing the entry it last changed. The window, key, dry run, confirmati
 backup, rollback, restoration and `roster recover` are the same as for a change. What differs:
 
 - **It refuses before anything changes** when the entry is missing or ambiguous, when it is the only
-  one, when any other line of the live config that is not a comment still names the model (a preload
-  hook, a group, an alias or another entry's path), or when the model itself is loaded: residency must
-  be the same afterwards, so load another model or let it idle out first.
+  one, when any other line of the live config that is not a comment still names the model or one of its
+  aliases (a preload hook, a group), or when the model itself is loaded: residency must be the same
+  afterwards, so load another model or let it idle out first. It does not check whether another entry
+  uses the same weight files; check that before deleting them.
 - **Success means** that llama-swap lists exactly the models it listed before, without this one. Any
   other list restores the backup. The model's attestation is deleted only after that.
 - **It deletes no files.** Weights and runtime stay until the owner approves the deletion in a separate
-  step. Until then the way back is the backup named in the receipt, or a new `add` with a reviewed spec.
+  step. Until then the way back is a new `add` with a reviewed spec. Write it from the old entry in
+  `<backupId>.yaml` beside the live config (the receipt and summary name it). Never copy that file back
+  or restart by hand (INFER-563).
+- **If only the attestation is left** (the receipt says `promoted: true`, `attestationRemoved: false`),
+  a rerun refuses because the entry is already gone. Run `op roster remove abort`, then delete
+  `/etc/gille-inference/attestations/<model>.json` as root with the owner's approval.
 - Remove the model's `HOMESERVER_HOST_MEMORY_MODEL_BUDGETS_GIB` entry afterwards; a budget for a model
   that is not served is harmless but misleading.
 

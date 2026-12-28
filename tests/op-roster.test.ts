@@ -558,6 +558,18 @@ describe("op roster remove (INFER-750)", () => {
     expect(errorCode(left)).toBe("FINISH_NOT_VERIFIED");
   });
 
+  it("leaves another procedure's key alone on abort", async () => {
+    const host = removeHost();
+    host.receipt = { attestationWritten: false, attestationRemoved: false, promoteOk: true };
+    finishOnWait(host, { clean: false });
+    expect(await removeEngine(host).dispatch("run")).toBe(1);
+    expect(host.activeKeys()).toHaveLength(1);
+    await act(host, "abort"); // `op roster abort`
+    expect(host.activeKeys()).toHaveLength(1);
+    expect(await removeEngine(host).dispatch("abort")).toBe(0);
+    expect(host.activeKeys()).toEqual([]);
+  });
+
   it("is reached with `op roster remove`, and its plan changes nothing", async () => {
     const host = removeHost();
     expect(await opMain(["roster", "remove", "plan"], host)).toBe(0);
