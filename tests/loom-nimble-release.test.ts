@@ -129,12 +129,13 @@ describe("the way back to PyTorch", () => {
     writeFileSync(spec.serverScript, "script", { mode: 0o644 });
     const config = { ...backConfig, native: { ...backConfig.native!, serverScriptSha256: sha("script") } };
     for (const path of artifactPaths(spec)) expect(await nativePinProblems(spec, config, (p) => (p === path ? "not root's" : null))).toEqual(["not root's"]);
-    if (process.getuid!() !== 0) return; // the tree check wants root's files
-    expect(await nativePinProblems(spec, config, () => null)).toEqual([]);
-    expect(await nativePinProblems(spec, backConfig, () => null)).toEqual([expect.stringMatching(/server script sha256/)]);
+    const problems = (c: typeof config) => nativePinProblems(spec, c, () => null, process.getuid!());
+    for (const d of ["adapter", "release", "release/bin"]) chmodSync(join(dir, d), 0o755);
+    expect(await problems(config)).toEqual([]);
+    expect(await problems(backConfig)).toEqual([expect.stringMatching(/server script sha256/)]);
     writeFileSync(join(dir, "adapter/json.py"), "");
     chmodSync(join(dir, "adapter/json.py"), 0o666);
-    expect(await nativePinProblems(spec, config, () => null)).toEqual([expect.stringMatching(/json\.py is group- or world-writable/)]);
+    expect(await problems(config)).toEqual([expect.stringMatching(/json\.py is group- or world-writable/)]);
   });
 
   it("walks the whole release for files that others can change", () => {

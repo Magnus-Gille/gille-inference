@@ -407,6 +407,7 @@ export async function nativePinProblems(
   spec: NativeServingSpec,
   config: RosterConfig,
   pathProblem: (path: string) => string | null = rootOnlyPathProblem,
+  ownerUid = 0,
 ): Promise<string[]> {
   const pins = config.native;
   if (pins === undefined) return ["the config has no native pins"];
@@ -417,7 +418,7 @@ export async function nativePinProblems(
     }
     // Python also imports from the script's own directory, so nothing in it may be open to others.
     for (const root of [dirname(dirname(spec.runtimeBin)), dirname(spec.serverScript)]) {
-      const problem = rootOnlyTreeProblem(root, pathProblem);
+      const problem = rootOnlyTreeProblem(root, pathProblem, ownerUid);
       if (problem !== null) return [problem];
     }
     return (await sha256File(spec.serverScript)) === pins.serverScriptSha256 ? [] : ["the server script sha256 does not match the config"];
