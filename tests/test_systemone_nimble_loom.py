@@ -234,8 +234,14 @@ class ProcessTests(unittest.TestCase):
                 self.assert_gone(pid)
                 self.assertEqual(list(Path(directory).glob("nimble-*")), [])
 
+    def test_only_the_start_up_question_may_take_as_long_as_a_start(self):
+        with mock.patch.object(adapter.llama, "request_json", return_value={}) as request:
+            post = adapter.make_post("/unused", mock.Mock())
+            for _ in range(3):
+                post({})
+        self.assertEqual([call.args[4] for call in request.call_args_list], [600, 120, 120])
+
     def test_a_request_that_hangs_ends_and_stops_the_server(self):
-        self.assertEqual(adapter.REQUEST_TIMEOUT_SECONDS, 120)
         with tempfile.TemporaryDirectory() as directory, socket.socket(socket.AF_UNIX) as silent:
             path = str(Path(directory) / "loom.sock")
             silent.bind(path)
@@ -243,7 +249,7 @@ class ProcessTests(unittest.TestCase):
             child = subprocess.Popen(["sleep", "60"])
             self.addCleanup(child.wait)
             self.addCleanup(child.kill)
-            with mock.patch.object(adapter, "REQUEST_TIMEOUT_SECONDS", 0.2), self.assertRaises(TimeoutError):
+            with mock.patch.object(adapter.llama, "STARTUP_TIMEOUT_SECONDS", 0.2), self.assertRaises(TimeoutError):
                 adapter.make_post(path, child)({})
             self.assertEqual(child.wait(5), -signal.SIGKILL)
 
