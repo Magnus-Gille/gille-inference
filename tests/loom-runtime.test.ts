@@ -1,7 +1,7 @@
 /** Loom in production (INFER-537): spec, roster pins, installer and the launcher in front of loom-serve. */
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
-import { appendFileSync, chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { request } from "node:http";
 import { tmpdir } from "node:os";
@@ -153,6 +153,44 @@ ${call}`, dir], { encoding: "utf8" });
     expect(refused.status).not.toBe(0);
     expect(refused.stderr).toMatch(/does not match its pinned/);
     expect(spawnSync("ls", ["-A", join(bad.dir, "base")], { encoding: "utf8" }).stdout.trim()).toBe(".lock");
+  });
+
+  it("links the unchanged files of an earlier release and copies only the rest (INFER-745)", () => {
+    const old = release("engine");
+    const oldName = `x-${sha(old.manifest).slice(0, 12)}`;
+    const pins = `D / "loom-server.py", "${sha(readFileSync(LAUNCHER))}"`;
+    const owner = "reuse = m.reusable; m.reusable = lambda a, b: reuse(a, b, os.getuid())\n";
+    expect(inDir(old.dir, `m.install(D / "tree", D / "manifest.json", "${sha(old.manifest)}", ${pins}, m.BASE / "${oldName}")`).stderr).toBe("");
+    // The next package: another server, the same weights. The staged weights are gone, so only a link can supply them.
+    const next = release("repaired engine");
+    const name = `x-${sha(next.manifest).slice(0, 12)}`;
+    const stage = (from: string, to: string): void => { mkdirSync(dirname(join(old.dir, to)), { recursive: true }); copyFileSync(join(next.dir, from), join(old.dir, to)); };
+    stage("tree/bin/loom-serve", "next/bin/loom-serve");
+    stage("manifest.json", "next.json");
+    const install = (earlier: string): string => `${owner}m.install(D / "next", D / "next.json", "${sha(next.manifest)}", ${pins}, m.BASE / "${name}", ${earlier})`;
+    expect(inDir(old.dir, install('m.BASE / "x-000000000000"')).stderr).toMatch(/no earlier release/);
+    expect(inDir(old.dir, install('D / "tree"')).stderr).toMatch(/another directory of/);
+    const done = inDir(old.dir, install(`m.BASE / "${oldName}"`));
+    expect(done.stderr).toBe("");
+    expect(done.stdout).toMatch(/installed 3 files .*\(2 linked from x-/);
+    const [a, b] = [oldName, name].map((n) => join(old.dir, "base", n, "tree"));
+    expect(statSync(join(b!, "package/parameter/w.gguf")).ino).toBe(statSync(join(a!, "package/parameter/w.gguf")).ino);
+    expect(readFileSync(join(b!, "bin/loom-serve"), "utf8")).toBe("repaired engine");
+    expect(readFileSync(join(a!, "bin/loom-serve"), "utf8")).toBe("engine");
+    expect(inDir(old.dir, install(`m.BASE / "${oldName}"`)).stdout).toMatch(/already installed and verified/);
+  });
+
+  it("does not link a file whose bytes changed in the earlier release", () => {
+    const r = release("engine");
+    const call = `print(m.reusable(D, {"path": "package/parameter/w.gguf", "bytes": 7, "sha256": "${sha("weights")}"}, os.getuid()))`;
+    const file = join(r.dir, "tree/package/parameter/w.gguf");
+    chmodSync(file, 0o444);
+    expect(inDir(r.dir, call).stdout).toMatch(/True/);
+    chmodSync(file, 0o644);
+    expect(inDir(r.dir, call).stdout).toMatch(/False/);
+    writeFileSync(file, "WEIGHTS");
+    chmodSync(file, 0o444);
+    expect(inDir(r.dir, call).stdout).toMatch(/False/);
   });
 
   it("refuses to write below a path that is not root's alone", () => {

@@ -243,6 +243,8 @@ is copied to a root-owned release under `/opt`, which the unit can already read;
 changes. After `scripts/stage-loom-canary.py` has staged the package and the owner has approved the two
 hashes:
 `sudo /usr/bin/python3 -I scripts/install-loom-runtime.py install <staged-root> <manifest> <manifest-sha256> deploy/loom-server.py <launcher-sha256> /opt/gille-inference/loom/<name>-<manifest12>`.
+Add an earlier release directory as the last argument to hard-link the files that did not change (an update that keeps
+the weights then needs almost no disk); every linked file is hashed first, and either release can be removed later.
 It hashes the bytes it copies, keeps 60 GB of disk free, publishes with one rename and is a verified
 no-op when the release exists; `verify` re-checks it without root. `loom-serve` has unauthenticated
 model administration on its listener, so [`loom-server.py`](loom-server.py) gives it only a UNIX
