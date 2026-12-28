@@ -29,7 +29,8 @@ export const LOOM_MODEL_IDS: ReadonlySet<string> = new Set(["qwen4-35b-a3b-loom"
 /**
  * Package manifests whose programs enforce JSON formats and forced tool calls, by sha256:
  * deploy/canary/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-sdk-0.3.0.json, and the same package with the repaired
- * server (INFER-745, …-tools-prefix-sdk-0.3.0.json). A new package gets its own line after its own measurement. The tables in json-constraint.ts and tool-call-constraint.ts must match it.
+ * server (INFER-745, …-tools-prefix-sdk-0.3.0.json). A new package gets its own line after its own
+ * measurement. The tables in json-constraint.ts and tool-call-constraint.ts must match it.
  */
 export const LOOM_CONSTRAINT_MANIFESTS: ReadonlySet<string> = new Set([
   "6a12716d98d2fc8a634c99d99dd64cb9f521e26d1815c18cfe1eadc28fa2366b",
