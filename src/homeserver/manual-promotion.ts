@@ -27,6 +27,7 @@ const SPEC_FIELDS = new Set([
   "runtime_kind",
   "server_script",
   "checkpoint",
+  "llama_server",
   "gguf",
   "runtime_bin",
   "ctx",
@@ -108,6 +109,8 @@ export interface NativeServingSpec {
   runtimeBin: string;
   serverScript: string;
   checkpoint: string;
+  /** INFER-731: the adapter runs these weights in a llama-server child instead of in PyTorch. */
+  llama: { serverBin: string; gguf: string } | null;
   ttl: number;
 }
 
@@ -341,8 +344,9 @@ export function parseManualSpec(text: string): ManualServingSpec {
   if (raw.has("runtime_kind") && !native) fail("spec field 'runtime_kind' must be 'native', 'gufo' or 'loom'");
   if (native) {
     const nativeFields = new Set(["key", "api", "runtime_kind", "runtime_bin", "server_script", "checkpoint", "ttl"]);
+    const llamaFields = ["llama_server", "gguf"];
     for (const field of raw.keys()) {
-      if (!nativeFields.has(field)) fail(`field '${field}' is not supported by a native runtime`);
+      if (!nativeFields.has(field) && !llamaFields.includes(field)) fail(`field '${field}' is not supported by a native runtime`);
     }
     for (const field of nativeFields) {
       if (!raw.has(field)) fail(`missing required spec field '${field}'`);
@@ -352,11 +356,22 @@ export function parseManualSpec(text: string): ManualServingSpec {
       fail("native runtime key must be a reviewed decision model");
     }
     if (raw.get("api") !== "systemone") fail("native runtime requires the System One API");
+    const llama = llamaFields.some((field) => raw.has(field));
+    if (llama && !llamaFields.every((field) => raw.has(field))) fail("spec fields 'llama_server' and 'gguf' must be set together");
+    if (llama && key !== "bespoke-nimble-9b") fail("only bespoke-nimble-9b has a reviewed llama.cpp adapter");
+    // Each adapter script takes only its own arguments, so a mix-up must fail here and not at start.
+    if (llama !== (raw.get("server_script") ?? "").endsWith("/systemone-nimble-llama.py")) {
+      fail("'llama_server' and 'gguf' belong to systemone-nimble-llama.py, and that script needs both");
+    }
     return {
       runtimeKind: "native", key, api: "systemone",
       runtimeBin: commandPath(raw.get("runtime_bin"), "runtime_bin"),
       serverScript: commandPath(raw.get("server_script"), "server_script"),
       checkpoint: commandPath(raw.get("checkpoint"), "checkpoint"),
+      llama: llama ? {
+        serverBin: commandPath(raw.get("llama_server"), "llama_server"),
+        gguf: commandPath(raw.get("gguf"), "gguf"),
+      } : null,
       ttl: boundedInt(parseIntStrict(raw.get("ttl") ?? "", "ttl"), "ttl", 60, 86400),
     };
   }
@@ -423,7 +438,7 @@ export function parseManualSpec(text: string): ManualServingSpec {
 }
 
 const OTHER_ENGINE_FIELDS = [
-  "sessions", "speculative", "draft_model", "server_script", "checkpoint", "draft_depth", "memory_gib", "image",
+  "sessions", "speculative", "draft_model", "server_script", "checkpoint", "llama_server", "draft_depth", "memory_gib", "image",
 ] as const;
 
 const GUFO_FIELDS = new Set([
@@ -512,7 +527,12 @@ function parseLoomSpec(raw: Map<string, string>): LoomServingSpec {
 /** Paths a spec requires on disk before the roster may be touched. */
 function requiredArtifacts(spec: ManualServingSpec): Array<readonly [string, string]> {
   if ("runtimeKind" in spec && spec.runtimeKind === "native") {
-    return [["runtime binary", spec.runtimeBin], ["server script", spec.serverScript], ["checkpoint", spec.checkpoint]];
+    return [["runtime binary", spec.runtimeBin], ["server script", spec.serverScript], ["checkpoint", spec.checkpoint],
+      ...(spec.llama === null ? [] : [
+        ["llama-server", spec.llama.serverBin], ["gguf", spec.llama.gguf],
+        // The llama.cpp adapter loads the PyTorch adapter's contract code from the same directory.
+        ["shared adapter script", spec.serverScript.replace(/[^/]+$/, "systemone-native-server.py")],
+      ] as [string, string][])];
   }
   if ("runtimeKind" in spec) {
     const paths: Array<readonly [string, string]> = [["runtime launcher", spec.runtimeBin], ["served GGUF", spec.gguf]];
@@ -573,6 +593,7 @@ export function renderManualEntry(spec: ManualServingSpec): string {
       `  "${spec.key}":`,
       "    cmd: |",
       `      ${spec.runtimeBin} ${spec.serverScript} --model ${spec.key} --checkpoint ${spec.checkpoint} --port \${PORT}`,
+      ...(spec.llama === null ? [] : [`      --llama-server ${spec.llama.serverBin} --gguf ${spec.llama.gguf}`]),
       "    checkEndpoint: /health",
       `    ttl: ${spec.ttl}`,
       "",

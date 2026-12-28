@@ -1,0 +1,16 @@
+# Nimble on llama.cpp behind the same key and customer contract (INFER-731). Not live: paths are
+# placeholders, and docs/nimble-llamacpp-plan.md lists the checks that come before promotion.
+# Weights: our own Q8_0 conversion of the Apache-2.0 package in bespoke-nimble-9b.yaml. Do not use
+# ggml-org/Bespoke-Nimble-9B-v3-GGUF: those are other weights under CC BY-NC 4.0.
+# GGUF SHA256: cd71a80a8a5edba9d756b32ac298bfa21fdae266cf93c90820e1e8f164685068 (reference conversion, see the plan)
+# Runtime: llama.cpp v1.2.0, commit 7b923e60af99239b876f33c192b736623ab573cf. The runtime_bin Python
+# needs transformers for the tokenizer; it does not load PyTorch weights.
+key: bespoke-nimble-9b
+api: systemone
+runtime_kind: native
+runtime_bin: /operator-resolve/nimble-runtime/bin/python
+server_script: /home/magnus/home-server-eval/scripts/systemone-nimble-llama.py
+checkpoint: /operator-resolve/models/Bespoke-Nimble-9B
+llama_server: /operator-resolve/llama.cpp-v1.2.0/bin/llama-server
+gguf: /operator-resolve/models/Bespoke-Nimble-9B-Q8_0.gguf
+ttl: 1800
