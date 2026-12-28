@@ -594,6 +594,7 @@ async function processJob(ctx: WorkerCtx, id: string): Promise<void> {
       ctx.cfg.imageJobTimeoutMs,
       spec.abort.signal
     );
+    if (spec.energy !== undefined) await energyMeter()?.finish(spec.energy);
     finalizeSuccess(ctx, id, spec, b64, Date.now() - start);
   } catch (err) {
     if (spec.cancelled) return; // cancelJob already settled the row + refund

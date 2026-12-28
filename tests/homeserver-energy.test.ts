@@ -96,6 +96,25 @@ describe("EnergyMeter", () => {
     await meter.sample();
     const handle = meter.begin();
     expect(await meter.finish(handle)).not.toBeNull();
+    // Only the first response waits for it.
+    const next = meter.begin();
+    const start = performance.now();
+    await meter.finish(next);
+    expect(performance.now() - start).toBeLessThan(100);
+  });
+});
+
+describe("a slow start", () => {
+  it("judges a short request by a reading at its end, not only at its start", async () => {
+    const { meter, to, clock } = meterAt(10);
+    await to(0);
+    const handle = meter.begin();
+    await to(0);
+    const end = to(900, 100);
+    const reading = await meter.finish(handle);
+    await end;
+    expect(clock.ms).toBe(900);
+    expect(joules(reading!.energyKwh)).toBeCloseTo(0.9 * 55, 6);
   });
 });
 
@@ -160,6 +179,12 @@ describe("EmissionsInjector", () => {
     expect(JSON.parse(out.slice(6))).toEqual({ ...body, usage: { total_tokens: 2, emissions } });
   });
 
+  it("sends ordinary chunks on in the same turn", () => {
+    const stream = new EmissionsInjector(async () => emissions);
+    stream.write('data: {"choices":[]}\n\n');
+    expect(String(stream.read())).toBe('data: {"choices":[]}\n\n');
+  });
+
   it("passes everything through when nothing was measured, and lines too long to hold", async () => {
     const plain = 'data: {"choices":[],"usage":{"total_tokens":2}}\n\n';
     expect((await run([plain], null)).out).toBe(plain);
@@ -210,12 +235,15 @@ describe("usage per key", () => {
     row({ keyHash: "h2", energyKwh: 9, energyShareMs: 9 }); // the same alias, another key
     row({ admission: "busy" });
     row({ route: "/mcp" });
+    row({ route: "/admin/models/load" });
     row({ node: "orin" });
     const today = new Date().toISOString().slice(0, 10);
     const period = { startDate: today, endDate: today };
     const usage = queryApiKeyUsage(getDb(), { alias: "a", keyHash: "h1" }, period, cfg);
     expect(usage).toMatchObject({ requests: 3, measured_requests: 2, prompt_tokens: 30, completion_tokens: 15 });
     expect(usage.emissions).toEqual(toApiEmissions({ energyKwh: 0.003, shareMs: 1500 }, cfg));
+    const plan = getDb().prepare("EXPLAIN QUERY PLAN SELECT 1 FROM request_log WHERE alias = 'a' AND +node = 'm5' AND ts >= 1 AND ts < 2").all();
+    expect(JSON.stringify(plan)).toContain("idx_request_log_alias_ts");
     expect(usage.daily.map((d) => [d.date, d.requests])).toEqual([[today, 3]]);
     expect(usage.models.map((m) => [m.model, m.requests, m.measured_requests])).toEqual([["m1", 1, 1], ["m2", 2, 1]]);
     expect(queryApiKeyUsage(getDb(), { alias: "none", keyHash: "x" }, period, cfg))

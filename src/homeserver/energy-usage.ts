@@ -54,14 +54,15 @@ export interface ApiKeyUsage extends UsageCounts {
   models: (UsageCounts & { model: string })[];
 }
 
-interface GroupRow {
-  label: string | null;
+interface UsageRow {
+  date: string;
+  model: string;
   requests: number;
   measured: number;
-  prompt_tokens: number;
-  completion_tokens: number;
-  energy_kwh: number;
-  share_ms: number;
+  promptTokens: number;
+  completionTokens: number;
+  energyKwh: number;
+  shareMs: number;
 }
 
 /** A minted key is matched on its hash, so an alias that is later reused never shows old rows. */
@@ -73,43 +74,46 @@ export function queryApiKeyUsage(
   period: { startDate: string; endDate: string },
   cfg: EnergyConfig,
 ): ApiKeyUsage {
-  const group = (label: string): GroupRow[] => db.prepare(`
-    SELECT ${label} AS label,
+  // `+node` keeps SQLite on the (alias, ts) index; the node indexes would walk every M5 row.
+  const rows = db.prepare(`
+    SELECT strftime('%Y-%m-%d', ts / 1000, 'unixepoch') AS date, model,
       COUNT(*) AS requests,
       COUNT(energy_kwh) AS measured,
-      COALESCE(SUM(prompt_tokens), 0) AS prompt_tokens,
-      COALESCE(SUM(completion_tokens), 0) AS completion_tokens,
-      COALESCE(SUM(energy_kwh), 0) AS energy_kwh,
-      COALESCE(SUM(energy_share_ms), 0) AS share_ms
+      COALESCE(SUM(prompt_tokens), 0) AS promptTokens,
+      COALESCE(SUM(completion_tokens), 0) AS completionTokens,
+      COALESCE(SUM(energy_kwh), 0) AS energyKwh,
+      COALESCE(SUM(energy_share_ms), 0) AS shareMs
     FROM request_log
     WHERE alias = @alias AND (@keyHash IS NULL OR key_hash = @keyHash)
-      AND node = 'm5' AND admission = 'admitted' AND route <> '/mcp'
+      AND +node = 'm5' AND admission = 'admitted' AND route <> '/mcp' AND route NOT LIKE '/admin/%'
       AND ts >= @from AND ts < @to
-    GROUP BY label ORDER BY label
+    GROUP BY 1, 2 ORDER BY 1, 2
   `).all({
     alias: subject.alias,
     keyHash: subject.keyHash,
     from: Date.parse(`${period.startDate}T00:00:00Z`),
     to: Date.parse(`${period.endDate}T00:00:00Z`) + DAY_MS,
-  }) as GroupRow[];
-  const counts = (row: GroupRow): UsageCounts => ({
-    requests: row.requests,
-    measured_requests: row.measured,
-    prompt_tokens: row.prompt_tokens,
-    completion_tokens: row.completion_tokens,
-    emissions: row.measured === 0
-      ? null : toApiEmissions({ energyKwh: row.energy_kwh, shareMs: row.share_ms }, cfg),
-  });
-  const empty: GroupRow = {
-    label: null, requests: 0, measured: 0, prompt_tokens: 0, completion_tokens: 0, energy_kwh: 0, share_ms: 0,
+  }) as UsageRow[];
+  const total = (group: UsageRow[]): UsageCounts => {
+    const sum = (field: "requests" | "measured" | "promptTokens" | "completionTokens" | "energyKwh" | "shareMs"): number =>
+      group.reduce((acc, row) => acc + row[field], 0);
+    const measured = sum("measured");
+    return {
+      requests: sum("requests"),
+      measured_requests: measured,
+      prompt_tokens: sum("promptTokens"),
+      completion_tokens: sum("completionTokens"),
+      emissions: measured === 0 ? null : toApiEmissions({ energyKwh: sum("energyKwh"), shareMs: sum("shareMs") }, cfg),
+    };
   };
+  const labels = (field: "date" | "model"): string[] => [...new Set(rows.map((row) => row[field]))].sort();
   return {
     object: "api_key.usage",
     id: subject.alias,
     start_date: period.startDate,
     end_date: period.endDate,
-    ...counts(group("NULL")[0] ?? empty),
-    daily: group("strftime('%Y-%m-%d', ts / 1000, 'unixepoch')").map((row) => ({ date: row.label!, ...counts(row) })),
-    models: group("model").map((row) => ({ model: row.label!, ...counts(row) })),
+    ...total(rows),
+    daily: labels("date").map((date) => ({ date, ...total(rows.filter((row) => row.date === date)) })),
+    models: labels("model").map((model) => ({ model, ...total(rows.filter((row) => row.model === model)) })),
   };
 }

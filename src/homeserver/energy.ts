@@ -144,6 +144,8 @@ export class EnergyMeter {
   private segmentStart: number;
   private last: { at: number; watts: number } | null = null;
   private inFlight: Promise<void> | null = null;
+  /** The current read has already kept one response waiting; no other waits for it. */
+  private stalled = false;
   private host: HostEnergy = { energyKwh: 0, activeKwh: 0, measuredMs: 0 };
 
   constructor(
@@ -170,7 +172,7 @@ export class EnergyMeter {
     this.inFlight ??= this.readWatts()
       .catch(() => null)
       .then((watts) => this.apply(watts))
-      .finally(() => { this.inFlight = null; });
+      .finally(() => { this.inFlight = null; this.stalled = false; });
     return this.inFlight;
   }
 
@@ -179,10 +181,8 @@ export class EnergyMeter {
     if (!handle.ended) {
       const at = this.now();
       this.cut(at);
-      const last = this.last !== null && at - this.last.at <= MAX_GAP_MS ? this.last : null;
       for (const { ms, handles } of this.pending) {
-        if (!handles.includes(handle)) continue;
-        this.credit(handle, ms, handles.length, last?.watts ?? null);
+        if (handles.includes(handle)) this.credit(handle, ms, handles.length, this.last?.watts ?? null);
       }
       handle.ended = true;
       this.active.delete(handle);
@@ -192,11 +192,13 @@ export class EnergyMeter {
 
   /** Like `end`, with a fresh reading first, so that a short request is not judged by an idle one. */
   async finish(handle: EnergyHandle): Promise<EnergyReading | null> {
-    if (!handle.ended) {
+    if (!handle.ended && !this.stalled) {
       let timer: NodeJS.Timeout | undefined;
       await Promise.race([
         this.sample(),
-        new Promise<void>((resolve) => { timer = setTimeout(resolve, FINAL_SAMPLE_WAIT_MS); }),
+        new Promise<void>((resolve) => { 
+          timer = setTimeout(() => { this.stalled = true; resolve(); }, FINAL_SAMPLE_WAIT_MS);
+        }),
       ]);
       clearTimeout(timer);
     }
@@ -218,6 +220,15 @@ export class EnergyMeter {
 
   private cut(at: number): void {
     const ms = at - this.segmentStart;
+    if (this.last === null || at - this.last.at > MAX_GAP_MS) {
+      // Too long without a reading: nothing since the last one can be measured.
+      for (const { handles } of this.pending) for (const handle of handles) if (!handle.ended) handle.complete = false;
+      if (ms > 0) for (const handle of this.active) handle.complete = false;
+      this.pending = [];
+      this.last = null;
+      this.segmentStart = at;
+      return;
+    }
     if (ms > 0) this.pending.push({ ms, handles: [...this.active] });
     this.segmentStart = at;
   }
@@ -231,8 +242,7 @@ export class EnergyMeter {
   private apply(watts: number | null): void {
     const at = this.now();
     this.cut(at);
-    const joined = watts !== null && this.last !== null && at - this.last.at <= MAX_GAP_MS;
-    const mean = joined ? (this.last!.watts + watts) / 2 : null;
+    const mean = watts !== null && this.last !== null ? (this.last.watts + watts) / 2 : null;
     for (const { ms, handles } of this.pending) {
       for (const handle of handles) if (!handle.ended) this.credit(handle, ms, handles.length, mean);
       if (mean === null) continue;
@@ -363,6 +373,10 @@ function isFinalUsageChunk(body: unknown): body is JsonObject & { usage: JsonObj
     || choices.some((choice) => isObject(choice) && typeof choice["finish_reason"] === "string");
 }
 
+function mayCarryUsage(line: string): boolean {
+  return line.startsWith("data:") && line.includes('"usage"');
+}
+
 /**
  * Adds `usage.emissions` to the final usage chunk of an SSE stream. Every other line passes through
  * unchanged, as soon as it is complete. Never fails a stream.
@@ -378,7 +392,7 @@ export class EmissionsInjector extends Transform {
   }
 
   private async line(line: string): Promise<string> {
-    if (!line.startsWith("data:") || !line.includes('"usage"')) return line;
+    if (!mayCarryUsage(line)) return line;
     try {
       const body = JSON.parse(line.slice(5)) as unknown;
       if (!isFinalUsageChunk(body)) return line;
@@ -391,32 +405,38 @@ export class EmissionsInjector extends Transform {
     }
   }
 
-  private async consume(text: string, final: boolean): Promise<string> {
+  /** The complete lines so far. A line too long to hold comes in pieces, never examined. */
+  private completeLines(text: string, final: boolean): { text: string; whole: boolean }[] {
     this.partial += text;
-    let out = "";
+    const lines: { text: string; whole: boolean }[] = [];
     let start = 0;
-    for (;;) {
-      const newline = this.partial.indexOf("\n", start);
-      if (newline === -1) break;
-      const line = this.partial.slice(start, newline + 1);
-      start = newline + 1;
-      out += this.oversized ? line : await this.line(line);
+    for (let newline = this.partial.indexOf("\n"); newline !== -1; newline = this.partial.indexOf("\n", start)) {
+      lines.push({ text: this.partial.slice(start, newline + 1), whole: !this.oversized });
       this.oversized = false;
+      start = newline + 1;
     }
     this.partial = this.partial.slice(start);
-    if (final || this.oversized || this.partial.length > MAX_PARTIAL_LINE_CHARS) {
-      out += final && !this.oversized ? await this.line(this.partial) : this.partial;
-      this.oversized = this.partial !== "" || this.oversized;
+    if (this.partial !== "" && (final || this.oversized || this.partial.length > MAX_PARTIAL_LINE_CHARS)) {
+      lines.push({ text: this.partial, whole: final && !this.oversized });
+      this.oversized = true;
       this.partial = "";
     }
-    return out;
+    return lines;
   }
 
   private forward(text: string, final: boolean, callback: TransformCallback): void {
-    this.consume(text, final).then(
-      (out) => callback(null, out === "" ? undefined : out),
-      (error: unknown) => callback(error as Error),
-    );
+    const lines = this.completeLines(text, final);
+    const done = (out: string): void => callback(null, out === "" ? undefined : out);
+    // Ordinary chunks go out at once, so that a stream cut short keeps its order.
+    if (!lines.some((line) => line.whole && mayCarryUsage(line.text))) {
+      done(lines.map((line) => line.text).join(""));
+      return;
+    }
+    void (async () => {
+      let out = "";
+      for (const line of lines) out += line.whole ? await this.line(line.text) : line.text;
+      return out;
+    })().then(done);
   }
 
   override _transform(chunk: Buffer, _encoding: BufferEncoding, callback: TransformCallback): void {

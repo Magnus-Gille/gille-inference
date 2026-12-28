@@ -98,6 +98,8 @@ covers the last 30 days. Berget publishes no response schema, so the body is our
 ```
 
 - `{id}` is `me` or the key's own alias. Any other id answers `404`, whether or not it exists.
+- Keys limited to certain routes (`ask`, `render`, `tts`, `maintenance`, monitor and connector sign-ins)
+  cannot call it. An admin key can read their use by alias.
 - History follows the exact key: after a rotation, `me` starts from zero.
 - Shared static keys are refused, because their users would see each other's use.
 - An admin key can read any alias, and also gets `host.daily`: `energy_kwh` for the SoC around the clock,

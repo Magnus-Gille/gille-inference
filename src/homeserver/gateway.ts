@@ -1771,7 +1771,7 @@ async function runAdmitted(input: {
     // the canonical served model only.
     if (result.ttftMs !== null) recordTtft(lctx.model, result.ttftMs);
   } finally {
-    settleEnergy(lctx);
+    await finishEmissions(lctx);
     settlePostAdmissionUsage({
       release,
       principal,
@@ -2841,6 +2841,7 @@ async function handleChatProxy(
     // billed NOTHING (ZERO_RESULT) since no clean completion was produced.
     let streamFailed = false;
     let identityMismatch = false;
+    let detachInjector = (): void => {};
     try {
       await new Promise<void>((resolve, reject) => {
         nodeStream.on("error", reject);
@@ -2883,11 +2884,17 @@ async function handleChatProxy(
           });
           relay = nodeStream.pipe(guard);
         }
-        if (energyHandles.has(lctx)) relay = relay.pipe(new EmissionsInjector(() => finishEmissions(lctx)));
+        if (energyHandles.has(lctx)) {
+          const injector = new EmissionsInjector(() => finishEmissions(lctx));
+          // After a cut the handler writes the last frame itself; nothing may follow it.
+          detachInjector = () => { injector.unpipe(res); };
+          relay = relay.pipe(injector);
+        }
         relay.on("end", resolve);
         relay.pipe(res, { end: false });
       });
     } catch (relayErr) {
+      detachInjector();
       if (relayErr instanceof ServedIdentityMismatchError) identityMismatch = true;
       else streamFailed = true;
     }
@@ -3665,6 +3672,7 @@ async function handleDelegate(
   memoryDeps: HostMemoryAdmissionDeps,
   preclaimed?: PreclaimedDelegateAdmission,
 ): Promise<MeteredResult> {
+  if (params.nodeId === "orin") dropEnergy(lctx);
   let learningTaskGatewayEcho = preclaimed?.gatewayEcho;
   let learningTaskAdmissionId = preclaimed?.admissionId;
   if (preclaimed === undefined && params.learningTaskStamp !== undefined) {
@@ -5953,6 +5961,14 @@ function noteEnergy(lctx: LogCtx, reading: EnergyReading | null): void {
   if (reading === null) return;
   lctx.energyKwh = reading.energyKwh;
   lctx.energyShareMs = reading.shareMs;
+}
+
+/** The work turned out to run on another machine. */
+function dropEnergy(lctx: LogCtx): void {
+  const handle = energyHandles.get(lctx);
+  if (handle === undefined) return;
+  energyMeter()?.end(handle);
+  energyHandles.delete(lctx);
 }
 
 /** Stop counting for this request. Safe to call again, and for a request that never started. */
@@ -8984,6 +9000,7 @@ export async function handleRequest(
         console.error("[credential-lifecycle] failed to record successful key use", err);
       }
     }
+    if (energyHandles.has(lctx)) await finishEmissions(lctx); // audio and images; the rest are done already
     if (!suppressRequestTelemetry) emitRequestTelemetry(lctx, cfg, logThis);
   }
 }

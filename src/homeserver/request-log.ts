@@ -151,7 +151,8 @@ function ensureSchema(db: Database.Database): void {
       compute_filter_epoch TEXT
     );
     CREATE INDEX IF NOT EXISTS idx_request_log_ts    ON request_log(ts);
-    CREATE INDEX IF NOT EXISTS idx_request_log_alias ON request_log(alias);
+    DROP INDEX IF EXISTS idx_request_log_alias;
+    CREATE INDEX IF NOT EXISTS idx_request_log_alias_ts ON request_log(alias, ts);
     CREATE INDEX IF NOT EXISTS idx_request_log_model ON request_log(model);
   `);
   const cols = db.prepare(`PRAGMA table_info(request_log)`).all() as Array<{ name: string }>;
