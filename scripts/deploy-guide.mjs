@@ -31,6 +31,15 @@ const FULL_SHA = /^[0-9a-f]{40}$/;
 const LIVE_ARG = /^(?:[0-9a-f]{12}|none)$/;
 const APPROVAL_REF = /^[A-Za-z0-9_:/.-]{8,200}$/;
 const CONFIRM_WORD = "driftsätt";
+const ACTIVITY_MAX_AGE_S = 90; // The gateway writes the file every 15 s.
+// Read-only and without a key: the units deploy-gateway.sh refuses on, then the gateway's own activity file.
+const READ_ACTIVITY = [
+  "units=$(timeout 10 systemctl list-units --state=active,activating,deactivating,reloading --no-legend --plain 'canary-*.service' 'gate-b-*.service' 'roster-*.service') || exit 1",
+  'printf "%s\n" "$units"',
+  "echo ---",
+  "date +%s",
+  "timeout 10 sudo -n cat /run/home-gateway/activity.json",
+].join("; ");
 // The deploy script reads many DEPLOY_* overrides; a leftover one must not steer a guided deploy.
 const INHERITED_ENV = ["PATH", "HOME", "USER", "LOGNAME", "SHELL", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE", "TERM", "SSH_AUTH_SOCK"];
 
@@ -48,6 +57,7 @@ export const ERRORS = {
   KEY_REJECTED: ["Gatewayen godtog inte ägarnyckeln, eller gick inte att nå.", "Kör `m5-auth --check --tailnet`; är nyckeln för gammal byts den med `m5 rotate-owner`. Är det gatewayen som är trasig: kör om med --allow-during-maintenance."],
   DRY_RUN_FAILED: ["Torrkörningen stoppades av deploy-skriptet; inget ändrades.", "Läs raderna ovan, åtgärda och kör `plan` igen."],
   CONFIRM_REQUIRED: ["Starten kräver en terminal, eller en hänvisning till Magnus ja i chatten.", "Kör i en terminal, eller ange --approved-by-chat."],
+  INTERRUPTED: ["Körningen avbröts; inget ändrades på M5:an.", "Kör samma kommando igen när du vill fortsätta."],
   NOT_CONFIRMED: ["Bekräftelseordet skrevs inte; inget ändrades.", "Kör `run` igen när du vill driftsätta."],
   APPROVAL_USED: ["Det här godkännandet har redan startat en driftsättning.", "Be om ett nytt ja."],
   DEPLOY_FAILED: ["Driftsättningen blev inte godkänd av deploy-skriptet.", "Läs raderna ovan och kör `status`. Rätta och kör om, eller driftsätt den förra versionen igen."],
@@ -62,6 +72,41 @@ export class GuideError extends Error {
     this.code = code;
     this.detail = detail;
   }
+}
+
+/** What a deploy may be refused by (`blocking`) or interrupt (`notes`), or undefined when the answer cannot be trusted. */
+export function readActivity(text) {
+  const [units, rest] = text.split(/^---\n/m);
+  const [clock, ...json] = (rest ?? "").split("\n");
+  let activity;
+  try { activity = JSON.parse(json.join("\n")); } catch { return undefined; }
+  if (activity?.schema !== "home-gateway-activity/v1" || !["off", "guest", "exclusive"].includes(activity.maintenance) || typeof activity.model_hold !== "boolean") return undefined;
+  if (!(Math.abs(Number(clock) - activity.written_at_ms / 1000) <= ACTIVITY_MAX_AGE_S)) return undefined;
+  const counts = [activity.inflight, activity.queued, activity.async_jobs ?? 0];
+  if (!counts.every((value) => Number.isSafeInteger(value) && value >= 0)) return undefined;
+  const calls = counts.reduce((sum, value) => sum + value, 0);
+  return {
+    blocking: [
+      ...units.split("\n").map((line) => line.trim().split(/\s+/)[0]).filter(Boolean)
+        .map((unit) => (/^[A-Za-z0-9@_.:\\-]+\.service$/.test(unit) ? unit : "en okänd enhet")),
+      ...(activity.maintenance === "exclusive" ? ["en exklusiv underhållsspärr"] : []),
+      ...(activity.model_hold ? ["en modellspärr för en lång körning"] : []),
+    ],
+    notes: [
+      ...(activity.maintenance === "guest" ? ["gästerna är avstängda för underhåll; omstarten häver det"] : []),
+      ...(calls > 0 ? [`${calls} anrop eller jobb pågår eller väntar i gatewayen och kan avbrytas av omstarten`] : []),
+      // The file's contract: null means that a job store could not be read, so assume work.
+      ...(activity.async_jobs === null ? ["det går inte att se om bakgrundsjobb pågår i gatewayen"] : []),
+    ],
+  };
+}
+
+/** GitHub puts the pull request's title in the merge commit's body; its subject only names the branch. */
+export function describeCommit(hash, subject, body = "") {
+  const pull = /^Merge pull request (#\d+) from /.exec(subject)?.[1];
+  const title = body.split("\n").find((line) => line.trim())?.trim();
+  // Someone approves what this line says, so no control or direction characters.
+  return (pull && title ? `${hash} ${title} (${pull})` : `${hash} ${subject}`).replace(/[\p{Cc}\p{Cf}]/gu, "");
 }
 
 export function parseArgs(argv) {
@@ -108,7 +153,7 @@ export function parseArgs(argv) {
 
 /** Collects a child's output, optionally passing it on line by line with `secret` removed. */
 function createRunner() {
-  return (command, args, { cwd, env, secret, echo, onSpawn } = {}) => new Promise((resolve) => {
+  const run = (command, args, { cwd, env, secret, echo, onSpawn } = {}) => new Promise((resolve) => {
     const child = spawn(command, args, { cwd, env, stdio: ["ignore", "pipe", "pipe"] });
     if (child.pid) onSpawn?.(child.pid);
     let stdout = "";
@@ -128,8 +173,8 @@ function createRunner() {
     forward(child.stdout, !echo);
     forward(child.stderr, false);
     // Ctrl-C reaches the child directly; stay alive to record how it ended.
-    const passOn = (signal) => child.kill(signal);
-    const ignore = () => {};
+    const passOn = (signal) => { run.interrupted = true; child.kill(signal); };
+    const ignore = () => { run.interrupted = true; };
     process.on("SIGINT", ignore);
     process.on("SIGTERM", passOn);
     process.on("SIGHUP", passOn);
@@ -142,6 +187,7 @@ function createRunner() {
     child.on("error", () => finish(127));
     child.on("close", (code) => finish(code ?? 1));
   });
+  return run;
 }
 
 function askInTerminal(question) {
@@ -236,6 +282,8 @@ export async function runGuide(argv, {
   try { assertSshTarget(host); } catch { throw new GuideError("USAGE", "--m5-host är ogiltig."); }
   const state = createState(stateDir);
   const cleanEnv = Object.fromEntries(INHERITED_ENV.filter((name) => env[name] !== undefined).map((name) => [name, env[name]]));
+  // Ctrl-C during a child ends only that child, so steps that tolerate a failed child must ask.
+  const stopIfInterrupted = () => { if (run.interrupted) throw new GuideError("INTERRUPTED"); };
   const git = async (gitArgs, cwd = repo) => run("git", ["-C", cwd, ...gitArgs], { env: cleanEnv });
 
   const readLive = async () => {
@@ -364,7 +412,8 @@ export async function runGuide(argv, {
   out(`Kör nu:       ${live}`);
   const known = live !== "none" && (await git(["cat-file", "-e", `${live}^{commit}`])).code === 0;
   if (known) {
-    const range = async (from, to) => (await git(["log", "--first-parent", "--format=%h %s", `${from}..${to}`])).stdout.split("\n").filter(Boolean);
+    const range = async (from, to) => (await git(["log", "-z", "--first-parent", "--format=%h%x1f%s%x1f%b", `${from}..${to}`])).stdout
+      .split("\0").filter(Boolean).map((entry) => describeCommit(...entry.split("\x1f")));
     const added = await range(live, args.sha);
     const removed = await range(args.sha, live);
     const list = (title, lines) => {
@@ -381,7 +430,22 @@ export async function runGuide(argv, {
   if (live === "none") out("OBS: gatewayen saknar godkänd version. En annan driftsättning kan pågå; kontrollera det först.");
   if (restart) out("Gatewayen startas om även om inget ändrats.");
   if (args.allowDuringMaintenance) out("OBS: spärren för pågående underhåll och mätningar är avstängd.");
+  // Only information: the deploy script makes the binding check itself, with the key, right before it starts.
+  const seen = await run("ssh", ["-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=5", host, READ_ACTIVITY], { env: cleanEnv });
+  const activity = seen.code === 0 ? readActivity(seen.stdout) : undefined;
+  if (!activity) out("Pågår nu:     okänt; det kontrolleras när driftsättningen startar");
+  else {
+    out(`Pågår nu:     ${activity.blocking.join(", ") || "inget som stoppar en driftsättning"}`);
+    if (activity.blocking.length > 0 && !args.allowDuringMaintenance) out("OBS: driftsättningen kan stoppas så länge det pågår.");
+    activity.notes.forEach((note) => out(`OBS: ${note}.`));
+  }
 
+  // The dry run shows the same addresses as the deploy will use.
+  const tailnet = await resolveTailnetGatewayUrl((command, commandArgs) => run(command, commandArgs, { env: cleanEnv }), m5Name);
+  planned.DEPLOY_HEALTH_TAILNET_URL = `${tailnet}/healthz`;
+  planned.DEPLOY_CAPABILITY_URL = `${tailnet}/v1/capabilities/learning-task`;
+
+  stopIfInterrupted();
   const dryRun = async (worktree) => {
     out("Torrkörning:");
     if ((await deployScript(worktree, ["dry-run", args.sha], planned)).code !== 0) throw new GuideError("DRY_RUN_FAILED");
@@ -414,21 +478,16 @@ export async function runGuide(argv, {
         // Re-read last: the wait for an answer is when someone else could have deployed.
         const current = await readLive();
         if (current !== live) throw new GuideError("LIVE_CHANGED", `Nu kör: ${short(current)}.`);
-        const tailnet = await resolveTailnetGatewayUrl(
-          (command, commandArgs) => run(command, commandArgs, { env: cleanEnv }),
-          m5Name,
-        );
         const read = await run(authHelper, [], { env: authEnv });
         const key = read.stdout.trim();
         if (read.code !== 0 || !/^hs_owner_[A-Za-z0-9_-]+$/.test(key)) throw new GuideError("KEY_UNAVAILABLE");
+        stopIfInterrupted();
         phase = "deploying";
         record("deploying", approval ? { approval } : {});
         out("Driftsätter:");
         const deployed = await deployScript(worktree, ["deploy", args.sha], {
           ...planned,
           HOMESERVER_OWNER_KEY: key,
-          DEPLOY_HEALTH_TAILNET_URL: `${tailnet}/healthz`,
-          DEPLOY_CAPABILITY_URL: `${tailnet}/v1/capabilities/learning-task`,
         }, { secret: key, onSpawn: state.addProcess });
         if (deployed.code !== 0) throw new GuideError("DEPLOY_FAILED", live === "none" ? undefined : `Förra versionen: ${live}`);
         phase = "deployed";

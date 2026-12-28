@@ -271,9 +271,9 @@ let warmCatalogue: typeof import("../src/homeserver/catalogue.js").warmCatalogue
 let gatewayPort = 0;
 let stopGateway: (() => Promise<void>) | null = null;
 
-// A second, never-listening port for the connection-refused case: we bind a throwaway server,
-// capture its port, then close it so nothing is listening there.
-let deadPort = 0;
+// A never-listening port for the connection-refused case. It lies below the range that Linux and
+// macOS hand out for port 0: a port that was opened and closed here can go to a parallel test file.
+const deadPort = 23517;
 let refusedGatewayPort = 0;
 let stopRefusedGateway: (() => Promise<void>) | null = null;
 
@@ -291,15 +291,6 @@ beforeAll(async () => {
   runtimeDir = mkdtempSync(join(tmpdir(), "hs-degrade-test-"));
   initDb(join(runtimeDir, "test.db"));
   await startUpstream();
-
-  // Find a dead port (bind then immediately close) for the connection-refused gateway.
-  await new Promise<void>((resolve) => {
-    const probe = createServer(() => {});
-    probe.listen(0, "127.0.0.1", () => {
-      deadPort = (probe.address() as { port: number }).port;
-      probe.close(() => resolve());
-    });
-  });
 
   process.env["LMSTUDIO_BASE_URL"] = `http://127.0.0.1:${upstreamPort}/v1`;
   process.env["HOMESERVER_HOST"] = "127.0.0.1";
