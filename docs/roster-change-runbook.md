@@ -26,7 +26,7 @@ cd ~/repos/gille-inference && git checkout main && git pull --ff-only && npm ci
 npm run op -- roster run
 ```
 
-The tool checks the checkout and the box and asks for the sudo password. It mints a short-lived admin key
+The tool checks the checkout and the box and asks for the sudo password. It mints a short-lived maintenance key
 `op-roster-<run>-k<n>` (2 h) that nobody sees, and dry-runs the runner as root in the unit's exact
 environment. Then it asks the owner to type `roster`, starts the transient root unit and waits.
 When the unit has exited, it verifies the receipt, revokes the key and prints the result block for
@@ -41,7 +41,7 @@ Inside the unit the runner:
    `chmod go-w ~/models/qwen4-35b-a3b/Qwen4-35B-A3B-Q8_0.gguf`). It re-checks the GGUF hash, the runtime's `--version`, that
    `gateway.env` lists the key in `HOMESERVER_GRANT_ONLY_MODELS` when the config says
    `grantOnly: true` (last assignment, as systemd reads it), and that the **running** gateway hides
-   the key: the admin-only `GET /admin/models/grant-only` must list it. That endpoint returns the
+   the key: the maintenance- or admin-scope `GET /admin/models/grant-only` must list it. That endpoint returns the
    gateway's loaded list and reads nothing else, so the check sends no backend request and cannot
    load a model (also in the dry run). An older gateway answers 404 and the run is refused. Finally the listeners on the gateway
    port and 8091 must belong to home-gateway and llama-swap.

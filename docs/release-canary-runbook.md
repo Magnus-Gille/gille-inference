@@ -24,7 +24,7 @@ project's agent asks the owner in the thread for one run, and the ask is the eva
 - host M5; the llama.cpp runtime (config `runtimeBin` release) and the live gateway commit
   (`.deployed-commit`); the GGUF (and draft) paths with their pinned sha256 prefixes;
 - what the run changes, and nothing else: units `canary-<run>-dryrun` and `canary-<run>`
-  (transient, as the owner, GPU groups only on the live unit); a short-lived admin key
+  (transient, as the owner, GPU groups only on the live unit); a short-lived maintenance key
   `op-canary-<run>-k<n>` minted, held in `/run/m5-op/<run>/` and revoked at `finish`/`abort`; the
   exclusive maintenance window opened and released by the runner; a transient loopback
   llama-server on the config's port; files under `~/m5-op/` (run state, launch records, staged
@@ -97,7 +97,7 @@ behind such a gateway. Not covered by the gateway mode: histories with `tool_ref
 (deferred tools), which the gateway forwards with tools unchanged; a model that needs that path
 gets its own blocking case first.
 
-The tool checks the checkout and the box, asks for the sudo password, mints a short-lived admin
+The tool checks the checkout and the box, asks for the sudo password, mints a short-lived maintenance
 key `op-canary-<run>-k<n>` (2.5 h) that nobody sees, dry-runs the runner in the unit's exact
 identity, and asks the owner to type `canary`. It then starts the transient system unit and waits
 in the same terminal. When the unit has exited it verifies the receipt, asks for sudo once more,

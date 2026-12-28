@@ -136,8 +136,8 @@ anything is printed.
   this framework, because it runs on the Mac, needs no root and mints no key.
 
 - INFER-341 adds an owner-only `maintenance` scope for the keys these procedures mint, so that they
-  need no admin key and no YubiKey touch. The procedures switch to it once a gateway that knows the
-  scope is live; an older one would refuse the mint.
+  need no admin key and no YubiKey touch. A gateway older than PR #799 refuses the mint, so after a
+  rollback below it, run these procedures from a checkout of that same older commit.
 
 ## Rejected alternatives
 

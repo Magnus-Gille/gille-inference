@@ -8436,7 +8436,7 @@ export async function handleRequest(
       return;
     }
 
-    // INFER-607: the running grant-only policy, for the roster runner's preflight. Admin only, reads
+    // INFER-607: the running grant-only policy, for the roster runner's preflight. Admin or maintenance scope only, reads
     // the loaded config and nothing else (no backend request, no catalogue read).
     if (path === "/admin/models/grant-only" && method === "GET") {
       if (!requireMaintenance()) return;
