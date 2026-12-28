@@ -57,6 +57,7 @@ describe("a request that names no model (INFER-685)", () => {
     [{ chat_template_kwargs: { enable_thinking: false } }, true],
     [{ chat_template_kwargs: { custom: 1 } }, false],
     [{ min_p: 0.1 }, false],
+    [{ top_k: -1 }, false],
     [{ reasoning_budget_tokens: 2048 }, false],
     [{ logprobs: true }, false],
     [{ repeat_penalty: 1.3 }, false],

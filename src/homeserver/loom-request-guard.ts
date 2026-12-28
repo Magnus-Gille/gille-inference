@@ -177,8 +177,8 @@ export function prepareLoomRequest(
 }
 
 /**
- * Chat fields that the gateway or the pinned package handles, or that prepareLoomRequest judges. The
- * package ignores the others without an error, for example `min_p`, `logprobs` and `reasoning_budget_tokens`.
+ * Chat fields that the gateway or the pinned package handles, or that prepareLoomRequest judges. A field
+ * not listed here is ignored by the package (`min_p`, `logprobs`, `reasoning_budget_tokens`) or not needed.
  */
 const LOOM_READ_FIELDS: ReadonlySet<string> = new Set([
   "model", "node", "messages", "n", "user", "stream", "stream_options", "max_tokens", "maxTokens", "max_completion_tokens",
@@ -193,6 +193,8 @@ function onlyReadFields(body: Record<string, unknown>): boolean {
     if (value === undefined || value === null || (field === "min_p" && value === 0)) continue;
     if (!LOOM_READ_FIELDS.has(field)) return false;
   }
+  // llama.cpp takes a negative top_k as "off"; the package rejects it.
+  if (typeof body["top_k"] === "number" && body["top_k"] < 0) return false;
   const template = body["chat_template_kwargs"];
   if (typeof template === "object" && template !== null && Object.keys(template).some((key) => !LOOM_READ_TEMPLATE_FIELDS.has(key))) return false;
   // One call at most is enforced only for a call that is demanded.
