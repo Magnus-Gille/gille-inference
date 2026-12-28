@@ -139,13 +139,11 @@ describe("Loom canary config", () => {
   it("INFER-745: changes only the server and its cache settings between the Loom arms", () => {
     const c = parseCanaryConfig(readFileSync("deploy/canary/infer-745-loom-qwen4-cache.json", "utf8"));
     const live = parseCanaryConfig(readFileSync("deploy/canary/infer-701-loom-qwen4-tools.json", "utf8"));
-    const glimmer = parseCanaryConfig(readFileSync("deploy/canary/infer-744-glimmer-draft-and-loom.json", "utf8"));
     const files = (loom: { manifest: string; manifestSha256: string }, dir: string) =>
       parseLoomManifest(readFileSync(loom.manifest, "utf8"), loom.manifestSha256).files.filter((f) => f.path.startsWith(dir));
-    // The baseline is the tree in production; the other tree has its package and the server Glimmer uses.
+    // The baseline is the tree in production; the other tree has its package and another server.
     expect(c.loomBaseline).toEqual(live.loom);
     expect(files(c.loom!, "package/")).toEqual(files(c.loomBaseline!, "package/"));
-    expect(files(c.loom!, "bin/")).toEqual(files(glimmer.loom!, "bin/"));
     const [stock, dense, llama, fixed] = c.arms;
     expect(stock!.loom).toEqual({ ...live.arms[0]!.loom, baseline: true });
     expect(fixed!.loom).toEqual({ ...live.arms[0]!.loom, prefixCacheCapacity: 16 });
@@ -166,6 +164,9 @@ describe("Loom canary config", () => {
     // The first build could not load the package, and its tree still exists on the machine.
     expect(files(c.loom!, "bin/")[0]!.sha256).not.toBe(files(first.loom!, "bin/")[0]!.sha256);
     expect(c.loom!.root).not.toBe(first.loom!.root);
+    // INFER-744 runs the same build, not the broken one.
+    const glimmer = parseCanaryConfig(readFileSync("deploy/canary/infer-744-glimmer-draft-and-loom.json", "utf8"));
+    expect(files(c.loom!, "bin/")).toEqual(files(glimmer.loom!, "bin/"));
     const [dense, fixed] = c.arms;
     expect([dense!.loom, fixed!.loom]).toEqual([first.arms[1]!.loom, first.arms[3]!.loom]);
     // Comparable with the first run's live and llama.cpp arms, and both settings are fully checked.
