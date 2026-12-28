@@ -169,6 +169,21 @@ describe("release-canary-suite", () => {
     expect(runSuite(url, ["--only", "cache", "--cache-clients", "9"]).stderr).toMatch(/--cache-clients must be/);
   });
 
+  it("repeats a question, and sends a reasoned answer back with and without the reasoning", async () => {
+    const url = await startStub("loom_thinking");
+    const run = runSuite(url, ["--only", "cache", "--cache-k", "2", "--cache-variants", "repeat,reasoning-kept,reasoning-dropped", ...CLIENT]);
+    expect(run.byName["cache-2k-repeat"]).toMatchObject({ passed: true, cached_prompt_tokens: [0, 1000] });
+    // The stub reuses a reasoned turn only when the reasoning comes back, as loom-serve does.
+    expect(run.byName["cache-2k-reasoning-kept"]).toMatchObject({ passed: true, answer_complete: true, cached_prompt_tokens: [0, 1000] });
+    expect(run.byName["cache-2k-reasoning-dropped"]).toMatchObject({ passed: true, answer_complete: true, cached_prompt_tokens: [0, 0] });
+    expect(runSuite(url, ["--only", "cache", "--cache-variants", "reasoning"]).stderr).toMatch(/--cache-variants must be/);
+  });
+
+  it("fails a reasoning variant when the endpoint never reasons", async () => {
+    const run = runSuite(await startStub("loom_caching"), ["--only", "cache", "--cache-k", "2", "--cache-variants", "reasoning-dropped", ...CLIENT]);
+    expect(run.byName["cache-2k-reasoning-dropped"]).toMatchObject({ passed: false, answer_complete: false });
+  });
+
   it("refuses a client-clock rate from a buffered answer", async () => {
     const url = await startStub("loom_buffered");
     const check = runSuite(url, ["--only", "speed", "--decode-clock", "client"]).byName["speed-50"]!;

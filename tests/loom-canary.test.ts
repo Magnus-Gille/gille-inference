@@ -136,6 +136,26 @@ describe("Loom canary config", () => {
     expect(loomDeployment("/r", "chat", "m", arm)).toMatchObject({ definition: { prefill_capacity: 4096, prefix_cache_capacity: 16 } });
   });
 
+  it("INFER-745: changes only the server and its cache settings between the Loom arms", () => {
+    const c = parseCanaryConfig(readFileSync("deploy/canary/infer-745-loom-qwen4-cache.json", "utf8"));
+    const live = parseCanaryConfig(readFileSync("deploy/canary/infer-701-loom-qwen4-tools.json", "utf8"));
+    const glimmer = parseCanaryConfig(readFileSync("deploy/canary/infer-744-glimmer-draft-and-loom.json", "utf8"));
+    const files = (loom: { manifest: string; manifestSha256: string }, dir: string) =>
+      parseLoomManifest(readFileSync(loom.manifest, "utf8"), loom.manifestSha256).files.filter((f) => f.path.startsWith(dir));
+    // The baseline is the tree in production; the other tree has its package and the server Glimmer uses.
+    expect(c.loomBaseline).toEqual(live.loom);
+    expect(files(c.loom!, "package/")).toEqual(files(c.loomBaseline!, "package/"));
+    expect(files(c.loom!, "bin/")).toEqual(files(glimmer.loom!, "bin/"));
+    const [stock, dense, fixed, llama] = c.arms;
+    expect(stock!.loom).toEqual({ ...live.arms[0]!.loom, baseline: true });
+    expect(fixed!.loom).toEqual({ ...live.arms[0]!.loom, prefixCacheCapacity: 16 });
+    expect(dense!.loom).toEqual({ ...fixed!.loom, prefillCapacity: 4096 });
+    expect(llama!.serverArgs).toEqual(live.arms[2]!.serverArgs);
+    for (const arm of c.arms) expect(arm.suiteArgs.join(" ")).toContain("--cache-k 12,40 --cache-clients 5 --cache-variants repeat,reasoning-kept,reasoning-dropped");
+    expect(dense!.suiteArgs[1]).toContain("json,forced");
+    for (const arm of c.arms.slice(1)) expect(arm.minChildSecondsLeft).toBeGreaterThan(Number(arm.suiteArgs[arm.suiteArgs.indexOf("--suite-deadline") + 1]));
+  });
+
   it("INFER-744: compares production Glimmer, its drafter and Loom with the repaired prefix cache", () => {
     const c = parseCanaryConfig(readFileSync("deploy/canary/infer-744-glimmer-draft-and-loom.json", "utf8"));
     const before = parseCanaryConfig(readFileSync("deploy/canary/infer-537-loom-glimmer-xl.json", "utf8"));
