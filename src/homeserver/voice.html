@@ -11,7 +11,7 @@
   admitted, metered gateway routes on the same origin:
     speech → POST /v1/audio/transcriptions (whisper-1 = KB-Whisper-Large, language sv)
     (or pianissimo-sv = Klang Pianissimo on the CPU, preferred when the key's /v1/models lists it)
-    text   → POST /v1/chat/completions (stream, default qwen4-35b-a3b-loom, else qwen4-35b-a3b, thinking off)
+    text   → POST /v1/chat/completions (stream, default qwen4-35b-a3b, thinking off)
     voice  → the browser's own Swedish speech synthesis (no server TTS yet)
   Audio leaves the device only as one 16 kHz mono WAV per detected utterance.
 -->
@@ -62,7 +62,7 @@
       <label for="asr">Tal till text</label>
       <select id="asr"><option value="whisper-1">whisper-1 (KB-Whisper)</option></select>
       <label for="model">Språkmodell</label>
-      <select id="model"><option value="qwen4-35b-a3b-loom">qwen4-35b-a3b-loom</option></select>
+      <select id="model"><option value="qwen4-35b-a3b">qwen4-35b-a3b</option></select>
       <label for="voice">Röst (från din enhet)</label>
       <select id="voice"></select>
       <div class="row mt10">
@@ -575,8 +575,7 @@ globalThis.VoiceCore = (() => {
         const keep = modelEl.value;
         modelEl.textContent = "";
         for (const id of ids) { const o = document.createElement("option"); o.value = id; o.textContent = id; modelEl.appendChild(o); }
-        // A key without the standard variant of Qwen 4 falls back to the llama.cpp one.
-        modelEl.value = [keep, "qwen4-35b-a3b"].find(id => ids.includes(id)) || ids[0];
+        modelEl.value = ids.includes(keep) ? keep : ids[0];
       }
       modelsLoaded = true;
     } catch {}
