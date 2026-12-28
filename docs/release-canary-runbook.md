@@ -348,6 +348,21 @@ one and 25 of 27 on production llama.cpp, which made no call in `forced-reluctan
 - **Content is not guaranteed.** `forced-reluctant` got a valid call with an invented city, and two of four
   `forced-several` answers called the tool for one city of two.
 
+`deploy/canary/infer-744-glimmer-draft-and-loom.json` (INFER-744, prepared, not run) compares three ways to serve
+Glimmer 1.5: Loom with a repaired prefix cache, production llama.cpp with Meta's drafter, and production
+llama.cpp as it is.
+
+- **The repaired server.** loom-serve 0.3.0 stops saving useful prefixes once its cache is full, so a follow-up
+  question rereads almost the whole conversation. `deploy/canary/loom/loom-serve-prefix/README.md` has the cause, the
+  three upstream commits and the build steps. Model programs and weights are the stock files.
+- **Staging.** Put the pinned build at `/home/magnus/loom/build/loom-serve-0.3.0-prefix` (mode 0555) first; the
+  stager links it. The package download is about 18 GB.
+- **`--speed-tasks story,code`.** A drafter guesses code better than prose, and INFER-647 measured prose only.
+  `speed-code-*` holds the code answers.
+- **What to read.** `cache-20k`: cached tokens and time to first token of the second turn, after the speed prompts
+  have filled the cache. The stock server reused 512 of about 20,500 tokens and took 38.4 s; llama.cpp took 1.7 s.
+- **Not covered.** Images and forced tool calls, which the Glimmer package lacks.
+
 ## Adding the next model
 
 Change `deploy/canary/current.json` in a PR: model id, GGUF path and sha256, runtime binary, port

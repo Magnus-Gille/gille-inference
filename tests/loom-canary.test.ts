@@ -129,6 +129,24 @@ describe("Loom canary config", () => {
     expect(c.arms[1]!.minChildSecondsLeft).toBeGreaterThan(Number(prod["--suite-deadline"]));
   });
 
+  it("INFER-744: compares production Glimmer, its drafter and Loom with the repaired prefix cache", () => {
+    const c = parseCanaryConfig(readFileSync("deploy/canary/infer-744-glimmer-draft-and-loom.json", "utf8"));
+    const before = parseCanaryConfig(readFileSync("deploy/canary/infer-537-loom-glimmer-xl.json", "utf8"));
+    const files = (loom: { manifest: string; manifestSha256: string }) => parseLoomManifest(readFileSync(loom.manifest, "utf8"), loom.manifestSha256).files;
+    // Only the server differs from the package measured before: programs, tokenizer and weights are the same.
+    const packageOf = (loom: { manifest: string; manifestSha256: string }) => files(loom).filter((f) => f.path.startsWith("package/"));
+    expect(packageOf(c.loom!)).toEqual(packageOf(before.loom!));
+    expect(files(c.loom!).filter((f) => f.path.startsWith("bin/")).map((f) => f.path)).toEqual(["bin/loom-serve"]);
+    const [loom, draft, prod] = c.arms;
+    expect(loom!.loom).toEqual(before.arms[0]!.loom);
+    expect(prod!.serverArgs).toEqual(before.arms[1]!.serverArgs);
+    expect(draft!.serverArgs).toEqual([...prod!.serverArgs, "--spec-type", "draft-dflash", "--spec-draft-n-max", "6", "-ngld", "999"]);
+    // The same questions in every arm; only the time limit differs.
+    const questions = c.arms.map((a) => a.suiteArgs.filter((_, i) => a.suiteArgs[i - 1] !== "--suite-deadline").join(" "));
+    expect(new Set(questions).size).toBe(1);
+    expect(questions[0]).toContain("--speed-tasks story,code");
+  });
+
   it.each([
     ["a Loom arm without a pinned tree", (c: Raw) => { delete c.loom; }],
     ["a pinned tree no arm uses", (c: Raw) => { c.arms = [c.arms[0]!]; }],

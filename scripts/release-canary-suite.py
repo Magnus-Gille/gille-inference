@@ -720,6 +720,12 @@ def long_checks(args, results):
 
 
 SPEED_INSTRUCTION = "\nWrite a short story (about 200 words) about a lighthouse keeper."
+# Speculative decoding guesses code far better than prose, so a drafter needs both to be judged.
+SPEED_TASKS = {
+    "story": SPEED_INSTRUCTION,
+    "code": "\nIgnore the notes above. Write a complete Python module with a class LRUCache (get, put, delete, resize, "
+            "statistics), type hints, docstrings and unittest tests. Reply with the code only.",
+}
 
 
 def filler_chars(chars: int) -> str:
@@ -739,13 +745,13 @@ def speed_note(args, chars: int) -> str:
 
 
 def stream_once(args, chars: int, *, messages=None, cache_prompt: bool = False, extra: dict | None = None,
-                texts: list | None = None, calls: list | None = None) -> dict:
+                texts: list | None = None, calls: list | None = None, instruction: str = SPEED_INSTRUCTION) -> dict:
     """One measured stream. `messages` replaces the filler prompt; `texts` receives the answer text and
     `calls` the tool call deltas."""
     if messages is None:
         # A new first line makes every prompt new, so no cache can hold its prefix.
         nonce = f"Note {speed_note(args, chars)}.\n" if args.unique_prompts else ""
-        messages = [{"role": "user", "content": nonce + filler_chars(chars) + SPEED_INSTRUCTION}]
+        messages = [{"role": "user", "content": nonce + filler_chars(chars) + instruction}]
     body = {
         "model": args.model,
         "messages": messages,
@@ -881,7 +887,7 @@ def speed_tolerance(args, size: int) -> float:
     return max(args.long_tolerance * size, SPEED_MIN_TOLERANCE)
 
 
-def next_speed_chars(history: list, target: int, budget_chars: int):
+def next_speed_chars(history: list, target: int, budget_chars: int, instruction_chars: int = len(SPEED_INSTRUCTION)):
     """Next filler size from (chars, prompt_tokens) probes: secant over the last two (the chat
     template adds a fixed overhead), proportional for the first. None when a report is implausible
     (a non-positive count or more than MAX_PROMPT_CHARS_PER_TOKEN characters per token), the step
@@ -889,15 +895,15 @@ def next_speed_chars(history: list, target: int, budget_chars: int):
     chars, measured = history[-1]
     if not is_count(measured) or measured <= 0:
         return None
-    if (chars + len(SPEED_INSTRUCTION)) / measured > MAX_PROMPT_CHARS_PER_TOKEN:
+    if (chars + instruction_chars) / measured > MAX_PROMPT_CHARS_PER_TOKEN:
         return None
     if len(history) >= 2 and is_count(history[-2][1]) and history[-2][1] != measured:
         c0, m0 = history[-2]
         nxt = chars + (target - measured) * (chars - c0) / (measured - m0)
     else:
-        nxt = (chars + len(SPEED_INSTRUCTION)) * target / measured - len(SPEED_INSTRUCTION)
+        nxt = (chars + instruction_chars) * target / measured - instruction_chars
     nxt = max(0, round(nxt))
-    if nxt > max(chars, 1) * MAX_GROWTH or nxt + len(SPEED_INSTRUCTION) > budget_chars:
+    if nxt > max(chars, 1) * MAX_GROWTH or nxt + instruction_chars > budget_chars:
         return None
     return nxt
 
@@ -910,19 +916,22 @@ def draft_pair(run: dict):
 
 
 def speed_checks(args, results):
-    for size in args.speed_sizes:
-        def fn(size=size):
+    for task, size in ((t, s) for t in args.speed_task_names for s in args.speed_sizes):
+        instruction = SPEED_TASKS[task]
+        name = f"speed-{size}" if task == "story" else f"speed-{task}-{size}"
+
+        def fn(size=size, instruction=instruction, name=name):
             tolerance = speed_tolerance(args, size)
             budget = max(size, 100) * MAX_PROMPT_CHARS_PER_TOKEN
 
             def sized(run):
                 return is_count(run["prompt_tokens"]) and abs(run["prompt_tokens"] - size) <= tolerance
 
-            chars = max(0, size * 4 - len(SPEED_INSTRUCTION))  # first guess: about 4 characters per token
+            chars = max(0, size * 4 - len(instruction))  # first guess: about 4 characters per token
             calibration, history = [], []
             accepted = None
             for _ in range(4):  # calibrate on the endpoint's prompt_tokens, bounded like long-context
-                probe = stream_once(args, chars)
+                probe = stream_once(args, chars, instruction=instruction)
                 calibration.append({"filler_chars": chars, "prompt_tokens": probe["prompt_tokens"]})
                 history.append((chars, probe["prompt_tokens"]))
                 if sized(probe):
@@ -938,14 +947,14 @@ def speed_checks(args, results):
                 ):
                     calibration.append({"calibration": "floor: template + instruction exceeds target"})
                     break
-                nxt = next_speed_chars(history, size, budget)
+                nxt = next_speed_chars(history, size, budget, len(instruction))
                 if nxt is None:
                     calibration.append({"calibration": "refused: implausible prompt_tokens or prompt over budget"})
                     break
                 chars = nxt
             runs = [accepted] if accepted else []
             if accepted:
-                runs += [stream_once(args, chars) for _ in range(args.speed_reps - 1)]
+                runs += [stream_once(args, chars, instruction=instruction) for _ in range(args.speed_reps - 1)]
 
             def med(key):
                 vals = [r[key] for r in runs if isinstance(r.get(key), (int, float)) and not isinstance(r.get(key), bool)]
@@ -970,7 +979,7 @@ def speed_checks(args, results):
                 calibration[-2].get("prompt_tokens")
             record(
                 results,
-                f"speed-{size}",
+                name,
                 valid and uncached and len(runs) == args.speed_reps,
                 size_verified=size_ok,
                 cache_ok=uncached,
@@ -991,7 +1000,7 @@ def speed_checks(args, results):
                 calibration=calibration,
                 runs=runs,
             )
-        run_check(results, f"speed-{size}", fn)
+        run_check(results, name, fn)
 
 
 RECOMMENDED_SAMPLING = {"temperature": 1.0, "top_p": 0.95, "top_k": 20}
@@ -1568,6 +1577,7 @@ def parse_args(argv=None):
     ap.add_argument("--image-max-tokens", type=int, default=60,
                     help="answer budget for the image check; raise it for models that always think (INFER-647)")
     ap.add_argument("--speed-prompts", default="100,4000,16000")
+    ap.add_argument("--speed-tasks", default="story", help="what the speed answers are: story, code or both, comma-separated")
     ap.add_argument("--speed-reps", type=int, default=3)
     ap.add_argument("--max-tokens", type=int, default=256)
     ap.add_argument("--timeout", type=float, default=900, help="socket timeout per read, seconds")
@@ -1638,6 +1648,9 @@ def parse_args(argv=None):
     args.speed_sizes = positive_ints(args.speed_prompts, "--speed-prompts")
     if min(args.speed_sizes) < SPEED_MIN_SIZE:
         raise SystemExit(f"--speed-prompts sizes must be >= {SPEED_MIN_SIZE} tokens")
+    args.speed_task_names = [t.strip() for t in args.speed_tasks.split(",")]
+    if len(set(args.speed_task_names)) != len(args.speed_task_names) or not set(args.speed_task_names) <= set(SPEED_TASKS):
+        raise SystemExit(f"--speed-tasks must be distinct names from {','.join(SPEED_TASKS)}")
     args.parallel_sizes = positive_ints(args.parallel, "--parallel")
     if max(args.parallel_sizes) > 8:
         raise SystemExit("--parallel must be at most 8 streams")

@@ -168,6 +168,13 @@ describe("release-canary-suite", () => {
     expect(check.decode_sources).toEqual(["unavailable"]);
   });
 
+  it("measures speed on code beside prose, each under its own name", async () => {
+    const run = runSuite(await startStub("good"), ["--only", "speed", "--speed-tasks", "story,code", "--speed-prompts", "100"]);
+    expect(Object.keys(run.byName).filter((name) => name.startsWith("speed-")).sort()).toEqual(["speed-100", "speed-code-100"]);
+    expect(run.byName["speed-code-100"]).toMatchObject({ passed: true, size_verified: true });
+    expect(runSuite(await startStub("good"), ["--only", "speed", "--speed-tasks", "poem"]).stderr).toMatch(/--speed-tasks must be/);
+  });
+
   it("calibrates small speed prompts within a tight tolerance", async () => {
     const url = await startStub("good");
     const run = runSuite(url, ["--only", "speed", "--speed-prompts", "50,100"]);
