@@ -762,8 +762,8 @@ function toolDefs(principal: McpPrincipal, cfg: HomeserverConfig, userAgent?: st
  */
 function strengthHint(modelKey: string): string {
   const k = modelKey.toLowerCase();
-  if (k === "qwen4-35b-a3b-loom") return "general; the standard choice for Qwen 4: fastest variant, JSON schemas; for long multi-turn chats use qwen4-35b-a3b";
-  if (k === "qwen4-35b-a3b") return "general; Qwen 4 on llama.cpp, for long multi-turn chats and what the standard variant refuses";
+  if (k === "qwen4-35b-a3b-loom") return "general; the standard choice for Qwen 4: fastest variant, JSON schemas; for long multi-turn chats (up to 128K) use qwen4-35b-a3b";
+  if (k === "qwen4-35b-a3b") return "general; Qwen 4 on llama.cpp, for long multi-turn chats (up to 128K) and what the standard variant refuses";
   if (k.includes("vibethinker")) return "verifiable math, code, and STEM reasoning";
   if (k.includes("coder")) return "best for hard agentic coding";
   if (k.includes("mellum")) return "very fast, simple code completions";

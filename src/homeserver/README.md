@@ -1442,8 +1442,10 @@ that it refuses to `qwen4-35b-a3b`; the `400` says so where that helps. A reques
 Loom entry only if that entry reads every field sent (so not with `min_p`, `logprobs` or `reasoning_budget_tokens`), and
 otherwise what it got before; it never causes Loom to
 load. **Long chats belong on `qwen4-35b-a3b` for now (`INFER-744`):** `loom-serve` 0.3.0 can read a whole
-conversation again on a follow-up when five or more take turns, or when the client leaves out `reasoning_content` with
-thinking on. That is read from its code and shown on a small CPU model, not measured with Qwen 4. A request that names
+conversation again on a follow-up when five or more conversations take turns, other callers' short ones included, or
+when the client leaves out `reasoning_content` with thinking on. That is read from its code and shown on a small CPU
+model; follow-ups in long chats are not measured with Qwen 4, on either entry. `qwen4-35b-a3b` takes 131,072 tokens
+per request, so a longer chat still needs Loom. A request that names
 no model is not checked for length. A restricted key needs the id in its allow-list (`POST /admin/keys/chat-grants`). Hermes voice, the
 evaluation runner and the default of `scripts/harness-session.sh` stay on `qwen4-35b-a3b`. The two ids are separate models to llama-swap: a caller that switches
 between them can cause a reload.
