@@ -52,6 +52,7 @@ import {
   type ProtectedUnitState,
 } from "../src/homeserver/gate-b-calibration.js";
 import { readPciDeviceGttUsed } from "../src/homeserver/host-memory-admission.js";
+import { GUFO_PROBLEM_PREFIX, gufoArgv, snapshotGufo, verifyGufo } from "../src/homeserver/gufo-canary.js";
 import {
   LOOM_PROBLEM_PREFIX,
   loomArgv,
@@ -468,6 +469,12 @@ async function staticProblems(
     const problem = loomWeightsProblem(readLoomManifest(config, config.loom, repo), readLoomManifest(config, config.loomBaseline, repo));
     if (problem !== null) { loomOk = false; problems.push(problem); }
   }
+  let gufoOk: boolean | null = null;
+  if (config.gufo !== null) {
+    const { problem } = await verifyGufo(config.gufo);
+    gufoOk = problem === null;
+    if (problem !== null) problems.push(problem);
+  }
   const hasBenchmark = config.arms.some((a) => a.benchmark !== undefined);
   let runtimeBinarySha256: string | null = null;
   let runtimeBundleSha256: string | null = null;
@@ -580,6 +587,7 @@ async function staticProblems(
       draftGgufSha256Ok: draftOk,
       mmprojSha256Ok: mmprojOk,
       loomTreeOk: loomOk,
+      gufoReleaseOk: gufoOk,
       runtimeBinarySha256Ok: hasBenchmark ? runtimeBinarySha256 !== null : null,
       runtimeBinarySha256,
       runtimeBundleSha256,
@@ -603,9 +611,9 @@ interface Proc {
   done: boolean;
 }
 
-function start(argv: string[], logPath: string): Proc {
+function start(argv: string[], logPath: string, extraEnv: Record<string, string> = {}): Proc {
   const fd = openSync(logPath, "a", 0o600);
-  const child = spawn(argv[0]!, argv.slice(1), { cwd: process.cwd(), env: childEnv(), stdio: ["ignore", fd, fd], detached: true });
+  const child = spawn(argv[0]!, argv.slice(1), { cwd: process.cwd(), env: { ...childEnv(), ...extraEnv }, stdio: ["ignore", fd, fd], detached: true });
   closeSync(fd);
   const proc: Proc = { child, done: false, exited: Promise.resolve(0) };
   proc.exited = new Promise((done) => {
@@ -704,12 +712,13 @@ async function waitHealthy(
   fetchImpl: typeof fetch,
   signal: AbortSignal,
   loadFailed?: () => Promise<boolean>,
+  path = "/health",
 ): Promise<boolean> {
   const until = Date.now() + HEALTH_TIMEOUT_MS;
   while (Date.now() < until && !server.done) {
     if (loadFailed !== undefined && await loadFailed()) return false;
     try {
-      const res = await fetchImpl(`${origin}/health`, { signal: AbortSignal.any([signal, AbortSignal.timeout(5_000)]) });
+      const res = await fetchImpl(`${origin}${path}`, { signal: AbortSignal.any([signal, AbortSignal.timeout(5_000)]) });
       await res.arrayBuffer().catch(() => undefined);
       if (res.status === 200) return !signal.aborted;
     } catch {
@@ -759,6 +768,7 @@ export async function runArm(
   recheckWindow?: () => Promise<string | null>,
   checkStartFloor?: () => { reason: string; fatal: boolean } | null,
   checkTimeLeft?: () => string | null,
+  gufoPathProblem?: (path: string) => string | null,
 ): Promise<ArmResult> {
   const { config, repo } = inputs;
   const dir = join(outDir, arm.label);
@@ -836,7 +846,17 @@ export async function runArm(
       return result;
     }
   }
-  if (config.mmproj !== null && config.mmprojSha256 !== null && arm.loom === undefined) {
+  let gufoSnap: string | null = null;
+  if (arm.gufo !== undefined && config.gufo !== null) {
+    const verified = await verifyGufo(config.gufo, gufoPathProblem);
+    gufoSnap = verified.snapshot;
+    if (verified.problem !== null || signal.aborted) {
+      result.error = verified.problem ?? "stopped";
+      result.serverStopped = true;
+      return result;
+    }
+  }
+  if (config.mmproj !== null && config.mmprojSha256 !== null && arm.loom === undefined && arm.gufo === undefined) {
     const before = readFileSnap(config.mmproj);
     const problem = await pinnedFileProblem(config.mmproj, config.mmprojSha256, "mmproj");
     if (problem !== null) {
@@ -958,6 +978,11 @@ export async function runArm(
     result.serverStopped = true;
     return result;
   }
+  if (arm.gufo !== undefined && config.gufo !== null && snapshotGufo(config.gufo) !== gufoSnap) {
+    result.error = `${GUFO_PROBLEM_PREFIX}changed while revalidating the maintenance window`;
+    result.serverStopped = true;
+    return result;
+  }
   if (runtimeBundleSnap !== null && snapshotRuntimeBundleSync(config.runtimeBin) !== runtimeBundleSnap) {
     result.error = `${RUNTIME_PROBLEM_PREFIX}bundle changed while revalidating the maintenance window`;
     result.serverStopped = true;
@@ -985,7 +1010,7 @@ export async function runArm(
     result.serverStopped = true;
     return result;
   }
-  log(`arm ${arm.label}: starting ${arm.loom === undefined ? "llama-server" : "loom-serve"} on ${canaryOrigin(config)}`);
+  log(`arm ${arm.label}: starting ${arm.gufo !== undefined ? "Gufo" : arm.loom === undefined ? "llama-server" : "loom-serve"} on ${canaryOrigin(config)}`);
   const swapBefore = readVmstatSwap();
   const t0 = Date.now();
   let argv = serverArgv(config, arm);
@@ -994,7 +1019,12 @@ export async function runArm(
     writeFileSync(deployment, `${JSON.stringify(loomDeployment(loomTree.root, loomManifest!.preset, config.model, arm.loom), null, 2)}\n`, { mode: 0o600 });
     argv = loomArgv(loomTree, deployment, loomSocket);
   }
-  const server = start(argv, join(dir, "server.log"));
+  let env: Record<string, string> = {};
+  if (arm.gufo !== undefined && config.gufo !== null) {
+    argv = gufoArgv(config.gufo, arm.gufo, config.model, config.port);
+    env = { GUFO_STATE_DIR: join(dir, "gufo-state") };
+  }
+  const server = start(argv, join(dir, "server.log"), env);
   let relay: Server | null = null;
   tracker.serverPid = server.child.pid ?? null;
   servers.add(server);
@@ -1008,7 +1038,7 @@ export async function runArm(
       // The engine's text can name host paths: it stays in the arm's evidence, not in the summary.
       writeFileSync(join(dir, "loom-load-failure.txt"), `${reason}\n`, { mode: 0o600 });
       return true;
-    });
+    }, arm.gufo === undefined ? "/health" : "/ready");
     if (!result.serverReady) {
       result.error = loomFailed ? "the model failed to load (reason in loom-load-failure.txt)" : server.done ? "the server exited before it was healthy" : signal.aborted ? "stopped" : "the server was not healthy within 10 minutes";
       return result;
@@ -1165,7 +1195,7 @@ export async function runCanaryArmLoop(opts: {
     arms.push(ran);
     // A draft that changed after preflight stops the run, even on an optional arm: the
     // verdict must not stay GO when pinned bytes moved during the window.
-    if (ran.error !== null && (ran.error.startsWith(DRAFT_PROBLEM_PREFIX) || ran.error.startsWith(MMPROJ_PROBLEM_PREFIX) || ran.error.startsWith(MODEL_PROBLEM_PREFIX) || ran.error.startsWith(RUNTIME_PROBLEM_PREFIX) || ran.error.startsWith(LOOM_PROBLEM_PREFIX))) {
+    if (ran.error !== null && (ran.error.startsWith(DRAFT_PROBLEM_PREFIX) || ran.error.startsWith(MMPROJ_PROBLEM_PREFIX) || ran.error.startsWith(MODEL_PROBLEM_PREFIX) || ran.error.startsWith(RUNTIME_PROBLEM_PREFIX) || ran.error.startsWith(LOOM_PROBLEM_PREFIX) || ran.error.startsWith(GUFO_PROBLEM_PREFIX))) {
       opts.trip(ran.error);
       continue;
     }

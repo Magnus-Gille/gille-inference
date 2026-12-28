@@ -99,6 +99,7 @@ import {
   type RosterConfig,
   type RosterServingSpec,
 } from "../src/homeserver/roster-change.js";
+import { rootOnlyPathProblem, writableByOthers } from "../src/homeserver/root-only-path.js";
 import { assertKeyShape, checkKey, keyCheckProblems, readMaintenanceKey, type KeyCheck } from "./gate-b-calibration.js";
 import { gateBWarmupRequest } from "../src/homeserver/strix-residency.js";
 import { promoteTransactionally, promotionPending, readPendingRecovery, recoverTransactionally } from "./promote-manual.js";
@@ -196,11 +197,6 @@ async function readSample(): Promise<HostSample> {
   return parseHostSample(Date.now(), meminfo, psi, vmstat, null);
 }
 
-/** No one but root or the owning account may change what the attestation vouches for. */
-export function writableByOthers(mode: number): boolean {
-  return (mode & 0o022) !== 0;
-}
-
 interface Inputs {
   config: RosterConfig;
   configSha256: string;
@@ -228,22 +224,6 @@ function readInputs(args: string[]): Inputs {
     gatewayOrigin: gatewayOriginFromEnv(envText),
     gpuPci: envFileValue(envText, "HOMESERVER_GPU_SERVING_PCI_ADDRESS") ?? null,
   };
-}
-
-/** Every component of `path` (itself included) is a root-owned non-symlink that only root can change. */
-export function rootOnlyPathProblem(path: string, ownerUid = 0): string | null {
-  for (let p = path; p !== "/"; p = dirname(p)) {
-    let st;
-    try {
-      st = lstatSync(p);
-    } catch {
-      return `${p} is missing`;
-    }
-    if (st.isSymbolicLink()) return `${p} is a symlink`;
-    if (st.uid !== ownerUid) return `${p} is not root-owned`;
-    if (writableByOthers(st.mode)) return `${p} is group- or world-writable`;
-  }
-  return null;
 }
 
 /**

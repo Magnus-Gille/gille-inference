@@ -1315,7 +1315,7 @@ def json_worker(args, case, conn) -> None:
     args.observed_models = {}
     try:
         if case is None:
-            data = chat(args, [{"role": "user", "content": "What is 17 * 23? Reply with the number only."}], max_tokens=64, **thinking_fields(args, False))
+            data = chat(args, [{"role": "user", "content": "What is 17 * 23? Reply with the number only."}], max_tokens=args.text_max_tokens, **thinking_fields(args, False))
             verdict = "valid" if whole(content_of(data), "391") else "wrong answer"
         else:
             data = chat(args, [{"role": "user", "content": case["prompt"]}], max_tokens=args.max_tokens * 4, **thinking_fields(args, False), **case_fields(args, case))

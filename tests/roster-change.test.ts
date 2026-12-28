@@ -1,3 +1,4 @@
+import { rootOnlyPathProblem, writableByOthers } from "../src/homeserver/root-only-path.js";
 import { createHash } from "node:crypto";
 import { chmodSync, mkdtempSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -38,8 +39,6 @@ import {
   gufoPinProblems,
   LLAMASWAP_ORIGIN,
   ownerGitEnv,
-  rootOnlyPathProblem,
-  writableByOthers,
   type RosterRecoverWindowDeps,
   type RosterRecoverWindowParams,
   type RosterWindowDeps,

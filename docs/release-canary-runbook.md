@@ -264,6 +264,42 @@ by about 3 %, because its first chunk may hold several speculative tokens.
 text settings for `qwen4-35b-a3b` (without the image projector) with Loom on the same target weights, with and without Loom's MTP head. It measures
 one stream at a time and does not test images or tool calls.
 
+### Gufo arms (INFER-730)
+
+An arm with a `gufo` object (`context`, `sessions`, `speculative`, `cacheRamGiB`) runs on Gufo; its `serverArgs`
+must be empty. The config's `gufo` block names a root-installed release and pins its launcher, its env file and
+every weight file, all shards included. The runner checks them in preflight and again before the arm, and a
+mismatch stops the whole run. Gufo starts through the production launcher, which binds loopback, with its state
+in the arm's own directory. The runner waits for `/ready`, because `/health` only says that the process lives.
+Gufo always keeps earlier prompts, so the arm needs `--unique-prompts`. Verdict: `EVIDENCE_ONLY`.
+
+`deploy/canary/infer-730-gufo-nemochonk.json` measures NemoChonk on Gufo 0.45.0 with MTP: text, images, 32K and
+100K prompts, speed on prose and code, 2 and 4 parallel streams, four conversations taking turns, JSON schemas,
+forced tool calls and the tool-call gate. Today's llama.cpp settings follow as an optional reference, for speed
+only. NemoChonk always reasons, so the Gufo arm asks for `effort-low`.
+
+Before the first run, each on the owner's explicit approval:
+
+1. Download the weights (about 60 GB) to `/home/magnus/models/nemochonk-nano-95b-a7b-ud-q4-k-xl/`. Gufo refuses
+   production's own GGUF, whose dense layers are BF16. As `magnus`:
+
+   ```bash
+   base=https://huggingface.co/unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF/resolve/25d0e9572ce7fec24a70273d1b1e745f5f052290
+   dir=/home/magnus/models/nemochonk-nano-95b-a7b-ud-q4-k-xl
+   node -e 'const g=JSON.parse(require("fs").readFileSync("deploy/canary/infer-730-gufo-nemochonk.json")).gufo;
+     for (const f of [...g.weights,g.mtp,g.mmproj]) console.log(f.sha256+"  "+f.path)' > /tmp/infer-730.sha256
+   while read -r _ path; do
+     mkdir -p "$(dirname "$path")"
+     curl -fL --retry 5 -C - -o "$path" "$base/${path#"$dir"/}"
+   done < /tmp/infer-730.sha256
+   sha256sum -c /tmp/infer-730.sha256
+   ```
+
+2. Prepare and install the runtime with `scripts/stage-gufo-runtime.sh` ([deploy/README.md](../deploy/README.md))
+   from `ghcr.io/gufo-org/toolboxes/gufo-runtime@sha256:1a01863b63d4342e5c0f2ca0fc2be33e152421cee1f3f1ffc2b1a37603d25946`
+   into `/opt/gille-inference/gufo/0.45.0-1a01863b63d4/bin`. It stands beside 0.38.1, which Inkling keeps:
+   Gufo 0.40 removed Inkling's DSpark drafter. Compare the env file's sha256 with the config before installing.
+
 ### Loom results per model (INFER-537)
 
 Measured on the M5 with the 0.3.0 packages, each against a llama.cpp reference in the same window. Weights and
