@@ -5,8 +5,8 @@
  * documents that a program which does not read them ignores them. The stock Qwen 4 package reads only
  * the sampling fields, the thinking controls and `tool_choice: "none"`. A caller that asked for JSON
  * under a schema would therefore get ordinary text with HTTP 200, so the gateway refuses such a request
- * for a Loom entry with an error that names the field. The model is also never picked for a request
- * that names none.
+ * for a Loom entry with an error that names the field. A request that names no model gets a loaded Loom
+ * entry only when that entry can honour every field of it (loomCanServe), and never causes one to load.
  *
  * Not refused, because they tune an answer rather than promise its form: `min_p` and the penalties
  * (ignored by this package; see src/homeserver/README.md).
@@ -84,6 +84,9 @@ function constraintFor(source: { format: ResponseFormat } | { choice: ToolChoice
   if (table instanceof UnsupportedSchemaError) throw table;
   return table;
 }
+
+/** The llama.cpp entry of the same model: it takes what the Loom entry refuses. */
+const LOOM_RESERVE = "qwen4-35b-a3b";
 
 export interface LoomRefusal {
   param: string;
@@ -168,9 +171,17 @@ export function prepareLoomRequest(
     body["constraint"] = constraintFor({ format: format as ResponseFormat });
   } catch (error) {
     if (!(error instanceof UnsupportedSchemaError)) throw error;
-    return refuse(`'${model}' cannot enforce this schema: ${error.message}`);
+    return refuse(`'${model}' cannot enforce this schema: ${error.message}. Simplify it, or try '${LOOM_RESERVE}', which supports other schema rules.`);
   }
   return null;
+}
+
+/** Whether a loaded Loom entry can honour this request as it stands. Leaves `body` unchanged. */
+export function loomCanServe(
+  cfg: Parameters<typeof loomConstraintIds>[0], model: string, body: Record<string, unknown>,
+): boolean {
+  const enforcing = loomConstraintIds(cfg, model);
+  return prepareLoomRequest(model, { ...body }, enforcing, enforcing) === null;
 }
 
 /**
@@ -208,6 +219,6 @@ export function unsupportedLoomField(model: string | null, body: Record<string, 
 export function unsupportedLoomMessage(model: string, field: string): string {
   const advice = /tool_choice|function_call/.test(field)
     ? "Leave the field out; the model then decides itself whether to call a tool."
-    : "Use 'qwen4-35b-a3b' for this request, or leave the field out.";
+    : `Use '${LOOM_RESERVE}' for this request, or leave the field out.`;
   return `'${model}' runs on an engine that ignores '${field}'. ${advice}`;
 }

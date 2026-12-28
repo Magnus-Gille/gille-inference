@@ -3,7 +3,7 @@ import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, s
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { LOOM_CONSTRAINT_MANIFESTS, LOOM_MODEL_IDS, delegatedFormat, loomConstraintIds, unsupportedLoomField } from "../src/homeserver/loom-request-guard.js";
+import { LOOM_CONSTRAINT_MANIFESTS, LOOM_MODEL_IDS, delegatedFormat, loomCanServe, loomConstraintIds, unsupportedLoomField } from "../src/homeserver/loom-request-guard.js";
 import { currentModel } from "../src/homeserver/orchestrator.js";
 
 afterEach(() => vi.unstubAllGlobals());
@@ -33,15 +33,21 @@ describe("Loom request guard (INFER-685)", () => {
     expect(unsupportedLoomField("qwen4-35b-a3b", body)).toBeNull();
   });
 
-  it("is never picked for a request that names no model, but stays an explicit choice", async () => {
+  it("is picked for a request that names no model only when it is loaded and can honour the request", async () => {
     const running = (ids: string[]) => vi.stubGlobal("fetch", async () => Response.json({
       running: ids.map((model) => ({ model, state: "ready" })),
     }));
     running(["qwen4-35b-a3b-loom"]);
     expect(await currentModel()).toBeNull();
     expect(await currentModel("qwen4-35b-a3b-loom")).toBe("qwen4-35b-a3b-loom");
+    const serves = (body: Record<string, unknown>) => (model: string) => loomCanServe({}, model, body);
+    expect(await currentModel(undefined, [], serves({}))).toBe("qwen4-35b-a3b-loom");
+    expect(await currentModel(undefined, [], serves({ stop: ["END"] }))).toBeNull();
     running(["qwen4-35b-a3b-loom", "qwen4-35b-a3b"]);
     expect(await currentModel()).toBe("qwen4-35b-a3b");
+    expect(await currentModel(undefined, [], serves({ stop: ["END"] }))).toBe("qwen4-35b-a3b");
+    running([]);
+    expect(await currentModel(undefined, [], serves({}))).toBeNull();
   });
 });
 
