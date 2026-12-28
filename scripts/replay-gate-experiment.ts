@@ -151,11 +151,35 @@ function loadCheckpoint(path: string): Map<number, Row> {
   return m;
 }
 
+/** Fail closed on a numeric option: when present, its value must be a whole number
+ *  written with digits only (0 or greater). An unchecked Number("2O") is NaN, which
+ *  silently switches off the --max-frontier-calls spend cap (frontierCalls >= NaN is
+ *  never true) and loads no tasks with --limit; a missing value does the same. Returns
+ *  undefined when the option is absent (the caller applies its default). On a bad value:
+ *  an error naming the option to stderr + exit 1 — before any output directory,
+ *  database, or call happens (also under --smoke). */
+function wholeNumberArg(args: string[], flag: string): number | undefined {
+  const idx = args.indexOf(flag);
+  if (idx < 0) return undefined;
+  const raw = args[idx + 1];
+  if (raw === undefined || !/^\d+$/.test(raw)) {
+    console.error(
+      raw === undefined
+        ? `${flag} is missing its value; expected a whole number written with digits only (0 or greater)`
+        : `${flag} expects a whole number written with digits only (0 or greater), got "${raw}"`,
+    );
+    process.exit(1);
+  }
+  return Number(raw);
+}
+
 async function main(): Promise<void> {
   const args = process.argv.slice(2);
   const smoke = args.includes("--smoke");
-  const limIdx = args.indexOf("--limit");
-  const limit = smoke ? 2 : limIdx >= 0 ? Number(args[limIdx + 1]) : 60;
+  // Validate numeric options first, before the output dir, database, or any call.
+  const limitArg = wholeNumberArg(args, "--limit");
+  const maxFrontierArg = wholeNumberArg(args, "--max-frontier-calls");
+  const limit = smoke ? 2 : limitArg ?? 60;
   const outIdx = args.indexOf("--out");
   const outDir = outIdx >= 0 ? args[outIdx + 1]! : "data/replay-gate";
   mkdirSync(outDir, { recursive: true });
@@ -186,8 +210,7 @@ async function main(): Promise<void> {
   }
 
   // Hard frontier-spend cap (real $). Defaults to the sample size; never exceed it on resume.
-  const mfcIdx = args.indexOf("--max-frontier-calls");
-  const maxFrontier = mfcIdx >= 0 ? Number(args[mfcIdx + 1]) : limit;
+  const maxFrontier = maxFrontierArg ?? limit;
   let frontierCalls = [...done.values()].filter((r) => !r.error).length;
 
   for (const t of tasks) {
