@@ -100,7 +100,7 @@
     {
       "label": "llama-prod",
       "required": false,
-      "minChildSecondsLeft": 1200,
+      "minChildSecondsLeft": 1700,
       "serverArgs": [
         "-c",
         "262144",
@@ -140,7 +140,7 @@
         "--decode-clock",
         "client",
         "--suite-deadline",
-        "1800",
+        "1500",
         "--json-reps",
         "1"
       ],
