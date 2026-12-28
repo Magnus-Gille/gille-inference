@@ -8580,8 +8580,11 @@ export async function handleRequest(
     if (path === "/admin/maintenance/window" && method === "GET") {
       if (!requireMaintenance()) return;
       const evidence = maintenanceWindow?.status() ?? null;
+      const held = controller.modelHoldStatus();
+      // A maintenance key may read this, so a held key's alias stays with GET /admin/maintenance/model-hold.
+      const modelHold = held === null ? null : { ...held, key: undefined };
       // toolChoiceNone: gateway-local capability read by the release canary (INFER-608).
-      sendJson(res, 200, { active: maintenanceWindow?.isBusy() ?? false, evidence, modelHold: controller.modelHoldStatus(), toolChoiceNone: TOOL_CHOICE_NONE_CONTRACT });
+      sendJson(res, 200, { active: maintenanceWindow?.isBusy() ?? false, evidence, modelHold, toolChoiceNone: TOOL_CHOICE_NONE_CONTRACT });
       lctx.status = 200;
       lctx.outcome = "ok";
       lctx.admission = "n/a";
@@ -8878,9 +8881,14 @@ export async function handleRequest(
           }
           let serves: ModelHoldFor;
           if (key !== undefined) {
-            // An unknown alias would refuse the run it should protect. A static key has no unique alias.
-            if (model !== undefined || typeof key !== "string" || lookupActiveKeyByAlias(key)?.tier !== "owner") {
-              return refuse("invalid_request_error", "Field 'key' must be the exact alias of an active minted owner key, without 'model'.", "key");
+            // A key that cannot be served would refuse the run it should protect. A static key has no unique alias.
+            const record = model === undefined && typeof key === "string" ? lookupActiveKeyByAlias(key) : null;
+            if (typeof key !== "string" || record === null || record.tier !== "owner" || record.maxParallel <= 0
+                || !["admin", "agent", "ask", "inference"].includes(record.scope)) {
+              return refuse("invalid_request_error", "Field 'key' must be the exact alias of an active minted owner key that may call models, without 'model'.", "key");
+            }
+            if (record.expiresAt !== null && Date.parse(record.expiresAt) < Date.now() + ttlSeconds * 1000) {
+              return refuse("invalid_request_error", "The key expires before the hold would end.", "ttlSeconds");
             }
             serves = { key };
           } else {

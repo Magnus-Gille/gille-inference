@@ -1306,7 +1306,8 @@ long owner run is not disturbed by model swaps. Off by default, held in memory, 
 
 - **POST** `{ on: true, model: string, ttlSeconds: number }` sets it. `model` is one exact id from the
   current catalogue; `ttlSeconds` is required, at most 172800 (48 h). With `key` instead of `model`, the
-  exact alias of an active minted owner key, the hold serves that key and its models (INFER-751).
+  exact alias of an active minted owner key that may call models, the hold serves that key and its models
+  (INFER-751); the key must not expire before the hold ends.
   Repeating the call for the same model or key moves the deadline and keeps `id`; another one is `400`
   until the hold is lifted,
   and `502` means that the catalogue could not be read and nothing changed.
@@ -1328,6 +1329,8 @@ While it is active: guests get `503 server_busy` with `busy_reason: "model_hold"
 model, because they would take a slot. Owners are served for the held model and refused for any
 other, and for requests whose model is not known at admission (`/delegate`, images). A hold for a key
 instead serves that key for any model and refuses every other key, also for a model that is loaded.
+Images, `/delegate/jobs` and `code_loop` are refused for the held key too. Revoking or rotating that key does not
+lift the hold, which then serves nobody until it is lifted or ends. `GET /admin/maintenance/window` leaves `key` out.
 Owners queued outside the hold are refused at once, queued image jobs wait, background measurements and `code_loop`
 do not start (`code_loop_start` answers `refusal: "model_hold"` with `retry_after_seconds`), and `POST /admin/models/unload`, an exclusive window and the gateway deploy are
 refused. The CPU eval lane is unaffected. Neither maintenance fence lifts the hold.

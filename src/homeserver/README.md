@@ -1157,7 +1157,7 @@ and never persisted); lookup is timing-safe. Each request then passes the spine:
    4. `{"on":false}` when the run ends. Otherwise it ends at the deadline.
 
    A run that itself switches between models uses `"key":"<gateway alias>"` in place of `"model"`: only
-   that key is served, whatever model it asks for. If the key is rotated, set the hold again for the new alias.
+   that key is served, whatever model it asks for. If the key is rotated or revoked, lift the hold; set it again for the new alias.
 
    The hold also keeps the M5 from its nightly planned reboot, once `m5-restart-guard` is installed
    (INFER-681, `docs/m5-restart-guard.md`).
