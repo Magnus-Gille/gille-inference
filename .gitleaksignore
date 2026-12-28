@@ -23,3 +23,5 @@ d793381e4338a8d7fbe27d3bbb1bddb712995551:tests/m5-observe.test.ts:generic-api-ke
 # roster test that reads it. A public model name, not a credential.
 0e6e65a5c84accb06577494f1dba35c637e7847e:deploy/specs/nemochonk-nano-95b-a7b-gufo.yaml:generic-api-key:17
 0e6e65a5c84accb06577494f1dba35c637e7847e:tests/roster-change.test.ts:generic-api-key:65
+# INFER-745: the served model ID `qwen4-35b-a3b-loom` after `key:` in the roster test. A public model name.
+fa77e14d4719eed57de7674bb52251aa66d1d46b:tests/roster-change.test.ts:generic-api-key:67
