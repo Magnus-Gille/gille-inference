@@ -146,14 +146,15 @@ describe("Loom canary config", () => {
     expect(c.loomBaseline).toEqual(live.loom);
     expect(files(c.loom!, "package/")).toEqual(files(c.loomBaseline!, "package/"));
     expect(files(c.loom!, "bin/")).toEqual(files(glimmer.loom!, "bin/"));
-    const [stock, dense, fixed, llama] = c.arms;
+    const [stock, dense, llama, fixed] = c.arms;
     expect(stock!.loom).toEqual({ ...live.arms[0]!.loom, baseline: true });
     expect(fixed!.loom).toEqual({ ...live.arms[0]!.loom, prefixCacheCapacity: 16 });
     expect(dense!.loom).toEqual({ ...fixed!.loom, prefillCapacity: 4096 });
     expect(llama!.serverArgs).toEqual(live.arms[2]!.serverArgs);
     for (const arm of c.arms) expect(arm.suiteArgs.join(" ")).toContain("--cache-k 12,40 --cache-clients 5 --cache-variants repeat,reasoning-kept,reasoning-dropped");
     expect(dense!.suiteArgs[1]).toContain("json,forced");
-    for (const arm of c.arms.slice(1)) expect(arm.minChildSecondsLeft).toBeGreaterThan(Number(arm.suiteArgs[arm.suiteArgs.indexOf("--suite-deadline") + 1]));
+    // An optional arm starts only with room for its model load as well: a suite that is cut off saves nothing.
+    for (const arm of c.arms.slice(1)) expect(arm.minChildSecondsLeft).toBe(Number(arm.suiteArgs[arm.suiteArgs.indexOf("--suite-deadline") + 1]) + 200);
   });
 
   it("INFER-744: compares production Glimmer, its drafter and Loom with the repaired prefix cache", () => {

@@ -376,17 +376,20 @@ on Loom from rereading long conversations. Same package and weights in every Loo
 | --- | --- | --- | --- |
 | `loom-live` | 0.3.0, as in production | the server's choice (at most 2) | 16,384 |
 | `loom-dense` | repaired | 16 | 4,096 |
-| `loom-fixed` | repaired | 16 | 16,384 |
 | `llama-prod` | production llama.cpp | 16 GiB in RAM | its own |
+| `loom-fixed` | repaired | 16 | 16,384 |
 
 - **Staging.** The pinned server is the one INFER-744 uses, at `/home/magnus/loom/build/loom-serve-0.3.0-prefix` (mode
   0555). Everything else links from the staged INFER-701 tree, so nothing is downloaded.
 - **What to read.** Second-turn cached tokens and time to first token at 12K and 40K: `cache-*` (history sent back
   unchanged, thinking off), `cache-*-x5` (five conversations take turns), `-repeat`, `-reasoning-kept` and
-  `-reasoning-dropped`. INFER-745 is met when no follow-up waits over 2 s longer than on llama.cpp.
-- **The price.** `speed-16000` and `speed-100000` show what the smaller step costs a first read, and the arm's memory
-  peak what it saves. llama.cpp skips 100K, which takes it about 95 s a prompt.
-- **Guard.** `loom-dense` also runs the JSON and forced tool call cases of INFER-701.
+  `-reasoning-dropped`. INFER-745 is met when no follow-up waits over 2 s longer than on llama.cpp; for `-x5`, compare
+  `ttft_s_max`, because the median hides one slow conversation.
+- **The price.** `speed-16000` and `speed-100000` show what the smaller step costs a first read. The arm's memory peak
+  may only follow Loom's 60 GiB budget, and in `loom-dense` it includes the JSON cases, so equal peaks do not show that
+  the saved prefixes are free. llama.cpp reads one 16K prompt and skips 100K, which takes it about 95 s.
+- **Guard.** `loom-dense` also runs the JSON and forced tool call cases of INFER-701, with the same token limits.
+- **Order.** The arms that answer the question come first. `loom-fixed` is skipped if the others use up the window.
 
 ## Adding the next model
 

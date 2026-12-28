@@ -1212,6 +1212,7 @@ def interleaved_cache_check(args, results, k: int) -> None:
         record(results, name, size_ok and all(is_count(r["cache_n"]) for r in second), size_verified=size_ok,
                prompt_tokens=[r["prompt_tokens"] for r in second], cached_prompt_tokens=[r["cache_n"] for r in second],
                ttft_s_median=round(statistics.median(waits), 3) if all(w is not None for w in waits) else None,
+               ttft_s_max=round(max(waits), 3) if all(w is not None for w in waits) else None,
                runs=[*first, *second])
 
     run_check(results, name, fn)
