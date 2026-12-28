@@ -4,7 +4,7 @@ import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 
 import { Engine, type Action, type EngineOptions } from "../src/homeserver/op/engine.js";
-import { createRosterProcedure, createRosterRecoverProcedure, createRosterRemoveProcedure, KEY_TTL_SECONDS, MAX_WINDOW_SECONDS, STOP_TIMEOUT_SECONDS } from "../src/homeserver/op/procedures/roster.js";
+import { createRosterProcedure, createRosterRecoverProcedure, createRosterRemoveProcedure, createRosterResidentsProcedure, KEY_TTL_SECONDS, MAX_WINDOW_SECONDS, STOP_TIMEOUT_SECONDS } from "../src/homeserver/op/procedures/roster.js";
 import { main as opMain } from "../scripts/op.js";
 import { listRuns } from "../src/homeserver/op/state.js";
 import type { CommandResult, RunOptions } from "../src/homeserver/op/host.js";
@@ -574,6 +574,66 @@ describe("op roster remove (INFER-750)", () => {
     const host = removeHost();
     expect(await opMain(["roster", "remove", "plan"], host)).toBe(0);
     expect(host.out.join("\n")).toContain("--remove --dry-run --check-key");
+    expect(host.units.size).toBe(0);
+  });
+});
+
+describe("op roster residents (INFER-746)", () => {
+  const TEXT = readFileSync(new URL("../deploy/roster/residents.json", import.meta.url), "utf8");
+  const SHA256 = createHash("sha256").update(TEXT).digest("hex");
+  const residentsHost = (dryRun: Record<string, unknown> = {}, receipt: Record<string, unknown> = {}): RosterM5 => {
+    const host = new RosterM5();
+    host.answer = "residents";
+    host.files.set(`${REPO}/deploy/roster/residents.json`, { text: TEXT, mode: 0o644 });
+    host.dryRun = {
+      ticket: "INFER-746", action: "residents", model: "qwen4-35b-a3b-loom+bespoke-nimble-9b", mode: "residents", applicable: true, liveSets: "none", gatewayRequests: 1,
+      configSha256: SHA256, specSha256: undefined, ggufSha256Ok: undefined, runtimeCommitOk: undefined, grantOnlyLive: undefined, ...dryRun,
+    };
+    host.receipt = { attestationWritten: false, residentsProven: true, promoteOk: true, ...receipt };
+    finishOnWait(host);
+    return host;
+  };
+  const residentsEngine = (host: FakeM5, extra: Partial<EngineOptions> = {}) =>
+    new Engine(createRosterResidentsProcedure(), { host, repo: REPO, node: NODE, pollMs: 1_000, progressMs: 60_000, ...extra });
+
+  it("runs as root with its own config, one confirmation and a verified finish", async () => {
+    const host = residentsHost();
+    expect(await residentsEngine(host).dispatch("run")).toBe(0);
+    const unit = [...host.units.entries()].find(([n]) => !n.endsWith("-dryrun.service"))![1];
+    expect(unit.argv.slice(unit.argv.indexOf("scripts/roster-change.ts"))).toEqual([
+      "scripts/roster-change.ts", "--residents", "--config", "deploy/roster/residents.json",
+      "--window-end", "2026-12-11T02:30:00Z", "--run-id", "roster-res-20261211t020000z",
+    ]);
+    const text = host.out.join("\n");
+    expect(text).toContain("laddade ihop blir qwen4-35b-a3b-loom+bespoke-nimble-9b, nu none");
+    expect(text).toContain("Resultat: GO");
+    expect(host.activeKeys()).toEqual([]);
+    expect(listRuns(host, "roster")).toEqual([]);
+  });
+
+  it("does not start when the live config cannot take the change, nor finish without the proof", async () => {
+    const refused = residentsHost({ applicable: false });
+    expect(await residentsEngine(refused).dispatch("run")).toBe(1);
+    expect(errorCode(refused)).toBe("DRY_RUN_FAILED");
+    const unproven = residentsHost({}, { residentsProven: false });
+    expect(await residentsEngine(unproven).dispatch("run")).toBe(1);
+    expect(errorCode(unproven)).toBe("FINISH_NOT_VERIFIED");
+  });
+
+  it("starts after a chat approval only when action, config and gateway match", async () => {
+    const approved = { runner: SHA.slice(0, 12), action: "residents", config: SHA256.slice(0, 12), gateway: LIVE.slice(0, 12) };
+    for (const [patch, code] of [[{}, 0], [{ config: "0".repeat(12) }, 1]] as const) {
+      const host = residentsHost();
+      host.answer = null;
+      const agentApproval = { ref: "cmsg_res", expect: { ...approved, ...patch }, notAfter: NOT_AFTER, residents: "qwen3-30b-instruct" };
+      expect(await residentsEngine(host, { agentApproval }).dispatch("run")).toBe(code);
+    }
+  });
+
+  it("is reached with `op roster residents`, and its plan changes nothing", async () => {
+    const host = residentsHost();
+    expect(await opMain(["roster", "residents", "plan"], host)).toBe(0);
+    expect(host.out.join("\n")).toContain("--residents --dry-run --check-key");
     expect(host.units.size).toBe(0);
   });
 });

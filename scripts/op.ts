@@ -34,6 +34,7 @@ function usage(host: OpHost): void {
   host.print("  npm run op -- gate-b plan|run [--models <m1,m2>]   mät bara dessa modeller, fem laddningar var (INFER-690)");
   host.print("  npm run op -- roster recover [plan|run|status|stop|finish|abort]   återställ avbruten modelländring i exklusivt fönster (INFER-620)");
   host.print("  npm run op -- roster remove [plan|run|status|stop|finish|abort]   ta bort modellen i deploy/roster/remove.json, filerna ligger kvar (INFER-750)");
+  host.print("  npm run op -- roster residents [plan|run|status|stop|finish|abort]   välj vilka modeller som ligger laddade ihop, enligt deploy/roster/residents.json (INFER-746)");
   host.print("  npm run op -- <uppgift> run              kontrollera, torrköra och starta (en bekräftelse)");
   host.print("  npm run op -- <uppgift> status           läge och journal");
   host.print("  npm run op -- <uppgift> stop             stoppa snällt");
@@ -118,8 +119,9 @@ export function parseRunFlags(flags: readonly string[]): {
 
 export async function main(argv: string[], host: OpHost = realHost()): Promise<number> {
   let [first, second, ...flags] = argv;
-  if (first === "roster" && (second === "recover" || second === "remove")) {
-    first = second === "recover" ? "roster-rec" : "roster-rm";
+  const variants: Record<string, string> = { recover: "roster-rec", remove: "roster-rm", residents: "roster-res" };
+  if (first === "roster" && second !== undefined && Object.hasOwn(variants, second)) {
+    first = variants[second];
     if (flags[0] !== undefined && (ACTIONS as readonly string[]).includes(flags[0])) {
       second = flags[0];
       flags = flags.slice(1);

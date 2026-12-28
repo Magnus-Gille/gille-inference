@@ -11,7 +11,10 @@ import {
   PromotionRolledBackError,
   applyManualPromotion,
   applyManualRemoval,
+  applyManualResidents,
+  applyResidentChange,
   removeEntryBlock,
+  residentSetsIn,
   existingKeys,
   ggufShards,
   modelsIsLastTopLevel,
@@ -1372,5 +1375,61 @@ describe("removing an entry (INFER-750)", () => {
     const h = removalDeps({ before: ["keep-a", "keep-b"] });
     await expect(applyManualRemoval("gone-1", h.deps)).rejects.toThrow(/does not list/);
     expect(h.state()).toEqual({ live: TWO, backup: null, restarts: 0 });
+  });
+
+  describe("resident sets (INFER-746)", () => {
+    const SETS = [["keep-a", "gone-1"], ["gone-1", "keep-b"]];
+    const change = { sets: SETS, ttl: { "keep-a": 0 } };
+
+    it("writes the block before `models:`, reads it back, and takes it out again byte for byte", () => {
+      const out = applyResidentChange(TWO, change);
+      expect(residentSetsIn(out)).toEqual(SETS);
+      expect(residentSetsIn(TWO)).toEqual([]);
+      expect(out.indexOf("routing:")).toBeLessThan(out.indexOf("\nmodels:"));
+      expect(out).toContain('          s1: "m1 & m2"\n          s2: "m2 & m3"\n');
+      expect(out).toContain("/models/a.gguf\n    ttl: 0\n");
+      expect(applyResidentChange(out, change)).toBe(out);
+      expect(applyResidentChange(out, { sets: [], ttl: { "keep-a": 1800 } })).toBe(TWO);
+      expect(residentSetsIn(applyResidentChange(out, { sets: [["keep-a", "keep-b"]], ttl: {} }))).toEqual([["keep-a", "keep-b"]]);
+    });
+
+    it("refuses unknown models, an entry without a plain ttl, and grouping it did not write", () => {
+      expect(() => applyResidentChange(TWO, { sets: [["keep-a", "absent"]], ttl: {} })).toThrow(/not in the roster/);
+      expect(() => applyResidentChange(TWO, { sets: [], ttl: { "keep-b": 0 } })).toThrow(/exactly one plain 'ttl:'/);
+      for (const top of ["groups:\n  g: {}\n", "matrix:\n  sets: {}\n", "routing:\n  router: {}\n"]) {
+        expect(() => applyResidentChange(top + TWO, change), top).toThrow(/did not write/);
+        expect(() => residentSetsIn(top + TWO), top).toThrow(/did not write/);
+      }
+      const out = applyResidentChange(TWO, change);
+      expect(() => residentSetsIn(out.replace("m1 & m2", "m1 | m2"))).toThrow(/edited by hand/);
+      expect(() => residentSetsIn(out.replace("# END resident sets\n", ""))).toThrow(/did not write/);
+    });
+
+    it("refuses to leave ttl 0 on a model that is no longer in any set", () => {
+      const out = applyResidentChange(TWO, change);
+      expect(() => applyResidentChange(out, { sets: [], ttl: {} })).toThrow(/keeps ttl 0/);
+      expect(() => applyResidentChange(out, { sets: [["gone-1", "keep-b"]], ttl: {} })).toThrow(/'keep-a' leaves/);
+    });
+
+    it("does not remove an entry that a resident set names", () => {
+      expect(() => removeEntryBlock(applyResidentChange(TWO, change), "gone-1")).toThrow(/still names/);
+    });
+
+    it("keeps the change only when the same models are listed and the proof holds", async () => {
+      const all = ["keep-a", "gone-1", "keep-b"];
+      const good = removalDeps({ after: all });
+      let proofs = 0;
+      await expect(applyManualResidents(change, good.deps, async () => { proofs += 1; })).resolves.toMatchObject({ restored: false });
+      expect(good.state()).toEqual({ live: applyResidentChange(TWO, change), backup: TWO, restarts: 1 });
+      for (const [after, prove] of [[all, async () => { throw new Error("evicted"); }], [["keep-a"], async () => undefined]] as const) {
+        const bad = removalDeps({ after: [...after] });
+        await expect(applyManualResidents(change, bad.deps, prove)).rejects.toBeInstanceOf(PromotionRolledBackError);
+        expect(bad.state()).toMatchObject({ live: TWO, restarts: 2 });
+      }
+      const same = removalDeps({ text: applyResidentChange(TWO, change) });
+      await expect(applyManualResidents(change, same.deps, async () => { proofs += 1; })).resolves.toMatchObject({ unchanged: true });
+      expect(same.state().restarts).toBe(0);
+      expect(proofs).toBe(2);
+    });
   });
 });

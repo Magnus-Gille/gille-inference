@@ -53,6 +53,7 @@ import {
   PromotionRolledBackError,
   applyManualPromotion,
   applyManualRemoval,
+  applyManualResidents,
   engineCapabilityProbes,
   manualWarmupRequest,
   parseManualSpec,
@@ -61,6 +62,7 @@ import {
   validateChatWarmupResponse,
   type ManualPromotionDeps,
   type ManualPromotionResult,
+  type ResidentChange,
   type ManualServingSpec,
   type PromotionCommandResult,
 } from "../src/homeserver/manual-promotion.js";
@@ -270,6 +272,11 @@ export async function promoteTransactionally(spec: ManualServingSpec, options: P
  */
 export async function removeTransactionally(key: string, options: { restartCommand?: string[] } = {}): Promise<ManualPromotionResult> {
   return underPromotionLock(options.restartCommand, (deps) => applyManualRemoval(key, deps));
+}
+
+/** Change the resident sets under the same lock, backup, recovery record and rollback (INFER-746); roster runner only. */
+export async function residentsTransactionally(change: ResidentChange, options: { restartCommand?: string[]; prove: () => Promise<void> }): Promise<ManualPromotionResult> {
+  return underPromotionLock(options.restartCommand, (deps) => applyManualResidents(change, deps, options.prove));
 }
 
 async function underPromotionLock(
