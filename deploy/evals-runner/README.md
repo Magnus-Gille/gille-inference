@@ -1,7 +1,7 @@
-# Eval replays on the M5 (INFER-677)
+# Eval replays and model tests on the M5 (INFER-677, INFER-748)
 
-Runs replays from the private `evals` repository on the M5 itself, so that a run no longer needs the
-owner's Mac to be awake. The model was always on the M5. What moves here is the rest: the harness
+Runs replays and model tests from the private `evals` repository on the M5 itself, so that a run no longer
+needs the owner's Mac to be awake. The model was always on the M5. What moves here is the rest: the harness
 (OpenCode), the repositories, the tests that grade a trial, and the queue.
 
 ## Use
@@ -33,6 +33,22 @@ to the read-only packages makes even a correct solution fail. `--grade-cmd` need
 "--grade-cmd", "python3 {evals}/tools/replay/grade_hidden_tests.py {hidden_tests}"
 ```
 
+**Model tests.** A model test only sends requests to the gateway and stores the answers; nothing a model
+wrote is run. Its plan also names a start script:
+
+```json
+{"evals": "<full sha>", "script": "tools/hard_tasks/run.py", "args": []}
+```
+
+- Only the scripts in `MODEL_TESTS` in `runner.py` are accepted, so a new one needs a pull request and an
+  install. It must not be added without the `--sandbox` requirement if it runs what a model wrote.
+- The runner adds `--out <results>/rows.jsonl` and nothing else. The other arguments are the script's own;
+  `{evals}` and `{plan}` work as above. Started again with the same `--out`, it must continue.
+- It gets `M5_API_KEY` (the model-test key), `M5_GATEWAY_URL` and `M5_GPU_LOCAL=1`, and only Python's
+  standard library.
+- Exit codes: 0 done, 4 GPU busy and 3 stopped early (both resumed; 3 at most five times), anything else failed.
+- `m5-evals status` shows the number of rows so far.
+
 The queue runs one plan at a time, oldest first, and is looked at every ten minutes. A run that finds
 the GPU busy (exit 4), is stopped or meets a reboot is resumed later. `m5-evals pause` takes effect
 before the next plan. Results are in `/var/lib/gille-evals/results/<name>/`, readable by the owner.
@@ -56,19 +72,28 @@ sudo bash /root/evals-runner-install.sh plan <sha>
 sudo bash /root/evals-runner-install.sh install <sha>
 ```
 
-`install` can be repeated. It keeps an existing key and refuses while a run is active. Afterwards, add
+`install` can be repeated. It keeps existing keys and refuses while a run is active. Afterwards, add
 `"gille-evals@*.service"` to `supervised_units` in `/etc/m5-observe/policy.json`.
 
-**Key.** Minted once as `gille-evals-<time>`, 90 days. When it expires, plans wait. To rotate: delete `/etc/gille-evals/key`, install
-again, then revoke the old alias.
+**Keys.** Both are owner tier, scope inference, for 90 days, and good only for the models listed in `install.sh`:
 
-**Remove.** `install.sh remove` stops everything and removes the units. Then revoke the key
-(`keys revoke --alias gille-evals-<time>`). To delete the data too, disable and delete
+| File in `/etc/gille-evals` | Alias | For | Models |
+| --- | --- | --- | --- |
+| `key` | `gille-evals-<time>` | replays | `MODELS` |
+| `model-test-key` | `gille-evals-models-<time>` | model tests | `TEST_MODELS` |
+
+They are separate because replays run model-written code and should not hold the wider one. Decision
+models (`/v1/systemone`) need no other scope: being on the list is enough. When a key is refused, only
+its own plans wait. A key keeps the models it was minted with; `install` says when a list has changed.
+To rotate: delete the file, install again, then revoke the old alias.
+
+**Remove.** `install.sh remove` stops everything and removes the units. Then revoke both keys
+(`keys revoke --alias <alias>`). To delete the data too, disable and delete
 `var-lib-gille\x2devals.mount`, then delete `/var/lib/gille-evals.img`.
 
 ## What contains a run
 
-Trials run model-written code, so the design assumes that code is hostile.
+Trials in replays run model-written code, so the design assumes that code is hostile.
 
 - **Account.** `gille-evals` has no shell, password, group or sudo, and runs only in its unit.
 - **Network.** The unit has its own network namespace with only a loopback interface. The one listener
@@ -76,10 +101,10 @@ Trials run model-written code, so the design assumes that code is hostile.
 - **Files.** Home directories, other services' state and `/etc/gille-inference` are hidden. Only results
   and a private `/tmp` are writable, on a 20 GiB image, so a run cannot fill the disk.
 - **Trials.** Each trial also runs in the evals repository's bubblewrap sandbox, which hides the mirrors
-  (they contain the answers) and the key. The runner refuses a plan without it.
+  (they contain the answers) and the keys. The runner refuses a replay without it.
 - **Load.** 12 GiB of memory without swap, 16 of 32 threads, lowest priority, first to be killed. Nothing starts
   with less than 32 GiB available. Model calls go through the gateway's normal admission.
-- **Downloads.** `gille-evals-fetch` has internet but no local network, no key and no results. The
+- **Downloads.** `gille-evals-fetch` has internet but no local network, no keys and no results. The
   packages it installs are trusted like those in CI: OpenCode and test dependencies come from there.
 
 `gille-evals@check.service` proves the network, file and sandbox parts from inside the same unit. CI
@@ -101,7 +126,8 @@ credential.
 
 ## Known limits
 
-- Refusal of `--sandbox`-less plans checks the argument, not what the staged evals commit does with it.
+- Refusal of `--sandbox`-less replays checks the argument, and of other start scripts the path, not what
+  the staged evals commit does.
   Whoever may stage a checkout decides what runs in the unit.
-- The runner process itself holds the key and sees the mirrors. A bug in the evals sandbox exposes
+- The runner process itself holds the keys and sees the mirrors. A bug in the evals sandbox exposes
   both to a trial, though still without internet.
