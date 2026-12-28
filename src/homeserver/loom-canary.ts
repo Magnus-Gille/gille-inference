@@ -38,6 +38,10 @@ export interface LoomArm {
   rows: number;
   /** Leave the package's prompt caches on. Speed prompts must then be unique (--unique-prompts). */
   promptCache: boolean;
+  /** Prompt tokens per prefill step; prefixes are saved only at its multiples. Default: the package's. */
+  prefillCapacity?: number;
+  /** Saved prefixes; loom-serve picks at most 2 by itself. Needs promptCache. */
+  prefixCacheCapacity?: number;
   /** Runs the config's `loomBaseline` tree instead of `loom` (INFER-693). */
   baseline?: boolean;
 }
@@ -108,9 +112,12 @@ export function loomTreeOf(config: { loom: LoomConfig | null; loomBaseline: Loom
 }
 
 export function parseLoomArm(value: unknown, what: string): LoomArm {
-  const raw = record(value, what, ["contextCapacity", "draftDepth", "rows", "promptCache", "baseline"]);
+  const raw = record(value, what, ["contextCapacity", "draftDepth", "rows", "promptCache", "prefillCapacity", "prefixCacheCapacity", "baseline"]);
   const promptCache = raw["promptCache"] ?? false;
   if (typeof promptCache !== "boolean") fail(`${what}.promptCache must be true or false`);
+  const optional = (name: "prefillCapacity" | "prefixCacheCapacity", min: number, max: number): Partial<LoomArm> =>
+    Object.hasOwn(raw, name) ? { [name]: integer(raw[name], `${what}.${name}`, min, max) } : {};
+  if (Object.hasOwn(raw, "prefixCacheCapacity") && !promptCache) fail(`${what}.prefixCacheCapacity needs promptCache`);
   const baseline = raw["baseline"] ?? false;
   if (typeof baseline !== "boolean") fail(`${what}.baseline must be true or false`);
   return {
@@ -118,6 +125,8 @@ export function parseLoomArm(value: unknown, what: string): LoomArm {
     draftDepth: integer(raw["draftDepth"], `${what}.draftDepth`, 0, 7),
     rows: integer(raw["rows"] ?? 1, `${what}.rows`, 1, 4),
     promptCache,
+    ...optional("prefillCapacity", 64, 32_768),
+    ...optional("prefixCacheCapacity", 1, 64),
     ...(baseline ? { baseline } : {}),
   };
 }
@@ -225,6 +234,8 @@ export function loomDeployment(root: string, preset: string, model: string, arm:
       rows: arm.rows,
       context_capacity: arm.contextCapacity,
       draft_depth: arm.draftDepth,
+      ...(arm.prefillCapacity === undefined ? {} : { prefill_capacity: arm.prefillCapacity }),
+      ...(arm.prefixCacheCapacity === undefined ? {} : { prefix_cache_capacity: arm.prefixCacheCapacity }),
       ...(arm.promptCache ? {} : { max_sessions: arm.rows, prefix_cache_capacity: 0, session_cache_capacity: 0, checkpoint_capacity: 0 }),
     },
   };

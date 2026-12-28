@@ -161,6 +161,14 @@ describe("release-canary-suite", () => {
     expect(run.byName["cache-2k"]!.passed).toBe(false);
   });
 
+  it("lets several conversations take turns with --cache-clients", async () => {
+    const url = await startStub("loom_caching");
+    const run = runSuite(url, ["--only", "cache", "--cache-k", "2", "--cache-clients", "3", ...CLIENT]);
+    expect(run.byName["cache-2k-x3"]).toMatchObject({ passed: true, cached_prompt_tokens: [1000, 1000, 1000] });
+    expect((run.byName["cache-2k-x3"] as unknown as { runs: unknown[] }).runs).toHaveLength(6);
+    expect(runSuite(url, ["--only", "cache", "--cache-clients", "9"]).stderr).toMatch(/--cache-clients must be/);
+  });
+
   it("refuses a client-clock rate from a buffered answer", async () => {
     const url = await startStub("loom_buffered");
     const check = runSuite(url, ["--only", "speed", "--decode-clock", "client"]).byName["speed-50"]!;

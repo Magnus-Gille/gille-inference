@@ -1153,6 +1153,33 @@ def cache_checks(args, results):
                    ttft_s=[first["ttft_s"], second["ttft_s"]], cached_prompt_tokens=[first["cache_n"], second["cache_n"]],
                    runs=[first, second])
         run_check(results, f"cache-{k}k", fn)
+        if args.cache_clients > 1:
+            interleaved_cache_check(args, results, k)
+
+
+def interleaved_cache_check(args, results, k: int) -> None:
+    """Several conversations take turns: first all their opening questions, then all their follow-ups. As in
+    cache-*, the answers go back without the reasoning, as most clients send them."""
+    name = f"cache-{k}k-x{args.cache_clients}"
+
+    def fn():
+        histories, first, second = [], [], []
+        for _ in range(args.cache_clients):
+            texts: list = []
+            history = [{"role": "user", "content": f"Note {secrets.token_hex(4)}.\n" + filler_chars(k * 5000) + SPEED_INSTRUCTION}]
+            first.append(stream_once(args, 0, messages=history, cache_prompt=True, texts=texts))
+            histories.append(history + [{"role": "assistant", "content": "".join(texts)},
+                                        {"role": "user", "content": "Now write another story, about 150 words, about the keeper's boat."}])
+        for history in histories:
+            second.append(stream_once(args, 0, messages=history, cache_prompt=True))
+        size_ok = all(is_count(r["prompt_tokens"]) and abs(r["prompt_tokens"] - k * 1000) <= CACHE_TOLERANCE * k * 1000 for r in first)
+        waits = [r["ttft_s"] for r in second]
+        record(results, name, size_ok and all(is_count(r["cache_n"]) for r in second), size_verified=size_ok,
+               prompt_tokens=[r["prompt_tokens"] for r in second], cached_prompt_tokens=[r["cache_n"] for r in second],
+               ttft_s_median=round(statistics.median(waits), 3) if all(w is not None for w in waits) else None,
+               runs=[*first, *second])
+
+    run_check(results, name, fn)
 
 
 JSON_TYPES = {"null": lambda v: v is None, "boolean": lambda v: isinstance(v, bool),
@@ -1599,6 +1626,7 @@ def parse_args(argv=None):
                          "for this run only (its caches must be empty)")
     ap.add_argument("--parallel", default="2,4", help="stream counts for the parallel group (at most 8)")
     ap.add_argument("--cache-k", default="20", help="history sizes for the cache group, in thousands of tokens")
+    ap.add_argument("--cache-clients", type=int, default=1, help="above 1, the cache group also lets this many conversations take turns (at most 8)")
     ap.add_argument("--json-constraint", action="store_true",
                     help="send each JSON or forced case's compiled constraint too (a constrained Loom package)")
     ap.add_argument("--json-reps", type=int, default=3, help="answers per JSON or forced case and thinking mode")
@@ -1655,6 +1683,8 @@ def parse_args(argv=None):
     if max(args.parallel_sizes) > 8:
         raise SystemExit("--parallel must be at most 8 streams")
     args.cache_sizes = positive_ints(args.cache_k, "--cache-k")
+    if not 1 <= args.cache_clients <= 8:
+        raise SystemExit("--cache-clients must be between 1 and 8")
     validate_endpoint(args.base_url)
     return args
 

@@ -129,6 +129,13 @@ describe("Loom canary config", () => {
     expect(c.arms[1]!.minChildSecondsLeft).toBeGreaterThan(Number(prod["--suite-deadline"]));
   });
 
+  it("passes an arm's prefill step and number of saved prefixes to loom-serve", () => {
+    const c = JSON.parse(readFileSync(XL_PATH, "utf8")) as Raw;
+    Object.assign(c.arms[0]!["loom"] as object, { prefillCapacity: 4096, prefixCacheCapacity: 16 });
+    const arm = parseCanaryConfig(JSON.stringify(c)).arms[0]!.loom!;
+    expect(loomDeployment("/r", "chat", "m", arm)).toMatchObject({ definition: { prefill_capacity: 4096, prefix_cache_capacity: 16 } });
+  });
+
   it("INFER-744: compares production Glimmer, its drafter and Loom with the repaired prefix cache", () => {
     const c = parseCanaryConfig(readFileSync("deploy/canary/infer-744-glimmer-draft-and-loom.json", "utf8"));
     const before = parseCanaryConfig(readFileSync("deploy/canary/infer-537-loom-glimmer-xl.json", "utf8"));
@@ -159,6 +166,8 @@ describe("Loom canary config", () => {
     ["an unknown loom arm field", (c: Raw) => { (c.arms[1]!["loom"] as Record<string, unknown>)["device"] = "task"; }],
     ["prompt caches with repeated prompts", (c: Raw) => { (c.arms[1]!["loom"] as Record<string, unknown>)["promptCache"] = true; }],
     ["more rows than the package serves", (c: Raw) => { (c.arms[1]!["loom"] as Record<string, unknown>)["rows"] = 5; }],
+    ["saved prefixes with the caches off", (c: Raw) => { (c.arms[1]!["loom"] as Record<string, unknown>)["prefixCacheCapacity"] = 16; }],
+    ["a prefill step above the package's limit", (c: Raw) => { (c.arms[1]!["loom"] as Record<string, unknown>)["prefillCapacity"] = 65_536; }],
     ["a malformed target sha256", (c: Raw) => { c.loom!["targetSha256"] = "abc"; }],
     ["a draft depth the package refuses", (c: Raw) => { (c.arms[1]!["loom"] as Record<string, unknown>)["draftDepth"] = 8; }],
   ])("refuses %s", (_name, fn) => {

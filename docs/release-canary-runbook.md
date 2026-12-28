@@ -244,6 +244,8 @@ manifest under `deploy/canary/loom/`, the manifest's sha256, the staged tree and
   together. Without it both engines must load the same file.
 - **Production-like arm.** `rows` (1–4) sets how many requests decode together. `promptCache: true`
   leaves the package's caches on and requires `--unique-prompts`, so speed prompts are never cached.
+  `prefillCapacity` and `prefixCacheCapacity` override the package's prefill step and the number of saved
+  prefixes. `--cache-clients N` lets N conversations take turns and reports `cache-<k>k-x<N>`.
 
 The opt-in suite groups `sampling`, `parallel` and `cache` (see the suite's header) run only when `--only`
 names them. `sampling-spread` and `cache-*` report numbers to compare between arms; they are not
