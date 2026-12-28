@@ -102,7 +102,8 @@ Each step needs the M5 write lock. Steps 3 and 5 also need the owner's typed lin
      --evidence data/maintenance/nimble.json -- <the command above without --check>
    ```
    A third engine can join later: `--extra-arm loom='<launcher> --port {port}'`. With
-   `--arms llama.cpp,loom` only those two run, which keeps the window short.
+   `--arms llama.cpp,loom` only those two run, and they fit in the same window. All three need a TTL of 4,800 s, or
+   `--arm-seconds 400`.
 4. **Decide.** Proposed limits, to be confirmed before the measurement: at least twice as fast for
    three questions, no slower for one; the same top answer in at least 207 of 210 questions, median
    probability difference at most 0.02; no more memory than today; no OOM or GPU fault.

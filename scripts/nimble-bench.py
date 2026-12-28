@@ -9,7 +9,8 @@ and starts the next. It changes no roster entry and sends nothing to the gateway
 
 A third server can take part with `--extra-arm loom='/absolute/launcher --port {port}'`. It must answer
 GET /health and POST /v1/systemone like the adapters do. `--arms` picks which ones run, in that order;
-the first is what the others are compared with.
+the first that answers the test set is what the others are compared with. Three adapters need a longer
+window than two, or a lower `--arm-seconds`. Never put a secret in the command: it is stored in the summary.
 
 `--check` tests the paths and the Python environment and stops; run it before the window opens.
 `summary.json` is written after every step, and one failing adapter does not stop the others. Answers go to `<arm>.jsonl`, in the format that
@@ -170,8 +171,10 @@ def questions(count: int) -> dict[str, dict[str, Any]]:
             for index in range(count)}
 
 
-def speed(port: int, filler: str, calls: int, cell_seconds: float, arm_seconds: float, rows: list[dict[str, Any]], save: Callable[[], None]) -> None:
-    """Every call has its own first words, so no arm can reuse the state of an earlier call."""
+def speed(port: int, filler: str, calls: int, cell_seconds: float, arm_seconds: float, lengths: dict[tuple[int, int], int],
+          rows: list[dict[str, Any]], save: Callable[[], None]) -> None:
+    """Every call has its own first words, so no arm can reuse the state of an earlier call. The first arm
+    fills `lengths`, and the others get the same texts even if they count tokens in another way."""
     serial = 0
     deadline = time.monotonic() + arm_seconds
 
@@ -184,18 +187,21 @@ def speed(port: int, filler: str, calls: int, cell_seconds: float, arm_seconds: 
     def prompt_tokens(characters: int, count: int) -> float:
         return ask(characters, count)[0]["input_tokens"] / count
 
-    sample = 12_000
-    per_character = (prompt_tokens(sample, 1) - prompt_tokens(0, 1)) / sample
-    # Every prompt also describes the other questions of the call, so the state must leave room for them.
-    overhead = {count: prompt_tokens(0, count) for count in QUESTION_COUNTS}
+    if not lengths:
+        sample = 12_000
+        per_character = (prompt_tokens(sample, 1) - prompt_tokens(0, 1)) / sample
+        # Every prompt also describes the other questions of the call, so the state must leave room for them.
+        overhead = {count: prompt_tokens(0, count) for count in QUESTION_COUNTS}
+        lengths.update({(tokens, count): max(0, int((tokens - overhead[count]) / per_character))
+                        for tokens in PROMPT_TOKENS for count in QUESTION_COUNTS})
     for tokens in PROMPT_TOKENS:
         for count in QUESTION_COUNTS:
-            row: dict[str, Any] = {"target_tokens": tokens, "questions": count}
+            characters = lengths[tokens, count]
+            row: dict[str, Any] = {"target_tokens": tokens, "questions": count, "state_characters": characters}
             rows.append(row)
             if time.monotonic() > deadline:
                 row["skipped"] = "out of time or after a timeout"
                 continue
-            characters = max(0, int((tokens - overhead[count]) / per_character))
             try:
                 usage, warm_up = ask(characters, count)
                 # A call that already takes longer than the cell may last is its own measurement.
@@ -281,12 +287,19 @@ sizes = [(base / name).stat().st_size for name in ("config.json", *set(index["we
 if sum(sizes) < index["metadata"]["total_size"]:
     raise RuntimeError("the base weights are incomplete")
 """
+# The llama.cpp adapter needs only this much.
+TOKENIZER_CHECK = """
+import sys, transformers
+sys.path.insert(0, sys.argv[1])
+import serving_schema
+transformers.AutoTokenizer.from_pretrained(sys.argv[1])
+"""
 
 
-def python_problem(python: Path, checkpoint: Path, cache: Path) -> str | None:
-    if "HF_HOME" not in os.environ:
+def python_problem(python: Path, checkpoint: Path, cache: Path, pytorch: bool = True) -> str | None:
+    if pytorch and "HF_HOME" not in os.environ:
         return "HF_HOME is not set"
-    result = subprocess.run([str(python), "-c", ENVIRONMENT_CHECK, str(checkpoint), *BASE_MODEL], capture_output=True, text=True,
+    result = subprocess.run([str(python), "-c", ENVIRONMENT_CHECK if pytorch else TOKENIZER_CHECK, str(checkpoint), *BASE_MODEL], capture_output=True, text=True,
                             timeout=180, check=False, env=adapter_environment(cache))
     return None if result.returncode == 0 else "the runtime Python is not ready: " + (result.stderr.strip().splitlines() or ["no message"])[-1]
 
@@ -321,7 +334,7 @@ def main() -> None:
         parser.error(f"--arms must name each adapter at most once, from: {', '.join(known)}")
     found = problems(args)
     if args.check and not found:
-        found = [problem for problem in (python_problem(args.runtime_python, args.checkpoint, args.out / "cache"),) if problem]
+        found = [problem for problem in (python_problem(args.runtime_python, args.checkpoint, args.out / "cache", "pytorch" in chosen),) if problem]
     if found:
         parser.error("; ".join(found))
     if args.check:
@@ -339,8 +352,9 @@ def main() -> None:
                       "--gguf", str(args.gguf), "--llama-server", str(args.llama_server)],
         **{name: [word.replace("{port}", str(args.port)) for word in command] for name, command in args.extra_arm},
     }
-    summary: dict[str, Any] = {"gguf_sha256": args.gguf_sha256, "reference": chosen[0], "arms": {}, "comparisons": {}}
+    summary: dict[str, Any] = {"gguf_sha256": args.gguf_sha256, "reference": None, "arms": {}, "comparisons": {}}
     answers: dict[str, dict[str, dict[str, float]]] = {}
+    lengths: dict[tuple[int, int], int] = {}
     memory = MemoryWatch()
 
     def save() -> None:
@@ -351,7 +365,7 @@ def main() -> None:
     for name in chosen:
         command = arms[name]
         print(name, flush=True)
-        arm: dict[str, Any] = {"speed": []}
+        arm: dict[str, Any] = {"command": command, "speed": []}
         summary["arms"][name] = arm
         try:
             arm["host_missing_before_mib"] = memory.wait_until_released()
@@ -362,10 +376,11 @@ def main() -> None:
                 arm.update({"load_seconds": round(load_seconds, 1), "first_call_ms": round(first_ms, 1)})
                 # The test set first: it decides more than the speed table if the window ends early.
                 answers[name] = answer_test_set(args.port, raw, name, args.out / f"{name}.jsonl")
-                if name != chosen[0] and chosen[0] in answers:
-                    summary["comparisons"][name] = compare(answers[chosen[0]], answers[name])
+                reference = summary["reference"] = summary["reference"] or name
+                if name != reference:
+                    summary["comparisons"][name] = compare(answers[reference], answers[name])
                 save()
-                speed(args.port, filler, args.calls, args.cell_seconds, args.arm_seconds, arm["speed"], save)
+                speed(args.port, filler, args.calls, args.cell_seconds, args.arm_seconds, lengths, arm["speed"], save)
                 if child.poll() is not None:
                     raise RuntimeError(f"the adapter stopped with code {child.returncode} during the measurement")
             finally:
