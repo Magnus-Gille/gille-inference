@@ -8,6 +8,7 @@ import { AdmissionCancelled, AdmissionController, AdmissionRejected, type Lane }
 import { reconcileCredits, recordUsage as recordCreditUsage } from "./keystore.js";
 import { recordUsage, dayKey, type QuotaReservation } from "./quota.js";
 import { generateImages, ImageSidecarError } from "./image-sidecar.js";
+import { energyMeter, type EnergyHandle } from "./energy.js";
 import { recordImagesGenerated, inflightInc, inflightDec } from "./metrics.js";
 import { recordRequestLog } from "./request-log.js";
 import { recordOwnerRequest } from "./owner-log.js";
@@ -162,6 +163,7 @@ interface JobSpec {
   abort: AbortController;
   cancelled: boolean;
   timedOut: boolean;
+  energy?: EnergyHandle;
 }
 
 interface WorkerCtx {
@@ -585,12 +587,14 @@ async function processJob(ctx: WorkerCtx, id: string): Promise<void> {
     release = await acquireSlot(ctx, spec.abort.signal, { key: spec.submission.alias, model: spec.submission.parsed.model, lane: spec.submission.lane });
     inflightInc("owner");
     held = true;
+    spec.energy = energyMeter()?.begin();
     const b64 = await generateImages(
       ctx.cfg.imageUrl,
       { prompt: spec.submission.parsed.prompt, model: spec.submission.backendModel, n: spec.submission.parsed.n, size: spec.submission.parsed.size },
       ctx.cfg.imageJobTimeoutMs,
       spec.abort.signal
     );
+    if (spec.energy !== undefined) await energyMeter()?.finish(spec.energy);
     finalizeSuccess(ctx, id, spec, b64, Date.now() - start);
   } catch (err) {
     if (spec.cancelled) return; // cancelJob already settled the row + refund
@@ -611,6 +615,7 @@ async function processJob(ctx: WorkerCtx, id: string): Promise<void> {
     finalizeFailure(id, spec, errorClass, Date.now() - start);
   } finally {
     clearTimeout(timer);
+    if (spec.energy !== undefined) energyMeter()?.end(spec.energy); // also when cancelled
     if (release) release();
     if (held) inflightDec("owner");
     if (!requeued) ctx.specs.delete(id);
@@ -637,7 +642,7 @@ function finalizeSuccess(ctx: WorkerCtx, id: string, spec: JobSpec, b64: string[
   settleCredits(sub, charged);
   recordUsage(sub.quotaReservation.alias, delivered, Date.now(), sub.quotaReservation);
   recordImagesGenerated(sub.parsed.model, delivered);
-  logCompletion(sub, 200, "ok", delivered, durationMs, null);
+  logCompletion(spec, 200, "ok", delivered, durationMs, null);
   if (sub.ownerCapture) {
     recordOwnerRequest({
       alias: sub.alias,
@@ -662,18 +667,20 @@ function finalizeFailure(id: string, spec: JobSpec, errorClass: string, duration
   if (!won) return; // cancel won — refund already done
   refundJob(sub);
   const status = errorClass === "upstream_timeout" ? 504 : 502;
-  logCompletion(sub, status, errorClass, 0, durationMs, errorClass);
+  logCompletion(spec, status, errorClass, 0, durationMs, errorClass);
 }
 
 /** Best-effort content-blind completion row (the worker has no lctx — it logs its own row). */
 function logCompletion(
-  sub: ImageJobSubmission,
+  spec: JobSpec,
   status: number,
   outcome: string,
   delivered: number,
   durationMs: number,
   errorClass: string | null
 ): void {
+  const sub = spec.submission;
+  const energy = spec.energy === undefined ? null : energyMeter()?.end(spec.energy) ?? null;
   recordRequestLog({
     requestId: randomUUID(),
     alias: sub.alias,
@@ -692,6 +699,8 @@ function logCompletion(
     ttftMs: null,
     totalMs: durationMs,
     admission: "admitted",
+    energyKwh: energy?.energyKwh,
+    energyShareMs: energy?.shareMs,
   });
 }
 

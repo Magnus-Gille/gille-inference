@@ -79,6 +79,7 @@ import { parseMcpEnvelope, type JsonRpcRequest } from "./mcp-envelope.js";
 import { BACKEND_FAILURE_DESCRIPTORS } from "../../client/backend-failure-contract.mjs";
 import type { BackendFailureReason } from "../../client/backend-failure-contract.mjs";
 import { parseResponseFormat } from "./response-format.js";
+import { energyMeter } from "./energy.js";
 import { loomConstraintIds, prepareLoomRequest } from "./loom-request-guard.js";
 import type { ResponseFormat } from "../runner/openrouter-client.js";
 
@@ -762,8 +763,6 @@ function toolDefs(principal: McpPrincipal, cfg: HomeserverConfig, userAgent?: st
  */
 function strengthHint(modelKey: string): string {
   const k = modelKey.toLowerCase();
-  if (k === "qwen4-35b-a3b-loom") return "general; the standard choice for Qwen 4: fastest variant, JSON schemas; for long multi-turn chats (up to 128K) use qwen4-35b-a3b";
-  if (k === "qwen4-35b-a3b") return "general; Qwen 4 on llama.cpp, for long multi-turn chats (up to 128K) and what the standard variant refuses";
   if (k.includes("vibethinker")) return "verifiable math, code, and STEM reasoning";
   if (k.includes("coder")) return "best for hard agentic coding";
   if (k.includes("mellum")) return "very fast, simple code completions";
@@ -1514,6 +1513,7 @@ export async function runChatCompletion(
   // a failed request is never billed.
   let actualTokens = 0;
   let completedResult: Extract<RunChatResult, { ok: true }> | undefined;
+  const energyHandle = energyMeter()?.begin();
   // M2: carries the classified upstream failure kind so the finally / request_log row records
   // the distinct outcome + status label (upstream_unavailable → 502 / upstream_timeout → 504)
   // instead of collapsing both into the generic "error"/502. Mirrors the HTTP path's lctx.
@@ -1702,6 +1702,7 @@ export async function runChatCompletion(
     }
     throw err;
   } finally {
+    const energy = energyHandle === undefined ? null : await energyMeter()?.finish(energyHandle) ?? null;
     release();
     inflight.dec(principal.alias);
     inflightDec(principal.tier);
@@ -1773,6 +1774,8 @@ export async function runChatCompletion(
         ttftMs: null,
         totalMs,
         admission: "admitted",
+        energyKwh: energy?.energyKwh,
+        energyShareMs: energy?.shareMs,
       });
     }
 

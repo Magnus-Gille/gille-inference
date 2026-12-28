@@ -3176,13 +3176,5 @@ describe("gateway spine — HTTP integration", () => {
       model: "qwen3-30b-instruct", messages: [{ role: "user", content: "Short greeting" }],
     })).status).toBe(200);
     expect(lookupKey(key.plaintextKey)!.creditsUsed).toBeGreaterThan(0);
-
-    const other = (model: string) => fetch(url("/admin/keys/chat-grants"), {
-      method: "POST", headers: { "content-type": "application/json", authorization: "Bearer admin-static-key" },
-      body: JSON.stringify({ model, aliases: [key.record.alias] }),
-    });
-    expect((await other("qwen4-35b-a3b")).status).toBe(400);
-    expect((await other("qwen4-35b-a3b-loom")).status).toBe(200);
-    expect(lookupKey(key.plaintextKey)!.modelAllowList).toEqual(["m1", "qwen3-30b-instruct", "qwen4-35b-a3b-loom"]);
   });
 });

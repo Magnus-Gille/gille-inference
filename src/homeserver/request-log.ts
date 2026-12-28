@@ -72,6 +72,10 @@ export interface RequestLogRow {
   totalMs: number;
   /** Admission outcome: "admitted" | "busy" | "n/a". */
   admission: string | null;
+  /** Measured SoC energy attributed to this request (INFER-747); null when not fully measured. */
+  energyKwh?: number | null;
+  /** Machine time attributed to it, after sharing with concurrent requests; null as above. */
+  energyShareMs?: number | null;
 }
 
 /** The ordered column list — the single source of truth for the schema AND the privacy assertion. */
@@ -99,6 +103,8 @@ const COLUMNS = [
   "total_ms",
   "admission",
   "compute_filter_epoch",
+  "energy_kwh",
+  "energy_share_ms",
 ] as const;
 
 /** Expose the column names so tests can assert no content column exists. */
@@ -145,7 +151,8 @@ function ensureSchema(db: Database.Database): void {
       compute_filter_epoch TEXT
     );
     CREATE INDEX IF NOT EXISTS idx_request_log_ts    ON request_log(ts);
-    CREATE INDEX IF NOT EXISTS idx_request_log_alias ON request_log(alias);
+    DROP INDEX IF EXISTS idx_request_log_alias;
+    CREATE INDEX IF NOT EXISTS idx_request_log_alias_ts ON request_log(alias, ts);
     CREATE INDEX IF NOT EXISTS idx_request_log_model ON request_log(model);
   `);
   const cols = db.prepare(`PRAGMA table_info(request_log)`).all() as Array<{ name: string }>;
@@ -169,6 +176,9 @@ function ensureSchema(db: Database.Database): void {
   // produced them. Only recordRequestLog stamps newly observed requests.
   if (!cols.some((c) => c.name === "compute_filter_epoch")) {
     db.exec("ALTER TABLE request_log ADD COLUMN compute_filter_epoch TEXT");
+  }
+  for (const column of ["energy_kwh", "energy_share_ms"]) {
+    if (!cols.some((c) => c.name === column)) db.exec(`ALTER TABLE request_log ADD COLUMN ${column} REAL`);
   }
   db.exec(`
     CREATE INDEX IF NOT EXISTS idx_request_log_node ON request_log(node);
@@ -203,12 +213,12 @@ export function recordRequestLog(row: RequestLogRow): void {
            (id, ts, alias, tier, key_hash, model, node, route, status, outcome, error_class,
             prompt_tokens, completion_tokens, total_tokens, queue_wait_ms, ttft_ms,
             prefill_ms, decode_ms, prefill_tokens, decode_tokens, total_ms, admission,
-            compute_filter_epoch)
+            compute_filter_epoch, energy_kwh, energy_share_ms)
          VALUES
            (@id, @ts, @alias, @tier, @keyHash, @model, @node, @route, @status, @outcome, @errorClass,
             @promptTokens, @completionTokens, @totalTokens, @queueWaitMs, @ttftMs,
             @prefillMs, @decodeMs, @prefillTokens, @decodeTokens, @totalMs, @admission,
-            @computeFilterEpoch)`
+            @computeFilterEpoch, @energyKwh, @energyShareMs)`
       )
       .run({
         id: row.requestId,
@@ -234,6 +244,8 @@ export function recordRequestLog(row: RequestLogRow): void {
         totalMs: row.totalMs,
         admission: row.admission,
         computeFilterEpoch: COMPUTE_REQUEST_FILTER_EPOCH,
+        energyKwh: row.energyKwh ?? null,
+        energyShareMs: row.energyShareMs ?? null,
       });
   } catch (err) {
     // Never let a log write break a request. Surface the detail server-side only.
@@ -244,13 +256,15 @@ export function recordRequestLog(row: RequestLogRow): void {
 // ─── Reader (for the owner's own queries) ──────────────────────────────────────────────
 
 export interface RequestLogEntry
-  extends Omit<RequestLogRow, "requestId" | "prefillMs" | "decodeMs" | "prefillTokens" | "decodeTokens"> {
+  extends Omit<RequestLogRow, "requestId" | "prefillMs" | "decodeMs" | "prefillTokens" | "decodeTokens" | "energyKwh" | "energyShareMs"> {
   id: string;
   ts: number;
   prefillMs: number | null;
   decodeMs: number | null;
   prefillTokens: number | null;
   decodeTokens: number | null;
+  energyKwh: number | null;
+  energyShareMs: number | null;
 }
 
 interface RequestLogDbRow {
@@ -276,6 +290,8 @@ interface RequestLogDbRow {
   decode_tokens: number | null;
   total_ms: number;
   admission: string | null;
+  energy_kwh: number | null;
+  energy_share_ms: number | null;
 }
 
 /** The content-blind request-log facts safe for model-residency diagnostics. */
@@ -431,5 +447,7 @@ export function getRequestLog(limit = 100): RequestLogEntry[] {
     decodeTokens: r.decode_tokens ?? null,
     totalMs: r.total_ms,
     admission: r.admission,
+    energyKwh: r.energy_kwh,
+    energyShareMs: r.energy_share_ms,
   }));
 }

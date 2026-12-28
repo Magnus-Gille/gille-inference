@@ -5,8 +5,8 @@
  * documents that a program which does not read them ignores them. The stock Qwen 4 package reads only
  * the sampling fields, the thinking controls and `tool_choice: "none"`. A caller that asked for JSON
  * under a schema would therefore get ordinary text with HTTP 200, so the gateway refuses such a request
- * for a Loom entry with an error that names the field. A request that names no model gets a loaded Loom
- * entry only when that entry can honour every field of it (loomCanServe), and never causes one to load.
+ * for a Loom entry with an error that names the field. The model is also never picked for a request
+ * that names none.
  *
  * Not refused, because they tune an answer rather than promise its form: `min_p` and the penalties
  * (ignored by this package; see src/homeserver/README.md).
@@ -84,9 +84,6 @@ function constraintFor(source: { format: ResponseFormat } | { choice: ToolChoice
   if (table instanceof UnsupportedSchemaError) throw table;
   return table;
 }
-
-/** The llama.cpp entry of the same model: it takes what the Loom entry refuses. */
-const LOOM_RESERVE = "qwen4-35b-a3b";
 
 export interface LoomRefusal {
   param: string;
@@ -171,68 +168,9 @@ export function prepareLoomRequest(
     body["constraint"] = constraintFor({ format: format as ResponseFormat });
   } catch (error) {
     if (!(error instanceof UnsupportedSchemaError)) throw error;
-    return refuse(`'${model}' cannot enforce this schema: ${error.message}. Simplify it, or try '${LOOM_RESERVE}', which supports other schema rules.`);
+    return refuse(`'${model}' cannot enforce this schema: ${error.message}`);
   }
   return null;
-}
-
-/**
- * Chat fields that the gateway or the pinned package handles, or that prepareLoomRequest judges. A field
- * not listed here is ignored by the package (`min_p`, `logprobs`, `reasoning_budget_tokens`) or not needed.
- */
-const LOOM_READ_FIELDS: ReadonlySet<string> = new Set([
-  "model", "node", "messages", "n", "user", "stream", "stream_options", "max_tokens", "maxTokens", "max_completion_tokens",
-  "temperature", "top_p", "top_k", "seed", "chat_template_kwargs", "reasoning_effort",
-  "tools", "tool_choice", "parallel_tool_calls", "response_format",
-  "stop", "grammar", "json_schema", "function_call", "constraint",
-]);
-const LOOM_READ_TEMPLATE_FIELDS: ReadonlySet<string> = new Set(["enable_thinking", "preserve_thinking", "reasoning_effort"]);
-
-/** The package's effort levels. Names on the same level are the same setting; level 0 is no thinking. */
-const LOOM_EFFORT_LEVELS: ReadonlyMap<unknown, number> = new Map([
-  ["off", 0], ["none", 0], ["minimal", 1], ["low", 1], ["medium", 2], ["high", 2], ["xhigh", 3], ["max", 3],
-]);
-
-/** Whether the package accepts the values of the sampling and thinking fields. Null counts as absent. */
-function acceptedValues(body: Record<string, unknown>, template: Record<string, unknown>): boolean {
-  const number = (field: string, valid: (value: number) => boolean): boolean => {
-    const value = body[field] ?? null;
-    return value === null || (typeof value === "number" && valid(value));
-  };
-  if (!number("temperature", (v) => v >= 0) || !number("top_p", (v) => v > 0 && v <= 1)) return false;
-  // llama.cpp takes a negative top_k as "off"; the package rejects it.
-  if (!number("top_k", (v) => Number.isInteger(v) && v >= 0 && v <= 2147483647) || !number("seed", Number.isSafeInteger)) return false;
-  const thinking = template["enable_thinking"] ?? null;
-  if ([thinking, template["preserve_thinking"] ?? null].some((v) => v !== null && typeof v !== "boolean")) return false;
-  const efforts = [body["reasoning_effort"], template["reasoning_effort"]].filter((v) => v !== undefined && v !== null);
-  const levels = new Set(efforts.map((v) => LOOM_EFFORT_LEVELS.get(v)));
-  if (levels.has(undefined) || levels.size > 1) return false;
-  const [level] = levels;
-  return level === undefined || thinking === null || thinking === level > 0;
-}
-
-function onlyReadFields(body: Record<string, unknown>): boolean {
-  for (const [field, value] of Object.entries(body)) {
-    if (value === undefined || value === null || (field === "min_p" && value === 0)) continue;
-    if (!LOOM_READ_FIELDS.has(field)) return false;
-  }
-  const sent = body["chat_template_kwargs"] ?? {};
-  if (typeof sent !== "object" || Array.isArray(sent)) return false;
-  const template = sent as Record<string, unknown>;
-  if (Object.keys(template).some((key) => !LOOM_READ_TEMPLATE_FIELDS.has(key)) || !acceptedValues(body, template)) return false;
-  // One call at most is enforced only for a call that is demanded.
-  return body["parallel_tool_calls"] !== false || forcesCall(body["tool_choice"]);
-}
-
-/**
- * Whether a loaded Loom entry can honour every field of a request that names no model. Stricter than
- * prepareLoomRequest, which lets tuning fields through for a caller that chose Loom. Leaves `body` unchanged.
- */
-export function loomCanServe(
-  cfg: Parameters<typeof loomConstraintIds>[0], model: string, body: Record<string, unknown>,
-): boolean {
-  const enforcing = loomConstraintIds(cfg, model);
-  return onlyReadFields(body) && prepareLoomRequest(model, { ...body }, enforcing, enforcing) === null;
 }
 
 /**
@@ -270,6 +208,6 @@ export function unsupportedLoomField(model: string | null, body: Record<string, 
 export function unsupportedLoomMessage(model: string, field: string): string {
   const advice = /tool_choice|function_call/.test(field)
     ? "Leave the field out; the model then decides itself whether to call a tool."
-    : `Use '${LOOM_RESERVE}' for this request, or leave the field out.`;
+    : "Use 'qwen4-35b-a3b' for this request, or leave the field out.";
   return `'${model}' runs on an engine that ignores '${field}'. ${advice}`;
 }
