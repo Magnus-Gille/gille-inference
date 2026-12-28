@@ -31,7 +31,11 @@ import zipfile
 from pathlib import Path, PurePosixPath
 
 REPO_FILE = re.compile(r"deploy/canary/loom/[A-Za-z0-9._/-]+")
-GENERATORS = {"constraint-vocabulary": ("scripts/loom-constraint-vocabulary.py", "package/tokenizer.json")}
+# Script, the staged file it reads, and its options.
+GENERATORS = {
+    "constraint-vocabulary": ("scripts/loom-constraint-vocabulary.py", "package/tokenizer.json", ()),
+    "constraint-vocabulary-tools": ("scripts/loom-constraint-vocabulary.py", "package/tokenizer.json", ("--tool-call",)),
+}
 ALLOWED_HOSTS = {"files.pythonhosted.org", "huggingface.co"}
 CHUNK = 8 * 1024 * 1024
 
@@ -103,8 +107,8 @@ def write_checked(target: Path, size: int, digest: str, produce) -> None:
 
 
 def generate(repo: Path, root: Path, name: str, partial: Path) -> None:
-    script, source = GENERATORS[name]
-    subprocess.run([sys.executable, "-I", str(repo / script), str(root / source), str(partial)], check=True, stdout=subprocess.DEVNULL)
+    script, source, options = GENERATORS[name]
+    subprocess.run([sys.executable, "-I", str(repo / script), str(root / source), str(partial), *options], check=True, stdout=subprocess.DEVNULL)
 
 
 def main() -> int:

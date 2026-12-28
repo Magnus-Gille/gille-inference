@@ -1098,6 +1098,8 @@ export async function runCanaryArmLoop(opts: {
   approvedGateway: string | undefined;
   readDeployedCommit?: () => string | null;
   readUsableBytes: () => Promise<number>;
+  /** How long a later arm may wait for the memory of the server that just stopped. */
+  floorWaitMs?: number;
   executeArm: (arm: CanaryArm) => Promise<ArmResult>;
   skippedArm: (arm: CanaryArm, reason: string) => ArmResult;
   activeServersCount: () => number;
@@ -1136,8 +1138,14 @@ export async function runCanaryArmLoop(opts: {
     let floor: string | null;
     try {
       floor = startFloorViolation(opts.config, await opts.readUsableBytes());
+      // The driver returns a stopped server's memory over some seconds (INFER-693).
+      const giveUpAt = now() + (arms.some((done) => done.skipped === null) ? opts.floorWaitMs ?? 0 : 0);
+      while (floor !== null && now() < giveUpAt && !opts.signal.aborted) {
+        await sleep(Math.min(1000, giveUpAt - now()), opts.signal);
+        floor = startFloorViolation(opts.config, await opts.readUsableBytes());
+      }
     } catch (err) {
-      floor = `start floor unreadable: ${errorText(err)}`;
+      floor = opts.signal.aborted ? opts.getStopReason() ?? "stopped" : `start floor unreadable: ${errorText(err)}`;
       opts.trip(floor);
     }
     // INFER-657: check .deployed-commit after awaited readUsableBytes() BEFORE honoring a
@@ -1448,6 +1456,7 @@ export async function main(): Promise<void> {
               checkWindow,
               approvedGateway: process.env["CANARY_APPROVED_GATEWAY"],
               readUsableBytes: async () => (await readSample(inputs.gpuPci)).usableBytes,
+              floorWaitMs: 30_000,
               executeArm: (arm) => runArm(
                 inputs, arm, outDir, fetchImpl, signal, tracker, servers, checkApprovedGateway, recheckWindow, checkStartFloor,
                 () => {
