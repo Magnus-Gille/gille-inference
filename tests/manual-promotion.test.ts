@@ -11,6 +11,7 @@ import {
   PromotionRolledBackError,
   applyManualPromotion,
   existingKeys,
+  ggufShards,
   modelsIsLastTopLevel,
   parseManualSpec,
   recoverInterruptedPromotion,
@@ -19,6 +20,7 @@ import {
   replaceEntryBlock,
   engineCapabilityProbes,
   manualWarmupRequest,
+  type GufoServingSpec,
   type ManualPromotionDeps,
   type ManualServingSpec,
 } from "../src/homeserver/manual-promotion.js";
@@ -391,6 +393,32 @@ describe("manual-promotion spec contract (#217)", () => {
     expect(manualWarmupRequest(spec, spec.key).path).toBe("/v1/chat/completions");
   });
 
+  it("serves NemoChonk on Gufo + MTP with the measured settings (INFER-730)", () => {
+    const spec = parseManualSpec(readFileSync(new URL("../deploy/specs/nemochonk-nano-95b-a7b-gufo.yaml", import.meta.url), "utf8"));
+    const dir = "/operator-resolve/models/nemochonk-nano-95b-a7b-ud-q4-k-xl";
+    expect(renderManualEntry(spec)).toBe(
+      [
+        '  "nemochonk-nano-95b-a7b-gufo":',
+        "    cmd: |",
+        "      /opt/gille-inference/gufo/0.45.0-1a01863b63d4/bin/gufo-server.sh --port ${PORT}",
+        `      --model ${dir}/UD-Q4_K_XL/NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf --served-model-name nemochonk-nano-95b-a7b-gufo`,
+        "      --context 131072 --sessions 4",
+        `      --mmproj ${dir}/mmproj-BF16.gguf`,
+        `      --speculative mtp --mtp-model ${dir}/mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf`,
+        "      --cache-ram-bytes 8589934592",
+        "    checkEndpoint: /ready",
+        "    ttl: 1800",
+        "",
+      ].join("\n"),
+    );
+    expect(engineCapabilityProbes(spec).map((p) => p.name)).toEqual(["tool call", "image"]);
+  });
+
+  it("lists every shard of a split GGUF", () => {
+    expect(ggufShards("/m/a.gguf")).toEqual(["/m/a.gguf"]);
+    expect(ggufShards("/m/a-00001-of-00003.gguf")).toEqual(["/m/a-00001-of-00003.gguf", "/m/a-00002-of-00003.gguf", "/m/a-00003-of-00003.gguf"]);
+  });
+
   it("rejects inconsistent or unsafe gufo specs", () => {
     const base = [
       "key: g",
@@ -404,7 +432,8 @@ describe("manual-promotion spec contract (#217)", () => {
     ];
     expect(() => parseManualSpec([...base, "speculative: dspark"].join("\n"))).toThrow(/draft_model/);
     expect(() => parseManualSpec([...base, "speculative: off", "draft_model: /m/d.gguf"].join("\n"))).toThrow(/draft_model/);
-    expect(() => parseManualSpec([...base, "speculative: mtp"].join("\n"))).toThrow(/speculative/);
+    expect(() => parseManualSpec([...base, "speculative: mtp"].join("\n"))).toThrow(/draft_model/);
+    expect(() => parseManualSpec([...base, "speculative: eagle", "draft_model: /m/d.gguf"].join("\n"))).toThrow(/speculative/);
     expect(() => parseManualSpec([...base, "speculative: off", "ctk: q8_0"].join("\n"))).toThrow(/not supported by the gufo/);
     expect(() => parseManualSpec([...base, "speculative: off", "api: systemone"].join("\n"))).toThrow(/chat API/);
     expect(() =>
@@ -716,6 +745,13 @@ describe("manual-promotion transaction (#217)", () => {
         ]),
       });
       await expect(applyManualPromotion(gufo, deps, { replace: true })).rejects.toThrow(/draft model/);
+      expect(calls.backups).toHaveLength(0);
+    });
+
+    it("refuses a gufo entry whose second shard is missing (INFER-730)", async () => {
+      const gufo = parseManualSpec(readFileSync(new URL("../deploy/specs/nemochonk-nano-95b-a7b-gufo.yaml", import.meta.url), "utf8")) as GufoServingSpec;
+      const { deps, calls } = harness(BASE_CONFIG, { files: new Set([gufo.runtimeBin, gufo.gguf, gufo.mmproj!, gufo.draftModel!]) });
+      await expect(applyManualPromotion(gufo, deps)).rejects.toThrow(/shard/);
       expect(calls.backups).toHaveLength(0);
     });
 

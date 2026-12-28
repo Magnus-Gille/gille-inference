@@ -59,7 +59,19 @@ describe("roster config", () => {
     const current = parseRosterConfig(CURRENT_TEXT);
     const spec = readFileSync(new URL(`../${current.spec}`, import.meta.url), "utf8");
     const resolved = resolvedRosterSpec(spec, current);
-    // INFER-701: the live config serves Qwen 4 on AMD Loom from the package that enforces constraints.
+    // INFER-730: NemoChonk on Gufo beside its llama.cpp entry, from the files that were measured.
+    expect(current).toMatchObject({ ticket: "INFER-730", action: "add", grantOnly: false, maxServed: 26 });
+    expect(current.gufo?.launcherSha256).toBe(createHash("sha256").update(readFileSync(new URL("../deploy/gufo-server.sh", import.meta.url))).digest("hex"));
+    expect(resolved).toMatchObject({ runtimeKind: "gufo", key: "nemochonk-nano-95b-a7b-gufo", speculative: "mtp", ctx: 131072, sessions: 4 });
+    const canary = JSON.parse(readFileSync(new URL("../deploy/canary/infer-730-gufo-nemochonk.json", import.meta.url), "utf8")) as { gufo: { weights: { path: string; sha256: string }[]; mtp: { sha256: string }; mmproj: { sha256: string }; imageSha256: string; envSha256: string } };
+    const { weights, mtp, mmproj, imageSha256, envSha256 } = canary.gufo;
+    expect(current.ggufSha256).toBe(weights[0]!.sha256);
+    expect(current.gufo).toMatchObject({ imageSha256, envSha256, draftSha256: mtp.sha256, mmprojSha256: mmproj.sha256, shardSha256s: [weights[1]!.sha256] });
+  });
+
+  it("still resolves the reviewed Loom config (INFER-701)", () => {
+    const current = parseRosterConfig(readFileSync(new URL("./fixtures/roster-infer-701.json", import.meta.url), "utf8"));
+    const resolved = resolvedRosterSpec(readFileSync(new URL(`../${current.spec}`, import.meta.url), "utf8"), current);
     expect(current).toMatchObject({ ticket: "INFER-701", action: "replace", grantOnly: false, maxServed: 24 });
     expect(current.loom?.launcherSha256).toBe(createHash("sha256").update(readFileSync(new URL("../deploy/loom-server.py", import.meta.url))).digest("hex"));
     const manifest = readFileSync(new URL("../deploy/canary/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-sdk-0.3.0.json", import.meta.url), "utf8");
@@ -215,6 +227,44 @@ describe("Gufo specs (INFER-545)", () => {
     const userOwned = GUFO_SPEC.replace("runtime_bin: /opt/gille-inference/gufo/", "runtime_bin: /operator-resolve/models/");
     expect(() => resolvedRosterSpec(userOwned, parse())).toThrow(/release directory/);
     expect(() => resolvedRosterSpec(SPEC_TEXT, { ...CONFIG, runtimeCommit: undefined, gufo: base.gufo })).toThrow(/needs runtimeCommit/);
+  });
+
+  it("pins every shard of a split GGUF, as the reviewed config does (INFER-730)", async () => {
+    const text = readFileSync(new URL("../deploy/specs/nemochonk-nano-95b-a7b-gufo.yaml", import.meta.url), "utf8");
+    const canary = JSON.parse(readFileSync(new URL("../deploy/canary/infer-730-gufo-nemochonk.json", import.meta.url), "utf8")) as {
+      gufo: { launcher: string; imageSha256: string; launcherSha256: string; envSha256: string; weights: { path: string; sha256: string }[]; mtp: { path: string; sha256: string }; mmproj: { path: string; sha256: string } };
+    };
+    const { weights, mtp, mmproj, launcher, ...release } = canary.gufo;
+    const good = {
+      ...base, action: "add", spec: "deploy/specs/nemochonk-nano-95b-a7b-gufo.yaml", ggufSha256: weights[0]!.sha256,
+      gufo: { ...release, draftSha256: mtp.sha256, mmprojSha256: mmproj.sha256, shardSha256s: [weights[1]!.sha256] },
+    };
+    // The entry serves exactly the files that were measured.
+    const spec = resolvedRosterSpec(text, parseRosterConfig(JSON.stringify(good)));
+    expect(artifactPaths(spec)).toEqual([weights[0]!.path, launcher, mmproj.path, mtp.path, weights[1]!.path]);
+
+    const withShards = (shardSha256s: unknown): (() => unknown) => () => resolvedRosterSpec(text, parseRosterConfig(JSON.stringify({ ...good, gufo: { ...good.gufo, shardSha256s } })));
+    expect(withShards(undefined)).toThrow(/every shard/);
+    expect(withShards(["a".repeat(64), "b".repeat(64)])).toThrow(/every shard/);
+    expect(withShards(["short"])).toThrow(/shardSha256s/);
+    expect(withShards("a".repeat(64))).toThrow(/shardSha256s/);
+    const { shardSha256s: _shards, ...unsharded } = good.gufo;
+    for (const name of ["-00002-of-00002", "-01-of-02", "-1-of-2", "-00001-of-000002", "-00001-of-00000"]) {
+      expect(() => resolvedRosterSpec(text.replace("-00001-of-00002", name), parseRosterConfig(JSON.stringify({ ...good, gufo: unsharded }))), name).toThrow(/first shard/);
+    }
+    expect(() => resolvedRosterSpec(text.replace("mmproj-BF16.gguf", "mmproj-1-of-2.gguf"), parseRosterConfig(JSON.stringify(good)))).toThrow(/split files/);
+    expect(() => resolvedRosterSpec(text.replace("Preview-Q8_0.gguf", "Preview-Q8_0-00001-of-00002.gguf"), parseRosterConfig(JSON.stringify(good)))).toThrow(/split files/);
+    expect(() => resolvedRosterSpec(GUFO_SPEC, parse(pins({ shardSha256s: ["a".repeat(64)] })))).toThrow(/every shard/);
+
+    const dir = mkdtempSync(join(tmpdir(), "gufo-shards-"));
+    const store = `/nix/store/${"a".repeat(32)}-gufo-0.45.0/bin/gufo`;
+    const file = (name: string, body: string): string => { writeFileSync(join(dir, name), body, { mode: 0o755 }); return createHash("sha256").update(body).digest("hex"); };
+    const local = { ...spec, runtimeBin: join(dir, "gufo-server.sh"), gguf: join(dir, "m-00001-of-00002.gguf"), draftModel: null, mmproj: null } as GufoServingSpec;
+    const gufo = { imageSha256: release.imageSha256, launcherSha256: file("gufo-server.sh", "#!/bin/sh\n"), envSha256: file("gufo-runtime.env", `GUFO_BIN=${store}\n`), shardSha256s: [file("m-00002-of-00002.gguf", "two")] };
+    const check = (): Promise<string[]> => gufoPinProblems(local, parseRosterConfig(JSON.stringify({ ...good, gufo })), () => null);
+    expect(await check()).toEqual([]);
+    file("m-00002-of-00002.gguf", "changed");
+    expect(await check()).toEqual([expect.stringMatching(/GGUF shard 2 sha256 does not match/)]);
   });
 
   it("refuses a grant-only Gufo entry, whose attestation the gateway would not publish", () => {

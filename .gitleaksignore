@@ -19,3 +19,7 @@ d793381e4338a8d7fbe27d3bbb1bddb712995551:tests/m5-observe.test.ts:generic-api-ke
 # INFER-588: the word "key" in a workflow file name, followed by the next file name in the same
 # list. Not a secret; the follow-up commit reorders the list. This covers only that historical line.
 25b12f8f6b0a7af88ed6152e690e5625dd300a3a:tests/verify-local.test.ts:generic-api-key:9
+# INFER-730: the served model ID `nemochonk-nano-95b-a7b-gufo` after `key:`, in the deployment spec and in the
+# roster test that reads it. A public model name, not a credential.
+0e6e65a5c84accb06577494f1dba35c637e7847e:deploy/specs/nemochonk-nano-95b-a7b-gufo.yaml:generic-api-key:17
+0e6e65a5c84accb06577494f1dba35c637e7847e:tests/roster-change.test.ts:generic-api-key:65
