@@ -745,9 +745,10 @@ def speed_note(args, chars: int) -> str:
 
 
 def stream_once(args, chars: int, *, messages=None, cache_prompt: bool = False, extra: dict | None = None,
-                texts: list | None = None, calls: list | None = None, instruction: str = SPEED_INSTRUCTION) -> dict:
-    """One measured stream. `messages` replaces the filler prompt; `texts` receives the answer text and
-    `calls` the tool call deltas."""
+                texts: list | None = None, calls: list | None = None, instruction: str = SPEED_INSTRUCTION,
+                thoughts: list | None = None) -> dict:
+    """One measured stream. `messages` replaces the filler prompt; `texts` receives the answer text,
+    `thoughts` the reasoning and `calls` the tool call deltas."""
     if messages is None:
         # A new first line makes every prompt new, so no cache can hold its prefix.
         nonce = f"Note {speed_note(args, chars)}.\n" if args.unique_prompts else ""
@@ -796,6 +797,8 @@ def stream_once(args, chars: int, *, messages=None, cache_prompt: bool = False, 
                 finish = choice.get("finish_reason") or finish
                 if texts is not None and isinstance(delta.get("content"), str):
                     texts.append(delta["content"])
+                if thoughts is not None and isinstance(delta.get("reasoning_content"), str):
+                    thoughts.append(delta["reasoning_content"])
                 if calls is not None:
                     calls.extend(delta.get("tool_calls") or [])
                 if delta.get("content") or delta.get("reasoning_content") or (calls is not None and delta.get("tool_calls")):
@@ -1155,6 +1158,38 @@ def cache_checks(args, results):
         run_check(results, f"cache-{k}k", fn)
         if args.cache_clients > 1:
             interleaved_cache_check(args, results, k)
+        for variant in args.cache_variant_names:
+            cache_variant_check(args, results, k, variant)
+
+
+CACHE_VARIANTS = ("repeat", "reasoning-kept", "reasoning-dropped")
+CACHE_THINKING_TOKENS = 4096  # a cut answer would not end as the server's own history does
+
+
+def cache_variant_check(args, results, k: int, variant: str) -> None:
+    """repeat: the same question twice. reasoning-*: the model thinks, and the follow-up sends its answer back
+    with or without the reasoning."""
+    name = f"cache-{k}k-{variant}"
+
+    def fn():
+        texts, thoughts = [], []
+        history = [{"role": "user", "content": f"Note {secrets.token_hex(4)}.\n" + filler_chars(k * 5000) + SPEED_INSTRUCTION}]
+        thinking = {} if variant == "repeat" else {**thinking_fields(args, True), "max_tokens": CACHE_THINKING_TOKENS}
+        first = stream_once(args, 0, messages=history, cache_prompt=True, texts=texts, thoughts=thoughts, extra=thinking)
+        complete = variant == "repeat" or (first["finish_reason"] == "stop" and bool(texts) and bool(thoughts))
+        if variant != "repeat":
+            answer = {"role": "assistant", "content": "".join(texts)}
+            if variant == "reasoning-kept":
+                answer["reasoning_content"] = "".join(thoughts)
+            history += [answer, {"role": "user", "content": "Now write another story, about 150 words, about the keeper's boat."}]
+        second = stream_once(args, 0, messages=history, cache_prompt=True, extra=thinking)
+        size = first["prompt_tokens"]
+        size_ok = is_count(size) and abs(size - k * 1000) <= CACHE_TOLERANCE * k * 1000
+        record(results, name, complete and size_ok and is_count(second["cache_n"]), size_verified=size_ok, answer_complete=complete,
+               prompt_tokens=[size, second["prompt_tokens"]], ttft_s=[first["ttft_s"], second["ttft_s"]],
+               cached_prompt_tokens=[first["cache_n"], second["cache_n"]], runs=[first, second])
+
+    run_check(results, name, fn)
 
 
 def interleaved_cache_check(args, results, k: int) -> None:
@@ -1177,6 +1212,7 @@ def interleaved_cache_check(args, results, k: int) -> None:
         record(results, name, size_ok and all(is_count(r["cache_n"]) for r in second), size_verified=size_ok,
                prompt_tokens=[r["prompt_tokens"] for r in second], cached_prompt_tokens=[r["cache_n"] for r in second],
                ttft_s_median=round(statistics.median(waits), 3) if all(w is not None for w in waits) else None,
+               ttft_s_max=round(max(waits), 3) if all(w is not None for w in waits) else None,
                runs=[*first, *second])
 
     run_check(results, name, fn)
@@ -1627,6 +1663,7 @@ def parse_args(argv=None):
     ap.add_argument("--parallel", default="2,4", help="stream counts for the parallel group (at most 8)")
     ap.add_argument("--cache-k", default="20", help="history sizes for the cache group, in thousands of tokens")
     ap.add_argument("--cache-clients", type=int, default=1, help="above 1, the cache group also lets this many conversations take turns (at most 8)")
+    ap.add_argument("--cache-variants", default="", help=f"extra cache checks, comma-separated: {', '.join(CACHE_VARIANTS)}")
     ap.add_argument("--json-constraint", action="store_true",
                     help="send each JSON or forced case's compiled constraint too (a constrained Loom package)")
     ap.add_argument("--json-reps", type=int, default=3, help="answers per JSON or forced case and thinking mode")
@@ -1685,6 +1722,9 @@ def parse_args(argv=None):
     args.cache_sizes = positive_ints(args.cache_k, "--cache-k")
     if not 1 <= args.cache_clients <= 8:
         raise SystemExit("--cache-clients must be between 1 and 8")
+    args.cache_variant_names = [v.strip() for v in args.cache_variants.split(",") if v.strip()]
+    if len(set(args.cache_variant_names)) != len(args.cache_variant_names) or not set(args.cache_variant_names) <= set(CACHE_VARIANTS):
+        raise SystemExit(f"--cache-variants must be distinct names from {','.join(CACHE_VARIANTS)}")
     validate_endpoint(args.base_url)
     return args
 
