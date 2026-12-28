@@ -157,6 +157,22 @@ describe("Loom canary config", () => {
     for (const arm of c.arms.slice(1)) expect(arm.minChildSecondsLeft).toBe(Number(arm.suiteArgs[arm.suiteArgs.indexOf("--suite-deadline") + 1]) + 200);
   });
 
+  it("INFER-745: the second run repeats the repaired arms with a new server build and all guards", () => {
+    const first = parseCanaryConfig(readFileSync("deploy/canary/infer-745-loom-qwen4-cache.json", "utf8"));
+    const c = parseCanaryConfig(readFileSync("deploy/canary/infer-745-loom-qwen4-cache-r2.json", "utf8"));
+    const files = (loom: { manifest: string; manifestSha256: string }, dir: string) =>
+      parseLoomManifest(readFileSync(loom.manifest, "utf8"), loom.manifestSha256).files.filter((f) => f.path.startsWith(dir));
+    expect(files(c.loom!, "package/")).toEqual(files(first.loom!, "package/"));
+    // The first build could not load the package, and its tree still exists on the machine.
+    expect(files(c.loom!, "bin/")[0]!.sha256).not.toBe(files(first.loom!, "bin/")[0]!.sha256);
+    expect(c.loom!.root).not.toBe(first.loom!.root);
+    const [dense, fixed] = c.arms;
+    expect([dense!.loom, fixed!.loom]).toEqual([first.arms[1]!.loom, first.arms[3]!.loom]);
+    // Comparable with the first run's live and llama.cpp arms, and both settings are fully checked.
+    for (const arm of c.arms) expect([arm.suiteArgs, arm.toolcallTrials]).toEqual([first.arms[1]!.suiteArgs, 2]);
+    expect(fixed!.minChildSecondsLeft).toBe(1400);
+  });
+
   it("INFER-744: compares production Glimmer, its drafter and Loom with the repaired prefix cache", () => {
     const c = parseCanaryConfig(readFileSync("deploy/canary/infer-744-glimmer-draft-and-loom.json", "utf8"));
     const before = parseCanaryConfig(readFileSync("deploy/canary/infer-537-loom-glimmer-xl.json", "utf8"));
