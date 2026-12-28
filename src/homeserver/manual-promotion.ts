@@ -706,6 +706,30 @@ export interface ManualPromotionResult {
  * and the result is checked to differ from the input only inside that entry.
  */
 export function replaceEntryBlock(configText: string, key: string, block: string): string {
+  const { lines, start, end } = locateEntry(configText, key);
+  const replacement = block.endsWith("\n") ? block.slice(0, -1).split("\n") : block.split("\n");
+  return spliceEntry(lines, start, end, replacement);
+}
+
+/**
+ * Remove exactly one entry block from the top-level `models:` map (INFER-750). Pure. Uses the same
+ * locator as a replacement. Refuses to empty the map, and refuses while any other line that is not a
+ * comment still names the key (a preload hook, a group member, an alias or another entry's file path):
+ * the rest of the config would then point at a model that is gone.
+ */
+export function removeEntryBlock(configText: string, key: string): string {
+  const { lines, start, end } = locateEntry(configText, key);
+  const result = spliceEntry(lines, start, end, []);
+  const escaped = key.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const mention = new RegExp(`(?<![A-Za-z0-9._-])${escaped}(?![A-Za-z0-9._-])`);
+  if (result.split("\n").some((line) => !/^\s*#/.test(line) && mention.test(line))) {
+    fail(`the config still names '${key}' outside its own entry — refusing to remove it`);
+  }
+  if (existingKeys(result).size === 0) fail(`'${key}' is the only entry — refusing to empty the roster`);
+  return result;
+}
+
+function locateEntry(configText: string, key: string): { lines: string[]; start: number; end: number } {
   const lines = configText.split("\n");
   const escaped = key.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   const headerRe = new RegExp(`^ {2}(?:"${escaped}"|'${escaped}'|${escaped}):\\s*(?:#.*)?$`);
@@ -721,13 +745,16 @@ export function replaceEntryBlock(configText: string, key: string, block: string
     if (index > modelsStart && index < modelsEnd && headerRe.test(line)) starts.push(index);
     else fail(`key '${key}' also appears outside a models entry header (line ${index + 1}) — refusing`);
   });
-  if (starts.length !== 1) fail(`expected exactly one entry '${key}' to replace, found ${starts.length}`);
+  if (starts.length !== 1) fail(`expected exactly one entry '${key}', found ${starts.length}`);
   const start = starts[0] as number;
   let end = start + 1;
   while (end < modelsEnd && !/^ {0,2}[^\s#]/.test(lines[end] as string)) end += 1;
   // Keep trailing blank/comment lines that separate this entry from the next one.
   while (end > start + 1 && /^\s*(?:#.*)?$/.test(lines[end - 1] as string)) end -= 1;
-  const replacement = block.endsWith("\n") ? block.slice(0, -1).split("\n") : block.split("\n");
+  return { lines, start, end };
+}
+
+function spliceEntry(lines: string[], start: number, end: number, replacement: string[]): string {
   const result = [...lines.slice(0, start), ...replacement, ...lines.slice(end)];
   const prefix = lines.slice(0, start).join("\n");
   const suffix = lines.slice(end).join("\n");
@@ -758,8 +785,6 @@ export async function applyManualPromotion(
   options: ManualPromotionOptions = {},
 ): Promise<ManualPromotionResult> {
   const maxServed = deps.maxServed ?? PROMOTION_DEFAULTS.maxServed;
-  const restartCommand = deps.restartCommand ?? PROMOTION_DEFAULTS.restartCommand.split(" ");
-  const listTimeoutMs = deps.listTimeoutMs ?? 60_000;
   const replace = options.replace === true;
 
   const configText = deps.readConfig();
@@ -790,6 +815,64 @@ export async function applyManualPromotion(
       ? configText + entryBlock
       : configText + "\n" + entryBlock;
   if (newText === configText) return { key: spec.key, backupPath: "", restored: false, unchanged: true };
+  const backupPath = await applyConfigTransaction(configText, newText, deps, async (deadline) => {
+    let listed = false;
+    while (Date.now() < deadline) {
+      try {
+        if ((await deps.modelsListed()).includes(spec.key)) {
+          listed = true;
+          break;
+        }
+      } catch {
+        // Service still coming up after restart — retry until deadline.
+      }
+      await deps.sleep(2000);
+    }
+    if (!listed) throw new Error(`'${spec.key}' did not appear in /v1/models within timeout`);
+    await deps.warmupModel(spec.key);
+  });
+  return { key: spec.key, backupPath, restored: false };
+}
+
+/**
+ * Remove one served entry under the same transaction (INFER-750): backup → apply → read back →
+ * restart → verify → restore on any failure. Verified means the service lists exactly the models it
+ * listed before, without this one. Weights and runtime stay on disk; deleting them is a separate step.
+ */
+export async function applyManualRemoval(
+  key: string,
+  deps: Omit<ManualPromotionDeps, "fileExists" | "warmupModel" | "maxServed">,
+): Promise<ManualPromotionResult> {
+  const configText = deps.readConfig();
+  const newText = removeEntryBlock(configText, key);
+  const before = await deps.modelsListed();
+  if (!before.includes(key)) fail(`the running service does not list '${key}' — it does not run the config on disk`);
+  const want = before.filter((id) => id !== key).sort().join("\n");
+  const backupPath = await applyConfigTransaction(configText, newText, deps, async (deadline) => {
+    let after: string[] | null = null;
+    while (after === null && Date.now() < deadline) {
+      try {
+        after = await deps.modelsListed();
+      } catch {
+        // Service still coming up after restart — retry until deadline.
+        await deps.sleep(2000);
+      }
+    }
+    if (after === null) throw new Error("the service did not answer /v1/models within timeout");
+    if ([...after].sort().join("\n") !== want) throw new Error(`/v1/models is not the previous list without '${key}'`);
+  });
+  return { key, backupPath, restored: false };
+}
+
+/** Backup → apply → read back → restart → `verify`; any failure after the backup restores the exact prior bytes. */
+async function applyConfigTransaction(
+  configText: string,
+  newText: string,
+  deps: Omit<ManualPromotionDeps, "fileExists" | "warmupModel" | "maxServed">,
+  verify: (deadline: number) => Promise<void>,
+): Promise<string> {
+  const restartCommand = deps.restartCommand ?? PROMOTION_DEFAULTS.restartCommand.split(" ");
+  const listTimeoutMs = deps.listTimeoutMs ?? 60_000;
   const stamp = deps
     .now()
     .toISOString()
@@ -831,25 +914,11 @@ export async function applyManualPromotion(
     }
     const restart = await deps.runCommand(restartCommand);
     if (restart.code !== 0) throw new Error(`restart command exited ${restart.code}`);
-    const deadline = Date.now() + listTimeoutMs;
-    let listed = false;
-    while (Date.now() < deadline) {
-      try {
-        if ((await deps.modelsListed()).includes(spec.key)) {
-          listed = true;
-          break;
-        }
-      } catch {
-        // Service still coming up after restart — retry until deadline.
-      }
-      await deps.sleep(2000);
-    }
-    if (!listed) throw new Error(`'${spec.key}' did not appear in /v1/models within timeout`);
-    await deps.warmupModel(spec.key);
+    await verify(Date.now() + listTimeoutMs);
   } catch (error) {
     await rollback(error);
   }
-  return { key: spec.key, backupPath, restored: false };
+  return backupPath;
 }
 
 export interface PromotionRecoveryDeps {

@@ -171,6 +171,37 @@ describe("roster-change --dry-run", () => {
   });
 });
 
+describe("roster-change --remove (INFER-750)", () => {
+  const putRemoval = (model: string): void =>
+    put(join(host.root, "roster.json"), JSON.stringify({ ticket: "INFER-750", action: "remove", model, windowSeconds: 1800 }));
+  const TWO = `${LIVE_TEXT}  "gone-1":\n    cmd: /bin/gone\n    ttl: 60\n`;
+  afterEach(() => put(LIVE_CONFIG, LIVE_TEXT));
+
+  it("is ready when the entry can be taken out, without weights, runtime or a request", async () => {
+    putRemoval("gone-1");
+    put(LIVE_CONFIG, TWO);
+    fs.rmSync(GGUF);
+    expect(await dryRun("--remove")).toMatchObject({ ready: true, problems: [], mode: "remove", model: "gone-1", removable: true, gatewayRequests: 0 });
+    expect(await dryRun("--remove", "--check-key")).toMatchObject({ ready: true, gatewayRequests: 1 });
+    expect(gateway.requests).toEqual(["GET /admin/maintenance/window"]);
+  });
+
+  it.each<[string, () => void, RegExp]>([
+    ["a model that is not served", () => putRemoval("absent"), /exactly one entry|not in the roster/],
+    ["the only entry", () => put(LIVE_CONFIG, LIVE_TEXT.replace("other", "gone-1")), /only entry/],
+    ["a model the config names elsewhere", () => put(LIVE_CONFIG, `hooks:\n  preload: [gone-1]\n${TWO}`), /still names/],
+    ["an interrupted promotion", () => put(`${LIVE_CONFIG}.promote.pending`, `${BACKUP_ID}\n`), /earlier promotion was interrupted/],
+    ["a stopped tunnel", () => { host.units["cloudflared.service"]!.active = "failed"; }, /cloudflared\.service is failed/],
+  ])("refuses %s", async (_name, disturb, want) => {
+    putRemoval("gone-1");
+    put(LIVE_CONFIG, TWO);
+    disturb();
+    const out = await dryRun("--remove");
+    expect(out.problems).toEqual([expect.stringMatching(want)]);
+    expect(out.ready).toBe(false);
+  });
+});
+
 describe("roster-change real run, before the window", () => {
   const end = (): string => utc(Date.now() + 1800_000);
 

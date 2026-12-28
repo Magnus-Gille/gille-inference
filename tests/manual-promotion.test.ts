@@ -10,6 +10,8 @@ import {
   PROMOTION_DEFAULTS,
   PromotionRolledBackError,
   applyManualPromotion,
+  applyManualRemoval,
+  removeEntryBlock,
   existingKeys,
   modelsIsLastTopLevel,
   parseManualSpec,
@@ -1226,4 +1228,89 @@ describe("interrupted promotion recovery (INFER-545)", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   }, 30_000);
+});
+
+describe("removing an entry (INFER-750)", () => {
+  const TWO = [
+    "healthCheckTimeout: 120",
+    "models:",
+    '  "keep-a":',
+    "    cmd: |",
+    "      /bin/llama-server -m /models/a.gguf",
+    "    ttl: 1800",
+    "",
+    "  # the big one: gone-1",
+    '  "gone-1":',
+    "    cmd: |",
+    "      /bin/llama-server -m /models/gone-1.gguf",
+    "    ttl: 1800",
+    "",
+    "  # b",
+    "  keep-b:",
+    "    cmd: /bin/llama-server",
+    "",
+  ].join("\n");
+
+  function removalDeps(opts: { text?: string; before?: string[]; after?: string[] | Error; restart?: number } = {}) {
+    let live = opts.text ?? TWO;
+    let backup: string | null = null;
+    let restarts = 0;
+    return {
+      state: () => ({ live, backup, restarts }),
+      deps: {
+        readConfig: () => live,
+        writeBackup: async (_id: string, content: string) => { backup = content; },
+        applyConfig: async (content: string) => { live = content; },
+        readBackConfig: () => live,
+        restoreBackup: async () => { live = backup!; },
+        runCommand: async () => { restarts += 1; return { code: restarts === 1 ? opts.restart ?? 0 : 0, stdout: "", stderr: "" }; },
+        modelsListed: async () => {
+          if (restarts !== 1) return opts.before ?? ["keep-a", "gone-1", "keep-b"];
+          const after = opts.after ?? ["keep-b", "keep-a"];
+          if (after instanceof Error) throw after;
+          return after;
+        },
+        sleep: async () => undefined,
+        now: () => new Date("2026-12-29T12:00:00Z"),
+        listTimeoutMs: 5,
+      },
+    };
+  }
+
+  it("takes out exactly the entry and leaves every other byte", () => {
+    const out = removeEntryBlock(TWO, "gone-1");
+    expect(TWO.split("\n").filter((l) => !out.split("\n").includes(l))).toEqual(['  "gone-1":', "      /bin/llama-server -m /models/gone-1.gguf"]);
+    expect(out).toContain('  "keep-a":\n    cmd: |\n      /bin/llama-server -m /models/a.gguf\n    ttl: 1800\n');
+    expect(out.endsWith("\n  # b\n  keep-b:\n    cmd: /bin/llama-server\n")).toBe(true);
+  });
+
+  it("refuses a missing entry, the only entry, and an id something else still names", () => {
+    expect(() => removeEntryBlock(TWO, "absent")).toThrow(/exactly one entry/);
+    expect(() => removeEntryBlock('models:\n  "gone-1":\n    cmd: x\n', "gone-1")).toThrow(/only entry/);
+    expect(() => removeEntryBlock(`hooks:\n  on_startup:\n    preload: [gone-1]\n${TWO}`, "gone-1")).toThrow(/still names/);
+    expect(() => removeEntryBlock(`groups:\n  g:\n    members:\n      - "gone-1"\n${TWO}`, "gone-1")).toThrow(/still names/);
+    expect(() => removeEntryBlock(TWO.replace("/models/a.gguf", "/models/gone-1/a.gguf"), "gone-1")).toThrow(/still names/);
+    // A longer id that merely starts with it is another model.
+    expect(() => removeEntryBlock(TWO.replaceAll("keep-b", "gone-1-q8"), "gone-1")).not.toThrow();
+  });
+
+  it("restarts once and succeeds when exactly the other models are listed", async () => {
+    const h = removalDeps();
+    await expect(applyManualRemoval("gone-1", h.deps)).resolves.toMatchObject({ key: "gone-1", restored: false });
+    expect(h.state()).toEqual({ live: removeEntryBlock(TWO, "gone-1"), backup: TWO, restarts: 1 });
+  });
+
+  it("restores the exact config when the restart fails, another model disappears, the entry stays or nothing answers", async () => {
+    for (const bad of [{ restart: 1 }, { after: ["keep-a"] }, { after: ["keep-a", "gone-1", "keep-b"] }, { after: [] }, { after: new Error("down") }]) {
+      const h = removalDeps(bad);
+      await expect(applyManualRemoval("gone-1", h.deps)).rejects.toBeInstanceOf(PromotionRolledBackError);
+      expect(h.state()).toMatchObject({ live: TWO, restarts: 2 });
+    }
+  });
+
+  it("writes nothing when the running service does not list the model", async () => {
+    const h = removalDeps({ before: ["keep-a", "keep-b"] });
+    await expect(applyManualRemoval("gone-1", h.deps)).rejects.toThrow(/does not list/);
+    expect(h.state()).toEqual({ live: TWO, backup: null, restarts: 0 });
+  });
 });

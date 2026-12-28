@@ -12,6 +12,8 @@
  *
  * The reviewed config is deploy/roster/current.json. The spec keeps its /operator-resolve/
  * placeholders; the config maps each placeholder prefix to a real directory on the box.
+ *
+ * Removing an entry (INFER-750) goes through the same window with its own config, deploy/roster/remove.json.
  */
 import { GateBAbort } from "./gate-b-calibration.js";
 import type { GufoServingSpec, LlamaServingSpec, LoomServingSpec, ManualServingSpec } from "./manual-promotion.js";
@@ -75,6 +77,14 @@ export interface RosterConfig {
    * stripping mode (`strip-tools-v1`); refuse promotion if the running gateway does not advertise it.
    */
   requireToolChoiceNoneStrip?: boolean;
+}
+
+/** Remove one served entry (INFER-750). Names only the model: its files stay on disk. */
+export interface RosterRemoveConfig {
+  ticket: string;
+  action: "remove";
+  model: string;
+  windowSeconds: number;
 }
 
 /**
@@ -273,6 +283,28 @@ export function parseRosterConfig(text: string): RosterConfig {
   };
 }
 
+export function parseRosterRemoveConfig(text: string): RosterRemoveConfig {
+  let raw: Record<string, unknown>;
+  try {
+    raw = JSON.parse(text) as Record<string, unknown>;
+  } catch {
+    fail("not valid JSON");
+  }
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) fail("must be an object");
+  for (const key of Object.keys(raw)) if (!["ticket", "action", "model", "windowSeconds"].includes(key)) fail(`unknown field ${key}`);
+  const { ticket, action, model, windowSeconds } = raw;
+  if (typeof ticket !== "string" || !/^INFER-\d{1,5}$/.test(ticket)) fail("ticket must be INFER-<n>");
+  if (action !== "remove") fail("action must be remove");
+  if (typeof model !== "string" || !/^[a-z0-9][a-z0-9.-]{0,63}$/.test(model)) fail("model must be a served model id");
+  if (
+    typeof windowSeconds !== "number" || !Number.isInteger(windowSeconds) ||
+    windowSeconds < ROSTER_LIMITS.minWindowSeconds || windowSeconds > ROSTER_LIMITS.maxWindowSeconds
+  ) {
+    fail(`windowSeconds must be ${ROSTER_LIMITS.minWindowSeconds}–${ROSTER_LIMITS.maxWindowSeconds}`);
+  }
+  return { ticket, action, model, windowSeconds };
+}
+
 /**
  * Replace each placeholder prefix in the spec text with its real directory. Every remaining
  * /operator-resolve/ reference is an error, so a spec can never promote with a placeholder path.
@@ -452,7 +484,7 @@ export function attestationFor(input: {
 }
 
 export interface RosterReceipt {
-  mode?: "change" | "recover";
+  mode?: "change" | "recover" | "remove";
   verdict?: unknown;
   startError?: unknown;
   closeError?: unknown;
@@ -469,6 +501,8 @@ export interface RosterReceipt {
   residencyRead?: unknown;
   anomaly?: unknown;
   attestationWritten?: unknown;
+  /** A removal deletes the model's attestation instead of writing one. */
+  attestationRemoved?: unknown;
   keySelfRevoked?: unknown;
   childError?: unknown;
   /** False when the window opened but nothing on the backend was changed. */
@@ -498,6 +532,12 @@ export function rosterFinishChecks(r: RosterReceipt): Array<[boolean, string]> {
     return [
       ...common,
       [r.recovered === true, "avbruten ändring återställd från säkerhetskopia"],
+    ];
+  }
+  if (r.mode === "remove") {
+    return [
+      ...common,
+      [r.promoteOk === false || r.attestationRemoved === true, "den borttagna modellens attestering är också borta"],
     ];
   }
   return [
@@ -534,7 +574,7 @@ export function renderRosterRecoverSummary(input: {
 }
 
 export function renderRosterSummary(input: {
-  config: RosterConfig;
+  config: RosterConfig | RosterRemoveConfig;
   model: string;
   verdict: string;
   promoted: boolean;
@@ -550,8 +590,10 @@ export function renderRosterSummary(input: {
     `# Roster change ${input.model} (${input.config.ticket})`,
     "",
     `- Result: **${input.verdict}**`,
-    `- Action: ${input.config.action}, spec ${input.config.spec}, runtime ${runtimeIdentity(input.config).slice(0, 12)}`,
-    `- Promoted: ${input.promoted ? "yes" : "no"}${input.rolledBack ? " (rolled back to the previous config)" : ""}`,
+    input.config.action === "remove"
+      ? "- Action: remove (weights and runtime stay on disk)"
+      : `- Action: ${input.config.action}, spec ${input.config.spec}, runtime ${runtimeIdentity(input.config).slice(0, 12)}`,
+    `- ${input.config.action === "remove" ? "Removed" : "Promoted"}: ${input.promoted ? "yes" : "no"}${input.rolledBack ? " (rolled back to the previous config)" : ""}`,
     `- Restored resident: ${input.restore ?? "none was loaded"}`,
     `- Window released: ${input.windowClosed ? "yes" : "NO"}${input.closeError === null ? "" : ` (${input.closeError})`}`,
   ];
@@ -566,11 +608,12 @@ export function renderRosterSummary(input: {
  * INFER-671 (INFER-655 pattern): the unit of a real run gets the runner commit, config digest and
  * spec digest the dry run saw, and on an agent start also the resident set and live gateway commit
  * the owner approved in chat. Checked in the unit before the window opens. No ROSTER_APPROVED_*
- * variable at all (an older op) returns no problems; op always sets the first three.
+ * variable at all (an older op) returns no problems; op always sets the first three. A removal has
+ * no spec (`specSha256: null`), so only the runner and config digests are required for it.
  */
 export function rosterApprovalPinProblems(
   env: NodeJS.ProcessEnv,
-  inputs: { configSha256: string; specSha256: string },
+  inputs: { configSha256: string; specSha256: string | null },
   runnerRelease: string | null,
   worktreeClean: boolean,
 ): string[] {
@@ -581,7 +624,9 @@ export function rosterApprovalPinProblems(
     problems.push(...pinnedInputsProblems(env["ROSTER_APPROVED_CONFIG_SHA12"], env["ROSTER_APPROVED_RUNNER"], inputs.configSha256, runnerRelease, worktreeClean)
       .map((p) => p.replaceAll("CANARY_", "ROSTER_")));
     const spec12 = env["ROSTER_APPROVED_SPEC_SHA12"];
-    if (spec12 === undefined || !/^[0-9a-f]{12}$/.test(spec12)) problems.push("the approved spec digest (ROSTER_APPROVED_SPEC_SHA12) is missing or invalid");
+    if (inputs.specSha256 === null) {
+      if (spec12 !== undefined) problems.push("a spec digest was approved, but a removal has no spec");
+    } else if (spec12 === undefined || !/^[0-9a-f]{12}$/.test(spec12)) problems.push("the approved spec digest (ROSTER_APPROVED_SPEC_SHA12) is missing or invalid");
     else if (!inputs.specSha256.startsWith(spec12)) problems.push("the spec changed since the dry run");
   }
   if (agent) {

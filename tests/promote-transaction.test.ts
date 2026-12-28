@@ -32,7 +32,7 @@ beforeAll(async () => {
     const ok = req.url === "/v1/models";
     res.writeHead(ok ? 200 : warmupStatus, { "Content-Type": "application/json" });
     res.end(JSON.stringify(ok
-      ? { data: [{ id: "old" }, { id: "new-model" }] }
+      ? { data: [...readFileSync(config, "utf8").matchAll(/^  "([^"]+)":/gm)].map((m) => ({ id: m[1] })) }
       : { model: "new-model", choices: [{ index: 0, finish_reason: "stop", message: { role: "assistant", content: "Hello" } }] }));
   });
   await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
@@ -73,6 +73,24 @@ describe("promotion transaction on real files", () => {
     expect(restarts()).toBe(1);
     expect(promote.promotionPending()).toBe(false);
     expect(leftovers()).toEqual([]);
+  });
+
+  it("removes an entry with the same lock, backup and record, and puts it back when the restart fails (INFER-750)", async () => {
+    const both = `${BASE}${renderManualEntry(spec())}`;
+    writeFileSync(config, both);
+    const restartCommand = [join(dir, "restart.sh")];
+    expect(await promote.removeTransactionally("new-model", { restartCommand })).toMatchObject({ key: "new-model", restored: false });
+    expect(readFileSync(config, "utf8")).toBe(BASE);
+    expect(backups().map((f) => readFileSync(join(dir, f), "utf8"))).toEqual([both]);
+    expect(restarts()).toBe(1);
+    expect(promote.promotionPending()).toBe(false);
+    expect(leftovers()).toEqual([]);
+
+    writeFileSync(config, both);
+    writeFileSync(join(dir, "restart-fails"), "");
+    await expect(promote.removeTransactionally("new-model", { restartCommand })).rejects.toThrow();
+    expect(readFileSync(config, "utf8")).toBe(both);
+    expect(promote.promotionPending()).toBe(true); // the rollback's own restart failed too
   });
 
   it("restores the old config and restarts again when the new model does not answer", async () => {

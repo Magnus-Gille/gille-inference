@@ -20,6 +20,8 @@ import {
   grantOnlyListed,
   lastEnvValue,
   parseRosterConfig,
+  parseRosterRemoveConfig,
+  renderRosterSummary,
   ROSTER_LIMITS,
   windowHoldCovers,
   residencyMatches,
@@ -149,6 +151,46 @@ describe("roster config", () => {
       ({ ...parseRosterConfig(JSON.stringify(base)), resolve: { ...CONFIG.resolve, "/operator-resolve/models/": dir } });
     expect(() => resolvedRosterSpec(SPEC_TEXT, withModels("/home/magnus/my models/"))).toThrow(/plain path/);
     expect(() => resolvedRosterSpec(SPEC_TEXT, withModels("/home/magnus/m;--x/"))).toThrow(/plain path/);
+  });
+});
+
+describe("removal config (INFER-750)", () => {
+  const TEXT = readFileSync(new URL("../deploy/roster/remove.json", import.meta.url), "utf8");
+
+  it("parses the reviewed removal and refuses anything else", () => {
+    expect(parseRosterRemoveConfig(TEXT)).toEqual({ ticket: "INFER-750", action: "remove", model: "qwen35-122b-a10b", windowSeconds: 1800 });
+    const bad = (patch: Record<string, unknown>): string => JSON.stringify({ ...JSON.parse(TEXT), ...patch });
+    expect(() => parseRosterRemoveConfig(bad({ action: "replace" }))).toThrow(/action/);
+    expect(() => parseRosterRemoveConfig(bad({ model: "../x" }))).toThrow(/model/);
+    expect(() => parseRosterRemoveConfig(bad({ model: undefined }))).toThrow(/model/);
+    expect(() => parseRosterRemoveConfig(bad({ windowSeconds: 60 }))).toThrow(/windowSeconds/);
+    expect(() => parseRosterRemoveConfig(bad({ spec: "deploy/specs/x.yaml" }))).toThrow(/unknown field/);
+    // The change lane never takes a removal, and the other way round.
+    expect(() => parseRosterConfig(TEXT)).toThrow(/unknown field/);
+    expect(() => parseRosterRemoveConfig(CONFIG_TEXT)).toThrow(/unknown field/);
+  });
+
+  it("finishes only when the attestation is gone, and fails closed on a missing field", () => {
+    const ok = { mode: "remove" as const, recoveryNeeded: false, windowOpened: true, windowClosed: true, closeError: null, residencyRead: true, residency: [], anomaly: null, promoteOk: true, attestationRemoved: true };
+    const passes = (patch: Record<string, unknown>): boolean => rosterFinishChecks({ ...ok, ...patch }).every(([x]) => x);
+    expect(passes({})).toBe(true);
+    expect(passes({ promoteOk: false, attestationRemoved: false })).toBe(true);
+    expect(passes({ attestationRemoved: false })).toBe(false);
+    expect(passes({ attestationRemoved: undefined, promoteOk: undefined })).toBe(false);
+  });
+
+  it("needs no spec digest, but refuses one, and says in the summary that the files stay", () => {
+    const env = { ROSTER_APPROVED_RUNNER: "a".repeat(40), ROSTER_APPROVED_CONFIG_SHA12: "b".repeat(12) };
+    const inputs = { configSha256: "b".repeat(64), specSha256: null };
+    expect(rosterApprovalPinProblems(env, inputs, "a".repeat(40), true)).toEqual([]);
+    expect(rosterApprovalPinProblems({ ...env, ROSTER_APPROVED_SPEC_SHA12: "c".repeat(12) }, inputs, "a".repeat(40), true)).toEqual(["a spec digest was approved, but a removal has no spec"]);
+    expect(rosterApprovalPinProblems(env, { ...inputs, configSha256: "d".repeat(64) }, "a".repeat(40), true)).not.toEqual([]);
+    const summary = renderRosterSummary({
+      config: parseRosterRemoveConfig(TEXT), model: "qwen35-122b-a10b", verdict: "GO", promoted: true, rolledBack: false,
+      restore: null, residency: [], windowClosed: true, closeError: null, anomaly: null, startError: null,
+    });
+    expect(summary).toContain("- Action: remove (weights and runtime stay on disk)");
+    expect(summary).toContain("- Removed: yes");
   });
 });
 
@@ -398,6 +440,10 @@ describe("executeRosterWindow state machine (INFER-609)", () => {
     windowProbeBody?: Record<string, unknown>;
     windowProbeStatus?: number;
     promote?: RosterWindowDeps["promoteTransactionally"];
+    /** Remove this model instead of changing the CONFIG entry (INFER-750). */
+    removeModel?: string;
+    remove?: RosterWindowDeps["removeTransactionally"];
+    removeAttestation?: (key: string) => void;
     pendingAfterFail?: boolean;
     unitsAfter?: ProtectedUnitState[];
     swapStateAfter?: string;
@@ -410,9 +456,9 @@ describe("executeRosterWindow state machine (INFER-609)", () => {
     const config = { ...CONFIG, ...opts.configPatch };
     const spec = resolvedRosterSpec(SPEC_TEXT, config);
     const params: RosterWindowParams = {
-      config,
-      spec,
-      specSha256: "f".repeat(64),
+      ...(opts.removeModel === undefined
+        ? { config, spec, specSha256: "f".repeat(64) }
+        : { config: { ticket: "INFER-750", action: "remove" as const, model: opts.removeModel, windowSeconds: 1800 } }),
       gatewayOrigin: GATEWAY,
       apiKey: "hs_admin_" + "a".repeat(32),
       ttlSeconds: 1800,
@@ -482,11 +528,16 @@ describe("executeRosterWindow state machine (INFER-609)", () => {
         return { unchanged: false } as Awaited<ReturnType<RosterWindowDeps["promoteTransactionally"]>>;
       }),
     );
-    const removeAttestation = vi.fn((key: string) => { events.push(`rm-att:${key}`); });
+    const removeTransactionally = vi.fn<RosterWindowDeps["removeTransactionally"]>(opts.remove ?? (async (key) => {
+      events.push(`remove:${key}`);
+      return { key, backupPath: "b", restored: false };
+    }));
+    const removeAttestation = vi.fn(opts.removeAttestation ?? ((key: string) => { events.push(`rm-att:${key}`); }));
     const writeAttestation = vi.fn(opts.writeAttestation ?? ((key: string) => { events.push(`wr-att:${key}`); }));
     const deps: RosterWindowDeps = {
       fetch: fetchImpl as typeof fetch,
       promoteTransactionally,
+      removeTransactionally,
       promotionPending: () => opts.pendingAfterFail ?? false,
       readUnits: async (units) => {
         readUnitsCalls++;
@@ -533,6 +584,7 @@ describe("executeRosterWindow state machine (INFER-609)", () => {
       run: () => executeRosterWindow(params, deps),
       events,
       promoteTransactionally,
+      removeTransactionally,
       removeAttestation,
       writeAttestation,
       getReleased: () => released,
@@ -737,6 +789,42 @@ describe("executeRosterWindow state machine (INFER-609)", () => {
     const resMid = await hMid.run();
     expect(resMid).toMatchObject({ verdict: "GO", mutated: true, attestationWritten: true, residency: [] });
     expect(hMid.getReleased()).toBe(true);
+  });
+
+  it("removes an entry, then its attestation, and restores the model that was loaded (INFER-750)", async () => {
+    const h = harness({ removeModel: "gone-1", modelsListed: [PREV_MODEL] });
+    const res = await h.run();
+    expect(res).toMatchObject({
+      verdict: "GO", promoted: true, promoteOk: true, attestationWritten: false, attestationRemoved: true,
+      restoreTarget: PREV_MODEL, residency: [], residencyRead: true, windowClosed: true, keySelfRevoked: true,
+    });
+    expect(h.removeTransactionally).toHaveBeenCalledWith("gone-1", { restartCommand: ["/usr/bin/systemctl", "restart", "llama-swap"] });
+    expect(h.events.filter((e) => e !== "running")).toEqual(["remove:gone-1", "rm-att:gone-1", "unload", "restore"]);
+    expect(h.promoteTransactionally).not.toHaveBeenCalled();
+    expect(h.writeAttestation).not.toHaveBeenCalled();
+  });
+
+  it("does not remove the model that is loaded, and changes nothing (INFER-750)", async () => {
+    const h = harness({ removeModel: PREV_MODEL });
+    const res = await h.run();
+    expect(res).toMatchObject({ verdict: "NO-GO", mutated: false, attestationRemoved: false, windowClosed: true });
+    expect(res.childError).toContain("is loaded");
+    expect(h.removeTransactionally).not.toHaveBeenCalled();
+    expect(h.getReleased()).toBe(true);
+  });
+
+  it("keeps the attestation when a removal rolls back, and is NO-GO when it cannot be deleted (INFER-750)", async () => {
+    const back = harness({ removeModel: "gone-1", modelsListed: [PREV_MODEL], remove: async () => { throw new PromotionRolledBackError("restored"); } });
+    expect(await back.run()).toMatchObject({ verdict: "NO-GO", rolledBack: true, promoted: false, windowClosed: true, residency: [] });
+    expect(back.removeAttestation).not.toHaveBeenCalled();
+    const stuck = harness({ removeModel: "gone-1", modelsListed: [PREV_MODEL], removeAttestation: () => { throw new Error("EROFS"); } });
+    expect(await stuck.run()).toMatchObject({ verdict: "NO-GO", promoted: true, attestationRemoved: false });
+  });
+
+  it("retains the window when an interrupted removal leaves its recovery record (INFER-750)", async () => {
+    const h = harness({ removeModel: "gone-1", remove: async () => { throw new Error("crash"); }, pendingAfterFail: true, windowActiveAfter: true });
+    expect(await h.run()).toMatchObject({ verdict: "NO-GO", recoveryNeeded: true, windowClosed: false });
+    expect(h.events).not.toContain("unload");
   });
 
   it("aborts before mutation when requireToolChoiceNoneStrip re-check fails or window mismatches", async () => {

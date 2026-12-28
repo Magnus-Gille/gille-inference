@@ -1314,9 +1314,9 @@ profile configuration, diagnostics, and transport behavior.
 
 llama-swap serves one model at a time. The production roster, including `qwen4-35b-a3b` and `nemochonk-nano-95b-a7b` once authenticated `GET /v1/models`
 readback confirms each entry (`qwen4-35b-a3b` approved 2026-12-04; `nemochonk-nano-95b-a7b` rollout pending `op roster`), has
-19 entries: the sixteen chat models below plus three separately gated System One entries. The chat roster IDs are `mellum`,
+18 entries: the fifteen chat models below plus three separately gated System One entries. The chat roster IDs are `mellum`,
 `qwen3-30b-instruct`, `gemma4`, `qwen36-a3b`, `vibethinker-3b`,
-`qwen3-coder-next-80b`, `gpt-oss-120b`, `qwen35-122b-a10b`, `muse-glimmer-30b`, `muse-glimmer-1.5-30b`,
+`qwen3-coder-next-80b`, `gpt-oss-120b`, `muse-glimmer-30b`, `muse-glimmer-1.5-30b`,
 `nemotron-3.5-lightning-30b-a3b`, `qwen38-27b`, `qwen4-35b-a3b`, `qwen4-35b-a3b-loom` (not live until readback confirms it), `nemochonk-nano-95b-a7b`, and `ornith-1.5-35b`.
 The additional ordinary chat entry `flint` uses the official
 Recursive Flint 40B-A2.5B INT4/Q4_1 model at revision
@@ -1394,8 +1394,7 @@ The authenticated `GET /v1/models` response is the customer-facing availability 
 `gpt-oss-120b` remains the standard large reasoning model and a preferred 64K tier.
 `qwen38-27b` and `ornith-1.5-35b` are 64K multimodal Q4_K_M models served with Q8 KV and native
 MTP; thinking is on by default and can be disabled per request with
-`chat_template_kwargs.enable_thinking=false`. `qwen35-122b-a10b` is a 32K reasoning-off precision
-specialist. `qwen4-35b-a3b` (Qwen4-35B-A3B, released 2026-12-04; spec
+`chat_template_kwargs.enable_thinking=false`. `qwen4-35b-a3b` (Qwen4-35B-A3B, released 2026-12-04; spec
 [`deploy/specs/qwen4-35b-a3b.yaml`](../../deploy/specs/qwen4-35b-a3b.yaml)) is a multimodal
 Q4_K_M MoE on llama.cpp `74e7f446` with Q8 KV and no speculation (the vendor's MTP sidecar
 reached only ~25 % draft acceptance and slowed decode); its serving spec targets

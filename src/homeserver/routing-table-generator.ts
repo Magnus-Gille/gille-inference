@@ -68,11 +68,6 @@ export const MODEL_META: Record<string, ModelMeta> = {
     role: "Qwen3.6-35B-A3B non-thinking MoE workhorse (2026-07-02 upgrade of 3.5).",
     unsafeFor: [],
   },
-  "qwen35-122b-a10b": {
-    thinking: false,
-    role: "large precision specialist: stable review/triage with low clean-control confabulation.",
-    unsafeFor: [],
-  },
   "qwen38-27b": {
     thinking: true,
     role: "dense multimodal release candidate with native MTP; explicit use until task evidence qualifies routing.",
@@ -116,7 +111,6 @@ export const MODEL_FAMILY: Record<string, string> = {
   mellum: "mellum",
   "qwen3-coder-next-80b": "qwen",
   "qwen36-a3b": "qwen",
-  "qwen35-122b-a10b": "qwen",
   "qwen38-27b": "qwen",
   "qwen4-35b-a3b": "qwen",
   "qwen4-35b-a3b-loom": "qwen",

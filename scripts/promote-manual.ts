@@ -52,12 +52,14 @@ import {
   PROMOTION_DEFAULTS,
   PromotionRolledBackError,
   applyManualPromotion,
+  applyManualRemoval,
   engineCapabilityProbes,
   manualWarmupRequest,
   parseManualSpec,
   recoverInterruptedPromotion,
   renderManualEntry,
   validateChatWarmupResponse,
+  type ManualPromotionDeps,
   type ManualPromotionResult,
   type ManualServingSpec,
   type PromotionCommandResult,
@@ -230,8 +232,51 @@ export interface PromoteOptions {
  * backup leaves the recovery record, and `--recover` must run before anything else.
  */
 export async function promoteTransactionally(spec: ManualServingSpec, options: PromoteOptions): Promise<ManualPromotionResult> {
-  const { replace } = options;
-  const restartCommand = options.restartCommand ?? RESTART_CMD;
+  return underPromotionLock(options.restartCommand, (deps) => applyManualPromotion(
+    spec,
+    {
+      ...deps,
+      fileExists: (path) => existsSync(path),
+      warmupModel: async (modelId) => {
+        const systemOne = spec.api === "systemone";
+        const warmup = manualWarmupRequest(spec, modelId);
+        // One deadline for the warm-up and every capability probe: the roster window budgets it.
+        const signal = AbortSignal.timeout(180_000);
+        const resp = await fetch(`${LLAMASWAP_URL}${warmup.path}`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(warmup.body),
+          signal,
+        });
+        if (!resp.ok) throw new Error(`warm-up HTTP ${resp.status}`);
+        // Read the whole body under the same timeout: a 200 with a cut-off body is a failure.
+        const payload: unknown = await resp.json();
+        if (systemOne) {
+          validateSystemOneWarmupResponse(payload, modelId, warmup.body);
+        } else {
+          validateChatWarmupResponse(payload, modelId);
+        }
+        await runCapabilityProbes(spec, LLAMASWAP_URL, signal);
+      },
+      maxServed: options.maxServed ?? MAX_SERVED,
+    },
+    { replace: options.replace },
+  ));
+}
+
+/**
+ * Remove one served entry under the same lock, backup, recovery record and rollback (INFER-750).
+ * Used only by the window-safe roster runner; there is no command-line entry for it here.
+ */
+export async function removeTransactionally(key: string, options: { restartCommand?: string[] } = {}): Promise<ManualPromotionResult> {
+  return underPromotionLock(options.restartCommand, (deps) => applyManualRemoval(key, deps));
+}
+
+async function underPromotionLock(
+  restart: string[] | undefined,
+  apply: (deps: Omit<ManualPromotionDeps, "fileExists" | "warmupModel" | "maxServed">) => Promise<ManualPromotionResult>,
+): Promise<ManualPromotionResult> {
+  const restartCommand = restart ?? RESTART_CMD;
   // One promotion at a time: an exclusive lock spans read → apply → verify → rollback, so a
   // concurrent run cannot interleave or roll back someone else's promotion.
   const lock = await acquireLock();
@@ -241,61 +286,34 @@ export async function promoteTransactionally(spec: ManualServingSpec, options: P
     let journalled = false;
     let result: ManualPromotionResult;
     try {
-      result = await applyManualPromotion(
-        spec,
-        {
-          readConfig: () => readFileSync(CONFIG, "utf8"),
-          fileExists: (path) => existsSync(path),
-          writeBackup: async (backupId, content) => {
-            lock.assertHeld();
-            // Exclusive create: a backup is never overwritten. The backup and then the complete
-            // recovery record are durable before the candidate config is applied.
-            writeDurably(backupFor(backupId), content, "wx");
-            publishDurably(JOURNAL, `${backupId}\n`);
-            journalled = true;
-          },
-          applyConfig: async (content) => {
-            lock.assertHeld();
-            await installConfigBytes(content);
-          },
-          readBackConfig: () => readFileSync(CONFIG, "utf8"),
-          restoreBackup: async (backupId) => {
-            lock.assertHeld();
-            await installConfigBytes(readFileSync(backupFor(backupId), "utf8"));
-          },
-          runCommand: (argv) => {
-            lock.assertHeld();
-            return runCommand(argv);
-          },
-          modelsListed,
-          warmupModel: async (modelId) => {
-            const systemOne = spec.api === "systemone";
-            const warmup = manualWarmupRequest(spec, modelId);
-            // One deadline for the warm-up and every capability probe: the roster window budgets it.
-            const signal = AbortSignal.timeout(180_000);
-            const resp = await fetch(`${LLAMASWAP_URL}${warmup.path}`, {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify(warmup.body),
-              signal,
-            });
-            if (!resp.ok) throw new Error(`warm-up HTTP ${resp.status}`);
-            // Read the whole body under the same timeout: a 200 with a cut-off body is a failure.
-            const payload: unknown = await resp.json();
-            if (systemOne) {
-              validateSystemOneWarmupResponse(payload, modelId, warmup.body);
-            } else {
-              validateChatWarmupResponse(payload, modelId);
-            }
-            await runCapabilityProbes(spec, LLAMASWAP_URL, signal);
-          },
-          sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
-          now: () => new Date(),
-          maxServed: options.maxServed ?? MAX_SERVED,
-          restartCommand,
+      result = await apply({
+        readConfig: () => readFileSync(CONFIG, "utf8"),
+        writeBackup: async (backupId, content) => {
+          lock.assertHeld();
+          // Exclusive create: a backup is never overwritten. The backup and then the complete
+          // recovery record are durable before the candidate config is applied.
+          writeDurably(backupFor(backupId), content, "wx");
+          publishDurably(JOURNAL, `${backupId}\n`);
+          journalled = true;
         },
-        { replace },
-      );
+        applyConfig: async (content) => {
+          lock.assertHeld();
+          await installConfigBytes(content);
+        },
+        readBackConfig: () => readFileSync(CONFIG, "utf8"),
+        restoreBackup: async (backupId) => {
+          lock.assertHeld();
+          await installConfigBytes(readFileSync(backupFor(backupId), "utf8"));
+        },
+        runCommand: (argv) => {
+          lock.assertHeld();
+          return runCommand(argv);
+        },
+        modelsListed,
+        sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
+        now: () => new Date(),
+        restartCommand,
+      });
     } catch (error) {
       // Only a completed rollback (backup restored AND service restarted) returns to a known state.
       if (journalled && error instanceof PromotionRolledBackError) {
