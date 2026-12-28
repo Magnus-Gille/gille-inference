@@ -401,6 +401,10 @@ npm run deploy:gateway -- verify                                    # also: stat
 - It accepts only a full SHA on `origin/main`, creates a temporary worktree at exactly that commit,
   and starts that release's own `scripts/deploy-gateway.sh` from its root, so the source-identity
   gate and the immutable payload apply as usual.
+- `plan` lists the merged pull requests by title and says what is going on at the M5: running canary,
+  gate B or roster units, an exclusive window, a model hold, and calls that a restart would end. It
+  reads this over ssh (`sudo -n cat` of the gateway's activity file), without the key. It is only
+  information; the deploy script makes the binding check itself.
 - `--live` names the release that `plan` showed as running (`none` when the marker is missing). `run`
   refuses if another release is live, and checks again right before it starts.
 - It reads the owner key from Keychain through `m5-auth` and puts it only in the environment of the

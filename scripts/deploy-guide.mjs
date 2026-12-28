@@ -31,6 +31,15 @@ const FULL_SHA = /^[0-9a-f]{40}$/;
 const LIVE_ARG = /^(?:[0-9a-f]{12}|none)$/;
 const APPROVAL_REF = /^[A-Za-z0-9_:/.-]{8,200}$/;
 const CONFIRM_WORD = "driftsätt";
+const ACTIVITY_MAX_AGE_S = 90; // The gateway writes the file every 15 s.
+// Read-only and without a key: the units deploy-gateway.sh refuses on, then the gateway's own activity file.
+const READ_ACTIVITY = [
+  "units=$(systemctl list-units --state=active,activating,deactivating,reloading --no-legend --plain 'canary-*.service' 'gate-b-*.service' 'roster-*.service') || exit 1",
+  'printf "%s\n" "$units"',
+  "echo ---",
+  "date +%s",
+  "sudo -n cat /run/home-gateway/activity.json",
+].join("; ");
 // The deploy script reads many DEPLOY_* overrides; a leftover one must not steer a guided deploy.
 const INHERITED_ENV = ["PATH", "HOME", "USER", "LOGNAME", "SHELL", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE", "TERM", "SSH_AUTH_SOCK"];
 
@@ -62,6 +71,32 @@ export class GuideError extends Error {
     this.code = code;
     this.detail = detail;
   }
+}
+
+/** What a deploy would interrupt or be refused by, or undefined when the answer cannot be trusted. */
+export function readActivity(text) {
+  const [units, rest] = text.split(/^---\n/m);
+  const [clock, ...json] = (rest ?? "").split("\n");
+  let activity;
+  try { activity = JSON.parse(json.join("\n")); } catch { return undefined; }
+  if (activity?.schema !== "home-gateway-activity/v1" || !["off", "guest", "exclusive"].includes(activity.maintenance) || typeof activity.model_hold !== "boolean") return undefined;
+  if (!(Math.abs(Number(clock) - activity.written_at_ms / 1000) <= ACTIVITY_MAX_AGE_S)) return undefined;
+  const count = (value) => (Number.isSafeInteger(value) && value > 0 ? value : 0);
+  return {
+    blocking: [
+      ...units.split("\n").map((line) => line.trim().split(/\s+/)[0]).filter((unit) => /^[A-Za-z0-9@_.:-]+\.service$/.test(unit)),
+      ...(activity.maintenance === "exclusive" ? ["ett exklusivt underhållsfönster"] : []),
+      ...(activity.model_hold ? ["en modellspärr för en lång körning"] : []),
+    ],
+    calls: count(activity.inflight) + count(activity.queued) + count(activity.async_jobs),
+  };
+}
+
+/** GitHub puts the pull request's title in the merge commit's body; its subject only names the branch. */
+export function describeCommit(hash, subject, body) {
+  const pull = /^Merge pull request (#\d+) from /.exec(subject)?.[1];
+  const title = body.split("\n").find((line) => line.trim())?.trim();
+  return pull && title ? `${hash} ${title} (${pull})` : `${hash} ${subject}`;
 }
 
 export function parseArgs(argv) {
@@ -364,7 +399,8 @@ export async function runGuide(argv, {
   out(`Kör nu:       ${live}`);
   const known = live !== "none" && (await git(["cat-file", "-e", `${live}^{commit}`])).code === 0;
   if (known) {
-    const range = async (from, to) => (await git(["log", "--first-parent", "--format=%h %s", `${from}..${to}`])).stdout.split("\n").filter(Boolean);
+    const range = async (from, to) => (await git(["log", "--first-parent", "--format=%h%x1f%s%x1f%b%x1e", `${from}..${to}`])).stdout
+      .split("\x1e").map((entry) => entry.trim()).filter(Boolean).map((entry) => describeCommit(...entry.split("\x1f")));
     const added = await range(live, args.sha);
     const removed = await range(args.sha, live);
     const list = (title, lines) => {
@@ -381,6 +417,20 @@ export async function runGuide(argv, {
   if (live === "none") out("OBS: gatewayen saknar godkänd version. En annan driftsättning kan pågå; kontrollera det först.");
   if (restart) out("Gatewayen startas om även om inget ändrats.");
   if (args.allowDuringMaintenance) out("OBS: spärren för pågående underhåll och mätningar är avstängd.");
+  // Only information: the deploy script makes the binding check itself, with the key, right before it starts.
+  const seen = await run("ssh", ["-o", "BatchMode=yes", "-o", "ConnectTimeout=10", host, READ_ACTIVITY], { env: cleanEnv });
+  const activity = seen.code === 0 ? readActivity(seen.stdout) : undefined;
+  if (!activity) out("Pågår nu:     okänt; det kontrolleras när driftsättningen startar");
+  else {
+    out(`Pågår nu:     ${activity.blocking.join(", ") || "inget underhåll och ingen mätning"}`);
+    if (activity.blocking.length > 0 && !args.allowDuringMaintenance) out("OBS: driftsättningen stoppas så länge det pågår.");
+    if (activity.calls > 0) out(`OBS: ${activity.calls} anrop eller jobb pågår eller väntar i gatewayen och kan avbrytas av omstarten.`);
+  }
+
+  // The dry run shows the same addresses as the deploy will use.
+  const tailnet = await resolveTailnetGatewayUrl((command, commandArgs) => run(command, commandArgs, { env: cleanEnv }), m5Name);
+  planned.DEPLOY_HEALTH_TAILNET_URL = `${tailnet}/healthz`;
+  planned.DEPLOY_CAPABILITY_URL = `${tailnet}/v1/capabilities/learning-task`;
 
   const dryRun = async (worktree) => {
     out("Torrkörning:");
@@ -414,10 +464,6 @@ export async function runGuide(argv, {
         // Re-read last: the wait for an answer is when someone else could have deployed.
         const current = await readLive();
         if (current !== live) throw new GuideError("LIVE_CHANGED", `Nu kör: ${short(current)}.`);
-        const tailnet = await resolveTailnetGatewayUrl(
-          (command, commandArgs) => run(command, commandArgs, { env: cleanEnv }),
-          m5Name,
-        );
         const read = await run(authHelper, [], { env: authEnv });
         const key = read.stdout.trim();
         if (read.code !== 0 || !/^hs_owner_[A-Za-z0-9_-]+$/.test(key)) throw new GuideError("KEY_UNAVAILABLE");
@@ -427,8 +473,6 @@ export async function runGuide(argv, {
         const deployed = await deployScript(worktree, ["deploy", args.sha], {
           ...planned,
           HOMESERVER_OWNER_KEY: key,
-          DEPLOY_HEALTH_TAILNET_URL: `${tailnet}/healthz`,
-          DEPLOY_CAPABILITY_URL: `${tailnet}/v1/capabilities/learning-task`,
         }, { secret: key, onSpawn: state.addProcess });
         if (deployed.code !== 0) throw new GuideError("DEPLOY_FAILED", live === "none" ? undefined : `Förra versionen: ${live}`);
         phase = "deployed";
