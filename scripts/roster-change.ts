@@ -4,7 +4,7 @@
  * maintenance window, and restore residency before the window is released (INFER-607).
  *
  * Started only by the operator tool (`npm run op -- roster run`), as a transient root unit with the
- * short-lived admin key in a systemd credential (root because the live llama-swap config is
+ * short-lived maintenance key in a systemd credential (root because the live llama-swap config is
  * root-owned and the change restarts llama-swap). Inside the window it:
  *   1. refuses unless at most one model was ready when the window opened (that one is restored);
  *   2. applies the reviewed spec with scripts/promote-manual.ts's transaction (backup → apply →
@@ -514,7 +514,7 @@ async function restoreModel(model: string, fetchImpl: typeof fetch): Promise<voi
 }
 
 /**
- * Proof of the RUNNING gateway's grant-only policy (INFER-607): the admin-only
+ * Proof of the RUNNING gateway's grant-only policy (INFER-607): the operator-only
  * GET /admin/models/grant-only returns the loaded list. It reads the gateway's config and nothing
  * else, so the check sends no backend request and cannot load a model. An older gateway (404), a
  * malformed body, or a list without the key all mean "not proven".

@@ -3,7 +3,7 @@
  * release-canary.ts — GPU canary for a new model release on the M5 (INFER-592; first use INFER-583).
  *
  * Started only by the operator tool (`npm run op -- canary run`), as a transient system unit with
- * the short-lived admin key in a systemd credential. It opens the repository-owned exclusive
+ * the short-lived maintenance key in a systemd credential. It opens the repository-owned exclusive
  * maintenance window in-process (the release token never leaves memory), runs each arm of the
  * reviewed config (deploy/canary/current.json): a transient loopback llama-server, then
  * scripts/release-canary-suite.py and scripts/toolcall-agentic-gate.py against it, and stops the
@@ -1264,7 +1264,7 @@ export async function main(): Promise<void> {
     }
   }
   const fetchImpl = boundFetch([inputs.gatewayOrigin, LLAMASWAP_ORIGIN, canaryOrigin(config)]);
-  // The mode is compared only on a complete, admin, no-window status: an unreadable status stops
+  // The mode is compared only on a complete, authorized, no-window status: an unreadable status stops
   // preflight instead of silently meaning "raw" (INFER-608, runbook).
   const startCheck = await checkKey(inputs.gatewayOrigin, apiKey, fetchImpl);
   const modeCheck = startToolChoiceNoneCheck(keyCheckProblems(startCheck), startCheck, process.env["CANARY_TOOL_CHOICE_NONE"]);

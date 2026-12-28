@@ -865,7 +865,7 @@ describe("gate B key delivery (INFER-577)", () => {
 
   it("--check-key names agent scope, rejection and an active window", async () => {
     const origin = "http://127.0.0.1:8080";
-    expect(keyCheckProblems(await checkKey(origin, KEY, respond(403, { error: {} })))).toEqual(["the key is not admin scope (HTTP 403)"]);
+    expect(keyCheckProblems(await checkKey(origin, KEY, respond(403, { error: {} })))).toEqual(["the key has neither maintenance nor admin scope (HTTP 403)"]);
     expect(keyCheckProblems(await checkKey(origin, KEY, respond(401, { error: {} })))).toEqual(["the key was rejected (HTTP 401)"]);
     expect(keyCheckProblems(await checkKey(origin, KEY, respond(200, { active: true })))).toEqual(["a maintenance window is already active"]);
     expect(keyCheckProblems(await checkKey(origin, KEY, respond(200, { active: false, evidence: null })))).toEqual([]);

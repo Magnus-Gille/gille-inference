@@ -283,8 +283,8 @@ bypass by someone with root.
 6. Set `HOMESERVER_ADMIN_KEY_TOUCH=required`, restart the gateway, and run `keys touch-status`, which
    must say `required`. It also records in the database that the touch is required. Run `keys` only
    through the documented wrappers, which load `gateway.env`. To turn the touch off again, set `off`
-   there; do not remove the line. Before this step, `npm run op` must mint
-   `maintenance` keys instead of admin keys; otherwise canary, gate-b and roster runs are refused.
+   there; do not remove the line. `npm run op` mints
+   `maintenance` keys, so canary, gate-b and roster runs need no touch.
 
 ### Lost keys
 

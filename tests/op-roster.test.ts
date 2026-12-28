@@ -47,14 +47,14 @@ class RosterM5 extends FakeM5 {
     const keyFile = this.keyFileFor(args);
     const secret = keyFile === null ? undefined : this.keyFiles.get(keyFile);
     const key = [...this.keys.values()].find((k) => k.secret === secret);
-    const status = key === undefined || key.status !== "active" ? 401 : key.scope === "admin" ? 200 : 403;
+    const status = key === undefined || key.status !== "active" ? 401 : key.scope === "maintenance" ? 200 : 403;
     const report = {
       dryRun: true,
       backendRequests: 0,
       gatewayRequests: 2,
       grantOnlyLive: status === 200,
       ready: status === 200 && !this.windowActive,
-      problems: status === 200 ? [] : [`the key is not admin scope (HTTP ${status})`],
+      problems: status === 200 ? [] : [`the key is not maintenance scope (HTTP ${status})`],
       keyCheck: { httpStatus: status, admin: status === 200, windowActive: status === 200 ? this.windowActive : null, error: null },
       ticket: "INFER-574",
       action: "add",
@@ -418,7 +418,7 @@ class RosterRecoverM5 extends FakeM5 {
     const keyFile = this.keyFileFor(args);
     const secret = keyFile === null ? undefined : this.keyFiles.get(keyFile);
     const key = [...this.keys.values()].find((k) => k.secret === secret);
-    const status = key === undefined || key.status !== "active" ? 401 : key.scope === "admin" ? 200 : 403;
+    const status = key === undefined || key.status !== "active" ? 401 : key.scope === "maintenance" ? 200 : 403;
     const report = {
       dryRun: true,
       mode: "recover",
@@ -428,7 +428,7 @@ class RosterRecoverM5 extends FakeM5 {
       backupId: "manual-promotion-backup-20261223T115000Z-abcdef12",
       backupExists: true,
       ready: status === 200 && !this.windowActive,
-      problems: status === 200 ? [] : [`the key is not admin scope (HTTP ${status})`],
+      problems: status === 200 ? [] : [`the key is not maintenance scope (HTTP ${status})`],
       keyCheck: { httpStatus: status, admin: status === 200, windowActive: status === 200 ? this.windowActive : null, error: null },
       gatewayOrigin: "http://127.0.0.1:8080",
       runnerRelease: SHA,
