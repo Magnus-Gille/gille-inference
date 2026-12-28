@@ -850,6 +850,17 @@ EOF</pre>
           per-model detail is exposed. This powers the &#8220;Served so far&#8221; card above.
         </p>
 
+        <p><strong>Energy use (your own key):</strong></p>
+        <pre>curl "https://inference.example.com/v1/api-keys/me/usage?start_date=2026-12-01&amp;end_date=2026-12-31" \
+  -H "Authorization: Bearer $HS_KEY"</pre>
+        <p>
+          Returns your requests, tokens, energy (kWh) and CO&#8322;e, in total, per day and per model, for at
+          most 90 days. Chat and embedding responses carry the same figures for each request in
+          <span class="badge mono">usage.emissions</span>, in the format published by Berget AI. Energy is
+          measured on the processor, not at the wall; the manufacturing part of CO&#8322;e is a rough estimate.
+          <a href="https://github.com/Magnus-Gille/gille-inference/blob/main/docs/energy-methodology.md">How it is calculated</a>.
+        </p>
+
         <p><strong>Grant-only policy (admin key):</strong></p>
         <pre>printf 'Authorization: Bearer %s\n' "$HS_ADMIN_KEY" \
   | curl -H @- https://inference.example.com/admin/models/grant-only</pre>

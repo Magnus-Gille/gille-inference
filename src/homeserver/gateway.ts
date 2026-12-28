@@ -2,6 +2,11 @@ import { stripToolsForToolChoiceNone, TOOL_CHOICE_NONE_CONTRACT } from "./tool-c
 import { LOOM_MODEL_IDS, delegatedFormat, loomConstraintIds, prepareLoomRequest } from "./loom-request-guard.js";
 import { createServer, type Server, type IncomingHttpHeaders, type IncomingMessage, type ServerResponse } from "node:http";
 import { attributeGpuMemory, type GpuAttribution } from "./gpu-attribution.js";
+import {
+  addEmissionsToBody, EmissionsInjector, energyMeter, queryHostEnergy, startEnergyMeter, toApiEmissions,
+  type ApiEmissions, type EnergyHandle, type EnergyReading,
+} from "./energy.js";
+import { parseUsagePeriod, queryApiKeyUsage } from "./energy-usage.js";
 import { timingSafeEqual, createHash, randomUUID } from "node:crypto";
 import { pipeline, Readable } from "node:stream";
 import {
@@ -83,7 +88,7 @@ import {
   MaintenanceWindowTokenError,
   type MaintenanceWindowDependencies,
 } from "./maintenance-window.js";
-import { makeError, sendError, classifyUpstreamError, connectionFailureReason, projectUpstreamError, toBusyReason } from "./errors.js";
+import { makeError, sendError, classifyUpstreamError, connectionFailureReason, projectUpstreamError, toBusyReason, type ErrorCode } from "./errors.js";
 import { ChatCompletionShape, type CompletionFinishReason, type CompletionShape } from "./chat-completion-shape.js";
 import { createAccessLogger, setDefaultLogger, defaultLogger } from "./access-log.js";
 import { readUpstreamGenerations } from "./residency-generation.js";
@@ -1715,6 +1720,7 @@ async function runAdmitted(input: {
   settleUsage?: (usage: DelegateJobUsage) => void;
 }): Promise<void> {
   const { res, principal, lctx, surface, handler, release, reservation, creditReserved, creditReserve } = input;
+  startEnergy(lctx);
   incInflight(principal.alias);
   // Content-blind concurrency gauge: increment on admission acquire, decrement on release (below).
   inflightInc(principal.tier, lctx.node === "orin" ? "orin" : "m5");
@@ -1764,6 +1770,8 @@ async function runAdmitted(input: {
     // the canonical served model only.
     if (result.ttftMs !== null) recordTtft(lctx.model, result.ttftMs);
   } finally {
+    // The client may have its answer already: the slot must not wait for the closing reading.
+    const energyNoted = finishEmissions(lctx);
     settlePostAdmissionUsage({
       release,
       principal,
@@ -1779,6 +1787,7 @@ async function runAdmitted(input: {
     // M3: feed the credits charged for this request into the metrics record site.
     lctx.creditsCharged = creditsCharged;
     afterRelease?.();
+    await energyNoted;
   }
 }
 
@@ -2049,7 +2058,9 @@ async function handleEmbeddingProxy(
       return ZERO_RESULT;
     }
     const shaped = validateAndShapeEmbeddingResponse(await upstream.json() as unknown, request);
-    sendJson(res, 200, shaped.body);
+    const emissions = await finishEmissions(lctx);
+    sendJson(res, 200, emissions === null
+      ? shaped.body : { ...shaped.body, usage: { ...shaped.body.usage, emissions } });
     lctx.status = 200;
     lctx.outcome = "ok";
     return { totalTokens: shaped.inputTokens, promptTokens: shaped.inputTokens, completionTokens: 0,
@@ -2831,6 +2842,7 @@ async function handleChatProxy(
     // billed NOTHING (ZERO_RESULT) since no clean completion was produced.
     let streamFailed = false;
     let identityMismatch = false;
+    let detachInjector = (): void => {};
     try {
       await new Promise<void>((resolve, reject) => {
         nodeStream.on("error", reject);
@@ -2873,10 +2885,17 @@ async function handleChatProxy(
           });
           relay = nodeStream.pipe(guard);
         }
+        if (energyHandles.has(lctx)) {
+          const injector = new EmissionsInjector(() => finishEmissions(lctx));
+          // After a cut the handler writes the last frame itself; nothing may follow it.
+          detachInjector = () => { injector.unpipe(res); };
+          relay = relay.pipe(injector);
+        }
         relay.on("end", resolve);
         relay.pipe(res, { end: false });
       });
     } catch (relayErr) {
+      detachInjector();
       if (relayErr instanceof ServedIdentityMismatchError) identityMismatch = true;
       else streamFailed = true;
     }
@@ -3138,6 +3157,8 @@ async function handleChatProxy(
       return ZERO_RESULT;
     }
     text = identity.text;
+    const emissions = await finishEmissions(lctx);
+    if (emissions !== null) text = addEmissionsToBody(text, emissions);
 
   // 2xx success: forward the (identity-verified) upstream body.
     res.writeHead(upstream.status, {
@@ -3652,6 +3673,7 @@ async function handleDelegate(
   memoryDeps: HostMemoryAdmissionDeps,
   preclaimed?: PreclaimedDelegateAdmission,
 ): Promise<MeteredResult> {
+  if (params.nodeId === "orin") dropEnergy(lctx);
   let learningTaskGatewayEcho = preclaimed?.gatewayEcho;
   let learningTaskAdmissionId = preclaimed?.admissionId;
   if (preclaimed === undefined && params.learningTaskStamp !== undefined) {
@@ -4606,6 +4628,7 @@ async function handleAudioTranscriptionAdmitted(
     const waited = Date.now() - admitStart;
     lctx.queueWaitMs = waited > 5 ? waited : null;
     lctx.admission = "admitted";
+    startEnergy(lctx);
   } catch (err) {
     if (err instanceof AdmissionRejected) {
       releaseReserve();
@@ -5075,6 +5098,7 @@ async function handleImageGeneration(
     const waited = Date.now() - admitStart;
     lctx.queueWaitMs = waited > 5 ? waited : null;
     lctx.admission = "admitted";
+    startEnergy(lctx);
   } catch (err) {
     if (err instanceof AdmissionRejected) {
       releaseReserve();
@@ -5778,6 +5802,7 @@ export function startGateway(
   // INFER-63: durable `/delegate/jobs` receipts; the queue itself belongs to this instance.
   const delegateJobs = new DelegateJobQueue({ ...DEFAULT_DELEGATE_JOB_LIMITS, queueMaxMs: cfg.delegateJobQueueMaxMs });
   // INFER-681: tells m5-restart-guard whether a planned restart would interrupt work.
+  const energy = startEnergyMeter(cfg.energy);
   const activityPublisher = startGatewayActivityPublisher(() => {
     const occupancy = controller.occupancy();
     const lanes = occupancy.lanes.reduce((sum, lane) => ({ inflight: sum.inflight + lane.inflight, queued: sum.queued + lane.queuedTotal }), { inflight: 0, queued: 0 });
@@ -5881,6 +5906,7 @@ export function startGateway(
               await stopped;
             } finally {
               clearTimeout(closeTimer);
+              energy.stop();
             }
           },
       });
@@ -5919,6 +5945,47 @@ interface LogCtx {
   completionShape?: CompletionShape;
   /** sha256(token) of the minted key — for the owner's own request_log joins. null otherwise. */
   keyHash: string | null;
+  /** Set only for admitted M5 work that was measured from start to end (INFER-747). */
+  energyKwh?: number;
+  energyShareMs?: number;
+}
+
+/** Kept beside the log context, which is written to the access log as it stands. */
+const energyHandles = new WeakMap<LogCtx, EnergyHandle>();
+
+function startEnergy(lctx: LogCtx): void {
+  const handle = lctx.node === "m5" ? energyMeter()?.begin() : undefined;
+  if (handle !== undefined) energyHandles.set(lctx, handle);
+}
+
+function noteEnergy(lctx: LogCtx, reading: EnergyReading | null): void {
+  if (reading === null) return;
+  lctx.energyKwh = reading.energyKwh;
+  lctx.energyShareMs = reading.shareMs;
+}
+
+/** The work turned out to run on another machine. */
+function dropEnergy(lctx: LogCtx): void {
+  const handle = energyHandles.get(lctx);
+  if (handle === undefined) return;
+  energyMeter()?.end(handle);
+  energyHandles.delete(lctx);
+}
+
+/** Stop counting for this request. Safe to call again, and for a request that never started. */
+function settleEnergy(lctx: LogCtx): void {
+  const handle = energyHandles.get(lctx);
+  if (handle !== undefined) noteEnergy(lctx, energyMeter()?.end(handle) ?? null);
+}
+
+/** Stop counting and return the figure for the response; null when it was not measured. */
+async function finishEmissions(lctx: LogCtx): Promise<ApiEmissions | null> {
+  const meter = energyMeter();
+  const handle = energyHandles.get(lctx);
+  if (meter === null || handle === undefined) return null;
+  const reading = await meter.finish(handle);
+  noteEnergy(lctx, reading);
+  return reading === null ? null : toApiEmissions(reading, meter.config);
 }
 
 function emptyLogCtx(method: string): LogCtx {
@@ -5952,6 +6019,7 @@ function emptyLogCtx(method: string): LogCtx {
 
 /** The metrics, request-log and access-log records of one finished request or async delegate job. */
 function emitRequestTelemetry(lctx: LogCtx, cfg: HomeserverConfig, logThis = true): void {
+  settleEnergy(lctx);
   recordRequest({
     // C3: lctx.model is canonicalized (allow-list / resident catalogue) for the inference
     // surface — never the raw request string. Non-inference routes leave it null → "none".
@@ -5993,6 +6061,8 @@ function emitRequestTelemetry(lctx: LogCtx, cfg: HomeserverConfig, logThis = tru
       decodeTokens: lctx.decodeTokens,
       totalMs: lctx.totalMs ?? 0,
       admission: lctx.admission,
+      energyKwh: lctx.energyKwh,
+      energyShareMs: lctx.energyShareMs,
     });
   }
   if (logThis) defaultLogger.log({ event: "gateway_request", ...lctx });
@@ -6021,7 +6091,60 @@ function decodePathSegmentOrSend(raw: string, res: ServerResponse, lctx: LogCtx)
   }
 }
 
+/**
+ * INFER-747: one key's requests, tokens and energy. A key reads only itself (`me` or its own alias);
+ * any other id is answered as unknown, so aliases cannot be probed. An admin key reads every key and
+ * also gets the host total, which includes the energy that no request accounts for.
+ */
+function handleApiKeyUsage(
+  path: string,
+  params: URLSearchParams,
+  res: ServerResponse,
+  cfg: HomeserverConfig,
+  principal: PrincipalContext,
+  lctx: LogCtx,
+): void {
+  lctx.admission = "n/a";
+  const refuse = (code: ErrorCode, message: string, param: string | null, status?: number): void => {
+    const envelope = makeError(code, { message, param });
+    if (status !== undefined) envelope.status = status;
+    lctx.status = envelope.status;
+    lctx.outcome = "bad_request";
+    lctx.errorClass = code;
+    sendError(res, envelope);
+  };
+  const id = decodePathSegmentOrSend(path.split("/")[3]!, res, lctx);
+  if (id === null) return;
+  const own = id === "me" || id === principal.alias;
+  if (!own && !principal.isAdmin) {
+    refuse("invalid_request_error", "Unknown API key. Use 'me' for the key you sign in with.", "id", 404);
+    return;
+  }
+  // A shared static key has several users; none of them may see the others' use.
+  if (!principal.isAdmin && quotaScopeForPrincipal(principal) !== "key") {
+    refuse("route_not_allowed", "Usage is not available for a shared key.", null);
+    return;
+  }
+  const period = parseUsagePeriod(params);
+  if (!period.ok) {
+    refuse("invalid_request_error", period.message, null, period.status);
+    return;
+  }
+  if (cfg.requestLog !== "on") {
+    refuse("upstream_unavailable", "Usage is not recorded on this gateway.", null, 503);
+    return;
+  }
+  const subject = own ? { alias: principal.alias, keyHash: principal.keyHash } : { alias: id, keyHash: null };
+  const usage = queryApiKeyUsage(getDb(), subject, period, cfg.energy);
+  res.setHeader("cache-control", "no-store");
+  sendJson(res, 200, principal.isAdmin
+    ? { ...usage, host: { daily: queryHostEnergy(period.startDate, period.endDate) } } : usage);
+  lctx.status = 200;
+  lctx.outcome = "ok";
+}
+
 function normalizeLoggedRoute(method: string, path: string): string {
+  if (/^\/v1\/api-keys\/[^/]*\/usage$/.test(path)) return "/v1/api-keys/:id/usage";
   if (path.startsWith("/delegate/jobs/")) return "/delegate/jobs/:id";
   if (path.startsWith("/execution-feedback/")) return "/execution-feedback/:handle";
   // INFER-627: the model segment of a prompt-utility path never enters the logs, even when refused early.
@@ -7789,6 +7912,10 @@ export async function handleRequest(
       lctx.admission = "n/a";
       return;
     }
+    if (/^\/v1\/api-keys\/[^/]+\/usage$/.test(path) && method === "GET") {
+      handleApiKeyUsage(path, parsedUrl.searchParams, res, cfg, principal, lctx);
+      return;
+    }
     // INFER-344: effective content-capture preflight for the authenticated caller. Content-free;
     // derived from the same eligibility decision the runtime routes use (owner-log.ts).
     if (path === "/portal/capture-policy" && method === "GET") {
@@ -8873,6 +9000,7 @@ export async function handleRequest(
         console.error("[credential-lifecycle] failed to record successful key use", err);
       }
     }
+    if (energyHandles.has(lctx)) await finishEmissions(lctx); // audio and images; the rest are done already
     if (!suppressRequestTelemetry) emitRequestTelemetry(lctx, cfg, logThis);
   }
 }

@@ -79,6 +79,7 @@ import { parseMcpEnvelope, type JsonRpcRequest } from "./mcp-envelope.js";
 import { BACKEND_FAILURE_DESCRIPTORS } from "../../client/backend-failure-contract.mjs";
 import type { BackendFailureReason } from "../../client/backend-failure-contract.mjs";
 import { parseResponseFormat } from "./response-format.js";
+import { energyMeter } from "./energy.js";
 import { loomConstraintIds, prepareLoomRequest } from "./loom-request-guard.js";
 import type { ResponseFormat } from "../runner/openrouter-client.js";
 
@@ -1512,6 +1513,7 @@ export async function runChatCompletion(
   // a failed request is never billed.
   let actualTokens = 0;
   let completedResult: Extract<RunChatResult, { ok: true }> | undefined;
+  const energyHandle = energyMeter()?.begin();
   // M2: carries the classified upstream failure kind so the finally / request_log row records
   // the distinct outcome + status label (upstream_unavailable → 502 / upstream_timeout → 504)
   // instead of collapsing both into the generic "error"/502. Mirrors the HTTP path's lctx.
@@ -1700,6 +1702,7 @@ export async function runChatCompletion(
     }
     throw err;
   } finally {
+    const energy = energyHandle === undefined ? null : await energyMeter()?.finish(energyHandle) ?? null;
     release();
     inflight.dec(principal.alias);
     inflightDec(principal.tier);
@@ -1771,6 +1774,8 @@ export async function runChatCompletion(
         ttftMs: null,
         totalMs,
         admission: "admitted",
+        energyKwh: energy?.energyKwh,
+        energyShareMs: energy?.shareMs,
       });
     }
 

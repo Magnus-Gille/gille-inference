@@ -28,6 +28,7 @@ request (every insert is wrapped in try/catch).
 | `queue_wait_ms`, `ttft_ms`, `total_ms`, `admission` | timing (`queue_wait_ms` when >5 ms) + admission outcome |
 | `prefill_ms`, `decode_ms` | llama.cpp `timings.prompt_ms` / `timings.predicted_ms` (nullable `REAL`, chat completions) |
 | `prefill_tokens`, `decode_tokens` | llama.cpp `timings.prompt_n` / `timings.predicted_n` (nullable `INTEGER`; `prefill_tokens` excludes cached prefix tokens) |
+| `energy_kwh`, `energy_share_ms` | measured SoC energy and shared machine time (nullable `REAL`; null when not fully measured), see [energy-methodology.md](energy-methodology.md) |
 
 **Never stored:** prompt text, response text, message content, message arrays, bearer tokens, IP
 addresses. There is **no content column at all** — the schema (and the `requestLogColumns()`
