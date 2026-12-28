@@ -96,6 +96,18 @@ describe("EnergyMeter", () => {
     expect(meter.end(handle)).toBeNull();
   });
 
+  it("does not count a reading that began with the request, however late it arrives", async () => {
+    const clock = { ms: 0 };
+    let arrive = (_watts: number): void => {};
+    const meter = new EnergyMeter(cfg, () => new Promise((resolve) => { arrive = resolve; }), () => clock.ms, 10);
+    const handle = meter.begin();
+    clock.ms = 150;
+    arrive(10);
+    await settled();
+    clock.ms = 200;
+    expect(meter.end(handle)).toBeNull();
+  });
+
   it("uses the last reading when the sensor is stuck, but not once it is too old", async () => {
     const clock = { ms: 0 };
     let reads = 0;

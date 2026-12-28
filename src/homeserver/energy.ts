@@ -145,7 +145,8 @@ export class EnergyMeter {
   /** Stretches since the last reading, each with an unchanged set of active requests. */
   private pending: { ms: number; handles: EnergyHandle[] }[] = [];
   private segmentStart: number;
-  private last: { at: number; watts: number } | null = null;
+  /** `asked` is when the read began, `at` when its value arrived. */
+  private last: { asked: number; at: number; watts: number } | null = null;
   private reading = false;
   private host: HostEnergy = { energyKwh: 0, activeKwh: 0, measuredMs: 0 };
 
@@ -157,7 +158,7 @@ export class EnergyMeter {
     initialWatts: number | null = null,
   ) {
     this.segmentStart = this.now();
-    if (initialWatts !== null) this.last = { at: this.segmentStart, watts: initialWatts };
+    if (initialWatts !== null) this.last = { asked: this.segmentStart, at: this.segmentStart, watts: initialWatts };
   }
 
   get busy(): boolean {
@@ -180,9 +181,10 @@ export class EnergyMeter {
   sample(): void {
     if (this.reading) return;
     this.reading = true;
+    const asked = this.now();
     void this.readWatts().catch(() => null).then((watts) => {
       this.reading = false;
-      this.apply(watts);
+      this.apply(watts, asked);
     });
   }
 
@@ -197,7 +199,7 @@ export class EnergyMeter {
       for (const { ms, handles } of this.pending) {
         if (handles.includes(handle)) this.credit(handle, ms, handles.length, this.last?.watts ?? null);
       }
-      if (this.last === null || this.last.at - handle.startedAt < MIN_READING_AGE_MS) handle.complete = false;
+      if (this.last === null || this.last.asked - handle.startedAt < MIN_READING_AGE_MS) handle.complete = false;
       handle.ended = true;
       this.active.delete(handle);
     }
@@ -238,7 +240,7 @@ export class EnergyMeter {
     handle.shareMs += ms / sharers;
   }
 
-  private apply(watts: number | null): void {
+  private apply(watts: number | null, asked: number): void {
     const at = this.now();
     this.cut(at);
     const mean = watts !== null && this.last !== null ? (this.last.watts + watts) / 2 : null;
@@ -251,7 +253,7 @@ export class EnergyMeter {
       if (handles.length > 0) this.host.activeKwh += kwh;
     }
     this.pending = [];
-    this.last = watts === null ? null : { at, watts };
+    this.last = watts === null ? null : { asked, at, watts };
   }
 }
 
