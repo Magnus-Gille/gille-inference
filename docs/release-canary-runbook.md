@@ -244,6 +244,8 @@ manifest under `deploy/canary/loom/`, the manifest's sha256, the staged tree and
   together. Without it both engines must load the same file.
 - **Production-like arm.** `rows` (1–4) sets how many requests decode together. `promptCache: true`
   leaves the package's caches on and requires `--unique-prompts`, so speed prompts are never cached.
+  `prefillCapacity` and `prefixCacheCapacity` override the package's prefill step and the number of saved
+  prefixes. `--cache-clients N` lets N conversations take turns and reports `cache-<k>k-x<N>`.
 
 The opt-in suite groups `sampling`, `parallel` and `cache` (see the suite's header) run only when `--only`
 names them. `sampling-spread` and `cache-*` report numbers to compare between arms; they are not
@@ -347,6 +349,24 @@ one and 25 of 27 on production llama.cpp, which made no call in `forced-reluctan
 - **Memory.** Peak 59.0 GiB on the GPU, 57.8 for stock.
 - **Content is not guaranteed.** `forced-reluctant` got a valid call with an invented city, and two of four
   `forced-several` answers called the tool for one city of two.
+
+`deploy/canary/infer-744-glimmer-draft-and-loom.json` (INFER-744, prepared, not run) compares three ways to serve
+Glimmer 1.5: Loom with a repaired prefix cache, production llama.cpp as it is, and production llama.cpp with
+Meta's drafter.
+
+- **The repaired server.** loom-serve 0.3.0 stops saving useful prefixes once its cache is full, so a follow-up
+  question rereads almost the whole conversation. `deploy/canary/loom/loom-serve-prefix/README.md` has the cause, the
+  three upstream commits and the build steps. Model programs and weights are those of the stock Loom package.
+- **Different weights.** Loom runs UD-Q4_K_XL and its own drafter, llama.cpp Meta's INT4-Q4_K. That gap covers engine,
+  quantization and drafter together. Only `llama-draft6` against `llama-prod` isolates one change.
+- **Staging.** Put the pinned build at `/home/magnus/loom/build/loom-serve-0.3.0-prefix` (mode 0555) first; the
+  stager links it. The package download is about 18 GB.
+- **`--speed-tasks story,code`.** A drafter guesses code better than prose, and INFER-647 measured prose only.
+  `speed-code-*` holds the code answers.
+- **What to read.** `cache-20k`: cached tokens and time to first token of the second turn, after the speed prompts
+  have filled the cache. The stock server reused 512 of about 20,500 tokens and took 38.4 s; llama.cpp took 1.7 s.
+  Compare `prompt_tokens` before any time to first token: sizes are accepted within 15 %, so engines can differ.
+- **Not covered.** Images and forced tool calls, which the Glimmer package lacks.
 
 ## Adding the next model
 

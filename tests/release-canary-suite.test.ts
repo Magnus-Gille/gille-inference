@@ -161,11 +161,26 @@ describe("release-canary-suite", () => {
     expect(run.byName["cache-2k"]!.passed).toBe(false);
   });
 
+  it("lets several conversations take turns with --cache-clients", async () => {
+    const url = await startStub("loom_caching");
+    const run = runSuite(url, ["--only", "cache", "--cache-k", "2", "--cache-clients", "3", ...CLIENT]);
+    expect(run.byName["cache-2k-x3"]).toMatchObject({ passed: true, cached_prompt_tokens: [1000, 1000, 1000] });
+    expect((run.byName["cache-2k-x3"] as unknown as { runs: unknown[] }).runs).toHaveLength(6);
+    expect(runSuite(url, ["--only", "cache", "--cache-clients", "9"]).stderr).toMatch(/--cache-clients must be/);
+  });
+
   it("refuses a client-clock rate from a buffered answer", async () => {
     const url = await startStub("loom_buffered");
     const check = runSuite(url, ["--only", "speed", "--decode-clock", "client"]).byName["speed-50"]!;
     expect(check.passed).toBe(false);
     expect(check.decode_sources).toEqual(["unavailable"]);
+  });
+
+  it("measures speed on code beside prose, each under its own name", async () => {
+    const run = runSuite(await startStub("good"), ["--only", "speed", "--speed-tasks", "story,code", "--speed-prompts", "100"]);
+    expect(Object.keys(run.byName).filter((name) => name.startsWith("speed-")).sort()).toEqual(["speed-100", "speed-code-100"]);
+    expect(run.byName["speed-code-100"]).toMatchObject({ passed: true, size_verified: true });
+    expect(runSuite(await startStub("good"), ["--only", "speed", "--speed-tasks", "poem"]).stderr).toMatch(/--speed-tasks must be/);
   });
 
   it("calibrates small speed prompts within a tight tolerance", async () => {
