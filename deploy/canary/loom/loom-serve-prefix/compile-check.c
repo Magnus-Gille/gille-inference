@@ -5,7 +5,8 @@
 // Link:   loom-link --mode=link --library=<each .loom library in the package's model.json> --root=@<program>
 //           --allow-unresolved --output=linked.loom
 // Run:    compile-check linked.loom <program> <config key>=<value> ...
-// Exits 1 when a kernel fails, 2 when there was nothing to compile. The config values are what the package's prepare.loom sets for that stage.
+// Exits 1 when a kernel fails, 2 when there was nothing to compile. The config values are what the package's
+// prepare.loom sets for that stage.
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>

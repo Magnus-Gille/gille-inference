@@ -311,28 +311,25 @@ async function engineLoad(socketPath: string): Promise<number | null> {
  * here in order; one whose client left counts until the engine has let go of it.
  */
 export function startLoomRelay(port: number, socketPath: string, rows: number): Promise<Server> {
-  let inside = 0;
-  let leaving = 0;
-  let entered = 0;
+  /** When each request in the engine got its place. */
+  const inside = new Map<object, number>();
   const waiting: Array<() => void> = [];
-  const enter = (start: () => void): void => { inside += 1; entered = Date.now(); start(); };
-  const leave = (): void => {
-    inside -= 1;
+  const enter = (start: () => void): void => { inside.set(start, Date.now()); start(); };
+  const leave = (start: () => void): void => {
+    inside.delete(start);
     const next = waiting.shift();
     if (next !== undefined) enter(next);
   };
-  const leaveWhenSettled = async (): Promise<void> => {
-    leaving += 1;
+  // The place is free once a request more fits beside those the engine counts and those too recent to be surely in that count.
+  const leaveWhenSettled = async (start: () => void): Promise<void> => {
     const giveUpAt = Date.now() + 120_000;
-    for (let calm = 0; calm < 2 && server.listening && Date.now() < giveUpAt;) {
-      const before = inside - leaving;
+    while (server.listening && Date.now() < giveUpAt) {
       const load = await engineLoad(socketPath);
-      // A request may need a second to show in the engine's count: its prompt is parsed and tokenized first.
-      calm = load !== null && load <= Math.min(before, inside - leaving) && Date.now() - entered >= 1_000 ? calm + 1 : 0;
+      const recent = [...inside.values()].filter((since) => Date.now() - since < 1_000).length;
+      if (load !== null && load + recent < inside.size) break;
       await new Promise((done) => setTimeout(done, 50));
     }
-    leaving -= 1;
-    leave();
+    leave(start);
   };
   const server = createServer((req, res) => {
     const refuse = (status: number): void => {
@@ -373,8 +370,8 @@ export function startLoomRelay(port: number, socketPath: string, rows: number): 
     req.on("end", () => {
       if (size > MAX_RELAY_BODY_BYTES) return refuse(413);
       if (res.destroyed) return;
-      const start = (): void => forward(Buffer.concat(chunks), (complete) => { if (complete) leave(); else void leaveWhenSettled(); });
-      if (inside < rows) return enter(start);
+      const start = (): void => forward(Buffer.concat(chunks), (complete) => { if (complete) leave(start); else void leaveWhenSettled(start); });
+      if (inside.size < rows) return enter(start);
       waiting.push(start);
       res.on("close", () => { const i = waiting.indexOf(start); if (i >= 0) waiting.splice(i, 1); });
     });

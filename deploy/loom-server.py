@@ -17,10 +17,11 @@ process relays only GET /health, GET /slots and POST /v1/chat/completions on loo
   * /slots is answered here from the relay's own count, in the llama-server shape the gateway's
     activity probe reads, without prompts or parameters;
   * the client going away ends the generation upstream, and a cut-off answer stays cut off;
-  * at most --rows requests are in the engine at once, the rest wait here in order. One more makes loom-serve
-    double its rows, and with the memory budget spent that growth never finishes and every request
-    hangs (INFER-745). A request whose client left counts until the engine has let go of it. Loom's own limit, max_sessions, is no way out: it also changes the kernels, and
-    with 4 the Qwen 4 package does not compile.
+  * at most --rows requests are in the engine at once, the rest wait here in order. One more makes
+    loom-serve double its rows, and with the memory budget spent that growth never finishes and every
+    request hangs (INFER-745). A request whose client left counts until the engine has let go of it.
+    Loom's own limit, max_sessions, is no way out: it also changes the kernels, and with 4 the
+    Qwen 4 package does not compile.
 
 loom-serve keeps running after a failed model load, so the launcher watches /v1/status and exits
 instead of waiting out llama-swap's timeout. It can also stop serving later while its process lives on
@@ -57,7 +58,8 @@ STOP_GRACE_SECONDS = 8
 # Longer than the longest prompt read (about 28 s per 100K tokens), in case a read delays the status answer.
 LOST_SECONDS = 120
 REFUSED_SECONDS = 30
-# A request may take this long to show in the engine's own count (its prompt is parsed and tokenized first).
+# A request may take this long to show in the engine's own count. It is there once its body is parsed, before its
+# prompt is tokenized.
 SETTLE_SECONDS = 1.0
 SETTLE_LIMIT_SECONDS = 120
 PR_SET_PDEATHSIG = 1
@@ -75,6 +77,13 @@ class UnixConnection(http.client.HTTPConnection):
         self.sock.connect(self.path)
 
 
+class Place:
+    """A request's place among the engine's rows."""
+
+    def __init__(self) -> None:
+        self.given, self.since = threading.Event(), 0.0
+
+
 class Relay(http.server.ThreadingHTTPServer):
     daemon_threads = True
     request_queue_size = 64
@@ -83,8 +92,8 @@ class Relay(http.server.ThreadingHTTPServer):
         super().__init__(("127.0.0.1", port), Handler)
         self.upstream, self.rows = upstream, rows
         self.active, self.lock, self.stopping = 0, threading.Lock(), False
-        self.free, self.waiting = rows, collections.deque()
-        self.leaving, self.entered = 0, 0.0
+        self.inside: set[Place] = set()
+        self.waiting: collections.deque[Place] = collections.deque()
         self.refused, self.refused_since = 0, 0.0
 
     def answered(self, status: int) -> None:
@@ -102,50 +111,45 @@ class Relay(http.server.ThreadingHTTPServer):
         with self.lock:
             return self.refused >= 3 and self.active == 0 and time.monotonic() - self.refused_since >= REFUSED_SECONDS
 
-    def try_enter(self) -> threading.Event | None:
-        """None when the caller got one of the engine's rows, otherwise the event that says it did."""
+    def ask_for_place(self) -> Place:
+        """One of the engine's rows, now or later: the place's `given` says when it is the caller's."""
+        place = Place()
         with self.lock:
-            if self.free > 0:
-                self.free -= 1
-                self.entered = time.monotonic()
-                return None
-            turn = threading.Event()
-            self.waiting.append(turn)
-            return turn
+            self.waiting.append(place)
+            self.give_places()
+        return place
 
-    def give_up(self, turn: threading.Event) -> None:
+    def leave(self, place: Place) -> None:
+        """Also for a caller that stopped waiting for its place."""
         with self.lock:
-            if not turn.is_set():
-                self.waiting.remove(turn)
-                return
-        self.leave()
+            if place in self.waiting:
+                self.waiting.remove(place)
+            self.inside.discard(place)
+            self.give_places()
 
-    def leave(self) -> None:
-        with self.lock:
-            if self.waiting:
-                self.entered = time.monotonic()
-                self.waiting.popleft().set()
-            else:
-                self.free += 1
+    def give_places(self) -> None:
+        while self.waiting and len(self.inside) < self.rows:
+            place = self.waiting.popleft()
+            place.since = time.monotonic()
+            self.inside.add(place)
+            place.given.set()
 
-    def leave_when_settled(self) -> None:
-        """For a request that did not end by itself: the engine drops it later, and has its row until then."""
-        with self.lock:
-            self.leaving += 1
-        give_up_at, calm = time.monotonic() + SETTLE_LIMIT_SECONDS, 0
-        while calm < 2 and not self.stopping and time.monotonic() < give_up_at:
-            before = self.others()
+    def leave_when_settled(self, place: Place) -> None:
+        """For a request that did not end by itself: the engine drops it later, and has its row until then.
+
+        The place is free once a request more fits beside those the engine counts, those that got their
+        place too recently to be surely in that count, and the places that are free already.
+        """
+        give_up_at = time.monotonic() + SETTLE_LIMIT_SECONDS
+        while not self.stopping:
             load = engine_load(self.upstream)
-            settled = load is not None and load <= min(before, self.others()) and time.monotonic() - self.entered >= SETTLE_SECONDS
-            calm = calm + 1 if settled else 0
+            with self.lock:
+                now = time.monotonic()
+                recent = sum(now - other.since < SETTLE_SECONDS for other in self.inside)
+                if now >= give_up_at or (load is not None and load + recent < len(self.inside)):
+                    break
             time.sleep(0.05)
-        with self.lock:
-            self.leaving -= 1
-        self.leave()
-
-    def others(self) -> int:
-        with self.lock:
-            return self.rows - self.free - self.leaving
+        self.leave(place)
 
     def handle_error(self, request, client_address) -> None:  # noqa: ANN001 - stdlib signature
         # A client that hung up is normal; the default handler prints a traceback per request.
@@ -198,32 +202,33 @@ class Handler(http.server.BaseHTTPRequestHandler):
         with self.server.lock:
             self.server.active += 1
         try:
-            if not self.wait_for_room():
+            place = self.wait_for_place()
+            if place is None:
                 return
             ended = False
             try:
                 ended = self.forward(body, {"Content-Type": self.headers.get("Content-Type", "application/json")})
             finally:
                 if ended:
-                    self.server.leave()
+                    self.server.leave(place)
                 else:
                     self.close_connection = True
-                    threading.Thread(target=self.server.leave_when_settled, daemon=True).start()
+                    threading.Thread(target=self.server.leave_when_settled, args=(place,), daemon=True).start()
         finally:
             with self.server.lock:
                 self.server.active -= 1
 
-    def wait_for_room(self) -> bool:
-        """Hold a request beyond the engine's rows until its turn; False when the client left or the server stops."""
-        turn = self.server.try_enter()
-        while turn is not None and not turn.wait(0.2):
+    def wait_for_place(self) -> Place | None:
+        """Hold a request beyond the engine's rows until its turn; None when the client left or the server stops."""
+        place = self.server.ask_for_place()
+        while not place.given.wait(0.2):
             if self.server.stopping or self.client_left():
-                self.server.give_up(turn)
+                self.server.leave(place)
                 self.close_connection = True
                 if self.server.stopping:
                     self.refuse(503, "the model server is stopping")
-                return False
-        return True
+                return None
+        return place
 
     def client_left(self) -> bool:
         try:
@@ -413,12 +418,12 @@ def main() -> int:
                     code = 1
                     break
                 if last_ready is not None and relay.suspect():
-                    turn = relay.try_enter()
-                    refused = turn is None and refuses(sock, args.served_model_name)
-                    if turn is None:
-                        threading.Thread(target=relay.leave_when_settled, daemon=True).start()
+                    place = relay.ask_for_place()
+                    refused = place.given.is_set() and refuses(sock, args.served_model_name)
+                    if place.given.is_set():
+                        threading.Thread(target=relay.leave_when_settled, args=(place,), daemon=True).start()
                     else:
-                        relay.give_up(turn)
+                        relay.leave(place)
                     if refused and relay.suspect():
                         print("loom-server: the model refuses every request", file=sys.stderr, flush=True)
                         code = 1
