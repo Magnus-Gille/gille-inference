@@ -196,7 +196,7 @@ export class EnergyMeter {
       let timer: NodeJS.Timeout | undefined;
       await Promise.race([
         this.sample(),
-        new Promise<void>((resolve) => { 
+        new Promise<void>((resolve) => {
           timer = setTimeout(() => { this.stalled = true; resolve(); }, FINAL_SAMPLE_WAIT_MS);
         }),
       ]);

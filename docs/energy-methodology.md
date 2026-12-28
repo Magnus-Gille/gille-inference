@@ -97,6 +97,8 @@ covers the last 30 days. Berget publishes no response schema, so the body is our
 }
 ```
 
+- `requests` counts what was let in, including a few MCP calls that stopped before the model started. Those
+  are unmeasured.
 - `{id}` is `me` or the key's own alias. Any other id answers `404`, whether or not it exists.
 - Keys limited to certain routes (`ask`, `render`, `tts`, `maintenance`, monitor and connector sign-ins)
   cannot call it. An admin key can read their use by alias.

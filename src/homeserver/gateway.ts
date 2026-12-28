@@ -1771,7 +1771,8 @@ async function runAdmitted(input: {
     // the canonical served model only.
     if (result.ttftMs !== null) recordTtft(lctx.model, result.ttftMs);
   } finally {
-    await finishEmissions(lctx);
+    // The client may have its answer already: the slot must not wait for the closing reading.
+    const energyNoted = finishEmissions(lctx);
     settlePostAdmissionUsage({
       release,
       principal,
@@ -1787,6 +1788,7 @@ async function runAdmitted(input: {
     // M3: feed the credits charged for this request into the metrics record site.
     lctx.creditsCharged = creditsCharged;
     afterRelease?.();
+    await energyNoted;
   }
 }
 

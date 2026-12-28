@@ -14,6 +14,7 @@ const LIMITS = { rpm: 1000, tpm: 1_000_000, dailyTokenBudget: 0, maxParallel: 4 
 let dir: string;
 let upstream: Server;
 let gateway: GatewayHandle;
+let failing = false;
 
 beforeAll(async () => {
   dir = mkdtempSync(join(tmpdir(), "energy-gateway-"));
@@ -23,6 +24,7 @@ beforeAll(async () => {
   writeFileSync(join(dir, "hwmon", "hwmon0", "power1_average"), "80000000\n");
   upstream = createServer((req, res) => {
     let body = "";
+    if (failing) { req.resume(); res.writeHead(500).end(); return; }
     req.on("data", (chunk) => { body += String(chunk); });
     req.on("end", () => setTimeout(() => {
       const usage = { prompt_tokens: 3, completion_tokens: 2, total_tokens: 5 };
@@ -79,6 +81,22 @@ describe("energy through the gateway (INFER-747)", () => {
     expect(emissions.energy_kwh * 3.6e6).toBeLessThan(80);
     expect(emissions.methodology_version).toBe(ENERGY_METHODOLOGY_VERSION);
     await vi.waitFor(() => expect(getRequestLog(20).find((row) => row.alias === alias)?.energyKwh).toBe(emissions.energy_kwh));
+  });
+
+  it("frees the slot before the closing reading, so one call at a time is never refused as busy", async () => {
+    const key = mintKey({ alias: "sequential", tier: "guest" }, { ...LIMITS, maxParallel: 1 }).plaintextKey;
+    failing = true;
+    try {
+      const seen = new Set<number>();
+      for (let i = 0; i < 40; i++) {
+        const res = await call("/v1/chat/completions", key, { model: "m1", messages: [{ role: "user", content: "hej" }] });
+        await res.text();
+        seen.add(res.status);
+      }
+      expect([...seen]).toEqual([502]);
+    } finally {
+      failing = false;
+    }
   });
 
   it("shows a key only its own use, and the host total only to an admin key", async () => {
