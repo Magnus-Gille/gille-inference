@@ -1,0 +1,14 @@
+{
+  "ticket": "INFER-731",
+  "action": "replace",
+  "spec": "deploy/specs/bespoke-nimble-9b-pytorch.yaml",
+  "resolve": {},
+  "ggufSha256": "29ef39b072dee97287947455337879c1e916705c2f727287922a2d81f5e2f20a",
+  "native": {
+    "release": "05229559ae26db8ec1d5f5f60cc6d961106f1e59",
+    "serverScriptSha256": "c25699721bef84cb52c7f050d7b420d9c73f10e3af051cf2221746e6fd2fd53c"
+  },
+  "windowSeconds": 1800,
+  "maxServed": 26,
+  "grantOnly": false
+}

@@ -177,6 +177,51 @@ keep its release directory (`…-123d03a713ca`) on disk until the owner says oth
 The rollback spec is the model's llama.cpp spec; keep its weights on disk until the owner says
 otherwise.
 
+## Nimble on Loom, and back (INFER-731)
+
+`bespoke-nimble-9b` is a System One decision model and goes through the same run. Its two configs lie
+beside `current.json`; copy the wanted one to `deploy/roster/current.json` in a pull request first.
+
+- [`nimble-loom.json`](../deploy/roster/nimble-loom.json) has `loom` pins like a chat model. The release holds
+  our adapter, the tokenizer files, the model programs and the weights. `launcherSha256` is
+  `deploy/loom-nimble-server.py`, installed under the usual name `loom-server.py`. The spec also names `python`,
+  the environment of the installed PyTorch release. It is not re-hashed: the run requires that only root can
+  change any file of that release, which must stay installed for it.
+- [`nimble-pytorch.json`](../deploy/roster/nimble-pytorch.json) is the way back. Its `native` pins name the commit
+  the release was installed from (the `runtime` fact of an agent start) and the hash of its adapter script;
+  `ggufSha256` pins the adapter weights. The helpers, the environment and base weights inside the release are not
+  re-hashed; the run requires that only root can change them. That script is the first version of the adapter: it refuses
+  `input_token_limit` and reports no shared tokens.
+
+A replacement writes only the fields of the spec. For Nimble the dry run refuses when the live entry has others
+(`liveEntryDroppedFields`). Before the first switch, prove that the way back describes today's entry. `op` reads only `current.json`, so
+call the runner itself, as root with the owner's yes, from the clean checkout. It needs no key and changes nothing:
+
+```bash
+sudo /usr/bin/env HOME="$HOME" "$(command -v node)" --import tsx scripts/roster-change.ts --dry-run --config deploy/roster/nimble-pytorch.json
+```
+
+Anything but `liveEntryMatchesSpec: true` and `ready: true` stops the switch.
+
+Stage and install the Loom release before the run. Neither step touches a service or needs a window:
+
+```bash
+M=deploy/canary/loom/bespoke-nimble-9b-q8-sdk-0.3.0.json
+python3 -I scripts/stage-loom-canary.py --manifest $M <manifest-sha256> <staging-dir>
+sudo /usr/bin/python3 -I scripts/install-loom-runtime.py install <staging-dir> $M <manifest-sha256> \
+  deploy/loom-nimble-server.py <launcher-sha256> <release-dir>
+```
+
+The model programs and the GGUF are linked from local copies made with
+[`experiments/loom-nimble`](../experiments/loom-nimble/README.md) and
+[`scripts/nimble-convert-gguf.py`](nimble-llamacpp-plan.md). Then run `<release-dir>/loom-server.py --python
+<python> --check` as the service account: it loads the tokenizer without a GPU and prints `ready`.
+
+The warm-up sends one typed question and checks the probabilities. There is no other probe, so
+afterwards send one call with several questions and `input_token_limit` through the gateway, and check
+that `usage` counts the shared text once. A request that hangs in Loom ends after 120 s and the entry starts again.
+If the process is stuck inside the GPU driver it cannot be stopped until the driver lets go, and answers 503 until then.
+
 ## Agent start after the owner's yes in chat (INFER-671)
 
 The owner does not have to run it (INFER-655 pattern; [ADR-011](./adr-011-guided-operator-procedures.md)).

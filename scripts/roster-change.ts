@@ -48,7 +48,18 @@
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
-  accessSync, constants, createReadStream, lstatSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync,
+  accessSync,
+  constants,
+  createReadStream,
+  lstatSync,
+  mkdirSync,
+  readFileSync,
+  readdirSync,
+  readlinkSync,
+  renameSync,
+  rmSync,
+  statSync,
+  writeFileSync,
 } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
@@ -66,6 +77,7 @@ import {
   type ProtectedUnitState,
 } from "../src/homeserver/gate-b-calibration.js";
 import {
+  compareLiveEntry,
   existingKeys,
   ggufShards,
   modelsIsLastTopLevel,
@@ -74,6 +86,8 @@ import {
   removeEntryBlock,
   type GufoServingSpec,
   type LoomServingSpec,
+  type LoomDecisionSpec,
+  type NativeServingSpec,
 } from "../src/homeserver/manual-promotion.js";
 import { runMaintenanceWindowCommand, type MaintenanceWindowOpeningEvidence } from "../src/homeserver/maintenance-window-client.js";
 import { parseLoomManifest, verifyLoomTree } from "../src/homeserver/loom-canary.js";
@@ -81,6 +95,7 @@ import { listenerPids } from "../src/homeserver/op/procedures/gate-b.js";
 import { GATEWAY_DEPLOYED_COMMIT_PATH, hostAnomaly, type GuardBaseline } from "../src/homeserver/release-canary.js";
 import {
   artifactPaths,
+  servedWeights,
   attestationFor,
   gatewayToolChoiceNoneStripped,
   grantOnlyPolicyLists,
@@ -286,7 +301,7 @@ export async function gufoPinProblems(
  * is re-hashed against the manifest, the served GGUF among them. Nothing of it is executed here.
  */
 export async function loomPinProblems(
-  spec: LoomServingSpec,
+  spec: LoomServingSpec | LoomDecisionSpec,
   config: RosterConfig,
   pathProblem: (path: string) => string | null = rootOnlyPathProblem,
 ): Promise<string[]> {
@@ -312,9 +327,82 @@ export async function loomPinProblems(
     const served = manifest.files.find((f) => join(dir, "tree", f.path) === spec.gguf);
     if (served?.sha256 !== config.ggufSha256) return ["the Loom manifest does not pin the served GGUF to ggufSha256"];
     const { problem } = await verifyLoomTree(join(dir, "tree"), manifest);
-    return problem === null ? [] : [problem];
+    if (problem !== null) return [problem];
+    if (spec.api !== "systemone") return [];
+    const python = pathProblem(spec.python) ?? rootOnlyTreeProblem(dirname(dirname(spec.python)), pathProblem);
+    return python === null ? [] : [python];
   } catch (err) {
     return [`the Loom release cannot be verified: ${errorText(err)}`];
+  }
+}
+
+/**
+ * INFER-731: every entry of an installed System One release belongs to root and only root can change
+ * it. Its environment and base weights were checked at install and are not hashed again. A venv may
+ * link to the system's Python, so a link counts by every step it takes. It may leave the release only
+ * for a file: the content of another directory would go unchecked.
+ */
+export function rootOnlyTreeProblem(root: string, pathProblem: (path: string) => string | null = rootOnlyPathProblem, ownerUid = 0): string | null {
+  const linkProblem = (link: string): string | null => {
+    for (let from = link, hops = 0; hops < 10; hops += 1) {
+      const target = resolve(dirname(from), readlinkSync(from));
+      if (target.startsWith(`${root}/`)) {
+        statSync(target); // a broken link throws; the walk covers the target itself
+        return null;
+      }
+      const st = lstatSync(target);
+      if (st.isDirectory()) return `${target} is a directory outside the release`;
+      if (!st.isSymbolicLink()) return pathProblem(target);
+      const problem = st.uid === ownerUid ? pathProblem(dirname(target)) : `${target} is not root-owned`;
+      if (problem !== null) return problem;
+      from = target;
+    }
+    return "too many links";
+  };
+  const walk = (dir: string): string | null => {
+    for (const name of readdirSync(dir)) {
+      const path = join(dir, name);
+      const st = lstatSync(path);
+      if (st.uid !== ownerUid) return `${path} is not root-owned`;
+      if (st.isSymbolicLink()) {
+        const problem = linkProblem(path);
+        if (problem !== null) return `${path} leads to a path that is not root's alone: ${problem}`;
+      } else if (writableByOthers(st.mode)) {
+        return `${path} is group- or world-writable`;
+      } else if (st.isDirectory()) {
+        const problem = walk(path);
+        if (problem !== null) return problem;
+      } else if (!st.isFile()) {
+        return `${path} is not a regular file`;
+      }
+    }
+    return null;
+  };
+  try {
+    return walk(root);
+  } catch {
+    return `${root} cannot be read as a whole, or holds a broken link`;
+  }
+}
+
+/** INFER-731: the way back to PyTorch. The release is only compared here; root executes nothing of it. */
+export async function nativePinProblems(
+  spec: NativeServingSpec,
+  config: RosterConfig,
+  pathProblem: (path: string) => string | null = rootOnlyPathProblem,
+): Promise<string[]> {
+  const pins = config.native;
+  if (pins === undefined) return ["the config has no native pins"];
+  try {
+    for (const p of artifactPaths(spec)) {
+      const problem = pathProblem(p);
+      if (problem !== null) return [problem];
+    }
+    const tree = rootOnlyTreeProblem(dirname(dirname(spec.runtimeBin)), pathProblem);
+    if (tree !== null) return [tree];
+    return (await sha256File(spec.serverScript)) === pins.serverScriptSha256 ? [] : ["the server script sha256 does not match the config"];
+  } catch {
+    return ["the System One release cannot be read"];
   }
 }
 
@@ -357,13 +445,15 @@ async function staticProblems(inputs: Inputs): Promise<{ problems: string[]; fac
   // hashed, executed or attested. The runner changes no permissions itself.
   const isGufo = "runtimeKind" in spec && spec.runtimeKind === "gufo";
   const isLoom = "runtimeKind" in spec && spec.runtimeKind === "loom";
+  const isNative = "runtimeKind" in spec && spec.runtimeKind === "native";
+  const weights = servedWeights(spec);
   /** The runtime may be executed as root only after its path and permissions are proven safe. */
   let runtimeSafe = false;
   let ggufSafe = false;
   /** Every artifact is a regular file that no one else can write; nothing else is hashed. */
   let filesSafe = true;
   const pathsOk = problems.length === beforeDirs;
-  for (const [label, path] of [["GGUF", spec.gguf], ["runtime binary", spec.runtimeBin], ...(isLoom || spec.mmproj === null ? [] : [["mmproj", spec.mmproj] as const]), ...(isGufo && spec.draftModel !== null ? [["draft model", spec.draftModel] as const] : []), ...(isGufo ? ggufShards(spec.gguf).slice(1).map((path, i) => [`GGUF shard ${i + 2}`, path] as const) : [])] as const) {
+  for (const [label, path] of [["GGUF", weights], ["runtime binary", spec.runtimeBin], ...(isLoom || isNative || spec.mmproj === null ? [] : [["mmproj", spec.mmproj] as const]), ...(isGufo && spec.draftModel !== null ? [["draft model", spec.draftModel] as const] : []), ...(isGufo ? ggufShards(spec.gguf).slice(1).map((path, i) => [`GGUF shard ${i + 2}`, path] as const) : [])] as const) {
     let fileSafe = false;
     try {
       const st = lstatSync(path);
@@ -388,7 +478,7 @@ async function staticProblems(inputs: Inputs): Promise<{ problems: string[]; fac
   // Only a validated regular file is read (a FIFO or a writable copy is refused, never hashed).
   // A Loom release is hashed as a whole below, the GGUF with it.
   if (ggufSafe && !isLoom) try {
-    ggufOk = (await sha256File(spec.gguf)) === config.ggufSha256;
+    ggufOk = (await sha256File(weights)) === config.ggufSha256;
     if (!ggufOk) problems.push("the GGUF sha256 does not match the config");
   } catch {
     problems.push("the GGUF cannot be read");
@@ -402,6 +492,10 @@ async function staticProblems(inputs: Inputs): Promise<{ problems: string[]; fac
   } else if (isGufo) {
     // Nothing of a Gufo runtime is executed here: its content is compared with the pins instead.
     const found = pathsOk && filesSafe ? await gufoPinProblems(spec, config) : ["the Gufo release was not checked: its path or permissions are not proven safe"];
+    runtimeOk = found.length === 0;
+    problems.push(...found);
+  } else if (isNative) {
+    const found = pathsOk && filesSafe ? await nativePinProblems(spec, config) : ["the System One release was not checked: its path or permissions are not proven safe"];
     runtimeOk = found.length === 0;
     problems.push(...found);
   } else if (!runtimeSafe) {
@@ -419,6 +513,7 @@ async function staticProblems(inputs: Inputs): Promise<{ problems: string[]; fac
   }
   problems.push(...await listenerProblems(inputs.gatewayOrigin));
   let liveKeys: string[] = [];
+  let liveEntry: ReturnType<typeof compareLiveEntry> | null = null;
   try {
     const live = readFileSync(PROMOTION_DEFAULTS.configPath, "utf8");
     const keys = existingKeys(live);
@@ -429,6 +524,12 @@ async function staticProblems(inputs: Inputs): Promise<{ problems: string[]; fac
       if (!modelsIsLastTopLevel(live)) problems.push("the live config has a top-level key after models:");
     } else if (!keys.has(spec.key)) {
       problems.push(`${spec.key} is not in the roster (use action add)`);
+    } else {
+      liveEntry = compareLiveEntry(live, spec);
+      // INFER-731: Nimble's first replacement; an entry that needs `env:` would not come back without it.
+      if (spec.api === "systemone" && liveEntry.droppedFields.length > 0) {
+        problems.push(`the live entry has fields that the spec would drop: ${liveEntry.droppedFields.join(", ")}`);
+      }
     }
   } catch {
     problems.push("the live llama-swap config cannot be read");
@@ -466,6 +567,8 @@ async function staticProblems(inputs: Inputs): Promise<{ problems: string[]; fac
       grantOnly: config.grantOnly,
       grantOnlyListed: inputs.grantOnlyListed,
       rosterSize: liveKeys.length,
+      liveEntryMatchesSpec: liveEntry?.identical ?? null,
+      liveEntryDroppedFields: liveEntry?.droppedFields ?? [],
       gatewayOrigin: inputs.gatewayOrigin,
       runnerRelease,
       worktreeClean,
