@@ -1,0 +1,103 @@
+import { execFileSync, spawn } from "node:child_process";
+import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { describe, expect, it } from "vitest";
+import { answerProbabilities, automationShare, optionKeys, parseDecisionSet, scoreDecisions, type DecisionResult } from "../src/analysis/decision-sv.js";
+import { parseSystemOneBody } from "../src/homeserver/systemone-request.js";
+
+const raw = readFileSync(new URL("../benchmarks/decision-sv/v1.json", import.meta.url), "utf8");
+const set = parseDecisionSet(raw);
+
+function results(wrongCase?: string): DecisionResult[] {
+  return set.domains.flatMap((domain) => domain.cases.flatMap((item) => Object.entries(domain.questions).map(([question, definition]) => {
+    const keys = optionKeys(definition), right = String(item.expected[question]);
+    const pick = item.id === wrongCase ? keys.find((key) => key !== right) : right;
+    return { setSha256: "s", model: "m", mode: "joint" as const, caseId: item.id, question, callMs: 10,
+      probabilities: Object.fromEntries(keys.map((key) => [key, key === pick ? 1 : 0])) };
+  })));
+}
+
+describe("Swedish decision test set (INFER-732)", () => {
+  it("holds about 200 questions that the gateway accepts", () => {
+    let count = 0;
+    for (const domain of set.domains) for (const item of domain.cases) {
+      count += Object.keys(domain.questions).length;
+      expect(() => parseSystemOneBody(JSON.stringify({ model: "clef-flash", state: item.state, questions: domain.questions }))).not.toThrow();
+    }
+    expect(count).toBe(210);
+  });
+
+  it("refuses a key that is not one of the options", () => {
+    expect(() => parseDecisionSet(raw.replace('"arendetyp": "leverans"', '"arendetyp": "frakt"'))).toThrow(/not one of the options/);
+  });
+
+  it("scores right and wrong answers and lists the wrong ones", () => {
+    expect(scoreDecisions(set, "s", results())).toMatchObject({ answered: 210, total: 210, overall: { accuracy: 1 }, calibrationError: 0, wrong: [] });
+    const report = scoreDecisions(set, "s", results("regler-01"));
+    expect(report.overall.correct).toBe(207);
+    expect(report.wrong.map((row) => row.caseId)).toEqual(["regler-01", "regler-01", "regler-01"]);
+    expect(report.calibrationError).toBeCloseTo(3 / 210);
+  });
+
+  it("reports missing answers and refuses mixed, duplicate or outdated results", () => {
+    const all = results();
+    expect(scoreDecisions(set, "s", all.slice(1))).toMatchObject({ answered: 209, total: 210 });
+    expect(() => scoreDecisions(set, "other", all)).toThrow(/another version/);
+    expect(() => scoreDecisions(set, "s", [...all, all[0] as DecisionResult])).toThrow(/duplicate/);
+    expect(() => scoreDecisions(set, "s", all.map((row, index) => index === 3 ? { ...row, model: "n" } : row))).toThrow(/mix/);
+  });
+
+  it("finds the automatic share without splitting equal confidence", () => {
+    const rows = [[0.9, true], [0.8, true], [0.7, false], [0.7, true], [0.6, false]].map(([confidence, correct]) => ({ confidence: confidence as number, correct: correct as boolean }));
+    expect(automationShare(rows, 0)).toEqual({ maxErrorRate: 0, share: 0.4, threshold: 0.8 });
+    expect(automationShare(rows, 0.25)).toEqual({ maxErrorRate: 0.25, share: 0.8, threshold: 0.7 });
+    expect(automationShare(rows.slice(4), 0)).toEqual({ maxErrorRate: 0, share: 0, threshold: null });
+  });
+
+  it("rejects an answer that does not fit the question", () => {
+    const question = { type: "choice" as const, instructions: "x", criteria: { a: "A", b: "B" } };
+    expect(answerProbabilities(question, { type: "choice", probabilities: { b: 0.7, a: 0.3 } })).toEqual({ a: 0.3, b: 0.7 });
+    expect(() => answerProbabilities(question, { type: "choice", probabilities: { a: 1 } })).toThrow();
+    expect(() => answerProbabilities(question, { type: "score", probabilities: { a: 0.5, b: 0.5 } })).toThrow();
+    expect(answerProbabilities({ type: "noul", instructions: "x" }, { type: "noul", noul: 0.25 })).toEqual({ false: 0.75, true: 0.25 });
+  });
+
+  it("stops on a busy gateway and continues in the same file", async () => {
+    let calls = 0;
+    const server = createServer((request, response) => {
+      let body = "";
+      request.on("data", (chunk) => { body += chunk; }).on("end", () => {
+        calls += 1;
+        if (calls === 3) { response.writeHead(503).end(); return; }
+        const { questions } = JSON.parse(body) as { questions: Record<string, { type: string; criteria?: object }> };
+        response.end(JSON.stringify({ answers: Object.fromEntries(Object.entries(questions).map(([name, q]) => {
+          const keys = Object.keys(q.criteria ?? {});
+          return [name, q.type === "noul" ? { type: "noul", noul: 0.5 }
+            : { type: q.type, probabilities: Object.fromEntries(keys.map((key) => [key, 1 / keys.length])) }];
+        })) }));
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const out = join(mkdtempSync(join(tmpdir(), "decision-sv-")), "r.jsonl");
+    const args = ["--import", "tsx", "scripts/decision-sv-eval.ts"];
+    const run = (): Promise<number | null> => new Promise((resolve) => {
+      spawn(process.execPath, [...args, "run", "--url", `http://127.0.0.1:${(server.address() as AddressInfo).port}/v1/systemone`, "--model", "m", "--out", out])
+        .on("close", resolve);
+    });
+    try {
+      expect(await run()).toBe(1);
+      expect(readFileSync(out, "utf8").trim().split("\n")).toHaveLength(6);
+      expect(await run()).toBe(0);
+      expect(calls).toBe(71);
+      const report = JSON.parse(execFileSync(process.execPath, [...args, "score", "--json", "--out", out], { encoding: "utf8" })) as { answered: number };
+      expect(report.answered).toBe(210);
+      writeFileSync(out, readFileSync(out, "utf8").replaceAll('"model":"m"', '"model":"other"'));
+      expect(await run()).toBe(1);
+    } finally {
+      server.close();
+    }
+  }, 60_000);
+});

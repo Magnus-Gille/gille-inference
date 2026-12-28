@@ -62,6 +62,7 @@ const COMMANDS = [
   { id: 'gate-d-fixtures', command: ['bash', 'gate-d/verify-fixtures.sh'], env: { GATE_D_STRICT_PIN: '1' } },
   { id: 'tests', command: ['npm', 'test', '--', '--maxWorkers=2'] },
   { id: 'systemone-native-server', command: ['python3', 'tests/test_systemone_native_server.py', '-v'] },
+  { id: 'systemone-nimble-llama', command: ['python3', 'tests/test_systemone_nimble_llama.py', '-v'] },
   { id: 'diff-check', command: ['git', 'diff', '--check'] },
 ];
 

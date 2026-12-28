@@ -55,6 +55,10 @@ const NATIVE_SPEC_TEXT = [
   "ttl: 1800",
 ].join("\n");
 
+const NIMBLE_LLAMA_SPEC_TEXT = `${NATIVE_SPEC_TEXT.replace("systemone-native-server.py", "systemone-nimble-llama.py")}
+llama_server: /r/llama/bin/llama-server
+gguf: /m/Nimble-Q8_0.gguf`;
+
 const EXPECTED_ENTRY = [
   '  "manual-35b":',
   "    cmd: |",
@@ -93,6 +97,31 @@ describe("manual-promotion spec contract (#217)", () => {
     expect(() => parseManualSpec(NATIVE_SPEC_TEXT.replace(
       "/m/Bespoke-Nimble-9B", "/m/model;touch /tmp/unsafe",
     ))).toThrow(/unsupported|absolute path/);
+  });
+  describe("Nimble on llama.cpp (INFER-731)", () => {
+    it("has a reviewable spec for the same key", () => {
+      const spec = parseManualSpec(readFileSync(new URL("../deploy/specs/bespoke-nimble-9b-llama.yaml", import.meta.url), "utf8"));
+      expect(spec).toMatchObject({ key: "bespoke-nimble-9b", api: "systemone", llama: { gguf: expect.stringContaining("Q8_0") } });
+    });
+
+    it("adds the runtime and weights to the adapter command", () => {
+      expect(renderManualEntry(parseManualSpec(NIMBLE_LLAMA_SPEC_TEXT))).toContain([
+        "      /r/nimble/bin/python /r/source/scripts/systemone-nimble-llama.py --model bespoke-nimble-9b --checkpoint /m/Bespoke-Nimble-9B --port ${PORT}",
+        "      --llama-server /r/llama/bin/llama-server --gguf /m/Nimble-Q8_0.gguf",
+        "    checkEndpoint: /health",
+      ].join("\n"));
+      expect(renderManualEntry(parseManualSpec(NATIVE_SPEC_TEXT))).not.toContain("--gguf");
+    });
+
+    it.each([
+      ["one field alone", NIMBLE_LLAMA_SPEC_TEXT.replace(/\ngguf: .*/, ""), /must be set together/],
+      ["the PyTorch script", NIMBLE_LLAMA_SPEC_TEXT.replace("systemone-nimble-llama.py", "systemone-native-server.py"), /belong to systemone-nimble-llama/],
+      ["the llama.cpp script without weights", NATIVE_SPEC_TEXT.replace("systemone-native-server.py", "systemone-nimble-llama.py"), /needs both/],
+      ["another model", NIMBLE_LLAMA_SPEC_TEXT.replace("bespoke-nimble-9b", "pplx-decider-v1-27b"), /only bespoke-nimble-9b/],
+      ["shell characters", NIMBLE_LLAMA_SPEC_TEXT.replace("/m/Nimble-Q8_0.gguf", "/m/x;touch /tmp/unsafe"), /unsupported|absolute path/],
+    ])("refuses %s", (_name, text, message) => {
+      expect(() => parseManualSpec(text)).toThrow(message);
+    });
   });
   it("parses a full reviewed spec", () => {
     expect(parseManualSpec(FULL_SPEC_TEXT)).toEqual({
@@ -727,6 +756,13 @@ describe("manual-promotion transaction (#217)", () => {
   it("refuses a missing GGUF before any backup", async () => {
     const { deps, calls } = harness(BASE_CONFIG, { files: new Set() });
     await expect(applyManualPromotion(spec(), deps)).rejects.toThrow(/not present on disk/);
+    expect(calls.backups).toHaveLength(0);
+  });
+
+  it("refuses missing weights before touching the roster", async () => {
+    const files = new Set(["/r/nimble/bin/python", "/r/source/scripts/systemone-nimble-llama.py", "/m/Bespoke-Nimble-9B", "/r/llama/bin/llama-server"]);
+    const { deps, calls } = harness(BASE_CONFIG, { files });
+    await expect(applyManualPromotion(parseManualSpec(NIMBLE_LLAMA_SPEC_TEXT), deps)).rejects.toThrow(/gguf not present/);
     expect(calls.backups).toHaveLength(0);
   });
 
