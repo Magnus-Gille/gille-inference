@@ -278,7 +278,7 @@ export async function runReadinessAttempt(opts: ReadinessOptions): Promise<Journ
 }
 
 export interface DeliveryOptions {
-  /** Full Heimdall URL, e.g. https://heimdall.example/api/synthetic-journeys. */
+  /** Full Heimdall URL: https, or plain http to a loopback or Tailscale IPv4 address, e.g. http://100.64.0.10:3033/api/synthetic-journeys. */
   url: string | undefined;
   token: string | undefined;
   timeoutMs?: number;
@@ -299,30 +299,31 @@ const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "[::1]"]);
 
 /**
  * Shared transport rule for every URL that carries a credential: https, or plain http only to a
- * loopback host, and never userinfo in the URL. A misconfigured plain-http remote host would
- * otherwise send the bearer key in cleartext.
+ * loopback or Tailscale IPv4 address, and never userinfo in the URL. Tailscale encrypts that traffic
+ * while it is up; with it down, the packets follow the default route in cleartext, a risk accepted for
+ * the journey token only. A host name is refused over plain http: DNS could point it anywhere.
  */
 function credentialSafeUrl(u: URL): boolean {
-  const transportOk = u.protocol === "https:" || (u.protocol === "http:" && LOOPBACK_HOSTS.has(u.hostname));
+  const transportOk = u.protocol === "https:"
+    || (u.protocol === "http:" && (LOOPBACK_HOSTS.has(u.hostname) || isPrivateGatewayHost(u.hostname)));
   return transportOk && u.username === "" && u.password === "";
 }
 
 /**
  * Gateway origin for the monitor key, or null when the URL is unusable or unsafe. The live gateway
- * listens on the machine's Tailscale address over plain http, so a Tailscale address literal is
- * accepted too; runReadinessAttempt sends nothing there unless the address is this machine's own.
+ * listens on the machine's Tailscale address over plain http; runReadinessAttempt sends nothing to
+ * such an address unless it is this machine's own.
  */
 export function safeGatewayOrigin(raw: string | undefined): string | null {
   try {
     const u = new URL(raw ?? "");
-    const tailnetHttp = u.protocol === "http:" && u.username === "" && u.password === "" && isPrivateGatewayHost(u.hostname);
-    return credentialSafeUrl(u) || tailnetHttp ? u.origin : null;
+    return credentialSafeUrl(u) ? u.origin : null;
   } catch {
     return null;
   }
 }
 
-/** https only (plain http solely for loopback), exact ingest path, no userinfo/query/fragment. */
+/** A credential-safe URL (above) with the exact ingest path and no query or fragment. */
 function safeDeliveryUrl(raw: string): boolean {
   try {
     const u = new URL(raw);

@@ -266,11 +266,13 @@ read_served() {  # what the last install served; before the record existed the p
 
 serve_off_old() {  # after a port change: turn off our page on the old port; fails when it may still be there
   [ "$OLD_WEB_PORT" != "$WEB_PORT" ] || return 0
-  local other
+  local other ours
   if other=$(serve_check "" "$OLD_WEB_PORT") && [ -z "$other" ]; then
     serve_off "$OLD_WEB_PORT"
     other=$(serve_check ours "$OLD_WEB_PORT") && [ -z "$other" ] && return 0
     echo "NOTE: could not turn off the page on old tailscale serve port $OLD_WEB_PORT: tailscale serve status"
+  elif [ -n "$other" ] && ours=$(serve_check ours "$OLD_WEB_PORT") && [ -z "$ours" ]; then
+    return 0   # someone else uses the port now, and nothing of ours is left there
   else echo "NOTE: old tailscale serve port $OLD_WEB_PORT holds other entries (${other:-status unreadable}); left as is: tailscale serve status"; fi
   return 1
 }

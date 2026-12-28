@@ -29,9 +29,11 @@ import {
 } from './lib/ci.mjs';
 import {
   checkVendorContract,
+  ciDiagnostics,
   collect,
   collectCi,
   collectWithFallback,
+  indexRemainingEvidence,
   coverageSourceFiles,
   gitWorkflowDigests,
   inferTriage,
@@ -97,7 +99,7 @@ async function listFiles(directory, prefix = '') {
 
 test('vendored contract provenance pins the frozen revision and every copied file', async () => {
   const provenance = await checkVendorContract();
-  assert.equal(provenance.source_revision, '7df005ce952a52816597d9888da977d689a631fd');
+  assert.equal(provenance.source_revision, '0a36a7ae506326d4e7caf0765fe96c4930d89107');
   assert.equal(provenance.source_repository, 'Magnus-Gille/grimnir');
   assert.equal(provenance.files.length, 10);
   for (const item of provenance.files) assert.match(item.sha256, /^[a-f0-9]{64}$/);
@@ -506,10 +508,11 @@ test('coverage leaves out only existing test files that import no product source
 });
 
 test('coverage merges only when every part passed, within the target and snapshot caps', async () => {
+  const scope = JSON.parse(await readFile(path.join(ROOT, 'research/code-health-402/coverage-scope.json'), 'utf8'));
   const collectParts = async results => {
     const calls = [];
     const outcome = await runCoverageParts({
-      command: 'vitest', scratchRoot: '/scratch', now: () => 1_000,
+      command: 'vitest', scratchRoot: '/scratch', targets: scope.targets, now: () => 1_000,
       runCommand: async (command, args, options) => {
         calls.push({ step: args.find(arg => /^--(?:shard|mergeReports)=/.test(arg)), ...options });
         return { exitCode: results[calls.length - 1] ?? 0, elapsedMs: 5 };
@@ -521,6 +524,7 @@ test('coverage merges only when every part passed, within the target and snapsho
   assert.deepEqual(passed.calls.map(call => call.step), ['--shard=1/3', '--shard=2/3', '--shard=3/3', '--mergeReports=/scratch/blobs']);
   assert.ok(passed.calls.every(call => call.timeoutMs === 180_000 && call.deadline === 601_000));
   assert.equal(passed.outcome.complete, true);
+  assert.deepEqual(passed.outcome.runs.map(run => run.target), ['vitest-suite-part-1-of-3', 'vitest-suite-part-2-of-3', 'vitest-suite-part-3-of-3', null]);
   assert.ok(passed.outcome.runs.every(run => !run.args.join(' ').includes('/scratch')), 'evidence must not retain the scratch path');
 
   for (const [results, attempted] of [[[1], 1], [[0, 124], 2], [[0, 0, 0, 1], 4]]) {
@@ -617,6 +621,21 @@ test('CI requests attempt one and never substitutes a successful rerun', async (
   const firstAttempt = await getFirstAttempt({ fetcher, token: 'test-token', owner: 'Magnus-Gille', repo: 'gille-inference', runId: 44, deadline: Date.now() + 1000 });
   assert.ok(requested.every(route => route.includes('/attempts/1')));
   assert.equal(firstAttempt.runAttempt, 1);
+
+  // Only a completed, never retried run is described by its own list row; anything else asks for attempt 1.
+  for (const [listed, metadataRequests] of [
+    [{ run_attempt: 1, status: 'completed', conclusion: 'failure' }, 0],
+    [{ run_attempt: 2, status: 'completed', conclusion: 'success' }, 1],
+    [{ run_attempt: 1, status: 'in_progress', conclusion: null }, 1],
+    [{ id: 45, run_attempt: 1, status: 'completed', conclusion: 'success' }, 1],
+  ]) {
+    requested.length = 0;
+    const attempt = await getFirstAttempt({ fetcher, token: 'test-token', owner: 'Magnus-Gille', repo: 'gille-inference', runId: 44, listedRun: { id: 44, ...listed }, deadline: Date.now() + 1000 });
+    assert.equal(requested.filter(route => route.endsWith('/attempts/1')).length, metadataRequests);
+    assert.equal(requested.filter(route => route.endsWith('/attempts/1/jobs')).length, 1);
+    assert.equal(attempt.conclusion, 'failure', 'a later success never replaces the first attempt');
+    assert.equal(attempt.jobs.length, 2);
+  }
 
   const run = makeRun(44, { run_attempt: 2, conclusion: 'success' });
   const evidence = await buildFirstAttemptEvidence({
@@ -883,6 +902,7 @@ test('CI attempt pool is bounded, preserves enumeration order, and keeps failure
   ];
   let active = 0;
   let maximumActive = 0;
+  const attemptPoolWidth = 4;
   let startCount = 0;
   let signalFourStarted;
   const fourStarted = new Promise(resolve => { signalFourStarted = resolve; });
@@ -913,6 +933,7 @@ test('CI attempt pool is bounded, preserves enumeration order, and keeps failure
       attempt: 1,
       token: 'synthetic-test-token',
       evidenceRefs: {},
+      attemptPoolWidth,
       deadline: Date.now() + 10_000,
       enumerateRuns: async () => ({
         totalCount: runs.length, pageCount: 1, windowCount: runs.length, windowRuns: runs,
@@ -989,10 +1010,60 @@ test('CI attempt pool is bounded, preserves enumeration order, and keeps failure
     ], 'rejected null and ordinary API errors remain visible in enumeration order');
     assert.equal(inventory.attempt_evidence_complete, false);
     assert.equal(inventory.denominator, 4);
+    assert.equal(result.unreadRuns, 2, 'the report can say how many runs are missing');
+    assert.equal(result.selectedRuns, 6);
+    assert.deepEqual(ciDiagnostics(result), ['First-attempt evidence is missing for 2 of 6 CI runs; they count as unknown.']);
   } finally {
     releasePending = true;
     for (const release of gates.values()) release();
     if (collectorPromise) await collectorPromise.catch(() => {});
+    await rm(temp, { recursive: true, force: true });
+  }
+});
+
+test('CI collection hands each worker its own listed run, eight at a time, and counts unread runs in every state', async () => {
+  const temp = await mkdtemp(path.join(os.tmpdir(), 'code-health-402-ci-default-pool-'));
+  const expectedDigest = createHash('sha256')
+    .update(await readFile(path.join(ROOT, '.github/workflows/ci.yml')))
+    .digest('hex');
+  const runs = Array.from({ length: 12 }, (_, index) => makeRun(100 + index, { head_sha: index.toString(16).repeat(40), created_at: '2026-09-20T10:00:00Z' }));
+  let active = 0;
+  let maximumActive = 0;
+  try {
+    const result = await collectCi({
+      outputRoot: path.join(temp, 'artifact'),
+      observedAt: '2026-10-09T12:00:00Z',
+      collectionRef: 'ref:collection-ci-default-pool',
+      attempt: 1,
+      token: 'synthetic-test-token',
+      evidenceRefs: {},
+      deadline: Date.now() + 10_000,
+      enumerateRuns: async () => ({
+        totalCount: runs.length, pageCount: 1, windowCount: runs.length, windowRuns: runs,
+        query: { start: '2026-09-11T12:00:00Z', end: '2026-10-09T12:00:00Z' },
+      }),
+      workflowDigestForCommit: async () => expectedDigest,
+      fetchFirstAttempt: async ({ runId, listedRun }) => {
+        assert.equal(listedRun, runs.find(run => run.id === runId), 'without its list row every run costs a second request');
+        active += 1;
+        maximumActive = Math.max(maximumActive, active);
+        await new Promise(resolve => setImmediate(resolve));
+        active -= 1;
+        if (runId === 100) throw new Error('synthetic unread run');
+        // A workflow-level failure without jobs makes the whole slot unknown.
+        return { runAttempt: 1, status: 'completed', conclusion: runId === 101 ? 'startup_failure' : 'success', jobs: runId === 101 ? [] : [
+          { id: runId * 10 + 1, name: 'Gitleaks', status: 'completed', conclusion: 'success' },
+          { id: runId * 10 + 2, name: 'test', status: 'completed', conclusion: 'success' },
+        ] };
+      },
+    });
+    assert.equal(maximumActive, 8);
+    assert.equal(result.status, 'unknown');
+    assert.deepEqual(ciDiagnostics(result), [
+      'CI collection state: unknown.',
+      'First-attempt evidence is missing for 1 of 12 CI runs; they count as unknown.',
+    ]);
+  } finally {
     await rm(temp, { recursive: true, force: true });
   }
 });
@@ -1137,6 +1208,21 @@ test('CI-only collection keeps static slots uncollected and uses the shared pilo
   }
 });
 
+test('evidence that no reference names is indexed, so one failed metric cannot get the artifact rejected', async () => {
+  const outputRoot = await mkdtemp(path.join(os.tmpdir(), 'code-health-remaining-'));
+  try {
+    await mkdir(path.join(outputRoot, 'evidence/coverage'), { recursive: true });
+    await writeFile(path.join(outputRoot, 'evidence/coverage/coverage-summary.json'), '{}');
+    await writeFile(path.join(outputRoot, 'evidence/coverage/scope.json'), '{}');
+    const refs = { 'ref:scope': { kind: 'artifact-file', path: 'evidence/coverage/scope.json' } };
+    await indexRemainingEvidence(outputRoot, refs);
+    assert.deepEqual(refs, {
+      'ref:scope': { kind: 'artifact-file', path: 'evidence/coverage/scope.json' },
+      [`ref:other-evidence-${createHash('sha256').update('evidence/coverage/coverage-summary.json').digest('hex').slice(0, 32)}`]: { kind: 'artifact-file', path: 'evidence/coverage/coverage-summary.json' },
+    });
+  } finally { await rm(outputRoot, { recursive: true, force: true }); }
+});
+
 test('local static collection smoke emits a truthful partial artifact', { skip: process.env.CODE_HEALTH_REAL_SMOKE !== 'true' }, async () => {
   const temp = await mkdtemp(path.join(os.tmpdir(), 'code-health-402-report-'));
   const outputDir = path.join(temp, 'artifact');
@@ -1165,7 +1251,11 @@ test('local static collection smoke emits a truthful partial artifact', { skip: 
     } else {
       assert.equal(complexityMetric.payload, null, 'an unavailable complexity slot must not carry a measured payload');
     }
-    assert.ok(['failed', 'unknown'].includes(result.objective.metrics.unused_candidates.status));
+    const unusedMetric = result.objective.metrics.unused_candidates;
+    assert.equal(unusedMetric.status, 'measured');
+    assert.equal(unusedMetric.payload.graph_status, 'unqualified');
+    assert.ok(unusedMetric.payload.candidate_count > 0);
+    assert.equal(unusedMetric.payload.uncertain_count, unusedMetric.payload.candidate_count);
     const coverageMetric = result.objective.metrics.coverage;
     assert.equal(coverageMetric.status, 'measured', 'opt-in real smoke must exercise actual pinned coverage successfully');
     assert.ok(coverageMetric.payload.covered > 0);
@@ -1190,6 +1280,12 @@ test('local static collection smoke emits a truthful partial artifact', { skip: 
     for (const reference of new Set(JSON.stringify(result.objective).match(/ref:[a-z0-9][a-z0-9-]*/g) ?? [])) {
       assert.ok(index.refs[reference], `missing evidence-index reference ${reference}`);
     }
+    const indexed = new Set(Object.values(index.refs).map(record => record.path));
+    const evidenceFiles = (await readdir(path.join(outputDir, 'evidence'), { recursive: true, withFileTypes: true }))
+      .filter(entry => entry.isFile())
+      .map(entry => path.relative(outputDir, path.join(entry.parentPath, entry.name)));
+    assert.deepEqual(evidenceFiles.filter(file => !indexed.has(file)), ['evidence/overhead.json'],
+      'only the overhead record, which is written last, may stay outside the index');
     for (const record of Object.values(index.refs)) {
       if (record.kind === 'artifact-file') await readFile(path.join(outputDir, record.path));
       else if (record.kind === 'source') assert.ok(Number.isSafeInteger(record.line) && record.line > 0);
@@ -1239,10 +1335,11 @@ test('local static collection smoke emits a truthful partial artifact', { skip: 
       const file = fileCandidate ? candidate.path : candidate.path.slice(0, separator);
       const name = fileCandidate ? null : candidate.path.slice(separator + 1, at);
       const line = fileCandidate ? null : Number(candidate.path.slice(at + 1));
-      assert.ok(knipFindings.candidate_rows.some(row => row.path === file
-        && row.triage.classification === candidate.classification
-        && (fileCandidate ? row.kind === 'files' : row.kind === 'exports' && row.name === name && row.line === line)),
-      `manual triage was not retained for ${candidate.path}`);
+      // Code that has gained a consumer, moved or been removed since the triage is no longer reported.
+      for (const row of knipFindings.candidate_rows) {
+        if (row.path !== file || !(fileCandidate ? row.kind === 'files' : row.kind === 'exports' && row.name === name && row.line === line)) continue;
+        assert.equal(row.triage.classification, candidate.classification, `manual triage was not retained for ${candidate.path}`);
+      }
     }
     for (const relative of files) {
       const filePath = path.join(outputDir, relative);

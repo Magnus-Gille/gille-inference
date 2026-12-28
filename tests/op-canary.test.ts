@@ -747,6 +747,9 @@ describe("op canary runs from a read-only copy of the verified commit (INFER-656
 
   it("supports --config <name> strictly for canary plan|run (INFER-645)", async () => {
     expect(parseRunFlags(["--config", "infer-645-qwen4-parallel"])).toEqual({ configName: "infer-645-qwen4-parallel" });
+    expect(parseRunFlags(["--models", "qwen4-35b-a3b-loom,qwen4-35b-a3b"])).toEqual({ models: "qwen4-35b-a3b-loom,qwen4-35b-a3b" });
+    for (const bad of ["", "--no-wait", "a,,b", "a,", "a b", "a;b"]) expect(parseRunFlags(["--models", bad])).toBeNull();
+    expect(parseRunFlags(["--models", "a", "--models", "b"])).toBeNull();
     expect(parseRunFlags(["--config", "../secret"])).toBeNull();
     expect(parseRunFlags(["--config", "current.json"])).toBeNull();
     expect(parseRunFlags(["--config", "a/b"])).toBeNull();

@@ -9,7 +9,7 @@ manifest and an evidence index. All references resolve within the artifact or to
 path and line or numeric GitHub Actions run ID. The artifact contains JSON and Markdown evidence,
 not executable files or absolute paths. Analyzer diagnostics are sanitized to repository-relative
 paths. `unused_candidates` uses the versioned `knip-consumer-audited-v2` scope in
-[`unused-scope-v2.json`](unused-scope-v2.json): it adds the six omitted operator roots and
+[`unused-scope-v2.json`](unused-scope-v2.json): it adds the five omitted operator roots and
 includes tests, benchmark tools, and gate tooling as consumers. The source-linked reference audit
 uses a complete tracked source inventory for those consumers and keeps unresolved or computed
 candidate-module loads unknown. Process-launch consumers imported from `child_process` or
@@ -17,8 +17,10 @@ candidate-module loads unknown. Process-launch consumers imported from `child_pr
 coverage is proven. Reviewed data enumeration is recorded separately. The code-candidate
 domain contains Knip file and export rows; dependency rows stay in raw analyzer evidence and do not
 enter the candidate count. A complete inventory with no unresolved candidate-module references can
-qualify the graph; otherwise raw Knip rows remain investigation leads and the objective slot stays
-unknown. Confirmed regressions remain unknown until a maintainer completes a release-window survey as specified in
+qualify the graph. Until then the slot reports `graph_status: unqualified` and counts only code rows
+without a known consumer, all of them as uncertain: investigation leads, not a dead-code total or a
+trend. Rows with a known consumer and rows outside the code domain are excluded and stay in the
+evidence. Confirmed regressions remain unknown until a maintainer completes a release-window survey as specified in
 [`release-regression-record.md`](release-regression-record.md).
 
 The source-graph AST checks are part of the regular Vitest suite, which runs after dependency installation in main CI. The pre-install producer conformance suite remains dependency-free.
@@ -35,10 +37,12 @@ slot instead of a truncated measurement. Workflow-version checks resolve every d
 against its local Git tree in one batch, then hash each unique workflow blob; missing objects use
 the existing local resolver and fail closed if still unavailable. This reduces repeated Git
 process launches without changing run selection or workflow digest checks. After cohort selection,
-first-attempt and job retrieval use a fixed four-run pool. Per-run API calls remain sequential and
+first-attempt and job retrieval use a fixed eight-run pool. A completed run that was never retried is already described
+as attempt 1 by the run list, so only its jobs are requested; other runs also request the metadata of
+attempt 1. Per-run API calls remain sequential and
 retain the existing retry, page, timeout, and shared deadline limits; results and errors are written
 in enumeration order. Runs that cannot start before the deadline remain represented with unknown
-attempt evidence. The collector does not overlap these requests with static analysis or coverage.
+attempt evidence, and the report's diagnostics say how many are missing. The collector does not overlap these requests with static analysis or coverage.
 
 Scheduled collection is skipped unless the repository Actions variable
 `CODE_HEALTH_COLLECTION_ENABLED` is the exact string `true`. Pull requests still run only synthetic
@@ -52,9 +56,9 @@ requested before or after an agreed simplification sprint. Complexity uses the #
 threshold of 20 and a separate complete TypeScript executable-function inventory. Coverage
 counts every tracked TypeScript file in `src` and `scripts`, including files no test imports, as
 declared in [`coverage-scope.json`](coverage-scope.json) (`repo-typescript-lines-v2`, INFER-711).
-The suite runs in three parts whose V8 profiles are merged. This repository reads each part as one
-"selected warm target" of the contract's 180-second cap, with the 600-second snapshot cap over all of
-them; that reading awaits confirmation from the contract's owner. A part that fails or times out makes the
+The suite runs in three parts whose V8 profiles are merged. Each part is
+declared as its own target in that file, so the contract's 180-second cap applies per part and the
+600-second snapshot cap to all of them together (clarified by the contract's owner in Magnus-Gille/grimnir#251). A part that fails or times out makes the
 slot `failed`, never a smaller number. The slow test files listed there are left out: they only start
 Python, shell or separate Node processes, which an in-process V8 profile cannot see. For the same
 reason code reached only through a child process reads as uncovered. The scope replaced the

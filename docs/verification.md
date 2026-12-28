@@ -48,6 +48,7 @@ workflow has an unrecognized matrix. Check identity is represented by `workflowN
 | Keyvault macOS | `keyvault-macos` | push to `main` and pull requests, only when the client's `m5-*.mjs` files or its own test change |
 | Restart guard | `restart-guard` | `main` push, pull request |
 | C++ runtime producer channel | `runtime-producer-channel` | `main` push, pull request |
+| Secret scan of all branches | `Secrets on any branch` | push to any branch; a finding can belong to another branch, so the receipt does not depend on it |
 
 If `.github/workflows/client-compatibility.yml` exists at the invoked revision, the manifest adds
 `Client compatibility / Client Node 18` and `Client compatibility / Client Node 22`; it records

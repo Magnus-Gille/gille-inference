@@ -32,7 +32,6 @@
     "scripts/verify-client-package.mjs!",
     "scripts/qualify-m3.ts!",
     "scripts/export-m5-adoption-evidence.ts!",
-    "scripts/run-halogen-compatibility.ts!",
     "scripts/retention-cli.ts!",
     "scripts/gate-c-loadtest.mjs!",
     "scripts/monitor-mcp.mjs!",

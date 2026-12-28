@@ -13,7 +13,8 @@ User=gille-readiness
 WorkingDirectory=/home/magnus/home-server-eval
 Environment=HOME=/tmp
 # root:root 0600, read by systemd: GATEWAY_READINESS_URL (the gateway's Tailscale address),
-# GATEWAY_READINESS_MONITOR_KEY, HEIMDALL_SYNTHETIC_JOURNEYS_URL and HEIMDALL_GATEWAY_JOURNEY_TOKEN.
+# GATEWAY_READINESS_MONITOR_KEY, HEIMDALL_SYNTHETIC_JOURNEYS_URL (Heimdall's Tailscale IPv4 address, not
+# its name) and HEIMDALL_GATEWAY_JOURNEY_TOKEN.
 EnvironmentFile=/etc/gille-inference/readiness-journey.env
 # With these, Node could hand the monitor key to a proxy.
 UnsetEnvironment=NODE_USE_ENV_PROXY NODE_OPTIONS

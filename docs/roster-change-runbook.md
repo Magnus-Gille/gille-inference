@@ -117,6 +117,16 @@ as long as hashing any GGUF of that size). It executes nothing of it in its chec
 probe, the image probe (with `image: true`), the shared 180 s deadline and the rollback work as for
 Gufo, and a Loom entry cannot be grant-only yet for the same reason.
 
+For an id in `LOOM_MODEL_IDS` the attestation has a second use (INFER-701): the gateway enforces JSON formats
+and forced tool calls only while it names a manifest in `LOOM_CONSTRAINT_MANIFESTS`. Change the entry only through
+this runner. Deploy the gateway first and change the entry after it; to go back, change the entry first. A gateway
+older than INFER-701 sends `/delegate` task types that imply JSON to this entry without a table, and the changed
+package refuses them. Until both are in place, JSON formats and forced calls get `400`. The run's own tool-call probe
+sends no table, so afterwards send one `json_schema` request and one forced call through the gateway.
+
+To return to the stock package, restore this config and the spec from commit `9ddee873` with action `replace`, and
+keep its release directory (`…-123d03a713ca`) on disk until the owner says otherwise.
+
 The rollback spec is the model's llama.cpp spec; keep its weights on disk until the owner says
 otherwise.
 

@@ -267,6 +267,156 @@ export function validateJournalV2Prefix(
   return validateJournal(journal, constitution, coverage, attestations, false, "v2");
 }
 
+type JournalRecord = Record<string, any>;
+type JournalVersion = "v1" | "v2";
+const PUBLIC_REF = /^ref:[a-z][a-z0-9-]{2,120}$/;
+
+function checkJournalEnvelope(j: JournalRecord, c: JournalRecord, registry: JournalRecord, requireTerminal: boolean, version: JournalVersion): void {
+  if (!plain(c) || !plain(registry) || !exact(j, ["kind", "schema_version", "journal_id", "domain", "constitution_digest", "binding", "binding_digest", "entries", "extensions"]) || j.kind !== "autonomous-mutation-journal" || j.schema_version !== version || c.schema_version !== version || registry.schema_version !== version || !ID.test(String(j.journal_id)) || !DOMAINS.has(String(j.domain)) || !Array.isArray(j.entries) || j.entries.length < (requireTerminal ? 2 : 1) || !Array.isArray(j.extensions) || j.extensions.length) fail("malformed journal envelope");
+}
+
+/** The constitution's own rules for the journal's domain. */
+function journalPolicy(j: JournalRecord, c: JournalRecord): JournalRecord {
+  if (!plain(c) || c.constitution_digest !== digestJson(c, "constitution_digest") || j.constitution_digest !== c.constitution_digest || !Array.isArray(c.autonomous_classes)) fail("journal constitution binding mismatch");
+  const policy = c.autonomous_classes.find((candidate: any) => candidate?.class === j.domain);
+  if (!policy || !plain(policy.bounds)) fail("journal domain is not an approved class");
+  return policy;
+}
+
+function checkBindingFormats(b: JournalRecord, version: JournalVersion): void {
+  const canaryKeys = version === "v2" ? ["scope_digest", "target_count"] : ["scope_digest", "target_count", "watch_deadline"];
+  if (!exact(b, BINDING_KEYS) || !exact(b.canary, canaryKeys) || !exact(b.recovery, ["class", "worker_identity", "descriptor_digest", "disarms_after_action"])) fail("invalid closed journal binding");
+  const identities = [b.owner_identity, b.controller_identity, b.watchdog_identity, b.kill_switch_identity, b.recovery_worker_identity];
+  if (![b.mutation_id, b.attempt_id, b.recovery_disarm_id, b.idempotency_key, b.writer_owner, b.configuration_owner, ...identities, b.risk_scope].every((x) => ID.test(String(x))) || new Set(identities).size !== 5 || b.attempt_id === b.recovery_disarm_id) fail("journal binding identities invalid");
+  if (![b.owner_authority_digest, b.configuration_owner_authority_digest, b.target_scope_digest, b.admission_coverage_digest, b.candidate_digest, b.config_digest, b.evidence_digest, b.policy_digest, b.baseline_digest, b.postconditions_digest, b.recovery.descriptor_digest].every((x) => DIGEST.test(String(x))) || !PUBLIC_REF.test(String(b.owner_authority_ref)) || !PUBLIC_REF.test(String(b.configuration_owner_authority_ref))) fail("journal binding formats invalid");
+}
+
+function checkImmutableBinding(j: JournalRecord, b: JournalRecord, policy: JournalRecord, version: JournalVersion): void {
+  if (!utc(b.deadline) || (version === "v1" && !utc(b.canary.watch_deadline)) || b.canary.target_count !== 1 || b.canary.scope_digest !== b.target_scope_digest || b.recovery.class !== policy.recovery_class || b.recovery.worker_identity !== b.recovery_worker_identity || b.recovery.disarms_after_action !== true || b.risk_scope !== j.domain || !["armed-canary", "armed-fleet"].includes(b.admission_binding_state) || j.binding_digest !== digestJson(b)) fail("journal immutable binding mismatch");
+}
+
+/** The one armed coverage binding that this journal's owner, writer and target name. */
+function journalOwnerBinding(j: JournalRecord, b: JournalRecord, registry: JournalRecord): JournalRecord {
+  if (!exact(registry, ["kind", "schema_version", "registry_id", "issued_at", "constitution_digest", "mutation_policy", "global_state", "domains", "registry_digest", "extensions"]) || registry.registry_digest !== digestJson(registry, "registry_digest") || registry.global_state !== "armed" || b.admission_coverage_digest !== registry.registry_digest || !Array.isArray(registry.domains) || !Array.isArray(registry.extensions) || registry.extensions.length) fail("journal admission coverage mismatch");
+  for (const coverageRow of registry.domains) {
+    if (!exact(coverageRow, COVERAGE_ROW_KEYS) || !Array.isArray(coverageRow.bindings)) fail("invalid closed journal coverage row");
+    for (const binding of coverageRow.bindings) if (!exact(binding, COVERAGE_BINDING_KEYS) || !exact(binding.identities, IDENTITY_KEYS)) fail("invalid closed journal coverage binding");
+  }
+  const row = registry.domains.find((candidate: any) => candidate?.domain === j.domain);
+  const ownerBinding = row?.bindings?.find((candidate: any) => candidate?.target_scope_digest === b.target_scope_digest && candidate.writer_owner === b.writer_owner && candidate.owner_authority_ref === b.owner_authority_ref && candidate.owner_authority_digest === b.owner_authority_digest && candidate.configuration_owner === b.configuration_owner && candidate.configuration_owner_authority_ref === b.configuration_owner_authority_ref && candidate.configuration_owner_authority_digest === b.configuration_owner_authority_digest);
+  if (!ownerBinding || row.coverage !== b.admission_binding_state || ownerBinding.state !== b.admission_binding_state || b.writer_owner !== b.configuration_owner) fail("journal exact owner-controlled coverage binding mismatch");
+  return ownerBinding;
+}
+
+function checkOwnerAttestation(j: JournalRecord, b: JournalRecord, owners: JournalRecord): void {
+  if (!exact(owners, ["kind", "schema_version", "registry_id", "issued_at", "issuer_identity", "mutation_policy", "attestations", "registry_digest", "extensions"]) || owners.registry_digest !== digestJson(owners, "registry_digest") || !Array.isArray(owners.attestations) || !Array.isArray(owners.extensions) || owners.extensions.length) fail("journal owner attestation registry mismatch");
+  for (const ownerAttestation of owners.attestations) if (!exact(ownerAttestation, ATTESTATION_KEYS) || ownerAttestation.attestation_digest !== digestJson(ownerAttestation, "attestation_digest")) fail("invalid closed journal owner attestation");
+  const attestation = owners.attestations.find((candidate: any) => candidate?.domain === j.domain && candidate.target_scope_digest === b.target_scope_digest && candidate.configuration_owner === b.configuration_owner && `ref:${candidate.attestation_id}` === b.configuration_owner_authority_ref && candidate.attestation_digest === b.configuration_owner_authority_digest);
+  if (!attestation) fail("journal exact target owner attestation mismatch");
+}
+
+function checkAuthorityIdentities(b: JournalRecord, ownerBinding: JournalRecord): void {
+  const identityFields: Array<[string, string]> = [["owner_identity", "owner"], ["controller_identity", "controller"], ["watchdog_identity", "watchdog"], ["kill_switch_identity", "kill_switch"], ["recovery_worker_identity", "recovery_worker"]];
+  for (const [field, identity] of identityFields) if (b[field] !== ownerBinding.identities?.[identity]) fail("journal authority identity does not match coverage");
+}
+
+/** Checks the deadline and returns the time of the first receipt. */
+function journalStart(j: JournalRecord, b: JournalRecord, policy: JournalRecord, version: JournalVersion): number {
+  const start = Date.parse(j.entries[0]?.recorded_at);
+  if (!Number.isFinite(start) || Date.parse(b.deadline) <= start || Date.parse(b.deadline) - start > policy.bounds.deadline_seconds * 1000 || (version === "v1" && Date.parse(b.canary.watch_deadline) > Date.parse(b.deadline))) fail("journal deadline exceeds constitutional bound");
+  return start;
+}
+
+function journalTransitions(recoveryClass: unknown): Record<string, string[]> {
+  return recoveryClass === "R-exact"
+    ? { prepare: ["apply", "unknown"], apply: ["verify", "unknown"], verify: ["watch", "unknown"], watch: ["commit", "unknown"], commit: [], unknown: ["revert", "terminally-blocked"], revert: ["disarm", "terminally-blocked"], disarm: [], "terminally-blocked": [] }
+    : { prepare: ["apply", "unknown"], apply: ["verify", "unknown"], verify: ["watch", "unknown"], watch: ["commit", "unknown"], commit: [], unknown: ["recover", "terminally-blocked"], recover: ["quarantine", "terminally-blocked"], quarantine: ["disarm", "terminally-blocked"], disarm: [], "terminally-blocked": [] };
+}
+
+function checkReceipt(e: JournalRecord, index: number, previous: string | null, entryIds: Set<string>, j: JournalRecord): void {
+  if (!exact(e, ENTRY_KEYS) || !ID.test(String(e.entry_id)) || entryIds.has(e.entry_id) || e.sequence !== index + 1 || !utc(e.recorded_at) || OUTCOME_FOR[e.phase] !== e.outcome || !ID.test(String(e.executor_identity)) || e.binding_digest !== j.binding_digest || e.previous_receipt_digest !== previous || !DIGEST.test(String(e.receipt_digest)) || e.receipt_digest !== digestJson(e, "receipt_digest")) fail("malformed or tampered journal receipt");
+  entryIds.add(e.entry_id);
+  checkReceiptContent(e);
+}
+
+function checkReceiptContent(e: JournalRecord): void {
+  if (!exact(e.quarantine, ["state", "reason_digest"]) || !["not-applicable", "active"].includes(e.quarantine.state) || !DIGEST.test(String(e.quarantine.reason_digest)) || (e.terminal_reason_digest !== null && !DIGEST.test(String(e.terminal_reason_digest)))) fail("invalid journal quarantine or terminal reason");
+  if (!Array.isArray(e.content_refs) || e.content_refs.length < 1 || new Set(e.content_refs).size !== e.content_refs.length || !e.content_refs.every((ref: unknown) => typeof ref === "string" && PUBLIC_REF.test(ref) && !/[/:.]/.test(ref.slice(4)))) fail("journal content references are not opaque and content-blind");
+}
+
+function checkPhaseTiming(e: JournalRecord, b: JournalRecord, policy: JournalRecord, version: JournalVersion): void {
+  if (["prepare", "apply", "verify", "watch", "commit"].includes(e.phase) && Date.parse(e.recorded_at) > Date.parse(b.deadline)) fail("late admission or mutation phase");
+  if (version === "v1" && e.phase === "watch" && (Date.parse(e.recorded_at) > Date.parse(b.canary.watch_deadline) || Date.parse(b.canary.watch_deadline) - Date.parse(e.recorded_at) > policy.bounds.watch_seconds * 1000)) fail("watch deadline exceeds constitutional bound");
+  if (version === "v1" && e.phase === "commit" && Date.parse(e.recorded_at) < Date.parse(b.canary.watch_deadline)) fail("commit occurred before watch completion");
+}
+
+function checkPhaseAuthority(e: JournalRecord, b: JournalRecord): void {
+  const recoveryPhase = ["revert", "recover", "quarantine", "disarm", "terminally-blocked"].includes(e.phase);
+  if (e.phase === "unknown") {
+    if (![b.controller_identity, b.watchdog_identity].includes(e.executor_identity)) fail("unknown was not declared by controller or watchdog");
+  } else if (e.executor_identity !== (recoveryPhase ? b.recovery_worker_identity : b.controller_identity)) fail("journal executor role mismatch");
+  if (["unknown", "disarm", "terminally-blocked"].includes(e.phase) && !e.terminal_reason_digest) fail("terminal or recovery reason is missing");
+  if (e.phase === "terminally-blocked" && e.quarantine.state !== "active") fail("terminally blocked attempt is not quarantined");
+}
+
+function checkCoverageTransition(e: JournalRecord, b: JournalRecord): void {
+  if (["disarm", "terminally-blocked"].includes(e.phase)) {
+    const transition = e.coverage_transition;
+    if (!exact(transition, ["from_state", "to_state", "target_scope_digest", "actor_identity"]) || transition.from_state !== b.admission_binding_state || transition.to_state !== "shadow" || transition.target_scope_digest !== b.target_scope_digest || transition.actor_identity !== b.recovery_worker_identity || transition.actor_identity !== e.executor_identity) fail("invalid recovery coverage transition");
+  } else if (e.coverage_transition !== null) fail("non-recovery phase changed coverage");
+}
+
+function checkReceiptChain(j: JournalRecord, b: JournalRecord, policy: JournalRecord, version: JournalVersion): void {
+  const transitions = journalTransitions(policy.recovery_class);
+  let previous: string | null = null;
+  const entryIds = new Set<string>();
+  for (const [index, e] of j.entries.entries()) {
+    checkReceipt(e, index, previous, entryIds, j);
+    if (index > 0) {
+      const prior = j.entries[index - 1];
+      if (Date.parse(e.recorded_at) < Date.parse(prior.recorded_at) || !transitions[prior.phase]?.includes(e.phase)) fail(`illegal journal transition ${prior.phase} -> ${e.phase}`);
+    }
+    checkPhaseTiming(e, b, policy, version);
+    checkPhaseAuthority(e, b);
+    checkCoverageTransition(e, b);
+    previous = e.receipt_digest;
+  }
+}
+
+function checkV2Timing(j: JournalRecord, policy: JournalRecord, start: number): void {
+  const watch = j.entries.find((entry: any) => entry.phase === "watch");
+  const commit = j.entries.find((entry: any) => entry.phase === "commit");
+  for (const phase of ["apply", "verify", "watch"]) {
+    const receipt = j.entries.find((entry: any) => entry.phase === phase);
+    if (receipt && Date.parse(receipt.recorded_at) - start > policy.bounds.apply_verify_budget_seconds * 1000) {
+      fail(`${phase} receipt exceeded apply/readback/verify budget`);
+    }
+  }
+  if (commit) {
+    if (!watch) fail("commit lacks durable watch receipt");
+    const elapsed = Date.parse(commit.recorded_at) - Date.parse(watch.recorded_at);
+    if (elapsed < policy.bounds.minimum_watch_seconds * 1000) fail("commit occurred before minimum durable watch");
+    if (elapsed > (policy.bounds.minimum_watch_seconds + policy.bounds.commit_grace_seconds) * 1000) fail("commit exceeded post-watch grace");
+  }
+}
+
+function checkTerminalState(j: JournalRecord, policy: JournalRecord, requireTerminal: boolean): { phase: string; terminal: boolean } {
+  if (j.entries[0].phase !== "prepare") fail("journal does not start prepared");
+  const terminal = j.entries.at(-1).phase as string;
+  const isTerminal = ["commit", "disarm", "terminally-blocked"].includes(terminal);
+  if (requireTerminal && !isTerminal) fail("journal has no explicit terminal state");
+  if (terminal === "commit" && j.entries.some((e: any) => ["unknown", "revert", "recover", "quarantine", "disarm", "terminally-blocked"].includes(e.phase))) fail("successful journal entered recovery");
+  if (requireTerminal && j.entries.some((e: any) => e.phase === "unknown") && !["disarm", "terminally-blocked"].includes(terminal)) fail("unknown did not terminally disarm");
+  if (terminal === "disarm") checkDisarmPath(j, policy);
+  return { phase: terminal, terminal: isTerminal };
+}
+
+function checkDisarmPath(j: JournalRecord, policy: JournalRecord): void {
+  if (policy.recovery_class === "R-exact" && !j.entries.some((e: any) => e.phase === "revert")) fail("R-exact disarm lacks revert");
+  if (policy.recovery_class === "R-forward" && (!j.entries.some((e: any) => e.phase === "recover") || !j.entries.some((e: any) => e.phase === "quarantine" && e.quarantine.state === "active"))) fail("R-forward disarm lacks recover and quarantine");
+}
+
+/** The order of the checks is part of the contract: the first failure names the reason. */
 function validateJournal(
   journal: unknown,
   constitution: unknown,
@@ -276,86 +426,17 @@ function validateJournal(
   version: "v1" | "v2",
 ): JournalPrefixValidationResult {
   bounded(journal); bounded(constitution); bounded(coverage); bounded(attestations);
-  const j = journal as Record<string, any>, c = constitution as Record<string, any>, registry = coverage as Record<string, any>, owners = attestations as Record<string, any>;
-  if (!plain(c) || !plain(registry) || !exact(j, ["kind", "schema_version", "journal_id", "domain", "constitution_digest", "binding", "binding_digest", "entries", "extensions"]) || j.kind !== "autonomous-mutation-journal" || j.schema_version !== version || c.schema_version !== version || registry.schema_version !== version || !ID.test(String(j.journal_id)) || !DOMAINS.has(String(j.domain)) || !Array.isArray(j.entries) || j.entries.length < (requireTerminal ? 2 : 1) || !Array.isArray(j.extensions) || j.extensions.length) fail("malformed journal envelope");
-  if (!plain(c) || c.constitution_digest !== digestJson(c, "constitution_digest") || j.constitution_digest !== c.constitution_digest || !Array.isArray(c.autonomous_classes)) fail("journal constitution binding mismatch");
-  const policy = c.autonomous_classes.find((candidate: any) => candidate?.class === j.domain);
-  if (!policy || !plain(policy.bounds)) fail("journal domain is not an approved class");
-  const b = j.binding as Record<string, any>;
-  const canaryKeys = version === "v2" ? ["scope_digest", "target_count"] : ["scope_digest", "target_count", "watch_deadline"];
-  if (!exact(b, BINDING_KEYS) || !exact(b.canary, canaryKeys) || !exact(b.recovery, ["class", "worker_identity", "descriptor_digest", "disarms_after_action"])) fail("invalid closed journal binding");
-  const identities = [b.owner_identity, b.controller_identity, b.watchdog_identity, b.kill_switch_identity, b.recovery_worker_identity];
-  if (![b.mutation_id, b.attempt_id, b.recovery_disarm_id, b.idempotency_key, b.writer_owner, b.configuration_owner, ...identities, b.risk_scope].every((x) => ID.test(String(x))) || new Set(identities).size !== 5 || b.attempt_id === b.recovery_disarm_id) fail("journal binding identities invalid");
-  if (![b.owner_authority_digest, b.configuration_owner_authority_digest, b.target_scope_digest, b.admission_coverage_digest, b.candidate_digest, b.config_digest, b.evidence_digest, b.policy_digest, b.baseline_digest, b.postconditions_digest, b.recovery.descriptor_digest].every((x) => DIGEST.test(String(x))) || !/^ref:[a-z][a-z0-9-]{2,120}$/.test(String(b.owner_authority_ref)) || !/^ref:[a-z][a-z0-9-]{2,120}$/.test(String(b.configuration_owner_authority_ref))) fail("journal binding formats invalid");
-  if (!utc(b.deadline) || (version === "v1" && !utc(b.canary.watch_deadline)) || b.canary.target_count !== 1 || b.canary.scope_digest !== b.target_scope_digest || b.recovery.class !== policy.recovery_class || b.recovery.worker_identity !== b.recovery_worker_identity || b.recovery.disarms_after_action !== true || b.risk_scope !== j.domain || !["armed-canary", "armed-fleet"].includes(b.admission_binding_state) || j.binding_digest !== digestJson(b)) fail("journal immutable binding mismatch");
-  if (!exact(registry, ["kind", "schema_version", "registry_id", "issued_at", "constitution_digest", "mutation_policy", "global_state", "domains", "registry_digest", "extensions"]) || registry.registry_digest !== digestJson(registry, "registry_digest") || registry.global_state !== "armed" || b.admission_coverage_digest !== registry.registry_digest || !Array.isArray(registry.domains) || !Array.isArray(registry.extensions) || registry.extensions.length) fail("journal admission coverage mismatch");
-  for (const coverageRow of registry.domains) {
-    if (!exact(coverageRow, COVERAGE_ROW_KEYS) || !Array.isArray(coverageRow.bindings)) fail("invalid closed journal coverage row");
-    for (const binding of coverageRow.bindings) if (!exact(binding, COVERAGE_BINDING_KEYS) || !exact(binding.identities, IDENTITY_KEYS)) fail("invalid closed journal coverage binding");
-  }
-  const row = registry.domains.find((candidate: any) => candidate?.domain === j.domain);
-  const ownerBinding = row?.bindings?.find((candidate: any) => candidate?.target_scope_digest === b.target_scope_digest && candidate.writer_owner === b.writer_owner && candidate.owner_authority_ref === b.owner_authority_ref && candidate.owner_authority_digest === b.owner_authority_digest && candidate.configuration_owner === b.configuration_owner && candidate.configuration_owner_authority_ref === b.configuration_owner_authority_ref && candidate.configuration_owner_authority_digest === b.configuration_owner_authority_digest);
-  if (!ownerBinding || row.coverage !== b.admission_binding_state || ownerBinding.state !== b.admission_binding_state || b.writer_owner !== b.configuration_owner) fail("journal exact owner-controlled coverage binding mismatch");
-  if (!exact(owners, ["kind", "schema_version", "registry_id", "issued_at", "issuer_identity", "mutation_policy", "attestations", "registry_digest", "extensions"]) || owners.registry_digest !== digestJson(owners, "registry_digest") || !Array.isArray(owners.attestations) || !Array.isArray(owners.extensions) || owners.extensions.length) fail("journal owner attestation registry mismatch");
-  for (const ownerAttestation of owners.attestations) if (!exact(ownerAttestation, ATTESTATION_KEYS) || ownerAttestation.attestation_digest !== digestJson(ownerAttestation, "attestation_digest")) fail("invalid closed journal owner attestation");
-  const attestation = owners.attestations.find((candidate: any) => candidate?.domain === j.domain && candidate.target_scope_digest === b.target_scope_digest && candidate.configuration_owner === b.configuration_owner && `ref:${candidate.attestation_id}` === b.configuration_owner_authority_ref && candidate.attestation_digest === b.configuration_owner_authority_digest);
-  if (!attestation) fail("journal exact target owner attestation mismatch");
-  const identityFields: Array<[string, string]> = [["owner_identity", "owner"], ["controller_identity", "controller"], ["watchdog_identity", "watchdog"], ["kill_switch_identity", "kill_switch"], ["recovery_worker_identity", "recovery_worker"]];
-  for (const [field, identity] of identityFields) if (b[field] !== ownerBinding.identities?.[identity]) fail("journal authority identity does not match coverage");
-  const start = Date.parse(j.entries[0]?.recorded_at);
-  if (!Number.isFinite(start) || Date.parse(b.deadline) <= start || Date.parse(b.deadline) - start > policy.bounds.deadline_seconds * 1000 || (version === "v1" && Date.parse(b.canary.watch_deadline) > Date.parse(b.deadline))) fail("journal deadline exceeds constitutional bound");
-  const transitions: Record<string, string[]> = policy.recovery_class === "R-exact"
-    ? { prepare: ["apply", "unknown"], apply: ["verify", "unknown"], verify: ["watch", "unknown"], watch: ["commit", "unknown"], commit: [], unknown: ["revert", "terminally-blocked"], revert: ["disarm", "terminally-blocked"], disarm: [], "terminally-blocked": [] }
-    : { prepare: ["apply", "unknown"], apply: ["verify", "unknown"], verify: ["watch", "unknown"], watch: ["commit", "unknown"], commit: [], unknown: ["recover", "terminally-blocked"], recover: ["quarantine", "terminally-blocked"], quarantine: ["disarm", "terminally-blocked"], disarm: [], "terminally-blocked": [] };
-  let previous: string | null = null;
-  const entryIds = new Set<string>();
-  for (const [index, e] of j.entries.entries()) {
-    if (!exact(e, ENTRY_KEYS) || !ID.test(String(e.entry_id)) || entryIds.has(e.entry_id) || e.sequence !== index + 1 || !utc(e.recorded_at) || OUTCOME_FOR[e.phase] !== e.outcome || !ID.test(String(e.executor_identity)) || e.binding_digest !== j.binding_digest || e.previous_receipt_digest !== previous || !DIGEST.test(String(e.receipt_digest)) || e.receipt_digest !== digestJson(e, "receipt_digest")) fail("malformed or tampered journal receipt");
-    entryIds.add(e.entry_id);
-    if (!exact(e.quarantine, ["state", "reason_digest"]) || !["not-applicable", "active"].includes(e.quarantine.state) || !DIGEST.test(String(e.quarantine.reason_digest)) || (e.terminal_reason_digest !== null && !DIGEST.test(String(e.terminal_reason_digest)))) fail("invalid journal quarantine or terminal reason");
-    if (!Array.isArray(e.content_refs) || e.content_refs.length < 1 || new Set(e.content_refs).size !== e.content_refs.length || !e.content_refs.every((ref: unknown) => typeof ref === "string" && /^ref:[a-z][a-z0-9-]{2,120}$/.test(ref) && !/[/:.]/.test(ref.slice(4)))) fail("journal content references are not opaque and content-blind");
-    if (index > 0) {
-      const prior = j.entries[index - 1];
-      if (Date.parse(e.recorded_at) < Date.parse(prior.recorded_at) || !transitions[prior.phase]?.includes(e.phase)) fail(`illegal journal transition ${prior.phase} -> ${e.phase}`);
-    }
-    if (["prepare", "apply", "verify", "watch", "commit"].includes(e.phase) && Date.parse(e.recorded_at) > Date.parse(b.deadline)) fail("late admission or mutation phase");
-    if (version === "v1" && e.phase === "watch" && (Date.parse(e.recorded_at) > Date.parse(b.canary.watch_deadline) || Date.parse(b.canary.watch_deadline) - Date.parse(e.recorded_at) > policy.bounds.watch_seconds * 1000)) fail("watch deadline exceeds constitutional bound");
-    if (version === "v1" && e.phase === "commit" && Date.parse(e.recorded_at) < Date.parse(b.canary.watch_deadline)) fail("commit occurred before watch completion");
-    const recoveryPhase = ["revert", "recover", "quarantine", "disarm", "terminally-blocked"].includes(e.phase);
-    if (e.phase === "unknown") {
-      if (![b.controller_identity, b.watchdog_identity].includes(e.executor_identity)) fail("unknown was not declared by controller or watchdog");
-    } else if (e.executor_identity !== (recoveryPhase ? b.recovery_worker_identity : b.controller_identity)) fail("journal executor role mismatch");
-    if (["unknown", "disarm", "terminally-blocked"].includes(e.phase) && !e.terminal_reason_digest) fail("terminal or recovery reason is missing");
-    if (e.phase === "terminally-blocked" && e.quarantine.state !== "active") fail("terminally blocked attempt is not quarantined");
-    if (["disarm", "terminally-blocked"].includes(e.phase)) {
-      const transition = e.coverage_transition;
-      if (!exact(transition, ["from_state", "to_state", "target_scope_digest", "actor_identity"]) || transition.from_state !== b.admission_binding_state || transition.to_state !== "shadow" || transition.target_scope_digest !== b.target_scope_digest || transition.actor_identity !== b.recovery_worker_identity || transition.actor_identity !== e.executor_identity) fail("invalid recovery coverage transition");
-    } else if (e.coverage_transition !== null) fail("non-recovery phase changed coverage");
-    previous = e.receipt_digest;
-  }
-  if (version === "v2") {
-    const watch = j.entries.find((entry: any) => entry.phase === "watch");
-    const commit = j.entries.find((entry: any) => entry.phase === "commit");
-    for (const phase of ["apply", "verify", "watch"]) {
-      const receipt = j.entries.find((entry: any) => entry.phase === phase);
-      if (receipt && Date.parse(receipt.recorded_at) - start > policy.bounds.apply_verify_budget_seconds * 1000) {
-        fail(`${phase} receipt exceeded apply/readback/verify budget`);
-      }
-    }
-    if (commit) {
-      if (!watch) fail("commit lacks durable watch receipt");
-      const elapsed = Date.parse(commit.recorded_at) - Date.parse(watch.recorded_at);
-      if (elapsed < policy.bounds.minimum_watch_seconds * 1000) fail("commit occurred before minimum durable watch");
-      if (elapsed > (policy.bounds.minimum_watch_seconds + policy.bounds.commit_grace_seconds) * 1000) fail("commit exceeded post-watch grace");
-    }
-  }
-  if (j.entries[0].phase !== "prepare") fail("journal does not start prepared");
-  const terminal = j.entries.at(-1).phase as string;
-  const isTerminal = ["commit", "disarm", "terminally-blocked"].includes(terminal);
-  if (requireTerminal && !isTerminal) fail("journal has no explicit terminal state");
-  if (terminal === "commit" && j.entries.some((e: any) => ["unknown", "revert", "recover", "quarantine", "disarm", "terminally-blocked"].includes(e.phase))) fail("successful journal entered recovery");
-  if (requireTerminal && j.entries.some((e: any) => e.phase === "unknown") && !["disarm", "terminally-blocked"].includes(terminal)) fail("unknown did not terminally disarm");
-  if (terminal === "disarm" && policy.recovery_class === "R-exact" && !j.entries.some((e: any) => e.phase === "revert")) fail("R-exact disarm lacks revert");
-  if (terminal === "disarm" && policy.recovery_class === "R-forward" && (!j.entries.some((e: any) => e.phase === "recover") || !j.entries.some((e: any) => e.phase === "quarantine" && e.quarantine.state === "active"))) fail("R-forward disarm lacks recover and quarantine");
-  return { phase: terminal, terminal: isTerminal, entries: j.entries.length, bindingDigest: j.binding_digest };
+  const j = journal as JournalRecord, c = constitution as JournalRecord, registry = coverage as JournalRecord, owners = attestations as JournalRecord;
+  checkJournalEnvelope(j, c, registry, requireTerminal, version);
+  const policy = journalPolicy(j, c);
+  const b = j.binding as JournalRecord;
+  checkBindingFormats(b, version);
+  checkImmutableBinding(j, b, policy, version);
+  const ownerBinding = journalOwnerBinding(j, b, registry);
+  checkOwnerAttestation(j, b, owners);
+  checkAuthorityIdentities(b, ownerBinding);
+  const start = journalStart(j, b, policy, version);
+  checkReceiptChain(j, b, policy, version);
+  if (version === "v2") checkV2Timing(j, policy, start);
+  return { ...checkTerminalState(j, policy, requireTerminal), entries: j.entries.length, bindingDigest: j.binding_digest };
 }

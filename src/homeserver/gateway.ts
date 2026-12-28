@@ -1,5 +1,5 @@
 import { stripToolsForToolChoiceNone, TOOL_CHOICE_NONE_CONTRACT } from "./tool-choice-none.js";
-import { LOOM_MODEL_IDS, prepareLoomRequest, unsupportedLoomField, unsupportedLoomMessage } from "./loom-request-guard.js";
+import { LOOM_MODEL_IDS, delegatedFormat, loomConstraintIds, prepareLoomRequest } from "./loom-request-guard.js";
 import { createServer, type Server, type IncomingHttpHeaders, type IncomingMessage, type ServerResponse } from "node:http";
 import { attributeGpuMemory, type GpuAttribution } from "./gpu-attribution.js";
 import { timingSafeEqual, createHash, randomUUID } from "node:crypto";
@@ -137,6 +137,7 @@ import { parseMultipart } from "./multipart.js";
 import { AudioUploadAdmission } from "./audio-upload-admission.js";
 import { parseImageRequest, isImageRequestError, IMAGE_MODEL_IDS } from "./image-request.js";
 import { autoExcludedModels, grantOnlyDenied, readAttestation, readRootOwnedFile, type PublishedAttestation } from "./grant-only-models.js";
+import { SPEECH_MAX_BODY_BYTES, SPEECH_MAX_INFLIGHT, SPEECH_MODEL, SPEECH_TIMEOUT_MS, SpeechBackendError, parseSpeechRequest, synthesizeSpeech } from "./speech.js";
 import { evalCpuIdentityHeaders, evalCpuMemoryRefusal, evalCpuSocketPath, readEvalCpuKey } from "./eval-cpu-lane.js";
 import { backendInit } from "./backend-fetch.js";
 import { isSystemOneDecisionModel, parseSystemOneBody, SystemOneRequestError, SystemOneResponseError, systemOneTokenReservation,
@@ -1883,6 +1884,24 @@ function evalLaneController(controller: AdmissionController, cfg: HomeserverConf
   return lane;
 }
 
+const speechLaneControllers = new WeakMap<AdmissionController, AdmissionController>();
+/** INFER-706: speech has its own CPU slots and, like the eval lane, follows the maintenance fence. */
+function speechLaneController(controller: AdmissionController, cfg: HomeserverConfig): AdmissionController {
+  let lane = speechLaneControllers.get(controller);
+  if (lane === undefined) {
+    lane = new AdmissionController({
+      laneName: "speech",
+      maxInflight: SPEECH_MAX_INFLIGHT,
+      ownerQueueMaxMs: Math.min(cfg.ownerQueueMaxMs, 30_000),
+      retryAfterAtCapSeconds: cfg.busyRetryAfterSeconds,
+      maintenanceRetryAfterSeconds: cfg.maintenanceRetryAfterSeconds,
+      maintenanceSource: controller,
+    });
+    speechLaneControllers.set(controller, lane);
+  }
+  return lane;
+}
+
 function systemOneGranted(principal: PrincipalContext, modelId: string): boolean {
   return principal.systemOneModelAllowList.includes(modelId) ||
     principal.modelAllowList.includes(modelId) ||
@@ -3395,7 +3414,7 @@ type DelegateParse =
  * a malformed/incomplete request must 400 even when the key is credit-exhausted or the box is busy,
  * and must never acquire a GPU admission slot just to be rejected (Codex finding 3).
  */
-function parseDelegateBody(rawBody: string): DelegateParse {
+function parseDelegateBody(rawBody: string, cfg: HomeserverConfig): DelegateParse {
   let body: Record<string, unknown>;
   try {
     body = JSON.parse(rawBody) as Record<string, unknown>;
@@ -3478,8 +3497,9 @@ function parseDelegateBody(rawBody: string): DelegateParse {
       return { ok: false, param: "responseFormat", message: parsed.message };
     }
     const modelId = typeof body["modelId"] === "string" ? body["modelId"] : null;
-    if (unsupportedLoomField(modelId, { response_format: parsed.value }) !== null) {
-      return { ok: false, param: "responseFormat", message: unsupportedLoomMessage(modelId as string, "responseFormat") };
+    const refusal = prepareLoomRequest(modelId, { response_format: parsed.value }, loomConstraintIds(cfg, modelId));
+    if (refusal !== null) {
+      return { ok: false, param: "responseFormat", message: refusal.message.replaceAll("response_format", "responseFormat") };
     }
     responseFormat = parsed.value;
   }
@@ -3790,7 +3810,7 @@ function prepareDelegateRequest(
 ): { params: DelegateParams; requestedMax: number | null; recovered: LearningTaskAdmission | null } | null {
   // Codex finding 3: validate BEFORE admission — a bad request must 400 (not 402/429/503) and
   // must not acquire a GPU slot just to be rejected inside the metered handler.
-  const parsed = parseDelegateBody(raw);
+  const parsed = parseDelegateBody(raw, cfg);
   if (!parsed.ok) {
     lctx.status = 400;
     lctx.outcome = "bad_request";
@@ -4233,7 +4253,7 @@ function scheduleReviewCascadeAfterDelegate(
           const result = await runLmStudioInference(modelId, prompt, {
             maxTokens: cascadeCfg.maxTokens,
             temperature: 0,
-            responseFormat: { type: "json_object" },
+            ...delegatedFormat(cfg, modelId, { type: "json_object" as const }, false),
             signal: call.signal,
             deadlineMs: cascadeCfg.timeoutMs,
             startLease: guard.hooks,
@@ -4757,6 +4777,92 @@ async function handleAudioTranscriptionAdmitted(
   }
 }
 
+// ─── Text to speech (OpenAI /v1/audio/speech) ─────────────────────────────────────────
+
+/**
+ * Handle POST /v1/audio/speech (INFER-706). Metered through the ordinary spine with one character
+ * counted as one token; a failed call costs nothing unless the client itself left. Text and audio are never logged or captured.
+ */
+async function handleSpeech(
+  req: IncomingMessage,
+  res: ServerResponse,
+  cfg: HomeserverConfig,
+  controller: AdmissionController,
+  principal: PrincipalContext,
+  lctx: LogCtx,
+): Promise<void> {
+  lctx.admission = "n/a";
+  res.setHeader("cache-control", "no-store");
+  const refuse = (envelope: ReturnType<typeof makeError>, outcome: string, errorClass: string): void => {
+    lctx.status = envelope.status;
+    lctx.outcome = outcome;
+    lctx.errorClass = errorClass;
+    sendError(res, envelope);
+  };
+  if (principal.scope !== "tts" && !principal.isAdmin) {
+    refuse(makeError("route_not_allowed", { param: null, message: "Speech needs a key with scope tts." }), "forbidden", "route_not_allowed");
+    return;
+  }
+  if (cfg.ttsSocket === "") {
+    refuse(makeError("not_found", { message: "Speech is not enabled on this server." }), "not_found", "not_found");
+    return;
+  }
+  const body = await readBoundedJsonBody(req, SPEECH_MAX_BODY_BYTES);
+  if (!body.ok) {
+    sendBoundedJsonBodyError(body, res, lctx);
+    return;
+  }
+  const speech = parseSpeechRequest(body.value);
+  if (!("input" in speech)) {
+    refuse(makeError("invalid_request_error", speech), "bad_request", "invalid_request_error");
+    return;
+  }
+  lctx.model = SPEECH_MODEL;
+  await admitAndMeterLogged(res, speechLaneController(controller, cfg), principal, SPEECH_MODEL, speech.input.length, lctx, async () => {
+    const clientGone = new AbortController();
+    const onClose = (): void => { if (!res.writableEnded) clientGone.abort(); };
+    res.once("close", onClose);
+    const spoken: MeteredResult = { ...ZERO_RESULT, totalTokens: speech.input.length, canonicalModel: SPEECH_MODEL };
+    let dispatched = false;
+    try {
+      if (res.destroyed) clientGone.abort(); // it left while the request was queued
+      clientGone.signal.throwIfAborted();
+      dispatched = true;
+      const audio = await synthesizeSpeech(cfg.ttsSocket, speech, AbortSignal.any([AbortSignal.timeout(SPEECH_TIMEOUT_MS), clientGone.signal]));
+      res.writeHead(200, {
+        "content-type": "audio/wav",
+        "content-length": String(audio.length),
+        "x-content-type-options": "nosniff",
+      });
+      res.end(audio);
+      return spoken;
+    } catch (err) {
+      if (clientGone.signal.aborted) {
+        lctx.status = 499;
+        lctx.outcome = "client_closed";
+        lctx.errorClass = "client_closed";
+        // Charged once the sidecar had the text, so leaving early is no way around the key's limits.
+        return dispatched ? spoken : ZERO_RESULT;
+      }
+      if (err instanceof SpeechBackendError && err.kind === "busy") {
+        lctx.retryAfterS = cfg.busyRetryAfterSeconds;
+        refuse(makeError("server_busy", { retryAfterSeconds: cfg.busyRetryAfterSeconds, busyReason: "upstream_busy" }), "upstream_unavailable", "server_busy");
+        return ZERO_RESULT;
+      }
+      if (err instanceof SpeechBackendError && err.kind === "too_long") {
+        refuse(makeError("invalid_request_error", { param: "input", message: "input is more than 5 minutes of speech." }), "bad_request", "invalid_request_error");
+        return spoken; // the work was done
+      }
+      const kind = err instanceof SpeechBackendError ? "upstream_unavailable" : classifyUpstreamError(err);
+      if (kind === null) throw err;
+      refuse(projectUpstreamError(kind, cfg.busyRetryAfterSeconds), kind, kind);
+      return ZERO_RESULT;
+    } finally {
+      res.off("close", onClose);
+    }
+  }, "chat", "speech", extractOwnerClientLabel(req.headers, principal.tier));
+}
+
 // ─── Image generation (OpenAI /v1/images/generations) ─────────────────────────────────
 
 /**
@@ -5222,10 +5328,11 @@ async function handleKeysMint(
       && body.scope !== "inference"
       && body.scope !== "monitor"
       && body.scope !== "render"
+      && body.scope !== "tts"
       && body.scope !== "maintenance")
   ) {
     sendError(res, makeError("invalid_request_error", {
-      message: "Require 'alias' and 'tier' (owner|guest); optional 'scope' is agent|ask|inference|monitor|render|maintenance.",
+      message: "Require 'alias' and 'tier' (owner|guest); optional 'scope' is agent|ask|inference|monitor|render|tts|maintenance.",
     }));
     return;
   }
@@ -6302,6 +6409,21 @@ export async function handleRequest(
         makeError("route_not_allowed", {
           param: null,
           message: "This is a render-only key (allowed: POST /v1/render/jobs, GET /v1/render/jobs/{id}[/log|/result], POST /v1/render/jobs/{id}/cancel and GET /healthz).",
+        })
+      );
+      return;
+    }
+
+    // INFER-706: the `tts` scope is a CLOSED route allow-list: speech and GET /healthz, nothing else.
+    if (principal?.scope === "tts" && !(method === "POST" && path === "/v1/audio/speech") && !(method === "GET" && path === "/healthz")) {
+      lctx.status = 403;
+      lctx.outcome = "forbidden";
+      lctx.errorClass = "route_not_allowed";
+      sendError(
+        res,
+        makeError("route_not_allowed", {
+          param: null,
+          message: "This is a speech-only key (allowed: POST /v1/audio/speech and GET /healthz).",
         })
       );
       return;
@@ -7481,7 +7603,8 @@ export async function handleRequest(
         return;
       }
       // After the cheaper refusals: compiling a JSON format is work.
-      const loomRefusal = prepareLoomRequest(parsed.model, parsed.obj);
+      const enforcing = loomConstraintIds(cfg, parsed.model);
+      const loomRefusal = prepareLoomRequest(parsed.model, parsed.obj, enforcing, enforcing);
       if (loomRefusal !== null) {
         lctx.status = 400; lctx.outcome = "bad_request"; lctx.errorClass = "invalid_request_error";
         sendError(res, makeError("invalid_request_error", {
@@ -7511,6 +7634,10 @@ export async function handleRequest(
       // the backend's reported duration, not a token estimate. It populates lctx directly so the
       // finally block records the content-blind request_log row + metrics.
       await handleAudioTranscription(req, res, cfg, controller, principal, lctx);
+      return;
+    }
+    if (path === "/v1/audio/speech" && method === "POST") {
+      await handleSpeech(req, res, cfg, controller, principal, lctx);
       return;
     }
     // ─── Image generation (text→image). Inert when HOMESERVER_IMAGE_URL is unset (→ 404). ───

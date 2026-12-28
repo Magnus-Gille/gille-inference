@@ -98,7 +98,7 @@ tsx src/homeserver/cli.ts keys mint --alias guest1 --tier guest --models qwen3-c
 tsx src/homeserver/cli.ts keys list
 tsx src/homeserver/cli.ts keys revoke --alias guest1
 tsx src/homeserver/cli.ts keys touch-status                     # is a YubiKey touch required for admin keys, and which keys are enrolled (INFER-341)
-tsx src/homeserver/cli.ts keys revoke --scope ask [--confirm]   # bulk, `ask`, `render` or `maintenance` ONLY (rollback guard); dry-run unless --confirm. Mandatory before rolling back below the ask-scope version (and `--scope render` below the render-scope version)
+tsx src/homeserver/cli.ts keys revoke --scope ask [--confirm]   # bulk, `ask`, `render`, `tts` or `maintenance` ONLY (rollback guard); dry-run unless --confirm. Mandatory before rolling back below the ask-scope version (and `--scope render` below the render-scope version)
 tsx src/homeserver/cli.ts keys inventory --scope ask
 
 # Legacy credential cleanup (INFER-152): counts-only static-key view, per-key worksheet, and
@@ -188,6 +188,7 @@ NODE_OPTIONS=--no-deprecation tsx src/homeserver/cli.ts \
 | `GET /v1/roster-proposals/:proposalId` | owner | Principal-scoped durable proposal read; no list surface. |
 | `GET /v1/capabilities/review-lane` | user | **Review-lane preflight (#74).** No-I/O, content-blind lookup of which lane a review task TYPE will get — `code-review` is always `frontier-only` (unchanged); `review-bounded` (the three bounded subtasks: classify-findings / detect-anti-pattern / verify-output-shape) is `local-advisory` and reports `advisoryOnly`/`promoted`. The response also advertises reviewer-usefulness recording truthfully for the CURRENT caller: only a minted owner-tier admin key with a non-empty logical alias reports `available:true`; guest, owner-agent, and identity-less static admin callers get `available:false` with the stable enums `requires_owner_admin`, `requires_minted_owner_admin`, or `missing_reviewer_identity` as applicable. Monitor-scope keys are outside this endpoint entirely and get `403 route_not_allowed` from the read-only monitor fence. Requests without a bearer key get `401 invalid_api_key`. Lets an orchestrator decide before spending a `/delegate` round trip, so it never waits on a local review result that will not come. See `docs/review-bounded-lane.md`. |
 | `POST /v1/audio/transcriptions` | user | **OpenAI Whisper-compatible speech-to-text.** Multipart `file` (required) + `model` / `language` / `response_format` / `temperature` / `prompt`. Forwards the audio to whisper-server (`HOMESERVER_WHISPER_URL`, default `http://127.0.0.1:8092`) `POST /inference`; only the exact `model=pianissimo-sv` goes instead to the optional Klang Pianissimo CPU sidecar (`HOMESERVER_PIANISSIMO_URL`, unset = not offered → `400 model_not_found`; Swedish only, so another explicit `language` is `400`; the sidecar accepts clips up to 120 s by default, so longer files fail as `502` with no charge, and `whisper-1` remains the path for long recordings; INFER-610, `deploy/pianissimo/`), which is listed in `/v1/models` and allow-listed per key like `whisper-1`. Always requesting `verbose_json` so the backend's top-level `duration` is available. **Metered by audio-seconds with RESERVE→RECONCILE billing (mirrors the chat path):** before transcribing, the worst case `ceil(HOMESERVER_AUDIO_MAX_SECONDS) * HOMESERVER_AUDIO_CREDITS_PER_SECOND` is reserved **atomically** against the lifetime credit cap — insufficient budget ⇒ `402 credits_exhausted` and **no transcription** (closes the TOCTOU + overdraft). After the backend returns, a **valid** `duration` (finite, `0 < d ≤ audioMaxSeconds`) reconciles **down** to `ceil(duration) * rate`; a **missing / 0 / non-finite / over-cap** duration on a 2xx is a backend FAULT and is charged the **clamped worst case** (never 0). Enforces per-key **RPM/TPM/daily** quota → `429` + `Retry-After`; TPM/daily rejection messages state limits and estimates in audio-seconds. Upload hardened: a declared `Content-Length` over `HOMESERVER_AUDIO_MAX_BYTES` (default 32 MiB) is rejected **`413 payload_too_large`** before buffering; an idle/socket read timeout (`HOMESERVER_AUDIO_READ_IDLE_MS`, default 30 s) drops slow-loris clients. `400` for a missing file or an out-of-range `temperature` (must be in `[0,1]`); `502/504` on backend unavailable/timeout (full refund — charge 0). Returns the client's `response_format` (`json` → `{text}`, `verbose_json` → full object, `text` → plain body). Content-blind: the transcript is **never** in request_log / metrics; owner-logged **only** under the owner guard (`tier===owner && keyHash!==null`). |
+| `POST /v1/audio/speech` | **tts** (or admin) | INFER-706 Swedish text to speech, OpenAI-shaped: `{model:"piper-sv", input, voice?, response_format?, speed?}` → `audio/wav`. At most 2,000 characters, counted as tokens. A Piper sidecar on the CPU with its own slots; content-blind. `404` unless `HOMESERVER_TTS_SOCKET` is set. Contract: `docs/gateway-api-contract.md`; setup: `deploy/tts/README.md`. |
 | `POST /v1/images/generations` | user | **OpenAI-compatible text→image.** Three advertised models, each a tier: `image-fast` (synchronous → `200 {created, data:[{b64_json}]}`), `image-balanced` + `image-high` (asynchronous → `202 {id:"imgjob_…", status:"queued", …}`). **Inert** unless `HOMESERVER_IMAGE_URL` is set (else `404`). **Metered like the audio path:** worst-case `n × per-image credits` reserved up-front (`402` on overdraft, before any work), `n` image-units against the per-key quota (`429`), both reconciled to the **delivered** count; **full refund** on failure/timeout/cancel. TPM/daily rejection messages state limits and request counts in image units. A dedicated **single-slot diffusion worker** acquires the shared admission slot only around the sidecar dispatch (owner chat can still preempt; an honest guest at cap gets `503`). `403 model_not_allowed` off the allow-list; `502/504` on sidecar fault. Content-blind: the prompt + bytes are **never** in `image_jobs` / request_log / metrics; owner-logged **only** under the owner guard. Forwards to an sd-server-style sidecar (`HOMESERVER_IMAGE_URL`, e.g. `http://127.0.0.1:8093`) `POST /v1/images/generations`. |
 | `GET /v1/images/generations/jobs/{id}` | user | Poll an async job (scoped to the creator; bare `404` otherwise). `succeeded` returns `data:[{b64_json}]` until the result TTL sweeps it (`expired`). |
 | `DELETE /v1/images/generations/jobs/{id}` | user | Cancel + refund a job, **idempotent**; scoped to the creator. |
@@ -210,7 +211,7 @@ NODE_OPTIONS=--no-deprecation tsx src/homeserver/cli.ts \
 | `POST /admin/models/load` | **admin** | `{modelKey, contextLength?, parallel?, gpu?, ttlSeconds?}`. |
 | `POST /admin/models/unload` | **admin** | `{modelKey?}` (omit to unload all). |
 | `POST /admin/models/download` | **admin** | `{modelKey, wait?}`. |
-| `POST /admin/keys` | **admin** | Mint a key (`scope`: `agent|ask|inference|monitor|render|maintenance`; `ask` and `maintenance` are owner-only; `admin` is refused here and comes only from the `keys` CLI on the host, INFER-341): `{alias, tier, scope?, modelAllowList?, rpm?, tpm?, dailyTokenBudget?, maxParallel?, creditLimit?, ttlSeconds?}` → `201 {plaintextKey, record}` (plaintext returned **only here**). New keys are lifetime-bounded and least-scope by default: owner→`agent`, guest→`inference`. Guest keys may carry only `inference`, read-only `monitor` or `render`. |
+| `POST /admin/keys` | **admin** | Mint a key (`scope`: `agent|ask|inference|monitor|render|tts|maintenance`; `ask` and `maintenance` are owner-only; `admin` is refused here and comes only from the `keys` CLI on the host, INFER-341): `{alias, tier, scope?, modelAllowList?, rpm?, tpm?, dailyTokenBudget?, maxParallel?, creditLimit?, ttlSeconds?}` → `201 {plaintextKey, record}` (plaintext returned **only here**). New keys are lifetime-bounded and least-scope by default: owner→`agent`, guest→`inference`. Guest keys may carry only `inference`, read-only `monitor`, `render` or `tts`. |
 | `POST /v1/render/jobs` | **render** (or admin) | INFER-562 krutrok render lane. `{spec, patch?}` → `202 {id, state:"queued"}`. `spec.gpu` (`off` default, `prefer`, `require`; INFER-633) asks for the GPU: granted only inside the owner's art session window while production leaves the GPU free; otherwise `prefer` runs on the CPU and `require` ends `rejected`. A GPU job is stopped (`failed`, `stopped: production needs the GPU`) when a model starts loading. Writes the patch, then the spec, exclusively into the runner queue (`$HOMESERVER_RENDER_STATE_DIR/incoming`); the runner re-validates everything. The id carries a tag of the submitting key. `413` over the spec/patch caps, `429` when the queue is full, `503` when the lane is off or the runner is not installed. |
 | `GET /v1/render/jobs/{id}` | **render** (own jobs) or admin | Status JSON written by the runner, or `{id, state:"queued"}`. Another key's job is `404`. A job takes a slot of the M5 heavy-job queue (INFER-604) before it runs: `waiting` with the queue's reason in `detail` until then, `rejected` after `LEASE_WAIT` (6 h) without one. |
 | `GET /v1/render/jobs/{id}/log?offset=N` | **render** (own jobs) or admin | Up to 1 MiB of the job log from byte N as `text/plain`, next offset in `X-Log-Next-Offset`. Job output is untrusted. |
@@ -1426,31 +1427,38 @@ batch job runs. Quality and load
 results are in the [canary runbook](../../docs/release-canary-runbook.md#loom-results-per-model-infer-537). Request defaults differ between the two entries: Loom uses the model's own temperature 1.0,
 `top_p` 0.95 and `top_k` 20, llama.cpp its built-in values unless the GGUF names others. A comparison must
 send `temperature`, `top_p` and `top_k` explicitly to both, and `min_p: 0` to llama.cpp, because this
-Loom package lists no `min_p`. The package also ignores `response_format`, `stop`, `min_p`, repetition penalties and
-every `tool_choice` except `none` (read in its pinned chat program). The gateway therefore answers `400`
-with the field as `param` when a request for this id carries a JSON `response_format`, a non-empty `stop`
-or a `tool_choice` that demands a call (`INFER-685`). The llama.cpp spellings `grammar`, `json_schema` and
-`function_call` are refused too. Use `qwen4-35b-a3b` for JSON and `stop`; no Qwen 4 entry is proven to
-honour a demanded tool call. A request that names no model is never given this id.
+Loom package lists no `min_p`. The stock package
+also ignores `response_format`, `stop`, `min_p`, repetition penalties and every `tool_choice` except `none` (read in
+its pinned chat program). The spec serves our changed package instead, which adds JSON formats and forced tool calls
+as described below and leaves the rest as it was. The gateway answers `400` with the field as `param` when a request
+for this id relies on a field that would be ignored (`INFER-685`): a non-empty `stop`, the llama.cpp spellings
+`grammar`, `json_schema` and `function_call`, and, while the stock package is served, a JSON `response_format` or a
+`tool_choice` that demands a call. Use `qwen4-35b-a3b` for `stop`. A request that names no model is never given this id.
 
-JSON formats on Loom (`INFER-694`, off): a changed Qwen 4 package (`INFER-693`) enforces a compiled
-constraint on the GPU. For ids in `LOOM_CONSTRAINED_MODEL_IDS` the chat route compiles `response_format` and sends the
-table as `constraint`; a caller that sends `constraint` itself gets `400`. The set is empty until that
-package is live, because the stock package ignores the field. The compiler accepts `type`, `properties`,
+**When constraints are on (`INFER-701`).** The stock package ignores the compiled `constraint` without an error, so
+the gateway sends one only while `/etc/gille-inference/attestations/<id>.json` names a manifest in
+`LOOM_CONSTRAINT_MANIFESTS`. The roster runner removes that file before it changes the entry and writes it after a
+verified change, so the switch follows the served package in both directions, with no setting and no gateway
+restart. An entry changed by hand, outside the runner, breaks that link. With
+`HOMESERVER_MODEL_ATTESTATION_DIR` empty or the file unreadable, constraints are off and such requests get `400`.
+
+JSON formats on Loom (`INFER-694`): the chat route, MCP `ask` and `/delegate` compile `response_format` and send the
+table as `constraint`; a caller that sends `constraint` itself gets `400`. The compiler accepts `type`, `properties`,
 `required`, `additionalProperties`, `items`, `minItems`, `maxItems`, `minLength`, `maxLength`, `enum`,
 `const`, `anyOf`, one-branch `allOf` and local `$ref`. It refuses every other rule (`pattern`, `format`,
 number ranges, `oneOf`) with `400`, and `anyOf` branches that it cannot tell apart. So does a schema whose table exceeds 256 KiB or a request that
-also offers `tools`. `max_tokens` can still cut an answer short.
+also offers `tools`. `max_tokens` can still cut an answer short. The model does not see the schema: describe the
+fields in the prompt, or it may fill them with valid but useless values. For `/delegate`, a task type that implies JSON
+gets the constraint too, or no format when none can be enforced.
 
-Forced tool calls on Loom (`INFER-701`, off): for ids in `LOOM_TOOL_CHOICE_MODEL_IDS` the chat route compiles
-`tools` into the same kind of table when `tool_choice` is `required` or names a function. The set is empty
-until the package in `deploy/canary/loom/qwen4-tools-package` is live, and an id in it belongs in
-`LOOM_CONSTRAINED_MODEL_IDS` too. Every finished answer is then a call to an offered tool. A named function
+Forced tool calls on Loom (`INFER-701`): the chat route compiles
+`tools` into the same kind of table when `tool_choice` is `required` or names a function.
+Every finished answer is then a call to an offered tool. A named function
 gives one call; `required` may give several unless `parallel_tool_calls` is `false`. With `strict: true` the
 arguments satisfy the schema, or the request gets `400`. Without it, a rule that cannot be enforced is left
 to the model, and a list of tools that is too large for the table loses first the rules for values and then
 those for parameter names. A forced call cannot be combined with a JSON `response_format`. `max_tokens` can
-cut the answer off before the call is complete.
+cut the answer off before the call is complete. A call forced where none was needed gets invented arguments.
 
 **Turning thinking off from pi (`INFER-678`).** pi sends no thinking field unless the model entry has
 `"compat": { "thinkingFormat": "qwen-chat-template" }`, so `--thinking off` alone changes nothing.
@@ -1564,7 +1572,11 @@ non-zero so the broken runner is visible in systemd (Heimdall does not alert on 
 credential-bearing URLs must be https, or plain http to a loopback host (`127.0.0.1`, `localhost`,
 `[::1]`), without userinfo. `GATEWAY_READINESS_URL` may also be plain http to a Tailscale address that
 belongs to this machine, because the live gateway listens there. Any other plain-http gateway URL is a
-`runner-config` failure before any request, so the monitor key never leaves the machine in cleartext. The key
+`runner-config` failure before any request, so the monitor key never leaves the machine in cleartext.
+`HEIMDALL_SYNTHETIC_JOURNEYS_URL` may be plain http to Heimdall's Tailscale IPv4 address
+(`http://<address>:3033/api/synthetic-journeys`), because Heimdall serves plain http inside the tailnet,
+which encrypts it while Tailscale is up. A host name over plain http is refused (`delivery-config`, nothing sent), so use the
+address and not the MagicDNS name. The monitor key
 is sent only to `/models/residency`; public `/healthz` is called without it. Response bodies are read
 with a hard 64 KiB bound that stops the stream rather than buffering it. The
 Heimdall URL must also use the exact ingest path. Nothing from a response (model names, aliases, bodies) and no
@@ -1681,6 +1693,7 @@ HOMESERVER_KEY_DEFAULT_TPM=60000             # default tokens/min for a new key
 HOMESERVER_KEY_DEFAULT_DAILY_TOKENS=0        # default daily token budget (0 = unlimited)
 HOMESERVER_KEY_DEFAULT_MAX_PARALLEL=1        # default per-key in-flight cap
 HOMESERVER_WHISPER_URL=http://127.0.0.1:8092 # speech-to-text backend (POST /inference); for /v1/audio/transcriptions
+HOMESERVER_TTS_SOCKET=                       # INFER-706: UNIX socket of the Piper sidecar (deploy/tts), e.g. /run/gille-tts/tts.sock; empty = POST /v1/audio/speech is off
 HOMESERVER_PIANISSIMO_URL=                   # optional Pianissimo Swedish STT sidecar (e.g. http://127.0.0.1:8094); empty = model pianissimo-sv not offered
 HOMESERVER_AUDIO_CREDITS_PER_SECOND=50       # credits per second of audio: cost = ceil(duration) * this
 HOMESERVER_AUDIO_DEFAULT_LANGUAGE=auto       # language forwarded to whisper-server when client omits it

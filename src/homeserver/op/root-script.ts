@@ -98,7 +98,7 @@ case "$op" in
     # mint <run-id> <alias> <scope> <ttl-seconds> <credential-name>
     check_name "$1"; dir="/run/m5-op/$1"; alias="$2"; scope="$3"; ttl="$4"; name="$5"
     check_alias "$alias"; check_name "$name"
-    case "$scope" in admin|agent|ask|inference|monitor|render|maintenance) ;; *) echo "OP_RESULT=BAD_ARGS"; exit 0 ;; esac
+    case "$scope" in admin|agent|ask|inference|monitor|render|tts|maintenance) ;; *) echo "OP_RESULT=BAD_ARGS"; exit 0 ;; esac
     case "$ttl" in ""|*[!0-9]*) echo "OP_RESULT=BAD_ARGS"; exit 0 ;; esac
     gateway_pid
     install -d -m 0700 -o root -g root /run/m5-op

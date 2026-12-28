@@ -165,7 +165,8 @@ afterEach(() => rmSync(dir, { recursive: true, force: true }));
 
 const etc = () => join(prefix, "etc/krutrok-egress");
 
-describe.skipIf(!HAS_FLOCK)("krutrok egress install.sh", () => {
+// Each test runs the installer several times, which takes over 5 s on a loaded CI machine.
+describe.skipIf(!HAS_FLOCK)("krutrok egress install.sh", { timeout: 30_000 }, () => {
   it("installs, verifies a numeric-uid listing and only then opens admission", () => {
     const r = run("install");
     expect(r.stdout + r.stderr).toContain("installed and verified");
@@ -277,7 +278,7 @@ describe.skipIf(!HAS_FLOCK)("krutrok egress install.sh", () => {
     expect(run("remove").status).toBe(0);
     expect(existsSync(dropin)).toBe(false);
     expect(log()).toContain("reload ssh.service");
-  }, 30_000); // eight runs of the installer
+  });
 
   it("appends the include on its own line when nftables.conf lacks a final newline", () => {
     writeFileSync(join(prefix, "etc/nftables.conf"), "flush ruleset");

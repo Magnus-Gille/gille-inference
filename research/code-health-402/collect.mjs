@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { readFile, mkdir, mkdtemp, realpath, rm, writeFile, stat } from 'node:fs/promises';
+import { readFile, readdir, mkdir, mkdtemp, realpath, rm, writeFile, stat } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -27,7 +27,7 @@ import {
   attachUnusedConsumerEvidence,
   buildUnusedReferenceAudit,
   packageScriptPathsForEvidence,
-  qualifiedUnusedPayload,
+  unusedCandidateOutcome,
   validateUnusedCandidateRows,
   validateUnusedScope,
 } from './lib/unused.mjs';
@@ -41,20 +41,20 @@ import {
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(HERE, '../..');
 const CONTRACT_ROOT = path.resolve(ROOT, 'contracts/grimnir-code-health-v1');
-const EXPECTED_CI_WORKFLOW_DIGEST = '407d5fa03b87292bb20e3cfc06188f6f7a0f32ec2fdbbb5ef18fdee1ddc5132a';
-const EXPECTED_VENDOR_PROVENANCE_SHA256 = '92e9f60f34a8d279c6ad4d017a1adfa017bc79a814babee77b2ad82580cbe65f';
+const EXPECTED_CI_WORKFLOW_DIGEST = '641cf10fb3d1b8bb01c43195eea17ebf6a4d297ae631c482e24a35ff66c5eb48';
+const EXPECTED_VENDOR_PROVENANCE_SHA256 = '56e42194e78510563d50e5102176680a3033f606b0fdb644498b2ace06299d2e';
 const COMPLEXITY_THRESHOLD = 20;
 const PROCESS_TIMEOUT_MS = 60_000;
 const PROCESS_STDOUT_LIMIT = 10_000_000;
 const PROCESS_STDERR_LIMIT = 1_000_000;
 const STATIC_AND_METADATA_BUDGET_MS = 30_000;
+const CI_ATTEMPT_POOL_WIDTH = 8;
 /**
- * The Grimnir contract's coverage caps: per target and per snapshot. The suite runs as equal parts,
- * each one target; a part that fails or exceeds its cap makes the whole measurement failed.
+ * The Grimnir contract's coverage caps: per target and per snapshot. The suite runs as the
+ * targets declared in the coverage scope, one part of the suite each; a part that fails or exceeds its cap makes the whole measurement failed.
  */
 const COVERAGE_TARGET_BUDGET_MS = 180_000;
 const COVERAGE_BUDGET_MS = 600_000;
-const COVERAGE_PARTS = 3;
 const COVERAGE_SCOPE_PATH = 'research/code-health-402/coverage-scope.json';
 const EXPECTED_JOB_REFS = [refId('job-secret-scan'), refId('job-test')];
 const JOB_NAME_TO_REF = {
@@ -559,6 +559,10 @@ async function collectKnip({ outputRoot, observedAt, collectionRef, attempt, mod
   }) === 'complete';
   const candidateScopeQualified = analyzerComplete && candidateRowValidation.complete;
   const isQualified = !modified && graphQualified && candidateScopeQualified;
+  const outcome = unusedCandidateOutcome({
+    rows: findings, scope, analyzerComplete, modified, graphQualified, rowsValid: candidateRowValidation.complete,
+    completeInventory: audit.complete_source_inventory,
+  });
   const findingsEvidence = {
     status: !analyzerComplete ? 'failed' : !graphQualified ? 'complete-unqualified-graph'
       : !candidateRowValidation.complete ? 'complete-invalid-candidate-evidence' : 'complete-qualified-graph',
@@ -566,6 +570,7 @@ async function collectKnip({ outputRoot, observedAt, collectionRef, attempt, mod
     candidate_count: rows === null ? null : findings.length,
     raw_candidate_count: rows === null ? null : findings.length,
     qualified_candidate_count: isQualified ? qualifiedCandidates.length : null,
+    unqualified_candidate_count: outcome.payload?.graph_status === 'unqualified' ? outcome.payload.candidate_count : null,
     candidate_count_kind: 'raw-analyzer-rows-only',
     candidate_kinds: scope.candidate_kinds,
     out_of_domain_issue_kinds: scope.out_of_domain_issue_kinds,
@@ -602,11 +607,13 @@ async function collectKnip({ outputRoot, observedAt, collectionRef, attempt, mod
     dynamic_resolution_rules: scope.dynamic_resolution_rules,
   });
   const isValid = analyzerComplete && !modified;
+  const excludedRef = refId('unused-rows-with-consumers-or-out-of-domain');
   const slotValue = slot({
     name: 'unused_candidates', observedAt, unit: 'candidates',
-    status: isQualified ? 'measured' : isValid ? 'unknown' : 'failed',
-    reason: isQualified ? null : isValid ? REASON_TEXT.incompleteInput : (modified ? REASON_TEXT.incompleteInput : REASON_TEXT.producerError),
-    payload: qualifiedUnusedPayload(findings, isQualified, scope),
+    status: outcome.status,
+    reason: outcome.status === 'measured' ? null
+      : outcome.status === 'unknown' || modified ? REASON_TEXT.incompleteInput : REASON_TEXT.producerError,
+    payload: outcome.payload,
     source: isValid ? makeMetricSource({
       collectionRef: refId(`${collectionRef.slice(4)}-knip`), attempt,
       toolName: 'knip', toolVersion: knipVersion, language: 'typescript',
@@ -615,10 +622,11 @@ async function collectKnip({ outputRoot, observedAt, collectionRef, attempt, mod
     }) : null,
     population: isValid ? {
       included_refs: [refId('inventory-unused-candidates'), refId('unused-reference-audit')],
-      excluded_refs: [],
+      excluded_refs: outcome.payload?.graph_status === 'unqualified' ? [excludedRef] : [],
     } : null,
   });
   addArtifactRef(evidenceRefs, refId('inventory-unused-candidates'), findingsPath);
+  addArtifactRef(evidenceRefs, excludedRef, findingsPath);
   addArtifactRef(evidenceRefs, refId(`${collectionRef.slice(4)}-knip`), resultPath);
   addArtifactRef(evidenceRefs, refId('scope-tests-dynamic-and-operator-entrypoints'), scopePath);
   return { slot: slotValue, elapsedMs: run.elapsedMs, status: slotValue.status };
@@ -767,22 +775,22 @@ export function coverageSourceFiles(trackedFiles, scope) {
  * Run the declared tests in parts and merge their profiles into one summary. Stops at the first part
  * that does not pass: a partial profile is never merged into something that looks complete.
  */
-export async function runCoverageParts({ command, scratchRoot, runCommand = runProcess, parts = COVERAGE_PARTS, now = Date.now }) {
+export async function runCoverageParts({ command, scratchRoot, targets, runCommand = runProcess, now = Date.now }) {
   const base = ['run', '--config', 'research/code-health-402/vitest.coverage.config.mjs'];
   const blobs = path.join(scratchRoot, 'blobs');
   const deadline = now() + COVERAGE_BUDGET_MS;
   const steps = [
-    ...Array.from({ length: parts }, (_, index) => [
-      ...base, `--shard=${index + 1}/${parts}`, '--reporter=default', '--reporter=blob', `--outputFile.blob=${path.join(blobs, `${index + 1}.json`)}`,
-    ]),
-    [...base, `--mergeReports=${blobs}`, '--reporter=dot'],
+    ...targets.map((target, index) => ({ target, args: [
+      ...base, `--shard=${index + 1}/${targets.length}`, '--reporter=default', '--reporter=blob', `--outputFile.blob=${path.join(blobs, `${index + 1}.json`)}`,
+    ] })),
+    { target: null, args: [...base, `--mergeReports=${blobs}`, '--reporter=dot'] },
   ];
   const runs = [];
-  for (const args of steps) {
+  for (const { target, args } of steps) {
     const run = await runCommand(command, args, {
       extraEnv: { CODE_HEALTH_OUTPUT_DIR: scratchRoot }, timeoutMs: COVERAGE_TARGET_BUDGET_MS, deadline,
     });
-    runs.push({ ...run, args: args.map(arg => arg.replaceAll(scratchRoot, '[scratch]')) });
+    runs.push({ ...run, target, args: args.map(arg => arg.replaceAll(scratchRoot, '[scratch]')) });
     if (run.exitCode !== 0) break;
   }
   return { runs, complete: runs.length === steps.length && runs.every(run => run.exitCode === 0) };
@@ -809,7 +817,7 @@ async function collectCoverage({ outputRoot, observedAt, collectionRef, attempt,
   await rm(outputCoverageDir, { recursive: true, force: true });
   const command = path.resolve(ROOT, 'node_modules/.bin/vitest');
   const startedAt = isoSecond();
-  const { runs, complete } = await runCoverageParts({ command, scratchRoot });
+  const { runs, complete } = await runCoverageParts({ command, scratchRoot, targets: scope.targets });
   const elapsedMs = runs.reduce((sum, run) => sum + run.elapsedMs, 0);
   await writeText(outputRoot, testOutputPath, runs.map(run => `${run.stdout}\n${run.stderr}`).join('\n'));
   const configHash = await configDigest([
@@ -865,6 +873,7 @@ async function collectCoverage({ outputRoot, observedAt, collectionRef, attempt,
     started_at: startedAt,
     summary_present: summary !== null,
     parts: runs.map(run => ({
+      target: run.target,
       command: ['vitest', ...run.args],
       exit_code: run.exitCode,
       elapsed_ms: run.elapsedMs,
@@ -1047,10 +1056,19 @@ export async function gitWorkflowDigests(commits, {
   return result;
 }
 
+/** What the report must say about the CI collection, whatever state its slot ended in. */
+export function ciDiagnostics(ci) {
+  return [
+    ...(ci.status === 'measured' ? [] : [`CI collection state: ${ci.status}.`]),
+    ...(ci.unreadRuns > 0 ? [`First-attempt evidence is missing for ${ci.unreadRuns} of ${ci.selectedRuns} CI runs; they count as unknown.`] : []),
+  ];
+}
+
 export async function collectCi({
   outputRoot, observedAt, collectionRef, attempt, token, evidenceRefs, deadline,
   enumerateRuns = enumerateWorkflowRuns,
   fetchFirstAttempt = getFirstAttempt,
+  attemptPoolWidth = CI_ATTEMPT_POOL_WIDTH,
   workflowDigestForCommit = gitWorkflowDigest,
 }) {
   const inventoryPath = 'evidence/ci/inventory.json';
@@ -1135,7 +1153,7 @@ export async function collectCi({
           attemptResults[index] = {
             ok: true,
             attempt: await fetchFirstAttempt({
-              token, owner: 'Magnus-Gille', repo: 'gille-inference', runId: run.id, deadline: collectionDeadline,
+              token, owner: 'Magnus-Gille', repo: 'gille-inference', runId: run.id, listedRun: run, deadline: collectionDeadline,
             }),
           };
         } catch (error) {
@@ -1144,7 +1162,7 @@ export async function collectCi({
       }
     };
     await Promise.all(Array.from(
-      { length: Math.min(4, selectedForAttempts.length) },
+      { length: Math.min(attemptPoolWidth, selectedForAttempts.length) },
       () => fetchAttemptWorker(),
     ));
     for (let index = 0; index < selectedForAttempts.length; index += 1) {
@@ -1191,7 +1209,7 @@ export async function collectCi({
     });
     await writeJson(outputRoot, detailsPath, {
       first_attempts: complete.evidence.runs,
-      retry_policy: 'always request attempt 1; latest attempt is retained as context only',
+      retry_policy: 'jobs always come from attempt 1; status and conclusion come from the run list for a completed run that was never retried, otherwise from attempt 1; latest attempt is retained as context only',
       provider_conclusion_mapping: {
         success: 'success',
         failure: 'failure',
@@ -1230,6 +1248,7 @@ export async function collectCi({
       const runId = Number(run.run_ref.match(/gha-run-(\d+)-attempt-1/)?.[1]);
       if (Number.isSafeInteger(runId) && runId > 0) addRef(evidenceRefs, run.run_ref, { kind: 'github-run', run_id: runId, attempt: 1 });
     }
+    const readCounts = { unreadRuns: attemptErrors.length, selectedRuns: selectedForAttempts.length };
     if (unclassifiableFailures.length > 0) {
       return {
         slot: slot({
@@ -1238,9 +1257,10 @@ export async function collectCi({
         }),
         elapsedMs: Math.round(performance.now() - began),
         status: 'unknown',
+        ...readCounts,
       };
     }
-    return { slot: slotValue, elapsedMs: Math.round(performance.now() - began), status: 'measured' };
+    return { slot: slotValue, elapsedMs: Math.round(performance.now() - began), status: 'measured', ...readCounts };
   } catch (error) {
     await writeJson(outputRoot, inventoryPath, {
       status: 'failed',
@@ -1268,7 +1288,7 @@ export async function checkVendorContract(contractRoot = CONTRACT_ROOT) {
   if (digest(provenanceBytes) !== EXPECTED_VENDOR_PROVENANCE_SHA256) throw new Error('vendored contract provenance digest mismatch');
   const manifest = JSON.parse(provenanceBytes.toString('utf8'));
   if (manifest.contract_version !== '1.0' || manifest.source_repository !== 'Magnus-Gille/grimnir'
-    || manifest.source_revision !== '7df005ce952a52816597d9888da977d689a631fd' || manifest.files.length !== 10) {
+    || manifest.source_revision !== '0a36a7ae506326d4e7caf0765fe96c4930d89107' || manifest.files.length !== 10) {
     throw new Error('vendored contract provenance does not identify the frozen shared contract');
   }
   for (const item of manifest.files) {
@@ -1347,6 +1367,19 @@ async function ensureArtifactOutput(outputRoot) {
   await mkdir(path.join(resolved, 'snapshots'), { recursive: true, mode: 0o700 });
   await mkdir(path.join(resolved, 'evidence'), { recursive: true, mode: 0o700 });
   return resolved;
+}
+
+/**
+ * Index evidence files that no reference names, such as the summary of a failed coverage run. The
+ * consumer rejects a whole artifact that holds an unindexed file, which would hide the other metrics.
+ */
+export async function indexRemainingEvidence(outputRoot, evidenceRefs) {
+  const indexed = new Set(Object.values(evidenceRefs).filter(reference => reference.kind === 'artifact-file').map(reference => reference.path));
+  const entries = await readdir(path.join(outputRoot, 'evidence'), { recursive: true, withFileTypes: true });
+  const remaining = entries.filter(entry => entry.isFile())
+    .map(entry => path.relative(outputRoot, path.join(entry.parentPath, entry.name)).split(path.sep).join('/'))
+    .filter(file => !indexed.has(file)).sort();
+  for (const file of remaining) addArtifactRef(evidenceRefs, refId(`other-evidence-${createHash('sha256').update(file).digest('hex').slice(0, 32)}`), file);
 }
 
 export async function collectWithFallback({ name, unit, observedAt, outputRoot, evidenceRefs, collectMetric }) {
@@ -1474,7 +1507,7 @@ export async function collect({
     ci = await collectCi({ outputRoot, observedAt, collectionRef, attempt, token, evidenceRefs, deadline: pilotDeadline });
   }
   timings.push({ name: 'GitHub Actions 28-day first-attempt cohort', elapsed_ms: ci.elapsedMs, status: ci.status });
-  if (ci.status !== 'measured') errors.push(`CI collection state: ${ci.status}.`);
+  errors.push(...ciDiagnostics(ci));
   const staticMetadataElapsedMs = Math.round(performance.now() - pilotStarted);
   if (staticMetadataElapsedMs > STATIC_AND_METADATA_BUDGET_MS) errors.push(`Static and metadata collection exceeded the ${STATIC_AND_METADATA_BUDGET_MS} ms pilot budget.`);
 
@@ -1546,6 +1579,7 @@ export async function collect({
   }
   // Also index every stable expected job identity to its run/job evidence file.
   for (const jobRef of EXPECTED_JOB_REFS) addArtifactRef(evidenceRefs, jobRef, 'evidence/ci/first-attempt-details.json');
+  await indexRemainingEvidence(outputRoot, evidenceRefs);
   await validateEvidenceIndex(outputRoot, objective, evidenceRefs);
   await writeJson(outputRoot, 'evidence-index.json', { version: '1.0', refs: evidenceRefs });
   const manifest = {

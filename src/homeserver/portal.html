@@ -355,7 +355,7 @@
       <tr>
         <td><span class="badge mono">qwen4-35b-a3b-loom</span></td>
         <td>Qwen 4 35B-A3B on the AMD Loom engine &#8212; UD-Q4_K_XL, multimodal, thinking-capable, 256K context per request, up to 4 parallel requests</td>
-        <td>Under evaluation beside <span class="badge mono">qwen4-35b-a3b</span>; the id may disappear when the comparison ends. No exact token counting, JSON-constrained output, <span class="badge mono">stop</span> or forced tool calls (answered with 400; use <span class="badge mono">qwen4-35b-a3b</span> for JSON and stop). Check <span class="badge mono">/v1/models</span> for live availability</td>
+        <td>Under evaluation beside <span class="badge mono">qwen4-35b-a3b</span>; the id may disappear when the comparison ends. Enforces JSON with <span class="badge mono">response_format</span> (describe the fields in the prompt too) and forced tool calls with <span class="badge mono">tool_choice</span>, unless <span class="badge mono">max_tokens</span> cuts the answer off; what it cannot enforce at the moment is answered with 400. No exact token counting and no <span class="badge mono">stop</span> (400; use <span class="badge mono">qwen4-35b-a3b</span>). Check <span class="badge mono">/v1/models</span> for live availability</td>
         <td>~70&#8211;80<br><span style="font-size:11px;color:var(--muted)">release canary</span></td>
       </tr>
       <tr>
@@ -526,6 +526,11 @@
       <strong>billed per second of audio</strong> (not per token), up to 30&nbsp;min / 32&nbsp;MB per file.
       Where your <span class="badge mono">/v1/models</span> lists it, <span class="badge mono">model=pianissimo-sv</span>
       selects Klang Pianissimo instead: a fast Swedish-only model that runs on the CPU, billed the same way.
+    </p>
+    <p style="margin-top:10px;font-size:12.5px">
+      <strong>Text-to-speech:</strong> <span class="badge mono">piper-sv</span> &#8212; one Swedish voice on
+      the CPU, at <span class="badge mono">POST /v1/audio/speech</span>. It needs a separate speech-only key
+      and answers 404 until the owner has turned it on.
     </p>
     <p style="margin-top:4px;font-size:12.5px">
       <strong>Sharing the box:</strong> one machine, one GPU &#8212; requests are handled roughly one at a time,
@@ -958,6 +963,15 @@ for chunk in stream:
           <span class="badge">503 server_busy</span> with
           <span class="badge mono">busy_reason: "model_hold"</span> at once, and the message says when the
           reservation ends at the latest. Nothing is billed.
+        </p>
+        <p><strong>Text-to-speech (needs a speech-only key):</strong></p>
+        <pre>curl https://inference.example.com/v1/audio/speech \
+  -H "Authorization: Bearer $HS_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"model": "piper-sv", "input": "Hej!"}' -o hej.wav</pre>
+        <p>
+          Up to 2,000 characters per request, answered as one WAV file. Optional:
+          <span class="badge mono">speed</span> (0.5&#8211;2). One character counts as one token.
         </p>
         <p><strong>Speech-to-text (transcription):</strong></p>
         <pre>curl https://inference.example.com/v1/audio/transcriptions \

@@ -2,7 +2,7 @@
  * INFER-685: requests a Loom entry would answer without honouring what the caller asked for.
  *
  * loom-serve passes `response_format`, `stop` and `tool_choice` to the package's chat program and
- * documents that a program which does not read them ignores them. The pinned Qwen 4 package reads only
+ * documents that a program which does not read them ignores them. The stock Qwen 4 package reads only
  * the sampling fields, the thinking controls and `tool_choice: "none"`. A caller that asked for JSON
  * under a schema would therefore get ordinary text with HTTP 200, so the gateway refuses such a request
  * for a Loom entry with an error that names the field. The model is also never picked for a request
@@ -11,32 +11,40 @@
  * Not refused, because they tune an answer rather than promise its form: `min_p` and the penalties
  * (ignored by this package; see src/homeserver/README.md).
  *
- * INFER-694: a package that enforces an output constraint takes it compiled, in `constraint`. For the
- * ids in LOOM_CONSTRAINED_MODEL_IDS the gateway compiles `response_format` and sets that field itself.
- *
- * INFER-701: a later package also takes a forced tool call that way. For the ids in
- * LOOM_TOOL_CHOICE_MODEL_IDS the gateway compiles `tools` when `tool_choice` demands a call.
+ * INFER-694, INFER-701: our changed package enforces an output constraint that it takes compiled, in
+ * `constraint`. The gateway then compiles `response_format`, or `tools` when `tool_choice` demands a
+ * call, and sets that field itself. It does so only while the roster's attestation says that this
+ * package is served (loomConstraintIds): the stock package ignores the field without an error.
  */
 
 import { createHash } from "node:crypto";
 
 import { compileResponseFormat, UnsupportedSchemaError, type JsonValue, type ResponseFormat } from "./json-constraint.js";
+import { readAttestedManifest } from "./grant-only-models.js";
 import { compileToolChoice, type FunctionTool, type ToolChoice } from "./tool-call-constraint.js";
 
 /** Served ids whose engine is Loom. Update together with the roster. */
 export const LOOM_MODEL_IDS: ReadonlySet<string> = new Set(["qwen4-35b-a3b-loom"]);
 
 /**
- * Loom ids whose installed package enforces `constraint` (INFER-693). Empty until such a package is
- * live: the stock package ignores the field, so an id listed too early would lose the guarantee.
+ * Package manifests whose programs enforce JSON formats and forced tool calls, by sha256:
+ * deploy/canary/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-sdk-0.3.0.json. A new package gets its own line
+ * after its own measurement. The tables in json-constraint.ts and tool-call-constraint.ts must match it.
  */
-export const LOOM_CONSTRAINED_MODEL_IDS: ReadonlySet<string> = new Set<string>();
+export const LOOM_CONSTRAINT_MANIFESTS: ReadonlySet<string> = new Set([
+  "6a12716d98d2fc8a634c99d99dd64cb9f521e26d1815c18cfe1eadc28fa2366b",
+]);
 
-/**
- * Loom ids whose installed package enforces a forced tool call (INFER-701). Empty until the package in
- * deploy/canary/loom/qwen4-tools-package is live. That package also enforces JSON formats.
- */
-export const LOOM_TOOL_CHOICE_MODEL_IDS: ReadonlySet<string> = new Set<string>();
+const NONE: ReadonlySet<string> = new Set<string>();
+
+/** `model` when the package served for it now enforces constraints, otherwise nothing. */
+export function loomConstraintIds(
+  cfg: { modelAttestationDir?: string; modelAttestationOwnerUid?: number }, model: string | null | undefined,
+): ReadonlySet<string> {
+  if (model === null || model === undefined || !LOOM_MODEL_IDS.has(model)) return NONE;
+  const manifest = readAttestedManifest(cfg.modelAttestationDir ?? "", model, cfg.modelAttestationOwnerUid ?? 0);
+  return manifest !== null && LOOM_CONSTRAINT_MANIFESTS.has(manifest) ? new Set([model]) : NONE;
+}
 
 function present(value: unknown): boolean {
   return value !== undefined && value !== null && value !== "";
@@ -121,13 +129,14 @@ function prepareToolChoice(model: string, body: Record<string, unknown>): LoomRe
 }
 
 /**
- * Prepares a chat request for a Loom entry, or says why it cannot be served as asked. A JSON format is
- * or a forced tool call is compiled into `constraint` where the package enforces it. A caller never supplies `constraint`.
+ * Prepares a chat request for a Loom entry, or says why it cannot be served as asked. A JSON format
+ * or a forced tool call is compiled into `constraint` where the package enforces it. A caller never
+ * supplies `constraint`.
  */
 export function prepareLoomRequest(
   model: string | null, body: Record<string, unknown>,
-  constrainedIds: ReadonlySet<string> = LOOM_CONSTRAINED_MODEL_IDS,
-  toolChoiceIds: ReadonlySet<string> = LOOM_TOOL_CHOICE_MODEL_IDS,
+  constrainedIds: ReadonlySet<string> = NONE,
+  toolChoiceIds: ReadonlySet<string> = NONE,
 ): LoomRefusal | null {
   if (model === null || !LOOM_MODEL_IDS.has(model)) return null;
   if (body["constraint"] !== undefined) {
@@ -162,6 +171,23 @@ export function prepareLoomRequest(
     return refuse(`'${model}' cannot enforce this schema: ${error.message}`);
   }
   return null;
+}
+
+/**
+ * What a delegated call sends for `format`. Other engines take the format as it is. A Loom entry gets
+ * it with its table. Where it cannot be enforced, a format that only the task type implied is left out,
+ * and one that the caller asked for is an error.
+ */
+export function delegatedFormat<Format>(
+  cfg: Parameters<typeof loomConstraintIds>[0], model: string, format: Format | undefined, explicit: boolean,
+): { responseFormat?: Format; constraint?: string } {
+  if (format === undefined) return {};
+  if (!LOOM_MODEL_IDS.has(model)) return { responseFormat: format };
+  const body: Record<string, unknown> = { response_format: format };
+  const refusal = prepareLoomRequest(model, body, loomConstraintIds(cfg, model));
+  if (refusal === null) return { responseFormat: format, ...(body["constraint"] === undefined ? {} : { constraint: body["constraint"] as string }) };
+  if (explicit) throw new Error(refusal.message);
+  return {};
 }
 
 /** The first field this request relies on that the Loom entry would ignore, or null. */

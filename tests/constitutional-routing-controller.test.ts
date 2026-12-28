@@ -522,8 +522,6 @@ describe("constitutional micro-routing controller", () => {
         authority.reader,
         recoveryCapability(parentTable as ReturnType<typeof fakeStore>, synthetic.recoveryPrivateKey, synthetic.authorizationDigest, synthetic.snapshot),
         () => undefined,
-        undefined,
-        { durationMs: 150 },
       );
       expect(watchdog.tick().outcome).toBe("reverted");
       expect(routeDb.read()).toBe(baseline);

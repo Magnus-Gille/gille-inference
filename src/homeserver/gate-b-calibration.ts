@@ -47,17 +47,30 @@ const MODEL_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 /**
  * Build the run order: models without a declared budget, then five cycles of each big model, then
  * at most six pairwise swaps. Fails closed when the plan leaves the roster or the load ceiling.
+ *
+ * `only` (INFER-690) replaces both default groups: five cycles of each named model and nothing
+ * else. Without it a model whose declared budget is an estimate could never be measured, because
+ * the default plan skips every budgeted model outside the big three. A named model must have a
+ * budget, since that is what the headroom checks go by.
  */
 export function buildGateBPlan(input: {
   roster: Iterable<string>;
   budgeted: ReadonlySet<string>;
   big?: readonly string[];
+  only?: readonly string[];
   pairs?: ReadonlyArray<readonly [string, string]>;
 }): GateBPlan {
   const roster = [...new Set(input.roster)].sort();
   for (const model of roster) if (!MODEL_ID.test(model)) throw new Error("the roster holds a model id of an unexpected shape");
   const inRoster = new Set(roster);
-  const big = [...(input.big ?? DEFAULT_BIG_MODELS)];
+  if (input.only !== undefined) {
+    if (input.only.length === 0 || new Set(input.only).size !== input.only.length) throw new Error("the chosen models must be named once each");
+    for (const model of input.only) {
+      if (!inRoster.has(model)) throw new Error(`chosen model ${model} is not in the live roster`);
+      if (!input.budgeted.has(model)) throw new Error(`chosen model ${model} has no declared budget; the default plan measures it`);
+    }
+  }
+  const big = [...(input.only ?? input.big ?? DEFAULT_BIG_MODELS)];
   for (const model of big) if (!inRoster.has(model)) throw new Error(`big model ${model} is not in the live roster`);
   const pairs = (input.pairs ?? []).map(([a, b]) => [a, b] as [string, string]);
   if (pairs.length > GATE_B_LIMITS.maxPairs) throw new Error(`at most ${GATE_B_LIMITS.maxPairs} pairwise swaps are approved`);
@@ -67,7 +80,7 @@ export function buildGateBPlan(input: {
   }
   const unbudgeted = roster.filter((model) => !input.budgeted.has(model));
   const steps: GateBStep[] = [
-    ...unbudgeted.map((model) => ({ kind: "unbudgeted" as const, model })),
+    ...(input.only !== undefined ? [] : unbudgeted).map((model) => ({ kind: "unbudgeted" as const, model })),
     ...big.flatMap((model) => Array.from({ length: GATE_B_LIMITS.bigModelCycles }, (_, i) => ({ kind: "cycle" as const, model, cycle: i + 1 }))),
     ...pairs.map(([model, partner]) => ({ kind: "pair" as const, model, partner })),
   ];

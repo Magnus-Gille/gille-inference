@@ -28,6 +28,7 @@ import type { ErrorEntry } from "../errors.js";
 import { OpError } from "../errors.js";
 import type { CommandResult } from "../host.js";
 import { swedishTime, v } from "../journal.js";
+import { openRun } from "../state.js";
 import type { DryRunReport, FinishReport, PlanStep, Procedure, ProcedureContext } from "../procedure.js";
 import { GATE_B_ROSTER_PATTERN, rootResult, rootScript } from "../root-script.js";
 import { showUnit, type UnitSpec } from "../systemd.js";
@@ -70,6 +71,7 @@ export const GATE_B_ERRORS: Record<string, ErrorEntry> = {
   SNAPSHOT_EMPTY: { meaning: "Snapshoten innehåller ingen roster eller ingen budgetrad.", next: "Stanna och lämna kvittot till en agent; konfigurationen ser inte ut som väntat." },
   SNAPSHOT_MODE: { meaning: "~/gate-b eller en snapshotfil har fel rättigheter efter skrivning.", next: "Kör `run` igen; upprepas felet, lämna kvittot till en agent." },
   LISTENER_MISMATCH: { meaning: "Lyssnaren på gatewayens adress (eller llama-swaps 8091) tillhör inte rätt tjänst.", next: "Stanna. Lämna kvittot till en agent; nyckeln får bara gå till gatewayens egen lyssnare." },
+  MODELS_MISMATCH: { meaning: "En pågående gate B-körning är bunden till ett annat modellval än det som angavs.", next: "Kör utan --models för att återuppta samma körning, eller avsluta/avbryt den först med `finish`/`abort`." },
   RECEIPT_MISSING: { meaning: "Runnerns receipt.json saknas eller går inte att läsa.", next: "Kör `status` och läs journalen; kör sedan `abort` och lämna kvittot till en agent." },
 };
 
@@ -108,7 +110,8 @@ export function listenerPids(ssOutput: string, origin: string): number[] {
   return [...pids];
 }
 
-export function createGateBProcedure(paths: GateBPaths = DEFAULT_GATE_B_PATHS): Procedure {
+/** `models`: measure five cycles of exactly these instead of the default plan (INFER-690). */
+export function createGateBProcedure(paths: GateBPaths = DEFAULT_GATE_B_PATHS, models?: string): Procedure {
   let snapshot: { roster: string[]; envText: string; sha256: string; origin: string } | null = null;
   let liveRelease: string | null = null;
 
@@ -117,6 +120,14 @@ export function createGateBProcedure(paths: GateBPaths = DEFAULT_GATE_B_PATHS): 
     const sha = text?.trim() ?? "";
     if (!/^[0-9a-f]{7,40}$/.test(sha)) throw new OpError("LIVE_TREE_MISSING");
     return sha;
+  };
+
+  /** The run's own choice, saved when it was created; an open run is never re-bound to another one. */
+  const modelsOf = (ctx: Pick<ProcedureContext, "state">): string | null => {
+    const saved = ctx.state.data["models"];
+    const bound = typeof saved === "string" && saved !== "" ? saved : null;
+    if (models !== undefined && models !== bound) throw new OpError("MODELS_MISMATCH", [`körningen: ${v(bound ?? "standardplanen")}`, `angivet: ${v(models)}`]);
+    return bound;
   };
 
   const unitFor = (ctx: ProcedureContext, mode: "dry-run" | "start"): UnitSpec => {
@@ -147,7 +158,8 @@ export function createGateBProcedure(paths: GateBPaths = DEFAULT_GATE_B_PATHS): 
       const gatewayCommit = ctx.state.data["approvedGateway"];
       if (typeof gatewayCommit === "string" && /^[0-9a-f]{40}$/.test(gatewayCommit)) environment["GATE_B_APPROVED_GATEWAY"] = gatewayCommit;
     }
-    const base = [ctx.node, "--import", "tsx", "scripts/gate-b-calibration.ts"];
+    const chosen = modelsOf(ctx);
+    const base = [ctx.node, "--import", "tsx", "scripts/gate-b-calibration.ts", ...(chosen === null ? [] : ["--models", chosen])];
     const windowEnd = typeof ctx.state.data["windowEnd"] === "string" ? ctx.state.data["windowEnd"] : "";
     return {
       name: ctx.state.runId,
@@ -174,51 +186,59 @@ export function createGateBProcedure(paths: GateBPaths = DEFAULT_GATE_B_PATHS): 
     keyMinRemainingAtStartSeconds: RUNTIME_MAX_SECONDS + STOP_TIMEOUT_SECONDS + KEY_MARGIN_SECONDS,
     minStopTimeoutSeconds: STOP_TIMEOUT_SECONDS,
     errors: GATE_B_ERRORS,
+    ...(models === undefined ? {} : { planRunArgs: ["--models", models], initialData: { models } }),
 
-    planSteps: () => [
-      { title: "Kontrollera checkouten (ren, mergad på origin/main, node_modules = lockfil). Ändrar inget.", why: "Enheten kör koden härifrån; fel kod ska stoppas innan något händer." },
-      { title: "Läsande kontroller utan sudo: systemd-version, skyddade tjänster, gatewayens MainPID, minne ≥ 8 GiB, oom_kill, live-release, inga andra gate-b-enheter.", why: "Gate B får bara starta på en frisk box." },
-      {
-        title: "Sanerad snapshot till ~/gate-b (0700/0600) och lyssnarkontroll.",
-        why: "Runnern får bara roster-id:n och fyra gateway-inställningar, aldrig hemligheter; nyckeln får bara gå till gatewayens egen lyssnare.",
-        root: [
-          `/bin/sh -s -- snapshot-config ${paths.liveConfig}   (rotskriptet: engångsläsning → sha256sum + grep -E '${ROSTER_PATTERN}')`,
-          `grep -E '${GATEWAY_INPUTS_PATTERN}' ${paths.gatewayEnv}`,
-          "ss -ltnpH",
-          "cat /proc/<lyssnar-pid>/cgroup",
-        ],
-      },
-      {
-        title: `Kortlivad maintenance-nyckel op-gate-b-<körning>-k<n>, giltig ${KEY_TTL_SECONDS / 3600} h, skrivs av root till /run/m5-op/<körning>/maintenance-key.`,
-        why: "Gate B måste öppna underhållsfönstret. Nyckeln visas aldrig och återkallas efter verifierat slut.",
-        root: ["/bin/sh -s -- mint <körning> <alias> maintenance 14400 maintenance-key   (rotskriptet)"],
-      },
-      {
-        title: "Torrkörning i enhetens exakta identitet och miljö, med --check-key (en GET /admin/maintenance/window).",
-        why: "Bevisar att nyckeln når underhållsrutterna, att inget fönster är aktivt, roster, ≤ 39 laddningar, tjänster och release innan något startas.",
-        root: ["systemd-run --unit=<körning>-dryrun --pipe --wait --collect --uid=magnus -p LoadCredential=maintenance-key:/run/m5-op/<körning>/maintenance-key … node --import tsx scripts/gate-b-calibration.ts --dry-run --check-key"],
-      },
-      { title: "Du skriver gate-b för att starta.", why: "En enda medveten bekräftelse." },
-      {
-        title: `Start av <körning>.service: RuntimeMaxSec=${RUNTIME_MAX_SECONDS}s, TimeoutStopSec=${STOP_TIMEOUT_SECONDS / 60}min, KillMode=mixed, NoNewPrivileges, nyckeln via LoadCredential; källfilen tas bort när enheten är aktiv.`,
-        why: "Runnern mäter, återställer residenten och släpper fönstret själv; fönstret slutar senast 3 h efter start.",
-        root: ["systemd-run --unit=<körning> … --window-end <start+3h> --out-root ~/gate-b/runs/<körning>", "/bin/sh -s -- remove-key <körning> maintenance-key"],
-      },
-      { title: "status: enhetens läge och journalen (bara runnerns egna rader), ingen pager.", why: "Följa körningen utan att läsa systemd-utdata." },
-      {
-        title: "finish: väntar på exit, kontrollerar receipt.json (fönster släppt, resident återställd) och llama-swap /running, återkallar sedan nyckeln och skriver ut tabellen för INFER-352.",
-        why: "Nyckeln återkallas först när sluttillståndet är bevisat.",
-        root: ["/bin/sh -s -- inventory", "/bin/sh -s -- revoke op-gate-b-<körning>-k<n>", "/bin/sh -s -- remove-run <körning>"],
-      },
-      {
-        title: "abort (från vilket läge som helst): stoppar enheten snällt, rapporterar fönster och resident, återkallar alla op-gate-b-* och tömmer /run/m5-op.",
-        why: "Inga föräldralösa nycklar, enheter eller filer. Verktyget laddar aldrig modeller själv (INFER-563); ett fönster som hålls släpps av servern vid sin TTL.",
-        root: ["systemctl stop <körning>.service", "/bin/sh -s -- revoke <alias>"],
-      },
-    ] satisfies PlanStep[],
+    planSteps: (ctx) => {
+      const open = openRun(ctx.host, "gate-b");
+      const chosen = open === null ? (models ?? null) : modelsOf({ state: open });
+      return [
+        ...(chosen === null ? [] : [{ title: `Mäter bara ${v(chosen)}, fem laddningar var, i stället för standardplanen.`, why: "Ersätter en uppskattad budget med en mätt (INFER-690)." }]),
+        { title: "Kontrollera checkouten (ren, mergad på origin/main, node_modules = lockfil). Ändrar inget.", why: "Enheten kör koden härifrån; fel kod ska stoppas innan något händer." },
+        { title: "Läsande kontroller utan sudo: systemd-version, skyddade tjänster, gatewayens MainPID, minne ≥ 8 GiB, oom_kill, live-release, inga andra gate-b-enheter.", why: "Gate B får bara starta på en frisk box." },
+        {
+          title: "Sanerad snapshot till ~/gate-b (0700/0600) och lyssnarkontroll.",
+          why: "Runnern får bara roster-id:n och fyra gateway-inställningar, aldrig hemligheter; nyckeln får bara gå till gatewayens egen lyssnare.",
+          root: [
+            `/bin/sh -s -- snapshot-config ${paths.liveConfig}   (rotskriptet: engångsläsning → sha256sum + grep -E '${ROSTER_PATTERN}')`,
+            `grep -E '${GATEWAY_INPUTS_PATTERN}' ${paths.gatewayEnv}`,
+            "ss -ltnpH",
+            "cat /proc/<lyssnar-pid>/cgroup",
+          ],
+        },
+        {
+          title: `Kortlivad maintenance-nyckel op-gate-b-<körning>-k<n>, giltig ${KEY_TTL_SECONDS / 3600} h, skrivs av root till /run/m5-op/<körning>/maintenance-key.`,
+          why: "Gate B måste öppna underhållsfönstret. Nyckeln visas aldrig och återkallas efter verifierat slut.",
+          root: ["/bin/sh -s -- mint <körning> <alias> maintenance 14400 maintenance-key   (rotskriptet)"],
+        },
+        {
+          title: "Torrkörning i enhetens exakta identitet och miljö, med --check-key (en GET /admin/maintenance/window).",
+          why: "Bevisar att nyckeln når underhållsrutterna, att inget fönster är aktivt, roster, ≤ 39 laddningar, tjänster och release innan något startas.",
+          root: ["systemd-run --unit=<körning>-dryrun --pipe --wait --collect --uid=magnus -p LoadCredential=maintenance-key:/run/m5-op/<körning>/maintenance-key … node --import tsx scripts/gate-b-calibration.ts --dry-run --check-key"],
+        },
+        { title: "Du skriver gate-b för att starta.", why: "En enda medveten bekräftelse." },
+        {
+          title: `Start av <körning>.service: RuntimeMaxSec=${RUNTIME_MAX_SECONDS}s, TimeoutStopSec=${STOP_TIMEOUT_SECONDS / 60}min, KillMode=mixed, NoNewPrivileges, nyckeln via LoadCredential; källfilen tas bort när enheten är aktiv.`,
+          why: "Runnern mäter, återställer residenten och släpper fönstret själv; fönstret slutar senast 3 h efter start.",
+          root: ["systemd-run --unit=<körning> … --window-end <start+3h> --out-root ~/gate-b/runs/<körning>", "/bin/sh -s -- remove-key <körning> maintenance-key"],
+        },
+        { title: "status: enhetens läge och journalen (bara runnerns egna rader), ingen pager.", why: "Följa körningen utan att läsa systemd-utdata." },
+        {
+          title: "finish: väntar på exit, kontrollerar receipt.json (fönster släppt, resident återställd) och llama-swap /running, återkallar sedan nyckeln och skriver ut tabellen för INFER-352.",
+          why: "Nyckeln återkallas först när sluttillståndet är bevisat.",
+          root: ["/bin/sh -s -- inventory", "/bin/sh -s -- revoke op-gate-b-<körning>-k<n>", "/bin/sh -s -- remove-run <körning>"],
+        },
+        {
+          title: "abort (från vilket läge som helst): stoppar enheten snällt, rapporterar fönster och resident, återkallar alla op-gate-b-* och tömmer /run/m5-op.",
+          why: "Inga föräldralösa nycklar, enheter eller filer. Verktyget laddar aldrig modeller själv (INFER-563); ett fönster som hålls släpps av servern vid sin TTL.",
+          root: ["systemctl stop <körning>.service", "/bin/sh -s -- revoke <alias>"],
+        },
+      ] satisfies PlanStep[];
+    },
 
     async preflight(ctx) {
       const out: string[] = [];
+      const chosen = modelsOf(ctx); // a conflicting --models stops here, before sudo
+      if (chosen !== null) out.push(`Valda modeller: ${v(chosen)}`);
       liveRelease = readLiveRelease(ctx);
       out.push(`Live-release: ${v(liveRelease.slice(0, 12))}`);
       for (const unit of PROTECTED_UNITS) {
@@ -323,7 +343,8 @@ export function createGateBProcedure(paths: GateBPaths = DEFAULT_GATE_B_PATHS): 
       const gateway = /^[0-9a-f]{40}$/.test(deployed) ? deployed.slice(0, 12) : "";
       if (gateway !== "") ctx.state.data["approvedGateway"] = deployed;
       else delete ctx.state.data["approvedGateway"];
-      return { config: s("configSha12"), loads: s("loads"), gateway };
+      const chosen = modelsOf(ctx);
+      return { config: s("configSha12"), loads: s("loads"), gateway, ...(chosen === null ? {} : { models: chosen }) };
     },
 
     // Before beforeStart this is the earliest possible end if started now.
@@ -347,7 +368,7 @@ export function createGateBProcedure(paths: GateBPaths = DEFAULT_GATE_B_PATHS): 
       if (keyCheck?.httpStatus === 200 && keyCheck.windowActive === true) return { lines: ["Nyckelkontroll: OK, men ett fönster är aktivt."], problems: [], keyCode: "WINDOW_ACTIVE" };
       if (keyCheck?.httpStatus !== 200 || keyCheck.windowActive !== false) problems.push(`nyckelkontrollen gick inte igenom (HTTP ${v(keyCheck?.httpStatus ?? "inget svar")})`);
 
-      const plan = (r["plan"] ?? {}) as { loads?: unknown; roster?: unknown; unbudgeted?: unknown; steps?: unknown };
+      const plan = (r["plan"] ?? {}) as { loads?: unknown; roster?: unknown; unbudgeted?: unknown; steps?: unknown; cycled?: unknown };
       const roster = Array.isArray(plan.roster) ? plan.roster.filter((x): x is string => typeof x === "string") : [];
       const unbudgeted = Array.isArray(plan.unbudgeted) ? plan.unbudgeted.filter((x): x is string => typeof x === "string") : [];
       const loads = typeof plan.loads === "number" ? plan.loads : Number.NaN;
@@ -361,6 +382,8 @@ export function createGateBProcedure(paths: GateBPaths = DEFAULT_GATE_B_PATHS): 
       if (want === null || r["gatewayOrigin"] !== want.origin) problems.push(`gatewayOrigin ${v(r["gatewayOrigin"])} matchar inte lyssnaren`);
       if (want === null || [...roster].sort().join(",") !== [...want.roster].sort().join(",")) problems.push("rostern skiljer sig från snapshoten");
       if (!(loads >= 1 && loads <= MAX_PLANNED_LOADS)) problems.push(`antal laddningar ${v(loads)} är inte 1–${MAX_PLANNED_LOADS}`);
+      const chosen = modelsOf(ctx);
+      if (chosen !== null && (!Array.isArray(plan.cycled) || plan.cycled.join(",") !== chosen)) problems.push("runnerns plan gäller inte de valda modellerna");
       if (protectedUnits.length !== PROTECTED_UNITS.length || protectedUnits.some((u) => u.activeState !== "active")) problems.push("inte alla skyddade tjänster aktiva");
       if (liveRelease === null || r["liveRelease"] !== liveRelease) problems.push("live-release skiljer sig från .deployed-commit");
       if (r["runnerRelease"] !== ctx.state.sha) problems.push("runnerns commit är inte den verifierade checkouten");
@@ -376,6 +399,7 @@ export function createGateBProcedure(paths: GateBPaths = DEFAULT_GATE_B_PATHS): 
       const out = [
         `Nyckel: bekräftad, inget fönster aktivt.`,
         `Modeller: ${roster.length} i rostern${unbudgeted.length > 0 ? `, ${unbudgeted.length} utan budget (${v(unbudgeted.join(", "))})` : ""}.`,
+        ...(chosen === null ? [] : [`Mäts: ${v(chosen)}, fem laddningar var.`]),
         `Laddningar: ${v(loads)} av högst ${MAX_PLANNED_LOADS} (den 40:e är reserverad för återställning).`,
         `Release: live ${v(String(r["liveRelease"] ?? "").slice(0, 12))}, runner ${v(ctx.state.sha.slice(0, 12))}. Användbart minne: ${v(r["usableGiB"])} GiB.`,
         `Om du startar nu: M5:ans modeller är upptagna för alla andra från ca ${v(swedishTime(startMs))} till senast ${v(swedishTime(startMs + (WINDOW_SECONDS - 120) * 1000))} (svensk tid). Nyckeln gäller till ${v(ctx.state.keyExpiresAt === null ? "-" : swedishTime(ctx.state.keyExpiresAt))}.`,

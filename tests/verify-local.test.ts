@@ -6,7 +6,7 @@ import { buildManifest, parseWorkflowJobs, runChecks, validateReceipt } from '..
 
 function workflowFixtureRoot(root = fs.mkdtempSync(path.join(os.tmpdir(), 'verify-local-fixture-'))) {
   fs.mkdirSync(path.join(root, '.github/workflows'), { recursive: true });
-  for (const file of ['accounted-host-policy.yml','ci.yml','cgroup-stop-proof.yml','code-health.yml','code-loop-recovery.yml','dependency-compatibility.yml','evals-runner.yml','gate-d-sandbox.yml','gpu-launcher.yml','host-arbiter.yml','m5-observe-isolation.yml','observer-test-host.yml','producer-activity.yml','producer-channel.yml','proxy-activity.yml','portal-visual.yml','restart-guard.yml','runtime-producer-channel.yml','keyvault-macos.yml'])
+  for (const file of ['accounted-host-policy.yml','ci.yml','cgroup-stop-proof.yml','code-health.yml','code-loop-recovery.yml','dependency-compatibility.yml','evals-runner.yml','gate-d-sandbox.yml','gpu-launcher.yml','host-arbiter.yml','m5-observe-isolation.yml','observer-test-host.yml','producer-activity.yml','producer-channel.yml','proxy-activity.yml','portal-visual.yml','restart-guard.yml','runtime-producer-channel.yml','keyvault-macos.yml','secret-scan-branches.yml'])
     fs.copyFileSync(path.join(process.cwd(), `.github/workflows/${file}`), path.join(root, `.github/workflows/${file}`));
   return root;
 }
@@ -87,8 +87,31 @@ describe('local verification manifest', () => {
       expect(manifest.checks.find(({ workflowName }) => workflowName === 'Informational code health')?.status).toBe('conformance-only');
       expect(manifest.checks.map(({ workflowName, rawName }) => `${workflowName} / ${rawName}`)).toContain('Native code-loop recovery / Real manager and cage recovery');
       expect(manifest.checks.map(({ workflowName, rawName }) => `${workflowName} / ${rawName}`)).toContain('Portal visual verification / Portal desktop and mobile states');
-      expect(manifest.checks).toHaveLength(22);
+      expect(manifest.checks).toHaveLength(23);
       expect(manifest.clientCompatibility).toEqual({ present: false, reason: 'workflow-absent-at-invoked-revision' });
+    } finally { fs.rmSync(root, { recursive: true, force: true }); }
+  });
+
+  it('requires an unfiltered all-branches secret scan without tying a receipt to other branches', () => {
+    const root = workflowFixtureRoot();
+    try {
+      for (const event of ['push', 'pull_request']) {
+        const check = buildManifest({ root, event, branch: 'main' } as any).checks.find((entry: any) => entry.workflowFile === 'secret-scan-branches.yml');
+        expect(check?.appliesToInvocation).toBe(false);
+      }
+      const workflowPath = path.join(root, '.github/workflows/secret-scan-branches.yml');
+      const source = fs.readFileSync(workflowPath, 'utf8');
+      const rejects = (from: string, to: string, message: RegExp) => {
+        expect(source).toContain(from);
+        fs.writeFileSync(workflowPath, source.replace(from, to));
+        expect(() => buildManifest({ root, event: 'push', branch: 'main' })).toThrow(message);
+      };
+      rejects('  push:\n', '  push:\n    branches: [main]\n', /must run on every push/);
+      rejects('  push:\n', "  push:\n      paths-ignore: ['docs/**']\n", /must run on every push/);
+      rejects('    timeout-minutes: 10\n', "    timeout-minutes: 10\n    if: github.ref == 'refs/heads/main'\n", /must run on every push/);
+      rejects('    timeout-minutes: 10\n', '    timeout-minutes: 10\n    "if": false\n', /must run on every push/);
+      rejects('          fetch-depth: 0\n', '          fetch-depth: 1\n', /must check out all history/);
+      rejects('scripts/scan-branch-secrets.sh .', 'true', /no longer runs/);
     } finally { fs.rmSync(root, { recursive: true, force: true }); }
   });
 
@@ -169,7 +192,7 @@ describe('local verification manifest', () => {
       const manifest = buildManifest({ root, event: 'pull_request' });
       expect(manifest.checks.filter((check: any) => check.workflowFile === 'client-compatibility.yml').map((check: any) => check.rawName))
         .toEqual(['Client Node 18', 'Client Node 22']);
-      expect(manifest.checks).toHaveLength(24);
+      expect(manifest.checks).toHaveLength(25);
     } finally { fs.rmSync(root, { recursive: true, force: true }); }
   });
 
@@ -181,7 +204,7 @@ describe('local verification manifest', () => {
       const manifest = buildManifest({ root, event: 'pull_request' });
       expect(manifest.checks.filter((check: any) => check.workflowFile === 'client-compatibility.yml').map((check: any) => check.rawName))
         .toEqual(['Client Node 18', 'Client Node 22']);
-      expect(manifest.checks).toHaveLength(24);
+      expect(manifest.checks).toHaveLength(25);
     } finally { fs.rmSync(root, { recursive: true, force: true }); }
   });
 

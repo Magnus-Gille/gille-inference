@@ -141,4 +141,21 @@ describe("ADR-008 journal-v1 conformance", () => {
     contentLeak.entries[1].receipt_digest = digestJson(contentLeak.entries[1], "receipt_digest");
     expect(() => validateJournalV1(contentLeak, constitution, coverage, attestations)).toThrow(/content-blind|receipt/);
   });
+
+  it.each<[reason: string, edit: (journal: any, at: (phase: string) => any) => void]>([
+    ["watch deadline exceeds constitutional bound", (journal, at) => { journal.binding.canary.watch_deadline = at("prepare").recorded_at; }],
+    ["commit occurred before watch completion", (_journal, at) => { at("commit").recorded_at = at("watch").recorded_at; }],
+  ])("rejects a re-digested journal that breaks the watch window: %s", (reason, edit) => {
+    const journal = fixture("journal-happy-commit.json") as any;
+    edit(journal, (phase) => journal.entries.find((entry: any) => entry.phase === phase));
+    journal.binding_digest = digestJson(journal.binding);
+    let previous: string | null = null;
+    for (const entry of journal.entries) {
+      entry.binding_digest = journal.binding_digest;
+      entry.previous_receipt_digest = previous;
+      entry.receipt_digest = digestJson(entry, "receipt_digest");
+      previous = entry.receipt_digest;
+    }
+    expect(() => validateJournalV1(journal, constitution, coverage, attestations)).toThrow(reason);
+  });
 });

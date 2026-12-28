@@ -145,6 +145,16 @@ describe("release-canary-suite", () => {
     expect(unique.passed).toBe(true);
   });
 
+  it("repeats one series of distinct first lines with --paired-prompts", async () => {
+    const run = pythonUnit([
+      "import types",
+      "series = lambda paired: (lambda a: [canary.speed_note(a, c) for c in (100, 100, 400, 100)])(types.SimpleNamespace(paired_prompts=paired, speed_notes={}))",
+      "print(series(True) == series(True), len(set(series(True))), series(False) == series(False))",
+    ].join("\n"));
+    expect([run.stderr, run.stdout.trim()]).toEqual(["", "True 4 False"]);
+    expect(runSuite(await startStub("good"), ["--only", "speed", "--paired-prompts"]).stderr).toMatch(/needs --unique-prompts/);
+  });
+
   it("fails unique speed prompts and the cache group when the endpoint reports no cached tokens", async () => {
     const run = runSuite(await startStub("good"), ["--only", "speed,cache", "--cache-k", "2", "--unique-prompts"]);
     expect(run.byName["speed-50"]).toMatchObject({ passed: false, cache_ok: false, size_verified: true });
@@ -622,6 +632,29 @@ describe("release-canary-suite internals (INFER-546)", () => {
     expect(run.stdout.trim().split("\n")).toEqual([
       "valid|breaks the schema|breaks the schema|breaks the schema", "valid|breaks the schema", "valid|breaks the schema|breaks the schema",
       "unfinished (length)|not JSON|not JSON|not JSON", "False|False|False|True", "the validator does not know ['minimum']",
+    ]);
+  });
+
+  it("judges demanded tool calls by choice, count and schema, also when streamed (INFER-701)", () => {
+    const run = pythonUnit([
+      "import json",
+      "cases = {c['name']: c for c in json.loads(canary.TOOL_CASES.read_text())}",
+      "call = lambda name, **a: {'function': {'name': name, 'arguments': json.dumps(a)}}",
+      "v = lambda case, *calls, finish='tool_calls': canary.forced_verdict(cases[case], list(calls), finish)",
+      "oslo, web = call('get_weather', city='Oslo'), call('search_web', query='x')",
+      "print(v('required', oslo), v('required', oslo, web), v('required', finish='stop'), v('required', call('other')), v('required', oslo, finish='length'), v('named', web, finish='stop'), v('required', oslo, finish='other'), sep='|')",
+      "print(v('named', web), v('named', oslo), v('named', web, web), v('single', oslo, oslo), sep='|')",
+      "print(v('required', call('get_weather', city=1)), v('required', call('get_weather')), v('required', {'function': {'name': 'get_weather', 'arguments': '{'}}), sep='|')",
+      "parts = [{'index': 0, 'function': {'name': 'get_weather', 'arguments': ''}}, {'index': 0, 'function': {'arguments': '{\"city\": '}}, {'index': 1, 'function': {'name': 'search_web', 'arguments': '{\"query\": \"x\"}'}}, {'index': 0, 'function': {'arguments': '\"Oslo\"}'}}]",
+      "print(v('required', *canary.joined_calls(parts)), len(canary.joined_calls(parts)))",
+      "class A: json_constraint = True",
+      "print(sorted(canary.forced_fields(A, cases['single'])))",
+    ].join("\n"));
+    expect(run.stderr).toBe("");
+    expect(run.stdout.trim().split("\n")).toEqual([
+      "valid|valid|no call|called other|unfinished (length)|valid|finish_reason other", "valid|called get_weather|more than one call|more than one call",
+      "arguments break the schema|arguments break the schema|arguments are not a JSON text", "valid 2",
+      "['constraint', 'parallel_tool_calls', 'tool_choice', 'tools']",
     ]);
   });
 });

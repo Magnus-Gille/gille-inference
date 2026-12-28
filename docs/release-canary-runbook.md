@@ -313,6 +313,41 @@ programs are in `deploy/canary/loom/qwen4-json-package/`; weights and engine are
   `decode_tps_free`). The cost for ordinary requests in `speed-*` and `parallel-4`, `loom-json` against
   `loom-stock`.
 
+**First run** (`canary-20261228t083616z`, 2026-12-28). All 31 answers under a format were valid: 24 in the six
+`json-*` checks, 2 in `json-mixed` and 5 in `json-speed`. Ordinary requests, changed against stock package,
+median decode of five: 80.4 / 77.7 tok/s at 100 tokens in, 71.3 / 79.7 at 4,000, 77.8 / 81.4 at 16,000; four
+parallel streams 159 / 161. The limit set beforehand, at most 3 % slower, is exceeded at two of three lengths,
+but single runs overlap, so this run left the cost unsettled; the INFER-701 run below settled it. The verdict was NO-GO for `tool_choice_required` alone.
+The llama.cpp arm was skipped for half a GiB of memory, read before the stopped server's memory had
+returned. A later arm now waits up to 30 s for it.
+
+### Forced tool calls (INFER-701)
+
+`deploy/canary/infer-701-loom-qwen4-tools.json` measures the package in `deploy/canary/loom/qwen4-tools-package/`,
+which adds demanded tool calls to the JSON support. Arms, baseline and staging are as above.
+
+- **`forced` group.** Only offered tools may be called, as often as the request allows and with arguments that
+  satisfy their schema. `forced-several` does not demand two calls; read `calls_per_answer`. `forced-reluctant` asks for a call where the model would rather chat. The tables come
+  from the gateway's own request code: after a change to it, run `npx tsx scripts/build-loom-tool-cases.ts`.
+- **`tool_choice_required` still fails** in the tool-call gate. That gate sends no table, because only the
+  gateway makes one, so read `forced-*` instead. The run's verdict is
+  therefore NO-GO even when every forced call is right.
+- **Speed.** Fifteen repetitions per length on both Loom arms, to settle the question the JSON run left open.
+  Speculative decoding makes the rate depend on the text, so random prompts vary by up to 23 % within one arm.
+  `--paired-prompts` therefore gives both Loom arms the same prompts: compare run by run where `filler_chars`
+  agree, not only the medians. `parallel-4` and an engine with another chat template are not paired.
+
+**Run** (`canary-20261228t095529z`, 2026-12-28). All 28 checks passed on the changed package, 8 of 8 on the stock
+one and 25 of 27 on production llama.cpp, which made no call in `forced-reluctant` and the wrong one in `forced-named`.
+
+- **Validity.** 32 of 32 forced calls and 24 of 24 JSON answers.
+- **Ordinary requests.** 45 pairs with equal token counts: mean difference -0.21 % decode against stock (95 %
+  interval -0.57 to +0.11), within the 3 % limit. Four parallel streams 164 / 166 tok/s.
+- **With a constraint.** JSON 109 against 121 tok/s, forced calls 113 against 117.
+- **Memory.** Peak 59.0 GiB on the GPU, 57.8 for stock.
+- **Content is not guaranteed.** `forced-reluctant` got a valid call with an invented city, and two of four
+  `forced-several` answers called the tool for one city of two.
+
 ## Adding the next model
 
 Change `deploy/canary/current.json` in a PR: model id, GGUF path and sha256, runtime binary, port

@@ -31,6 +31,7 @@ function usage(host: OpHost): void {
   host.print("  npm run op -- list                       visa uppgifterna");
   host.print("  npm run op -- <uppgift> plan             vad som kommer att hända (ändrar inget)");
   host.print("  npm run op -- canary plan|run [--config <namn>]   välj deploy/canary/<namn>.json (standard: current)");
+  host.print("  npm run op -- gate-b plan|run [--models <m1,m2>]   mät bara dessa modeller, fem laddningar var (INFER-690)");
   host.print("  npm run op -- roster recover [plan|run|status|stop|finish|abort]   återställ avbruten modelländring i exklusivt fönster (INFER-620)");
   host.print("  npm run op -- <uppgift> run              kontrollera, torrköra och starta (en bekräftelse)");
   host.print("  npm run op -- <uppgift> status           läge och journal");
@@ -45,28 +46,34 @@ function usage(host: OpHost): void {
 
 /** A chat message id: never option-shaped (an unset shell variable must not turn `--no-wait` into a yes). */
 const REF = /^[A-Za-z0-9_][A-Za-z0-9_.:-]{5,119}$/;
-const FACT = /^([a-zA-Z][a-zA-Z0-9]{0,31})=([A-Za-z0-9_.:-]{1,80})$/;
+const FACT = /^([a-zA-Z][a-zA-Z0-9]{0,31})=([A-Za-z0-9_.:,-]{1,300})$/;
 /** The approved prior-resident llama-swap models: comma-separated ids, or "-" for none. */
 const RESIDENTS = /^(-|[A-Za-z0-9_.:-]{1,80}(,[A-Za-z0-9_.:-]{1,80}){0,15})$/;
 
 /** Reviewed canary config name (INFER-645): maps strictly to deploy/canary/<name>.json. */
 const CONFIG_NAME = /^[a-z0-9][a-z0-9-]{0,63}$/;
 
+/** Models for gate B: comma-separated ids, no option-shaped or empty entry. */
+const MODELS = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,79}(,[A-Za-z0-9][A-Za-z0-9_.:-]{0,79}){0,6}$/;
+
 /**
  * `plan`/`run` flags (INFER-655, INFER-645). `--expect` is only meaningful with
  * `--approved-by-chat`, which needs `--not-after`, `--residents` and at least `runner`.
  * `--config <name>` selects a reviewed file under deploy/canary/ (canary plan|run only).
+ * `--models <m1,m2>` replaces gate B's default plan (gate-b plan|run only, INFER-690).
  * Returns null on any invalid or disallowed flag combination.
  */
 export function parseRunFlags(flags: readonly string[]): {
   agentApproval?: { ref: string; expect: Record<string, string>; notAfter: string; residents: string };
   noWait?: boolean;
   configName?: string;
+  models?: string;
 } | null {
   let ref: string | undefined;
   let notAfter: string | undefined;
   let residents: string | undefined;
   let configName: string | undefined;
+  let models: string | undefined;
   const expect: Record<string, string> = {};
   let noWait = false;
   for (let i = 0; i < flags.length; i += 1) {
@@ -77,6 +84,9 @@ export function parseRunFlags(flags: readonly string[]): {
     if (f === "--config") {
       if (configName !== undefined || !CONFIG_NAME.test(value)) return null;
       configName = value;
+    } else if (f === "--models") {
+      if (models !== undefined || value.length > 300 || !MODELS.test(value)) return null;
+      models = value;
     } else if (f === "--approved-by-chat") {
       if (ref !== undefined || !REF.test(value)) return null;
       ref = value;
@@ -101,6 +111,7 @@ export function parseRunFlags(flags: readonly string[]): {
     ...(ref === undefined || notAfter === undefined || residents === undefined ? {} : { agentApproval: { ref, expect, notAfter, residents } }),
     ...(noWait ? { noWait } : {}),
     ...(configName === undefined ? {} : { configName }),
+    ...(models === undefined ? {} : { models }),
   };
 }
 
@@ -117,7 +128,10 @@ export async function main(argv: string[], host: OpHost = realHost()): Promise<n
   }
   const parsed = parseRunFlags(flags);
   const configPath = parsed?.configName === undefined ? undefined : `deploy/canary/${parsed.configName}.json`;
-  const all = procedures(configPath === undefined ? {} : { canaryConfigPath: configPath });
+  const all = procedures({
+    ...(configPath === undefined ? {} : { canaryConfigPath: configPath }),
+    ...(parsed?.models === undefined ? {} : { gateBModels: parsed.models }),
+  });
   if (first === undefined || first === "help" || first === "--help" || first === "-h") {
     usage(host);
     return first === undefined ? 1 : 0;
@@ -137,6 +151,7 @@ export async function main(argv: string[], host: OpHost = realHost()): Promise<n
   const hasConfigFlag = parsed !== null && parsed.configName !== undefined;
   const flagsOk = parsed !== null
     && (!hasRunOnlyFlags || second === "run")
+    && (parsed.models === undefined || (first === "gate-b" && (second === "plan" || second === "run")))
     && (!hasConfigFlag || (first === "canary" && (second === "plan" || second === "run")));
   if (proc === undefined || second === undefined || !(ACTIONS as readonly string[]).includes(second) || !flagsOk) {
     for (const line of describeError(COMMON_ERRORS, new OpError(proc === undefined ? "UNKNOWN_PROCEDURE" : "USAGE"))) host.print(line);

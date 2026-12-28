@@ -2,8 +2,8 @@
  * gate-e-rescore.ts — Re-score SAVED Gate E traces offline (no model calls, $0).
  *
  * The Tier-1 scorer (gate-e-score.ts) is pure over (gold OrchTask, saved OrchTrace), so a
- * scorer fix can be applied to traces collected on the box WITHOUT re-running any arm. Mirrors
- * scripts/frames-regrade.ts. Reads <dir>/<arm>/<taskId>.trace.json, re-scores with the current
+ * scorer fix can be applied to traces collected on the box WITHOUT re-running any arm.
+ * Reads <dir>/<arm>/<taskId>.trace.json, re-scores with the current
  * scoreArm, rewrites <arm>/scores.json, and prints a per-family summary + a diff vs the OLD
  * scores.json (so a re-score's effect — e.g. the D3 stage-checklist loosening — is auditable).
  *

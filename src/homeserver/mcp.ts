@@ -79,7 +79,7 @@ import { parseMcpEnvelope, type JsonRpcRequest } from "./mcp-envelope.js";
 import { BACKEND_FAILURE_DESCRIPTORS } from "../../client/backend-failure-contract.mjs";
 import type { BackendFailureReason } from "../../client/backend-failure-contract.mjs";
 import { parseResponseFormat } from "./response-format.js";
-import { unsupportedLoomField, unsupportedLoomMessage } from "./loom-request-guard.js";
+import { loomConstraintIds, prepareLoomRequest } from "./loom-request-guard.js";
 import type { ResponseFormat } from "../runner/openrouter-client.js";
 
 /**
@@ -1101,14 +1101,16 @@ export async function runChatCompletion(
       traceErrorClass: "model_not_allowed",
     };
   }
-  const ignoredField = unsupportedLoomField(args.model, { response_format: args.responseFormat });
-  if (ignoredField !== null) {
+  // INFER-694: for a Loom entry this adds the compiled `constraint` next to the format.
+  const formatFields: Record<string, unknown> = args.responseFormat === undefined ? {} : { response_format: args.responseFormat };
+  const loomRefusal = prepareLoomRequest(args.model, formatFields, loomConstraintIds(cfg, args.model));
+  if (loomRefusal !== null) {
     logInferenceFailure(400, "bad_request", "invalid_request_error", "n/a");
     return {
       ok: false,
       requestId: inferenceRequestId,
       code: "invalid_request",
-      message: unsupportedLoomMessage(args.model, ignoredField),
+      message: loomRefusal.message,
       traceOutcome: "bad_request",
       traceErrorClass: "invalid_request_error",
     };
@@ -1486,7 +1488,7 @@ export async function runChatCompletion(
     ...(args.topK !== undefined ? { top_k: args.topK } : {}),
     ...(args.minP !== undefined ? { min_p: args.minP } : {}),
     ...(args.reasoningEffort !== undefined ? { reasoning_effort: args.reasoningEffort } : {}),
-    ...(args.responseFormat !== undefined ? { response_format: args.responseFormat } : {}),
+    ...formatFields,
   });
   if (args.beforeDispatch !== undefined && !args.beforeDispatch()) {
     startLease?.release();

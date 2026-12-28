@@ -235,7 +235,10 @@ Record that start explicitly. This contract merge and historical samples do not 
 The budget is a **pilot cap**, informed by one-machine spike measurements, not a cost prediction:
 
 - Cheap static analysis + CI metadata: at most 30 seconds incremental wall time per repo snapshot.
-- Coverage: at most 180 seconds per selected warm target and 600 seconds total per repo snapshot;
+- Coverage: at most 180 seconds per selected warm target and 600 seconds total per repo snapshot.
+  A test run split into parts counts each part as one selected target (180-second cap each) when
+  the producer registers it as its own target; the parts together count towards the 600-second
+  total, and an unregistered part or one that exceeds its cap is a failed or partial collection;
   a cold/setup attempt has a separate 900-second cap and is reported separately. No per-commit
   coverage rollout; weekly/pre-post-sprint only. Exceeding a cap records failed/partial collection,
   never truncates an inventory into an apparently complete measurement.

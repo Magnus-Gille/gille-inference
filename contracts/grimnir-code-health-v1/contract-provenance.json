@@ -1,12 +1,12 @@
 {
   "contract_version": "1.0",
   "source_repository": "Magnus-Gille/grimnir",
-  "source_revision": "7df005ce952a52816597d9888da977d689a631fd",
+  "source_revision": "0a36a7ae506326d4e7caf0765fe96c4930d89107",
   "files": [
     {
       "path": "docs/code-health-contract.md",
       "source_path": "docs/code-health-contract.md",
-      "sha256": "7bd17d7161fd79926170f36b6a0c7ce09a8b1f5ad259a270c646abe2b78e8e38"
+      "sha256": "2b0abc74caa19ba34b742118fe6ca184345976098d8d57bd29d5c52cce117588"
     },
     {
       "path": "docs/code-health-objective-v1.schema.json",
