@@ -8,7 +8,7 @@ const at = (s: number) => new Date(s * 1000).toISOString();
 
 const idle: GatewayQueueState = {
   ask: [], delegate: [], image: { total: 0, jobs: [] }, codeLoopActive: false,
-  requests: { running: 0, waiting: 0 }, modelHold: null, maintenance: { scope: "off", startedAt: null, expiresAt: null },
+  modelCalls: { running: 0, waiting: 0 }, modelHold: null, maintenance: { scope: "off", startedAt: null, expiresAt: null },
 };
 const observer = (snap: Record<string, unknown>, over: Partial<ObserverSnapshot> = {}): ObserverSnapshot =>
   ({ dir: "/x", ageSeconds: 5, stale: false, snap: { generated_epoch: S - 5, jobs: { status: "absent" }, evals: { status: "absent" }, ...snap }, ...over });
@@ -28,7 +28,7 @@ describe("queue overview (INFER-753)", () => {
       ask: [{ state: "running", tasks: 10, done: 4, createdAt: at(S - 50), startedAt: at(S - 40) }],
       delegate: [{ state: "queued", createdAt: at(S - 10), startedAt: null }],
       image: { total: 2, jobs: [{ model: "krea", state: "queued", createdAt: at(S - 9) }] },
-      codeLoopActive: true, requests: { running: 1, waiting: 2 },
+      codeLoopActive: true, modelCalls: { running: 1, waiting: 2 },
     }, NOW);
     expect(out.items.map((i) => [i.source, i.name, i.state, i.waitsFor])).toEqual([
       ["jobs", "dronelab", "running", null], ["ask", null, "running", null], ["code_loop", null, "running", null],
@@ -39,7 +39,7 @@ describe("queue overview (INFER-753)", () => {
     expect(out.items[0]).toMatchObject({ startedAt: at(S - 60), endsBy: at(S + 3600) });
     expect(out.items[1]!.progress).toEqual({ done: 4, total: 10 });
     expect(out.total).toBe(11); // one more heavy job and one more image job than listed
-    expect(out.requests).toEqual({ running: 1, waiting: 2 });
+    expect(out.modelCalls).toEqual({ running: 1, waiting: 2 });
     expect(out.blocks).toEqual([{ kind: "evals_paused", name: null, since: null, until: null }]);
     expect(out.planned).toEqual([{ action: "evals_resume", at: at(S + 2400) }]); // the past switch is no plan
     expect(out.unknown).toEqual([]);

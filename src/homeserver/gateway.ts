@@ -6436,7 +6436,7 @@ function gatewayQueueState(
     delegate: jobs.delegate.jobs,
     image: jobs.image,
     codeLoopActive: isCodeLoopActive(),
-    requests: {
+    modelCalls: {
       running: currentM5InflightRequests(),
       waiting: occupancy.queuedTotal + occupancy.lanes.reduce((sum, lane) => sum + lane.queuedTotal, 0),
     },

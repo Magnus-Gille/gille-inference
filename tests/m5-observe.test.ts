@@ -542,7 +542,6 @@ describe("m5-observe collector", () => {
     timer("/run/user/1000", "run-u7", "2025-12-13 21:00:00 UTC", '"/usr/local/bin/m5-evals" "resume"');
     timer("/run", "night", "Sun 2025-12-14 03:15:00 UTC", "/bin/sh -c 'm5-evals pause'");
     timer("/run/user/1000", "past", "2025-12-13 20:00:00 UTC", "m5-evals pause"); // already elapsed
-    timer("/run/user/1000", "daily", "*-*-* 04:00:00", "m5-evals pause"); // no single time
     timer("/run/user/1000", "other", "2025-12-13 22:00:00 UTC", "private-program");
     // The runner is gone (a reboot, a stop): its plan waits again.
     const idle = collect();
@@ -559,9 +558,26 @@ describe("m5-observe collector", () => {
     expect(allOutput()).not.toMatch(/private-/);
     proc({ pid: 1301, uid: 1010, comm: "python3", argv: ["python3", "runner.py"], rssKiB: 20480, cgroup: "/system.slice/gille-evals@run.service" });
     expect(collect().evals.plans[0]).toMatchObject({ state: "running", started_at: NOW - 60 });
+    // One plan runs at a time: an older "running" was left by an interrupted run.
+    state("live-a", { state: "running", at: "2025-12-13T20:19:30Z" });
+    expect(collect().evals.plans.map((p: any) => [p.state, p.started_at])).toEqual([["waiting", null], ["running", NOW - 30], ["unknown", null]]);
+    // A user unit with the runner's name is not the runner.
+    proc({ pid: 1301, uid: 1010, comm: "python3", argv: ["python3", "runner.py"], rssKiB: 20480, cgroup: "/user.slice/user-1010.slice/user@1010.service/app.slice/gille-evals@run.service" });
+    expect(collect().evals.plans.map((p: any) => p.state)).toEqual(["waiting", "waiting", "unknown"]);
+    // systemd keeps the time as typed.
+    const u7 = (when: string) => { timer("/run/user/1000", "run-u7", when, "m5-evals resume"); return collect().evals.planned; };
+    for (const [when, at] of [["2025-12-13 23:00 Europe/Stockholm", 1765663200], ["Saturday, 2025-12-13 22:00:00 UTC", 1765663200], ["@1765663200", 1765663200], ["2025-12-14 UTC", 1765670400]] as const) {
+      expect(u7(when), when).toContainEqual({ action: "resume", at });
+    }
+    // A switch without one readable time is unknown, not "nothing planned".
+    for (const when of ["*-*-* 04:00:00", "2025-12-13 22:00 Mars/Base", "2025-12-40 22:00", "2025-13-01 22:00 UTC", ""]) expect(u7(when), when).toBeNull();
+    timer("/run/user/1000", "run-u7", "2025-12-13 22:00 UTC", "sh -c 'm5-evals resume; m5-evals pause'");
+    expect(collect().evals.planned).toBeNull();
     // A queue that cannot be read is unknown, never empty.
     rmSync(join(root, `${Q}/inbox/queue`), { recursive: true });
     put(`${Q}/inbox/queue`, "a file");
+    expect(collect().evals).toEqual({ status: "error" });
+    rmSync(join(root, `${Q}/inbox`), { recursive: true }); // the image is not mounted
     expect(collect().evals).toEqual({ status: "error" });
   });
 

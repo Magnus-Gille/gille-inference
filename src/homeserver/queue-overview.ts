@@ -2,7 +2,7 @@
  * INFER-753: what runs and waits on the M5, for `GET /ops/queue` (Heimdall's M5 page).
  *
  * Two kinds of source: the host observer's snapshot (the heavy-job queue and the eval queue, both
- * outside the gateway) and the gateway's own jobs, waiting requests and closures. The result is a
+ * outside the gateway) and the gateway's own jobs, model calls and closures. The result is a
  * closed projection for a monitor key: project and plan names, trusted model ids, states, counts
  * and times. Never a prompt, an answer, a job id, a key alias or who sent the work. A source that
  * could not be read is named in `unknown`, so an empty list is never mistaken for an idle machine.
@@ -47,8 +47,8 @@ export interface QueueOverview {
   /** Running first, then waiting in each queue's own order. At most 100; `total` counts all. */
   items: QueueItem[];
   total: number;
-  /** Direct requests, without names. */
-  requests: { running: number; waiting: number };
+  /** Admitted model calls right now, those of the listed jobs included: not to be added to `items`. */
+  modelCalls: { running: number; waiting: number };
   /** What holds work back right now. `name` is the held model, null for a held key. */
   blocks: { kind: "maintenance" | "model_hold" | "key_hold" | "evals_paused"; name: string | null; since: string | null; until: string | null }[];
   planned: { action: "evals_resume" | "evals_pause"; at: string }[];
@@ -61,7 +61,7 @@ export interface GatewayQueueState {
   delegate: { state: string; createdAt: string; startedAt: string | null }[];
   image: { total: number; jobs: { model: string; state: string; createdAt: string }[] };
   codeLoopActive: boolean;
-  requests: { running: number; waiting: number };
+  modelCalls: { running: number; waiting: number };
   modelHold: ModelHoldStatus | null;
   /** `off`, or the active fence; the times are known for an exclusive window only. */
   maintenance: { scope: string; startedAt: string | null; expiresAt: string | null };
@@ -140,7 +140,7 @@ export function buildQueueOverview(observer: ObserverSnapshot | { problem: strin
     generatedAt: new Date(nowMs).toISOString(),
     items: items.slice(0, MAX_ITEMS),
     total: items.length + hidden,
-    requests: own.requests,
+    modelCalls: own.modelCalls,
     blocks,
     planned,
     unknown,
