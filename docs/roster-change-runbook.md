@@ -47,7 +47,7 @@ Inside the unit the runner:
    port and 8091 must belong to home-gateway and llama-swap.
 1. Opens the exclusive maintenance window (config: 30–60 minutes; the TTL ends 3 minutes before
    the approved end, after the GGUF hash) and drains for at most 60 s.
-2. Refuses, without changing anything, unless at most one model was ready and `/running`
+2. Refuses, without changing anything, unless at most one model was ready (or models that one resident set holds, see below) and `/running`
    matches the window's evidence.
 3. Removes any old attestation for the key, then starts the change only if at least 1,250 s of
    the window are left (the worst case of every
@@ -57,7 +57,7 @@ Inside the unit the runner:
    restarts the service. If another promote-manual holds the lock, it stops without touching
    llama-swap and keeps the fence.
 4. Unloads everything, reloads the model that was ready before (2-token request), and proves that
-   llama-swap's residency is exactly that model, ready.
+   llama-swap's residency is exactly that model (or those models), ready.
 5. Checks oom_kill and the guarded units (home-gateway, cloudflared, claude-rc unchanged;
    llama-swap active).
 6. Writes `/etc/gille-inference/attestations/<key>.json` right after a successful transaction
@@ -117,17 +117,21 @@ idle timeouts. Its config is `deploy/roster/residents.json`:
 
 - `sets`: lists of 2–3 served models that may be loaded together. Put the heaviest set first: the run proves
   that one. A model outside every set still runs alone and evicts the others. `[]` removes the sets again.
-- `ttl`: new idle timeouts in seconds for the named entries; `0` never unloads by itself.
+- `ttl`: new idle timeouts in seconds for the named entries; `0` never unloads by itself. A model that leaves the
+  sets must get another value.
 - `minFreeGib`: usable host memory that must be left while the first set is loaded.
 
 The window, key, dry run, confirmation (type `residents`), backup, rollback, restoration and `roster recover`
 are the same as for a change. The differences:
 
 - Inside the transaction the runner loads every model of the first set, lets them all compute at once, and
-  requires all of them still ready with `minFreeGib` left. Otherwise the old config returns. This is one
+  requires all of them still ready with `minFreeGib` left. Otherwise the old config returns. When the config
+  already says the same, nothing is written, but the proof still runs. This is one
   short request per model: it does not show the memory of long prompts or how much slower they get.
 - The gateway has its own copy of the sets (`HOMESERVER_RESIDENT_SETS`). **To add a set**, run this first and
-  change the gateway after it. **To take one away**, change the gateway first; the dry run refuses otherwise.
+  change the gateway after it. **To take one away**, change the gateway first **and restart it**. The dry run refuses while
+  `gateway.env` still names the set, but it cannot see a missing restart. Between the two steps of adding a set,
+  the gateway's memory check still counts on an eviction that no longer happens, so do them close together.
 - With sets in place, every roster run accepts and restores two loaded models if one set holds both. When
   the sets go away, only the chat model is loaded again.
 - It writes a marked `routing:` block just above `models:` and refuses a config that groups models in any

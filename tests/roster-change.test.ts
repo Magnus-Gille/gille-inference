@@ -22,6 +22,7 @@ import {
   parseRosterConfig,
   parseRosterRemoveConfig,
   parseRosterResidentsConfig,
+  promisedSetsBroken,
   residentSetsText,
   restorableUnder,
   restoreTargets,
@@ -44,6 +45,7 @@ import {
   gufoPinProblems,
   LLAMASWAP_ORIGIN,
   ownerGitEnv,
+  readResidentSets,
   type RosterRecoverWindowDeps,
   type RosterRecoverWindowParams,
   type RosterWindowDeps,
@@ -232,6 +234,12 @@ describe("resident sets config (INFER-746)", () => {
       { extra: 1 }, { action: "remove" }, { ticket: "x" }, { sets: [["a"]] }, { sets: [["a", "a"]] }, { sets: [["a", "b & c"]] },
       { sets: "a+b" }, { ttl: [] }, { ttl: { "qwen4-35b-a3b-loom": 5 } }, { ttl: { other: 0 } }, { minFreeGib: 2 }, { windowSeconds: 60 },
     ]) expect(parse(patch), JSON.stringify(patch)).toThrow();
+  });
+
+  it("names the sets the gateway still counts on that would go away", () => {
+    expect(promisedSetsBroken("a+b,c+b", [["a", "b"]])).toEqual([["c", "b"]]);
+    expect(promisedSetsBroken("a+b", [["a", "b", "c"]])).toEqual([]);
+    expect(promisedSetsBroken(undefined, [])).toEqual([]);
   });
 
   it("finishes only when the models were proven loaded together", () => {
@@ -645,7 +653,10 @@ describe("executeRosterWindow state machine (INFER-609)", () => {
       return { key, backupPath: "b", restored: false };
     }));
     const residentsTransactionally = vi.fn<RosterWindowDeps["residentsTransactionally"]>(async (change, { prove }) => {
-      if (opts.residentsUnchanged === true) return { key: "resident sets", backupPath: "", restored: false, unchanged: true };
+      if (opts.residentsUnchanged === true) {
+        await prove();
+        return { key: "resident sets", backupPath: "", restored: false, unchanged: true };
+      }
       events.push("write-sets");
       try {
         await prove();
@@ -988,10 +999,27 @@ describe("executeRosterWindow state machine (INFER-609)", () => {
     expect(b.promoteError).toContain("only 19.9 GiB usable");
   });
 
-  it("restores both residents after a later change, and only the chat model once the sets are gone (INFER-746)", async () => {
+  it("proves an unchanged config again, and is NO-GO when that fails (INFER-746)", async () => {
+    const h = harness({ ...residentsRun, liveSets: [[LOOM, NIMBLE]], residentsUnchanged: true, usableGib: 10, openedModels: [LOOM], runningSequence: [ready(LOOM), ready(LOOM, NIMBLE), [], ready(LOOM)] });
+    expect(await h.run()).toMatchObject({ verdict: "NO-GO", promoted: false, residentsProven: false, windowClosed: true, residency: [] });
+  });
+
+  it("restores both residents after an ordinary change of another entry (INFER-746)", async () => {
+    const h = harness({ liveSets: [[LOOM, NIMBLE]], modelsListed: [LOOM, NIMBLE, PREV_MODEL], openedModels: [LOOM, NIMBLE], runningSequence: [ready(LOOM, NIMBLE), [], ready(LOOM, NIMBLE)] });
+    expect(await h.run()).toMatchObject({ verdict: "GO", attestationWritten: true, restoreTarget: `${LOOM}, ${NIMBLE}`, residency: [] });
+  });
+
+  it("reads grouping it did not write as no sets, so other roster runs keep working (INFER-746)", () => {
+    const path = join(mkdtempSync(join(tmpdir(), "sets-")), "c.yaml");
+    writeFileSync(path, "groups:\n  g: {}\nmodels:\n  a:\n    ttl: 1\n");
+    expect(readResidentSets(path)).toEqual([]);
+    expect(() => readResidentSets(`${path}.absent`)).toThrow();
+  });
+
+  it("restores both residents after the config is unchanged, and only the chat model once the sets are gone (INFER-746)", async () => {
     const liveSets = [[LOOM, NIMBLE]];
-    const keep = harness({ ...residentsRun, liveSets, residentsUnchanged: true, openedModels: [NIMBLE, LOOM], runningSequence: [ready(NIMBLE, LOOM), [], ready(NIMBLE, LOOM)] });
-    expect(await keep.run()).toMatchObject({ verdict: "GO", promoted: false, backupId: null, restoreTarget: `${NIMBLE}, ${LOOM}`, residency: [] });
+    const keep = harness({ ...residentsRun, liveSets, residentsUnchanged: true, openedModels: [NIMBLE, LOOM], runningSequence: [ready(NIMBLE, LOOM), ready(NIMBLE, LOOM), [], ready(NIMBLE, LOOM)] });
+    expect(await keep.run()).toMatchObject({ verdict: "GO", promoted: false, proof: { usableGib: 80 }, backupId: null, restoreTarget: `${NIMBLE}, ${LOOM}`, residency: [] });
     const back = harness({ ...residentsRun, residents: [], liveSets, openedModels: [NIMBLE, LOOM], runningSequence: [ready(NIMBLE, LOOM), [], ready(LOOM)] });
     expect(await back.run()).toMatchObject({ verdict: "GO", promoted: true, residentsProven: true, proof: null, restoreTarget: LOOM, residency: [] });
   });

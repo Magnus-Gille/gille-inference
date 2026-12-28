@@ -892,6 +892,11 @@ export function applyResidentChange(configText: string, change: ResidentChange):
   }
   const lines = text.split("\n");
   const block = residentBlock(lines);
+  for (const model of new Set(block?.sets.flat() ?? [])) {
+    if (change.sets.some((set) => set.includes(model)) || !keys.has(model)) continue;
+    const entry = locateEntry(text, model);
+    if (entry.lines.slice(entry.start, entry.end).some((line) => /^ {4}ttl:\s*0+\s*$/.test(line))) fail(`'${model}' leaves the resident sets but keeps ttl 0; give it a ttl`);
+  }
   if (block !== null) lines.splice(block.start, block.end - block.start + 1);
   const models = lines.flatMap((line, i) => (/^models:\s*(?:#.*)?$/.test(line) ? [i] : []));
   if (models.length !== 1) fail("expected exactly one top-level 'models:' map");
@@ -1075,7 +1080,11 @@ export async function applyManualResidents(
   const configText = deps.readConfig();
   const newText = applyResidentChange(configText, change);
   const key = "resident sets";
-  if (newText === configText) return { key, backupPath: "", restored: false, unchanged: true };
+  if (newText === configText) {
+    // The same text proves nothing: the memory floor, a member's spec or the running service may differ.
+    await prove();
+    return { key, backupPath: "", restored: false, unchanged: true };
+  }
   const want = (await deps.modelsListed()).sort().join("\n");
   const backupPath = await applyConfigTransaction(configText, newText, deps, async (deadline) => {
     await verifyListed(deps, deadline, want, "/v1/models is not the previous list");

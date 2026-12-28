@@ -121,6 +121,7 @@ import {
   renderRosterSummary,
   residencyMatches,
   resolvedRosterSpec,
+  promisedSetsBroken,
   residentSetsText,
   restorableUnder,
   restoreTargets,
@@ -139,7 +140,6 @@ import {
 } from "../src/homeserver/roster-change.js";
 import { rootOnlyPathProblem, writableByOthers } from "../src/homeserver/root-only-path.js";
 import { assertKeyShape, checkKey, keyCheckProblems, readMaintenanceKey, type KeyCheck } from "./gate-b-calibration.js";
-import { mayStayLoaded, parseResidentSets } from "../src/homeserver/resident-lane.js";
 import { gateBWarmupRequest } from "../src/homeserver/strix-residency.js";
 import { promoteTransactionally, promotionPending, readPendingRecovery, recoverTransactionally, removeTransactionally, residentsTransactionally } from "./promote-manual.js";
 import { boundFetch } from "./release-canary.js";
@@ -620,7 +620,8 @@ async function unloadAll(
 }
 
 /** Reloads the previous resident through its own API (System One models answer chat with 500). */
-async function restoreModel(model: string, fetchImpl: typeof fetch, signal: AbortSignal): Promise<void> {
+/** One short request that loads `model`; returns whether the answer was complete JSON. */
+async function restoreModel(model: string, fetchImpl: typeof fetch, signal: AbortSignal): Promise<boolean> {
   const request = gateBWarmupRequest(model);
   const res = await fetchImpl(`${LLAMASWAP_ORIGIN}${request.path}`, {
     method: "POST",
@@ -628,8 +629,9 @@ async function restoreModel(model: string, fetchImpl: typeof fetch, signal: Abor
     body: JSON.stringify(request.body),
     signal,
   });
-  await res.arrayBuffer().catch(() => undefined);
-  if (!res.ok) throw new Error(`loading ${model} returned HTTP ${res.status}`);
+  const complete = await res.json().then(() => true, () => false);
+  if (!res.ok) throw new GateBAbort(`loading ${model} returned HTTP ${res.status}`);
+  return complete;
 }
 
 /** Unloads everything, reloads `targets` within one shared time limit, and returns what differs from them. */
@@ -660,8 +662,14 @@ async function proveLoadedTogether(
 ): Promise<{ usableGib: number; seconds: number }> {
   const started = deps.now();
   const signal = AbortSignal.timeout(PROVE_TIMEOUT_MS);
-  for (const model of models) await restoreModel(model, fetchImpl, signal);
-  await Promise.all(models.map((model) => restoreModel(model, fetchImpl, signal)));
+  const answer = async (model: string): Promise<void> => {
+    const complete = await restoreModel(model, fetchImpl, signal).catch((err: unknown) => {
+      throw err instanceof GateBAbort ? err : new GateBAbort(`${model} did not answer (${err instanceof Error ? err.name : "error"})`);
+    });
+    if (!complete) throw new GateBAbort(`${model} gave an incomplete answer`);
+  };
+  for (const model of models) await answer(model);
+  await Promise.all(models.map(answer));
   const problems = residencyMatches(await readResidency(fetchImpl), models);
   if (problems.length > 0) throw new GateBAbort(`the models do not stay loaded together: ${problems.join("; ")}`);
   const usableGib = Math.floor(((await deps.readSample()).usableBytes / 1024 ** 3) * 10) / 10;
@@ -937,11 +945,9 @@ export async function executeRosterWindow(
           },
         });
         promoted = result.unchanged !== true;
-        // The config on disk already says this, and only a run that proved it can have written it.
-        if (!promoted) residentsProven = true;
         backupId = result.backupPath === "" ? null : result.backupPath;
         promoteOk = true;
-        deps.log(promoted ? `resident sets are now ${residentSetsText(residents.sets)}` : "the live config already has these resident sets; nothing changed");
+        deps.log(promoted ? `resident sets are now ${residentSetsText(residents.sets)}` : "the live config already has these resident sets; proven again");
       } else if (change === null) {
         backupId = (await deps.removeTransactionally(key, { restartCommand: RESTART })).backupPath;
         promoted = promoteOk = true;
@@ -1396,8 +1402,14 @@ async function mainRecover(args: string[]): Promise<void> {
   if (!endStateVerified || result.verdict !== "GO") process.exitCode = 1;
 }
 
-function readResidentSets(): string[][] {
-  return residentSetsIn(readFileSync(PROMOTION_DEFAULTS.configPath, "utf8"));
+/** Grouping that `op roster residents` did not write counts as no sets: then at most one model is restored, as before INFER-746. */
+export function readResidentSets(configPath: string = PROMOTION_DEFAULTS.configPath): string[][] {
+  const text = readFileSync(configPath, "utf8");
+  try {
+    return residentSetsIn(text);
+  } catch {
+    return [];
+  }
 }
 
 /** Read-only checks of a change without a spec: the live config can take it, and the host is as healthy as any change requires. */
@@ -1431,9 +1443,8 @@ async function staticConfigProblems(config: RosterRemoveConfig | RosterResidents
   }
   // The gateway may never count on models staying loaded together that llama-swap would evict.
   if (config.action === "residents") try {
-    const promised = parseResidentSets(lastEnvValue(envText, "HOMESERVER_RESIDENT_SETS"));
-    const broken = promised.filter((set) => set.some((a) => set.some((b) => !mayStayLoaded(config.sets, a, b))));
-    if (broken.length > 0) problems.push(`HOMESERVER_RESIDENT_SETS still names ${residentSetsText(broken)}; change the gateway first`);
+    const broken = promisedSetsBroken(lastEnvValue(envText, "HOMESERVER_RESIDENT_SETS"), config.sets);
+    if (broken.length > 0) problems.push(`HOMESERVER_RESIDENT_SETS still names ${residentSetsText(broken)}; change it and restart the gateway first`);
   } catch {
     problems.push("HOMESERVER_RESIDENT_SETS in gateway.env is invalid");
   }

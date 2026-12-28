@@ -19,6 +19,7 @@
 import { GateBAbort } from "./gate-b-calibration.js";
 import type { GufoServingSpec, LlamaServingSpec, LoomDecisionSpec, LoomServingSpec, ManualServingSpec, NativeServingSpec } from "./manual-promotion.js";
 import { ggufShards, parseManualSpec } from "./manual-promotion.js";
+import { mayStayLoaded, parseResidentSets } from "./resident-lane.js";
 import { gateBWarmupRequest } from "./strix-residency.js";
 import { gatewayRevisionProblem, pinnedInputsProblems, residentDriftProblem } from "./release-canary.js";
 
@@ -110,7 +111,7 @@ export interface RosterResidentsConfig {
   sets: string[][];
   /** Entry idle timeouts to set, in seconds; 0 never unloads by itself. */
   ttl: Record<string, number>;
-  /** Usable host memory that must be left with the first set loaded and computing. */
+  /** Usable host memory that must be left with the first set loaded. */
   minFreeGib: number;
   windowSeconds: number;
 }
@@ -389,6 +390,11 @@ export function residentSetsText(sets: ReadonlyArray<readonly string[]>): string
   return sets.length === 0 ? "none" : sets.map((set) => set.join("+")).join(",");
 }
 
+/** The sets the gateway counts on (HOMESERVER_RESIDENT_SETS) that these sets would no longer keep loaded together. */
+export function promisedSetsBroken(promised: string | undefined, sets: string[][]): string[][] {
+  return parseResidentSets(promised).filter((set) => set.some((a) => set.some((b) => !mayStayLoaded(sets, a, b))));
+}
+
 /**
  * Replace each placeholder prefix in the spec text with its real directory. Every remaining
  * /operator-resolve/ reference is an error, so a spec can never promote with a placeholder path.
@@ -661,7 +667,7 @@ export function rosterFinishChecks(r: RosterReceipt): Array<[boolean, string]> {
         (r.residencyRead === true && residency !== null && residency.length === 0),
       r.mutated === false && residency !== null && residency.length === 0
         ? "llama-swap rördes inte (inget ändrades i fönstret)"
-        : "llama-swap har samma laddade modell som före fönstret",
+        : r.mode === "residents" ? "llama-swap har laddat det som var laddat före fönstret, så långt uppsättningarna tillåter" : "llama-swap har samma laddade modell som före fönstret",
     ],
     [r.anomaly === null, "ingen OOM-kill och inga ändrade skyddade tjänster"],
   ];
@@ -677,7 +683,7 @@ export function rosterFinishChecks(r: RosterReceipt): Array<[boolean, string]> {
       [r.promoteOk === false || r.attestationRemoved === true, "den borttagna modellens attestering är också borta"],
     ];
   }
-  if (r.mode === "residents") return [...common, [r.promoteOk !== true || r.residentsProven === true, "modellerna låg laddade samtidigt med tillräckligt minne kvar"]];
+  if (r.mode === "residents") return [...common, [r.promoteOk !== true || r.residentsProven === true, r.promoteOk === true ? "den första uppsättningen låg laddad med tillräckligt minne kvar, eller så finns ingen uppsättning" : "ändringen gick inte igenom, så inget påstås om uppsättningen"]];
   return [
     ...common,
     [r.promoted !== true || r.attestationWritten === true, "attesteringen är skriven för den ändrade modellen"],
@@ -739,7 +745,7 @@ export function renderRosterSummary(input: {
     `- Restored resident: ${input.restore ?? "none was loaded"}`,
     `- Window released: ${input.windowClosed ? "yes" : "NO"}${input.closeError === null ? "" : ` (${input.closeError})`}`,
   ];
-  if (input.proof) out.push(`- Loaded together and computing: ${input.proof.usableGib} GiB usable left, ${input.proof.seconds} s`);
+  if (input.proof) out.push(`- Loaded together: ${input.proof.usableGib} GiB usable left, ${input.proof.seconds} s`);
   if (input.backupId) out.push(`- Config before the change: ${input.backupId}.yaml`);
   if (input.startError !== null) out.push(`- Did not start: ${input.startError}`);
   if (input.anomaly !== null) out.push(`- Host anomaly: ${input.anomaly}`);

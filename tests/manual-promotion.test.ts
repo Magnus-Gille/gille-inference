@@ -1405,6 +1405,12 @@ describe("removing an entry (INFER-750)", () => {
       expect(() => residentSetsIn(out.replace("# END resident sets\n", ""))).toThrow(/did not write/);
     });
 
+    it("refuses to leave ttl 0 on a model that is no longer in any set", () => {
+      const out = applyResidentChange(TWO, change);
+      expect(() => applyResidentChange(out, { sets: [], ttl: {} })).toThrow(/keeps ttl 0/);
+      expect(() => applyResidentChange(out, { sets: [["gone-1", "keep-b"]], ttl: {} })).toThrow(/'keep-a' leaves/);
+    });
+
     it("does not remove an entry that a resident set names", () => {
       expect(() => removeEntryBlock(applyResidentChange(TWO, change), "gone-1")).toThrow(/still names/);
     });
@@ -1423,7 +1429,7 @@ describe("removing an entry (INFER-750)", () => {
       const same = removalDeps({ text: applyResidentChange(TWO, change) });
       await expect(applyManualResidents(change, same.deps, async () => { proofs += 1; })).resolves.toMatchObject({ unchanged: true });
       expect(same.state().restarts).toBe(0);
-      expect(proofs).toBe(1);
+      expect(proofs).toBe(2);
     });
   });
 });
