@@ -17,8 +17,8 @@ import { loomPinProblems } from "../scripts/roster-change.js";
 const sha = (data: string | Buffer): string => createHash("sha256").update(data).digest("hex");
 const SPEC = readFileSync("deploy/specs/qwen4-35b-a3b-loom.yaml", "utf8");
 const LAUNCHER = "deploy/loom-server.py";
-const MANIFEST = readFileSync("deploy/canary/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-sdk-0.3.0.json", "utf8");
-const RELEASE = "/opt/gille-inference/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-sdk-0.3.0-6a12716d98d2";
+const MANIFEST = readFileSync("deploy/canary/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-prefix-sdk-0.3.0.json", "utf8");
+const RELEASE = "/opt/gille-inference/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-prefix-sdk-0.3.0-00280e852cfa";
 const base = {
   ticket: "INFER-537", action: "replace", spec: "deploy/specs/qwen4-35b-a3b-loom.yaml", resolve: {},
   ggufSha256: "a".repeat(64), windowSeconds: 1800, maxServed: 21, grantOnly: false,
@@ -35,7 +35,7 @@ describe("Loom roster spec", () => {
       `      ${RELEASE}/loom-server.py --port \${PORT}`,
       `      --model ${RELEASE}/tree/package/parameter/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf --served-model-name qwen4-35b-a3b-loom`,
       "      --ctx-size 262144 --rows 4 --draft-depth 7",
-      "      --memory-gib 60",
+      "      --memory-gib 60 --prefill-capacity 4096 --prefix-cache-capacity 16",
       "    checkEndpoint: /health",
       "    ttl: 1800",
       "",
@@ -54,8 +54,13 @@ describe("Loom roster spec", () => {
     expect(() => parseManualSpec(SPEC.replace("memory_gib: 60", "memory_gib: 96"))).toThrow(/memory_gib/);
     expect(() => parseManualSpec(SPEC.replace("draft_depth: 7", "draft_depth: 8"))).toThrow(/draft_depth/);
     expect(() => parseManualSpec(SPEC.replace("image: true", "image: yes"))).toThrow(/image/);
+    expect(() => parseManualSpec(SPEC.replace("prefill_capacity: 4096", "prefill_capacity: 63"))).toThrow(/prefill_capacity/);
+    expect(() => parseManualSpec(SPEC.replace("prefix_cache_capacity: 16", "prefix_cache_capacity: 65"))).toThrow(/prefix_cache_capacity/);
+    const own = parseManualSpec(SPEC.replace(/^pref.*_capacity.*\n/gm, ""));
+    expect(renderManualEntry(own)).toContain("--memory-gib 60\n");
     const llama = readFileSync("deploy/specs/qwen4-35b-a3b.yaml", "utf8");
     expect(() => parseManualSpec(`${llama}\nmemory_gib: 60`)).toThrow(/not supported by the llama.cpp/);
+    expect(() => parseManualSpec(`${llama}\nprefill_capacity: 4096`)).toThrow(/not supported by the llama.cpp/);
   });
 
   it("refuses missing, mixed or mismatched pins", () => {
@@ -211,13 +216,13 @@ async function until(what: () => boolean | Promise<boolean>): Promise<void> {
   throw new Error("timed out");
 }
 
-async function launch(fail = false, model = "package/parameter/w.gguf"): Promise<{ url: string; port: number; log: () => string; child: ChildProcess; stderr: () => string; exited: Promise<number | null> }> {
+async function launch(fail = false, model = "package/parameter/w.gguf", extra: string[] = []): Promise<{ url: string; port: number; log: () => string; child: ChildProcess; stderr: () => string; exited: Promise<number | null> }> {
   const r = release(SERVER);
   const state = join(r.dir, "state");
   mkdirSync(state);
   if (fail) writeFileSync(join(state, "fail"), "");
   const port = await freePort();
-  const child = spawn("python3", ["-I", join(r.dir, "loom-server.py"), "--port", String(port), "--model", join(r.dir, "tree", model), "--served-model-name", "m", "--ctx-size", "8192", "--rows", "2", "--draft-depth", "7", "--memory-gib", "8"],
+  const child = spawn("python3", ["-I", join(r.dir, "loom-server.py"), "--port", String(port), "--model", join(r.dir, "tree", model), "--served-model-name", "m", "--ctx-size", "8192", "--rows", "2", "--draft-depth", "7", "--memory-gib", "8", ...extra],
     { env: { PATH: process.env["PATH"], LOOM_STATE_DIR: state }, stdio: ["ignore", "ignore", "pipe"] });
   children.push(child);
   let stderr = "";
@@ -244,12 +249,19 @@ describe("loom-server.py", () => {
     expect(argv.filter((a) => a.startsWith("--listen"))).toEqual([expect.stringMatching(/^--listen=unix:/)]);
     const deployment = JSON.parse(/^deployment (.*)$/m.exec(s.log())![1]!) as Record<string, unknown>;
     expect(deployment).toMatchObject({ name: "m", model: { preset: "chat" }, definition: { rows: 2, context_capacity: 8192, draft_depth: 7 } });
+    expect(Object.keys(deployment["definition"] as object)).toEqual(["kind", "rows", "context_capacity", "draft_depth"]);
     for (const [method, path] of [["POST", "/v1/models/unregister"], ["GET", "/v1/status"], ["GET", "/v1/models"], ["POST", "/health"], ["GET", "/v1/chat/completions"], ["POST", "/v1/chat/completions?x=/v1/models/drain"]] as const) {
       expect((await fetch(`${s.url}${path}`, { method, ...(method === "POST" ? { body: "{}" } : {}) })).status).toBe(404);
     }
     expect(s.log()).not.toContain("reached");
     expect(await (await chat(s.url, "stream")).text()).toBe("data: 1\n\ndata: 2\n\ndata: [DONE]\n\n");
     expect((await chat(s.url, "error")).status).toBe(400);
+  }, 30_000);
+
+  it("passes the prompt cache settings to the engine (INFER-745)", async () => {
+    const s = await launch(false, undefined, ["--prefill-capacity", "4096", "--prefix-cache-capacity", "16"]);
+    const deployment = JSON.parse(/^deployment (.*)$/m.exec(s.log())![1]!) as Record<string, unknown>;
+    expect(deployment["definition"]).toMatchObject({ draft_depth: 7, prefill_capacity: 4096, prefix_cache_capacity: 16 });
   }, 30_000);
 
   it("refuses a body without a length or over the limit before it reaches the engine", async () => {

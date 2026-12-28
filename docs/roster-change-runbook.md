@@ -124,6 +124,12 @@ older than INFER-701 sends `/delegate` task types that imply JSON to this entry 
 package refuses them. Until both are in place, JSON formats and forced calls get `400`. The run's own tool-call probe
 sends no table, so afterwards send one `json_schema` request and one forced call through the gateway.
 
+INFER-745 replaces the package's server with one that has a repaired prefix cache and adds the optional spec fields
+`prefill_capacity` and `prefix_cache_capacity`. Its manifest must be in the running gateway's
+`LOOM_CONSTRAINT_MANIFESTS` before the entry changes. To go back, restore this config and the spec from commit
+`4bc1c5e4` with action `replace`; that release (`…-tools-sdk-0.3.0-6a12716d98d2`, with its own launcher) stays on disk
+until the owner says otherwise.
+
 To return to the stock package, restore this config and the spec from commit `9ddee873` with action `replace`, and
 keep its release directory (`…-123d03a713ca`) on disk until the owner says otherwise.
 

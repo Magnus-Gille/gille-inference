@@ -13,8 +13,12 @@
 #   calls from a table that the gateway compiles, and answers other requests like the stock package.
 #   Evidence: canary-20261228t095529z (2026-12-28): 32/32 forced calls and 24/24 JSON answers valid;
 #   ordinary requests -0.21 % decode against stock over 45 paired runs; peak GPU memory 59.0 GiB.
+# Server: loom-serve 0.3.0 with three later upstream commits that repair its prefix cache (INFER-744,
+#   deploy/canary/loom/loom-serve-prefix/). It saves 16 prompt prefixes, one per 4,096 tokens, so that a long
+#   conversation is not read again when others took turns or its reasoning was left out (INFER-745).
+#   Evidence: PENDING, canary infer-745-loom-qwen4-cache. Do not serve this before it is filled in.
 # Runtime and model: loom-fun/Qwen4-35B-A3B-UD-Q4_K_XL-loom revision da3648458a5fd85b7e354a98f38bb69aec30bc90
-#   with hrx-loom 0.3.0. deploy/canary/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-sdk-0.3.0.json
+#   with hrx-loom 0.3.0. deploy/canary/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-prefix-sdk-0.3.0.json
 #   pins every file: engine, model programs, UD-Q4_K_XL weights (2 shards), draft heads, BF16 projector.
 # The release directory is root-owned (scripts/install-loom-runtime.py) and started by
 #   deploy/loom-server.py, which gives loom-serve only a UNIX socket and relays the chat route.
@@ -23,11 +27,13 @@
 key: qwen4-35b-a3b-loom
 api: chat
 runtime_kind: loom
-runtime_bin: /opt/gille-inference/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-sdk-0.3.0-6a12716d98d2/loom-server.py
-gguf: /opt/gille-inference/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-sdk-0.3.0-6a12716d98d2/tree/package/parameter/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf
+runtime_bin: /opt/gille-inference/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-prefix-sdk-0.3.0-00280e852cfa/loom-server.py
+gguf: /opt/gille-inference/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-prefix-sdk-0.3.0-00280e852cfa/tree/package/parameter/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf
 ctx: 262144
 sessions: 4
 draft_depth: 7
 memory_gib: 60
+prefill_capacity: 4096
+prefix_cache_capacity: 16
 image: true
 ttl: 1800
