@@ -137,6 +137,15 @@ def registration(socket_path: str) -> str:
         return ""
 
 
+def healthy(socket_path: str) -> bool:
+    """Whether loom-serve still offers the model. A model that failed a moment ago can still be registered as ready."""
+    try:
+        llama.request_json(socket_path, "GET", "/health", timeout=5)
+        return True
+    except (OSError, http.client.HTTPException, llama.LlamaServerError, ValueError):
+        return False
+
+
 def start_loom_server(command: list[str], socket_path: str, home: str,
                       timeout: float = llama.STARTUP_TIMEOUT_SECONDS) -> subprocess.Popen[bytes]:
     # Must be called from the main thread: the parent-death signal follows the starting thread.
@@ -150,13 +159,11 @@ def start_loom_server(command: list[str], socket_path: str, home: str,
         while time.monotonic() < deadline:
             if child.poll() is not None:
                 raise LoomServerError(f"loom-serve stopped during startup with code {child.returncode}")
-            try:
-                llama.request_json(socket_path, "GET", "/health", timeout=5)
+            if healthy(socket_path):
                 return child
-            except (OSError, http.client.HTTPException, llama.LlamaServerError, ValueError):
-                if registration(socket_path) in ("failed", "release_failed"):
-                    raise LoomServerError("loom-serve could not load the package")
-                time.sleep(0.25)
+            if registration(socket_path) in ("failed", "release_failed"):
+                raise LoomServerError("loom-serve could not load the package")
+            time.sleep(0.25)
         raise LoomServerError("loom-serve was not ready in time")
     except BaseException:  # also SIGTERM while the weights load
         llama.stop_child(child)
@@ -168,9 +175,9 @@ def make_post(socket_path: str, child: subprocess.Popen[bytes]) -> Callable[[dic
         try:
             return llama.request_json(socket_path, "POST", "/v1/systemone", body)
         except Exception as error:
-            # A refused request leaves the model ready. Anything else, such as a timeout or a model that is
+            # A refused request leaves the model healthy. Anything else, such as a timeout or a model that is
             # being retired, would fail every later request too. The delay lets this one get its 503.
-            if not isinstance(error, llama.LlamaServerError) or registration(socket_path) != "ready":
+            if not isinstance(error, llama.LlamaServerError) or not healthy(socket_path):
                 threading.Timer(0.5, child.kill).start()
             raise
     return post

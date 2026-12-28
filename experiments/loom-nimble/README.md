@@ -59,8 +59,8 @@ Needs the owner's typed line and the M5 write lock. `scripts/nimble-bench.py` co
 the other two on the same requests, see step 3 in `docs/nimble-llamacpp-plan.md`:
 `--extra-arm loom='<the start command above, absolute paths> --port {port}'`.
 
-The M5 already has a readable `loom-serve` with the bytes tested here (SHA256 `1db8c4d0…`), in the
-installed Qwen 4 release under `/opt/gille-inference/loom/`.
+The reviewed Qwen 4 release under `/opt/gille-inference/loom/` pins a `loom-serve` with the bytes tested
+here (SHA256 `1db8c4d0…`), and its installer makes the file readable for every account.
 
 ## What has been checked, without a GPU
 
@@ -72,6 +72,11 @@ they cannot be repeated from it alone. The repository's own tests cover the adap
   attention and matrix kernels agreed with NumPy, also when a question continues from saved state.
 - **Control program.** 200 random requests through the real `loom-serve`, with a CPU stand-in for the GPU
   library, were divided as an independent Python model says and gave the right token counts.
+- **Answers.** The whole model ran in the emulator with the real weights on 12 questions of
+  `benchmarks/decision-sv` (4 texts, 3 questions each, answered together). To save time NumPy did the matrix products; the other steps
+  were the compiled GPU code. The original in PyTorch (CPU, bf16) chose the same answer every time. Its
+  probabilities differed by 0.005 on average and 0.035 at most. The llama.cpp variant differs from the
+  original by 0.005 and 0.027 on the same questions.
 - **Weights.** All 379 tensors that the program asks for are in the GGUF, and it uses every tensor.
 
 Not checked: real hardware, so also not speed, memory use, or errors that depend on timing on the GPU.

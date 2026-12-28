@@ -49,7 +49,7 @@ FAKE_SERVER = textwrap.dedent("""\
             failed = mode.startswith("load:") or (mode != "ok" and posts > 1)
             if self.path == "/v1/status":
                 self.answer(200, {"data": [{"loom": {"registration": mode.removeprefix("load:") if failed else "ready"}}]})
-            else: self.answer(503 if failed else 200, {"status": "x"})
+            else: self.answer(503 if failed and mode != "refuse" else 200, {"status": "x"})
         def do_POST(self):
             global posts
             posts += 1
@@ -224,7 +224,7 @@ class ProcessTests(unittest.TestCase):
             os.kill(int(pid.read_text()), 0)
 
     def test_exits_when_the_model_fails_while_the_server_keeps_running(self):
-        for mode in ("failed", "retiring", "release_failed", "drop"):
+        for mode in ("failed", "ready", "retiring", "release_failed", "drop"):
             with self.subTest(mode=mode), tempfile.TemporaryDirectory() as directory:
                 process, port, pid = self.start(directory, mode)
                 self.wait_ready(port)
@@ -233,9 +233,9 @@ class ProcessTests(unittest.TestCase):
                 self.assert_gone(pid)
                 self.assertEqual(list(Path(directory).glob("nimble-*")), [])
 
-    def test_a_refused_request_does_not_stop_a_model_that_is_ready(self):
+    def test_a_refused_request_does_not_stop_a_healthy_model(self):
         with tempfile.TemporaryDirectory() as directory:
-            process, port, _ = self.start(directory, "ready")
+            process, port, _ = self.start(directory, "refuse")
             self.wait_ready(port)
             self.assertEqual(self.post(port)[0], 503)
             with self.assertRaises(subprocess.TimeoutExpired):
