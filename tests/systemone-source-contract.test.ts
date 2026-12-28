@@ -16,3 +16,9 @@ it.skipIf(process.platform !== "linux")("keeps the contract of the llama.cpp Nim
   const result = spawnSync("python3", [script], { encoding: "utf8", timeout: 60_000 });
   expect(result.status, result.stderr).toBe(0);
 }, 70_000);
+
+it.skipIf(process.platform !== "linux")("compares the two Nimble adapters (INFER-731)", () => {
+  const script = new URL("./test_nimble_bench.py", import.meta.url).pathname;
+  const result = spawnSync("python3", [script], { encoding: "utf8", timeout: 60_000 });
+  expect(result.status, result.stderr).toBe(0);
+}, 70_000);
