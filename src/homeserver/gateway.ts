@@ -1,5 +1,5 @@
 import { stripToolsForToolChoiceNone, TOOL_CHOICE_NONE_CONTRACT } from "./tool-choice-none.js";
-import { LOOM_MODEL_IDS, delegatedFormat, loomCanServe, loomConstraintIds, prepareLoomRequest } from "./loom-request-guard.js";
+import { LOOM_MODEL_IDS, delegatedFormat, loomConstraintIds, prepareLoomRequest } from "./loom-request-guard.js";
 import { createServer, type Server, type IncomingHttpHeaders, type IncomingMessage, type ServerResponse } from "node:http";
 import { attributeGpuMemory, type GpuAttribution } from "./gpu-attribution.js";
 import { timingSafeEqual, createHash, randomUUID } from "node:crypto";
@@ -48,7 +48,6 @@ import {
   listKeys,
   grantSystemOneModelToKeys,
   grantEmbeddingModelToCustomerKeys,
-  CUSTOMER_CHAT_GRANT_MODELS,
   grantExistingChatModelToCustomerKeys,
   redeemInvite,
   reserveCredits,
@@ -5476,14 +5475,14 @@ async function handleExistingChatKeyGrant(req: IncomingMessage, res: ServerRespo
   }
   if (body === null || typeof body !== "object" || Array.isArray(body) ||
       Object.keys(body).some((key) => key !== "model" && key !== "aliases") ||
-      !CUSTOMER_CHAT_GRANT_MODELS.has(body["model"] as string) || !Array.isArray(body["aliases"]) ||
+      body["model"] !== "qwen3-30b-instruct" || !Array.isArray(body["aliases"]) ||
       body["aliases"].length === 0 || body["aliases"].length > 128 ||
       body["aliases"].some((alias) => typeof alias !== "string" || alias.length === 0 || alias.length > 128)) {
-    sendError(res, makeError("invalid_request_error", { message: "Require a reviewed Qwen model and 1–128 customer key aliases." }));
+    sendError(res, makeError("invalid_request_error", { message: "Require the reviewed Qwen model and 1–128 customer key aliases." }));
     return;
   }
   try {
-    const result = grantExistingChatModelToCustomerKeys(body["aliases"] as string[], body["model"] as string);
+    const result = grantExistingChatModelToCustomerKeys(body["aliases"] as string[], body["model"]);
     sendJson(res, 200, { model: body["model"], ...result });
   } catch (err) {
     if (!(err instanceof InvalidExistingChatModelGrantError)) throw err;
@@ -7499,8 +7498,7 @@ export async function handleRequest(
       if (parsed.model === null && principal.modelAllowList.length === 0 &&
         cfg.backend === "llamaswap" && parsed.node !== "orin") {
         // INFER-574: a grant-only model is never picked for a request that names no model.
-        let chatModel: string | undefined | null = await currentModel(undefined, autoExcludedModels(cfg),
-          (model) => loomCanServe(cfg, model, parsed.obj));
+        let chatModel: string | undefined | null = await currentModel(undefined, autoExcludedModels(cfg));
         if (chatModel === null) {
           try {
             chatModel = (await listModels()).find((candidate) =>

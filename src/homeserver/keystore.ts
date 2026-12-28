@@ -1261,18 +1261,15 @@ export function grantEmbeddingModelToCustomerKeys(
   })();
 }
 
-/** Chat models that an existing customer key can be given without a new key. */
-export const CUSTOMER_CHAT_GRANT_MODELS: ReadonlySet<string> = new Set(["qwen3-30b-instruct", "qwen4-35b-a3b-loom"]);
-
 /**
- * Grant one already-served Qwen chat model to an exact set of customer keys. An empty ordinary
+ * Grant the already-served Qwen chat model to an exact set of customer keys. An empty ordinary
  * allow-list already means all chat models, so leave it empty. Never rotate credentials or reset
  * credits/quotas to expand a restricted customer allow-list.
  */
 export function grantExistingChatModelToCustomerKeys(
   aliases: string[], model: string, now: Date = new Date()
 ): { changed: string[]; unchanged: string[] } {
-  if (!CUSTOMER_CHAT_GRANT_MODELS.has(model) || aliases.length === 0 ||
+  if (model !== "qwen3-30b-instruct" || aliases.length === 0 ||
       new Set(aliases).size !== aliases.length ||
       aliases.some((alias) => typeof alias !== "string" || alias.length === 0)) {
     throw new InvalidExistingChatModelGrantError();
