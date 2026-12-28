@@ -14,6 +14,8 @@ describe("Loom request guard (INFER-685)", () => {
     const loomKeys = readdirSync(dir).filter((f) => f.endsWith(".yaml"))
       .map((f) => readFileSync(new URL(f, dir), "utf8"))
       .filter((text) => /^runtime_kind: loom$/m.test(text))
+      // Decision models never take the chat route that this guard covers.
+      .filter((text) => !/^api: systemone$/m.test(text))
       .map((text) => /^key: (\S+)$/m.exec(text)![1]!);
     expect(new Set(loomKeys)).toEqual(LOOM_MODEL_IDS);
   });

@@ -55,6 +55,7 @@ const SPEC_FIELDS = new Set([
   "prefill_capacity",
   "prefix_cache_capacity",
   "image",
+  "python",
   "ttl",
 ]);
 
@@ -168,7 +169,23 @@ export interface LoomServingSpec {
   ttl: number;
 }
 
-export type ManualServingSpec = LlamaServingSpec | NativeServingSpec | GufoServingSpec | LoomServingSpec;
+/**
+ * Nimble on AMD Loom (INFER-731): the same kind of release directory, but the launcher is
+ * `deploy/loom-nimble-server.py`, which starts our System One adapter from the release. The adapter
+ * needs `transformers` for the tokenizer, so the spec names a root-owned Python that has it.
+ */
+export interface LoomDecisionSpec {
+  runtimeKind: "loom";
+  key: "bespoke-nimble-9b";
+  api: "systemone";
+  runtimeBin: string;
+  gguf: string;
+  python: string;
+  memoryGib: number;
+  ttl: number;
+}
+
+export type ManualServingSpec = LlamaServingSpec | NativeServingSpec | GufoServingSpec | LoomServingSpec | LoomDecisionSpec;
 
 export function manualWarmupRequest(spec: ManualServingSpec, modelId: string): {
   path: string;
@@ -201,7 +218,7 @@ export interface CapabilityProbe {
  * transaction, so an engine that starts but cannot call tools or see images is rolled back.
  */
 export function engineCapabilityProbes(spec: ManualServingSpec): CapabilityProbe[] {
-  if (!("runtimeKind" in spec) || spec.runtimeKind === "native") return [];
+  if (!("runtimeKind" in spec) || spec.api === "systemone") return [];
   const common = { model: spec.key, max_tokens: 2048, temperature: 0, reasoning_effort: "low" };
   const probes: CapabilityProbe[] = [{
     name: "tool call",
@@ -446,7 +463,7 @@ export function parseManualSpec(text: string): ManualServingSpec {
 
 const OTHER_ENGINE_FIELDS = [
   "sessions", "speculative", "draft_model", "server_script", "checkpoint", "llama_server", "draft_depth", "memory_gib", "prefill_capacity",
-  "prefix_cache_capacity", "image",
+  "prefix_cache_capacity", "image", "python",
 ] as const;
 
 const GUFO_FIELDS = new Set([
@@ -505,14 +522,37 @@ const LOOM_FIELDS = [
 ] as const;
 const LOOM_OPTIONAL_FIELDS = ["prefill_capacity", "prefix_cache_capacity"] as const;
 
-function parseLoomSpec(raw: Map<string, string>): LoomServingSpec {
+const LOOM_DECISION_FIELDS = ["key", "api", "runtime_kind", "runtime_bin", "gguf", "python", "memory_gib", "ttl"] as const;
+
+function parseLoomDecisionSpec(raw: Map<string, string>): LoomDecisionSpec {
+  for (const field of raw.keys()) {
+    if (!(LOOM_DECISION_FIELDS as readonly string[]).includes(field)) fail(`field '${field}' is not supported by a loom decision model`);
+  }
+  for (const field of LOOM_DECISION_FIELDS) {
+    if (!raw.has(field)) fail(`missing required spec field '${field}'`);
+  }
+  const key = raw.get("key");
+  if (key !== "bespoke-nimble-9b") fail("only bespoke-nimble-9b has a reviewed Loom adapter");
+  return {
+    runtimeKind: "loom", key, api: "systemone",
+    runtimeBin: commandPath(raw.get("runtime_bin"), "runtime_bin"),
+    gguf: commandPath(raw.get("gguf"), "gguf"),
+    python: commandPath(raw.get("python"), "python"),
+    // The adapter's own bounds.
+    memoryGib: boundedInt(parseIntStrict(raw.get("memory_gib") ?? "", "memory_gib"), "memory_gib", 11, 32),
+    ttl: boundedInt(parseIntStrict(raw.get("ttl") ?? "", "ttl"), "ttl", 60, 86400),
+  };
+}
+
+function parseLoomSpec(raw: Map<string, string>): LoomServingSpec | LoomDecisionSpec {
+  if (raw.get("api") === "systemone") return parseLoomDecisionSpec(raw);
   for (const field of raw.keys()) {
     if (field !== "api" && !([...LOOM_FIELDS, ...LOOM_OPTIONAL_FIELDS] as readonly string[]).includes(field)) fail(`field '${field}' is not supported by the loom runtime`);
   }
   for (const field of LOOM_FIELDS) {
     if (!raw.has(field)) fail(`missing required spec field '${field}'`);
   }
-  if ((raw.get("api") ?? "chat") !== "chat") fail("loom runtime serves the chat API only");
+  if ((raw.get("api") ?? "chat") !== "chat") fail("loom spec field 'api' must be 'chat' or 'systemone'");
   const image = raw.get("image");
   if (image !== "true" && image !== "false") fail("spec field 'image' must be true or false");
   // The same bounds as deploy/loom-server.py, so a bad value fails in review, not at start.
@@ -557,7 +597,7 @@ function requiredArtifacts(spec: ManualServingSpec): Array<readonly [string, str
   }
   if ("runtimeKind" in spec) {
     const paths: Array<readonly [string, string]> = [["runtime launcher", spec.runtimeBin], ["served GGUF", spec.gguf]];
-    if (spec.runtimeKind === "loom") return paths;
+    if (spec.runtimeKind === "loom") return spec.api === "systemone" ? [...paths, ["Python runtime", spec.python]] : paths;
     for (const shard of ggufShards(spec.gguf).slice(1)) paths.push(["served GGUF shard", shard]);
     if (spec.mmproj !== null) paths.push(["served mmproj", spec.mmproj]);
     if (spec.draftModel !== null) paths.push(["draft model", spec.draftModel]);
@@ -595,6 +635,18 @@ export function renderManualEntry(spec: ManualServingSpec): string {
     lines.push(`      --cache-ram-bytes ${spec.cacheRamMib * 1024 * 1024}`);
     lines.push("    checkEndpoint: /ready", `    ttl: ${spec.ttl}`, "");
     return lines.join("\n");
+  }
+  if ("runtimeKind" in spec && spec.runtimeKind === "loom" && spec.api === "systemone") {
+    return [
+      `  "${spec.key}":`,
+      "    cmd: |",
+      `      ${spec.runtimeBin} --port \${PORT}`,
+      `      --model ${spec.gguf} --served-model-name ${spec.key}`,
+      `      --python ${spec.python} --memory-gib ${spec.memoryGib}`,
+      "    checkEndpoint: /health",
+      `    ttl: ${spec.ttl}`,
+      "",
+    ].join("\n");
   }
   if ("runtimeKind" in spec && spec.runtimeKind === "loom") {
     // The gateway reads the context length from --ctx-size and the evidence identity from --model.
@@ -822,6 +874,23 @@ function spliceEntry(lines: string[], start: number, end: number, replacement: s
   const joined = result.join("\n");
   if (!joined.startsWith(prefix) || !joined.endsWith(suffix)) fail("replacement changed bytes outside the entry");
   return joined;
+}
+
+/**
+ * How a replacement differs from the live entry, without quoting it (INFER-731). `replaceEntryBlock`
+ * drops every field the spec does not render, such as `env:` or `aliases:`, so name those first.
+ * `identical` also answers whether a rollback spec describes the entry that is live today.
+ */
+export function compareLiveEntry(configText: string, spec: ManualServingSpec): { identical: boolean; droppedFields: string[] } {
+  const { lines, start, end } = locateEntry(configText, spec.key);
+  const fields = (block: string[]): string[] => block.flatMap((line) => /^ {3,4}([A-Za-z][A-Za-z0-9_-]*):/.exec(line)?.[1] ?? []);
+  const rendered = renderManualEntry(spec);
+  const kept = new Set(fields(rendered.split("\n")));
+  const live = lines.slice(start, end);
+  return {
+    identical: replaceEntryBlock(configText, spec.key, rendered) === configText,
+    droppedFields: [...new Set(fields(live))].filter((field) => !kept.has(field)),
+  };
 }
 
 export interface ManualPromotionOptions {

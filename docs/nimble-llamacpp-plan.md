@@ -1,14 +1,40 @@
-# Plan: Nimble on llama.cpp
+# Plan: Nimble on llama.cpp or Loom
 
-Status 2026-12-28: code and conversion are prepared and checked in the cloud. Nothing has been
-installed, loaded or measured on the M5. Ticket: INFER-731.
+Status 2026-12-28: measured on the M5. Both new engines meet the limits in step 4, and Loom was fastest in
+every case, so the switch goes to Loom. Nothing is switched in production yet. Ticket: INFER-731.
+
+## Result (2026-12-28)
+
+One owner-approved window with `scripts/nimble-bench.py` at `cb30582e`, llama.cpp `7b923e60` and hrx-loom 0.3.0. One
+request at a time, median seconds per call. A star marks a case with one call only.
+
+| Tokens per question | Questions | PyTorch (live) | llama.cpp | Loom |
+|---|---|---|---|---|
+| 460 | 1 | 0.51 | 0.41 | 0.29 |
+| 480 | 3 | 1.52 | 0.53 | 0.31 |
+| 490 | 4 | 2.03 | 0.52 | 0.43 |
+| 690 | 8 | 5.50 | 1.32 | 0.58 |
+| 1,290 | 16 | 22.0* | 4.70 | 0.90 |
+| 1,930 | 1 | 2.14 | 1.54 | 1.14 |
+| 1,900 | 4 | 8.19 | 1.63 | 1.16 |
+| 1,930 | 16 | 34.2* | 6.79 | 1.30 |
+| 7,580 | 1 | 9.34 | 6.04 | 4.39 |
+| 7,600 | 4 | 38.1* | 6.20 | 4.47 |
+| 7,490 | 16 | 188* | 24.6* | 4.69 |
+
+- Same top answer as PyTorch on 210 of 210 questions for both. Median difference in probability 0.0016 (llama.cpp)
+  and 0.0012 (Loom), largest 0.095 and 0.152. Each engine had 186 of 210 right by an answer key that no human
+  has checked yet.
+- Peak GPU memory 22.0, 10.8 and 10.5 GiB. Load time 15.2, 6.0 and 3.8 s; the disk cache helped the last two.
+- PyTorch ran without its optional fast kernels (`causal_conv1d`, `flash-linear-attention`), so these are numbers
+  for the live setup, not for the best PyTorch can do. Parallel calls were not measured.
 
 ## Why
 
 The live adapter runs Nimble in PyTorch, one question at a time without a cache, so it reads the
 state again for every question. Three questions took 1.3-1.4 s warm in a small smoke test on
 2026-10-11, against about 0.4 s for `clef-flash`. llama.cpp reads the shared part once for up to
-four questions. **How much faster that is on the M5 is not measured.**
+four questions. The result above shows what that gives on the M5.
 
 It does not remove the model swap: Nimble still takes the GPU slot from the chat model.
 
@@ -76,7 +102,9 @@ Each step needs the M5 write lock. Steps 3 and 5 also need the owner's typed lin
    the cloud with PyTorch 2.16.0. The script multiplies the LoRA tensors later than the stock converter;
    that gave the same bytes on a small model and was not compared on the full one. Another PyTorch or
    processor can give a few other bytes. The file is then kept as `.unverified`; compare its tensors with
-   the reference before anyone uses it.
+   the reference before anyone uses it. The M5 conversion (PyTorch 2.11.0, SHA256
+   `581570422601c2b1d7e4ca215bde8b24c9b6925307f6cf08c616e1999b1ae17a`) was compared like that: only 27 of the 768 numbers
+   in the `ssm_a` tensors differ, by at most 1.2e-7 of their value. It is the file that was measured.
 3. **Measure** in an owner-approved GPU window (`docs/gpu-window-launcher.md`) with
    `scripts/nimble-bench.py`: old adapter first and then the new one, with the same requests:
    - all 210 questions in `benchmarks/decision-sv`, and the difference in probability per answer
@@ -107,11 +135,11 @@ Each step needs the M5 write lock. Steps 3 and 5 also need the owner's typed lin
 4. **Decide.** Proposed limits, to be confirmed before the measurement: at least twice as fast for
    three questions, no slower for one; the same top answer in at least 207 of 210 questions, median
    probability difference at most 0.02; no more memory than today; no OOM or GPU fault.
-5. **Switch** the roster entry to `deploy/specs/bespoke-nimble-9b-llama.yaml` with resolved paths. The
-   key, grants and prices stay the same. **Blocked today:** `op roster` accepts chat models only, so
-   a live System One change has no approved path yet (`deploy/README.md`).
+5. **Switch** the roster entry to `deploy/specs/bespoke-nimble-9b-loom.yaml` with the
+   [roster procedure](roster-change-runbook.md#nimble-on-loom-and-back-infer-731). The key, grants and prices stay the
+   same. It needs the owner's yes.
 
-**Rollback:** put back the previous roster entry. The PyTorch adapter, its runtime and its weights stay
+**Rollback:** the same procedure with `deploy/roster/nimble-pytorch.json`. The PyTorch adapter, its runtime and its weights stay
 installed until the new one has run without faults for two weeks.
 
 If four slots are too few for customers who ask more questions per call, measure

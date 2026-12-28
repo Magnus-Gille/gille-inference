@@ -301,8 +301,9 @@ For a reviewed roster release:
    gateway, and verify private-network health plus the authenticated model list.
 7. Roll back through the private ticket's recorded backups and re-run the same health checks.
 
-`npm run op -- roster` accepts chat models only, so a live System One roster change has no permitted
-path yet; dry runs of the spec work. The transaction itself supports them:
+`npm run op -- roster` accepts chat models and Nimble
+([Nimble on Loom, and back](../docs/roster-change-runbook.md#nimble-on-loom-and-back-infer-731)). Other
+System One models have no permitted path yet; dry runs of their specs work. The transaction itself supports them:
 For a System One decision model, use a spec with `api: systemone` so the transactional
 promoter warms `/v1/systemone` and verifies a typed probability rather than sending a chat
 completion. The [customer System One contract](../docs/systemone-customer-access.md) records
