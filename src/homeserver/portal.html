@@ -349,13 +349,13 @@
       <tr>
         <td><span class="badge mono">qwen4-35b-a3b</span></td>
         <td>Qwen 4 35B-A3B — newest Qwen generation (Dec 2026), Q4_K_M MoE with 3B active, multimodal, thinking-capable, 128K context per slot (up to 2 parallel slots once enabled)</td>
-        <td>The reserve for Qwen 4: use it for long multi-turn chats (up to 128K), <span class="badge mono">stop</span>, exact token counting, and JSON schemas that <span class="badge mono">qwen4-35b-a3b-loom</span> refuses (tool calls not yet qualified); request a direct answer with <span class="badge mono">chat_template_kwargs.enable_thinking=false</span> (the canary showed no visible reasoning; reasoning-token usage was unverified)</td>
+        <td>The reserve for Qwen 4: use it for <span class="badge mono">stop</span>, exact token counting, and JSON schemas that <span class="badge mono">qwen4-35b-a3b-loom</span> refuses (tool calls not yet qualified); request a direct answer with <span class="badge mono">chat_template_kwargs.enable_thinking=false</span> (the canary showed no visible reasoning; reasoning-token usage was unverified)</td>
         <td>~48&#8211;52<br><span style="font-size:11px;color:var(--muted)">single stream; lower per request when busy</span></td>
       </tr>
       <tr>
         <td><span class="badge mono">qwen4-35b-a3b-loom</span></td>
         <td>Qwen 4 35B-A3B on the AMD Loom engine &#8212; UD-Q4_K_XL, multimodal, thinking-capable, 256K context per request, up to 4 parallel requests</td>
-        <td>The standard choice for Qwen 4: questions, short chats, coding, reasoning and image understanding. Long multi-turn chats can be re-read in full on each turn; use <span class="badge mono">qwen4-35b-a3b</span> for those up to 128K. Enforces JSON with <span class="badge mono">response_format</span> (describe the fields in the prompt too) and forced tool calls with <span class="badge mono">tool_choice</span>, unless <span class="badge mono">max_tokens</span> cuts the answer off; what it cannot enforce at the moment is answered with 400. No exact token counting and no <span class="badge mono">stop</span> (400; use <span class="badge mono">qwen4-35b-a3b</span>). Check <span class="badge mono">/v1/models</span> for live availability</td>
+        <td>The standard choice for Qwen 4: general chat, coding, reasoning and image understanding. Enforces JSON with <span class="badge mono">response_format</span> (describe the fields in the prompt too) and forced tool calls with <span class="badge mono">tool_choice</span>, unless <span class="badge mono">max_tokens</span> cuts the answer off; what it cannot enforce at the moment is answered with 400. No exact token counting and no <span class="badge mono">stop</span> (400; use <span class="badge mono">qwen4-35b-a3b</span>). Check <span class="badge mono">/v1/models</span> for live availability</td>
         <td>~70&#8211;80<br><span style="font-size:11px;color:var(--muted)">release canary</span></td>
       </tr>
       <tr>
