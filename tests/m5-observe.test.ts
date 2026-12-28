@@ -571,6 +571,7 @@ describe("m5-observe collector", () => {
     }
     // A switch without one readable time is unknown, not "nothing planned".
     for (const when of ["*-*-* 04:00:00", "2025-12-13 22:00 Mars/Base", "2025-12-40 22:00", "2025-13-01 22:00 UTC", ""]) expect(u7(when), when).toBeNull();
+    expect(u7(Array(5).fill("2025-12-13 22:00 UTC").join("\nOnCalendar="))).toBeNull(); // no real switch has so many
     timer("/run/user/1000", "run-u7", "2025-12-13 22:00 UTC", "sh -c 'm5-evals resume; m5-evals pause'");
     expect(collect().evals.planned).toBeNull();
     // A queue that cannot be read is unknown, never empty.

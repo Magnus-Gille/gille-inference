@@ -1312,6 +1312,8 @@ EVALS_SWITCH = re.compile(r"""m5-evals["']*\s+["']*(pause|resume)\b""")
 ONE_TIME = re.compile(r"(?:[A-Za-z]{3,9},? +)?(\d{4})-(\d\d?)-(\d\d?)(?:[ T](\d\d?):(\d\d?)(?::(\d\d?))?)?(?: +([A-Za-z][A-Za-z0-9_+/-]{1,40}))?")
 MAX_PLANNED = 10
 MAX_TIMER_ENTRIES = 1000
+MAX_SWITCH_TIMERS = 50    # and lines per timer: an account cannot make the observer slow
+MAX_TIMES_PER_TIMER = 4
 MAX_PLANS_READ = 2000
 
 
@@ -1344,7 +1346,7 @@ def planned_switches(ctx):
         uids = []
     except OSError:
         return None
-    found, entries = set(), 0
+    found, entries, switches = set(), 0, 0
     for where in [["systemd", "transient"]] + [["user", u, "systemd", "transient"] for u in uids]:
         try:
             fd = _open_dir_nofollow(ctx.p("/run"), where)
@@ -1362,15 +1364,19 @@ def planned_switches(ctx):
                     if e.name.endswith(".timer"):
                         timers.append(e.name)
             for t in timers:
-                service = read_regular(t[:-len(".timer")] + ".service", dir_fd=fd) or ""
+                service = read_regular(t[:-len(".timer")] + ".service", 1 << 14, dir_fd=fd) or ""
                 actions = {a for line in service.splitlines() if line.startswith("ExecStart=")
                            for a in EVALS_SWITCH.findall(line)}
                 if not actions:
                     continue
-                timer = read_regular(t, dir_fd=fd) or ""
-                times = [one_time(line[len("OnCalendar="):].strip())
-                         for line in timer.splitlines() if line.startswith("OnCalendar=") and line.strip() != "OnCalendar="]
-                if len(actions) != 1 or not times or None in times:
+                switches += 1
+                timer = read_regular(t, 1 << 14, dir_fd=fd) or ""
+                specs = [x for x in (line[len("OnCalendar="):].strip() for line in timer.splitlines()
+                                     if line.startswith("OnCalendar=")) if x]
+                if len(actions) != 1 or not 0 < len(specs) <= MAX_TIMES_PER_TIMER or switches > MAX_SWITCH_TIMERS:
+                    return None
+                times = [one_time(x) for x in specs]
+                if None in times:
                     return None
                 found.update((at, min(actions)) for at in times if at > ctx.now)
         except OSError:
