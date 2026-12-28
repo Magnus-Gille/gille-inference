@@ -218,7 +218,7 @@ def registration(sock: str) -> tuple[str, str]:
 
 def refuses(sock: str, model: str) -> bool:
     """Whether the server also refuses the smallest request, so that its refusals were not about their size."""
-    connection = UnixConnection(sock, timeout=30)
+    connection = UnixConnection(sock, timeout=10)
     try:
         connection.request("POST", "/v1/chat/completions", headers={"Content-Type": "application/json"}, body=json.dumps(
             {"model": model, "messages": [{"role": "user", "content": "."}], "max_tokens": 1}))
@@ -316,7 +316,7 @@ def main() -> int:
                     code = 1
                     break
                 if last_ready is not None and relay.suspect():
-                    if refuses(sock, args.served_model_name):
+                    if refuses(sock, args.served_model_name) and relay.suspect():
                         print("loom-server: the model refuses every request", file=sys.stderr, flush=True)
                         code = 1
                         break
