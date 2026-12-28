@@ -76,7 +76,7 @@ export function loadState(host: OpHost, runId: string): RunState | null {
   }
 }
 
-/** True for `<procedure>-<stamp>` only: `roster` must not adopt a `roster-rec` or `roster-rm` run. */
+/** True for `<procedure>-<stamp>` only: `roster` must not adopt a `roster-rec`, `roster-rm` or `roster-res` run. */
 export function isRunOf(procedure: string, runId: string): boolean {
   return runId.startsWith(`${procedure}-`) && /^\d/.test(runId.slice(procedure.length + 1));
 }

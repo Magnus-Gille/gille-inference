@@ -21,13 +21,16 @@ import {
   lastEnvValue,
   parseRosterConfig,
   parseRosterRemoveConfig,
+  parseRosterResidentsConfig,
+  residentSetsText,
+  restorableUnder,
+  restoreTargets,
   renderRosterSummary,
   ROSTER_LIMITS,
   windowHoldCovers,
   residencyMatches,
   resolvedRosterSpec,
   resolveSpecText,
-  restoreTarget,
   rosterApprovalPinProblems,
   rosterFinishChecks,
   rosterOpeningApprovalDrift,
@@ -203,7 +206,7 @@ describe("removal config (INFER-750)", () => {
     const env = { ROSTER_APPROVED_RUNNER: "a".repeat(40), ROSTER_APPROVED_CONFIG_SHA12: "b".repeat(12) };
     const inputs = { configSha256: "b".repeat(64), specSha256: null };
     expect(rosterApprovalPinProblems(env, inputs, "a".repeat(40), true)).toEqual([]);
-    expect(rosterApprovalPinProblems({ ...env, ROSTER_APPROVED_SPEC_SHA12: "c".repeat(12) }, inputs, "a".repeat(40), true)).toEqual(["a spec digest was approved, but a removal has no spec"]);
+    expect(rosterApprovalPinProblems({ ...env, ROSTER_APPROVED_SPEC_SHA12: "c".repeat(12) }, inputs, "a".repeat(40), true)).toEqual(["a spec digest was approved, but this change has no spec"]);
     expect(rosterApprovalPinProblems(env, { ...inputs, configSha256: "d".repeat(64) }, "a".repeat(40), true)).not.toEqual([]);
     const summary = renderRosterSummary({
       config: parseRosterRemoveConfig(TEXT), model: "qwen35-122b-a10b", verdict: "GO", promoted: true, rolledBack: false,
@@ -212,6 +215,31 @@ describe("removal config (INFER-750)", () => {
     expect(summary).toContain("- Config before the change: manual-promotion-backup-x.yaml");
     expect(summary).toContain("- Action: remove (weights and runtime stay on disk)");
     expect(summary).toContain("- Removed: yes");
+  });
+});
+
+describe("resident sets config (INFER-746)", () => {
+  const TEXT = readFileSync(new URL("../deploy/roster/residents.json", import.meta.url), "utf8");
+  const RAW = JSON.parse(TEXT) as Record<string, unknown>;
+  const parse = (patch: Record<string, unknown>) => () => parseRosterResidentsConfig(JSON.stringify({ ...RAW, ...patch }));
+
+  it("parses the reviewed config and the way back, and refuses anything else", () => {
+    const config = parseRosterResidentsConfig(TEXT);
+    expect(residentSetsText(config.sets)).toBe("qwen4-35b-a3b-loom+bespoke-nimble-9b");
+    expect(config.minFreeGib).toBe(20);
+    expect(parse({ sets: [], ttl: { "qwen4-35b-a3b-loom": 1800 } })().sets).toEqual([]);
+    for (const patch of [
+      { extra: 1 }, { action: "remove" }, { ticket: "x" }, { sets: [["a"]] }, { sets: [["a", "a"]] }, { sets: [["a", "b & c"]] },
+      { sets: "a+b" }, { ttl: [] }, { ttl: { "qwen4-35b-a3b-loom": 5 } }, { ttl: { other: 0 } }, { minFreeGib: 2 }, { windowSeconds: 60 },
+    ]) expect(parse(patch), JSON.stringify(patch)).toThrow();
+  });
+
+  it("finishes only when the models were proven loaded together", () => {
+    const ok = { mode: "residents" as const, recoveryNeeded: false, windowOpened: true, windowClosed: true, closeError: null, residencyRead: true, residency: [], anomaly: null, promoteOk: true, promoted: true, residentsProven: true };
+    const passes = (patch: Record<string, unknown>): boolean => rosterFinishChecks({ ...ok, ...patch }).every(([x]) => x);
+    expect(passes({})).toBe(true);
+    expect(passes({ residentsProven: undefined })).toBe(false);
+    expect(passes({ promoteOk: false, promoted: false, residentsProven: false })).toBe(true);
   });
 });
 
@@ -368,18 +396,30 @@ describe("runtime and residency", () => {
     expect(versionMatchesCommit("no commit here", COMMIT)).toBe(false);
   });
 
-  it("restores at most one ready model and refuses ambiguous residency", () => {
-    expect(restoreTarget([])).toEqual({ model: null });
-    expect(restoreTarget([{ model: "a", state: "ready" }, { model: "b", state: "stopping" }])).toEqual({ model: "a" });
-    expect(() => restoreTarget([{ model: "a", state: "ready" }, { model: "b", state: "ready" }])).toThrow(/ambiguous/);
+  it("restores several ready models only when a resident set holds them all, and refuses other residency", () => {
+    const both = [{ model: "a", state: "ready" }, { model: "b", state: "ready" }];
+    expect(restoreTargets([])).toEqual([]);
+    expect(restoreTargets([{ model: "a", state: "ready" }, { model: "b", state: "stopping" }])).toEqual(["a"]);
+    expect(() => restoreTargets(both)).toThrow(/ambiguous/);
+    expect(() => restoreTargets(both, [["a", "c"], ["b", "c"]])).toThrow(/ambiguous/);
+    expect(restoreTargets(both, [["a", "b"]])).toEqual(["a", "b"]);
+  });
+
+  it("restores only the chat model when the sets no longer keep both loaded (INFER-746)", () => {
+    const both = ["bespoke-nimble-9b", "qwen4-35b-a3b-loom"];
+    expect(restorableUnder(both, [["qwen4-35b-a3b-loom", "bespoke-nimble-9b"]])).toEqual(both);
+    expect(restorableUnder(both, [])).toEqual(["qwen4-35b-a3b-loom"]);
+    expect(restorableUnder(["bespoke-nimble-9b"], [])).toEqual(["bespoke-nimble-9b"]);
+    expect(restorableUnder([], [])).toEqual([]);
   });
 
   it("accepts residency only when it is exactly the restore target, ready", () => {
-    expect(residencyMatches([{ model: "a", state: "ready" }], "a")).toEqual([]);
-    expect(residencyMatches([], null)).toEqual([]);
-    expect(residencyMatches([], "a")).toEqual(["a was not restored"]);
-    expect(residencyMatches([{ model: "a", state: "starting" }], "a")).toHaveLength(2);
-    expect(residencyMatches([{ model: "a", state: "ready" }, { model: "new", state: "ready" }], "a")).toEqual(["new is resident (ready)"]);
+    expect(residencyMatches([{ model: "a", state: "ready" }], ["a"])).toEqual([]);
+    expect(residencyMatches([], [])).toEqual([]);
+    expect(residencyMatches([], ["a"])).toEqual(["a was not restored"]);
+    expect(residencyMatches([{ model: "a", state: "starting" }], ["a"])).toHaveLength(2);
+    expect(residencyMatches([{ model: "a", state: "ready" }, { model: "new", state: "ready" }], ["a"])).toEqual(["new is resident (ready)"]);
+    expect(residencyMatches([{ model: "a", state: "ready" }], ["a", "b"])).toEqual(["b was not restored"]);
   });
 
   it("keeps work time inside the approved window", () => {
@@ -502,6 +542,12 @@ describe("executeRosterWindow state machine (INFER-609)", () => {
     /** Remove this model instead of changing the CONFIG entry (INFER-750). */
     removeModel?: string;
     remove?: RosterWindowDeps["removeTransactionally"];
+    /** Change the resident sets instead (INFER-746), from `liveSets`. */
+    residents?: string[][];
+    liveSets?: string[][];
+    residentsUnchanged?: boolean;
+    openedModels?: string[];
+    usableGib?: number;
     removeAttestation?: (key: string) => void;
     pendingAfterFail?: boolean;
     unitsAfter?: ProtectedUnitState[];
@@ -515,7 +561,9 @@ describe("executeRosterWindow state machine (INFER-609)", () => {
     const config = { ...CONFIG, ...opts.configPatch };
     const spec = resolvedRosterSpec(SPEC_TEXT, config);
     const params: RosterWindowParams = {
-      ...(opts.removeModel === undefined
+      ...(opts.residents !== undefined
+        ? { config: { ticket: "INFER-746", action: "residents" as const, sets: opts.residents, ttl: {}, minFreeGib: 20, windowSeconds: 1800 } }
+        : opts.removeModel === undefined
         ? { config, spec, specSha256: "f".repeat(64) }
         : { config: { ticket: "INFER-750", action: "remove" as const, model: opts.removeModel, windowSeconds: 1800 } }),
       gatewayOrigin: GATEWAY,
@@ -536,6 +584,11 @@ describe("executeRosterWindow state machine (INFER-609)", () => {
       [{ model: PREV_MODEL, state: "ready" }],
     ])];
     const events: string[] = [];
+    let liveSets = opts.liveSets ?? [];
+    const evidence = (): MaintenanceWindowOpeningEvidence => ({
+      ...openedEvidence(),
+      ...(opts.openedModels === undefined ? {} : { runningModels: opts.openedModels.map((model) => ({ model, state: "ready" })) }),
+    } as MaintenanceWindowOpeningEvidence);
     let released: boolean | null = null;
     let deletedKey = false;
     let sampleCalls = 0;
@@ -556,7 +609,7 @@ describe("executeRosterWindow state machine (INFER-609)", () => {
         return Response.json({ data: (opts.modelsListed ?? [PREV_MODEL, spec.key]).map((id) => ({ id })) });
       }
       if (url.startsWith(`${LLAMASWAP_ORIGIN}/v1/`)) {
-        events.push("restore");
+        events.push(opts.residents === undefined ? "restore" : `load:${(JSON.parse(String(init?.body)) as { model: string }).model}`);
         return Response.json({ ok: true });
       }
       if (url === `${GATEWAY}/admin/maintenance/window`) {
@@ -591,12 +644,25 @@ describe("executeRosterWindow state machine (INFER-609)", () => {
       events.push(`remove:${key}`);
       return { key, backupPath: "b", restored: false };
     }));
+    const residentsTransactionally = vi.fn<RosterWindowDeps["residentsTransactionally"]>(async (change, { prove }) => {
+      if (opts.residentsUnchanged === true) return { key: "resident sets", backupPath: "", restored: false, unchanged: true };
+      events.push("write-sets");
+      try {
+        await prove();
+      } catch (err) {
+        throw new PromotionRolledBackError(err instanceof Error ? err.message : "failed");
+      }
+      liveSets = change.sets;
+      return { key: "resident sets", backupPath: "b", restored: false };
+    });
     const removeAttestation = vi.fn(opts.removeAttestation ?? ((key: string) => { events.push(`rm-att:${key}`); }));
     const writeAttestation = vi.fn(opts.writeAttestation ?? ((key: string) => { events.push(`wr-att:${key}`); }));
     const deps: RosterWindowDeps = {
       fetch: fetchImpl as typeof fetch,
       promoteTransactionally,
       removeTransactionally,
+      residentsTransactionally,
+      readResidentSets: () => liveSets,
       promotionPending: () => opts.pendingAfterFail ?? false,
       readUnits: async (units) => {
         readUnitsCalls++;
@@ -608,7 +674,7 @@ describe("executeRosterWindow state machine (INFER-609)", () => {
       },
       readSample: async () => {
         sampleCalls++;
-        return sample(opts.oomAfter ?? (sampleCalls >= 0 ? 8 : 8));
+        return { ...sample(opts.oomAfter ?? (sampleCalls >= 0 ? 8 : 8)), ...(opts.usableGib === undefined ? {} : { usableBytes: opts.usableGib * 1024 ** 3 }) };
       },
       runMaintenanceWindowCommand: async (_cfg, io) => {
         let childRc = 1;
@@ -616,7 +682,7 @@ describe("executeRosterWindow state machine (INFER-609)", () => {
         try {
           childRc = await io.runChild(
             ["roster-change"],
-            openedEvidence(),
+            evidence(),
             io.signal,
             opts.deadlineAt ?? (BASE_NOW + 1800 * 1000),
           );
@@ -644,6 +710,7 @@ describe("executeRosterWindow state machine (INFER-609)", () => {
       events,
       promoteTransactionally,
       removeTransactionally,
+      residentsTransactionally,
       removeAttestation,
       writeAttestation,
       getReleased: () => released,
@@ -894,6 +961,47 @@ describe("executeRosterWindow state machine (INFER-609)", () => {
     expect(h.events).not.toContain("unload");
   });
 
+  const LOOM = "qwen4-35b-a3b-loom";
+  const NIMBLE = "bespoke-nimble-9b";
+  const ready = (...models: string[]) => models.map((model) => ({ model, state: "ready" }));
+  const residentsRun = { residents: [[LOOM, NIMBLE]], modelsListed: [LOOM, NIMBLE, PREV_MODEL] };
+
+  it("writes the resident sets, proves the first one loaded together, and restores what was loaded (INFER-746)", async () => {
+    const h = harness({ ...residentsRun, openedModels: [LOOM], runningSequence: [ready(LOOM), ready(LOOM, NIMBLE), [], ready(LOOM)] });
+    expect(await h.run()).toMatchObject({
+      verdict: "GO", promoted: true, residentsProven: true, proof: { usableGib: 80 }, backupId: "b",
+      restoreTarget: LOOM, residency: [], windowClosed: true, keySelfRevoked: true,
+    });
+    expect(h.events.filter((e) => e !== "running")).toEqual(["write-sets", `load:${LOOM}`, `load:${NIMBLE}`, `load:${LOOM}`, `load:${NIMBLE}`, "unload", `load:${LOOM}`]);
+    expect(h.removeAttestation).not.toHaveBeenCalled();
+    expect(h.writeAttestation).not.toHaveBeenCalled();
+  });
+
+  it("rolls the resident sets back when a model is evicted or too little memory is left (INFER-746)", async () => {
+    const evicted = harness({ ...residentsRun, openedModels: [LOOM], runningSequence: [ready(LOOM), ready(NIMBLE), [], ready(LOOM)] });
+    const a = await evicted.run();
+    expect(a).toMatchObject({ verdict: "NO-GO", rolledBack: true, promoted: false, residentsProven: false, windowClosed: true, residency: [] });
+    expect(a.promoteError).toContain("do not stay loaded together");
+    const tight = harness({ ...residentsRun, usableGib: 19.96, openedModels: [LOOM], runningSequence: [ready(LOOM), ready(LOOM, NIMBLE), [], ready(LOOM)] });
+    const b = await tight.run();
+    expect(b).toMatchObject({ verdict: "NO-GO", rolledBack: true, proof: null, windowClosed: true });
+    expect(b.promoteError).toContain("only 19.9 GiB usable");
+  });
+
+  it("restores both residents after a later change, and only the chat model once the sets are gone (INFER-746)", async () => {
+    const liveSets = [[LOOM, NIMBLE]];
+    const keep = harness({ ...residentsRun, liveSets, residentsUnchanged: true, openedModels: [NIMBLE, LOOM], runningSequence: [ready(NIMBLE, LOOM), [], ready(NIMBLE, LOOM)] });
+    expect(await keep.run()).toMatchObject({ verdict: "GO", promoted: false, backupId: null, restoreTarget: `${NIMBLE}, ${LOOM}`, residency: [] });
+    const back = harness({ ...residentsRun, residents: [], liveSets, openedModels: [NIMBLE, LOOM], runningSequence: [ready(NIMBLE, LOOM), [], ready(LOOM)] });
+    expect(await back.run()).toMatchObject({ verdict: "GO", promoted: true, residentsProven: true, proof: null, restoreTarget: LOOM, residency: [] });
+  });
+
+  it("does not start with two loaded models that no resident set holds (INFER-746)", async () => {
+    const h = harness({ ...residentsRun, openedModels: [LOOM, PREV_MODEL], runningSequence: [ready(LOOM, PREV_MODEL)] });
+    expect(await h.run()).toMatchObject({ verdict: "NO-GO", mutated: false, windowClosed: true });
+    expect(h.residentsTransactionally).not.toHaveBeenCalled();
+  });
+
   it("aborts before mutation when requireToolChoiceNoneStrip re-check fails or window mismatches", async () => {
     const dropped = harness({
       configPatch: { requireToolChoiceNoneStrip: true },
@@ -977,7 +1085,11 @@ describe("executeRosterRecoverWindow (INFER-620)", () => {
     oomAfter?: number;
     windowActiveAfter?: boolean;
     modelsListed?: string[];
+    /** Loaded when the window opens, instead of PREV_MODEL alone (INFER-746). */
+    openedModels?: string[];
+    setsAfter?: string[][];
   } = {}) {
+    const opened = (opts.openedModels ?? [PREV_MODEL]).map((model) => ({ model, state: "ready" }));
     let pending = opts.pendingBefore ?? true;
     let runningCalls = 0;
     let released = false;
@@ -992,7 +1104,7 @@ describe("executeRosterRecoverWindow (INFER-620)", () => {
       if (url === `${LLAMASWAP_ORIGIN}/running`) {
         runningCalls++;
         const next = runningCalls === 1
-          ? [{ model: PREV_MODEL, state: "ready" }]
+          ? opened
           : runningCalls === 2
             ? []
             : (opts.runningAfter ?? [{ model: PREV_MODEL, state: "ready" }]);
@@ -1024,6 +1136,7 @@ describe("executeRosterRecoverWindow (INFER-620)", () => {
     const deps: RosterRecoverWindowDeps = {
       fetch: fetchImpl as typeof fetch,
       recoverTransactionally,
+      readResidentSets: () => opts.setsAfter ?? [],
       promotionPending: () => pending,
       readUnits: async (units) => units.map((u) => unitState(u)),
       readSample: async () => sample(opts.oomAfter ?? 8),
@@ -1031,7 +1144,7 @@ describe("executeRosterRecoverWindow (INFER-620)", () => {
         let childRc = 1;
         let err: unknown = null;
         try {
-          childRc = await io.runChild(["roster-recover"], openedEvidence(), io.signal, BASE_NOW + 1800 * 1000);
+          childRc = await io.runChild(["roster-recover"], { ...openedEvidence(), runningModels: opened } as MaintenanceWindowOpeningEvidence, io.signal, BASE_NOW + 1800 * 1000);
         } catch (e) {
           err = e;
         }
@@ -1084,6 +1197,15 @@ describe("executeRosterRecoverWindow (INFER-620)", () => {
     // Omitted mode falls back to change checks requiring attestation.
     const noMode = { ...res, mode: undefined, promoted: true, attestationWritten: false };
     expect(rosterFinishChecks(noMode).some(([ok]) => !ok)).toBe(true);
+  });
+
+  it("recovers an interrupted change of resident sets with two models loaded (INFER-746)", async () => {
+    const both = ["bespoke-nimble-9b", "qwen4-35b-a3b-loom"];
+    const rows = both.map((model) => ({ model, state: "ready" }));
+    const gone = recoverHarness({ openedModels: both, modelsListed: both, runningAfter: [rows[1]!] });
+    expect(await gone.run()).toMatchObject({ verdict: "GO", recovered: true, restoreTarget: both[1], residency: [] });
+    const kept = recoverHarness({ openedModels: both, modelsListed: both, setsAfter: [both], runningAfter: rows });
+    expect(await kept.run()).toMatchObject({ verdict: "GO", restoreTarget: both.join(", "), residency: [] });
   });
 
   it("refuses without mutating when promote.pending is absent", async () => {

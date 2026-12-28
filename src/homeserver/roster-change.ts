@@ -13,11 +13,13 @@
  * The reviewed config is deploy/roster/current.json. The spec keeps its /operator-resolve/
  * placeholders; the config maps each placeholder prefix to a real directory on the box.
  *
- * Removing an entry (INFER-750) goes through the same window with its own config, deploy/roster/remove.json.
+ * Removing an entry (INFER-750) goes through the same window with its own config, deploy/roster/remove.json,
+ * and so does changing which models stay loaded together (INFER-746), with deploy/roster/residents.json.
  */
 import { GateBAbort } from "./gate-b-calibration.js";
 import type { GufoServingSpec, LlamaServingSpec, LoomDecisionSpec, LoomServingSpec, ManualServingSpec, NativeServingSpec } from "./manual-promotion.js";
 import { ggufShards, parseManualSpec } from "./manual-promotion.js";
+import { gateBWarmupRequest } from "./strix-residency.js";
 import { gatewayRevisionProblem, pinnedInputsProblems, residentDriftProblem } from "./release-canary.js";
 
 /**
@@ -97,6 +99,19 @@ export interface RosterRemoveConfig {
   ticket: string;
   action: "remove";
   model: string;
+  windowSeconds: number;
+}
+
+/** Change which models stay loaded together (INFER-746). The first set is the heaviest: the run proves it. */
+export interface RosterResidentsConfig {
+  ticket: string;
+  action: "residents";
+  /** Empty removes the resident sets again. */
+  sets: string[][];
+  /** Entry idle timeouts to set, in seconds; 0 never unloads by itself. */
+  ttl: Record<string, number>;
+  /** Usable host memory that must be left with the first set loaded and computing. */
+  minFreeGib: number;
   windowSeconds: number;
 }
 
@@ -336,6 +351,44 @@ export function parseRosterRemoveConfig(text: string): RosterRemoveConfig {
   return { ticket, action, model, windowSeconds };
 }
 
+export function parseRosterResidentsConfig(text: string): RosterResidentsConfig {
+  let raw: Record<string, unknown>;
+  try {
+    raw = JSON.parse(text) as Record<string, unknown>;
+  } catch {
+    fail("not valid JSON");
+  }
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) fail("must be an object");
+  for (const key of Object.keys(raw)) if (!["ticket", "action", "sets", "ttl", "minFreeGib", "windowSeconds"].includes(key)) fail(`unknown field ${key}`);
+  const { ticket, action, sets, ttl, minFreeGib, windowSeconds } = raw;
+  const isModel = (m: unknown): m is string => typeof m === "string" && /^[a-z0-9][a-z0-9.-]{0,63}$/.test(m);
+  if (typeof ticket !== "string" || !/^INFER-\d{1,5}$/.test(ticket)) fail("ticket must be INFER-<n>");
+  if (action !== "residents") fail("action must be residents");
+  if (!Array.isArray(sets) || sets.length > 8 || !sets.every((set) => Array.isArray(set) && set.length >= 2 && set.length <= 3 && set.every(isModel) && new Set(set).size === set.length)) {
+    fail("sets must be at most 8 lists of 2–3 different served model ids");
+  }
+  if (typeof ttl !== "object" || ttl === null || Array.isArray(ttl)) fail("ttl must be an object");
+  for (const [model, seconds] of Object.entries(ttl as Record<string, unknown>)) {
+    if (!isModel(model) || typeof seconds !== "number" || !Number.isInteger(seconds) || (seconds !== 0 && (seconds < 60 || seconds > 86400))) {
+      fail("ttl must map served model ids to 0 or 60–86400 seconds");
+    }
+    if (seconds === 0 && !(sets as string[][]).some((set) => set.includes(model))) fail(`ttl 0 is only for a model in a set (${model})`);
+  }
+  if (typeof minFreeGib !== "number" || !Number.isInteger(minFreeGib) || minFreeGib < 8 || minFreeGib > 64) fail("minFreeGib must be 8–64");
+  if (
+    typeof windowSeconds !== "number" || !Number.isInteger(windowSeconds) ||
+    windowSeconds < ROSTER_LIMITS.minWindowSeconds || windowSeconds > ROSTER_LIMITS.maxWindowSeconds
+  ) {
+    fail(`windowSeconds must be ${ROSTER_LIMITS.minWindowSeconds}–${ROSTER_LIMITS.maxWindowSeconds}`);
+  }
+  return { ticket, action, sets: sets as string[][], ttl: ttl as Record<string, number>, minFreeGib, windowSeconds };
+}
+
+/** The sets in the form of HOMESERVER_RESIDENT_SETS, which must say the same. */
+export function residentSetsText(sets: ReadonlyArray<readonly string[]>): string {
+  return sets.length === 0 ? "none" : sets.map((set) => set.join("+")).join(",");
+}
+
 /**
  * Replace each placeholder prefix in the spec text with its real directory. Every remaining
  * /operator-resolve/ reference is an error, so a spec can never promote with a placeholder path.
@@ -485,24 +538,42 @@ export function rosterWindowTtlSeconds(nowMs: number, windowEndMs: number, windo
   return ttl;
 }
 
-/**
- * The model to reload after the change: the single model that was ready when the window opened.
- * Two or more ready models cannot be restored on the serial GPU, so the change does not start.
- */
-export function restoreTarget(running: Array<{ model: string; state: string }>): { model: string | null } {
-  const ready = running.filter((r) => r.state === "ready");
-  if (ready.length > 1) throw new Error(`cannot restore ambiguous residency (${ready.length} ready models); not changing the roster`);
-  return { model: ready.length === 1 ? ready[0]!.model : null };
+/** The models that were ready when the window opened. */
+export function readyModels(running: Array<{ model: string; state: string }>): string[] {
+  return running.filter((r) => r.state === "ready").map((r) => r.model);
 }
 
-/** Residency after restoration must be exactly the restore target (or nothing), and ready. */
-export function residencyMatches(after: Array<{ model: string; state: string }>, target: string | null): string[] {
+/**
+ * The models to reload after the change: those that were ready when the window opened. Several can be
+ * restored only when the resident sets (INFER-746) keep them loaded together; otherwise it does not start.
+ */
+export function restoreTargets(running: Array<{ model: string; state: string }>, sets: ReadonlyArray<readonly string[]> = []): string[] {
+  const ready = readyModels(running);
+  if (!fitTogether(ready, sets)) throw new Error(`cannot restore ambiguous residency (${ready.length} ready models); not changing the roster`);
+  return ready;
+}
+
+function fitTogether(models: readonly string[], sets: ReadonlyArray<readonly string[]>): boolean {
+  return models.length < 2 || sets.some((set) => models.every((m) => set.includes(m)));
+}
+
+/**
+ * What can be loaded again under the sets that hold after the change: all of it, or, when the sets that
+ * kept it together are gone, the chat model alone.
+ */
+export function restorableUnder(models: readonly string[], sets: ReadonlyArray<readonly string[]>): string[] {
+  if (fitTogether(models, sets)) return [...models];
+  return [models.find((m) => gateBWarmupRequest(m).path === "/v1/chat/completions") ?? models[0]!];
+}
+
+/** Residency after restoration must be exactly the restore targets (or nothing), and ready. */
+export function residencyMatches(after: Array<{ model: string; state: string }>, targets: readonly string[]): string[] {
   const problems: string[] = [];
   for (const row of after) {
-    if (row.model !== target) problems.push(`${row.model} is resident (${row.state})`);
+    if (!targets.includes(row.model)) problems.push(`${row.model} is resident (${row.state})`);
     else if (row.state !== "ready") problems.push(`${row.model} is ${row.state}, not ready`);
   }
-  if (target !== null && !after.some((r) => r.model === target && r.state === "ready")) problems.push(`${target} was not restored`);
+  for (const target of targets) if (!after.some((r) => r.model === target && r.state === "ready")) problems.push(`${target} was not restored`);
   return problems;
 }
 
@@ -548,7 +619,7 @@ export function attestationFor(input: {
 }
 
 export interface RosterReceipt {
-  mode?: "change" | "recover" | "remove";
+  mode?: "change" | "recover" | "remove" | "residents";
   verdict?: unknown;
   startError?: unknown;
   closeError?: unknown;
@@ -567,6 +638,8 @@ export interface RosterReceipt {
   attestationWritten?: unknown;
   /** A removal deletes the model's attestation instead of writing one. */
   attestationRemoved?: unknown;
+  /** A change of resident sets proves the first set loaded together (true also when there are no sets to prove). */
+  residentsProven?: unknown;
   keySelfRevoked?: unknown;
   childError?: unknown;
   /** False when the window opened but nothing on the backend was changed. */
@@ -604,6 +677,7 @@ export function rosterFinishChecks(r: RosterReceipt): Array<[boolean, string]> {
       [r.promoteOk === false || r.attestationRemoved === true, "den borttagna modellens attestering är också borta"],
     ];
   }
+  if (r.mode === "residents") return [...common, [r.promoteOk !== true || r.residentsProven === true, "modellerna låg laddade samtidigt med tillräckligt minne kvar"]];
   return [
     ...common,
     [r.promoted !== true || r.attestationWritten === true, "attesteringen är skriven för den ändrade modellen"],
@@ -638,7 +712,7 @@ export function renderRosterRecoverSummary(input: {
 }
 
 export function renderRosterSummary(input: {
-  config: RosterConfig | RosterRemoveConfig;
+  config: RosterConfig | RosterRemoveConfig | RosterResidentsConfig;
   model: string;
   verdict: string;
   promoted: boolean;
@@ -650,6 +724,7 @@ export function renderRosterSummary(input: {
   anomaly: string | null;
   startError: string | null;
   backupId?: string | null;
+  proof?: { usableGib: number; seconds: number } | null;
 }): string {
   const out = [
     `# Roster change ${input.model} (${input.config.ticket})`,
@@ -657,11 +732,14 @@ export function renderRosterSummary(input: {
     `- Result: **${input.verdict}**`,
     input.config.action === "remove"
       ? "- Action: remove (weights and runtime stay on disk)"
+      : input.config.action === "residents"
+      ? `- Action: residents, sets ${residentSetsText(input.config.sets)}`
       : `- Action: ${input.config.action}, spec ${input.config.spec}, runtime ${runtimeIdentity(input.config).slice(0, 12)}`,
     `- ${input.config.action === "remove" ? "Removed" : "Promoted"}: ${input.promoted ? "yes" : "no"}${input.rolledBack ? " (rolled back to the previous config)" : ""}`,
     `- Restored resident: ${input.restore ?? "none was loaded"}`,
     `- Window released: ${input.windowClosed ? "yes" : "NO"}${input.closeError === null ? "" : ` (${input.closeError})`}`,
   ];
+  if (input.proof) out.push(`- Loaded together and computing: ${input.proof.usableGib} GiB usable left, ${input.proof.seconds} s`);
   if (input.backupId) out.push(`- Config before the change: ${input.backupId}.yaml`);
   if (input.startError !== null) out.push(`- Did not start: ${input.startError}`);
   if (input.anomaly !== null) out.push(`- Host anomaly: ${input.anomaly}`);
@@ -674,8 +752,8 @@ export function renderRosterSummary(input: {
  * INFER-671 (INFER-655 pattern): the unit of a real run gets the runner commit, config digest and
  * spec digest the dry run saw, and on an agent start also the resident set and live gateway commit
  * the owner approved in chat. Checked in the unit before the window opens. No ROSTER_APPROVED_*
- * variable at all (an older op) returns no problems; op always sets the first three. A removal has
- * no spec (`specSha256: null`), so only the runner and config digests are required for it.
+ * variable at all (an older op) returns no problems; op always sets the first three. A removal or
+ * a change of resident sets has no spec (`specSha256: null`), so only the runner and config digests are required for it.
  */
 export function rosterApprovalPinProblems(
   env: NodeJS.ProcessEnv,
@@ -691,7 +769,7 @@ export function rosterApprovalPinProblems(
       .map((p) => p.replaceAll("CANARY_", "ROSTER_")));
     const spec12 = env["ROSTER_APPROVED_SPEC_SHA12"];
     if (inputs.specSha256 === null) {
-      if (spec12 !== undefined) problems.push("a spec digest was approved, but a removal has no spec");
+      if (spec12 !== undefined) problems.push("a spec digest was approved, but this change has no spec");
     } else if (spec12 === undefined || !/^[0-9a-f]{12}$/.test(spec12)) problems.push("the approved spec digest (ROSTER_APPROVED_SPEC_SHA12) is missing or invalid");
     else if (!inputs.specSha256.startsWith(spec12)) problems.push("the spec changed since the dry run");
   }

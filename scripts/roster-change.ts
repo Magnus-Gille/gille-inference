@@ -26,6 +26,12 @@
  * the model is loaded or the live config still names it elsewhere, deletes its attestation, and
  * leaves the weights and runtime on disk.
  *
+ *   npx tsx scripts/roster-change.ts --residents [--dry-run …] [--config deploy/roster/residents.json]
+ *
+ * --residents (INFER-746) changes which models llama-swap keeps loaded together, and their idle
+ * timeouts. Inside the transaction it loads the first set, lets every member compute at once, and
+ * rolls back unless all of them stay loaded with enough memory left.
+ *
  * --dry-run sends no backend request: it validates the config and spec, hashes the GGUF, checks the
  * runtime's version and permissions, the live config's preconditions and the host floors.
  * --check-key adds exactly one gateway request, GET /admin/maintenance/window.
@@ -83,7 +89,9 @@ import {
   modelsIsLastTopLevel,
   PROMOTION_DEFAULTS,
   PromotionRolledBackError,
+  applyResidentChange,
   removeEntryBlock,
+  residentSetsIn,
   type GufoServingSpec,
   type LoomServingSpec,
   type LoomDecisionSpec,
@@ -107,11 +115,15 @@ import {
   loomRelease,
   parseRosterConfig,
   parseRosterRemoveConfig,
+  parseRosterResidentsConfig,
+  readyModels,
   renderRosterRecoverSummary,
   renderRosterSummary,
   residencyMatches,
   resolvedRosterSpec,
-  restoreTarget,
+  residentSetsText,
+  restorableUnder,
+  restoreTargets,
   ROSTER_LIMITS,
   ROSTER_RECOVER_WINDOW_SECONDS,
   ROSTER_RUN_ID,
@@ -122,18 +134,21 @@ import {
   versionMatchesCommit,
   type RosterConfig,
   type RosterRemoveConfig,
+  type RosterResidentsConfig,
   type RosterServingSpec,
 } from "../src/homeserver/roster-change.js";
 import { rootOnlyPathProblem, writableByOthers } from "../src/homeserver/root-only-path.js";
 import { assertKeyShape, checkKey, keyCheckProblems, readMaintenanceKey, type KeyCheck } from "./gate-b-calibration.js";
+import { mayStayLoaded, parseResidentSets } from "../src/homeserver/resident-lane.js";
 import { gateBWarmupRequest } from "../src/homeserver/strix-residency.js";
-import { promoteTransactionally, promotionPending, readPendingRecovery, recoverTransactionally, removeTransactionally } from "./promote-manual.js";
+import { promoteTransactionally, promotionPending, readPendingRecovery, recoverTransactionally, removeTransactionally, residentsTransactionally } from "./promote-manual.js";
 import { boundFetch } from "./release-canary.js";
 
 const run = promisify(execFile);
 
 export const DEFAULT_CONFIG = "deploy/roster/current.json";
 export const DEFAULT_REMOVE_CONFIG = "deploy/roster/remove.json";
+export const DEFAULT_RESIDENTS_CONFIG = "deploy/roster/residents.json";
 export const LLAMASWAP_ORIGIN = "http://127.0.0.1:8091";
 export const ATTESTATION_DIR = "/etc/gille-inference/attestations";
 /** llama-swap restarts on purpose; these must stay exactly as they were. */
@@ -145,6 +160,8 @@ const SYSTEMCTL = "/usr/bin/systemctl";
 const RESTART = [SYSTEMCTL, "restart", "llama-swap"];
 const RESTORE_TIMEOUT_MS = 5 * 60_000;
 const UNLOAD_TIMEOUT_MS = 60_000;
+/** Loading and using the first resident set takes the place of a change's warm-up in the mutation budget. */
+const PROVE_TIMEOUT_MS = 180_000;
 
 function log(message: string): void {
   console.error(`[roster ${new Date().toISOString()}] ${message}`);
@@ -603,16 +620,53 @@ async function unloadAll(
 }
 
 /** Reloads the previous resident through its own API (System One models answer chat with 500). */
-async function restoreModel(model: string, fetchImpl: typeof fetch): Promise<void> {
+async function restoreModel(model: string, fetchImpl: typeof fetch, signal: AbortSignal): Promise<void> {
   const request = gateBWarmupRequest(model);
   const res = await fetchImpl(`${LLAMASWAP_ORIGIN}${request.path}`, {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify(request.body),
-    signal: AbortSignal.timeout(RESTORE_TIMEOUT_MS),
+    signal,
   });
   await res.arrayBuffer().catch(() => undefined);
-  if (!res.ok) throw new Error(`reloading ${model} returned HTTP ${res.status}`);
+  if (!res.ok) throw new Error(`loading ${model} returned HTTP ${res.status}`);
+}
+
+/** Unloads everything, reloads `targets` within one shared time limit, and returns what differs from them. */
+async function restoreResidency(
+  targets: readonly string[],
+  fetchImpl: typeof fetch,
+  deps: { sleep: (ms: number) => Promise<void>; now: () => number },
+): Promise<string[]> {
+  await unloadAll(fetchImpl, deps.sleep, deps.now);
+  const listed = await listedModels(fetchImpl);
+  const signal = AbortSignal.timeout(RESTORE_TIMEOUT_MS);
+  for (const target of targets) {
+    if (!listed.includes(target)) throw new Error(`${target} is no longer in the roster; cannot restore it`);
+    await restoreModel(target, fetchImpl, signal);
+  }
+  return residencyMatches(await readResidency(fetchImpl), targets);
+}
+
+/**
+ * INFER-746: the models really stay loaded together. Loads them one by one, lets all compute at once,
+ * and requires every one still ready with `minFreeGib` of usable memory left.
+ */
+async function proveLoadedTogether(
+  models: readonly string[],
+  minFreeGib: number,
+  fetchImpl: typeof fetch,
+  deps: { readSample: () => Promise<HostSample>; now: () => number },
+): Promise<{ usableGib: number; seconds: number }> {
+  const started = deps.now();
+  const signal = AbortSignal.timeout(PROVE_TIMEOUT_MS);
+  for (const model of models) await restoreModel(model, fetchImpl, signal);
+  await Promise.all(models.map((model) => restoreModel(model, fetchImpl, signal)));
+  const problems = residencyMatches(await readResidency(fetchImpl), models);
+  if (problems.length > 0) throw new GateBAbort(`the models do not stay loaded together: ${problems.join("; ")}`);
+  const usableGib = Math.floor(((await deps.readSample()).usableBytes / 1024 ** 3) * 10) / 10;
+  if (usableGib < minFreeGib) throw new GateBAbort(`only ${usableGib} GiB usable with the models loaded together (${minFreeGib} GiB required)`);
+  return { usableGib, seconds: Math.round((deps.now() - started) / 1000) };
 }
 
 /**
@@ -698,10 +752,10 @@ async function selfRevoke(gatewayOrigin: string, apiKey: string, alias: string |
   }
 }
 
-/** What the window changes: the entry a reviewed spec describes, or one entry to take out. */
+/** What the window changes: the entry a reviewed spec describes, one entry to take out, or the resident sets. */
 export type RosterWindowChange =
   | { config: RosterConfig; spec: RosterServingSpec; specSha256: string }
-  | { config: RosterRemoveConfig };
+  | { config: RosterRemoveConfig | RosterResidentsConfig };
 
 export type RosterWindowParams = RosterWindowChange & {
   gatewayOrigin: string;
@@ -714,6 +768,9 @@ export interface RosterWindowDeps {
   fetch: typeof fetch;
   promoteTransactionally: typeof promoteTransactionally;
   removeTransactionally: typeof removeTransactionally;
+  residentsTransactionally: typeof residentsTransactionally;
+  /** The resident sets in the llama-swap config on disk right now (INFER-746). */
+  readResidentSets: () => string[][];
   promotionPending: () => boolean;
   readUnits: (units: readonly string[]) => Promise<ProtectedUnitState[]>;
   readSample: () => Promise<HostSample>;
@@ -748,6 +805,9 @@ export interface RosterWindowRunResult {
   anomaly: string | null;
   attestationWritten: boolean;
   attestationRemoved: boolean;
+  /** The first resident set was loaded together with enough memory left, or there was none to prove. */
+  residentsProven: boolean;
+  proof: { usableGib: number; seconds: number } | null;
   /** Backup of the config before a change that went through; null when nothing was written or it rolled back. */
   backupId: string | null;
   keySelfRevoked: boolean;
@@ -769,7 +829,9 @@ export async function executeRosterWindow(
 ): Promise<RosterWindowRunResult> {
   const { config, gatewayOrigin, apiKey, ttlSeconds, baseline } = params;
   const change = "spec" in params ? params : null;
-  const key = change === null ? (config as RosterRemoveConfig).model : change.spec.key;
+  const removal = config.action === "remove" ? config : null;
+  const residents = config.action === "residents" ? config : null;
+  const key = change !== null ? change.spec.key : removal !== null ? removal.model : "the resident sets";
   const fetchImpl = deps.fetch;
   let windowOpened = false;
   /** Set just before the transaction starts: before it, nothing on the box has changed. */
@@ -782,10 +844,14 @@ export async function executeRosterWindow(
   let rolledBack = false;
   let promoteError: string | null = null;
   let recoveryNeeded = false;
-  let target: string | null = null;
+  let targets: string[] = [];
   let residency: string[] = [];
   let residencyRead = false;
   let anomaly: string | null = null;
+  let residentsProven = false;
+  let proof: RosterWindowRunResult["proof"] = null;
+  /** Why the proof failed: the transaction wraps it in its own rollback error. */
+  let proofProblem: string | null = null;
   let attestationWritten = false;
   let attestationRemoved = false;
   let backupId: string | null = null;
@@ -816,15 +882,15 @@ export async function executeRosterWindow(
     const drift = deps.openingApprovalDrift?.(opened.runningModels) ?? null;
     // GateBAbort keeps the (content-free) reason in the receipt: model names and commit prefixes only.
     if (drift !== null) throw new GateBAbort(`${drift}; not starting the change`);
-    target = restoreTarget(opened.runningModels).model;
+    targets = restoreTargets(opened.runningModels, deps.readResidentSets());
     // Residency as llama-swap reports it now; anything unexpected stops before the change.
     const before = await readResidency(fetchImpl);
     residencyRead = true;
-    residency = residencyMatches(before, target);
+    residency = residencyMatches(before, targets);
     if (residency.length > 0) throw new Error(`residency differs from the window's evidence: ${residency.join("; ")}`);
     // Residency must be the same afterwards, and a removed model cannot be loaded again.
-    if (change === null && target === key) throw new GateBAbort(`${key} is loaded; not removing it until another model is loaded or none is`);
-    if (change === null && !(await listedModels(fetchImpl)).includes(key)) throw new GateBAbort(`llama-swap does not list ${key}; it does not run the config on disk`);
+    if (removal !== null && targets.includes(key)) throw new GateBAbort(`${key} is loaded; not removing it until another model is loaded or none is`);
+    if (removal !== null && !(await listedModels(fetchImpl)).includes(key)) throw new GateBAbort(`llama-swap does not list ${key}; it does not run the config on disk`);
     if (change?.config.requireToolChoiceNoneStrip === true) {
       const res = await fetchImpl(`${gatewayOrigin}/admin/maintenance/window`, {
         headers: { authorization: `Bearer ${apiKey}` },
@@ -847,7 +913,7 @@ export async function executeRosterWindow(
     if (leftSeconds < ROSTER_LIMITS.mutationBudgetSeconds) {
       throw new Error(`only ${leftSeconds} s of the window left (< ${ROSTER_LIMITS.mutationBudgetSeconds} s needed); not starting the change`);
     }
-    deps.log(`${config.action} ${key} (restore afterwards: ${target ?? "nothing"})`);
+    deps.log(`${config.action} ${key} (restore afterwards: ${targets.join(", ") || "nothing"})`);
     mutated = true;
     // From here on residency must be proven again after restoration.
     residencyRead = false;
@@ -856,7 +922,27 @@ export async function executeRosterWindow(
     // A removal that rolls back leaves the entry as it was, so its attestation goes only afterwards.
     if (change !== null) deps.removeAttestation(key);
     try {
-      if (change === null) {
+      if (residents !== null) {
+        const result = await deps.residentsTransactionally({ sets: residents.sets, ttl: residents.ttl }, {
+          restartCommand: RESTART,
+          prove: async () => {
+            const first = residents.sets[0];
+            try {
+              if (first !== undefined) proof = await proveLoadedTogether(first, residents.minFreeGib, fetchImpl, deps);
+            } catch (err) {
+              proofProblem = errorText(err);
+              throw err;
+            }
+            residentsProven = true;
+          },
+        });
+        promoted = result.unchanged !== true;
+        // The config on disk already says this, and only a run that proved it can have written it.
+        if (!promoted) residentsProven = true;
+        backupId = result.backupPath === "" ? null : result.backupPath;
+        promoteOk = true;
+        deps.log(promoted ? `resident sets are now ${residentSetsText(residents.sets)}` : "the live config already has these resident sets; nothing changed");
+      } else if (change === null) {
         backupId = (await deps.removeTransactionally(key, { restartCommand: RESTART })).backupPath;
         promoted = promoteOk = true;
         deps.log(`${key} removed from the roster`);
@@ -868,7 +954,7 @@ export async function executeRosterWindow(
         deps.log(result.unchanged === true ? "the live entry already matches the spec; nothing changed" : `${key} promoted and warmed up`);
       }
     } catch (err) {
-      promoteError = errorText(err);
+      promoteError = proofProblem === null ? errorText(err) : `${errorText(err)}: ${proofProblem}`;
       const rawPromoteMsg = err instanceof Error ? err.message : "";
       rolledBack = err instanceof PromotionRolledBackError;
       recoveryNeeded = deps.promotionPending();
@@ -878,7 +964,7 @@ export async function executeRosterWindow(
       deps.log(`promotion failed${rolledBack ? " and rolled back" : ""}: ${promoteError}`);
     }
     if (anomaly !== null) throw new Error(`stopping before touching llama-swap again: ${anomaly}`);
-    if (promoteOk && change === null) {
+    if (promoteOk && removal !== null) {
       try {
         deps.removeAttestation(key);
         attestationRemoved = true;
@@ -898,15 +984,11 @@ export async function executeRosterWindow(
     await checkHost();
     if (recoveryNeeded) throw new Error("an interrupted promotion left its recovery record; not touching llama-swap further");
     residencyRead = false;
-    await unloadAll(fetchImpl, deps.sleep, deps.now);
-    const listed = await listedModels(fetchImpl);
-    if (target !== null) {
-      if (!listed.includes(target)) throw new Error(`${target} is no longer in the roster; cannot restore it`);
-      await restoreModel(target, fetchImpl);
-    }
-    residency = residencyMatches(await readResidency(fetchImpl), target);
+    // Sets that were just taken away (or rolled back) decide what can be loaded together now.
+    targets = restorableUnder(targets, deps.readResidentSets());
+    residency = await restoreResidency(targets, fetchImpl, deps);
     residencyRead = true;
-    deps.log(residency.length === 0 ? `residency restored (${target ?? "nothing loaded"})` : `residency NOT restored: ${residency.join("; ")}`);
+    deps.log(residency.length === 0 ? `residency restored (${targets.join(", ") || "nothing loaded"})` : `residency NOT restored: ${residency.join("; ")}`);
     await checkHost();
     return promoteError === null && residency.length === 0 && anomaly === null ? 0 : 1;
   };
@@ -949,7 +1031,7 @@ export async function executeRosterWindow(
   }
   const windowClosed = await windowInactive(gatewayOrigin, apiKey, fetchImpl);
   const endStateVerified = windowClosed && !recoveryNeeded && anomaly === null && closeError === null && (!mutated || (residencyRead && residency.length === 0));
-  const verdict: "GO" | "NO-GO" = endStateVerified && promoteOk && residencyRead && residency.length === 0 && (change === null ? attestationRemoved : attestationWritten) ? "GO" : "NO-GO";
+  const verdict: "GO" | "NO-GO" = endStateVerified && promoteOk && residencyRead && residency.length === 0 && (residents !== null ? residentsProven : removal !== null ? attestationRemoved : attestationWritten) ? "GO" : "NO-GO";
   const keySelfRevoked = endStateVerified ? await selfRevoke(gatewayOrigin, apiKey, deps.rosterKeyAlias, fetchImpl) : false;
   return {
     verdict,
@@ -961,12 +1043,14 @@ export async function executeRosterWindow(
     rolledBack,
     recoveryNeeded,
     mutated,
-    restoreTarget: target,
+    restoreTarget: targets.join(", ") || null,
     residency,
     residencyRead,
     anomaly,
     attestationWritten,
     attestationRemoved,
+    residentsProven,
+    proof,
     backupId,
     keySelfRevoked,
     startError,
@@ -987,6 +1071,7 @@ export interface RosterRecoverWindowParams {
 export interface RosterRecoverWindowDeps {
   fetch: typeof fetch;
   recoverTransactionally: () => Promise<{ recovered: boolean; backupId: string | null }>;
+  readResidentSets: () => string[][];
   promotionPending: () => boolean;
   readUnits: (units: readonly string[]) => Promise<ProtectedUnitState[]>;
   readSample: () => Promise<HostSample>;
@@ -1040,7 +1125,7 @@ export async function executeRosterRecoverWindow(
   let recovered = false;
   let recoveredBackupId: string | null = null;
   let recoveryNeeded = deps.promotionPending();
-  let target: string | null = null;
+  let targets: string[] = [];
   let residency: string[] = [];
   let residencyRead = false;
   let anomaly: string | null = null;
@@ -1063,10 +1148,11 @@ export async function executeRosterRecoverWindow(
     deps.log(`window open (exclusive, recover); ${opened.runningModels.length} model(s) reported resident`);
     const hold = windowHoldCovers(opened);
     if (hold !== null) throw new Error(`the maintenance window is not covered by one job-queue hold: ${hold}`);
-    target = restoreTarget(opened.runningModels).model;
+    // Not refused when several are loaded: the interrupted change may have been to the resident sets.
+    targets = readyModels(opened.runningModels);
     const before = await readResidency(fetchImpl);
     residencyRead = true;
-    residency = residencyMatches(before, target);
+    residency = residencyMatches(before, targets);
     if (residency.length > 0) throw new Error(`residency differs from the window's evidence: ${residency.join("; ")}`);
     deps.signal.throwIfAborted();
     if (!deps.promotionPending()) {
@@ -1076,7 +1162,7 @@ export async function executeRosterRecoverWindow(
     if (leftSeconds < ROSTER_LIMITS.mutationBudgetSeconds) {
       throw new Error(`only ${leftSeconds} s of the window left (< ${ROSTER_LIMITS.mutationBudgetSeconds} s needed); not starting recovery`);
     }
-    deps.log(`recovering interrupted promotion (restore afterwards: ${target ?? "nothing"})`);
+    deps.log(`recovering interrupted promotion (restore afterwards: ${targets.join(", ") || "nothing"})`);
     mutated = true;
     residencyRead = false;
     residency = [];
@@ -1098,15 +1184,11 @@ export async function executeRosterRecoverWindow(
     await checkHost();
     if (recoveryNeeded) throw new Error("an interrupted promotion left its recovery record; not touching llama-swap further");
     residencyRead = false;
-    await unloadAll(fetchImpl, deps.sleep, deps.now);
-    const listed = await listedModels(fetchImpl);
-    if (target !== null) {
-      if (!listed.includes(target)) throw new Error(`${target} is no longer in the roster; cannot restore it`);
-      await restoreModel(target, fetchImpl);
-    }
-    residency = residencyMatches(await readResidency(fetchImpl), target);
+    // Sets that were just taken away (or rolled back) decide what can be loaded together now.
+    targets = restorableUnder(targets, deps.readResidentSets());
+    residency = await restoreResidency(targets, fetchImpl, deps);
     residencyRead = true;
-    deps.log(residency.length === 0 ? `residency restored (${target ?? "nothing loaded"})` : `residency NOT restored: ${residency.join("; ")}`);
+    deps.log(residency.length === 0 ? `residency restored (${targets.join(", ") || "nothing loaded"})` : `residency NOT restored: ${residency.join("; ")}`);
     await checkHost();
     return promoteError === null && recovered && residency.length === 0 && anomaly === null ? 0 : 1;
   };
@@ -1159,7 +1241,7 @@ export async function executeRosterRecoverWindow(
     recoveredBackupId,
     recoveryNeeded,
     mutated,
-    restoreTarget: target,
+    restoreTarget: targets.join(", ") || null,
     residency,
     residencyRead,
     anomaly,
@@ -1280,6 +1362,7 @@ async function mainRecover(args: string[]): Promise<void> {
     {
       fetch: fetchImpl,
       recoverTransactionally,
+      readResidentSets,
       promotionPending,
       readUnits,
       readSample,
@@ -1313,8 +1396,12 @@ async function mainRecover(args: string[]): Promise<void> {
   if (!endStateVerified || result.verdict !== "GO") process.exitCode = 1;
 }
 
-/** Read-only checks of a removal: the live entry can go, and the host is as healthy as a change requires. */
-async function staticRemoveProblems(config: RosterRemoveConfig, configSha256: string, gatewayOrigin: string): Promise<{
+function readResidentSets(): string[][] {
+  return residentSetsIn(readFileSync(PROMOTION_DEFAULTS.configPath, "utf8"));
+}
+
+/** Read-only checks of a change without a spec: the live config can take it, and the host is as healthy as any change requires. */
+async function staticConfigProblems(config: RosterRemoveConfig | RosterResidentsConfig, configSha256: string, gatewayOrigin: string, envText: string): Promise<{
   problems: string[];
   facts: Record<string, unknown>;
   sample: HostSample;
@@ -1329,13 +1416,26 @@ async function staticRemoveProblems(config: RosterRemoveConfig, configSha256: st
   } catch {
     problems.push("the live llama-swap config cannot be read");
   }
-  let removable = false;
+  let applicable = false;
+  let liveSets: string | null = null;
   if (live !== null) try {
-    removeEntryBlock(live, config.model);
-    removable = true;
+    if (config.action === "remove") removeEntryBlock(live, config.model);
+    else {
+      liveSets = residentSetsText(residentSetsIn(live));
+      applyResidentChange(live, config);
+    }
+    applicable = true;
   } catch (err) {
     // Written by our own guard: it names the model id and line numbers, never the config's content.
-    problems.push(err instanceof Error ? err.message : "the entry cannot be removed");
+    problems.push(err instanceof Error ? err.message : "the live config cannot take the change");
+  }
+  // The gateway may never count on models staying loaded together that llama-swap would evict.
+  if (config.action === "residents") try {
+    const promised = parseResidentSets(lastEnvValue(envText, "HOMESERVER_RESIDENT_SETS"));
+    const broken = promised.filter((set) => set.some((a) => set.some((b) => !mayStayLoaded(config.sets, a, b))));
+    if (broken.length > 0) problems.push(`HOMESERVER_RESIDENT_SETS still names ${residentSetsText(broken)}; change the gateway first`);
+  } catch {
+    problems.push("HOMESERVER_RESIDENT_SETS in gateway.env is invalid");
   }
   if (promotionPending()) problems.push("an earlier promotion was interrupted (promote.pending): recovery needs the owner and a fresh exclusive window (INFER-620)");
   const units = await readUnits([...GUARDED_UNITS, "llama-swap.service", ...WATCHED_UNITS]);
@@ -1352,12 +1452,11 @@ async function staticRemoveProblems(config: RosterRemoveConfig, configSha256: st
     sample,
     units,
     facts: {
-      mode: "remove",
+      mode: config.action,
       ticket: config.ticket,
       action: config.action,
-      model: config.model,
+      ...(config.action === "remove" ? { model: config.model, removable: applicable } : { model: residentSetsText(config.sets), applicable, liveSets, minFreeGib: config.minFreeGib }),
       configSha256,
-      removable,
       rosterSize: live === null ? 0 : existingKeys(live).size,
       gatewayOrigin,
       runnerRelease,
@@ -1370,14 +1469,15 @@ async function staticRemoveProblems(config: RosterRemoveConfig, configSha256: st
   };
 }
 
-/** INFER-750: take one entry out of the roster inside the same verified exclusive window. */
-async function mainRemove(args: string[]): Promise<void> {
-  const text = readFileSync(resolve(process.cwd(), flag("--config", args) ?? DEFAULT_REMOVE_CONFIG), "utf8");
-  const config = parseRosterRemoveConfig(text);
+/** Take one entry out of the roster (INFER-750) or change the resident sets (INFER-746) inside the same verified exclusive window. */
+async function mainWithoutSpec(args: string[], action: "remove" | "residents"): Promise<void> {
+  const text = readFileSync(resolve(process.cwd(), flag("--config", args) ?? (action === "remove" ? DEFAULT_REMOVE_CONFIG : DEFAULT_RESIDENTS_CONFIG)), "utf8");
+  const config = action === "remove" ? parseRosterRemoveConfig(text) : parseRosterResidentsConfig(text);
   const configSha256 = createHash("sha256").update(text).digest("hex");
-  const gatewayOrigin = gatewayOriginFromEnv(readFileSync(GATEWAY_ENV, "utf8"));
+  const envText = readFileSync(GATEWAY_ENV, "utf8");
+  const gatewayOrigin = gatewayOriginFromEnv(envText);
   if (args.includes("--dry-run")) {
-    const { problems, facts } = await staticRemoveProblems(config, configSha256, gatewayOrigin);
+    const { problems, facts } = await staticConfigProblems(config, configSha256, gatewayOrigin, envText);
     let keyCheck: KeyCheck | null = null;
     if (args.includes("--check-key")) {
       keyCheck = await checkKey(gatewayOrigin, readMaintenanceKey(process.env), boundFetch([gatewayOrigin]));
@@ -1396,7 +1496,7 @@ async function mainRemove(args: string[]): Promise<void> {
   assertKeyShape(apiKey);
   const outDir = evidenceDir(runId, new Date().toISOString().replace(/[:.]/g, "-"));
 
-  const pre = await staticRemoveProblems(config, configSha256, gatewayOrigin);
+  const pre = await staticConfigProblems(config, configSha256, gatewayOrigin, envText);
   const runnerRelease = typeof pre.facts["runnerRelease"] === "string" ? pre.facts["runnerRelease"] : null;
   pre.problems.push(...rosterApprovalPinProblems(process.env, { configSha256, specSha256: null }, runnerRelease, pre.facts["worktreeClean"] === true));
   const summary = { ...pre.facts, windowEnd: windowEndRaw };
@@ -1413,18 +1513,19 @@ async function mainRemove(args: string[]): Promise<void> {
     writeEvidence(join(outDir, "receipt.json"), `${JSON.stringify({
       ...summary, verdict: "NO-GO", startError: `preflight failed: ${pre.problems.join("; ")}`, closeError: null, childError: null,
       windowOpened: false, windowClosed: inactive, promoted: false, promoteOk: false, rolledBack: false, recoveryNeeded: promotionPending(),
-      mutated: false, restoreTarget: null, residency: [], residencyRead: true, anomaly: null, attestationRemoved: false, keySelfRevoked: false,
+      mutated: false, restoreTarget: null, residency: [], residencyRead: true, anomaly: null, attestationRemoved: false, residentsProven: false, keySelfRevoked: false,
     }, null, 2)}\n`);
     throw new Error(`preflight failed: ${pre.problems.join("; ")}`);
   }
   const baseline: GuardBaseline = { oomKill: pre.sample.oomKill!, protectedUnits: pre.units.filter((u) => u.unit !== "llama-swap.service") };
-  await runWindow({ config, gatewayOrigin, apiKey, ttlSeconds, baseline }, config.model, summary, outDir, fetchImpl);
+  await runWindow({ config, gatewayOrigin, apiKey, ttlSeconds, baseline }, config.action === "remove" ? config.model : "resident sets", summary, outDir, fetchImpl);
 }
 
 export async function main(): Promise<void> {
   const args = process.argv.slice(2);
   if (args.includes("--recover")) return mainRecover(args);
-  if (args.includes("--remove")) return mainRemove(args);
+  if (args.includes("--remove")) return mainWithoutSpec(args, "remove");
+  if (args.includes("--residents")) return mainWithoutSpec(args, "residents");
   const inputs = readInputs(args);
   const { config, spec } = inputs;
   if (args.includes("--dry-run")) {
@@ -1499,7 +1600,7 @@ export async function main(): Promise<void> {
   await runWindow({ config, spec, specSha256: inputs.specSha256, gatewayOrigin: inputs.gatewayOrigin, apiKey, ttlSeconds, baseline }, spec.key, summary, outDir, fetchImpl);
 }
 
-/** Runs the window, writes its evidence and sets the exit code; shared by a change and a removal. */
+/** Runs the window, writes its evidence and sets the exit code; shared by every kind of change. */
 async function runWindow(
   params: RosterWindowParams,
   model: string,
@@ -1518,6 +1619,8 @@ async function runWindow(
       fetch: fetchImpl,
       promoteTransactionally,
       removeTransactionally,
+      residentsTransactionally,
+      readResidentSets,
       promotionPending,
       readUnits,
       readSample,
@@ -1539,7 +1642,7 @@ async function runWindow(
   void _omitWindowEvidence;
   writeEvidence(join(outDir, "receipt.json"), `${JSON.stringify({ ...summary, ttlSeconds: params.ttlSeconds, ...receiptFields }, null, 2)}\n`);
   writeEvidence(join(outDir, "summary.md"), renderRosterSummary({
-    config: params.config, model, backupId: result.backupId, verdict: result.verdict, promoted: result.promoted, rolledBack: result.rolledBack,
+    config: params.config, model, backupId: result.backupId, proof: result.proof, verdict: result.verdict, promoted: result.promoted, rolledBack: result.rolledBack,
     restore: result.restoreTarget, residency: result.residency, windowClosed: result.windowClosed,
     closeError: result.closeError, anomaly: result.anomaly,
     startError: result.startError ?? result.promoteError ?? result.childError,

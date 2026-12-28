@@ -110,6 +110,35 @@ npm run op -- roster remove run --approved-by-chat <msg-ref> --not-after <UTC> -
   --expect config=<sha12 of deploy/roster/remove.json> --expect gateway=<first 12 of .deployed-commit>
 ```
 
+## Models that stay loaded together (INFER-746)
+
+`npm run op -- roster residents` changes which models llama-swap keeps loaded at the same time, and their
+idle timeouts. Its config is `deploy/roster/residents.json`:
+
+- `sets`: lists of 2–3 served models that may be loaded together. Put the heaviest set first: the run proves
+  that one. A model outside every set still runs alone and evicts the others. `[]` removes the sets again.
+- `ttl`: new idle timeouts in seconds for the named entries; `0` never unloads by itself.
+- `minFreeGib`: usable host memory that must be left while the first set is loaded.
+
+The window, key, dry run, confirmation (type `residents`), backup, rollback, restoration and `roster recover`
+are the same as for a change. The differences:
+
+- Inside the transaction the runner loads every model of the first set, lets them all compute at once, and
+  requires all of them still ready with `minFreeGib` left. Otherwise the old config returns. This is one
+  short request per model: it does not show the memory of long prompts or how much slower they get.
+- The gateway has its own copy of the sets (`HOMESERVER_RESIDENT_SETS`). **To add a set**, run this first and
+  change the gateway after it. **To take one away**, change the gateway first; the dry run refuses otherwise.
+- With sets in place, every roster run accepts and restores two loaded models if one set holds both. When
+  the sets go away, only the chat model is loaded again.
+- It writes a marked `routing:` block just above `models:` and refuses a config that groups models in any
+  other way, or where the block was edited by hand.
+- A later `replace` of a member writes the `ttl` of its spec again: run this once more afterwards.
+  `roster remove` refuses a model that a set still names.
+- Release canaries, Gate B and `scripts/evaluate-model.ts` still handle only one loaded model.
+
+The way back is a pull request with `"sets": []` and the old `ttl` values (today `1800`), run the same way.
+An agent start uses the facts `runner`, `action=residents`, `config` and `gateway`.
+
 ## Gufo entries (INFER-545)
 
 A Gufo spec goes through the same run. Its config has `gufo` pins instead of `runtimeCommit`:

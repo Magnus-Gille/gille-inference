@@ -826,6 +826,79 @@ export function removeEntryBlock(configText: string, key: string): string {
   return result;
 }
 
+/** What `op roster residents` changes (INFER-746): the sets kept loaded together, and entry idle timeouts. */
+export interface ResidentChange {
+  /** Each set names models that may be loaded together; none removes the block again. */
+  sets: string[][];
+  /** New `ttl:` per entry, in seconds; 0 never unloads by itself. */
+  ttl: Record<string, number>;
+}
+
+const RESIDENTS_BEGIN = "# BEGIN resident sets (INFER-746), written by `op roster residents`; keep HOMESERVER_RESIDENT_SETS the same";
+const RESIDENTS_END = "# END resident sets";
+
+/** The llama-swap `matrix` for the sets. Variables, because v227 accepts only short alphanumeric names in a set. */
+function renderResidentBlock(sets: string[][]): string[] {
+  const models = [...new Set(sets.flat())];
+  const name = (model: string): string => `m${models.indexOf(model) + 1}`;
+  return [
+    RESIDENTS_BEGIN,
+    "routing:",
+    "  router:",
+    "    use: matrix",
+    "    settings:",
+    "      matrix:",
+    "        vars:",
+    ...models.map((model) => `          ${name(model)}: "${model}"`),
+    "        sets:",
+    ...sets.map((set, i) => `          s${i + 1}: "${set.map(name).join(" & ")}"`),
+    RESIDENTS_END,
+  ];
+}
+
+/** Lines of our own block, or null without one. Anything else that groups models, or an edited block, throws. */
+function residentBlock(lines: string[]): { start: number; end: number; sets: string[][] } | null {
+  const start = lines.indexOf(RESIDENTS_BEGIN);
+  const end = lines.indexOf(RESIDENTS_END);
+  const outside = start < 0 && end < 0 ? lines : [...lines.slice(0, start), ...lines.slice(end + 1)];
+  if ((start < 0) !== (end < 0) || end < start || outside.some((line) => line === RESIDENTS_BEGIN || line === RESIDENTS_END || /^["']?(?:routing|matrix|groups)["']?\s*:/.test(line))) {
+    fail("the config groups models in a way `op roster residents` did not write — refusing");
+  }
+  if (start < 0) return null;
+  const block = lines.slice(start, end + 1);
+  const vars = new Map(block.flatMap((line) => [...line.matchAll(/^ {10}(m\d+): "([^"]+)"$/g)].map((m) => [m[1]!, m[2]!] as const)));
+  const sets = block.flatMap((line) => [...line.matchAll(/^ {10}s\d+: "([^"]+)"$/g)].map((m) => m[1]!.split(" & ").map((v) => vars.get(v) ?? "")));
+  if (renderResidentBlock(sets).join("\n") !== block.join("\n")) fail("the resident sets in the config were edited by hand — refusing");
+  return { start, end, sets };
+}
+
+/** The sets that `op roster residents` wrote into this config; none without its block. */
+export function residentSetsIn(configText: string): string[][] {
+  return residentBlock(configText.split("\n"))?.sets ?? [];
+}
+
+/** Write (or, without sets, remove) the resident block just before `models:`, and set the entries' `ttl:`. Pure. */
+export function applyResidentChange(configText: string, change: ResidentChange): string {
+  const keys = existingKeys(configText);
+  for (const model of new Set([...change.sets.flat(), ...Object.keys(change.ttl)])) {
+    if (!keys.has(model)) fail(`'${model}' is not in the roster`);
+  }
+  let text = configText;
+  for (const [model, ttl] of Object.entries(change.ttl)) {
+    const { lines, start, end } = locateEntry(text, model);
+    const at = lines.slice(start, end).flatMap((line, i) => (/^ {4}ttl:\s*\d+\s*$/.test(line) ? [start + i] : []));
+    if (at.length !== 1) fail(`expected exactly one plain 'ttl:' in '${model}', found ${at.length}`);
+    text = spliceEntry(lines, at[0]!, at[0]! + 1, [`    ttl: ${ttl}`]);
+  }
+  const lines = text.split("\n");
+  const block = residentBlock(lines);
+  if (block !== null) lines.splice(block.start, block.end - block.start + 1);
+  const models = lines.flatMap((line, i) => (/^models:\s*(?:#.*)?$/.test(line) ? [i] : []));
+  if (models.length !== 1) fail("expected exactly one top-level 'models:' map");
+  if (change.sets.length > 0) lines.splice(models[0]!, 0, ...renderResidentBlock(change.sets));
+  return lines.join("\n");
+}
+
 /** The names in an entry's own `aliases:` list, in flow or block style. */
 function entryAliases(block: string[]): string[] {
   const at = block.findIndex((line) => /^\s+["']?aliases["']?:/.test(line));
@@ -985,20 +1058,45 @@ export async function applyManualRemoval(
   const before = await deps.modelsListed();
   if (!before.includes(key)) fail(`the running service does not list '${key}' — it does not run the config on disk`);
   const want = before.filter((id) => id !== key).sort().join("\n");
+  const backupPath = await applyConfigTransaction(configText, newText, deps, (deadline) =>
+    verifyListed(deps, deadline, want, `/v1/models is not the previous list without '${key}'`));
+  return { key, backupPath, restored: false };
+}
+
+/**
+ * Change which models stay loaded together, under the same transaction (INFER-746). Verified means that
+ * the service lists the models it listed before and that `prove` holds; otherwise the old config returns.
+ */
+export async function applyManualResidents(
+  change: ResidentChange,
+  deps: Omit<ManualPromotionDeps, "fileExists" | "warmupModel" | "maxServed">,
+  prove: () => Promise<void>,
+): Promise<ManualPromotionResult> {
+  const configText = deps.readConfig();
+  const newText = applyResidentChange(configText, change);
+  const key = "resident sets";
+  if (newText === configText) return { key, backupPath: "", restored: false, unchanged: true };
+  const want = (await deps.modelsListed()).sort().join("\n");
   const backupPath = await applyConfigTransaction(configText, newText, deps, async (deadline) => {
-    let after: string[] | null = null;
-    while (after === null && Date.now() < deadline) {
-      try {
-        after = await deps.modelsListed();
-      } catch {
-        // Service still coming up after restart — retry until deadline.
-        await deps.sleep(2000);
-      }
-    }
-    if (after === null) throw new Error("the service did not answer /v1/models within timeout");
-    if ([...after].sort().join("\n") !== want) throw new Error(`/v1/models is not the previous list without '${key}'`);
+    await verifyListed(deps, deadline, want, "/v1/models is not the previous list");
+    await prove();
   });
   return { key, backupPath, restored: false };
+}
+
+/** Wait until the restarted service answers, then require exactly the models in `want` (sorted, one per line). */
+async function verifyListed(deps: Pick<ManualPromotionDeps, "modelsListed" | "sleep">, deadline: number, want: string, problem: string): Promise<void> {
+  let after: string[] | null = null;
+  while (after === null && Date.now() < deadline) {
+    try {
+      after = await deps.modelsListed();
+    } catch {
+      // Service still coming up after restart — retry until deadline.
+      await deps.sleep(2000);
+    }
+  }
+  if (after === null) throw new Error("the service did not answer /v1/models within timeout");
+  if ([...after].sort().join("\n") !== want) throw new Error(problem);
 }
 
 /** Backup → apply → read back → restart → `verify`; any failure after the backup restores the exact prior bytes. */

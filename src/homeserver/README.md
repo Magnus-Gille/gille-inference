@@ -1818,14 +1818,17 @@ callers do not compete for the shared ones. Off by default. It needs all of thes
        use: matrix
        settings:
          matrix:
-           vars: {L: chat-model, Q: other-chat-model, N: decision-model}
-           evict_costs: {L: 30}
-           sets: {main: "(L | Q) & N"}
+           vars: {m1: chat-model, m2: decision-model, m3: other-chat-model}
+           sets: {s1: "m1 & m2", s2: "m3 & m2"}
    ```
+
+   `npm run op -- roster residents` writes this block and the `ttl` values, and proves that the first set
+   stays loaded; see [`docs/roster-change-runbook.md`](../../docs/roster-change-runbook.md).
 
    Models that should never unload by themselves also need `ttl: 0`.
 2. `HOMESERVER_RESIDENT_SETS=chat-model+decision-model,other-chat-model+decision-model` says the same to
-   the gateway. The gateway does not read the matrix, so change both together.
+   the gateway. The gateway does not read the matrix: change the matrix first and this setting after it,
+   and in the other order when taking a set away.
 3. `HOMESERVER_RESIDENT_LANE_MODEL=decision-model`, and a memory budget for every member.
 
 - The lane runs one request at a time. Guests may wait `HOMESERVER_RESIDENT_LANE_QUEUE_MS` (at most 8 at
