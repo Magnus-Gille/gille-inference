@@ -44,7 +44,7 @@ HTTPServer(("127.0.0.1", int(sys.argv[sys.argv.index("--port") + 1])), Handler).
 
 @unittest.skipUnless(sys.platform == "linux", "reads /proc/meminfo")
 class NimbleBenchTest(unittest.TestCase):
-    def run_bench(self, root, old=ADAPTER % ("0.9", 0), new=ADAPTER % ("0.8", 0), sha256=None, python=sys.executable, commit="7b923e6", port=18739):
+    def run_bench(self, root, old=ADAPTER % ("0.9", 0), new=ADAPTER % ("0.8", 0), sha256=None, python=sys.executable, commit="7b923e6", port=18739, extra=()):
         (root / "scripts").mkdir()
         shutil.copy(ROOT / "scripts/nimble-bench.py", root / "scripts")
         shutil.copytree(ROOT / "benchmarks/decision-sv", root / "benchmarks/decision-sv")
@@ -54,7 +54,7 @@ class NimbleBenchTest(unittest.TestCase):
         server = self.script(root / "llama-server", f"echo 'version: 1.2.0 (commit {commit})'")
         result = subprocess.run([sys.executable, root / "scripts/nimble-bench.py", "--runtime-python", python, "--checkpoint", root,
                                  "--gguf", root / "model.gguf", "--gguf-sha256", sha256 or hashlib.sha256(b"weights").hexdigest(),
-                                 "--llama-server", server, "--out", root / "out", "--calls", "1", "--port", str(port)],
+                                 "--llama-server", server, "--out", root / "out", "--calls", "1", "--port", str(port), *extra],
                                 capture_output=True, text=True, timeout=60)
         path = root / "out/summary.json"
         return result, json.loads(path.read_text()) if path.exists() else None
@@ -74,15 +74,36 @@ class NimbleBenchTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(list(summary["arms"]), ["pytorch", "llama.cpp"])
         self.assertEqual(len(summary["arms"]["llama.cpp"]["speed"]), 15)
-        self.assertEqual((summary["comparison"]["answers"], summary["comparison"]["same_top"]), (210, 210))
-        self.assertAlmostEqual(summary["comparison"]["max_difference"], 0.1)
+        self.assertEqual((summary["comparisons"]["llama.cpp"]["answers"], summary["comparisons"]["llama.cpp"]["same_top"]), (210, 210))
+        self.assertAlmostEqual(summary["comparisons"]["llama.cpp"]["max_difference"], 0.1)
         self.assertEqual(len((self.root / "out/llama.cpp.jsonl").read_text().splitlines()), 210)
+
+    def test_a_third_server_is_compared_with_the_first_chosen_one(self):
+        server = self.root / "third.py"
+        server.write_text(ADAPTER % ("0.6", 0))
+        extra = ("--extra-arm", f"loom={sys.executable} {server} --port {{port}}", "--arms", "llama.cpp,loom")
+        result, summary = self.run_bench(self.root, extra=extra)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((summary["reference"], list(summary["arms"]), list(summary["comparisons"])), ("llama.cpp", ["llama.cpp", "loom"], ["loom"]))
+        self.assertAlmostEqual(summary["comparisons"]["loom"]["max_difference"], 0.2)
+        self.assertIn('"runtime": "loom"', (self.root / "out/loom.jsonl").read_text())
+
+    def test_refuses_an_unknown_adapter_and_a_missing_program(self):
+        result, _ = self.run_bench(self.root, extra=("--arms", "pytorch,loom"))
+        self.assertIn("--arms must name", result.stderr)
+        for extra, message in (("loom=/gone --port {port}", "not an absolute path to a program"), ("loom=/bin/true", "with {port} in it"),
+                               ("pytorch=/bin/true {port}", "a new name")):
+            shutil.rmtree(self.root / "scripts")
+            shutil.rmtree(self.root / "benchmarks")
+            result, summary = self.run_bench(self.root, extra=("--extra-arm", extra))
+            self.assertIn(message, result.stderr)
+            self.assertIsNone(summary)
 
     def test_stops_a_server_behind_a_wrapper_before_the_next_adapter(self):
         wrapper = self.script(self.root / "python", f'"{sys.executable}" "$@"\nexit $?')
         result, summary = self.run_bench(self.root, python=wrapper)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertAlmostEqual(summary["comparison"]["max_difference"], 0.1)
+        self.assertAlmostEqual(summary["comparisons"]["llama.cpp"]["max_difference"], 0.1)
 
     def test_one_failing_adapter_does_not_stop_the_other(self):
         result, summary = self.run_bench(self.root, old="raise SystemExit(3)")
@@ -95,7 +116,7 @@ class NimbleBenchTest(unittest.TestCase):
         self.assertEqual(result.returncode, 1)
         cells = summary["arms"]["pytorch"]["speed"]
         self.assertEqual([(cell["target_tokens"], cell["questions"]) for cell in cells if "error" in cell], [(7500, 16)])
-        self.assertEqual(summary["comparison"]["answers"], 210)
+        self.assertEqual(summary["comparisons"]["llama.cpp"]["answers"], 210)
 
     def test_check_needs_a_complete_offline_environment(self):
         packages = self.root / "packages"

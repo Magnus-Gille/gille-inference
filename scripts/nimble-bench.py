@@ -7,8 +7,12 @@ and starts the next. It changes no roster entry and sends nothing to the gateway
 
     nimble-bench.py --runtime-python P --checkpoint DIR --gguf F --gguf-sha256 HEX --llama-server S --out NEW_DIR
 
+A third server can take part with `--extra-arm loom='/absolute/launcher --port {port}'`. It must answer
+GET /health and POST /v1/systemone like the adapters do. `--arms` picks which ones run, in that order;
+the first is what the others are compared with.
+
 `--check` tests the paths and the Python environment and stops; run it before the window opens.
-`summary.json` is written after every step, and one failing adapter does not stop the other. Answers go to `<arm>.jsonl`, in the format that
+`summary.json` is written after every step, and one failing adapter does not stop the others. Answers go to `<arm>.jsonl`, in the format that
 `scripts/decision-sv-eval.ts score` reads. All input is synthetic. Load times are not comparable between
 the two: the GGUF was read just before, for its hash, and the other weights may come from disk. The
 llama.cpp adapter also answers one request by itself before it is ready, so compare load + first call.
@@ -20,6 +24,8 @@ import argparse
 import hashlib
 import json
 import os
+import re
+import shlex
 import signal
 import socket
 import statistics
@@ -34,6 +40,7 @@ from typing import Any, Callable
 
 ROOT = Path(__file__).resolve().parent.parent
 MODEL = "bespoke-nimble-9b"
+ADAPTERS = ("pytorch", "llama.cpp")
 LLAMA_CPP_COMMIT = "7b923e60af99239b876f33c192b736623ab573cf"
 BASE_MODEL = ("Qwen/Qwen3.5-9B", "c202236235762e1c871ad0ccb60c8ee5ba337b9a")
 PROMPT_TOKENS = (500, 2000, 7500)  # state and questions together, at least; the contract allows 8,192
@@ -244,6 +251,9 @@ def problems(args: argparse.Namespace) -> list[str]:
     with args.gguf.open("rb") as weights:
         if hashlib.file_digest(weights, "sha256").hexdigest() != args.gguf_sha256:
             found.append("the GGUF is not the approved file")
+    for name, command in args.extra_arm:
+        if not (Path(command[0]).is_absolute() and os.access(command[0], os.X_OK)):
+            found.append(f"{name}: {command[0]} is not an absolute path to a program")
     if args.out.exists():
         found.append("--out exists already")
     if not port_is_free(args.port):
@@ -281,6 +291,14 @@ def python_problem(python: Path, checkpoint: Path, cache: Path) -> str | None:
     return None if result.returncode == 0 else "the runtime Python is not ready: " + (result.stderr.strip().splitlines() or ["no message"])[-1]
 
 
+def extra_arm(text: str) -> tuple[str, list[str]]:
+    name, _, command = text.partition("=")
+    words = shlex.split(command)
+    if not re.fullmatch(r"[a-z][a-z0-9.-]{0,20}", name) or name in ADAPTERS or "{port}" not in command or not words:
+        raise argparse.ArgumentTypeError("must be name=/absolute/command with {port} in it, and a new name")
+    return name, words
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--runtime-python", required=True, type=Path)
@@ -293,8 +311,14 @@ def main() -> None:
     parser.add_argument("--calls", type=int, default=20, help="most warm calls per cell")
     parser.add_argument("--cell-seconds", type=float, default=15, help="stop a cell after this long, but not before three calls")
     parser.add_argument("--arm-seconds", type=float, default=720, help="start no new cell of an adapter after this long")
+    parser.add_argument("--extra-arm", type=extra_arm, action="append", default=[], metavar="NAME=COMMAND")
+    parser.add_argument("--arms", help="comma list of the adapters to run; default: all")
     parser.add_argument("--check", action="store_true", help="only test that everything is in place")
     args = parser.parse_args()
+    known = [*ADAPTERS, *(name for name, _ in args.extra_arm)]
+    chosen = known if args.arms is None else args.arms.split(",")
+    if len(set(known)) != len(known) or len(set(chosen)) != len(chosen) or not set(chosen) <= set(known):
+        parser.error(f"--arms must name each adapter at most once, from: {', '.join(known)}")
     found = problems(args)
     if args.check and not found:
         found = [problem for problem in (python_problem(args.runtime_python, args.checkpoint, args.out / "cache"),) if problem]
@@ -313,8 +337,9 @@ def main() -> None:
         "pytorch": [str(args.runtime_python), str(ROOT / "scripts/systemone-native-server.py"), *common],
         "llama.cpp": [str(args.runtime_python), str(ROOT / "scripts/systemone-nimble-llama.py"), *common,
                       "--gguf", str(args.gguf), "--llama-server", str(args.llama_server)],
+        **{name: [word.replace("{port}", str(args.port)) for word in command] for name, command in args.extra_arm},
     }
-    summary: dict[str, Any] = {"gguf_sha256": args.gguf_sha256, "arms": {}}
+    summary: dict[str, Any] = {"gguf_sha256": args.gguf_sha256, "reference": chosen[0], "arms": {}, "comparisons": {}}
     answers: dict[str, dict[str, dict[str, float]]] = {}
     memory = MemoryWatch()
 
@@ -323,7 +348,8 @@ def main() -> None:
         partial.write_text(json.dumps(summary, indent=2) + "\n", "utf-8")
         partial.replace(args.out / "summary.json")
 
-    for name, command in arms.items():
+    for name in chosen:
+        command = arms[name]
         print(name, flush=True)
         arm: dict[str, Any] = {"speed": []}
         summary["arms"][name] = arm
@@ -336,8 +362,8 @@ def main() -> None:
                 arm.update({"load_seconds": round(load_seconds, 1), "first_call_ms": round(first_ms, 1)})
                 # The test set first: it decides more than the speed table if the window ends early.
                 answers[name] = answer_test_set(args.port, raw, name, args.out / f"{name}.jsonl")
-                if len(answers) == 2:
-                    summary["comparison"] = compare(answers["pytorch"], answers["llama.cpp"])
+                if name != chosen[0] and chosen[0] in answers:
+                    summary["comparisons"][name] = compare(answers[chosen[0]], answers[name])
                 save()
                 speed(args.port, filler, args.calls, args.cell_seconds, args.arm_seconds, arm["speed"], save)
                 if child.poll() is not None:
@@ -345,12 +371,12 @@ def main() -> None:
             finally:
                 arm["memory"] = memory.result()
                 stop(child, args.port)
-        except Exception as error:  # the other adapter is still worth measuring
+        except Exception as error:  # the other adapters are still worth measuring
             arm["error"] = f"{type(error).__name__}: {error}"
             print(f"  {arm['error']}", file=sys.stderr, flush=True)
         finally:
             save()
-    print(json.dumps(summary.get("comparison")), flush=True)
+    print(json.dumps(summary["comparisons"]), flush=True)
     if any("error" in arm or any("error" in row for row in arm["speed"]) for arm in summary["arms"].values()):
         sys.exit(1)
 
