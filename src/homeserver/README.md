@@ -1427,31 +1427,38 @@ batch job runs. Quality and load
 results are in the [canary runbook](../../docs/release-canary-runbook.md#loom-results-per-model-infer-537). Request defaults differ between the two entries: Loom uses the model's own temperature 1.0,
 `top_p` 0.95 and `top_k` 20, llama.cpp its built-in values unless the GGUF names others. A comparison must
 send `temperature`, `top_p` and `top_k` explicitly to both, and `min_p: 0` to llama.cpp, because this
-Loom package lists no `min_p`. The package also ignores `response_format`, `stop`, `min_p`, repetition penalties and
-every `tool_choice` except `none` (read in its pinned chat program). The gateway therefore answers `400`
-with the field as `param` when a request for this id carries a JSON `response_format`, a non-empty `stop`
-or a `tool_choice` that demands a call (`INFER-685`). The llama.cpp spellings `grammar`, `json_schema` and
-`function_call` are refused too. Use `qwen4-35b-a3b` for JSON and `stop`; no Qwen 4 entry is proven to
-honour a demanded tool call. A request that names no model is never given this id.
+Loom package lists no `min_p`. The stock package
+also ignores `response_format`, `stop`, `min_p`, repetition penalties and every `tool_choice` except `none` (read in
+its pinned chat program). The spec serves our changed package instead, which adds JSON formats and forced tool calls
+as described below and leaves the rest as it was. The gateway answers `400` with the field as `param` when a request
+for this id relies on a field that would be ignored (`INFER-685`): a non-empty `stop`, the llama.cpp spellings
+`grammar`, `json_schema` and `function_call`, and, while the stock package is served, a JSON `response_format` or a
+`tool_choice` that demands a call. Use `qwen4-35b-a3b` for `stop`. A request that names no model is never given this id.
 
-JSON formats on Loom (`INFER-694`, off): a changed Qwen 4 package (`INFER-693`) enforces a compiled
-constraint on the GPU. For ids in `LOOM_CONSTRAINED_MODEL_IDS` the chat route compiles `response_format` and sends the
-table as `constraint`; a caller that sends `constraint` itself gets `400`. The set is empty until that
-package is live, because the stock package ignores the field. The compiler accepts `type`, `properties`,
+**When constraints are on (`INFER-701`).** The stock package ignores the compiled `constraint` without an error, so
+the gateway sends one only while `/etc/gille-inference/attestations/<id>.json` names a manifest in
+`LOOM_CONSTRAINT_MANIFESTS`. The roster runner removes that file before it changes the entry and writes it after a
+verified change, so the switch follows the served package in both directions, with no setting and no gateway
+restart. An entry changed by hand, outside the runner, breaks that link. With
+`HOMESERVER_MODEL_ATTESTATION_DIR` empty or the file unreadable, constraints are off and such requests get `400`.
+
+JSON formats on Loom (`INFER-694`): the chat route, MCP `ask` and `/delegate` compile `response_format` and send the
+table as `constraint`; a caller that sends `constraint` itself gets `400`. The compiler accepts `type`, `properties`,
 `required`, `additionalProperties`, `items`, `minItems`, `maxItems`, `minLength`, `maxLength`, `enum`,
 `const`, `anyOf`, one-branch `allOf` and local `$ref`. It refuses every other rule (`pattern`, `format`,
 number ranges, `oneOf`) with `400`, and `anyOf` branches that it cannot tell apart. So does a schema whose table exceeds 256 KiB or a request that
-also offers `tools`. `max_tokens` can still cut an answer short.
+also offers `tools`. `max_tokens` can still cut an answer short. The model does not see the schema: describe the
+fields in the prompt, or it may fill them with valid but useless values. For `/delegate`, a task type that implies JSON
+gets the constraint too, or no format when none can be enforced.
 
-Forced tool calls on Loom (`INFER-701`, off): for ids in `LOOM_TOOL_CHOICE_MODEL_IDS` the chat route compiles
-`tools` into the same kind of table when `tool_choice` is `required` or names a function. The set is empty
-until the package in `deploy/canary/loom/qwen4-tools-package` is live, and an id in it belongs in
-`LOOM_CONSTRAINED_MODEL_IDS` too. Every finished answer is then a call to an offered tool. A named function
+Forced tool calls on Loom (`INFER-701`): the chat route compiles
+`tools` into the same kind of table when `tool_choice` is `required` or names a function.
+Every finished answer is then a call to an offered tool. A named function
 gives one call; `required` may give several unless `parallel_tool_calls` is `false`. With `strict: true` the
 arguments satisfy the schema, or the request gets `400`. Without it, a rule that cannot be enforced is left
 to the model, and a list of tools that is too large for the table loses first the rules for values and then
 those for parameter names. A forced call cannot be combined with a JSON `response_format`. `max_tokens` can
-cut the answer off before the call is complete.
+cut the answer off before the call is complete. A call forced where none was needed gets invented arguments.
 
 **Turning thinking off from pi (`INFER-678`).** pi sends no thinking field unless the model entry has
 `"compat": { "thinkingFormat": "qwen-chat-template" }`, so `--thinking off` alone changes nothing.

@@ -17,8 +17,8 @@ import { loomPinProblems } from "../scripts/roster-change.js";
 const sha = (data: string | Buffer): string => createHash("sha256").update(data).digest("hex");
 const SPEC = readFileSync("deploy/specs/qwen4-35b-a3b-loom.yaml", "utf8");
 const LAUNCHER = "deploy/loom-server.py";
-const MANIFEST = readFileSync("deploy/canary/loom/qwen4-35b-a3b-ud-q4-k-xl-sdk-0.3.0.json", "utf8");
-const RELEASE = "/opt/gille-inference/loom/qwen4-35b-a3b-ud-q4-k-xl-123d03a713ca";
+const MANIFEST = readFileSync("deploy/canary/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-sdk-0.3.0.json", "utf8");
+const RELEASE = "/opt/gille-inference/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-sdk-0.3.0-6a12716d98d2";
 const base = {
   ticket: "INFER-537", action: "replace", spec: "deploy/specs/qwen4-35b-a3b-loom.yaml", resolve: {},
   ggufSha256: "a".repeat(64), windowSeconds: 1800, maxServed: 21, grantOnly: false,

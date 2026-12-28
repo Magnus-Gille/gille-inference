@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { Matcher, MAX_TABLE_BYTES, TOOL_TABLE_MAGIC, UnsupportedSchemaError, type JsonValue } from "../src/homeserver/json-constraint.js";
-import { LOOM_TOOL_CHOICE_MODEL_IDS, prepareLoomRequest } from "../src/homeserver/loom-request-guard.js";
+import { prepareLoomRequest } from "../src/homeserver/loom-request-guard.js";
 import { buildToolCases, TOOL_CASES_PATH } from "../scripts/build-loom-tool-cases.js";
 import { compileToolChoice, type FunctionTool } from "../src/homeserver/tool-call-constraint.js";
 
@@ -148,8 +148,7 @@ describe("forced tool calls in the gateway (INFER-701)", () => {
     return new Matcher({ table, states: 0, classes: 0 });
   };
 
-  it("is off for every served model", () => {
-    expect(LOOM_TOOL_CHOICE_MODEL_IDS.size).toBe(0);
+  it("is off unless the caller says that the served package enforces it", () => {
     const body = { tools: [definition("f")], tool_choice: "required" };
     expect(prepareLoomRequest(MODEL, body)).toMatchObject({ param: "tool_choice" });
     expect(prepareLoomRequest(MODEL, body, ids)).toMatchObject({ param: "tool_choice" });

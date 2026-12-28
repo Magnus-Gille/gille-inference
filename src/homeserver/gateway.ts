@@ -1,5 +1,5 @@
 import { stripToolsForToolChoiceNone, TOOL_CHOICE_NONE_CONTRACT } from "./tool-choice-none.js";
-import { LOOM_MODEL_IDS, prepareLoomRequest, unsupportedLoomField, unsupportedLoomMessage } from "./loom-request-guard.js";
+import { LOOM_MODEL_IDS, delegatedFormat, loomConstraintIds, prepareLoomRequest } from "./loom-request-guard.js";
 import { createServer, type Server, type IncomingHttpHeaders, type IncomingMessage, type ServerResponse } from "node:http";
 import { attributeGpuMemory, type GpuAttribution } from "./gpu-attribution.js";
 import { timingSafeEqual, createHash, randomUUID } from "node:crypto";
@@ -3414,7 +3414,7 @@ type DelegateParse =
  * a malformed/incomplete request must 400 even when the key is credit-exhausted or the box is busy,
  * and must never acquire a GPU admission slot just to be rejected (Codex finding 3).
  */
-function parseDelegateBody(rawBody: string): DelegateParse {
+function parseDelegateBody(rawBody: string, cfg: HomeserverConfig): DelegateParse {
   let body: Record<string, unknown>;
   try {
     body = JSON.parse(rawBody) as Record<string, unknown>;
@@ -3497,8 +3497,9 @@ function parseDelegateBody(rawBody: string): DelegateParse {
       return { ok: false, param: "responseFormat", message: parsed.message };
     }
     const modelId = typeof body["modelId"] === "string" ? body["modelId"] : null;
-    if (unsupportedLoomField(modelId, { response_format: parsed.value }) !== null) {
-      return { ok: false, param: "responseFormat", message: unsupportedLoomMessage(modelId as string, "responseFormat") };
+    const refusal = prepareLoomRequest(modelId, { response_format: parsed.value }, loomConstraintIds(cfg, modelId));
+    if (refusal !== null) {
+      return { ok: false, param: "responseFormat", message: refusal.message.replaceAll("response_format", "responseFormat") };
     }
     responseFormat = parsed.value;
   }
@@ -3809,7 +3810,7 @@ function prepareDelegateRequest(
 ): { params: DelegateParams; requestedMax: number | null; recovered: LearningTaskAdmission | null } | null {
   // Codex finding 3: validate BEFORE admission — a bad request must 400 (not 402/429/503) and
   // must not acquire a GPU slot just to be rejected inside the metered handler.
-  const parsed = parseDelegateBody(raw);
+  const parsed = parseDelegateBody(raw, cfg);
   if (!parsed.ok) {
     lctx.status = 400;
     lctx.outcome = "bad_request";
@@ -4252,7 +4253,7 @@ function scheduleReviewCascadeAfterDelegate(
           const result = await runLmStudioInference(modelId, prompt, {
             maxTokens: cascadeCfg.maxTokens,
             temperature: 0,
-            responseFormat: { type: "json_object" },
+            ...delegatedFormat(cfg, modelId, { type: "json_object" as const }, false),
             signal: call.signal,
             deadlineMs: cascadeCfg.timeoutMs,
             startLease: guard.hooks,
@@ -7602,7 +7603,8 @@ export async function handleRequest(
         return;
       }
       // After the cheaper refusals: compiling a JSON format is work.
-      const loomRefusal = prepareLoomRequest(parsed.model, parsed.obj);
+      const enforcing = loomConstraintIds(cfg, parsed.model);
+      const loomRefusal = prepareLoomRequest(parsed.model, parsed.obj, enforcing, enforcing);
       if (loomRefusal !== null) {
         lctx.status = 400; lctx.outcome = "bad_request"; lctx.errorClass = "invalid_request_error";
         sendError(res, makeError("invalid_request_error", {
