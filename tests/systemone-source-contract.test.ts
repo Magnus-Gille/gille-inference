@@ -10,8 +10,8 @@ it("pins the exact native adapter shipped by the decision-model release contract
   expect(read("docs/systemone-customer-access.md").toString()).toContain(`adapter SHA256 \`${digest}\``);
 });
 
-// Run here and not as a CI step: the code-health series is pinned to the exact bytes of ci.yml.
-it("keeps the contract of the llama.cpp Nimble adapter (INFER-731)", () => {
+// Linux only (prctl, /proc). Run here and not as a CI step: the code-health series is pinned to the exact bytes of ci.yml.
+it.skipIf(process.platform !== "linux")("keeps the contract of the llama.cpp Nimble adapter (INFER-731)", () => {
   const script = new URL("./test_systemone_nimble_llama.py", import.meta.url).pathname;
   const result = spawnSync("python3", [script], { encoding: "utf8", timeout: 60_000 });
   expect(result.status, result.stderr).toBe(0);
