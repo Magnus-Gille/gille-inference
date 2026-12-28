@@ -90,12 +90,11 @@ def load(server: str, root: Path, preset: str, name: str) -> dict:
 
 
 def progress(model: dict) -> dict:
-    """What must agree. The compiler's workers report the same diagnostics in varying order, so no messages here."""
+    """What must agree. The compiler stops at an error limit and its workers race, so which errors it lists varies."""
     compiled = model.get("compilation", {})
     return {
         "registration": model["registration"],
         "error": model.get("error", {}).get("code"),
-        "codes": sorted({d["code"] for d in compiled.get("diagnostics", [])}),
         **{k: compiled.get(k) for k in ("commands", "kernels", "reused_kernels", "entries", "errors", "warnings")},
     }
 
@@ -107,7 +106,8 @@ def main() -> None:
         fetch(entry, root)
     released, new = (load(os.path.abspath(s), root, manifest["preset"], n) for s, n in zip(sys.argv[3:5], ("released", "new")))
     for name, model in (("released", released), ("new", new)):
-        print(f"{name:9} {json.dumps(progress(model))} {model.get('error', {}).get('message', '')[:240]}")
+        codes = sorted({d["code"] for d in model.get("compilation", {}).get("diagnostics", [])})
+        print(f"{name:9} {json.dumps(progress(model))} {codes} {model.get('error', {}).get('message', '')[:240]}")
     compiled = progress(released)
     if released["registration"] == "failed" and not (compiled["commands"] and compiled["kernels"]):
         raise SystemExit("INCONCLUSIVE: the release itself failed before it compiled the package")
