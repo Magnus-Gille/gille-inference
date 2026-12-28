@@ -1,7 +1,7 @@
 /** Nimble's way to and from Loom (INFER-731): specs, roster pins, launcher and staging. */
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 
@@ -140,7 +140,13 @@ describe("the way back to PyTorch", () => {
     expect(check()).toMatch(/lib\.py is group- or world-writable/);
     chmodSync(join(dir, "venv/lib.py"), 0o644);
     symlinkSync(tmpdir(), join(dir, "venv/extra"));
-    expect(check()).toMatch(/extra leads to/);
+    expect(check()).toMatch(/extra leads to.*directory outside/);
+    unlinkSync(join(dir, "venv/extra"));
+    // The end is the system's file, but someone else can turn the link in the middle.
+    const elsewhere = mkdtempSync(join(tmpdir(), "nimble-hop-"));
+    symlinkSync("/usr/bin/env", join(elsewhere, "hop"));
+    symlinkSync(join(elsewhere, "hop"), join(dir, "venv/tool"));
+    expect(check()).toMatch(/tool leads to.*outside/);
     expect(rootOnlyTreeProblem(dir, () => null, 12345)).toMatch(/not root-owned/);
     expect(rootOnlyTreeProblem(join(dir, "gone"))).toMatch(/cannot be read/);
   });
@@ -151,6 +157,8 @@ describe("the way back to PyTorch", () => {
     expect(compareLiveEntry(live, spec)).toEqual({ identical: true, droppedFields: [] });
     const more = live.replace("    ttl: 1800", '    ttl: 1800\n    env:\n      - "HF_HOME=/x"\n    aliases:\n      - nimble');
     expect(compareLiveEntry(more, spec)).toEqual({ identical: false, droppedFields: ["env", "aliases"] });
+    const deeper = `models:\n  "bespoke-nimble-9b":\n      cmd: x\n      "env":\n        A: b\n      ttl: 1800\n`;
+    expect(compareLiveEntry(deeper, spec)).toEqual({ identical: false, droppedFields: ["env"] });
     expect(compareLiveEntry(live, resolvedRosterSpec(loomText, loomConfig))).toEqual({ identical: false, droppedFields: [] });
   });
 });

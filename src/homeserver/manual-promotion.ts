@@ -883,7 +883,14 @@ function spliceEntry(lines: string[], start: number, end: number, replacement: s
  */
 export function compareLiveEntry(configText: string, spec: ManualServingSpec): { identical: boolean; droppedFields: string[] } {
   const { lines, start, end } = locateEntry(configText, spec.key);
-  const fields = (block: string[]): string[] => block.flatMap((line) => /^ {3,4}([A-Za-z][A-Za-z0-9_-]*):/.exec(line)?.[1] ?? []);
+  // The entry's own fields share the indentation of the first one; anything deeper belongs to a field.
+  const fields = (block: string[]): string[] => {
+    const found = block.slice(1).flatMap((line) => {
+      const m = /^( {3,})(["']?)([A-Za-z][A-Za-z0-9_-]*)\2\s*:/.exec(line);
+      return m === null ? [] : [{ indent: m[1]!.length, name: m[3]! }];
+    });
+    return found.filter((field) => field.indent === found[0]!.indent).map((field) => field.name);
+  };
   const rendered = renderManualEntry(spec);
   const kept = new Set(fields(rendered.split("\n")));
   const live = lines.slice(start, end);

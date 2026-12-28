@@ -55,7 +55,7 @@ import {
   mkdirSync,
   readFileSync,
   readdirSync,
-  realpathSync,
+  readlinkSync,
   renameSync,
   rmSync,
   statSync,
@@ -339,17 +339,33 @@ export async function loomPinProblems(
 /**
  * INFER-731: every entry of an installed System One release belongs to root and only root can change
  * it. Its environment and base weights were checked at install and are not hashed again. A venv may
- * link to the system's Python, so a link counts by where it leads.
+ * link to the system's Python, so a link counts by every step it takes. It may leave the release only
+ * for a file: the content of another directory would go unchecked.
  */
 export function rootOnlyTreeProblem(root: string, pathProblem: (path: string) => string | null = rootOnlyPathProblem, ownerUid = 0): string | null {
+  const linkProblem = (link: string): string | null => {
+    for (let from = link, hops = 0; hops < 10; hops += 1) {
+      const target = resolve(dirname(from), readlinkSync(from));
+      if (target.startsWith(`${root}/`)) {
+        statSync(target); // a broken link throws; the walk covers the target itself
+        return null;
+      }
+      const st = lstatSync(target);
+      if (st.isDirectory()) return `${target} is a directory outside the release`;
+      if (!st.isSymbolicLink()) return pathProblem(target);
+      const problem = st.uid === ownerUid ? pathProblem(dirname(target)) : `${target} is not root-owned`;
+      if (problem !== null) return problem;
+      from = target;
+    }
+    return "too many links";
+  };
   const walk = (dir: string): string | null => {
     for (const name of readdirSync(dir)) {
       const path = join(dir, name);
       const st = lstatSync(path);
       if (st.uid !== ownerUid) return `${path} is not root-owned`;
       if (st.isSymbolicLink()) {
-        const target = realpathSync(path);
-        const problem = target.startsWith(`${root}/`) ? null : pathProblem(target);
+        const problem = linkProblem(path);
         if (problem !== null) return `${path} leads to a path that is not root's alone: ${problem}`;
       } else if (writableByOthers(st.mode)) {
         return `${path} is group- or world-writable`;
