@@ -137,7 +137,7 @@ describe("Loom canary config", () => {
     const packageOf = (loom: { manifest: string; manifestSha256: string }) => files(loom).filter((f) => f.path.startsWith("package/"));
     expect(packageOf(c.loom!)).toEqual(packageOf(before.loom!));
     expect(files(c.loom!).filter((f) => f.path.startsWith("bin/")).map((f) => f.path)).toEqual(["bin/loom-serve"]);
-    const [loom, draft, prod] = c.arms;
+    const [loom, prod, draft] = c.arms;
     expect(loom!.loom).toEqual(before.arms[0]!.loom);
     expect(prod!.serverArgs).toEqual(before.arms[1]!.serverArgs);
     expect(draft!.serverArgs).toEqual([...prod!.serverArgs, "--spec-type", "draft-dflash", "--spec-draft-n-max", "6", "-ngld", "999"]);
@@ -376,6 +376,21 @@ describe("stage-loom-canary.py", () => {
     const again = f.stage();
     expect(again.status).toBe(0);
     expect(String(again.stdout).match(/^present/gm)).toHaveLength(2);
+  });
+
+  it("refuses a linked server that is not executable, before and after staging", () => {
+    const f = fixture();
+    const server = join(f.repo, "loom-serve");
+    writeFileSync(server, "own", { mode: 0o644 });
+    const manifest = JSON.stringify({ preset: "chat", sdk: {}, files: [{ path: "bin/loom-serve", bytes: 3, sha256: sha("own"), linkFrom: server }] });
+    writeFileSync(join(f.repo, "m.json"), manifest);
+    writeFileSync(join(f.repo, "c.json"), JSON.stringify({ loom: { manifest: "m.json", manifestSha256: sha(manifest), root: f.root } }));
+    expect(String(f.stage().stderr)).toMatch(/not executable/);
+    expect(existsSync(f.root)).toBe(false);
+    chmodSync(server, 0o555);
+    expect(f.stage().status).toBe(0);
+    chmodSync(server, 0o444);
+    expect(String(f.stage().stderr)).toMatch(/not executable/);
   });
 
   it("refuses differing local weights without a download, foreign files and too little disk", () => {
