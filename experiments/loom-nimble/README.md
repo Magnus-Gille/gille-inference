@@ -22,6 +22,7 @@ which has the same Qwen3.5 9B backbone. No package for Nimble was found. Three t
 |---|---|
 | `kernels.loom` | GPU kernels of our own: continuing from saved state, the merged tensors of our GGUF, the answers |
 | `control.loom` | CPU side: checks a request, divides it into epochs, collects the probabilities |
+| `SHA256SUMS` | The files that the script must produce |
 | `build-package.py` | Joins these with the pinned Clef kernels, writes the attention kernel, the command programs and the model card |
 
 ## How a request is read
@@ -38,8 +39,10 @@ card, which is written in one function, `card()`.
 ## Build
 
 ```bash
-# clef_gpu.loom comes from aegisofpaean/Cloudflare_clef-flash-GGUF-loom; the script pins its SHA256
+# Needs no GPU. The script refuses another clef_gpu.loom than the pinned one.
+curl -fL -o clef_gpu.loom https://huggingface.co/aegisofpaean/Cloudflare_clef-flash-GGUF-loom/resolve/bf1ecfce91dda5f6bfa67edfeee90e7f1e1cf9c8/program/clef_gpu.loom
 python3 experiments/loom-nimble/build-package.py --clef clef_gpu.loom --out <package>
+(cd <package> && sha256sum -c) < experiments/loom-nimble/SHA256SUMS
 python3 scripts/nimble-convert-gguf.py …   # as in docs/nimble-llamacpp-plan.md
 ln <gguf> <package>/parameter/Bespoke-Nimble-9B-Q8_0.gguf
 
