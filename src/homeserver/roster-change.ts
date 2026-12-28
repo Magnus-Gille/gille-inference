@@ -342,7 +342,10 @@ export function resolvedRosterSpec(specText: string, config: RosterConfig): Rost
     if ((spec.draftModel !== null) !== (pins.draftSha256 !== undefined)) fail("gufo.draftSha256 is required exactly when the spec has a draft model");
     if ((spec.mmproj !== null) !== (pins.mmprojSha256 !== undefined)) fail("gufo.mmprojSha256 is required exactly when the spec has an mmproj");
     // Gufo opens the other shards by itself, so an unpinned one would be served unverified.
-    if (/-\d{5}-of-\d{5}\.gguf$/.test(spec.gguf) && !/-00001-of-(?!00000)\d{5}\.gguf$/.test(spec.gguf)) fail("gguf must name the first shard of a split model");
+    // It accepts split names of any width; ggufShards knows only the usual five digits, so the rest are refused.
+    const split = /-\d+-of-\d+\.gguf$/;
+    if (split.test(spec.gguf) && !/-00001-of-(?!00000)\d{5}\.gguf$/.test(spec.gguf)) fail("gguf must name the first shard of a split model, as -00001-of-000NN.gguf");
+    if ([spec.draftModel, spec.mmproj].some((p) => p !== null && split.test(p))) fail("draft_model and mmproj must not be split files");
     if (ggufShards(spec.gguf).length - 1 !== (pins.shardSha256s?.length ?? 0)) fail("gufo.shardSha256s must pin every shard after the first, and nothing else");
     userPaths = artifactPaths(spec).filter((p) => p !== spec.runtimeBin);
   } else {

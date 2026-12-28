@@ -248,7 +248,12 @@ describe("Gufo specs (INFER-545)", () => {
     expect(withShards(["a".repeat(64), "b".repeat(64)])).toThrow(/every shard/);
     expect(withShards(["short"])).toThrow(/shardSha256s/);
     expect(withShards("a".repeat(64))).toThrow(/shardSha256s/);
-    expect(() => resolvedRosterSpec(text.replace("-00001-of-", "-00002-of-"), parseRosterConfig(JSON.stringify(good)))).toThrow(/first shard/);
+    const { shardSha256s: _shards, ...unsharded } = good.gufo;
+    for (const name of ["-00002-of-00002", "-01-of-02", "-1-of-2", "-00001-of-000002", "-00001-of-00000"]) {
+      expect(() => resolvedRosterSpec(text.replace("-00001-of-00002", name), parseRosterConfig(JSON.stringify({ ...good, gufo: unsharded }))), name).toThrow(/first shard/);
+    }
+    expect(() => resolvedRosterSpec(text.replace("mmproj-BF16.gguf", "mmproj-1-of-2.gguf"), parseRosterConfig(JSON.stringify(good)))).toThrow(/split files/);
+    expect(() => resolvedRosterSpec(text.replace("Preview-Q8_0.gguf", "Preview-Q8_0-00001-of-00002.gguf"), parseRosterConfig(JSON.stringify(good)))).toThrow(/split files/);
     expect(() => resolvedRosterSpec(GUFO_SPEC, parse(pins({ shardSha256s: ["a".repeat(64)] })))).toThrow(/every shard/);
 
     const dir = mkdtempSync(join(tmpdir(), "gufo-shards-"));
