@@ -26,7 +26,7 @@ export const GATE_B_LIMITS = {
   maxWindowMs: 3 * 60 * 60_000,
 } as const;
 
-export const DEFAULT_BIG_MODELS = ["qwen3-coder-next-80b", "gpt-oss-120b", "qwen35-122b-a10b"] as const;
+export const DEFAULT_BIG_MODELS = ["qwen3-coder-next-80b", "gpt-oss-120b"] as const;
 
 export type GateBStep =
   | { kind: "unbudgeted"; model: string }

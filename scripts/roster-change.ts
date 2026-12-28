@@ -20,6 +20,12 @@
  *   npx tsx scripts/roster-change.ts --dry-run [--check-key] [--config deploy/roster/current.json]
  *   npx tsx scripts/roster-change.ts --window-end <ISO-8601 UTC> --run-id <op run id> [--config …]
  *
+ *   npx tsx scripts/roster-change.ts --remove [--dry-run …] [--config deploy/roster/remove.json]
+ *
+ * --remove (INFER-750) takes one entry out of the roster in the same kind of window. It refuses when
+ * the model is loaded or the live config still names it elsewhere, deletes its attestation, and
+ * leaves the weights and runtime on disk.
+ *
  * --dry-run sends no backend request: it validates the config and spec, hashes the GGUF, checks the
  * runtime's version and permissions, the live config's preconditions and the host floors.
  * --check-key adds exactly one gateway request, GET /admin/maintenance/window.
@@ -65,6 +71,7 @@ import {
   modelsIsLastTopLevel,
   PROMOTION_DEFAULTS,
   PromotionRolledBackError,
+  removeEntryBlock,
   type GufoServingSpec,
   type LoomServingSpec,
 } from "../src/homeserver/manual-promotion.js";
@@ -84,6 +91,7 @@ import {
   lastEnvValue,
   loomRelease,
   parseRosterConfig,
+  parseRosterRemoveConfig,
   renderRosterRecoverSummary,
   renderRosterSummary,
   residencyMatches,
@@ -98,17 +106,19 @@ import {
   rosterWindowTtlSeconds,
   versionMatchesCommit,
   type RosterConfig,
+  type RosterRemoveConfig,
   type RosterServingSpec,
 } from "../src/homeserver/roster-change.js";
 import { rootOnlyPathProblem, writableByOthers } from "../src/homeserver/root-only-path.js";
 import { assertKeyShape, checkKey, keyCheckProblems, readMaintenanceKey, type KeyCheck } from "./gate-b-calibration.js";
 import { gateBWarmupRequest } from "../src/homeserver/strix-residency.js";
-import { promoteTransactionally, promotionPending, readPendingRecovery, recoverTransactionally } from "./promote-manual.js";
+import { promoteTransactionally, promotionPending, readPendingRecovery, recoverTransactionally, removeTransactionally } from "./promote-manual.js";
 import { boundFetch } from "./release-canary.js";
 
 const run = promisify(execFile);
 
 export const DEFAULT_CONFIG = "deploy/roster/current.json";
+export const DEFAULT_REMOVE_CONFIG = "deploy/roster/remove.json";
 export const LLAMASWAP_ORIGIN = "http://127.0.0.1:8091";
 export const ATTESTATION_DIR = "/etc/gille-inference/attestations";
 /** llama-swap restarts on purpose; these must stay exactly as they were. */
@@ -308,6 +318,25 @@ export async function loomPinProblems(
   }
 }
 
+/** The gateway's and llama-swap's listeners must belong to their own units (read-only). */
+async function listenerProblems(gatewayOrigin: string): Promise<string[]> {
+  const problems: string[] = [];
+  try {
+    const { stdout } = await run("/usr/bin/ss", ["-ltnpH"], { timeout: 10_000, env: childEnv() });
+    for (const [target, unit] of [[gatewayOrigin, "home-gateway.service"], [LLAMASWAP_ORIGIN, "llama-swap.service"]] as const) {
+      const pids = listenerPids(stdout, target);
+      if (pids.length === 0) problems.push(`no listener on ${target}`);
+      for (const pid of pids) {
+        const cgroup = pid > 0 ? readFileSync(`/proc/${pid}/cgroup`, "utf8") : "";
+        if (!cgroup.includes(`/${unit}`)) problems.push(`the listener on ${target} does not belong to ${unit}`);
+      }
+    }
+  } catch (err) {
+    problems.push(`listener check failed: ${errorText(err)}`);
+  }
+  return problems;
+}
+
 /** Read-only checks shared by the dry run and the start of a real run. */
 async function staticProblems(inputs: Inputs): Promise<{ problems: string[]; facts: Record<string, unknown>; sample: HostSample; units: ProtectedUnitState[] }> {
   const { config, spec } = inputs;
@@ -388,19 +417,7 @@ async function staticProblems(inputs: Inputs): Promise<{ problems: string[]; fac
   if (config.grantOnly && !inputs.grantOnlyListed) {
     problems.push(`${spec.key} is not in the gateway's HOMESERVER_GRANT_ONLY_MODELS (deploy the gateway env first)`);
   }
-  try {
-    const { stdout } = await run("/usr/bin/ss", ["-ltnpH"], { timeout: 10_000, env: childEnv() });
-    for (const [target, unit] of [[inputs.gatewayOrigin, "home-gateway.service"], [LLAMASWAP_ORIGIN, "llama-swap.service"]] as const) {
-      const pids = listenerPids(stdout, target);
-      if (pids.length === 0) problems.push(`no listener on ${target}`);
-      for (const pid of pids) {
-        const cgroup = pid > 0 ? readFileSync(`/proc/${pid}/cgroup`, "utf8") : "";
-        if (!cgroup.includes(`/${unit}`)) problems.push(`the listener on ${target} does not belong to ${unit}`);
-      }
-    }
-  } catch (err) {
-    problems.push(`listener check failed: ${errorText(err)}`);
-  }
+  problems.push(...await listenerProblems(inputs.gatewayOrigin));
   let liveKeys: string[] = [];
   try {
     const live = readFileSync(PROMOTION_DEFAULTS.configPath, "utf8");
@@ -578,19 +595,22 @@ async function selfRevoke(gatewayOrigin: string, apiKey: string, alias: string |
   }
 }
 
-export interface RosterWindowParams {
-  config: RosterConfig;
-  spec: RosterServingSpec;
-  specSha256: string;
+/** What the window changes: the entry a reviewed spec describes, or one entry to take out. */
+export type RosterWindowChange =
+  | { config: RosterConfig; spec: RosterServingSpec; specSha256: string }
+  | { config: RosterRemoveConfig };
+
+export type RosterWindowParams = RosterWindowChange & {
   gatewayOrigin: string;
   apiKey: string;
   ttlSeconds: number;
   baseline: GuardBaseline;
-}
+};
 
 export interface RosterWindowDeps {
   fetch: typeof fetch;
   promoteTransactionally: typeof promoteTransactionally;
+  removeTransactionally: typeof removeTransactionally;
   promotionPending: () => boolean;
   readUnits: (units: readonly string[]) => Promise<ProtectedUnitState[]>;
   readSample: () => Promise<HostSample>;
@@ -624,6 +644,9 @@ export interface RosterWindowRunResult {
   residencyRead: boolean;
   anomaly: string | null;
   attestationWritten: boolean;
+  attestationRemoved: boolean;
+  /** Backup of the config before a change that went through; null when nothing was written or it rolled back. */
+  backupId: string | null;
   keySelfRevoked: boolean;
   startError: string | null;
   closeError: string | null;
@@ -632,11 +655,18 @@ export interface RosterWindowRunResult {
   windowEvidence: Awaited<ReturnType<typeof runMaintenanceWindowCommand>> | null;
 }
 
+async function listedModels(fetchImpl: typeof fetch): Promise<unknown[]> {
+  const body = (await (await fetchImpl(`${LLAMASWAP_ORIGIN}/v1/models`, { signal: AbortSignal.timeout(10_000) })).json()) as { data?: Array<{ id?: unknown }> };
+  return (body.data ?? []).map((m) => m.id);
+}
+
 export async function executeRosterWindow(
   params: RosterWindowParams,
   deps: RosterWindowDeps,
 ): Promise<RosterWindowRunResult> {
-  const { config, spec, specSha256, gatewayOrigin, apiKey, ttlSeconds, baseline } = params;
+  const { config, gatewayOrigin, apiKey, ttlSeconds, baseline } = params;
+  const change = "spec" in params ? params : null;
+  const key = change === null ? (config as RosterRemoveConfig).model : change.spec.key;
   const fetchImpl = deps.fetch;
   let windowOpened = false;
   /** Set just before the transaction starts: before it, nothing on the box has changed. */
@@ -654,6 +684,8 @@ export async function executeRosterWindow(
   let residencyRead = false;
   let anomaly: string | null = null;
   let attestationWritten = false;
+  let attestationRemoved = false;
+  let backupId: string | null = null;
   let windowEvidence: Awaited<ReturnType<typeof runMaintenanceWindowCommand>> | null = null;
   const checkHost = async (): Promise<void> => {
     try {
@@ -687,7 +719,10 @@ export async function executeRosterWindow(
     residencyRead = true;
     residency = residencyMatches(before, target);
     if (residency.length > 0) throw new Error(`residency differs from the window's evidence: ${residency.join("; ")}`);
-    if (config.requireToolChoiceNoneStrip === true) {
+    // Residency must be the same afterwards, and a removed model cannot be loaded again.
+    if (change === null && target === key) throw new GateBAbort(`${key} is loaded; not removing it until another model is loaded or none is`);
+    if (change === null && !(await listedModels(fetchImpl)).includes(key)) throw new GateBAbort(`llama-swap does not list ${key}; it does not run the config on disk`);
+    if (change?.config.requireToolChoiceNoneStrip === true) {
       const res = await fetchImpl(`${gatewayOrigin}/admin/maintenance/window`, {
         headers: { authorization: `Bearer ${apiKey}` },
         signal: AbortSignal.any([AbortSignal.timeout(5_000), deps.signal]),
@@ -700,7 +735,7 @@ export async function executeRosterWindow(
         throw new Error("the original exclusive maintenance window is no longer active on the gateway; aborting before mutation");
       }
       if (!gatewayToolChoiceNoneStripped(liveBody?.toolChoiceNone)) {
-        throw new Error(`the running gateway no longer advertises toolChoiceNone="strip-tools-v1" required by ${spec.key}`);
+        throw new Error(`the running gateway no longer advertises toolChoiceNone="strip-tools-v1" required by ${key}`);
       }
     }
     deps.signal.throwIfAborted();
@@ -709,18 +744,26 @@ export async function executeRosterWindow(
     if (leftSeconds < ROSTER_LIMITS.mutationBudgetSeconds) {
       throw new Error(`only ${leftSeconds} s of the window left (< ${ROSTER_LIMITS.mutationBudgetSeconds} s needed); not starting the change`);
     }
-    deps.log(`${config.action} ${spec.key} (restore afterwards: ${target ?? "nothing"})`);
+    deps.log(`${config.action} ${key} (restore afterwards: ${target ?? "nothing"})`);
     mutated = true;
     // From here on residency must be proven again after restoration.
     residencyRead = false;
     residency = [];
     // An old attestation must never describe a new (or rolled-back) entry: none until it matches.
-    deps.removeAttestation(spec.key);
+    // A removal that rolls back leaves the entry as it was, so its attestation goes only afterwards.
+    if (change !== null) deps.removeAttestation(key);
     try {
-      const result = await deps.promoteTransactionally(spec, { replace: config.action === "replace", restartCommand: RESTART, maxServed: config.maxServed });
-      promoted = result.unchanged !== true;
-      promoteOk = true;
-      deps.log(result.unchanged === true ? "the live entry already matches the spec; nothing changed" : `${spec.key} promoted and warmed up`);
+      if (change === null) {
+        backupId = (await deps.removeTransactionally(key, { restartCommand: RESTART })).backupPath;
+        promoted = promoteOk = true;
+        deps.log(`${key} removed from the roster`);
+      } else {
+        const result = await deps.promoteTransactionally(change.spec, { replace: change.config.action === "replace", restartCommand: RESTART, maxServed: change.config.maxServed });
+        promoted = result.unchanged !== true;
+        backupId = result.backupPath === "" ? null : result.backupPath;
+        promoteOk = true;
+        deps.log(result.unchanged === true ? "the live entry already matches the spec; nothing changed" : `${key} promoted and warmed up`);
+      }
     } catch (err) {
       promoteError = errorText(err);
       const rawPromoteMsg = err instanceof Error ? err.message : "";
@@ -732,10 +775,18 @@ export async function executeRosterWindow(
       deps.log(`promotion failed${rolledBack ? " and rolled back" : ""}: ${promoteError}`);
     }
     if (anomaly !== null) throw new Error(`stopping before touching llama-swap again: ${anomaly}`);
-    if (promoteOk) {
+    if (promoteOk && change === null) {
+      try {
+        deps.removeAttestation(key);
+        attestationRemoved = true;
+      } catch (err) {
+        deps.log(`attestation not removed: ${errorText(err)}`);
+      }
+    }
+    if (promoteOk && change !== null) {
       // The attestation describes the roster entry, which now matches the reviewed spec.
       try {
-        deps.writeAttestation(spec.key, `${JSON.stringify(attestationFor({ spec, config, specSha256, at: new Date(deps.now()) }), null, 2)}\n`);
+        deps.writeAttestation(key, `${JSON.stringify(attestationFor({ spec: change.spec, config: change.config, specSha256: change.specSha256, at: new Date(deps.now()) }), null, 2)}\n`);
         attestationWritten = true;
       } catch (err) {
         deps.log(`attestation not written: ${errorText(err)}`);
@@ -745,9 +796,9 @@ export async function executeRosterWindow(
     if (recoveryNeeded) throw new Error("an interrupted promotion left its recovery record; not touching llama-swap further");
     residencyRead = false;
     await unloadAll(fetchImpl, deps.sleep, deps.now);
-    const listed = (await (await fetchImpl(`${LLAMASWAP_ORIGIN}/v1/models`, { signal: AbortSignal.timeout(10_000) })).json()) as { data?: Array<{ id?: unknown }> };
+    const listed = await listedModels(fetchImpl);
     if (target !== null) {
-      if (!(listed.data ?? []).some((m) => m.id === target)) throw new Error(`${target} is no longer in the roster; cannot restore it`);
+      if (!listed.includes(target)) throw new Error(`${target} is no longer in the roster; cannot restore it`);
       await restoreModel(target, fetchImpl);
     }
     residency = residencyMatches(await readResidency(fetchImpl), target);
@@ -795,7 +846,7 @@ export async function executeRosterWindow(
   }
   const windowClosed = await windowInactive(gatewayOrigin, apiKey, fetchImpl);
   const endStateVerified = windowClosed && !recoveryNeeded && anomaly === null && closeError === null && (!mutated || (residencyRead && residency.length === 0));
-  const verdict: "GO" | "NO-GO" = endStateVerified && promoteOk && residencyRead && residency.length === 0 && attestationWritten ? "GO" : "NO-GO";
+  const verdict: "GO" | "NO-GO" = endStateVerified && promoteOk && residencyRead && residency.length === 0 && (change === null ? attestationRemoved : attestationWritten) ? "GO" : "NO-GO";
   const keySelfRevoked = endStateVerified ? await selfRevoke(gatewayOrigin, apiKey, deps.rosterKeyAlias, fetchImpl) : false;
   return {
     verdict,
@@ -812,6 +863,8 @@ export async function executeRosterWindow(
     residencyRead,
     anomaly,
     attestationWritten,
+    attestationRemoved,
+    backupId,
     keySelfRevoked,
     startError,
     closeError,
@@ -943,9 +996,9 @@ export async function executeRosterRecoverWindow(
     if (recoveryNeeded) throw new Error("an interrupted promotion left its recovery record; not touching llama-swap further");
     residencyRead = false;
     await unloadAll(fetchImpl, deps.sleep, deps.now);
-    const listed = (await (await fetchImpl(`${LLAMASWAP_ORIGIN}/v1/models`, { signal: AbortSignal.timeout(10_000) })).json()) as { data?: Array<{ id?: unknown }> };
+    const listed = await listedModels(fetchImpl);
     if (target !== null) {
-      if (!(listed.data ?? []).some((m) => m.id === target)) throw new Error(`${target} is no longer in the roster; cannot restore it`);
+      if (!listed.includes(target)) throw new Error(`${target} is no longer in the roster; cannot restore it`);
       await restoreModel(target, fetchImpl);
     }
     residency = residencyMatches(await readResidency(fetchImpl), target);
@@ -1040,19 +1093,7 @@ async function staticRecoverProblems(gatewayOrigin: string): Promise<{
   } catch (err) {
     problems.push(`recovery record invalid: ${errorText(err)}`);
   }
-  try {
-    const { stdout } = await run("/usr/bin/ss", ["-ltnpH"], { timeout: 10_000, env: childEnv() });
-    for (const [target, unit] of [[gatewayOrigin, "home-gateway.service"], [LLAMASWAP_ORIGIN, "llama-swap.service"]] as const) {
-      const pids = listenerPids(stdout, target);
-      if (pids.length === 0) problems.push(`no listener on ${target}`);
-      for (const pid of pids) {
-        const cgroup = pid > 0 ? readFileSync(`/proc/${pid}/cgroup`, "utf8") : "";
-        if (!cgroup.includes(`/${unit}`)) problems.push(`the listener on ${target} does not belong to ${unit}`);
-      }
-    }
-  } catch (err) {
-    problems.push(`listener check failed: ${errorText(err)}`);
-  }
+  problems.push(...await listenerProblems(gatewayOrigin));
   const units = await readUnits([...GUARDED_UNITS, "llama-swap.service", ...WATCHED_UNITS]);
   for (const u of units) if (!(WATCHED_UNITS as readonly string[]).includes(u.unit) && u.activeState !== "active") problems.push(`${u.unit} is ${u.activeState}`);
   const sample = await readSample();
@@ -1169,9 +1210,118 @@ async function mainRecover(args: string[]): Promise<void> {
   if (!endStateVerified || result.verdict !== "GO") process.exitCode = 1;
 }
 
+/** Read-only checks of a removal: the live entry can go, and the host is as healthy as a change requires. */
+async function staticRemoveProblems(config: RosterRemoveConfig, configSha256: string, gatewayOrigin: string): Promise<{
+  problems: string[];
+  facts: Record<string, unknown>;
+  sample: HostSample;
+  units: ProtectedUnitState[];
+}> {
+  const problems: string[] = [];
+  if (process.getuid?.() !== 0) problems.push("the runner must run as root (the live llama-swap config is root-owned)");
+  problems.push(...await listenerProblems(gatewayOrigin));
+  let live: string | null = null;
+  try {
+    live = readFileSync(PROMOTION_DEFAULTS.configPath, "utf8");
+  } catch {
+    problems.push("the live llama-swap config cannot be read");
+  }
+  let removable = false;
+  if (live !== null) try {
+    removeEntryBlock(live, config.model);
+    removable = true;
+  } catch (err) {
+    // Written by our own guard: it names the model id and line numbers, never the config's content.
+    problems.push(err instanceof Error ? err.message : "the entry cannot be removed");
+  }
+  if (promotionPending()) problems.push("an earlier promotion was interrupted (promote.pending): recovery needs the owner and a fresh exclusive window (INFER-620)");
+  const units = await readUnits([...GUARDED_UNITS, "llama-swap.service", ...WATCHED_UNITS]);
+  for (const u of units) if (!(WATCHED_UNITS as readonly string[]).includes(u.unit) && u.activeState !== "active") problems.push(`${u.unit} is ${u.activeState}`);
+  const sample = await readSample();
+  if (sample.oomKill === null) problems.push("oom_kill unreadable");
+  if (sample.usableBytes < ROSTER_LIMITS.minUsableBytes) problems.push("usable memory below 8 GiB");
+  let runnerRelease: string | null = null;
+  try {
+    runnerRelease = (await run("/usr/bin/git", ["-c", `safe.directory=${process.cwd()}`, "rev-parse", "HEAD"], { env: childEnv(), timeout: 10_000 })).stdout.trim();
+  } catch { /* recorded as null */ }
+  return {
+    problems,
+    sample,
+    units,
+    facts: {
+      mode: "remove",
+      ticket: config.ticket,
+      action: config.action,
+      model: config.model,
+      configSha256,
+      removable,
+      rosterSize: live === null ? 0 : existingKeys(live).size,
+      gatewayOrigin,
+      runnerRelease,
+      worktreeClean: await checkoutCleanAsOwner(),
+      protected: units.map((u) => ({ unit: u.unit, activeState: u.activeState })),
+      usableGiB: Math.round((sample.usableBytes / 1024 ** 3) * 100) / 100,
+      oomKill: sample.oomKill,
+      uid: process.getuid?.() ?? null,
+    },
+  };
+}
+
+/** INFER-750: take one entry out of the roster inside the same verified exclusive window. */
+async function mainRemove(args: string[]): Promise<void> {
+  const text = readFileSync(resolve(process.cwd(), flag("--config", args) ?? DEFAULT_REMOVE_CONFIG), "utf8");
+  const config = parseRosterRemoveConfig(text);
+  const configSha256 = createHash("sha256").update(text).digest("hex");
+  const gatewayOrigin = gatewayOriginFromEnv(readFileSync(GATEWAY_ENV, "utf8"));
+  if (args.includes("--dry-run")) {
+    const { problems, facts } = await staticRemoveProblems(config, configSha256, gatewayOrigin);
+    let keyCheck: KeyCheck | null = null;
+    if (args.includes("--check-key")) {
+      keyCheck = await checkKey(gatewayOrigin, readMaintenanceKey(process.env), boundFetch([gatewayOrigin]));
+      problems.push(...keyCheckProblems(keyCheck));
+    }
+    console.log(JSON.stringify({ dryRun: true, backendRequests: 0, gatewayRequests: keyCheck === null ? 0 : 1, ready: problems.length === 0, problems, keyCheck, ...facts }, null, 2));
+    if (problems.length > 0) process.exitCode = 1;
+    return;
+  }
+  const windowEndRaw = flag("--window-end", args);
+  const windowEnd = windowEndRaw === undefined ? NaN : Date.parse(windowEndRaw);
+  if (!windowEndRaw || !/Z$/.test(windowEndRaw) || !Number.isFinite(windowEnd)) throw new Error("--window-end <ISO-8601 UTC, ending in Z> is required");
+  const runId = flag("--run-id", args);
+  if (runId === undefined) throw new Error("--run-id is required");
+  const apiKey = readMaintenanceKey(process.env);
+  assertKeyShape(apiKey);
+  const outDir = evidenceDir(runId, new Date().toISOString().replace(/[:.]/g, "-"));
+
+  const pre = await staticRemoveProblems(config, configSha256, gatewayOrigin);
+  const runnerRelease = typeof pre.facts["runnerRelease"] === "string" ? pre.facts["runnerRelease"] : null;
+  pre.problems.push(...rosterApprovalPinProblems(process.env, { configSha256, specSha256: null }, runnerRelease, pre.facts["worktreeClean"] === true));
+  const summary = { ...pre.facts, windowEnd: windowEndRaw };
+  writeEvidence(join(outDir, "plan.json"), `${JSON.stringify(summary, null, 2)}\n`);
+  const fetchImpl = boundFetch([gatewayOrigin, LLAMASWAP_ORIGIN]);
+  let ttlSeconds = 0;
+  try {
+    ttlSeconds = rosterWindowTtlSeconds(Date.now(), windowEnd, config.windowSeconds);
+  } catch (err) {
+    pre.problems.push(errorText(err));
+  }
+  if (pre.problems.length > 0) {
+    const inactive = await windowInactive(gatewayOrigin, apiKey, fetchImpl);
+    writeEvidence(join(outDir, "receipt.json"), `${JSON.stringify({
+      ...summary, verdict: "NO-GO", startError: `preflight failed: ${pre.problems.join("; ")}`, closeError: null, childError: null,
+      windowOpened: false, windowClosed: inactive, promoted: false, promoteOk: false, rolledBack: false, recoveryNeeded: promotionPending(),
+      mutated: false, restoreTarget: null, residency: [], residencyRead: true, anomaly: null, attestationRemoved: false, keySelfRevoked: false,
+    }, null, 2)}\n`);
+    throw new Error(`preflight failed: ${pre.problems.join("; ")}`);
+  }
+  const baseline: GuardBaseline = { oomKill: pre.sample.oomKill!, protectedUnits: pre.units.filter((u) => u.unit !== "llama-swap.service") };
+  await runWindow({ config, gatewayOrigin, apiKey, ttlSeconds, baseline }, config.model, summary, outDir, fetchImpl);
+}
+
 export async function main(): Promise<void> {
   const args = process.argv.slice(2);
   if (args.includes("--recover")) return mainRecover(args);
+  if (args.includes("--remove")) return mainRemove(args);
   const inputs = readInputs(args);
   const { config, spec } = inputs;
   if (args.includes("--dry-run")) {
@@ -1243,16 +1393,28 @@ export async function main(): Promise<void> {
   const guarded = pre.units.filter((u) => u.unit !== "llama-swap.service");
   const baseline: GuardBaseline = { oomKill: pre.sample.oomKill!, protectedUnits: guarded };
 
+  await runWindow({ config, spec, specSha256: inputs.specSha256, gatewayOrigin: inputs.gatewayOrigin, apiKey, ttlSeconds, baseline }, spec.key, summary, outDir, fetchImpl);
+}
+
+/** Runs the window, writes its evidence and sets the exit code; shared by a change and a removal. */
+async function runWindow(
+  params: RosterWindowParams,
+  model: string,
+  summary: Record<string, unknown>,
+  outDir: string,
+  fetchImpl: typeof fetch,
+): Promise<void> {
   // A signal must not cut the transaction in half: it only stops the steps after it.
   const termination = new AbortController();
   const onSignal = (s: NodeJS.Signals): void => termination.abort(new Error(`interrupted by ${s}`));
   for (const s of ["SIGINT", "SIGTERM", "SIGHUP"] as const) process.on(s, onSignal);
 
   const result = await executeRosterWindow(
-    { config, spec, specSha256: inputs.specSha256, gatewayOrigin: inputs.gatewayOrigin, apiKey, ttlSeconds, baseline },
+    params,
     {
       fetch: fetchImpl,
       promoteTransactionally,
+      removeTransactionally,
       promotionPending,
       readUnits,
       readSample,
@@ -1272,9 +1434,9 @@ export async function main(): Promise<void> {
   }
   const { windowEvidence: _omitWindowEvidence, endStateVerified, ...receiptFields } = result;
   void _omitWindowEvidence;
-  writeEvidence(join(outDir, "receipt.json"), `${JSON.stringify({ ...summary, ttlSeconds, ...receiptFields }, null, 2)}\n`);
+  writeEvidence(join(outDir, "receipt.json"), `${JSON.stringify({ ...summary, ttlSeconds: params.ttlSeconds, ...receiptFields }, null, 2)}\n`);
   writeEvidence(join(outDir, "summary.md"), renderRosterSummary({
-    config, model: spec.key, verdict: result.verdict, promoted: result.promoted, rolledBack: result.rolledBack,
+    config: params.config, model, backupId: result.backupId, verdict: result.verdict, promoted: result.promoted, rolledBack: result.rolledBack,
     restore: result.restoreTarget, residency: result.residency, windowClosed: result.windowClosed,
     closeError: result.closeError, anomaly: result.anomaly,
     startError: result.startError ?? result.promoteError ?? result.childError,

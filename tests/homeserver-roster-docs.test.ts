@@ -12,7 +12,6 @@ const servedModelIds = [
   "vibethinker-3b",
   "qwen3-coder-next-80b",
   "gpt-oss-120b",
-  "qwen35-122b-a10b",
   "muse-glimmer-30b",
   "muse-glimmer-1.5-30b",
   "nemotron-3.5-lightning-30b-a3b",
@@ -25,17 +24,20 @@ const servedModelIds = [
 ] as const;
 
 describe("production roster documentation", () => {
-  it("advertises the 17 chat and 3 decision models in both operator-facing truth surfaces", () => {
+  it("advertises the 16 chat and 3 decision models in both operator-facing truth surfaces", () => {
     const portalRoster = portal.match(/WHAT'S RUNNING[\s\S]*?NEW MODEL EVALUATIONS/)?.[0] ?? "";
     const readmeRoster = readme.match(/### Production text roster[\s\S]*?## Coordinating heavy GPU jobs/)?.[0] ?? "";
 
     expect(portalRoster).not.toBe("");
     expect(readmeRoster).not.toBe("");
-    expect(readmeRoster).toContain("20 entries: the seventeen chat models");
+    expect(readmeRoster).toContain("19 entries: the sixteen chat models");
     for (const modelId of servedModelIds) {
       expect(portalRoster, `portal roster is missing ${modelId}`).toContain(modelId);
       expect(readmeRoster, `homeserver README roster is missing ${modelId}`).toContain(modelId);
     }
+    // Retired (INFER-750): neither surface may offer it.
+    expect(portal).not.toContain("qwen35-122b-a10b");
+    expect(readmeRoster).not.toContain("qwen35-122b-a10b");
     for (const modelId of ["clef-flash", "bespoke-nimble-9b", "pplx-decider-v1-27b"]) {
       expect(portalRoster).toContain(modelId);
       expect(readmeRoster).toContain(modelId);

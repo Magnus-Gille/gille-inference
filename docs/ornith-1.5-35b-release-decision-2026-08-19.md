@@ -173,8 +173,7 @@ HOMESERVER_OWNER_KEY=… curl -sS http://100.64.0.10:8080/v1/chat/completions \
 Rollback (≈5 s, if needed). **Historical record; do not run as written:** the restart
 below has no drain or admission fence. This
 entry was added, so there is no previous spec to go back to, and
-[`npm run op -- roster`](./roster-change-runbook.md) can add or replace an entry but not remove one.
-A removal has no reviewed path yet. Incident
+the reviewed way out is [`npm run op -- roster remove`](./roster-change-runbook.md) (INFER-750). Incident
 containment covers stopping a service, not restoring configuration and restarting the backend.
 
 ```bash

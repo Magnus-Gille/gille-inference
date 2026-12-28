@@ -80,19 +80,17 @@ const run = promisify(execFile);
 export const DEFAULT_PROTECTED_UNITS = ["home-gateway.service", "llama-swap.service", "cloudflared.service"] as const;
 export const DEFAULT_PAIRS: ReadonlyArray<readonly [string, string]> = [
   ["qwen3-coder-next-80b", "gpt-oss-120b"],
-  ["gpt-oss-120b", "qwen35-122b-a10b"],
-  ["qwen35-122b-a10b", "qwen3-coder-next-80b"],
 ];
 /**
  * The pairs a run measures. `--no-pairs` and `--pair a:b` choose explicitly. Without either, the
  * default pairs are used only when the run may count a pair as the larger of its two budgets.
  *
- * Why (INFER-558, 2026-12-19): under the conservative sum rule every default pair joins two of the
- * three big models. The sum is 135–176 GiB, more than the host has, so the headroom check refused
- * every default plan ("needs 176 GiB") and gate B could not run at all. A pair that cannot fit
+ * Why (INFER-558, 2026-12-19): under the conservative sum rule every default pair joins two big
+ * models. The sum is 133 GiB or more, more than the host has, so the headroom check refused
+ * every default plan and gate B could not run at all. A pair that cannot fit
  * under the sum rule would also only measure an OOM if llama-swap does not evict. The pairs return
  * by default once eviction is verified against the running backend (INFER-624).
- * Why not drop only the pairs that do not fit: all three default pairs exceed the host, and a
+ * Why not drop only the pairs that do not fit: the default pairs exceed the host, and a
  * silent per-host filter would make the plan depend on the day's free memory.
  */
 export function selectPairs(args: readonly string[], evictsBeforeLoad: boolean): ReadonlyArray<readonly [string, string]> {
