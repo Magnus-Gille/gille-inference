@@ -129,7 +129,7 @@ export const DRAFT_MODEL_SPEC_TYPES: ReadonlySet<string> = new Set(["draft-dflas
 const SUITE_FLAGS = new Set([
   "--only", "--long-k", "--long-tolerance", "--long-max-tokens", "--text-max-tokens", "--image-max-tokens",
   "--thinking-control", "--suite-deadline", "--speed-prompts", "--temperature", "--decode-clock",
-  "--speed-reps", "--max-tokens", "--timeout", "--request-deadline", "--unique-prompts", "--paired-prompts", "--parallel", "--cache-k",
+  "--speed-tasks", "--speed-reps", "--max-tokens", "--timeout", "--request-deadline", "--unique-prompts", "--paired-prompts", "--parallel", "--cache-k", "--cache-clients", "--cache-variants",
   "--json-constraint", "--json-reps",
 ]);
 

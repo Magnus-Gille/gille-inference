@@ -64,6 +64,8 @@ let mockMode:
 let sseSlowInterrupted = false;
 // The last chat body that reached the upstream.
 let lastChatBody: Record<string, unknown> | null = null;
+// Models that the upstream reports as loaded.
+let runningModels: string[] = [];
 
 // A marker string standing in for internal detail an upstream error body might carry
 // (file/model paths, host:port, stack frames). #23: it must NEVER reach the client.
@@ -81,7 +83,7 @@ function startUpstream(): Promise<void> {
       }
       if (req.method === "GET" && req.url === "/running") {
         res.writeHead(200, { "content-type": "application/json" });
-        res.end(JSON.stringify({ running: [] }));
+        res.end(JSON.stringify({ running: runningModels.map((model) => ({ model, state: "ready" })) }));
         return;
       }
       if (req.url === "/v1/chat/completions") {
@@ -1015,6 +1017,46 @@ describe("R6 graceful degradation — upstream + streaming failures", () => {
     } finally {
       mockMode = "ok";
       rmSync(join(attestationDir, `${model}.json`), { force: true });
+    }
+  });
+
+  it("INFER-685: a request that names no model uses a loaded Loom entry only when it can honour the request", async () => {
+    const loom = "qwen4-35b-a3b-loom";
+    const k = mintKey({ alias: "loom-implicit", tier: "owner", scope: "admin" }, DEFAULTS);
+    const served = async (extra: Record<string, unknown>) => {
+      lastChatBody = null;
+      const res = await fetch(url(gatewayPort, "/v1/chat/completions"), {
+        method: "POST",
+        headers: { "content-type": "application/json", authorization: `Bearer ${k.plaintextKey}` },
+        body: JSON.stringify({ messages: [{ role: "user", content: "hi" }], ...extra }),
+      });
+      expect(res.status).toBe(200);
+      await res.text();
+      return (lastChatBody as Record<string, unknown> | null)?.["model"];
+    };
+    try {
+      runningModels = [loom];
+      expect(await served({})).toBe(loom);
+      expect(await served({ stop: ["END"] })).toBe("qwen-backoff-check");
+      runningModels = [loom, "qwen4-35b-a3b"];
+      expect(await served({ stop: ["END"] })).toBe("qwen4-35b-a3b");
+      runningModels = [];
+      expect(await served({})).toBe("qwen-backoff-check");
+
+      runningModels = [loom];
+      mockMode = "sse-complete";
+      lastChatBody = null;
+      await (await delegateReq(k.plaintextKey, { prompt: "x", taskType: "summarize" })).text();
+      expect(lastChatBody).toMatchObject({ model: loom });
+      // Neither min_p nor a JSON format that this package cannot enforce lands on Loom.
+      runningModels = [loom, "m1"];
+      for (const extra of [{ taskType: "summarize", minP: 0.1 }, { taskType: "triage" }]) {
+        await (await delegateReq(k.plaintextKey, { prompt: "x", ...extra })).text();
+        expect(lastChatBody).toMatchObject({ model: "m1" });
+      }
+    } finally {
+      runningModels = [];
+      mockMode = "ok";
     }
   });
 

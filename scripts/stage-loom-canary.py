@@ -164,6 +164,10 @@ def main() -> int:
             to_fetch += size
         else:
             raise SystemExit(f"{entry['path']}: the local copy is missing or differs, and the manifest has no download")
+        # A link keeps the mode of its source, and the canary would only notice inside the GPU window.
+        program = {"link": entry.get("linkFrom"), "present": target}.get(action)
+        if entry["path"] == "bin/loom-serve" and program is not None and not os.access(program, os.X_OK):
+            raise SystemExit(f"{program} is not executable; set mode 0555 on it")
         plan.append((action, entry, target))
         print(f"{action:9} {size / 1e9:8.3f} GB  {entry['path']}", flush=True)
 

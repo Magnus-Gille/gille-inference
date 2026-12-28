@@ -1,5 +1,5 @@
 import { autoExcludedModels } from "./grant-only-models.js";
-import { LOOM_MODEL_IDS, delegatedFormat } from "./loom-request-guard.js";
+import { LOOM_MODEL_IDS, delegatedFormat, loomCanServe } from "./loom-request-guard.js";
 import { loadConfig } from "./config.js";
 import { classifyTask, isKnownTaskType, taskTypeEmitsJson } from "./taxonomy.js";
 import { policyTaskTypeIdentity } from "./task-type-identity.js";
@@ -606,14 +606,19 @@ export function resolveTaskType(task: { taskType?: string; prompt: string }): st
   return classifyTask(task.prompt).taskType;
 }
 
-/** Get the model id to delegate to: explicit override, else first eligible loaded LLM. */
-export async function currentModel(override?: string, excludedModels: readonly string[] = []): Promise<string | null> {
+/**
+ * Get the model id to delegate to: explicit override, else first eligible loaded LLM. A loaded Loom
+ * entry is eligible only where the caller shows, with `loomServes`, that it can honour the request.
+ */
+export async function currentModel(
+  override?: string, excludedModels: readonly string[] = [], loomServes: (model: string) => boolean = () => false,
+): Promise<string | null> {
   if (override) return isSystemOneDecisionModel(override, excludedModels) || isEmbeddingModel(override) ? null : override;
   try {
     const loaded = await getLoaded();
-    // INFER-685: a Loom entry is an explicit choice; it ignores fields a caller may rely on.
-    return loaded.find((model) => !isSystemOneDecisionModel(model.key, excludedModels) && !LOOM_MODEL_IDS.has(model.key) &&
-      !isEmbeddingModel(model.key))?.key ?? null;
+    // INFER-685: a Loom entry ignores some fields that a caller may rely on.
+    return loaded.find((model) => !isSystemOneDecisionModel(model.key, excludedModels) &&
+      !isEmbeddingModel(model.key) && (!LOOM_MODEL_IDS.has(model.key) || loomServes(model.key)))?.key ?? null;
   } catch (err) {
     // A backend failure (not a genuine "no model loaded") must be visible — silently returning null
     // is exactly what hid the lmstudio-admin /api/v1/models 404 and made the router escalate everything.
@@ -826,8 +831,13 @@ async function delegateImpl(
   }
   const routedModelId = route.kind === "local" ? route.modelId : undefined;
 
+  // The format also counts when only the task type implies it (see below).
+  const wantedFormat = resolveResponseFormat(taskType, task.responseFormat, cfg.autoJsonResponseFormat);
   const modelId = nodeId === "orin" ? cfg.orin.model :
-    await currentModel(task.modelId ?? routedModelId, autoExcludedModels(cfg));
+    await currentModel(task.modelId ?? routedModelId, autoExcludedModels(cfg), (model) =>
+      loomCanServe(cfg, model, {
+        response_format: wantedFormat, temperature: task.temperature, top_p: task.topP, top_k: task.topK, min_p: task.minP, seed: task.seed,
+      }));
   if (nodeId === "orin" && (!task.modelId || task.modelId !== cfg.orin.model || !orinAllowsTask(taskType, cfg))) {
     return finishNoLocalEscalation({
       delegated: false,
