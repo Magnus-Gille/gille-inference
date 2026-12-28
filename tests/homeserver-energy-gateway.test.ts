@@ -10,6 +10,19 @@ import { startGateway, type GatewayHandle } from "../src/homeserver/gateway.js";
 import { mintKey } from "../src/homeserver/keystore.js";
 import { getRequestLog } from "../src/homeserver/request-log.js";
 
+// The real sensor file is read too fast to show what waits for a reading, so a test can slow it down.
+const sensor = vi.hoisted(() => ({ delayMs: 0 }));
+vi.mock("node:fs/promises", async (importOriginal) => {
+  const original = await importOriginal<typeof import("node:fs/promises")>();
+  const readFile = async (...args: Parameters<typeof original.readFile>) => {
+    if (sensor.delayMs > 0 && String(args[0]).endsWith("power1_average")) {
+      await new Promise((resolve) => setTimeout(resolve, sensor.delayMs));
+    }
+    return original.readFile(...args);
+  };
+  return { ...original, readFile };
+});
+
 const LIMITS = { rpm: 1000, tpm: 1_000_000, dailyTokenBudget: 0, maxParallel: 4 };
 let dir: string;
 let upstream: Server;
@@ -86,9 +99,10 @@ describe("energy through the gateway (INFER-747)", () => {
   it("frees the slot before the closing reading, so one call at a time is never refused as busy", async () => {
     const key = mintKey({ alias: "sequential", tier: "guest" }, { ...LIMITS, maxParallel: 1 }).plaintextKey;
     failing = true;
+    sensor.delayMs = 100;
     try {
       const seen = new Set<number>();
-      for (let i = 0; i < 40; i++) {
+      for (let i = 0; i < 10; i++) {
         const res = await call("/v1/chat/completions", key, { model: "m1", messages: [{ role: "user", content: "hej" }] });
         await res.text();
         seen.add(res.status);
@@ -96,6 +110,7 @@ describe("energy through the gateway (INFER-747)", () => {
       expect([...seen]).toEqual([502]);
     } finally {
       failing = false;
+      sensor.delayMs = 0;
     }
   });
 

@@ -59,6 +59,8 @@ computer. Nothing is added to make up for it. There is no data-centre cooling, s
 - Equal shares ignore that one request may work the GPU harder than another at the same time.
 - Work outside the gateway (backups, builds, rendering) is charged to whichever requests are active.
 - Requests shorter than about a second are uncertain, because the sensor value is itself an average.
+- A request that gave up its slot can keep its share until its closing reading arrives, normally at
+  once and at most 250 ms. The total is unaffected.
 - When no request is active the energy belongs to nobody. It shows only in the host total.
 - If a reading fails, or readings are more than 5 seconds apart, the request is unmeasured and gets no
   `emissions` object. Nothing is filled in.
