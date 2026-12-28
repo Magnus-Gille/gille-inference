@@ -194,7 +194,7 @@ def exit_with_child(child: subprocess.Popen[bytes], stopping: threading.Event, d
     code = child.wait()
     if stopping.is_set():
         return
-    print(f"llama-server stopped with code {code}", file=sys.stderr, flush=True)
+    print(f"model server stopped with code {code}", file=sys.stderr, flush=True)
     shutil.rmtree(directory, ignore_errors=True)
     os._exit(1)
 

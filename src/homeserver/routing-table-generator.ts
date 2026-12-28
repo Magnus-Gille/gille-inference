@@ -85,7 +85,7 @@ export const MODEL_META: Record<string, ModelMeta> = {
   },
   "qwen4-35b-a3b-loom": {
     thinking: true,
-    role: "Qwen 4 35B-A3B on AMD Loom, the standard variant of Qwen 4; never a generated route.",
+    role: "Qwen 4 35B-A3B on AMD Loom, a comparison entry beside qwen4-35b-a3b; explicit use only.",
     unsafeFor: [],
   },
   "nemochonk-nano-95b-a7b": {

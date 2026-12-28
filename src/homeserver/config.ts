@@ -1,4 +1,5 @@
 import { parseSpeechSocket } from "./speech.js";
+import { loadEnergyConfig, type EnergyConfig } from "./energy.js";
 import { loadRenderJobsConfig, type RenderJobsConfig } from "./render-jobs.js";
 import { parseGpuModelGttMinBytes, parseGpuUnattributedBaselineBytes } from "./gpu-attribution.js";
 import { loadEnv } from "../env.js";
@@ -444,6 +445,8 @@ export interface HomeserverConfig {
    * ownerRequestLog above, which captures CONTENT and is strictly owner-only.
    */
   requestLog: "on" | "off";
+  /** INFER-747: energy per request from the SoC power sensor; see docs/energy-methodology.md. */
+  energy: EnergyConfig;
   /**
    * INFER-573: asynchronous owner ask jobs (submit_batch / job_status / job_result / job_cancel /
    * list_jobs). Default "on"; "off" hides the tools and refuses them. Jobs live in memory only.
@@ -1097,6 +1100,7 @@ export function loadConfig(): HomeserverConfig {
     ownerRequestLog:
       (process.env["HOMESERVER_OWNER_REQUEST_LOG"] ?? "on") === "off" ? "off" : "on",
     requestLog: (process.env["HOMESERVER_REQUEST_LOG"] ?? "on") === "off" ? "off" : "on",
+    energy: loadEnergyConfig(),
     delegateJobs: (process.env["HOMESERVER_DELEGATE_JOBS"] ?? "on") === "off" ? "off" : "on",
     // The upper bound is the longest timer Node can set (about 24 days); a longer one would fire at once.
     delegateJobQueueMaxMs: Math.min(2 ** 31 - 1, Math.max(1_000, Math.floor(envNum("HOMESERVER_DELEGATE_JOB_QUEUE_MAX_MS", 15 * 60_000)))),

@@ -445,10 +445,10 @@ server build could not load the package (`input format 'cxx' is not linked into 
 | History sent back unchanged, with or without thinking | 0.08 / 0.08 | 0.24 / 0.27 |
 | Reasoning left out | 3.36 / 6.75 | 0.61 / 0.72 |
 | Five conversations take turns (median) | 3.35 / 11.07 | 0.31 / 0.47 |
+| Five conversations take turns (longest) | 3.37 / 11.09 | 0.32 / 0.54 |
 | Same question again | 3.27 / 6.76 | 0.07 / 0.09 |
 
-All but the five conversations are single follow-ups; for those, take llama.cpp's `ttft_s_max` from the run's
-`llama-prod/suite/results.json` when you apply the 2 s rule. Loom reads a new prompt faster: 4.2 s against 16.0 s at 16K, and
+All but the five conversations are single follow-ups. Loom reads a new prompt faster: 4.2 s against 16.0 s at 16K, and
 27.1 s at 100K. Peak GPU memory was 60.4 against 27.4 GiB.
 
 **Second run, `infer-745-loom-qwen4-cache-r2.json` (prepared, not run).** Only the two repaired arms, with a new server
