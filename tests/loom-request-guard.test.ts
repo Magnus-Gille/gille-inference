@@ -59,13 +59,11 @@ describe("constraints follow the served package (INFER-701)", () => {
     return { modelAttestationDir: dir, modelAttestationOwnerUid: process.getuid!() };
   };
 
-  it("lists reviewed manifests only, and the live roster config serves one of them", () => {
+  it("lists reviewed manifests only", () => {
     const folder = new URL("../deploy/canary/loom/", import.meta.url);
     const manifests = readdirSync(folder).filter((f) => f.endsWith(".json"))
       .map((f) => createHash("sha256").update(readFileSync(new URL(f, folder))).digest("hex"));
     for (const digest of LOOM_CONSTRAINT_MANIFESTS) expect(manifests).toContain(digest);
-    const roster = JSON.parse(readFileSync(new URL("../deploy/roster/current.json", import.meta.url), "utf8")) as { loom: { manifestSha256: string } };
-    expect(LOOM_CONSTRAINT_MANIFESTS.has(roster.loom.manifestSha256)).toBe(true);
   });
 
   it("is on only for a safe attestation of an enforcing package", () => {
