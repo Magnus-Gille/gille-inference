@@ -317,12 +317,6 @@
         <td>~30</td>
       </tr>
       <tr>
-        <td><span class="badge mono">qwen35-122b-a10b</span></td>
-        <td>Qwen3.5-122B-A10B — large MoE served reasoning-off (Q4_K_M)</td>
-        <td>High-precision review and triage where stable direct answers matter more than latency</td>
-        <td>~26</td>
-      </tr>
-      <tr>
         <td><span class="badge mono">muse-glimmer-30b</span></td>
         <td>Meta Muse Glimmer 30B — reasoning model with DFlash draft decoding</td>
         <td>Grounded code/data canary with an explicit verifier; not a broad chat default</td>
@@ -502,8 +496,7 @@
       <span class="badge mono">qwen3-30b-instruct</span>,
       <span class="badge mono">qwen3-coder-next-80b</span>, <span class="badge mono">qwen4-35b-a3b</span>, <span class="badge mono">nemochonk-nano-95b-a7b</span>, and <span class="badge mono">nemochonk-nano-95b-a7b-gufo</span>; <span class="badge mono">vibethinker-3b</span>,
       <span class="badge mono">gpt-oss-120b</span>, <span class="badge mono">qwen38-27b</span>,
-      <span class="badge mono">ornith-1.5-35b</span>, and <span class="badge mono">inkling-2-mini</span> provide 65,536 per request;
-      <span class="badge mono">qwen35-122b-a10b</span> provides 32,768. The
+      <span class="badge mono">ornith-1.5-35b</span>, and <span class="badge mono">inkling-2-mini</span> provide 65,536 per request. The
       <span class="badge mono">flint</span> configuration uses 262,144 tokens. Prompt and completion tokens share that window; the output limits documented below
       still apply. VibeThinker works best on
       answer-verifiable reasoning with sampling enabled: <span class="badge mono">temperature: 1.0</span>,
@@ -520,9 +513,8 @@
       <span class="badge mono">muse-glimmer-30b</span> and
       <span class="badge mono">nemotron-3.5-lightning-30b-a3b</span> are reversible canaries;
       Glimmer production delegation requires a grounded task and explicit deterministic verifier,
-      while Nemotron is served reasoning-off. <span class="badge mono">ornith-1.5-35b</span> and
-      <span class="badge mono">qwen35-122b-a10b</span> are explicit authenticated choices, not
-      automatic routes. Canary speeds above are directional measurements rather than a capacity guarantee.
+      while Nemotron is served reasoning-off. <span class="badge mono">ornith-1.5-35b</span> is an explicit authenticated choice, not
+      an automatic route. Canary speeds above are directional measurements rather than a capacity guarantee.
     </p>
     <p style="margin-top:10px;font-size:12.5px">
       <strong>Speech-to-text:</strong> <span class="badge mono">whisper-1</span>

@@ -321,9 +321,10 @@ otherwise a model can appear in `/v1/models` before its
 decision endpoint is enabled. Existing customer keys receive access only through an explicit
 System One grant and continue using their ordinary credits and quotas.
 
-The 2026-07-28 `qwen35-122b-a10b` release uses a pinned llama.cpp `9a3bf2b84` runtime, 32K
+**Retired (INFER-750, owner decision 2026-12-28):** `qwen35-122b-a10b` is no longer part of the
+roster. Its 2026-07-28 release used a pinned llama.cpp `9a3bf2b84` runtime, 32K
 context, reasoning off, F16 KV, a 2 GiB prompt cache, one slot, and the service-level 96 GiB/no-swap
-ceiling. It is an explicit/shadow precision specialist; `gpt-oss-120b` remains the standard large
+ceiling. `gpt-oss-120b` remains the standard large
 model and preferred 64K tier. The measured rationale and authority boundary are in
 [`docs/gpt-oss-qwen35-production-decision-2026-07-28.md`](../docs/gpt-oss-qwen35-production-decision-2026-07-28.md).
 The origin-relative production rebuild's `llama-server` SHA-256 is

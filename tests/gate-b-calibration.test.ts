@@ -61,13 +61,14 @@ describe("buildGateBPlan", () => {
     });
     expect(plan.unbudgeted).toEqual(["new-model"]);
     expect(plan.steps[0]).toEqual({ kind: "unbudgeted", model: "new-model" });
-    expect(plan.steps.filter((s) => s.kind === "cycle")).toHaveLength(15);
+    // qwen35-122b-a10b left the default list with INFER-750, so here it is only a pair member.
+    expect(plan.steps.filter((s) => s.kind === "cycle")).toHaveLength(10);
     expect(plan.steps.at(-1)).toEqual({ kind: "pair", model: "gpt-oss-120b", partner: "qwen35-122b-a10b" });
-    expect(plan.loads).toBe(1 + 15 + 2);
+    expect(plan.loads).toBe(1 + 10 + 2);
     // One load is reserved for restoring the opening resident.
-    const exactly39 = Array.from({ length: 22 }, (_, i) => `m${i}`);
-    expect(buildGateBPlan({ roster: [...BIG, ...exactly39.slice(0, 20)], budgeted: new Set(BIG), pairs: [["gpt-oss-120b", "qwen35-122b-a10b"], ["gpt-oss-120b", "qwen35-122b-a10b"]] }).loads).toBe(39);
-    expect(() => buildGateBPlan({ roster: [...BIG, ...exactly39.slice(0, 21)], budgeted: new Set(BIG), pairs: [["gpt-oss-120b", "qwen35-122b-a10b"], ["gpt-oss-120b", "qwen35-122b-a10b"]] })).toThrow(/39 plus one restoration/);
+    const exactly39 = Array.from({ length: 27 }, (_, i) => `m${i}`);
+    expect(buildGateBPlan({ roster: [...BIG, ...exactly39.slice(0, 25)], budgeted: new Set(BIG), pairs: [["gpt-oss-120b", "qwen35-122b-a10b"], ["gpt-oss-120b", "qwen35-122b-a10b"]] }).loads).toBe(39);
+    expect(() => buildGateBPlan({ roster: [...BIG, ...exactly39.slice(0, 26)], budgeted: new Set(BIG), pairs: [["gpt-oss-120b", "qwen35-122b-a10b"], ["gpt-oss-120b", "qwen35-122b-a10b"]] })).toThrow(/39 plus one restoration/);
   });
 
   it("measures only the chosen budgeted models when they are named (INFER-690)", () => {
@@ -996,7 +997,7 @@ describe("selectPairs (INFER-558, 2026-12-19)", () => {
     expect(defaults.fileSuggestsEviction).toBe(true);
     expect(defaults.evictsBeforeLoad).toBe(false);
     expect(defaults.plan.pairs).toEqual([]);
-    expect(defaults.requiredUsableBytes).toBe((94 + 8) * 1024 ** 3);
+    expect(defaults.requiredUsableBytes).toBe((74 + 8) * 1024 ** 3);
     const explicit = planFromSnapshot(config, budgets, ["--pair", "gpt-oss-120b:qwen35-122b-a10b"]);
     expect(explicit.plan.pairs).toEqual([["gpt-oss-120b", "qwen35-122b-a10b"]]);
     expect(explicit.requiredUsableBytes).toBe((74 + 94 + 8) * 1024 ** 3);

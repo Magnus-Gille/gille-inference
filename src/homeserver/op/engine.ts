@@ -23,6 +23,7 @@ import { KeyBroker, credentialPath, runOfAlias } from "./keys.js";
 import type { Procedure, ProcedureContext } from "./procedure.js";
 import { ROOT_COMMAND_DISPLAY } from "./root-script.js";
 import {
+  isRunOf,
   listRuns,
   lockPath,
   openRun,
@@ -567,13 +568,13 @@ export class Engine {
         for (const line of await this.proc.afterAbort(this.context(run))) this.say(`  ${line}`);
       }
       // Every op key of this procedure goes, whichever run it belongs to.
-      const prefix = `${this.proc.name}-`;
-      const active = (await this.keys.inventory()).filter((k) => k.status === "active" && (runOfAlias(k.alias) ?? "").startsWith(prefix));
+      const ours = (runId: string | null): boolean => runId !== null && isRunOf(this.proc.name, runId);
+      const active = (await this.keys.inventory()).filter((k) => k.status === "active" && ours(runOfAlias(k.alias)));
       for (const key of active) await this.keys.revoke(key.alias);
-      const left = (await this.keys.inventory()).filter((k) => k.status === "active" && (runOfAlias(k.alias) ?? "").startsWith(prefix));
+      const left = (await this.keys.inventory()).filter((k) => k.status === "active" && ours(runOfAlias(k.alias)));
       if (left.length > 0) throw new OpError("KEY_REVOKE_FAILED", left.map((k) => `kvar: ${v(k.alias)}`));
       for (const dir of await this.keys.runDirs()) {
-        if (dir.startsWith(prefix)) await this.keys.removeRunDir(dir);
+        if (ours(dir)) await this.keys.removeRunDir(dir);
       }
       this.say(`Nycklar: ${active.length === 0 ? "inga aktiva" : `${active.length} återkallade`}; /run/m5-op städad.`);
     });
