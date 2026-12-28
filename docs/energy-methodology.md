@@ -60,8 +60,10 @@ computer. Nothing is added to make up for it. There is no data-centre cooling, s
 - Queueing is not counted. Loading a model for the request is.
 - Equal shares ignore that one request may work the GPU harder than another at the same time.
 - Work outside the gateway (backups, builds, rendering) is charged to whichever requests are active.
+- A request is measured only if a reading was taken at least 0.1 seconds after it started. Requests
+  shorter than 0.1 seconds are never measured, those over about 0.4 seconds normally always. The
+  usage summary shows `measured_requests` beside `requests`, so its energy leaves the others out.
 - Requests shorter than about a second are uncertain, because the sensor value is itself an average.
-  The first one after an idle period is likely to come out too low.
 - When no request is active the energy belongs to nobody. It shows only in the host total.
 - If a reading fails, or readings are more than 2 seconds apart, the request is unmeasured and gets no
   `emissions` object. Nothing is filled in.

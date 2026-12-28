@@ -15,6 +15,7 @@ const sensor = vi.hoisted(() => {
   const waiting = new Set<() => void>();
   return {
     delayMs: 0,
+    reads: 0,
     get pending(): number { return waiting.size; },
     release(): void { for (const go of waiting) go(); },
     wait(): Promise<void> {
@@ -29,8 +30,9 @@ const sensor = vi.hoisted(() => {
 vi.mock("node:fs/promises", async (importOriginal) => {
   const original = await importOriginal<typeof import("node:fs/promises")>();
   const readFile = async (...args: Parameters<typeof original.readFile>) => {
-    if (sensor.delayMs > 0 && String(args[0]).endsWith("power1_average")) {
-      await sensor.wait();
+    if (String(args[0]).endsWith("power1_average")) {
+      sensor.reads += 1;
+      if (sensor.delayMs > 0) await sensor.wait();
     }
     return original.readFile(...args);
   };
@@ -64,7 +66,7 @@ beforeAll(async () => {
       }
       res.writeHead(200, { "content-type": "application/json" });
       res.end(JSON.stringify({ choices: [{ message: { content: "hej" }, finish_reason: "stop" }], usage }));
-    }, 100));
+    }, 700));
   });
   await new Promise<void>((resolve) => upstream.listen(0, "127.0.0.1", resolve));
   const { port } = upstream.address() as { port: number };
@@ -102,10 +104,12 @@ describe("energy through the gateway (INFER-747)", () => {
   it.each([false, true])("reports the measured energy in usage and in the request log (stream=%s)", async (stream) => {
     const alias = `energy-${stream}`;
     const { plaintextKey } = mintKey({ alias, tier: "guest" }, LIMITS);
+    const reads = sensor.reads;
     const emissions = await chat(plaintextKey, stream);
-    // 80 W for at least the backend's 100 ms.
-    expect(emissions.energy_kwh * 3.6e6).toBeGreaterThan(7);
-    expect(emissions.energy_kwh * 3.6e6).toBeLessThan(80);
+    // 80 W for at least the backend's 700 ms, read at the start and then four times a second.
+    expect(emissions.energy_kwh * 3.6e6).toBeGreaterThan(55);
+    expect(emissions.energy_kwh * 3.6e6).toBeLessThan(400);
+    expect(sensor.reads - reads).toBeGreaterThanOrEqual(3);
     expect(emissions.methodology_version).toBe(ENERGY_METHODOLOGY_VERSION);
     await vi.waitFor(() => expect(getRequestLog(20).find((row) => row.alias === alias)?.energyKwh).toBe(emissions.energy_kwh));
   });

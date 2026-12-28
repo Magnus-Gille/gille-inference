@@ -18,6 +18,8 @@ const BUSY_SAMPLE_INTERVAL_MS = 250;
 const IDLE_SAMPLE_INTERVAL_MS = 1_000;
 /** An older reading is not used: the requests active since then become unmeasured. */
 const MAX_GAP_MS = 2_000;
+/** A reading closer than this to the start says what ran before the request, not what it used. */
+const MIN_READING_AGE_MS = 100;
 const FLUSH_INTERVAL_MS = 60_000;
 const MAX_PARTIAL_LINE_CHARS = 1024 * 1024;
 const WATT_MS_PER_KWH = 3.6e9;
@@ -124,6 +126,7 @@ function parseMicrowatts(text: string): number | null {
 }
 
 export interface EnergyHandle {
+  startedAt: number;
   wattMs: number;
   shareMs: number;
   complete: boolean;
@@ -143,7 +146,7 @@ export class EnergyMeter {
   private pending: { ms: number; handles: EnergyHandle[] }[] = [];
   private segmentStart: number;
   private last: { at: number; watts: number } | null = null;
-  private inFlight: Promise<void> | null = null;
+  private reading = false;
   private host: HostEnergy = { energyKwh: 0, activeKwh: 0, measuredMs: 0 };
 
   constructor(
@@ -162,25 +165,30 @@ export class EnergyMeter {
   }
 
   begin(): EnergyHandle {
-    this.cut(this.now());
-    const handle: EnergyHandle = { wattMs: 0, shareMs: 0, complete: true, ended: false };
+    const startedAt = this.now();
+    this.cut(startedAt);
+    const handle: EnergyHandle = { startedAt, wattMs: 0, shareMs: 0, complete: true, ended: false };
     this.active.add(handle);
-    void this.sample();
+    this.sample();
     return handle;
   }
 
-  /** Take one reading and settle everything since the previous one. Concurrent callers share it. */
-  sample(): Promise<void> {
-    this.inFlight ??= this.readWatts()
-      .catch(() => null)
-      .then((watts) => this.apply(watts))
-      .finally(() => { this.inFlight = null; });
-    return this.inFlight;
+  /**
+   * Take one reading and settle everything since the previous one, unless one is under way. Returns
+   * nothing to wait for, on purpose: no response, slot or job may take longer because of the sensor.
+   */
+  sample(): void {
+    if (this.reading) return;
+    this.reading = true;
+    void this.readWatts().catch(() => null).then((watts) => {
+      this.reading = false;
+      this.apply(watts);
+    });
   }
 
   /**
    * Stop counting, without waiting for the sensor: the stretch since the last reading uses that
-   * reading. Idempotent.
+   * reading. Null when no reading was taken while it ran. Idempotent.
    */
   end(handle: EnergyHandle): EnergyReading | null {
     if (!handle.ended) {
@@ -189,6 +197,7 @@ export class EnergyMeter {
       for (const { ms, handles } of this.pending) {
         if (handles.includes(handle)) this.credit(handle, ms, handles.length, this.last?.watts ?? null);
       }
+      if (this.last === null || this.last.at - handle.startedAt < MIN_READING_AGE_MS) handle.complete = false;
       handle.ended = true;
       this.active.delete(handle);
     }
@@ -277,7 +286,7 @@ export function startEnergyMeter(cfg: EnergyConfig): { stop: () => void } {
   let ticks = 0;
   const timer = setInterval(() => {
     ticks += 1;
-    if (meter.busy || ticks % (IDLE_SAMPLE_INTERVAL_MS / BUSY_SAMPLE_INTERVAL_MS) === 0) void meter.sample();
+    if (meter.busy || ticks % (IDLE_SAMPLE_INTERVAL_MS / BUSY_SAMPLE_INTERVAL_MS) === 0) meter.sample();
     if (ticks % (FLUSH_INTERVAL_MS / BUSY_SAMPLE_INTERVAL_MS) === 0) flush();
   }, BUSY_SAMPLE_INTERVAL_MS);
   timer.unref();

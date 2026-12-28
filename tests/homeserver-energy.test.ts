@@ -13,6 +13,8 @@ import { recordRequestLog } from "../src/homeserver/request-log.js";
 const cfg = loadEnergyConfig({});
 const joules = (kwh: number): number => kwh * 3.6e6;
 
+const settled = (): Promise<void> => new Promise((resolve) => setImmediate(resolve));
+
 let dir: string;
 beforeEach(() => { dir = mkdtempSync(join(tmpdir(), "energy-")); });
 afterEach(() => { closeDb(); rmSync(dir, { recursive: true, force: true }); });
@@ -25,7 +27,7 @@ function meterAt(watts: number | null): {
   const meter = new EnergyMeter(cfg, async () => now, () => clock.ms);
   return {
     meter, clock,
-    to: async (ms, w = now) => { clock.ms = ms; now = w; await meter.sample(); },
+    to: async (ms, w = now) => { clock.ms = ms; now = w; meter.sample(); await settled(); },
   };
 }
 
@@ -66,14 +68,18 @@ describe("EnergyMeter", () => {
     expect(joules(meter.takeHostEnergy().activeKwh)).toBeCloseTo(320, 6);
   });
 
-  it("measures a request shorter than the reading interval", async () => {
+  it("measures a request only if a reading was taken while it ran", async () => {
     const { meter, to, clock } = meterAt(30);
     await to(0);
+    const short = meter.begin();
     const handle = meter.begin();
-    await to(0);
+    await to(99);
+    expect(meter.end(short)).toBeNull(); // that reading says what ran before it
+    await to(100);
+    expect(meter.end(short)).toBeNull();
     clock.ms = 200;
     const reading = meter.end(handle);
-    expect(joules(reading!.energyKwh)).toBeCloseTo(6, 6);
+    expect(joules(reading!.energyKwh)).toBeCloseTo(0.0495 * 30 + 0.101 * 30, 6);
     clock.ms = 900;
     expect(meter.end(handle)).toEqual(reading); // ending twice changes nothing
   });
@@ -90,14 +96,20 @@ describe("EnergyMeter", () => {
     expect(meter.end(handle)).toBeNull();
   });
 
-  it("uses the last reading when the sensor is stuck, but not once it is too old", () => {
+  it("uses the last reading when the sensor is stuck, but not once it is too old", async () => {
     const clock = { ms: 0 };
-    const meter = new EnergyMeter(cfg, () => new Promise(() => {}), () => clock.ms, 40);
+    let reads = 0;
+    const meter = new EnergyMeter(cfg, () => (reads++ < 2 ? Promise.resolve(40) : new Promise(() => {})), () => clock.ms, 40);
     const first = meter.begin();
     const second = meter.begin();
-    clock.ms = 2000;
-    expect(joules(meter.end(first)!.energyKwh)).toBeCloseTo(40, 6);
-    clock.ms = 2001;
+    await settled();
+    clock.ms = 500;
+    meter.sample();
+    await settled();
+    meter.sample(); // stuck
+    clock.ms = 2500;
+    expect(joules(meter.end(first)!.energyKwh)).toBeCloseTo(50, 6);
+    clock.ms = 2501;
     expect(meter.end(second)).toBeNull();
     expect(meter.busy).toBe(false);
   });
