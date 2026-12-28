@@ -389,7 +389,9 @@ on Loom from rereading long conversations. Same package and weights in every Loo
   may only follow Loom's 60 GiB budget, and in `loom-dense` it includes the JSON cases, so equal peaks do not show that
   the saved prefixes are free. llama.cpp reads one 16K prompt and skips 100K, which takes it about 95 s.
 - **Guard.** `loom-dense` also runs the JSON and forced tool call cases of INFER-701, with the same token limits.
-- **Order.** The arms that answer the question come first. `loom-fixed` is skipped if the others use up the window.
+- **Order.** The arms that answer the question come first, and their deadlines leave `llama-prod` room to start even when
+  both use all of theirs. `loom-fixed` runs only if time remains. In `loom-dense` the JSON and forced cases run last, so
+  a slow run loses those and keeps the cache results; the guard has then not passed.
 
 ## Adding the next model
 

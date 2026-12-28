@@ -68,7 +68,7 @@
     {
       "label": "loom-dense",
       "required": false,
-      "minChildSecondsLeft": 1700,
+      "minChildSecondsLeft": 1400,
       "serverArgs": [],
       "loom": {
         "contextCapacity": 262144,
@@ -107,14 +107,14 @@
         "--decode-clock",
         "client",
         "--suite-deadline",
-        "1500"
+        "1200"
       ],
       "toolcallTrials": 2
     },
     {
       "label": "llama-prod",
       "required": false,
-      "minChildSecondsLeft": 1700,
+      "minChildSecondsLeft": 1600,
       "serverArgs": [
         "-c",
         "262144",
@@ -158,7 +158,7 @@
         "--decode-clock",
         "client",
         "--suite-deadline",
-        "1500"
+        "1400"
       ],
       "toolcallTrials": 0
     },
