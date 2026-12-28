@@ -1032,7 +1032,7 @@ export async function runArm(
   tracker.serverPid = server.child.pid ?? null;
   servers.add(server);
   try {
-    if (arm.loom !== undefined) relay = await startLoomRelay(config.port, loomSocket);
+    if (arm.loom !== undefined) relay = await startLoomRelay(config.port, loomSocket, arm.loom.rows);
     let loomFailed = false;
     result.serverReady = await waitHealthy(canaryOrigin(config), server, fetchImpl, signal, arm.loom === undefined ? undefined : async () => {
       const reason = loomLoadFailure((await socketGet(loomSocket, "/v1/status")) ?? "");

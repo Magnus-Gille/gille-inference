@@ -16,7 +16,11 @@ process relays only GET /health, GET /slots and POST /v1/chat/completions on loo
   * /health answers 503 until the model is loaded (llama-swap's checkEndpoint);
   * /slots is answered here from the relay's own count, in the llama-server shape the gateway's
     activity probe reads, without prompts or parameters;
-  * the client going away ends the generation upstream, and a cut-off answer stays cut off.
+  * the client going away ends the generation upstream, and a cut-off answer stays cut off;
+  * at most --rows requests are in the engine at once, the rest wait here. One more makes loom-serve
+    double its rows, and with the memory budget spent that growth never finishes and every request
+    hangs (INFER-745). Its own limit, max_sessions, is no way out: it also changes the kernels, and
+    with 4 the Qwen 4 package does not compile.
 
 loom-serve keeps running after a failed model load, so the launcher watches /v1/status and exits
 instead of waiting out llama-swap's timeout. It can also stop serving later while its process lives on
@@ -75,6 +79,7 @@ class Relay(http.server.ThreadingHTTPServer):
         super().__init__(("127.0.0.1", port), Handler)
         self.upstream, self.rows = upstream, rows
         self.active, self.lock, self.stopping = 0, threading.Lock(), False
+        self.room = threading.BoundedSemaphore(rows)
         self.refused, self.refused_since = 0, 0.0
 
     def answered(self, status: int) -> None:
@@ -143,10 +148,33 @@ class Handler(http.server.BaseHTTPRequestHandler):
         with self.server.lock:
             self.server.active += 1
         try:
-            self.forward(body, {"Content-Type": self.headers.get("Content-Type", "application/json")})
+            if not self.wait_for_room():
+                return
+            try:
+                self.forward(body, {"Content-Type": self.headers.get("Content-Type", "application/json")})
+            finally:
+                self.server.room.release()
         finally:
             with self.server.lock:
                 self.server.active -= 1
+
+    def wait_for_room(self) -> bool:
+        """Hold a request beyond the engine's rows until one is free; False when the client left or the server stops."""
+        while not self.server.room.acquire(timeout=0.2):
+            if self.server.stopping:
+                self.refuse(503, "the model server is stopping")
+                return False
+            if self.client_left():
+                self.close_connection = True
+                return False
+        return True
+
+    def client_left(self) -> bool:
+        try:
+            readable, _, _ = select.select([self.connection], [], [], 0)
+            return bool(readable) and self.connection.recv(1, socket.MSG_PEEK) == b""
+        except (OSError, ValueError):
+            return True
 
     def forward(self, body: bytes | None, headers: dict[str, str]) -> None:
         upstream = UnixConnection(self.server.upstream, timeout=None if body is not None else 10)
@@ -279,9 +307,6 @@ def main() -> int:
         "model": {"path": str(release / "tree/package/model.json"), "preset": preset},
         "definition": {
             "kind": "text", "rows": args.rows,
-            # Without a ceiling a fifth request makes the server double its rows, and with the memory budget
-            # spent that growth never finishes: every request hangs (INFER-745). Extra requests queue instead.
-            "max_sessions": args.rows,
             "context_capacity": args.ctx_size, "draft_depth": args.draft_depth,
             **{name: value for name, value in cache.items() if value is not None},
         },

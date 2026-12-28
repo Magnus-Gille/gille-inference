@@ -292,8 +292,8 @@ describe("loom-server.py", () => {
     const argv = JSON.parse(/^argv (.*)$/m.exec(s.log())![1]!) as string[];
     expect(argv.filter((a) => a.startsWith("--listen"))).toEqual([expect.stringMatching(/^--listen=unix:/)]);
     const deployment = JSON.parse(/^deployment (.*)$/m.exec(s.log())![1]!) as Record<string, unknown>;
-    expect(deployment).toMatchObject({ name: "m", model: { preset: "chat" }, definition: { rows: 2, max_sessions: 2, context_capacity: 8192, draft_depth: 7 } });
-    expect(Object.keys(deployment["definition"] as object)).toEqual(["kind", "rows", "max_sessions", "context_capacity", "draft_depth"]);
+    expect(deployment).toMatchObject({ name: "m", model: { preset: "chat" }, definition: { rows: 2, context_capacity: 8192, draft_depth: 7 } });
+    expect(Object.keys(deployment["definition"] as object)).toEqual(["kind", "rows", "context_capacity", "draft_depth"]);
     for (const [method, path] of [["POST", "/v1/models/unregister"], ["GET", "/v1/status"], ["GET", "/v1/models"], ["POST", "/health"], ["GET", "/v1/chat/completions"], ["POST", "/v1/chat/completions?x=/v1/models/drain"]] as const) {
       expect((await fetch(`${s.url}${path}`, { method, ...(method === "POST" ? { body: "{}" } : {}) })).status).toBe(404);
     }
@@ -368,6 +368,29 @@ describe("loom-server.py", () => {
     await pending;
     await until(() => s.log().includes("cancelled"));
     await until(async () => (await busy()) === 0);
+  }, 30_000);
+
+  it("keeps requests beyond its rows out of the engine until one is free, and drops those whose client left (INFER-745)", async () => {
+    const s = await launch();
+    const count = (what: string): number => s.log().split(what).length - 1;
+    const aborts = [1, 2, 3, 4].map(() => new AbortController());
+    const calls: Array<Promise<unknown>> = [];
+    for (const [i, a] of aborts.entries()) {
+      calls.push(chat(s.url, "hang", a.signal).catch(() => null));
+      if (i < 2) await until(() => count("hanging") === i + 1); // two rows: both taken
+    }
+    await new Promise((r) => setTimeout(r, 1000));
+    expect(count("hanging")).toBe(2);
+    aborts[2]!.abort(); // leaves while it waits: never reaches the engine
+    await new Promise((r) => setTimeout(r, 1000));
+    aborts[0]!.abort();
+    await until(() => count("hanging") === 3);
+    aborts[1]!.abort();
+    aborts[3]!.abort();
+    await Promise.all(calls);
+    await until(() => count("cancelled") === 3);
+    expect(count("hanging")).toBe(3);
+    expect(await (await chat(s.url, "stream")).text()).toContain("[DONE]");
   }, 30_000);
 
   it("refuses to announce weights its package does not hold", async () => {

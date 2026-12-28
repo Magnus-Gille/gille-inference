@@ -232,8 +232,6 @@ export function loomDeployment(root: string, preset: string, model: string, arm:
     definition: {
       kind: "text",
       rows: arm.rows,
-      // As deploy/loom-server.py: rows may otherwise grow, which can hang once the budget is spent (INFER-745).
-      max_sessions: arm.rows,
       context_capacity: arm.contextCapacity,
       draft_depth: arm.draftDepth,
       ...(arm.prefillCapacity === undefined ? {} : { prefill_capacity: arm.prefillCapacity }),
@@ -265,7 +263,7 @@ export function loomLoadFailure(statusText: string): string | null {
     const failed = parsed.data?.find((m) => m.loom?.registration === "failed");
     if (failed === undefined) return null;
     const message = failed.loom?.error?.message;
-    return typeof message === "string" ? message.slice(0, 300) : "no reason given";
+    return typeof message === "string" ? message.slice(0, 4000) : "no reason given";
   } catch {
     return null;
   }
@@ -296,8 +294,13 @@ export function socketGet(socketPath: string, path: string, timeoutMs = 5_000): 
   });
 }
 
-/** Loopback relay to the arm's socket. Everything except the two test routes is refused. */
-export function startLoomRelay(port: number, socketPath: string): Promise<Server> {
+/**
+ * Loopback relay to the arm's socket. Everything except the two test routes is refused. As in
+ * deploy/loom-server.py, at most `rows` chat requests are in the engine at once and the rest wait here.
+ */
+export function startLoomRelay(port: number, socketPath: string, rows: number): Promise<Server> {
+  let active = 0;
+  const waiting: Array<() => void> = [];
   const server = createServer((req, res) => {
     const refuse = (status: number): void => {
       res.writeHead(status, { "content-type": "application/json", connection: "close" });
@@ -311,16 +314,28 @@ export function startLoomRelay(port: number, socketPath: string): Promise<Server
       const value = req.headers[name];
       if (typeof value === "string") headers[name] = value;
     }
-    const upstream = request({ socketPath, path: req.url, method: req.method, headers }, (answer) => {
-      res.writeHead(answer.statusCode ?? 502, { "content-type": answer.headers["content-type"] ?? "application/json" });
-      res.flushHeaders();
-      answer.on("error", () => res.destroy());
-      answer.pipe(res);
+    if (req.method === "GET") return forward();
+    let state: "waiting" | "running" | "done" = "waiting";
+    const start = (): void => { state = "running"; active += 1; forward(); };
+    res.on("close", () => {
+      if (state === "waiting") waiting.splice(waiting.indexOf(start), 1);
+      if (state === "running") { active -= 1; waiting.shift()?.(); }
+      state = "done";
     });
-    upstream.on("error", () => { if (res.headersSent) res.destroy(); else refuse(503); });
-    // A client that gives up (deadline, stop rule) must also end the generation upstream.
-    res.on("close", () => upstream.destroy());
-    req.pipe(upstream);
+    if (active < rows) start(); else waiting.push(start);
+
+    function forward(): void {
+      const upstream = request({ socketPath, path: req.url, method: req.method, headers }, (answer) => {
+        res.writeHead(answer.statusCode ?? 502, { "content-type": answer.headers["content-type"] ?? "application/json" });
+        res.flushHeaders();
+        answer.on("error", () => res.destroy());
+        answer.pipe(res);
+      });
+      upstream.on("error", () => { if (res.headersSent) res.destroy(); else refuse(503); });
+      // A client that gives up (deadline, stop rule) must also end the generation upstream.
+      res.on("close", () => upstream.destroy());
+      req.pipe(upstream);
+    }
   });
   return new Promise((done, reject) => {
     server.once("error", reject);

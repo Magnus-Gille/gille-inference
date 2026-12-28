@@ -486,12 +486,19 @@ gate's `tool_choice_required` sends no table past the gateway, which is expected
 `loom-fixed` peaked at 61.6 GiB, at its budget, and from the first JSON case answered every request with 503 at once while
 its process lived on. The run kept no answer text, so the cause is unknown. A related fault is reproduced on a CPU, also
 with AMD's released 0.3.0: with the budget spent, a fifth concurrent request makes the server double its rows, that
-growth never finishes, and every request hangs. `max_sessions` prevents it, and the launcher and the canary now set it to
-`rows`. That run never had more than four requests at once, so this does not explain it. The launcher therefore also
+growth never finishes, and every request hangs. The launcher and the canary's relay therefore let at most `rows` requests
+into the engine and hold the rest. On the CPU that removed the hang: 0 of 16 runs, against 3 of 16 without the limit.
+That run never had more than four requests at once, so this does not explain it. The launcher therefore also
 exits, so that llama-swap can start the model again, when a ready model has not been ready for 120 s, or refuses
 even a one-token request after a row of refusals. Both rules are tested against a stand-in server only, not against the real fault.
 
-**Full-memory run, `infer-745-loom-qwen4-full-memory.json` (prepared, not run).** The same arms with a budget of 40 GiB,
+Do not use Loom's own `max_sessions` for this. It also sets how many spans the kernels are compiled for. With 4, the
+Qwen 4 package's `head_q6_k_wmma_m32` does not compile (`TARGET/034`), so the first full-memory run,
+`canary-20261228t175703z`, loaded neither arm. Check a changed setting with
+[`compile-check.c`](../deploy/canary/loom/loom-serve-prefix/compile-check.c) before a window: it compiles for the M5's
+GPU without one.
+
+**Full-memory run, `infer-745-loom-qwen4-full-memory.json` (to be repeated).** The same arms with a budget of 40 GiB,
 well below what `loom-dense` used, 100K prompts and a round of six streams, two more than `rows`. The suite now keeps the
 text and time of HTTP errors, and `loom-status.jsonl` holds the engine's own status every 5 s.
 
