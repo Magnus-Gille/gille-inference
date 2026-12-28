@@ -24,13 +24,17 @@ GENERATORS = {"constraint-vocabulary": [], "constraint-vocabulary-tools": ["--to
 
 def fetch(entry: dict, root: Path) -> None:
     target = root / entry["path"]
-    if entry["path"].startswith("bin/") or (target.exists() and target.stat().st_size == entry["bytes"]):
+    if entry["path"].startswith("bin/"):
         return
+    if target.exists() and target.stat().st_size == entry["bytes"]:
+        if entry["bytes"] > HEAD or hashlib.sha256(target.read_bytes()).hexdigest() == entry["sha256"]:
+            return
     target.parent.mkdir(parents=True, exist_ok=True)
     if "generator" in entry:
         subprocess.run([sys.executable, "-I", "scripts/loom-constraint-vocabulary.py", str(root / "package/tokenizer.json"),
                         str(target), *GENERATORS[entry["generator"]]], check=True, stdout=subprocess.DEVNULL)
         data = target.read_bytes()
+        target.unlink()
     elif "repoFile" in entry:
         data = Path(entry["repoFile"]).read_bytes()
     else:
@@ -104,7 +108,10 @@ def main() -> None:
     released, new = (load(os.path.abspath(s), root, manifest["preset"], n) for s, n in zip(sys.argv[3:5], ("released", "new")))
     for name, model in (("released", released), ("new", new)):
         print(f"{name:9} {json.dumps(progress(model))} {model.get('error', {}).get('message', '')[:240]}")
-    if progress(released) != progress(new):
+    compiled = progress(released)
+    if released["registration"] == "failed" and not (compiled["commands"] and compiled["kernels"]):
+        raise SystemExit("INCONCLUSIVE: the release itself failed before it compiled the package")
+    if compiled != progress(new):
         raise SystemExit("DIFFERENT: the new build does not load this package as the release does")
     print("SAME: both servers got equally far")
 

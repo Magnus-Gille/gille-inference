@@ -422,8 +422,8 @@ on Loom from rereading long conversations. Same package and weights in every Loo
 | `llama-prod` | production llama.cpp | 16 GiB in RAM | its own |
 | `loom-fixed` | repaired | 16 | 16,384 |
 
-- **Staging.** The pinned server is the one INFER-744 uses, at `/home/magnus/loom/build/loom-serve-0.3.0-prefix` (mode
-  0555). Everything else links from the staged INFER-701 tree, so nothing is downloaded.
+- **Staging.** This config pins the first, broken build, `/home/magnus/loom/build/loom-serve-0.3.0-prefix`. Do not run
+  it again; use the second run's config below. Everything else links from the staged INFER-701 tree, so nothing is downloaded.
 - **What to read.** Second-turn cached tokens and time to first token at 12K and 40K: `cache-*` (history sent back
   unchanged, thinking off), `cache-*-x5` (five conversations take turns), `-repeat`, `-reasoning-kept` and
   `-reasoning-dropped`. INFER-745 is met when no follow-up waits over 2 s longer than on llama.cpp; for `-x5`, compare
