@@ -528,7 +528,11 @@ function parseLoomSpec(raw: Map<string, string>): LoomServingSpec {
 function requiredArtifacts(spec: ManualServingSpec): Array<readonly [string, string]> {
   if ("runtimeKind" in spec && spec.runtimeKind === "native") {
     return [["runtime binary", spec.runtimeBin], ["server script", spec.serverScript], ["checkpoint", spec.checkpoint],
-      ...(spec.llama === null ? [] : [["llama-server", spec.llama.serverBin], ["gguf", spec.llama.gguf]] as [string, string][])];
+      ...(spec.llama === null ? [] : [
+        ["llama-server", spec.llama.serverBin], ["gguf", spec.llama.gguf],
+        // The llama.cpp adapter loads the PyTorch adapter's contract code from the same directory.
+        ["shared adapter script", spec.serverScript.replace(/[^/]+$/, "systemone-native-server.py")],
+      ] as [string, string][])];
   }
   if ("runtimeKind" in spec) {
     const paths: Array<readonly [string, string]> = [["runtime launcher", spec.runtimeBin], ["served GGUF", spec.gguf]];

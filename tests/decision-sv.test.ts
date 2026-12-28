@@ -1,5 +1,5 @@
 import { execFileSync, spawn } from "node:child_process";
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -15,7 +15,7 @@ function results(wrongCase?: string): DecisionResult[] {
   return set.domains.flatMap((domain) => domain.cases.flatMap((item) => Object.entries(domain.questions).map(([question, definition]) => {
     const keys = optionKeys(definition), right = String(item.expected[question]);
     const pick = item.id === wrongCase ? keys.find((key) => key !== right) : right;
-    return { setSha256: "s", model: "m", mode: "joint" as const, caseId: item.id, question, callMs: 10,
+    return { setSha256: "s", model: "m", runtime: "r", mode: "joint" as const, caseId: item.id, question, callMs: 10,
       probabilities: Object.fromEntries(keys.map((key) => [key, key === pick ? 1 : 0])) };
   })));
 }
@@ -48,6 +48,20 @@ describe("Swedish decision test set (INFER-732)", () => {
     expect(() => scoreDecisions(set, "other", all)).toThrow(/another version/);
     expect(() => scoreDecisions(set, "s", [...all, all[0] as DecisionResult])).toThrow(/duplicate/);
     expect(() => scoreDecisions(set, "s", all.map((row, index) => index === 3 ? { ...row, model: "n" } : row))).toThrow(/mix/);
+  });
+
+  it("refuses saved results without a full probability distribution", () => {
+    for (const probabilities of [{}, { false: 1 }, { false: 0.2, true: 0.2 }, { false: 0.5, true: Number.NaN }, { nej: 1, ja: 0 }] as Record<string, number>[]) {
+      const [first, ...rest] = results();
+      expect(() => scoreDecisions(set, "s", [{ ...first as DecisionResult, probabilities }, ...rest])).toThrow(/does not fit/);
+    }
+    expect(() => scoreDecisions(set, "s", results().map((row, index) => index === 3 ? { ...row, runtime: "other" } : row))).toThrow(/mix/);
+  });
+
+  it("takes the median over calls and not over answers", () => {
+    const cases = set.domains.flatMap((domain) => domain.cases.map((item) => item.id));
+    const timed = results().map((row) => ({ ...row, callMs: cases.indexOf(row.caseId) < 35 ? 10 : 100 }));
+    expect(scoreDecisions(set, "s", timed).medianCallMs).toBe(55);
   });
 
   it("finds the automatic share without splitting equal confidence", () => {
@@ -83,19 +97,24 @@ describe("Swedish decision test set (INFER-732)", () => {
     await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
     const out = join(mkdtempSync(join(tmpdir(), "decision-sv-")), "r.jsonl");
     const args = ["--import", "tsx", "scripts/decision-sv-eval.ts"];
-    const run = (): Promise<number | null> => new Promise((resolve) => {
-      spawn(process.execPath, [...args, "run", "--url", `http://127.0.0.1:${(server.address() as AddressInfo).port}/v1/systemone`, "--model", "m", "--out", out])
+    const local = `http://127.0.0.1:${(server.address() as AddressInfo).port}/v1/systemone`;
+    const run = (runtime = "r", url = local): Promise<number | null> => new Promise((resolve) => {
+      spawn(process.execPath, [...args, "run", "--url", url, "--model", "m", "--runtime", runtime, "--out", out])
         .on("close", resolve);
     });
     try {
       expect(await run()).toBe(1);
       expect(readFileSync(out, "utf8").trim().split("\n")).toHaveLength(6);
+      appendFileSync(out, '{"setSha256":"interr');
+      expect(await run("other")).toBe(1);
       expect(await run()).toBe(0);
       expect(calls).toBe(71);
       const report = JSON.parse(execFileSync(process.execPath, [...args, "score", "--json", "--out", out], { encoding: "utf8" })) as { answered: number };
       expect(report.answered).toBe(210);
       writeFileSync(out, readFileSync(out, "utf8").replaceAll('"model":"m"', '"model":"other"'));
       expect(await run()).toBe(1);
+      for (const url of ["http://example.com/v1/systemone", "http://u:p@127.0.0.1/v1/systemone"]) expect(await run("r", url)).toBe(1);
+      expect(calls).toBe(71);
     } finally {
       server.close();
     }

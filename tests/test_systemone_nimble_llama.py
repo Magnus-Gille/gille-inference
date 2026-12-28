@@ -111,6 +111,14 @@ class NimbleLlamaTests(unittest.TestCase):
     def test_composes_around_angle_brackets_like_the_escaped_reference(self):
         self.assertEqual(adapter.compose("<\u0338 a\u030a>\u0338"), "<\u0338 å>\u0338")
 
+    def write_manifest(self, package):
+        """Pin the helpers; the ones a test did not write are empty files."""
+        hashes = {}
+        for name in ("serving_schema.py", "parallel_schema.py", "extended_schema.py"):
+            (package / name).touch()
+            hashes[name] = hashlib.sha256((package / name).read_bytes()).hexdigest()
+        (package / "serving_config.json").write_text(json.dumps({"source_sha256": hashes}))
+
     def run_main(self, directory):
         """The real entry point with a fake package, tokenizer and llama-server."""
         root = Path(directory)
@@ -124,8 +132,7 @@ class NimbleLlamaTests(unittest.TestCase):
         (package / "transformers.py").write_text("class AutoTokenizer:\n    from_pretrained = staticmethod(lambda path: None)\n")
         (package / "schema_config.json").write_text(json.dumps({"max_length": 8192}))
         (package / "temperature_config.json").write_text(json.dumps({"temperature": 1.0}))
-        (package / "serving_config.json").write_text(json.dumps({"source_sha256": {
-            "serving_schema.py": hashlib.sha256(helper.encode()).hexdigest()}}))
+        self.write_manifest(package)
         with socket.socket() as probe:
             probe.bind(("127.0.0.1", 0))
             port = probe.getsockname()[1]
@@ -163,10 +170,22 @@ class NimbleLlamaTests(unittest.TestCase):
             root = Path(directory)
             (root / "schema_config.json").write_text('{"max_length": 8192}')
             (root / "temperature_config.json").write_text('{"temperature": 1.0}')
-            (root / "serving_config.json").write_text('{"source_sha256": {"a.py": "00"}}')
-            (root / "a.py").write_text("")
+            (root / "serving_schema.py").write_text("")
+            self.write_manifest(root)
+            adapter.verify_checkpoint(root)
+            (root / "extended_schema.py").write_text("changed")
             with self.assertRaisesRegex(RuntimeError, "differs from the pinned package"):
                 adapter.verify_checkpoint(root)
+            for manifest in ({}, {"parallel_schema.py": "00", "extended_schema.py": "00"}):
+                (root / "serving_config.json").write_text(json.dumps({"source_sha256": manifest}))
+                with self.assertRaisesRegex(RuntimeError, "does not pin exactly"):
+                    adapter.verify_checkpoint(root)
+
+    def test_child_refuses_to_start_when_its_adapter_is_already_gone(self):
+        process = subprocess.Popen(["/bin/true"], preexec_fn=lambda: adapter._die_with(os.getpid()))
+        self.assertEqual(process.wait(), 1)
+        parent = os.getpid()
+        self.assertEqual(subprocess.Popen(["/bin/true"], preexec_fn=lambda: adapter._die_with(parent)).wait(), 0)
 
     def test_child_dies_when_the_adapter_is_killed(self):
         with tempfile.TemporaryDirectory() as directory:

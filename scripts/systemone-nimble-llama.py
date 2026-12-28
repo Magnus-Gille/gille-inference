@@ -48,6 +48,7 @@ STARTUP_TIMEOUT_SECONDS = 600
 REQUEST_TIMEOUT_SECONDS = 900
 STOP_TIMEOUT_SECONDS = 5
 PR_SET_PDEATHSIG = 1
+PROMPT_HELPERS = {"serving_schema.py", "parallel_schema.py", "extended_schema.py"}
 
 Post = Callable[[dict[str, Any]], dict[str, Any]]
 
@@ -151,15 +152,19 @@ def llama_command(server: Path, gguf: Path, socket_path: str, parallel: int) -> 
             "-b", "2048", "-ub", "2048", "--no-webui"]
 
 
-def _die_with_parent() -> None:
-    ctypes.CDLL(None, use_errno=True).prctl(PR_SET_PDEATHSIG, signal.SIGKILL)
+def _die_with(parent: int) -> None:
+    if ctypes.CDLL(None, use_errno=True).prctl(PR_SET_PDEATHSIG, signal.SIGKILL, 0, 0, 0) != 0:
+        os._exit(1)
+    if os.getppid() != parent:  # the adapter died before the line above took effect
+        os._exit(1)
 
 
 def start_llama_server(command: list[str], socket_path: str, timeout: float = STARTUP_TIMEOUT_SECONDS) -> subprocess.Popen[bytes]:
     # Must be called from the main thread: the parent-death signal follows the starting thread.
     # Its log goes nowhere: a runtime log can hold request text, and shared logs must not.
+    parent = os.getpid()
     child = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                             stderr=subprocess.DEVNULL, preexec_fn=_die_with_parent)
+                             stderr=subprocess.DEVNULL, preexec_fn=lambda: _die_with(parent))
     try:
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
@@ -201,8 +206,10 @@ def verify_checkpoint(checkpoint: Path) -> None:
     temperature = json.loads((checkpoint / "temperature_config.json").read_text("utf-8"))["temperature"]
     if contract["max_length"] != native.MAX_TOKENS_PER_QUESTION or temperature != 1.0:
         raise RuntimeError("Nimble serving contract changed")
+    if set(serving["source_sha256"]) != PROMPT_HELPERS:
+        raise RuntimeError("Nimble package does not pin exactly the known prompt helpers")
     for name, expected in serving["source_sha256"].items():
-        if Path(name).name != name or hashlib.sha256((checkpoint / name).read_bytes()).hexdigest() != expected:
+        if hashlib.sha256((checkpoint / name).read_bytes()).hexdigest() != expected:
             raise RuntimeError("Nimble prompt helper differs from the pinned package")
 
 

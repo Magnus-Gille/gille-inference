@@ -12,10 +12,12 @@ hidden in the text, a false lead).
 
 ```bash
 export DECISION_EVAL_KEY=...   # from the approved secret store, never as an argument
-npx tsx scripts/decision-sv-eval.ts run --url <gateway>/v1/systemone --model clef-flash --out clef.jsonl
+npx tsx scripts/decision-sv-eval.ts run --url <gateway>/v1/systemone --model clef-flash \
+  --runtime llama.cpp --out clef.jsonl
 npx tsx scripts/decision-sv-eval.ts score --out clef.jsonl
 ```
 
+- `--runtime` is a label for the server behind the model ID. Nimble can run on two under the same ID.
 - One request at a time, 70 in all. It stops on the first error; the same command continues.
 - `--single` asks one question per call (210 calls). Compare it with the normal run to see whether
   questions in the same call change each other's answers. Use another `--out` file.

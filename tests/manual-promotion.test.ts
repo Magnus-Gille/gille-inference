@@ -759,10 +759,16 @@ describe("manual-promotion transaction (#217)", () => {
     expect(calls.backups).toHaveLength(0);
   });
 
-  it("refuses missing weights before touching the roster", async () => {
-    const files = new Set(["/r/nimble/bin/python", "/r/source/scripts/systemone-nimble-llama.py", "/m/Bespoke-Nimble-9B", "/r/llama/bin/llama-server"]);
+  it.each([
+    ["/m/Nimble-Q8_0.gguf", /gguf not present/],
+    ["/r/llama/bin/llama-server", /llama-server not present/],
+    ["/r/source/scripts/systemone-native-server.py", /shared adapter script not present/],
+  ])("refuses a llama.cpp Nimble without %s before touching the roster", async (missing, message) => {
+    const files = new Set(["/r/nimble/bin/python", "/r/source/scripts/systemone-nimble-llama.py", "/r/source/scripts/systemone-native-server.py",
+      "/m/Bespoke-Nimble-9B", "/r/llama/bin/llama-server", "/m/Nimble-Q8_0.gguf"]);
+    files.delete(missing);
     const { deps, calls } = harness(BASE_CONFIG, { files });
-    await expect(applyManualPromotion(parseManualSpec(NIMBLE_LLAMA_SPEC_TEXT), deps)).rejects.toThrow(/gguf not present/);
+    await expect(applyManualPromotion(parseManualSpec(NIMBLE_LLAMA_SPEC_TEXT), deps)).rejects.toThrow(message);
     expect(calls.backups).toHaveLength(0);
   });
 

@@ -22,6 +22,8 @@ export interface DecisionSet {
 export interface DecisionResult {
   setSha256: string;
   model: string;
+  /** Which server answered, for example "pytorch" or "llama.cpp"; two can share one model ID. */
+  runtime: string;
   mode: "joint" | "single";
   caseId: string;
   question: string;
@@ -38,6 +40,7 @@ export interface GroupScore {
 
 export interface DecisionReport {
   model: string;
+  runtime: string;
   mode: string;
   answered: number;
   total: number;
@@ -91,13 +94,29 @@ export function answerProbabilities(question: DecisionQuestion, answer: unknown)
   const probabilities = (question.type === "noul" && typeof value.noul === "number"
     ? { false: 1 - value.noul, true: value.noul }
     : value.probabilities ?? {}) as Record<string, unknown>;
+  if (value.type !== question.type) throw new Error("answer does not fit the question");
+  return checkedProbabilities(question, probabilities);
+}
+
+/** Exactly one probability per option, summing to one within the gateway's own tolerance. */
+function checkedProbabilities(question: DecisionQuestion, probabilities: Record<string, unknown>): Record<string, number> {
   const keys = optionKeys(question);
-  if (value.type !== question.type || Object.keys(probabilities).length !== keys.length) throw new Error("answer does not fit the question");
-  return Object.fromEntries(keys.map((key) => {
+  if (typeof probabilities !== "object" || probabilities === null || Object.keys(probabilities).length !== keys.length) {
+    throw new Error("answer does not fit the question");
+  }
+  const checked = Object.fromEntries(keys.map((key) => {
     const probability = probabilities[key];
     if (typeof probability !== "number" || !(probability >= 0 && probability <= 1)) throw new Error("answer does not fit the question");
     return [key, probability];
   }));
+  if (Math.abs(Object.values(checked).reduce((sum, value) => sum + value, 0) - 1) > 0.02) throw new Error("answer does not fit the question");
+  return checked;
+}
+
+function median(values: number[]): number {
+  const sorted = [...values].sort((a, b) => a - b);
+  const middle = Math.floor(sorted.length / 2);
+  return sorted.length % 2 === 1 ? sorted[middle] ?? 0 : ((sorted[middle - 1] ?? 0) + (sorted[middle] ?? 0)) / 2;
 }
 
 function group(rows: { correct: boolean }[]): GroupScore {
@@ -127,7 +146,9 @@ export function scoreDecisions(set: DecisionSet, setSha256: string, results: Dec
   const answers = new Map<string, DecisionResult>();
   for (const result of results) {
     if (result.setSha256 !== setSha256) throw new Error("the results come from another version of the test set");
-    if (result.model !== first.model || result.mode !== first.mode) throw new Error("the results mix models or modes");
+    if (result.model !== first.model || result.runtime !== first.runtime || result.mode !== first.mode) {
+      throw new Error("the results mix models, runtimes or modes");
+    };
     const id = `${result.caseId}.${result.question}`;
     if (answers.has(id)) throw new Error(`duplicate result ${id}`);
     answers.set(id, result);
@@ -139,8 +160,7 @@ export function scoreDecisions(set: DecisionSet, setSha256: string, results: Dec
       const result = answers.get(`${item.id}.${name}`);
       if (result === undefined) return [];
       answers.delete(`${item.id}.${name}`);
-      const [got, confidence] = optionKeys(question)
-        .map((key) => [key, result.probabilities[key] ?? 0] as const)
+      const [got, confidence] = Object.entries(checkedProbabilities(question, result.probabilities))
         .reduce((best, next) => (next[1] > best[1] ? next : best));
       const expected = String(item.expected[name]);
       return [{ caseId: item.id, question: name, tag: item.tag, domain: domain.id, type: question.type,
@@ -151,16 +171,17 @@ export function scoreDecisions(set: DecisionSet, setSha256: string, results: Dec
     Object.fromEntries([...new Set(rows.map((row) => row[key]))].map((value) => [value, group(rows.filter((row) => row[key] === value))]));
   const scores = rows.filter((row) => row.type === "score");
   const bins = Array.from({ length: 10 }, (_, bin) => rows.filter((row) => Math.min(9, Math.floor(row.confidence * 10)) === bin));
-  const times = rows.map((row) => row.callMs).sort((a, b) => a - b);
+  // A joint call answers several questions but counts once.
+  const calls = new Map(rows.map((row) => [`${row.caseId}.${first.mode === "joint" ? row.callMs : row.question}`, row.callMs]));
   return {
-    model: first.model, mode: first.mode, answered: rows.length, total,
+    model: first.model, runtime: first.runtime, mode: first.mode, answered: rows.length, total,
     overall: group(rows), byType: by("type"), byDomain: by("domain"),
     scoreWithinOne: scores.length === 0 ? null
       : scores.filter((row) => Math.abs(Number(row.got) - Number(row.expected)) <= 1).length / scores.length,
     calibrationError: bins.reduce((sum, bin) => bin.length === 0 ? sum
       : sum + Math.abs(bin.reduce((s, row) => s + row.confidence, 0) - group(bin).correct), 0) / rows.length,
     automation: [0.01, 0.02, 0.05].map((rate) => automationShare(rows, rate)),
-    medianCallMs: times[Math.floor(times.length / 2)] ?? 0,
+    medianCallMs: median([...calls.values()]),
     wrong: rows.filter((row) => !row.correct).sort((a, b) => b.confidence - a.confidence)
       .map(({ caseId, question, tag, expected, got, confidence }) => ({ caseId, question, tag, expected, got, confidence })),
   };
