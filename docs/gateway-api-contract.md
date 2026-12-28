@@ -436,6 +436,11 @@ The pre-admission maximum-reservation refusal is `400 request_exceeds_quota`; a 
 temporary TPM/daily quota hit is `429 rate_limit_exceeded` with the normal retry/reset
 guidance.
 
+Chat completions (streaming and not) and embeddings carry `usage.emissions` when the request's energy was
+measured from start to end; clients must accept its absence. `GET /v1/api-keys/{id}/usage` sums it per key:
+a key reads only itself, an admin key reads any alias and the host total. Fields, method and limits:
+[energy-methodology.md](energy-methodology.md) (INFER-747).
+
 `GET /portal/me` returns top-level alias, tier and scope plus the content-blind balance projection
 `credits:{remaining,status,percentUsed,resets:false,includesReservations:true}`. Its quota
 projection is advisory: isolated keys return `scope:"key"` with
