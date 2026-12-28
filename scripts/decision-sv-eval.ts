@@ -6,15 +6,16 @@
  *   npx tsx scripts/decision-sv-eval.ts score --out <file.jsonl> [--json]
  *
  * `run` sends one request at a time and continues where the file ends. The key comes from
- * DECISION_EVAL_KEY, never from an argument, and goes only to https, loopback or a Tailscale IPv4
- * address. `--runtime` names the server behind the ID (for example pytorch or llama.cpp), so that two
+ * DECISION_EVAL_API_KEY or the file in DECISION_EVAL_API_KEY_FILE, never from an argument, and goes only
+ * to the gateway: https, loopback or a Tailscale IPv4 address, and never the backend itself.
+ * `--runtime` names the server behind the ID (for example pytorch or llama.cpp), so that two
  * servers with the same model ID never end up in one file. `--single` asks one question per call, to see
  * whether questions in the same call influence each other. `score` works offline.
  */
-import { appendFileSync, existsSync, readFileSync, truncateSync } from "node:fs";
+import { appendFileSync, existsSync, readFileSync, statSync, truncateSync } from "node:fs";
 import { parseArgs } from "node:util";
 import { answerProbabilities, decisionSetSha256, parseDecisionSet, scoreDecisions, type DecisionReport, type DecisionResult } from "../src/analysis/decision-sv.js";
-import { isPrivateGatewayHost } from "../src/homeserver/gateway-job-client.js";
+import { isPrivateGatewayHost, resolveGatewayJobTarget } from "../src/homeserver/gateway-job-client.js";
 
 const SET = new URL("../benchmarks/decision-sv/v1.json", import.meta.url);
 const TIMEOUT_MS = 600_000;
@@ -30,13 +31,15 @@ function completeLines(path: string): string {
   return text.slice(0, text.lastIndexOf("\n") + 1);
 }
 
-function checkedUrl(raw: string): string {
-  const url = new URL(raw);
-  const local = ["127.0.0.1", "localhost", "[::1]"].includes(url.hostname) || isPrivateGatewayHost(url.hostname);
-  if (url.username !== "" || url.password !== "" || !(url.protocol === "https:" || (url.protocol === "http:" && local))) {
-    throw new Error("--url must be https, or http to loopback or a Tailscale IPv4 address, without credentials");
+/** The shared job rules (no direct backend, no credentials in the URL), and no key over plain public http. */
+function target(url: string): { baseUrl: string; apiKey: string } {
+  const resolved = resolveGatewayJobTarget({ envPrefix: "DECISION_EVAL", job: "the decision test set",
+    args: process.argv.slice(2), gatewayUrlFlag: url, env: process.env });
+  const { protocol, hostname } = new URL(resolved.baseUrl);
+  if (protocol !== "https:" && !isPrivateGatewayHost(hostname)) {
+    throw new Error("--url must be https, or http to loopback or a Tailscale IPv4 address");
   }
-  return url.href;
+  return resolved;
 }
 
 const percent = (value: number): string => `${(value * 100).toFixed(1)} %`;
@@ -73,7 +76,7 @@ async function main(): Promise<void> {
   }
   const { model, runtime } = values;
   if (values.url === undefined || !model || !runtime) throw new Error("run needs --url, --model and --runtime");
-  const url = checkedUrl(values.url);
+  const { baseUrl, apiKey } = target(values.url);
   const mode = values.single ? "single" : "joint";
   const existing = readResults(out);
   // Refuse to continue a file from another model, runtime, mode or test set.
@@ -83,16 +86,20 @@ async function main(): Promise<void> {
       throw new Error(`${out} holds another model, runtime or mode`);
     }
   }
-  if (existsSync(out)) truncateSync(out, Buffer.byteLength(completeLines(out)));
+  if (existsSync(out)) {
+    const kept = Buffer.byteLength(completeLines(out));
+    // Cut an interrupted record, but never empty a file that may be something else.
+    if (kept === 0 && statSync(out).size > 0) throw new Error(`${out} holds no complete result; remove it or choose another file`);
+    truncateSync(out, kept);
+  }
   const done = new Set(existing.map((row) => `${row.caseId}.${row.question}`));
-  const key = process.env["DECISION_EVAL_KEY"];
   for (const domain of set.domains) {
     for (const item of domain.cases) {
       const open = Object.entries(domain.questions).filter(([name]) => !done.has(`${item.id}.${name}`));
       for (const questions of mode === "single" ? open.map((entry) => [entry]) : open.length > 0 ? [Object.entries(domain.questions)] : []) {
         const started = performance.now();
-        const response = await fetch(url, { method: "POST", redirect: "error", signal: AbortSignal.timeout(TIMEOUT_MS),
-          headers: { "content-type": "application/json", ...(key ? { authorization: `Bearer ${key}` } : {}) },
+        const response = await fetch(baseUrl, { method: "POST", redirect: "error", signal: AbortSignal.timeout(TIMEOUT_MS),
+          headers: { "content-type": "application/json", authorization: `Bearer ${apiKey}` },
           body: JSON.stringify({ model, state: item.state, questions: Object.fromEntries(questions) }) });
         // Stop instead of retrying: a busy gateway has other users. The next run continues here.
         if (!response.ok) throw new Error(`${item.id}: status ${response.status}; run again to continue`);

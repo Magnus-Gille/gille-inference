@@ -11,7 +11,7 @@ hidden in the text, a false lead).
 ## Run
 
 ```bash
-export DECISION_EVAL_KEY=...   # from the approved secret store, never as an argument
+export DECISION_EVAL_API_KEY=...   # from the approved secret store, never as an argument
 npx tsx scripts/decision-sv-eval.ts run --url <gateway>/v1/systemone --model clef-flash \
   --runtime llama.cpp --out clef.jsonl
 npx tsx scripts/decision-sv-eval.ts score --out clef.jsonl

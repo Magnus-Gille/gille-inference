@@ -5,7 +5,7 @@ import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { answerProbabilities, automationShare, optionKeys, parseDecisionSet, scoreDecisions, type DecisionResult } from "../src/analysis/decision-sv.js";
+import { answerProbabilities, automationShare, decisionSetSha256, optionKeys, parseDecisionSet, scoreDecisions, type DecisionResult } from "../src/analysis/decision-sv.js";
 import { parseSystemOneBody } from "../src/homeserver/systemone-request.js";
 
 const raw = readFileSync(new URL("../benchmarks/decision-sv/v1.json", import.meta.url), "utf8");
@@ -62,6 +62,9 @@ describe("Swedish decision test set (INFER-732)", () => {
     const cases = set.domains.flatMap((domain) => domain.cases.map((item) => item.id));
     const timed = results().map((row) => ({ ...row, callMs: cases.indexOf(row.caseId) < 35 ? 10 : 100 }));
     expect(scoreDecisions(set, "s", timed).medianCallMs).toBe(55);
+    // The third case was interrupted and finished in a second call: four calls, nine answers.
+    const split = results().slice(0, 9).map((row, index) => ({ ...row, callMs: index < 6 ? [10, 10, 10, 20, 20, 20][index] as number : [70, 80, 80][index - 6] as number }));
+    expect(scoreDecisions(set, "s", split).medianCallMs).toBe(45);
   });
 
   it("finds the automatic share without splitting equal confidence", () => {
@@ -69,6 +72,17 @@ describe("Swedish decision test set (INFER-732)", () => {
     expect(automationShare(rows, 0)).toEqual({ maxErrorRate: 0, share: 0.4, threshold: 0.8 });
     expect(automationShare(rows, 0.25)).toEqual({ maxErrorRate: 0.25, share: 0.8, threshold: 0.7 });
     expect(automationShare(rows.slice(4), 0)).toEqual({ maxErrorRate: 0, share: 0, threshold: null });
+  });
+
+  it("prints a threshold that still gives the promised share", () => {
+    const out = join(mkdtempSync(join(tmpdir(), "decision-sv-")), "r.jsonl");
+    writeFileSync(out, results().map((row) => {
+      const others = (1 - 0.9049) / (Object.keys(row.probabilities).length - 1);
+      return `${JSON.stringify({ ...row, setSha256: decisionSetSha256(raw), probabilities: Object.fromEntries(
+        Object.entries(row.probabilities).map(([key, value]) => [key, value === 1 ? 0.9049 : others])) })}\n`;
+    }).join(""));
+    const text = execFileSync(process.execPath, ["--import", "tsx", "scripts/decision-sv-eval.ts", "score", "--out", out], { encoding: "utf8" });
+    expect(text).toContain("100.0 % automatic, threshold 0.9049\n");
   });
 
   it("rejects an answer that does not fit the question", () => {
@@ -98,9 +112,12 @@ describe("Swedish decision test set (INFER-732)", () => {
     const out = join(mkdtempSync(join(tmpdir(), "decision-sv-")), "r.jsonl");
     const args = ["--import", "tsx", "scripts/decision-sv-eval.ts"];
     const local = `http://127.0.0.1:${(server.address() as AddressInfo).port}/v1/systemone`;
-    const run = (runtime = "r", url = local): Promise<number | null> => new Promise((resolve) => {
-      spawn(process.execPath, [...args, "run", "--url", url, "--model", "m", "--runtime", runtime, "--out", out])
-        .on("close", resolve);
+    let stderr = "";
+    const run = (runtime = "r", url = local, file = out): Promise<number | null> => new Promise((resolve) => {
+      stderr = "";
+      spawn(process.execPath, [...args, "run", "--url", url, "--model", "m", "--runtime", runtime, "--out", file],
+        { env: { ...process.env, DECISION_EVAL_API_KEY: "x", LMSTUDIO_BASE_URL: "http://127.0.0.1:9/v1" } })
+        .on("close", resolve).stderr.on("data", (chunk) => { stderr += chunk; });
     });
     try {
       expect(await run()).toBe(1);
@@ -113,7 +130,19 @@ describe("Swedish decision test set (INFER-732)", () => {
       expect(report.answered).toBe(210);
       writeFileSync(out, readFileSync(out, "utf8").replaceAll('"model":"m"', '"model":"other"'));
       expect(await run()).toBe(1);
-      for (const url of ["http://example.com/v1/systemone", "http://u:p@127.0.0.1/v1/systemone"]) expect(await run("r", url)).toBe(1);
+      expect(stderr).toMatch(/another model/);
+      for (const [url, message] of [
+        ["http://example.com/v1/systemone", /must be https/],
+        ["http://u:p@127.0.0.1/v1/systemone", /credentials/],
+        ["http://127.0.0.1:8091/v1/systemone", /direct backend/],
+        ["http://127.0.0.1:9/v1/systemone", /direct backend/],
+      ] as const) {
+        expect(await run("r", url, `${out}.new`)).toBe(1);
+        expect(stderr).toMatch(message);
+      }
+      writeFileSync(`${out}.new`, '{"something":"else"}');
+      expect(await run("r", local, `${out}.new`)).toBe(1);
+      expect(readFileSync(`${out}.new`, "utf8")).toBe('{"something":"else"}');
       expect(calls).toBe(71);
     } finally {
       server.close();
