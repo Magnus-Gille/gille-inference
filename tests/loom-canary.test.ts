@@ -25,6 +25,7 @@ import { canaryVerdict, isEvidenceOnly, parseCanaryConfig, type ArmResult, type 
 
 const CONFIG_PATH = "deploy/canary/infer-537-loom-qwen4.json";
 const XL_PATH = "deploy/canary/infer-537-loom-qwen4-xl.json";
+const TOOLS_PATH = "deploy/canary/infer-701-loom-qwen4-tools.json";
 const TEXT = readFileSync(CONFIG_PATH, "utf8");
 const sha = (data: string | Buffer): string => createHash("sha256").update(data).digest("hex");
 
@@ -165,17 +166,25 @@ describe("Loom canary config", () => {
       expect(json!.suiteArgs).toContain("--json-constraint");
     });
 
-    it("pins the stock files plus the changed ones, whose repository copies match", () => {
+    it.each([[path, "constraint-vocabulary"], [TOOLS_PATH, "constraint-vocabulary-tools"]])("%s pins the stock files plus the changed ones, whose repository copies match", (file, generator) => {
+      const config = parseCanaryConfig(readFileSync(file, "utf8"));
       type Entry = { path: string; bytes: number; sha256: string; repoFile?: string; generator?: string };
       const read = (file: string) => JSON.parse(readFileSync(file, "utf8")) as { files: Entry[] };
       parseLoomManifest(readFileSync(config.loom!.manifest, "utf8"), config.loom!.manifestSha256);
       const stock = new Map(read(config.loomBaseline!.manifest).files.map((f) => [f.path, f.sha256]));
       const differing = read(config.loom!.manifest).files.filter((f) => stock.get(f.path) !== f.sha256);
       expect(differing).toHaveLength(15);
-      expect(differing.filter((f) => f.generator === "constraint-vocabulary")).toHaveLength(1);
+      expect(differing.filter((f) => f.generator === generator)).toHaveLength(1);
       for (const f of differing) if (f.repoFile !== undefined) expect(sha(readFileSync(f.repoFile))).toBe(f.sha256);
       expect(differing.every((f) => f.repoFile !== undefined || f.generator !== undefined)).toBe(true);
       expect(differing.some((f) => /\.gguf$|^bin\//.test(f.path))).toBe(false);
+    });
+
+    it("measures forced tool calls on the same baseline, with the tables the gateway would send (INFER-701)", () => {
+      const tools = parseCanaryConfig(readFileSync(TOOLS_PATH, "utf8"));
+      expect(tools.loomBaseline).toEqual(config.loomBaseline);
+      expect(tools.loom!.root).not.toBe(config.loom!.root);
+      expect(tools.arms.map((arm) => [arm.suiteArgs.includes("--json-constraint"), arm.suiteArgs[1]!.split(",").includes("forced")])).toEqual([[true, true], [false, false], [false, true]]);
     });
 
     it("refuses trees whose weight files differ, also beyond the target's first shard", () => {
@@ -399,6 +408,20 @@ describe("stage-loom-canary.py", () => {
     writeFileSync(join(f.repo, repoFile), "// other\n");
     expect(f.stage().status).toBe(0);
     expect(readFileSync(join(f.root, "package/a.loom"), "utf8")).toBe(program);
+
+    // The tool variant of the table gives the two call tags a byte each.
+    const calls = JSON.stringify({ added_tokens: [{ id: 2, content: "<tool_call>" }, { id: 3, content: "</tool_call>" }], model: { vocab: { a: 0, b: 1 } } });
+    writeFileSync(join(f.repo, "tokenizer.json"), calls);
+    writeFileSync(source, calls);
+    expect(spawnSync("python3", ["-I", "scripts/loom-constraint-vocabulary.py", source, generated, "--tool-call"], { encoding: "utf8" }).stderr).toBe("");
+    const manifest = JSON.stringify({ preset: "chat", sdk: {}, files: [
+      pin("package/v.loom", readFileSync(generated, "utf8"), { generator: "constraint-vocabulary-tools" }),
+      pin("package/tokenizer.json", calls, { linkFrom: join(f.repo, "tokenizer.json") }),
+    ] });
+    writeFileSync(join(f.repo, "m.json"), manifest);
+    writeFileSync(join(f.repo, "c.json"), JSON.stringify({ loom: { manifest: "m.json", manifestSha256: sha(manifest), root: join(f.repo, "tools") } }));
+    expect(f.stage().stderr).toBe("");
+    expect(readFileSync(join(f.repo, "tools/package/v.loom"), "utf8")).toContain("6162fffe");
   });
 
   it("stages the baseline first and never downloads what it should hold", () => {

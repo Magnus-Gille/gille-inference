@@ -59,7 +59,7 @@ loopback or IP endpoint inside a GPU window still avoids the lookup entirely.
 Usage:
   release-canary-suite.py --base-url http://127.0.0.1:5920 --model qwen4-35b-a3b --out-dir DIR
     [--only text,reasoning,image,long,speed,sampling,parallel,cache,json,forced,creative] [--long-k 32,128]
-    [--long-tolerance 0.15] [--unique-prompts] [--parallel 2,4] [--cache-k 20]
+    [--long-tolerance 0.15] [--unique-prompts [--paired-prompts]] [--parallel 2,4] [--cache-k 20]
     [--speed-prompts 100,4000,16000] [--speed-reps 3] [--max-tokens 256] [--long-max-tokens 50] [--timeout 900]
     [--request-deadline S] [--max-response-bytes N] [--max-line-bytes N]
     [--creative-out FILE]
@@ -69,6 +69,7 @@ from __future__ import annotations
 import argparse
 import base64
 import contextlib
+import hashlib
 import http.client
 import html as htmllib
 import ipaddress
@@ -728,13 +729,22 @@ def filler_chars(chars: int) -> str:
     return cut[:cut.rfind(" ")] if " " in cut and len(cut) < len(text) else cut
 
 
+def speed_note(args, chars: int) -> str:
+    """A random note, or with --paired-prompts the same series in every run of the suite: at temperature 0
+    two servers then answer the same prompts, and their speeds are compared on nearly the same text."""
+    if not args.paired_prompts:
+        return secrets.token_hex(4)
+    args.speed_notes[chars] = args.speed_notes.get(chars, 0) + 1
+    return hashlib.sha256(f"{chars}-{args.speed_notes[chars]}".encode()).hexdigest()[:8]
+
+
 def stream_once(args, chars: int, *, messages=None, cache_prompt: bool = False, extra: dict | None = None,
                 texts: list | None = None, calls: list | None = None) -> dict:
     """One measured stream. `messages` replaces the filler prompt; `texts` receives the answer text and
     `calls` the tool call deltas."""
     if messages is None:
-        # A random first line makes every prompt new, so no cache can hold its prefix.
-        nonce = f"Note {secrets.token_hex(4)}.\n" if args.unique_prompts else ""
+        # A new first line makes every prompt new, so no cache can hold its prefix.
+        nonce = f"Note {speed_note(args, chars)}.\n" if args.unique_prompts else ""
         messages = [{"role": "user", "content": nonce + filler_chars(chars) + SPEED_INSTRUCTION}]
     body = {
         "model": args.model,
@@ -1568,6 +1578,9 @@ def parse_args(argv=None):
                     help="send this temperature on every request (default: the server's own sampling default)")
     ap.add_argument("--unique-prompts", action="store_true",
                     help="start every speed prompt with a random line, so no prompt cache can hold it")
+    ap.add_argument("--paired-prompts", action="store_true",
+                    help="with --unique-prompts: the same series of first lines in every run, for a server started "
+                         "for this run only (its caches must be empty)")
     ap.add_argument("--parallel", default="2,4", help="stream counts for the parallel group (at most 8)")
     ap.add_argument("--cache-k", default="20", help="history sizes for the cache group, in thousands of tokens")
     ap.add_argument("--json-constraint", action="store_true",
@@ -1612,6 +1625,9 @@ def parse_args(argv=None):
         raise SystemExit("--request-deadline must be > 0, --max-response-bytes and --max-line-bytes >= 1024")
     if not 0 < args.long_tolerance < 1:
         raise SystemExit("--long-tolerance must be between 0 and 1")
+    if args.paired_prompts and not args.unique_prompts:
+        raise SystemExit("--paired-prompts needs --unique-prompts")
+    args.speed_notes = {}
     args.long_sizes = positive_ints(args.long_k, "--long-k")
     args.speed_sizes = positive_ints(args.speed_prompts, "--speed-prompts")
     if min(args.speed_sizes) < SPEED_MIN_SIZE:

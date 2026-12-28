@@ -145,6 +145,16 @@ describe("release-canary-suite", () => {
     expect(unique.passed).toBe(true);
   });
 
+  it("repeats one series of distinct first lines with --paired-prompts", async () => {
+    const run = pythonUnit([
+      "import types",
+      "series = lambda paired: (lambda a: [canary.speed_note(a, c) for c in (100, 100, 400, 100)])(types.SimpleNamespace(paired_prompts=paired, speed_notes={}))",
+      "print(series(True) == series(True), len(set(series(True))), series(False) == series(False))",
+    ].join("\n"));
+    expect([run.stderr, run.stdout.trim()]).toEqual(["", "True 4 False"]);
+    expect(runSuite(await startStub("good"), ["--only", "speed", "--paired-prompts"]).stderr).toMatch(/needs --unique-prompts/);
+  });
+
   it("fails unique speed prompts and the cache group when the endpoint reports no cached tokens", async () => {
     const run = runSuite(await startStub("good"), ["--only", "speed,cache", "--cache-k", "2", "--unique-prompts"]);
     expect(run.byName["speed-50"]).toMatchObject({ passed: false, cache_ok: false, size_verified: true });
