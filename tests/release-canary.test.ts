@@ -1066,6 +1066,27 @@ describe("runCanaryArmLoop per-arm gateway revision check (INFER-657)", () => {
     else expect(results[1]!.skipped).toMatch(skip);
   });
 
+  it("names the real stop reason when the run stops while an arm waits for memory (INFER-693)", async () => {
+    const ac = new AbortController();
+    const readings = [100, 0].map((gib) => gib * 1024 ** 3);
+    const results = await runCanaryArmLoop({
+      config: { ...twoArmConfig, minStartUsableGiB: 72, arms: twoArmConfig.arms.slice(0, 2).map((arm) => ({ ...arm, minChildSecondsLeft: 0 })) },
+      childDeadlineAt: Date.now() + 3600_000,
+      signal: ac.signal,
+      getStopReason: () => (ac.signal.aborted ? "window lost" : null),
+      trip: () => undefined,
+      checkWindow: async () => undefined,
+      approvedGateway: approved,
+      readDeployedCommit: () => `${approved}\n`,
+      readUsableBytes: async () => { if (readings.length === 1) setTimeout(() => ac.abort(new Error("x")), 20); return readings.shift()!; },
+      floorWaitMs: 30_000,
+      executeArm: async (arm) => okArm(arm),
+      skippedArm: skipped,
+      activeServersCount: () => 0,
+    });
+    expect(results[1]!.skipped).toBe("window lost");
+  });
+
   it("stops before executeArm when .deployed-commit drifts during readUsableBytes()", async () => {
     let live: string | null = `${approved}\n`;
     let stopReason: string | null = null;

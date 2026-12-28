@@ -327,13 +327,15 @@ returned. A later arm now waits up to 30 s for it.
 which adds demanded tool calls to the JSON support. Arms, baseline and staging are as above.
 
 - **`forced` group.** Only offered tools may be called, as often as the request allows and with arguments that
-  satisfy their schema. `forced-reluctant` asks for a call where the model would rather chat. The tables come
+  satisfy their schema. `forced-several` does not demand two calls; read `calls_per_answer`. `forced-reluctant` asks for a call where the model would rather chat. The tables come
   from the gateway's own request code: after a change to it, run `npx tsx scripts/build-loom-tool-cases.ts`.
 - **`tool_choice_required` still fails** in the tool-call gate. That gate sends no table, because only the
-  gateway makes one, so read `forced-*` instead.
+  gateway makes one, so read `forced-*` instead. The run's verdict is
+  therefore NO-GO even when every forced call is right.
 - **Speed.** Fifteen repetitions per length on both Loom arms, to settle the question the JSON run left open.
   Speculative decoding makes the rate depend on the text, so random prompts vary by up to 23 % within one arm.
-  `--paired-prompts` therefore gives every arm the same prompts: compare run by run, not only the medians.
+  `--paired-prompts` therefore gives both Loom arms the same prompts: compare run by run where `filler_chars`
+  agree, not only the medians. `parallel-4` and an engine with another chat template are not paired.
 
 ## Adding the next model
 

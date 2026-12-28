@@ -642,7 +642,7 @@ describe("release-canary-suite internals (INFER-546)", () => {
       "call = lambda name, **a: {'function': {'name': name, 'arguments': json.dumps(a)}}",
       "v = lambda case, *calls, finish='tool_calls': canary.forced_verdict(cases[case], list(calls), finish)",
       "oslo, web = call('get_weather', city='Oslo'), call('search_web', query='x')",
-      "print(v('required', oslo), v('required', oslo, web), v('required', finish='stop'), v('required', call('other')), v('required', oslo, finish='length'), v('required', oslo, finish='stop'), sep='|')",
+      "print(v('required', oslo), v('required', oslo, web), v('required', finish='stop'), v('required', call('other')), v('required', oslo, finish='length'), v('named', web, finish='stop'), v('required', oslo, finish='other'), sep='|')",
       "print(v('named', web), v('named', oslo), v('named', web, web), v('single', oslo, oslo), sep='|')",
       "print(v('required', call('get_weather', city=1)), v('required', call('get_weather')), v('required', {'function': {'name': 'get_weather', 'arguments': '{'}}), sep='|')",
       "parts = [{'index': 0, 'function': {'name': 'get_weather', 'arguments': ''}}, {'index': 0, 'function': {'arguments': '{\"city\": '}}, {'index': 1, 'function': {'name': 'search_web', 'arguments': '{\"query\": \"x\"}'}}, {'index': 0, 'function': {'arguments': '\"Oslo\"}'}}]",
@@ -652,8 +652,8 @@ describe("release-canary-suite internals (INFER-546)", () => {
     ].join("\n"));
     expect(run.stderr).toBe("");
     expect(run.stdout.trim().split("\n")).toEqual([
-      "valid|valid|no call|called other|unfinished (length)|finish_reason stop", "valid|called get_weather|more than one call|more than one call",
-      "arguments break the schema|arguments break the schema|arguments are not JSON", "valid 2",
+      "valid|valid|no call|called other|unfinished (length)|valid|finish_reason other", "valid|called get_weather|more than one call|more than one call",
+      "arguments break the schema|arguments break the schema|arguments are not a JSON text", "valid 2",
       "['constraint', 'parallel_tool_calls', 'tool_choice', 'tools']",
     ]);
   });

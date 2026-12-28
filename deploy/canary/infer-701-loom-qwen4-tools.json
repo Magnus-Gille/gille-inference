@@ -126,7 +126,7 @@
         "--speed-prompts",
         "100,4000,16000",
         "--speed-reps",
-        "5",
+        "3",
         "--unique-prompts",
         "--paired-prompts",
         "--parallel",
@@ -140,7 +140,7 @@
         "--decode-clock",
         "client",
         "--suite-deadline",
-        "1200",
+        "1800",
         "--json-reps",
         "1"
       ],

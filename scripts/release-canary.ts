@@ -1139,13 +1139,13 @@ export async function runCanaryArmLoop(opts: {
     try {
       floor = startFloorViolation(opts.config, await opts.readUsableBytes());
       // The driver returns a stopped server's memory over some seconds (INFER-693).
-      const giveUpAt = now() + (arms.some((done) => done.serverReady) ? opts.floorWaitMs ?? 0 : 0);
+      const giveUpAt = now() + (arms.some((done) => done.skipped === null) ? opts.floorWaitMs ?? 0 : 0);
       while (floor !== null && now() < giveUpAt && !opts.signal.aborted) {
         await sleep(Math.min(1000, giveUpAt - now()), opts.signal);
         floor = startFloorViolation(opts.config, await opts.readUsableBytes());
       }
     } catch (err) {
-      floor = `start floor unreadable: ${errorText(err)}`;
+      floor = opts.signal.aborted ? opts.getStopReason() ?? "stopped" : `start floor unreadable: ${errorText(err)}`;
       opts.trip(floor);
     }
     // INFER-657: check .deployed-commit after awaited readUsableBytes() BEFORE honoring a

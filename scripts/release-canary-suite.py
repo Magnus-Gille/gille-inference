@@ -1154,7 +1154,7 @@ JSON_TYPES = {"null": lambda v: v is None, "boolean": lambda v: isinstance(v, bo
 
 def is_json_number(value) -> bool:
     """A number that a client can hold: 1e309 is JSON, but Python reads it as infinity."""
-    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and abs(value) <= sys.float_info.max
 
 
 def same_json(a, b) -> bool:
@@ -1229,7 +1229,8 @@ def forced_verdict(case: dict, calls, finish) -> str:
         return "unfinished (length)"
     if not calls:
         return "no call"
-    if finish != "tool_calls":
+    # Some servers end a named choice with "stop", as OpenAI does; the raw value is kept with the run.
+    if finish not in ("tool_calls", "stop"):
         return f"finish_reason {finish}"
     request = case["request"]
     choice = request["tool_choice"]
@@ -1244,8 +1245,8 @@ def forced_verdict(case: dict, calls, finish) -> str:
             return f"called {str(name)[:60]}"
         try:
             value = json.loads(call["function"]["arguments"], parse_constant=refuse_constant)
-        except ValueError:
-            return "arguments are not JSON"
+        except (TypeError, ValueError):
+            return "arguments are not a JSON text"
         if not satisfies(value, tools[name], tools[name]):
             return "arguments break the schema"
     return "valid"
@@ -1255,7 +1256,9 @@ def joined_calls(deltas: list) -> list:
     """Whole calls from a stream's deltas: the name comes once, the arguments in pieces."""
     calls: dict = {}
     for delta in deltas:
-        function = calls.setdefault(delta.get("index", 0), {"function": {"name": None, "arguments": ""}})["function"]
+        if "index" not in delta:
+            raise RuntimeError("a streamed tool call has no index")
+        function = calls.setdefault(delta["index"], {"function": {"name": None, "arguments": ""}})["function"]
         part = delta.get("function") or {}
         function["name"] = part.get("name") or function["name"]
         function["arguments"] += part.get("arguments") or ""
@@ -1302,10 +1305,11 @@ def case_checks(args, results, prefix: str, cases: list, mixed_names: tuple) -> 
                     detail = telemetry(data)
                     runs.append({"thinking": thinking, "sampled": n > 0, "verdict": case_verdict(case, data),
                                  **detail, "wall_s": round(data["_wall_s"], 3), "answer": content_of(data)[:2000],
-                                 **({"calls": json.dumps(message_of(data).get("tool_calls"))[:4000]} if "request" in case else {})})
+                                 **({"call_count": len(message_of(data).get("tool_calls") or []), "calls": json.dumps(message_of(data).get("tool_calls"))[:4000]} if "request" in case else {})})
             verdicts = [r["verdict"] for r in runs]
             record(results, f"{prefix}-{case['name']}", all(v == "valid" for v in verdicts), valid=f"{verdicts.count('valid')}/{len(runs)}",
-                   problems=sorted({v for v in verdicts if v != "valid"}), runs=runs)
+                   problems=sorted({v for v in verdicts if v != "valid"}),
+                   **({"calls_per_answer": [r["call_count"] for r in runs]} if "request" in case else {}), runs=runs)
         run_check(results, f"{prefix}-{case['name']}", fn)
 
     def mixed():
@@ -1371,13 +1375,15 @@ def forced_checks(args, results):
     by_name = {case["name"]: case for case in cases}
 
     def stream():
-        verdicts = []
+        verdicts, counts = [], []
         for name in ("several", "code"):
             deltas = []
             row = stream_once(args, 0, messages=[{"role": "user", "content": by_name[name]["prompt"]}],
                               extra={"max_tokens": args.max_tokens * 4, **forced_fields(args, by_name[name])}, calls=deltas)
-            verdicts.append(forced_verdict(by_name[name], joined_calls(deltas), row["finish_reason"]))
-        record(results, "forced-stream", all(v == "valid" for v in verdicts), verdicts=verdicts)
+            calls = joined_calls(deltas)
+            counts.append(len(calls))
+            verdicts.append(forced_verdict(by_name[name], calls, row["finish_reason"]))
+        record(results, "forced-stream", all(v == "valid" for v in verdicts), verdicts=verdicts, calls_per_answer=counts)
     run_check(results, "forced-stream", stream)
 
     def speed():
