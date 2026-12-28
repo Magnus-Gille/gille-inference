@@ -1026,10 +1026,10 @@ without network, on a UNIX socket that only root and the gateway's group can rea
 `POST /v1/audio/speech` to `tts`-scoped keys once `HOMESERVER_TTS_SOCKET` is set. It copies Python, Piper and the
 voice from the Hermes release above. Owner steps: [`deploy/tts/README.md`](tts/README.md).
 
-### Eval replays (INFER-677)
+### Eval replays and model tests (INFER-677, INFER-748)
 
 `deploy/evals-runner/install.sh` (owner-run root) provisions the locked `gille-evals` account and a
-timer-started unit that works through a queue of eval replays. The unit has no network except a proxy
+timer-started unit that works through a queue of eval replays and model tests. The unit has no network except a proxy
 to the gateway. Runbook and design: [`deploy/evals-runner/README.md`](evals-runner/README.md).
 
 ### Host guard: no model servers outside supervised units (INFER-595)
