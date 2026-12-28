@@ -1299,14 +1299,17 @@ admission, model or service state. Ask jobs
 omit their owner because the owner binding is a credential hash; each running task appears in
 `slots` under its key alias with route `ask`. Code-loop turns appear as `chat` slots.
 
-### GET/POST `/admin/maintenance/model-hold` (admin scope only, INFER-700)
+### GET/POST `/admin/maintenance/model-hold` (admin scope only, INFER-700, INFER-751)
 
-Reserves the GPU lane for one model until a deadline, so that a long owner run is not disturbed by
-model swaps. Off by default, held in memory, ends by itself.
+Reserves the GPU lane for one model, or for one owner key with any model, until a deadline, so that a
+long owner run is not disturbed by model swaps. Off by default, held in memory, ends by itself.
 
 - **POST** `{ on: true, model: string, ttlSeconds: number }` sets it. `model` is one exact id from the
-  current catalogue; `ttlSeconds` is required, at most 172800 (48 h). Repeating the call for the same
-  model moves the deadline and keeps `id`; another model is `400` until the hold is lifted,
+  current catalogue; `ttlSeconds` is required, at most 172800 (48 h). With `key` instead of `model`, the
+  exact alias of an active minted owner key that may call models, the hold serves that key and its models
+  (INFER-751); the key must not expire before the hold ends.
+  Repeating the call for the same model or key moves the deadline and keeps `id`; another one is `400`
+  until the hold is lifted,
   and `502` means that the catalogue could not be read and nothing changed.
   `{ on: false }` lifts it. While an exclusive fence is active, setting a hold is `503`.
 - **GET** and a successful **POST** answer `{ active: boolean, hold: ModelHold | null }`:
@@ -1314,17 +1317,21 @@ model swaps. Off by default, held in memory, ends by itself.
 ```ts
 interface ModelHold {
   id: string;            // changes when a new hold starts
-  model: string;         // in GET /admin/admission: "unknown" if no longer in the catalogue
+  model: string | null;  // in GET /admin/admission: "unknown" if no longer in the catalogue
+  key: string | null;    // exactly one of model and key is set
   startedAt: string; expiresAt: string;
-  otherInflight: number; // admitted earlier for anything but this model, or an unload being sent
+  otherInflight: number; // admitted earlier but outside the hold, or an unload being sent
   ready: boolean;        // otherInflight === 0
 }
 ```
 
 While it is active: guests get `503 server_busy` with `busy_reason: "model_hold"`, even for the held
 model, because they would take a slot. Owners are served for the held model and refused for any
-other, and for requests whose model is not known at admission (`/delegate`, images). Queued owners
-for other models are refused at once, queued image jobs wait, background measurements and `code_loop`
+other, and for requests whose model is not known at admission (`/delegate`, images). A hold for a key
+instead serves that key for any model and refuses every other key, also for a model that is loaded.
+Images, `/delegate/jobs` and `code_loop` are refused for the held key too. Revoking or rotating that key does not
+lift the hold, which then serves nobody until it is lifted or ends. `GET /admin/maintenance/window` leaves `key` out.
+Owners queued outside the hold are refused at once, queued image jobs wait, background measurements and `code_loop`
 do not start (`code_loop_start` answers `refusal: "model_hold"` with `retry_after_seconds`), and `POST /admin/models/unload`, an exclusive window and the gateway deploy are
 refused. The CPU eval lane is unaffected. Neither maintenance fence lifts the hold.
 

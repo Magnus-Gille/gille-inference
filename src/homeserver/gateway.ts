@@ -79,7 +79,7 @@ import { describeCreditBalance } from "./account-balance.js";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, join, resolve } from "node:path";
-import { AdmissionCancelled, AdmissionController, AdmissionRejected, MAINTENANCE_RETRY_AFTER_DEFAULT, MODEL_HOLD_MAX_MS, ModelHoldConflictError, type AdmissionState, type Lane } from "./admission.js";
+import { AdmissionCancelled, AdmissionController, AdmissionRejected, MAINTENANCE_RETRY_AFTER_DEFAULT, MODEL_HOLD_MAX_MS, ModelHoldConflictError, type AdmissionState, type Lane, type ModelHoldFor } from "./admission.js";
 import { acquireGpuLease, gpuLeaseHealth } from "./gpu-lease.js";
 import {
   ExclusiveMaintenanceWindow,
@@ -8580,8 +8580,11 @@ export async function handleRequest(
     if (path === "/admin/maintenance/window" && method === "GET") {
       if (!requireMaintenance()) return;
       const evidence = maintenanceWindow?.status() ?? null;
+      const held = controller.modelHoldStatus();
+      // A maintenance key may read this, so a held key's alias stays with GET /admin/maintenance/model-hold.
+      const modelHold = held === null ? null : { ...held, key: undefined };
       // toolChoiceNone: gateway-local capability read by the release canary (INFER-608).
-      sendJson(res, 200, { active: maintenanceWindow?.isBusy() ?? false, evidence, modelHold: controller.modelHoldStatus(), toolChoiceNone: TOOL_CHOICE_NONE_CONTRACT });
+      sendJson(res, 200, { active: maintenanceWindow?.isBusy() ?? false, evidence, modelHold, toolChoiceNone: TOOL_CHOICE_NONE_CONTRACT });
       lctx.status = 200;
       lctx.outcome = "ok";
       lctx.admission = "n/a";
@@ -8850,7 +8853,7 @@ export async function handleRequest(
       return;
     }
 
-    // INFER-700: reserve the GPU lane for one model during a long owner run. See setModelHold().
+    // INFER-700, INFER-751: reserve the GPU lane for one model or one key during a long owner run. See setModelHold().
     if (path === "/admin/maintenance/model-hold" && (method === "GET" || method === "POST")) {
       if (!requireAdmin()) return;
       lctx.admission = "n/a";
@@ -8868,7 +8871,7 @@ export async function handleRequest(
       if (method === "POST") {
         const parsed = JSON.parse(await readBody(req, 16 * 1024)) as unknown;
         const body = typeof parsed === "object" && parsed !== null && !Array.isArray(parsed) ? parsed as Record<string, unknown> : {};
-        const { on, model, ttlSeconds } = body;
+        const { on, model, key, ttlSeconds } = body;
         if (typeof on !== "boolean") return refuse("invalid_request_error", "Field 'on' (boolean) is required.", "on");
         if (!on) {
           controller.clearModelHold();
@@ -8876,31 +8879,46 @@ export async function handleRequest(
           if (typeof ttlSeconds !== "number" || !Number.isFinite(ttlSeconds) || ttlSeconds <= 0 || ttlSeconds * 1000 > MODEL_HOLD_MAX_MS) {
             return refuse("invalid_request_error", `Field 'ttlSeconds' is required and must be > 0 and at most ${MODEL_HOLD_MAX_MS / 1000}.`, "ttlSeconds");
           }
-          if (typeof model !== "string" || model === "") {
-            return refuse("invalid_request_error", "Field 'model' (string) is required.", "model");
-          }
-          // Admission compares exact ids, so a misspelt one would refuse the run it should protect.
-          // Read it now: a cached catalogue could still list a model that has been removed.
-          const served = await listModels().catch(() => null);
-          if (served === null) {
-            lctx.status = 502;
-            lctx.outcome = "upstream_unavailable";
-            lctx.errorClass = "upstream_unavailable";
-            sendError(res, makeError("upstream_unavailable", { message: "The model catalogue could not be read, so no hold was changed. Try again." }));
-            return;
-          }
-          if (!served.some((entry) => entry.key === model)) {
-            return refuse("invalid_request_error", "Field 'model' must be the exact id of a model in the current catalogue (GET /v1/models).", "model");
+          let serves: ModelHoldFor;
+          if (key !== undefined) {
+            // A key that cannot be served would refuse the run it should protect. A static key has no unique alias.
+            const record = model === undefined && typeof key === "string" ? lookupActiveKeyByAlias(key) : null;
+            if (typeof key !== "string" || record === null || record.tier !== "owner" || record.maxParallel <= 0
+                || !["admin", "agent", "ask", "inference"].includes(record.scope)) {
+              return refuse("invalid_request_error", "Field 'key' must be the exact alias of an active minted owner key that may call models, without 'model'.", "key");
+            }
+            if (record.expiresAt !== null && Date.parse(record.expiresAt) < Date.now() + ttlSeconds * 1000) {
+              return refuse("invalid_request_error", "The key expires before the hold would end.", "ttlSeconds");
+            }
+            serves = { key };
+          } else {
+            if (typeof model !== "string" || model === "") {
+              return refuse("invalid_request_error", "Field 'model' or 'key' (string) is required.", "model");
+            }
+            // Admission compares exact ids, so a misspelt one would refuse the run it should protect.
+            // Read it now: a cached catalogue could still list a model that has been removed.
+            const served = await listModels().catch(() => null);
+            if (served === null) {
+              lctx.status = 502;
+              lctx.outcome = "upstream_unavailable";
+              lctx.errorClass = "upstream_unavailable";
+              sendError(res, makeError("upstream_unavailable", { message: "The model catalogue could not be read, so no hold was changed. Try again." }));
+              return;
+            }
+            if (!served.some((entry) => entry.key === model)) {
+              return refuse("invalid_request_error", "Field 'model' must be the exact id of a model in the current catalogue (GET /v1/models).", "model");
+            }
+            serves = { model };
           }
           // Nothing below awaits: a window that opens later sees the hold, and one already opening is seen here.
           if (maintenanceWindow?.isBusy() === true || controller.maintenanceScopeNow() === "exclusive") {
             return refuse("server_busy", "An exclusive maintenance fence is active; set the model hold when it has ended.");
           }
           try {
-            controller.setModelHold(model, ttlSeconds * 1000);
+            controller.setModelHold(serves, ttlSeconds * 1000);
           } catch (error) {
             if (!(error instanceof ModelHoldConflictError)) throw error;
-            return refuse("invalid_request_error", "A model hold for another model is active. Lift it first with {\"on\":false}.", "model");
+            return refuse("invalid_request_error", "A hold for another model or key is active. Lift it first with {\"on\":false}.", "key" in serves ? "key" : "model");
           }
         }
       }
