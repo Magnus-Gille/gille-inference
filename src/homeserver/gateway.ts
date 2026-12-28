@@ -1770,8 +1770,7 @@ async function runAdmitted(input: {
     // the canonical served model only.
     if (result.ttftMs !== null) recordTtft(lctx.model, result.ttftMs);
   } finally {
-    // The client may have its answer already: the slot must not wait for the closing reading.
-    const energyNoted = finishEmissions(lctx);
+    settleEnergy(lctx);
     settlePostAdmissionUsage({
       release,
       principal,
@@ -1787,7 +1786,6 @@ async function runAdmitted(input: {
     // M3: feed the credits charged for this request into the metrics record site.
     lctx.creditsCharged = creditsCharged;
     afterRelease?.();
-    await energyNoted;
   }
 }
 
@@ -2058,7 +2056,7 @@ async function handleEmbeddingProxy(
       return ZERO_RESULT;
     }
     const shaped = validateAndShapeEmbeddingResponse(await upstream.json() as unknown, request);
-    const emissions = await finishEmissions(lctx);
+    const emissions = finishEmissions(lctx);
     sendJson(res, 200, emissions === null
       ? shaped.body : { ...shaped.body, usage: { ...shaped.body.usage, emissions } });
     lctx.status = 200;
@@ -3157,7 +3155,7 @@ async function handleChatProxy(
       return ZERO_RESULT;
     }
     text = identity.text;
-    const emissions = await finishEmissions(lctx);
+    const emissions = finishEmissions(lctx);
     if (emissions !== null) text = addEmissionsToBody(text, emissions);
 
   // 2xx success: forward the (identity-verified) upstream body.
@@ -5978,12 +5976,15 @@ function settleEnergy(lctx: LogCtx): void {
   if (handle !== undefined) noteEnergy(lctx, energyMeter()?.end(handle) ?? null);
 }
 
-/** Stop counting and return the figure for the response; null when it was not measured. */
-async function finishEmissions(lctx: LogCtx): Promise<ApiEmissions | null> {
+/**
+ * Stop counting and return the figure for the response; null when it was not measured. Never waits
+ * for the sensor: a response must not take longer because it is measured.
+ */
+function finishEmissions(lctx: LogCtx): ApiEmissions | null {
   const meter = energyMeter();
   const handle = energyHandles.get(lctx);
   if (meter === null || handle === undefined) return null;
-  const reading = await meter.finish(handle);
+  const reading = meter.end(handle);
   noteEnergy(lctx, reading);
   return reading === null ? null : toApiEmissions(reading, meter.config);
 }
@@ -9000,7 +9001,7 @@ export async function handleRequest(
         console.error("[credential-lifecycle] failed to record successful key use", err);
       }
     }
-    if (energyHandles.has(lctx)) await finishEmissions(lctx); // audio and images; the rest are done already
+    settleEnergy(lctx); // audio and images; the rest are done already
     if (!suppressRequestTelemetry) emitRequestTelemetry(lctx, cfg, logThis);
   }
 }
