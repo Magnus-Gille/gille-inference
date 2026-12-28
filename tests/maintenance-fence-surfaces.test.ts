@@ -232,6 +232,29 @@ describe("a model hold (INFER-700)", () => {
     expect(await (await fetch(`${base}/admin/admission`, { headers })).json()).toMatchObject({ maintenance: "off", modelHold: { id: first.hold.id, model: "m2" } });
   });
 
+  it("serves only the held key, with any model, and rejects a key that could not be served (INFER-751)", async () => {
+    const { mintKey } = await import("../src/homeserver/keystore.js");
+    const defaults = { rpm: 1000, tpm: 1_000_000, dailyTokenBudget: 0, maxParallel: 2 };
+    const key = mintKey({ alias: "hold-run", tier: "owner", scope: "inference", modelAllowList: ["m1", "m2"] }, defaults).plaintextKey;
+    mintKey({ alias: "hold-monitor", tier: "owner", scope: "monitor" }, defaults);
+    mintKey({ alias: "hold-paused", tier: "owner", scope: "inference", maxParallel: 0 }, defaults);
+    mintKey({ alias: "hold-short", tier: "owner", scope: "inference", ttlSeconds: 30 }, defaults);
+    for (const body of [{ key: "hold-monitor" }, { key: "hold-paused" }, { key: "hold-short" }, { key: "nope" }, { key: "hold-guest" }, { key: "" }, { key: null }, { key: "hold-run", model: "m1" }]) {
+      expect((await hold({ on: true, ttlSeconds: 60, ...body })).status).toBe(400);
+    }
+    expect(await (await hold({ on: true, key: "hold-run", ttlSeconds: 60 })).json()).toMatchObject({ active: true, hold: { key: "hold-run", model: null, ready: true } });
+    for (const model of ["m1", "m2"]) {
+      expect((await chat(model, { ...headers, authorization: `Bearer ${key}` })).status).toBe(200);
+      const refused = await (await chat(model)).text();
+      expect(refused).toContain("model_hold");
+      expect(refused).not.toContain("hold-run");
+    }
+    expect((await hold({ on: true, model: "m1", ttlSeconds: 60 })).status).toBe(400);
+    const window = await (await fetch(`${base}/admin/maintenance/window`, { headers })).text();
+    expect(window).toContain("\"modelHold\":{");
+    expect(window).not.toContain("hold-run");
+  });
+
   it("shows in the activity file that planned restarts are decided on, as an exclusive window does (INFER-681)", async () => {
     const published = () => JSON.parse(readFileSync(join(dir, "activity.json"), "utf8")) as Record<string, unknown>;
     await vi.waitFor(() => expect(published()).toMatchObject({ model_hold: false, maintenance: "off", inflight: 0, queued: 0, async_jobs: 0 }));
