@@ -1,8 +1,19 @@
 # Nimble on AMD Loom (INFER-749)
 
 A Loom package for `bespokelabs/Bespoke-Nimble-9B` on Strix Halo (gfx1151), and the adapter
-`scripts/systemone-nimble-loom.py` that keeps the customer contract. **Nothing here is live, and
-nothing has run on a GPU yet.** Speed and memory use on the M5 are unknown until they are measured.
+`scripts/systemone-nimble-loom.py` that keeps the customer contract. It is not live.
+
+Measured on the M5 on 28 December 2026 with `scripts/nimble-bench.py` (INFER-731), one request at a
+time, seconds per call:
+
+| Tokens | Questions | PyTorch | llama.cpp | Loom |
+|---|---|---|---|---|
+| 500 | 1 | 0.51 | 0.41 | 0.29 |
+| 1,900 | 4 | 8.2 | 1.6 | 1.2 |
+| 7,500 | 16 | 188 | 24.6 | 4.7 |
+
+Loom chose the same answer as PyTorch on all 210 questions of `benchmarks/decision-sv`. The median
+difference in probability was 0.0012 and the largest 0.152. GPU memory was 10.5 GiB at most.
 
 ## Why a package of our own
 
@@ -65,7 +76,7 @@ the other two on the same requests, see step 3 in `docs/nimble-llamacpp-plan.md`
 The reviewed Qwen 4 release under `/opt/gille-inference/loom/` pins a `loom-serve` with the bytes tested
 here (SHA256 `1db8c4d0…`), and its installer makes the file readable for every account.
 
-## What has been checked, without a GPU
+## What was checked before that, without a GPU
 
 The scripts for these checks need the weights and a tinygrad checkout and are not in this repository, so
 they cannot be repeated from it alone. The repository's own tests cover the adapter only.
@@ -82,7 +93,7 @@ they cannot be repeated from it alone. The repository's own tests cover the adap
   original by 0.005 and 0.027 on the same questions.
 - **Weights.** All 379 tensors that the program asks for are in the GGUF, and it uses every tensor.
 
-Not checked: real hardware, so also not speed, memory use, or errors that depend on timing on the GPU.
+Not checked anywhere: how it behaves under long continuous use, or when the GPU hangs.
 
 ## Sources and licences
 
