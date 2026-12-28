@@ -1,7 +1,7 @@
 /** Nimble's way to and from Loom (INFER-731): specs, roster pins, launcher and staging. */
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 
@@ -129,12 +129,13 @@ describe("the way back to PyTorch", () => {
 
   it("walks the whole release for files that others can change", () => {
     const dir = mkdtempSync(join(tmpdir(), "nimble-tree-"));
+    const system = realpathSync("/usr/bin/env"); // itself a root-owned link on newer Ubuntu
     const check = () => rootOnlyTreeProblem(dir, (p) => (p.startsWith("/usr/") ? null : "outside"), process.getuid!());
     mkdirSync(join(dir, "venv/bin"), { recursive: true });
     for (const d of ["venv", "venv/bin"]) chmodSync(join(dir, d), 0o755);
     writeFileSync(join(dir, "venv/lib.py"), "x");
     chmodSync(join(dir, "venv/lib.py"), 0o644);
-    symlinkSync("/usr/bin/env", join(dir, "venv/bin/python"));
+    symlinkSync(system, join(dir, "venv/bin/python"));
     expect(check()).toBeNull();
     chmodSync(join(dir, "venv/lib.py"), 0o664);
     expect(check()).toMatch(/lib\.py is group- or world-writable/);
@@ -144,7 +145,7 @@ describe("the way back to PyTorch", () => {
     unlinkSync(join(dir, "venv/extra"));
     // The end is the system's file, but someone else can turn the link in the middle.
     const elsewhere = mkdtempSync(join(tmpdir(), "nimble-hop-"));
-    symlinkSync("/usr/bin/env", join(elsewhere, "hop"));
+    symlinkSync(system, join(elsewhere, "hop"));
     symlinkSync(join(elsewhere, "hop"), join(dir, "venv/tool"));
     expect(check()).toMatch(/tool leads to.*outside/);
     expect(rootOnlyTreeProblem(dir, () => null, 12345)).toMatch(/not root-owned/);
