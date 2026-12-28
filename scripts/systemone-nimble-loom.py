@@ -39,6 +39,8 @@ LOOM_MODEL = "bespokelabs/Bespoke-Nimble-9B"
 # Limits of the package (experiments/loom-nimble/control.loom).
 MIN_SHARED_TOKENS = 16
 MAX_ENDING_TOKENS = 2048
+# The largest measured request took 4.7 s. A GPU that hangs reports no error, so this is what ends it.
+REQUEST_TIMEOUT_SECONDS = 120
 
 Prompt = tuple[str, list[int], list[int]]  # question name, prompt tokens, candidate tokens
 
@@ -173,7 +175,7 @@ def start_loom_server(command: list[str], socket_path: str, home: str,
 def make_post(socket_path: str, child: subprocess.Popen[bytes]) -> Callable[[dict[str, Any]], dict[str, Any]]:
     def post(body: dict[str, Any]) -> dict[str, Any]:
         try:
-            return llama.request_json(socket_path, "POST", "/v1/systemone", body)
+            return llama.request_json(socket_path, "POST", "/v1/systemone", body, REQUEST_TIMEOUT_SECONDS)
         except Exception as error:
             # A refused request leaves the model healthy. Anything else, such as a timeout or a model that is
             # being retired, would fail every later request too. The delay lets this one get its 503.

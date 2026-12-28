@@ -13,6 +13,7 @@ import tempfile
 import textwrap
 import time
 import unittest
+from unittest import mock
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -232,6 +233,19 @@ class ProcessTests(unittest.TestCase):
                 self.assertEqual(process.wait(10), 1)
                 self.assert_gone(pid)
                 self.assertEqual(list(Path(directory).glob("nimble-*")), [])
+
+    def test_a_request_that_hangs_ends_and_stops_the_server(self):
+        self.assertEqual(adapter.REQUEST_TIMEOUT_SECONDS, 120)
+        with tempfile.TemporaryDirectory() as directory, socket.socket(socket.AF_UNIX) as silent:
+            path = str(Path(directory) / "loom.sock")
+            silent.bind(path)
+            silent.listen()
+            child = subprocess.Popen(["sleep", "60"])
+            self.addCleanup(child.wait)
+            self.addCleanup(child.kill)
+            with mock.patch.object(adapter, "REQUEST_TIMEOUT_SECONDS", 0.2), self.assertRaises(TimeoutError):
+                adapter.make_post(path, child)({})
+            self.assertEqual(child.wait(5), -signal.SIGKILL)
 
     def test_a_refused_request_does_not_stop_a_healthy_model(self):
         with tempfile.TemporaryDirectory() as directory:
