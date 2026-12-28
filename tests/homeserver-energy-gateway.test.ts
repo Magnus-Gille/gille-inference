@@ -66,7 +66,7 @@ beforeAll(async () => {
       }
       res.writeHead(200, { "content-type": "application/json" });
       res.end(JSON.stringify({ choices: [{ message: { content: "hej" }, finish_reason: "stop" }], usage }));
-    }, 700));
+    }, 900)); // three busy readings (every 250 ms), at most one idle one (every second)
   });
   await new Promise<void>((resolve) => upstream.listen(0, "127.0.0.1", resolve));
   const { port } = upstream.address() as { port: number };
@@ -106,7 +106,7 @@ describe("energy through the gateway (INFER-747)", () => {
     const { plaintextKey } = mintKey({ alias, tier: "guest" }, LIMITS);
     const reads = sensor.reads;
     const emissions = await chat(plaintextKey, stream);
-    // 80 W for at least the backend's 700 ms, read at the start and then four times a second.
+    // 80 W for at least the backend's 900 ms, read at the start and then four times a second.
     expect(emissions.energy_kwh * 3.6e6).toBeGreaterThan(55);
     expect(emissions.energy_kwh * 3.6e6).toBeLessThan(400);
     expect(sensor.reads - reads).toBeGreaterThanOrEqual(3);
