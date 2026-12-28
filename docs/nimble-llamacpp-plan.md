@@ -56,7 +56,10 @@ Two differences in how llama.cpp splits text had to be handled, and the adapter 
   the quality of the full model.
 - 600 short random Unicode texts and 12 languages: identical token counts.
 - A prompt of exactly 8,192 tokens is answered; 8,193 gives `context_length_exceeded`.
-- The full Q8_0 file loads and answers through the adapter on a CPU.
+- The full Q8_0 file on a CPU, through the adapter: 188 of 210 right (89.5 %) on the Swedish test set,
+  whose key no human has checked. Six areas scored 90-100 %. Checking an application against three
+  numeric rules scored 18 of 30, sometimes with high confidence in a wrong answer, so do not use the
+  model alone for limits, dates and counts. There is no result for the PyTorch version to compare with.
 
 Not checked: the full PyTorch model against the full GGUF (it needs a GPU), and anything about speed
 on the M5.
