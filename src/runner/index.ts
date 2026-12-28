@@ -33,6 +33,21 @@ import { isValidSeed, MAX_SEED } from './sampling.js';
 
 import type { Provider } from './run-batch.js';
 
+/**
+ * Read the value at `args[i]` for a value-taking option. Fail closed (INFER-722) when the next
+ * argument looks like an option: a value slot must not swallow `--dryrun` or any other
+ * option-like argument, so the offending argument is named on stderr and the run exits 1 before
+ * the batch summary is printed, the database is opened, or a model is called.
+ */
+function takeValue(args: string[], i: number): string | undefined {
+  const val = args[i];
+  if (val !== undefined && val.startsWith('--')) {
+    console.error(`Error: unknown argument: ${val}`);
+    process.exit(1);
+  }
+  return val;
+}
+
 function parseArgs(argv: string[]): {
   batchId: string | null;
   modelIds: string[] | null;
@@ -63,20 +78,20 @@ function parseArgs(argv: string[]): {
     const arg = args[i];
     switch (arg) {
       case '--batch':
-        batchId = args[++i] ?? null;
+        batchId = takeValue(args, ++i) ?? null;
         break;
       case '--models': {
-        const val = args[++i] ?? '';
+        const val = takeValue(args, ++i) ?? '';
         modelIds = val === 'all' ? null : val.split(',').map((s) => s.trim()).filter(Boolean);
         break;
       }
       case '--tasks': {
-        const val = args[++i] ?? '';
+        const val = takeValue(args, ++i) ?? '';
         taskIds = val === 'all' ? null : val.split(',').map((s) => s.trim()).filter(Boolean);
         break;
       }
       case '--concurrency':
-        concurrency = parseInt(args[++i] ?? '3', 10);
+        concurrency = parseInt(takeValue(args, ++i) ?? '3', 10);
         break;
       case '--resume':
         resume = true;
@@ -85,11 +100,11 @@ function parseArgs(argv: string[]): {
         dryRun = true;
         break;
       case '--provider':
-        provider = (args[++i] ?? 'openrouter') as Provider;
+        provider = (takeValue(args, ++i) ?? 'openrouter') as Provider;
         break;
       case '--model-map': {
         // Format: "openrouter-id=ollama-name,openrouter-id=ollama-name"
-        const val = args[++i] ?? '';
+        const val = takeValue(args, ++i) ?? '';
         for (const pair of val.split(',')) {
           const [key, value] = pair.split('=');
           if (key && value) localModelMap[key.trim()] = value.trim();
@@ -100,7 +115,7 @@ function parseArgs(argv: string[]): {
         skipPreflight = true;
         break;
       case '--seed': {
-        const val = args[++i] ?? '';
+        const val = takeValue(args, ++i) ?? '';
         if (val === 'none') {
           seed = null;
         } else {

@@ -8,9 +8,11 @@
  * keep working as they do today.
  *
  * Written BEFORE the implementation (red→green). Each case drives the real entry point
- * (src/runner/index.ts) as a subprocess, exactly as `npm run run:eval` does. The child env carries
- * no OPENROUTER_API_KEY and EVAL_DB_PATH points at a temp file, so even a pre-fix run cannot reach
- * a paid provider or the repository's data tree.
+ * (src/runner/index.ts) as a subprocess, exactly as `npm run run:eval` does. The child env
+ * carries an empty OPENROUTER_API_KEY — loadEnv() only fills vars that are not already set, so
+ * an empty value in the child env blocks a repository .env file from supplying a real key —
+ * and EVAL_DB_PATH points at a temp file, so even a pre-fix run cannot reach a paid provider
+ * or the repository's data tree.
  */
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { spawnSync } from "node:child_process";
@@ -43,6 +45,9 @@ function runRunner(args: readonly string[]) {
       NODE_NO_WARNINGS: "1",
       FORCE_COLOR: "0",
       EVAL_DB_PATH: dbPath,
+      // Empty, not absent: loadEnv() only sets vars that are not already in process.env, so an
+      // empty value here stops a repository .env file from leaking a real key into the child.
+      OPENROUTER_API_KEY: "",
     },
   });
   return {
@@ -105,5 +110,59 @@ describe("run:eval unknown-argument handling (INFER-722)", () => {
     expect(result.status).toBe(0);
     expect(result.stdout).toContain("Qwen3-14B");
     expect(result.stdout).toContain("Concurrency: 2");
+  });
+
+  // ─── INFER-722 reviewer fix: a value slot must not swallow an option-like argument ───
+
+  it("rejects --dryrun standing where --provider expects its value", () => {
+    // Pre-fix: --dryrun was taken as the provider value, the batch summary was printed, the
+    // database was opened, and the batch started.
+    const result = runRunner(["--batch", "x", "--provider", "--dryrun"]);
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain("--dryrun");
+    expect(result.stdout).not.toContain("Batch:");
+    expect(existsSync(dbPath)).toBe(false);
+  });
+
+  it("rejects --dryrun as a provider value even when --dry-run stands at the end", () => {
+    // Pre-fix: --dryrun was swallowed as the provider value and the trailing --dry-run made the
+    // run exit 0 with no error at all.
+    const result = runRunner(["--batch", "x", "--provider", "--dryrun", "--dry-run"]);
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain("--dryrun");
+    expect(result.stdout).not.toContain("Batch:");
+    expect(result.stdout).not.toContain("Dry run");
+  });
+
+  describe.each([
+    "--batch",
+    "--models",
+    "--tasks",
+    "--concurrency",
+    "--provider",
+    "--model-map",
+    "--seed",
+  ])("value-taking option %s", (opt) => {
+    it("rejects an option-like argument after it instead of swallowing it", () => {
+      const result = runRunner([opt, "--dryrun"]);
+      expect(result.status).toBe(1);
+      expect(result.stderr).toContain("--dryrun");
+      expect(result.stdout).not.toContain("Batch:");
+      expect(result.stdout).not.toContain("Dry run");
+    });
+  });
+
+  it("keeps value-taking options working when given ordinary values", () => {
+    const result = runRunner([
+      "--batch", "infer-722",
+      "--provider", "local",
+      "--seed", "5",
+      "--model-map", "qwen/qwen3-14b=qwen3:14b",
+      "--dry-run",
+    ]);
+    expect(result.status).toBe(0);
+    expect(result.stdout).toContain("Provider: local");
+    expect(result.stdout).toContain("Dry run");
+    expect(result.stderr).not.toContain("unknown");
   });
 });
