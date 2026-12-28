@@ -954,6 +954,9 @@ describe("pair budgets (INFER-624)", () => {
     expect(rosterEvictsBeforeLoad("models:\n  x:\n    cmd: y\n")).toBe(true);
     expect(rosterEvictsBeforeLoad("models:\n  x: {}\ngroups:\n  g:\n    swap: false\n")).toBe(false);
     expect(rosterEvictsBeforeLoad("models:\n  x:\n    cmd: |\n      echo groups: no\n")).toBe(true);
+    // INFER-746: a matrix keeps models loaded together too, in either place llama-swap reads it.
+    expect(rosterEvictsBeforeLoad("matrix:\n  sets: {}\nmodels:\n  x: {}\n")).toBe(false);
+    expect(rosterEvictsBeforeLoad("routing:\n  router:\n    use: matrix\nmodels:\n  x: {}\n")).toBe(false);
     // Fails closed on anything that does not prove a groupless block-YAML config (agy r1).
     expect(rosterEvictsBeforeLoad('  "a":\n  "b":\n')).toBe(false); // op gate-b's key-only roster snapshot
     expect(rosterEvictsBeforeLoad("")).toBe(false);

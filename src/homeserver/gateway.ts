@@ -144,6 +144,7 @@ import { AudioUploadAdmission } from "./audio-upload-admission.js";
 import { parseImageRequest, isImageRequestError, IMAGE_MODEL_IDS } from "./image-request.js";
 import { autoExcludedModels, grantOnlyDenied, readAttestation, readRootOwnedFile, type PublishedAttestation } from "./grant-only-models.js";
 import { SPEECH_MAX_BODY_BYTES, SPEECH_MAX_INFLIGHT, SPEECH_MODEL, SPEECH_TIMEOUT_MS, SpeechBackendError, parseSpeechRequest, synthesizeSpeech } from "./speech.js";
+import { residentLaneFor } from "./resident-lane.js";
 import { evalCpuIdentityHeaders, evalCpuMemoryRefusal, evalCpuSocketPath, readEvalCpuKey } from "./eval-cpu-lane.js";
 import { backendInit } from "./backend-fetch.js";
 import { isSystemOneDecisionModel, parseSystemOneBody, SystemOneRequestError, SystemOneResponseError, systemOneTokenReservation,
@@ -7515,7 +7516,7 @@ export async function handleRequest(
         return;
       }
       const laneController = evalCpuSocketPath(cfg.evalCpuModels ?? [], parsed.model) !== null
-        ? evalLaneController(controller, cfg) : controller;
+        ? evalLaneController(controller, cfg) : residentLaneFor(controller, cfg, parsed.model) ?? controller;
       await admitAndMeterLogged(res, laneController, principal, parsed.model, estimatedTokens, lctx,
         () => handleSystemOneProxy(parsed, res, cfg, lctx, hostMemoryDeps), "systemone", undefined,
         extractOwnerClientLabel(req.headers, principal.tier));
@@ -7991,7 +7992,7 @@ export async function handleRequest(
         hostMemoryDeps.readMemory ?? readHostMemory,
         cfg.hostMemoryAdmission.mode,
         hostMemoryDeps.readOomKillCount ?? readOomKillCount,
-        () => controller.snapshot(),
+        () => controller.gpuSnapshot(),
         {
           peakBytesByModel: cfg.hostMemoryAdmission.modelBudgetBytes,
           gttMinBytesByModel: cfg.hostMemoryAdmission.gpuModelGttMinBytes ?? new Map(),
@@ -8755,7 +8756,7 @@ export async function handleRequest(
     // while owner traffic flows, so a heavy batch/benchmark job can reserve the box. Content-blind.
     if (path === "/admin/maintenance" && method === "GET") {
       if (!requireAdmin()) return;
-      const s = controller.snapshot();
+      const s = controller.gpuSnapshot();
       sendJson(res, 200, {
         maintenance: s.maintenanceMode === true,
         mode: s.maintenanceMode === true ? (s.maintenanceScope ?? "guest") : "off",
@@ -8889,7 +8890,7 @@ export async function handleRequest(
         return;
       }
       const newState = controller.setMaintenanceMode(on, ttlMs, mode);
-      const s = controller.snapshot();
+      const s = controller.gpuSnapshot();
       sendJson(res, 200, {
         maintenance: newState,
         mode: newState ? (s.maintenanceScope ?? "guest") : "off",

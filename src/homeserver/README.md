@@ -1694,6 +1694,9 @@ HOMESERVER_SERVED_MODEL_IDENTITY=shadow       # off | shadow (default) | enforce
 HOMESERVER_HOST_SNAPSHOT_DIR=/var/lib/m5-observe   # INFER-594: where host_snapshot reads the observer's snapshot (docs/m5-observe.md)
 HOMESERVER_HOST_SNAPSHOT_OAUTH_GRANTS=          # INFER-594: comma-separated OAuth grant ids (`oauth list`) that may call host_snapshot; empty = owner agent/admin keys only
 HOMESERVER_SYSTEMONE_MODELS=                  # comma-separated enabled decision-model IDs; empty disables /v1/systemone, but known Clef remains excluded from chat/delegation. Stage before roster entry; issue explicit guest grants only after live checks.
+HOMESERVER_RESIDENT_SETS=                     # INFER-746: models llama-swap keeps loaded together, e.g. "a+b,c+b" (a beside b, c beside b). Must match the `matrix` in the live llama-swap config: host-memory admission gives no eviction credit between members of a set. Empty (default) = one model at a time. Invalid value aborts startup.
+HOMESERVER_RESIDENT_LANE_MODEL=               # INFER-746: one id from HOMESERVER_SYSTEMONE_MODELS, member of a resident set, that gets its own single slot instead of a shared one. Empty (default) = shared slots.
+HOMESERVER_RESIDENT_LANE_QUEUE_MS=10000       # INFER-746: how long a guest may wait for that slot (1-60000)
 HOMESERVER_EVAL_CPU_MODELS=                   # INFER-597: comma-separated ids of CPU eval-lane decision models, each served by its own gille-eval-cpu@<id> sidecar on <socket dir>/<id>/llama.sock (not llama-swap); allow-list grant only; never take the GPU slot. Must not repeat a decision, embedding or grant-only id.
 HOMESERVER_EVAL_CPU_SOCKET_DIR=/run/gille-eval-cpu  # INFER-597: parent of the sidecars' socket directories
 HOMESERVER_EVAL_CPU_KEY_DIR=/etc/gille-inference/eval-cpu/keys  # INFER-597: per-sidecar bearer keys <id>.key (root:gateway group 0640); missing key = 502, no dispatch
@@ -1800,6 +1803,43 @@ with `cage-transport-unavailable`. An exact idempotent retry may still recover i
 Guests and inference keys receive no release metadata. Gateway source SHA is embedded by
 `git archive`; development checkouts report unknown. Version compatibility does
 not establish inference readiness. See [gateway release advertisement](../../docs/gateway-api-contract.md#gateway-release-advertisement).
+
+### Resident decision model (INFER-746)
+
+A small decision model can stay loaded beside the chat model and have its own slot, so that its
+callers do not compete for the shared ones. Off by default. It needs all of these together:
+
+1. llama-swap keeps the models loaded together. Put this before `models:` (tested with v227 and v262);
+   a model in no set runs alone, and an eviction waits for the evicted model's running request:
+
+   ```yaml
+   routing:
+     router:
+       use: matrix
+       settings:
+         matrix:
+           vars: {L: chat-model, Q: other-chat-model, N: decision-model}
+           evict_costs: {L: 30}
+           sets: {main: "(L | Q) & N"}
+   ```
+
+   Models that should never unload by themselves also need `ttl: 0`.
+2. `HOMESERVER_RESIDENT_SETS=chat-model+decision-model,other-chat-model+decision-model` says the same to
+   the gateway. The gateway does not read the matrix, so change both together.
+3. `HOMESERVER_RESIDENT_LANE_MODEL=decision-model`, and a memory budget for every member.
+
+- The lane runs one request at a time. Guests may wait `HOMESERVER_RESIDENT_LANE_QUEUE_MS` (at most 8 at
+  once, and at most `max_parallel` per key), behind owners; after that they get `503 server_busy` with
+  `at_capacity`, or `key_parallel_cap` when their own key was the reason. Owners wait
+  `HOMESERVER_OWNER_QUEUE_MAX_MS`, at most 30 s.
+- It waits while a shared slot runs a model that it would evict (one that shares no set with it).
+  `/delegate` picks its model after admission, so the lane does not see it: a decision request then waits
+  in llama-swap instead, within its own call timeout.
+- `scripts/evaluate-model.ts` and Gate B restore one loaded model. With two loaded they refuse before
+  unloading anything; unload the decision model first.
+- It obeys model holds, maintenance and exclusive windows like the shared slots, and background
+  measurement does not run beside it. A key's `max_parallel` counts both places together.
+- Both models share one GPU, so each is slower while the other computes.
 
 ### CPU eval lane (INFER-597)
 
