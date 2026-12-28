@@ -87,6 +87,7 @@ describe("Gufo canary config (INFER-730)", () => {
     ["weights outside /home/magnus", (c) => { c.gufo["mtp"] = { path: "/tmp/x.gguf", sha256: "0".repeat(64) }; }],
     ["MTP without a pinned MTP file", (c) => { delete c.gufo["mtp"]; }],
     ["an image test without a projector", (c) => { delete c.gufo["mmproj"]; }],
+    ["the default test groups without a projector", (c) => { delete c.gufo["mmproj"]; c.arms[0]!["suiteArgs"] = ["--unique-prompts"]; }],
     ["an unknown field", (c) => { c.gufo["host"] = "0.0.0.0"; }],
     ["a cache of unstated size", (c) => { delete (c.arms[0]!["gufo"] as Record<string, unknown>)["cacheRamGiB"]; }],
     ["repeated speed prompts", (c) => { c.arms[0]!["suiteArgs"] = ["--only", "speed"]; }],

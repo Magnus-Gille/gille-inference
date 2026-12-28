@@ -326,7 +326,8 @@ export function parseCanaryConfig(text: string): CanaryConfig {
       if (gufoArm.speculative === "mtp" && gufo.mtp === null) fail(`arm ${i} drafts with MTP but the config pins no gufo.mtp`);
       // Gufo always keeps earlier prompts, so a repeated speed prompt would skip the prefill it measures.
       if (!suiteArgs.includes("--unique-prompts")) fail(`arm ${i} uses gufo, so suiteArgs need --unique-prompts`);
-      if (gufo.mmproj === null && (suiteArgs[suiteArgs.indexOf("--only") + 1] ?? "").split(",").includes("image")) fail(`arm ${i} tests images but the config pins no gufo.mmproj`);
+      // Without --only the suite runs its default groups, images among them.
+      if (gufo.mmproj === null && (!suiteArgs.includes("--only") || (suiteArgs[suiteArgs.indexOf("--only") + 1] ?? "").split(",").includes("image"))) fail(`arm ${i} tests images but the config pins no gufo.mmproj`);
     }
     if (benchmark !== undefined) {
       const parseExplicitInt = (flag: string, min: number): void => {
