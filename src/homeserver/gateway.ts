@@ -1,7 +1,12 @@
 import { stripToolsForToolChoiceNone, TOOL_CHOICE_NONE_CONTRACT } from "./tool-choice-none.js";
-import { LOOM_MODEL_IDS, prepareLoomRequest, unsupportedLoomField, unsupportedLoomMessage } from "./loom-request-guard.js";
+import { LOOM_MODEL_IDS, delegatedFormat, loomConstraintIds, prepareLoomRequest } from "./loom-request-guard.js";
 import { createServer, type Server, type IncomingHttpHeaders, type IncomingMessage, type ServerResponse } from "node:http";
 import { attributeGpuMemory, type GpuAttribution } from "./gpu-attribution.js";
+import {
+  addEmissionsToBody, EmissionsInjector, energyMeter, queryHostEnergy, startEnergyMeter, toApiEmissions,
+  type ApiEmissions, type EnergyHandle, type EnergyReading,
+} from "./energy.js";
+import { parseUsagePeriod, queryApiKeyUsage } from "./energy-usage.js";
 import { timingSafeEqual, createHash, randomUUID } from "node:crypto";
 import { pipeline, Readable } from "node:stream";
 import {
@@ -74,7 +79,7 @@ import { describeCreditBalance } from "./account-balance.js";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, join, resolve } from "node:path";
-import { AdmissionCancelled, AdmissionController, AdmissionRejected, MAINTENANCE_RETRY_AFTER_DEFAULT, MODEL_HOLD_MAX_MS, ModelHoldConflictError, type AdmissionState, type Lane } from "./admission.js";
+import { AdmissionCancelled, AdmissionController, AdmissionRejected, MAINTENANCE_RETRY_AFTER_DEFAULT, MODEL_HOLD_MAX_MS, ModelHoldConflictError, type AdmissionState, type Lane, type ModelHoldFor } from "./admission.js";
 import { acquireGpuLease, gpuLeaseHealth } from "./gpu-lease.js";
 import {
   ExclusiveMaintenanceWindow,
@@ -83,7 +88,7 @@ import {
   MaintenanceWindowTokenError,
   type MaintenanceWindowDependencies,
 } from "./maintenance-window.js";
-import { makeError, sendError, classifyUpstreamError, connectionFailureReason, projectUpstreamError, toBusyReason } from "./errors.js";
+import { makeError, sendError, classifyUpstreamError, connectionFailureReason, projectUpstreamError, toBusyReason, type ErrorCode } from "./errors.js";
 import { ChatCompletionShape, type CompletionFinishReason, type CompletionShape } from "./chat-completion-shape.js";
 import { createAccessLogger, setDefaultLogger, defaultLogger } from "./access-log.js";
 import { readUpstreamGenerations } from "./residency-generation.js";
@@ -101,6 +106,7 @@ import { recordRequest, recordAdmissionRejection, recordRateLimited, recordTtft,
 import { recordFeedback } from "./feedback.js";
 import { modelEvalsPayload } from "./model-evals-portal.js";
 import { readHostDashboard, type HostModel } from "./host-dashboard.js";
+import { readQueueOverview, type GatewayQueueState } from "./queue-overview.js";
 import { acquireHostSnapshotSlot, isHostSnapshotReader, releaseSlotWhenSent } from "./host-snapshot.js";
 import { poisonClearOnDisconnect, requestPoisonClear } from "./poison-clear.js";
 import { DegeneracyWatchdog } from "./degeneracy-watchdog.js";
@@ -138,6 +144,7 @@ import { AudioUploadAdmission } from "./audio-upload-admission.js";
 import { parseImageRequest, isImageRequestError, IMAGE_MODEL_IDS } from "./image-request.js";
 import { autoExcludedModels, grantOnlyDenied, readAttestation, readRootOwnedFile, type PublishedAttestation } from "./grant-only-models.js";
 import { SPEECH_MAX_BODY_BYTES, SPEECH_MAX_INFLIGHT, SPEECH_MODEL, SPEECH_TIMEOUT_MS, SpeechBackendError, parseSpeechRequest, synthesizeSpeech } from "./speech.js";
+import { residentLaneFor } from "./resident-lane.js";
 import { evalCpuIdentityHeaders, evalCpuMemoryRefusal, evalCpuSocketPath, readEvalCpuKey } from "./eval-cpu-lane.js";
 import { backendInit } from "./backend-fetch.js";
 import { isSystemOneDecisionModel, parseSystemOneBody, SystemOneRequestError, SystemOneResponseError, systemOneTokenReservation,
@@ -1715,6 +1722,7 @@ async function runAdmitted(input: {
   settleUsage?: (usage: DelegateJobUsage) => void;
 }): Promise<void> {
   const { res, principal, lctx, surface, handler, release, reservation, creditReserved, creditReserve } = input;
+  startEnergy(lctx);
   incInflight(principal.alias);
   // Content-blind concurrency gauge: increment on admission acquire, decrement on release (below).
   inflightInc(principal.tier, lctx.node === "orin" ? "orin" : "m5");
@@ -1764,6 +1772,7 @@ async function runAdmitted(input: {
     // the canonical served model only.
     if (result.ttftMs !== null) recordTtft(lctx.model, result.ttftMs);
   } finally {
+    settleEnergy(lctx);
     settlePostAdmissionUsage({
       release,
       principal,
@@ -2049,7 +2058,9 @@ async function handleEmbeddingProxy(
       return ZERO_RESULT;
     }
     const shaped = validateAndShapeEmbeddingResponse(await upstream.json() as unknown, request);
-    sendJson(res, 200, shaped.body);
+    const emissions = finishEmissions(lctx);
+    sendJson(res, 200, emissions === null
+      ? shaped.body : { ...shaped.body, usage: { ...shaped.body.usage, emissions } });
     lctx.status = 200;
     lctx.outcome = "ok";
     return { totalTokens: shaped.inputTokens, promptTokens: shaped.inputTokens, completionTokens: 0,
@@ -2831,6 +2842,7 @@ async function handleChatProxy(
     // billed NOTHING (ZERO_RESULT) since no clean completion was produced.
     let streamFailed = false;
     let identityMismatch = false;
+    let detachInjector = (): void => {};
     try {
       await new Promise<void>((resolve, reject) => {
         nodeStream.on("error", reject);
@@ -2873,10 +2885,17 @@ async function handleChatProxy(
           });
           relay = nodeStream.pipe(guard);
         }
+        if (energyHandles.has(lctx)) {
+          const injector = new EmissionsInjector(() => finishEmissions(lctx));
+          // After a cut the handler writes the last frame itself; nothing may follow it.
+          detachInjector = () => { injector.unpipe(res); };
+          relay = relay.pipe(injector);
+        }
         relay.on("end", resolve);
         relay.pipe(res, { end: false });
       });
     } catch (relayErr) {
+      detachInjector();
       if (relayErr instanceof ServedIdentityMismatchError) identityMismatch = true;
       else streamFailed = true;
     }
@@ -3138,6 +3157,8 @@ async function handleChatProxy(
       return ZERO_RESULT;
     }
     text = identity.text;
+    const emissions = finishEmissions(lctx);
+    if (emissions !== null) text = addEmissionsToBody(text, emissions);
 
   // 2xx success: forward the (identity-verified) upstream body.
     res.writeHead(upstream.status, {
@@ -3414,7 +3435,7 @@ type DelegateParse =
  * a malformed/incomplete request must 400 even when the key is credit-exhausted or the box is busy,
  * and must never acquire a GPU admission slot just to be rejected (Codex finding 3).
  */
-function parseDelegateBody(rawBody: string): DelegateParse {
+function parseDelegateBody(rawBody: string, cfg: HomeserverConfig): DelegateParse {
   let body: Record<string, unknown>;
   try {
     body = JSON.parse(rawBody) as Record<string, unknown>;
@@ -3497,8 +3518,9 @@ function parseDelegateBody(rawBody: string): DelegateParse {
       return { ok: false, param: "responseFormat", message: parsed.message };
     }
     const modelId = typeof body["modelId"] === "string" ? body["modelId"] : null;
-    if (unsupportedLoomField(modelId, { response_format: parsed.value }) !== null) {
-      return { ok: false, param: "responseFormat", message: unsupportedLoomMessage(modelId as string, "responseFormat") };
+    const refusal = prepareLoomRequest(modelId, { response_format: parsed.value }, loomConstraintIds(cfg, modelId));
+    if (refusal !== null) {
+      return { ok: false, param: "responseFormat", message: refusal.message.replaceAll("response_format", "responseFormat") };
     }
     responseFormat = parsed.value;
   }
@@ -3651,6 +3673,7 @@ async function handleDelegate(
   memoryDeps: HostMemoryAdmissionDeps,
   preclaimed?: PreclaimedDelegateAdmission,
 ): Promise<MeteredResult> {
+  if (params.nodeId === "orin") dropEnergy(lctx);
   let learningTaskGatewayEcho = preclaimed?.gatewayEcho;
   let learningTaskAdmissionId = preclaimed?.admissionId;
   if (preclaimed === undefined && params.learningTaskStamp !== undefined) {
@@ -3809,7 +3832,7 @@ function prepareDelegateRequest(
 ): { params: DelegateParams; requestedMax: number | null; recovered: LearningTaskAdmission | null } | null {
   // Codex finding 3: validate BEFORE admission — a bad request must 400 (not 402/429/503) and
   // must not acquire a GPU slot just to be rejected inside the metered handler.
-  const parsed = parseDelegateBody(raw);
+  const parsed = parseDelegateBody(raw, cfg);
   if (!parsed.ok) {
     lctx.status = 400;
     lctx.outcome = "bad_request";
@@ -4252,7 +4275,7 @@ function scheduleReviewCascadeAfterDelegate(
           const result = await runLmStudioInference(modelId, prompt, {
             maxTokens: cascadeCfg.maxTokens,
             temperature: 0,
-            responseFormat: { type: "json_object" },
+            ...delegatedFormat(cfg, modelId, { type: "json_object" as const }, false),
             signal: call.signal,
             deadlineMs: cascadeCfg.timeoutMs,
             startLease: guard.hooks,
@@ -4605,6 +4628,7 @@ async function handleAudioTranscriptionAdmitted(
     const waited = Date.now() - admitStart;
     lctx.queueWaitMs = waited > 5 ? waited : null;
     lctx.admission = "admitted";
+    startEnergy(lctx);
   } catch (err) {
     if (err instanceof AdmissionRejected) {
       releaseReserve();
@@ -5074,6 +5098,7 @@ async function handleImageGeneration(
     const waited = Date.now() - admitStart;
     lctx.queueWaitMs = waited > 5 ? waited : null;
     lctx.admission = "admitted";
+    startEnergy(lctx);
   } catch (err) {
     if (err instanceof AdmissionRejected) {
       releaseReserve();
@@ -5777,6 +5802,7 @@ export function startGateway(
   // INFER-63: durable `/delegate/jobs` receipts; the queue itself belongs to this instance.
   const delegateJobs = new DelegateJobQueue({ ...DEFAULT_DELEGATE_JOB_LIMITS, queueMaxMs: cfg.delegateJobQueueMaxMs });
   // INFER-681: tells m5-restart-guard whether a planned restart would interrupt work.
+  const energy = startEnergyMeter(cfg.energy);
   const activityPublisher = startGatewayActivityPublisher(() => {
     const occupancy = controller.occupancy();
     const lanes = occupancy.lanes.reduce((sum, lane) => ({ inflight: sum.inflight + lane.inflight, queued: sum.queued + lane.queuedTotal }), { inflight: 0, queued: 0 });
@@ -5880,6 +5906,7 @@ export function startGateway(
               await stopped;
             } finally {
               clearTimeout(closeTimer);
+              energy.stop();
             }
           },
       });
@@ -5918,6 +5945,50 @@ interface LogCtx {
   completionShape?: CompletionShape;
   /** sha256(token) of the minted key — for the owner's own request_log joins. null otherwise. */
   keyHash: string | null;
+  /** Set only for admitted M5 work that was measured from start to end (INFER-747). */
+  energyKwh?: number;
+  energyShareMs?: number;
+}
+
+/** Kept beside the log context, which is written to the access log as it stands. */
+const energyHandles = new WeakMap<LogCtx, EnergyHandle>();
+
+function startEnergy(lctx: LogCtx): void {
+  const handle = lctx.node === "m5" ? energyMeter()?.begin() : undefined;
+  if (handle !== undefined) energyHandles.set(lctx, handle);
+}
+
+function noteEnergy(lctx: LogCtx, reading: EnergyReading | null): void {
+  if (reading === null) return;
+  lctx.energyKwh = reading.energyKwh;
+  lctx.energyShareMs = reading.shareMs;
+}
+
+/** The work turned out to run on another machine. */
+function dropEnergy(lctx: LogCtx): void {
+  const handle = energyHandles.get(lctx);
+  if (handle === undefined) return;
+  energyMeter()?.end(handle);
+  energyHandles.delete(lctx);
+}
+
+/** Stop counting for this request. Safe to call again, and for a request that never started. */
+function settleEnergy(lctx: LogCtx): void {
+  const handle = energyHandles.get(lctx);
+  if (handle !== undefined) noteEnergy(lctx, energyMeter()?.end(handle) ?? null);
+}
+
+/**
+ * Stop counting and return the figure for the response; null when it was not measured. Never waits
+ * for the sensor: a response must not take longer because it is measured.
+ */
+function finishEmissions(lctx: LogCtx): ApiEmissions | null {
+  const meter = energyMeter();
+  const handle = energyHandles.get(lctx);
+  if (meter === null || handle === undefined) return null;
+  const reading = meter.end(handle);
+  noteEnergy(lctx, reading);
+  return reading === null ? null : toApiEmissions(reading, meter.config);
 }
 
 function emptyLogCtx(method: string): LogCtx {
@@ -5951,6 +6022,7 @@ function emptyLogCtx(method: string): LogCtx {
 
 /** The metrics, request-log and access-log records of one finished request or async delegate job. */
 function emitRequestTelemetry(lctx: LogCtx, cfg: HomeserverConfig, logThis = true): void {
+  settleEnergy(lctx);
   recordRequest({
     // C3: lctx.model is canonicalized (allow-list / resident catalogue) for the inference
     // surface — never the raw request string. Non-inference routes leave it null → "none".
@@ -5992,6 +6064,8 @@ function emitRequestTelemetry(lctx: LogCtx, cfg: HomeserverConfig, logThis = tru
       decodeTokens: lctx.decodeTokens,
       totalMs: lctx.totalMs ?? 0,
       admission: lctx.admission,
+      energyKwh: lctx.energyKwh,
+      energyShareMs: lctx.energyShareMs,
     });
   }
   if (logThis) defaultLogger.log({ event: "gateway_request", ...lctx });
@@ -6020,7 +6094,60 @@ function decodePathSegmentOrSend(raw: string, res: ServerResponse, lctx: LogCtx)
   }
 }
 
+/**
+ * INFER-747: one key's requests, tokens and energy. A key reads only itself (`me` or its own alias);
+ * any other id is answered as unknown, so aliases cannot be probed. An admin key reads every key and
+ * also gets the host total, which includes the energy that no request accounts for.
+ */
+function handleApiKeyUsage(
+  path: string,
+  params: URLSearchParams,
+  res: ServerResponse,
+  cfg: HomeserverConfig,
+  principal: PrincipalContext,
+  lctx: LogCtx,
+): void {
+  lctx.admission = "n/a";
+  const refuse = (code: ErrorCode, message: string, param: string | null, status?: number): void => {
+    const envelope = makeError(code, { message, param });
+    if (status !== undefined) envelope.status = status;
+    lctx.status = envelope.status;
+    lctx.outcome = "bad_request";
+    lctx.errorClass = code;
+    sendError(res, envelope);
+  };
+  const id = decodePathSegmentOrSend(path.split("/")[3]!, res, lctx);
+  if (id === null) return;
+  const own = id === "me" || id === principal.alias;
+  if (!own && !principal.isAdmin) {
+    refuse("invalid_request_error", "Unknown API key. Use 'me' for the key you sign in with.", "id", 404);
+    return;
+  }
+  // A shared static key has several users; none of them may see the others' use.
+  if (!principal.isAdmin && quotaScopeForPrincipal(principal) !== "key") {
+    refuse("route_not_allowed", "Usage is not available for a shared key.", null);
+    return;
+  }
+  const period = parseUsagePeriod(params);
+  if (!period.ok) {
+    refuse("invalid_request_error", period.message, null, period.status);
+    return;
+  }
+  if (cfg.requestLog !== "on") {
+    refuse("upstream_unavailable", "Usage is not recorded on this gateway.", null, 503);
+    return;
+  }
+  const subject = own ? { alias: principal.alias, keyHash: principal.keyHash } : { alias: id, keyHash: null };
+  const usage = queryApiKeyUsage(getDb(), subject, period, cfg.energy);
+  res.setHeader("cache-control", "no-store");
+  sendJson(res, 200, principal.isAdmin
+    ? { ...usage, host: { daily: queryHostEnergy(period.startDate, period.endDate) } } : usage);
+  lctx.status = 200;
+  lctx.outcome = "ok";
+}
+
 function normalizeLoggedRoute(method: string, path: string): string {
+  if (/^\/v1\/api-keys\/[^/]*\/usage$/.test(path)) return "/v1/api-keys/:id/usage";
   if (path.startsWith("/delegate/jobs/")) return "/delegate/jobs/:id";
   if (path.startsWith("/execution-feedback/")) return "/execution-feedback/:handle";
   // INFER-627: the model segment of a prompt-utility path never enters the logs, even when refused early.
@@ -6297,6 +6424,28 @@ function adminAsyncJobs(cfg: HomeserverConfig, askJobStore: AskJobStoreHandle | 
   };
 }
 
+/** INFER-753: the gateway's own part of `GET /ops/queue`; names no key and no caller. */
+function gatewayQueueState(
+  cfg: HomeserverConfig, controller: AdmissionController, askJobStore: AskJobStoreHandle | undefined,
+  delegateJobs: DelegateJobQueue | undefined, window: ExclusiveMaintenanceWindow | undefined,
+): GatewayQueueState {
+  const jobs = adminAsyncJobs(cfg, askJobStore, delegateJobs);
+  const occupancy = controller.occupancy(adminTrustedModel(cfg));
+  const evidence = window?.status() ?? null;
+  return {
+    ask: jobs.ask.jobs,
+    delegate: jobs.delegate.jobs,
+    image: jobs.image,
+    codeLoopActive: isCodeLoopActive(),
+    modelCalls: {
+      running: currentM5InflightRequests(),
+      waiting: occupancy.queuedTotal + occupancy.lanes.reduce((sum, lane) => sum + lane.queuedTotal, 0),
+    },
+    modelHold: occupancy.modelHold,
+    maintenance: { scope: occupancy.maintenance, startedAt: evidence?.startedAt ?? null, expiresAt: evidence?.expiresAt ?? null },
+  };
+}
+
 function imageJobsView(
   list: ReturnType<typeof listActiveImageJobs>,
   trusted: (model: string) => boolean,
@@ -6363,7 +6512,7 @@ export async function handleRequest(
     if (principal?.isMonitor) {
       const monitorOk =
         method === "GET" &&
-        (path === "/ledger" || path.startsWith("/ledger/") || path === "/healthz" || path === "/metrics" || path === "/models" || path === "/models/residency" || path === "/ops/summary");
+        (path === "/ledger" || path.startsWith("/ledger/") || path === "/healthz" || path === "/metrics" || path === "/models" || path === "/models/residency" || path === "/ops/summary" || path === "/ops/queue");
       if (!monitorOk) {
         lctx.status = 403;
         lctx.outcome = "forbidden";
@@ -6372,7 +6521,7 @@ export async function handleRequest(
           res,
           makeError("route_not_allowed", {
             param: null,
-            message: "This is a read-only monitor key (allowed: GET /healthz, /ledger, /metrics, /models, /models/residency and /ops/summary).",
+            message: "This is a read-only monitor key (allowed: GET /healthz, /ledger, /metrics, /models, /models/residency, /ops/summary and /ops/queue).",
           })
         );
         return;
@@ -7367,7 +7516,7 @@ export async function handleRequest(
         return;
       }
       const laneController = evalCpuSocketPath(cfg.evalCpuModels ?? [], parsed.model) !== null
-        ? evalLaneController(controller, cfg) : controller;
+        ? evalLaneController(controller, cfg) : residentLaneFor(controller, cfg, parsed.model) ?? controller;
       await admitAndMeterLogged(res, laneController, principal, parsed.model, estimatedTokens, lctx,
         () => handleSystemOneProxy(parsed, res, cfg, lctx, hostMemoryDeps), "systemone", undefined,
         extractOwnerClientLabel(req.headers, principal.tier));
@@ -7602,7 +7751,8 @@ export async function handleRequest(
         return;
       }
       // After the cheaper refusals: compiling a JSON format is work.
-      const loomRefusal = prepareLoomRequest(parsed.model, parsed.obj);
+      const enforcing = loomConstraintIds(cfg, parsed.model);
+      const loomRefusal = prepareLoomRequest(parsed.model, parsed.obj, enforcing, enforcing);
       if (loomRefusal !== null) {
         lctx.status = 400; lctx.outcome = "bad_request"; lctx.errorClass = "invalid_request_error";
         sendError(res, makeError("invalid_request_error", {
@@ -7787,6 +7937,10 @@ export async function handleRequest(
       lctx.admission = "n/a";
       return;
     }
+    if (/^\/v1\/api-keys\/[^/]+\/usage$/.test(path) && method === "GET") {
+      handleApiKeyUsage(path, parsedUrl.searchParams, res, cfg, principal, lctx);
+      return;
+    }
     // INFER-344: effective content-capture preflight for the authenticated caller. Content-free;
     // derived from the same eligibility decision the runtime routes use (owner-log.ts).
     if (path === "/portal/capture-policy" && method === "GET") {
@@ -7838,7 +7992,7 @@ export async function handleRequest(
         hostMemoryDeps.readMemory ?? readHostMemory,
         cfg.hostMemoryAdmission.mode,
         hostMemoryDeps.readOomKillCount ?? readOomKillCount,
-        () => controller.snapshot(),
+        () => controller.gpuSnapshot(),
         {
           peakBytesByModel: cfg.hostMemoryAdmission.modelBudgetBytes,
           gttMinBytesByModel: cfg.hostMemoryAdmission.gpuModelGttMinBytes ?? new Map(),
@@ -8062,6 +8216,33 @@ export async function handleRequest(
       lctx.status = 200;
       lctx.outcome = "ok";
       lctx.admission = "n/a";
+      return;
+    }
+    if (path === "/ops/queue" && method === "GET") {
+      // INFER-753: running and waiting work for Heimdall's M5 page, for the readers of /ops/summary.
+      lctx.admission = "n/a";
+      if (!principal.isAdmin && !principal.isMonitor) {
+        lctx.status = 403; lctx.outcome = "forbidden"; lctx.errorClass = "route_not_allowed";
+        sendError(res, makeError("route_not_allowed", { param: null, message: "The queue overview requires an owner/admin or monitor key." }));
+        return;
+      }
+      res.setHeader("cache-control", "private, no-store");
+      // The snapshot is read under the same bound as host_snapshot; the small answer does not hold it.
+      const release = acquireHostSnapshotSlot();
+      if (release === null) {
+        lctx.status = 503; lctx.outcome = "busy"; lctx.errorClass = "host_snapshot_busy";
+        res.setHeader("retry-after", "5");
+        sendJson(res, 503, { status: "busy" });
+        return;
+      }
+      let overview: Awaited<ReturnType<typeof readQueueOverview>>;
+      try {
+        overview = await readQueueOverview(() => gatewayQueueState(cfg, controller, askJobStore, delegateJobs, maintenanceWindow));
+      } finally {
+        release();
+      }
+      sendJson(res, 200, overview);
+      lctx.status = 200; lctx.outcome = "ok";
       return;
     }
     if (path.startsWith("/ledger/") && method === "GET") {
@@ -8432,7 +8613,7 @@ export async function handleRequest(
       return;
     }
 
-    // INFER-607: the running grant-only policy, for the roster runner's preflight. Admin only, reads
+    // INFER-607: the running grant-only policy, for the roster runner's preflight. Admin or maintenance scope only, reads
     // the loaded config and nothing else (no backend request, no catalogue read).
     if (path === "/admin/models/grant-only" && method === "GET") {
       if (!requireMaintenance()) return;
@@ -8450,8 +8631,11 @@ export async function handleRequest(
     if (path === "/admin/maintenance/window" && method === "GET") {
       if (!requireMaintenance()) return;
       const evidence = maintenanceWindow?.status() ?? null;
+      const held = controller.modelHoldStatus();
+      // A maintenance key may read this, so a held key's alias stays with GET /admin/maintenance/model-hold.
+      const modelHold = held === null ? null : { ...held, key: undefined };
       // toolChoiceNone: gateway-local capability read by the release canary (INFER-608).
-      sendJson(res, 200, { active: maintenanceWindow?.isBusy() ?? false, evidence, modelHold: controller.modelHoldStatus(), toolChoiceNone: TOOL_CHOICE_NONE_CONTRACT });
+      sendJson(res, 200, { active: maintenanceWindow?.isBusy() ?? false, evidence, modelHold, toolChoiceNone: TOOL_CHOICE_NONE_CONTRACT });
       lctx.status = 200;
       lctx.outcome = "ok";
       lctx.admission = "n/a";
@@ -8572,7 +8756,7 @@ export async function handleRequest(
     // while owner traffic flows, so a heavy batch/benchmark job can reserve the box. Content-blind.
     if (path === "/admin/maintenance" && method === "GET") {
       if (!requireAdmin()) return;
-      const s = controller.snapshot();
+      const s = controller.gpuSnapshot();
       sendJson(res, 200, {
         maintenance: s.maintenanceMode === true,
         mode: s.maintenanceMode === true ? (s.maintenanceScope ?? "guest") : "off",
@@ -8706,7 +8890,7 @@ export async function handleRequest(
         return;
       }
       const newState = controller.setMaintenanceMode(on, ttlMs, mode);
-      const s = controller.snapshot();
+      const s = controller.gpuSnapshot();
       sendJson(res, 200, {
         maintenance: newState,
         mode: newState ? (s.maintenanceScope ?? "guest") : "off",
@@ -8720,7 +8904,7 @@ export async function handleRequest(
       return;
     }
 
-    // INFER-700: reserve the GPU lane for one model during a long owner run. See setModelHold().
+    // INFER-700, INFER-751: reserve the GPU lane for one model or one key during a long owner run. See setModelHold().
     if (path === "/admin/maintenance/model-hold" && (method === "GET" || method === "POST")) {
       if (!requireAdmin()) return;
       lctx.admission = "n/a";
@@ -8738,7 +8922,7 @@ export async function handleRequest(
       if (method === "POST") {
         const parsed = JSON.parse(await readBody(req, 16 * 1024)) as unknown;
         const body = typeof parsed === "object" && parsed !== null && !Array.isArray(parsed) ? parsed as Record<string, unknown> : {};
-        const { on, model, ttlSeconds } = body;
+        const { on, model, key, ttlSeconds } = body;
         if (typeof on !== "boolean") return refuse("invalid_request_error", "Field 'on' (boolean) is required.", "on");
         if (!on) {
           controller.clearModelHold();
@@ -8746,31 +8930,46 @@ export async function handleRequest(
           if (typeof ttlSeconds !== "number" || !Number.isFinite(ttlSeconds) || ttlSeconds <= 0 || ttlSeconds * 1000 > MODEL_HOLD_MAX_MS) {
             return refuse("invalid_request_error", `Field 'ttlSeconds' is required and must be > 0 and at most ${MODEL_HOLD_MAX_MS / 1000}.`, "ttlSeconds");
           }
-          if (typeof model !== "string" || model === "") {
-            return refuse("invalid_request_error", "Field 'model' (string) is required.", "model");
-          }
-          // Admission compares exact ids, so a misspelt one would refuse the run it should protect.
-          // Read it now: a cached catalogue could still list a model that has been removed.
-          const served = await listModels().catch(() => null);
-          if (served === null) {
-            lctx.status = 502;
-            lctx.outcome = "upstream_unavailable";
-            lctx.errorClass = "upstream_unavailable";
-            sendError(res, makeError("upstream_unavailable", { message: "The model catalogue could not be read, so no hold was changed. Try again." }));
-            return;
-          }
-          if (!served.some((entry) => entry.key === model)) {
-            return refuse("invalid_request_error", "Field 'model' must be the exact id of a model in the current catalogue (GET /v1/models).", "model");
+          let serves: ModelHoldFor;
+          if (key !== undefined) {
+            // A key that cannot be served would refuse the run it should protect. A static key has no unique alias.
+            const record = model === undefined && typeof key === "string" ? lookupActiveKeyByAlias(key) : null;
+            if (typeof key !== "string" || record === null || record.tier !== "owner" || record.maxParallel <= 0
+                || !["admin", "agent", "ask", "inference"].includes(record.scope)) {
+              return refuse("invalid_request_error", "Field 'key' must be the exact alias of an active minted owner key that may call models, without 'model'.", "key");
+            }
+            if (record.expiresAt !== null && Date.parse(record.expiresAt) < Date.now() + ttlSeconds * 1000) {
+              return refuse("invalid_request_error", "The key expires before the hold would end.", "ttlSeconds");
+            }
+            serves = { key };
+          } else {
+            if (typeof model !== "string" || model === "") {
+              return refuse("invalid_request_error", "Field 'model' or 'key' (string) is required.", "model");
+            }
+            // Admission compares exact ids, so a misspelt one would refuse the run it should protect.
+            // Read it now: a cached catalogue could still list a model that has been removed.
+            const served = await listModels().catch(() => null);
+            if (served === null) {
+              lctx.status = 502;
+              lctx.outcome = "upstream_unavailable";
+              lctx.errorClass = "upstream_unavailable";
+              sendError(res, makeError("upstream_unavailable", { message: "The model catalogue could not be read, so no hold was changed. Try again." }));
+              return;
+            }
+            if (!served.some((entry) => entry.key === model)) {
+              return refuse("invalid_request_error", "Field 'model' must be the exact id of a model in the current catalogue (GET /v1/models).", "model");
+            }
+            serves = { model };
           }
           // Nothing below awaits: a window that opens later sees the hold, and one already opening is seen here.
           if (maintenanceWindow?.isBusy() === true || controller.maintenanceScopeNow() === "exclusive") {
             return refuse("server_busy", "An exclusive maintenance fence is active; set the model hold when it has ended.");
           }
           try {
-            controller.setModelHold(model, ttlSeconds * 1000);
+            controller.setModelHold(serves, ttlSeconds * 1000);
           } catch (error) {
             if (!(error instanceof ModelHoldConflictError)) throw error;
-            return refuse("invalid_request_error", "A model hold for another model is active. Lift it first with {\"on\":false}.", "model");
+            return refuse("invalid_request_error", "A hold for another model or key is active. Lift it first with {\"on\":false}.", "key" in serves ? "key" : "model");
           }
         }
       }
@@ -8871,6 +9070,7 @@ export async function handleRequest(
         console.error("[credential-lifecycle] failed to record successful key use", err);
       }
     }
+    settleEnergy(lctx); // audio and images; the rest are done already
     if (!suppressRequestTelemetry) emitRequestTelemetry(lctx, cfg, logThis);
   }
 }

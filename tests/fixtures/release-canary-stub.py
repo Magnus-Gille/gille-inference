@@ -7,7 +7,7 @@ json_float, external_html, relative_script, data_url_html, spaced_word, trailing
 no_timings, no_reasoning_fields, blank_reasoning, huge_body, endless_stream, partial_draft,
 srcset_mixed, srcset_data, srcset_encoded, slow_headers, late_done, off_missing, bool_timings,
 long_line, wrong_model, no_model, js_data, flat_reasoning_off, flat_reasoning_high, contradicted_image,
-svg_namespace, cr_lines, crlf_lines, strict_effort (rejects reasoning_effort "off"), effort_low_only (thinks on "off", answers on "low" with max_tokens >= 512), floor_prompt (prompt_tokens >= 168), slow_image (appends each POST to <port-file>.posts), thinking_budget (empty content, reasoning only, finish_reason length, unless max_tokens >= 512). loom_crossed (loom_030, but every parallel answer starts with the first code seen), loom_caching (reuses a repeated prompt even when asked not to), loom_fixed_seed (ignores the seed), loom_garbled (sampled answers are wrong). Mode "proxy" just records any request it receives to <port-file>.hits.
+svg_namespace, cr_lines, crlf_lines, strict_effort (rejects reasoning_effort "off"), effort_low_only (thinks on "off", answers on "low" with max_tokens >= 512), floor_prompt (prompt_tokens >= 168), slow_image (appends each POST to <port-file>.posts), thinking_budget (empty content, reasoning only, finish_reason length, unless max_tokens >= 512). loom_crossed (loom_030, but every parallel answer starts with the first code seen), loom_caching (reuses a repeated prompt even when asked not to), loom_thinking (loom_030, but reasons when asked to and reuses a reasoned turn only when the reasoning comes back), loom_fixed_seed (ignores the seed), loom_garbled (sampled answers are wrong). Mode "proxy" just records any request it receives to <port-file>.hits.
 """
 import base64
 import http.server
@@ -53,6 +53,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
         content = body["messages"][-1]["content"]
         text = content if isinstance(content, str) else json.dumps(content)
         prompt_tokens = max(1, len(text) // 4)
+        if MODE == "refused":
+            data = b'{"error":{"message":"text service is stopping"}}'
+            self.send_response(503)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+            return
         if MODE == "tiny_prompt":
             prompt_tokens = 12
         if MODE == "floor_prompt":
@@ -92,6 +99,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if (body.get("cache_prompt") or MODE == "loom_caching") and body["messages"][0]["content"] in PROMPTS:
                 cached = 1000
             PROMPTS.add(body["messages"][0]["content"])
+            self.thinks = MODE == "loom_thinking" and (body.get("chat_template_kwargs") or {}).get("enable_thinking") is True
+            if self.thinks and len(body["messages"]) > 1 and body["messages"][1].get("reasoning_content") != "Hm. ":
+                cached = 0
             return self.stream(prompt_tokens, (CODES[0] if MODE == "loom_crossed" else CODES[-1]) if code else "", cached)
         greedy = body.get("temperature") == 0 or body.get("top_k") == 1
         if "17 * 23" in text:
@@ -185,6 +195,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         words = ["Once", " upon", " a", " time"]
         if LOOM:
             words = [code, *words * 20][not code:]
+        if self.thinks:
+            write(b'data: {"choices": [{"delta": {"reasoning_content": "Hm. "}}]}\n\n')
         for word in words:
             if LOOM:
                 time.sleep(0.005)
@@ -193,6 +205,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if MODE == "stream_error":
                 write(b'data: {"error": {"message": "slot died"}}\n\n')
                 return
+        if self.thinks:
+            write(b'data: {"choices": [{"delta": {}, "finish_reason": "stop"}]}\n\n')
         tail = {**({"model": self.model} if self.model else {}), "choices": [], "usage": {"prompt_tokens": prompt_tokens, "completion_tokens": 4},
                 "timings": {"predicted_per_second": 42.0, "prompt_per_second": 900.0, "draft_n": 10, "draft_n_accepted": 7}}
         if MODE in ("no_timings", "loom_buffered") or LOOM:

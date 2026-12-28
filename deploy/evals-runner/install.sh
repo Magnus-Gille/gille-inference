@@ -3,9 +3,9 @@
 #
 # Owner-run as root on the M5, from a copy of this file at the accepted commit:
 #   sudo bash /root/evals-runner-install.sh plan <sha>      read-only preflight, changes nothing
-#   sudo bash /root/evals-runner-install.sh install <sha>   provision, mint the key, start, verify
+#   sudo bash /root/evals-runner-install.sh install <sha>   provision, mint the keys, start, verify
 #   sudo bash /root/evals-runner-install.sh verify          re-run the checks
-#   sudo bash /root/evals-runner-install.sh remove          stop and remove the units; data and key stay
+#   sudo bash /root/evals-runner-install.sh remove          stop and remove the units; data and keys stay
 set -euo pipefail
 export LC_ALL=C
 umask 022
@@ -27,13 +27,17 @@ SOURCE_REPO=https://github.com/Magnus-Gille/gille-inference.git
 LIVE_TREE=/home/magnus/home-server-eval
 LIVE_DB=/var/lib/gille-inference/gateway/data/eval.db
 MODELS=qwen4-35b-a3b,muse-glimmer-1.5-30b,nemochonk-nano-95b-a7b
+# For model tests (MODEL_TESTS in runner.py). A separate key, so that the one replays use stays as
+# narrow as it is and need not be replaced.
+TEST_MODELS=$MODELS,nemochonk-nano-95b-a7b-gufo,qwen38-27b,qwen4-35b-a3b-loom,mellum,clef-flash,vibethinker-3b
 KEY_TTL=7776000   # 90 days
 # Defaults for the M5; CI installs with other values.
 OWNER=${OWNER:-magnus}
 IMAGE_SIZE=${IMAGE_SIZE:-20G}
 MIN_AVAILABLE_GIB=${MIN_AVAILABLE_GIB:-32}   # this unit's 12 GiB cap plus the host's 20 GiB reserve
 REPOS=${REPOS:-gille-inference munin-memory hugin grimnir tokenatlas}
-KEY_FILE=${KEY_FILE:-}                       # use this key instead of minting one
+KEY_FILE=${KEY_FILE:-}                       # use these keys instead of minting them
+TEST_KEY_FILE=${TEST_KEY_FILE:-}
 GATEWAY_ADDR=${GATEWAY_ADDR:-}
 
 die() { echo "ABORT: $*" >&2; exit 1; }
@@ -43,7 +47,7 @@ if [ "$ACTION" = remove ]; then
   systemctl stop 'gille-evals@*.service' gille-evals-fetch.service gille-evals-gw.socket gille-evals-gw.service 2>/dev/null || true
   rm -f "$UNITS"/gille-evals{@.service,.timer,-gw.socket,-gw.service,-fetch.service}
   systemctl daemon-reload
-  echo "== removed the units. Left: $STATE, $IMAGE, the accounts and the key (revoke it: README \"Remove\")"
+  echo "== removed the units. Left: $STATE, $IMAGE, the accounts and the keys (revoke them: README \"Remove\")"
   exit 0
 fi
 
@@ -54,7 +58,9 @@ verify() {
     [ "$(getent passwd "$a" | cut -d: -f7)" = /usr/sbin/nologin ] || die "$a has a login shell"
     case $(sudo -n -l -U "$a" 2>&1 || true) in *"not allowed to run sudo"*) ;; *) die "$a may run sudo" ;; esac
   done
-  [ "$(stat -c '%u %a' "$ETC/key")" = "0 600" ] || die "$ETC/key is not root-only"
+  for a in key model-test-key; do
+    [ "$(stat -c '%u %a' "$ETC/$a")" = "0 600" ] || die "$ETC/$a is not root-only"
+  done
   findmnt -n -o OPTIONS "$STATE" | grep -q nosuid || die "$STATE is not mounted"
   problem=$(find "$LIB" /usr/local/bin/m5-evals \( ! -user root -o -perm /022 \) -print -quit)
   [ -z "$problem" ] || die "$problem is not root-owned"
@@ -85,7 +91,7 @@ if [ -z "${EVALS_STAGE:-}" ]; then
   mkdir "$stage/src"
   cleangit -C "$stage/repo" archive "$SHA" deploy/evals-runner | tar -x -C "$stage/src" --no-same-owner
   EVALS_STAGE=$stage OWNER=$OWNER IMAGE_SIZE=$IMAGE_SIZE MIN_AVAILABLE_GIB=$MIN_AVAILABLE_GIB REPOS=$REPOS \
-    KEY_FILE=$KEY_FILE GATEWAY_ADDR=$GATEWAY_ADDR bash "$stage/src/deploy/evals-runner/install.sh" "$ACTION" "$SHA"
+    KEY_FILE=$KEY_FILE TEST_KEY_FILE=$TEST_KEY_FILE GATEWAY_ADDR=$GATEWAY_ADDR bash "$stage/src/deploy/evals-runner/install.sh" "$ACTION" "$SHA"
   exit
 fi
 SRC=$(cd "$(dirname "$0")" && pwd -P)
@@ -100,17 +106,55 @@ id "$OWNER" >/dev/null || die "no account $OWNER"
 [[ $GATEWAY_ADDR =~ ^([0-9]{1,3}(\.[0-9]{1,3}){3}):[0-9]+$ ]] || die "no gateway address (got '$GATEWAY_ADDR')"
 GATEWAY_IP=${BASH_REMATCH[1]}
 curl -fsS --max-time 5 -o /dev/null "http://$GATEWAY_ADDR/healthz" || die "the gateway at $GATEWAY_ADDR does not answer"
-[ -n "$KEY_FILE" ] || [ -f "$ETC/key" ] || [ -f "$LIVE_DB" ] || die "no gateway keystore at $LIVE_DB"
+{ [ -n "$KEY_FILE" ] || [ -f "$ETC/key" ]; } && { [ -n "$TEST_KEY_FILE" ] || [ -f "$ETC/model-test-key" ]; } \
+  || [ -f "$LIVE_DB" ] || die "no gateway keystore at $LIVE_DB"
 if [ ! -f "$IMAGE" ]; then
   free=$(df -B1 --output=avail /var/lib | tail -n1)
   [ "$free" -gt $(( $(numfmt --from=iec "$IMAGE_SIZE") + 5 * 1024 ** 3 )) ] || die "too little disk for $IMAGE_SIZE"
 fi
-case $(systemctl show -p ActiveState --value gille-evals@run.service) in
-  active|activating) die "a run is active: m5-evals pause, wait for it to end, then install" ;; esac
+run_active() { case $(systemctl show -p ActiveState --value gille-evals@run.service) in active|activating) ;; *) return 1 ;; esac; }
+ACTIVE="a run is active: m5-evals pause, wait for it to end, then install"
+! run_active || die "$ACTIVE"
 echo "preflight OK: gateway $GATEWAY_ADDR, owner $OWNER, state $IMAGE_SIZE, repos $REPOS"
 [ "$ACTION" = install ] || exit 0
+# First, so that a failed mint leaves the installed queue as it was.
+echo "== Keys"
+install -d -m 0700 "$ETC"
+provide_key() {   # file in $ETC, key file to use instead of minting, alias prefix, models
+  local alias
+  if [ -n "$2" ]; then install -m 0600 "$2" "$ETC/$1"; rm -f "$ETC/$1.models"; return; fi
+  if [ -f "$ETC/$1" ]; then
+    echo "$1 kept"
+    # A key keeps the models it was minted with. No record: minted before this was written down.
+    [ ! -f "$ETC/$1.models" ] || [ "$(cat "$ETC/$1.models")" = "$4" ] \
+      || echo "NOTE: $1 is for $(cat "$ETC/$1.models"), this version wants $4: rotate it (README, \"Keys\")"
+    return
+  fi
+  # Owner tier because guests are refused instead of queued and see no occupancy; scope inference
+  # because the runner needs nothing else. Same mint sandbox as deploy/hermes-voice/install.sh.
+  alias=$3-$(date -u +%Y%m%d%H%M)
+  ( umask 077
+    systemd-run --wait --pipe --collect --quiet --uid=gille-gateway --gid=gille-gateway \
+      -p ProtectHome=tmpfs -p BindReadOnlyPaths="$LIVE_TREE" -p WorkingDirectory="$LIVE_TREE" \
+      -p BindPaths="$(dirname "$LIVE_DB"):$LIVE_TREE/data" \
+      -p NoNewPrivileges=yes -p PrivateTmp=yes -p ProtectSystem=strict -p ReadWritePaths="$(dirname "$LIVE_DB")" \
+      -p EnvironmentFile=-/etc/gille-inference/gateway/gateway.env -p UMask=0077 -p PrivateNetwork=yes \
+      -p PrivateDevices=yes -p CapabilityBoundingSet= -p RestrictSUIDSGID=yes \
+      /usr/bin/env EVAL_DB_PATH="$LIVE_DB" HOME=/tmp "$LIVE_TREE/node_modules/.bin/tsx" src/homeserver/cli.ts \
+        keys mint --alias "$alias" --tier owner --scope inference --models "$4" \
+        --rpm 600 --tpm 0 --daily 0 --parallel 2 --ttl "$KEY_TTL" \
+      | grep -Eo '^ *hs_owner_[A-Za-z0-9_-]{43} *$' | tr -d ' \n' > "$ETC/$1.new" ) \
+    || { rm -f "$ETC/$1.new"; die "could not mint $1; if keys list shows $alias, revoke it"; }
+  echo "$4" > "$ETC/$1.models"
+  mv "$ETC/$1.new" "$ETC/$1"
+  echo "minted $alias (90 days)"
+}
+provide_key key "$KEY_FILE" gille-evals "$MODELS"
+provide_key model-test-key "$TEST_KEY_FILE" gille-evals-models "$TEST_MODELS"
+
 # No plan may start until the new install is fetched and verified.
 systemctl stop gille-evals.timer 2>/dev/null || true
+! run_active || { systemctl start gille-evals.timer; die "$ACTIVE"; }   # started since the preflight
 
 echo "== Accounts"
 for a in "$ACCT" "$FETCH"; do
@@ -158,32 +202,6 @@ for u in gille-evals@.service gille-evals.timer gille-evals-gw.socket gille-eval
     -e "s|@GATEWAY_IP@|$GATEWAY_IP|" -e "s|@REPOS@|$REPOS|" "$SRC/$u" > "$UNITS/$u.new"
   chmod 0644 "$UNITS/$u.new"; mv "$UNITS/$u.new" "$UNITS/$u"
 done
-
-echo "== Key"
-install -d -m 0700 "$ETC"
-if [ -n "$KEY_FILE" ]; then
-  install -m 0600 "$KEY_FILE" "$ETC/key"
-elif [ ! -f "$ETC/key" ]; then
-  # Owner tier because guests are refused instead of queued and see no occupancy; scope inference
-  # because the runner needs nothing else. Same mint sandbox as deploy/hermes-voice/install.sh.
-  alias=gille-evals-$(date -u +%Y%m%d%H%M)
-  ( umask 077
-    systemd-run --wait --pipe --collect --quiet --uid=gille-gateway --gid=gille-gateway \
-      -p ProtectHome=tmpfs -p BindReadOnlyPaths="$LIVE_TREE" -p WorkingDirectory="$LIVE_TREE" \
-      -p BindPaths="$(dirname "$LIVE_DB"):$LIVE_TREE/data" \
-      -p NoNewPrivileges=yes -p PrivateTmp=yes -p ProtectSystem=strict -p ReadWritePaths="$(dirname "$LIVE_DB")" \
-      -p EnvironmentFile=-/etc/gille-inference/gateway/gateway.env -p UMask=0077 -p PrivateNetwork=yes \
-      -p PrivateDevices=yes -p CapabilityBoundingSet= -p RestrictSUIDSGID=yes \
-      /usr/bin/env EVAL_DB_PATH="$LIVE_DB" HOME=/tmp "$LIVE_TREE/node_modules/.bin/tsx" src/homeserver/cli.ts \
-        keys mint --alias "$alias" --tier owner --scope inference --models "$MODELS" \
-        --rpm 600 --tpm 0 --daily 0 --parallel 2 --ttl "$KEY_TTL" \
-      | grep -Eo '^ *hs_owner_[A-Za-z0-9_-]{43} *$' | tr -d ' \n' > "$ETC/key.new" ) \
-    || { rm -f "$ETC/key.new"; die "could not mint the key; if keys list shows $alias, revoke it"; }
-  mv "$ETC/key.new" "$ETC/key"
-  echo "minted $alias (90 days)"
-else
-  echo "key kept"
-fi
 
 echo "== Start"
 systemctl daemon-reload

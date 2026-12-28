@@ -197,12 +197,8 @@ function startCapabilityServer(
   });
 }
 
-/** A URL nothing is listening on (server opened then immediately closed), for negative probes. */
-async function closedPortUrl(): Promise<string> {
-  const srv = await startOkServer();
-  await srv.close();
-  return srv.url;
-}
+/** A URL nothing is listening on, for negative probes. Below the range that the system hands out for port 0. */
+const CLOSED_PORT_URL = "http://127.0.0.1:23517/healthz";
 
 /**
  * Runs the script via async spawn(), NOT spawnSync(). This test file's fixture HTTP servers run
@@ -636,7 +632,7 @@ describe("scripts/deploy-gateway.sh", () => {
     const src = initSourceRepo();
     const remote = tmpDir("dg-remote-");
     const local = await startOkServer();
-    const badTailnet = await closedPortUrl();
+    const badTailnet = CLOSED_PORT_URL;
     const r = await runScript(
       "deploy",
       src,

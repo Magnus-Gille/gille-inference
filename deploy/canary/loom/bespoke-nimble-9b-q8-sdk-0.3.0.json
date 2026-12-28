@@ -1,0 +1,160 @@
+{
+  "preset": "nimble",
+  "sdk": {
+    "version": "0.3.0",
+    "commit": "e2c41a720363911c04606ce0f4417e2d55630352",
+    "wheelUrl": "https://files.pythonhosted.org/packages/9b/c1/86a4c6bb87d11966dc53990c1063c4dde1e7f3c5cf3efb9e03d5c75c3cc5/hrx_loom-0.3.0-py3-none-manylinux_2_39_x86_64.whl",
+    "wheelSha256": "6252bb0df262351175bdb2c4aaca22ffa63d80d791659aa4d2fa5c92a0af426f"
+  },
+  "files": [
+    {
+      "path": "bin/libiree.so",
+      "bytes": 4486248,
+      "sha256": "99b699686b7a67dd44e50c1c90b7f0eb4e38cba3d494fec4f5dbcd02a1a72b3c",
+      "wheelMember": "hrx_loom-0.3.0.data/scripts/libiree.so"
+    },
+    {
+      "path": "bin/libloomc.so",
+      "bytes": 27478712,
+      "sha256": "ca096ab447d6933337cd2591175516f32569fc282b1eccb331c619b2538ec61e",
+      "wheelMember": "hrx_loom-0.3.0.data/scripts/libloomc.so"
+    },
+    {
+      "path": "bin/loom-serve",
+      "bytes": 2607256,
+      "sha256": "1db8c4d0cdf4787af6a685dd945802eb559e15e3948a931b446fb6a6570fa71d",
+      "wheelMember": "hrx_loom-0.3.0.data/scripts/loom-serve"
+    },
+    {
+      "path": "package/model.json",
+      "bytes": 1579,
+      "sha256": "72c4a62a91b8cd477ed6ea0c14a3e62bac3fb6e3f5d0ee2c463f7b865a1676ff",
+      "linkFrom": "/home/magnus/nimble-infer-731/loom-package/model.json"
+    },
+    {
+      "path": "package/program/control.loom",
+      "bytes": 24588,
+      "sha256": "c7e2457d5a85882be0fbd0b45df31e1b1ff7f045c6c206882456504dbaa54b9a",
+      "linkFrom": "/home/magnus/nimble-infer-731/loom-package/program/control.loom"
+    },
+    {
+      "path": "package/program/nimble_gpu.loom",
+      "bytes": 513248,
+      "sha256": "1e4a80e48f16567290b5fcbc9dc7461e8b52884083288b435b7e742dc9934f63",
+      "linkFrom": "/home/magnus/nimble-infer-731/loom-package/program/nimble_gpu.loom"
+    },
+    {
+      "path": "package/program/prepare.loom",
+      "bytes": 5505,
+      "sha256": "e67bc5b8e75152d2ddc6f7355888ac87ab5f685b4f4287b71757c5da8d5c4322",
+      "linkFrom": "/home/magnus/nimble-infer-731/loom-package/program/prepare.loom"
+    },
+    {
+      "path": "package/program/weights.loom",
+      "bytes": 163,
+      "sha256": "c8dae9b2fa1b62bd412d1fee4ff4c4f34304825b7615fa800c29145149a2a682",
+      "linkFrom": "/home/magnus/nimble-infer-731/loom-package/program/weights.loom"
+    },
+    {
+      "path": "package/parameter/Bespoke-Nimble-9B-Q8_0.gguf",
+      "bytes": 9527500992,
+      "sha256": "581570422601c2b1d7e4ca215bde8b24c9b6925307f6cf08c616e1999b1ae17a",
+      "linkFrom": "/home/magnus/nimble-infer-731/Bespoke-Nimble-9B-Q8_0.gguf"
+    },
+    {
+      "path": "package/checkpoint/LICENSE",
+      "bytes": 11544,
+      "sha256": "bbedc3fda3305820b977265f01b8619d87570a6739de3a5582c3464840f1e57a",
+      "url": "https://huggingface.co/bespokelabs/Bespoke-Nimble-9B/resolve/bd792f44ec8e265be861bfcdf4e05967ffe0e858/LICENSE",
+      "linkFrom": "/home/magnus/systemone-eval-20261008/models/Bespoke-Nimble-9B/LICENSE"
+    },
+    {
+      "path": "package/checkpoint/candidate_schema.py",
+      "bytes": 3170,
+      "sha256": "f695b402c473a9a50ff98c3cc5041fa337ce524f0a429f9c7f6276275fd6a7b5",
+      "url": "https://huggingface.co/bespokelabs/Bespoke-Nimble-9B/resolve/bd792f44ec8e265be861bfcdf4e05967ffe0e858/candidate_schema.py",
+      "linkFrom": "/home/magnus/systemone-eval-20261008/models/Bespoke-Nimble-9B/candidate_schema.py"
+    },
+    {
+      "path": "package/checkpoint/chat_template.jinja",
+      "bytes": 7756,
+      "sha256": "a4aee8afcf2e0711942cf848899be66016f8d14a889ff9ede07bca099c28f715",
+      "url": "https://huggingface.co/bespokelabs/Bespoke-Nimble-9B/resolve/bd792f44ec8e265be861bfcdf4e05967ffe0e858/chat_template.jinja",
+      "linkFrom": "/home/magnus/systemone-eval-20261008/models/Bespoke-Nimble-9B/chat_template.jinja"
+    },
+    {
+      "path": "package/checkpoint/extended_schema.py",
+      "bytes": 8381,
+      "sha256": "fb51ac3d51922bb93caa207a34493d6addaa22c9ec1c26df594ba9d46f7a2285",
+      "url": "https://huggingface.co/bespokelabs/Bespoke-Nimble-9B/resolve/bd792f44ec8e265be861bfcdf4e05967ffe0e858/extended_schema.py",
+      "linkFrom": "/home/magnus/systemone-eval-20261008/models/Bespoke-Nimble-9B/extended_schema.py"
+    },
+    {
+      "path": "package/checkpoint/parallel_schema.py",
+      "bytes": 6628,
+      "sha256": "a0a0f94d0f65e972bc20d088678ad3d595ff1c42b9c0d78f96034526303f63fc",
+      "url": "https://huggingface.co/bespokelabs/Bespoke-Nimble-9B/resolve/bd792f44ec8e265be861bfcdf4e05967ffe0e858/parallel_schema.py",
+      "linkFrom": "/home/magnus/systemone-eval-20261008/models/Bespoke-Nimble-9B/parallel_schema.py"
+    },
+    {
+      "path": "package/checkpoint/schema_config.json",
+      "bytes": 22468,
+      "sha256": "8270da0e2ed5fdaad186377876d3ebc702b8bd551a13732a379523791d064da5",
+      "url": "https://huggingface.co/bespokelabs/Bespoke-Nimble-9B/resolve/bd792f44ec8e265be861bfcdf4e05967ffe0e858/schema_config.json",
+      "linkFrom": "/home/magnus/systemone-eval-20261008/models/Bespoke-Nimble-9B/schema_config.json"
+    },
+    {
+      "path": "package/checkpoint/serving_config.json",
+      "bytes": 5536,
+      "sha256": "bdbc9471b3e62e3b57ef48274f354aac9c18bc4432fd2497b7cd329b17617676",
+      "url": "https://huggingface.co/bespokelabs/Bespoke-Nimble-9B/resolve/bd792f44ec8e265be861bfcdf4e05967ffe0e858/serving_config.json",
+      "linkFrom": "/home/magnus/systemone-eval-20261008/models/Bespoke-Nimble-9B/serving_config.json"
+    },
+    {
+      "path": "package/checkpoint/serving_schema.py",
+      "bytes": 1031,
+      "sha256": "17b81d6cc3e26ec501e24f1609615f2386f974b618119b7a7102319c330c31ac",
+      "url": "https://huggingface.co/bespokelabs/Bespoke-Nimble-9B/resolve/bd792f44ec8e265be861bfcdf4e05967ffe0e858/serving_schema.py",
+      "linkFrom": "/home/magnus/systemone-eval-20261008/models/Bespoke-Nimble-9B/serving_schema.py"
+    },
+    {
+      "path": "package/checkpoint/temperature_config.json",
+      "bytes": 294,
+      "sha256": "9fce83f9c8b88e7ef7f9dbc27adb1a9bd927755dbb93ad67a687df14e44e2113",
+      "url": "https://huggingface.co/bespokelabs/Bespoke-Nimble-9B/resolve/bd792f44ec8e265be861bfcdf4e05967ffe0e858/temperature_config.json",
+      "linkFrom": "/home/magnus/systemone-eval-20261008/models/Bespoke-Nimble-9B/temperature_config.json"
+    },
+    {
+      "path": "package/checkpoint/tokenizer.json",
+      "bytes": 19989325,
+      "sha256": "06b9509352d2af50381ab2247e083b80d32d5c0aba91c272ca9ff729b6a0e523",
+      "url": "https://huggingface.co/bespokelabs/Bespoke-Nimble-9B/resolve/bd792f44ec8e265be861bfcdf4e05967ffe0e858/tokenizer.json",
+      "linkFrom": "/home/magnus/systemone-eval-20261008/models/Bespoke-Nimble-9B/tokenizer.json"
+    },
+    {
+      "path": "package/checkpoint/tokenizer_config.json",
+      "bytes": 1125,
+      "sha256": "9cf04fffe3d8c3b85e439fb35c7acad0761ab51c422a8c4256d9f887c3a0be7d",
+      "url": "https://huggingface.co/bespokelabs/Bespoke-Nimble-9B/resolve/bd792f44ec8e265be861bfcdf4e05967ffe0e858/tokenizer_config.json",
+      "linkFrom": "/home/magnus/systemone-eval-20261008/models/Bespoke-Nimble-9B/tokenizer_config.json"
+    },
+    {
+      "path": "package/adapter/systemone-native-server.py",
+      "bytes": 13271,
+      "sha256": "1d902afdc030428487aeb0b51cf4bb3ba67d5ea54c3226c0c4a435ff90242747",
+      "repoFile": "scripts/systemone-native-server.py"
+    },
+    {
+      "path": "package/adapter/systemone-nimble-llama.py",
+      "bytes": 13112,
+      "sha256": "ce69f71d6c0cf84fc10a2dec3ab40027b6f0e2b03f5897a469959202fb631085",
+      "repoFile": "scripts/systemone-nimble-llama.py"
+    },
+    {
+      "path": "package/adapter/systemone-nimble-loom.py",
+      "bytes": 12088,
+      "sha256": "b0df7d6b63854e950b9b9317f6b43a0d894a79d10405a083dd15ea6214490294",
+      "repoFile": "scripts/systemone-nimble-loom.py"
+    }
+  ]
+}

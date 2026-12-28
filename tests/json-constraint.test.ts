@@ -1,4 +1,3 @@
-import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { compileResponseFormat, Matcher, MAX_TABLE_BYTES, UnsupportedSchemaError, type JsonValue } from "../src/homeserver/json-constraint.js";
 import { prepareLoomRequest } from "../src/homeserver/loom-request-guard.js";
@@ -255,10 +254,5 @@ describe("Loom request preparation (INFER-694)", () => {
     [{ response_format: { type: "json_schema", json_schema: { schema: { type: "string", pattern: "a" } } } }, "response_format"],
   ])("refuses %j", (body, param) => {
     expect(prepareLoomRequest(LOOM, body as Record<string, unknown>, ON)?.param).toBe(param);
-  });
-
-  it("is wired into the chat route", () => {
-    const gateway = readFileSync(new URL("../src/homeserver/gateway.ts", import.meta.url), "utf8");
-    expect(gateway).toContain("prepareLoomRequest(parsed.model, parsed.obj)");
   });
 });

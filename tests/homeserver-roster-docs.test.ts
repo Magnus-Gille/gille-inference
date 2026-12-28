@@ -12,7 +12,6 @@ const servedModelIds = [
   "vibethinker-3b",
   "qwen3-coder-next-80b",
   "gpt-oss-120b",
-  "qwen35-122b-a10b",
   "muse-glimmer-30b",
   "muse-glimmer-1.5-30b",
   "nemotron-3.5-lightning-30b-a3b",
@@ -20,6 +19,7 @@ const servedModelIds = [
   "qwen4-35b-a3b",
   "qwen4-35b-a3b-loom",
   "nemochonk-nano-95b-a7b",
+  "nemochonk-nano-95b-a7b-gufo",
   "ornith-1.5-35b",
 ] as const;
 
@@ -35,6 +35,9 @@ describe("production roster documentation", () => {
       expect(portalRoster, `portal roster is missing ${modelId}`).toContain(modelId);
       expect(readmeRoster, `homeserver README roster is missing ${modelId}`).toContain(modelId);
     }
+    // Retired (INFER-750): neither surface may offer it.
+    expect(portal).not.toContain("qwen35-122b-a10b");
+    expect(readmeRoster).not.toContain("qwen35-122b-a10b");
     for (const modelId of ["clef-flash", "bespoke-nimble-9b", "pplx-decider-v1-27b"]) {
       expect(portalRoster).toContain(modelId);
       expect(readmeRoster).toContain(modelId);

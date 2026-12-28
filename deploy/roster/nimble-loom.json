@@ -1,0 +1,14 @@
+{
+  "ticket": "INFER-731",
+  "action": "replace",
+  "spec": "deploy/specs/bespoke-nimble-9b-loom.yaml",
+  "resolve": {},
+  "ggufSha256": "581570422601c2b1d7e4ca215bde8b24c9b6925307f6cf08c616e1999b1ae17a",
+  "loom": {
+    "manifestSha256": "dc5b48ee54507fd145acde75f82c2ec922c7984e673a383bfa1488306c8214db",
+    "launcherSha256": "6169c26781c8ed8793ef5a59c6b46231e4ef8c8db7c85a1dd11a410b18243db7"
+  },
+  "windowSeconds": 1800,
+  "maxServed": 26,
+  "grantOnly": false
+}

@@ -80,7 +80,8 @@ let gatewayPort = 0;
 let stopGateway: (() => Promise<void>) | null = null;
 
 // A second gateway whose whisper URL points at a dead port (connection refused on every call).
-let deadPort = 0;
+// Below the range that the system hands out for port 0, so no parallel test file can get it.
+const deadPort = 23517;
 let downGatewayPort = 0;
 let stopDownGateway: (() => Promise<void>) | null = null;
 let offGatewayPort = 0;
@@ -97,15 +98,6 @@ beforeAll(async () => {
   const dir = mkdtempSync(join(tmpdir(), "hs-audio-test-"));
   initDb(join(dir, "test.db"));
   await startWhisper();
-
-  // A dead port for the upstream-down case.
-  await new Promise<void>((resolve) => {
-    const probe = createServer(() => {});
-    probe.listen(0, "127.0.0.1", () => {
-      deadPort = (probe.address() as { port: number }).port;
-      probe.close(() => resolve());
-    });
-  });
 
   process.env["LMSTUDIO_BASE_URL"] = "http://127.0.0.1:1/v1"; // unused by these tests
   process.env["HOMESERVER_HOST"] = "127.0.0.1";

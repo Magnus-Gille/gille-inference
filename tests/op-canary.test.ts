@@ -31,14 +31,14 @@ class CanaryM5 extends FakeM5 {
     const keyFile = this.keyFileFor(args);
     const secret = keyFile === null ? undefined : this.keyFiles.get(keyFile);
     const key = [...this.keys.values()].find((k) => k.secret === secret);
-    const status = key === undefined || key.status !== "active" ? 401 : key.scope === "admin" ? 200 : 403;
+    const status = key === undefined || key.status !== "active" ? 401 : key.scope === "maintenance" ? 200 : 403;
     const report = {
       dryRun: true,
       backendRequests: 0,
       gatewayRequests: 1,
       gatewayToolChoiceNone: true,
       ready: status === 200 && !this.windowActive,
-      problems: status === 200 ? [] : [`the key is not admin scope (HTTP ${status})`],
+      problems: status === 200 ? [] : [`the key is not maintenance scope (HTTP ${status})`],
       keyCheck: { httpStatus: status, admin: status === 200, windowActive: status === 200 ? this.windowActive : null, error: null },
       ticket: "INFER-583",
       model: "lfm3-1.7b",
@@ -130,7 +130,7 @@ function finishOnWait(host: CanaryM5, options: { clean?: boolean; selfRevoke?: b
 
 describe("op canary", () => {
   it("is registered next to gate-b", () => {
-    expect(procedures().map((p) => p.name)).toEqual(["gate-b", "canary", "roster", "roster-rec"]);
+    expect(procedures().map((p) => p.name)).toEqual(["gate-b", "canary", "roster", "roster-rec", "roster-rm", "roster-res"]);
   });
 
   it("runs start to verified finish in one command with one confirmation", async () => {

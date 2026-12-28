@@ -15,7 +15,7 @@ export const RUNNER_COMMIT = "a".repeat(40);
 export const GATEWAY_ORIGIN = "http://127.0.0.1:18080";
 
 /** Paths that exist only on the box; the working directory itself is never redirected. */
-const HOST_PATHS = ["/etc/gille-inference", "/var/lib", "/home/magnus", "/proc"];
+const HOST_PATHS = ["/etc/gille-inference", "/opt/gille-systemone-adapters", "/var/lib", "/home/magnus", "/proc"];
 
 export interface FakeHost {
   root: string;

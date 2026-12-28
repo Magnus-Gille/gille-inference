@@ -54,6 +54,11 @@ production roster transaction succeed.
 | `bespoke-nimble-9b` | [`bespokelabs/Bespoke-Nimble-9B`](https://huggingface.co/bespokelabs/Bespoke-Nimble-9B), revision `bd792f44ec8e265be861bfcdf4e05967ffe0e858` (release `v3-12026`); adapter SHA256 `1d902afdc030428487aeb0b51cf4bb3ba67d5ea54c3226c0c4a435ff90242747` | Apache-2.0. Native Python/ROCm adapter; the public spec is a placeholder and does not prove M5 readiness. |
 | `pplx-decider-v1-27b` | [`perplexity-ai/pplx-decider-v1-27b`](https://huggingface.co/perplexity-ai/pplx-decider-v1-27b), revision `5117a6c7fe73b19308dc1a6b0fb529a40c2ecad4` | Apache-2.0. Preserve the model's readout and decision temperature in the native adapter; its approximately 49 GiB BF16 weights plus working memory require a measured M5 check. |
 
+Versions of the Nimble adapter for llama.cpp and AMD Loom, with the same weights and contract, were
+measured on the M5 on 2026-12-28 and are not live. Loom was fastest and is the one prepared for the
+switch: see [the plan and result](nimble-llamacpp-plan.md). In the table, "adapter SHA256" is the hash
+of our `scripts/systemone-native-server.py`, not of the LoRA weights.
+
 Both IDs use the typed `/v1/systemone` contract. After a successful promotion, an existing
 customer key must receive an explicit grant for the exact ID through the atomic grant operation;
 the call then consumes that key's ordinary lifetime credits and existing rate quotas. A public

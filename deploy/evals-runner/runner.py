@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Run queued eval replays on the M5 (INFER-677). See README.md.
+"""Run queued eval replays and model tests on the M5 (INFER-677, INFER-748). See README.md.
 
 `runner.py run` is started by gille-evals.timer; `runner.py check` proves the unit's boundary.
 One plan at a time, oldest first. A plan names an evals checkout and arguments for its
-tools/replay/run_replay.py; this script supplies the paths, the gateway and the key. Everything it
-runs is resumable, so an interruption (reboot, stop, busy GPU) costs at most one trial.
+tools/replay/run_replay.py or for one of MODEL_TESTS; this script supplies the paths, the gateway and
+the key. Everything it runs is resumable, so an interruption (reboot, stop, busy GPU) costs at most
+one trial.
 """
 
 import hashlib
@@ -22,7 +23,11 @@ from pathlib import Path
 
 ROOT = Path("/var/lib/gille-evals")
 GATEWAY = "http://127.0.0.1:8080"
-NOT_IDLE, INFRA_STREAK = 4, 3   # run_replay.py's exit codes
+REPLAY = "tools/replay/run_replay.py"
+# Only ask the gateway and store the answers. A script that runs what a model wrote must not be added
+# here without the --sandbox requirement that replays have.
+MODEL_TESTS = ("tools/hard_tasks/run.py", "tools/small_models/run.py")
+NOT_IDLE, INFRA_STREAK = 4, 3   # exit codes of all of them
 MAX_INFRA_STOPS = 5
 NAME = re.compile(r"[a-z0-9][a-z0-9._-]{0,99}")
 OWN_FLAGS = ("--out", "--details-out", "--artifacts", "--run-key", "--repos-root", "--candidates-root")
@@ -42,8 +47,10 @@ def load_plan(path):
         plan = json.loads(raw)
     except ValueError as error:
         raise PlanError(f"not JSON: {error}") from None
-    if not isinstance(plan, dict) or set(plan) != {"evals", "args"}:
-        raise PlanError("a plan has exactly the keys evals and args")
+    if not isinstance(plan, dict) or set(plan) - {"script"} != {"evals", "args"}:
+        raise PlanError("a plan has the keys evals and args, and script for a model test")
+    if "script" in plan and plan["script"] not in MODEL_TESTS:
+        raise PlanError(f"script must be one of {', '.join(MODEL_TESTS)}")
     if not isinstance(plan["evals"], str) or not re.fullmatch(r"[0-9a-f]{40}", plan["evals"]):
         raise PlanError("evals must be a full commit SHA")
     args = plan["args"]
@@ -52,7 +59,7 @@ def load_plan(path):
     taken = sorted({a.split("=", 1)[0] for a in args} & set(OWN_FLAGS))
     if taken:
         raise PlanError(f"the runner sets {', '.join(taken)} itself")
-    if "--sandbox" not in args:
+    if "script" not in plan and "--sandbox" not in args:
         raise PlanError("a plan must have --sandbox: a trial could otherwise read answers and the gateway key")
     return plan, hashlib.sha256(raw).hexdigest()
 
@@ -79,9 +86,9 @@ def memory_available_kib():
 
 def command(plan, name, results, root=ROOT):
     checkout = root / "inbox" / "evals" / plan["evals"]
-    script = checkout / "tools" / "replay" / "run_replay.py"
+    script = checkout / plan.get("script", REPLAY)
     if not script.is_file():
-        raise PlanError(f"evals {plan['evals']} is not staged (m5-evals stage)")
+        raise PlanError(f"evals {plan['evals']} is not staged (m5-evals stage) or has no {plan.get('script', REPLAY)}")
     places = {"{evals}": checkout, "{repos}": root / "fetched" / "repos",
               "{deps}": root / "fetched" / "deps", "{plan}": root / "inbox" / "files" / name}
     args = []
@@ -89,23 +96,29 @@ def command(plan, name, results, root=ROOT):
         for placeholder, place in places.items():
             arg = arg.replace(placeholder, str(place))
         args.append(arg)
+    if "script" in plan:
+        return [sys.executable, "-u", str(script), *args, "--out", str(results / "rows.jsonl")]
     return [sys.executable, "-u", str(script), *args,
             "--repos-root", str(root / "fetched" / "repos"),
             "--out", str(results / "cases.jsonl"), "--details-out", str(results / "details.jsonl"),
             "--artifacts", str(results / "artifacts"), "--run-key", name]
 
 
-def gateway_key():
+def key_name(plan):
+    return "model-test-key" if "script" in plan else "gateway-key"
+
+
+def gateway_key(name):
     # No key in argv or in the unit's environment: systemd hands it over as a credential file.
-    return (Path(os.environ["CREDENTIALS_DIRECTORY"]) / "gateway-key").read_text().strip()
+    return (Path(os.environ["CREDENTIALS_DIRECTORY"]) / name).read_text().strip()
 
 
-def environment():
+def environment(key):
     kept = {k: v for k, v in os.environ.items()
             if k in ("PATH", "LANG", "TMPDIR", "OPENCODE_CONFIG_DIR") or k.startswith("GIT_CONFIG_")}
     home = Path(os.environ["TMPDIR"], "home")
     home.mkdir(mode=0o700, exist_ok=True)
-    return {**kept, "HOME": str(home), "M5_API_KEY": gateway_key(), "M5_GATEWAY_URL": GATEWAY,
+    return {**kept, "HOME": str(home), "M5_API_KEY": gateway_key(key), "M5_GATEWAY_URL": GATEWAY,
             "M5_GPU_LOCAL": "1"}   # tools/m5_idle.py: this key may not read host_snapshot
 
 
@@ -132,7 +145,7 @@ def run_plan(path, root=ROOT):
     log(f"{name}: starting")
     with open(results / "run.log", "ab") as output:
         code = subprocess.run(argv, stdout=output, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
-                              env=environment()).returncode
+                              env=environment(key_name(plan))).returncode
     if code == INFRA_STREAK:
         stops += 1
     log(f"{name}: exit {code}")
@@ -161,9 +174,10 @@ def clean_tmp():
         shutil.rmtree(entry)
 
 
-def gateway_status():
+def gateway_status(key, path="/v1/models", body=None):
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    request = urllib.request.Request(GATEWAY + "/v1/models", headers={"authorization": f"Bearer {gateway_key()}"})
+    request = urllib.request.Request(GATEWAY + path, data=body and json.dumps(body).encode(), headers={
+        "authorization": f"Bearer {gateway_key(key)}", "content-type": "application/json"})
     try:
         with opener.open(request, timeout=20) as answer:
             return answer.status
@@ -187,8 +201,13 @@ def check():
         if not holds:
             problems.append(what)
 
-    status = gateway_status()
-    expect(f"the gateway accepts the key (answer: {status})", status == 200)
+    for key in ("gateway-key", "model-test-key"):
+        status = gateway_status(key)
+        expect(f"the gateway accepts {key} (answer: {status})", status == 200)
+        # A name that no model has: a key without a model list would get another refusal, not an answer.
+        status = gateway_status(key, "/v1/chat/completions", {
+            "model": "not-on-any-list", "max_tokens": 1, "messages": [{"role": "user", "content": "x"}]})
+        expect(f"the gateway refuses {key} for a model that is not on its list (answer: {status})", status == 403)
     expect("no route to the internet", not reachable("1.1.1.1", 443))
     expect("no other local port", not reachable("127.0.0.1", 22))
     interfaces = sorted(name for _, name in socket.if_nameindex())
@@ -215,7 +234,7 @@ def check():
          "--tmpfs", "/tmp", "/usr/bin/true"], capture_output=True, text=True)
     expect(f"bubblewrap works in this unit {sandbox.stderr.strip()}", sandbox.returncode == 0)
     opencode = shutil.which("opencode")
-    version = opencode and subprocess.run([opencode, "--version"], capture_output=True, text=True, env=environment()).stdout.strip()
+    version = opencode and subprocess.run([opencode, "--version"], capture_output=True, text=True, env=environment("gateway-key")).stdout.strip()
     expect(f"OpenCode starts ({version})", bool(version))
     return 1 if problems else 0
 
@@ -232,8 +251,15 @@ def run():
             return 0
         if read_status(ROOT / "results" / path.stem).get("state") in ("done", "failed"):
             continue
-        status = gateway_status()
-        if status != 200:   # expired key or gateway down: waiting costs nothing, a failed plan is final
+        try:
+            key = key_name(load_plan(path)[0])
+        except PlanError:
+            key = "gateway-key"   # run_plan reports what is wrong
+        status = gateway_status(key)
+        if status == 401:   # only plans of this kind have to wait for a new key
+            log(f"{path.stem} waits: the gateway does not accept {key}")
+            continue
+        if status != 200:   # gateway down: waiting costs nothing, a failed plan is final
             log(f"waiting: the gateway answers {status}")
             return 0
         clean_tmp()
