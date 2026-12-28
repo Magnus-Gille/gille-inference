@@ -69,20 +69,31 @@ on the M5.
 Each step needs the M5 write lock. Steps 3 and 5 also need the owner's typed line.
 
 1. **Check the installed package.** The adapter file must have the SHA256 above.
-2. **Convert** on the CPU, with the converter from the llama.cpp commit above and `--outtype q8_0`.
-   Name the package directory `Bespoke-Nimble-9B`, because its name is stored in the file. Needs about
-   30 GB of free memory (the merged LoRA tensors alone are 28 GB), 10 GB of disk for the result and the
-   base weights (19 GB, already there for today's adapter). The result should have SHA256
-   `cd71a80a8a5edba9d756b32ac298bfa21fdae266cf93c90820e1e8f164685068`.
-   That reference was made in the cloud with PyTorch 2.16.0 on CPU and a wrapper that computes each LoRA
-   product when it is written, to fit in 15 GB. On a small model the wrapper gave the same bytes as the
-   unmodified converter; the full model was not compared. If the hash differs, compare the tensors
-   before going on.
-3. **Measure** in an owner-approved GPU window (`docs/gpu-window-launcher.md`), old adapter first and
-   then the new one, with the same requests:
-   - 1, 3, 4, 8 and 16 questions with about 200, 2,000 and 7,500 tokens of state, 20 warm calls each
-   - the first call after load, and peak memory
+2. **Convert** on the CPU, before the window, with `scripts/nimble-convert-gguf.py` and an unchanged
+   checkout of the llama.cpp commit above. It checks every input and keeps the result only when it has
+   SHA256 `cd71a80a8a5edba9d756b32ac298bfa21fdae266cf93c90820e1e8f164685068`. It needs about 7 GB of
+   memory, the base weights with their tokenizer files, and 10 GB of disk. The reference file was made in
+   the cloud with PyTorch 2.16.0. The script multiplies the LoRA tensors later than the stock converter;
+   that gave the same bytes on a small model and was not compared on the full one. Another PyTorch or
+   processor can give a few other bytes. The file is then kept as `.unverified`; compare its tensors with
+   the reference before anyone uses it.
+3. **Measure** in an owner-approved GPU window (`docs/gpu-window-launcher.md`) with
+   `scripts/nimble-bench.py`: old adapter first and then the new one, with the same requests:
    - all 210 questions in `benchmarks/decision-sv`, and the difference in probability per answer
+   - 1, 3, 4, 8 and 16 questions with prompts of about 500, 2,000 and 7,500 tokens (more when the
+     questions alone are longer), up to 20 warm calls or about 15 s per combination
+   - the time to load, the first call after load, and peak memory
+
+   The old adapter looks up its base model in the Hugging Face cache, so set `HF_HOME` for the driver to
+   one that holds the pinned revision. Run the same command with `--check` first, without a window:
+
+   ```bash
+   npm run maintenance:gpu -- --base-url http://<gateway-listener>:8080 --name nimble \
+     --ttl-seconds 3600 --memory-max-gib 40 --unload-residents <approved models> \
+     --evidence data/maintenance/nimble.json -- /usr/bin/env HF_HOME=<cache> /usr/bin/python3 \
+     <checkout>/scripts/nimble-bench.py --runtime-python <python> --checkpoint <package> \
+     --gguf <gguf> --gguf-sha256 <sha256> --llama-server <llama-server> --out <new directory>
+   ```
 4. **Decide.** Proposed limits, to be confirmed before the measurement: at least twice as fast for
    three questions, no slower for one; the same top answer in at least 207 of 210 questions, median
    probability difference at most 0.02; no more memory than today; no OOM or GPU fault.
