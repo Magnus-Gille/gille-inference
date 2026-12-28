@@ -58,6 +58,17 @@ describe("Gufo canary config (INFER-730)", () => {
     expect(c.arms[1]!.serverArgs.join(" ")).toBe(`-c ${spec.ctx} -ngl ${spec.ngl} -ub ${spec.ubatch} -np ${spec.np} --jinja -fa ${spec.fa} -ctk ${spec.ctk} -ctv ${spec.ctv} --cache-ram ${spec.cacheRamMib}`);
     // Loom's compiled constraint is a private field; Gufo enforces the standard ones.
     expect(c.arms[0]!.suiteArgs).not.toContain("--json-constraint");
+    // Gufo answers 400 to a root array and to strict schemas with optional properties.
+    const names = c.arms[0]!.suiteArgs[c.arms[0]!.suiteArgs.indexOf("--json-cases") + 1]!.split(",");
+    type Schema = { type?: string; properties?: Record<string, unknown>; required?: string[] } & Record<string, unknown>;
+    const cases = JSON.parse(readFileSync("deploy/canary/loom/json-cases.json", "utf8")) as Array<{ name: string; response_format: { json_schema?: { schema: Schema } } }>;
+    const allRequired = (node: unknown): boolean => {
+      if (typeof node !== "object" || node === null) return true;
+      const { properties, required } = node as Schema;
+      return (properties === undefined || Object.keys(properties).every((k) => required?.includes(k))) && Object.values(node).every(allRequired);
+    };
+    const accepted = cases.filter(({ response_format: { json_schema: s } }) => s === undefined || (s.schema.type !== "array" && allRequired(s.schema)));
+    expect(names).toEqual(accepted.map((x) => x.name));
     expect(gufoArgv(c.gufo!, c.arms[0]!.gufo!, c.model, c.port).slice(1)).toEqual([
       "--port", "5920", "--model", c.gufo!.weights[0]!.path, "--served-model-name", "nemochonk-nano-95b-a7b",
       "--context", "131072", "--sessions", "4", "--mmproj", c.gufo!.mmproj!.path,
@@ -75,6 +86,7 @@ describe("Gufo canary config (INFER-730)", () => {
     ["shards in the wrong order", (c) => { c.gufo.weights.reverse(); }],
     ["weights outside /home/magnus", (c) => { c.gufo["mtp"] = { path: "/tmp/x.gguf", sha256: "0".repeat(64) }; }],
     ["MTP without a pinned MTP file", (c) => { delete c.gufo["mtp"]; }],
+    ["an image test without a projector", (c) => { delete c.gufo["mmproj"]; }],
     ["an unknown field", (c) => { c.gufo["host"] = "0.0.0.0"; }],
     ["a cache of unstated size", (c) => { delete (c.arms[0]!["gufo"] as Record<string, unknown>)["cacheRamGiB"]; }],
     ["repeated speed prompts", (c) => { c.arms[0]!["suiteArgs"] = ["--only", "speed"]; }],

@@ -60,6 +60,7 @@ Usage:
   release-canary-suite.py --base-url http://127.0.0.1:5920 --model qwen4-35b-a3b --out-dir DIR
     [--only text,reasoning,image,long,speed,sampling,parallel,cache,json,forced,creative] [--long-k 32,128]
     [--long-tolerance 0.15] [--unique-prompts [--paired-prompts]] [--parallel 2,4] [--cache-k 20]
+    [--json-cases object,invoice,tree]
     [--speed-prompts 100,4000,16000] [--speed-reps 3] [--max-tokens 256] [--long-max-tokens 50] [--timeout 900]
     [--request-deadline S] [--max-response-bytes N] [--max-line-bytes N]
     [--creative-out FILE]
@@ -1382,7 +1383,7 @@ def case_checks(args, results, prefix: str, cases: list, mixed_names: tuple) -> 
 
 def json_checks(args, results):
     cases = json.loads(JSON_CASES.read_text())
-    case_checks(args, results, "json", cases, ("invoice", "tree"))
+    case_checks(args, results, "json", [case for case in cases if case["name"] in args.json_case_names], ("invoice", "tree"))
 
     def speed():
         case = next(case for case in cases if case["name"] == "invoice")
@@ -1629,6 +1630,9 @@ def parse_args(argv=None):
     ap.add_argument("--cache-clients", type=int, default=1, help="above 1, the cache group also lets this many conversations take turns (at most 8)")
     ap.add_argument("--json-constraint", action="store_true",
                     help="send each JSON or forced case's compiled constraint too (a constrained Loom package)")
+    ap.add_argument("--json-cases", default=None,
+                    help="only these cases of the json group, comma-separated; must include invoice and tree. For a server that "
+                         "documents a narrower schema subset and would answer the others with 400")
     ap.add_argument("--json-reps", type=int, default=3, help="answers per JSON or forced case and thinking mode")
     ap.add_argument("--suite-deadline", type=float, default=3600,
                     help="wall-clock limit for the whole run, seconds; later checks are not started")
@@ -1649,6 +1653,10 @@ def parse_args(argv=None):
             raise SystemExit("--only creative requires --creative-out")
     if args.speed_reps < 1 or args.max_tokens < 2 or args.timeout <= 0:
         raise SystemExit("--speed-reps must be >= 1, --max-tokens >= 2, --timeout > 0")
+    known_cases = [case["name"] for case in json.loads(JSON_CASES.read_text())]
+    args.json_case_names = known_cases if args.json_cases is None else [name.strip() for name in args.json_cases.split(",")]
+    if not {"invoice", "tree"} <= set(args.json_case_names) <= set(known_cases):
+        raise SystemExit(f"--json-cases must be names from {','.join(known_cases)}, with invoice and tree among them")
     if not 1 <= args.json_reps <= 20:
         raise SystemExit("--json-reps must be between 1 and 20")
     if not 8 <= args.long_max_tokens <= 8192:
