@@ -294,48 +294,90 @@ export function socketGet(socketPath: string, path: string, timeoutMs = 5_000): 
   });
 }
 
+/** How many requests the engine itself counts, running and queued; null without an answer. */
+async function engineLoad(socketPath: string): Promise<number | null> {
+  try {
+    const { status } = (JSON.parse((await socketGet(socketPath, "/v1/status", 2_000)) ?? "") as { data: Array<{ loom: { status: Record<string, unknown> } }> }).data[0]!.loom;
+    const load = Number(status["active_requests"]) + Number(status["queued_requests"]);
+    return Number.isInteger(load) ? load : null;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Loopback relay to the arm's socket. Everything except the two test routes is refused. As in
- * deploy/loom-server.py, at most `rows` chat requests are in the engine at once and the rest wait here.
+ * deploy/loom-server.py, at most `rows` chat requests are in the engine at once and the rest wait
+ * here in order; one whose client left counts until the engine has let go of it.
  */
 export function startLoomRelay(port: number, socketPath: string, rows: number): Promise<Server> {
-  let active = 0;
+  let inside = 0;
+  let leaving = 0;
+  let entered = 0;
   const waiting: Array<() => void> = [];
+  const enter = (start: () => void): void => { inside += 1; entered = Date.now(); start(); };
+  const leave = (): void => {
+    inside -= 1;
+    const next = waiting.shift();
+    if (next !== undefined) enter(next);
+  };
+  const leaveWhenSettled = async (): Promise<void> => {
+    leaving += 1;
+    const giveUpAt = Date.now() + 120_000;
+    for (let calm = 0; calm < 2 && server.listening && Date.now() < giveUpAt;) {
+      const before = inside - leaving;
+      const load = await engineLoad(socketPath);
+      // A request may need a second to show in the engine's count: its prompt is parsed and tokenized first.
+      calm = load !== null && load <= Math.min(before, inside - leaving) && Date.now() - entered >= 1_000 ? calm + 1 : 0;
+      await new Promise((done) => setTimeout(done, 50));
+    }
+    leaving -= 1;
+    leave();
+  };
   const server = createServer((req, res) => {
     const refuse = (status: number): void => {
       res.writeHead(status, { "content-type": "application/json", connection: "close" });
       res.end("{}");
     };
-    const allowed = (req.method === "GET" && req.url === "/health") || (req.method === "POST" && req.url === "/v1/chat/completions");
-    if (!allowed) return refuse(404);
-    if (Number(req.headers["content-length"] ?? 0) > MAX_RELAY_BODY_BYTES) return refuse(413);
+    const chat = req.method === "POST" && req.url === "/v1/chat/completions";
+    if (!chat && !(req.method === "GET" && req.url === "/health")) return refuse(404);
     const headers: Record<string, string> = { host: "localhost" };
-    for (const name of ["content-type", "content-length", "transfer-encoding", "accept"]) {
+    for (const name of ["content-type", "accept"]) {
       const value = req.headers[name];
       if (typeof value === "string") headers[name] = value;
     }
-    if (req.method === "GET") return forward();
-    let state: "waiting" | "running" | "done" = "waiting";
-    const start = (): void => { state = "running"; active += 1; forward(); };
-    res.on("close", () => {
-      if (state === "waiting") waiting.splice(waiting.indexOf(start), 1);
-      if (state === "running") { active -= 1; waiting.shift()?.(); }
-      state = "done";
-    });
-    if (active < rows) start(); else waiting.push(start);
-
-    function forward(): void {
+    const forward = (body: Buffer | null, ended: (complete: boolean) => void): void => {
+      let complete = false;
+      if (body !== null) headers["content-length"] = String(body.length);
       const upstream = request({ socketPath, path: req.url, method: req.method, headers }, (answer) => {
         res.writeHead(answer.statusCode ?? 502, { "content-type": answer.headers["content-type"] ?? "application/json" });
         res.flushHeaders();
         answer.on("error", () => res.destroy());
+        answer.on("end", () => { complete = answer.complete; });
         answer.pipe(res);
       });
       upstream.on("error", () => { if (res.headersSent) res.destroy(); else refuse(503); });
+      upstream.on("close", () => ended(complete));
       // A client that gives up (deadline, stop rule) must also end the generation upstream.
       res.on("close", () => upstream.destroy());
-      req.pipe(upstream);
-    }
+      upstream.end(body ?? undefined);
+    };
+    if (!chat) return forward(null, () => {});
+    // Read before it waits, so that a client that leaves is noticed also behind a large body.
+    const chunks: Buffer[] = [];
+    let size = 0;
+    req.on("data", (chunk: Buffer) => {
+      size += chunk.length;
+      if (size <= MAX_RELAY_BODY_BYTES) chunks.push(chunk);
+    });
+    req.on("end", () => {
+      if (size > MAX_RELAY_BODY_BYTES) return refuse(413);
+      if (res.destroyed) return;
+      const start = (): void => forward(Buffer.concat(chunks), (complete) => { if (complete) leave(); else void leaveWhenSettled(); });
+      if (inside < rows) return enter(start);
+      waiting.push(start);
+      res.on("close", () => { const i = waiting.indexOf(start); if (i >= 0) waiting.splice(i, 1); });
+    });
   });
   return new Promise((done, reject) => {
     server.once("error", reject);

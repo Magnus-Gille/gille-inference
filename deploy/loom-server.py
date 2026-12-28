@@ -17,9 +17,9 @@ process relays only GET /health, GET /slots and POST /v1/chat/completions on loo
   * /slots is answered here from the relay's own count, in the llama-server shape the gateway's
     activity probe reads, without prompts or parameters;
   * the client going away ends the generation upstream, and a cut-off answer stays cut off;
-  * at most --rows requests are in the engine at once, the rest wait here. One more makes loom-serve
+  * at most --rows requests are in the engine at once, the rest wait here in order. One more makes loom-serve
     double its rows, and with the memory budget spent that growth never finishes and every request
-    hangs (INFER-745). Its own limit, max_sessions, is no way out: it also changes the kernels, and
+    hangs (INFER-745). A request whose client left counts until the engine has let go of it. Loom's own limit, max_sessions, is no way out: it also changes the kernels, and
     with 4 the Qwen 4 package does not compile.
 
 loom-serve keeps running after a failed model load, so the launcher watches /v1/status and exits
@@ -30,6 +30,7 @@ ready has not been ready for LOST_SECONDS, or when it refuses even a one-token r
 from __future__ import annotations
 
 import argparse
+import collections
 import ctypes
 import http.client
 import http.server
@@ -56,6 +57,9 @@ STOP_GRACE_SECONDS = 8
 # Longer than the longest prompt read (about 28 s per 100K tokens), in case a read delays the status answer.
 LOST_SECONDS = 120
 REFUSED_SECONDS = 30
+# A request may take this long to show in the engine's own count (its prompt is parsed and tokenized first).
+SETTLE_SECONDS = 1.0
+SETTLE_LIMIT_SECONDS = 120
 PR_SET_PDEATHSIG = 1
 LIBC = ctypes.CDLL(None, use_errno=True)
 
@@ -79,7 +83,8 @@ class Relay(http.server.ThreadingHTTPServer):
         super().__init__(("127.0.0.1", port), Handler)
         self.upstream, self.rows = upstream, rows
         self.active, self.lock, self.stopping = 0, threading.Lock(), False
-        self.room = threading.BoundedSemaphore(rows)
+        self.free, self.waiting = rows, collections.deque()
+        self.leaving, self.entered = 0, 0.0
         self.refused, self.refused_since = 0, 0.0
 
     def answered(self, status: int) -> None:
@@ -96,6 +101,51 @@ class Relay(http.server.ThreadingHTTPServer):
         """At least 3 refusals in a row, the first REFUSED_SECONDS ago, and no request that a restart would end."""
         with self.lock:
             return self.refused >= 3 and self.active == 0 and time.monotonic() - self.refused_since >= REFUSED_SECONDS
+
+    def try_enter(self) -> threading.Event | None:
+        """None when the caller got one of the engine's rows, otherwise the event that says it did."""
+        with self.lock:
+            if self.free > 0:
+                self.free -= 1
+                self.entered = time.monotonic()
+                return None
+            turn = threading.Event()
+            self.waiting.append(turn)
+            return turn
+
+    def give_up(self, turn: threading.Event) -> None:
+        with self.lock:
+            if not turn.is_set():
+                self.waiting.remove(turn)
+                return
+        self.leave()
+
+    def leave(self) -> None:
+        with self.lock:
+            if self.waiting:
+                self.entered = time.monotonic()
+                self.waiting.popleft().set()
+            else:
+                self.free += 1
+
+    def leave_when_settled(self) -> None:
+        """For a request that did not end by itself: the engine drops it later, and has its row until then."""
+        with self.lock:
+            self.leaving += 1
+        give_up_at, calm = time.monotonic() + SETTLE_LIMIT_SECONDS, 0
+        while calm < 2 and not self.stopping and time.monotonic() < give_up_at:
+            before = self.others()
+            load = engine_load(self.upstream)
+            settled = load is not None and load <= min(before, self.others()) and time.monotonic() - self.entered >= SETTLE_SECONDS
+            calm = calm + 1 if settled else 0
+            time.sleep(0.05)
+        with self.lock:
+            self.leaving -= 1
+        self.leave()
+
+    def others(self) -> int:
+        with self.lock:
+            return self.rows - self.free - self.leaving
 
     def handle_error(self, request, client_address) -> None:  # noqa: ANN001 - stdlib signature
         # A client that hung up is normal; the default handler prints a traceback per request.
@@ -150,22 +200,28 @@ class Handler(http.server.BaseHTTPRequestHandler):
         try:
             if not self.wait_for_room():
                 return
+            ended = False
             try:
-                self.forward(body, {"Content-Type": self.headers.get("Content-Type", "application/json")})
+                ended = self.forward(body, {"Content-Type": self.headers.get("Content-Type", "application/json")})
             finally:
-                self.server.room.release()
+                if ended:
+                    self.server.leave()
+                else:
+                    self.close_connection = True
+                    threading.Thread(target=self.server.leave_when_settled, daemon=True).start()
         finally:
             with self.server.lock:
                 self.server.active -= 1
 
     def wait_for_room(self) -> bool:
-        """Hold a request beyond the engine's rows until one is free; False when the client left or the server stops."""
-        while not self.server.room.acquire(timeout=0.2):
-            if self.server.stopping:
-                self.refuse(503, "the model server is stopping")
-                return False
-            if self.client_left():
+        """Hold a request beyond the engine's rows until its turn; False when the client left or the server stops."""
+        turn = self.server.try_enter()
+        while turn is not None and not turn.wait(0.2):
+            if self.server.stopping or self.client_left():
+                self.server.give_up(turn)
                 self.close_connection = True
+                if self.server.stopping:
+                    self.refuse(503, "the model server is stopping")
                 return False
         return True
 
@@ -176,7 +232,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         except (OSError, ValueError):
             return True
 
-    def forward(self, body: bytes | None, headers: dict[str, str]) -> None:
+    def forward(self, body: bytes | None, headers: dict[str, str]) -> bool:
+        """Whether the engine finished its answer, so that it no longer holds a row for the request."""
         upstream = UnixConnection(self.server.upstream, timeout=None if body is not None else 10)
         done, hung_up = threading.Event(), threading.Event()
         try:
@@ -188,7 +245,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             except (OSError, http.client.HTTPException):
                 if body is not None and not hung_up.is_set():
                     self.server.answered(503)
-                return self.refuse(503, "the model server is not ready")
+                self.refuse(503, "the model server is not ready")
+                return False
             if body is not None:
                 self.server.answered(answer.status)
             self.close_connection = True
@@ -202,10 +260,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     self.wfile.write(b"%x\r\n%s\r\n" % (len(chunk), chunk))
                     self.wfile.flush()
             except (OSError, http.client.HTTPException):
-                return  # no terminating chunk: the client sees a broken answer, not a short one
+                return False  # no terminating chunk: the client sees a broken answer, not a short one
             if answer.length:
-                return
+                return False
             self.wfile.write(b"0\r\n\r\n")
+            return True
         finally:
             done.set()
             upstream.close()
@@ -240,6 +299,19 @@ def registration(sock: str) -> tuple[str, str]:
         return str(loom.get("registration", "")), str((loom.get("error") or {}).get("message", "no reason given"))
     except (OSError, http.client.HTTPException, ValueError, AttributeError, LookupError, TypeError):
         return "", ""
+    finally:
+        connection.close()
+
+
+def engine_load(sock: str) -> int | None:
+    """How many requests the engine itself counts, running and queued; None without an answer."""
+    connection = UnixConnection(sock, timeout=2)
+    try:
+        connection.request("GET", "/v1/status")
+        status = json.loads(connection.getresponse().read())["data"][0]["loom"]["status"]
+        return int(status["active_requests"]) + int(status["queued_requests"])
+    except (OSError, http.client.HTTPException, ValueError, AttributeError, LookupError, TypeError):
+        return None
     finally:
         connection.close()
 
@@ -341,7 +413,13 @@ def main() -> int:
                     code = 1
                     break
                 if last_ready is not None and relay.suspect():
-                    if refuses(sock, args.served_model_name) and relay.suspect():
+                    turn = relay.try_enter()
+                    refused = turn is None and refuses(sock, args.served_model_name)
+                    if turn is None:
+                        threading.Thread(target=relay.leave_when_settled, daemon=True).start()
+                    else:
+                        relay.give_up(turn)
+                    if refused and relay.suspect():
                         print("loom-server: the model refuses every request", file=sys.stderr, flush=True)
                         code = 1
                         break

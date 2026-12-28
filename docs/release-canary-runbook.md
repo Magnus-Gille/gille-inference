@@ -487,7 +487,9 @@ gate's `tool_choice_required` sends no table past the gateway, which is expected
 its process lived on. The run kept no answer text, so the cause is unknown. A related fault is reproduced on a CPU, also
 with AMD's released 0.3.0: with the budget spent, a fifth concurrent request makes the server double its rows, that
 growth never finishes, and every request hangs. The launcher and the canary's relay therefore let at most `rows` requests
-into the engine and hold the rest. On the CPU that removed the hang: 0 of 16 runs, against 3 of 16 without the limit.
+into the engine and hold the rest. A request whose client left counts until the engine's own status shows it is gone.
+On the CPU, at three budgets with half the clients leaving early, 0 of 18 runs hung. Freeing the place as soon as the
+client left was not enough: at two of those budgets and one more, 14 of 18 runs had timeouts.
 That run never had more than four requests at once, so this does not explain it. The launcher therefore also
 exits, so that llama-swap can start the model again, when a ready model has not been ready for 120 s, or refuses
 even a one-token request after a row of refusals. Both rules are tested against a stand-in server only, not against the real fault.
@@ -496,7 +498,16 @@ Do not use Loom's own `max_sessions` for this. It also sets how many spans the k
 Qwen 4 package's `head_q6_k_wmma_m32` does not compile (`TARGET/034`), so the first full-memory run,
 `canary-20261228t175703z`, loaded neither arm. Check a changed setting with
 [`compile-check.c`](../deploy/canary/loom/loom-serve-prefix/compile-check.c) before a window: it compiles for the M5's
-GPU without one.
+GPU without one. For that failure:
+
+```bash
+compile-check linked.loom flash_next_verify_stream flash_next.span_capacity=4 flash_next.verification_width=8 \
+  flash_next.token_count=4096 flash_next.dflash_enabled=2 flash_next.dot_packet=0 flash_next.head_screen=0 \
+  runner.qwen38.mixed_inputs=0 flash_next.context_capacity=262144 flash_next.pool_capacity=262144 \
+  qwen38.packet_capacity=4096 flash_next.epoch_capacity=4096 flash_next.draft_depth=3 flash_next.wide_stage=0
+```
+
+1 of 120 kernels fails; with `flash_next.span_capacity=4096` none does.
 
 **Full-memory run, `infer-745-loom-qwen4-full-memory.json` (to be repeated).** The same arms with a budget of 40 GiB,
 well below what `loom-dense` used, 100K prompts and a round of six streams, two more than `rows`. The suite now keeps the

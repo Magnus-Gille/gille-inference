@@ -225,10 +225,14 @@ log("argv " + JSON.stringify(process.argv.slice(2)));
 log("deployment " + fs.readFileSync(arg("--model"), "utf8"));
 const failed = fs.existsSync(process.env.HOME + "/fail");
 const lost = () => { try { return fs.readFileSync(process.env.HOME + "/lost", "utf8"); } catch { return ""; } };
+// With the file "slow", lets go of a request 2.5 s after it ended, as the engine can with one whose client left.
+let inside = 0;
+const load = () => ({ status: { active_requests: inside, queued_requests: 0 } });
 require("node:http").createServer((q, r) => {
+  if (q.method === "POST") { inside += 1; log("inside " + inside); r.on("close", () => setTimeout(() => { inside -= 1; log("let go"); }, fs.existsSync(process.env.HOME + "/slow") ? 2500 : 0)); }
   if (lost() === "closed") return q.socket.destroy();
   if (q.url === "/v1/status" && lost() && lost() !== "refusing") return r.end(JSON.stringify({ data: [{ loom: { registration: lost() } }] }));
-  if (q.url === "/v1/status") return r.end(JSON.stringify({ data: [{ loom: failed ? { registration: "failed", error: { message: "no such device" } } : { registration: "ready" } }] }));
+  if (q.url === "/v1/status") return r.end(JSON.stringify({ data: [{ loom: failed ? { registration: "failed", error: { message: "no such device" } } : { registration: "ready", ...load() } }] }));
   if (q.url === "/health") { r.statusCode = failed ? 503 : 200; return r.end("{}"); }
   if (q.url !== "/v1/chat/completions") { log("reached " + q.url); return r.end("{}"); }
   let body = ""; q.on("data", (c) => body += c); q.on("end", () => {
@@ -372,6 +376,7 @@ describe("loom-server.py", () => {
 
   it("keeps requests beyond its rows out of the engine until one is free, and drops those whose client left (INFER-745)", async () => {
     const s = await launch();
+    writeFileSync(join(s.state, "slow"), "");
     const count = (what: string): number => s.log().split(what).length - 1;
     const aborts = [1, 2, 3, 4].map(() => new AbortController());
     const calls: Array<Promise<unknown>> = [];
@@ -390,6 +395,7 @@ describe("loom-server.py", () => {
     await Promise.all(calls);
     await until(() => count("cancelled") === 3);
     expect(count("hanging")).toBe(3);
+    expect(s.log()).not.toContain("inside 3"); // the engine lets go 2.5 s after the client left
     expect(await (await chat(s.url, "stream")).text()).toContain("[DONE]");
   }, 30_000);
 
