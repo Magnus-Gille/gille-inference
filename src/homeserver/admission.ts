@@ -126,7 +126,7 @@ const REJECTION_BUCKET_MS = 10_000;
 
 export type AdmissionResult =
   | { decision: "admit" }
-  | { decision: "queue"; maxWaitMs: number } // owner only
+  | { decision: "queue"; maxWaitMs: number } // owners; guests only where guestQueueMaxMs is set
   | { decision: "reject"; status: 503; retryAfterSeconds: number; reason: AdmissionRejectionReason };
 
 export interface AdmissionRequest {
@@ -263,7 +263,7 @@ export interface AdmissionOccupancy {
   /** The oldest ADMISSION_QUEUE_VIEW_LIMIT waiters; `queuedTotal` is the full depth. */
   queued: AdmissionQueuedView[];
   queuedTotal: number;
-  /** Linked lanes with their own slots (not GPU); their refusals count in `rejections`. */
+  /** Linked lanes with their own slots (CPU, or the resident model's GPU lane); their refusals count in `rejections`. */
   lanes: AdmissionLaneOccupancy[];
   rejections: {
     windowSeconds: number;
@@ -274,6 +274,8 @@ export interface AdmissionOccupancy {
 
 export interface AdmissionConfig {
   ownerQueueMaxMs: number;
+  /** INFER-746: how long a guest may wait for a slot. Omitted or 0 = guests never queue (the shared slots). */
+  guestQueueMaxMs?: number;
   retryAfterAtCapSeconds: number;
   /**
    * Retry-After (seconds) returned on a guest 503 caused by maintenance mode (issue #108).
@@ -301,6 +303,9 @@ export const MAINTENANCE_RETRY_AFTER_DEFAULT = 30;
  *  2. Free slot (inflight < maxInflight) → admit.
  *  3. At cap + guest → reject 503, Retry-After = retryAfterAtCapSeconds.
  *  4. At cap + owner → queue, maxWaitMs = ownerQueueMaxMs.
+ *
+ * On a controller with `guestQueueMaxMs` (the resident lane, INFER-746), a tracked guest with a positive
+ * cap queues that long in rules 1 and 3 instead of being refused.
  */
 export function admit(
   state: AdmissionState,
@@ -344,6 +349,9 @@ export function admit(
     };
   }
 
+  const guestWaitMs =
+    req.lane === "guest" && req.keyMaxParallel > 0 && req.keyId !== undefined && req.keyId !== "" ? (cfg.guestQueueMaxMs ?? 0) : 0;
+
   // Rule 1 — per-key cap.
   if (req.keyInflight >= req.keyMaxParallel) {
     // Owners with a positive cap and a tracked non-empty keyId wait in the bounded owner queue
@@ -352,6 +360,7 @@ export function admit(
     if (req.lane === "owner" && req.keyMaxParallel > 0 && req.keyId !== undefined && req.keyId !== "") {
       return { decision: "queue", maxWaitMs: cfg.ownerQueueMaxMs, wouldSwapModel };
     }
+    if (guestWaitMs > 0) return { decision: "queue", maxWaitMs: guestWaitMs, wouldSwapModel };
     const retryAfterSeconds =
       req.lane === "owner" ? Math.max(1, Math.ceil(cfg.ownerQueueMaxMs / 1000)) : 1;
     return { decision: "reject", status: 503, retryAfterSeconds, reason: "key_parallel_cap", wouldSwapModel };
@@ -364,6 +373,7 @@ export function admit(
 
   // Rule 3 — at cap, guest.
   if (req.lane === "guest") {
+    if (guestWaitMs > 0) return { decision: "queue", maxWaitMs: guestWaitMs, wouldSwapModel };
     return {
       decision: "reject",
       status: 503,
@@ -458,14 +468,18 @@ interface Waiter {
   enqueuedAtMs: number;
 }
 
+/** Most guests that wait at once where guests may queue; the next one is refused at once. */
+export const GUEST_QUEUE_LIMIT = 8;
+
 /**
  * Stateful controller wrapping admit() with real slot acquire/release and an async owner
- * queue. Guests never queue; owners wait up to ownerQueueMaxMs for a global slot or a positive
+ * queue. Guests queue only on a controller with `guestQueueMaxMs`; owners wait up to ownerQueueMaxMs for a global slot or a positive
  * tracked per-key cap to free.
  */
 export class AdmissionController {
   private maxInflight: number;
   private ownerQueueMaxMs: number;
+  private readonly guestQueueMaxMs: number;
   private retryAfterAtCapSeconds: number;
   private maintenanceRetryAfterSeconds: number;
   private inflight = 0;
@@ -487,6 +501,7 @@ export class AdmissionController {
   private modelHold: { id: string; serves: ModelHoldFor; startedAtMs: number; expiresAtMs: number; deadlineMs: number } | null = null;
   /** Admin unloads being sent; each can evict the held model. */
   private pendingUnloads = 0;
+  /** Owners, then (only where guests may queue) guests, each in arrival order. */
   private ownerWaiters: Waiter[] = [];
   /** Per-key in-flight tracking for drainQueue re-check. Only populated for requests that carry a keyId. */
   private keyInflight = new Map<string, number>();
@@ -507,6 +522,12 @@ export class AdmissionController {
    * it obeys the main controller's maintenance state, so an exclusive window closes every lane.
    */
   private readonly maintenanceSource: AdmissionController | null;
+  /**
+   * INFER-746: set on a linked lane whose model runs on the shared GPU. Such a lane also obeys the main
+   * controller's model hold and background lease, and waits while a shared slot runs a model that
+   * its own model would evict.
+   */
+  private readonly gpuLane: { blockedBy: (slot: Pick<AdmissionSlotView, "model" | "route">) => boolean } | null;
   /** Lane controllers that follow this one's fence (drain includes them; lifting it wakes them). */
   private readonly lanes: AdmissionController[] = [];
   /** Name of this controller when it is a linked lane, for the occupancy view (INFER-638). */
@@ -523,6 +544,10 @@ export class AdmissionController {
     now?: () => number;
     /** Follow this controller's maintenance fence instead of keeping one (INFER-597). */
     maintenanceSource?: AdmissionController;
+    /** Let guests wait this long for a slot (INFER-746). Default 0: they never queue. */
+    guestQueueMaxMs?: number;
+    /** This linked lane's model runs on the GPU (INFER-746); needs `maintenanceSource`. */
+    gpuLane?: { blockedBy: (slot: Pick<AdmissionSlotView, "model" | "route">) => boolean };
     /** Label for a linked lane in the occupancy view (INFER-638). */
     laneName?: string;
     /** Injectable monotonic clock for the rejection window (tests). Defaults to `now`, else performance.now. */
@@ -530,6 +555,9 @@ export class AdmissionController {
   }) {
     this.laneName = cfg.laneName ?? "lane";
     this.maintenanceSource = cfg.maintenanceSource ?? null;
+    this.gpuLane = cfg.gpuLane ?? null;
+    this.guestQueueMaxMs = cfg.guestQueueMaxMs ?? 0;
+    if (this.gpuLane !== null && this.maintenanceSource === null) throw new Error("a GPU lane needs its main controller");
     if (this.maintenanceSource !== null) {
       // INFER-597: one per-key in-flight map for the main controller and its lanes, so a key's
       // max_parallel holds for immediate and queued grants across both lanes.
@@ -579,6 +607,22 @@ export class AdmissionController {
     return { inflight, ownerQueued };
   }
 
+  /** The controller that owns the GPU's hold and background lease: the main one, also for a GPU lane. */
+  private gpuRoot(): AdmissionController {
+    return this.gpuLane !== null ? this.maintenanceSource! : this;
+  }
+
+  private gpuLanes(): AdmissionController[] {
+    return this.lanes.filter((lane) => lane.gpuLane !== null);
+  }
+
+  private slotFree(): boolean {
+    if (this.inflight >= this.maxInflight) return false;
+    if (this.gpuLane === null) return true;
+    for (const slot of this.maintenanceSource!.slots.values()) if (this.gpuLane.blockedBy(slot)) return false;
+    return true;
+  }
+
   /** The fence in force now: "off", guest-only, or exclusive (every lane). */
   maintenanceScopeNow(): MaintenanceScope | "off" {
     return this.effectiveMaintenanceScope();
@@ -598,8 +642,8 @@ export class AdmissionController {
     if (signal?.aborted) throw new AdmissionCancelled();
     // A real request always wins. Abort and drain background work before applying its ordinary
     // owner/guest admission decision; this prevents a shadow job from causing a 503 or GPU swap.
-    if (this.background !== null) {
-      const background = this.background;
+    const background = this.gpuRoot().background;
+    if (background !== null) {
       background.abort();
       if (signal === undefined) {
         await background.drained;
@@ -633,29 +677,35 @@ export class AdmissionController {
     // Decide on the larger of the two, as queued admission already does via drainQueue.
     const hasKeyId = req.keyId !== undefined && req.keyId !== "";
     const ownKeyInflight = req.keyId !== undefined ? (this.keyInflight.get(req.keyId) ?? 0) : 0;
+    const state = this.state();
     const baseDecision = admit(
-      this.state(),
+      // A free slot that would evict a model at work counts as taken.
+      this.slotFree() ? state : { ...state, inflight: state.maxInflight },
       { ...req, keyMaxParallel: liveKeyMaxParallel, keyInflight: Math.max(req.keyInflight, ownKeyInflight) },
       {
         ownerQueueMaxMs: this.ownerQueueMaxMs,
+        guestQueueMaxMs: this.guestQueueMaxMs,
         retryAfterAtCapSeconds: this.retryAfterAtCapSeconds,
         maintenanceRetryAfterSeconds: this.maintenanceRetryAfterSeconds,
       }
     );
     // Preserve per-key FIFO: when this key already has queued owner waiters, do not let a new
     // owner request bypass them on the fast path after a live cap increase.
-    const decision =
+    let decision: AdmissionResult & { wouldSwapModel: boolean } =
       baseDecision.decision === "admit" &&
-      req.lane === "owner" &&
+      (req.lane === "owner" || this.guestQueueMaxMs > 0) &&
       hasKeyId &&
       this.ownerWaiters.some((w) => w.keyId === req.keyId)
-        ? { decision: "queue" as const, maxWaitMs: this.ownerQueueMaxMs, wouldSwapModel: baseDecision.wouldSwapModel }
+        ? { decision: "queue" as const, maxWaitMs: req.lane === "owner" ? this.ownerQueueMaxMs : this.guestQueueMaxMs, wouldSwapModel: baseDecision.wouldSwapModel }
         : baseDecision;
+    if (decision.decision === "queue" && req.lane === "guest"
+      && this.ownerWaiters.filter((w) => w.req.lane === "guest").length >= GUEST_QUEUE_LIMIT) {
+      decision = { decision: "reject", status: 503, retryAfterSeconds: this.retryAfterAtCapSeconds, reason: "at_capacity", wouldSwapModel: decision.wouldSwapModel };
+    }
 
     if (decision.decision === "admit") {
       this.inflight++;
       this.incKeyInflight(req.keyId);
-      // Guests never queue, so this is the only place their busy spell can end.
       if (req.isolatedKey !== undefined) this.busySpells.delete(req.isolatedKey);
       const id = this.nextOccupancyId++;
       this.slots.set(id, slotMeta(id, req, this.now(), false));
@@ -669,7 +719,7 @@ export class AdmissionController {
           ? this.zeroCapRefusal(decision.retryAfterSeconds)
           : new AdmissionRejected(this.guestRetryAfter(req, decision), decision.reason);
     }
-    // queue (owner only)
+    // queue (owners; guests only where guestQueueMaxMs is set)
     return new Promise<() => void>((resolve, reject) => {
       let waiter!: Waiter;
       const discard = (error: AdmissionRejected | AdmissionCancelled): void => {
@@ -682,10 +732,11 @@ export class AdmissionController {
         this.drainQueue();
       };
       const cancel = () => discard(new AdmissionCancelled());
-      const timer = setTimeout(() => discard(
+      const timer = setTimeout(() => discard(req.lane === "guest"
+        ? this.guestQueueTimeout(req)
         // The caller has already waited the whole queue bound and lost its place, so it is asked
         // back soon: a retry waits in the queue, not outside it.
-        new AdmissionRejected(this.retryAfterAtCapSeconds, "owner_queue_timeout"),
+        : new AdmissionRejected(this.retryAfterAtCapSeconds, "owner_queue_timeout"),
       ), decision.maxWaitMs);
       waiter = {
         resolve, reject, timer,
@@ -699,7 +750,10 @@ export class AdmissionController {
         req,
         enqueuedAtMs: this.now(),
       };
-      this.ownerWaiters.push(waiter);
+      // Owners go ahead of waiting guests, which is what the guests' own refusal does elsewhere.
+      const firstGuest = req.lane === "owner" ? this.ownerWaiters.findIndex((w) => w.req.lane === "guest") : -1;
+      if (firstGuest < 0) this.ownerWaiters.push(waiter);
+      else this.ownerWaiters.splice(firstGuest, 0, waiter);
       signal?.addEventListener("abort", cancel, { once: true });
       if (signal?.aborted) cancel();
       // Queued only to keep per-key FIFO while capacity is free: let the head waiter take it now.
@@ -713,6 +767,7 @@ export class AdmissionController {
    */
   tryAcquireBackground(abort: () => void): (() => void) | null {
     if (this.modelHoldActive() || this.background !== null || this.inflight !== 0 || this.ownerWaiters.length !== 0) return null;
+    if (this.gpuLanes().some((lane) => lane.inflight !== 0 || lane.ownerWaiters.length !== 0)) return null;
     this.inflight++;
     const id = this.nextOccupancyId++;
     this.slots.set(id, {
@@ -755,6 +810,13 @@ export class AdmissionController {
     spell.lastMs = nowMs;
     this.busySpells.set(req.isolatedKey, spell);
     return Math.max(base, Math.min(BUSY_RETRY_AFTER_MAX_S, Math.ceil((nowMs - spell.sinceMs) / 1000)));
+  }
+
+  /** A guest that waited its whole bound: say what it waited for. */
+  private guestQueueTimeout(req: AdmissionRequest): AdmissionRejected {
+    if (this.effectiveMaintenanceScope() !== "off") return new AdmissionRejected(this.maintenanceRetryAfterSeconds, "maintenance");
+    const decision = { retryAfterSeconds: this.retryAfterAtCapSeconds, reason: "at_capacity" as const };
+    return new AdmissionRejected(this.guestRetryAfter(req, decision), decision.reason);
   }
 
   /** A key whose parallel limit is 0 can never be admitted; the usual "wait" would mislead. */
@@ -806,13 +868,19 @@ export class AdmissionController {
     // Owner waiters that pre-date an exclusive window must not slip through when the current
     // holder releases. They remain queued until the window is explicitly restored or their
     // ordinary bounded queue deadline expires.
-    if (this.effectiveMaintenanceScope() === "exclusive") return;
+    const scope = this.effectiveMaintenanceScope();
+    if (scope === "exclusive") return;
     // Iterate rather than shift-first: a waiter may be capped at its per-key limit
     // even when a global slot is free (M2 fix).  Skip over still-capped waiters and
     // admit the next one that fits, preserving FIFO within the same key.
     let i = 0;
-    while (this.inflight < this.maxInflight && i < this.ownerWaiters.length) {
+    while (i < this.ownerWaiters.length && this.slotFree()) {
       const w = this.ownerWaiters[i];
+      // Guest maintenance that began while a guest waited holds it back like a new one.
+      if (scope !== "off" && w.req.lane === "guest") {
+        i++;
+        continue;
+      }
       // Re-check per-key cap using the controller's own tracking and any live cap lookup.
       const currentKeyInflight = w.keyId !== undefined ? (this.keyInflight.get(w.keyId) ?? 0) : 0;
       let liveCap = w.keyMaxParallel;
@@ -844,6 +912,7 @@ export class AdmissionController {
       w.cleanup();
       this.inflight++;
       this.incKeyInflight(w.keyId);
+      if (w.req.isolatedKey !== undefined) this.busySpells.delete(w.req.isolatedKey);
       this.slots.set(w.id, slotMeta(w.id, w.req, this.now(), true));
       w.resolve(this.makeRelease(w.keyId, w.id));
     }
@@ -883,8 +952,8 @@ export class AdmissionController {
   /** Read-only count of currently admitted gateway requests targeting `model`. */
   modelInFlight(model: string): number {
     let count = 0;
-    for (const s of this.slots.values()) {
-      if (s.model === model) count++;
+    for (const controller of [this, ...this.gpuLanes()]) {
+      for (const s of controller.slots.values()) if (s.model === model) count++;
     }
     return count;
   }
@@ -927,7 +996,7 @@ export class AdmissionController {
       }
     }
     const held = this.activeModelHold();
-    const slotFree = this.inflight < this.maxInflight && (isOwner
+    const slotFree = this.slotFree() && (isOwner
       ? scope !== "exclusive" && (held === null || holdServes(held.serves, model, keyId))
       : scope === "off" && held === null);
     const fence = scope !== "exclusive" && held !== null ? "model_hold" : scope;
@@ -1132,7 +1201,7 @@ export class AdmissionController {
    * a deadline. From this call on, guests and every other owner request are refused; owners already
    * queued with one are refused at once and background work is aborted. Admitted requests run to
    * completion, so the caller starts its own work only when the status says `ready`. Kept apart from both maintenance fences: neither lifts
-   * the other. Linked CPU lanes are not covered, because they never load a GPU model.
+   * the other. Linked CPU lanes are not covered, because they never load a GPU model; a GPU lane is (INFER-746).
    * Extending the active hold keeps its id; a hold for another model or key must be lifted first.
    */
   setModelHold(serves: ModelHoldFor, ttlMs: number): ModelHoldStatus {
@@ -1155,17 +1224,23 @@ export class AdmissionController {
     this.modelHold = hold;
     this.background?.abort();
     // drainQueue() only walks the queue while a slot is free, so sweep it here.
-    const refused = this.ownerWaiters.filter((w) => !holdServes(serves, w.req.requestedModel, w.keyId));
-    this.ownerWaiters = this.ownerWaiters.filter((w) => holdServes(serves, w.req.requestedModel, w.keyId));
     const rejection = this.modelHoldRejectionOf(hold);
+    const held = [this, ...this.gpuLanes()];
+    for (const controller of held) controller.refuseWaitersNotServed(serves, rejection);
+    const status = this.modelHoldStatusOf(hold);
+    for (const controller of held) controller.drainQueue();
+    return status;
+  }
+
+  private refuseWaitersNotServed(serves: ModelHoldFor, rejection: AdmissionRejected): void {
+    const served = (w: Waiter): boolean => w.req.lane === "owner" && holdServes(serves, w.req.requestedModel, w.keyId);
+    const refused = this.ownerWaiters.filter((w) => !served(w));
+    this.ownerWaiters = this.ownerWaiters.filter(served);
     for (const w of refused) {
       w.cleanup();
       if (w.req.internalRetry !== true) this.recordRejection("model_hold");
       w.reject(rejection);
     }
-    const status = this.modelHoldStatusOf(hold);
-    this.drainQueue();
-    return status;
   }
 
   /** Lift the hold. Nothing waits on it, so nothing needs waking. */
@@ -1185,7 +1260,9 @@ export class AdmissionController {
 
   private modelHoldStatusOf(held: NonNullable<AdmissionController["modelHold"]>, trusted?: TrustedModelPredicate): ModelHoldStatus {
     let otherInflight = this.pendingUnloads;
-    for (const slot of this.slots.values()) if (!holdServes(held.serves, slot.model, slot.keyId)) otherInflight++;
+    for (const controller of [this, ...this.gpuLanes()]) {
+      for (const slot of controller.slots.values()) if (!holdServes(held.serves, slot.model, slot.keyId)) otherInflight++;
+    }
     return {
       id: held.id,
       model: "key" in held.serves ? null : trusted === undefined ? held.serves.model : displayModel(held.serves.model, trusted),
@@ -1225,6 +1302,7 @@ export class AdmissionController {
   }
 
   private activeModelHold(): NonNullable<AdmissionController["modelHold"]> | null {
+    if (this.gpuLane !== null) return this.maintenanceSource!.activeModelHold();
     if (this.modelHold !== null && this.monotonicNow() >= this.modelHold.deadlineMs) this.modelHold = null;
     return this.modelHold;
   }
