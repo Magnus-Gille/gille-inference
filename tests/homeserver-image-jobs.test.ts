@@ -347,7 +347,7 @@ describe("image_jobs — maintenance mode pauses queued GUEST jobs (#108 follow-
     const who = { keyHash: o.keyHash, alias: "hold-owner" };
     const v = submitImageJob(controller, o.sub);
     await waitForStatus(v.id, who, "running"); // picked up, waiting for a slot
-    controller.setModelHold("held", 60_000);
+    controller.setModelHold({ model: "held" }, 60_000);
     await waitForStatus(v.id, who, "queued");
     for (const release of releases) release();
     await new Promise((r) => setTimeout(r, 400));
