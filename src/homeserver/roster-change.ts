@@ -667,7 +667,7 @@ export function rosterFinishChecks(r: RosterReceipt): Array<[boolean, string]> {
         (r.residencyRead === true && residency !== null && residency.length === 0),
       r.mutated === false && residency !== null && residency.length === 0
         ? "llama-swap rördes inte (inget ändrades i fönstret)"
-        : r.mode === "residents" ? "llama-swap har laddat det som var laddat före fönstret, så långt uppsättningarna tillåter" : "llama-swap har samma laddade modell som före fönstret",
+        : r.mode === "residents" || r.mode === "recover" ? "llama-swap har laddat det som var laddat före fönstret, så långt uppsättningarna tillåter" : "llama-swap har samma laddade modell som före fönstret",
     ],
     [r.anomaly === null, "ingen OOM-kill och inga ändrade skyddade tjänster"],
   ];
@@ -683,7 +683,7 @@ export function rosterFinishChecks(r: RosterReceipt): Array<[boolean, string]> {
       [r.promoteOk === false || r.attestationRemoved === true, "den borttagna modellens attestering är också borta"],
     ];
   }
-  if (r.mode === "residents") return [...common, [r.promoteOk !== true || r.residentsProven === true, r.promoteOk === true ? "den första uppsättningen låg laddad med tillräckligt minne kvar, eller så finns ingen uppsättning" : "ändringen gick inte igenom, så inget påstås om uppsättningen"]];
+  if (r.mode === "residents") return [...common, [r.promoteOk !== true || r.residentsProven === true, r.promoteOk === true ? "den första uppsättningen låg laddad med tillräckligt minne kvar, eller så finns ingen uppsättning" : "ändringen eller provet misslyckades: fanns uppsättningen redan i configen är den kvar där"]];
   return [
     ...common,
     [r.promoted !== true || r.attestationWritten === true, "attesteringen är skriven för den ändrade modellen"],

@@ -126,7 +126,8 @@ are the same as for a change. The differences:
 
 - Inside the transaction the runner loads every model of the first set, lets them all compute at once, and
   requires all of them still ready with `minFreeGib` left. Otherwise the old config returns. When the config
-  already says the same, nothing is written, but the proof still runs. This is one
+  already says the same, nothing is written, but the proof still runs. If it fails then, there is no older config to return to: the sets
+  stay until a run with `"sets": []` takes them away. The proof is one
   short request per model: it does not show the memory of long prompts or how much slower they get.
 - The gateway has its own copy of the sets (`HOMESERVER_RESIDENT_SETS`). **To add a set**, run this first and
   change the gateway after it. **To take one away**, change the gateway first **and restart it**. The dry run refuses while

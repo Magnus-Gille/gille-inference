@@ -669,7 +669,8 @@ async function proveLoadedTogether(
     if (!complete) throw new GateBAbort(`${model} gave an incomplete answer`);
   };
   for (const model of models) await answer(model);
-  await Promise.all(models.map(answer));
+  // Wait for every answer, also after a failure: a request still queued could load its model again during restoration.
+  for (const result of await Promise.allSettled(models.map(answer))) if (result.status === "rejected") throw result.reason;
   const problems = residencyMatches(await readResidency(fetchImpl), models);
   if (problems.length > 0) throw new GateBAbort(`the models do not stay loaded together: ${problems.join("; ")}`);
   const usableGib = Math.floor(((await deps.readSample()).usableBytes / 1024 ** 3) * 10) / 10;
@@ -960,7 +961,7 @@ export async function executeRosterWindow(
         deps.log(result.unchanged === true ? "the live entry already matches the spec; nothing changed" : `${key} promoted and warmed up`);
       }
     } catch (err) {
-      promoteError = proofProblem === null ? errorText(err) : `${errorText(err)}: ${proofProblem}`;
+      promoteError = proofProblem === null || errorText(err) === proofProblem ? errorText(err) : `${errorText(err)}: ${proofProblem}`;
       const rawPromoteMsg = err instanceof Error ? err.message : "";
       rolledBack = err instanceof PromotionRolledBackError;
       recoveryNeeded = deps.promotionPending();
