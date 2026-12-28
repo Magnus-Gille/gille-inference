@@ -19,6 +19,7 @@ Test-only overrides: --root PREFIX relocates /proc, /sys, /etc, /var and /home r
 """
 
 import argparse
+import calendar
 import fnmatch
 import ipaddress
 import json
@@ -156,6 +157,20 @@ class Ctx:
 
     def p(self, path):
         return self.root + path
+
+
+def read_regular(path, limit=1 << 16):
+    """Like read(), for files other accounts write: no link, pipe or device."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return None
+    try:
+        return os.read(fd, limit).decode("utf-8", "replace") if stat.S_ISREG(os.fstat(fd).st_mode) else None
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
 
 
 def read(path, limit=1 << 20):
@@ -1189,11 +1204,9 @@ MODEL_SERVERS = frozenset(("llama-server", "llama-cli", "llama-bench", "llama-sw
 LEASE_UNIT_PATTERNS = {"krrender": "krutrok-render-*.service"}
 
 
-def read_jobs_ledger(ctx):
-    """The M5 job queue's ledger (INFER-604) as (status, document). Status: "ok"; "absent" (the queue
-    is not installed); "stale" (the daemon no longer writes it); "error" (unreadable, malformed or
-    from the future). The document is None unless the status is "ok"."""
-    path = ctx.p("/run/m5-jobs/public/ledger.json")
+def read_json_object(path):
+    """A small JSON object another account writes, as (status, document): "ok", "absent" or "error".
+    Never follows a link in the last component, never blocks on a pipe."""
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except FileNotFoundError:
@@ -1209,7 +1222,17 @@ def read_jobs_ledger(ctx):
         return "error", None
     finally:
         os.close(fd)
-    if not isinstance(doc, dict) or doc.get("schema") != "m5-jobs-ledger/v1":
+    return ("ok", doc) if isinstance(doc, dict) else ("error", None)
+
+
+def read_jobs_ledger(ctx):
+    """The M5 job queue's ledger (INFER-604) as (status, document). Status: "ok"; "absent" (the queue
+    is not installed); "stale" (the daemon no longer writes it); "error" (unreadable, malformed or
+    from the future). The document is None unless the status is "ok"."""
+    status, doc = read_json_object(ctx.p("/run/m5-jobs/public/ledger.json"))
+    if doc is None:
+        return status, None
+    if doc.get("schema") != "m5-jobs-ledger/v1":
         return "error", None
     gen = doc.get("generated_at")
     if not _is_time(gen) or gen - ctx.now > 5:
@@ -1277,6 +1300,105 @@ def jobs_view(status, doc):
         "holds": len(holds),
         "blocked": blocked,
     }
+
+
+EVALS_ROOT = "/var/lib/gille-evals"
+EVALS_UNIT = "gille-evals@run.service"
+EVALS_PLAN = re.compile(r"([a-z0-9][a-z0-9._-]{0,99})\.json")
+EVALS_SWITCH = re.compile(r"""m5-evals["']*\s+["']*(pause|resume)\b""")
+ONE_TIME = re.compile(r"(?:[A-Z][a-z]{2} )?(\d{4}-\d\d-\d\d \d\d:\d\d(?::\d\d)?)( UTC)?")
+MAX_PLANNED = 10
+MAX_TIMERS_READ = 200
+
+
+def planned_switches(ctx):
+    """When `m5-evals pause` or `resume` is set to run once, from the transient timers of the system
+    and user managers (`systemd-run --on-calendar=…`). Only the word and the time are kept. None
+    when a manager's timers could not be read: unknown, not "nothing planned"."""
+    try:
+        uids = sorted(u for u in os.listdir(ctx.p("/run/user")) if u.isdigit())
+    except FileNotFoundError:
+        uids = []
+    except OSError:
+        return None
+    found, seen = set(), 0
+    for d in [ctx.p("/run/systemd/transient")] + [ctx.p("/run/user/%s/systemd/transient" % u) for u in uids]:
+        try:
+            timers = sorted(x for x in os.listdir(d) if x.endswith(".timer"))
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return None
+        for t in timers:
+            seen += 1
+            if seen > MAX_TIMERS_READ:
+                return None
+            timer = read_regular(os.path.join(d, t))
+            service = read_regular(os.path.join(d, t[:-len(".timer")] + ".service"))
+            actions = {a for line in (service or "").splitlines() if line.startswith("ExecStart=")
+                       for a in EVALS_SWITCH.findall(line)}
+            for line in (timer or "").splitlines() if len(actions) == 1 else ():
+                m = ONE_TIME.fullmatch(line[len("OnCalendar="):].strip()) if line.startswith("OnCalendar=") else None
+                if not m:
+                    continue
+                try:
+                    at = time.strptime(m.group(1), "%Y-%m-%d %H:%M:%S" if m.group(1).count(":") == 2 else "%Y-%m-%d %H:%M")
+                    at = calendar.timegm(at) if m.group(2) else int(time.mktime(at))
+                except (ValueError, OverflowError):
+                    continue
+                if at > ctx.now:
+                    found.add((at, min(actions)))
+    return [{"action": a, "at": at} for at, a in sorted(found)[:MAX_PLANNED]]
+
+
+def evals_view(ctx, runner_alive):
+    """The eval queue (INFER-677/748, deploy/evals-runner): plans that run or wait, in the order the
+    runner takes them. Names, states and times only: never a plan's arguments, results or reasons."""
+    queue = ctx.p(EVALS_ROOT + "/inbox/queue")
+    plans = []
+    try:
+        for name in os.listdir(queue):
+            m = EVALS_PLAN.fullmatch(name)
+            if not m:
+                continue
+            try:
+                st = os.lstat(os.path.join(queue, name))
+            except FileNotFoundError:
+                continue  # taken away meanwhile
+            if stat.S_ISREG(st.st_mode):
+                plans.append((st.st_mtime, name, m.group(1)))
+        paused = os.path.lexists(ctx.p(EVALS_ROOT + "/inbox/PAUSE"))
+    except FileNotFoundError:
+        return {"status": "absent"}
+    except OSError:
+        return {"status": "error"}
+    shown, total = [], 0
+    for mtime, name, stem in sorted(plans):
+        status, doc = read_json_object(ctx.p("%s/results/%s/status.json" % (EVALS_ROOT, stem)))
+        state = "queued" if status == "absent" else (doc or {}).get("state")
+        if state in ("done", "failed"):
+            continue
+        total += 1
+        if len(shown) >= MAX_JOBS_SHOWN:
+            continue
+        started = None
+        if state == "running":
+            try:
+                started = calendar.timegm(time.strptime(doc.get("at"), "%Y-%m-%dT%H:%M:%SZ"))
+            except (TypeError, ValueError):
+                pass
+            # A stopped runner leaves "running" behind; the timer takes the plan up again.
+            if not runner_alive:
+                state, started = "waiting", None
+        _, plan = read_json_object(os.path.join(queue, name))
+        shown.append({
+            "name": stem if safe_name(stem) else "?",
+            "kind": None if plan is None else "model-test" if "script" in plan else "replay",
+            "state": state if state in ("queued", "waiting", "running") else "unknown",
+            "queued_at": int(mtime) if _is_time(mtime) else None,
+            "started_at": started if _is_time(started) else None,
+        })
+    return {"status": "ok", "paused": paused, "plans": shown, "plans_total": total, "planned": planned_switches(ctx)}
 
 
 def supervised(cgroup, unit, pol, jobs=(frozenset(), frozenset())):
@@ -1836,6 +1958,7 @@ def collect(ctx):
         "tailscale_serve": ts_serve,
         "restart_guard": restart_guard,
         "jobs": jobs_view(ledger_status, ledger),
+        "evals": evals_view(ctx, any(p["unit"] == EVALS_UNIT for p in all_procs)),
         "policy": {k: v for k, v in pol.items() if not k.startswith("_")},
     }
 
@@ -1954,6 +2077,15 @@ def summary_text(s):
             " (reason: %s)" % jobs["blocked"] if jobs["queue"] and jobs["blocked"] else ""))
     elif jobs.get("status") in ("stale", "error"):
         lines.append("heavy jobs: unknown (queue ledger %s)" % jobs["status"])
+    evals = s.get("evals") or {}
+    if evals.get("status") == "ok":
+        lines.append("eval queue%s: %s%s" % (
+            " (paused)" if evals["paused"] else "",
+            ", ".join("%s %s" % (p["name"], p["state"]) for p in evals["plans"]) or "empty",
+            "; planned: unknown" if evals["planned"] is None else "".join("; %s at %s" % (
+                p["action"], time.strftime("%Y-%m-%dT%H:%MZ", time.gmtime(p["at"]))) for p in evals["planned"])))
+    elif evals.get("status") == "error":
+        lines.append("eval queue: unknown")
     if s["sessions"]:
         lines.append("sessions:")
         for x in s["sessions"]:

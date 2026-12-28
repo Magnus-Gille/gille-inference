@@ -876,6 +876,11 @@ EOF</pre>
           It includes no content, identity, key, token, or per-model fields. Reported request time is
           gateway wall-clock time, not a claim about GPU utilization.
         </p>
+        <p>
+          With the same key, <span class="badge mono">GET /ops/queue</span> lists the known running and
+          waiting jobs on the M5, what holds them back and when the test queue is planned to open or
+          close. It names no caller, key or content, and says which sources it could not read.
+        </p>
 
         <p><strong>Host overview (owner agent/admin key):</strong></p>
         <p>

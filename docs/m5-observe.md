@@ -49,6 +49,12 @@ The snapshot contains:
 - **jobs**: the heavy-job queue ([`m5-jobs.md`](m5-jobs.md)) from its public ledger: running and
   waiting entries (project, reserved GiB, times) and why the first one waits. `status` is `absent`
   when the queue is not installed, `stale` or `error` when the ledger cannot be used.
+- **evals**: the eval queue (`deploy/evals-runner`, INFER-753): plans that run or wait in the
+  runner's order (name, `replay` or `model-test`, state, times), whether the queue is paused, and
+  `planned`: one-time `systemd-run --on-calendar` timers that run `m5-evals pause` or `resume`
+  (`null` when the timers could not be read). A plan marked running without a live runner is
+  `waiting`. Finished plans, arguments, results and failure reasons are left out. `status` is
+  `absent` when the runner is not installed.
 - **sessions** (logind's state files in `/run/systemd/sessions`, what `loginctl show-session` reports), **tmux servers**, **cron** entries (a validated schedule and the program name only,
   paused `#PAUSED…` lines marked), enabled **user-manager units** per home.
 

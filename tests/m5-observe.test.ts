@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync, chmodSync, statSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync, chmodSync, statSync, utimesSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
@@ -512,6 +512,57 @@ describe("m5-observe collector", () => {
     const broken = collect();
     expect(broken.jobs).toEqual({ status: "error" });
     expect(broken.summary_text).toContain("heavy jobs: unknown (queue ledger error)");
+  });
+
+  it("INFER-753: the snapshot shows the eval queue and when it is planned to open or close", () => {
+    const NOW = 1765657200; // 2025-12-13T20:20:00Z
+    const Q = "/var/lib/gille-evals";
+    const plan = (name: string, body: object, age: number) => {
+      put(`${Q}/inbox/queue/${name}.json`, JSON.stringify(body));
+      utimesSync(join(root, `${Q}/inbox/queue/${name}.json`), NOW - age, NOW - age);
+    };
+    const state = (name: string, body: object | string) =>
+      put(`${Q}/results/${name}/status.json`, typeof body === "string" ? body : JSON.stringify(body));
+    const timer = (dir: string, name: string, when: string, exec: string) => {
+      put(`${dir}/systemd/transient/${name}.timer`, `[Timer]\nOnCalendar=${when}\nRemainAfterElapse=no\n`);
+      put(`${dir}/systemd/transient/${name}.service`, `[Service]\nExecStart=${exec}\n`);
+    };
+    expect(collect().evals).toEqual({ status: "absent" });
+    plan("live-b", { evals: "a".repeat(40), args: ["--private-argument"] }, 100);
+    plan("live-a", { evals: "a".repeat(40), args: [], script: "tools/hard_tasks/run.py" }, 50);
+    plan("old-done", { evals: "a".repeat(40), args: [] }, 900);
+    plan("old-failed", { evals: "a".repeat(40), args: [] }, 800);
+    plan("odd", { evals: "a".repeat(40), args: [] }, 10);
+    put(`${Q}/inbox/queue/Not A Plan.json`, "{}");
+    state("old-done", { state: "done", at: "2025-12-13T01:00:00Z" });
+    state("old-failed", { state: "failed", reason: "private-reason", at: "2025-12-13T01:00:00Z" });
+    state("live-b", { state: "running", at: "2025-12-13T20:19:00Z" });
+    state("odd", "{");
+    put(`${Q}/inbox/PAUSE`, "");
+    timer("/run/user/1000", "run-u7", "2025-12-13 21:00:00 UTC", '"/usr/local/bin/m5-evals" "resume"');
+    timer("/run", "night", "Sun 2025-12-14 03:15:00 UTC", "/bin/sh -c 'm5-evals pause'");
+    timer("/run/user/1000", "past", "2025-12-13 20:00:00 UTC", "m5-evals pause"); // already elapsed
+    timer("/run/user/1000", "daily", "*-*-* 04:00:00", "m5-evals pause"); // no single time
+    timer("/run/user/1000", "other", "2025-12-13 22:00:00 UTC", "private-program");
+    // The runner is gone (a reboot, a stop): its plan waits again.
+    const idle = collect();
+    expect(idle.evals).toEqual({
+      status: "ok", paused: true, plans_total: 3,
+      plans: [
+        { name: "live-b", kind: "replay", state: "waiting", queued_at: NOW - 100, started_at: null },
+        { name: "live-a", kind: "model-test", state: "queued", queued_at: NOW - 50, started_at: null },
+        { name: "odd", kind: "replay", state: "unknown", queued_at: NOW - 10, started_at: null },
+      ],
+      planned: [{ action: "resume", at: 1765659600 }, { action: "pause", at: 1765682100 }],
+    });
+    expect(idle.summary_text).toContain("eval queue (paused): live-b waiting, live-a queued, odd unknown; resume at 2025-12-13T21:00Z; pause at 2025-12-14T03:15Z");
+    expect(allOutput()).not.toMatch(/private-/);
+    proc({ pid: 1301, uid: 1010, comm: "python3", argv: ["python3", "runner.py"], rssKiB: 20480, cgroup: "/system.slice/gille-evals@run.service" });
+    expect(collect().evals.plans[0]).toMatchObject({ state: "running", started_at: NOW - 60 });
+    // A queue that cannot be read is unknown, never empty.
+    rmSync(join(root, `${Q}/inbox/queue`), { recursive: true });
+    put(`${Q}/inbox/queue`, "a file");
+    expect(collect().evals).toEqual({ status: "error" });
   });
 
   it("INFER-604: job-queue units count as supervised only when a fresh ledger lists them at their exact path", () => {
