@@ -1,0 +1,356 @@
+// Compiles a forced tool call (tool_choice "required" or a named function) to
+// the automaton table of json-constraint.ts, in Qwen 4's own spelling:
+//
+//   <tool_call>\n<function=NAME>\n<parameter=KEY>\nVALUE\n</parameter>\n</function>\n</tool_call>
+//
+// Several calls follow each other without a separator. The two outer tags are
+// tokens of their own. The table names them with bytes that no UTF-8 text
+// contains, so the model cannot spell them with ordinary tokens.
+//
+// loom-serve turns the text into JSON arguments (tool_xml.c). A parameter whose
+// schema hints only at JSON types is read as JSON, and any other parameter as
+// plain text. A value the parser would read as something the schema forbids is
+// not offered.
+//
+// As in OpenAI's API, only a tool with `strict: true` promises arguments that
+// satisfy its schema. For other tools a part that cannot be enforced, or that
+// does not fit, is left to the model: first the values, then the parameter
+// names. A call to one of the offered tools is enforced in every case.
+import { alt, ANNOTATIONS, buildTable, bytes, Compiler, hasType, KEYWORDS, multibyte, newState, range, repeat, seq, star, TOO_LARGE, TOOL_TABLE_MAGIC, TYPES, UnsupportedSchemaError, } from "./json-constraint.js";
+/** The bytes that stand for the tokens <tool_call> and </tool_call>. */
+export const CALL_OPEN_BYTE = 0xff;
+export const CALL_CLOSE_BYTE = 0xfe;
+const PARAMETER_END = "</parameter>";
+const MAX_LENGTH = 256;
+const TAB = 0x09, LINE_FEED = 0x0a, RETURN = 0x0d, LESS_THAN = 0x3c;
+const isObject = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
+/** The type hints that loom-serve's parser takes from a parameter schema. It follows no references. */
+function hintsOf(schema) {
+    const hints = { text: false, null: false, json: false };
+    const visit = (value) => {
+        if (typeof value === "string") {
+            if (value === "string")
+                hints.text = true;
+            else if (value === "null")
+                hints.null = true;
+            else if (TYPES.includes(value))
+                hints.json = true;
+            else
+                return false;
+            return true;
+        }
+        if (Array.isArray(value))
+            return value.map(visit).includes(true);
+        return isObject(value) && (visit(value["type"]) || visit(value["anyOf"]) || visit(value["oneOf"]));
+    };
+    if (isObject(schema))
+        visit(schema);
+    return hints;
+}
+/** One ASCII character of plain text, except the given ones. */
+const ascii = (...except) => {
+    const parts = [];
+    const add = (low, high) => {
+        for (const stop of [...except].sort((x, y) => x - y)) {
+            if (stop < low || stop > high)
+                continue;
+            if (low < stop)
+                parts.push(range(low, stop - 1));
+            low = stop + 1;
+        }
+        if (low <= high)
+            parts.push(range(low, high));
+    };
+    add(TAB, LINE_FEED);
+    add(RETURN, RETURN);
+    add(0x20, 0x7f);
+    return alt(...parts);
+};
+/** One character of plain text, except the given ASCII ones. */
+const plain = (...except) => alt(ascii(...except), ...multibyte);
+/** Any text up to and including the first end tag. */
+const textToEnd = (rule, from) => {
+    const loop = newState(rule);
+    // State i has just read the first i characters of the end tag. Only its first character is "<".
+    const progress = Array.from({ length: PARAMETER_END.length + 1 }, (_, i) => (i === 0 ? loop : newState(rule)));
+    rule.nfa[from].epsilon.push(loop);
+    // Shared, so that these sequences exist once and not once per state.
+    const other = newState(rule);
+    rule.nfa[alt(...multibyte)(rule, other)].epsilon.push(loop);
+    progress.slice(0, -1).forEach((at, i) => {
+        const next = PARAMETER_END.charCodeAt(i);
+        rule.nfa[at].ranges.push({ low: next, high: next, target: progress[i + 1] });
+        if (i > 0)
+            rule.nfa[at].ranges.push({ low: LESS_THAN, high: LESS_THAN, target: progress[1] });
+        rule.nfa[at].epsilon.push(other);
+        rule.nfa[ascii(LESS_THAN, next)(rule, at)].epsilon.push(loop);
+    });
+    return progress.at(-1);
+};
+const closing = bytes(`\n${PARAMETER_END}`);
+/** A character that neither starts a tag nor belongs to the line break that the parser removes. */
+const counted = plain(LESS_THAN, LINE_FEED, RETURN);
+class ToolCompiler extends Compiler {
+    level;
+    values = new Map();
+    parameterOpen;
+    functionClose;
+    anyText;
+    countedCall;
+    /** Set by texts(): whether null itself is allowed, and whether some text is not a fixed literal. */
+    admitsNull = false;
+    freeText = false;
+    constructor(level) {
+        super(true, PARAMETER_END);
+        this.level = level;
+        // Shared, because every parameter of every tool repeats them.
+        this.parameterOpen = this.shared(true, bytes("parameter="));
+        this.functionClose = this.shared(true, seq(bytes("/function>\n"), range(CALL_CLOSE_BYTE, CALL_CLOSE_BYTE)));
+        this.anyText = this.shared(true, seq(bytes(">\n"), textToEnd, bytes("\n")));
+        this.countedCall = this.shared(true, counted);
+    }
+    compileCalls({ tools, parallel }) {
+        const call = seq(range(CALL_OPEN_BYTE, CALL_OPEN_BYTE), bytes("\n<function="), alt(...tools.map((tool) => seq(bytes(`${tool.name}>\n<`), this.parameters(tool)))));
+        this.define(0, parallel ? seq(call, star(call)) : call);
+    }
+    shared(leaf, body) {
+        const index = this.reserve(leaf);
+        this.define(index, body);
+        return this.call(index);
+    }
+    /** Everything after the "<" that follows the function's opening tag. */
+    parameters(tool) {
+        const level = tool.strict === true ? "schema" : this.level;
+        if (level === "call")
+            return this.freeParameters();
+        this.root = tool.parameters ?? {};
+        this.references.clear();
+        // Only a value with references means something else in another tool.
+        for (const key of this.values.keys())
+            if (key.includes('"$ref"'))
+                this.values.delete(key);
+        try {
+            return this.declaredParameters(tool, level);
+        }
+        catch (error) {
+            if (tool.strict === true || !(error instanceof UnsupportedSchemaError))
+                throw error;
+            return this.freeParameters();
+        }
+    }
+    freeParameters() {
+        const nameCharacter = alt(range(0x21, 0x3b), range(0x3d, 0x3d), range(0x3f, 0x7e));
+        return seq(star(seq(this.parameterOpen, nameCharacter, star(nameCharacter), this.anyText, bytes("<"))), this.functionClose);
+    }
+    declaredParameters(tool, level) {
+        const path = `${tool.name}: #`;
+        const schema = this.root;
+        if (!isObject(schema))
+            throw new UnsupportedSchemaError(`${path}: parameters must be an object schema`);
+        if (schema["type"] !== undefined && schema["type"] !== "object") {
+            throw new UnsupportedSchemaError(`${path}: parameters must have type "object"`);
+        }
+        const unknown = Object.keys(schema).find((key) => key !== "type" && key !== "$id" && !ANNOTATIONS.has(key) && !KEYWORDS.object.includes(key));
+        if (unknown !== undefined)
+            throw new UnsupportedSchemaError(`${path}: keyword "${unknown}" is not supported`);
+        const properties = schema["properties"] ?? {};
+        const required = schema["required"] ?? [];
+        if (!isObject(properties))
+            throw new UnsupportedSchemaError(`${path}/properties: expected an object`);
+        if (!Array.isArray(required))
+            throw new UnsupportedSchemaError(`${path}/required: expected an array of names`);
+        const names = Object.keys(properties);
+        this.charge(names.length + required.length);
+        const missing = required.find((name) => typeof name !== "string" || !names.includes(name));
+        if (missing !== undefined)
+            throw new UnsupportedSchemaError(`${path}/required: ${JSON.stringify(missing)} is not in "properties"`);
+        const additional = schema["additionalProperties"];
+        if (names.length === 0 && additional !== undefined && additional !== false) {
+            if (tool.strict !== true)
+                return this.freeParameters();
+            throw new UnsupportedSchemaError(`${path}: strict parameters must be declared in "properties"`);
+        }
+        const members = names.map((name) => {
+            // The name is spelled out in a tag that ends at the first ">".
+            if (!/^[^\s<>\p{Cc}]+$/u.test(name) || /\p{Surrogate}/u.test(name)) {
+                throw new UnsupportedSchemaError(`${path}/properties: the name ${JSON.stringify(name)} cannot be written in a tool call`);
+            }
+            const value = level === "schema" ? this.value(properties[name], `${path}/properties/${name}`, tool.strict === true) : this.anyText;
+            return { required: required.includes(name), body: seq(this.parameterOpen, bytes(name), value, bytes("<")) };
+        });
+        return seq((rule, from) => members.reduce((at, member) => {
+            const next = newState(rule);
+            rule.nfa[member.body(rule, at)].epsilon.push(next);
+            if (!member.required)
+                rule.nfa[at].epsilon.push(next);
+            return next;
+        }, from), this.functionClose);
+    }
+    /** The end of the opening tag, the value and the end tag. */
+    value(schema, path, strict) {
+        // What a loose tool is let off with must not reach a strict one.
+        const key = `${strict ? "strict" : "loose"}:${JSON.stringify(schema)}`;
+        let fragment = this.values.get(key);
+        if (fragment === undefined) {
+            const rules = this.rules.length;
+            try {
+                fragment = this.spelled(schema, path);
+            }
+            catch (error) {
+                if (strict || !(error instanceof UnsupportedSchemaError))
+                    throw error;
+                // Only the abandoned value refers to the rules that were added for it.
+                this.rules.length = rules;
+                this.references.clear();
+                this.active.length = 0;
+                this.depth = 0;
+                fragment = this.anyText;
+            }
+            this.values.set(key, fragment);
+        }
+        return fragment;
+    }
+    spelled(schema, path) {
+        const hints = hintsOf(schema);
+        if (hints.json && !hints.text) {
+            return this.shared(false, seq(bytes(">\n"), this.schema(schema, path), closing, bytes("\n")));
+        }
+        this.admitsNull = this.freeText = false;
+        const options = this.texts(schema, path, hints, true, 0);
+        if (hints.null && this.freeText && !this.admitsNull) {
+            throw new UnsupportedSchemaError(`${path}: the engine would read the text "null" as null, which the schema does not allow`);
+        }
+        if (options.length === 0) {
+            throw new UnsupportedSchemaError(`${path}: the engine reads this parameter as text, which the schema does not allow`);
+        }
+        if (options.includes(textToEnd))
+            return this.anyText;
+        return this.shared(false, seq(bytes(">\n"), alt(...options), bytes("\n")));
+    }
+    /**
+     * The texts, each with its end tag, that the parser reads as a value the schema allows. `alone` is
+     * false inside alternatives, where a shared rule could not be told apart from a literal.
+     */
+    texts(schema, path, hints, alone, depth) {
+        this.charge(1);
+        if (depth > 16)
+            throw new UnsupportedSchemaError(TOO_LARGE);
+        const anything = () => {
+            this.admitsNull = true;
+            return [textToEnd];
+        };
+        if (schema === true)
+            return anything();
+        if (!isObject(schema))
+            throw new UnsupportedSchemaError(`${path}: a schema must be an object or true`);
+        const keys = Object.keys(schema).filter((key) => !ANNOTATIONS.has(key));
+        const only = (key) => {
+            const other = keys.find((candidate) => candidate !== key);
+            if (other !== undefined)
+                throw new UnsupportedSchemaError(`${path}: "${key}" together with "${other}" is not supported`);
+        };
+        if ("$ref" in schema) {
+            only("$ref");
+            const target = this.target(schema["$ref"], path);
+            return this.texts(this.resolve(target, path), target, hints, alone, depth + 1);
+        }
+        for (const key of ["anyOf", "allOf"]) {
+            if (!(key in schema))
+                continue;
+            only(key);
+            const branches = schema[key];
+            if (!Array.isArray(branches) || branches.length === 0)
+                throw new UnsupportedSchemaError(`${path}/${key}: expected a non-empty array`);
+            if (key === "allOf" && branches.length > 1)
+                throw new UnsupportedSchemaError(`${path}/allOf: more than one branch is not supported`);
+            return branches.flatMap((branch, i) => this.texts(branch, `${path}/${key}/${i}`, hints, alone && branches.length === 1, depth + 1));
+        }
+        const types = this.types(schema, path);
+        const nullText = seq(bytes("null"), closing);
+        if ("const" in schema || "enum" in schema) {
+            const key = "const" in schema ? "const" : "enum";
+            const other = keys.find((candidate) => candidate !== key && candidate !== "type");
+            if (other !== undefined)
+                throw new UnsupportedSchemaError(`${path}: "${key}" together with "${other}" is not supported`);
+            const values = key === "const" ? [schema["const"]] : schema["enum"];
+            if (!Array.isArray(values))
+                throw new UnsupportedSchemaError(`${path}/enum: expected an array`);
+            this.charge(values.length);
+            return values.filter((value) => types === undefined || types.some((type) => hasType(value, type))).flatMap((value) => {
+                if (value === null) {
+                    this.admitsNull = true;
+                    return hints.null ? [nullText] : [];
+                }
+                if (typeof value !== "string" || !writable(value) || (hints.null && value.trim() === "null"))
+                    return [];
+                return [seq(bytes(value), closing)];
+            });
+        }
+        const implied = TYPES.filter((type) => KEYWORDS[type].some((key) => key in schema));
+        const produced = types ?? implied;
+        for (const key of keys) {
+            if (key === "type" || produced.some((type) => KEYWORDS[type].includes(key)))
+                continue;
+            throw new UnsupportedSchemaError(`${path}: keyword "${key}" is not supported`);
+        }
+        if (produced.length === 0)
+            return anything();
+        const options = [];
+        if (produced.includes("null")) {
+            this.admitsNull = true;
+            if (hints.null)
+                options.push(nullText);
+        }
+        if (produced.includes("string")) {
+            this.freeText = true;
+            options.push(this.string(schema, path, alone && options.length === 0));
+        }
+        return options;
+    }
+    string(schema, path, alone) {
+        const bound = (key, fallback) => {
+            const value = schema[key];
+            if (value === undefined)
+                return fallback;
+            if (typeof value !== "number" || !Number.isInteger(value) || value < 0 || value > MAX_LENGTH) {
+                throw new UnsupportedSchemaError(`${path}/${key}: must be an integer from 0 to ${MAX_LENGTH}`);
+            }
+            return value;
+        };
+        const minimum = bound("minLength", 0);
+        const maximum = bound("maxLength", Infinity);
+        if (minimum > maximum)
+            throw new UnsupportedSchemaError(`${path}: minLength exceeds maxLength`);
+        const one = alone ? this.countedCall : counted;
+        if (maximum !== Infinity)
+            return seq(repeat(one, minimum, maximum), closing);
+        if (minimum === 0)
+            return textToEnd;
+        const start = repeat(one, minimum, minimum);
+        if (minimum > 1)
+            return seq(start, textToEnd);
+        // One character is often asked for, and markup often starts with "<". It must not start the end tag.
+        const tag = seq(bytes("<"), star(bytes("<")), plain(LESS_THAN, 0x2f));
+        return seq(alt(start, tag), textToEnd);
+    }
+}
+/** Whether the parser gives the text back unchanged. */
+function writable(value) {
+    return !/\p{Surrogate}/u.test(value) && !value.includes(PARAMETER_END) && !value.endsWith("\r") && !/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/.test(value);
+}
+/** Throws UnsupportedSchemaError when the call, or the schema of a strict tool, cannot be enforced. */
+export function compileToolChoice(choice) {
+    for (const level of ["schema", "names", "call"]) {
+        try {
+            const compiler = new ToolCompiler(level);
+            compiler.compileCalls(choice);
+            return buildTable(compiler, TOOL_TABLE_MAGIC, true);
+        }
+        catch (error) {
+            const refusal = error instanceof RangeError ? new UnsupportedSchemaError(TOO_LARGE) : error;
+            if (!(refusal instanceof UnsupportedSchemaError) || level === "call")
+                throw refusal;
+        }
+    }
+    throw new UnsupportedSchemaError(TOO_LARGE);
+}

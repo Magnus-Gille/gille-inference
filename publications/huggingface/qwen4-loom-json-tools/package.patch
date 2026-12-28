@@ -1,0 +1,599 @@
+diff --git a/a/model.json b/b/model.json
+index cbb0a8c..77144ab 100644
+--- a/a/model.json
++++ b/b/model.json
+@@ -88,6 +88,12 @@
+         },
+         "program/ple_cache_layout.loom",
+         "program/shared/motif/sequence/qwen3_8/packet.loom",
++        "program/shared/motif/sequence/qwen3_8/constraint_automaton.loom",
++        "program/shared/motif/sequence/qwen3_8/constraint.loom",
++        "program/kernel/constraint.loom",
++        "program/shared/program/text/qwen3_8/constraint_request.loom",
++        "program/shared/program/text/qwen3_8/constraint.loom",
++        "program/shared/program/text/qwen3_8/constraint_vocabulary.loom",
+         "program/shared/motif/sequence/qwen3_8/feedback.loom",
+         "program/shared/program/text/qwen3_8/epoch_target.loom",
+         "program/shared/program/text/qwen3_8/speculation.loom",
+@@ -260,6 +266,12 @@
+         "program/shared/program/text/qwen3_8/vision_stages.loom",
+         "program/ple_cache_layout.loom",
+         "program/shared/motif/sequence/qwen3_8/packet.loom",
++        "program/shared/motif/sequence/qwen3_8/constraint_automaton.loom",
++        "program/shared/motif/sequence/qwen3_8/constraint.loom",
++        "program/kernel/constraint.loom",
++        "program/shared/program/text/qwen3_8/constraint_request.loom",
++        "program/shared/program/text/qwen3_8/constraint.loom",
++        "program/shared/program/text/qwen3_8/constraint_vocabulary.loom",
+         "program/shared/motif/sequence/qwen3_8/feedback.loom",
+         "program/shared/program/text/qwen3_8/epoch_target.loom",
+         "program/shared/program/text/qwen3_8/speculation.loom",
+diff --git a/a/program/epoch.loom b/b/program/epoch.loom
+index 25cd437..433ab96 100644
+--- a/a/program/epoch.loom
++++ b/b/program/epoch.loom
+@@ -4,8 +4,11 @@
+ func.decl readonly @flash_next_token_count(%epoch: buffer, %capacity: index) -> (index)
+ 
+ func.decl readonly @flash_next_span_count(%epoch: buffer) -> (index)
++
+ config.decl @flash_next.span_capacity : %value: index where [range(%value, 1, 2147483647)]
++
+ func.decl readonly @flash_next_tokens_and_qsa_mode_1(%epoch: buffer, %capacity: index) -> (index, index)
++
+ func.decl readonly @flash_next_tokens_and_qsa_mode_4(%epoch: buffer, %capacity: index) -> (index, index)
+ 
+ config.decl @runner.qwen38.mixed_inputs : %value: index where [range(%value, 0, 1)]
+@@ -34,12 +37,12 @@ kernel.decl @flash_next_embedding_q8_0() launch(%epoch: buffer, %ids: buffer, %w
+ 
+ command.decl @flash_next_ple_residual(%stream: i1, %workload_count: index, %layer: index, %token_history_origin: offset, %convolution_history_origin: offset) launch(%parameters: buffer, %span: buffer, %mapping: buffer, %origins: buffer, %tokens: buffer, %residual: buffer, %arena: buffer, %output: buffer, %capture: buffer, %cache: buffer)
+ 
+-command.decl @flash_next_output_head() launch(%parameters: buffer, %head_parameters: buffer, %epoch: buffer, %residual: buffer, %outputs: buffer)
++command.decl @flash_next_output_head() launch(%parameters: buffer, %head_parameters: buffer, %epoch: buffer, %input_tokens: buffer, %residual: buffer, %outputs: buffer)
+ 
+ command.def public @flash_next_epoch() launch(%parameters: buffer, %head_parameters: buffer, %residual: buffer, %epoch: buffer, %rows: buffer, %state: buffer, %input_tokens: buffer, %output_tokens: buffer) {
+   // Ordinary stages erase all capture calls; no separate capture allocation.
+   command.launch @flash_next_body(%parameters, %residual, %epoch, %rows, %state, %input_tokens, %residual) : (buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+-  command.launch @flash_next_output_head(%parameters, %head_parameters, %epoch, %residual, %output_tokens) : (buffer, buffer, buffer, buffer, buffer)
++  command.launch @flash_next_output_head(%parameters, %head_parameters, %epoch, %input_tokens, %residual, %output_tokens) : (buffer, buffer, buffer, buffer, buffer, buffer)
+   command.return
+ }
+ 
+@@ -50,20 +53,33 @@ command.decl @flash_next_gdn_attention(%workload_count: index, %span_count: inde
+ command.decl @flash_next_qsa_attention(%workload_count: index, %layer: index, %key_origin: offset, %value_origin: offset, %index_origin: offset, %tail_origin: offset, %mixed_inputs: index, %qsa_mode: index) launch(%parameters: buffer, %span: buffer, %mapping: buffer, %rows: buffer, %input: buffer, %arena: buffer, %working: buffer, %output: buffer, %capture: buffer, %inputs: buffer)
+ 
+ command.decl @flash_next_route(%workload_count: index, %layer: index) launch(%parameters: buffer, %span: buffer, %input: buffer, %ids: buffer, %weights: buffer, %shared_gate: buffer, %shared_hidden: buffer, %shared: buffer)
++
+ command.decl @flash_next_route_kernel_only(%workload_count: index, %route_weight: view<256x2048xf32>, %shared_weight: view<2048xf32>) launch(%span: buffer, %input: buffer, %ids: buffer, %weights: buffer, %shared_gate: buffer)
++
+ func.decl pure @q4_record_extent(%capacity: index, %record_rows: index) -> (index, index, offset)
++
+ command.decl @flash_next_route_cnt_tasks(%workload_count: index, %layer: index) launch(%parameters: buffer, %span: buffer, %input: buffer, %ids: buffer, %weights: buffer, %shared_gate: buffer, %shared_hidden: buffer, %shared: buffer, %cnt_buf: buffer, %tasks: buffer)
++
+ command.decl @flash_next_experts_tasks(%workload_count: index, %layer: index) launch(%parameters: buffer, %span: buffer, %input: buffer, %ids: buffer, %weights: buffer, %shared_gate: buffer, %shared_hidden: buffer, %shared: buffer, %tasks_in: buffer, %output: buffer)
++
+ command.decl @flash_next_route_cnt(%workload_count: index, %layer: index) launch(%parameters: buffer, %span: buffer, %input: buffer, %ids: buffer, %weights: buffer, %shared_gate: buffer, %shared_hidden: buffer, %shared: buffer, %cnt_buf: buffer)
++
+ func.decl pure @flash_next_prefill_overlap2() -> (i1)
++
+ command.decl @flash_next_shared_expert_gate_up(%workload_count: index, %layer: index) launch(%parameters: buffer, %span: buffer, %input: buffer, %shared_hidden: buffer)
++
+ command.decl @flash_next_shared_expert_down(%workload_count: index, %layer: index) launch(%parameters: buffer, %span: buffer, %shared_hidden: buffer, %shared: buffer)
++
+ kernel.decl @q4_route_zero_counter(%enabled: i1) launch(%counter_arg: buffer)
+ 
+ kernel.decl @q4_hc_combine_moe_wide(%live_rows: index) launch(%span_a: buffer, %exp_a: buffer, %w_a: buffer, %sh_a: buffer, %gate_a: buffer, %res_a: buffer, %inj_a: buffer, %out_a: buffer)
++
+ command.decl @flash_next_experts_routed_wide(%workload_count: index, %layer: index) launch(%parameters: buffer, %span: buffer, %input: buffer, %ids: buffer, %shared_hidden: buffer, %shared: buffer, %routed_down: buffer)
++
+ command.decl @flash_next_experts_routed_only_wide(%workload_count: index, %layer: index) launch(%parameters: buffer, %span: buffer, %input: buffer, %ids: buffer, %routed_down: buffer)
++
+ command.decl @flash_next_hc_combine_moe_mix(%workload_count: index, %gamma: view<4x2048xf32>, %down_inject: view<2263040xi8>, %up_weight: view<2228224xi8>) launch(%span: buffer, %experts: buffer, %weights: buffer, %shared: buffer, %gate: buffer, %residual: buffer, %previous_injection: buffer, %output: buffer, %injection: buffer, %mixed: buffer)
++
+ command.decl @flash_next_experts(%workload_count: index, %layer: index) launch(%parameters: buffer, %span: buffer, %input: buffer, %ids: buffer, %weights: buffer, %shared_gate: buffer, %shared_hidden: buffer, %shared: buffer, %output: buffer)
+ 
+ command.def public @flash_next_body() launch(%parameters: buffer, %residual: buffer, %epoch: buffer, %rows: buffer, %state: buffer, %input_tokens: buffer, %capture: buffer) {
+@@ -83,6 +99,7 @@ command.def public @flash_next_body_select(%outputs_only: i1) launch(%parameters
+ command.decl @flash_next_hc_normalize_mix(%workload_count: index, %gamma: view<4x2048xf32>, %down_inject: view<2263040xi8>, %up_weight: view<2228224xi8>) launch(%span: buffer, %residual: buffer, %injection: buffer, %mixed: buffer)
+ 
+ command.decl @flash_next_hc_combine_mix_cnt(%packet_count: index, %workload_count: index, %allow_quantized: i1, %gamma: view<4x2048xf32>, %down_inject: view<2263040xi8>, %up_weight: view<2228224xi8>) launch(%span: buffer, %residual: buffer, %projected: buffer, %previous_injection: buffer, %output: buffer, %injection: buffer, %mixed: buffer, %cnt_buf: buffer)
++
+ command.decl @flash_next_hc_combine_mix_wide_xpad(%workload_count: index, %in_pad: i1, %gamma: view<4x2048xf32>, %down_inject: view<2263040xi8>, %up_weight: view<2228224xi8>) launch(%span: buffer, %residual: buffer, %projected: buffer, %previous_injection: buffer, %output: buffer, %injection: buffer, %mixed: buffer)
+ 
+ // One layer traversal serves ordinary and verifying packets. The token and
+@@ -238,7 +255,9 @@ command.def public @flash_next_body_range(%outputs_only: i1, %begin_layer: index
+   %rcnt_bytes = index.constant 32 : offset
+   %route_cnt = buffer.alloca<global> align(256) %rcnt_bytes : buffer
+   %dp_ep = config.get @flash_next.dot_packet : index
+-  %c2_ep = index.constant 2 : index %c3_ep = index.constant 3 : index %c5_ep = index.constant 5 : index
++  %c2_ep = index.constant 2 : index
++  %c3_ep = index.constant 3 : index
++  %c5_ep = index.constant 5 : index
+   %ep_dp2 = index.cmp eq, %dp_ep, %c2_ep : index
+   %ep_dp3 = index.cmp eq, %dp_ep, %c3_ep : index
+   %ep_dp5 = index.cmp eq, %dp_ep, %c5_ep : index
+@@ -382,8 +401,11 @@ command.def public @flash_next_body_range(%outputs_only: i1, %begin_layer: index
+         scf.yield %wm, %wi : buffer, buffer
+       } else {
+         %dp_rt = config.get @flash_next.dot_packet : index
+-        %c4_rt = index.constant 4 : index %c5_rt = index.constant 5 : index %c128_rt = index.constant 128 : index
+-        %is_dp4_rt = index.cmp eq, %dp_rt, %c4_rt : index %is_dp5_rt = index.cmp eq, %dp_rt, %c5_rt : index
++        %c4_rt = index.constant 4 : index
++        %c5_rt = index.constant 5 : index
++        %c128_rt = index.constant 128 : index
++        %is_dp4_rt = index.cmp eq, %dp_rt, %c4_rt : index
++        %is_dp5_rt = index.cmp eq, %dp_rt, %c5_rt : index
+         %use_rt_tasks = scalar.ori %is_dp4_rt, %is_dp5_rt : i1
+         %branch = buffer.alloca<global> align(256) %hidden_bytes : buffer
+         scf.if %use_rt_tasks {
+@@ -456,6 +478,6 @@ command.def public @flash_next_body_range(%outputs_only: i1, %begin_layer: index
+ command.def public @flash_next_epoch_output_only() launch(%parameters: buffer, %head_parameters: buffer, %residual: buffer, %epoch: buffer, %rows: buffer, %state: buffer, %input_tokens: buffer, %output_tokens: buffer) {
+   %outputs_only = scalar.constant true : i1
+   command.launch @flash_next_body_select[%outputs_only](%parameters, %residual, %epoch, %rows, %state, %input_tokens, %residual) : [i1](buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+-  command.launch @flash_next_output_head(%parameters, %head_parameters, %epoch, %residual, %output_tokens) : (buffer, buffer, buffer, buffer, buffer)
++  command.launch @flash_next_output_head(%parameters, %head_parameters, %epoch, %input_tokens, %residual, %output_tokens) : (buffer, buffer, buffer, buffer, buffer, buffer)
+   command.return
+ }
+diff --git a/a/program/head.loom b/b/program/head.loom
+index 17612ba..82a3ddc 100644
+--- a/a/program/head.loom
++++ b/b/program/head.loom
+@@ -51,7 +51,7 @@ template.decl @sampling.reduce_key(%key: i64, %minimum: i1) -> (i64)
+ func.decl @sampling_key(%value: f32, %id: i32) -> (i64)
+ 
+ // The epoch carries separate counts for packed input tokens and sampled rows.
+-func.def readonly inline @flash_next_selected_count(%epoch: buffer) -> (index) {
++func.def public readonly inline @flash_next_selected_count(%epoch: buffer) -> (index) {
+   %origin = index.constant 0 : offset
+   %header = buffer.view %epoch[%origin] : buffer -> view<3xi32>
+   %word = view.load %header[2] : view<3xi32> -> i32
+@@ -268,6 +268,12 @@ kernel.def target(@flash_next_head_wave32) @flash_next_vocabulary_q6_k() {
+   kernel.return
+ }
+ 
++func.decl readonly @flash_next_constrained(%epoch: buffer) -> (i1)
++
++kernel.decl @flash_next_constraint_states(%live_spans: index) launch(%epoch: buffer, %inputs: buffer, %states: buffer)
++
++kernel.decl @flash_next_constraint_mask(%live_rows: index) launch(%epoch: buffer, %states: buffer, %logits: buffer)
++
+ // Each target row's policy owner may exclude the tool-call opening token.
+ func.def inline @flash_next_sample_excluded(%epoch: buffer, %row: index) -> (i32) {
+   %packet_capacity = config.get @qwen38.packet_capacity : index
+@@ -342,7 +348,9 @@ kernel.def @flash_next_sample_extrema(%output_count: index) {
+       %id = index.cast %candidate : index to i32
+       %key = func.call @sampling_key(%value, %id) : (f32, i32) -> (i64)
+       %permitted = scalar.cmpi ne, %id, %excluded : i32
+-      %present = scalar.andi %live, %permitted : i1
++      %finite = scalar.cmpf one, %value, %negative : f32
++      %offered = scalar.andi %permitted, %finite : i1
++      %present = scalar.andi %live, %offered : i1
+       %low = scf.select %present, %key, %ones64 : i64
+       %high = scf.select %present, %key, %zero64 : i64
+       %next_min = scalar.minui %minimum, %low : i64
+@@ -719,7 +727,9 @@ kernel.def @flash_next_sample(%output_count: index) {
+             %nb = vector.extract %packed[%ln] : vector<4xbf16> -> bf16
+             %val = scalar.extf %nb : bf16 to f32
+             %key = func.call @sampling_key(%val, %col32) : (f32, i32) -> (i64)
+-            %keep = scalar.cmpi uge, %key, %threshold : i64
++            %ranked = scalar.cmpi uge, %key, %threshold : i64
++            %finite = scalar.cmpf one, %val, %negative : f32
++            %keep = scalar.andi %ranked, %finite : i1
+             scf.if %keep {
+               %slot32 = view.atomic.rmw<addi> %one32, %cnt[%c0] {ordering = acq_rel, scope = workgroup} : i32, view<4xi32> -> i32
+               %fits = scalar.cmpi slt, %slot32, %c512_32 : i32
+@@ -1100,7 +1110,7 @@ command.def public @flash_next_project_draft_logits(%live_rows: index, %expanded
+   command.return
+ }
+ 
+-command.def public @flash_next_output_head() launch(%parameters: buffer, %head_parameters: buffer, %epoch: buffer, %residual: buffer, %outputs: buffer) {
++command.def public @flash_next_output_head() launch(%parameters: buffer, %head_parameters: buffer, %epoch: buffer, %input_tokens: buffer, %residual: buffer, %outputs: buffer) {
+   %rows = func.call pure @flash_next_output_capacity() : () -> (index)
+   %residual_stride = index.constant 16384 : offset
+   %logit_stride = index.constant 496640 : offset
+@@ -1132,6 +1142,22 @@ command.def public @flash_next_output_head() launch(%parameters: buffer, %head_p
+   } else {
+     command.launch @flash_next_project_logits[%count, %target, %expanded](%parameters, %head_parameters, %head_epoch, %selected, %logits) : [index, index, i1](buffer, buffer, buffer, buffer, buffer)
+   }
++  // Constrained rows lose every token their document does not allow before the
++  // sampler sees them. Both launches are empty without such a row.
++  %state_stride = index.constant 144 : offset
++  %state_bytes = index.scale %rows, %state_stride : index, offset -> offset
++  %states = buffer.alloca<global> align(16) %state_bytes : buffer
++  %constrained = func.call readonly @flash_next_constrained(%epoch) : (buffer) -> (i1)
++  %no_rows = index.constant 0 : index
++  %spans = func.call readonly @flash_next_span_count(%epoch) : (buffer) -> (index)
++  %constrained_spans = scf.select %constrained, %spans, %no_rows : index
++  kernel.launch @flash_next_constraint_states[%constrained_spans](%epoch, %input_tokens, %states) : [index](buffer, buffer, buffer)
++  // The first pass writes the packet's device records, so later launch counts
++  // read the packet again.
++  %still_constrained = func.call readonly @flash_next_constrained(%epoch) : (buffer) -> (i1)
++  %sampled = func.call readonly @flash_next_selected_count(%epoch) : (buffer) -> (index)
++  %constrained_rows = scf.select %still_constrained, %sampled, %no_rows : index
++  kernel.launch @flash_next_constraint_mask[%constrained_rows](%epoch, %states, %logits) : [index](buffer, buffer, buffer)
+   kernel.launch @flash_next_sample_extrema[%count](%epoch, %logits, %partials) : [index](buffer, buffer, buffer)
+   kernel.launch @flash_next_sample[%count](%epoch, %logits, %partials, %outputs) : [index](buffer, buffer, buffer, buffer)
+   command.return
+@@ -1242,7 +1268,11 @@ func.def inline @flash_next_head_screen_policy(%epoch: buffer, %lane: index) ->
+   }
+   %screen_rows = index.constant 8 : index
+   %few = index.cmp ule, %count, %screen_rows : index
+-  %eligible_base = scalar.andi %screened, %few : i1
++  // A constraint may remove every screened column.
++  %constrained = func.call readonly @flash_next_constrained(%epoch) : (buffer) -> (i1)
++  %free = scalar.xori %constrained, %yes : i1
++  %open = scalar.andi %screened, %free : i1
++  %eligible_base = scalar.andi %open, %few : i1
+   %any_pub = func.call @flash_next_head_any_span_publishes(%epoch, %lane) : (buffer, index) -> (i1)
+   %spec_only = scalar.xori %any_pub, %yes : i1
+   %eligible = scalar.andi %eligible_base, %spec_only : i1
+@@ -1317,7 +1347,11 @@ func.def inline @flash_next_head_topn_policy(%epoch: buffer, %lane: index) -> (i
+   }
+   %screen_rows = index.constant 8 : index
+   %few = index.cmp ule, %count, %screen_rows : index
+-  %eligible_base = scalar.andi %all, %few : i1
++  // A constraint may remove every screened column.
++  %constrained = func.call readonly @flash_next_constrained(%epoch) : (buffer) -> (i1)
++  %free = scalar.xori %constrained, %yes : i1
++  %open = scalar.andi %all, %free : i1
++  %eligible_base = scalar.andi %open, %few : i1
+   %any_pub = func.call @flash_next_head_any_span_publishes(%epoch, %lane) : (buffer, index) -> (i1)
+   %spec_only = scalar.xori %any_pub, %yes : i1
+   %eligible = scalar.andi %eligible_base, %spec_only : i1
+diff --git a/a/program/ple_epoch.loom b/b/program/ple_epoch.loom
+index 13f07f1..4bcdfa1 100644
+--- a/a/program/ple_epoch.loom
++++ b/b/program/ple_epoch.loom
+@@ -13,7 +13,7 @@ kernel.decl @flash_next_map_tokens(%neural_enabled: i1) launch(%epoch: buffer, %
+ 
+ command.decl @flash_next_body_range(%outputs_only: i1, %begin: index, %end: index, %stream: i1) launch(%parameters: buffer, %residual: buffer, %epoch: buffer, %rows: buffer, %state: buffer, %input_tokens: buffer, %capture: buffer)
+ 
+-command.decl @flash_next_output_head() launch(%parameters: buffer, %head_parameters: buffer, %epoch: buffer, %residual: buffer, %outputs: buffer)
++command.decl @flash_next_output_head() launch(%parameters: buffer, %head_parameters: buffer, %epoch: buffer, %input_tokens: buffer, %residual: buffer, %outputs: buffer)
+ 
+ kernel.decl @flash_next_ple_hash_ids() launch(%history_origin: offset, %span: buffer, %mapping: buffer, %origins: buffer, %tokens: buffer, %state: buffer, %rows: buffer)
+ 
+@@ -56,6 +56,6 @@ command.def public @flash_next_ple_suffix() launch(%parameters: buffer, %residua
+   %stream = scalar.constant true : i1
+   %outputs_only = scalar.constant true : i1
+   command.launch @flash_next_body_range[%outputs_only, %begin, %end, %stream](%parameters, %residual, %epoch, %rows, %state, %tokens, %residual) : [i1, index, index, i1](buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+-  command.launch @flash_next_output_head(%parameters, %parameters, %epoch, %residual, %outputs) : (buffer, buffer, buffer, buffer, buffer)
++  command.launch @flash_next_output_head(%parameters, %parameters, %epoch, %tokens, %residual, %outputs) : (buffer, buffer, buffer, buffer, buffer, buffer)
+   command.return
+ }
+diff --git a/a/program/shared/motif/sequence/qwen3_8/packet.loom b/b/program/shared/motif/sequence/qwen3_8/packet.loom
+index b6d13bf..72f99f9 100644
+--- a/a/program/shared/motif/sequence/qwen3_8/packet.loom
++++ b/b/program/shared/motif/sequence/qwen3_8/packet.loom
+@@ -3,12 +3,15 @@
+ // a resident-session count. Each bank contains a three-word live header,
+ // capacity six-word descriptors, capacity selections, capacity option pairs,
+ // and EOS. Two banks are followed by continuation owners, sampling policies,
+-// output identities, and source-frontier scratch.
++// output identities, source-frontier scratch, and the constraint region
++// (constraint.loom).
+ // Composition leaves and VM producers share the geometry calculations.
+ // Prefix compaction preserves descriptor ownership and sampling identities
+ // after proposal producers shorten spans. Callers serialize packet mutation;
+ // no helper reads global configuration.
+ 
++func.decl pure @qwen38_constraint_region_bytes() -> (offset)
++
+ func.def public inline @qwen38_packet_selection_origin(%capacity: index) -> (offset) {
+   %header = index.constant 12 : offset
+   %stride = index.constant 24 : offset
+@@ -76,7 +79,7 @@ func.def public inline @qwen38_packet_sources_origin(%capacity: index) -> (offse
+   func.return %origin : offset
+ }
+ 
+-func.def public inline @qwen38_packet_bytes(%capacity: index) -> (offset) {
++func.def public pure inline @qwen38_packet_constraint_origin(%capacity: index) -> (offset) {
+   %fixed = index.constant 32 : offset
+   %stride = index.constant 112 : offset
+   %bytes = index.scale %capacity, %stride : index, offset -> offset
+@@ -84,8 +87,17 @@ func.def public inline @qwen38_packet_bytes(%capacity: index) -> (offset) {
+   func.return %extent : offset
+ }
+ 
++func.def public inline @qwen38_packet_bytes(%capacity: index) -> (offset) {
++  %origin = func.call pure @qwen38_packet_constraint_origin(%capacity) : (index) -> (offset)
++  %region = func.call pure @qwen38_constraint_region_bytes() : () -> (offset)
++  %extent = index.add %origin, %region : offset
++  func.return %extent : offset
++}
++
+ func.def public inline @qwen38_packet_capacity(%bytes: offset) -> (index) {
+-  %fixed = index.constant 32 : offset
++  %header = index.constant 32 : offset
++  %region = func.call pure @qwen38_constraint_region_bytes() : () -> (offset)
++  %fixed = index.add %header, %region : offset
+   %stride = index.constant 112 : index
+   %payload = index.sub %bytes, %fixed : offset
+   %length = index.cast %payload : offset to index
+diff --git a/a/program/shared/program/text/qwen3_8/chat.loom b/b/program/shared/program/text/qwen3_8/chat.loom
+index ff557bf..61b86cc 100644
+--- a/a/program/shared/program/text/qwen3_8/chat.loom
++++ b/b/program/shared/program/text/qwen3_8/chat.loom
+@@ -690,7 +690,7 @@ func.def public @text_parse_tools_v2(%schemas: buffer, %response: buffer, %trunc
+   func.return %calls : buffer
+ }
+ 
+-func.def @chat_equal(%a: buffer, %b: buffer) -> (i1) {
++func.def public @chat_equal(%a: buffer, %b: buffer) -> (i1) {
+   %a_length = buffer.length %a
+   %b_length = buffer.length %b
+   %same_length = index.cmp eq, %a_length, %b_length : offset
+@@ -1153,7 +1153,7 @@ func.def @apply_drafter_long_ctx_option(%source: buffer, %val_begin: i64, %val_l
+   func.return
+ }
+ 
+-func.def @option_key(%source: buffer, %begin: i64, %length: i64) -> (buffer) {
++func.def public @option_key(%source: buffer, %begin: i64, %length: i64) -> (buffer) {
+   %c0_i64 = scalar.constant 0 : i64
+   %origin = index.constant 0 : offset
+   %bounded_length = scalar.assume %length [range(%length, 0, 9223372036854775807)] : i64
+@@ -1486,9 +1486,14 @@ func.def public @text_request_options_v2(%defaults: buffer, %request: buffer, %n
+     %seed = buffer.view %configuration[%seed_origin] : buffer -> view<1xi64>
+     view.store %nonce, %seed[0] : i64, view<1xi64>
+   }
+-  func.return %configuration : buffer
++  %options = func.call @qwen38_constraint_options(%configuration, %request, %nonce) : (buffer, buffer, i64) -> (buffer)
++  func.return %options : buffer
+ }
+ 
++func.decl @qwen38_constraint_options(%configuration: buffer, %request: buffer, %nonce: i64) -> (buffer)
++
++func.decl @qwen38_constraint_bind(%state: buffer, %row: i32, %options: buffer)
++
+ func.def public @text_bind_request_v2(%state: buffer, %row: i32, %options: buffer) {
+   %table = index.constant 40 : offset
+   %stride = index.constant 24 : offset
+@@ -1498,6 +1503,7 @@ func.def public @text_bind_request_v2(%state: buffer, %row: i32, %options: buffe
+   %target = index.add %table, %row_offset : offset
+   %origin = index.constant 0 : offset
+   buffer.copy %options[%origin], %state[%target], %stride
++  func.call @qwen38_constraint_bind(%state, %row, %options) : (buffer, i32, buffer)
+   func.return
+ }
+ 
+diff --git a/a/program/shared/program/text/qwen3_8/encode.loom b/b/program/shared/program/text/qwen3_8/encode.loom
+index 9cbca0a..f4ba360 100644
+--- a/a/program/shared/program/text/qwen3_8/encode.loom
++++ b/b/program/shared/program/text/qwen3_8/encode.loom
+@@ -38,6 +38,8 @@ func.decl @qwen38.hybrid_route_choose(%state: buffer, %plan: buffer, %first_coun
+ 
+ func.decl @qwen38_row_policy_flags(%state: buffer, %row_word: i32) -> (i32)
+ 
++func.decl @qwen38_constraint_encode(%control_state: buffer, %metadata: buffer, %capacity: index, %plan: buffer, %count: index) -> (i1)
++
+ func.decl @encode_media_plan(%plan: buffer, %inputs: buffer, %media_plan: buffer, %media_begin: index, %media_end: index, %count: index, %first: index, %metadata: buffer, %metadata_origin: offset, %tokens: buffer)
+ 
+ // Ownership events provide {row, read_origin, write_origin, fork_position}.
+@@ -365,8 +367,14 @@ func.def public @text_encode_epoch_v2(%control_state: buffer, %plan: buffer, %in
+   // zero media). Never chain across a prefill epoch so host prefix-cache
+   // checkpoints (e.g. P=4096) are always captured cleanly at chunk boundaries.
+   %has_next_plan = scalar.cmpi ne, %next_count, %zero32 : i32
++  %true_c = scalar.constant true : i1
+   %cand_cont = scalar.andi %has_next_plan, %ordinary : i1
+-  %continues = scf.if %cand_cont -> (i1) {
++  // The device advances one constraint record per row and epoch, so a queued
++  // second epoch would select against a stale record.
++  %constrained = func.call @qwen38_constraint_encode(%control_state, %metadata, %capacity, %plan, %first) : (buffer, buffer, index, buffer, index) -> (i1)
++  %unconstrained = scalar.xori %constrained, %true_c : i1
++  %may_continue = scalar.andi %cand_cont, %unconstrained : i1
++  %continues = scf.if %may_continue -> (i1) {
+     %next_chk_bounded = scalar.assume %next_count [range(%next_count, 1, 2147483647)] : i32
+     %next_chk = index.cast %next_chk_bounded : i32 to index
+     %total_chk = index.add %first, %next_chk : index
+@@ -452,8 +460,8 @@ func.def public @text_encode_epoch_v2(%control_state: buffer, %plan: buffer, %in
+   %state_bytes = buffer.length %control_state
+   %transfer_bytes = func.call pure @qwen38.transfer_bytes() : () -> (offset)
+   %transfer_offset = index.sub %state_bytes, %transfer_bytes : offset
+-  %table = buffer.view %control_state[%transfer_offset] : buffer -> view<13x5xi64>
+-  func.call @qwen38.epoch_transfers(%table, %capacity, %first_count, %effective_next_count, %outputs, %next_output_count, %first_tokens, %next_token_count, %tokens, %mixed, %eos_dirty, %idx_dirty, %pol_dirty) : (view<13x5xi64>, index, i32, i32, i32, i32, i32, i32, buffer, i1, i1, i1, i1)
++  %table = buffer.view %control_state[%transfer_offset] : buffer -> view<79x5xi64>
++  func.call @qwen38.epoch_transfers(%table, %capacity, %first_count, %effective_next_count, %outputs, %next_output_count, %first_tokens, %next_token_count, %tokens, %mixed, %eos_dirty, %idx_dirty, %pol_dirty) : (view<79x5xi64>, index, i32, i32, i32, i32, i32, i32, buffer, i1, i1, i1, i1)
+   %transfer_begin = index.cast %transfer_offset : offset to i64
+   %transfer_length = index.cast %transfer_bytes : offset to i64
+   func.return %outputs, %control_state, %transfer_begin, %transfer_length : i32, buffer, i64, i64
+@@ -462,17 +470,17 @@ func.def public @text_encode_epoch_v2(%control_state: buffer, %plan: buffer, %in
+ // The ordered, disjoint placements describe the live packet fields.
+ // The retained table follows the 40-byte control header and resident sampling
+ // directory. Empty placements carry zero length; they upload no bytes.
+-func.def @qwen38.epoch_transfer(%table: view<13x5xi64>, %slot: index, %binding: i64, %begin: i64, %length: i64) {
+-  %entry = index.assume %slot [range(%slot, 0, 12)] : index
+-  view.store %binding, %table[%entry, 0] : i64, view<13x5xi64>
+-  view.store %begin, %table[%entry, 1] : i64, view<13x5xi64>
+-  view.store %binding, %table[%entry, 2] : i64, view<13x5xi64>
+-  view.store %begin, %table[%entry, 3] : i64, view<13x5xi64>
+-  view.store %length, %table[%entry, 4] : i64, view<13x5xi64>
++func.def @qwen38.epoch_transfer(%table: view<79x5xi64>, %slot: index, %binding: i64, %begin: i64, %length: i64) {
++  %entry = index.assume %slot [range(%slot, 0, 78)] : index
++  view.store %binding, %table[%entry, 0] : i64, view<79x5xi64>
++  view.store %begin, %table[%entry, 1] : i64, view<79x5xi64>
++  view.store %binding, %table[%entry, 2] : i64, view<79x5xi64>
++  view.store %begin, %table[%entry, 3] : i64, view<79x5xi64>
++  view.store %length, %table[%entry, 4] : i64, view<79x5xi64>
+   func.return
+ }
+ 
+-func.def @qwen38.epoch_transfers(%table: view<13x5xi64>, %capacity: index, %first_count: i32, %next_count: i32, %first_outputs: i32, %next_outputs: i32, %first_tokens: i32, %next_tokens: i32, %tokens: buffer, %mixed: i1, %eos_dirty: i1, %idx_dirty: i1, %pol_dirty: i1) {
++func.def @qwen38.epoch_transfers(%table: view<79x5xi64>, %capacity: index, %first_count: i32, %next_count: i32, %first_outputs: i32, %next_outputs: i32, %first_tokens: i32, %next_tokens: i32, %tokens: buffer, %mixed: i1, %eos_dirty: i1, %idx_dirty: i1, %pol_dirty: i1) {
+   %metadata = scalar.constant 0 : i64
+   %input = scalar.constant 1 : i64
+   %word = scalar.constant 4 : i64
+@@ -515,47 +523,47 @@ func.def @qwen38.epoch_transfers(%table: view<13x5xi64>, %capacity: index, %firs
+   %input_next = scf.select %mixed, %first_length, %token_plane : i64
+   %slot0 = index.constant 0 : index
+   %begin0 = scalar.constant 0 : i64
+-  func.call @qwen38.epoch_transfer(%table, %slot0, %metadata, %begin0, %first_header) : (view<13x5xi64>, index, i64, i64, i64)
++  func.call @qwen38.epoch_transfer(%table, %slot0, %metadata, %begin0, %first_header) : (view<79x5xi64>, index, i64, i64, i64)
+   %slot1 = index.constant 1 : index
+   %offset1 = func.call @qwen38_packet_selection_origin(%capacity) : (index) -> (offset)
+   %begin1 = index.cast %offset1 : offset to i64
+-  func.call @qwen38.epoch_transfer(%table, %slot1, %metadata, %begin1, %first_selections) : (view<13x5xi64>, index, i64, i64, i64)
++  func.call @qwen38.epoch_transfer(%table, %slot1, %metadata, %begin1, %first_selections) : (view<79x5xi64>, index, i64, i64, i64)
+   %slot2 = index.constant 2 : index
+   %offset2 = func.call @qwen38_packet_options_origin(%capacity) : (index) -> (offset)
+   %begin2 = index.cast %offset2 : offset to i64
+-  func.call @qwen38.epoch_transfer(%table, %slot2, %metadata, %begin2, %first_options) : (view<13x5xi64>, index, i64, i64, i64)
++  func.call @qwen38.epoch_transfer(%table, %slot2, %metadata, %begin2, %first_options) : (view<79x5xi64>, index, i64, i64, i64)
+   %slot3 = index.constant 3 : index
+   %offset3 = func.call @qwen38_packet_eos_origin(%capacity) : (index) -> (offset)
+   %begin3 = index.cast %offset3 : offset to i64
+-  func.call @qwen38.epoch_transfer(%table, %slot3, %metadata, %begin3, %eos_len) : (view<13x5xi64>, index, i64, i64, i64)
++  func.call @qwen38.epoch_transfer(%table, %slot3, %metadata, %begin3, %eos_len) : (view<79x5xi64>, index, i64, i64, i64)
+   %slot4 = index.constant 4 : index
+   %offset4 = func.call @qwen38_packet_bank_bytes(%capacity) : (index) -> (offset)
+   %begin4 = index.cast %offset4 : offset to i64
+-  func.call @qwen38.epoch_transfer(%table, %slot4, %metadata, %begin4, %next_header) : (view<13x5xi64>, index, i64, i64, i64)
++  func.call @qwen38.epoch_transfer(%table, %slot4, %metadata, %begin4, %next_header) : (view<79x5xi64>, index, i64, i64, i64)
+   %slot5 = index.constant 5 : index
+   %begin5 = scalar.addi %begin4, %begin1 : i64
+-  func.call @qwen38.epoch_transfer(%table, %slot5, %metadata, %begin5, %next_selections) : (view<13x5xi64>, index, i64, i64, i64)
++  func.call @qwen38.epoch_transfer(%table, %slot5, %metadata, %begin5, %next_selections) : (view<79x5xi64>, index, i64, i64, i64)
+   %slot6 = index.constant 6 : index
+   %begin6 = scalar.addi %begin4, %begin2 : i64
+-  func.call @qwen38.epoch_transfer(%table, %slot6, %metadata, %begin6, %next_options) : (view<13x5xi64>, index, i64, i64, i64)
++  func.call @qwen38.epoch_transfer(%table, %slot6, %metadata, %begin6, %next_options) : (view<79x5xi64>, index, i64, i64, i64)
+   %slot7 = index.constant 7 : index
+   %begin7 = scalar.addi %begin4, %begin3 : i64
+-  func.call @qwen38.epoch_transfer(%table, %slot7, %metadata, %begin7, %next_eos) : (view<13x5xi64>, index, i64, i64, i64)
++  func.call @qwen38.epoch_transfer(%table, %slot7, %metadata, %begin7, %next_eos) : (view<79x5xi64>, index, i64, i64, i64)
+   %slot8 = index.constant 8 : index
+   %offset8 = func.call @qwen38_packet_indices_origin(%capacity) : (index) -> (offset)
+   %begin8 = index.cast %offset8 : offset to i64
+-  func.call @qwen38.epoch_transfer(%table, %slot8, %metadata, %begin8, %indices) : (view<13x5xi64>, index, i64, i64, i64)
++  func.call @qwen38.epoch_transfer(%table, %slot8, %metadata, %begin8, %indices) : (view<79x5xi64>, index, i64, i64, i64)
+   %slot9 = index.constant 9 : index
+   %offset9 = func.call @qwen38_packet_policy_origin(%capacity) : (index) -> (offset)
+   %begin9 = index.cast %offset9 : offset to i64
+-  func.call @qwen38.epoch_transfer(%table, %slot9, %metadata, %begin9, %policies) : (view<13x5xi64>, index, i64, i64, i64)
++  func.call @qwen38.epoch_transfer(%table, %slot9, %metadata, %begin9, %policies) : (view<79x5xi64>, index, i64, i64, i64)
+   %slot10 = index.constant 10 : index
+   %offset10 = func.call @qwen38_packet_identity_origin(%capacity) : (index) -> (offset)
+   %begin10 = index.cast %offset10 : offset to i64
+-  func.call @qwen38.epoch_transfer(%table, %slot10, %metadata, %begin10, %identities) : (view<13x5xi64>, index, i64, i64, i64)
+-  %slot11 = index.constant 11 : index
+-  func.call @qwen38.epoch_transfer(%table, %slot11, %input, %begin0, %first_length) : (view<13x5xi64>, index, i64, i64, i64)
+-  %slot12 = index.constant 12 : index
+-  func.call @qwen38.epoch_transfer(%table, %slot12, %input, %input_next, %next_length) : (view<13x5xi64>, index, i64, i64, i64)
++  func.call @qwen38.epoch_transfer(%table, %slot10, %metadata, %begin10, %identities) : (view<79x5xi64>, index, i64, i64, i64)
++  %slot11 = index.constant 77 : index
++  func.call @qwen38.epoch_transfer(%table, %slot11, %input, %begin0, %first_length) : (view<79x5xi64>, index, i64, i64, i64)
++  %slot12 = index.constant 78 : index
++  func.call @qwen38.epoch_transfer(%table, %slot12, %input, %input_next, %next_length) : (view<79x5xi64>, index, i64, i64, i64)
+   func.return
+ }
+diff --git a/a/program/shared/program/text/qwen3_8/storage.loom b/b/program/shared/program/text/qwen3_8/storage.loom
+index 3692d2e..c29549f 100644
+--- a/a/program/shared/program/text/qwen3_8/storage.loom
++++ b/b/program/shared/program/text/qwen3_8/storage.loom
+@@ -57,10 +57,13 @@ func.def public @qwen38.proposal_level(%count: i32) -> (i32) {
+ 
+ // Each host upload describes two buffer ranges with five 64-bit words.
+ func.def public pure inline @qwen38.transfer_bytes() -> (offset) {
+-  %size = index.constant 520 : offset
++  // Thirteen packet fields, the constraint flag and vocabulary, and 64 rows.
++  %size = index.constant 3160 : offset
+   func.return %size : offset
+ }
+ 
++func.decl pure @qwen38_constraint_control_bytes(%rows: index) -> (offset)
++
+ func.def pure inline @control_trailer_bytes() -> (offset) {
+   %recipe_bytes = index.constant 72 : offset
+   %transfer_bytes = func.call pure @qwen38.transfer_bytes() : () -> (offset)
+@@ -89,7 +92,9 @@ func.def public @qwen38.control_create(%packet_capacity: i64, %feedback_capacity
+   %policy_stride = index.constant 24 : offset
+   %policy_bytes = index.scale %count, %policy_stride : index, offset -> offset
+   %header_bytes = index.constant 40 : offset
+-  %provider_origin = index.add %header_bytes, %policy_bytes : offset
++  %constraint_origin = index.add %header_bytes, %policy_bytes : offset
++  %constraint_bytes = func.call pure @qwen38_constraint_control_bytes(%count) : (index) -> (offset)
++  %provider_origin = index.add %constraint_origin, %constraint_bytes : offset
+   %catalog_origin = index.add %provider_origin, %provider_bytes : offset
+   %catalog_bytes = index.constant 48 : offset
+   %recipe_origin = index.add %catalog_origin, %catalog_bytes : offset
+@@ -141,10 +146,26 @@ func.def public @qwen38.control_context(%state: buffer) -> (i64, offset) {
+   %header_bytes = index.constant 40 : offset
+   %policy_stride = index.constant 24 : offset
+   %policy_bytes = index.scale %rows, %policy_stride : index, offset -> offset
+-  %provider_origin = index.add %header_bytes, %policy_bytes : offset
++  %constraint_origin = index.add %header_bytes, %policy_bytes : offset
++  %constraint_bytes = func.call pure @qwen38_constraint_control_bytes(%rows) : (index) -> (offset)
++  %provider_origin = index.add %constraint_origin, %constraint_bytes : offset
+   func.return %packet_capacity, %provider_origin : i64, offset
+ }
+ 
++// Request constraints follow the sampling directory.
++func.def public @qwen38.control_constraints(%state: buffer) -> (offset, index) {
++  %recipe_origin = func.call pure @control_recipe_origin(%state) : (buffer) -> (offset)
++  %recipe = buffer.view %state[%recipe_origin] : buffer -> view<9xi64>
++  %rows_word = view.load %recipe[3] : view<9xi64> -> i64
++  %rows_bound = scalar.assume %rows_word [range(%rows_word, 1, 2147483647)] : i64
++  %rows = index.cast %rows_bound : i64 to index
++  %header_bytes = index.constant 40 : offset
++  %policy_stride = index.constant 24 : offset
++  %policy_bytes = index.scale %rows, %policy_stride : index, offset -> offset
++  %origin = index.add %header_bytes, %policy_bytes : offset
++  func.return %origin, %rows : offset, index
++}
++
+ func.def public @qwen38.control_resize(%state: buffer, %rows: i64) -> (buffer, i64, i64, i64, i64, i64, i1, i1, i1) {
+   %origin = index.constant 0 : offset
+   %recipe_origin = func.call pure @control_recipe_origin(%state) : (buffer) -> (offset)
+@@ -170,7 +191,12 @@ func.def public @qwen38.control_resize(%state: buffer, %rows: i64) -> (buffer, i
+   // policies; prepared model facts and the speculation catalog move together.
+   // The new recipe and upload scratch come from control_create.
+   %retained_bytes = index.sub %recipe_origin, %old_provider_origin : offset
+-  buffer.copy %state[%origin], %grown[%origin], %old_provider_origin
++  // The sampling directory and the constraints grow apart: copy each alone.
++  %old_constraints, %old_rows = func.call @qwen38.control_constraints(%state) : (buffer) -> (offset, index)
++  %new_constraints, %new_rows = func.call @qwen38.control_constraints(%grown) : (buffer) -> (offset, index)
++  %constraint_bytes = index.sub %old_provider_origin, %old_constraints : offset
++  buffer.copy %state[%origin], %grown[%origin], %old_constraints
++  buffer.copy %state[%old_constraints], %grown[%new_constraints], %constraint_bytes
+   buffer.copy %state[%old_provider_origin], %grown[%new_provider_origin], %retained_bytes
+   func.return %grown, %packet_capacity, %feedback_capacity, %context, %pool, %pins, %packed, %enabled, %dflash : buffer, i64, i64, i64, i64, i64, i1, i1, i1
+ }
+diff --git a/a/program/verify.loom b/b/program/verify.loom
+index 5e96714..1f16614 100644
+--- a/a/program/verify.loom
++++ b/b/program/verify.loom
+@@ -14,7 +14,7 @@ command.decl @flash_next_body() launch(%parameters: buffer, %residual: buffer, %
+ 
+ command.decl @flash_next_body_range(%outputs_only: i1, %begin: index, %end: index, %stream: i1) launch(%parameters: buffer, %residual: buffer, %epoch: buffer, %rows: buffer, %state: buffer, %input_tokens: buffer, %capture: buffer)
+ 
+-command.decl @flash_next_output_head() launch(%parameters: buffer, %head_parameters: buffer, %epoch: buffer, %residual: buffer, %outputs: buffer)
++command.decl @flash_next_output_head() launch(%parameters: buffer, %head_parameters: buffer, %epoch: buffer, %input_tokens: buffer, %residual: buffer, %outputs: buffer)
+ 
+ kernel.decl @flash_next_capture_ids() launch(%epoch: buffer, %input: buffer, %capture: buffer, %capture_origin: offset)
+ 
+@@ -65,7 +65,7 @@ command.def @flash_next_verify_target(%stream: i1) launch(%parameters: buffer, %
+   } else {
+     command.launch @flash_next_body(%parameters, %residual, %epoch, %rows, %state, %input_tokens, %capture) : (buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+   }
+-  command.launch @flash_next_output_head(%parameters, %head_parameters, %epoch, %residual, %predictions) : (buffer, buffer, buffer, buffer, buffer)
++  command.launch @flash_next_output_head(%parameters, %head_parameters, %epoch, %input_tokens, %residual, %predictions) : (buffer, buffer, buffer, buffer, buffer, buffer)
+   kernel.launch @qwen38_accept_spans(%mixed_inputs, %width, %tokens, %packet_capacity, %compact, %epoch, %input_tokens, %predictions, %committed, %replay, %results) : (index, index, index, index, i1, buffer, buffer, buffer, buffer, buffer, buffer)
+   command.launch @flash_next_commit_state(%parameters, %prefix_parameters, %capture, %replay, %rows, %state, %input_tokens) : (buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+   command.return
+@@ -127,7 +127,7 @@ command.def public @flash_next_verify_suffix() launch(%parameters: buffer, %pref
+   %split = index.constant 1 : index
+   %end = index.constant 40 : index
+   command.launch @flash_next_body_range[%outputs_only, %split, %end, %stream](%parameters, %residual, %epoch, %rows, %state, %input_tokens, %capture) : [i1, index, index, i1](buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+-  command.launch @flash_next_output_head(%parameters, %head_parameters, %epoch, %residual, %predictions) : (buffer, buffer, buffer, buffer, buffer)
++  command.launch @flash_next_output_head(%parameters, %head_parameters, %epoch, %input_tokens, %residual, %predictions) : (buffer, buffer, buffer, buffer, buffer, buffer)
+   kernel.launch @qwen38_accept_spans(%mixed_inputs, %width, %tokens, %packet_capacity, %compact, %epoch, %input_tokens, %predictions, %committed, %replay, %results) : (index, index, index, index, i1, buffer, buffer, buffer, buffer, buffer, buffer)
+   command.launch @flash_next_commit_state_split(%parameters, %prefix_parameters, %residual, %capture, %replay, %rows, %state, %input_tokens) : (buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+   command.return
+@@ -158,7 +158,7 @@ command.def public @flash_next_verify_known_suffix() launch(%parameters: buffer,
+   %split = index.constant 1 : index
+   %end = index.constant 40 : index
+   command.launch @flash_next_body_range[%outputs_only, %split, %end, %stream](%parameters, %residual, %epoch, %rows, %state, %input_tokens, %residual) : [i1, index, index, i1](buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+-  command.launch @flash_next_output_head(%parameters, %head_parameters, %epoch, %residual, %predictions) : (buffer, buffer, buffer, buffer, buffer)
++  command.launch @flash_next_output_head(%parameters, %head_parameters, %epoch, %input_tokens, %residual, %predictions) : (buffer, buffer, buffer, buffer, buffer, buffer)
+   %no_compact = scalar.constant false : i1
+   kernel.launch @qwen38_accept_spans(%mixed_inputs, %c1_width, %tokens, %packet_capacity, %no_compact, %epoch, %input_tokens, %predictions, %committed, %replay, %results) : (index, index, index, index, i1, buffer, buffer, buffer, buffer, buffer, buffer)
+   command.return

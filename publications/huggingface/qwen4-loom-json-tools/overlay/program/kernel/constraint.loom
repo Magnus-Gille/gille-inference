@@ -1,0 +1,123 @@
+// Applies per-row output constraints to the target logits
+// (shared/motif/sequence/qwen3_8/constraint.loom). One pass brings every
+// constrained span's record up to date and publishes the state in front of
+// each selected output; the second removes the tokens that state rejects.
+
+config.decl @runner.qwen38.mixed_inputs : %value: index where [range(%value, 0, 1)]
+
+config.decl @flash_next.token_count : %value: index where [range(%value, 1, 32768)]
+
+config.decl @qwen38.packet_capacity : %value: index where [range(%value, 2, 2147483646), multiple_of(%value, 2)]
+
+func.decl pure @flash_next_token_workers(%capacity: index, %groups_per_token: index, %units: index) -> (index)
+
+func.decl readonly @flash_next_span_count(%epoch: buffer) -> (index)
+
+func.decl pure @flash_next_output_capacity() -> (index)
+
+func.decl readonly @flash_next_selected_count(%epoch: buffer) -> (index)
+
+func.decl pure @qwen38_packet_constraint_origin(%capacity: index) -> (offset)
+
+func.decl @qwen38_constraint_span(%mixed: index, %token_capacity: index, %capacity: index, %epoch: buffer, %inputs: buffer, %span: index, %output_capacity: index, %states: buffer, %scratch: buffer)
+
+func.decl @qwen38_constraint_token_allowed(%epoch: buffer, %capacity: index, %row: index, %record: view<36xi32>, %complete: i1, %token: i32) -> (i1)
+
+func.decl @qwen38_constraint_document_complete(%epoch: buffer, %capacity: index, %row: index, %record: view<36xi32>) -> (i1)
+
+func.def public readonly inline @flash_next_constrained(%epoch: buffer) -> (i1) {
+  %capacity = config.get @qwen38.packet_capacity : index
+  %origin = func.call pure @qwen38_packet_constraint_origin(%capacity) : (index) -> (offset)
+  %flag_view = buffer.view %epoch[%origin] : buffer -> view<1xi32>
+  %flag = view.load %flag_view[0] : view<1xi32> -> i32
+  %zero = scalar.constant 0 : i32
+  %result = scalar.cmpi ne, %flag, %zero : i32
+  func.return %result : i1
+}
+
+kernel.def @flash_next_constraint_states(%live_spans: index) {
+  %c1 = index.constant 1 : index
+  kernel.launch.config workgroups(%live_spans, %c1, %c1) workgroup_size(%c1, %c1, %c1) : index
+} launch(%epoch: buffer, %inputs: buffer, %states: buffer) {
+  %span = kernel.workgroup.id<x> : index
+  %mixed = config.get @runner.qwen38.mixed_inputs : index
+  %tokens = config.get @flash_next.token_count : index
+  %capacity = config.get @qwen38.packet_capacity : index
+  %outputs = func.call pure @flash_next_output_capacity() : () -> (index)
+  %record_bytes = index.constant 144 : offset
+  %scratch = buffer.alloca<workgroup> align(16) %record_bytes : buffer
+  func.call @qwen38_constraint_span(%mixed, %tokens, %capacity, %epoch, %inputs, %span, %outputs, %states, %scratch) : (index, index, index, buffer, buffer, index, index, buffer, buffer)
+  kernel.return
+}
+
+// Each thread tests two tokens. Threads of one group walk texts of different
+// lengths, so small groups of short work keep the waves busy.
+kernel.def @flash_next_constraint_mask(%live_rows: index) {
+  %c1 = index.constant 1 : index
+  %groups = index.constant 970 : index
+  %threads = index.constant 128 : index
+  %units = target.execution.unit.count : index
+  %workers = func.call pure @flash_next_token_workers(%live_rows, %groups, %units) : (index, index, index) -> (index)
+  kernel.launch.config workgroups(%groups, %workers, %c1) workgroup_size(%threads, %c1, %c1) : index
+} launch(%epoch: buffer, %states: buffer, %logits: buffer) {
+  %group = kernel.workgroup.id<x> : index
+  %first = kernel.workgroup.id<y> : index
+  %stride_row = kernel.workgroup.count<y> : index
+  %thread = kernel.workitem.id<x> : index
+  %origin = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %threads = index.constant 128 : index
+  %pairs = index.constant 124160 : index
+  %last_pair = index.constant 124159 : index
+  %columns = index.constant 248077 : index
+  %negative = scalar.constant -inf : f32
+  %removed = scalar.fptrunc %negative : f32 to bf16
+  %true = scalar.constant true : i1
+  %zero = scalar.constant 0 : i32
+  %eight = scalar.constant 8 : i32
+  %capacity = config.get @qwen38.packet_capacity : index
+  %rows = func.call pure @flash_next_output_capacity() : () -> (index)
+  %count = func.call readonly @flash_next_selected_count(%epoch) : (buffer) -> (index)
+  %pair_value = index.madd %group, %threads, %thread : index
+  %pair_live = index.cmp ult, %pair_value, %pairs : index
+  %pair_clamped = index.min %pair_value, %last_pair : index
+  %pair = index.assume %pair_clamped [ge(%pair_clamped, 0), lt(%pair_clamped, %pairs)] : index
+  %base = index.mul %pair, %c2 : index
+  scf.for %row_value = [%first to %count step %stride_row] {
+    %row = index.assume %row_value [ge(%row_value, 0), lt(%row_value, %rows)] : index
+    %record_stride = index.constant 144 : offset
+    %record_origin = index.scale %row, %record_stride : index, offset -> offset
+    %record = buffer.view %states[%record_origin] : buffer -> view<36xi32>
+    %tag = view.load %record[0] : view<36xi32> -> i32
+    %constrained = scalar.cmpi ne, %tag, %zero : i32
+    %works = scalar.andi %constrained, %pair_live : i1
+    scf.if %works {
+      %resident32 = scalar.shrui %tag, %eight : i32
+      %resident_bound = scalar.assume %resident32 [range(%resident32, 0, 63)] : i32
+      %resident = index.cast %resident_bound : i32 to index
+      %complete = func.call @qwen38_constraint_document_complete(%epoch, %capacity, %resident, %record) : (buffer, index, index, view<36xi32>) -> (i1)
+      %row_bytes = index.constant 496640 : offset
+      %logits_origin = index.scale %row, %row_bytes : index, offset -> offset
+      %row_view = buffer.view %logits[%logits_origin] : buffer -> view<124160x2xbf16>
+      scf.for %lane = [%c0 to %c2 step %c1] {
+        %column = index.add %base, %lane : index
+        %live = index.cmp ult, %column, %columns : index
+        %token = index.cast %column : index to i32
+        %allowed = scf.if %live -> (i1) {
+          %result = func.call @qwen38_constraint_token_allowed(%epoch, %capacity, %resident, %record, %complete, %token) : (buffer, index, index, view<36xi32>, i1, i32) -> (i1)
+          scf.yield %result : i1
+        } else {
+          scf.yield %true : i1
+        }
+        %rejected = scalar.xori %allowed, %true : i1
+        scf.if %rejected {
+          %lane_ok = index.assume %lane [range(%lane, 0, 1)] : index
+          view.store %removed, %row_view[%pair, %lane_ok] : bf16, view<124160x2xbf16>
+        }
+      }
+    }
+  }
+  kernel.return
+}
