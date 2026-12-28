@@ -106,6 +106,7 @@ import { recordRequest, recordAdmissionRejection, recordRateLimited, recordTtft,
 import { recordFeedback } from "./feedback.js";
 import { modelEvalsPayload } from "./model-evals-portal.js";
 import { readHostDashboard, type HostModel } from "./host-dashboard.js";
+import { readQueueOverview, type GatewayQueueState } from "./queue-overview.js";
 import { acquireHostSnapshotSlot, isHostSnapshotReader, releaseSlotWhenSent } from "./host-snapshot.js";
 import { poisonClearOnDisconnect, requestPoisonClear } from "./poison-clear.js";
 import { DegeneracyWatchdog } from "./degeneracy-watchdog.js";
@@ -6422,6 +6423,28 @@ function adminAsyncJobs(cfg: HomeserverConfig, askJobStore: AskJobStoreHandle | 
   };
 }
 
+/** INFER-753: the gateway's own part of `GET /ops/queue`; names no key and no caller. */
+function gatewayQueueState(
+  cfg: HomeserverConfig, controller: AdmissionController, askJobStore: AskJobStoreHandle | undefined,
+  delegateJobs: DelegateJobQueue | undefined, window: ExclusiveMaintenanceWindow | undefined,
+): GatewayQueueState {
+  const jobs = adminAsyncJobs(cfg, askJobStore, delegateJobs);
+  const occupancy = controller.occupancy(adminTrustedModel(cfg));
+  const evidence = window?.status() ?? null;
+  return {
+    ask: jobs.ask.jobs,
+    delegate: jobs.delegate.jobs,
+    image: jobs.image,
+    codeLoopActive: isCodeLoopActive(),
+    modelCalls: {
+      running: currentM5InflightRequests(),
+      waiting: occupancy.queuedTotal + occupancy.lanes.reduce((sum, lane) => sum + lane.queuedTotal, 0),
+    },
+    modelHold: occupancy.modelHold,
+    maintenance: { scope: occupancy.maintenance, startedAt: evidence?.startedAt ?? null, expiresAt: evidence?.expiresAt ?? null },
+  };
+}
+
 function imageJobsView(
   list: ReturnType<typeof listActiveImageJobs>,
   trusted: (model: string) => boolean,
@@ -6488,7 +6511,7 @@ export async function handleRequest(
     if (principal?.isMonitor) {
       const monitorOk =
         method === "GET" &&
-        (path === "/ledger" || path.startsWith("/ledger/") || path === "/healthz" || path === "/metrics" || path === "/models" || path === "/models/residency" || path === "/ops/summary");
+        (path === "/ledger" || path.startsWith("/ledger/") || path === "/healthz" || path === "/metrics" || path === "/models" || path === "/models/residency" || path === "/ops/summary" || path === "/ops/queue");
       if (!monitorOk) {
         lctx.status = 403;
         lctx.outcome = "forbidden";
@@ -6497,7 +6520,7 @@ export async function handleRequest(
           res,
           makeError("route_not_allowed", {
             param: null,
-            message: "This is a read-only monitor key (allowed: GET /healthz, /ledger, /metrics, /models, /models/residency and /ops/summary).",
+            message: "This is a read-only monitor key (allowed: GET /healthz, /ledger, /metrics, /models, /models/residency, /ops/summary and /ops/queue).",
           })
         );
         return;
@@ -8192,6 +8215,33 @@ export async function handleRequest(
       lctx.status = 200;
       lctx.outcome = "ok";
       lctx.admission = "n/a";
+      return;
+    }
+    if (path === "/ops/queue" && method === "GET") {
+      // INFER-753: running and waiting work for Heimdall's M5 page, for the readers of /ops/summary.
+      lctx.admission = "n/a";
+      if (!principal.isAdmin && !principal.isMonitor) {
+        lctx.status = 403; lctx.outcome = "forbidden"; lctx.errorClass = "route_not_allowed";
+        sendError(res, makeError("route_not_allowed", { param: null, message: "The queue overview requires an owner/admin or monitor key." }));
+        return;
+      }
+      res.setHeader("cache-control", "private, no-store");
+      // The snapshot is read under the same bound as host_snapshot; the small answer does not hold it.
+      const release = acquireHostSnapshotSlot();
+      if (release === null) {
+        lctx.status = 503; lctx.outcome = "busy"; lctx.errorClass = "host_snapshot_busy";
+        res.setHeader("retry-after", "5");
+        sendJson(res, 503, { status: "busy" });
+        return;
+      }
+      let overview: Awaited<ReturnType<typeof readQueueOverview>>;
+      try {
+        overview = await readQueueOverview(() => gatewayQueueState(cfg, controller, askJobStore, delegateJobs, maintenanceWindow));
+      } finally {
+        release();
+      }
+      sendJson(res, 200, overview);
+      lctx.status = 200; lctx.outcome = "ok";
       return;
     }
     if (path.startsWith("/ledger/") && method === "GET") {

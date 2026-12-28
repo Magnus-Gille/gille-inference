@@ -90,7 +90,9 @@ the list has changed since (not for a key from before INFER-748). To rotate: del
 
 **Remove.** `install.sh remove` stops everything and removes the units. Then revoke both keys
 (`keys revoke --alias <alias>`). To delete the data too, disable and delete
-`var-lib-gille\x2devals.mount`, then delete `/var/lib/gille-evals.img`.
+`var-lib-gille\x2devals.mount`, then delete
+`/var/lib/gille-evals.img` and the empty directory `/var/lib/gille-evals` (while it exists, the host
+observer reports the queue as unreadable).
 
 ## What contains a run
 
