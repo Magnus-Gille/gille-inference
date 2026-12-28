@@ -23,6 +23,8 @@ const backText = read(backConfig.spec);
 const RELEASE = `/opt/gille-inference/loom/bespoke-nimble-9b-q8-sdk-0.3.0-${sha(read(MANIFEST)).slice(0, 12)}`;
 const PYTORCH = "/var/lib/gille-inference/systemone/releases/05229559ae26db8ec1d5f5f60cc6d961106f1e59";
 
+const ADAPTER = "1d902afdc030428487aeb0b51cf4bb3ba67d5ea54c3226c0c4a435ff90242747";
+
 describe("Nimble on Loom in the roster", () => {
   it("pins the launcher, the adapter and the weights that the spec serves", () => {
     const manifest = parseLoomManifest(read(MANIFEST), loomConfig.loom!.manifestSha256);
@@ -99,7 +101,8 @@ describe("Nimble on Loom in the roster", () => {
 describe("the way back to PyTorch", () => {
   it("renders the installed release's own files and attests its commit", () => {
     const spec = resolvedRosterSpec(backText, backConfig) as NativeServingSpec;
-    expect(renderManualEntry(spec)).toContain(`      ${PYTORCH}/bin/launch-python ${PYTORCH}/scripts/systemone-native-server.py --model bespoke-nimble-9b --checkpoint ${PYTORCH}/models/Bespoke-Nimble-9B --port \${PORT}\n`);
+    expect(renderManualEntry(spec)).toContain(`      ${PYTORCH}/bin/launch-python /opt/gille-systemone-adapters/sha256-${ADAPTER}/systemone-native-server.py --model bespoke-nimble-9b --checkpoint ${PYTORCH}/models/Bespoke-Nimble-9B --port \${PORT}\n`);
+    expect(backConfig.native!.serverScriptSha256).toBe(ADAPTER);
     expect(runtimeIdentity(backConfig)).toBe("05229559ae26db8ec1d5f5f60cc6d961106f1e59");
     expect(attestationFor({ spec, config: backConfig, specSha256: "f".repeat(64), at: new Date(0) }))
       .toMatchObject({ ggufFile: "adapter_model.safetensors", runtimeRelease: "05229559ae26db8ec1d5f5f60cc6d961106f1e59" });
@@ -107,7 +110,10 @@ describe("the way back to PyTorch", () => {
 
   it("refuses files outside the pinned release, other native models and mixed pins", () => {
     const config = (patch: Record<string, unknown>) => parseRosterConfig(JSON.stringify({ ...JSON.parse(read("deploy/roster/nimble-pytorch.json")) as object, ...patch }));
-    expect(() => resolvedRosterSpec(backText.replace(/^server_script: .*$/m, "server_script: /home/magnus/x/systemone-native-server.py"), backConfig)).toThrow(/release's own/);
+    for (const path of ["/home/magnus/x", `${PYTORCH}/scripts`, "/opt/gille-systemone-adapters/latest"]) {
+      expect(() => resolvedRosterSpec(backText.replace(/^server_script: .*$/m, `server_script: ${path}/systemone-native-server.py`), backConfig)).toThrow(/installed System One adapter/);
+    }
+    expect(() => resolvedRosterSpec(backText.replace(/^checkpoint: .*$/m, "checkpoint: /home/magnus/x"), backConfig)).toThrow(/release's own/);
     expect(() => resolvedRosterSpec(backText, config({ native: { ...backConfig.native, release: "a".repeat(40) } }))).toThrow(/release directory/);
     expect(() => resolvedRosterSpec(backText.replace(/^key: .*$/m, `key: ${"pplx-decider-v1-27b"}`), backConfig)).toThrow(/only the PyTorch version/);
     expect(() => resolvedRosterSpec(read("deploy/specs/bespoke-nimble-9b-llama.yaml"), { ...backConfig, resolve: { "/operator-resolve/": "/home/magnus/" } })).toThrow(/only the PyTorch version/);
@@ -118,13 +124,18 @@ describe("the way back to PyTorch", () => {
 
   it("compares the script and never trusts a path others control", async () => {
     const dir = mkdtempSync(join(tmpdir(), "nimble-back-"));
-    const spec = { ...(resolvedRosterSpec(backText, backConfig) as NativeServingSpec), serverScript: join(dir, "s.py"), runtimeBin: join(dir, "bin/launch-python") };
+    const spec = { ...(resolvedRosterSpec(backText, backConfig) as NativeServingSpec), serverScript: join(dir, "adapter/s.py"), runtimeBin: join(dir, "release/bin/launch-python") };
+    for (const d of ["adapter", "release/bin"]) mkdirSync(join(dir, d), { recursive: true });
     writeFileSync(spec.serverScript, "script", { mode: 0o644 });
     const config = { ...backConfig, native: { ...backConfig.native!, serverScriptSha256: sha("script") } };
     for (const path of artifactPaths(spec)) expect(await nativePinProblems(spec, config, (p) => (p === path ? "not root's" : null))).toEqual(["not root's"]);
-    if (process.getuid!() !== 0) return; // the tree check wants root's files
-    expect(await nativePinProblems(spec, config, () => null)).toEqual([]);
-    expect(await nativePinProblems(spec, backConfig, () => null)).toEqual([expect.stringMatching(/server script sha256/)]);
+    const problems = (c: typeof config) => nativePinProblems(spec, c, () => null, process.getuid!());
+    for (const d of ["adapter", "release", "release/bin"]) chmodSync(join(dir, d), 0o755);
+    expect(await problems(config)).toEqual([]);
+    expect(await problems(backConfig)).toEqual([expect.stringMatching(/server script sha256/)]);
+    writeFileSync(join(dir, "adapter/json.py"), "");
+    chmodSync(join(dir, "adapter/json.py"), 0o666);
+    expect(await problems(config)).toEqual([expect.stringMatching(/json\.py is group- or world-writable/)]);
   });
 
   it("walks the whole release for files that others can change", () => {

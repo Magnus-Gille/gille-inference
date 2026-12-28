@@ -1,12 +1,12 @@
 # The PyTorch version of Nimble as it is installed on the M5: the way back from the Loom version
 # (deploy/specs/bespoke-nimble-9b-loom.yaml). Roster config: deploy/roster/nimble-pytorch.json.
-# The release was installed from commit 05229559ae26db8ec1d5f5f60cc6d961106f1e59. Its adapter script is
-# the first version: it refuses input_token_limit and reports no shared tokens, so going back also
-# takes those two parts of the customer contract away until the release gets a newer script.
+# The release was installed from commit 05229559ae26db8ec1d5f5f60cc6d961106f1e59. The adapter script is a
+# newer one, installed beside it under its own SHA256; the release also holds the first version, which
+# the live entry does not use: it refuses input_token_limit and reports no shared tokens.
 key: bespoke-nimble-9b
 api: systemone
 runtime_kind: native
 runtime_bin: /var/lib/gille-inference/systemone/releases/05229559ae26db8ec1d5f5f60cc6d961106f1e59/bin/launch-python
-server_script: /var/lib/gille-inference/systemone/releases/05229559ae26db8ec1d5f5f60cc6d961106f1e59/scripts/systemone-native-server.py
+server_script: /opt/gille-systemone-adapters/sha256-1d902afdc030428487aeb0b51cf4bb3ba67d5ea54c3226c0c4a435ff90242747/systemone-native-server.py
 checkpoint: /var/lib/gille-inference/systemone/releases/05229559ae26db8ec1d5f5f60cc6d961106f1e59/models/Bespoke-Nimble-9B
 ttl: 1800

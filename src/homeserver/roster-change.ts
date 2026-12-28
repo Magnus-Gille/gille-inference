@@ -434,6 +434,9 @@ export function loomRelease(runtimeBin: string): { dir: string; manifest12: stri
 /** Root-owned System One release that holds the Python environment both Nimble engines use. */
 const DECISION_RELEASE = /^(\/var\/lib\/gille-inference\/systemone\/releases\/([0-9a-f]{40}))\/bin\/launch-python$/;
 
+/** The adapter script is installed apart from the release, so that a newer one needs no new environment. */
+const DECISION_ADAPTER = /^\/opt\/gille-systemone-adapters\/sha256-[0-9a-f]{64}\/systemone-native-server\.py$/;
+
 /** The resolved spec, with the checks the roster lane adds on top of parseManualSpec. */
 export function resolvedRosterSpec(specText: string, config: RosterConfig): RosterServingSpec {
   const spec: ManualServingSpec = parseManualSpec(resolveSpecText(specText, config.resolve));
@@ -444,9 +447,8 @@ export function resolvedRosterSpec(specText: string, config: RosterConfig): Rost
     if (spec.key !== "bespoke-nimble-9b" || spec.llama !== null) fail("only the PyTorch version of bespoke-nimble-9b can go through the roster lane");
     const release = DECISION_RELEASE.exec(spec.runtimeBin);
     if (release === null || release[2] !== pins.release) fail("runtime_bin is not the release directory of native.release");
-    if (spec.serverScript !== `${release[1]}/scripts/systemone-native-server.py` || spec.checkpoint !== `${release[1]}/models/Bespoke-Nimble-9B`) {
-      fail("server_script and checkpoint must be the release's own");
-    }
+    if (spec.checkpoint !== `${release[1]}/models/Bespoke-Nimble-9B`) fail("checkpoint must be the release's own");
+    if (!DECISION_ADAPTER.test(spec.serverScript)) fail("server_script must be an installed System One adapter under /opt/gille-systemone-adapters");
     return spec;
   }
   // The gateway serves only reviewed decision models on /v1/systemone; a llama.cpp one has no path here yet.

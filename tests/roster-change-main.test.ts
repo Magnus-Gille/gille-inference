@@ -174,7 +174,7 @@ describe("roster-change --dry-run", () => {
 describe("roster-change --dry-run for the PyTorch Nimble release (INFER-731)", () => {
   it("compares the weights and the script with the pins, and executes nothing of the release", async () => {
     const release = "/var/lib/gille-inference/systemone/releases/05229559ae26db8ec1d5f5f60cc6d961106f1e59";
-    const files = [`${release}/models/Bespoke-Nimble-9B/adapter_model.safetensors`, `${release}/bin/launch-python`, `${release}/scripts/systemone-native-server.py`];
+    const files = [`${release}/models/Bespoke-Nimble-9B/adapter_model.safetensors`, `${release}/bin/launch-python`, "/opt/gille-systemone-adapters/sha256-1d902afdc030428487aeb0b51cf4bb3ba67d5ea54c3226c0c4a435ff90242747/systemone-native-server.py"];
     for (const f of files) put(f, "nimble", 0o755);
     put(LIVE_CONFIG, LIVE_TEXT.replace("other", "bespoke-nimble-9b"));
     const native = (serverScriptSha256: string) => ({
@@ -184,8 +184,9 @@ describe("roster-change --dry-run for the PyTorch Nimble release (INFER-731)", (
     putConfig(native(sha256("nimble")));
     const out = await dryRun();
     expect(out).toMatchObject({ model: "bespoke-nimble-9b", ggufSha256Ok: true });
-    // Without root the test's own files cannot pass the ownership check; nothing else may be wrong.
-    if (out.problems.length > 0) expect(out.problems).toEqual([expect.stringMatching(/not root-owned/)]);
+    // The test's own files may not pass the ownership check, nor does the machine's real /opt where others
+    // can write to it (GitHub's runners); nothing else may be wrong.
+    if (out.problems.length > 0) expect(out.problems).toEqual([expect.stringMatching(/not root-owned|^\/opt is group- or world-writable$/)]);
     fs.rmSync(files[0]!);
     expect(await dryRun()).toMatchObject({ ready: false, ggufSha256Ok: false, runtimeCommitOk: false });
     expect(host.commands.filter((c) => c[0]?.includes("systemone"))).toEqual([]);
