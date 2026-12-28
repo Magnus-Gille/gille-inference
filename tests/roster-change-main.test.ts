@@ -174,7 +174,7 @@ describe("roster-change --dry-run", () => {
 describe("roster-change --dry-run for the PyTorch Nimble release (INFER-731)", () => {
   it("compares the weights and the script with the pins, and executes nothing of the release", async () => {
     const release = "/var/lib/gille-inference/systemone/releases/05229559ae26db8ec1d5f5f60cc6d961106f1e59";
-    const files = [`${release}/models/Bespoke-Nimble-9B/adapter_model.safetensors`, `${release}/bin/launch-python`, `${release}/scripts/systemone-native-server.py`];
+    const files = [`${release}/models/Bespoke-Nimble-9B/adapter_model.safetensors`, `${release}/bin/launch-python`, "/opt/gille-systemone-adapters/sha256-1d902afdc030428487aeb0b51cf4bb3ba67d5ea54c3226c0c4a435ff90242747/systemone-native-server.py"];
     for (const f of files) put(f, "nimble", 0o755);
     put(LIVE_CONFIG, LIVE_TEXT.replace("other", "bespoke-nimble-9b"));
     const native = (serverScriptSha256: string) => ({

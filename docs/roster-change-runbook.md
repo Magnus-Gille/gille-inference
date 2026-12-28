@@ -222,10 +222,11 @@ beside `current.json`; copy the wanted one to `deploy/roster/current.json` in a 
   the environment of the installed PyTorch release. It is not re-hashed: the run requires that only root can
   change any file of that release, which must stay installed for it.
 - [`nimble-pytorch.json`](../deploy/roster/nimble-pytorch.json) is the way back. Its `native` pins name the commit
-  the release was installed from (the `runtime` fact of an agent start) and the hash of its adapter script;
+  the release was installed from (the `runtime` fact of an agent start) and the hash of the adapter script;
   `ggufSha256` pins the adapter weights. The helpers, the environment and base weights inside the release are not
-  re-hashed; the run requires that only root can change them. That script is the first version of the adapter: it refuses
-  `input_token_limit` and reports no shared tokens.
+  re-hashed; the run requires that only root can change them.
+  The script lies apart from the release, under `/opt/gille-systemone-adapters/sha256-<its SHA256>/`. The older copy
+  inside the release refuses `input_token_limit` and is not used.
 
 A replacement writes only the fields of the spec. For Nimble the dry run refuses when the live entry has others
 (`liveEntryDroppedFields`). Before the first switch, prove that the way back describes today's entry. `op` reads only `current.json`, so
