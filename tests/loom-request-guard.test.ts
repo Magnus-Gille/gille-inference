@@ -51,6 +51,23 @@ describe("Loom request guard (INFER-685)", () => {
   });
 });
 
+describe("a request that names no model (INFER-685)", () => {
+  it.each([
+    [{ messages: [], stream: true, temperature: 1, top_p: 0.9, seed: 1, max_tokens: 5, min_p: 0, logprobs: null }, true],
+    [{ chat_template_kwargs: { enable_thinking: false } }, true],
+    [{ chat_template_kwargs: { custom: 1 } }, false],
+    [{ min_p: 0.1 }, false],
+    [{ reasoning_budget_tokens: 2048 }, false],
+    [{ logprobs: true }, false],
+    [{ repeat_penalty: 1.3 }, false],
+    [{ tools: [], parallel_tool_calls: false }, false],
+    [{ stop: "END" }, false],
+    [{ response_format: { type: "json_object" } }, false],
+  ])("%j may use Loom: %s", (body, expected) => {
+    expect(loomCanServe({}, "qwen4-35b-a3b-loom", body)).toBe(expected);
+  });
+});
+
 describe("constraints follow the served package (INFER-701)", () => {
   const MODEL = "qwen4-35b-a3b-loom";
   const [MANIFEST] = [...LOOM_CONSTRAINT_MANIFESTS] as [string];

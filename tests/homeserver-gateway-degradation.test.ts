@@ -1048,6 +1048,12 @@ describe("R6 graceful degradation — upstream + streaming failures", () => {
       lastChatBody = null;
       await (await delegateReq(k.plaintextKey, { prompt: "x", taskType: "summarize" })).text();
       expect(lastChatBody).toMatchObject({ model: loom });
+      // Neither min_p nor a JSON format that this package cannot enforce lands on Loom.
+      runningModels = [loom, "m1"];
+      for (const extra of [{ taskType: "summarize", minP: 0.1 }, { taskType: "triage" }]) {
+        await (await delegateReq(k.plaintextKey, { prompt: "x", ...extra })).text();
+        expect(lastChatBody).toMatchObject({ model: "m1" });
+      }
     } finally {
       runningModels = [];
       mockMode = "ok";

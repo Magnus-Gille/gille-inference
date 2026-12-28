@@ -176,12 +176,38 @@ export function prepareLoomRequest(
   return null;
 }
 
-/** Whether a loaded Loom entry can honour this request as it stands. Leaves `body` unchanged. */
+/**
+ * Chat fields that the gateway or the pinned package handles, or that prepareLoomRequest judges. The
+ * package ignores the others without an error, for example `min_p`, `logprobs` and `reasoning_budget_tokens`.
+ */
+const LOOM_READ_FIELDS: ReadonlySet<string> = new Set([
+  "model", "node", "messages", "n", "user", "stream", "stream_options", "max_tokens", "maxTokens", "max_completion_tokens",
+  "temperature", "top_p", "top_k", "seed", "chat_template_kwargs", "reasoning_effort",
+  "tools", "tool_choice", "parallel_tool_calls", "response_format",
+  "stop", "grammar", "json_schema", "function_call", "constraint",
+]);
+const LOOM_READ_TEMPLATE_FIELDS: ReadonlySet<string> = new Set(["enable_thinking", "preserve_thinking", "reasoning_effort"]);
+
+function onlyReadFields(body: Record<string, unknown>): boolean {
+  for (const [field, value] of Object.entries(body)) {
+    if (value === undefined || value === null || (field === "min_p" && value === 0)) continue;
+    if (!LOOM_READ_FIELDS.has(field)) return false;
+  }
+  const template = body["chat_template_kwargs"];
+  if (typeof template === "object" && template !== null && Object.keys(template).some((key) => !LOOM_READ_TEMPLATE_FIELDS.has(key))) return false;
+  // One call at most is enforced only for a call that is demanded.
+  return body["parallel_tool_calls"] !== false || forcesCall(body["tool_choice"]);
+}
+
+/**
+ * Whether a loaded Loom entry can honour every field of a request that names no model. Stricter than
+ * prepareLoomRequest, which lets tuning fields through for a caller that chose Loom. Leaves `body` unchanged.
+ */
 export function loomCanServe(
   cfg: Parameters<typeof loomConstraintIds>[0], model: string, body: Record<string, unknown>,
 ): boolean {
   const enforcing = loomConstraintIds(cfg, model);
-  return prepareLoomRequest(model, { ...body }, enforcing, enforcing) === null;
+  return onlyReadFields(body) && prepareLoomRequest(model, { ...body }, enforcing, enforcing) === null;
 }
 
 /**

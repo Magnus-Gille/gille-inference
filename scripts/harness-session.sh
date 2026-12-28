@@ -3,7 +3,7 @@
 #
 # Gate D (gate-d/run.sh) drives harnesses on small graded fixtures; code_loop runs a bounded pi leaf
 # inside the M5 cage with one configured model. This script is the operator's open-ended path: one
-# pi session, any served model (default qwen4-35b-a3b-loom), a fresh workspace, and follow-up turns.
+# pi session, any served model (for example qwen4-35b-a3b), a fresh workspace, and follow-up turns.
 #
 # Usage:
 #   harness-session.sh start [--model ID] [--name NAME] [--profile long --done TEXT] [--cap-s N]
@@ -38,7 +38,7 @@
 #                          checkout so pi cannot discover the repository by walking up.
 #   PI_BIN                 pi executable (default: `pi` on PATH)
 #
-# Thinking follows the served model's default (both qwen4-35b-a3b variants think unless told otherwise).
+# Thinking follows the served model's default (qwen4-35b-a3b thinks unless told otherwise).
 #
 # Session layout (<root>/<utc-stamp>-<model>[-<name>]/):
 #   workspace/   the agent's working directory (its own git repo; GIT_CEILING_DIRECTORIES applies)
@@ -369,7 +369,7 @@ PY
 }
 
 cmd_start(){
-  local model="qwen4-35b-a3b-loom" name="" cap="" maxturns="" profile="" done_text="" ctx="" maxtok="" root s stamp spec
+  local model="qwen4-35b-a3b" name="" cap="" maxturns="" profile="" done_text="" ctx="" maxtok="" root s stamp spec
   PROMPT_TEXT=""
   while [ $# -gt 0 ]; do
     case "$1" in

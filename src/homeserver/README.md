@@ -1437,11 +1437,12 @@ for this id relies on a field that would be ignored (`INFER-685`): a non-empty `
 
 **Which Qwen 4 (`INFER-685`).** Both ids keep their engine, weights and settings. Neither is an alias of the other, and a
 request that names one is never answered by the other, so results per id stay comparable. "Standard" means that
-the MCP model list, the portal, `/voice` and `scripts/harness-session.sh` point to `qwen4-35b-a3b-loom`. Send a request
+the MCP model list, the portal and `/voice` point to `qwen4-35b-a3b-loom`. Send a request
 that it refuses to `qwen4-35b-a3b`; the `400` says so where that helps. A request that names no model gets a loaded
-Loom entry only if that entry can honour every field, and otherwise what it got before; it never causes Loom to
-load. A restricted key needs the id in its allow-list (`POST /admin/keys/chat-grants`). Hermes voice and the
-evaluation runner stay on `qwen4-35b-a3b`. The two ids are separate models to llama-swap: a caller that switches
+Loom entry only if that entry reads every field sent (so not with `min_p`, `logprobs` or `reasoning_budget_tokens`), and
+otherwise what it got before; it never causes Loom to
+load. A restricted key needs the id in its allow-list (`POST /admin/keys/chat-grants`). Hermes voice, the
+evaluation runner and the default of `scripts/harness-session.sh` stay on `qwen4-35b-a3b`. The two ids are separate models to llama-swap: a caller that switches
 between them can cause a reload.
 
 **When constraints are on (`INFER-701`).** The stock package ignores the compiled `constraint` without an error, so
