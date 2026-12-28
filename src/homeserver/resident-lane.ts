@@ -53,7 +53,7 @@ export function blocksResidentLane(slot: Pick<AdmissionSlotView, "model" | "rout
   return slot.model !== null && !OTHER_BACKEND_ROUTES.has(slot.route ?? "") && !mayStayLoaded(sets, laneModel, slot.model);
 }
 
-type LaneConfig = Pick<HomeserverConfig, "residentLaneModel" | "residentSets" | "residentLaneQueueMs" | "ownerQueueMaxMs" | "busyRetryAfterSeconds" | "maintenanceRetryAfterSeconds">;
+type LaneConfig = Pick<HomeserverConfig, "residentLaneModel" | "residentSets" | "residentLaneQueueMs" | "ownerQueueMaxMs" | "orin" | "busyRetryAfterSeconds" | "maintenanceRetryAfterSeconds">;
 
 const lanes = new WeakMap<AdmissionController, AdmissionController>();
 
@@ -73,7 +73,8 @@ export function residentLaneFor(controller: AdmissionController, cfg: LaneConfig
       retryAfterAtCapSeconds: cfg.busyRetryAfterSeconds,
       maintenanceRetryAfterSeconds: cfg.maintenanceRetryAfterSeconds,
       maintenanceSource: controller,
-      gpuLane: { blockedBy: (slot) => blocksResidentLane(slot, laneModel, cfg.residentSets ?? []) },
+      // Chat on the Orin node holds a shared slot but loads nothing on this GPU.
+      gpuLane: { blockedBy: (slot) => slot.model !== cfg.orin.model && blocksResidentLane(slot, laneModel, cfg.residentSets ?? []) },
     });
     lanes.set(controller, lane);
   }

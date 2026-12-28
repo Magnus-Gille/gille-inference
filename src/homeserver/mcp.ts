@@ -16,7 +16,6 @@ import type { RunningSnapshotEntry } from "./model-admin.js";
 import { activitySamplesFor, classifyModelActivity, type ActivitySampleSource } from "./model-residency.js";
 import { admitHostMemoryWithLease, dispatchHoldingLease, hostMemoryAdmissionActive, type HostMemoryAdmissionDeps, type StartLease } from "./host-memory-admission.js";
 import { AdmissionCancelled, AdmissionController, AdmissionRejected, type AdmissionRejectionReason, type Lane } from "./admission.js";
-import { residentLaneFor } from "./resident-lane.js";
 import { recordUsage, releaseQuotaReservation, type QuotaReservation } from "./quota.js";
 import { quotaScopeForPrincipal, describeQuotaFailure, type QuotaFailureDetail } from "./quota-error.js";
 import { reconcileCredits, recordUsage as recordCreditUsage } from "./keystore.js";
@@ -2015,7 +2014,7 @@ async function callTool(
       residency = "unavailable";
     }
     const backoff = modelFailureBackoffFor(ctx.controller, ctx.principal).observe(model);
-    const occupancy = (residentLaneFor(ctx.controller, ctx.cfg, model) ?? ctx.controller).callerOccupancy(
+    const occupancy = ctx.controller.callerOccupancy(
       ctx.principal.keyHash !== null ? ctx.principal.alias : undefined,
       model,
       ctx.principal.tier === "owner" ? "owner" : "guest",

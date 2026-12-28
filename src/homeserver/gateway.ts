@@ -7969,7 +7969,7 @@ export async function handleRequest(
         hostMemoryDeps.readMemory ?? readHostMemory,
         cfg.hostMemoryAdmission.mode,
         hostMemoryDeps.readOomKillCount ?? readOomKillCount,
-        () => controller.snapshot(),
+        () => controller.gpuSnapshot(),
         {
           peakBytesByModel: cfg.hostMemoryAdmission.modelBudgetBytes,
           gttMinBytesByModel: cfg.hostMemoryAdmission.gpuModelGttMinBytes ?? new Map(),
@@ -8706,7 +8706,7 @@ export async function handleRequest(
     // while owner traffic flows, so a heavy batch/benchmark job can reserve the box. Content-blind.
     if (path === "/admin/maintenance" && method === "GET") {
       if (!requireAdmin()) return;
-      const s = controller.snapshot();
+      const s = controller.gpuSnapshot();
       sendJson(res, 200, {
         maintenance: s.maintenanceMode === true,
         mode: s.maintenanceMode === true ? (s.maintenanceScope ?? "guest") : "off",
@@ -8840,7 +8840,7 @@ export async function handleRequest(
         return;
       }
       const newState = controller.setMaintenanceMode(on, ttlMs, mode);
-      const s = controller.snapshot();
+      const s = controller.gpuSnapshot();
       sendJson(res, 200, {
         maintenance: newState,
         mode: newState ? (s.maintenanceScope ?? "guest") : "off",

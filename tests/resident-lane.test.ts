@@ -6,7 +6,7 @@ import { blocksResidentLane, mayStayLoaded, parseResidentLaneModel, parseResiden
 const NIMBLE = "nimble";
 const cfg = {
   residentLaneModel: NIMBLE, residentSets: [["loom", NIMBLE]], residentLaneQueueMs: 1_000,
-  ownerQueueMaxMs: 5_000, busyRetryAfterSeconds: 2, maintenanceRetryAfterSeconds: 60,
+  ownerQueueMaxMs: 5_000, busyRetryAfterSeconds: 2, orin: { url: "", model: "orin-chat", eligibleTaskTypes: [], healthTimeoutMs: 1 }, maintenanceRetryAfterSeconds: 60,
 };
 let nextKey = 0;
 const req = (lane: "owner" | "guest", requestedModel: string | null, extra: Partial<AdmissionRequest> = {}): AdmissionRequest =>
@@ -167,6 +167,49 @@ describe("resident lane admission (INFER-746)", () => {
     expect(await settled(waiting)).toBe(false);
     chat();
     (await waiting)();
+  });
+
+  it("does not let one key fill the guests' queue", async () => {
+    const { main, lane } = setup();
+    const key = { keyId: "greedy", keyMaxParallel: 1 };
+    const chat = await main.acquire(req("guest", "loom", key));
+    const own = lane.acquire(req("guest", NIMBLE, key));
+    expect((await refusal(lane.acquire(req("guest", NIMBLE, key)))).reason).toBe("key_parallel_cap");
+    (await lane.acquire(req("guest", NIMBLE)))();
+    chat();
+    (await own)();
+  });
+
+  it("tells a guest held back by its own cap so", async () => {
+    vi.useFakeTimers();
+    const { main, lane } = setup();
+    const key = { keyId: "one", keyMaxParallel: 1 };
+    const chat = await main.acquire(req("guest", "loom", key));
+    const late = refusal(lane.acquire(req("guest", NIMBLE, key)));
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect((await late).reason).toBe("key_parallel_cap");
+    chat();
+  });
+
+  it("wakes waiting guests when guest maintenance expires by itself", async () => {
+    vi.useFakeTimers();
+    const { main, lane } = setup();
+    const running = await lane.acquire(req("guest", NIMBLE));
+    const guest = lane.acquire(req("guest", NIMBLE));
+    main.setMaintenanceMode(true, 200, "guest");
+    running();
+    expect(await settled(guest)).toBe(false);
+    await vi.advanceTimersByTimeAsync(250);
+    (await guest)();
+  });
+
+  it("counts lane work as GPU work and ignores chat on the Orin node", async () => {
+    const { main, lane } = setup();
+    const orin = await main.acquire(req("owner", "orin-chat", { route: "chat" }));
+    const release = await lane.acquire(req("guest", NIMBLE));
+    expect(main.gpuSnapshot()).toMatchObject({ inflight: 2, maxInflight: 3 });
+    expect(main.snapshot().inflight).toBe(1);
+    release(); orin();
   });
 
   it("drops a guest that leaves while waiting", async () => {

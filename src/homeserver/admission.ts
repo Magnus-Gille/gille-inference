@@ -480,6 +480,7 @@ export class AdmissionController {
   private maxInflight: number;
   private ownerQueueMaxMs: number;
   private readonly guestQueueMaxMs: number;
+  private guestWake: NodeJS.Timeout | undefined;
   private retryAfterAtCapSeconds: number;
   private maintenanceRetryAfterSeconds: number;
   private inflight = 0;
@@ -698,8 +699,11 @@ export class AdmissionController {
       this.ownerWaiters.some((w) => w.keyId === req.keyId)
         ? { decision: "queue" as const, maxWaitMs: req.lane === "owner" ? this.ownerQueueMaxMs : this.guestQueueMaxMs, wouldSwapModel: baseDecision.wouldSwapModel }
         : baseDecision;
-    if (decision.decision === "queue" && req.lane === "guest"
-      && this.ownerWaiters.filter((w) => w.req.lane === "guest").length >= GUEST_QUEUE_LIMIT) {
+    const waitingGuests = decision.decision === "queue" && req.lane === "guest" ? this.ownerWaiters.filter((w) => w.req.lane === "guest") : [];
+    if (waitingGuests.filter((w) => w.keyId === req.keyId).length >= liveKeyMaxParallel && waitingGuests.length > 0) {
+      // One key may not fill the queue that the other guests share.
+      decision = { decision: "reject", status: 503, retryAfterSeconds: 1, reason: "key_parallel_cap", wouldSwapModel: decision.wouldSwapModel };
+    } else if (waitingGuests.length >= GUEST_QUEUE_LIMIT) {
       decision = { decision: "reject", status: 503, retryAfterSeconds: this.retryAfterAtCapSeconds, reason: "at_capacity", wouldSwapModel: decision.wouldSwapModel };
     }
 
@@ -815,7 +819,8 @@ export class AdmissionController {
   /** A guest that waited its whole bound: say what it waited for. */
   private guestQueueTimeout(req: AdmissionRequest): AdmissionRejected {
     if (this.effectiveMaintenanceScope() !== "off") return new AdmissionRejected(this.maintenanceRetryAfterSeconds, "maintenance");
-    const decision = { retryAfterSeconds: this.retryAfterAtCapSeconds, reason: "at_capacity" as const };
+    const capped = (this.keyInflight.get(req.keyId!) ?? 0) >= req.keyMaxParallel;
+    const decision = { retryAfterSeconds: this.retryAfterAtCapSeconds, reason: capped ? "key_parallel_cap" as const : "at_capacity" as const };
     return new AdmissionRejected(this.guestRetryAfter(req, decision), decision.reason);
   }
 
@@ -1176,6 +1181,12 @@ export class AdmissionController {
     this.maintenanceMode = on;
     this.maintenanceScope = on ? scope : "guest";
     this.maintenanceExpiresAtMs = on && ttlMs !== undefined ? this.now() + ttlMs : null;
+    clearTimeout(this.guestWake);
+    if (on && ttlMs !== undefined && this.gpuLanes().length > 0) {
+      // Guests can wait in a GPU lane, and a fence that expires tells nobody.
+      this.guestWake = setTimeout(() => { for (const lane of this.gpuLanes()) lane.drainQueue(); }, ttlMs + 1);
+      this.guestWake.unref();
+    }
     if (!on) {
       this.drainQueue();
       // Lanes keep their own queues; a lifted fence must wake them too (INFER-597).
@@ -1323,6 +1334,17 @@ export class AdmissionController {
 
   snapshot(): AdmissionState {
     return this.state();
+  }
+
+  /** `snapshot()` with the work and slots of linked GPU lanes added: everything admitted to the GPU. */
+  gpuSnapshot(): AdmissionState {
+    const state = this.state();
+    for (const lane of this.gpuLanes()) {
+      state.inflight += lane.inflight;
+      state.ownerQueued += lane.ownerWaiters.length;
+      state.maxInflight += lane.maxInflight;
+    }
+    return state;
   }
 
   /**

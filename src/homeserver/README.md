@@ -1828,9 +1828,14 @@ callers do not compete for the shared ones. Off by default. It needs all of thes
 3. `HOMESERVER_RESIDENT_LANE_MODEL=decision-model`, and a memory budget for every member.
 
 - The lane runs one request at a time. Guests may wait `HOMESERVER_RESIDENT_LANE_QUEUE_MS` (at most 8 at
-  once), behind owners; after that they get `503 server_busy` with `at_capacity`. Owners wait
+  once, and at most `max_parallel` per key), behind owners; after that they get `503 server_busy` with
+  `at_capacity`, or `key_parallel_cap` when their own key was the reason. Owners wait
   `HOMESERVER_OWNER_QUEUE_MAX_MS`, at most 30 s.
 - It waits while a shared slot runs a model that it would evict (one that shares no set with it).
+  `/delegate` picks its model after admission, so the lane does not see it: a decision request then waits
+  in llama-swap instead, within its own call timeout.
+- `scripts/evaluate-model.ts` and Gate B restore one loaded model. With two loaded they refuse before
+  unloading anything; unload the decision model first.
 - It obeys model holds, maintenance and exclusive windows like the shared slots, and background
   measurement does not run beside it. A key's `max_parallel` counts both places together.
 - Both models share one GPU, so each is slower while the other computes.
