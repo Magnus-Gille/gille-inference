@@ -90,17 +90,19 @@ def send(ctx, task, drafter, max_tokens=MAX_TOKENS):
                         out += piece
     except urllib.error.HTTPError as e:
         return e.code, None
-    if not done or first is None:
-        raise Stop("the answer ended early")
+    end = time.monotonic()
+    if not done:
+        raise Stop("the stream ended without [DONE]")
     n, p = usage.get("completion_tokens"), usage.get("prompt_tokens")
     if not isinstance(n, int) or not isinstance(p, int):
         raise Stop("the answer has no token counts")
-    span = last - first
+    # Tokens that open a tool call are not shown, so a short answer can be complete but empty.
+    span = last - first if chunks else 0
     return 200, {"prompt_tokens": p, "completion_tokens": n, "finish": finish,
                  "cached_tokens": (usage.get("prompt_tokens_details") or {}).get("cached_tokens"),
-                 "ttft_s": round(first - t0, 4), "total_s": round(last - t0, 4), "chunks": chunks,
+                 "ttft_s": round(first - t0, 4) if chunks else None, "total_s": round(end - t0, 4), "chunks": chunks,
                  "decode_tps": round((n - 1) / span, 2) if chunks >= 20 and span > 0 else None,
-                 "sha": hashlib.sha256("".join(out).encode()).hexdigest()[:16]}
+                 "sha": hashlib.sha256("".join(out).encode()).hexdigest()[:16] if chunks else None}
 
 
 def must(result):
@@ -123,7 +125,7 @@ def summarise(rows):
                     if a != arm or r["size"] != size or kind not in ("all", r["kind"]) or not base:
                         continue
                     # Only the same work is comparable: same answer, same reused prompt prefix.
-                    if r["sha"] != base["sha"] or r["cached_tokens"] != base["cached_tokens"]:
+                    if not r["sha"] or r["sha"] != base["sha"] or r["cached_tokens"] != base["cached_tokens"]:
                         dropped += 1
                         continue
                     gains.setdefault(task, []).append((base["total_s"] / r["total_s"] - 1) * 100)
