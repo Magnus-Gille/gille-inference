@@ -114,6 +114,18 @@ export function timespanSeconds(text: string): number | null {
   return matched ? total : null;
 }
 
+/**
+ * Best-effort `systemctl reset-failed <unit>` when a specific transient unit is in failed state.
+ * Call only after inspecting unit state and journal output. Never runs a global reset-failed.
+ */
+export async function resetFailedUnit(host: OpHost, unit: string): Promise<boolean> {
+  if (!/^[A-Za-z0-9._@-]+\.service$/.test(unit)) throw new Error(`unsafe unit name: ${unit}`);
+  const state = await showUnit(host, unit);
+  if (!state.exists || state.activeState !== "failed") return false;
+  const res = await host.run("systemctl", ["reset-failed", unit], { root: true });
+  return res.code === 0;
+}
+
 /** Lines of the unit's journal that a procedure allows through, newest last. Never a pager. */
 export async function journalLines(host: OpHost, unit: string, allow: (line: string) => boolean, max = 30): Promise<string[] | null> {
   const args = ["-u", unit, "--no-pager", "-o", "cat", "-n", "400"];

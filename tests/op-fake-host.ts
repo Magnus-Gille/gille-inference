@@ -290,6 +290,17 @@ export class FakeM5 implements OpHost {
       }
       return ok("");
     }
+    if (args[0] === "reset-failed" && options.root === true) {
+      const name = args[1];
+      if (!name) throw new Error("global systemctl reset-failed is forbidden");
+      const u = this.units.get(name);
+      if (u !== undefined && u.activeState === "failed") {
+        u.activeState = "inactive";
+        u.subState = "dead";
+        u.result = "success";
+      }
+      return ok("");
+    }
     throw new Error(`unexpected systemctl ${args.join(" ")}`);
   }
 
