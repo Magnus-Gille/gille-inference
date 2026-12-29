@@ -5,6 +5,20 @@ import {
 } from "./compute-request-filter.js";
 import { stripToolsForToolChoiceNone } from "./tool-choice-none.js";
 import { tryHandleAdminRoute } from "./gateway-admin-routes.js";
+import {
+  type AdminHandlerDeps,
+  adminAsyncJobs,
+  adminTrustedModel,
+  gatewayQueueState,
+  handleAdminDownload,
+  handleAdminLoad,
+  handleAdminUnload,
+  handleEmbeddingKeyGrant,
+  handleExistingChatKeyGrant,
+  handleKeysMint,
+  handleSystemOneKeyGrant,
+  maintenanceRouteAllowed,
+} from "./gateway-admin-handlers.js";
 import { tryHandleDiscoveryRoute } from "./gateway-discovery-routes.js";
 import { tryHandleGovernanceRoute } from "./gateway-governance-routes.js";
 import { tryHandleImageRoute } from "./gateway-image-routes.js";
@@ -36,9 +50,6 @@ import { clampMaxTokensForModel, loadConfig, maxTokensTier, reservationMaxTokens
 import { countOverlappingStaticValues, effectiveStaticCounts, staticKeyStartupLine } from "./static-keys.js";
 import {
   listModels,
-  loadModel,
-  unloadModel,
-  downloadModel,
   getRunningSnapshot,
   getRunningSnapshotWithActivity,
   type BackendActivityEvidence,
@@ -57,22 +68,11 @@ import {
   lookupKey,
   lookupActiveKeyByAlias,
   lookupActiveKeyByHash,
-  mintKey,
   listKeys,
-  grantSystemOneModelToKeys,
-  grantEmbeddingModelToCustomerKeys,
-  grantExistingChatModelToCustomerKeys,
   creditsWouldFit,
   reconcileCredits,
   recordUsage as recordCreditUsage,
   recordKeyUse,
-  KeyAliasExistsError,
-  InvalidParamError,
-  InvalidScopeError,
-  InvalidSystemOneGrantError,
-  InvalidEmbeddingGrantError,
-  InvalidExistingChatModelGrantError,
-  KeyLifetimePolicyError,
   type KeyScope,
   type Tier,
 } from "./keystore.js";
@@ -103,7 +103,6 @@ import { stopTransientCodeLoopUnit } from "./code-loop-cage.js";
 import { probeCodeLoopTransport } from "./code-loop-transport.js";
 import { recordRequest, recordAdmissionRejection, recordRateLimited, recordTtft, recordDegeneracyDetected, recordEmptyCompletion, recordServedModelMismatchShadow, recordReviewCascade, inflightInc, inflightDec, currentM5InflightRequests, lastM5InferenceAt, isCodeLoopActive, renderMetrics } from "./metrics.js";
 import type { HostModel } from "./host-dashboard.js";
-import type { GatewayQueueState } from "./queue-overview.js";
 import { poisonClearOnDisconnect, requestPoisonClear } from "./poison-clear.js";
 import { DegeneracyWatchdog } from "./degeneracy-watchdog.js";
 import { recordOwnerRequest, shouldCaptureOwnerContent } from "./owner-log.js";
@@ -126,16 +125,14 @@ import { handleOAuthRequest, isOAuthAccessToken, OAUTH_PUBLIC_PATHS, protectedRe
 import { getCurrentModelLifecycleStartAtMsByModel } from "./model-lifecycle.js";
 import { activitySamplesFor, classifyModelActivity, diagnoseModelResidency, type ModelActivitySample, type ModelResidencyDiagnostic, type ModelResidencyFacts } from "./model-residency.js";
 import { startModelLifecycleObserver } from "./model-lifecycle-observer.js";
-import { canonicalizeModelFromTrustedCatalogue, canonicalizeModelTrusted, peekTrustedCatalogue, warmCatalogue } from "./catalogue.js";
+import { canonicalizeModelFromTrustedCatalogue, canonicalizeModelTrusted, warmCatalogue } from "./catalogue.js";
 import { modelFailureBackoffFor } from "./model-failure-backoff-state.js";
 import { configuredDelegateModelIds, isComputeNodeId, orinEnabled, probeOrin, runOrinChat } from "./nodes.js";
 import {
   PIANISSIMO_MODEL,
-  transcriptionModelsFor,
   tryHandleAudioRoute,
   WHISPER_MODEL,
 } from "./gateway-audio-routes.js";
-import { IMAGE_MODEL_IDS } from "./image-request.js";
 import { autoExcludedModels, grantOnlyDenied, readAttestation, readRootOwnedFile, type PublishedAttestation } from "./grant-only-models.js";
 import { evalCpuIdentityHeaders, evalCpuMemoryRefusal, evalCpuSocketPath, readEvalCpuKey } from "./eval-cpu-lane.js";
 import { backendInit } from "./backend-fetch.js";
@@ -4258,281 +4255,16 @@ function scheduleReviewCascadeAfterDelegate(
   );
 }
 
-async function handleAdminLoad(req: IncomingMessage, res: ServerResponse,
-  controller: AdmissionController, principal: PrincipalContext, lctx: LogCtx,
-  beforeModelStart: ModelStartAdmission,
-): Promise<void> {
-  const body = JSON.parse(await readBody(req)) as {
-    modelKey?: string;
-    contextLength?: number;
-    parallel?: number;
-    gpu?: string;
-    ttlSeconds?: number;
-  };
-  if (!body.modelKey) {
-    sendError(res, makeError("invalid_request_error", { param: "modelKey", message: "Missing required field 'modelKey'." }));
-    return;
-  }
-  let release: (() => void) | undefined;
-  try {
-    // Model loading is unmetered admin work, but it shares inference slots and maintenance
-    // exclusion. Check memory only after the slot is held, immediately before backend start.
-    release = await controller.acquire({ lane: principal.tier as Lane,
-      requestedModel: body.modelKey, keyId: principal.alias, route: "admin_load",
-      client: extractOwnerClientLabel(req.headers, principal.tier),
-      keyMaxParallel: principal.maxParallel, keyInflight: keyInflight.get(principal.alias) ?? 0,
-      ...(principal.keyHash !== null
-        ? { isolatedKey: principal.keyHash, resolveKeyMaxParallel: () => lookupActiveKeyByAlias(principal.alias)?.maxParallel }
-        : {}) });
-    lctx.admission = "admitted";
-    incInflight(principal.alias);
-    const r = await loadModel(body.modelKey, {
-      contextLength: body.contextLength,
-      parallel: body.parallel,
-      gpu: body.gpu,
-      ttlSeconds: body.ttlSeconds,
-      beforeModelStart,
-    });
-    sendJson(res, r.ok ? 200 : 500, r);
-  } catch (err) {
-    if (err instanceof HostMemoryAdmissionError) {
-      sendModelStartRefusal(res, lctx, err);
-    } else if (err instanceof AdmissionRejected) {
-      lctx.status = 503; lctx.outcome = "busy"; lctx.errorClass = "server_busy";
-      lctx.admission = "busy"; lctx.retryAfterS = err.retryAfterSeconds;
-      sendError(res, makeError("server_busy", { message: err.clientMessage, retryAfterSeconds: err.retryAfterSeconds, busyReason: toBusyReason(err.reason) }));
-    } else throw err;
-  } finally {
-    if (release !== undefined) {
-      decInflight(principal.alias);
-      release();
-    }
-  }
-}
-
-
-async function handleAdminUnload(req: IncomingMessage, res: ServerResponse, controller: AdmissionController, lctx: LogCtx): Promise<void> {
-  const body = JSON.parse(await readBody(req)) as { modelKey?: string };
-  // INFER-700: registered after the body is read and before anything is sent, so an unload and a
-  // model hold always see each other.
-  const done = controller.beginUnload();
-  if (done === null) {
-    const retryAfterSeconds = controller.modelHoldRefusal()?.retryAfterSeconds ?? 1;
-    lctx.retryAfterS = retryAfterSeconds;
-    lctx.status = 503; lctx.outcome = "busy"; lctx.errorClass = "server_busy";
-    sendError(res, makeError("server_busy", {
-      message: "A model hold is active, so no model is unloaded. Lift it first with POST /admin/maintenance/model-hold.",
-      retryAfterSeconds,
-      busyReason: "model_hold",
-    }));
-    return;
-  }
-  try {
-    const r = await unloadModel(body.modelKey);
-    sendJson(res, r.ok ? 200 : 500, r);
-  } finally {
-    done();
-  }
-}
-
-async function handleAdminDownload(req: IncomingMessage, res: ServerResponse): Promise<void> {
-  const body = JSON.parse(await readBody(req)) as { modelKey?: string; wait?: boolean };
-  if (!body.modelKey) {
-    sendError(res, makeError("invalid_request_error", { param: "modelKey", message: "Missing required field 'modelKey'." }));
-    return;
-  }
-  const r = await downloadModel(body.modelKey, { wait: body.wait });
-  sendJson(res, r.ok ? 200 : 500, r);
-}
-
-async function handleKeysMint(
-  req: IncomingMessage,
-  res: ServerResponse,
-  cfg: HomeserverConfig
-): Promise<void> {
-  const body = JSON.parse(await readBody(req)) as {
-    alias?: string;
-    tier?: Tier;
-    scope?: KeyScope;
-    modelAllowList?: string[];
-    rpm?: number;
-    tpm?: number;
-    dailyTokenBudget?: number;
-    maxParallel?: number;
-    creditLimit?: number;
-    ttlSeconds?: number;
-  };
-  if (
-    !body.alias
-    || (body.tier !== "owner" && body.tier !== "guest")
-    || (body.scope !== undefined
-      && body.scope !== "admin"
-      && body.scope !== "agent"
-      && body.scope !== "ask"
-      && body.scope !== "inference"
-      && body.scope !== "monitor"
-      && body.scope !== "render"
-      && body.scope !== "tts"
-      && body.scope !== "maintenance")
-  ) {
-    sendError(res, makeError("invalid_request_error", {
-      message: "Require 'alias' and 'tier' (owner|guest); optional 'scope' is agent|ask|inference|monitor|render|tts|maintenance.",
-    }));
-    return;
-  }
-  // INFER-341: a stolen admin key must not be able to create further admin keys. They come only
-  // from the operator CLI on the host, where the touch gate applies.
-  if (body.scope === "admin") {
-    sendError(res, makeError("invalid_request_error", {
-      param: "scope",
-      message: "Admin keys cannot be created over HTTP; use the keys CLI on the gateway host.",
-    }));
-    return;
-  }
-  let result;
-  try {
-    result = mintKey(
-      {
-        alias: body.alias,
-        tier: body.tier,
-        scope: body.scope,
-        modelAllowList: body.modelAllowList,
-        rpm: body.rpm,
-        tpm: body.tpm,
-        dailyTokenBudget: body.dailyTokenBudget,
-        maxParallel: body.maxParallel,
-        creditLimit: body.creditLimit,
-        ttlSeconds: body.ttlSeconds,
-      },
-      cfg.keyDefaults
-    );
-  } catch (err) {
-    // A bad numeric limit (negative / fractional creditLimit, rpm, …) is a clean client error
-    // (Fix #5): return the enveloped invalid_request_error naming the offending param rather
-    // than letting a "-1 ⇒ unlimited" value through or surfacing a 500.
-    if (err instanceof InvalidParamError) {
-      sendError(
-        res,
-        makeError("invalid_request_error", { param: err.param, message: err.message })
-      );
-      return;
-    }
-    if (err instanceof InvalidScopeError) {
-      sendError(
-        res,
-        makeError("invalid_request_error", { param: "scope", message: err.message })
-      );
-      return;
-    }
-    if (err instanceof KeyLifetimePolicyError) {
-      sendError(
-        res,
-        makeError("invalid_request_error", { param: "ttlSeconds", message: err.message })
-      );
-      return;
-    }
-    // A duplicate alias is a clean client error, not a server fault — return 409 without
-    // ever surfacing the raw SQLite constraint string. Any other error propagates to the
-    // top-level handler (which returns a generic 500).
-    if (err instanceof KeyAliasExistsError) {
-      sendError(res, makeError("alias_exists", { message: `A key with alias '${err.alias}' already exists.` }));
-      return;
-    }
-    throw err;
-  }
-  // The only HTTP response carrying a newly minted bearer must never be cached.
-  res.setHeader("cache-control", "no-store");
-  sendJson(res, 201, result);
-}
-
-async function handleSystemOneKeyGrant(req: IncomingMessage, res: ServerResponse): Promise<void> {
-  let body: Record<string, unknown>;
-  try {
-    body = JSON.parse(await readBody(req, 128 * 1024)) as Record<string, unknown>;
-  } catch (err) {
-    if (err instanceof BodyTooLargeError) {
-      sendError(res, makeError("payload_too_large"));
-      return;
-    }
-    if (!(err instanceof SyntaxError)) throw err;
-    sendError(res, makeError("invalid_request_error", { message: "Require a JSON object." }));
-    return;
-  }
-  if (body === null || typeof body !== "object" || Array.isArray(body) ||
-      typeof body["model"] !== "string" || !Array.isArray(body["aliases"]) ||
-      body["aliases"].length === 0 || body["aliases"].length > 128 ||
-      body["aliases"].some((alias) => typeof alias !== "string" || alias.length === 0 || alias.length > 128)) {
-    sendError(res, makeError("invalid_request_error", { message: "Require model and 1–128 key aliases." }));
-    return;
-  }
-  try {
-    const result = grantSystemOneModelToKeys(body["aliases"] as string[], body["model"]);
-    sendJson(res, 200, { model: body["model"], ...result });
-  } catch (err) {
-    if (!(err instanceof InvalidSystemOneGrantError)) throw err;
-    sendError(res, makeError("invalid_request_error", { message: "Unknown model or inactive, duplicate, or missing key alias." }));
-  }
-}
-
-async function handleEmbeddingKeyGrant(req: IncomingMessage, res: ServerResponse): Promise<void> {
-  let body: Record<string, unknown>;
-  try {
-    body = JSON.parse(await readBody(req, 128 * 1024)) as Record<string, unknown>;
-  } catch (err) {
-    if (err instanceof BodyTooLargeError) {
-      sendError(res, makeError("payload_too_large"));
-      return;
-    }
-    if (!(err instanceof SyntaxError)) throw err;
-    sendError(res, makeError("invalid_request_error", { message: "Require a JSON object." }));
-    return;
-  }
-  if (body === null || typeof body !== "object" || Array.isArray(body) ||
-      Object.keys(body).some((key) => key !== "model" && key !== "aliases") ||
-      !isEmbeddingModel(body["model"] as string) || !Array.isArray(body["aliases"]) ||
-      body["aliases"].length === 0 || body["aliases"].length > 128 ||
-      body["aliases"].some((alias) => typeof alias !== "string" || alias.length === 0 || alias.length > 128)) {
-    sendError(res, makeError("invalid_request_error", {
-      message: "Require the reviewed embedding model and 1–128 customer key aliases.",
-    }));
-    return;
-  }
-  try {
-    const result = grantEmbeddingModelToCustomerKeys(body["aliases"] as string[], body["model"] as string);
-    sendJson(res, 200, { model: body["model"], ...result });
-  } catch (err) {
-    if (!(err instanceof InvalidEmbeddingGrantError)) throw err;
-    sendError(res, makeError("invalid_request_error", {
-      message: "Unknown model or inactive, duplicate, non-customer, or missing key alias.",
-    }));
-  }
-}
-
-async function handleExistingChatKeyGrant(req: IncomingMessage, res: ServerResponse): Promise<void> {
-  let body: Record<string, unknown>;
-  try {
-    body = JSON.parse(await readBody(req, 128 * 1024)) as Record<string, unknown>;
-  } catch (err) {
-    if (!(err instanceof SyntaxError)) throw err;
-    sendError(res, makeError("invalid_request_error", { message: "Require a JSON object." }));
-    return;
-  }
-  if (body === null || typeof body !== "object" || Array.isArray(body) ||
-      Object.keys(body).some((key) => key !== "model" && key !== "aliases") ||
-      body["model"] !== "qwen3-30b-instruct" || !Array.isArray(body["aliases"]) ||
-      body["aliases"].length === 0 || body["aliases"].length > 128 ||
-      body["aliases"].some((alias) => typeof alias !== "string" || alias.length === 0 || alias.length > 128)) {
-    sendError(res, makeError("invalid_request_error", { message: "Require the reviewed Qwen model and 1–128 customer key aliases." }));
-    return;
-  }
-  try {
-    const result = grantExistingChatModelToCustomerKeys(body["aliases"] as string[], body["model"]);
-    sendJson(res, 200, { model: body["model"], ...result });
-  } catch (err) {
-    if (!(err instanceof InvalidExistingChatModelGrantError)) throw err;
-    sendError(res, makeError("invalid_request_error", { message: "Inactive, duplicate, non-customer, or missing key alias." }));
-  }
-}
+const adminHandlerDeps: AdminHandlerDeps = {
+  readBody,
+  isBodyTooLargeError: (err) => err instanceof BodyTooLargeError,
+  sendJson,
+  sendModelStartRefusal,
+  extractOwnerClientLabel,
+  getKeyInflight: (alias) => keyInflight.get(alias) ?? 0,
+  incInflight,
+  decInflight,
+};
 
 // ─── Server ──────────────────────────────────────────────────────────────────────────
 
@@ -5193,101 +4925,6 @@ function parseClientFeatures(raw: string | string[] | undefined): string[] {
   const text = Array.isArray(raw) ? raw.join(",") : raw;
   if (typeof text !== "string" || text.length > 256) return [];
   return text.split(",").map((part) => part.trim().toLowerCase()).filter((part) => /^[a-z0-9-]{1,32}$/.test(part)).slice(0, 8);
-}
-
-/**
- * INFER-638: the admin admission view shows a model only when it is a server-owned id: the trusted
- * backend catalogue or a model this gateway is configured to serve. Anything else is "unknown".
- */
-function adminTrustedModel(cfg: HomeserverConfig): (model: string) => boolean {
-  const configured = new Set<string>([
-    ...configuredDelegateModelIds(cfg),
-    cfg.codeLoopModel,
-    ...cfg.systemOneModels,
-    ...cfg.embeddingModels,
-    ...(cfg.evalCpuModels ?? []).map((m) => m.id),
-    ...IMAGE_MODEL_IDS,
-    ...transcriptionModelsFor(cfg),
-  ]);
-  // peek, not get: reading the view must never start a catalogue refresh (a backend call).
-  const catalogue = peekTrustedCatalogue();
-  return (model) => catalogue.has(model) || configured.has(model);
-}
-
-/**
- * INFER-638: content-blind view of queued/running async jobs for `GET /admin/admission`. A store
- * that is switched off reports so; stores that cannot be listed cheaply are named under
- * `notCovered`. Their GPU work still shows in the admission slots while it runs.
- */
-function adminAsyncJobs(cfg: HomeserverConfig, askJobStore: AskJobStoreHandle | undefined, delegateJobs: DelegateJobQueue | undefined): {
-  ask: { enabled: boolean; jobs: Array<{ id: string; state: string; tasks: number; done: number; failed: number; queuePosition: number | null; createdAt: string; startedAt: string | null }> };
-  image: { enabled: boolean; total: number; jobs: ReturnType<typeof listActiveImageJobs>["jobs"] };
-  delegate: { enabled: boolean; jobs: ReturnType<DelegateJobQueue["activeJobs"]> };
-  notCovered: Array<{ store: string; reason: string }>;
-} {
-  const askEnabled = cfg.askJobs === "on" && askJobStore !== undefined;
-  const imageEnabled = cfg.imageUrl !== "";
-  return {
-    ask: {
-      enabled: askEnabled,
-      jobs: askEnabled
-        ? askJobStore.activeAcrossOwners().map((job) => ({
-            id: job.job_id,
-            state: job.state,
-            tasks: job.task_count,
-            done: job.done,
-            failed: job.failed,
-            queuePosition: job.queue_position,
-            createdAt: job.created_at,
-            startedAt: job.started_at,
-          }))
-        : [],
-    },
-    image: imageEnabled ? imageJobsView(listActiveImageJobs(), adminTrustedModel(cfg)) : { enabled: false, total: 0, jobs: [] },
-    // Listed also when submission is switched off: accepted jobs still run.
-    delegate: { enabled: cfg.delegateJobs === "on" && delegateJobs !== undefined, jobs: delegateJobs?.activeJobs() ?? [] },
-    notCovered: [
-      { store: "code_loop", reason: "durable per-run files on disk; each turn appears in slots as route chat" },
-      { store: "render", reason: "owned by the separate krutrok render runner; not a gateway GPU slot" },
-    ],
-  };
-}
-
-/** INFER-753: the gateway's own part of `GET /ops/queue`; names no key and no caller. */
-function gatewayQueueState(
-  cfg: HomeserverConfig, controller: AdmissionController, askJobStore: AskJobStoreHandle | undefined,
-  delegateJobs: DelegateJobQueue | undefined, window: ExclusiveMaintenanceWindow | undefined,
-): GatewayQueueState {
-  const jobs = adminAsyncJobs(cfg, askJobStore, delegateJobs);
-  const occupancy = controller.occupancy(adminTrustedModel(cfg));
-  const evidence = window?.status() ?? null;
-  return {
-    ask: jobs.ask.jobs,
-    delegate: jobs.delegate.jobs,
-    image: jobs.image,
-    codeLoopActive: isCodeLoopActive(),
-    modelCalls: {
-      running: currentM5InflightRequests(),
-      waiting: occupancy.queuedTotal + occupancy.lanes.reduce((sum, lane) => sum + lane.queuedTotal, 0),
-    },
-    modelHold: occupancy.modelHold,
-    maintenance: { scope: occupancy.maintenance, startedAt: evidence?.startedAt ?? null, expiresAt: evidence?.expiresAt ?? null },
-  };
-}
-
-function imageJobsView(
-  list: ReturnType<typeof listActiveImageJobs>,
-  trusted: (model: string) => boolean,
-): { enabled: true; total: number; jobs: ReturnType<typeof listActiveImageJobs>["jobs"] } {
-  // Persisted labels are re-checked on read, like the slots: only server-owned ids are shown.
-  return { enabled: true, total: list.total, jobs: list.jobs.map((j) => ({ ...j, model: trusted(j.model) ? j.model : "unknown" })) };
-}
-
-/** INFER-341: the closed route list of a `maintenance` key. The alias must match byte for byte. */
-function maintenanceRouteAllowed(method: string, path: string, ownAlias: string): boolean {
-  if (path === "/healthz" || path === "/admin/models/grant-only") return method === "GET";
-  if (path === "/admin/maintenance/window") return method === "GET" || method === "POST";
-  return method === "DELETE" && path === `/admin/keys/${encodeURIComponent(ownAlias)}`;
 }
 
 export async function handleRequest(
@@ -6134,13 +5771,15 @@ export async function handleRequest(
         gatewayModelStartAdmission,
         adminTrustedModel,
         adminAsyncJobs,
-        handleAdminLoad,
-        handleAdminUnload,
-        handleAdminDownload,
-        handleKeysMint,
-        handleSystemOneKeyGrant,
-        handleEmbeddingKeyGrant,
-        handleExistingChatKeyGrant,
+        handleAdminLoad: (req, res, controller, principal, lctx, beforeModelStart) =>
+          handleAdminLoad(req, res, controller, principal, lctx, beforeModelStart, adminHandlerDeps),
+        handleAdminUnload: (req, res, controller, lctx) =>
+          handleAdminUnload(req, res, controller, lctx, adminHandlerDeps),
+        handleAdminDownload: (req, res) => handleAdminDownload(req, res, adminHandlerDeps),
+        handleKeysMint: (req, res, cfg) => handleKeysMint(req, res, cfg, adminHandlerDeps),
+        handleSystemOneKeyGrant: (req, res) => handleSystemOneKeyGrant(req, res, adminHandlerDeps),
+        handleEmbeddingKeyGrant: (req, res) => handleEmbeddingKeyGrant(req, res, adminHandlerDeps),
+        handleExistingChatKeyGrant: (req, res) => handleExistingChatKeyGrant(req, res, adminHandlerDeps),
       })
     ) {
       return;
