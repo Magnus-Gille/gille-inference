@@ -173,6 +173,7 @@ describe('INFER-764 extended code-health metrics', () => {
     expect(report.metrics.file_size.total_files).toBeGreaterThan(50);
     expect(report.metrics.file_size.max_lines).toBeGreaterThan(1000);
     expect(report.metrics.coupling.status).toBe('measured');
+    expect(report.metrics.coupling.cycle_count).toBe(0);
     // Type-only route helper imports (e.g. gateway-admin-routes.ts -> gateway.ts) must not create false cycles.
     const cycleMembers = new Set(report.metrics.coupling.cycles.flat());
     expect(cycleMembers.has('src/homeserver/gateway-admin-routes.ts')).toBe(false);
