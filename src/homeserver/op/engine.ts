@@ -300,8 +300,12 @@ export class Engine {
   }
 
   private async resetFailed(unit: string): Promise<void> {
-    if (await resetFailedUnit(this.host, unit)) {
-      this.journal.event("unit-reset-failed", { unit });
+    try {
+      if (await resetFailedUnit(this.host, unit)) {
+        this.journal.event("unit-reset-failed", { unit });
+      }
+    } catch {
+      // Best-effort cleanup: never fail finish/abort or mask dry-run errors.
     }
   }
 

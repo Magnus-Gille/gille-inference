@@ -530,17 +530,52 @@ describe("op transient unit reset-failed", () => {
     expect(await act(host, "abort")).toBe(0);
     expect(host.units.get(unit)!.activeState).toBe("inactive");
     expect(host.units.get(`${runId}-dryrun.service`)!.activeState).toBe("inactive");
-    expect(host.rootCommands).toContainEqual(["systemctl", "reset-failed", unit]);
-    expect(host.rootCommands).toContainEqual(["systemctl", "reset-failed", `${runId}-dryrun.service`]);
+    expect(host.rootCommands).toContainEqual(["systemctl", "reset-failed", "--", unit]);
+    expect(host.rootCommands).toContainEqual(["systemctl", "reset-failed", "--", `${runId}-dryrun.service`]);
     expectClean(host);
   });
 
-  it("resetFailedUnit rejects empty or non-service names and never runs global reset-failed", async () => {
+  it("resetFailedUnit rejects empty, leading-hyphen, or non-service names and never runs global reset-failed", async () => {
     const host = new FakeM5();
     await expect(resetFailedUnit(host, "")).rejects.toThrow(/unsafe unit name/);
     await expect(resetFailedUnit(host, "--all")).rejects.toThrow(/unsafe unit name/);
+    await expect(resetFailedUnit(host, "--all.service")).rejects.toThrow(/unsafe unit name/);
     await expect(resetFailedUnit(host, "roster-1.service --all")).rejects.toThrow(/unsafe unit name/);
     expect(host.rootCommands).toEqual([]);
+  });
+
+  it("finish and abort still complete cleanly when systemctl reset-failed returns non-zero or rejects", async () => {
+    const finishHost = new FakeM5();
+    expect(await act(finishHost, "run")).toBe(0);
+    const finishUnit = startedUnit(finishHost);
+    finishHost.completeRunner(finishUnit, { clean: true, selfRevoke: false });
+    finishHost.units.get(finishUnit)!.activeState = "failed";
+    finishHost.units.get(finishUnit)!.subState = "failed";
+    const origFinishRun = finishHost.run.bind(finishHost);
+    finishHost.run = async (cmd, args, opts) => {
+      if (cmd === "systemctl" && args[0] === "reset-failed") {
+        return { code: 1, stdout: "", stderr: "Failed to reset failed state" };
+      }
+      return origFinishRun(cmd, args, opts);
+    };
+    expect(await act(finishHost, "finish")).toBe(0);
+    expect(listRuns(finishHost, "gate-b")[0]!.phase).toBe("finished");
+
+    const abortHost = new FakeM5();
+    expect(await act(abortHost, "run")).toBe(0);
+    const abortUnit = startedUnit(abortHost);
+    abortHost.completeRunner(abortUnit, { clean: false });
+    abortHost.units.get(abortUnit)!.activeState = "failed";
+    abortHost.units.get(abortUnit)!.subState = "failed";
+    const origAbortRun = abortHost.run.bind(abortHost);
+    abortHost.run = async (cmd, args, opts) => {
+      if (cmd === "systemctl" && args[0] === "reset-failed") {
+        throw new Error("simulated host failure");
+      }
+      return origAbortRun(cmd, args, opts);
+    };
+    expect(await act(abortHost, "abort")).toBe(0);
+    expect(listRuns(abortHost, "gate-b")[0]!.phase).toBe("aborted");
   });
 
   it("finish resets a failed unit only after verifyFinish succeeds, and never when unverified", async () => {
@@ -563,7 +598,7 @@ describe("op transient unit reset-failed", () => {
     host.units.get(unit)!.subState = "failed";
     expect(await act(host, "finish")).toBe(0);
     expect(host.units.get(unit)!.activeState).toBe("inactive");
-    expect(host.rootCommands).toContainEqual(["systemctl", "reset-failed", unit]);
+    expect(host.rootCommands).toContainEqual(["systemctl", "reset-failed", "--", unit]);
     expectClean(host);
   });
 
@@ -592,6 +627,6 @@ describe("op transient unit reset-failed", () => {
     expect(errorCode(host)).toBe("DRY_RUN_FAILED");
     const runId = listRuns(host, "gate-b")[0]!.runId;
     expect(host.units.get(`${runId}-dryrun.service`)!.activeState).toBe("inactive");
-    expect(host.rootCommands).toContainEqual(["systemctl", "reset-failed", `${runId}-dryrun.service`]);
+    expect(host.rootCommands).toContainEqual(["systemctl", "reset-failed", "--", `${runId}-dryrun.service`]);
   });
 });

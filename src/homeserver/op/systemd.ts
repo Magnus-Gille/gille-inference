@@ -119,10 +119,10 @@ export function timespanSeconds(text: string): number | null {
  * Call only after inspecting unit state and journal output. Never runs a global reset-failed.
  */
 export async function resetFailedUnit(host: OpHost, unit: string): Promise<boolean> {
-  if (!/^[A-Za-z0-9._@-]+\.service$/.test(unit)) throw new Error(`unsafe unit name: ${unit}`);
+  if (!/^[A-Za-z0-9][A-Za-z0-9._@-]*\.service$/.test(unit)) throw new Error(`unsafe unit name: ${unit}`);
   const state = await showUnit(host, unit);
   if (!state.exists || state.activeState !== "failed") return false;
-  const res = await host.run("systemctl", ["reset-failed", unit], { root: true });
+  const res = await host.run("systemctl", ["reset-failed", "--", unit], { root: true });
   return res.code === 0;
 }
 
