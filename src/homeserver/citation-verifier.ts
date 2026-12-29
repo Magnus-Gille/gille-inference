@@ -113,122 +113,131 @@ function direction(tokens: string[]): "up" | "down" | "mixed" | "none" {
   return "none";
 }
 
+const isDigit = (c: string | undefined): boolean => c !== undefined && c >= "0" && c <= "9";
+const isNumberChar = (c: string | undefined): boolean => isDigit(c) || c === ".";
+
+/** The end (exclusive) of the number whose first digit is at `from`, with the separators inside it. */
+function numberEnd(s: string, from: number): number {
+  let to = from + 1;
+  while (isDigit(s[to]) || ((s[to] === "," || s[to] === ".") && isDigit(s[to + 1]))) to++;
+  return to;
+}
+
 /**
  * One spelling per numeric value: "2,500,000" → "2500000", "3.20" → "3.2", "007" → "7". A comma
  * between digits groups thousands; a single period is a decimal point. Several periods are
  * thousands only in the shape "1.234.567"; anything else ("10.0.0.1") is kept as written. Works on
  * digits, never on a JavaScript number, so long totals keep their last digits.
  */
-function canonicalNumber(raw: string, stripLeadingZeros: boolean): string {
-  let digits = raw.replaceAll(",", "");
-  const parts = digits.split(".");
-  if (parts.length > 2) {
+function canonicalNumber(raw: string): string {
+  let digits = raw.includes(",") ? raw.replaceAll(",", "") : raw;
+  let point = digits.indexOf(".");
+  if (point !== -1 && digits.includes(".", point + 1)) {
     if (!/^\d{1,3}(?:\.\d{3})+$/.test(digits)) return digits;
-    digits = parts.join("");
+    digits = digits.replaceAll(".", "");
+    point = -1;
   }
-  let [whole = "", fraction = ""] = digits.split(".");
-  if (stripLeadingZeros) whole = whole.replace(/^0+(?=\d)/, "");
-  let end = fraction.length;
-  while (end > 0 && fraction[end - 1] === "0") end--;
-  fraction = fraction.slice(0, end);
-  return fraction === "" ? whole : `${whole}.${fraction}`;
+  let from = 0;
+  const wholeEnd = point === -1 ? digits.length : point;
+  while (from < wholeEnd - 1 && digits[from] === "0") from++;
+  let to = digits.length;
+  if (point !== -1) {
+    while (digits[to - 1] === "0") to--;
+    if (to === point + 1) to = point;
+  }
+  return digits.slice(from, to);
 }
-
-/** Text for matching, with the original start and end (inclusive) of every character's source. */
-interface MatchText {
-  text: string;
-  start: number[];
-  end: number[];
-}
-
-const isDigit = (c: string | undefined): boolean => c !== undefined && c >= "0" && c <= "9";
-const isNumberChar = (c: string | undefined): boolean => isDigit(c) || c === ".";
 
 /**
  * Like `normalizeForMatch`, but numbers keep their value: every number is written the way
- * `canonicalNumber` spells it, so "3.2" and "32" stay different (INFER-724). A period occurs in the
- * result only inside a number. Reads the source once.
+ * `canonicalNumber` spells it, so "3.2" and "32" stay different (INFER-724). A period occurs in
+ * `text` only inside a number. `origin` holds, for every character of `text`, the index in `s` it
+ * came from; for a number that is where the whole number starts.
  */
-function matchText(s: string): MatchText {
-  const out: string[] = [];
-  const start: number[] = [];
-  const end: number[] = [];
+function matchText(s: string): { text: string; origin: number[] } {
+  let text = "";
+  const origin: number[] = [];
   let pendingSpace = false; // a run of other characters becomes at most one space
-  const emit = (chars: string, from: number, to: number): void => {
-    if (pendingSpace && out.length > 0) {
-      out.push(" ");
-      start.push(from);
-      end.push(from);
-    }
-    pendingSpace = false;
-    for (const c of chars) {
-      out.push(c);
-      start.push(from);
-      end.push(to);
-    }
-  };
 
   let i = 0;
   while (i < s.length) {
-    // ".75" is 0.75, but the period in "a.75" or "..75" is punctuation.
-    const leadingPoint = s[i] === "." && isDigit(s[i + 1]) && (i === 0 || !/[\p{L}\p{N}.]/u.test(s[i - 1]!));
-    if (leadingPoint || isDigit(s[i])) {
-      let to = i + 1;
-      while (isDigit(s[to]) || ((s[to] === "," || s[to] === ".") && isDigit(s[to - 1]) && isDigit(s[to + 1]))) to++;
-      const raw = (leadingPoint ? "0" : "") + s.slice(i, to);
-      const startsToken = pendingSpace || out.length === 0;
-      emit(canonicalNumber(raw, startsToken), i, to - 1);
-      i = to;
-      continue;
+    const from = i;
+    let chars = s[i++]!;
+    if (isDigit(chars)) {
+      i = numberEnd(s, from);
+      chars = canonicalNumber(s.slice(from, i));
+    } else if (chars === "." && isDigit(s[i]) && (from === 0 || /[^\p{L}\p{N}.]/u.test(s[from - 1]!))) {
+      // ".75" is 0.75. Right after a letter or a period ("page.75") the period is punctuation.
+      i = numberEnd(s, i);
+      chars = canonicalNumber("0" + s.slice(from, i));
+    } else if (chars < "a" || chars > "z") {
+      // Lowercase one character at a time: "İ" becomes two, which would shift later positions.
+      chars = chars.toLowerCase()[0]!;
+      if (chars < "a" || chars > "z") {
+        pendingSpace = true;
+        continue;
+      }
     }
-    // Lowercase one character at a time: "İ" becomes two, which would shift later positions.
-    for (const c of s[i]!.toLowerCase()) {
-      if (c >= "a" && c <= "z") emit(c, i, i);
-      else pendingSpace = true;
+    if (pendingSpace && text.length > 0) {
+      text += " ";
+      origin.push(from);
     }
-    i++;
+    text += chars;
+    for (let n = chars.length; n > 0; n--) origin.push(from);
+    pendingSpace = s[from] === "İ"; // its second half is a combining dot, which separates
   }
-  return { text: out.join(""), start, end };
+  return { text, origin };
 }
 
-/** A token split where digits meet letters ("32kg" → "32", "kg"), so a unit does not hide a number. */
-function pieces(token: string): string[] {
-  return token.match(/\d+(?:\.\d+)*|[a-z]+/g) ?? [];
+/** Tokens split where digits meet letters ("32kg" → "32", "kg"), so a unit does not hide a number. */
+function pieces(tokens: string[]): string[] {
+  return tokens.flatMap((t) => t.match(/\d+(?:\.\d+)*|[a-z]+/g) ?? []);
 }
-
-/** How far from its own position, in pieces, a number's matching place is looked for. */
-const PLACE_REACH = 30;
 
 /**
- * Does every number in the needle have the same value as the number in the matching place of
- * `hay[from, to)`? The matching place is the number whose three pieces on each side agree best,
- * nearest counting most, whatever its value: swapped numbers are refused, while extra numbers in
- * the source do no harm. Returns the total agreement (0 when the needle holds no number), or null
- * when a number differs or has no place.
+ * Does the window hold every number of the needle in its place? Each number must occur with the
+ * same value, each occurrence serving once; the window may hold other numbers too. In the same
+ * order that is enough, unless the window was `widened`. In another order ("in 2025 … 5 percent" /
+ * "5 percent in 2025"), or in a widened window, the words around each number must fit it better
+ * than they fit any other number: two values may have been swapped, or one may belong to the next
+ * statement.
  */
-function numberAgreement(needle: string[], hay: string[], from: number, to: number): number | null {
-  let total = 0;
-  for (let i = 0; i < needle.length; i++) {
-    if (!isDigit(needle[i]![0])) continue;
-    let best = 0;
-    let same = false;
-    const last = Math.min(to - 1, from + i + PLACE_REACH);
-    for (let j = Math.max(from, from + i - PLACE_REACH); j <= last; j++) {
-      if (!isDigit(hay[j]![0])) continue;
-      let score = 0;
-      for (let d = 1; d <= 3; d++) {
-        if (i - d >= 0 && j - d >= from && needle[i - d] === hay[j - d]) score += 4 - d;
-        if (i + d < needle.length && j + d < to && needle[i + d] === hay[j + d]) score += 4 - d;
-      }
-      if (score === 0 || score < best) continue;
-      const equal = hay[j] === needle[i];
-      same = score === best ? same || equal : equal;
-      best = score;
-    }
-    if (!same) return null;
-    total += best;
+function numbersInPlace(needleTokens: string[], windowTokens: string[], widened: boolean): boolean {
+  const needle = pieces(needleTokens);
+  const window = pieces(windowTokens);
+  const wanted = needle.flatMap((p, i) => (isDigit(p[0]) ? [i] : []));
+  const found = window.flatMap((p, j) => (isDigit(p[0]) ? [j] : []));
+
+  let inOrder = 0;
+  for (const j of found) if (inOrder < wanted.length && window[j] === needle[wanted[inOrder]!]) inOrder++;
+  if (inOrder === wanted.length && !widened) return true;
+
+  const left = new Map<string, number>();
+  for (const j of found) left.set(window[j]!, (left.get(window[j]!) ?? 0) + 1);
+  for (const i of wanted) {
+    const count = left.get(needle[i]!) ?? 0;
+    if (count === 0) return false;
+    left.set(needle[i]!, count - 1);
   }
-  return total;
+
+  // The three pieces on each side, the nearest counting most.
+  const fit = (i: number, j: number): number => {
+    let score = 0;
+    for (let d = 1; d <= 3; d++) {
+      if (i >= d && j >= d && needle[i - d] === window[j - d]) score += 4 - d;
+      if (i + d < needle.length && needle[i + d] === window[j + d]) score += 4 - d;
+    }
+    return score;
+  };
+  return wanted.every((i) => {
+    let own = 0;
+    let other = 0;
+    for (const j of found) {
+      if (window[j] === needle[i]) own = Math.max(own, fit(i, j));
+      else other = Math.max(other, fit(i, j));
+    }
+    return own > other;
+  });
 }
 
 /** Distinct non-stopword tokens in a needle — the actual claim content. */
@@ -310,13 +319,14 @@ export interface SpanMatch {
  *     so a stopword-only / single-content-word quote cannot be inflated to a match by overlap.
  *  4. Else slide a token window of size = needle token count over the haystack and score each by
  *     BIGRAM (consecutive token-pair) multiset overlap, which preserves adjacency — an inversion
- *     or a swapped content word breaks the bigrams it touches.
- *       - Numeric guard (#1): a window counts only if every needle number has the same value as
- *         the number in the matching place. A wrong number in one place therefore does not hide
- *         the right one in another. Take the best window that counts.
- *  5. GUARDS applied to that window, independent of the ratio:
+ *     or a swapped content word breaks the bigrams it touches. Take the best window.
+ *     A number with another value breaks them too, so a place with the right number outranks an
+ *     equally worded place with a wrong one.
+ *  5. GUARDS applied to the best window, independent of the ratio:
+ *       - Numeric guard (#1): every needle number must stand in the best window, by value and in
+ *         its place; a fabricated quantity therefore can never resolve.
  *       - Negation polarity (#2): if exactly one of {needle, best window} is negated, reject.
- *     matched = bestRatio >= threshold AND all guards pass.
+ *     matched = bestRatio >= threshold AND both guards pass.
  */
 export function findSpan(needle: string, haystack: string, threshold: number): SpanMatch {
   const needleText = matchText(needle).text;
@@ -340,33 +350,33 @@ export function findSpan(needle: string, haystack: string, threshold: number): S
   const hayTokens = hay.text.split(" ");
 
   const winSize = needleTokens.length;
-  const needlePieces = needleTokens.flatMap(pieces);
-  const hayPieces: string[] = [];
-  const firstPiece = [0]; // where each token's pieces begin, and one entry past the end
-  for (const t of hayTokens) {
-    for (const piece of pieces(t)) hayPieces.push(piece);
-    firstPiece.push(hayPieces.length);
-  }
-  const overall = { ratio: 0, start: 0 };
-  let best: { ratio: number; start: number; agreement: number } | null = null;
+  let bestRatio = 0;
+  let bestStart = 0;
+  let bestEnd = Math.min(winSize, hayTokens.length);
 
   // Window count: at least one window even when the haystack is shorter than the needle.
   const lastStart = Math.max(0, hayTokens.length - winSize);
   for (let start = 0; start <= lastStart; start++) {
     const end = Math.min(start + winSize, hayTokens.length);
     const ratio = bigramOverlap(needleTokens, hayTokens.slice(start, end));
-    if (ratio > overall.ratio) Object.assign(overall, { ratio, start });
-    if (ratio < threshold || (best !== null && ratio < best.ratio)) continue;
-    // ── (5a) Numeric guard. Among equally good windows, prefer the one that fits the numbers best. ──
-    const agreement = numberAgreement(needlePieces, hayPieces, firstPiece[start]!, firstPiece[end]!);
-    if (agreement === null) continue;
-    if (best === null || ratio > best.ratio || agreement > best.agreement) best = { ratio, start, agreement };
+    if (ratio > bestRatio) {
+      bestRatio = ratio;
+      bestStart = start;
+      bestEnd = end;
+    }
   }
 
-  const { ratio: bestRatio, start: bestStart } = best ?? overall;
-  const bestWindowTokens = hayTokens.slice(bestStart, bestStart + winSize);
+  // ── (5a) Numeric guard: a fabricated number must never pass on prose overlap. ──
+  // Every value must stand in the window itself. Only a repeated one ("rose 5 … rose about 5") may
+  // stand just past it, pushed out by a word added in the source.
+  const present = new Set(pieces(hayTokens.slice(bestStart, bestEnd)));
+  const reach = pieces(needleTokens).every((p) => !isDigit(p[0]) || present.has(p)) ? 3 : -1;
+  let widen = 0;
+  while (widen <= reach && !numbersInPlace(needleTokens, hayTokens.slice(bestStart, bestEnd + widen), widen > 0)) widen++;
+  const inPlace = widen <= reach;
+  const bestWindowTokens = hayTokens.slice(bestStart, inPlace ? bestEnd + widen : bestEnd);
   const span = bestWindowTokens.join(" ");
-  if (best === null) return { matched: false, span, ratio: bestRatio };
+  if (!inPlace) return { matched: false, span, ratio: bestRatio };
 
   // ── (5b) Negation polarity guard: reject a one-sided negation mismatch. ──
   const needleNeg = hasNegation(needle, needleTokens);
@@ -382,7 +392,7 @@ export function findSpan(needle: string, haystack: string, threshold: number): S
     return { matched: false, span, ratio: bestRatio };
   }
 
-  return { matched: true, span, ratio: bestRatio };
+  return { matched: bestRatio >= threshold, span, ratio: bestRatio };
 }
 
 /**
@@ -390,14 +400,18 @@ export function findSpan(needle: string, haystack: string, threshold: number): S
  * null. A place inside a longer number ("5" in "15") is passed over together with that number, so a
  * long row of digits is read once.
  */
-function locateExact(needle: string, hay: MatchText, haystack: string): string | null {
+function locateExact(needle: string, hay: { text: string; origin: number[] }, haystack: string): string | null {
   const startsWithNumber = isNumberChar(needle[0]);
   const endsWithNumber = isNumberChar(needle[needle.length - 1]);
   let at = hay.text.indexOf(needle);
   while (at !== -1) {
     const after = at + needle.length;
     const cut = (startsWithNumber && isNumberChar(hay.text[at - 1])) || (endsWithNumber && isNumberChar(hay.text[after]));
-    if (!cut) return haystack.slice(hay.start[at]!, hay.end[after - 1]! + 1);
+    if (!cut) {
+      const last = hay.origin[after - 1]!;
+      const digit = haystack[last] === "." ? last + 1 : last;
+      return haystack.slice(hay.origin[at]!, endsWithNumber ? numberEnd(haystack, digit) : last + 1);
+    }
     let next = at + 1;
     if (startsWithNumber) while (isNumberChar(hay.text[next])) next++;
     at = hay.text.indexOf(needle, next);

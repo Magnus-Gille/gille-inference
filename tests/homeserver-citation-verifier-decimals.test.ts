@@ -92,7 +92,7 @@ describe("[INFER-724 review] six findSpan defects, one test each", () => {
     // The old guard tested set membership ("every needle number appears SOMEWHERE in the
     // window"), so "3.2 … 32" was accepted against a source saying "32 … 3.2" — the numbers
     // were present but attributed to the wrong places — and a lone "5" matched inside "15".
-    // Each number must equal the one in the matching place.
+    // Each number must stand in its place, not just somewhere.
     expect(
       findSpan(
         "East grew 3.2 percent and West grew 32 percent",
@@ -161,6 +161,17 @@ describe("[INFER-724 second review] numbers keep their place, their value and a 
     expect(matched("32 percent of the vote", "4 percent of the vote in 32 districts", 0.45)).toBe(false);
   });
 
+  it("refuses the right number when it stands in an equally worded statement about something else", () => {
+    expect(matched("The rate for May was 5 percent", "The rate for May was 6 percent. The rate for June was 5 percent.", 0.45)).toBe(false);
+  });
+
+  it("refuses swapped numbers whose nearest words are the same", () => {
+    const claim = "May sales grew by 3.2 percent in total, June sales grew by 32 percent in total";
+    const source = "May sales grew by 32 percent in total, June sales grew by 3.2 percent in total";
+    expect(matched(claim, source)).toBe(false);
+    expect(matched(claim, claim.replace("May sales", "May's sales"))).toBe(true);
+  });
+
   it("accepts extra numbers in the source", () => {
     const r = findSpan("Revenue rose by 5 percent overall", "Revenue rose by 5 percent (2025). Revenue rose by 15 percent overall.", 0.8);
     expect(r.matched).toBe(true);
@@ -168,14 +179,26 @@ describe("[INFER-724 second review] numbers keep their place, their value and a 
     expect(matched("Revenue rose sharply across the whole region", "Revenue rose sharply across the whole 2025 region")).toBe(true);
   });
 
+  it("accepts a paraphrase right beside the number", () => {
+    const claim = "The report said total enrollment was 7 people";
+    expect(matched(claim, "The report said total enrollment was exactly 7 participants", 0.45)).toBe(true);
+    expect(matched(claim, "The report said total enrollment was exactly 70 participants", 0.45)).toBe(false);
+  });
+
+  it("finds a repeated number that an added word pushes past the window, but no new number there", () => {
+    expect(findSpan("sales rose 5 percent and costs rose 5", "sales rose 5 percent and costs rose about 5", 0.8)).toMatchObject({
+      matched: true,
+      span: "sales rose 5 percent and costs rose about 5",
+    });
+    expect(matched("Revenue grew by 32 percent", "Revenue grew by 3.2 percent. There were 32 employees.", 0.45)).toBe(false);
+    expect(matched("Revenue grew by 32 percent", "Revenue grew by several percent. The 32 percent tax remained.", 0.45)).toBe(false);
+  });
+
   it("accepts the same numbers in another order when each keeps its context", () => {
     expect(matched("in 2025 revenue grew 5 percent", "revenue grew 5 percent in 2025")).toBe(true);
     expect(matched("in 2025 revenue grew 5 percent", "revenue grew 6 percent in 2025")).toBe(false);
-  });
-
-  it("takes the span from the sentence that holds the number", () => {
-    const r = findSpan("Revenue grew by 32 percent overall", "Revenue grew by 3.2 percent overall. Revenue grew by 32 percent annually.", 0.8);
-    expect(r.span).toContain("revenue grew by 32 percent");
+    const body = "sales growth ".repeat(16).trim();
+    expect(matched(`in 2025 ${body}`, `${body} in 2025`)).toBe(true);
   });
 
   it("reads several numbers in one word one by one", () => {
@@ -193,6 +216,7 @@ describe("[INFER-724 second review] numbers keep their place, their value and a 
     expect(findSpan("3.20%", "320% then 3.2%", 0.8)).toEqual({ matched: true, ratio: 1, span: "3.2" });
     expect(matched("3.20%", "3.2%")).toBe(true);
     expect(matched("7", "agent 007")).toBe(true);
+    expect(matched("Q7", "Q007")).toBe(true);
     expect(matched("3.20%", "320%")).toBe(false);
   });
 
@@ -205,6 +229,10 @@ describe("[INFER-724 second review] numbers keep their place, their value and a 
     expect(matched("1234567 users", "1.234.567 users")).toBe(true);
     expect(matched("version 123", "version 1.2.3")).toBe(false);
     expect(matched("version 1.2.3", "version 1.2.3")).toBe(true);
+  });
+
+  it("refuses everything when the threshold is not a number", () => {
+    expect(matched("red books", "green frogs", Number.NaN)).toBe(false);
   });
 
   it("reads a long row of digits once", () => {
