@@ -35,15 +35,14 @@ import type { Provider } from './run-batch.js';
 
 /**
  * Read the value at `args[i]` for a value-taking option. Fail closed (INFER-722) when the next
- * argument looks like an option: a value slot must not swallow `--dryrun`, a one-dash spelling
- * like `-dry-run`, or any other option-like argument — a single dash already marks an option —
- * so the offending argument is named on stderr and the run exits 1 before the batch summary is
- * printed, the database is opened, or a model is called. A negative number such as the one in
- * `--seed -1` is refused here too, keeping the exit code 1 that its invalidity already demanded.
+ * argument looks like an option, i.e. a dash not followed by a digit: `--dryrun` and `-dry-run`
+ * must not be swallowed as a value, so the run names the argument and exits 1 here, before the
+ * batch summary is printed, the database is opened, or a model is called. A dash followed by a
+ * digit is a value (`--batch -1`, `--seed -0`) and goes on to the option's own validation.
  */
 function takeValue(args: string[], i: number): string | undefined {
   const val = args[i];
-  if (val !== undefined && val.startsWith('-')) {
+  if (val !== undefined && /^-(?!\d)/.test(val)) {
     console.error(`Error: unknown argument: ${val}`);
     process.exit(1);
   }

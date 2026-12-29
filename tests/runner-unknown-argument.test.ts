@@ -14,7 +14,7 @@
  * and EVAL_DB_PATH points at a temp file, so even a pre-fix run cannot reach a paid provider
  * or the repository's data tree.
  */
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -26,12 +26,13 @@ const RUNNER = join(REPO_ROOT, "src", "runner", "index.ts");
 let tmpDir: string;
 let dbPath: string;
 
-beforeAll(() => {
+// A directory per test: a case that does open the database must not fail the ones after it.
+beforeEach(() => {
   tmpDir = mkdtempSync(join(tmpdir(), "infer-722-"));
   dbPath = join(tmpDir, "eval.db");
 });
 
-afterAll(() => {
+afterEach(() => {
   rmSync(tmpDir, { recursive: true, force: true });
 });
 
@@ -156,13 +157,22 @@ describe("run:eval unknown-argument handling (INFER-722)", () => {
     expect(result.stdout).not.toContain("Dry run");
   });
 
-  it("still exits 1 when --seed is given the negative number -1", () => {
-    // `-1` is option-like, so takeValue refuses it and names it on stderr; either way the run
-    // must stop before the summary and the exit code must stay 1, as it always did.
+  it("leaves --seed -1 to the seed check, which refuses it", () => {
     const result = runRunner(["--batch", "x", "--seed", "-1"]);
     expect(result.status).toBe(1);
+    expect(result.stderr).toContain("--seed");
     expect(result.stderr).toContain("-1");
+    expect(result.stderr).not.toContain("unknown argument");
     expect(result.stdout).not.toContain("Batch:");
+  });
+
+  it("keeps values that are a dash and digits working, as before", () => {
+    const batch = runRunner(["--batch", "-1", "--dry-run"]);
+    expect(batch.status).toBe(0);
+    expect(batch.stdout).toContain("Batch: -1");
+    const seed = runRunner(["--batch", "x", "--seed", "-0", "--dry-run"]);
+    expect(seed.status).toBe(0);
+    expect(seed.stdout).toContain("Dry run");
   });
 
   describe.each([
