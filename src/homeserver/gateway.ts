@@ -5,6 +5,7 @@ import {
 } from "./compute-request-filter.js";
 import { stripToolsForToolChoiceNone } from "./tool-choice-none.js";
 import { tryHandleAdminRoute } from "./gateway-admin-routes.js";
+import { tryHandleDiscoveryRoute } from "./gateway-discovery-routes.js";
 import { tryHandleGovernanceRoute } from "./gateway-governance-routes.js";
 import { tryHandleLedgerFeedbackRoute } from "./gateway-ledger-routes.js";
 import { tryHandleOpsRoute } from "./gateway-ops-routes.js";
@@ -46,7 +47,7 @@ import { buildVerifier, isVerifierBuildError } from "./verifier-registry.js";
 import type { ResponseFormat } from "../runner/openrouter-client.js";
 import { parseResponseFormat } from "./response-format.js";
 export { parseResponseFormat } from "./response-format.js";
-import { ledgerReport, recentDelegations, getDelegationById } from "./ledger.js";
+import { getDelegationById } from "./ledger.js";
 import { bindExecutionFeedback, executionFeedbackOwner, type ExecutionFeedbackOwner } from "./execution-feedback.js";
 import { parseExecutionTrafficPurpose, type ExecutionTrafficPurpose } from "./execution-feedback-contract.js";
 import {
@@ -73,11 +74,10 @@ import {
   type KeyScope,
   type Tier,
 } from "./keystore.js";
-import { checkQuota, recordUsage, checkRateWindow, snapshotQuota, type QuotaDecision, type QuotaLimits, type QuotaReservation } from "./quota.js";
+import { checkQuota, recordUsage, checkRateWindow, type QuotaDecision, type QuotaLimits, type QuotaReservation } from "./quota.js";
 import { describeQuotaFailure, quotaScopeForPrincipal } from "./quota-error.js";
 import { estimateChatPromptTokens } from "./token-estimate.js";
 import { reserveCreditsAndQuota } from "./credit-quota-reservation.js";
-import { describeCreditBalance } from "./account-balance.js";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, join, resolve } from "node:path";
@@ -94,11 +94,10 @@ import { readUpstreamGenerations } from "./residency-generation.js";
 import { SocketJobWindowHold } from "./job-window-hold.js";
 import { StartLeaseFile } from "./start-lease-file.js";
 import { startGatewayActivityPublisher } from "./activity-file.js";
-import { abandonedStartLeaseMs, admitHostMemoryWithLease, dispatchHoldingLease, createModelStartAdmission, hostMemoryAdmissionActive, startLeaseGuard, StartLeaseRegistry, HostMemoryAdmissionError, readHostMemory, readPciDeviceGttUsed, readOomKillCount, type HostMemoryAdmissionDeps, type HostMemoryAdmissionMode, type HostMemoryReadResult, type ModelStartAdmission, type StartLease } from "./host-memory-admission.js";
+import { abandonedStartLeaseMs, admitHostMemoryWithLease, dispatchHoldingLease, createModelStartAdmission, hostMemoryAdmissionActive, startLeaseGuard, StartLeaseRegistry, HostMemoryAdmissionError, readHostMemory, type HostMemoryAdmissionDeps, type HostMemoryAdmissionMode, type HostMemoryReadResult, type ModelStartAdmission, type StartLease } from "./host-memory-admission.js";
 import { matchPromptUtilityRoute, runPromptUtility } from "./prompt-utils.js";
-import { handleMcpPost, isAdoptionEvidenceToolCall, isCodeLoopOwner, openAskJobs, type AskJobStoreHandle } from "./mcp.js";
+import { handleMcpPost, isAdoptionEvidenceToolCall, openAskJobs, type AskJobStoreHandle } from "./mcp.js";
 import { sweepCodeLoopSandboxes } from "./code-loop.js";
-import { gatewayRelease } from "./gateway-release.js";
 import { stopTransientCodeLoopUnit } from "./code-loop-cage.js";
 import { probeCodeLoopTransport } from "./code-loop-transport.js";
 import { recordRequest, recordAdmissionRejection, recordRateLimited, recordTtft, recordAudioSeconds, recordImagesGenerated, recordDegeneracyDetected, recordEmptyCompletion, recordServedModelMismatchShadow, recordReviewCascade, inflightInc, inflightDec, currentM5InflightRequests, lastM5InferenceAt, isCodeLoopActive, renderMetrics } from "./metrics.js";
@@ -107,10 +106,8 @@ import type { GatewayQueueState } from "./queue-overview.js";
 import { poisonClearOnDisconnect, requestPoisonClear } from "./poison-clear.js";
 import { DegeneracyWatchdog } from "./degeneracy-watchdog.js";
 import { recordOwnerRequest, shouldCaptureOwnerContent } from "./owner-log.js";
-import { describeCapturePolicy } from "./capture-policy.js";
 import {
   CONTENT_CAPTURE_HEADER,
-  CONTENT_CAPTURE_OPT_OUT_CONTRACT,
   CONTENT_CAPTURE_SUPPRESSED,
   parseContentCaptureHeader,
   type ContentCapture,
@@ -123,7 +120,6 @@ import {
   getLatestSuccessfulModelUse,
   type LatestSuccessfulModelUse,
 } from "./request-log.js";
-import { queryLatestSuccessfulM5InferenceAt } from "./inference-freshness.js";
 import { getDb } from "../db.js";
 import { handleOAuthRequest, isOAuthAccessToken, OAUTH_PUBLIC_PATHS, protectedResourceMetadataUrl, resolveAccessToken } from "./oauth.js";
 import { getCurrentModelLifecycleStartAtMsByModel } from "./model-lifecycle.js";
@@ -7295,254 +7291,30 @@ export async function handleRequest(
       return;
     }
 
-    // ─── Read-only authenticated surface ───
-    if (path === "/portal/me" && method === "GET") {
-      // The dashboard's data source: the authenticated key reports its own limits + usage.
-      // no-store: per-key usage data must not be cached by intermediaries (Fix #7).
-      res.setHeader("cache-control", "no-store");
-      const ownerAgent = isCodeLoopOwner(principal);
-      let inferenceObservation: {
-        source: "request_log";
-        scope: "m5_global";
-        status: "observed" | "none" | "disabled" | "unavailable";
-        lastSuccessfulAt: string | null;
-      } | undefined;
-      if (ownerAgent) {
-        const base = { source: "request_log" as const, scope: "m5_global" as const };
-        if (cfg.requestLog === "off") {
-          inferenceObservation = { ...base, status: "disabled", lastSuccessfulAt: null };
-        } else {
-          try {
-            const lastSuccessfulAt = queryLatestSuccessfulM5InferenceAt(getDb());
-            inferenceObservation = {
-              ...base,
-              status: lastSuccessfulAt === null ? "none" : "observed",
-              lastSuccessfulAt,
-            };
-          } catch (error) {
-            // A telemetry read must never break key discovery. Report the gap without exposing
-            // database paths or treating a failed read as proof that no inference succeeded.
-            console.warn("[portal/me] inference observation unavailable:", error instanceof Error ? error.name : "unknown");
-            inferenceObservation = { ...base, status: "unavailable", lastSuccessfulAt: null };
-          }
-        }
-      }
-      // Embedding clients pin the gateway revision before each call, so an explicit embedding
-      // grant also sees release metadata. Owner telemetry stays owner-agent only, and the
-      // implicit owner grant (empty allow-list) does not count as explicit.
-      const explicitEmbeddingGrant = principal.embeddingModelAllowList.includes(EMBEDDING_MODEL_ID) ||
-        principal.modelAllowList.includes(EMBEDDING_MODEL_ID);
-      sendJson(res, 200, {
-        ...(ownerAgent || explicitEmbeddingGrant ? { gateway: gatewayRelease } : {}),
-        ...(ownerAgent ? { inferenceObservation } : {}),
-        // #487 preflight (only when the keyed exposure fingerprint key is provisioned): this gateway honours `X-Content-Capture: none` / `content_capture:"none"`
-        // on /v1/chat/completions and the MCP ask/code_loop_start tools, and refuses it elsewhere.
-        ...(isKeyedExposureFingerprintAvailable() ? { contentCaptureOptOut: CONTENT_CAPTURE_OPT_OUT_CONTRACT } : {}),
-        alias: principal.alias,
-        tier: principal.tier,
-        scope: principal.scope,
-        models: principal.modelAllowList,
-        creditLimit: principal.creditLimit,
-        creditsUsed: principal.creditsUsed,
-        credits: describeCreditBalance(principal),
-        quota: quotaScopeForPrincipal(principal) === "key" ? {
-          scope: "key", snapshot: snapshotQuota(principal.alias, principal.limits),
-          dailyResetsAt: new Date(new Date().setUTCHours(24, 0, 0, 0)).toISOString(),
-          advisory: true, includesReservations: true,
-        } : { scope: "shared_static_tier", snapshot: null, advisory: true, includesReservations: true },
-        systemOne: { models: cfg.systemOneModels.filter(model => systemOneGranted(principal, model)).map(systemOneModelContract),
-          reservation: "full_context_per_prompt_unless_enforced_input_token_limit",
-          renewal: "manual_operator_topup", automaticReset: false },
-        rpm: principal.limits.rpm,
-        tpm: principal.limits.tpm,
-      });
-      lctx.status = 200;
-      lctx.outcome = "ok";
-      lctx.admission = "n/a";
-      return;
-    }
-    if (/^\/v1\/api-keys\/[^/]+\/usage$/.test(path) && method === "GET") {
-      handleApiKeyUsage(path, parsedUrl.searchParams, res, cfg, principal, lctx);
-      return;
-    }
-    // INFER-344: effective content-capture preflight for the authenticated caller. Content-free;
-    // derived from the same eligibility decision the runtime routes use (owner-log.ts).
-    if (path === "/portal/capture-policy" && method === "GET") {
-      res.setHeader("cache-control", "no-store");
-      sendJson(res, 200, describeCapturePolicy({
-        ownerRequestLog: cfg.ownerRequestLog,
-        requestLog: cfg.requestLog,
-        accessLog: cfg.accessLog,
+    // ─── Read-only authenticated surface (INFER-712 stage 4) ───
+    if (
+      await tryHandleDiscoveryRoute({
+        res,
+        cfg,
+        path,
+        method,
+        parsedUrl,
         principal,
-        optOutAvailable: isKeyedExposureFingerprintAvailable(),
-        embeddingGranted: embeddingGranted(principal, EMBEDDING_MODEL_ID),
-        now: new Date(),
-      }));
-      lctx.status = 200;
-      lctx.outcome = "ok";
-      lctx.admission = "n/a";
-      return;
-    }
-    if (path === "/models" && method === "GET") {
-      res.setHeader("Cache-Control", "private, no-store");
-      const models = (await listModels()).filter((model) =>
-        !isEmbeddingModel(model.key) && modelVisibleInDiscovery(model.key, cfg, principal));
-      if (embeddingGranted(principal, EMBEDDING_MODEL_ID) && await embeddingSidecarReady(cfg)) {
-        models.push({ key: EMBEDDING_MODEL_ID, type: "embedding", displayName: "EmbeddingGemma 2",
-          loaded: true, loadedContext: 8192 });
-      }
-      sendJson(res, 200, { models });
-      lctx.status = 200;
-      lctx.outcome = "ok";
-      lctx.admission = "n/a";
-      return;
-    }
-    if (path === "/models/residency" && method === "GET") {
-      if (!principal.isAdmin && !principal.isMonitor) {
-        lctx.status = 403;
-        lctx.outcome = "forbidden";
-        lctx.errorClass = "route_not_allowed";
-        sendError(
-          res,
-          makeError("route_not_allowed", {
-            param: null,
-            message: "Model residency requires an owner/admin or monitor key.",
-          })
-        );
-        return;
-      }
-      const residency = await readModelResidency(
-        principal.isAdmin,
-        hostMemoryDeps.readMemory ?? readHostMemory,
-        cfg.hostMemoryAdmission.mode,
-        hostMemoryDeps.readOomKillCount ?? readOomKillCount,
-        () => controller.gpuSnapshot(),
-        {
-          peakBytesByModel: cfg.hostMemoryAdmission.modelBudgetBytes,
-          gttMinBytesByModel: cfg.hostMemoryAdmission.gpuModelGttMinBytes ?? new Map(),
-          baselineBytes: cfg.hostMemoryAdmission.gpuUnattributedBaselineBytes,
-          ...(cfg.hostMemoryAdmission.gpuServingPciAddress === undefined
-            ? {}
-            : { servingPciAddress: cfg.hostMemoryAdmission.gpuServingPciAddress }),
-          readServingGttUsed: hostMemoryDeps.readServingGttUsed ?? ((address) => readPciDeviceGttUsed(address)),
-        },
-        (model) => controller.modelInFlight(model),
-      );
-      const status = residency.status === "unavailable" ? 503 : 200;
-      sendJson(res, status, residency);
-      lctx.status = status;
-      lctx.outcome = residency.status === "unavailable" ? "unavailable" : "ok";
-      lctx.admission = "n/a";
-      return;
-    }
-    if (path === "/v1/models" && method === "GET") {
-      res.setHeader("Cache-Control", "private, no-store");
-      // OpenAI-compatible model list (so OpenAI SDKs / LiteLLM / IDE plugins that probe
-      // /v1/models work). An empty allow-list includes ordinary models; decision models
-      // require an explicit guest grant and an active endpoint setting.
-      const all = (await listModels()).filter((model) => !isEmbeddingModel(model.key));
-      const allow = principal.modelAllowList;
-      const visible = all.filter((m) => {
-        if (!isSystemOneDecisionModel(m.key, cfg.systemOneModels) && !isEmbeddingModel(m.key) &&
-            allow.length > 0 && !allow.includes(m.key)) return false;
-        return modelVisibleInDiscovery(m.key, cfg, principal);
-      });
-      const data: Array<Record<string, unknown>> = visible.map((m) => {
-        // INFER-574: the roster procedure's root-owned attestation (file name, hashes, runtime
-        // commit; never a path), so a caller can pin the exact build it runs against.
-        // Published only for grant-only models (seen only by keys granted them); other models keep
-        // publishing no release metadata to guests.
-        const attestation = (cfg.grantOnlyModels ?? []).includes(m.key)
-          ? readAttestation(cfg.modelAttestationDir ?? "", m.key, Date.now,
-            (dir, file) => readRootOwnedFile(dir, file, cfg.modelAttestationOwnerUid ?? 0)) : null;
-        return {
-          id: m.key, object: "model", created: 0,
-          owned_by: cfg.systemOneModels.includes(m.key) ? "home-gateway-systemone" :
-            isEmbeddingModel(m.key) ? "home-gateway-embedding" : "home-gateway",
-          ...(attestation === null ? {} : { attestation }),
-        };
-      });
-      // INFER-597: CPU eval-lane models are not in llama-swap's roster. List each one only to a key
-      // granted it, with its root-owned attestation (file name, hashes, runtime commit; no path).
-      for (const evalModel of cfg.evalCpuModels ?? []) {
-        // Requests for this id go to the sidecar, so its entry replaces any same-id roster entry.
-        const existing = data.findIndex((entry) => entry["id"] === evalModel.id);
-        if (existing >= 0) data.splice(existing, 1);
-        if (!modelVisibleInDiscovery(evalModel.id, cfg, principal)) continue;
-        const attestation = readAttestation(cfg.modelAttestationDir ?? "", evalModel.id, Date.now,
-          (dir, file) => readRootOwnedFile(dir, file, cfg.modelAttestationOwnerUid ?? 0));
-        data.push({ id: evalModel.id, object: "model", created: 0, owned_by: "home-gateway-systemone",
-          lane: "eval-cpu", ...(attestation === null ? {} : { attestation }) });
-      }
-      const embeddingModalities = embeddingGranted(principal, EMBEDDING_MODEL_ID)
-        ? await embeddingSidecarInputModalities(cfg) : null;
-      if (embeddingModalities !== null) {
-        const activeModalities = cfg.embeddingMediaEnabled &&
-          ["image", "audio", "video"].every((item) => embeddingModalities.includes(item))
-          ? ["text", "image", "audio", "video"] : ["text"];
-        const embeddingEntry = { id: EMBEDDING_MODEL_ID, object: "model", created: 0,
-          owned_by: "home-gateway-embedding",
-          architecture: { input_modalities: activeModalities, output_modalities: ["embedding"] } };
-        data.push(embeddingEntry);
-      }
-      // Advertise the speech-to-text model alongside the chat models (empty allow-list = visible;
-      // otherwise only when the key is permitted the whisper model). So OpenAI SDKs that probe
-      // /v1/models can discover the transcription endpoint's model id.
-      if (allow.length === 0 || allow.includes(WHISPER_MODEL)) {
-        data.push({ id: WHISPER_MODEL, object: "model", created: 0, owned_by: "home-gateway" });
-      }
-      // Pianissimo (INFER-610) only when its sidecar is configured, same allow-list rule.
-      if (cfg.pianissimoUrl !== "" && (allow.length === 0 || allow.includes(PIANISSIMO_MODEL))) {
-        data.push({ id: PIANISSIMO_MODEL, object: "model", created: 0, owned_by: "home-gateway" });
-      }
-      // Advertise the image-generation tiers — only when the box has an image sidecar configured
-      // (HOMESERVER_IMAGE_URL set) AND the key is permitted each id (empty allow-list = all).
-      if (cfg.imageUrl !== "") {
-        for (const id of IMAGE_MODEL_IDS) {
-          if (allow.length === 0 || allow.includes(id)) {
-            data.push({ id, object: "model", created: 0, owned_by: "home-gateway" });
-          }
-        }
-      }
-      sendJson(res, 200, { object: "list", data });
-      lctx.status = 200;
-      lctx.outcome = "ok";
-      lctx.admission = "n/a";
-      return;
-    }
-    if (path === "/ledger" && method === "GET") {
-      // #7: owner-gated, plus an explicit read-only MONITOR scope (e.g. Heimdall). The ledger
-      // exposes internal capability + delegation data, so guests/users still may not read it.
-      // A non-admin/non-monitor key here is a ROUTE-permission failure (consistent with
-      // requireAdmin's relabel, PR #39) — NOT a model-allow-list violation; `route_not_allowed`
-      // is the honest class so an internal poller doesn't surface as phantom model rejections.
-      if (!principal.isAdmin && !principal.isMonitor) {
-        lctx.status = 403;
-        lctx.outcome = "forbidden";
-        lctx.errorClass = "route_not_allowed";
-        sendError(
-          res,
-          makeError("route_not_allowed", {
-            param: null,
-            message: "The ledger requires an owner/admin or monitor key.",
-          })
-        );
-        return;
-      }
-      // #234: shadow candidate rows are excluded by default. The explicit query opt-in is kept on
-      // this already owner/monitor-gated route so dashboards can inspect candidate evidence without
-      // ever letting it leak into the production capability view.
-      const includeShadow = ["1", "true"].includes(
-        (parsedUrl.searchParams.get("includeShadow") ?? "").toLowerCase()
-      );
-      sendJson(res, 200, {
-        report: ledgerReport(cfg.policy, { includeShadow }),
-        recent: recentDelegations(20),
-        includeShadow,
-      });
-      lctx.status = 200;
-      lctx.outcome = "ok";
-      lctx.admission = "n/a";
+        lctx,
+        controller,
+        hostMemoryDeps,
+        whisperModel: WHISPER_MODEL,
+        pianissimoModel: PIANISSIMO_MODEL,
+        sendJson,
+        handleApiKeyUsage,
+        systemOneGranted,
+        embeddingGranted,
+        embeddingSidecarReady,
+        embeddingSidecarInputModalities,
+        modelVisibleInDiscovery,
+        readModelResidency,
+      })
+    ) {
       return;
     }
     if (
