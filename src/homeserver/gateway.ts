@@ -5,7 +5,9 @@ import {
 } from "./compute-request-filter.js";
 import { stripToolsForToolChoiceNone } from "./tool-choice-none.js";
 import { tryHandleAdminRoute } from "./gateway-admin-routes.js";
+import { tryHandleLedgerFeedbackRoute } from "./gateway-ledger-routes.js";
 import { tryHandleOpsRoute } from "./gateway-ops-routes.js";
+import { tryHandlePublicPortalRoute } from "./gateway-portal-routes.js";
 import { LOOM_MODEL_IDS, delegatedFormat, loomConstraintIds, prepareLoomRequest } from "./loom-request-guard.js";
 import { createServer, type Server, type IncomingHttpHeaders, type IncomingMessage, type ServerResponse } from "node:http";
 import { attributeGpuMemory, type GpuAttribution } from "./gpu-attribution.js";
@@ -43,9 +45,9 @@ import { buildVerifier, isVerifierBuildError } from "./verifier-registry.js";
 import type { ResponseFormat } from "../runner/openrouter-client.js";
 import { parseResponseFormat } from "./response-format.js";
 export { parseResponseFormat } from "./response-format.js";
-import { ledgerReport, recentDelegations, getDelegationById, recordReviewerUsefulness } from "./ledger.js";
-import { bindExecutionFeedback, executionFeedbackOwner, recordExecutionFeedback, type ExecutionFeedbackOwner } from "./execution-feedback.js";
-import { parseExecutionFeedback, parseExecutionTrafficPurpose, type ExecutionTrafficPurpose } from "./execution-feedback-contract.js";
+import { ledgerReport, recentDelegations, getDelegationById } from "./ledger.js";
+import { bindExecutionFeedback, executionFeedbackOwner, type ExecutionFeedbackOwner } from "./execution-feedback.js";
+import { parseExecutionTrafficPurpose, type ExecutionTrafficPurpose } from "./execution-feedback-contract.js";
 import { resetRoutingTable, loadRoutingTable } from "./routing-table.js";
 import { parseHuginExperimentOutcomeBundle, importHuginExperimentOutcome } from "./experiment-import.js";
 import {
@@ -57,14 +59,12 @@ import {
   grantSystemOneModelToKeys,
   grantEmbeddingModelToCustomerKeys,
   grantExistingChatModelToCustomerKeys,
-  redeemInvite,
   reserveCredits,
   creditsWouldFit,
   reconcileCredits,
   recordUsage as recordCreditUsage,
   recordKeyUse,
   KeyAliasExistsError,
-  InviteInvalidError,
   InvalidParamError,
   InvalidScopeError,
   InvalidSystemOneGrantError,
@@ -103,8 +103,6 @@ import { gatewayRelease } from "./gateway-release.js";
 import { stopTransientCodeLoopUnit } from "./code-loop-cage.js";
 import { probeCodeLoopTransport } from "./code-loop-transport.js";
 import { recordRequest, recordAdmissionRejection, recordRateLimited, recordTtft, recordAudioSeconds, recordImagesGenerated, recordDegeneracyDetected, recordEmptyCompletion, recordServedModelMismatchShadow, recordReviewCascade, inflightInc, inflightDec, currentM5InflightRequests, lastM5InferenceAt, isCodeLoopActive, renderMetrics } from "./metrics.js";
-import { recordFeedback } from "./feedback.js";
-import { modelEvalsPayload } from "./model-evals-portal.js";
 import type { HostModel } from "./host-dashboard.js";
 import type { GatewayQueueState } from "./queue-overview.js";
 import { poisonClearOnDisconnect, requestPoisonClear } from "./poison-clear.js";
@@ -123,7 +121,6 @@ import { runLmStudioInference } from "../runner/lmstudio-client.js";
 import {
   ensureRequestLogSchema,
   recordRequestLog,
-  cachedRequestLogTotals,
   getLatestSuccessfulModelUse,
   type LatestSuccessfulModelUse,
 } from "./request-log.js";
@@ -179,7 +176,6 @@ import {
   REVIEWER_USEFULNESS_ROUTE_SUFFIX,
   reviewLaneCapability,
   reviewerUsefulnessRecordingCapabilityForPrincipal,
-  parseReviewerUsefulnessWriteBody,
   type ReviewLaneReviewerUsefulness,
   type ReviewerUsefulnessPrincipal,
 } from "./review-bounded.js";
@@ -690,10 +686,6 @@ function reviewerUsefulnessConflictApiShape(conflict: {
   };
 }
 
-function assertNeverConflict(conflict: never): never {
-  throw new Error(`Unhandled reviewer usefulness conflict kind: ${JSON.stringify(conflict)}`);
-}
-
 function hasJsonContentType(req: IncomingMessage): boolean {
   const header = req.headers["content-type"];
   const value = Array.isArray(header) ? (header[0] ?? "") : (header ?? "");
@@ -709,7 +701,6 @@ function projectLedgerRowForRead(
     reviewerUsefulnessNotes: principal.isMonitor ? null : row.reviewerUsefulnessNotes,
   };
 }
-
 
 interface ModelResidencyResponseRow {
   model: string;
@@ -6761,259 +6752,28 @@ export async function handleRequest(
       }
     }
 
-    if ((path === "/portal" || path === "/") && method === "GET") {
-      lctx.route = "/portal";
-      if (!throttlePublic()) return;
-      sendHtml(res, 200, portalHtml(await portalEmbeddingMediaReady(cfg)));
-      lctx.status = 200;
-      lctx.outcome = "ok";
-      lctx.admission = "n/a";
-      return;
-    }
-    if (path === "/portal/model-evals.json" && method === "GET") {
-      // Public, content-blind feed for the portal's "New model evaluations" section.
-      lctx.route = "/portal/model-evals.json";
-      lctx.admission = "n/a";
-      if (!throttlePublic()) return;
-      let payload: ReturnType<typeof modelEvalsPayload>;
-      try {
-        payload = modelEvalsPayload();
-      } catch {
-        payload = { generatedAt: new Date().toISOString(), count: 0, models: [] };
-      }
-      res.setHeader("cache-control", "public, max-age=300");
-      sendJson(res, 200, payload);
-      lctx.status = 200;
-      lctx.outcome = "ok";
-      return;
-    }
-    if (path === "/portal/redeem" && method === "POST") {
-      lctx.route = "/portal/redeem";
-      lctx.admission = "n/a";
-      if (!throttlePublic()) return;
-      const raw = await readBody(req);
-      let code: string | null = null;
-      try {
-        const b = JSON.parse(raw) as { code?: unknown };
-        if (typeof b.code === "string" && b.code.trim() !== "") code = b.code.trim();
-      } catch {
-        // fall through to the bad-request envelope below
-      }
-      if (code === null) {
-        lctx.status = 400;
-        lctx.outcome = "bad_request";
-        lctx.errorClass = "invalid_request_error";
-        sendError(
-          res,
-          makeError("invalid_request_error", { param: "code", message: "A non-empty invite 'code' is required." })
-        );
-        return;
-      }
-      try {
-        const minted = redeemInvite(code, cfg.keyDefaults);
-        // no-store: the response body carries the plaintext key ONCE — keep it out of caches.
-        res.setHeader("cache-control", "no-store");
-        sendJson(res, 200, {
-          key: minted.plaintextKey,
-          alias: minted.record.alias,
-          model: minted.record.modelAllowList.length > 0 ? minted.record.modelAllowList[0] : null,
-          models: minted.record.modelAllowList,
-          creditLimit: minted.record.creditLimit,
-        });
-        lctx.status = 200;
-        lctx.outcome = "ok";
-        lctx.principal = minted.record.alias;
-      } catch (err) {
-        // Uniform 409 for both unknown and already-used codes — never an enumeration oracle.
-        // Dedicated invite_invalid code with the canonical uniform message (Fix #6): we do NOT
-        // pass err.message through, so the body is identical regardless of which case it was.
-        if (err instanceof InviteInvalidError) {
-          lctx.status = 409;
-          lctx.outcome = "invite_invalid";
-          lctx.errorClass = "invite_invalid";
-          res.setHeader("cache-control", "no-store");
-          sendError(res, makeError("invite_invalid", { param: "code" }));
-          return;
-        }
-        throw err;
-      }
-      return;
-    }
-
-    // GET /portal/stats — PUBLIC, UNAUTHENTICATED, content-blind grand aggregate that powers the
-    // "served so far" card on the portal page. It exposes ONLY fleet-wide totals (total tokens,
-    // total requests, since-date) summed from the DURABLE request_log — so the figure survives
-    // restarts (unlike the in-memory Prometheus counters). It NEVER exposes per-user, per-key,
-    // per-alias, per-model, or any content dimension. This is deliberately NOT /metrics (which is
-    // authed and richer): the public surface gets nothing beyond grand totals. Cache-friendly.
-    if (path === "/portal/stats" && method === "GET") {
-      lctx.route = "/portal/stats";
-      lctx.admission = "n/a";
-      if (!throttlePublic()) return;
-      let totals: { totalTokens: number; totalRequests: number; since: number | null };
-      try {
-        // cachedRequestLogTotals() avoids a full-table scan on every public hit by memoizing
-        // the result for STATS_TTL_MS (30 s). The TTL matches the Cache-Control max-age so
-        // cooperating clients and the origin cache agree on the freshness window.
-        totals = cachedRequestLogTotals();
-      } catch (err) {
-        // On DB failure: log server-side, return 503 with no-store so the zeroed body is not
-        // cached by intermediaries and the portal JS hides the stats card on non-OK responses.
-        console.error("[gateway] /portal/stats db error:", err);
-        res.setHeader("cache-control", "no-store");
-        sendJson(res, 503, { error: { code: "stats_unavailable", message: "Stats temporarily unavailable." } });
-        lctx.status = 503;
-        lctx.outcome = "error";
-        return;
-      }
-      // Small client/CDN cache so the public card can refresh without hammering SQLite.
-      res.setHeader("cache-control", "public, max-age=30");
-      sendJson(res, 200, {
-        total_tokens: totals.totalTokens,
-        total_requests: totals.totalRequests,
-        since: totals.since,
-      });
-      lctx.status = 200;
-      lctx.outcome = "ok";
-      return;
-    }
-
-    // ─── Feedback (unauthenticated, but accepts an optional bearer key for alias capture) ───
-    // POST /portal/feedback accepts plain text from any user — authenticated or not. Its purpose
-    // is to let even a stuck user (e.g. cannot redeem yet) report a problem. When a valid bearer
-    // key IS present the sender's alias is captured; otherwise alias is null.
-    //
-    // The feedback TEXT is user-submitted content the user chose to send — storing it verbatim
-    // is correct and intentional. It is written to a private JSONL file, never to metrics labels
-    // or the content-blind request_log.
-    if (path === "/portal/feedback" && method === "POST") {
-      lctx.route = "/portal/feedback";
-      lctx.admission = "n/a";
-
-      // Per-IP throttle: distinct from the redeem throttle (uses its own bucket prefix so it
-      // does not share the public window with GET /portal / POST /portal/redeem).
-      const feedbackRl = checkRateWindow(
-        `fb:${clientIp(req, cfg.trustedProxies)}`,
-        cfg.feedbackRpm,
-        cfg.publicWindowMs
-      );
-      if (!feedbackRl.ok) {
-        lctx.status = 429;
-        lctx.outcome = "rate_limited";
-        lctx.errorClass = "rate_limit_exceeded";
-        lctx.retryAfterS = feedbackRl.retryAfterSeconds;
-        recordRateLimited("feedback");
-        sendError(
-          res,
-          makeError("rate_limit_exceeded", {
-            retryAfterSeconds: feedbackRl.retryAfterSeconds,
-            message: `Too many feedback submissions from your IP. Retry after ${feedbackRl.retryAfterSeconds}s.`,
-          })
-        );
-        return;
-      }
-
-      // Optional auth: capture alias if a valid key is present, but do NOT reject on bad/absent key.
-      // (A monitor key never reaches here — the early monitor gate 403s it before route dispatch.)
-      const senderAlias = principal?.alias ?? null;
-
-      // Parse body — size-capped to 16 KB to block body-stuffing.
-      let raw: string;
-      try {
-        raw = await readBody(req, 16 * 1024);
-      } catch (err) {
-        // Codex finding 2: an over-cap body is a 413 payload_too_large, not a generic 400.
-        const tooLarge = err instanceof BodyTooLargeError;
-        lctx.status = tooLarge ? 413 : 400;
-        lctx.outcome = "bad_request";
-        lctx.errorClass = tooLarge ? "payload_too_large" : "invalid_request_error";
-        sendError(res, makeError(tooLarge ? "payload_too_large" : "invalid_request_error"));
-        return;
-      }
-
-      let feedbackText: string | null = null;
-      let feedbackPage: string | null = null;
-      try {
-        const b = JSON.parse(raw) as { text?: unknown; page?: unknown };
-        if (typeof b.text === "string") feedbackText = b.text;
-        if (typeof b.page === "string") feedbackPage = b.page;
-      } catch {
-        // Malformed JSON — fall through to the validation error below.
-      }
-
-      // Validate: non-empty, non-whitespace, max 4000 chars.
-      // Both checks operate on the trimmed value for consistent semantics: leading/trailing
-      // whitespace is not meaningful feedback content and should not cause an over-length error.
-      const feedbackTextTrimmed = feedbackText === null ? "" : feedbackText.trim();
-      if (feedbackTextTrimmed === "") {
-        lctx.status = 400;
-        lctx.outcome = "bad_request";
-        lctx.errorClass = "invalid_request_error";
-        sendError(
-          res,
-          makeError("invalid_request_error", {
-            param: "text",
-            message: "A non-empty 'text' string is required.",
-          })
-        );
-        return;
-      }
-      if (feedbackTextTrimmed.length > 4000) {
-        lctx.status = 400;
-        lctx.outcome = "bad_request";
-        lctx.errorClass = "invalid_request_error";
-        sendError(
-          res,
-          makeError("invalid_request_error", {
-            param: "text",
-            message: "Feedback text must be 4000 characters or fewer.",
-          })
-        );
-        return;
-      }
-      // Store the trimmed text so callers don't need to worry about whitespace in the JSONL.
-      feedbackText = feedbackTextTrimmed;
-
-      const ua = req.headers["user-agent"];
-      const userAgent = Array.isArray(ua) ? (ua[0] ?? null) : (ua ?? null);
-
-      // Best-effort write — a storage failure is logged server-side but never surfaces as a
-      // client error (the user already wrote their message; we don't want to punish a disk issue).
-      recordFeedback({
-        text: feedbackText,
-        alias: senderAlias,
-        userAgent,
-        page: feedbackPage,
-      });
-
-      sendJson(res, 200, { ok: true });
-      lctx.status = 200;
-      lctx.outcome = "ok";
-      return;
-    }
-
-    // ─── Voice client (INFER-610) and host overview (INFER-601) pages ───
-    // UNauthenticated static HTML without data; each page's own requests are authenticated.
-    if ((path === "/voice" || path === "/host") && method === "GET") {
-      lctx.route = path;
-      if (!throttlePublic()) return;
-      sendPinnedHtml(res, path === "/voice" ? "voice.html" : "host.html");
-      lctx.status = 200;
-      lctx.outcome = "ok";
-      lctx.admission = "n/a";
-      return;
-    }
-
-    // ─── hs CLI download (UNauthenticated — friends install this before they have a key) ───
-    // GET /hs and GET /client/hs.mjs both serve client/hs.mjs as text/javascript.
-    // Only these two paths are exposed; no other repo files are served from here.
-    if ((path === "/hs" || path === "/client/hs.mjs") && method === "GET") {
-      lctx.route = "/hs";
-      if (!throttlePublic()) return;
-      sendJs(res, 200, hsMjs());
-      lctx.status = 200;
-      lctx.outcome = "ok";
-      lctx.admission = "n/a";
+    if (
+      await tryHandlePublicPortalRoute({
+        req,
+        res,
+        path,
+        method,
+        cfg,
+        principal,
+        lctx,
+        throttlePublic,
+        sendJson,
+        sendHtml,
+        sendJs,
+        sendPinnedHtml,
+        portalHtml,
+        portalEmbeddingMediaReady,
+        hsMjs,
+        readBody,
+        isBodyTooLargeError: (err) => err instanceof BodyTooLargeError,
+        clientIp,
+      })
+    ) {
       return;
     }
 
@@ -8144,214 +7904,29 @@ export async function handleRequest(
     ) {
       return;
     }
-    if (path.startsWith("/ledger/") && method === "GET") {
-      // #227: id-addressable read — the join target for a `ledgerId` returned by POST /delegate
-      // (echoed as costTrace.delegationId). Same auth gate as GET /ledger — this exposes the same
-      // internal capability/delegation data, just scoped to one row instead of the recent window.
-      lctx.route = "/ledger/:id";
-      if (!principal.isAdmin && !principal.isMonitor) {
-        lctx.status = 403;
-        lctx.outcome = "forbidden";
-        lctx.errorClass = "route_not_allowed";
-        sendError(
-          res,
-          makeError("route_not_allowed", {
-            param: null,
-            message: "The ledger requires an owner/admin or monitor key.",
-          })
-        );
-        return;
-      }
-      const id = decodePathSegmentOrSend(path.slice("/ledger/".length), res, lctx);
-      if (id === null) return;
-      const row = getDelegationById(id);
-      if (!row) {
-        lctx.status = 404;
-        lctx.outcome = "not_found";
-        lctx.errorClass = "not_found";
-        sendError(res, makeError("not_found"));
-        return;
-      }
-      sendJson(res, 200, projectLedgerRowForRead(principal, row));
-      lctx.status = 200;
-      lctx.outcome = "ok";
-      lctx.admission = "n/a";
+    if (
+      await tryHandleLedgerFeedbackRoute({
+        req,
+        res,
+        path,
+        method,
+        principal,
+        lctx,
+        sendJson,
+        readBody,
+        isBodyTooLargeError: (err) => err instanceof BodyTooLargeError,
+        hasJsonContentType,
+        decodePathSegmentOrSend,
+        projectLedgerRowForRead,
+        reviewerUsefulnessPrincipal,
+        reviewerUsefulnessRouteDeniedMessage,
+        reviewerUsefulnessWriteResponse,
+        reviewerUsefulnessConflictMessage,
+        reviewerUsefulnessConflictResponse,
+        reviewerUsefulnessConflictApiShape,
+      })
+    ) {
       return;
-    }
-    if (method === "PUT" && path.startsWith("/execution-feedback/")) {
-      lctx.route = "/execution-feedback/:handle";
-      lctx.admission = "n/a";
-      const owner = executionFeedbackOwner(principal);
-      if (!owner) {
-        lctx.status = 403;
-        lctx.outcome = "forbidden";
-        lctx.errorClass = "route_not_allowed";
-        sendError(res, makeError("route_not_allowed", { message: "Execution feedback requires a minted owner agent or admin key." }));
-        return;
-      }
-      const handle = path.slice("/execution-feedback/".length);
-      if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(handle)) {
-        lctx.status = 404;
-        lctx.outcome = "not_found";
-        sendError(res, makeError("not_found"));
-        return;
-      }
-      let body: unknown;
-      try {
-        if (!hasJsonContentType(req)) throw new Error("invalid content type");
-        body = JSON.parse(await readBody(req, 1024));
-      } catch (err) {
-        const tooLarge = err instanceof BodyTooLargeError;
-        lctx.status = tooLarge ? 413 : 400;
-        lctx.outcome = "bad_request";
-        lctx.errorClass = tooLarge ? "payload_too_large" : "invalid_request_error";
-        sendError(res, makeError(tooLarge ? "payload_too_large" : "invalid_request_error", { message: "Invalid execution feedback request." }));
-        return;
-      }
-      const parsed = parseExecutionFeedback(body);
-      if (!parsed.ok) {
-        lctx.status = 400;
-        lctx.outcome = "bad_request";
-        lctx.errorClass = "invalid_request_error";
-        sendError(res, makeError("invalid_request_error", { message: "Invalid execution feedback request." }));
-        return;
-      }
-      const result = recordExecutionFeedback({ handle, owner, usefulness: parsed.value });
-      lctx.status = result.kind === "recorded" ? 201 : result.kind === "unchanged" ? 200
-        : result.kind === "not_found" ? 404 : result.kind === "invalid" ? 400 : 409;
-      lctx.outcome = result.kind;
-      sendJson(res, lctx.status, result);
-      return;
-    }
-    if (method === "PUT" && path.startsWith("/ledger/") && path.endsWith(REVIEWER_USEFULNESS_ROUTE_SUFFIX)) {
-      lctx.route = "/ledger/:id/reviewer-usefulness";
-      lctx.admission = "n/a";
-      const reviewerWriteCapability = reviewerUsefulnessRecordingCapabilityForPrincipal(
-        reviewerUsefulnessPrincipal(principal)
-      );
-      if (!reviewerWriteCapability.available) {
-        lctx.status = 403;
-        lctx.outcome = "forbidden";
-        lctx.errorClass = "route_not_allowed";
-        sendError(
-          res,
-          makeError("route_not_allowed", {
-            param: null,
-            message: reviewerUsefulnessRouteDeniedMessage(principal),
-          })
-        );
-        return;
-      }
-      const rawId = path.slice("/ledger/".length, -REVIEWER_USEFULNESS_ROUTE_SUFFIX.length);
-      if (rawId.length === 0 || rawId.includes("/")) {
-        lctx.status = 404;
-        lctx.outcome = "not_found";
-        lctx.errorClass = "not_found";
-        sendError(res, makeError("not_found", { message: "Unknown route or resource." }));
-        return;
-      }
-      const ledgerId = decodePathSegmentOrSend(rawId, res, lctx);
-      if (ledgerId === null) return;
-      if (!hasJsonContentType(req)) {
-        lctx.status = 400;
-        lctx.outcome = "bad_request";
-        lctx.errorClass = "invalid_request_error";
-        sendError(
-          res,
-          makeError("invalid_request_error", {
-            param: "content-type",
-            message: "Reviewer usefulness recording requires Content-Type: application/json.",
-          })
-        );
-        return;
-      }
-      let rawBody: string;
-      try {
-        rawBody = await readBody(req, 4 * 1024);
-      } catch (err) {
-        const tooLarge = err instanceof BodyTooLargeError;
-        lctx.status = tooLarge ? 413 : 400;
-        lctx.outcome = "bad_request";
-        lctx.errorClass = tooLarge ? "payload_too_large" : "invalid_request_error";
-        sendError(res, makeError(tooLarge ? "payload_too_large" : "invalid_request_error"));
-        return;
-      }
-      const parsedBody = parseReviewerUsefulnessWriteBody(rawBody);
-      if (!parsedBody.ok) {
-        lctx.status = 400;
-        lctx.outcome = "bad_request";
-        lctx.errorClass = "invalid_request_error";
-        sendError(res, makeError("invalid_request_error", { param: parsedBody.param, message: parsedBody.message }));
-        return;
-      }
-      const reviewerIdentity = principal.logicalAlias.trim();
-      if (reviewerIdentity === "") {
-        lctx.status = 403;
-        lctx.outcome = "forbidden";
-        lctx.errorClass = "route_not_allowed";
-        sendError(
-          res,
-          makeError("route_not_allowed", {
-            message: "Reviewer usefulness recording requires a non-empty authenticated logical alias.",
-          })
-        );
-        return;
-      }
-      const { usefulness, notes } = parsedBody.value;
-      const result = recordReviewerUsefulness({
-        ledgerId,
-        usefulness,
-        notes,
-        judgedBy: reviewerIdentity,
-      });
-      switch (result.kind) {
-        case "not_found":
-          lctx.status = 404;
-          lctx.outcome = "not_found";
-          lctx.errorClass = "not_found";
-          sendError(res, makeError("not_found"));
-          return;
-        case "recorded":
-        case "unchanged":
-          sendJson(res, result.kind === "recorded" ? 201 : 200, reviewerUsefulnessWriteResponse({
-            ledgerId,
-            taskType: result.taskType,
-            usefulness,
-            reviewerIdentity,
-            reviewerUsefulnessTs: result.record.reviewerUsefulnessTs!,
-            notes,
-            writeState: result.kind,
-          }));
-          lctx.status = result.kind === "recorded" ? 201 : 200;
-          lctx.outcome = "ok";
-          return;
-        case "conflict":
-          lctx.status = 409;
-          lctx.outcome = "conflict";
-          lctx.errorClass = "reviewer_usefulness_conflict";
-          switch (result.conflict.kind) {
-            case "wrong_task_type":
-            case "shadow":
-            case "superseded":
-            case "missing_verifier":
-              sendJson(res, 409, reviewerUsefulnessConflictResponse(
-                "Reviewer usefulness recording is only available for genuinely graded, non-shadow, current review-bounded delegations.",
-                reviewerUsefulnessConflictApiShape(result.conflict),
-              ));
-              return;
-            case "already_recorded":
-              sendJson(res, 409, reviewerUsefulnessConflictResponse(
-                reviewerUsefulnessConflictMessage({
-                  existing: result.conflict.existing,
-                  attempted: result.conflict.attempted,
-                }),
-                reviewerUsefulnessConflictApiShape(result.conflict),
-              ));
-              return;
-            default:
-              return assertNeverConflict(result.conflict);
-          }
-      }
     }
     if (path === "/metrics" && method === "GET") {
       res.writeHead(200, { "Content-Type": "text/plain; version=0.0.4; charset=utf-8" });
