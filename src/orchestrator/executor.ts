@@ -52,6 +52,18 @@ interface CallResult {
   errorMessage?: string;
 }
 
+/** A failed call keeps the tokens it used: a cut answer is paid for like a whole one. */
+function failedCall(result: { error: string; promptTokens?: number; completionTokens?: number; durationMs?: number }): CallResult {
+  return {
+    ok: false,
+    output: "",
+    promptTokens: result.promptTokens ?? 0,
+    completionTokens: result.completionTokens ?? 0,
+    durationMs: result.durationMs ?? 0,
+    errorMessage: result.error,
+  };
+}
+
 async function callModel(
   modelId: string,
   provider: "openrouter" | "local",
@@ -66,7 +78,7 @@ async function callModel(
       temperature: 0.0,
     });
     if (!result.ok) {
-      return { ok: false, output: "", promptTokens: 0, completionTokens: 0, durationMs: 0, errorMessage: result.error };
+      return failedCall(result);
     }
     return {
       ok: true,
@@ -82,7 +94,7 @@ async function callModel(
       temperature: 0.0,
     });
     if (!result.ok) {
-      return { ok: false, output: "", promptTokens: 0, completionTokens: 0, durationMs: 0, errorMessage: result.error };
+      return failedCall(result);
     }
     return {
       ok: true,

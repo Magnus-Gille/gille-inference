@@ -242,13 +242,15 @@ export async function runBatch(options: BatchOptions): Promise<BatchResult> {
       samplingJson: sampling ? JSON.stringify(sampling) : null,
     };
 
-    if (result.ok) {
-      // Calculate cost (zero for local)
-      const costUsd = isLocalProvider(provider) ? 0 : (
+    // Zero for local. A failed answer costs too, when the provider said what it used.
+    const costUsd = result.promptTokens === undefined || result.completionTokens === undefined
+      ? null
+      : isLocalProvider(provider) ? 0 : (
         (result.promptTokens / 1_000_000) * model.openRouterPricePerMInputToken +
         (result.completionTokens / 1_000_000) * model.openRouterPricePerMOutputToken
       );
 
+    if (result.ok) {
       // Extract local-only metrics if present
       const localResult = result as Record<string, unknown>;
       const ttftMs = ('ttftMs' in result ? localResult.ttftMs as number : null) ?? null;
@@ -283,11 +285,11 @@ export async function runBatch(options: BatchOptions): Promise<BatchResult> {
       updateRun.run({
         status: 'failed',
         response: null,
-        promptTokens: null,
-        completionTokens: null,
-        durationMs: null,
-        costUsd: null,
-        provider: null,
+        promptTokens: result.promptTokens ?? null,
+        completionTokens: result.completionTokens ?? null,
+        durationMs: result.durationMs ?? null,
+        costUsd,
+        provider: ('provider' in result ? result.provider : null) ?? null,
         errorMessage: result.error,
         completedAt,
         batchId,

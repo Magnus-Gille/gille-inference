@@ -23,7 +23,20 @@ export type InferenceResult =
       /** Sampling actually sent to the provider (see src/runner/sampling.ts). */
       sampling?: EffectiveSampling;
     }
-  | { ok: false; error: string; sampling?: EffectiveSampling };
+  | {
+      ok: false;
+      error: string;
+      /** Why the provider stopped, when it answered at all. */
+      finishReason?: string | null;
+      /** True only when the answer was cut at the token limit. */
+      truncated?: true;
+      /** What the failed answer used, when the provider answered: it is paid for all the same. */
+      promptTokens?: number;
+      completionTokens?: number;
+      durationMs?: number;
+      provider?: string;
+      sampling?: EffectiveSampling;
+    };
 
 export interface InferenceOptions {
   systemPrompt?: string;
@@ -151,20 +164,37 @@ export async function runInference(
         ?? (msg.reasoning_content as string | null)
         ?? null;
 
-      if (!content || content.trim() === '') {
-        const finishReason = choice.finish_reason ?? 'unknown';
-        return { ok: false, sampling, error: `Empty response from model (finish_reason: ${finishReason})` };
-      }
-
-      return {
-        ok: true,
-        response: content,
+      const used = {
         promptTokens: completion.usage?.prompt_tokens ?? 0,
         completionTokens: completion.usage?.completion_tokens ?? 0,
         durationMs,
         provider: (completion as unknown as { provider?: string }).provider,
         sampling,
       };
+      // OpenRouter also sends 'error', which the SDK's type does not know.
+      const finishReason: string | null = choice.finish_reason;
+
+      // Part of an answer is a failure, as in the local clients (INFER-757).
+      if (finishReason === 'length') {
+        return {
+          ok: false,
+          error:
+            `OpenRouter completion truncated: finish_reason=length, max_tokens=${maxTokens}, ` +
+            `completion_tokens=${used.completionTokens}, visible_content_chars=${content?.length ?? 0}`,
+          finishReason,
+          truncated: true,
+          ...used,
+        };
+      }
+      if (finishReason === 'error') {
+        return { ok: false, error: 'The provider failed in the middle of the answer (finish_reason: error)', finishReason, ...used };
+      }
+
+      if (!content || content.trim() === '') {
+        return { ok: false, error: `Empty response from model (finish_reason: ${finishReason ?? 'unknown'})`, finishReason, ...used };
+      }
+
+      return { ok: true, response: content, ...used };
     } catch (err) {
       lastError = err;
       if (!isRetryableError(err) || attempt === RETRY_DELAYS_MS.length) {
