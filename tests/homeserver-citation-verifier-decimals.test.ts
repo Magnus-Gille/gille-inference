@@ -161,4 +161,11 @@ describe("[INFER-724] number values at the edges", () => {
       expect(performance.now() - from).toBeLessThan(1000);
     }
   });
+
+  it("does not start over at every overlapping place", () => {
+    const n = 100_000; // starting over took 0.8 seconds at a third of this and grew with the square
+    const from = performance.now();
+    expect(matched("a55".repeat(n) + "a5", "a55".repeat(2 * n), 0.45)).toBe(false);
+    expect(performance.now() - from).toBeLessThan(1000);
+  });
 });

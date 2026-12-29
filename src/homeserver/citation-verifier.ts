@@ -113,15 +113,10 @@ function direction(tokens: string[]): "up" | "down" | "mixed" | "none" {
   return "none";
 }
 
-const isDigit = (c: string | undefined): boolean => c !== undefined && c >= "0" && c <= "9";
-const isNumberChar = (c: string | undefined): boolean => isDigit(c) || c === ".";
+const isDigitCode = (code: number): boolean => code >= 48 && code <= 57;
 
-/** The end (exclusive) of the number whose first digit is at `from`, with the separators inside it. */
-function numberEnd(s: string, from: number): number {
-  let to = from + 1;
-  while (isDigit(s[to]) || ((s[to] === "," || s[to] === ".") && isDigit(s[to + 1]))) to++;
-  return to;
-}
+/** Stands on both sides of every number in `matchText`, so that a plain search finds whole numbers only. */
+const EDGE = "|";
 
 /**
  * One spelling per numeric value: "2,500,000" → "2500000", "3.20" → "3.2", "007" → "7". A comma
@@ -148,45 +143,67 @@ function canonicalNumber(raw: string): string {
   return digits.slice(from, to);
 }
 
+/** The end (exclusive) of the number whose first digit is at `from`, with the separators inside it. */
+function numberEnd(s: string, from: number): number {
+  let to = from + 1;
+  for (;;) {
+    const code = s.charCodeAt(to);
+    if (isDigitCode(code)) to++;
+    else if ((code === 44 || code === 46) && isDigitCode(s.charCodeAt(to + 1))) to += 2; // "," or "."
+    else return to;
+  }
+}
+
 /**
  * Like `normalizeForMatch`, but numbers keep their value: every number is written the way
- * `canonicalNumber` spells it, so "3.2" and "32" stay different (INFER-724). A period occurs in
- * `text` only inside a number. `origin` holds, for every character of `text`, the index in `s` it
- * came from; for a number that is where the whole number starts.
+ * `canonicalNumber` spells it, between two `EDGE` marks, so "3.2" and "32" stay different
+ * (INFER-724). `origin` holds, for every character of `text`, the index in `s` it came from; for a
+ * number that is where the whole number starts.
  */
-function matchText(s: string): { text: string; origin: number[] } {
+function matchText(s: string): { text: string; origin: Int32Array } {
+  // "İ" would lowercase to two characters and shift the positions of everything after it.
+  const lower = s.split("İ").map((part) => part.toLowerCase()).join("İ");
   let text = "";
-  const origin: number[] = [];
+  const origin = new Int32Array(3 * s.length + 3); // at most: space, edge, digit, edge per two characters
+  let length = 0;
   let pendingSpace = false; // a run of other characters becomes at most one space
-  // "İ" lowercases to two characters, which would shift the positions of everything after it.
-  const whole = s.toLowerCase();
-  const lower = whole.length === s.length ? whole : null;
 
   let i = 0;
-  while (i < s.length) {
-    const from = i++;
-    let chars = lower === null ? s[from]!.toLowerCase() : lower[from]!;
-    if (isDigit(chars)) {
-      const next = s[i];
-      if (isNumberChar(next) || next === ",") {
-        i = numberEnd(s, from);
-        chars = canonicalNumber(s.slice(from, i));
-      }
-    } else if (chars[0]! < "a" || chars[0]! > "z") {
+  while (i < lower.length) {
+    const from = i;
+    const code = lower.charCodeAt(i++);
+    const letter = code >= 97 && code <= 122;
+    if (!letter && !isDigitCode(code) && code !== 0x130) {
       pendingSpace = true;
       continue;
     }
-    if (pendingSpace && text.length > 0) {
+    if (pendingSpace && length > 0) {
       text += " ";
-      origin.push(from);
+      origin[length++] = from;
     }
-    // The second character of a lowercased "İ" is a combining dot, which separates like any mark.
-    pendingSpace = chars === "i\u0307";
-    if (pendingSpace) chars = "i";
-    text += chars;
-    for (let n = chars.length; n > 0; n--) origin.push(from);
+    pendingSpace = false;
+    if (letter) {
+      origin[length++] = from;
+      for (let next = lower.charCodeAt(i); next >= 97 && next <= 122; next = lower.charCodeAt(i)) origin[length++] = i++;
+      text += lower.slice(from, i);
+    } else if (code === 0x130) {
+      text += "i";
+      origin[length++] = from;
+      pendingSpace = true; // its second half is a combining dot, which separates like any mark
+    } else {
+      i = numberEnd(lower, from);
+      const number = EDGE + (i === from + 1 ? lower[from]! : canonicalNumber(lower.slice(from, i))) + EDGE;
+      text += number;
+      origin.fill(from, length, length + number.length);
+      length += number.length;
+    }
   }
   return { text, origin };
+}
+
+/** The tokens of a `matchText`, without the edge marks. */
+function matchTokens(text: string): string[] {
+  return text.replaceAll(EDGE, "").split(" ");
 }
 
 /**
@@ -292,12 +309,16 @@ export interface SpanMatch {
 export function findSpan(needle: string, haystack: string, threshold: number): SpanMatch {
   const needleText = matchText(needle).text;
   if (needleText.length === 0) return { matched: false, ratio: 0 };
-  const needleTokens = needleText.split(" ");
+  const needleTokens = matchTokens(needleText);
 
   // ── (2) Exact normalized-substring fast path, recovering the original haystack slice. ──
   const hay = matchText(haystack);
-  const exact = locateExact(needleText, hay, haystack);
-  if (exact !== null) return { matched: true, span: exact, ratio: 1 };
+  const at = hay.text.indexOf(needleText);
+  if (at !== -1) {
+    const last = hay.origin[at + needleText.length - 1]!;
+    const end = needleText.endsWith(EDGE) ? numberEnd(haystack, last) : last + 1;
+    return { matched: true, span: haystack.slice(hay.origin[at]!, end), ratio: 1 };
+  }
 
   // ── (3) Trivial-needle guard: too little content to fuzzy-match safely. ──
   // With <2 distinct content tokens, the only honest evidence is a literal substring (handled
@@ -308,7 +329,7 @@ export function findSpan(needle: string, haystack: string, threshold: number): S
 
   // ── (4) Sliding token-window BIGRAM overlap over the haystack. ──
   if (hay.text.length === 0) return { matched: false, ratio: 0 };
-  const hayTokens = hay.text.split(" ");
+  const hayTokens = matchTokens(hay.text);
 
   const winSize = needleTokens.length;
   let bestRatio = 0;
@@ -350,29 +371,6 @@ export function findSpan(needle: string, haystack: string, threshold: number): S
   }
 
   return { matched: bestRatio >= threshold, span, ratio: bestRatio };
-}
-
-/**
- * The original-`haystack` slice of the first place where `needle` stands with its numbers whole, or
- * null. A place inside a longer number ("5" in "15") is passed over together with that number, so a
- * long row of digits is read once.
- */
-function locateExact(needle: string, hay: { text: string; origin: number[] }, haystack: string): string | null {
-  const startsWithNumber = isNumberChar(needle[0]);
-  const endsWithNumber = isNumberChar(needle[needle.length - 1]);
-  let at = hay.text.indexOf(needle);
-  while (at !== -1) {
-    const after = at + needle.length;
-    const cut = (startsWithNumber && isNumberChar(hay.text[at - 1])) || (endsWithNumber && isNumberChar(hay.text[after]));
-    if (!cut) {
-      const last = hay.origin[after - 1]!;
-      return haystack.slice(hay.origin[at]!, endsWithNumber ? numberEnd(haystack, last) : last + 1);
-    }
-    let next = at + 1;
-    if (startsWithNumber) while (isNumberChar(hay.text[next])) next++;
-    at = hay.text.indexOf(needle, next);
-  }
-  return null;
 }
 
 // ─── Citation-marker extraction ──────────────────────────────────────────────────
