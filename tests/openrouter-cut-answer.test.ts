@@ -42,7 +42,7 @@ describe("runInference", () => {
     ["text", answer("length")],
     ["reasoning only", answer("length", null, { reasoning_content: "Let me think" })],
     ["nothing visible", answer("length", "")],
-    ["every allowed token used, with another reason", answer("stop")],
+    ["every allowed token used, with another reason", answer("tool_calls")],
   ])("fails an answer cut at the token limit (%s), without a paid retry", async (_, completion) => {
     create.mockResolvedValue(completion);
     const result = await runInference("m", "p", { maxTokens: 500 });
@@ -72,6 +72,11 @@ describe("runInference", () => {
   it.each(["stop", null])("returns a whole answer (finish_reason %s)", async (reason) => {
     create.mockResolvedValue(answer(reason, "A whole answer"));
     expect(await runInference("m", "p")).toMatchObject({ ok: true, response: "A whole answer", ...used });
+  });
+
+  it("believes stop for an answer that ends exactly at the limit", async () => {
+    create.mockResolvedValue(answer("stop", "Yes"));
+    expect(await runInference("m", "p", { maxTokens: 500 })).toMatchObject({ ok: true, response: "Yes" });
   });
 });
 

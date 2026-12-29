@@ -178,9 +178,9 @@ export async function runInference(
       const finishReason: string | null = choice.finish_reason;
 
       // Part of an answer is a failure, as in the local clients (INFER-757). Some providers give another
-      // reason for an answer that used every token it was allowed; more than that is no sign of a
-      // cut, since some count reasoning outside the limit.
-      if (finishReason === 'length' || used.completionTokens === maxTokens) {
+      // reason, such as 'tool_calls', for an answer that used every token it was allowed. 'stop' is
+      // believed: a one-word answer can end exactly at a small limit.
+      if (finishReason === 'length' || (finishReason !== 'stop' && used.completionTokens === maxTokens)) {
         return {
           ok: false,
           error:
