@@ -15,9 +15,9 @@
  * slips past argument validation stops at the key gate instead of producing the
  * required option error.
  */
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, afterAll } from "vitest";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
@@ -51,10 +51,19 @@ function runScript(args: string[], outDir: string): RunResult {
   return { status: r.status, stdout: r.stdout ?? "", stderr: r.stderr ?? "" };
 }
 
-/** A fresh --out target that does not exist yet, for one case. */
+/** A fresh --out target that does not exist yet, for one case. The mkdtemp root is
+ *  tracked so afterAll can remove it when the tests are done. */
+const tempRoots: string[] = [];
+
 function freshOutDir(): string {
-  return join(mkdtempSync(join(tmpdir(), "replay-gate-args-")), "out");
+  const root = mkdtempSync(join(tmpdir(), "replay-gate-args-"));
+  tempRoots.push(root);
+  return join(root, "out");
 }
+
+afterAll(() => {
+  for (const root of tempRoots) rmSync(root, { recursive: true, force: true });
+});
 
 describe("replay-gate-experiment: numeric options fail closed (INFER-726)", () => {
   const refused: string[][] = [
@@ -72,6 +81,8 @@ describe("replay-gate-experiment: numeric options fail closed (INFER-726)", () =
     ["--max-frontier-calls", ""],
     ["--max-frontier-calls", "--out"], // another option in place of the value
     ["--max-frontier-calls"], // missing value (flag is the last argument)
+    // Repeated occurrences: EVERY one must be checked, not just the first.
+    ["--limit", "5", "--limit"], // valid first, then a repeat with no usable value
   ];
 
   for (const args of refused) {
@@ -80,8 +91,15 @@ describe("replay-gate-experiment: numeric options fail closed (INFER-726)", () =
     it(`refuses ${flag}${value}: exit 1, error names the option, no side effects`, () => {
       const outDir = freshOutDir();
       // A lone flag must stay the LAST argument to test a missing value; otherwise the
-      // real --out goes after the case args so --out itself resolves correctly.
-      const fullArgs = args.length === 1 ? ["--out", outDir, ...args] : [...args, "--out", outDir];
+      // real --out goes after the case args so --out itself resolves correctly. The
+      // case whose bad value IS "--out" is the exception: there --out <path> must come
+      // FIRST, or the appended --out would sit in the value slot of the case's trailing
+      // --out and the script would create a stray directory literally named "--out"
+      // inside the repository.
+      const fullArgs =
+        args.length === 1 || args[1] === "--out"
+          ? ["--out", outDir, ...args]
+          : [...args, "--out", outDir];
       const r = runScript(fullArgs, outDir);
       expect(r.status).toBe(1);
       expect(r.stderr).toContain(flag);
@@ -111,11 +129,26 @@ describe("replay-gate-experiment: numeric options fail closed (INFER-726)", () =
     expect(existsSync(outDir)).toBe(false);
   }, 30_000);
 
+  it("refuses a mistyped repeat of --max-frontier-calls even under --smoke", () => {
+    const outDir = freshOutDir();
+    // The first occurrence is valid; the repeated one is mistyped. Checking only the
+    // first occurrence would let this through (and create the output dir).
+    const r = runScript(
+      ["--smoke", "--max-frontier-calls", "5", "--max-frontier-calls", "2O", "--out", outDir],
+      outDir,
+    );
+    expect(r.status).toBe(1);
+    expect(r.stderr).toContain("--max-frontier-calls");
+    expect(r.stderr).not.toContain("FRONTIER_KEY");
+    expect(existsSync(outDir)).toBe(false);
+  }, 30_000);
+
   const accepted: Array<[string, string[]]> = [
     ["--limit 5", ["--limit", "5"]],
     ["--limit 0", ["--limit", "0"]],
     ["--max-frontier-calls 3", ["--max-frontier-calls", "3"]],
     ["both options omitted", []],
+    ["--limit 5 --limit 9 (repeat, all valid)", ["--limit", "5", "--limit", "9"]],
   ];
   for (const [label, extra] of accepted) {
     it(`${label} passes validation and behaves as today (output dir created, stops at the missing-key gate)`, () => {

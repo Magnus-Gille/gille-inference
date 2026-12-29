@@ -154,23 +154,28 @@ function loadCheckpoint(path: string): Map<number, Row> {
 /** Fail closed on a numeric option: when present, its value must be a whole number
  *  written with digits only (0 or greater). An unchecked Number("2O") is NaN, which
  *  silently switches off the --max-frontier-calls spend cap (frontierCalls >= NaN is
- *  never true) and loads no tasks with --limit; a missing value does the same. Returns
- *  undefined when the option is absent (the caller applies its default). On a bad value:
- *  an error naming the option to stderr + exit 1 — before any output directory,
- *  database, or call happens (also under --smoke). */
+ *  never true) and loads no tasks with --limit; a missing value does the same. EVERY
+ *  occurrence is checked — a repeat with a bad or missing value is refused too — and
+ *  the first valid value applies, as before. Returns undefined when the option is
+ *  absent (the caller applies its default). On a bad value: an error naming the option
+ *  to stderr + exit 1 — before any output directory, database, or call happens (also
+ *  under --smoke). */
 function wholeNumberArg(args: string[], flag: string): number | undefined {
-  const idx = args.indexOf(flag);
-  if (idx < 0) return undefined;
-  const raw = args[idx + 1];
-  if (raw === undefined || !/^\d+$/.test(raw)) {
-    console.error(
-      raw === undefined
-        ? `${flag} is missing its value; expected a whole number written with digits only (0 or greater)`
-        : `${flag} expects a whole number written with digits only (0 or greater), got "${raw}"`,
-    );
-    process.exit(1);
+  let first: number | undefined;
+  for (let i = 0; i < args.length; i++) {
+    if (args[i] !== flag) continue;
+    const raw = args[i + 1];
+    if (raw === undefined || !/^\d+$/.test(raw)) {
+      console.error(
+        raw === undefined
+          ? `${flag} is missing its value; expected a whole number written with digits only (0 or greater)`
+          : `${flag} expects a whole number written with digits only (0 or greater), got "${raw}"`,
+      );
+      process.exit(1);
+    }
+    if (first === undefined) first = Number(raw);
   }
-  return Number(raw);
+  return first;
 }
 
 async function main(): Promise<void> {
