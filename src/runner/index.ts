@@ -33,6 +33,22 @@ import { isValidSeed, MAX_SEED } from './sampling.js';
 
 import type { Provider } from './run-batch.js';
 
+/**
+ * Read the value at `args[i]` for a value-taking option. Fail closed (INFER-722) when the next
+ * argument looks like an option, i.e. a dash not followed by a digit: `--dryrun` and `-dry-run`
+ * must not be swallowed as a value, so the run names the argument and exits 1 here, before the
+ * batch summary is printed, the database is opened, or a model is called. A dash followed by a
+ * digit is a value (`--batch -1`, `--seed -0`) and goes on to the option's own validation.
+ */
+function takeValue(args: string[], i: number): string | undefined {
+  const val = args[i];
+  if (val !== undefined && /^-(?!\d)/.test(val)) {
+    console.error(`Error: unknown argument: ${val}`);
+    process.exit(1);
+  }
+  return val;
+}
+
 function parseArgs(argv: string[]): {
   batchId: string | null;
   modelIds: string[] | null;
@@ -63,20 +79,20 @@ function parseArgs(argv: string[]): {
     const arg = args[i];
     switch (arg) {
       case '--batch':
-        batchId = args[++i] ?? null;
+        batchId = takeValue(args, ++i) ?? null;
         break;
       case '--models': {
-        const val = args[++i] ?? '';
+        const val = takeValue(args, ++i) ?? '';
         modelIds = val === 'all' ? null : val.split(',').map((s) => s.trim()).filter(Boolean);
         break;
       }
       case '--tasks': {
-        const val = args[++i] ?? '';
+        const val = takeValue(args, ++i) ?? '';
         taskIds = val === 'all' ? null : val.split(',').map((s) => s.trim()).filter(Boolean);
         break;
       }
       case '--concurrency':
-        concurrency = parseInt(args[++i] ?? '3', 10);
+        concurrency = parseInt(takeValue(args, ++i) ?? '3', 10);
         break;
       case '--resume':
         resume = true;
@@ -85,11 +101,11 @@ function parseArgs(argv: string[]): {
         dryRun = true;
         break;
       case '--provider':
-        provider = (args[++i] ?? 'openrouter') as Provider;
+        provider = (takeValue(args, ++i) ?? 'openrouter') as Provider;
         break;
       case '--model-map': {
         // Format: "openrouter-id=ollama-name,openrouter-id=ollama-name"
-        const val = args[++i] ?? '';
+        const val = takeValue(args, ++i) ?? '';
         for (const pair of val.split(',')) {
           const [key, value] = pair.split('=');
           if (key && value) localModelMap[key.trim()] = value.trim();
@@ -100,7 +116,7 @@ function parseArgs(argv: string[]): {
         skipPreflight = true;
         break;
       case '--seed': {
-        const val = args[++i] ?? '';
+        const val = takeValue(args, ++i) ?? '';
         if (val === 'none') {
           seed = null;
         } else {
@@ -117,7 +133,12 @@ function parseArgs(argv: string[]): {
         temperatureFloor = false;
         break;
       default:
-        console.warn(`Unknown argument: ${arg}`);
+        // Fail closed (INFER-722): an unknown option or stray word — wherever it stands, also
+        // next to --dry-run — must stop the run here, before the batch summary is printed, the
+        // database is opened, or a model is called. Warn-and-continue could start paid calls
+        // from a misspelling like --dryrun.
+        console.error(`Error: unknown argument: ${arg}`);
+        process.exit(1);
     }
   }
 
