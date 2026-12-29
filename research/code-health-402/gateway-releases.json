@@ -1,0 +1,20 @@
+{
+  "schema": "gateway-releases-v1",
+  "policy": {
+    "counted_services": [
+      "home-gateway.service"
+    ],
+    "observation_window_days": 14,
+    "overlap_attribution": "first-introducing-deployment"
+  },
+  "releases": [
+    {
+      "release_id": "gw-20261228-4bc1c5e4",
+      "commit": "4bc1c5e479505b8c581657c60d01d1d966ebac5f",
+      "published_at": "2026-12-28T12:08:45Z",
+      "review": {
+        "status": "pending"
+      }
+    }
+  ]
+}

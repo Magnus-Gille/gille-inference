@@ -37,6 +37,7 @@ import {
   enumerateWorkflowRuns,
   getFirstAttempt,
 } from './lib/ci.mjs';
+import { evaluateConfirmedRegressions } from './lib/regressions.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(HERE, '../..');
@@ -1522,15 +1523,50 @@ export async function collect({
   } else coverageMetric = uncollectedMetric('coverage', observedAt, 'lines');
 
   const releaseEvidencePath = 'evidence/release-regression-survey.json';
-  await writeJson(outputRoot, releaseEvidencePath, {
-    status: 'unknown',
-    reason: 'No complete, reviewed release cohort survey is registered for this producer.',
-    release_inventory_complete: false,
-    issue_survey_complete: false,
-    record_contract: 'research/code-health-402/release-regression-record.md',
-    observed_at: observedAt,
-  });
-  const regressionsMetric = uncollectedMetric('confirmed_regressions', observedAt, 'regressions');
+  const releaseRegistryPath = 'research/code-health-402/gateway-releases.json';
+  let regressionEval;
+  if (!trackedClean) {
+    regressionEval = {
+      metric: uncollectedMetric('confirmed_regressions', observedAt, 'regressions', 'incomplete-input'),
+      surveyEvidence: {
+        status: 'unknown',
+        reason: 'Working tree has uncommitted tracked changes; gateway release registry is not attested to HEAD.',
+        release_inventory_complete: false,
+        issue_survey_complete: false,
+        registry_path: releaseRegistryPath,
+        record_contract: 'research/code-health-402/release-regression-record.md',
+        observed_at: observedAt,
+      },
+      extraEvidenceRefs: {},
+    };
+  } else {
+    try {
+      const rawRegistry = await readJson(path.resolve(ROOT, releaseRegistryPath));
+      regressionEval = evaluateConfirmedRegressions(rawRegistry, {
+        observedAt,
+        runRef: collectionRef,
+        attempt,
+        registryPath: releaseRegistryPath,
+        surveyEvidencePath: releaseEvidencePath,
+      });
+    } catch (error) {
+      regressionEval = {
+        metric: uncollectedMetric('confirmed_regressions', observedAt, 'regressions', 'incomplete-input'),
+        surveyEvidence: {
+          status: 'unknown',
+          reason: `Could not read gateway release registry: ${error instanceof Error ? error.message : String(error)}`,
+          release_inventory_complete: false,
+          issue_survey_complete: false,
+          registry_path: releaseRegistryPath,
+          record_contract: 'research/code-health-402/release-regression-record.md',
+          observed_at: observedAt,
+        },
+        extraEvidenceRefs: {},
+      };
+    }
+  }
+  await writeJson(outputRoot, releaseEvidencePath, regressionEval.surveyEvidence);
+  const regressionsMetric = regressionEval.metric;
 
   const objective = {
     contract_version: '1.0',
@@ -1565,6 +1601,10 @@ export async function collect({
   addArtifactRef(evidenceRefs, objective.snapshot_id, snapshotPath);
   addArtifactRef(evidenceRefs, refId('release-regression-survey'), releaseEvidencePath);
   addSourceRef(evidenceRefs, refId('release-regression-record-contract'), 'research/code-health-402/release-regression-record.md', 1);
+  for (const [ref, entry] of Object.entries(regressionEval.extraEvidenceRefs)) {
+    if (entry.kind === 'source') addSourceRef(evidenceRefs, ref, entry.path, entry.line);
+    else if (entry.kind === 'artifact-file') addArtifactRef(evidenceRefs, ref, entry.path);
+  }
 
   const slots = await readJson(path.resolve(ROOT, 'research/code-health-402/slots.json'));
   const sourceText = await readFile(path.resolve(ROOT, 'research/code-health-402/slots.json'), 'utf8');
