@@ -1,11 +1,23 @@
 import {
   classifyWorkloadSurface,
   M5_COMPUTE_ROUTES,
-  type M5WorkloadSurface,
 } from "./compute-request-filter.js";
 import { tryHandleAdminRoute } from "./gateway-admin-routes.js";
 import { HANDLER_OWNED_OUTCOMES } from "./gateway-chat-helpers.js";
 import { tryHandleChatRoute } from "./gateway-chat-routes.js";
+import { readHostModels, readModelResidency } from "./gateway-residency.js";
+import {
+  dropEnergy,
+  emitRequestTelemetry,
+  emptyLogCtx,
+  finishEmissions,
+  hasEnergyHandle,
+  normalizeLoggedRoute,
+  settleEnergy,
+  startEnergy,
+  type LogCtx,
+} from "./gateway-telemetry.js";
+export type { LogCtx };
 import {
   type AdminHandlerDeps,
   adminAsyncJobs,
@@ -45,25 +57,16 @@ import {
   type UtilityHandlerDeps,
 } from "./gateway-utility-handlers.js";
 import { createServer, type Server, type IncomingHttpHeaders, type IncomingMessage, type ServerResponse } from "node:http";
-import { attributeGpuMemory, type GpuAttribution } from "./gpu-attribution.js";
-import {
-  energyMeter, queryHostEnergy, startEnergyMeter, toApiEmissions,
-  type ApiEmissions, type EnergyHandle, type EnergyReading,
-} from "./energy.js";
+import { queryHostEnergy, startEnergyMeter } from "./energy.js";
 import { parseUsagePeriod, queryApiKeyUsage } from "./energy-usage.js";
-import { timingSafeEqual, createHash, randomUUID } from "node:crypto";
+import { timingSafeEqual, createHash } from "node:crypto";
 import {
   unknownAliasRosterIds,
 } from "./served-model-identity.js";
 import { matchRenderRoute } from "./render-jobs.js";
 import { loadConfig, type HomeserverConfig } from "./config.js";
 import { countOverlappingStaticValues, effectiveStaticCounts, staticKeyStartupLine } from "./static-keys.js";
-import {
-  getRunningSnapshot,
-  getRunningSnapshotWithActivity,
-  type BackendActivityEvidence,
-  RunningSnapshotUnavailableError,
-} from "./model-admin.js";
+import { getRunningSnapshot } from "./model-admin.js";
 export { parseResponseFormat } from "./response-format.js";
 import { getDelegationById } from "./ledger.js";
 import {
@@ -83,42 +86,33 @@ import { reserveCreditsAndQuota } from "./credit-quota-reservation.js";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, join, resolve } from "node:path";
-import { AdmissionCancelled, AdmissionController, AdmissionRejected, type AdmissionState, type Lane } from "./admission.js";
+import { AdmissionCancelled, AdmissionController, AdmissionRejected, type Lane } from "./admission.js";
 import { acquireGpuLease, gpuLeaseHealth } from "./gpu-lease.js";
 import {
   ExclusiveMaintenanceWindow,
   type MaintenanceWindowDependencies,
 } from "./maintenance-window.js";
 import { makeError, sendError, toBusyReason, type ErrorCode } from "./errors.js";
-import { type CompletionFinishReason, type CompletionShape } from "./chat-completion-shape.js";
-import { createAccessLogger, setDefaultLogger, defaultLogger } from "./access-log.js";
+import { createAccessLogger, setDefaultLogger } from "./access-log.js";
 import { readUpstreamGenerations } from "./residency-generation.js";
 import { SocketJobWindowHold } from "./job-window-hold.js";
 import { StartLeaseFile } from "./start-lease-file.js";
 import { startGatewayActivityPublisher } from "./activity-file.js";
-import { abandonedStartLeaseMs, StartLeaseRegistry, type HostMemoryAdmissionDeps, type HostMemoryAdmissionMode, type HostMemoryReadResult } from "./host-memory-admission.js";
+import { abandonedStartLeaseMs, StartLeaseRegistry, type HostMemoryAdmissionDeps } from "./host-memory-admission.js";
 import { handleMcpPost, isAdoptionEvidenceToolCall, openAskJobs, type AskJobStoreHandle } from "./mcp.js";
 import { sweepCodeLoopSandboxes } from "./code-loop.js";
 import { stopTransientCodeLoopUnit } from "./code-loop-cage.js";
 import { probeCodeLoopTransport } from "./code-loop-transport.js";
-import { recordRequest, recordAdmissionRejection, recordRateLimited, recordTtft, inflightInc, inflightDec, currentM5InflightRequests, lastM5InferenceAt, isCodeLoopActive, renderMetrics } from "./metrics.js";
-import type { HostModel } from "./host-dashboard.js";
+import { recordAdmissionRejection, recordRateLimited, recordTtft, inflightInc, inflightDec, currentM5InflightRequests, lastM5InferenceAt, isCodeLoopActive, renderMetrics } from "./metrics.js";
 import {
   CONTENT_CAPTURE_HEADER,
   CONTENT_CAPTURE_SUPPRESSED,
   parseContentCaptureHeader,
   type ContentCapture,
 } from "./content-capture.js";
-import {
-  ensureRequestLogSchema,
-  recordRequestLog,
-  getLatestSuccessfulModelUse,
-  type LatestSuccessfulModelUse,
-} from "./request-log.js";
+import { ensureRequestLogSchema } from "./request-log.js";
 import { getDb } from "../db.js";
 import { handleOAuthRequest, isOAuthAccessToken, OAUTH_PUBLIC_PATHS, protectedResourceMetadataUrl, resolveAccessToken } from "./oauth.js";
-import { getCurrentModelLifecycleStartAtMsByModel } from "./model-lifecycle.js";
-import { activitySamplesFor, classifyModelActivity, diagnoseModelResidency, type ModelActivitySample, type ModelResidencyDiagnostic, type ModelResidencyFacts } from "./model-residency.js";
 import { startModelLifecycleObserver } from "./model-lifecycle-observer.js";
 import { warmCatalogue } from "./catalogue.js";
 import { probeOrin } from "./nodes.js";
@@ -139,7 +133,6 @@ import {
   runTaskExposureBackfillChunked,
 } from "./task-exposure.js";
 import {
-  REVIEWER_USEFULNESS_ROUTE_SUFFIX,
   reviewerUsefulnessRecordingCapabilityForPrincipal,
   type ReviewLaneReviewerUsefulness,
   type ReviewerUsefulnessPrincipal,
@@ -636,309 +629,6 @@ function projectLedgerRowForRead(
     ...row,
     reviewerUsefulnessNotes: principal.isMonitor ? null : row.reviewerUsefulnessNotes,
   };
-}
-
-interface ModelResidencyResponseRow {
-  model: string;
-  state: string;
-  ttl: number | null;
-  classification: ModelResidencyDiagnostic["classification"];
-  /** Active / idle / unknown, separate from residency: `ready` never means generating. */
-  activity: ModelResidencyDiagnostic["activity"];
-  lastUse:
-    | Pick<LatestSuccessfulModelUse, "ts" | "route" | "outcome"> & { alias?: string | null }
-    | null;
-}
-
-type ModelResidencyResponse =
-  | { models: ModelResidencyResponseRow[]; hostMemory: HostMemoryResponse; gpuAttribution: GpuAttribution; resourceEvidence: ResourceEvidence; activityEvidence: ActivityEvidence; status?: never }
-  | { status: "unavailable"; resourceEvidence: ResourceEvidence; models?: never };
-
-/**
- * Activity provenance for /models/residency (INFER-376). Gateway admission counters cover only
- * gateway-admitted traffic; direct loopback `/slots` probes cover all backend traffic on ready
- * llama-server entries (never calling llama-swap `/upstream/<model>/...`).
- */
-interface ActivityEvidence {
-  gateway: {
-    coverage: "gateway_admitted_only";
-    perModel: true;
-    inflight: number;
-    ownerQueued: number;
-    maintenance: "off" | "guest" | "exclusive";
-    observedAt: string;
-  };
-  backend: BackendActivityEvidence;
-}
-
-interface ResourceEvidence {
-  admissionMode: HostMemoryAdmissionMode;
-  oom: {
-    status: "available" | "unknown";
-    oomKillCount: number | null;
-    observedAt: string | null;
-  };
-}
-
-interface HostMemoryResponse {
-  status: "available" | "unknown";
-  memTotalBytes: number | null;
-  memAvailableBytes: number | null;
-  cmaFreeBytes: number | null;
-  gttUsedBytes: number | null;
-  gttTotalBytes: number | null;
-  /** Device-wide counters cannot be attributed to external models from these observations. */
-  gttAccounting: "unattributed" | "unknown";
-}
-
-function narrowHostMemory(result: HostMemoryReadResult): HostMemoryResponse {
-  if (!result.ok) {
-    return {
-      status: "unknown",
-      memTotalBytes: null,
-      memAvailableBytes: null,
-      cmaFreeBytes: null,
-      gttUsedBytes: null,
-      gttTotalBytes: null,
-      gttAccounting: "unknown",
-    };
-  }
-  const { memory } = result;
-  const hasGttCounters = memory.gttUsedBytes !== null && memory.gttTotalBytes !== null;
-  return {
-    status: "available",
-    memTotalBytes: memory.memTotalBytes,
-    memAvailableBytes: memory.memAvailableBytes,
-    cmaFreeBytes: memory.cmaFreeBytes,
-    gttUsedBytes: memory.gttUsedBytes,
-    gttTotalBytes: memory.gttTotalBytes,
-    gttAccounting: hasGttCounters ? "unattributed" : "unknown",
-  };
-}
-
-async function readHostMemoryForResidency(reader: () => Promise<HostMemoryReadResult>): Promise<HostMemoryResponse> {
-  try {
-    return narrowHostMemory(await reader());
-  } catch (err) {
-    // Diagnostics must remain content-blind and available even if the best-effort reader throws.
-    const name = err instanceof Error ? err.name : typeof err;
-    console.warn("[model-residency] host memory reader failed", /^[A-Za-z]{1,40}$/.test(name) ? name : "unknown");
-    return narrowHostMemory({ ok: false, error: "host memory reader failed" });
-  }
-}
-
-async function readResourceEvidence(
-  admissionMode: HostMemoryAdmissionMode,
-  reader: () => Promise<number | null>,
-): Promise<ResourceEvidence> {
-  try {
-    const oomKillCount = await reader();
-    if (oomKillCount !== null && Number.isSafeInteger(oomKillCount) && oomKillCount >= 0) {
-      return {
-        admissionMode,
-        oom: { status: "available", oomKillCount, observedAt: new Date().toISOString() },
-      };
-    }
-  } catch {
-    // OOM evidence is best effort and must not expose reader failures through HTTP or logs.
-  }
-  return { admissionMode, oom: { status: "unknown", oomKillCount: null, observedAt: null } };
-}
-
-/** Bound on the serving-GPU GTT read for attribution (INFER-355); a sysfs read is normally µs. */
-const SERVING_GTT_READ_TIMEOUT_MS = 250;
-/** The one outstanding serving-GPU GTT read, if any (it may outlive the request that started it). */
-let servingGttReadInFlight: Promise<number | null> | null = null;
-
-/** Bound on the second residency snapshot around the GTT read (INFER-355), body parsing included. */
-const RESIDENCY_REOBSERVATION_TIMEOUT_MS = 2_000;
-
-/** Read and narrow the content-blind model-residency diagnostic for the HTTP surface. */
-/**
- * The optional attribution probe must not push a successful residency read past a caller's
- * deadline (the readiness journey allows 5 s for the whole request). It runs only while the
- * handler is inside this budget, and never longer than RESIDENCY_REOBSERVATION_TIMEOUT_MS.
- */
-const RESIDENCY_ATTRIBUTION_BUDGET_MS = 2_500;
-
-async function readModelResidency(
-  includeAlias: boolean,
-  readMemory: () => Promise<HostMemoryReadResult>,
-  admissionMode: HostMemoryAdmissionMode,
-  readOom: () => Promise<number | null>,
-  readAdmission: () => AdmissionState,
-  attribution: {
-    peakBytesByModel: ReadonlyMap<string, number>;
-    gttMinBytesByModel: ReadonlyMap<string, number>;
-    baselineBytes?: number;
-    servingPciAddress?: string;
-    readServingGttUsed: (pciAddress: string) => Promise<number | null>;
-  },
-  readModelInFlight?: (model: string) => number,
-): Promise<ModelResidencyResponse> {
-  const handlerStartedAtMs = performance.now(); // monotonic: a clock rewind must not extend the budget
-  const resourceEvidence = await readResourceEvidence(admissionMode, readOom);
-  let snapshot: Awaited<ReturnType<typeof getRunningSnapshotWithActivity>>;
-  try {
-    snapshot = await getRunningSnapshotWithActivity();
-  } catch (error) {
-    if (error instanceof RunningSnapshotUnavailableError) {
-      // An unavailable observation is not an idle backend. Keep the response safe and
-      // explicit so consumers do not infer that no models are resident.
-      return { status: "unavailable", resourceEvidence };
-    }
-    throw error;
-  }
-  const running = snapshot.running;
-  const nowMs = Date.now();
-  const models = [...new Set(running.map((entry) => entry.model))];
-  const lastUseByModel = Object.fromEntries(
-    models.map((model) => [model, getLatestSuccessfulModelUse("m5", model)] as const)
-  ) as Record<string, LatestSuccessfulModelUse | null>;
-  const lifecycleStartAtMsByModel = getCurrentModelLifecycleStartAtMsByModel(models);
-  const activitySamplesByModel: Record<string, ModelActivitySample[]> = Object.create(null);
-  const activeCountByModel: Record<string, number> = Object.create(null);
-  for (const model of models) {
-    const backendSamples = Object.hasOwn(snapshot.activitySamplesByModel, model)
-      ? snapshot.activitySamplesByModel[model]!
-      : [];
-    const gwActive = readModelInFlight === undefined ? null : Math.max(0, Math.floor(readModelInFlight(model)));
-    const samples = activitySamplesFor(snapshot, model, gwActive, nowMs);
-    if (samples.length > 0) activitySamplesByModel[model] = samples;
-    const backendSample = backendSamples[0];
-    if (backendSample !== undefined) activeCountByModel[model] = backendSample.activeCount;
-    else if (gwActive !== null && gwActive > 0) activeCountByModel[model] = gwActive;
-  }
-  const facts: ModelResidencyFacts = {
-    lastUseAtMsByModel: Object.fromEntries(
-      models.flatMap((model) => {
-        const use = lastUseByModel[model];
-        return use === null ? [] : [[model, use.ts]];
-      })
-    ),
-    lifecycleStartAtMsByModel,
-    activeCountByModel,
-    activitySamplesByModel,
-  };
-  const modelsOutput = diagnoseModelResidency({ running, facts, nowMs }).map((diagnostic) => {
-    const use = lastUseByModel[diagnostic.model];
-    return {
-      model: diagnostic.model,
-      state: diagnostic.state,
-      ttl: diagnostic.ttlSeconds,
-      classification: diagnostic.classification,
-      activity: diagnostic.activity,
-      lastUse:
-        use === undefined || use === null
-          ? null
-          : includeAlias
-            ? { ts: use.ts, alias: use.alias, route: use.route, outcome: use.outcome }
-            : { ts: use.ts, route: use.route, outcome: use.outcome },
-    };
-  });
-  const hostMemory = await readHostMemoryForResidency(readMemory);
-  // GPU attribution reads only the configured serving GPU: the host-memory pair is the first
-  // readable card, which on a multi-GPU host need not be the one serving the models. The read is
-  // capped by what is left of the attribution budget, and at most one is outstanding: a stalled
-  // sysfs read keeps its filesystem worker until it settles, so overlapping callers get unknown
-  // instead of starting another blocked read.
-  let servingGttUsed: number | null = null;
-  const gttBudgetMs = Math.min(
-    SERVING_GTT_READ_TIMEOUT_MS,
-    RESIDENCY_ATTRIBUTION_BUDGET_MS - (performance.now() - handlerStartedAtMs),
-  );
-  if (attribution.servingPciAddress !== undefined && gttBudgetMs > 0 && servingGttReadInFlight === null) {
-    const read = Promise.resolve()
-      .then(() => attribution.readServingGttUsed(attribution.servingPciAddress!))
-      .catch(() => null);
-    servingGttReadInFlight = read;
-    void read.finally(() => {
-      if (servingGttReadInFlight === read) servingGttReadInFlight = null;
-    });
-    let gttTimer: NodeJS.Timeout | undefined;
-    try {
-      servingGttUsed = await Promise.race([
-        read,
-        new Promise<null>((resolve) => {
-          gttTimer = setTimeout(() => resolve(null), gttBudgetMs);
-          gttTimer.unref?.();
-        }),
-      ]);
-    } finally {
-      if (gttTimer !== undefined) clearTimeout(gttTimer);
-    }
-  }
-  // Re-observe residency after the counter read so a swap during the read is not attributed.
-  let runningAfter: Awaited<ReturnType<typeof getRunningSnapshot>> | null = null;
-  const probeBudgetMs = Math.min(
-    RESIDENCY_REOBSERVATION_TIMEOUT_MS,
-    RESIDENCY_ATTRIBUTION_BUDGET_MS - (performance.now() - handlerStartedAtMs),
-  );
-  if (servingGttUsed !== null && probeBudgetMs > 0) {
-    // The deadline covers the whole call including body parsing: fetchWithTimeout stops timing
-    // once headers arrive, and a stalled body must not withhold the diagnostic already gathered.
-    const probe = new AbortController();
-    let timer: NodeJS.Timeout | undefined;
-    try {
-      runningAfter = await Promise.race([
-        getRunningSnapshot(probe.signal),
-        new Promise<never>((_, reject) => {
-          timer = setTimeout(() => {
-            probe.abort();
-            reject(new Error("residency re-observation timed out"));
-          }, probeBudgetMs);
-          timer.unref?.();
-        }),
-      ]);
-    } catch {
-      runningAfter = null;
-    } finally {
-      if (timer !== undefined) clearTimeout(timer);
-      // A non-2xx answer returns before its body is read; abort so no connection is left open.
-      probe.abort();
-    }
-  }
-  const gpuAttribution = attributeGpuMemory({
-    servingDeviceBound: attribution.servingPciAddress !== undefined,
-    gttUsedBytes: servingGttUsed,
-    residentBefore: running,
-    residentAfter: runningAfter,
-    peakBytesByModel: attribution.peakBytesByModel,
-    gttMinBytesByModel: attribution.gttMinBytesByModel,
-    ...(attribution.baselineBytes === undefined ? {} : { baselineBytes: attribution.baselineBytes }),
-  });
-  const admission = readAdmission();
-  const activityEvidence: ActivityEvidence = {
-    gateway: {
-      coverage: "gateway_admitted_only",
-      perModel: true,
-      inflight: admission.inflight,
-      ownerQueued: admission.ownerQueued,
-      maintenance: admission.maintenanceMode === true ? (admission.maintenanceScope ?? "guest") : "off",
-      observedAt: new Date(nowMs).toISOString(),
-    },
-    backend: snapshot.backendActivity,
-  };
-  return { models: modelsOutput, hostMemory, gpuAttribution, resourceEvidence, activityEvidence };
-}
-
-/** Bound on the live model observation behind GET /ops/host; past it the models are unknown. */
-const HOST_MODELS_TIMEOUT_MS = 2_500;
-
-/** Loaded models and whether each is working, for GET /ops/host (INFER-376); null when unknown. */
-async function readHostModels(readModelInFlight: (model: string) => number): Promise<HostModel[] | null> {
-  try {
-    const snapshot = await getRunningSnapshotWithActivity(AbortSignal.timeout(HOST_MODELS_TIMEOUT_MS));
-    const nowMs = Date.now();
-    return [...new Map(snapshot.running.map((entry) => [entry.model, entry])).values()].map(({ model, state }) => {
-      const activity = classifyModelActivity(activitySamplesFor(snapshot, model, readModelInFlight(model), nowMs), nowMs);
-      return { model, state, activity: activity.state, active_count: activity.activeCount };
-    });
-  } catch (error) {
-    // The page shows "unknown"; the log keeps only the error class, never a backend message.
-    console.warn("[ops-host] model observation failed", error instanceof Error ? error.name : "unknown");
-    return null;
-  }
 }
 
 // ─── Portal HTML (self-service invite → key page) ──────────────────────────────────
@@ -2232,166 +1922,6 @@ export function startGateway(
   });
 }
 
-// ─── Access-log context (accumulated per request, emitted once in finally) ─────────────
-
-export interface LogCtx {
-  requestId: string;
-  method: string;
-  route: string;
-  principal: string | null;
-  tier: "owner" | "guest" | null;
-  model: string | null;
-  node: "m5" | "orin";
-  status: number | null;
-  outcome: string;
-  errorClass: string | null;
-  promptTokens: number | null;
-  completionTokens: number | null;
-  totalTokens: number | null;
-  creditsCharged: number | null;
-  queueWaitMs: number | null;
-  ttftMs: number | null;
-  prefillMs: number | null;
-  decodeMs: number | null;
-  prefillTokens: number | null;
-  decodeTokens: number | null;
-  totalMs: number | null;
-  admission: string | null;
-  retryAfterS: number | null;
-  /** Chat completions only, set when one finished (INFER-640). */
-  finishReason?: CompletionFinishReason;
-  completionShape?: CompletionShape;
-  /** sha256(token) of the minted key — for the owner's own request_log joins. null otherwise. */
-  keyHash: string | null;
-  /** Set only for admitted M5 work that was measured from start to end (INFER-747). */
-  energyKwh?: number;
-  energyShareMs?: number;
-  /** Closed workload-surface category for content-blind Heimdall rollups (INFER-761). */
-  workloadSurface?: M5WorkloadSurface;
-}
-
-/** Kept beside the log context, which is written to the access log as it stands. */
-const energyHandles = new WeakMap<LogCtx, EnergyHandle>();
-
-function startEnergy(lctx: LogCtx): void {
-  const handle = lctx.node === "m5" ? energyMeter()?.begin() : undefined;
-  if (handle !== undefined) energyHandles.set(lctx, handle);
-}
-
-function noteEnergy(lctx: LogCtx, reading: EnergyReading | null): void {
-  if (reading === null) return;
-  lctx.energyKwh = reading.energyKwh;
-  lctx.energyShareMs = reading.shareMs;
-}
-
-/** The work turned out to run on another machine. */
-function dropEnergy(lctx: LogCtx): void {
-  const handle = energyHandles.get(lctx);
-  if (handle === undefined) return;
-  energyMeter()?.end(handle);
-  energyHandles.delete(lctx);
-}
-
-/** Stop counting for this request. Safe to call again, and for a request that never started. */
-function settleEnergy(lctx: LogCtx): void {
-  const handle = energyHandles.get(lctx);
-  if (handle !== undefined) noteEnergy(lctx, energyMeter()?.end(handle) ?? null);
-}
-
-/**
- * Stop counting and return the figure for the response; null when it was not measured. Never waits
- * for the sensor: a response must not take longer because it is measured.
- */
-function finishEmissions(lctx: LogCtx): ApiEmissions | null {
-  const meter = energyMeter();
-  const handle = energyHandles.get(lctx);
-  if (meter === null || handle === undefined) return null;
-  const reading = meter.end(handle);
-  noteEnergy(lctx, reading);
-  return reading === null ? null : toApiEmissions(reading, meter.config);
-}
-
-function emptyLogCtx(method: string): LogCtx {
-  return {
-    requestId: randomUUID(),
-    method,
-    route: "/",
-    principal: null,
-    tier: null,
-    model: null,
-    node: "m5",
-    status: null,
-    outcome: "ok",
-    errorClass: null,
-    promptTokens: null,
-    completionTokens: null,
-    totalTokens: null,
-    creditsCharged: null,
-    queueWaitMs: null,
-    ttftMs: null,
-    prefillMs: null,
-    decodeMs: null,
-    prefillTokens: null,
-    decodeTokens: null,
-    totalMs: null,
-    admission: null,
-    retryAfterS: null,
-    keyHash: null,
-  };
-}
-
-/** The metrics, request-log and access-log records of one finished request or async delegate job. */
-function emitRequestTelemetry(lctx: LogCtx, cfg: HomeserverConfig, logThis = true): void {
-  settleEnergy(lctx);
-  recordRequest({
-    // C3: lctx.model is canonicalized (allow-list / resident catalogue) for the inference
-    // surface — never the raw request string. Non-inference routes leave it null → "none".
-    model: lctx.model,
-    node: lctx.node,
-    outcome: lctx.outcome,
-    tier: lctx.tier,
-    // M3: the metered spine populates these from real usage so the token + credit counters
-    // actually increment for live traffic.
-    promptTokens: lctx.promptTokens,
-    completionTokens: lctx.completionTokens,
-    durationMs: lctx.totalMs,
-    creditsCharged: lctx.creditsCharged,
-  });
-  // Durable CONTENT-BLIND request_log row (best-effort; a write failure never breaks the request).
-  // Mirrors the access-log fields to SQLite so the owner can query #users / concurrency / TTFT /
-  // throughput / outcomes. NO content is ever written here. The model label is already
-  // canonicalized; coerce null → "none" to mirror the metrics convention.
-  if (cfg.requestLog === "on") {
-    recordRequestLog({
-      requestId: lctx.requestId,
-      alias: lctx.principal,
-      tier: lctx.tier,
-      keyHash: lctx.keyHash,
-      model: lctx.model ?? "none",
-      node: lctx.node,
-      route: lctx.route,
-      status: lctx.status ?? 0,
-      outcome: lctx.outcome,
-      errorClass: lctx.errorClass,
-      promptTokens: lctx.promptTokens,
-      completionTokens: lctx.completionTokens,
-      totalTokens: lctx.totalTokens,
-      queueWaitMs: lctx.queueWaitMs,
-      ttftMs: lctx.ttftMs,
-      prefillMs: lctx.prefillMs,
-      decodeMs: lctx.decodeMs,
-      prefillTokens: lctx.prefillTokens,
-      decodeTokens: lctx.decodeTokens,
-      totalMs: lctx.totalMs ?? 0,
-      admission: lctx.admission,
-      energyKwh: lctx.energyKwh,
-      energyShareMs: lctx.energyShareMs,
-      workloadSurface: lctx.workloadSurface ?? null,
-    });
-  }
-  if (logThis) defaultLogger.log({ event: "gateway_request", ...lctx });
-}
-
 /**
  * Percent-decode a raw `:id`/`:alias` path segment. decodeURIComponent throws a URIError on
  * malformed percent-encoding (e.g. a bare '%' or an incomplete escape) — without this guard
@@ -2465,25 +1995,6 @@ function handleApiKeyUsage(
     ? { ...usage, host: { daily: queryHostEnergy(period.startDate, period.endDate) } } : usage);
   lctx.status = 200;
   lctx.outcome = "ok";
-}
-
-function normalizeLoggedRoute(method: string, path: string): string {
-  if (/^\/v1\/api-keys\/[^/]*\/usage$/.test(path)) return "/v1/api-keys/:id/usage";
-  if (path.startsWith("/delegate/jobs/")) return "/delegate/jobs/:id";
-  if (path.startsWith("/execution-feedback/")) return "/execution-feedback/:handle";
-  // INFER-627: the model segment of a prompt-utility path never enters the logs, even when refused early.
-  const utility = /^\/v1\/models\/[^/]*\/(apply-template|tokenize)$/.exec(path);
-  if (utility !== null) return `/v1/models/:model/${utility[1]}`;
-  // INFER-562: job ids never enter the access log.
-  if (path.startsWith("/v1/render/")) return matchRenderRoute(method, path)?.route ?? "/v1/render/*";
-  if (path.startsWith("/ledger/")) {
-    if (method === "PUT" && path.endsWith(REVIEWER_USEFULNESS_ROUTE_SUFFIX)) {
-      return "/ledger/:id/reviewer-usefulness";
-    }
-    const rawId = path.slice("/ledger/".length);
-    if (method === "GET" && rawId.length > 0 && !rawId.includes("/")) return "/ledger/:id";
-  }
-  return path;
 }
 
 /** INFER-573: comma-separated `X-M5-Client-Features` tokens (bounded, lower-case, no content). */
@@ -3015,7 +2526,7 @@ export async function handleRequest(
         },
         sendJson,
         traceErrorClassForOutcome,
-        hasEnergyHandle: (lc) => energyHandles.has(lc),
+        hasEnergyHandle,
         finishEmissions,
       })
     ) {
