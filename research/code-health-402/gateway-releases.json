@@ -15,6 +15,14 @@
       "review": {
         "status": "pending"
       }
+    },
+    {
+      "release_id": "gw-20261229-fab63b45",
+      "commit": "fab63b4511dc307354d01a22dbf9a4d85e6f7a51",
+      "published_at": "2026-12-29T12:28:30Z",
+      "review": {
+        "status": "pending"
+      }
     }
   ]
 }
