@@ -59,4 +59,5 @@ config values at a time. Run it when a deployment setting that reaches the packa
 
 On a CPU, with Loom's own small test model: after other prompts had filled the cache, a second turn with changed
 history reused 608 of 661 tokens in both builds, against 32 of 661 on the released server.
-Not checked: kernels on a GPU, real weights, speed.
+Kernels on a GPU, real weights and speed were checked later on the M5, with Qwen 4 and Glimmer: see
+`docs/release-canary-runbook.md`, runs `canary-20261228t160858z` and `canary-20261229t111228z`.

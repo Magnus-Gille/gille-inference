@@ -411,7 +411,7 @@ one and 25 of 27 on production llama.cpp, which made no call in `forced-reluctan
 - **Content is not guaranteed.** `forced-reluctant` got a valid call with an invented city, and two of four
   `forced-several` answers called the tool for one city of two.
 
-`deploy/canary/infer-744-glimmer-draft-and-loom.json` (INFER-744, prepared, not run) compares three ways to serve
+`deploy/canary/infer-744-glimmer-draft-and-loom.json` (INFER-744) compares three ways to serve
 Glimmer 1.5: Loom with a repaired prefix cache, production llama.cpp as it is, and production llama.cpp with
 Meta's drafter.
 
@@ -428,6 +428,25 @@ Meta's drafter.
   have filled the cache. The stock server reused 512 of about 20,500 tokens and took 38.4 s; llama.cpp took 1.7 s.
   Compare `prompt_tokens` before any time to first token: sizes are accepted within 15 %, so engines can differ.
 - **Not covered.** Images and forced tool calls, which the Glimmer package lacks.
+
+**Run `canary-20261229t111228z` (2026-12-29).** The repaired cache works with the real Glimmer weights: Loom reused
+20,480 of 20,786 tokens on the second turn. All three arms passed 9 of 9 checks. Verdict EVIDENCE_ONLY, nothing deployed.
+
+| | `loom-prefix` | `llama-prod` | `llama-draft6` |
+| --- | --- | --- | --- |
+| Code, tok/s at 4K / 16K | 50.6 / 58.1 | 14.1 / 13.9 | 45.1 / 48.2 |
+| Prose, tok/s at 4K / 16K | 25.2 / 23.9 | 14.2 / 14.0 | 27.8 / 21.2 |
+| First token, s at 4K / 16K (prose) | 6.2 / 29.0 | 10.4 / 48.0 | 10.6 / 49.1 |
+| Second turn at 20K, s to first token | 1.05 | 1.59 | 1.84 |
+| Peak GPU memory, GiB | 23.9 | 18.4 | 20.7 |
+
+- Speeds are medians of two requests at temperature 0, on the client clock; the second turn is one measurement per arm.
+  Sampled requests were not measured. That clock can favour a drafter slightly, because a first chunk may hold
+  several tokens.
+- No llama.cpp arm loaded the image projector, so 18.4 GiB is less than production uses.
+- With a drafter the speed depends on the text. The two prose requests at 4K gave 24.6 and 31.0 tok/s in `llama-draft6`,
+  so the prose gap between it and `loom-prefix` is not settled.
+- Before the drafter is served: check images, forced tool calls and sampled requests together with it.
 
 `deploy/canary/infer-745-loom-qwen4-cache.json` (INFER-745) looks for the settings that stop Qwen 4
 on Loom from rereading long conversations. Same package and weights in every Loom arm:
