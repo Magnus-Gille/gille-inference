@@ -796,6 +796,8 @@ export interface ArmResult {
   minUsableBytes: number | null;
   serverStopped: boolean;
   error: string | null;
+  /** Sanitized single-line Loom diagnostic when mid-run residency loss or loom_route_error occurred (INFER-745). */
+  loomDiagnostic?: string | null;
 }
 
 /** Parse peak resident memory from `/proc/<pid>/status` (prefers VmHWM, falls back to VmRSS). */
@@ -906,6 +908,8 @@ export function renderCanarySummary(input: {
   ];
   const failed = input.arms.flatMap((a) => a.failedChecks.map((c) => `${a.label}:${c}`));
   if (failed.length > 0) lines.push(`Failed checks: ${failed.join(", ")}`, "");
+  const loomDiagnostics = input.arms.flatMap((a) => (a.loomDiagnostic ? [`${a.label}: ${a.loomDiagnostic}`] : []));
+  if (loomDiagnostics.length > 0) lines.push(`Loom diagnostics: ${loomDiagnostics.join("; ")}`, "");
   lines.push(`Window released and verified closed: ${input.windowClosed && input.closeError === null ? "yes" : `NO${input.closeError === null ? "" : ` (${input.closeError})`}`}`);
   lines.push(`llama-swap residency: ${input.residency.length === 0 ? "unchanged (nothing new loaded)" : input.residency.join("; ")}`);
   lines.push(`Tool-call gate, tool_choice none: ${input.gatewayToolChoiceNone ? "as the serving gateway forwards it (strip verified on the gateway, INFER-608); valid only behind a gateway that strips, and not for tool_reference histories" : "raw request (blocking)"}`);
