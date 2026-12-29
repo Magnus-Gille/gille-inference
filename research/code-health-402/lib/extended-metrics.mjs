@@ -1,7 +1,6 @@
 import { execFileSync } from 'node:child_process';
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
-import ts from 'typescript';
 
 export const EXTENDED_METRICS_SCHEMA = 'code-health-extended-v1';
 export const GOD_FILE_LINE_THRESHOLD = 1000;
@@ -55,59 +54,130 @@ export function resolveRelativeImport(fromRel, specifier, knownFiles) {
   return null;
 }
 
-function scriptKindForPath(filePath) {
-  if (filePath.endsWith('.tsx')) return ts.ScriptKind.TSX;
-  if (filePath.endsWith('.jsx')) return ts.ScriptKind.JSX;
-  if (filePath.endsWith('.js') || filePath.endsWith('.mjs')) return ts.ScriptKind.JS;
-  return ts.ScriptKind.TS;
+/**
+ * Zero-dependency lexer that strips comments (`//`, `/* ... *\/`) and replaces non-module
+ * string/template literal bodies with spaces while keeping statement structure intact,
+ * then extracts only runtime static relative `import` / `export ... from` specifiers.
+ *
+ * Runs cleanly in dependency-free Node environments (no `node_modules/typescript` required).
+ */
+function stripComments(source) {
+  let out = '';
+  let i = 0;
+  const n = source.length;
+  while (i < n) {
+    const ch = source[i];
+    const next = source[i + 1];
+    // Line comment
+    if (ch === '/' && next === '/') {
+      i += 2;
+      while (i < n && source[i] !== '\n') i += 1;
+      continue;
+    }
+    // Block comment
+    if (ch === '/' && next === '*') {
+      i += 2;
+      while (i < n && !(source[i] === '*' && source[i + 1] === '/')) {
+        if (source[i] === '\n') out += '\n';
+        i += 1;
+      }
+      i += 2;
+      out += ' ';
+      continue;
+    }
+    // Single- or double-quoted string literal (preserve intact so module specifiers remain readable)
+    if (ch === "'" || ch === '"') {
+      const quote = ch;
+      out += ch;
+      i += 1;
+      while (i < n) {
+        const c = source[i];
+        out += c;
+        i += 1;
+        if (c === '\\' && i < n) {
+          out += source[i];
+          i += 1;
+        } else if (c === quote || c === '\n') {
+          break;
+        }
+      }
+      continue;
+    }
+    // Template literal (blank out contents so embedded `import` examples are never matched)
+    if (ch === '`') {
+      out += '``';
+      i += 1;
+      while (i < n) {
+        const c = source[i];
+        i += 1;
+        if (c === '\\' && i < n) {
+          i += 1;
+        } else if (c === '\n') {
+          out += '\n';
+        } else if (c === '`') {
+          break;
+        }
+      }
+      continue;
+    }
+    out += ch;
+    i += 1;
+  }
+  return out;
+}
+
+function hasRuntimeNamedBinding(namedBlock) {
+  const items = namedBlock
+    .split(',')
+    .map(s => s.trim())
+    .filter(Boolean);
+  if (items.length === 0) return false;
+  return items.some(item => !/^type\s+/.test(item));
 }
 
 /**
- * Parse runtime static relative imports and re-exports using the TypeScript AST.
- * Ignores comments, string literals, `import type`, `export type`, and named-only type imports
- * (e.g. `import { type Foo } from './bar.js'`) so type-only references never create false cycles.
+ * Parse runtime static relative imports and re-exports using a zero-dependency scanner.
+ * Ignores comments, string/template literals, `import type`, `export type`, and named-only
+ * type imports/exports (e.g. `import { type Foo } from './bar.js'`).
  */
 export function extractRelativeImports(fromRel, content, knownFiles) {
   const targets = new Set();
-  const sourceFile = ts.createSourceFile(
-    fromRel,
-    content,
-    ts.ScriptTarget.Latest,
-    false,
-    scriptKindForPath(fromRel),
-  );
+  const stripped = stripComments(content);
 
-  for (const stmt of sourceFile.statements) {
-    if (ts.isImportDeclaration(stmt)) {
-      if (!ts.isStringLiteral(stmt.moduleSpecifier)) continue;
-      const clause = stmt.importClause;
-      if (clause) {
-        if (clause.isTypeOnly) continue;
-        const hasDefault = Boolean(clause.name);
-        const bindings = clause.namedBindings;
-        let hasRuntimeBinding = hasDefault;
-        if (!hasRuntimeBinding && bindings) {
-          if (ts.isNamespaceImport(bindings)) {
-            hasRuntimeBinding = true;
-          } else if (ts.isNamedImports(bindings)) {
-            hasRuntimeBinding = bindings.elements.some(el => !el.isTypeOnly);
-          }
-        }
-        if (!hasRuntimeBinding) continue;
-      }
-      // Side-effect import (`import './foo.js'`) has no clause and is a runtime dependency.
-      const target = resolveRelativeImport(fromRel, stmt.moduleSpecifier.text, knownFiles);
-      if (target && target !== fromRel) targets.add(target);
-    } else if (ts.isExportDeclaration(stmt)) {
-      if (stmt.isTypeOnly) continue;
-      if (!stmt.moduleSpecifier || !ts.isStringLiteral(stmt.moduleSpecifier)) continue;
-      if (stmt.exportClause && ts.isNamedExports(stmt.exportClause)) {
-        const hasRuntimeExport = stmt.exportClause.elements.some(el => !el.isTypeOnly);
-        if (!hasRuntimeExport) continue;
-      }
-      const target = resolveRelativeImport(fromRel, stmt.moduleSpecifier.text, knownFiles);
-      if (target && target !== fromRel) targets.add(target);
+  // Match top-level import/export statements starting at line start or after `;`.
+  // 1) Side-effect import: `import './foo.js'`
+  const sideEffectRe = /(?:^|[\n;])[ \t]*import[ \t]+['"]([^'"\n]+)['"]/g;
+  let m;
+  while ((m = sideEffectRe.exec(stripped)) !== null) {
+    const target = resolveRelativeImport(fromRel, m[1], knownFiles);
+    if (target && target !== fromRel) targets.add(target);
+  }
+
+  // 2) `import <clause> from './foo.js'`
+  const importFromRe = /(?:^|[\n;])[ \t]*import[ \t]+([^;'"\n][^;'"]*?)[ \t]+from[ \t]+['"]([^'"\n]+)['"]/g;
+  while ((m = importFromRe.exec(stripped)) !== null) {
+    const clause = m[1].trim();
+    const spec = m[2];
+    if (/^type(?:\s|\{)/.test(clause)) continue;
+    // Named-only import: `{ ... }` without a default binding before `{`
+    if (clause.startsWith('{') && clause.endsWith('}')) {
+      if (!hasRuntimeNamedBinding(clause.slice(1, -1))) continue;
     }
+    const target = resolveRelativeImport(fromRel, spec, knownFiles);
+    if (target && target !== fromRel) targets.add(target);
+  }
+
+  // 3) `export <clause> from './foo.js'`
+  const exportFromRe = /(?:^|[\n;])[ \t]*export[ \t]+([^;'"\n][^;'"]*?)[ \t]+from[ \t]+['"]([^'"\n]+)['"]/g;
+  while ((m = exportFromRe.exec(stripped)) !== null) {
+    const clause = m[1].trim();
+    const spec = m[2];
+    if (/^type(?:\s|\{|\*)/.test(clause)) continue;
+    if (clause.startsWith('{') && clause.endsWith('}')) {
+      if (!hasRuntimeNamedBinding(clause.slice(1, -1))) continue;
+    }
+    const target = resolveRelativeImport(fromRel, spec, knownFiles);
+    if (target && target !== fromRel) targets.add(target);
   }
 
   return [...targets].sort();
