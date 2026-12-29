@@ -106,7 +106,8 @@ function openForDryRun(): Database.Database | null {
     db = openReadOnlyDb();
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code === "ENOENT") return null; // no database, so nothing is done
-    stop(`cannot read which jobs are done: ${(err as Error).message}`);
+    stop(`cannot read which jobs are done: ${(err as Error).message}. Either a run is still going, or one was interrupted; ` +
+      "after an interruption, --resume without --dry-run works");
   }
   const table = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'orchestration_runs'").get();
   if (table) return db;

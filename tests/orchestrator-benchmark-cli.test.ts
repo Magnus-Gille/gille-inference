@@ -104,6 +104,20 @@ describe("a dry run", () => {
   });
 });
 
+describe("a dry run with --resume during another run", () => {
+  it("says why it cannot look, and what works instead", async () => {
+    await run("--batch", "b", ...JOB);
+    const open = new Database(dbPath); // the changes stay in the WAL file while this is open
+    try {
+      open.prepare("UPDATE orchestration_runs SET status = 'running'").run();
+      expect(await run("--batch", "b", ...JOB, "--dry-run", "--resume"))
+        .toMatchObject({ status: 1, stdout: "", stderr: expect.stringMatching(/still going.*--resume without --dry-run/) });
+    } finally {
+      open.close();
+    }
+  });
+});
+
 describe("a job that is run again", () => {
   it("counts a finished job as skipped with --resume", async () => {
     await run("--batch", "b", ...JOB);

@@ -9,6 +9,7 @@
  *   tsx scripts/classify-prompts.ts [--resume]
  *
  * A failed prompt is written with `classification: null` and the error. --resume tries it again.
+ * --resume also keeps classified rows whose prompt is no longer extracted; run without it to drop them.
  */
 
 import { readFileSync, writeFileSync, existsSync, appendFileSync, renameSync } from 'node:fs';
@@ -49,7 +50,7 @@ ${truncated}
 """`;
 }
 
-/** Null when the answer is not a JSON object. */
+/** Null when the answer is not a JSON object, or a field is missing or not one of the options. */
 function parseClassification(raw: string): Classification | null {
   // Strip markdown fences if present
   const cleaned = raw
@@ -66,9 +67,11 @@ function parseClassification(raw: string): Classification | null {
     const validComplexities = new Set(['trivial', 'simple', 'moderate', 'complex']);
     const validTiers = new Set(['edge', 'local-small', 'local-large', 'frontier']);
 
-    const category = validCategories.has(obj.category ?? '') ? obj.category! : 'other';
-    const complexity = validComplexities.has(obj.complexity ?? '') ? obj.complexity! : 'simple';
-    const min_model_tier = validTiers.has(obj.min_model_tier ?? '') ? obj.min_model_tier! : 'local-small';
+    const { category, complexity, min_model_tier } = obj;
+    // No defaults: a filled-in tier would count as a real one in the shares.
+    if (!category || !validCategories.has(category)) return null;
+    if (!complexity || !validComplexities.has(complexity)) return null;
+    if (!min_model_tier || !validTiers.has(min_model_tier)) return null;
     const reasoning = typeof obj.reasoning === 'string' ? obj.reasoning.slice(0, 200) : 'no reasoning';
 
     return { category, complexity, min_model_tier, reasoning };
@@ -94,8 +97,8 @@ async function classifyOne(
     const raw = response.choices[0]?.message?.content ?? '';
     const classification = parseClassification(raw);
     if (classification === null) {
-      console.warn(`  Classification failed for prompt ${prompt.session_id}: the answer is not a JSON object`);
-      return { ...prompt, classification, error: 'the answer is not a JSON object' };
+      console.warn(`  Classification failed for prompt ${prompt.session_id}: the answer is not a valid classification`);
+      return { ...prompt, classification, error: 'the answer is not a valid classification' };
     }
     return { ...prompt, classification };
   } catch (err) {

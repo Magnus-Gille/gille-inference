@@ -50,6 +50,9 @@ function isNoise(text: string): boolean {
   if (text.trimStart().startsWith('<bash-stdout>')) return true;
   if (text.trimStart().startsWith('<bash-stderr>')) return true;
 
+  // Written by the program when the user presses Esc or refuses a tool call
+  if (text.trimStart().startsWith('[Request interrupted by user')) return true;
+
   // Task notifications (background agent completions)
   if (text.trimStart().startsWith('<task-notification>')) return true;
 

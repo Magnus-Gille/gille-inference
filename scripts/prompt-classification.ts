@@ -31,7 +31,8 @@ const keyOf = (row: ExtractedPrompt): string => JSON.stringify([row.session_id, 
 /**
  * Splits a resumed run into the rows to keep and the prompts to classify, so that the output ends
  * up with one row per extracted prompt. The same text can occur twice in a session: each occurrence
- * takes one row. Rows whose prompt is no longer in the input are kept; they cannot be made again.
+ * takes one row. A classified row whose prompt is no longer in the input is kept, since it cannot be
+ * made again; a failed one is dropped, since nothing can retry it.
  */
 export function planResume(
   prompts: ExtractedPrompt[],
@@ -44,8 +45,9 @@ export function planResume(
   const keep = rows.filter((row) => {
     const key = keyOf(row);
     const count = wanted.get(key);
+    if (!isClassified(row)) return false;
     if (count === undefined) return true;
-    if (!isClassified(row) || (kept.get(key) ?? 0) >= count) return false;
+    if ((kept.get(key) ?? 0) >= count) return false;
     kept.set(key, (kept.get(key) ?? 0) + 1);
     return true;
   });

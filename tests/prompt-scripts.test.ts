@@ -46,6 +46,8 @@ describe("extract-prompts", () => {
       user("A prompt that a model wrote to a subagent", { isSidechain: true }),
       user([text("too short"), image]),
       user([image]),
+      user([text("[Request interrupted by user]")]),
+      user([text("[Request interrupted by user for tool use]")]),
       user([text("<command-name>/clear</command-name> and more")]),
     ])).toEqual([
       "A plain prompt that is long enough",
@@ -66,7 +68,8 @@ describe("classify-prompts and analyze-prompts", () => {
   const good = { category: "coding", complexity: "simple", min_model_tier: "frontier", reasoning: "r" };
   const oldFailure = { category: "other", complexity: "simple", min_model_tier: "local-small", reasoning: "classification failed" };
 
-  /** Prompts with FAIL get a refusal, with PROSE an answer that is not JSON. Every call is logged. */
+  /** Prompts with FAIL get a refusal, with PROSE an answer that is not JSON, with ODD one
+   *  that is JSON but no classification. Every call is logged. */
   function classify(prompts: unknown[], ...args: string[]): string[] {
     mkdirSync(join(dir, "data"), { recursive: true });
     writeFileSync(join(dir, "data/prompts-extracted.jsonl"), jsonl(prompts));
@@ -79,7 +82,7 @@ describe("classify-prompts and analyze-prompts", () => {
         const asked = messages[0].content.split('"""')[1].trim();
         appendFileSync("calls", JSON.stringify(asked) + "\\n");
         if (asked.includes("FAIL")) throw new Error("refused");
-        const content = asked.includes("PROSE") ? "I think it is coding." : ${JSON.stringify(JSON.stringify(good))};
+        const content = asked.includes("PROSE") ? "I think it is coding." : asked.includes("ODD") ? '{"category":"coding","complexity":"simple","min_model_tier":"huge"}' : asked.includes("EMPTY") ? "{}" : ${JSON.stringify(JSON.stringify(good))};
         return { choices: [{ message: { role: "assistant", content } }] };
       };`);
     const r = script("classify-prompts.ts", args, [pathToFileURL(stub).href]);
@@ -93,11 +96,11 @@ describe("classify-prompts and analyze-prompts", () => {
   };
 
   it("leaves failures out of every share, and says how many", () => {
-    classify([prompt("one"), prompt("two FAIL"), prompt("three PROSE")]);
-    expect(rowsOf("prompts-classified.jsonl").map((r) => r["classification"])).toEqual([good, null, null]);
+    classify([prompt("one"), prompt("two FAIL"), prompt("three PROSE"), prompt("four ODD"), prompt("five EMPTY")]);
+    expect(rowsOf("prompts-classified.jsonl").map((r) => r["classification"])).toEqual([good, null, null, null, null]);
     const out = analyze();
     expect(out).toContain("Total classified prompts: 1");
-    expect(out).toContain("classification failed: 2");
+    expect(out).toContain("classification failed: 4");
     expect(out).toMatch(/any local model .* 0 \/ 1 = 0\.0%/);
   });
 
@@ -119,6 +122,7 @@ describe("classify-prompts and analyze-prompts", () => {
       { ...prompts[2], classification: good },
       { ...prompts[5], classification: good },
       { ...prompt("no longer in the input"), classification: good },
+      { ...prompt("failed and no longer in the input"), classification: null, error: "e" },
     ]) + '{"project":"p","pro'); // interrupted in the middle of a line
     expect(classify(prompts, "--resume")).toEqual(["done", "failed before", "twice", `${start} b`]);
 
