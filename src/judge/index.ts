@@ -264,6 +264,10 @@ async function main(): Promise<void> {
   }
   if (errors > 0) {
     console.log(`  Errors:           ${errors}`);
+    // INFER-725: a run with failed judgments must not look successful to the
+    // calling script. The summary above is still printed, and every remaining
+    // judgment was still attempted; only the process exit code changes.
+    process.exitCode = 1;
   }
 }
 

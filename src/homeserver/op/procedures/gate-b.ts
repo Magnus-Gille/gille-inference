@@ -182,7 +182,7 @@ export function createGateBProcedure(paths: GateBPaths = DEFAULT_GATE_B_PATHS, m
     name: "gate-b",
     title: "Gate B (minneskalibrering, INFER-558)",
     confirmWord: "gate-b",
-    key: { scope: "admin", ttlSeconds: KEY_TTL_SECONDS, credential: "maintenance-key" },
+    key: { scope: "maintenance", ttlSeconds: KEY_TTL_SECONDS, credential: "maintenance-key" },
     keyMinRemainingAtStartSeconds: RUNTIME_MAX_SECONDS + STOP_TIMEOUT_SECONDS + KEY_MARGIN_SECONDS,
     minStopTimeoutSeconds: STOP_TIMEOUT_SECONDS,
     errors: GATE_B_ERRORS,
@@ -206,13 +206,13 @@ export function createGateBProcedure(paths: GateBPaths = DEFAULT_GATE_B_PATHS, m
           ],
         },
         {
-          title: `Kortlivad admin-nyckel op-gate-b-<körning>-k<n>, giltig ${KEY_TTL_SECONDS / 3600} h, skrivs av root till /run/m5-op/<körning>/maintenance-key.`,
-          why: "Gate B måste öppna underhållsfönstret (admin). Nyckeln visas aldrig och återkallas efter verifierat slut.",
-          root: ["/bin/sh -s -- mint <körning> <alias> admin 14400 maintenance-key   (rotskriptet)"],
+          title: `Kortlivad maintenance-nyckel op-gate-b-<körning>-k<n>, giltig ${KEY_TTL_SECONDS / 3600} h, skrivs av root till /run/m5-op/<körning>/maintenance-key.`,
+          why: "Gate B måste öppna underhållsfönstret. Nyckeln visas aldrig och återkallas efter verifierat slut.",
+          root: ["/bin/sh -s -- mint <körning> <alias> maintenance 14400 maintenance-key   (rotskriptet)"],
         },
         {
           title: "Torrkörning i enhetens exakta identitet och miljö, med --check-key (en GET /admin/maintenance/window).",
-          why: "Bevisar admin-scope, att inget fönster är aktivt, roster, ≤ 39 laddningar, tjänster och release innan något startas.",
+          why: "Bevisar att nyckeln når underhållsrutterna, att inget fönster är aktivt, roster, ≤ 39 laddningar, tjänster och release innan något startas.",
           root: ["systemd-run --unit=<körning>-dryrun --pipe --wait --collect --uid=magnus -p LoadCredential=maintenance-key:/run/m5-op/<körning>/maintenance-key … node --import tsx scripts/gate-b-calibration.ts --dry-run --check-key"],
         },
         { title: "Du skriver gate-b för att starta.", why: "En enda medveten bekräftelse." },
@@ -363,9 +363,9 @@ export function createGateBProcedure(paths: GateBPaths = DEFAULT_GATE_B_PATHS, m
         return { lines: [`Torrkörningen gav ingen läsbar JSON (exit ${result.code}).`], problems: ["ogiltig utdata från torrkörningen"] };
       }
       const keyCheck = (r["keyCheck"] ?? null) as { httpStatus?: unknown; windowActive?: unknown } | null;
-      if (keyCheck?.httpStatus === 403) return { lines: ["Nyckelkontroll: 403 (inte admin)."], problems: [], keyCode: "KEY_AGENT_SCOPE" };
+      if (keyCheck?.httpStatus === 403) return { lines: ["Nyckelkontroll: 403 (nyckeln saknar maintenance-scope)."], problems: [], keyCode: "KEY_AGENT_SCOPE" };
       if (keyCheck?.httpStatus === 401) return { lines: ["Nyckelkontroll: 401 (avvisad)."], problems: [], keyCode: "KEY_REJECTED" };
-      if (keyCheck?.httpStatus === 200 && keyCheck.windowActive === true) return { lines: ["Nyckelkontroll: admin OK, men ett fönster är aktivt."], problems: [], keyCode: "WINDOW_ACTIVE" };
+      if (keyCheck?.httpStatus === 200 && keyCheck.windowActive === true) return { lines: ["Nyckelkontroll: OK, men ett fönster är aktivt."], problems: [], keyCode: "WINDOW_ACTIVE" };
       if (keyCheck?.httpStatus !== 200 || keyCheck.windowActive !== false) problems.push(`nyckelkontrollen gick inte igenom (HTTP ${v(keyCheck?.httpStatus ?? "inget svar")})`);
 
       const plan = (r["plan"] ?? {}) as { loads?: unknown; roster?: unknown; unbudgeted?: unknown; steps?: unknown; cycled?: unknown };
@@ -397,7 +397,7 @@ export function createGateBProcedure(paths: GateBPaths = DEFAULT_GATE_B_PATHS, m
 
       const startMs = ctx.host.now();
       const out = [
-        `Nyckel: admin bekräftad, inget fönster aktivt.`,
+        `Nyckel: bekräftad, inget fönster aktivt.`,
         `Modeller: ${roster.length} i rostern${unbudgeted.length > 0 ? `, ${unbudgeted.length} utan budget (${v(unbudgeted.join(", "))})` : ""}.`,
         ...(chosen === null ? [] : [`Mäts: ${v(chosen)}, fem laddningar var.`]),
         `Laddningar: ${v(loads)} av högst ${MAX_PLANNED_LOADS} (den 40:e är reserverad för återställning).`,

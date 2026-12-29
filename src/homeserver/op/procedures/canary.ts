@@ -2,7 +2,7 @@
  * Release canary as a guided operator procedure (INFER-592; first use INFER-583, LFM3-1.7B).
  *
  * One command for the owner: `npm run op -- canary run`. The engine verifies the checkout, mints a
- * short-lived admin key, dry-runs the runner as the unit's user and environment (without the GPU groups), asks for one typed
+ * short-lived maintenance key, dry-runs the runner as the unit's user and environment (without the GPU groups), asks for one typed
  * confirmation, starts the unit, waits for it and finishes (verify, revoke) in the same command.
  * The runner (scripts/release-canary.ts) opens the exclusive maintenance window itself, runs the
  * arms of the reviewed config deploy/canary/current.json against a transient loopback llama-server,
@@ -279,7 +279,7 @@ export function createCanaryProcedure(paths: CanaryPaths = DEFAULT_CANARY_PATHS)
     name: "canary",
     title: "Release-canary (ny modell i GPU-fönster, INFER-592)",
     confirmWord: "canary",
-    key: { scope: "admin", ttlSeconds: KEY_TTL_SECONDS, credential: "maintenance-key" },
+    key: { scope: "maintenance", ttlSeconds: KEY_TTL_SECONDS, credential: "maintenance-key" },
     keyMinRemainingAtStartSeconds: RUNTIME_MAX_SECONDS + STOP_TIMEOUT_SECONDS + KEY_MARGIN_SECONDS,
     minStopTimeoutSeconds: STOP_TIMEOUT_SECONDS,
     finishAfterStart: true,
@@ -297,7 +297,7 @@ export function createCanaryProcedure(paths: CanaryPaths = DEFAULT_CANARY_PATHS)
       what = `modellen i ${resolvedPath}`;
       try {
         const c = readConfig({ ...ctx, ...(open === null ? {} : { state: open }) });
-        what = `${c.model} (${c.ticket}), armar ${c.arms.map((a) => a.label).join(", ")}, port ${c.port}${c.loom === null ? "" : `, Loom-träd ${[c.loom, c.loomBaseline].flatMap((t) => (t === null ? [] : [`${t.root} (manifest ${t.manifestSha256.slice(0, 12)})`])).join(" och jämförelseträd ")}`}`;
+        what = `${c.model} (${c.ticket}), armar ${c.arms.map((a) => a.label).join(", ")}, port ${c.port}${c.loom === null ? "" : `, Loom-träd ${[c.loom, c.loomBaseline].flatMap((t) => (t === null ? [] : [`${t.root} (manifest ${t.manifestSha256.slice(0, 12)})`])).join(" och jämförelseträd ")}`}${c.gufo === null ? "" : `, Gufo ${c.gufo.launcher} (avbild ${c.gufo.imageSha256.slice(0, 12)})`}`;
         win = c.windowSeconds;
         floor = c.minStartUsableGiB;
       } catch (err) {
@@ -313,19 +313,19 @@ export function createCanaryProcedure(paths: CanaryPaths = DEFAULT_CANARY_PATHS)
           root: [`grep -E '${CANARY_INPUTS_PATTERN}' ${paths.gatewayEnv}`, "ss -ltnpH", "cat /proc/<lyssnar-pid>/cgroup"],
         },
         {
-          title: `Kortlivad admin-nyckel op-canary-<körning>-k<n>, giltig ${KEY_TTL_SECONDS / 3600} h, skrivs av root till /run/m5-op/<körning>/maintenance-key.`,
-          why: "Runnern måste öppna underhållsfönstret (admin). Nyckeln visas aldrig och återkallas efter verifierat slut.",
-          root: [`/bin/sh -s -- mint <körning> <alias> admin ${KEY_TTL_SECONDS} maintenance-key   (rotskriptet)`],
+          title: `Kortlivad maintenance-nyckel op-canary-<körning>-k<n>, giltig ${KEY_TTL_SECONDS / 3600} h, skrivs av root till /run/m5-op/<körning>/maintenance-key.`,
+          why: "Runnern måste öppna underhållsfönstret. Nyckeln visas aldrig och återkallas efter verifierat slut.",
+          root: [`/bin/sh -s -- mint <körning> <alias> maintenance ${KEY_TTL_SECONDS} maintenance-key   (rotskriptet)`],
         },
         {
           title: "Torrkörning som samma användare och med samma miljö som enheten, men utan GPU-grupperna (den startar ingen server), med --check-key (en GET /admin/maintenance/window).",
-          why: "Bevisar admin-scope, att inget fönster är aktivt, GGUF-hashen, runtime-binären, att porten är ledig, disk och minne innan något startas.",
+          why: "Bevisar att nyckeln når underhållsrutterna, att inget fönster är aktivt, GGUF-hashen, runtime-binären, att porten är ledig, disk och minne innan något startas.",
           root: ["systemd-run --unit=<körning>-dryrun --pipe --wait --collect --uid=magnus -p LoadCredential=maintenance-key:… node --import tsx scripts/release-canary.ts --dry-run --check-key"],
         },
         { title: "Du skriver canary för att starta.", why: "En enda medveten bekräftelse." },
         {
           title: `Start av <körning>.service: RuntimeMaxSec=${unitRuntimeMaxSeconds(win)}s, TimeoutStopSec=${STOP_TIMEOUT_SECONDS / 60}min, KillMode=mixed, NoNewPrivileges, SupplementaryGroups=render video (GPU-åtkomst), nyckeln via LoadCredential; källfilen tas bort när enheten är aktiv.`,
-          why: `Runnern öppnar fönstret, kör testerna mot en tillfällig modellserver (llama-server, eller loom-serve för Loom-armar) på loopback, stoppar den och släpper fönstret; fönstret slutar senast ${win / 60} min efter start, och enheten inklusive stopptid är borta innan gatewayens spärr släpps. Host guard (INFER-595) har tagit bort dig ur render/video, så enheten får GPU-grupperna själv; torrkörningen får dem inte eftersom den inte startar någon server.`,
+          why: `Runnern öppnar fönstret, kör testerna mot en tillfällig modellserver (llama-server, loom-serve för Loom-armar eller Gufo för Gufo-armar) på loopback, stoppar den och släpper fönstret; fönstret slutar senast ${win / 60} min efter start, och enheten inklusive stopptid är borta innan gatewayens spärr släpps. Host guard (INFER-595) har tagit bort dig ur render/video, så enheten får GPU-grupperna själv; torrkörningen får dem inte eftersom den inte startar någon server.`,
           root: [`systemd-run --unit=<körning> -p 'SupplementaryGroups=render video' … --window-end <start+${win / 60}min> --out-root ~/eval-runs/canary/<körning>`, "/bin/sh -s -- remove-key <körning> maintenance-key"],
         },
         {
@@ -430,9 +430,9 @@ export function createCanaryProcedure(paths: CanaryPaths = DEFAULT_CANARY_PATHS)
         return { lines: [`Torrkörningen gav ingen läsbar JSON (exit ${result.code}).`], problems: ["ogiltig utdata från torrkörningen"] };
       }
       const keyCheck = (r["keyCheck"] ?? null) as { httpStatus?: unknown; windowActive?: unknown } | null;
-      if (keyCheck?.httpStatus === 403) return { lines: ["Nyckelkontroll: 403 (inte admin)."], problems: [], keyCode: "KEY_AGENT_SCOPE" };
+      if (keyCheck?.httpStatus === 403) return { lines: ["Nyckelkontroll: 403 (nyckeln saknar maintenance-scope)."], problems: [], keyCode: "KEY_AGENT_SCOPE" };
       if (keyCheck?.httpStatus === 401) return { lines: ["Nyckelkontroll: 401 (avvisad)."], problems: [], keyCode: "KEY_REJECTED" };
-      if (keyCheck?.httpStatus === 200 && keyCheck.windowActive === true) return { lines: ["Nyckelkontroll: admin OK, men ett fönster är aktivt."], problems: [], keyCode: "WINDOW_ACTIVE" };
+      if (keyCheck?.httpStatus === 200 && keyCheck.windowActive === true) return { lines: ["Nyckelkontroll: OK, men ett fönster är aktivt."], problems: [], keyCode: "WINDOW_ACTIVE" };
       if (keyCheck?.httpStatus !== 200 || keyCheck.windowActive !== false) problems.push(`nyckelkontrollen gick inte igenom (HTTP ${v(keyCheck?.httpStatus ?? "inget svar")})`);
       const protectedUnits = Array.isArray(r["protected"]) ? (r["protected"] as Array<{ unit?: unknown; activeState?: unknown }>) : [];
       if (r["dryRun"] !== true) problems.push("dryRun saknas");
@@ -458,6 +458,7 @@ export function createCanaryProcedure(paths: CanaryPaths = DEFAULT_CANARY_PATHS)
       if (config !== null && config.draftGguf !== null && r["draftGgufSha256Ok"] !== true) problems.push("draft-GGUF-hashen stämmer inte");
       if (config !== null && config.mmproj !== null && r["mmprojSha256Ok"] !== true) problems.push("mmproj-hashen stämmer inte");
       if (config !== null && config.loom !== null && r["loomTreeOk"] !== true) problems.push("Loom-trädet stämmer inte med manifestet");
+      if (config !== null && config.gufo !== null && r["gufoReleaseOk"] !== true) problems.push("Gufo-versionen eller dess vikter stämmer inte med configen");
       for (const unit of PROTECTED_UNITS) {
         if (!protectedUnits.some((u) => u.unit === unit && u.activeState === "active")) problems.push(`${unit} inte aktiv`);
       }
@@ -470,7 +471,7 @@ export function createCanaryProcedure(paths: CanaryPaths = DEFAULT_CANARY_PATHS)
         ? [`Runtime-bunt SHA-256: ${v(bundleField.slice(0, 12))} (${v(bundleField)})`]
         : [];
       const out = [
-        "Nyckel: admin bekräftad, inget fönster aktivt.",
+        "Nyckel: bekräftad, inget fönster aktivt.",
         `Modell: ${v(r["model"])}, GGUF-hash OK: ${v(r["ggufSha256Ok"] === true)}${config !== null && config.draftGguf !== null ? `, draft-GGUF-hash OK: ${v(r["draftGgufSha256Ok"] === true)}` : ""}${config !== null && config.mmproj !== null ? `, mmproj-hash OK: ${v(r["mmprojSha256Ok"] === true)}` : ""}, port ${v(r["port"])} ledig, disk ${v(r["diskFreeGB"])} GB ledigt.`,
         `Användbart minne: ${v(r["usableGiB"])} GiB. Runner ${v(ctx.state.sha.slice(0, 12))}.`,
         ...runtimeLine,

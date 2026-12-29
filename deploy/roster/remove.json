@@ -1,0 +1,6 @@
+{
+  "ticket": "INFER-750",
+  "action": "remove",
+  "model": "qwen35-122b-a10b",
+  "windowSeconds": 1800
+}

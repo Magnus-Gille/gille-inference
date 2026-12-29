@@ -119,6 +119,8 @@ export async function runLmStudioInference(
   prompt: string,
   options: InferenceOptions & {
     signal?: AbortSignal;
+    /** The compiled table for `responseFormat`; only an AMD Loom entry takes one (INFER-694). */
+    constraint?: string;
     /**
      * The deadline the caller enforces through `signal`. Without it the client gives up after the
      * SDK's 10 minutes of silence, whatever deadline the caller has (INFER-688).
@@ -178,6 +180,7 @@ export async function runLmStudioInference(
       // for gpt-oss-120b a json_object/json_schema format engages llama.cpp's constrained decoder and
       // prevents the harmony/PEG 500; omitting it entirely preserves the unconstrained default.
       ...(responseFormat ? { response_format: responseFormat } : {}),
+      ...(options.constraint !== undefined ? { constraint: options.constraint } : {}),
       stream: true,
       stream_options: { include_usage: true },
     } as OpenAI.Chat.ChatCompletionCreateParamsStreaming & { top_k: number; min_p?: number },

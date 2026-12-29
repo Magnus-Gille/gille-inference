@@ -1,0 +1,22 @@
+# Nimble on AMD Loom behind the same key and customer contract (INFER-731, INFER-749). It replaces the
+# PyTorch version (deploy/specs/bespoke-nimble-9b-pytorch.yaml), which stays installed as the way back.
+# Evidence: measured on the M5 2026-12-28 with scripts/nimble-bench.py at cb30582e, one request at a time.
+#   Median seconds per call, PyTorch / llama.cpp / Loom: 500 tokens, 1 question 0.51 / 0.41 / 0.29;
+#   1,900 tokens, 4 questions 8.2 / 1.6 / 1.2; 7,500 tokens, 16 questions 188 / 24.6 / 4.7.
+#   Same top answer as PyTorch on 210 of 210 Swedish questions (186 of 210 right for all three), median
+#   probability difference 0.0012, largest 0.152. Peak GPU memory 10.5 against 22.0 GiB.
+#   Parallel calls were not measured; the adapter answers one at a time, like the PyTorch one.
+# Weights: our own Q8_0 conversion of the Apache-2.0 package bespokelabs/Bespoke-Nimble-9B at
+#   bd792f44ec8e265be861bfcdf4e05967ffe0e858 (docs/nimble-llamacpp-plan.md). Do not use
+#   ggml-org/Bespoke-Nimble-9B-v3-GGUF: other weights under CC BY-NC 4.0.
+# Pinned files: deploy/canary/loom/bespoke-nimble-9b-q8-sdk-0.3.0.json (hrx-loom 0.3.0, model programs, weights,
+#   tokenizer and our adapter). Loom 0.4.0 changes the package format.
+# python: the environment of the installed PyTorch release, used for the tokenizer only.
+key: bespoke-nimble-9b
+api: systemone
+runtime_kind: loom
+runtime_bin: /opt/gille-inference/loom/bespoke-nimble-9b-q8-sdk-0.3.0-dc5b48ee5450/loom-server.py
+gguf: /opt/gille-inference/loom/bespoke-nimble-9b-q8-sdk-0.3.0-dc5b48ee5450/tree/package/parameter/Bespoke-Nimble-9B-Q8_0.gguf
+python: /var/lib/gille-inference/systemone/releases/05229559ae26db8ec1d5f5f60cc6d961106f1e59/bin/launch-python
+memory_gib: 15
+ttl: 1800

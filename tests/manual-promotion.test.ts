@@ -10,7 +10,13 @@ import {
   PROMOTION_DEFAULTS,
   PromotionRolledBackError,
   applyManualPromotion,
+  applyManualRemoval,
+  applyManualResidents,
+  applyResidentChange,
+  removeEntryBlock,
+  residentSetsIn,
   existingKeys,
+  ggufShards,
   modelsIsLastTopLevel,
   parseManualSpec,
   recoverInterruptedPromotion,
@@ -19,6 +25,7 @@ import {
   replaceEntryBlock,
   engineCapabilityProbes,
   manualWarmupRequest,
+  type GufoServingSpec,
   type ManualPromotionDeps,
   type ManualServingSpec,
 } from "../src/homeserver/manual-promotion.js";
@@ -54,6 +61,10 @@ const NATIVE_SPEC_TEXT = [
   "checkpoint: /m/Bespoke-Nimble-9B",
   "ttl: 1800",
 ].join("\n");
+
+const NIMBLE_LLAMA_SPEC_TEXT = `${NATIVE_SPEC_TEXT.replace("systemone-native-server.py", "systemone-nimble-llama.py")}
+llama_server: /r/llama/bin/llama-server
+gguf: /m/Nimble-Q8_0.gguf`;
 
 const EXPECTED_ENTRY = [
   '  "manual-35b":',
@@ -93,6 +104,31 @@ describe("manual-promotion spec contract (#217)", () => {
     expect(() => parseManualSpec(NATIVE_SPEC_TEXT.replace(
       "/m/Bespoke-Nimble-9B", "/m/model;touch /tmp/unsafe",
     ))).toThrow(/unsupported|absolute path/);
+  });
+  describe("Nimble on llama.cpp (INFER-731)", () => {
+    it("has a reviewable spec for the same key", () => {
+      const spec = parseManualSpec(readFileSync(new URL("../deploy/specs/bespoke-nimble-9b-llama.yaml", import.meta.url), "utf8"));
+      expect(spec).toMatchObject({ key: "bespoke-nimble-9b", api: "systemone", llama: { gguf: expect.stringContaining("Q8_0") } });
+    });
+
+    it("adds the runtime and weights to the adapter command", () => {
+      expect(renderManualEntry(parseManualSpec(NIMBLE_LLAMA_SPEC_TEXT))).toContain([
+        "      /r/nimble/bin/python /r/source/scripts/systemone-nimble-llama.py --model bespoke-nimble-9b --checkpoint /m/Bespoke-Nimble-9B --port ${PORT}",
+        "      --llama-server /r/llama/bin/llama-server --gguf /m/Nimble-Q8_0.gguf",
+        "    checkEndpoint: /health",
+      ].join("\n"));
+      expect(renderManualEntry(parseManualSpec(NATIVE_SPEC_TEXT))).not.toContain("--gguf");
+    });
+
+    it.each([
+      ["one field alone", NIMBLE_LLAMA_SPEC_TEXT.replace(/\ngguf: .*/, ""), /must be set together/],
+      ["the PyTorch script", NIMBLE_LLAMA_SPEC_TEXT.replace("systemone-nimble-llama.py", "systemone-native-server.py"), /belong to systemone-nimble-llama/],
+      ["the llama.cpp script without weights", NATIVE_SPEC_TEXT.replace("systemone-native-server.py", "systemone-nimble-llama.py"), /needs both/],
+      ["another model", NIMBLE_LLAMA_SPEC_TEXT.replace("bespoke-nimble-9b", "pplx-decider-v1-27b"), /only bespoke-nimble-9b/],
+      ["shell characters", NIMBLE_LLAMA_SPEC_TEXT.replace("/m/Nimble-Q8_0.gguf", "/m/x;touch /tmp/unsafe"), /unsupported|absolute path/],
+    ])("refuses %s", (_name, text, message) => {
+      expect(() => parseManualSpec(text)).toThrow(message);
+    });
   });
   it("parses a full reviewed spec", () => {
     expect(parseManualSpec(FULL_SPEC_TEXT)).toEqual({
@@ -362,6 +398,32 @@ describe("manual-promotion spec contract (#217)", () => {
     expect(manualWarmupRequest(spec, spec.key).path).toBe("/v1/chat/completions");
   });
 
+  it("serves NemoChonk on Gufo + MTP with the measured settings (INFER-730)", () => {
+    const spec = parseManualSpec(readFileSync(new URL("../deploy/specs/nemochonk-nano-95b-a7b-gufo.yaml", import.meta.url), "utf8"));
+    const dir = "/operator-resolve/models/nemochonk-nano-95b-a7b-ud-q4-k-xl";
+    expect(renderManualEntry(spec)).toBe(
+      [
+        '  "nemochonk-nano-95b-a7b-gufo":',
+        "    cmd: |",
+        "      /opt/gille-inference/gufo/0.45.0-1a01863b63d4/bin/gufo-server.sh --port ${PORT}",
+        `      --model ${dir}/UD-Q4_K_XL/NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf --served-model-name nemochonk-nano-95b-a7b-gufo`,
+        "      --context 131072 --sessions 4",
+        `      --mmproj ${dir}/mmproj-BF16.gguf`,
+        `      --speculative mtp --mtp-model ${dir}/mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf`,
+        "      --cache-ram-bytes 8589934592",
+        "    checkEndpoint: /ready",
+        "    ttl: 1800",
+        "",
+      ].join("\n"),
+    );
+    expect(engineCapabilityProbes(spec).map((p) => p.name)).toEqual(["tool call", "image"]);
+  });
+
+  it("lists every shard of a split GGUF", () => {
+    expect(ggufShards("/m/a.gguf")).toEqual(["/m/a.gguf"]);
+    expect(ggufShards("/m/a-00001-of-00003.gguf")).toEqual(["/m/a-00001-of-00003.gguf", "/m/a-00002-of-00003.gguf", "/m/a-00003-of-00003.gguf"]);
+  });
+
   it("rejects inconsistent or unsafe gufo specs", () => {
     const base = [
       "key: g",
@@ -375,7 +437,8 @@ describe("manual-promotion spec contract (#217)", () => {
     ];
     expect(() => parseManualSpec([...base, "speculative: dspark"].join("\n"))).toThrow(/draft_model/);
     expect(() => parseManualSpec([...base, "speculative: off", "draft_model: /m/d.gguf"].join("\n"))).toThrow(/draft_model/);
-    expect(() => parseManualSpec([...base, "speculative: mtp"].join("\n"))).toThrow(/speculative/);
+    expect(() => parseManualSpec([...base, "speculative: mtp"].join("\n"))).toThrow(/draft_model/);
+    expect(() => parseManualSpec([...base, "speculative: eagle", "draft_model: /m/d.gguf"].join("\n"))).toThrow(/speculative/);
     expect(() => parseManualSpec([...base, "speculative: off", "ctk: q8_0"].join("\n"))).toThrow(/not supported by the gufo/);
     expect(() => parseManualSpec([...base, "speculative: off", "api: systemone"].join("\n"))).toThrow(/chat API/);
     expect(() =>
@@ -690,6 +753,13 @@ describe("manual-promotion transaction (#217)", () => {
       expect(calls.backups).toHaveLength(0);
     });
 
+    it("refuses a gufo entry whose second shard is missing (INFER-730)", async () => {
+      const gufo = parseManualSpec(readFileSync(new URL("../deploy/specs/nemochonk-nano-95b-a7b-gufo.yaml", import.meta.url), "utf8")) as GufoServingSpec;
+      const { deps, calls } = harness(BASE_CONFIG, { files: new Set([gufo.runtimeBin, gufo.gguf, gufo.mmproj!, gufo.draftModel!]) });
+      await expect(applyManualPromotion(gufo, deps)).rejects.toThrow(/shard/);
+      expect(calls.backups).toHaveLength(0);
+    });
+
     it("refuses a gufo replacement whose launcher is missing", async () => {
       const gufo = parseManualSpec(
         readFileSync(new URL("../deploy/specs/inkling-2-mini.yaml", import.meta.url), "utf8"),
@@ -727,6 +797,19 @@ describe("manual-promotion transaction (#217)", () => {
   it("refuses a missing GGUF before any backup", async () => {
     const { deps, calls } = harness(BASE_CONFIG, { files: new Set() });
     await expect(applyManualPromotion(spec(), deps)).rejects.toThrow(/not present on disk/);
+    expect(calls.backups).toHaveLength(0);
+  });
+
+  it.each([
+    ["/m/Nimble-Q8_0.gguf", /gguf not present/],
+    ["/r/llama/bin/llama-server", /llama-server not present/],
+    ["/r/source/scripts/systemone-native-server.py", /shared adapter script not present/],
+  ])("refuses a llama.cpp Nimble without %s before touching the roster", async (missing, message) => {
+    const files = new Set(["/r/nimble/bin/python", "/r/source/scripts/systemone-nimble-llama.py", "/r/source/scripts/systemone-native-server.py",
+      "/m/Bespoke-Nimble-9B", "/r/llama/bin/llama-server", "/m/Nimble-Q8_0.gguf"]);
+    files.delete(missing);
+    const { deps, calls } = harness(BASE_CONFIG, { files });
+    await expect(applyManualPromotion(parseManualSpec(NIMBLE_LLAMA_SPEC_TEXT), deps)).rejects.toThrow(message);
     expect(calls.backups).toHaveLength(0);
   });
 
@@ -1184,4 +1267,169 @@ describe("interrupted promotion recovery (INFER-545)", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   }, 30_000);
+});
+
+describe("removing an entry (INFER-750)", () => {
+  const TWO = [
+    "healthCheckTimeout: 120",
+    "models:",
+    '  "keep-a":',
+    "    cmd: |",
+    "      /bin/llama-server -m /models/a.gguf",
+    "    ttl: 1800",
+    "",
+    "  # the big one: gone-1",
+    '  "gone-1":',
+    "    cmd: |",
+    "      /bin/llama-server -m /models/gone-1.gguf",
+    "    ttl: 1800",
+    "",
+    "  # b",
+    "  keep-b:",
+    "    cmd: /bin/llama-server",
+    "",
+  ].join("\n");
+
+  function removalDeps(opts: { text?: string; before?: string[]; after?: string[] | Error; restart?: number } = {}) {
+    let live = opts.text ?? TWO;
+    let backup: string | null = null;
+    let restarts = 0;
+    return {
+      state: () => ({ live, backup, restarts }),
+      deps: {
+        readConfig: () => live,
+        writeBackup: async (_id: string, content: string) => { backup = content; },
+        applyConfig: async (content: string) => { live = content; },
+        readBackConfig: () => live,
+        restoreBackup: async () => { live = backup!; },
+        runCommand: async () => { restarts += 1; return { code: restarts === 1 ? opts.restart ?? 0 : 0, stdout: "", stderr: "" }; },
+        modelsListed: async () => {
+          if (restarts !== 1) return opts.before ?? ["keep-a", "gone-1", "keep-b"];
+          const after = opts.after ?? ["keep-b", "keep-a"];
+          if (after instanceof Error) throw after;
+          return after;
+        },
+        sleep: async () => undefined,
+        now: () => new Date("2026-12-29T12:00:00Z"),
+        listTimeoutMs: 5,
+      },
+    };
+  }
+
+  it("takes out exactly the entry and leaves every other byte", () => {
+    const out = removeEntryBlock(TWO, "gone-1");
+    expect(TWO.split("\n").filter((l) => !out.split("\n").includes(l))).toEqual(['  "gone-1":', "      /bin/llama-server -m /models/gone-1.gguf"]);
+    expect(out).toContain('  "keep-a":\n    cmd: |\n      /bin/llama-server -m /models/a.gguf\n    ttl: 1800\n');
+    expect(out.endsWith("\n  # b\n  keep-b:\n    cmd: /bin/llama-server\n")).toBe(true);
+  });
+
+  it("refuses a missing entry, the only entry, and an id something else still names", () => {
+    expect(() => removeEntryBlock(TWO, "absent")).toThrow(/exactly one entry/);
+    expect(() => removeEntryBlock('models:\n  "gone-1":\n    cmd: x\n', "gone-1")).toThrow(/only entry/);
+    expect(() => removeEntryBlock(`hooks:\n  on_startup:\n    preload: [gone-1]\n${TWO}`, "gone-1")).toThrow(/still names/);
+    expect(() => removeEntryBlock(`groups:\n  g:\n    members:\n      - "gone-1"\n${TWO}`, "gone-1")).toThrow(/still names/);
+    expect(() => removeEntryBlock(TWO.replace("/models/a.gguf", "/models/gone-1/a.gguf"), "gone-1")).toThrow(/still names/);
+    // A longer id that merely starts with it is another model.
+    expect(() => removeEntryBlock(TWO.replaceAll("keep-b", "gone-1-q8"), "gone-1")).not.toThrow();
+  });
+
+  it("refuses while the config uses the entry's aliases or anchors", () => {
+    const withAlias = (aliases: string): string => TWO.replace('  "gone-1":\n', `  "gone-1":\n${aliases}`);
+    const group = "groups:\n  g:\n    members: [keep-a, big]\n";
+    for (const aliases of ["    aliases: [big]\n", '    aliases:\n      - "big"\n', "    aliases:\n    - other\n    - big # old name\n"]) {
+      expect(() => removeEntryBlock(group + withAlias(aliases), "gone-1")).toThrow(/one of its aliases/);
+      expect(() => removeEntryBlock(withAlias(aliases), "gone-1")).not.toThrow();
+    }
+    const anchored = TWO.replace("    cmd: |\n      /bin/llama-server -m /models/gone-1.gguf", "    cmd: &c /bin/x");
+    expect(() => removeEntryBlock(anchored.replace("cmd: /bin/llama-server\n", "cmd: *c\n"), "gone-1")).toThrow(/anchor/);
+    expect(() => removeEntryBlock(anchored, "gone-1")).not.toThrow();
+  });
+
+  it("takes the entry's own trailing comments with it, never into the previous command", () => {
+    const text = 'models:\n  "keep-a":\n    cmd: |\n      /bin/a\n  "gone-1":\n    cmd: |\n      /bin/b\n\n      # --flag\n\n  # next\n  keep-b:\n    cmd: x\n';
+    expect(removeEntryBlock(text, "gone-1")).toBe('models:\n  "keep-a":\n    cmd: |\n      /bin/a\n\n  # next\n  keep-b:\n    cmd: x\n');
+  });
+
+  it("leaves the next entry's comments, and names the line that blocks a removal", () => {
+    const text = TWO.replace("  # b\n", "  # b\n      # detail about b\n");
+    expect(removeEntryBlock(text, "gone-1")).toContain("  # b\n      # detail about b\n  keep-b:");
+    const shared = TWO.replace("/models/a.gguf", "/models/gone-1/a.gguf");
+    expect(() => removeEntryBlock(shared, "gone-1")).toThrow(/\(line 5\)/);
+  });
+
+  it("restarts once and succeeds when exactly the other models are listed", async () => {
+    const h = removalDeps();
+    await expect(applyManualRemoval("gone-1", h.deps)).resolves.toMatchObject({ key: "gone-1", restored: false });
+    expect(h.state()).toEqual({ live: removeEntryBlock(TWO, "gone-1"), backup: TWO, restarts: 1 });
+  });
+
+  it("restores the exact config when the restart fails, another model disappears, the entry stays or nothing answers", async () => {
+    for (const bad of [{ restart: 1 }, { after: ["keep-a"] }, { after: ["keep-a", "gone-1", "keep-b"] }, { after: [] }, { after: new Error("down") }]) {
+      const h = removalDeps(bad);
+      await expect(applyManualRemoval("gone-1", h.deps)).rejects.toBeInstanceOf(PromotionRolledBackError);
+      expect(h.state()).toMatchObject({ live: TWO, restarts: 2 });
+    }
+  });
+
+  it("writes nothing when the running service does not list the model", async () => {
+    const h = removalDeps({ before: ["keep-a", "keep-b"] });
+    await expect(applyManualRemoval("gone-1", h.deps)).rejects.toThrow(/does not list/);
+    expect(h.state()).toEqual({ live: TWO, backup: null, restarts: 0 });
+  });
+
+  describe("resident sets (INFER-746)", () => {
+    const SETS = [["keep-a", "gone-1"], ["gone-1", "keep-b"]];
+    const change = { sets: SETS, ttl: { "keep-a": 0 } };
+
+    it("writes the block before `models:`, reads it back, and takes it out again byte for byte", () => {
+      const out = applyResidentChange(TWO, change);
+      expect(residentSetsIn(out)).toEqual(SETS);
+      expect(residentSetsIn(TWO)).toEqual([]);
+      expect(out.indexOf("routing:")).toBeLessThan(out.indexOf("\nmodels:"));
+      expect(out).toContain('          s1: "m1 & m2"\n          s2: "m2 & m3"\n');
+      expect(out).toContain("/models/a.gguf\n    ttl: 0\n");
+      expect(applyResidentChange(out, change)).toBe(out);
+      expect(applyResidentChange(out, { sets: [], ttl: { "keep-a": 1800 } })).toBe(TWO);
+      expect(residentSetsIn(applyResidentChange(out, { sets: [["keep-a", "keep-b"]], ttl: {} }))).toEqual([["keep-a", "keep-b"]]);
+    });
+
+    it("refuses unknown models, an entry without a plain ttl, and grouping it did not write", () => {
+      expect(() => applyResidentChange(TWO, { sets: [["keep-a", "absent"]], ttl: {} })).toThrow(/not in the roster/);
+      expect(() => applyResidentChange(TWO, { sets: [], ttl: { "keep-b": 0 } })).toThrow(/exactly one plain 'ttl:'/);
+      for (const top of ["groups:\n  g: {}\n", "matrix:\n  sets: {}\n", "routing:\n  router: {}\n"]) {
+        expect(() => applyResidentChange(top + TWO, change), top).toThrow(/did not write/);
+        expect(() => residentSetsIn(top + TWO), top).toThrow(/did not write/);
+      }
+      const out = applyResidentChange(TWO, change);
+      expect(() => residentSetsIn(out.replace("m1 & m2", "m1 | m2"))).toThrow(/edited by hand/);
+      expect(() => residentSetsIn(out.replace("# END resident sets\n", ""))).toThrow(/did not write/);
+    });
+
+    it("refuses to leave ttl 0 on a model that is no longer in any set", () => {
+      const out = applyResidentChange(TWO, change);
+      expect(() => applyResidentChange(out, { sets: [], ttl: {} })).toThrow(/keeps ttl 0/);
+      expect(() => applyResidentChange(out, { sets: [["gone-1", "keep-b"]], ttl: {} })).toThrow(/'keep-a' leaves/);
+    });
+
+    it("does not remove an entry that a resident set names", () => {
+      expect(() => removeEntryBlock(applyResidentChange(TWO, change), "gone-1")).toThrow(/still names/);
+    });
+
+    it("keeps the change only when the same models are listed and the proof holds", async () => {
+      const all = ["keep-a", "gone-1", "keep-b"];
+      const good = removalDeps({ after: all });
+      let proofs = 0;
+      await expect(applyManualResidents(change, good.deps, async () => { proofs += 1; })).resolves.toMatchObject({ restored: false });
+      expect(good.state()).toEqual({ live: applyResidentChange(TWO, change), backup: TWO, restarts: 1 });
+      for (const [after, prove] of [[all, async () => { throw new Error("evicted"); }], [["keep-a"], async () => undefined]] as const) {
+        const bad = removalDeps({ after: [...after] });
+        await expect(applyManualResidents(change, bad.deps, prove)).rejects.toBeInstanceOf(PromotionRolledBackError);
+        expect(bad.state()).toMatchObject({ live: TWO, restarts: 2 });
+      }
+      const same = removalDeps({ text: applyResidentChange(TWO, change) });
+      await expect(applyManualResidents(change, same.deps, async () => { proofs += 1; })).resolves.toMatchObject({ unchanged: true });
+      expect(same.state().restarts).toBe(0);
+      expect(proofs).toBe(2);
+    });
+  });
 });

@@ -76,11 +76,16 @@ export function loadState(host: OpHost, runId: string): RunState | null {
   }
 }
 
+/** True for `<procedure>-<stamp>` only: `roster` must not adopt a `roster-rec`, `roster-rm` or `roster-res` run. */
+export function isRunOf(procedure: string, runId: string): boolean {
+  return runId.startsWith(`${procedure}-`) && /^\d/.test(runId.slice(procedure.length + 1));
+}
+
 /** Every run of a procedure, oldest first. */
 export function listRuns(host: OpHost, procedure: string): RunState[] {
   return host
     .list(join(opRoot(host), "runs"))
-    .filter((id) => id.startsWith(`${procedure}-`))
+    .filter((id) => isRunOf(procedure, id))
     .map((id) => loadState(host, id))
     .filter((s): s is RunState => s !== null);
 }

@@ -1,0 +1,16 @@
+{
+  "ticket": "INFER-746",
+  "action": "residents",
+  "sets": [
+    [
+      "qwen4-35b-a3b-loom",
+      "bespoke-nimble-9b"
+    ]
+  ],
+  "ttl": {
+    "qwen4-35b-a3b-loom": 0,
+    "bespoke-nimble-9b": 0
+  },
+  "minFreeGib": 20,
+  "windowSeconds": 1800
+}

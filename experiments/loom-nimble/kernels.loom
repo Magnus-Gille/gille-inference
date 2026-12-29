@@ -1,0 +1,413 @@
+// Kernels that make one reading of the state serve every question (INFER-749).
+//
+// An epoch holds at most 2048 tokens: first %prefix tokens of the shared text (0 when the text was read by earlier
+// epochs), then whole question endings ("segments"). Every segment continues from the end of the shared text and
+// never sees another segment. Input buffer, little-endian:
+//   0      i32[16]      [0] live tokens, [1] prefix tokens, [2] questions, [3] options, [4] KV slot of token 0,
+//                       [6] 1 when later epochs need the state at the end of the prefix
+//   64     i32[2048]    token IDs
+//   8256   i32[2048]    first token of the token's segment; 0 for prefix tokens
+//   16448  i32[16][4]   per question: last token, first option, options, 0
+//   16704  i32[4080][2] per option: candidate token ID, question
+//
+// g_gdn_conv_silu, g_gdn_save_conv_tail and g_gdn_prefill_recurrence are changed copies of the kernels with those
+// names in aegisofpaean/Cloudflare_clef-flash-GGUF-loom (Apache-2.0). g_beta_alpha and the answer kernels are new.
+// The GGUF stores the query, key, value and gate matrices of a recurrent layer as one, so %qkv has 12,288 values per
+// token and the last 4,096 are the gate.
+
+// [first token of the segment, prefix tokens before it in this epoch] for one token.
+func.def inline @g_segment(%input: buffer, %tok: index) -> (i32, i32) {
+  %zero = index.constant 0 : offset
+  %off_seg = index.constant 8256 : offset
+  %c0_i32 = scalar.constant 0 : i32
+  %hdr = buffer.view %input[%zero] : buffer -> view<16xi32>
+  %prefix = view.load %hdr[1] : view<16xi32> -> i32
+  %segs = buffer.view %input[%off_seg] : buffer -> view<2048xi32>
+  %tok_b = index.assume %tok [range(%tok, 0, 2047)] : index
+  %start_raw = view.load %segs[%tok_b] : view<2048xi32> -> i32
+  %start = scalar.assume %start_raw [range(%start_raw, 0, 2047)] : i32
+  %tok32 = index.cast %tok_b : index to i32
+  %in_prefix = scalar.cmpi ult, %tok32, %prefix : i32
+  %before_raw = scf.select %in_prefix, %c0_i32, %prefix : i32
+  %before = scalar.assume %before_raw [range(%before_raw, 0, 2048)] : i32
+  func.return %start, %before : i32, i32
+}
+
+// The convolution's input %back tokens before %tok: in the segment, then in the prefix, then in the saved tail.
+func.def inline @g_conv_before(%qkv: buffer, %tail: buffer, %tail_off: offset, %tokens: index, %ch: index, %tok: index, %start: i32, %before: i32, %back: i32, %has_prev: i1) -> (f32) {
+  %zero = index.constant 0 : offset
+  %zero_f = scalar.constant 0.0 : f32
+  %c3_i32 = scalar.constant 3 : i32
+  %qkv_view = buffer.view %qkv[%zero] : buffer -> view<[%tokens]x12288xf32>
+  %tok32 = index.cast %tok : index to i32
+  %inside = scalar.subi %tok32, %start : i32
+  %in_segment = scalar.cmpi uge, %inside, %back : i32
+  %own = scalar.subi %tok32, %back : i32
+  %reach = scalar.addi %inside, %before : i32
+  %in_prefix = scalar.cmpi uge, %reach, %back : i32
+  %shared = scalar.subi %reach, %back : i32
+  %here = scalar.ori %in_segment, %in_prefix : i1
+  %at32 = scf.select %in_segment, %own, %shared : i32
+  %value = scf.if %here -> (f32) {
+    %at_b = scalar.assume %at32 [range(%at32, 0, 2047)] : i32
+    %at_i = index.cast %at_b : i32 to index
+    %at = index.assume %at_i [lt(%at_i, %tokens)] : index
+    %v = view.load %qkv_view[%at, %ch] : view<[%tokens]x12288xf32> -> f32
+    scf.yield %v : f32
+  } else {
+    %old = scf.if %has_prev -> (f32) {
+      %tail_view = buffer.view %tail[%tail_off] : buffer -> view<3x8192xf32>
+      %slot32 = scalar.addi %shared, %c3_i32 : i32
+      %slot_b = scalar.assume %slot32 [range(%slot32, 0, 2)] : i32
+      %slot = index.cast %slot_b : i32 to index
+      %v = view.load %tail_view[%slot, %ch] : view<3x8192xf32> -> f32
+      scf.yield %v : f32
+    } else {
+      scf.yield %zero_f : f32
+    }
+    scf.yield %old : f32
+  }
+  func.return %value : f32
+}
+
+kernel.def export("g_gdn_conv_silu") @g_gdn_conv_silu(%tokens: index) {
+  %c1 = index.constant 1 : index
+  %c4 = index.constant 4 : index
+  %c256 = index.constant 256 : index
+  kernel.launch.config workgroups(%tokens, %c4, %c1) workgroup_size(%c256, %c1, %c1) : index
+} launch(%tokens_arg: index, %input: buffer, %qkv: buffer, %w: buffer, %storage: buffer, %gdn_idx_arg: index, %out: buffer) {
+  %tokens = index.assume %tokens_arg [range(%tokens_arg, 64, 2048)] : index
+  %gdn_idx = index.assume %gdn_idx_arg [range(%gdn_idx_arg, 0, 23)] : index
+  %tok_id = kernel.workgroup.id<x> : index
+  %tok = index.assume %tok_id [lt(%tok_id, %tokens)] : index
+  %blk_id = kernel.workgroup.id<y> : index
+  %blk = index.assume %blk_id [range(%blk_id, 0, 3)] : index
+  %tid_id = kernel.workitem.id<x> : index
+  %tid = index.assume %tid_id [range(%tid_id, 0, 255)] : index
+  %zero = index.constant 0 : offset
+  %c256 = index.constant 256 : index
+  %c2048 = index.constant 2048 : index
+  %c0_i32 = scalar.constant 0 : i32
+  %b1 = scalar.constant 1 : i32
+  %b2 = scalar.constant 2 : i32
+  %b3 = scalar.constant 3 : i32
+  %hdr = buffer.view %input[%zero] : buffer -> view<16xi32>
+  %active32 = view.load %hdr[0] : view<16xi32> -> i32
+  %cursor32 = view.load %hdr[4] : view<16xi32> -> i32
+  %active_b = scalar.assume %active32 [range(%active32, 1, 2048)] : i32
+  %active = index.cast %active_b : i32 to index
+  %is_live = index.cmp ult, %tok, %active : index
+  %has_prev = scalar.cmpi ugt, %cursor32, %c0_i32 : i32
+  scf.if %is_live {
+    %start, %before = func.call @g_segment(%input, %tok) : (buffer, index) -> (i32, i32)
+    %tail_base = index.constant 50331648 : offset
+    %tail_stride = index.constant 98304 : offset
+    %tail_loff = index.scale %gdn_idx, %tail_stride : index, offset -> offset
+    %tail_off = index.add %tail_base, %tail_loff : offset
+    %qkv_view = buffer.view %qkv[%zero] : buffer -> view<[%tokens]x12288xf32>
+    %w_view = buffer.view %w[%zero] : buffer -> view<8192x4xf32>
+    %out_view = buffer.view %out[%zero] : buffer -> view<[%tokens]x8192xf32>
+    %cbase = index.mul %blk, %c2048 : index
+    %cend = index.add %cbase, %c2048 : index
+    %cstart = index.add %cbase, %tid : index
+    scf.for %c = [%cstart to %cend step %c256] {
+      %ch = index.assume %c [range(%c, 0, 8191)] : index
+      %w0 = view.load %w_view[%ch, 0] : view<8192x4xf32> -> f32
+      %w1 = view.load %w_view[%ch, 1] : view<8192x4xf32> -> f32
+      %w2 = view.load %w_view[%ch, 2] : view<8192x4xf32> -> f32
+      %w3 = view.load %w_view[%ch, 3] : view<8192x4xf32> -> f32
+      %x0 = func.call @g_conv_before(%qkv, %storage, %tail_off, %tokens, %ch, %tok, %start, %before, %b3, %has_prev) : (buffer, buffer, offset, index, index, index, i32, i32, i32, i1) -> (f32)
+      %x1 = func.call @g_conv_before(%qkv, %storage, %tail_off, %tokens, %ch, %tok, %start, %before, %b2, %has_prev) : (buffer, buffer, offset, index, index, index, i32, i32, i32, i1) -> (f32)
+      %x2 = func.call @g_conv_before(%qkv, %storage, %tail_off, %tokens, %ch, %tok, %start, %before, %b1, %has_prev) : (buffer, buffer, offset, index, index, index, i32, i32, i32, i1) -> (f32)
+      %x3 = view.load %qkv_view[%tok, %ch] : view<[%tokens]x12288xf32> -> f32
+      %a0 = scalar.mulf %w0, %x0 : f32
+      %a1 = scalar.fmaf %w1, %x1, %a0 : f32
+      %a2 = scalar.fmaf %w2, %x2, %a1 : f32
+      %a3 = scalar.fmaf %w3, %x3, %a2 : f32
+      %sig = scalar.logisticf<afn> %a3 : f32
+      %silu = scalar.mulf %a3, %sig : f32
+      view.store %silu, %out_view[%tok, %ch] : f32, view<[%tokens]x8192xf32>
+    }
+  }
+  kernel.return
+}
+
+// Save the last 3 prefix tokens for later epochs. The control program gives such an epoch 3 or more prefix tokens.
+kernel.def export("g_gdn_save_conv_tail") @g_gdn_save_conv_tail() {
+  %c1 = index.constant 1 : index
+  %c3 = index.constant 3 : index
+  %c4 = index.constant 4 : index
+  %c256 = index.constant 256 : index
+  kernel.launch.config workgroups(%c3, %c4, %c1) workgroup_size(%c256, %c1, %c1) : index
+} launch(%tokens_arg: index, %input: buffer, %qkv: buffer, %storage: buffer, %gdn_idx_arg: index) {
+  %tokens = index.assume %tokens_arg [range(%tokens_arg, 64, 2048)] : index
+  %gdn_idx = index.assume %gdn_idx_arg [range(%gdn_idx_arg, 0, 23)] : index
+  %slot_id = kernel.workgroup.id<x> : index
+  %slot = index.assume %slot_id [range(%slot_id, 0, 2)] : index
+  %blk_id = kernel.workgroup.id<y> : index
+  %blk = index.assume %blk_id [range(%blk_id, 0, 3)] : index
+  %tid_id = kernel.workitem.id<x> : index
+  %tid = index.assume %tid_id [range(%tid_id, 0, 255)] : index
+  %zero = index.constant 0 : offset
+  %c3 = index.constant 3 : index
+  %c256 = index.constant 256 : index
+  %c2048 = index.constant 2048 : index
+  %c0_i32 = scalar.constant 0 : i32
+  %hdr = buffer.view %input[%zero] : buffer -> view<16xi32>
+  %prefix32 = view.load %hdr[1] : view<16xi32> -> i32
+  %save32 = view.load %hdr[6] : view<16xi32> -> i32
+  %need_save = scalar.cmpi ne, %save32, %c0_i32 : i32
+  scf.if %need_save {
+    %prefix_b = scalar.assume %prefix32 [range(%prefix32, 3, 2048)] : i32
+    %prefix = index.cast %prefix_b : i32 to index
+    %base_t = index.sub %prefix, %c3 : index
+    %src_t_raw = index.add %base_t, %slot : index
+    %src_t = index.assume %src_t_raw [lt(%src_t_raw, %tokens)] : index
+    %tail_base = index.constant 50331648 : offset
+    %tail_stride = index.constant 98304 : offset
+    %tail_loff = index.scale %gdn_idx, %tail_stride : index, offset -> offset
+    %tail_off = index.add %tail_base, %tail_loff : offset
+    %tail_view = buffer.view %storage[%tail_off] : buffer -> view<3x8192xf32>
+    %qkv_view = buffer.view %qkv[%zero] : buffer -> view<[%tokens]x12288xf32>
+    %cbase = index.mul %blk, %c2048 : index
+    %cend = index.add %cbase, %c2048 : index
+    %cstart = index.add %cbase, %tid : index
+    scf.for %c = [%cstart to %cend step %c256] {
+      %ch = index.assume %c [range(%c, 0, 8191)] : index
+      %v = view.load %qkv_view[%src_t, %ch] : view<[%tokens]x12288xf32> -> f32
+      view.store %v, %tail_view[%slot, %ch] : f32, view<3x8192xf32>
+    }
+  }
+  kernel.return
+}
+
+// The write gate (matrix rows 0-31) and the decay (rows 32-63) of a recurrent layer, from one Q8_0 matrix.
+kernel.def export("g_beta_alpha") @g_beta_alpha(%tokens: index) {
+  %c1 = index.constant 1 : index
+  %c8 = index.constant 8 : index
+  %c256 = index.constant 256 : index
+  kernel.launch.config workgroups(%tokens, %c8, %c1) workgroup_size(%c256, %c1, %c1) : index
+} launch(%tokens_arg: index, %input: buffer, %h: buffer, %w: buffer, %alpha: buffer, %beta: buffer) {
+  %tokens = index.assume %tokens_arg [range(%tokens_arg, 64, 2048)] : index
+  %tok_id = kernel.workgroup.id<x> : index
+  %tok = index.assume %tok_id [lt(%tok_id, %tokens)] : index
+  %group_id = kernel.workgroup.id<y> : index
+  %group = index.assume %group_id [range(%group_id, 0, 7)] : index
+  %wave_id = kernel.subgroup.id : index
+  %wave = index.assume %wave_id [range(%wave_id, 0, 7)] : index
+  %lane_id = kernel.subgroup.lane.id : index
+  %lane = index.assume %lane_id [range(%lane_id, 0, 31)] : index
+  %zero = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c8 = index.constant 8 : index
+  %c32 = index.constant 32 : index
+  %c128 = index.constant 128 : index
+  %zero_f = scalar.constant 0.0 : f32
+  %hdr = buffer.view %input[%zero] : buffer -> view<16xi32>
+  %active32 = view.load %hdr[0] : view<16xi32> -> i32
+  %active_b = scalar.assume %active32 [range(%active32, 1, 2048)] : i32
+  %active = index.cast %active_b : i32 to index
+  %is_live = index.cmp ult, %tok, %active : index
+  scf.if %is_live {
+    %row_v = index.madd %group, %c8, %wave : index
+    %row = index.assume %row_v [range(%row_v, 0, 63)] : index
+    %row_stride = index.constant 4352 : offset
+    %blk_stride = index.constant 34 : offset
+    %row_off = index.scale %row, %row_stride : index, offset -> offset
+    %h_view = buffer.view %h[%zero] : buffer -> view<[%tokens]x128x32xf32>
+    %loc = scf.for %b = [%lane to %c128 step %c32](%acc = %zero_f : f32) -> (f32) {
+      %blk = index.assume %b [range(%b, 0, 127)] : index
+      %blk_off = index.scale %blk, %blk_stride : index, offset -> offset
+      %src = index.add %row_off, %blk_off : offset
+      %values = func.call @g_q8_0_values(%w, %src) : (buffer, offset) -> (vector<32xf32>)
+      %hv = vector.load %h_view[%tok, %blk, %c0] : view<[%tokens]x128x32xf32> -> vector<32xf32>
+      %prod = vector.mulf %values, %hv : vector<32xf32>
+      %s = vector.reduce<addf> %prod, %acc : vector<32xf32>, f32
+      scf.yield %s : f32
+    }
+    %tot = kernel.subgroup.reduce<addf> %loc : f32
+    %first = index.cmp eq, %lane, %c0 : index
+    scf.if %first {
+      %col_v = index.rem %row, %c32 : index
+      %col = index.assume %col_v [range(%col_v, 0, 31)] : index
+      %is_beta = index.cmp ult, %row, %c32 : index
+      %a_view = buffer.view %alpha[%zero] : buffer -> view<[%tokens]x32xf32>
+      %b_view = buffer.view %beta[%zero] : buffer -> view<[%tokens]x32xf32>
+      scf.if %is_beta {
+        view.store %tot, %b_view[%tok, %col] : f32, view<[%tokens]x32xf32>
+      } else {
+        view.store %tot, %a_view[%tok, %col] : f32, view<[%tokens]x32xf32>
+      }
+    }
+  }
+  kernel.return
+}
+
+// RMSNorm (eps=1e-6) of the last token of every question: hq[question, 0..4095].
+kernel.def export("g_answer_norm") @g_answer_norm() {
+  %c1 = index.constant 1 : index
+  %c16 = index.constant 16 : index
+  %c256 = index.constant 256 : index
+  kernel.launch.config workgroups(%c16, %c1, %c1) workgroup_size(%c256, %c1, %c1) : index
+} launch(%tokens_arg: index, %input: buffer, %x: buffer, %w: buffer, %out: buffer) {
+  %tokens = index.assume %tokens_arg [range(%tokens_arg, 64, 2048)] : index
+  %q_id = kernel.workgroup.id<x> : index
+  %q = index.assume %q_id [range(%q_id, 0, 15)] : index
+  %tid_id = kernel.workitem.id<x> : index
+  %tid = index.assume %tid_id [range(%tid_id, 0, 255)] : index
+  %zero = index.constant 0 : offset
+  %off_q = index.constant 16448 : offset
+  %c0 = index.constant 0 : index
+  %c256 = index.constant 256 : index
+  %c1024 = index.constant 1024 : index
+  %zero_f = scalar.constant 0.0 : f32
+  %hdr = buffer.view %input[%zero] : buffer -> view<16xi32>
+  %count32 = view.load %hdr[2] : view<16xi32> -> i32
+  %q32 = index.cast %q : index to i32
+  %is_live = scalar.cmpi ult, %q32, %count32 : i32
+  scf.if %is_live {
+    %questions = buffer.view %input[%off_q] : buffer -> view<16x4xi32>
+    %last32 = view.load %questions[%q, 0] : view<16x4xi32> -> i32
+    %last_b = scalar.assume %last32 [range(%last32, 0, 2047)] : i32
+    %last_i = index.cast %last_b : i32 to index
+    %last = index.assume %last_i [lt(%last_i, %tokens)] : index
+    %x_view = buffer.view %x[%zero] : buffer -> view<[%tokens]x1024x4xf32>
+    %w_view = buffer.view %w[%zero] : buffer -> view<1024x4xf32>
+    %o_view = buffer.view %out[%zero] : buffer -> view<16x1024x4xf32>
+    %loc = scf.for %g = [%tid to %c1024 step %c256](%acc = %zero_f : f32) -> (f32) {
+      %bg = index.assume %g [range(%g, 0, 1023)] : index
+      %v = vector.load %x_view[%last, %bg, %c0] : view<[%tokens]x1024x4xf32> -> vector<4xf32>
+      %sq = vector.mulf %v, %v : vector<4xf32>
+      %s = vector.reduce<addf> %sq, %acc : vector<4xf32>, f32
+      scf.yield %s : f32
+    }
+    %tot = kernel.workgroup.reduce<addf> %loc : f32
+    %inv_n = scalar.constant 0.000244140625 : f32
+    %eps = scalar.constant 1e-06 : f32
+    %mean_sq = scalar.fmaf %tot, %inv_n, %eps : f32
+    %inv = scalar.rsqrtf %mean_sq : f32
+    %inv4 = vector.splat %inv : vector<4xf32>
+    scf.for %g = [%tid to %c1024 step %c256] {
+      %bg = index.assume %g [range(%g, 0, 1023)] : index
+      %v = vector.load %x_view[%last, %bg, %c0] : view<[%tokens]x1024x4xf32> -> vector<4xf32>
+      %wv = vector.load %w_view[%bg, %c0] : view<1024x4xf32> -> vector<4xf32>
+      %vn = vector.mulf %v, %inv4 : vector<4xf32>
+      %vo = vector.mulf %vn, %wv : vector<4xf32>
+      vector.store %vo, %o_view[%q, %bg, %c0] : vector<4xf32>, view<16x1024x4xf32>
+    }
+  }
+  kernel.return
+}
+
+// logits[option] = hq[its question] . output.weight[its token] (Q8_0 row: 128 blocks of 34 bytes, 4 per lane).
+kernel.def export("g_answer_logits") @g_answer_logits() {
+  %c1 = index.constant 1 : index
+  %c32 = index.constant 32 : index
+  %options = index.constant 4080 : index
+  kernel.launch.config workgroups(%options, %c1, %c1) workgroup_size(%c32, %c1, %c1) : index
+} launch(%input: buffer, %hq: buffer, %table: buffer, %logits: buffer) {
+  %o_id = kernel.workgroup.id<x> : index
+  %o = index.assume %o_id [range(%o_id, 0, 4079)] : index
+  %lane_id = kernel.workitem.id<x> : index
+  %lane = index.assume %lane_id [range(%lane_id, 0, 31)] : index
+  %zero = index.constant 0 : offset
+  %off_o = index.constant 16704 : offset
+  %c0 = index.constant 0 : index
+  %c32 = index.constant 32 : index
+  %c128 = index.constant 128 : index
+  %zero_f = scalar.constant 0.0 : f32
+  %hdr = buffer.view %input[%zero] : buffer -> view<16xi32>
+  %count32 = view.load %hdr[3] : view<16xi32> -> i32
+  %o32 = index.cast %o : index to i32
+  %is_live = scalar.cmpi ult, %o32, %count32 : i32
+  scf.if %is_live {
+    %options = buffer.view %input[%off_o] : buffer -> view<4080x2xi32>
+    %id32 = view.load %options[%o, 0] : view<4080x2xi32> -> i32
+    %q32 = view.load %options[%o, 1] : view<4080x2xi32> -> i32
+    %id_b = scalar.assume %id32 [range(%id32, 0, 248319)] : i32
+    %q_b = scalar.assume %q32 [range(%q32, 0, 15)] : i32
+    %id = index.cast %id_b : i32 to index
+    %q = index.cast %q_b : i32 to index
+    %row_stride = index.constant 4352 : offset
+    %blk_stride = index.constant 34 : offset
+    %row_off = index.scale %id, %row_stride : index, offset -> offset
+    %h_view = buffer.view %hq[%zero] : buffer -> view<16x128x32xf32>
+    %l_view = buffer.view %logits[%zero] : buffer -> view<4080xf32>
+    %loc = scf.for %b = [%lane to %c128 step %c32](%acc = %zero_f : f32) -> (f32) {
+      %blk = index.assume %b [range(%b, 0, 127)] : index
+      %blk_off = index.scale %blk, %blk_stride : index, offset -> offset
+      %src = index.add %row_off, %blk_off : offset
+      %row = func.call @g_q8_0_values(%table, %src) : (buffer, offset) -> (vector<32xf32>)
+      %h = vector.load %h_view[%q, %blk, %c0] : view<16x128x32xf32> -> vector<32xf32>
+      %prod = vector.mulf %row, %h : vector<32xf32>
+      %s = vector.reduce<addf> %prod, %acc : vector<32xf32>, f32
+      scf.yield %s : f32
+    }
+    %tot = kernel.subgroup.reduce<addf> %loc : f32
+    %first = index.cmp eq, %lane, %c0 : index
+    scf.if %first {
+      view.store %tot, %l_view[%o] : f32, view<4080xf32>
+    }
+  }
+  kernel.return
+}
+
+// Softmax over each question's own options, in request order.
+kernel.def export("g_answer_softmax") @g_answer_softmax() {
+  %c1 = index.constant 1 : index
+  %c16 = index.constant 16 : index
+  %c32 = index.constant 32 : index
+  kernel.launch.config workgroups(%c16, %c1, %c1) workgroup_size(%c32, %c1, %c1) : index
+} launch(%input: buffer, %logits: buffer, %out: buffer) {
+  %q_id = kernel.workgroup.id<x> : index
+  %q = index.assume %q_id [range(%q_id, 0, 15)] : index
+  %lane_id = kernel.workitem.id<x> : index
+  %lane = index.assume %lane_id [range(%lane_id, 0, 31)] : index
+  %zero = index.constant 0 : offset
+  %off_q = index.constant 16448 : offset
+  %c32 = index.constant 32 : index
+  %zero_f = scalar.constant 0.0 : f32
+  %low = scalar.constant -3.0e38 : f32
+  %hdr = buffer.view %input[%zero] : buffer -> view<16xi32>
+  %count32 = view.load %hdr[2] : view<16xi32> -> i32
+  %q32 = index.cast %q : index to i32
+  %is_live = scalar.cmpi ult, %q32, %count32 : i32
+  scf.if %is_live {
+    %questions = buffer.view %input[%off_q] : buffer -> view<16x4xi32>
+    %first32 = view.load %questions[%q, 1] : view<16x4xi32> -> i32
+    %width32 = view.load %questions[%q, 2] : view<16x4xi32> -> i32
+    %first_b = scalar.assume %first32 [range(%first32, 0, 4079)] : i32
+    %width_b = scalar.assume %width32 [range(%width32, 1, 255)] : i32
+    %first = index.cast %first_b : i32 to index
+    %width = index.cast %width_b : i32 to index
+    %end = index.add %first, %width : index
+    %from = index.add %first, %lane : index
+    %l_view = buffer.view %logits[%zero] : buffer -> view<4080xf32>
+    %o_view = buffer.view %out[%zero] : buffer -> view<4080xf32>
+    %max_loc = scf.for %i = [%from to %end step %c32](%acc = %low : f32) -> (f32) {
+      %o = index.assume %i [range(%i, 0, 4079)] : index
+      %v = view.load %l_view[%o] : view<4080xf32> -> f32
+      %m = scalar.maxnumf %acc, %v : f32
+      scf.yield %m : f32
+    }
+    %max = kernel.subgroup.reduce<maxnumf> %max_loc : f32
+    %sum_loc = scf.for %i = [%from to %end step %c32](%acc = %zero_f : f32) -> (f32) {
+      %o = index.assume %i [range(%i, 0, 4079)] : index
+      %v = view.load %l_view[%o] : view<4080xf32> -> f32
+      %d = scalar.subf %v, %max : f32
+      %e = scalar.expf<afn> %d : f32
+      %s = scalar.addf %acc, %e : f32
+      scf.yield %s : f32
+    }
+    %sum = kernel.subgroup.reduce<addf> %sum_loc : f32
+    scf.for %i = [%from to %end step %c32] {
+      %o = index.assume %i [range(%i, 0, 4079)] : index
+      %v = view.load %l_view[%o] : view<4080xf32> -> f32
+      %d = scalar.subf %v, %max : f32
+      %e = scalar.expf<afn> %d : f32
+      %p = scalar.divf %e, %sum : f32
+      view.store %p, %o_view[%o] : f32, view<4080xf32>
+    }
+  }
+  kernel.return
+}

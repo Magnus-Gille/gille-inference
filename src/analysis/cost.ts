@@ -27,11 +27,17 @@ export interface CostComparisonItem {
   /** Purchase / depreciationMonths + electricity (or monthlyRentalSEK + electricity). */
   monthlyAmortizedSEK: number;
   /**
-   * Months until hardware becomes cheaper than API, or null if API is always
-   * cheaper (or hardware cost >= API cost from month 1).
+   * Months until the monthly saving (API cost minus running cost: electricity
+   * plus monthly rental when present) offsets the upfront purchase price, or
+   * null when the saving is not positive. Options with no purchase price
+   * (rental/cloud) break even immediately: 0.
    */
   breakEvenMonths: number | null;
-  /** Cumulative savings after 36 months (negative = loss compared to API). */
+  /**
+   * Cumulative savings after 36 months: 36 × monthly saving (API cost minus
+   * running cost) minus the purchase price, counted exactly once.
+   * Negative = loss compared to API.
+   */
   savingsAfter36Months: number;
 }
 
@@ -175,29 +181,30 @@ export function calculateCostComparison(
     );
 
     const hardwareOptions: CostComparisonItem[] = HARDWARE_OPTIONS.map((hw) => {
-      const hwMonthlyCost = monthlyAmortizedCostSEK(hw);
-      const monthlySaving = apiCost - hwMonthlyCost;
+      // Monthly running cost: electricity plus the monthly rental when there
+      // is one. No part of the purchase price — it is counted exactly once,
+      // as the upfront amount in savingsAfter36Months and as the numerator of
+      // breakEvenMonths (not amortized into the monthly cost here).
+      const monthlyRunningCost =
+        hw.monthlyElectricitySEK + (hw.monthlyRentalSEK ?? 0);
+      const monthlySaving = apiCost - monthlyRunningCost;
 
       let breakEvenMonths: number | null = null;
-      if (monthlySaving > 0 && hw.purchasePriceSEK > 0) {
-        // Months until cumulative savings offset the upfront purchase.
+      if (monthlySaving > 0) {
+        // Months until the monthly saving offsets the upfront purchase.
+        // Options with no purchase price (rental/cloud) break even
+        // immediately: 0 / saving === 0.
         breakEvenMonths = hw.purchasePriceSEK / monthlySaving;
-      }
-      // For rental/cloud options (purchasePriceSEK === 0) break-even is
-      // immediate if the monthly rental is cheaper than API — so 0.
-      if (monthlySaving > 0 && hw.purchasePriceSEK === 0) {
-        breakEvenMonths = 0;
       }
 
       // Cumulative savings after 36 months vs continuing to pay API.
-      // savingsAfter36Months = total_api_cost - total_hw_cost - upfront
-      // = monthlySaving * 36 - purchasePriceSEK
+      // savingsAfter36Months = monthlySaving * 36 - purchasePriceSEK
       const savingsAfter36Months =
         monthlySaving * 36 - hw.purchasePriceSEK;
 
       return {
         hardware: hw,
-        monthlyAmortizedSEK: hwMonthlyCost,
+        monthlyAmortizedSEK: monthlyAmortizedCostSEK(hw),
         breakEvenMonths,
         savingsAfter36Months,
       };

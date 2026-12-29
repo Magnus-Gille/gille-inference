@@ -1,4 +1,5 @@
 import { parseSpeechSocket } from "./speech.js";
+import { loadEnergyConfig, type EnergyConfig } from "./energy.js";
 import { loadRenderJobsConfig, type RenderJobsConfig } from "./render-jobs.js";
 import { parseGpuModelGttMinBytes, parseGpuUnattributedBaselineBytes } from "./gpu-attribution.js";
 import { loadEnv } from "../env.js";
@@ -13,6 +14,7 @@ import {
 } from "./review-cascade-shadow.js";
 import { sanitizeTraceIdentity } from "./tracing.js";
 import { parseEvalCpuModels, parsePositiveInt, type EvalCpuModel } from "./eval-cpu-lane.js";
+import { parseResidentLaneModel, parseResidentSets } from "./resident-lane.js";
 import { KNOWN_DECISION_MODEL_IDS } from "./systemone-request.js";
 import {
   parseServedModelAliases,
@@ -285,6 +287,18 @@ export interface HomeserverConfig {
    * (root:gateway group 0640). Default /etc/gille-inference/eval-cpu/keys.
    */
   evalCpuKeyDir: string;
+  /**
+   * `HOMESERVER_RESIDENT_SETS` (INFER-746): models llama-swap keeps loaded together, as `a+b,a+c`. Must
+   * match the `matrix` in the live llama-swap config. Empty (default): one model at a time.
+   */
+  residentSets?: string[][];
+  /**
+   * `HOMESERVER_RESIDENT_LANE_MODEL` (INFER-746): the decision model that is always loaded and gets its own
+   * slot instead of one of the shared ones. Null (default): it shares them.
+   */
+  residentLaneModel?: string | null;
+  /** `HOMESERVER_RESIDENT_LANE_QUEUE_MS`: how long a guest may wait for that slot (default 10000). */
+  residentLaneQueueMs?: number;
   /** `HOMESERVER_EVAL_CPU_MAX_INFLIGHT`: concurrent CPU eval-lane requests in total (default 4). */
   evalCpuMaxInflight: number;
   /** `HOMESERVER_EVAL_CPU_MIN_AVAILABLE_GIB` as bytes: free-memory floor for the lane (default 8 GiB). */
@@ -444,6 +458,8 @@ export interface HomeserverConfig {
    * ownerRequestLog above, which captures CONTENT and is strictly owner-only.
    */
   requestLog: "on" | "off";
+  /** INFER-747: energy per request from the SoC power sensor; see docs/energy-methodology.md. */
+  energy: EnergyConfig;
   /**
    * INFER-573: asynchronous owner ask jobs (submit_batch / job_status / job_result / job_cancel /
    * list_jobs). Default "on"; "off" hides the tools and refuses them. Jobs live in memory only.
@@ -724,6 +740,7 @@ function loadHostMemoryAdmissionConfig(): HostMemoryAdmissionConfig {
     mode: parseHostMemoryMode(process.env["HOMESERVER_HOST_MEMORY_ADMISSION"]),
     modelBudgetBytes: budgets,
     modelReclaimBytes: reclaim,
+    residentSets: parseResidentSets(process.env["HOMESERVER_RESIDENT_SETS"]),
     reserveBytes: Math.round(Math.max(0, reserveGib) * 1024 ** 3),
     retryAfterSeconds: Math.max(1, Math.round(retryAfter)),
     gpuUnattributedBaselineBytes: parseGpuUnattributedBaselineBytes(process.env["HOMESERVER_GPU_UNATTRIBUTED_BASELINE_GIB"]),
@@ -918,6 +935,7 @@ export function loadConfig(): HomeserverConfig {
     [...gpuSystemOneModels, ...KNOWN_DECISION_MODEL_IDS, ...embeddingModels, "embeddinggemma-2",
       ...envList("HOMESERVER_GRANT_ONLY_MODELS")],
     process.env["HOMESERVER_EVAL_CPU_SOCKET_DIR"] || undefined);
+  const residentSets = parseResidentSets(process.env["HOMESERVER_RESIDENT_SETS"]);
   _config = {
     lmStudioBaseUrl: lmBase,
     backend: "llamaswap",
@@ -925,6 +943,9 @@ export function loadConfig(): HomeserverConfig {
     servedModelIdentity: parseServedModelIdentityMode(process.env[SERVED_MODEL_IDENTITY_MODE_ENV]),
     systemOneModels: [...gpuSystemOneModels, ...evalCpuModels.map((m) => m.id)],
     evalCpuModels,
+    residentSets,
+    residentLaneModel: parseResidentLaneModel(process.env["HOMESERVER_RESIDENT_LANE_MODEL"], gpuSystemOneModels, residentSets),
+    residentLaneQueueMs: parsePositiveInt("HOMESERVER_RESIDENT_LANE_QUEUE_MS", process.env["HOMESERVER_RESIDENT_LANE_QUEUE_MS"], 10_000, 60_000),
     evalCpuKeyDir: process.env["HOMESERVER_EVAL_CPU_KEY_DIR"] ?? "/etc/gille-inference/eval-cpu/keys",
     evalCpuMaxInflight: parsePositiveInt("HOMESERVER_EVAL_CPU_MAX_INFLIGHT", process.env["HOMESERVER_EVAL_CPU_MAX_INFLIGHT"], 4, 16),
     evalCpuMinAvailableBytes: parsePositiveInt("HOMESERVER_EVAL_CPU_MIN_AVAILABLE_GIB",
@@ -1097,6 +1118,7 @@ export function loadConfig(): HomeserverConfig {
     ownerRequestLog:
       (process.env["HOMESERVER_OWNER_REQUEST_LOG"] ?? "on") === "off" ? "off" : "on",
     requestLog: (process.env["HOMESERVER_REQUEST_LOG"] ?? "on") === "off" ? "off" : "on",
+    energy: loadEnergyConfig(),
     delegateJobs: (process.env["HOMESERVER_DELEGATE_JOBS"] ?? "on") === "off" ? "off" : "on",
     // The upper bound is the longest timer Node can set (about 24 days); a longer one would fire at once.
     delegateJobQueueMaxMs: Math.min(2 ** 31 - 1, Math.max(1_000, Math.floor(envNum("HOMESERVER_DELEGATE_JOB_QUEUE_MAX_MS", 15 * 60_000)))),

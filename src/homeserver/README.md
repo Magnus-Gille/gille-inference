@@ -176,6 +176,7 @@ NODE_OPTIONS=--no-deprecation tsx src/homeserver/cli.ts \
 | `GET /host` | none | Serves the owner's host overview page (INFER-601; Swedish, static HTML with the same hash-pinned CSP as `/voice`, no microphone). It holds no host data and no credential: the owner pastes a key, kept in `sessionStorage` (or `localStorage` with "Kom ihåg"), and the page reads `GET /ops/host` once a minute while visible. Per-IP throttled. |
 | `POST /portal/redeem` | none (the **code** is the credential) | `{code}` → `200 {key, alias, model, models, creditLimit}` (`Cache-Control: no-store`). Trades a one-time invite code for a freshly minted key. Uniform `409 invite_invalid` for an unknown **or** already-used code (identical body — no enumeration oracle); `400` for a missing code. Per-IP throttled (`HOMESERVER_REDEEM_RPM`, default 10 / 10 min) → `429`. |
 | `GET /portal/me` | user | The dashboard's data source → `{alias, tier, scope, models, creditLimit, creditsUsed, rpm, tpm}`, plus `credits: {remaining, status, percentUsed, resets:false, includesReservations:true}`. Its `quota` is advisory: key callers receive `{scope:"key", snapshot, dailyResetsAt, advisory:true, includesReservations:true}`; shared static-tier callers receive `{scope:"shared_static_tier", snapshot:null, advisory:true, includesReservations:true}` to preserve privacy. It also returns `gateway` release metadata for minted owner agent/admin keys and keys with an explicit `embeddinggemma-2` grant, and `inferenceObservation` only for minted owner agent/admin keys (`Cache-Control: no-store`). The latter is a global, content-blind request-log timestamp for the last observed successful admitted M5 inference, or `none`/`disabled`/`unavailable`; it does not establish current inference health or the health of either ingress route. |
+| `GET /v1/api-keys/{id}/usage` | user (own key: `me` or its alias); admin for any alias | Requests, tokens and measured energy with CO2e for a period (`start_date`, `end_date`; at most 90 days), in total, per day and per model; admin keys also get the host total. Responses to chat and embeddings carry the same figures per request in `usage.emissions`. Method and limits: `docs/energy-methodology.md` (INFER-747). |
 | `GET /portal/capture-policy` | user | Effective content-capture preflight for the calling principal (INFER-344): per route class (`chat`, `ask`, `code_loop`, `delegate`, `embeddings`) `available`, `capture` (`content`/`metadata_only`/`none`), `retention` (`horizon_days` is `"unknown"` whenever data is persisted) and `per_call_opt_out`, plus `observed_at` and `policy_id`. Content-free, `no-store`, derived from `shouldCaptureOwnerContent`; see `docs/gateway-api-contract.md`. |
 | `GET /portal/stats` | none | **PUBLIC, content-blind grand aggregate** powering the portal's "Served so far" card → `200 {total_tokens, total_requests, since}` (`Cache-Control: public, max-age=30`). Summed from the **durable** `request_log` (survives restarts — the honest "served so far"), NOT the in-memory Prometheus counters. Exposes ONLY fleet-wide totals — never any per-user / per-key / per-alias / per-model / content dimension. Per-IP throttled (shares the redeem window). Deliberately distinct from authed `/metrics`. |
 | `GET /portal/model-evals.json` | none | **PUBLIC, content-blind** feed powering the portal's "New model evaluations" card → `200 {generatedAt, count, models: [{id, quant, sizeGB, passRate, tokPerSec, verdict, served, evaluatedAt}]}` (`Cache-Control: public, max-age=300`). Reads the historical manual model-evaluation registry (`model-registry.ts`) — no prompts, no request content, just per-model benchmark verdicts. A read failure degrades to an empty `{count:0, models:[]}` rather than an error. Per-IP throttled (shares the redeem window). |
@@ -200,6 +201,7 @@ NODE_OPTIONS=--no-deprecation tsx src/homeserver/cli.ts \
 | `POST /admin/task-exposures/lookup` | **minted owner-admin** | Content-blind batch freshness lookup for the automatic evaluation factory. Accepts 1–100 exact `trim-utf8-sha256-v1` task fingerprints and returns seen/unknown plus first/last time, lane/model/harness metadata, and an explicit coverage window. Never returns raw task text. Agent, guest, monitor, and identity-less static admins → `403`; `Cache-Control: no-store`. See `docs/task-exposure-contract.md`. |
 | `GET /models` | user | Models on disk + loaded. Decision and embedding models appear only when enabled and explicitly granted to guest keys. |
 | `GET /models/residency` | **admin or monitor** | Read-only, content-blind model-residency diagnostics. Admin output may include the safe `lastUse.alias`; monitor output omits `alias`. Snapshot failure returns HTTP `503 {status:"unavailable",resourceEvidence:{...}}` with no `models` array. Only safe model/state/TTL/classification/activity/last-use fields and aggregate gateway counters are returned — never content, tokens, keys, hashes, raw backend commands, or backend addresses/IPs. |
+| `GET /ops/queue` | **admin or monitor** | Running and waiting work on the M5 for Heimdall (INFER-753): the eval and heavy-job queues from the observer snapshot (`HOMESERVER_HOST_SNAPSHOT_DIR`), the gateway's own async jobs, counts of model calls, holds and planned eval-queue switches. Content-blind; unreadable sources are listed in `unknown`. |
 | `GET /ops/summary` | **admin or monitor** | Small, durable M5 activity summary for Heimdall: current in-flight count, last-use time, trailing-24-hour and seven-day request/time totals, plus seven UTC-calendar days newest-first. Counts only admitted M5 compute rows and excludes the outer `/mcp` transport row, so one MCP ask is never counted twice. Includes the content-blind `filterEpoch` (`m5-admitted-compute-v2`) so pre-epoch route-only history is treated as a historical break. No aliases, keys, tokens, content, or per-model dimensions. |
 | `GET /ops/host` | **minted owner key, scope `agent` or `admin`** | The data behind `/host` (INFER-601): a closed projection of the M5 observer's files (`docs/m5-observe.md`), read from `HOMESERVER_HOST_SNAPSHOT_DIR`. `200 {status:"ok", generated_at, age_seconds, stale, gaps, memory, gpu, load, alerts, alerts_total, critical_total, transitions, history, unsupervised, listeners, oom_kills}`; `history.points` is one point per 10 min over 48 h (lowest free memory, highest swap and GTT); `gaps` names missing evidence, and `unsupervised` or `listeners` is `null` when the snapshot lacks that list. `models` is the exception: the gateway observes it live (loaded models with `state`, `activity` and `active_count`, INFER-376), and it is `null` when it could not. `503 {status:"unavailable", reason}` without a readable snapshot, `503 {status:"busy"}` when the two slots shared with MCP `host_snapshot` are taken. `403` for every other key, including static admin, monitor and guest keys. `private, no-store`. |
 | `GET /ops/incidents?from=EPOCH_MS&to=EPOCH_MS&limit=N` | **minted owner-admin** | Read-only, content-blind retained request metadata for a window up to 24 hours and 500 rows. Other scopes, static-admin, and implicit legacy admin callers are denied. Responses explicitly report retained-row coverage and do not establish causality. See the [reliability diagnostics guide](../../docs/reliability-diagnostics.md). |
@@ -226,9 +228,9 @@ NODE_OPTIONS=--no-deprecation tsx src/homeserver/cli.ts \
 | `GET /admin/maintenance` | **admin** | Current bench/maintenance state → `{maintenance, mode, inflight, ownerQueued, maxInflight}`. `mode` is `off`, `guest`, or `exclusive`. |
 | `GET /admin/admission` | **admin** | Read-only, content-blind admission view (INFER-638 / INFER-663): top-level `activity` owner-vs-guest summary (`ownerActive`, `guestActive`, inflight/queued counts across GPU and linked lanes), each held GPU slot (alias, lane, owner-only `client` from `X-M5-Client` or first `User-Agent` token — always `null` for guests, model, route, age), the owner queue, `server_busy`/`m5_memory_busy` refusals by reason over the last 5 minutes, and active ask/image jobs across keys. `coverage:"gateway_admitted_only"`; schema in `docs/gateway-api-contract.md`. |
 | `POST /admin/maintenance` | **admin** | Toggle bench/maintenance mode: `{on: true\|false, mode?: "guest"\|"exclusive", ttlSeconds?: number}` → same status body. Default `guest` mode refuses guests while owners remain unaffected. Explicit `exclusive` mode refuses both lanes and requires `ttlSeconds`. The TTL auto-expires either mode if nobody calls `{on:false}` (#105, #196). This admission fence does not itself acquire the filesystem GPU lease or prove llama-swap idle; it is one component of the reviewed maintenance-window workflow. |
-| `GET`/`POST /admin/maintenance/model-hold` | **admin** | Model hold for a long owner run (INFER-700): `{on:true,model,ttlSeconds}` (deadline required, at most 48 h) or `{on:false}` → `{active,hold}`. Guests and every request for another model get `503 server_busy`, `busy_reason:"model_hold"`. Schema and limits in `docs/gateway-api-contract.md`, use in "Model hold" below. |
-| `GET /admin/maintenance/window` | **admin** | Content-blind status for the server-owned exclusive window. Returns `{active,evidence,modelHold}` and never returns its opaque release token. |
-| `POST /admin/maintenance/window` | **admin** | `{action:"open",ttlSeconds,drainTimeoutSeconds?}` makes the isolated gateway identity acquire the canonical GPU lease, fences both lanes, drains admitted/queued work, and verifies that llama-swap shows the same residency, with no model starting or stopping, for two seconds before returning `{token,evidence}`. `evidence.holdModel` is always `"single"` and `evidence.jobHoldExpiresAt` is the expiry of the one confirmed job-queue hold covering the window (null when the queue is not installed); a window that one hold cannot cover is refused (INFER-604). `{action:"close",token}` releases the lease and restores admission. TTL and disconnect cleanup are independent recovery paths (#196). Its fence is separate from the one set with `POST /admin/maintenance`, which keeps its own mode and deadline when the window ends or fails to open (INFER-606). `drainTimeoutSeconds` must be more than 2: llama-swap finishes a swap whose client has left, and shows only the evicted model as `stopping` until the new one starts, so the window waits until residency has been quiet for two seconds (INFER-698). |
+| `GET`/`POST /admin/maintenance/model-hold` | **admin** | Model hold for a long owner run (INFER-700): `{on:true,model,ttlSeconds}` (deadline required, at most 48 h; `key`, an owner key's alias, instead of `model` serves that key with any model, INFER-751) or `{on:false}` → `{active,hold}`. Guests and every request outside the hold get `503 server_busy`, `busy_reason:"model_hold"`. Schema and limits in `docs/gateway-api-contract.md`, use in "Model hold" below. |
+| `GET /admin/maintenance/window` | **admin or maintenance** | Content-blind status for the server-owned exclusive window. Returns `{active,evidence,modelHold}` and never returns its opaque release token. |
+| `POST /admin/maintenance/window` | **admin or maintenance** | `{action:"open",ttlSeconds,drainTimeoutSeconds?}` makes the isolated gateway identity acquire the canonical GPU lease, fences both lanes, drains admitted/queued work, and verifies that llama-swap shows the same residency, with no model starting or stopping, for two seconds before returning `{token,evidence}`. `evidence.holdModel` is always `"single"` and `evidence.jobHoldExpiresAt` is the expiry of the one confirmed job-queue hold covering the window (null when the queue is not installed); a window that one hold cannot cover is refused (INFER-604). `{action:"close",token}` releases the lease and restores admission. TTL and disconnect cleanup are independent recovery paths (#196). Its fence is separate from the one set with `POST /admin/maintenance`, which keeps its own mode and deadline when the window ends or fails to open (INFER-606). `drainTimeoutSeconds` must be more than 2: llama-swap finishes a swap whose client has left, and shows only the evicted model as `stopping` until the new one starts, so the window waits until residency has been quiet for two seconds (INFER-698). |
 
 For `choice`, supply `criteria` as an object with 2–255 named options for Clef, Nimble, and Decider,
 for example
@@ -1155,6 +1157,9 @@ and never persisted); lookup is timing-safe. Each request then passes the spine:
       or lost in a gateway restart: set it again and treat the interval since the last check as unprotected.
    4. `{"on":false}` when the run ends. Otherwise it ends at the deadline.
 
+   A run that itself switches between models uses `"key":"<gateway alias>"` in place of `"model"`: only
+   that key is served, whatever model it asks for. If the key is rotated or revoked, lift the hold; set it again for the new alias.
+
    The hold also keeps the M5 from its nightly planned reboot, once `m5-restart-guard` is installed
    (INFER-681, `docs/m5-restart-guard.md`).
 6. **Exclusive maintenance window (#196)** — `npm run maintenance:run -- --base-url <actual-gateway-origin>
@@ -1315,8 +1320,9 @@ llama-swap serves one model at a time. The production roster, including `qwen4-3
 readback confirms each entry (`qwen4-35b-a3b` approved 2026-12-04; `nemochonk-nano-95b-a7b` rollout pending `op roster`), has
 19 entries: the sixteen chat models below plus three separately gated System One entries. The chat roster IDs are `mellum`,
 `qwen3-30b-instruct`, `gemma4`, `qwen36-a3b`, `vibethinker-3b`,
-`qwen3-coder-next-80b`, `gpt-oss-120b`, `qwen35-122b-a10b`, `muse-glimmer-30b`, `muse-glimmer-1.5-30b`,
-`nemotron-3.5-lightning-30b-a3b`, `qwen38-27b`, `qwen4-35b-a3b`, `qwen4-35b-a3b-loom` (not live until readback confirms it), `nemochonk-nano-95b-a7b`, and `ornith-1.5-35b`.
+`qwen3-coder-next-80b`, `gpt-oss-120b`, `muse-glimmer-30b`, `muse-glimmer-1.5-30b`,
+`nemotron-3.5-lightning-30b-a3b`, `qwen38-27b`, `qwen4-35b-a3b`, `qwen4-35b-a3b-loom` (not live until readback confirms it), `nemochonk-nano-95b-a7b`,
+`nemochonk-nano-95b-a7b-gufo` (not live until readback confirms it), and `ornith-1.5-35b`.
 The additional ordinary chat entry `flint` uses the official
 Recursive Flint 40B-A2.5B INT4/Q4_1 model at revision
 `9c47151036bc2c34331142dda04488bceab2bc9f` with GGUF SHA-256
@@ -1393,8 +1399,7 @@ The authenticated `GET /v1/models` response is the customer-facing availability 
 `gpt-oss-120b` remains the standard large reasoning model and a preferred 64K tier.
 `qwen38-27b` and `ornith-1.5-35b` are 64K multimodal Q4_K_M models served with Q8 KV and native
 MTP; thinking is on by default and can be disabled per request with
-`chat_template_kwargs.enable_thinking=false`. `qwen35-122b-a10b` is a 32K reasoning-off precision
-specialist. `qwen4-35b-a3b` (Qwen4-35B-A3B, released 2026-12-04; spec
+`chat_template_kwargs.enable_thinking=false`. `qwen4-35b-a3b` (Qwen4-35B-A3B, released 2026-12-04; spec
 [`deploy/specs/qwen4-35b-a3b.yaml`](../../deploy/specs/qwen4-35b-a3b.yaml)) is a multimodal
 Q4_K_M MoE on llama.cpp `74e7f446` with Q8 KV and no speculation (the vendor's MTP sidecar
 reached only ~25 % draft acceptance and slowed decode); its serving spec targets
@@ -1427,31 +1432,38 @@ batch job runs. Quality and load
 results are in the [canary runbook](../../docs/release-canary-runbook.md#loom-results-per-model-infer-537). Request defaults differ between the two entries: Loom uses the model's own temperature 1.0,
 `top_p` 0.95 and `top_k` 20, llama.cpp its built-in values unless the GGUF names others. A comparison must
 send `temperature`, `top_p` and `top_k` explicitly to both, and `min_p: 0` to llama.cpp, because this
-Loom package lists no `min_p`. The package also ignores `response_format`, `stop`, `min_p`, repetition penalties and
-every `tool_choice` except `none` (read in its pinned chat program). The gateway therefore answers `400`
-with the field as `param` when a request for this id carries a JSON `response_format`, a non-empty `stop`
-or a `tool_choice` that demands a call (`INFER-685`). The llama.cpp spellings `grammar`, `json_schema` and
-`function_call` are refused too. Use `qwen4-35b-a3b` for JSON and `stop`; no Qwen 4 entry is proven to
-honour a demanded tool call. A request that names no model is never given this id.
+Loom package lists no `min_p`. The stock package
+also ignores `response_format`, `stop`, `min_p`, repetition penalties and every `tool_choice` except `none` (read in
+its pinned chat program). The spec serves our changed package instead, which adds JSON formats and forced tool calls
+as described below and leaves the rest as it was. The gateway answers `400` with the field as `param` when a request
+for this id relies on a field that would be ignored (`INFER-685`): a non-empty `stop`, the llama.cpp spellings
+`grammar`, `json_schema` and `function_call`, and, while the stock package is served, a JSON `response_format` or a
+`tool_choice` that demands a call. Use `qwen4-35b-a3b` for `stop`. A request that names no model is never given this id.
 
-JSON formats on Loom (`INFER-694`, off): a changed Qwen 4 package (`INFER-693`) enforces a compiled
-constraint on the GPU. For ids in `LOOM_CONSTRAINED_MODEL_IDS` the chat route compiles `response_format` and sends the
-table as `constraint`; a caller that sends `constraint` itself gets `400`. The set is empty until that
-package is live, because the stock package ignores the field. The compiler accepts `type`, `properties`,
+**When constraints are on (`INFER-701`).** The stock package ignores the compiled `constraint` without an error, so
+the gateway sends one only while `/etc/gille-inference/attestations/<id>.json` names a manifest in
+`LOOM_CONSTRAINT_MANIFESTS`. The roster runner removes that file before it changes the entry and writes it after a
+verified change, so the switch follows the served package in both directions, with no setting and no gateway
+restart. An entry changed by hand, outside the runner, breaks that link. With
+`HOMESERVER_MODEL_ATTESTATION_DIR` empty or the file unreadable, constraints are off and such requests get `400`.
+
+JSON formats on Loom (`INFER-694`): the chat route, MCP `ask` and `/delegate` compile `response_format` and send the
+table as `constraint`; a caller that sends `constraint` itself gets `400`. The compiler accepts `type`, `properties`,
 `required`, `additionalProperties`, `items`, `minItems`, `maxItems`, `minLength`, `maxLength`, `enum`,
 `const`, `anyOf`, one-branch `allOf` and local `$ref`. It refuses every other rule (`pattern`, `format`,
 number ranges, `oneOf`) with `400`, and `anyOf` branches that it cannot tell apart. So does a schema whose table exceeds 256 KiB or a request that
-also offers `tools`. `max_tokens` can still cut an answer short.
+also offers `tools`. `max_tokens` can still cut an answer short. The model does not see the schema: describe the
+fields in the prompt, or it may fill them with valid but useless values. For `/delegate`, a task type that implies JSON
+gets the constraint too, or no format when none can be enforced.
 
-Forced tool calls on Loom (`INFER-701`, off): for ids in `LOOM_TOOL_CHOICE_MODEL_IDS` the chat route compiles
-`tools` into the same kind of table when `tool_choice` is `required` or names a function. The set is empty
-until the package in `deploy/canary/loom/qwen4-tools-package` is live, and an id in it belongs in
-`LOOM_CONSTRAINED_MODEL_IDS` too. Every finished answer is then a call to an offered tool. A named function
+Forced tool calls on Loom (`INFER-701`): the chat route compiles
+`tools` into the same kind of table when `tool_choice` is `required` or names a function.
+Every finished answer is then a call to an offered tool. A named function
 gives one call; `required` may give several unless `parallel_tool_calls` is `false`. With `strict: true` the
 arguments satisfy the schema, or the request gets `400`. Without it, a rule that cannot be enforced is left
 to the model, and a list of tools that is too large for the table loses first the rules for values and then
 those for parameter names. A forced call cannot be combined with a JSON `response_format`. `max_tokens` can
-cut the answer off before the call is complete.
+cut the answer off before the call is complete. A call forced where none was needed gets invented arguments.
 
 **Turning thinking off from pi (`INFER-678`).** pi sends no thinking field unless the model entry has
 `"compat": { "thinkingFormat": "qwen-chat-template" }`, so `--thinking off` alone changes nothing.
@@ -1512,6 +1524,18 @@ trials, median 5.0 steps, `parallel_calls` 3/3) behind the gateway's `strip-tool
 default or enforced route; availability is conditional on live `GET /v1/models` readback after
 `npm run op -- roster run`. A model being present in this roster
 does not make it a default or an enforced route.
+`nemochonk-nano-95b-a7b-gufo` (`INFER-730`; spec
+[`deploy/specs/nemochonk-nano-95b-a7b-gufo.yaml`](../../deploy/specs/nemochonk-nano-95b-a7b-gufo.yaml)) is the
+same model as UD-Q4_K_XL on Gufo 0.45.0 with MTP, meant to stand beside `nemochonk-nano-95b-a7b` for a quality
+comparison and conditional on live `GET /v1/models` readback. It has 131,072 context per request, up to 4
+parallel requests, and reads images. In the measurement `canary-20261228t153206z` it decoded 87–92 tok/s against 20,
+with 1.8 against 10.6 s to the first token at 4K and 7.0 against 42.1 s at 16K, and used 66.1 against 57.5 GiB
+of GPU memory. JSON formats and forced tool calls were valid in every case and the tool-call gate is QUALIFIED.
+The two entries use different weight files, so the speeds say nothing about answer quality. Thinking cannot be
+turned off: `reasoning_effort` takes `low`, `high` (the default) or `max`, and asking for no thinking gives `low`.
+Read in Gufo's source, not tested: a JSON schema whose root is an array, and a `strict` schema with an optional
+property, are answered with `400`. It is not a route and not a default. Before the add, give it a host-memory budget as
+for the Loom entry above; without one its starts are refused under `enforce` and while a batch job runs.
 `inkling-2-mini` (Thinking Machines Inkling 2 Mini, 26B-A3.4B looped MoE, Unsloth UD-Q4_K_XL plus
 BF16 projector; spec [`deploy/specs/inkling-2-mini.yaml`](../../deploy/specs/inkling-2-mini.yaml)) runs on the
 Gufo engine (INFER-545), not llama.cpp: a digest-pinned, read-only Nix closure under `/nix/store`, started
@@ -1631,7 +1655,7 @@ HOMESERVER_HOST=127.0.0.1                     # set 0.0.0.0 to serve the LAN
 HOMESERVER_PORT=8080
 HOMESERVER_API_KEYS=key1,key2                 # bearer tokens for normal endpoints
 HOMESERVER_ADMIN_API_KEYS=adminkey            # bearer tokens for /admin/* (model mgmt)
-HOMESERVER_MONITOR_API_KEYS=monitorkey        # read-only monitor keys — GET /healthz,/ledger*,/metrics,/models*,/ops/summary only
+HOMESERVER_MONITOR_API_KEYS=monitorkey        # read-only monitor keys — GET /healthz,/ledger*,/metrics,/models*,/ops/summary,/ops/queue only
 HOMESERVER_DISABLE_STATIC_KEYS=off            # off (default) | on | admin,user,monitor subset: static keys then resolve to 401 (minted keys unaffected)
 HOMESERVER_MIN_CONTEXT=32768                  # context floor the orchestrator enforces
 HOMESERVER_MAX_TOKENS=12288                   # default per-call token budget
@@ -1670,6 +1694,9 @@ HOMESERVER_SERVED_MODEL_IDENTITY=shadow       # off | shadow (default) | enforce
 HOMESERVER_HOST_SNAPSHOT_DIR=/var/lib/m5-observe   # INFER-594: where host_snapshot reads the observer's snapshot (docs/m5-observe.md)
 HOMESERVER_HOST_SNAPSHOT_OAUTH_GRANTS=          # INFER-594: comma-separated OAuth grant ids (`oauth list`) that may call host_snapshot; empty = owner agent/admin keys only
 HOMESERVER_SYSTEMONE_MODELS=                  # comma-separated enabled decision-model IDs; empty disables /v1/systemone, but known Clef remains excluded from chat/delegation. Stage before roster entry; issue explicit guest grants only after live checks.
+HOMESERVER_RESIDENT_SETS=                     # INFER-746: models llama-swap keeps loaded together, e.g. "a+b,c+b" (a beside b, c beside b). Must match the `matrix` in the live llama-swap config: host-memory admission gives no eviction credit between members of a set. Empty (default) = one model at a time. Invalid value aborts startup.
+HOMESERVER_RESIDENT_LANE_MODEL=               # INFER-746: one id from HOMESERVER_SYSTEMONE_MODELS, member of a resident set, that gets its own single slot instead of a shared one. Empty (default) = shared slots.
+HOMESERVER_RESIDENT_LANE_QUEUE_MS=10000       # INFER-746: how long a guest may wait for that slot (1-60000)
 HOMESERVER_EVAL_CPU_MODELS=                   # INFER-597: comma-separated ids of CPU eval-lane decision models, each served by its own gille-eval-cpu@<id> sidecar on <socket dir>/<id>/llama.sock (not llama-swap); allow-list grant only; never take the GPU slot. Must not repeat a decision, embedding or grant-only id.
 HOMESERVER_EVAL_CPU_SOCKET_DIR=/run/gille-eval-cpu  # INFER-597: parent of the sidecars' socket directories
 HOMESERVER_EVAL_CPU_KEY_DIR=/etc/gille-inference/eval-cpu/keys  # INFER-597: per-sidecar bearer keys <id>.key (root:gateway group 0640); missing key = 502, no dispatch
@@ -1777,6 +1804,46 @@ Guests and inference keys receive no release metadata. Gateway source SHA is emb
 `git archive`; development checkouts report unknown. Version compatibility does
 not establish inference readiness. See [gateway release advertisement](../../docs/gateway-api-contract.md#gateway-release-advertisement).
 
+### Resident decision model (INFER-746)
+
+A small decision model can stay loaded beside the chat model and have its own slot, so that its
+callers do not compete for the shared ones. Off by default. It needs all of these together:
+
+1. llama-swap keeps the models loaded together. Put this before `models:` (tested with v227 and v262);
+   a model in no set runs alone, and an eviction waits for the evicted model's running request:
+
+   ```yaml
+   routing:
+     router:
+       use: matrix
+       settings:
+         matrix:
+           vars: {m1: chat-model, m2: decision-model, m3: other-chat-model}
+           sets: {s1: "m1 & m2", s2: "m3 & m2"}
+   ```
+
+   `npm run op -- roster residents` writes this block and the `ttl` values, and proves that the first set
+   stays loaded; see [`docs/roster-change-runbook.md`](../../docs/roster-change-runbook.md).
+
+   Models that should never unload by themselves also need `ttl: 0`.
+2. `HOMESERVER_RESIDENT_SETS=chat-model+decision-model,other-chat-model+decision-model` says the same to
+   the gateway. The gateway does not read the matrix: change the matrix first and this setting after it,
+   and in the other order when taking a set away.
+3. `HOMESERVER_RESIDENT_LANE_MODEL=decision-model`, and a memory budget for every member.
+
+- The lane runs one request at a time. Guests may wait `HOMESERVER_RESIDENT_LANE_QUEUE_MS` (at most 8 at
+  once, and at most `max_parallel` per key), behind owners; after that they get `503 server_busy` with
+  `at_capacity`, or `key_parallel_cap` when their own key was the reason. Owners wait
+  `HOMESERVER_OWNER_QUEUE_MAX_MS`, at most 30 s.
+- It waits while a shared slot runs a model that it would evict (one that shares no set with it).
+  `/delegate` picks its model after admission, so the lane does not see it: a decision request then waits
+  in llama-swap instead, within its own call timeout.
+- `scripts/evaluate-model.ts` and Gate B restore one loaded model. With two loaded they refuse before
+  unloading anything; unload the decision model first.
+- It obeys model holds, maintenance and exclusive windows like the shared slots, and background
+  measurement does not run beside it. A key's `max_parallel` counts both places together.
+- Both models share one GPU, so each is slower while the other computes.
+
 ### CPU eval lane (INFER-597)
 
 Small System One decision models that other projects evaluate in bulk run on the CPU in their own
@@ -1839,5 +1906,5 @@ compare these fields instead of probing the backend.
 The gateway unit must be able to read `/etc/gille-inference/attestations` (no
 `InaccessiblePaths=`/`ProtectSystem` rule hiding it); otherwise the field silently never appears.
 Deploy this gateway, with the id in `HOMESERVER_GRANT_ONLY_MODELS`, before the roster run: the
-roster runner refuses unless the admin-only `GET /admin/models/grant-only` (the loaded list,
+roster runner refuses unless the maintenance- or admin-scope `GET /admin/models/grant-only` (the loaded list,
 no backend read) names the id.

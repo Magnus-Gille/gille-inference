@@ -79,7 +79,8 @@ import { parseMcpEnvelope, type JsonRpcRequest } from "./mcp-envelope.js";
 import { BACKEND_FAILURE_DESCRIPTORS } from "../../client/backend-failure-contract.mjs";
 import type { BackendFailureReason } from "../../client/backend-failure-contract.mjs";
 import { parseResponseFormat } from "./response-format.js";
-import { unsupportedLoomField, unsupportedLoomMessage } from "./loom-request-guard.js";
+import { energyMeter } from "./energy.js";
+import { loomConstraintIds, prepareLoomRequest } from "./loom-request-guard.js";
 import type { ResponseFormat } from "../runner/openrouter-client.js";
 
 /**
@@ -1101,14 +1102,16 @@ export async function runChatCompletion(
       traceErrorClass: "model_not_allowed",
     };
   }
-  const ignoredField = unsupportedLoomField(args.model, { response_format: args.responseFormat });
-  if (ignoredField !== null) {
+  // INFER-694: for a Loom entry this adds the compiled `constraint` next to the format.
+  const formatFields: Record<string, unknown> = args.responseFormat === undefined ? {} : { response_format: args.responseFormat };
+  const loomRefusal = prepareLoomRequest(args.model, formatFields, loomConstraintIds(cfg, args.model));
+  if (loomRefusal !== null) {
     logInferenceFailure(400, "bad_request", "invalid_request_error", "n/a");
     return {
       ok: false,
       requestId: inferenceRequestId,
       code: "invalid_request",
-      message: unsupportedLoomMessage(args.model, ignoredField),
+      message: loomRefusal.message,
       traceOutcome: "bad_request",
       traceErrorClass: "invalid_request_error",
     };
@@ -1486,7 +1489,7 @@ export async function runChatCompletion(
     ...(args.topK !== undefined ? { top_k: args.topK } : {}),
     ...(args.minP !== undefined ? { min_p: args.minP } : {}),
     ...(args.reasoningEffort !== undefined ? { reasoning_effort: args.reasoningEffort } : {}),
-    ...(args.responseFormat !== undefined ? { response_format: args.responseFormat } : {}),
+    ...formatFields,
   });
   if (args.beforeDispatch !== undefined && !args.beforeDispatch()) {
     startLease?.release();
@@ -1510,6 +1513,7 @@ export async function runChatCompletion(
   // a failed request is never billed.
   let actualTokens = 0;
   let completedResult: Extract<RunChatResult, { ok: true }> | undefined;
+  const energyHandle = energyMeter()?.begin();
   // M2: carries the classified upstream failure kind so the finally / request_log row records
   // the distinct outcome + status label (upstream_unavailable → 502 / upstream_timeout → 504)
   // instead of collapsing both into the generic "error"/502. Mirrors the HTTP path's lctx.
@@ -1698,6 +1702,7 @@ export async function runChatCompletion(
     }
     throw err;
   } finally {
+    const energy = energyHandle === undefined ? null : energyMeter()?.end(energyHandle) ?? null;
     release();
     inflight.dec(principal.alias);
     inflightDec(principal.tier);
@@ -1769,6 +1774,8 @@ export async function runChatCompletion(
         ttftMs: null,
         totalMs,
         admission: "admitted",
+        energyKwh: energy?.energyKwh,
+        energyShareMs: energy?.shareMs,
       });
     }
 

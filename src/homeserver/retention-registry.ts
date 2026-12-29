@@ -149,6 +149,28 @@ export const HARVEST_STORE_REGISTRY: readonly HarvestStoreDescriptor[] = [
       "breakdown) for every principal including the owner. Basis: operational-telemetry.",
   },
 
+  // ── energy.ts — energy_daily: the whole machine's measured energy per UTC day, one row a day.
+  {
+    storeId: "energy-daily",
+    mechanism: "sqlite",
+    table: "energy_daily",
+    classification: "content-blind",
+    dataClass: "operational-telemetry",
+    retentionDays: retentionDaysFor("operational-telemetry"),
+    prunable: true,
+    pruneAction: "delete-row",
+    timestampColumn: "day",
+    timestampKind: "date",
+    primaryKeyColumn: null,
+    sampleRefColumn: "day",
+    contentColumns: [],
+    redactedContentValue: null,
+    ownerSource: "gille-inference",
+    sensitivity: "low",
+    policyEpoch: POLICY_EPOCH_2026_07_20,
+    purpose: "Measured SoC energy per UTC day for the whole host. No caller, model or request dimension.",
+  },
+
   // ── adoption-evidence.ts — #136's explicit, content-free M5 adoption measure. A row has no
   //    event id, caller, or precise timestamp; `recorded_day` is both the retention cutoff and the
   //    only safe dry-run sample reference. Its shorter, predeclared window is intentional.
