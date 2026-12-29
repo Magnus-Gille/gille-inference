@@ -7,33 +7,18 @@
  *
  * Usage:
  *   tsx scripts/classify-prompts.ts [--resume]
+ *
+ * A failed prompt is written with `classification: null` and the error. --resume tries it again.
  */
 
-import { readFileSync, writeFileSync, existsSync, appendFileSync } from 'node:fs';
+import { readFileSync, writeFileSync, existsSync, appendFileSync, renameSync } from 'node:fs';
 import { resolve } from 'node:path';
 import OpenAI from 'openai';
 import { createOpenAIClient } from '../src/runner/openai-client.js';
 import { loadEnv } from '../src/env.js';
+import { isClassified, planResume, type Classification, type ClassifiedPrompt, type ExtractedPrompt } from './prompt-classification.js';
 
 loadEnv();
-
-interface ExtractedPrompt {
-  project: string;
-  prompt: string;
-  char_count: number;
-  session_id: string;
-}
-
-interface Classification {
-  category: 'coding' | 'debugging' | 'architecture' | 'documentation' | 'question' | 'admin' | 'data-analysis' | 'communication' | 'other';
-  complexity: 'trivial' | 'simple' | 'moderate' | 'complex';
-  min_model_tier: 'edge' | 'local-small' | 'local-large' | 'frontier';
-  reasoning: string;
-}
-
-interface ClassifiedPrompt extends ExtractedPrompt {
-  classification: Classification;
-}
 
 const BATCH_CONCURRENCY = 20;
 const PROGRESS_INTERVAL = 50;
@@ -64,14 +49,8 @@ ${truncated}
 """`;
 }
 
-const FALLBACK_CLASSIFICATION: Classification = {
-  category: 'other',
-  complexity: 'simple',
-  min_model_tier: 'local-small',
-  reasoning: 'classification failed',
-};
-
-function parseClassification(raw: string): Classification {
+/** Null when the answer is not a JSON object. */
+function parseClassification(raw: string): Classification | null {
   // Strip markdown fences if present
   const cleaned = raw
     .replace(/^```json\s*/i, '')
@@ -81,6 +60,7 @@ function parseClassification(raw: string): Classification {
 
   try {
     const obj = JSON.parse(cleaned) as Partial<Classification>;
+    if (typeof obj !== 'object' || obj === null || Array.isArray(obj)) return null;
 
     const validCategories = new Set(['coding', 'debugging', 'architecture', 'documentation', 'question', 'admin', 'data-analysis', 'communication', 'other']);
     const validComplexities = new Set(['trivial', 'simple', 'moderate', 'complex']);
@@ -93,7 +73,7 @@ function parseClassification(raw: string): Classification {
 
     return { category, complexity, min_model_tier, reasoning };
   } catch {
-    return FALLBACK_CLASSIFICATION;
+    return null;
   }
 }
 
@@ -113,11 +93,14 @@ async function classifyOne(
 
     const raw = response.choices[0]?.message?.content ?? '';
     const classification = parseClassification(raw);
-
+    if (classification === null) {
+      console.warn(`  Classification failed for prompt ${prompt.session_id}: the answer is not a JSON object`);
+      return { ...prompt, classification, error: 'the answer is not a JSON object' };
+    }
     return { ...prompt, classification };
   } catch (err) {
     console.warn(`  Classification failed for prompt ${prompt.session_id}: ${err}`);
-    return { ...prompt, classification: FALLBACK_CLASSIFICATION };
+    return { ...prompt, classification: null, error: String(err).slice(0, 200) };
   }
 }
 
@@ -136,21 +119,15 @@ async function processBatch(
   return results;
 }
 
-function loadAlreadyClassified(outputPath: string): Set<string> {
-  const seen = new Set<string>();
-  if (!existsSync(outputPath)) return seen;
-
-  const lines = readFileSync(outputPath, 'utf-8').split('\n').filter(Boolean);
-  for (const line of lines) {
+function readRows(outputPath: string): ClassifiedPrompt[] {
+  if (!existsSync(outputPath)) return [];
+  return readFileSync(outputPath, 'utf-8').split('\n').filter(Boolean).flatMap((line) => {
     try {
-      const obj = JSON.parse(line) as ClassifiedPrompt;
-      // Use a composite key: session_id + first 100 chars of prompt
-      seen.add(`${obj.session_id}::${obj.prompt.slice(0, 100)}`);
+      return [JSON.parse(line) as ClassifiedPrompt];
     } catch {
-      // skip
+      return []; // half a line from an interrupted run: its prompt is classified again
     }
-  }
-  return seen;
+  });
 }
 
 async function main() {
@@ -178,20 +155,18 @@ async function main() {
   console.log(`Loaded ${allPrompts.length} prompts from ${inputPath}`);
 
   // Handle resume
-  let alreadyClassified: Set<string>;
+  let promptsToClassify = allPrompts;
   if (resume) {
-    alreadyClassified = loadAlreadyClassified(outputPath);
-    console.log(`Resuming: ${alreadyClassified.size} already classified, skipping those`);
+    const { keep, todo } = planResume(allPrompts, readRows(outputPath));
+    promptsToClassify = todo;
+    console.log(`Resuming: keeping ${keep.length} rows, classifying what is missing or failed`);
+    // Through a temporary file, so an interruption never costs the rows that are already paid for.
+    writeFileSync(`${outputPath}.tmp`, keep.map((row) => JSON.stringify(row) + '\n').join(''), 'utf-8');
+    renameSync(`${outputPath}.tmp`, outputPath);
   } else {
-    alreadyClassified = new Set();
     // Truncate output file
     writeFileSync(outputPath, '', 'utf-8');
   }
-
-  const promptsToClassify = allPrompts.filter((p) => {
-    const key = `${p.session_id}::${p.prompt.slice(0, 100)}`;
-    return !alreadyClassified.has(key);
-  });
 
   console.log(`Classifying ${promptsToClassify.length} prompts using ${MODEL}`);
   console.log(`Concurrency: ${BATCH_CONCURRENCY}`);
@@ -222,8 +197,10 @@ async function main() {
     }
   }
 
-  const totalInOutput = alreadyClassified.size + processed;
-  console.log(`\nDone. Total classified: ${totalInOutput}`);
+  const rows = readRows(outputPath);
+  const failed = rows.filter((row) => !isClassified(row)).length;
+  console.log(`\nDone. Total classified: ${rows.length - failed}`);
+  if (failed > 0) console.log(`Failed: ${failed}. Run again with --resume to retry them.`);
   console.log(`Output: ${outputPath}`);
 }
 
