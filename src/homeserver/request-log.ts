@@ -1,6 +1,10 @@
 import type Database from "better-sqlite3";
 import { getDb } from "../db.js";
-import { COMPUTE_REQUEST_FILTER_EPOCH } from "./compute-request-filter.js";
+import {
+  COMPUTE_REQUEST_FILTER_EPOCH,
+  M5_WORKLOAD_SURFACES,
+  type M5WorkloadSurface,
+} from "./compute-request-filter.js";
 
 /**
  * DURABLE, CONTENT-BLIND, PSEUDONYMOUS request log.
@@ -76,6 +80,8 @@ export interface RequestLogRow {
   energyKwh?: number | null;
   /** Machine time attributed to it, after sharing with concurrent requests; null as above. */
   energyShareMs?: number | null;
+  /** Closed workload-surface category for content-blind Heimdall rollups (INFER-761). */
+  workloadSurface?: M5WorkloadSurface | null;
 }
 
 /** The ordered column list — the single source of truth for the schema AND the privacy assertion. */
@@ -105,6 +111,7 @@ const COLUMNS = [
   "compute_filter_epoch",
   "energy_kwh",
   "energy_share_ms",
+  "workload_surface",
 ] as const;
 
 /** Expose the column names so tests can assert no content column exists. */
@@ -180,6 +187,9 @@ function ensureSchema(db: Database.Database): void {
   for (const column of ["energy_kwh", "energy_share_ms"]) {
     if (!cols.some((c) => c.name === column)) db.exec(`ALTER TABLE request_log ADD COLUMN ${column} REAL`);
   }
+  if (!cols.some((c) => c.name === "workload_surface")) {
+    db.exec("ALTER TABLE request_log ADD COLUMN workload_surface TEXT");
+  }
   db.exec(`
     CREATE INDEX IF NOT EXISTS idx_request_log_node ON request_log(node);
     DROP INDEX IF EXISTS idx_request_log_model_ts_id;
@@ -213,12 +223,12 @@ export function recordRequestLog(row: RequestLogRow): void {
            (id, ts, alias, tier, key_hash, model, node, route, status, outcome, error_class,
             prompt_tokens, completion_tokens, total_tokens, queue_wait_ms, ttft_ms,
             prefill_ms, decode_ms, prefill_tokens, decode_tokens, total_ms, admission,
-            compute_filter_epoch, energy_kwh, energy_share_ms)
+            compute_filter_epoch, energy_kwh, energy_share_ms, workload_surface)
          VALUES
            (@id, @ts, @alias, @tier, @keyHash, @model, @node, @route, @status, @outcome, @errorClass,
             @promptTokens, @completionTokens, @totalTokens, @queueWaitMs, @ttftMs,
             @prefillMs, @decodeMs, @prefillTokens, @decodeTokens, @totalMs, @admission,
-            @computeFilterEpoch, @energyKwh, @energyShareMs)`
+            @computeFilterEpoch, @energyKwh, @energyShareMs, @workloadSurface)`
       )
       .run({
         id: row.requestId,
@@ -246,6 +256,10 @@ export function recordRequestLog(row: RequestLogRow): void {
         computeFilterEpoch: COMPUTE_REQUEST_FILTER_EPOCH,
         energyKwh: row.energyKwh ?? null,
         energyShareMs: row.energyShareMs ?? null,
+        workloadSurface:
+          row.workloadSurface && (M5_WORKLOAD_SURFACES as readonly string[]).includes(row.workloadSurface)
+            ? row.workloadSurface
+            : null,
       });
   } catch (err) {
     // Never let a log write break a request. Surface the detail server-side only.
@@ -292,6 +306,7 @@ interface RequestLogDbRow {
   admission: string | null;
   energy_kwh: number | null;
   energy_share_ms: number | null;
+  workload_surface?: M5WorkloadSurface | null;
 }
 
 /** The content-blind request-log facts safe for model-residency diagnostics. */
@@ -449,5 +464,6 @@ export function getRequestLog(limit = 100): RequestLogEntry[] {
     admission: r.admission,
     energyKwh: r.energy_kwh,
     energyShareMs: r.energy_share_ms,
+    workloadSurface: r.workload_surface ?? null,
   }));
 }

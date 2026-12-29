@@ -29,6 +29,18 @@ export interface M5UsageByTier {
   other: UsageWindow;
 }
 
+/** Content-blind workload-surface split: direct inference (directApi + mcp) vs delegation (delegate + harness). */
+export interface M5UsageBySurface {
+  /** Direct HTTP API inference (/v1/chat/completions, audio, images) not tagged as harness. */
+  directApi: UsageWindow;
+  /** Direct MCP inference (/mcp/ask, including m5 CLI ask). */
+  mcp: UsageWindow;
+  /** Gateway-orchestrated delegation (/delegate). */
+  delegate: UsageWindow;
+  /** Delegated harness runs (code_loop, evals runner, OpenCode, pi, Mistral Vibe, Qwen Code). */
+  harness: UsageWindow;
+}
+
 export interface M5UsageSummary {
   generatedAt: string;
   /** Shared compute-request filter epoch; historical epochs are not directly comparable. */
@@ -38,7 +50,11 @@ export interface M5UsageSummary {
   last24Hours: UsageWindow;
   /** Content-blind aggregate split for the same trailing 24-hour window. */
   last24HoursByTier: M5UsageByTier;
+  /** Content-blind workload-surface split for the trailing 24-hour window (INFER-761). */
+  last24HoursBySurface: M5UsageBySurface;
   last7Days: UsageWindow;
+  /** Content-blind workload-surface split for the same calendar-day window as last7Days (INFER-761). */
+  last7DaysBySurface: M5UsageBySurface;
   /** Newest day first. Zero-activity days are present explicitly. */
   daily: DailyM5Usage[];
 }
@@ -55,6 +71,72 @@ interface DbUsageByTier extends DbUsageWindow {
   guest_request_time_ms: number | null;
   other_requests: number;
   other_request_time_ms: number | null;
+}
+
+interface DbUsageBySurface {
+  direct_api_requests: number | null;
+  direct_api_request_time_ms: number | null;
+  mcp_requests: number | null;
+  mcp_request_time_ms: number | null;
+  delegate_requests: number | null;
+  delegate_request_time_ms: number | null;
+  harness_requests: number | null;
+  harness_request_time_ms: number | null;
+}
+
+function surfaceFromRow(row: DbUsageBySurface): M5UsageBySurface {
+  return {
+    directApi: {
+      requests: row.direct_api_requests ?? 0,
+      requestTimeMs: row.direct_api_request_time_ms ?? 0,
+    },
+    mcp: {
+      requests: row.mcp_requests ?? 0,
+      requestTimeMs: row.mcp_request_time_ms ?? 0,
+    },
+    delegate: {
+      requests: row.delegate_requests ?? 0,
+      requestTimeMs: row.delegate_request_time_ms ?? 0,
+    },
+    harness: {
+      requests: row.harness_requests ?? 0,
+      requestTimeMs: row.harness_request_time_ms ?? 0,
+    },
+  };
+}
+
+function queryUsageBySurface(
+  db: Database.Database,
+  hasWorkloadSurfaceCol: boolean,
+  since: number,
+  now: number,
+): M5UsageBySurface {
+  const isMcp = "route = '/mcp/ask'";
+  const isDelegate = "route = '/delegate'";
+  const isHarness = hasWorkloadSurfaceCol
+    ? `route NOT IN ('/mcp/ask', '/delegate') AND workload_surface = 'harness'`
+    : "0";
+  const isDirectApi = hasWorkloadSurfaceCol
+    ? `route NOT IN ('/mcp/ask', '/delegate') AND (workload_surface IS NULL OR workload_surface <> 'harness')`
+    : `route NOT IN ('/mcp/ask', '/delegate')`;
+
+  const row = db.prepare(`
+    SELECT
+      SUM(CASE WHEN ${isDirectApi} THEN 1 ELSE 0 END) AS direct_api_requests,
+      COALESCE(SUM(CASE WHEN ${isDirectApi} AND total_ms > 0 THEN total_ms ELSE 0 END), 0) AS direct_api_request_time_ms,
+      SUM(CASE WHEN ${isMcp} THEN 1 ELSE 0 END) AS mcp_requests,
+      COALESCE(SUM(CASE WHEN ${isMcp} AND total_ms > 0 THEN total_ms ELSE 0 END), 0) AS mcp_request_time_ms,
+      SUM(CASE WHEN ${isDelegate} THEN 1 ELSE 0 END) AS delegate_requests,
+      COALESCE(SUM(CASE WHEN ${isDelegate} AND total_ms > 0 THEN total_ms ELSE 0 END), 0) AS delegate_request_time_ms,
+      SUM(CASE WHEN ${isHarness} THEN 1 ELSE 0 END) AS harness_requests,
+      COALESCE(SUM(CASE WHEN ${isHarness} AND total_ms > 0 THEN total_ms ELSE 0 END), 0) AS harness_request_time_ms
+    FROM request_log
+    WHERE ${COMPUTE_REQUEST_FILTER_SQL}
+      AND ts >= @since
+      AND ts <= @now
+  `).get({ since, now }) as DbUsageBySurface;
+
+  return surfaceFromRow(row);
 }
 
 function utcDayStart(ms: number): number {
@@ -132,6 +214,11 @@ export function queryM5UsageSummary(
       AND ts <= @now
   `).get({ since: now - DAY_MS, now }) as DbUsageByTier;
 
+  const cols = db.prepare("PRAGMA table_info(request_log)").all() as Array<{ name: string }>;
+  const hasWorkloadSurfaceCol = cols.some((c) => c.name === "workload_surface");
+  const last24HoursBySurface = queryUsageBySurface(db, hasWorkloadSurfaceCol, now - DAY_MS, now);
+  const last7DaysBySurface = queryUsageBySurface(db, hasWorkloadSurfaceCol, calendarStart, now);
+
   const latest = db.prepare(`
     SELECT MAX(ts) AS last_used_at
     FROM request_log
@@ -172,7 +259,9 @@ export function queryM5UsageSummary(
         requestTimeMs: last24Row.other_request_time_ms ?? 0,
       },
     },
+    last24HoursBySurface,
     last7Days,
+    last7DaysBySurface,
     daily,
   };
 }

@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import Database from "better-sqlite3";
 
 import {
+  classifyWorkloadSurface,
   COMPUTE_REQUEST_FILTER_EPOCH,
   isAdmittedM5ComputeRequest,
 } from "../src/homeserver/compute-request-filter.js";
@@ -188,11 +189,91 @@ describe("queryM5UsageSummary", () => {
       "filterEpoch",
       "generatedAt",
       "last24Hours",
+      "last24HoursBySurface",
       "last24HoursByTier",
       "last7Days",
+      "last7DaysBySurface",
       "lastUsedAt",
     ]);
     expect(json).not.toContain("private-operator-alias");
     expect(json).not.toMatch(/alias|key|hash|token|prompt|response|content|model/i);
+  });
+
+  it("splits 24h and 7d usage by workload surface (directApi, mcp, delegate, harness)", () => {
+    db.exec("ALTER TABLE request_log ADD COLUMN workload_surface TEXT");
+    const insertWithSurface = (
+      route: string,
+      surface: string | null,
+      totalMs: number,
+      ts = NOW,
+    ) => {
+      db.prepare(`
+        INSERT INTO request_log
+          (id, ts, alias, tier, model, node, route, status, outcome, total_ms, admission, workload_surface)
+        VALUES
+          (@id, @ts, 'owner', 'owner', 'qwen4-35b-a3b', 'm5', @route, 200, 'ok', @totalMs, 'admitted', @surface)
+      `).run({ id: `s-${Math.random().toString(36).slice(2)}`, ts, route, totalMs, surface });
+    };
+
+    // Last 24h
+    insertWithSurface("/v1/chat/completions", "direct_api", 1_000);
+    insertWithSurface("/v1/chat/completions", null, 500); // historical untagged chat → directApi
+    insertWithSurface("/mcp/ask", "mcp", 700);
+    insertWithSurface("/delegate", "delegate", 900);
+    insertWithSurface("/v1/chat/completions", "harness", 3_000);
+    // Older (within 7d, outside 24h)
+    insertWithSurface("/v1/chat/completions", "harness", 4_000, NOW - 2 * DAY_MS);
+    insertWithSurface("/mcp/ask", null, 800, NOW - 3 * DAY_MS);
+
+    const summary = queryM5UsageSummary(db, { now: NOW, days: 7 });
+
+    expect(summary.last24HoursBySurface).toEqual({
+      directApi: { requests: 2, requestTimeMs: 1_500 },
+      mcp: { requests: 1, requestTimeMs: 700 },
+      delegate: { requests: 1, requestTimeMs: 900 },
+      harness: { requests: 1, requestTimeMs: 3_000 },
+    });
+    expect(summary.last7DaysBySurface).toEqual({
+      directApi: { requests: 2, requestTimeMs: 1_500 },
+      mcp: { requests: 2, requestTimeMs: 1_500 },
+      delegate: { requests: 1, requestTimeMs: 900 },
+      harness: { requests: 2, requestTimeMs: 7_000 },
+    });
+    const sum24 = Object.values(summary.last24HoursBySurface).reduce((a, w) => a + w.requests, 0);
+    const sum7 = Object.values(summary.last7DaysBySurface).reduce((a, w) => a + w.requests, 0);
+    expect(sum24).toBe(summary.last24Hours.requests);
+    expect(sum7).toBe(summary.last7Days.requests);
+  });
+
+  it("classifies harness vs direct inference routes and client labels cleanly", () => {
+    expect(classifyWorkloadSurface({ route: "/mcp/ask", tier: "owner" })).toBe("mcp");
+    expect(classifyWorkloadSurface({ route: "/delegate", tier: "owner" })).toBe("delegate");
+    expect(classifyWorkloadSurface({ route: "/v1/chat/completions", tier: "owner", clientLabel: "opencode/1.2" })).toBe("harness");
+    expect(classifyWorkloadSurface({ route: "/v1/chat/completions", tier: "owner", clientLabel: "mistral-vibe" })).toBe("harness");
+    expect(classifyWorkloadSurface({ route: "/v1/chat/completions", tier: "owner", clientLabel: "qwen-code" })).toBe("harness");
+    expect(classifyWorkloadSurface({ route: "/v1/chat/completions", tier: "owner", clientLabel: "pi" })).toBe("harness");
+    expect(classifyWorkloadSurface({ route: "/v1/chat/completions", tier: "owner", clientLabel: "harness:custom" })).toBe("harness");
+    expect(classifyWorkloadSurface({ route: "/v1/chat/completions", tier: "owner", principalAlias: "gille-evals-20261228" })).toBe("harness");
+    // Model-test key runs plain model evals, not a coding harness.
+    expect(classifyWorkloadSurface({ route: "/v1/chat/completions", tier: "owner", principalAlias: "gille-evals-models-20261229" })).toBe("direct_api");
+    // Guest headers cannot spoof harness classification.
+    expect(classifyWorkloadSurface({ route: "/v1/chat/completions", tier: "guest", clientLabel: "opencode" })).toBe("direct_api");
+    expect(classifyWorkloadSurface({ route: "/v1/chat/completions", tier: "owner", clientLabel: "curl/8.7" })).toBe("direct_api");
+  });
+
+  it("falls back cleanly by route on pre-migration request_log schemas without workload_surface", () => {
+    insert({ route: "/v1/chat/completions", totalMs: 1_200 });
+    insert({ route: "/v1/chat/completions", totalMs: -50 }); // non-positive total_ms contributes 0 ms
+    insert({ route: "/mcp/ask", totalMs: 400 });
+    insert({ route: "/delegate", totalMs: 600 });
+
+    const summary = queryM5UsageSummary(db, { now: NOW, days: 7 });
+    expect(summary.last24HoursBySurface).toEqual({
+      directApi: { requests: 2, requestTimeMs: 1_200 },
+      mcp: { requests: 1, requestTimeMs: 400 },
+      delegate: { requests: 1, requestTimeMs: 600 },
+      harness: { requests: 0, requestTimeMs: 0 },
+    });
+    expect(summary.last7DaysBySurface).toEqual(summary.last24HoursBySurface);
   });
 });

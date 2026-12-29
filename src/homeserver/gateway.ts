@@ -1,3 +1,8 @@
+import {
+  classifyWorkloadSurface,
+  M5_COMPUTE_ROUTES,
+  type M5WorkloadSurface,
+} from "./compute-request-filter.js";
 import { stripToolsForToolChoiceNone } from "./tool-choice-none.js";
 import { tryHandleAdminRoute } from "./gateway-admin-routes.js";
 import { tryHandleOpsRoute } from "./gateway-ops-routes.js";
@@ -5938,6 +5943,8 @@ export interface LogCtx {
   /** Set only for admitted M5 work that was measured from start to end (INFER-747). */
   energyKwh?: number;
   energyShareMs?: number;
+  /** Closed workload-surface category for content-blind Heimdall rollups (INFER-761). */
+  workloadSurface?: M5WorkloadSurface;
 }
 
 /** Kept beside the log context, which is written to the access log as it stands. */
@@ -6056,6 +6063,7 @@ function emitRequestTelemetry(lctx: LogCtx, cfg: HomeserverConfig, logThis = tru
       admission: lctx.admission,
       energyKwh: lctx.energyKwh,
       energyShareMs: lctx.energyShareMs,
+      workloadSurface: lctx.workloadSurface ?? null,
     });
   }
   if (logThis) defaultLogger.log({ event: "gateway_request", ...lctx });
@@ -7031,6 +7039,14 @@ export async function handleRequest(
     lctx.tier = principal.tier;
     // keyHash is stored only in the owner-queryable request_log (never in the access log / metrics).
     lctx.keyHash = principal.keyHash;
+    if ((M5_COMPUTE_ROUTES as readonly string[]).includes(path)) {
+      lctx.workloadSurface = classifyWorkloadSurface({
+        route: path,
+        clientLabel: extractOwnerClientLabel(req.headers, principal.tier),
+        principalAlias: principal.alias,
+        tier: principal.tier,
+      });
+    }
     traceHandle = beginGatewayTrace(req.headers, cfg.tracing, {
       taskType: gatewayTraceTaskType(path),
       lane: "default",
