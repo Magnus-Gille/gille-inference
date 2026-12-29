@@ -12,21 +12,7 @@
 
 import { readFileSync, existsSync } from 'node:fs';
 import { resolve } from 'node:path';
-
-interface Classification {
-  category: string;
-  complexity: string;
-  min_model_tier: string;
-  reasoning: string;
-}
-
-interface ClassifiedPrompt {
-  project: string;
-  prompt: string;
-  char_count: number;
-  session_id: string;
-  classification: Classification;
-}
+import { isClassified, type ClassifiedPrompt } from './prompt-classification.js';
 
 function pct(n: number, total: number): string {
   return ((n / total) * 100).toFixed(1) + '%';
@@ -57,11 +43,19 @@ function main() {
   }
 
   const lines = readFileSync(inputPath, 'utf-8').split('\n').filter(Boolean);
-  const prompts: ClassifiedPrompt[] = lines.map((line) => JSON.parse(line) as ClassifiedPrompt);
+  const rows = lines.map((line) => JSON.parse(line) as ClassifiedPrompt);
+  const prompts = rows.filter(isClassified);
 
   const total = prompts.length;
   console.log(`\n=== Prompt Classification Analysis ===`);
   console.log(`Total classified prompts: ${total}`);
+  if (rows.length > total) {
+    console.log(`Left out, classification failed: ${rows.length - total} (classify-prompts.ts --resume tries them again)`);
+  }
+  if (total === 0) {
+    console.log('Nothing to analyse: no prompt has a classification.');
+    return;
+  }
 
   // 1. Distribution by category
   const byCat = new Map<string, number>();

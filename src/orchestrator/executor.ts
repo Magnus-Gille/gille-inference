@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { performance } from "node:perf_hooks";
+import type Database from "better-sqlite3";
 import { getDb } from "../db.js";
 import { runInference } from "../runner/openrouter-client.js";
 import { runLocalInference } from "../runner/local-client.js";
@@ -105,12 +106,30 @@ export interface OrchestratorOptions {
 
 export interface OrchestratorResult {
   ok: boolean;
+  /** Nothing was run, because --resume found the job already done. */
+  skipped?: true;
   orchestrationRunId: string;
   shadowRunId?: string;
   finalOutput?: string;
   totalCostUsd: number;
   totalDurationMs: number;
   errorMessage?: string;
+}
+
+/** The completed run of this job, if there is one. */
+export function findCompletedRun(
+  db: Database.Database,
+  batchId: string,
+  task: CompoundTaskDefinition,
+  strategy: StrategyConfig
+): { id: string; shadow_run_id: string | null } | undefined {
+  return db
+    .prepare<[string, string, string, string], { id: string; shadow_run_id: string | null }>(
+      `SELECT id, shadow_run_id FROM orchestration_runs
+       WHERE batch_id = ? AND compound_task_id = ? AND strategy_id = ? AND execution_model = ?
+         AND status = 'completed'`
+    )
+    .get(batchId, task.id, strategy.id, strategy.executionModel.modelId);
 }
 
 /**
@@ -122,40 +141,35 @@ export async function executeCompoundTask(
   options: OrchestratorOptions
 ): Promise<OrchestratorResult> {
   const { batchId, strategy, dryRun = false, resume = false, verbose = false } = options;
-  const db = getDb();
 
   const executionModelId = strategy.executionModel.modelId;
   const orchestratorModelId = strategy.orchestratorModel.modelId;
 
-  // ── Resume check ────────────────────────────────────────────────────────────
-  if (resume) {
-    const existing = db
-      .prepare<[string, string, string, string]>(
-        `SELECT id, shadow_run_id, status FROM orchestration_runs
-         WHERE batch_id = ? AND compound_task_id = ? AND strategy_id = ? AND execution_model = ?`
-      )
-      .get(batchId, task.id, strategy.id, executionModelId) as
-      | { id: string; shadow_run_id: string | null; status: string }
-      | undefined;
-
-    if (existing && existing.status === "completed") {
-      if (verbose) console.log(`  [skip] ${task.id} / ${strategy.id} already completed`);
-      return {
-        ok: true,
-        orchestrationRunId: existing.id,
-        shadowRunId: existing.shadow_run_id ?? undefined,
-        totalCostUsd: 0,
-        totalDurationMs: 0,
-      };
-    }
-  }
-
+  // A dry run must not open the database: opening it creates it.
   if (dryRun) {
     console.log(`  [dry-run] Would execute: ${task.id} with strategy ${strategy.id}`);
     console.log(`    Sub-tasks: ${task.subTasks.map((s) => s.id).join(", ")}`);
     console.log(`    Execution model: ${executionModelId} (${strategy.executionModel.provider})`);
     console.log(`    Orchestrator: ${orchestratorModelId} (${strategy.orchestratorModel.provider})`);
     return { ok: true, orchestrationRunId: "dry-run", totalCostUsd: 0, totalDurationMs: 0 };
+  }
+
+  const db = getDb();
+
+  // ── Resume check ────────────────────────────────────────────────────────────
+  if (resume) {
+    const existing = findCompletedRun(db, batchId, task, strategy);
+    if (existing) {
+      if (verbose) console.log(`  [skip] ${task.id} / ${strategy.id} already completed`);
+      return {
+        ok: true,
+        skipped: true,
+        orchestrationRunId: existing.id,
+        shadowRunId: existing.shadow_run_id ?? undefined,
+        totalCostUsd: 0,
+        totalDurationMs: 0,
+      };
+    }
   }
 
   // ── Create orchestration run record ──────────────────────────────────────────
@@ -272,19 +286,29 @@ export async function executeCompoundTask(
 
   const completedAt = new Date().toISOString();
 
-  // ── Insert shadow run (for judge compatibility) ────────────────────────────────
-  let shadowRunId: string | undefined;
-  if (finalOutput) {
-    shadowRunId = randomUUID();
-    // model_id encodes strategy/execution so leaderboard can differentiate rows
-    const shadowModelId = `${strategy.id}/${executionModelId}`;
-    try {
+  // ── Save the answer as a shadow run (for judge compatibility) and the job's result ──────────
+  const shadowRunId = finalOutput ? randomUUID() : undefined;
+  // model_id encodes strategy/execution so leaderboard can differentiate rows
+  const shadowModelId = `${strategy.id}/${executionModelId}`;
+
+  db.transaction(() => {
+    // An earlier answer to this job goes, with its scores: they were given to another text. This
+    // holds without a new answer too, or the earlier one would be judged as this run's result.
+    const earlier = [batchId, task.id, shadowModelId] as const;
+    db.prepare<[string, string, string]>(
+      `DELETE FROM judge_records WHERE run_id IN
+         (SELECT id FROM runs WHERE batch_id = ? AND task_id = ? AND model_id = ?)`
+    ).run(...earlier);
+    db.prepare<[string, string, string]>(
+      `DELETE FROM runs WHERE batch_id = ? AND task_id = ? AND model_id = ?`
+    ).run(...earlier);
+
+    if (shadowRunId !== undefined && finalOutput !== null) {
       db.prepare<[string, string, string, string, string, string, number, number, number, number, string]>(
         `INSERT INTO runs
            (id, batch_id, task_id, model_id, status, prompt, response,
             prompt_tokens, completion_tokens, duration_ms, cost_usd, provider, created_at)
-         VALUES (?, ?, ?, ?, 'completed', ?, ?, ?, ?, ?, ?, 'orchestrator', ?)
-         ON CONFLICT(batch_id, task_id, model_id) DO NOTHING`
+         VALUES (?, ?, ?, ?, 'completed', ?, ?, ?, ?, ?, ?, 'orchestrator', ?)`
       ).run(
         shadowRunId,
         batchId,
@@ -298,40 +322,35 @@ export async function executeCompoundTask(
         totalCostUsd,
         completedAt
       );
-    } catch (err) {
-      // If shadow run insert fails, it's not critical — log and continue
-      console.warn(`Warning: shadow run insert failed for ${task.id}: ${err}`);
-      shadowRunId = undefined;
     }
-  }
 
-  // ── Update orchestration_runs record ─────────────────────────────────────────
-  db.prepare<[string, string | null, number, number, number, number, string, string | null, string | null, string, string]>(
-    `UPDATE orchestration_runs SET
-       status = ?,
-       final_output = ?,
-       total_prompt_tokens = ?,
-       total_completion_tokens = ?,
-       total_duration_ms = ?,
-       total_cost_usd = ?,
-       sub_task_results_json = ?,
-       error_message = ?,
-       shadow_run_id = ?,
-       completed_at = ?
-     WHERE id = ?`
-  ).run(
-    overallStatus,
-    finalOutput,
-    totalPromptTokens,
-    totalCompletionTokens,
-    totalDurationMs,
-    totalCostUsd,
-    JSON.stringify(subTaskResults),
-    errorMessage ?? null,
-    shadowRunId ?? null,
-    completedAt,
-    actualOrchRunId
-  );
+    db.prepare<[string, string | null, number, number, number, number, string, string | null, string | null, string, string]>(
+      `UPDATE orchestration_runs SET
+         status = ?,
+         final_output = ?,
+         total_prompt_tokens = ?,
+         total_completion_tokens = ?,
+         total_duration_ms = ?,
+         total_cost_usd = ?,
+         sub_task_results_json = ?,
+         error_message = ?,
+         shadow_run_id = ?,
+         completed_at = ?
+       WHERE id = ?`
+    ).run(
+      overallStatus,
+      finalOutput,
+      totalPromptTokens,
+      totalCompletionTokens,
+      totalDurationMs,
+      totalCostUsd,
+      JSON.stringify(subTaskResults),
+      errorMessage ?? null,
+      shadowRunId ?? null,
+      completedAt,
+      actualOrchRunId
+    );
+  })();
 
   if (verbose) {
     console.log(

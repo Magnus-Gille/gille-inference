@@ -7,8 +7,8 @@
  *   { project: string, prompt: string, char_count: number, session_id: string }
  */
 
-import { readFileSync, writeFileSync, readdirSync, statSync, existsSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { mkdirSync, writeFileSync, readdirSync, statSync, existsSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
 import { homedir } from 'node:os';
 import { createInterface } from 'node:readline';
 import { createReadStream } from 'node:fs';
@@ -22,6 +22,10 @@ interface ExtractedPrompt {
 
 interface JsonlUserMessage {
   type: string;
+  /** Text put in by the program. */
+  isMeta?: boolean;
+  /** A prompt that a model wrote to a subagent. */
+  isSidechain?: boolean;
   message?: {
     role?: string;
     content?: string | unknown[];
@@ -46,6 +50,9 @@ function isNoise(text: string): boolean {
   if (text.trimStart().startsWith('<bash-stdout>')) return true;
   if (text.trimStart().startsWith('<bash-stderr>')) return true;
 
+  // Written by the program when the user presses Esc or refuses a tool call
+  if (text.trimStart().startsWith('[Request interrupted by user')) return true;
+
   // Task notifications (background agent completions)
   if (text.trimStart().startsWith('<task-notification>')) return true;
 
@@ -61,6 +68,25 @@ function isNoise(text: string): boolean {
   }
 
   return false;
+}
+
+/**
+ * The text a person wrote in a message, or null. A message with a pasted image is a list of parts;
+ * its text parts become one prompt. A list with a tool result is not a prompt. A text part that is
+ * noise by itself is injected context next to the prompt.
+ */
+function promptText(obj: JsonlUserMessage): string | null {
+  if (obj.type !== 'user' || obj.isMeta === true || obj.isSidechain === true) return null;
+  const content = obj.message?.content;
+  if (typeof content === 'string') return content;
+  if (!Array.isArray(content)) return null;
+
+  const parts = content as Array<{ type?: unknown; text?: unknown } | null>;
+  if (parts.some((part) => part?.type === 'tool_result')) return null;
+  return parts
+    .flatMap((part) => (part?.type === 'text' && typeof part.text === 'string' ? [part.text] : []))
+    .filter((text) => !isNoise(text))
+    .join('\n');
 }
 
 async function readJsonlFile(filePath: string): Promise<JsonlUserMessage[]> {
@@ -95,15 +121,8 @@ async function extractPromptsFromFile(
   }
 
   for (const obj of messages) {
-    if (obj.type !== 'user') continue;
-
-    const content = obj.message?.content;
-    if (!content) continue;
-
-    // Tool results (list content) are not user prompts
-    if (Array.isArray(content)) continue;
-
-    const text = content as string;
+    const text = promptText(obj);
+    if (text === null) continue;
 
     // Minimum length filter
     if (text.length < 20) continue;
@@ -166,8 +185,8 @@ async function main() {
   console.log(`Extracted ${allPrompts.length} prompts`);
 
   // Write output
-  const lines = allPrompts.map((p) => JSON.stringify(p));
-  writeFileSync(outputPath, lines.join('\n') + '\n', 'utf-8');
+  mkdirSync(dirname(outputPath), { recursive: true });
+  writeFileSync(outputPath, allPrompts.map((p) => JSON.stringify(p) + '\n').join(''), 'utf-8');
   console.log(`\nOutput written to: ${outputPath}`);
 
   // Quick stats
