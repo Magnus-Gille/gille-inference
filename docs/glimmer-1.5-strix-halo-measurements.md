@@ -90,7 +90,8 @@ setups differ (runtime builds, prompts, quant files). Treat them as a rough refe
 
 - **Measurement:** the release canary runs a transient loopback `llama-server` in an exclusive
   maintenance window on the M5, with nothing else on the GPU. The suite sends fixed speed prompts
-  and reads llama.cpp's own timings, except in `canary-20261229t111228z`, which used the client clock. Raw data stays on the box under `~/eval-runs/canary/<run>/`.
+  and reads llama.cpp's own timings, except in `canary-20261229t111228z`, which used the client
+  clock. Raw data stays on the box under `~/eval-runs/canary/<run>/`.
 - **One run each:** these are single runs per arm, without interleaving or temperature logging.
 - **Canary 1 test failures:** canary 1's text-check failures came from the harness, not the model.
   The speed-100 prompt came out at 168 tokens, and answers were capped while the model reasoned.
