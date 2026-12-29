@@ -115,9 +115,6 @@ function direction(tokens: string[]): "up" | "down" | "mixed" | "none" {
 
 const isDigitCode = (code: number): boolean => code >= 48 && code <= 57;
 
-/** Stands on both sides of every number in `matchText`, so that a plain search finds whole numbers only. */
-const EDGE = "|";
-
 /**
  * One spelling per numeric value: "2,500,000" → "2500000", "3.20" → "3.2", "007" → "7". A comma
  * between digits groups thousands; a single period is a decimal point. Several periods are
@@ -156,15 +153,15 @@ function numberEnd(s: string, from: number): number {
 
 /**
  * Like `normalizeForMatch`, but numbers keep their value: every number is written the way
- * `canonicalNumber` spells it, between two `EDGE` marks, so "3.2" and "32" stay different
- * (INFER-724). `origin` holds, for every character of `text`, the index in `s` it came from; for a
- * number that is where the whole number starts.
+ * `canonicalNumber` spells it, so "3.2" and "32" stay different (INFER-724). A period occurs in
+ * `text` only inside a number. `origin` holds, for every character of `text`, the index in `s` it
+ * came from; for a respelled number that is where the number starts.
  */
 function matchText(s: string): { text: string; origin: Int32Array } {
   // "İ" would lowercase to two characters and shift the positions of everything after it.
   const lower = s.split("İ").map((part) => part.toLowerCase()).join("İ");
   let text = "";
-  const origin = new Int32Array(3 * s.length + 3); // at most: space, edge, digit, edge per two characters
+  const origin = new Int32Array(2 * s.length + 1); // at most a space before every character
   let length = 0;
   let pendingSpace = false; // a run of other characters becomes at most one space
 
@@ -172,8 +169,8 @@ function matchText(s: string): { text: string; origin: Int32Array } {
   while (i < lower.length) {
     const from = i;
     const code = lower.charCodeAt(i++);
-    const letter = code >= 97 && code <= 122;
-    if (!letter && !isDigitCode(code) && code !== 0x130) {
+    const digit = isDigitCode(code);
+    if (!digit && !(code >= 97 && code <= 122) && code !== 0x130) {
       pendingSpace = true;
       continue;
     }
@@ -181,29 +178,41 @@ function matchText(s: string): { text: string; origin: Int32Array } {
       text += " ";
       origin[length++] = from;
     }
-    pendingSpace = false;
-    if (letter) {
-      origin[length++] = from;
-      for (let next = lower.charCodeAt(i); next >= 97 && next <= 122; next = lower.charCodeAt(i)) origin[length++] = i++;
-      text += lower.slice(from, i);
-    } else if (code === 0x130) {
-      text += "i";
-      origin[length++] = from;
-      pendingSpace = true; // its second half is a combining dot, which separates like any mark
-    } else {
-      i = numberEnd(lower, from);
-      const number = EDGE + (i === from + 1 ? lower[from]! : canonicalNumber(lower.slice(from, i))) + EDGE;
-      text += number;
-      origin.fill(from, length, length + number.length);
-      length += number.length;
+    // The second half of a lowercased "İ" is a combining dot, which separates like any mark.
+    pendingSpace = code === 0x130;
+    if (digit) {
+      while (isDigitCode(lower.charCodeAt(i))) i++;
+      const separator = lower.charCodeAt(i) === 44 || lower.charCodeAt(i) === 46; // "," or "."
+      if ((separator && isDigitCode(lower.charCodeAt(i + 1))) || (code === 48 && i > from + 1)) {
+        i = numberEnd(lower, i - 1);
+        const number = canonicalNumber(lower.slice(from, i));
+        text += number;
+        origin.fill(from, length, length + number.length);
+        length += number.length;
+        continue;
+      }
+    } else if (code !== 0x130) {
+      for (let next = lower.charCodeAt(i); next >= 97 && next <= 122; next = lower.charCodeAt(i)) i++;
     }
+    text += code === 0x130 ? "i" : i === from + 1 ? lower[from]! : lower.slice(from, i);
+    for (let at = from; at < i; at++) origin[length++] = at;
   }
   return { text, origin };
 }
 
-/** The tokens of a `matchText`, without the edge marks. */
-function matchTokens(text: string): string[] {
-  return text.replaceAll(EDGE, "").split(" ");
+/** Where `needle` stands in `hay` (both from `matchText`) with its numbers whole, or -1. */
+function indexOfWhole(needle: string, hay: string): number {
+  const inNumber = (at: number): boolean => isDigitCode(hay.charCodeAt(at)) || hay.charCodeAt(at) === 46;
+  const at = hay.indexOf(needle);
+  if (at === -1) return -1;
+  const after = at + needle.length;
+  if (!(inNumber(at) && inNumber(at - 1)) && !(inNumber(after - 1) && inNumber(after))) return at;
+  // The first place cuts a number ("5" in "15"). With a mark on both sides of every number, one
+  // plain search passes over all such places, however many there are.
+  const mark = (text: string): string => text.replace(/\d+(?:\.\d+)*/g, "|$&|");
+  const marked = mark(hay);
+  const found = marked.indexOf(mark(needle));
+  return found === -1 ? -1 : found - (marked.slice(0, found).match(/\|/g)?.length ?? 0);
 }
 
 /**
@@ -309,14 +318,14 @@ export interface SpanMatch {
 export function findSpan(needle: string, haystack: string, threshold: number): SpanMatch {
   const needleText = matchText(needle).text;
   if (needleText.length === 0) return { matched: false, ratio: 0 };
-  const needleTokens = matchTokens(needleText);
+  const needleTokens = needleText.split(" ");
 
   // ── (2) Exact normalized-substring fast path, recovering the original haystack slice. ──
   const hay = matchText(haystack);
-  const at = hay.text.indexOf(needleText);
+  const at = indexOfWhole(needleText, hay.text);
   if (at !== -1) {
     const last = hay.origin[at + needleText.length - 1]!;
-    const end = needleText.endsWith(EDGE) ? numberEnd(haystack, last) : last + 1;
+    const end = isDigitCode(haystack.charCodeAt(last)) ? numberEnd(haystack, last) : last + 1;
     return { matched: true, span: haystack.slice(hay.origin[at]!, end), ratio: 1 };
   }
 
@@ -329,7 +338,7 @@ export function findSpan(needle: string, haystack: string, threshold: number): S
 
   // ── (4) Sliding token-window BIGRAM overlap over the haystack. ──
   if (hay.text.length === 0) return { matched: false, ratio: 0 };
-  const hayTokens = matchTokens(hay.text);
+  const hayTokens = hay.text.split(" ");
 
   const winSize = needleTokens.length;
   let bestRatio = 0;
