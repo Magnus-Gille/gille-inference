@@ -629,6 +629,21 @@ def launch(view, chdir, command, env, control, relay=None, socket_path=None):
     return 1 if status == REFUSED else status
 
 
+STOP_SIGNALS = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
+
+
+def ignore_stop_signals():
+    """GNU timeout signals this process and then its whole group, so a second one can arrive during
+    cleanup, where it would leave the private HOME behind. A KILL still ends a cleanup that hangs."""
+    for signum in STOP_SIGNALS:
+        signal.signal(signum, signal.SIG_IGN)
+
+
+def stop(signum, _frame):
+    ignore_stop_signals()
+    sys.exit(128 + signum)
+
+
 def run_plain(args):
     scratch = os.path.realpath(os.environ.get("TMPDIR") or "/")
     if len(os.fsencode(scratch)) > MAX_TMPDIR:
@@ -639,6 +654,7 @@ def run_plain(args):
     try:
         return launch(view, args.chdir or os.getcwd(), args.command, dict(os.environ), control)
     finally:
+        ignore_stop_signals()
         shutil.rmtree(control, ignore_errors=True)
 
 
@@ -657,6 +673,7 @@ def run_arm(args):
         view.add_tool(args.command[0], required=True)
         return launch(view, args.work, args.command, env, control, relay, socket_path)
     finally:
+        ignore_stop_signals()
         if relay:
             relay.close()
         shutil.rmtree(home, ignore_errors=True)
@@ -753,8 +770,8 @@ def main(argv):
     if args.mode in ("arm", "check-arm") and not args.arm or args.mode == "arm" and not args.work:
         parser.error("arm mode needs --arm and --work")
     # A timeout's TERM must still remove the private HOME and stop the child.
-    for signum in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
-        signal.signal(signum, lambda n, _: sys.exit(128 + n))
+    for signum in STOP_SIGNALS:
+        signal.signal(signum, stop)
     if args.mode == "backend":
         print(backend())
         return 0

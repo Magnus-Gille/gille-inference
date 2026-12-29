@@ -426,6 +426,40 @@ require("child_process").spawn(process.execPath, ["-e", "setTimeout(() => setInt
   });
 });
 
+describe("Gate D sandbox cleanup", () => {
+  // GNU timeout signals the launcher, then its whole group: the second TERM can come during cleanup.
+  it.each(["arm", "run"])("a second TERM does not stop the %s cleanup", (mode) => {
+    const work = tmp("gw-");
+    const driver = `import importlib.util, os, shutil, signal, sys, types
+spec = importlib.util.spec_from_file_location("sandbox", sys.argv[1])
+sandbox = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(sandbox)
+term = lambda: os.kill(os.getpid(), signal.SIGTERM)
+remove = shutil.rmtree
+def interrupted(*args, **kwargs):
+    term()
+    remove(*args, **kwargs)
+shutil.rmtree = interrupted
+sandbox.base_view = lambda args: types.SimpleNamespace(add_tool=lambda *a, **k: None)
+def launch(*args):
+    print(sorted(d[:7] for d in os.listdir(os.environ["TMPDIR"])), flush=True)
+    if "TERM_FIRST" in os.environ: term()
+    return 0
+sandbox.launch = launch
+sys.exit(sandbox.main(sys.argv[2:]))
+`;
+    const args = mode === "arm" ? ["arm", "--arm", "aider", "--work", work, "--", "aider"] : ["run", "--", "true"];
+    for (const [env, status] of [[{ TERM_FIRST: "1" }, 143], [{}, 0]] as const) {
+      const r = spawnSync("python3", ["-I", "-c", driver, SANDBOX, ...args], {
+        encoding: "utf8", env: cleanEnv({ TMPDIR: work, GW: "http://127.0.0.1:9/v1", ...env }),
+      });
+      expect(r.stdout, r.stderr).toContain("gd-ctl-");
+      expect(readdirSync(work)).toEqual([]);
+      expect(r.status).toBe(status);
+    }
+  });
+});
+
 describe("Gate D sandbox fails closed (INFER-526)", { timeout: 120_000 }, () => {
   it("writes no row when the sandbox does not hold or the setting is unknown", () => {
     const repo = fixtureRepo();

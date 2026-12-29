@@ -175,6 +175,8 @@ Based on M4 Max 128GB (546 GB/s memory bandwidth) and active parameter counts:
 
 5. **30 tasks is indicative, not statistically rigorous.** Per-category conclusions (4-6 tasks each) should be treated as directional, not definitive.
 
+6. **Some answers may have been cut off but judged as whole.** Until December 2026 the OpenRouter client accepted answers cut at the token limit, and the Ollama client also accepted answers that ended early or with an error (INFER-757, INFER-740). The raw answers have not been found, so it is unknown how many were affected, and whether it favoured the cloud or the local results.
+
 ---
 
 ## 8. Recommended Next Steps
