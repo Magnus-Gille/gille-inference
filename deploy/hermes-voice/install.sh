@@ -404,6 +404,30 @@ probe_tcp() {  # $1 user, $2 host, $3 port -> prints connected|refused|other:<ms
   fi
 }
 
+collect_protected_paths() {
+  local root=${1:-} p e sub
+  for p in "$root/etc/gille-inference" "$root/var/lib/gille-inference" "$root/var/lib/gille-inference-accounted"; do
+    [ -d "$p" ] || continue
+    while IFS= read -r -d '' e; do
+      case ${e#"$root"} in
+        /etc/gille-inference/attestations)
+          [ -d "$e" ] && [ ! -L "$e" ] && continue ;;   # public model attestations published in GET /v1/models (no secrets)
+        /etc/gille-inference/eval-cpu)
+          if [ -d "$e" ] && [ ! -L "$e" ]; then
+            # eval-cpu/*.env holds only MODEL/CTX/THREADS; any other entry (including keys/, 0750) must stay unreadable.
+            while IFS= read -r -d '' sub; do
+              case ${sub#"$e"/} in *.env) [ -f "$sub" ] && [ ! -L "$sub" ] && continue ;; esac
+              printf '%s\0' "$sub"
+            done < <(find "$e" -mindepth 1 -maxdepth 1 -print0)
+            continue
+          fi ;;
+      esac
+      case ${e#"$p"/} in blind-context|*.lock) continue ;; esac   # public repo source copy, lock files
+      printf '%s\0' "$e"
+    done < <(find "$p" -mindepth 1 -maxdepth 1 -print0)
+  done
+}
+
 verify() {
   echo "== Verify"
   local fail=0 uidn; uidn=$(id -u "$ACCT")
@@ -443,13 +467,7 @@ verify() {
   as_acct() { setpriv --reuid="$uidn" --regid="$(id -g "$ACCT")" --clear-groups -- "$@"; }
   as_acct test -r "$RELEASE/venv/bin/python" || { echo "FAIL: setpriv control (account cannot read its release)"; fail=1; }
   local p paths=()
-  for p in /etc/gille-inference /var/lib/gille-inference /var/lib/gille-inference-accounted; do
-    [ -d "$p" ] || continue
-    while IFS= read -r -d '' e; do
-      case ${e#"$p"/} in blind-context|*.lock) continue ;; esac   # public repo source copy, lock files
-      paths+=("$e")
-    done < <(find "$p" -mindepth 1 -maxdepth 1 -print0)
-  done
+  while IFS= read -r -d '' p; do paths+=("$p"); done < <(collect_protected_paths)
   for p in /etc/gille-inference/gateway /var/lib/gille-inference/gateway; do
     [ -e "$p" ] || { echo "FAIL: expected protected path $p is missing"; fail=1; }
   done

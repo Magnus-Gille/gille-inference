@@ -202,3 +202,60 @@ describe.skipIf(!HAS_TIMEOUT)("tailscale serve after a port change", () => {
     expect(r.off).toEqual(OFF_8446);
   });
 });
+
+describe("verify file boundary (INFER-756)", () => {
+  it("allows public /etc/gille-inference/attestations and eval-cpu/*.env while keeping eval-cpu/keys and other entries protected", () => {
+    const root = join(dir, "root");
+    mkdirSync(join(root, "etc/gille-inference/gateway"), { recursive: true });
+    mkdirSync(join(root, "etc/gille-inference/attestations"), { recursive: true });
+    mkdirSync(join(root, "etc/gille-inference/eval-cpu/keys"), { recursive: true });
+    writeFileSync(join(root, "etc/gille-inference/eval-cpu/laya.env"), "MODEL=laya\n");
+    symlinkSync("/etc/shadow", join(root, "etc/gille-inference/eval-cpu/link.env"));
+    mkdirSync(join(root, "etc/gille-inference/eval-cpu/dir.env"), { recursive: true });
+    writeFileSync(join(root, "etc/gille-inference/eval-cpu/unexpected.txt"), "secret\n");
+    mkdirSync(join(root, "etc/gille-inference/new-unknown-dir"), { recursive: true });
+    mkdirSync(join(root, "var/lib/gille-inference/gateway"), { recursive: true });
+    mkdirSync(join(root, "var/lib/gille-inference/blind-context"), { recursive: true });
+    mkdirSync(join(root, "var/lib/gille-inference/attestations"), { recursive: true });
+    mkdirSync(join(root, "var/lib/gille-inference/eval-cpu"), { recursive: true });
+    writeFileSync(join(root, "var/lib/gille-inference/gpu.lock"), "");
+
+    const r = bash(
+      ["collect_protected_paths"],
+      `collect_protected_paths "$ROOT" | tr '\\0' '\\n' | sort`,
+      { ROOT: root },
+    );
+    expect(r.status).toBe(0);
+    const rel = r.out.trim().split("\n").map((p) => p.slice(root.length));
+    expect(rel).toEqual([
+      "/etc/gille-inference/eval-cpu/dir.env",
+      "/etc/gille-inference/eval-cpu/keys",
+      "/etc/gille-inference/eval-cpu/link.env",
+      "/etc/gille-inference/eval-cpu/unexpected.txt",
+      "/etc/gille-inference/gateway",
+      "/etc/gille-inference/new-unknown-dir",
+      "/var/lib/gille-inference/attestations",
+      "/var/lib/gille-inference/eval-cpu",
+      "/var/lib/gille-inference/gateway",
+    ]);
+  });
+
+  it("fails closed when attestations or eval-cpu is a symlink or regular file", () => {
+    const root = join(dir, "root-sym");
+    mkdirSync(join(root, "etc/gille-inference"), { recursive: true });
+    symlinkSync("/tmp", join(root, "etc/gille-inference/attestations"));
+    writeFileSync(join(root, "etc/gille-inference/eval-cpu"), "not a dir\n");
+
+    const r = bash(
+      ["collect_protected_paths"],
+      `collect_protected_paths "$ROOT" | tr '\\0' '\\n' | sort`,
+      { ROOT: root },
+    );
+    expect(r.status).toBe(0);
+    const rel = r.out.trim().split("\n").map((p) => p.slice(root.length));
+    expect(rel).toEqual([
+      "/etc/gille-inference/attestations",
+      "/etc/gille-inference/eval-cpu",
+    ]);
+  });
+});
