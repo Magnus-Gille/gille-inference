@@ -11,7 +11,6 @@ import { accessSync, closeSync, constants, createReadStream, fstatSync, lstatSyn
 import { dirname, join, posix } from "node:path";
 
 import { rootOnlyPathProblem } from "./root-only-path.js";
-import { gufoEnvStorePaths } from "./roster-change.js";
 
 export interface GufoFile {
   path: string;
@@ -168,6 +167,23 @@ async function sha256NoFollow(path: string): Promise<string> {
   } finally {
     closeSync(fd);
   }
+}
+
+/**
+ * The /nix/store paths in a gufo-runtime.env (written by stage-gufo-runtime.sh); null unless every
+ * line is one of its four keys with a plain store path, and GUFO_BIN is there.
+ */
+export function gufoEnvStorePaths(text: string): string[] | null {
+  const paths: string[] = [];
+  let bin = false;
+  for (const line of text.split("\n")) {
+    if (line === "") continue;
+    const m = /^(GUFO_BIN|ROCM_PATH|GUFO_SDK_DIR|LOCALE_ARCHIVE)=(\/nix\/store\/[a-z0-9]{32}-[A-Za-z0-9._+-]+(?:\/[A-Za-z0-9._+-]+)*)$/.exec(line);
+    if (m === null || m[2]!.split("/").some((part) => part === ".." || part === ".")) return null;
+    if (m[1] === "GUFO_BIN") bin = true;
+    paths.push(m[2]!);
+  }
+  return bin ? paths : null;
 }
 
 /**
