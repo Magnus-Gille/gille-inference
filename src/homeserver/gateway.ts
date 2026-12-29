@@ -10,6 +10,7 @@ import { tryHandleGovernanceRoute } from "./gateway-governance-routes.js";
 import { tryHandleLedgerFeedbackRoute } from "./gateway-ledger-routes.js";
 import { tryHandleOpsRoute } from "./gateway-ops-routes.js";
 import { tryHandlePublicPortalRoute } from "./gateway-portal-routes.js";
+import { tryHandleUtilityInferenceRoute } from "./gateway-utility-routes.js";
 import { LOOM_MODEL_IDS, delegatedFormat, loomConstraintIds, prepareLoomRequest } from "./loom-request-guard.js";
 import { createServer, type Server, type IncomingHttpHeaders, type IncomingMessage, type ServerResponse } from "node:http";
 import { attributeGpuMemory, type GpuAttribution } from "./gpu-attribution.js";
@@ -95,7 +96,6 @@ import { SocketJobWindowHold } from "./job-window-hold.js";
 import { StartLeaseFile } from "./start-lease-file.js";
 import { startGatewayActivityPublisher } from "./activity-file.js";
 import { abandonedStartLeaseMs, admitHostMemoryWithLease, dispatchHoldingLease, createModelStartAdmission, hostMemoryAdmissionActive, startLeaseGuard, StartLeaseRegistry, HostMemoryAdmissionError, readHostMemory, type HostMemoryAdmissionDeps, type HostMemoryAdmissionMode, type HostMemoryReadResult, type ModelStartAdmission, type StartLease } from "./host-memory-admission.js";
-import { matchPromptUtilityRoute, runPromptUtility } from "./prompt-utils.js";
 import { handleMcpPost, isAdoptionEvidenceToolCall, openAskJobs, type AskJobStoreHandle } from "./mcp.js";
 import { sweepCodeLoopSandboxes } from "./code-loop.js";
 import { stopTransientCodeLoopUnit } from "./code-loop-cage.js";
@@ -133,15 +133,13 @@ import { AudioUploadAdmission } from "./audio-upload-admission.js";
 import { parseImageRequest, isImageRequestError, IMAGE_MODEL_IDS } from "./image-request.js";
 import { autoExcludedModels, grantOnlyDenied, readAttestation, readRootOwnedFile, type PublishedAttestation } from "./grant-only-models.js";
 import { SPEECH_MAX_BODY_BYTES, SPEECH_MAX_INFLIGHT, SPEECH_MODEL, SPEECH_TIMEOUT_MS, SpeechBackendError, parseSpeechRequest, synthesizeSpeech } from "./speech.js";
-import { residentLaneFor } from "./resident-lane.js";
 import { evalCpuIdentityHeaders, evalCpuMemoryRefusal, evalCpuSocketPath, readEvalCpuKey } from "./eval-cpu-lane.js";
 import { backendInit } from "./backend-fetch.js";
-import { isSystemOneDecisionModel, parseSystemOneBody, SystemOneRequestError, SystemOneResponseError, systemOneTokenReservation,
-  SYSTEMONE_MAX_BODY_BYTES,
+import { isSystemOneDecisionModel, SystemOneResponseError,
   validateSystemOneResponse, type SystemOneRequest } from "./systemone-request.js";
 import { systemOneBillableTokens, systemOneModelContract } from "./systemone-request.js";
-import { EMBEDDING_MODEL_ID, isEmbeddingModel, parseEmbeddingBody, EmbeddingRequestError, EmbeddingResponseError,
-  embeddingTokenReservation, validateAndShapeEmbeddingResponse, type EmbeddingRequest } from "./embedding-request.js";
+import { EMBEDDING_MODEL_ID, isEmbeddingModel, EmbeddingResponseError,
+  validateAndShapeEmbeddingResponse, type EmbeddingRequest } from "./embedding-request.js";
 import { EmbeddingVideoProbeError, validateEmbeddingVideoBitstream } from "./embedding-video-probe.js";
 import { generateImages, ImageSidecarError } from "./image-sidecar.js";
 import {
@@ -6889,175 +6887,31 @@ export async function handleRequest(
     }
 
     // ─── Inference surface (through the spine) ───
-    if (path === "/v1/systemone" && method === "POST") {
-      res.setHeader("Cache-Control", "no-store");
-      const raw = await readBody(req, SYSTEMONE_MAX_BODY_BYTES);
-      let parsed: SystemOneRequest;
-      try {
-        parsed = parseSystemOneBody(raw);
-      } catch (err) {
-        if (!(err instanceof SystemOneRequestError)) throw err;
-        lctx.status = 400;
-        lctx.outcome = "bad_request";
-        lctx.errorClass = "invalid_request_error";
-        sendError(res, makeError("invalid_request_error", { param: err.param, message: err.message }));
-        return;
-      }
-      // Guest access to a decision model requires an explicit grant. Ordinary open guest keys
-      // must not gain a new model merely because the operator stages it in the roster.
-      if (!systemOneGranted(principal, parsed.model)) {
-        lctx.status = 403;
-        lctx.outcome = "forbidden";
-        lctx.errorClass = "model_not_allowed";
-        lctx.admission = "n/a";
-        sendError(res, makeError("model_not_allowed", { param: "model" }));
-        return;
-      }
-      lctx.model = cfg.systemOneModels.includes(parsed.model) ? parsed.model : "unknown";
-      if (!cfg.systemOneModels.includes(parsed.model)) {
-        lctx.status = 400; lctx.outcome = "bad_request"; lctx.errorClass = "model_not_found";
-        sendError(res, makeError("model_not_found")); return;
-      }
-      // Clef uses one shared prompt; other decision models may use one prompt per question.
-      // Reserve full context(s); reconcile exact successful usage after the call.
-      const estimatedTokens = systemOneTokenReservation(parsed);
-      if ((principal.limits.tpm > 0 && estimatedTokens > principal.limits.tpm) ||
-          (principal.limits.dailyTokenBudget > 0 && estimatedTokens > principal.limits.dailyTokenBudget)) {
-        lctx.status = 400; lctx.outcome = "bad_request"; lctx.errorClass = "request_exceeds_quota";
-        lctx.admission = "n/a"; sendError(res, makeError("request_exceeds_quota")); return;
-      }
-      const failureBackoff = modelFailureBackoffFor(controller, principal, cfg.systemOneModels);
-      const backoff = failureBackoff?.observe(parsed.model);
-      if (backoff) {
-        lctx.status = 503; lctx.outcome = "model_temporarily_unavailable";
-        lctx.errorClass = "model_temporarily_unavailable"; lctx.admission = "n/a";
-        sendError(res, makeError("model_temporarily_unavailable", { retryAfterSeconds: backoff.retry_after_seconds,
-          backoff: { scope: "key_model", retry_after_seconds: backoff.retry_after_seconds, unavailable_until: backoff.unavailable_until } }));
-        return;
-      }
-      const laneController = evalCpuSocketPath(cfg.evalCpuModels ?? [], parsed.model) !== null
-        ? evalLaneController(controller, cfg) : residentLaneFor(controller, cfg, parsed.model) ?? controller;
-      await admitAndMeterLogged(res, laneController, principal, parsed.model, estimatedTokens, lctx,
-        () => handleSystemOneProxy(parsed, res, cfg, lctx, hostMemoryDeps), "systemone", undefined,
-        extractOwnerClientLabel(req.headers, principal.tier));
-      if (lctx.outcome === "upstream_unavailable") failureBackoff?.recordFailure(parsed.model, "upstream_unavailable");
-      else if (lctx.outcome === "upstream_timeout") failureBackoff?.recordFailure(parsed.model, "upstream_timeout");
-      else if (lctx.outcome === "ok") failureBackoff?.recordSuccess(parsed.model);
-      return;
-    }
-    if (path === "/v1/embeddings" && method === "POST") {
-      res.setHeader("Cache-Control", "no-store");
-      // Reject ungranted callers before accepting inline media. An unfinished upload must
-      // not hold the single CPU embedding slot; take it after the bounded body arrives.
-      if (!embeddingGranted(principal, EMBEDDING_MODEL_ID)) {
-        lctx.status = 403;
-        lctx.outcome = "forbidden";
-        lctx.errorClass = "model_not_allowed";
-        lctx.admission = "n/a";
-        sendError(res, makeError("model_not_allowed", { param: "model" }));
-        return;
-      }
-      let rawEmbeddingBody: string;
-      try {
-        rawEmbeddingBody = await readBody(req, cfg.embeddingMediaEnabled ? 8 * 1024 * 1024 : 32 * 1024);
-      } catch (err) {
-        if (!(err instanceof BodyTooLargeError)) throw err;
-        lctx.status = 413;
-        lctx.outcome = "bad_request";
-        lctx.errorClass = "payload_too_large";
-        sendError(res, makeError("payload_too_large"));
-        return;
-      }
-      if (embeddingInFlight.has(controller)) {
-        lctx.status = 503;
-        lctx.outcome = "busy";
-        lctx.errorClass = "server_busy";
-        lctx.retryAfterS = cfg.busyRetryAfterSeconds;
-        lctx.admission = "busy";
-        controller.recordRejection("lane_busy");
-        sendError(res, makeError("server_busy", { retryAfterSeconds: cfg.busyRetryAfterSeconds, busyReason: "lane_busy" }));
-        return;
-      }
-      embeddingInFlight.add(controller);
-      try {
-        let parsed: EmbeddingRequest;
-        try {
-          parsed = parseEmbeddingBody(rawEmbeddingBody, cfg.embeddingMediaEnabled);
-        } catch (err) {
-          if (!(err instanceof EmbeddingRequestError)) throw err;
-          lctx.status = 400;
-          lctx.outcome = "bad_request";
-          lctx.errorClass = "invalid_request_error";
-          sendError(res, makeError("invalid_request_error", { param: err.param, message: err.message }));
-          return;
-        }
-        if (!cfg.embeddingModels.includes(parsed.model) || cfg.embeddingBaseUrl === "") {
-          lctx.status = 400;
-          lctx.outcome = "bad_request";
-          lctx.errorClass = "model_not_found";
-          lctx.admission = "n/a";
-          sendError(res, makeError("model_not_found", { param: "model" }));
-          return;
-        }
-        lctx.model = cfg.embeddingModels.includes(parsed.model) ? parsed.model : "unknown";
-        await admitAndMeterLogged(res, controller, principal, parsed.model,
-          embeddingTokenReservation(parsed), lctx,
-          () => handleEmbeddingProxy(parsed, res, cfg, lctx), "embedding", undefined,
-          extractOwnerClientLabel(req.headers, principal.tier));
-      } finally {
-        embeddingInFlight.delete(controller);
-      }
-      return;
-    }
-    const promptUtility = method === "POST" ? matchPromptUtilityRoute(path) : null;
-    if (promptUtility !== null) {
-      // INFER-627: exact prompt-token counting (apply-template / tokenize) on the model's own server.
-      lctx.route = `/v1/models/:model/${promptUtility.kind}`;
-      lctx.admission = "n/a";
-      const utilityModel = decodePathSegmentOrSend(promptUtility.rawModel, res, lctx);
-      if (utilityModel === null) return;
-      let body: unknown;
-      try {
-        body = JSON.parse(await readBody(req));
-      } catch (err) {
-        if (err instanceof SyntaxError) {
-          lctx.status = 400; lctx.outcome = "bad_request"; lctx.errorClass = "invalid_request_error";
-          sendError(res, makeError("invalid_request_error", { message: "The request body must be JSON." }));
-          return;
-        }
-        throw err;
-      }
-      const clientGone = new AbortController();
-      res.on("close", () => { if (!res.writableEnded) clientGone.abort(); });
-      const outcome = await runPromptUtility(promptUtility.kind, utilityModel, body, {
-        cfg, principal, controller, hostMemoryAdmission: hostMemoryDeps, inflight: MCP_KEY_INFLIGHT, clientClosed: clientGone.signal,
-        client: extractOwnerClientLabel(req.headers, principal.tier),
-      });
-      if (outcome.ok) {
-        lctx.model = canonicalizeModelTrusted(utilityModel, principal.modelAllowList);
-        lctx.status = 200; lctx.outcome = "ok";
-        res.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "private, no-store" });
-        res.end(JSON.stringify(outcome.body));
-        return;
-      }
-      lctx.errorClass = outcome.code;
-      if (outcome.code === "client_closed") {
-        lctx.status = 499; lctx.outcome = "client_closed";
-        if (!res.writableEnded) res.end();
-        return;
-      }
-      if (outcome.retryAfterSeconds !== undefined) lctx.retryAfterS = outcome.retryAfterSeconds;
-      // A quota refusal carries the gateway's shared 429 detail (reason, scope, X-RateLimit-*).
-      const quotaFailure = outcome.quota === undefined ? null : describeQuotaFailure(outcome.quota, 0, principal);
-      if (quotaFailure !== null) recordRateLimited("quota");
-      const env = makeError(outcome.code, {
-        message: quotaFailure?.message ?? outcome.message,
-        ...(outcome.retryAfterSeconds === undefined ? {} : { retryAfterSeconds: outcome.retryAfterSeconds }),
-        ...(outcome.busyReason === undefined ? {} : { busyReason: outcome.busyReason }),
-        ...(quotaFailure === null ? {} : { quota: quotaFailure.quota, rateLimit: quotaFailure.rateLimit }),
-      });
-      lctx.status = env.status; lctx.outcome = env.status === 429 ? "rate_limited" : env.status >= 500 ? "error" : "bad_request";
-      sendError(res, env);
+    if (
+      await tryHandleUtilityInferenceRoute({
+        req,
+        res,
+        cfg,
+        path,
+        method,
+        principal,
+        lctx,
+        controller,
+        hostMemoryDeps,
+        embeddingInFlight,
+        mcpKeyInflight: MCP_KEY_INFLIGHT,
+        readBody,
+        isBodyTooLargeError: (err) => err instanceof BodyTooLargeError,
+        decodePathSegmentOrSend,
+        systemOneGranted,
+        embeddingGranted,
+        evalLaneController,
+        extractOwnerClientLabel,
+        admitAndMeterLogged,
+        handleSystemOneProxy,
+        handleEmbeddingProxy,
+      })
+    ) {
       return;
     }
     if (path === "/v1/chat/completions" && method === "POST") {
