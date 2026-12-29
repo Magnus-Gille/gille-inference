@@ -1,4 +1,5 @@
 import { spawn } from 'node:child_process';
+import { collectExtendedQualityMetrics } from './lib/extended-metrics.mjs';
 import { createHash, randomUUID } from 'node:crypto';
 import { readFile, readdir, mkdir, mkdtemp, realpath, rm, writeFile, stat } from 'node:fs/promises';
 import os from 'node:os';
@@ -762,7 +763,20 @@ async function collectComplexity({ files, outputRoot, observedAt, collectionRef,
   addArtifactRef(evidenceRefs, refId('inventory-typescript-functions'), inventoryPath);
   addArtifactRef(evidenceRefs, runRef, scanPath);
   addArtifactRef(evidenceRefs, refId('scope-tests-and-non-typescript'), scopePath);
-  return { slot: slotValue, elapsedMs: run.elapsedMs + parserElapsed, status: slotValue.status };
+  const complexByFile = new Map();
+  if (complete && Array.isArray(report?.complexityWarnings)) {
+    for (const warning of report.complexityWarnings) {
+      if (!warning?.file) continue;
+      const rel = safeRelative(ROOT, warning.file);
+      complexByFile.set(rel, (complexByFile.get(rel) ?? 0) + 1);
+    }
+  }
+  return {
+    slot: slotValue,
+    elapsedMs: run.elapsedMs + parserElapsed,
+    status: slotValue.status,
+    complexByFile: complete ? complexByFile : null,
+  };
 }
 
 /** Every tracked TypeScript file the scope declares, so source that no test imports counts as uncovered. */
@@ -1257,10 +1271,17 @@ export async function collectCi({
         }),
         elapsedMs: Math.round(performance.now() - began),
         status: 'unknown',
+        inventoryRuns: complete.evidence.runs,
         ...readCounts,
       };
     }
-    return { slot: slotValue, elapsedMs: Math.round(performance.now() - began), status: 'measured', ...readCounts };
+    return {
+      slot: slotValue,
+      elapsedMs: Math.round(performance.now() - began),
+      status: 'measured',
+      inventoryRuns: complete.evidence.runs,
+      ...readCounts,
+    };
   } catch (error) {
     await writeJson(outputRoot, inventoryPath, {
       status: 'failed',
@@ -1469,6 +1490,7 @@ export async function collect({
   addArtifactRef(evidenceRefs, collectionRef, 'evidence/collector-run.json');
 
   let complexMetric;
+  let complexByFile = null;
   let unusedMetric;
   let coverageMetric;
   let ci;
@@ -1493,6 +1515,7 @@ export async function collect({
       () => collectCi({ outputRoot, observedAt, collectionRef, attempt, token, evidenceRefs, deadline: pilotDeadline }),
     );
     complexMetric = complexity.slot;
+    complexByFile = complexity.complexByFile ?? null;
     timings.push({ name: 'ESLint and TypeScript function inventory', elapsed_ms: complexity.elapsedMs, status: complexity.status });
     if (complexity.status !== 'measured') errors.push(`Complexity collection state: ${complexity.status}.`);
 
@@ -1579,6 +1602,19 @@ export async function collect({
   }
   // Also index every stable expected job identity to its run/job evidence file.
   for (const jobRef of EXPECTED_JOB_REFS) addArtifactRef(evidenceRefs, jobRef, 'evidence/ci/first-attempt-details.json');
+  const extendedMetricsPath = 'evidence/extended-quality-metrics.json';
+  try {
+    const extended = await collectExtendedQualityMetrics({
+      root: ROOT,
+      observedAt,
+      ciRuns: ci.inventoryRuns ?? null,
+      complexByFile,
+    });
+    await writeJson(outputRoot, extendedMetricsPath, extended);
+    addArtifactRef(evidenceRefs, refId('extended-quality-metrics'), extendedMetricsPath);
+  } catch (error) {
+    errors.push(`Extended quality metrics skipped: ${error instanceof Error ? error.message : String(error)}`);
+  }
   await indexRemainingEvidence(outputRoot, evidenceRefs);
   await validateEvidenceIndex(outputRoot, objective, evidenceRefs);
   await writeJson(outputRoot, 'evidence-index.json', { version: '1.0', refs: evidenceRefs });
