@@ -92,7 +92,7 @@ describe("[INFER-724 review] six findSpan defects, one test each", () => {
     // The old guard tested set membership ("every needle number appears SOMEWHERE in the
     // window"), so "3.2 … 32" was accepted against a source saying "32 … 3.2" — the numbers
     // were present but attributed to the wrong places — and a lone "5" matched inside "15".
-    // The needle's numbers must equal the window's numbers in the same order, equally many.
+    // Each number must equal the one in the matching place.
     expect(
       findSpan(
         "East grew 3.2 percent and West grew 32 percent",
@@ -151,5 +151,67 @@ describe("[INFER-724 review] six findSpan defects, one test each", () => {
     const r = findSpan("32", "İstanbul reported 32", 0.8);
     expect(r.matched).toBe(true);
     expect(r.span).toBe("32");
+  });
+});
+
+describe("[INFER-724 second review] numbers keep their place, their value and a bounded cost", () => {
+  const matched = (needle: string, hay: string, threshold = 0.8) => findSpan(needle, hay, threshold).matched;
+
+  it("refuses a number that belongs to something else", () => {
+    expect(matched("32 percent of the vote", "4 percent of the vote in 32 districts", 0.45)).toBe(false);
+  });
+
+  it("accepts extra numbers in the source", () => {
+    const r = findSpan("Revenue rose by 5 percent overall", "Revenue rose by 5 percent (2025). Revenue rose by 15 percent overall.", 0.8);
+    expect(r.matched).toBe(true);
+    expect(r.span).toBe("revenue rose by 5 percent 2025");
+    expect(matched("Revenue rose sharply across the whole region", "Revenue rose sharply across the whole 2025 region")).toBe(true);
+  });
+
+  it("accepts the same numbers in another order when each keeps its context", () => {
+    expect(matched("in 2025 revenue grew 5 percent", "revenue grew 5 percent in 2025")).toBe(true);
+    expect(matched("in 2025 revenue grew 5 percent", "revenue grew 6 percent in 2025")).toBe(false);
+  });
+
+  it("takes the span from the sentence that holds the number", () => {
+    const r = findSpan("Revenue grew by 32 percent overall", "Revenue grew by 3.2 percent overall. Revenue grew by 32 percent annually.", 0.8);
+    expect(r.span).toContain("revenue grew by 32 percent");
+  });
+
+  it("reads several numbers in one word one by one", () => {
+    expect(matched("The panel measures 3.2x1.5 meters", "The panel measures 32x15 meters")).toBe(false);
+    expect(matched("The panel measures 32x15 meters", "The panel measures 3.2x1.5 meters")).toBe(false);
+    expect(matched("The panel measures 3.2x1.5 meters", "The panel measures 3.2x1.5 meters")).toBe(true);
+  });
+
+  it("checks a number whether or not a space stands before its unit", () => {
+    expect(matched("the mass of the box was 32kg", "the mass of the box was 32 kg")).toBe(true);
+    expect(matched("the mass of the box was 32kg", "the mass of the box was 3.2 kg")).toBe(false);
+  });
+
+  it("finds a lone number spelled with other zeros", () => {
+    expect(findSpan("3.20%", "320% then 3.2%", 0.8)).toEqual({ matched: true, ratio: 1, span: "3.2" });
+    expect(matched("3.20%", "3.2%")).toBe(true);
+    expect(matched("7", "agent 007")).toBe(true);
+    expect(matched("3.20%", "320%")).toBe(false);
+  });
+
+  it("reads a decimal without a leading zero", () => {
+    expect(matched("75 percent", "It was .75 percent")).toBe(false);
+    expect(matched("0.75 percent", "It was .75 percent")).toBe(true);
+  });
+
+  it("takes several periods as thousands only in groups of three", () => {
+    expect(matched("1234567 users", "1.234.567 users")).toBe(true);
+    expect(matched("version 123", "version 1.2.3")).toBe(false);
+    expect(matched("version 1.2.3", "version 1.2.3")).toBe(true);
+  });
+
+  it("reads a long row of digits once", () => {
+    for (const row of ["5".repeat(200_000), "5.".repeat(100_000) + "5", "5." + "0".repeat(200_000) + "5"]) {
+      const from = performance.now();
+      expect(matched("5", row, 0.45)).toBe(false);
+      expect(performance.now() - from).toBeLessThan(1000);
+    }
   });
 });
