@@ -440,10 +440,13 @@ Meta's drafter.
 | Second turn at 20K, s to first token | 1.05 | 1.59 | 1.84 |
 | Peak GPU memory, GiB | 23.9 | 18.4 | 20.7 |
 
-- Speeds are medians of two requests at temperature 0; the second turn is one measurement per arm.
+- Speeds are medians of two requests at temperature 0, on the client clock; the second turn is one measurement per arm.
+  Sampled requests were not measured. That clock can favour a drafter slightly, because a first chunk may hold
+  several tokens.
+- No llama.cpp arm loaded the image projector, so 18.4 GiB is less than production uses.
 - With a drafter the speed depends on the text. The two prose requests at 4K gave 24.6 and 31.0 tok/s in `llama-draft6`,
   so the prose gap between it and `loom-prefix` is not settled.
-- Before the drafter is served: check images and forced tool calls together with it.
+- Before the drafter is served: check images, forced tool calls and sampled requests together with it.
 
 `deploy/canary/infer-745-loom-qwen4-cache.json` (INFER-745) looks for the settings that stop Qwen 4
 on Loom from rereading long conversations. Same package and weights in every Loom arm:
