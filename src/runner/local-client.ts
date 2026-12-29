@@ -218,24 +218,33 @@ export async function runLocalInference(
     const reader = res.body.getReader();
     const decoder = new TextDecoder();
     let buffer = '';
+    let ended = false;
+    let finishReason: string | null = null;
+    let streamError: string | null = null;
 
     while (true) {
       const { done, value } = await reader.read();
-      if (done) break;
 
-      buffer += decoder.decode(value, { stream: true });
+      buffer += done ? decoder.decode() : decoder.decode(value, { stream: true });
       const lines = buffer.split('\n');
-      buffer = lines.pop() ?? '';
+      // The last line may have no line break after it.
+      buffer = done ? '' : lines.pop() ?? '';
 
       for (const line of lines) {
         if (!line.trim()) continue;
         try {
           const data = JSON.parse(line) as {
+            error?: unknown;
             message?: { content?: string };
             done?: boolean;
+            done_reason?: string;
             prompt_eval_count?: number;
             eval_count?: number;
           };
+
+          if (data.error) {
+            streamError ??= typeof data.error === 'string' ? data.error : JSON.stringify(data.error);
+          }
 
           if (data.message?.content) {
             if (!firstTokenReceived) {
@@ -246,6 +255,8 @@ export async function runLocalInference(
           }
 
           if (data.done) {
+            ended = true;
+            finishReason = data.done_reason ?? null;
             promptTokens = data.prompt_eval_count ?? 0;
             completionTokens = data.eval_count ?? 0;
           }
@@ -253,10 +264,39 @@ export async function runLocalInference(
           // Skip malformed JSON lines
         }
       }
+
+      if (done) break;
     }
 
     const durationMs = Math.round(performance.now() - startTime);
     const response = chunks.join('');
+
+    // Text that arrived before a failure is half an answer. Never pass it on as the model's own.
+    if (streamError !== null) {
+      return { ok: false, sampling, error: `Ollama error: ${streamError}` };
+    }
+    if (!ended) {
+      return {
+        ok: false,
+        sampling,
+        error: `Ollama stream ended early: no line with done=true, visible_content_chars=${response.length}`,
+      };
+    }
+    if (finishReason === 'length') {
+      return {
+        ok: false,
+        sampling,
+        error:
+          `Ollama completion truncated: done_reason=length, max_tokens=${maxTokens}, ` +
+          `completion_tokens=${completionTokens}, visible_content_chars=${response.length}`,
+        finishReason,
+        truncated: true,
+        promptTokens,
+        completionTokens,
+        durationMs,
+        ttftMs: firstTokenReceived ? ttftMs : durationMs,
+      };
+    }
 
     if (!response || response.trim() === '') {
       return { ok: false, sampling, error: 'Empty response from Ollama' };
@@ -277,6 +317,8 @@ export async function runLocalInference(
       ttftMs,
       tokensPerSecond,
       provider: 'local-ollama',
+      finishReason,
+      truncated: false,
       sampling,
     };
   } catch (err) {
