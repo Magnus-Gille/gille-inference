@@ -64,3 +64,74 @@ export const COMPUTE_REQUEST_FILTER_SQL = [
   "model <> 'none'",
   `route IN (${ROUTES_SQL})`,
 ].join("\n  AND ");
+
+/** Closed workload-surface enum for content-blind M5 usage rollups (INFER-761). */
+export const M5_WORKLOAD_SURFACES = [
+  "direct_api",
+  "mcp",
+  "delegate",
+  "harness",
+] as const;
+
+export type M5WorkloadSurface = (typeof M5_WORKLOAD_SURFACES)[number];
+
+/** Closed allow-list of lower-case owner client-label prefixes that identify a coding harness. */
+const HARNESS_CLIENT_PREFIXES = [
+  "harness:",
+  "code-loop",
+  "code_loop",
+  "opencode",
+  "pi",
+  "mistral-vibe",
+  "vibe",
+  "qwen-code",
+  "aider",
+  "codex",
+  "claude-code",
+] as const;
+
+/**
+ * Classify one M5 compute request into a closed, content-blind workload surface (INFER-761).
+ *
+ * - `/mcp/ask` → `"mcp"` (direct MCP inference, including `m5 ask` CLI).
+ * - `/delegate` → `"delegate"` (gateway-orchestrated delegation).
+ * - `/v1/chat/completions` from an owner harness client label (`X-M5-Client` / `User-Agent`) or a
+ *   gateway-owned harness service key (`gille-evals-*` excluding `gille-evals-models-*`, or
+ *   `code-loop-*`) → `"harness"`.
+ * - All other admitted compute routes → `"direct_api"`.
+ */
+export function classifyWorkloadSurface(input: {
+  route: string;
+  clientLabel?: string | null;
+  principalAlias?: string | null;
+  tier?: string | null;
+}): M5WorkloadSurface {
+  if (input.route === "/mcp/ask") return "mcp";
+  if (input.route === "/delegate") return "delegate";
+  if (input.route === "/v1/chat/completions") {
+    if (input.tier === "owner" && typeof input.clientLabel === "string") {
+      const lower = input.clientLabel.trim().toLowerCase();
+      if (
+        HARNESS_CLIENT_PREFIXES.some(
+          (prefix) =>
+            lower === prefix
+            || lower.startsWith(`${prefix}/`)
+            || lower.startsWith(`${prefix}-`)
+            || (prefix.endsWith(":") && lower.startsWith(prefix)),
+        )
+      ) {
+        return "harness";
+      }
+    }
+    if (typeof input.principalAlias === "string") {
+      const lowerAlias = input.principalAlias.trim().toLowerCase();
+      if (
+        (lowerAlias.startsWith("gille-evals-") && !lowerAlias.startsWith("gille-evals-models-"))
+        || lowerAlias.startsWith("code-loop-")
+      ) {
+        return "harness";
+      }
+    }
+  }
+  return "direct_api";
+}

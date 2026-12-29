@@ -1053,6 +1053,7 @@ export async function runChatCompletion(
       ttftMs: null,
       totalMs: Date.now() - attemptStart,
       admission,
+      workloadSurface: "mcp",
     });
   };
 
@@ -1776,6 +1777,7 @@ export async function runChatCompletion(
         admission: "admitted",
         energyKwh: energy?.energyKwh,
         energyShareMs: energy?.shareMs,
+        workloadSurface: "mcp",
       });
     }
 
