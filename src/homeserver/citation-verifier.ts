@@ -190,22 +190,15 @@ function matchText(s: string): { text: string; origin: number[] } {
 }
 
 /**
- * Does the window `hay[start, end)` hold every number of the needle, by value? A number written
- * together with letters ("32kg", "Q3") must stand there with the same letters, with or without a
- * space between; the letters may follow just past the window.
+ * Does the window hold every number of the needle, by value? A number on its own must stand there
+ * on its own. One written together with letters ("32kg", "Q3") may be spaced or spelled differently
+ * ("32 kg", "32 kilograms"), so only the number itself is required.
  */
-function holdsEveryNumber(needle: string[], hay: string[], start: number, end: number): boolean {
-  const held = new Set<string>();
-  for (let i = start; i < end; i++) {
-    let joined = hay[i]!;
-    held.add(joined);
-    for (const next of hay.slice(i + 1, i + 3)) {
-      if (isDigit(joined[joined.length - 1]) === isDigit(next[0])) break;
-      joined += next;
-      held.add(joined);
-    }
-  }
-  return needle.every((t) => !/\d/.test(t) || held.has(t));
+function holdsEveryNumber(needle: string[], window: string[]): boolean {
+  const numbersIn = (token: string): string[] => token.match(/\d+(?:\.\d+)*/g) ?? [];
+  const tokens = new Set(window);
+  const numbers = new Set(window.flatMap(numbersIn));
+  return needle.every((t) => (/[a-z]/.test(t) ? numbersIn(t).every((n) => numbers.has(n)) : tokens.has(t)));
 }
 
 /** Distinct non-stopword tokens in a needle — the actual claim content. */
@@ -309,7 +302,7 @@ export function findSpan(needle: string, haystack: string, threshold: number): S
   // ── (3) Trivial-needle guard: too little content to fuzzy-match safely. ──
   // With <2 distinct content tokens, the only honest evidence is a literal substring (handled
   // above). Anything else (stopword padding, a lone repeated word) must NOT fuzzy-resolve.
-  if (distinctContentTokens(needleTokens).size < 2) {
+  if (distinctContentTokens(tokenize(needle)).size < 2) {
     return { matched: false, span: "", ratio: 0 };
   }
 
@@ -338,7 +331,7 @@ export function findSpan(needle: string, haystack: string, threshold: number): S
   const span = bestWindowTokens.join(" ");
 
   // ── (5a) Numeric guard: a fabricated number must never pass on prose overlap. ──
-  if (!holdsEveryNumber(needleTokens, hayTokens, bestStart, bestEnd)) {
+  if (!holdsEveryNumber(needleTokens, bestWindowTokens)) {
     return { matched: false, span, ratio: bestRatio };
   }
 

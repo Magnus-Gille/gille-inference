@@ -107,8 +107,13 @@ describe("[INFER-724] number values at the edges", () => {
     expect(matched("The mass was 32kg", "The mass was 3.2kg")).toBe(false);
     expect(matched("The mass was 3.2kg", "The mass was 32kg")).toBe(false);
     expect(matched("The mass was 3.2kg", "The mass was 3.2kg")).toBe(true);
-    expect(matched("the mass of the whole box was 32kg", "the mass of the whole box was 32 kg")).toBe(true);
-    expect(matched("the mass of the whole box was 32kg", "the mass of the whole box was 3 2kg")).toBe(false);
+    for (const same of ["32 kg", "32 kilograms"]) {
+      expect(matched("the mass of the whole box was 32kg", `the mass of the whole box was ${same}`)).toBe(true);
+    }
+    for (const other of ["3.2 kg", "45 kilograms"]) {
+      expect(matched("the mass of the whole box was 32kg", `the mass of the whole box was ${other}`)).toBe(false);
+    }
+    expect(matched("Sales rose sharply in Q3", "Sales rose sharply in Q. 3 stores closed.", 0.45)).toBe(false);
     expect(matched("revenue rose sharply in all regions in Q3", "revenue rose sharply in all regions in Q4")).toBe(false);
   });
 
@@ -138,6 +143,11 @@ describe("[INFER-724] number values at the edges", () => {
     expect(matched("The report said total enrollment was 7 people", "The report said total enrollment was exactly 7 participants", 0.45)).toBe(true);
     expect(matched("in 2025 revenue grew 5 percent", "revenue grew 5 percent in 2025")).toBe(true);
     expect(matched("North 5 percent and South 7 percent", "South 7 percent and North 5 percent")).toBe(true);
+  });
+
+  it("needs as many words as before for a loose match", () => {
+    expect(matched("from 3.2 to 32", "3.2 to 32", 0.45)).toBe(false);
+    expect(matched("from 3.2 to 3.20", "3.2 to 3.20", 0.45)).toBe(true);
   });
 
   it("returns the right slice after a letter that lowercases to two characters", () => {
