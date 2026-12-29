@@ -55,6 +55,7 @@ import { readPciDeviceGttUsed } from "../src/homeserver/host-memory-admission.js
 import { GUFO_PROBLEM_PREFIX, gufoArgv, snapshotGufo, verifyGufo } from "../src/homeserver/gufo-canary.js";
 import {
   LOOM_PROBLEM_PREFIX,
+  detectLoomResidencyIssue,
   loomArgv,
   loomDeployment,
   loomLoadFailure,
@@ -62,6 +63,7 @@ import {
   loomTreeOf,
   loomWeightsProblem,
   parseLoomManifest,
+  recordLoomStatusSnapshot,
   snapshotLoomTree,
   socketGet,
   socketPathProblem,
@@ -1107,11 +1109,36 @@ export async function runArm(
     result.error = errorText(err);
   } finally {
     if (statusTimer !== null) clearInterval(statusTimer);
+    let finalLoomStatus: string | null = null;
+    if (arm.loom !== undefined) {
+      finalLoomStatus = await recordLoomStatusSnapshot(loomSocket, join(dir, "loom-status.jsonl"), 2_000, "final");
+    }
     const finalRss = readProcStatusRssBytes(tracker.serverPid);
     if (finalRss !== null) tracker.peakServerRss = Math.max(tracker.peakServerRss ?? 0, finalRss);
     tracker.serverPid = null;
     await stopProc(server, SERVER_STOP_GRACE_MS);
     if (relay !== null) await stopLoomRelay(relay);
+    if (arm.loom !== undefined) {
+      const readOptional = (path: string): string | null => { try { return readFileSync(path, "utf8"); } catch { return null; } };
+      const suiteResults = readOptional(join(dir, "suite", "results.json"));
+      const toolcallLog = readOptional(join(dir, "toolcall.jsonl"));
+      const evidenceTexts = [
+        suiteResults ?? readOptional(join(dir, "suite.log")),
+        toolcallLog ?? readOptional(join(dir, "toolcall.log")),
+      ].filter((text): text is string => text !== null);
+      const diagnostic = detectLoomResidencyIssue(finalLoomStatus, evidenceTexts, result.serverReady);
+      if (diagnostic.residencyDropped && diagnostic.summary !== null) {
+        result.loomDiagnostic = diagnostic.summary;
+        try {
+          writeFileSync(
+            join(dir, "loom-residency-diagnostic.json"),
+            `${JSON.stringify({ at: new Date().toISOString(), ...diagnostic, finalStatusAnswered: finalLoomStatus !== null }, null, 2)}\n`,
+            { mode: 0o600 },
+          );
+        } catch { /* best-effort diagnostic capture */ }
+        log(`arm ${arm.label}: ${diagnostic.summary}`);
+      }
+    }
     const swapAfter = readVmstatSwap();
     result.serverStopped = server.done && (await portClosed(config.port));
     if (result.serverStopped) servers.delete(server);

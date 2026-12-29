@@ -13,7 +13,7 @@
  * loopback port.
  */
 import { createHash } from "node:crypto";
-import { closeSync, constants, createReadStream, fstatSync, lstatSync, openSync, readdirSync } from "node:fs";
+import { appendFileSync, closeSync, constants, createReadStream, fstatSync, lstatSync, openSync, readdirSync } from "node:fs";
 import { createServer, request, type Server } from "node:http";
 import { join, posix } from "node:path";
 
@@ -269,27 +269,132 @@ export function loomLoadFailure(statusText: string): string | null {
   }
 }
 
+export interface LoomResidencyDiagnostic {
+  /** Whether `/v1/status` or suite/toolcall evidence reported mid-run residency loss. */
+  residencyDropped: boolean;
+  /** Count of `loom_route_error` / "model residency is waiting for capacity" responses observed. */
+  routeErrorCount: number;
+  /** Sanitized single-line diagnostic summary (no host paths or prompts), or null when clean. */
+  summary: string | null;
+}
+
+const LOOM_SAFE_STATE = /^[a-z0-9_-]{1,32}$/i;
+const LOOM_LOSS_STATE_RE = /^(?:waiting[_ ]for[_ ]capacity|dropped|evicted|unloaded)$/i;
+const LOOM_RESIDENCY_LOSS_VALUE_RE = /(?:drop|evict|unload|wait)/i;
+const LOOM_ROUTE_ERROR_RE = /loom_route_error/gi;
+const LOOM_WAITING_CAPACITY_RE = /model residency is waiting for capacity/gi;
+
 /** One line of loom-status.jsonl: what the engine said about itself, and how long it took to answer. */
-export function loomStatusLine(at: string, milliseconds: number, statusText: string | null): string {
+export function loomStatusLine(at: string, milliseconds: number, statusText: string | null, phase?: string): string {
   let model: unknown = null;
   try {
     const { registration, error, status } = (JSON.parse(statusText ?? "") as { data: Array<{ loom: Record<string, unknown> }> }).data[0]!.loom;
     model = { registration, error, status };
   } catch { /* no answer, or not a status document */ }
-  return `${JSON.stringify({ at, milliseconds, answered: statusText !== null, model })}\n`;
+  return `${JSON.stringify({ at, milliseconds, answered: statusText !== null, ...(phase === undefined ? {} : { phase }), model })}\n`;
 }
 
-/** GET over the arm's UNIX socket; null while the server is not listening yet. */
+/** Take one best-effort `/v1/status` snapshot (bounded timeout) and append it to `loom-status.jsonl`. */
+export async function recordLoomStatusSnapshot(
+  socketPath: string,
+  statusLogPath: string,
+  timeoutMs = 2_000,
+  phase?: "final",
+): Promise<string | null> {
+  const asked = Date.now();
+  const text = await socketGet(socketPath, "/v1/status", timeoutMs);
+  try {
+    appendFileSync(statusLogPath, loomStatusLine(new Date(asked).toISOString(), Date.now() - asked, text, phase), { mode: 0o600 });
+  } catch { /* best-effort diagnostic capture */ }
+  return text;
+}
+
+/** Summarize mid-run residency loss or `loom_route_error` responses without leaking raw paths or prompts. */
+export function detectLoomResidencyIssue(
+  finalStatusText: string | null,
+  evidenceTexts: readonly string[],
+  wasReady = true,
+): LoomResidencyDiagnostic {
+  if (!wasReady) {
+    return { residencyDropped: false, routeErrorCount: 0, summary: null };
+  }
+  let residencyState: string | null = null;
+  if (finalStatusText !== null) {
+    try {
+      const model = (JSON.parse(finalStatusText) as { data?: Array<{ loom?: { registration?: unknown; error?: { message?: unknown }; status?: Record<string, unknown> } }> }).data?.[0]?.loom;
+      if (model !== undefined) {
+        const reg = typeof model.registration === "string" && LOOM_SAFE_STATE.test(model.registration) ? model.registration : null;
+        const errMsg = typeof model.error?.message === "string" ? model.error.message : null;
+        const status = model.status;
+        if (reg !== null && reg !== "ready") {
+          residencyState = `registration=${reg}`;
+        } else if (errMsg !== null && /residency|capacity/i.test(errMsg)) {
+          residencyState = "status error mentions residency/capacity";
+        } else if (status !== undefined && status !== null && typeof status === "object") {
+          if (status["resident"] === false) {
+            residencyState = "status.resident=false";
+          } else if (typeof status["residency"] === "string" && LOOM_RESIDENCY_LOSS_VALUE_RE.test(status["residency"])) {
+            residencyState = LOOM_SAFE_STATE.test(status["residency"]) ? `status=${status["residency"]}` : "status reports residency loss";
+          } else {
+            for (const key of ["phase", "state"] as const) {
+              const value = status[key];
+              if (typeof value === "string" && LOOM_LOSS_STATE_RE.test(value)) {
+                residencyState = `status=${value}`;
+                break;
+              }
+            }
+          }
+        }
+      }
+    } catch { /* non-JSON status text ignored */ }
+  }
+  let routeErrorCount = 0;
+  for (const text of evidenceTexts) {
+    const routeErrors = text.match(LOOM_ROUTE_ERROR_RE)?.length ?? 0;
+    const waiting = text.match(LOOM_WAITING_CAPACITY_RE)?.length ?? 0;
+    // One HTTP 503 JSON body contains both fields; count per response rather than double-counting.
+    routeErrorCount += Math.max(routeErrors, waiting);
+  }
+  const residencyDropped = residencyState !== null || routeErrorCount > 0;
+  if (!residencyDropped) {
+    return { residencyDropped: false, routeErrorCount: 0, summary: null };
+  }
+  const parts: string[] = [];
+  if (residencyState !== null) parts.push(residencyState);
+  if (routeErrorCount > 0) parts.push(`${routeErrorCount} loom_route_error/waiting-for-capacity occurrence${routeErrorCount === 1 ? "" : "s"}`);
+  return {
+    residencyDropped: true,
+    routeErrorCount,
+    summary: `residency loss detected (${parts.join("; ")})`,
+  };
+}
+
+/** GET over the arm's UNIX socket with a hard total deadline; null while the server is not listening yet. */
 export function socketGet(socketPath: string, path: string, timeoutMs = 5_000): Promise<string | null> {
   return new Promise((done) => {
+    let settled = false;
+    const finish = (value: string | null): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(deadline);
+      done(value);
+    };
     const req = request({ socketPath, path, method: "GET", timeout: timeoutMs }, (res) => {
       const chunks: Buffer[] = [];
       res.on("data", (c: Buffer) => chunks.push(c));
-      res.on("end", () => done(Buffer.concat(chunks).toString("utf8")));
-      res.on("error", () => done(null));
+      res.on("end", () => finish(Buffer.concat(chunks).toString("utf8")));
+      res.on("error", () => finish(null));
     });
-    req.on("timeout", () => req.destroy(new Error("timeout")));
-    req.on("error", () => done(null));
+    const deadline = setTimeout(() => {
+      req.destroy(new Error("timeout"));
+      finish(null);
+    }, timeoutMs);
+    deadline.unref?.();
+    req.on("timeout", () => {
+      req.destroy(new Error("timeout"));
+      finish(null);
+    });
+    req.on("error", () => finish(null));
     req.end();
   });
 }
