@@ -81,3 +81,75 @@ describe("[INFER-724] decimal points survive normalization: numbers match by val
     expect(normalizeForMatch("$2,500,000")).toBe("2500000");
   });
 });
+
+// ───────────────────────────────────────────────────────────────────────────────────
+// INFER-724 REVIEW FINDINGS: six further defects found by the reviewer, one regression
+// test each. All six FAIL against the first-attempt implementation and pass with the fix.
+// ───────────────────────────────────────────────────────────────────────────────────
+
+describe("[INFER-724 review] six findSpan defects, one test each", () => {
+  it("1. fuzzy match compares numbers POSITIONALLY: wrong places and wrong counts are rejected", () => {
+    // The old guard tested set membership ("every needle number appears SOMEWHERE in the
+    // window"), so "3.2 … 32" was accepted against a source saying "32 … 3.2" — the numbers
+    // were present but attributed to the wrong places — and a lone "5" matched inside "15".
+    // The needle's numbers must equal the window's numbers in the same order, equally many.
+    expect(
+      findSpan(
+        "East grew 3.2 percent and West grew 32 percent",
+        "East grew 32 percent and West grew 3.2 percent",
+        0.8
+      ).matched
+    ).toBe(false);
+    expect(findSpan("5 percent for 5 years", "15 percent for 5 years", 0.45).matched).toBe(false);
+  });
+
+  it("2. a failing window does not mask a passing one: the right number still resolves", () => {
+    // Guards applied only to the single best-scoring window let a wrong number in the
+    // highest-scoring place veto a faithful window further along in the source.
+    const r = findSpan(
+      "Revenue grew by 32 percent overall",
+      "Revenue grew by 3.2 percent overall. Revenue grew by 32 percent annually.",
+      0.8
+    );
+    expect(r.matched).toBe(true);
+    // The match must be grounded on the SECOND sentence's "32", not the first's "3.2".
+    expect(r.span).toContain("32");
+    expect(r.span).not.toContain("3.2");
+  });
+
+  it("3. compares digits, not floating-point values: magnitudes beyond 2^53 stay distinct", () => {
+    // Number("9007199254740993") rounds onto the same double as "…992", so a one-digit-
+    // different total was accepted. Values must be compared as canonical digit STRINGS.
+    expect(
+      findSpan(
+        "The annual total was 9007199254740993 dollars",
+        "The annual total was 9007199254740992 dollars",
+        0.45
+      ).matched
+    ).toBe(false);
+  });
+
+  it("4. checks numbers glued to their unit: 32kg ≠ 3.2kg in both directions", () => {
+    // Number+unit tokens ("32kg") carried value:null, so the numeric guard never saw them.
+    expect(findSpan("The mass was 32kg", "The mass was 3.2kg", 0.8).matched).toBe(false);
+    expect(findSpan("The mass was 3.2kg", "The mass was 32kg", 0.8).matched).toBe(false);
+    // …while an identical number+unit still matches.
+    expect(findSpan("The mass was 3.2kg", "The mass was 3.2kg", 0.8).matched).toBe(true);
+  });
+
+  it("5. treats trailing zeros as the same value: 3.2 = 3.20 in both directions", () => {
+    // "3.20" collapsed to "320" and could never equal "3.2" → "32"; the exact path must
+    // expand to the whole number run and compare canonical values instead.
+    expect(findSpan("Rate was 3.2", "Rate was 3.20", 0.8).matched).toBe(true);
+    expect(findSpan("Rate was 3.20", "Rate was 3.2", 0.8).matched).toBe(true);
+  });
+
+  it("6. maps span origins through the ORIGINAL string: Turkish İ lowercases to two code units", () => {
+    // Lowercasing the whole haystack before recording origin indices shifted every index
+    // after "İ" by one code unit (İ → "i" + combining dot), so the mapped slice was
+    // misaligned on the original haystack and the quote never resolved.
+    const r = findSpan("32", "İstanbul reported 32", 0.8);
+    expect(r.matched).toBe(true);
+    expect(r.span).toBe("32");
+  });
+});
