@@ -33,7 +33,7 @@ import {
   uniqueRunId,
   type RunState,
 } from "./state.js";
-import { dryRunArgv, journalLines, requireTransientCredentials, showUnit, startArgv, timespanSeconds } from "./systemd.js";
+import { dryRunArgv, journalLines, requireTransientCredentials, resetFailedUnit, showUnit, startArgv, timespanSeconds } from "./systemd.js";
 
 export interface EngineOptions {
   host: OpHost;
@@ -299,6 +299,16 @@ export class Engine {
     this.journal.event("key-revoked", { runId: state.runId });
   }
 
+  private async resetFailed(unit: string): Promise<void> {
+    try {
+      if (await resetFailedUnit(this.host, unit)) {
+        this.journal.event("unit-reset-failed", { unit });
+      }
+    } catch {
+      // Best-effort cleanup: never fail finish/abort or mask dry-run errors.
+    }
+  }
+
   private async dryRun(ctx: ProcedureContext): Promise<void> {
     const spec = this.proc.unit(ctx, "dry-run");
     const argv = dryRunArgv(spec);
@@ -315,10 +325,17 @@ export class Engine {
     for (const line of report.lines) this.say(`   ${line}`);
     if (report.keyCode === "KEY_REJECTED") {
       await this.dropKey(ctx.state);
+      await this.resetFailed(`${spec.name}-dryrun.service`);
       throw new OpError("KEY_REJECTED");
     }
-    if (report.keyCode !== undefined) throw new OpError(report.keyCode);
-    if (report.problems.length > 0) throw new OpError("DRY_RUN_FAILED", report.problems);
+    if (report.keyCode !== undefined) {
+      await this.resetFailed(`${spec.name}-dryrun.service`);
+      throw new OpError(report.keyCode);
+    }
+    if (report.problems.length > 0) {
+      await this.resetFailed(`${spec.name}-dryrun.service`);
+      throw new OpError("DRY_RUN_FAILED", report.problems);
+    }
   }
 
   /**
@@ -532,6 +549,8 @@ export class Engine {
       await this.keys.removeRunDir(state.runId);
       this.journal.event("keys-revoked", { count: revoked.length });
       this.say(`Nycklar återkallade och kontrollerade: ${revoked.length === 0 ? "ingen aktiv kvar (enheten återkallade sin egen)" : v(revoked.join(", "))}.`);
+      // Clear failed state only after verifyFinish() has inspected the unit and receipt.
+      await this.resetFailed(`${state.runId}.service`);
     });
     state.phase = "finished";
     saveState(this.host, state);
@@ -566,6 +585,10 @@ export class Engine {
           this.journal.event("unit-stopped", { unit: name });
         }
         for (const line of await this.proc.afterAbort(this.context(run))) this.say(`  ${line}`);
+        // Clear failed state only after afterAbort() has had a chance to inspect unit/journal state.
+        for (const name of [`${run.runId}.service`, `${run.runId}-dryrun.service`]) {
+          await this.resetFailed(name);
+        }
       }
       // Every op key of this procedure goes, whichever run it belongs to.
       const ours = (runId: string | null): boolean => runId !== null && isRunOf(this.proc.name, runId);

@@ -7,7 +7,7 @@ import { safeValue } from "../src/homeserver/op/journal.js";
 import { keysCommand } from "../src/homeserver/op/keys-command.js";
 import { createGateBProcedure, KEY_TTL_SECONDS, listenerPids, RUNTIME_MAX_SECONDS, WINDOW_SECONDS } from "../src/homeserver/op/procedures/gate-b.js";
 import { listRuns } from "../src/homeserver/op/state.js";
-import { startArgv } from "../src/homeserver/op/systemd.js";
+import { resetFailedUnit, startArgv } from "../src/homeserver/op/systemd.js";
 import { CANARY, CONFIG_SHA, FakeM5, InjectedCrash, LIVE, NODE, REPO, SHA } from "./op-fake-host.js";
 
 const NOT_AFTER = "2026-12-11T06:00:00Z";
@@ -512,5 +512,121 @@ describe("op building blocks", () => {
     expect(snapshot).toBe('models:\n  "qwen3-30b-instruct":\n  "gpt-oss-120b":\n');
     // The runner reads the snapshot with existingKeys(); it must see the same roster (INFER-558).
     expect([...existingKeys(snapshot)]).toEqual(["qwen3-30b-instruct", "gpt-oss-120b"]);
+  });
+});
+
+describe("op transient unit reset-failed", () => {
+  it("abort resets failed state on both the main unit and its dry-run unit", async () => {
+    const host = new FakeM5();
+    expect(await act(host, "run")).toBe(0);
+    const unit = startedUnit(host);
+    const runId = unit.replace(/\.service$/, "");
+    host.completeRunner(unit, { clean: false });
+    host.windowActive = false;
+    host.units.get(unit)!.activeState = "failed";
+    host.units.get(unit)!.subState = "failed";
+    host.units.set(`${runId}-dryrun.service`, { activeState: "failed", subState: "failed", result: "exit-code", timeoutStop: "1min 30s", argv: [] });
+
+    expect(await act(host, "abort")).toBe(0);
+    expect(host.units.get(unit)!.activeState).toBe("inactive");
+    expect(host.units.get(`${runId}-dryrun.service`)!.activeState).toBe("inactive");
+    expect(host.rootCommands).toContainEqual(["systemctl", "reset-failed", "--", unit]);
+    expect(host.rootCommands).toContainEqual(["systemctl", "reset-failed", "--", `${runId}-dryrun.service`]);
+    expectClean(host);
+  });
+
+  it("resetFailedUnit rejects empty, leading-hyphen, or non-service names and never runs global reset-failed", async () => {
+    const host = new FakeM5();
+    await expect(resetFailedUnit(host, "")).rejects.toThrow(/unsafe unit name/);
+    await expect(resetFailedUnit(host, "--all")).rejects.toThrow(/unsafe unit name/);
+    await expect(resetFailedUnit(host, "--all.service")).rejects.toThrow(/unsafe unit name/);
+    await expect(resetFailedUnit(host, "roster-1.service --all")).rejects.toThrow(/unsafe unit name/);
+    expect(host.rootCommands).toEqual([]);
+  });
+
+  it("finish and abort still complete cleanly when systemctl reset-failed returns non-zero or rejects", async () => {
+    const finishHost = new FakeM5();
+    expect(await act(finishHost, "run")).toBe(0);
+    const finishUnit = startedUnit(finishHost);
+    finishHost.completeRunner(finishUnit, { clean: true, selfRevoke: false });
+    finishHost.units.get(finishUnit)!.activeState = "failed";
+    finishHost.units.get(finishUnit)!.subState = "failed";
+    const origFinishRun = finishHost.run.bind(finishHost);
+    finishHost.run = async (cmd, args, opts) => {
+      if (cmd === "systemctl" && args[0] === "reset-failed") {
+        return { code: 1, stdout: "", stderr: "Failed to reset failed state" };
+      }
+      return origFinishRun(cmd, args, opts);
+    };
+    expect(await act(finishHost, "finish")).toBe(0);
+    expect(listRuns(finishHost, "gate-b")[0]!.phase).toBe("finished");
+
+    const abortHost = new FakeM5();
+    expect(await act(abortHost, "run")).toBe(0);
+    const abortUnit = startedUnit(abortHost);
+    abortHost.completeRunner(abortUnit, { clean: false });
+    abortHost.units.get(abortUnit)!.activeState = "failed";
+    abortHost.units.get(abortUnit)!.subState = "failed";
+    const origAbortRun = abortHost.run.bind(abortHost);
+    abortHost.run = async (cmd, args, opts) => {
+      if (cmd === "systemctl" && args[0] === "reset-failed") {
+        throw new Error("simulated host failure");
+      }
+      return origAbortRun(cmd, args, opts);
+    };
+    expect(await act(abortHost, "abort")).toBe(0);
+    expect(listRuns(abortHost, "gate-b")[0]!.phase).toBe("aborted");
+  });
+
+  it("finish resets a failed unit only after verifyFinish succeeds, and never when unverified", async () => {
+    const host = new FakeM5();
+    expect(await act(host, "run")).toBe(0);
+    const unit = startedUnit(host);
+    host.completeRunner(unit, { clean: false });
+    host.units.get(unit)!.activeState = "failed";
+    host.units.get(unit)!.subState = "failed";
+    host.windowActive = true;
+
+    // Unverified finish must leave the failed unit untouched for inspection / abort.
+    expect(await act(host, "finish")).toBe(1);
+    expect(errorCode(host)).toBe("FINISH_NOT_VERIFIED");
+    expect(host.units.get(unit)!.activeState).toBe("failed");
+
+    // Once proof succeeds, finish clears the failed state after verifying.
+    host.completeRunner(unit, { clean: true, selfRevoke: false });
+    host.units.get(unit)!.activeState = "failed";
+    host.units.get(unit)!.subState = "failed";
+    expect(await act(host, "finish")).toBe(0);
+    expect(host.units.get(unit)!.activeState).toBe("inactive");
+    expect(host.rootCommands).toContainEqual(["systemctl", "reset-failed", "--", unit]);
+    expectClean(host);
+  });
+
+  it("does not run reset-failed when the unit exited cleanly", async () => {
+    const host = new FakeM5();
+    expect(await act(host, "run")).toBe(0);
+    const unit = startedUnit(host);
+    host.completeRunner(unit, { clean: true, selfRevoke: false });
+    expect(await act(host, "finish")).toBe(0);
+    expect(host.rootCommands.filter((c) => c[0] === "systemctl" && c[1] === "reset-failed")).toEqual([]);
+  });
+
+  it("resets a dry-run unit left in failed state when dryRun fails", async () => {
+    const host = new FakeM5();
+    host.dryRunExtra = { ready: false, problems: ["simulated dry-run failure"] };
+    const origRun = host.run.bind(host);
+    host.run = async (cmd, args, opts) => {
+      const res = await origRun(cmd, args, opts);
+      if (cmd === "systemd-run" && args.includes("--pipe")) {
+        const unitArg = args.find((a) => a.startsWith("--unit="))!.slice("--unit=".length);
+        host.units.set(`${unitArg}.service`, { activeState: "failed", subState: "failed", result: "exit-code", timeoutStop: "1min 30s", argv: [...args] });
+      }
+      return res;
+    };
+    expect(await act(host, "run")).toBe(1);
+    expect(errorCode(host)).toBe("DRY_RUN_FAILED");
+    const runId = listRuns(host, "gate-b")[0]!.runId;
+    expect(host.units.get(`${runId}-dryrun.service`)!.activeState).toBe("inactive");
+    expect(host.rootCommands).toContainEqual(["systemctl", "reset-failed", "--", `${runId}-dryrun.service`]);
   });
 });
