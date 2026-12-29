@@ -279,6 +279,8 @@ export interface LoomResidencyDiagnostic {
 }
 
 const LOOM_SAFE_STATE = /^[a-z0-9_-]{1,32}$/i;
+const LOOM_LOSS_STATE_RE = /^(?:waiting[_ ]for[_ ]capacity|dropped|evicted|unloaded)$/i;
+const LOOM_RESIDENCY_LOSS_VALUE_RE = /(?:drop|evict|unload|wait)/i;
 const LOOM_ROUTE_ERROR_RE = /loom_route_error/gi;
 const LOOM_WAITING_CAPACITY_RE = /model residency is waiting for capacity/gi;
 
@@ -313,6 +315,9 @@ export function detectLoomResidencyIssue(
   evidenceTexts: readonly string[],
   wasReady = true,
 ): LoomResidencyDiagnostic {
+  if (!wasReady) {
+    return { residencyDropped: false, routeErrorCount: 0, summary: null };
+  }
   let residencyState: string | null = null;
   if (finalStatusText !== null) {
     try {
@@ -321,15 +326,23 @@ export function detectLoomResidencyIssue(
         const reg = typeof model.registration === "string" && LOOM_SAFE_STATE.test(model.registration) ? model.registration : null;
         const errMsg = typeof model.error?.message === "string" ? model.error.message : null;
         const status = model.status;
-        if (wasReady && reg !== null && reg !== "ready") {
+        if (reg !== null && reg !== "ready") {
           residencyState = `registration=${reg}`;
         } else if (errMsg !== null && /residency|capacity/i.test(errMsg)) {
           residencyState = "status error mentions residency/capacity";
-        } else if (status !== undefined && status !== null) {
-          const serialized = JSON.stringify(status);
-          if (/waiting[_ ]for[_ ]capacity|residency.*(?:drop|evict|unload|wait)|"resident"\s*:\s*false|"phase"\s*:\s*"(?:unloaded|evicted|waiting_for_capacity)"/i.test(serialized)) {
-            const rawPhase = typeof status["phase"] === "string" ? status["phase"] : typeof status["residency"] === "string" ? status["residency"] : null;
-            residencyState = rawPhase !== null && LOOM_SAFE_STATE.test(rawPhase) ? `status=${rawPhase}` : "status reports residency loss";
+        } else if (status !== undefined && status !== null && typeof status === "object") {
+          if (status["resident"] === false) {
+            residencyState = "status.resident=false";
+          } else if (typeof status["residency"] === "string" && LOOM_RESIDENCY_LOSS_VALUE_RE.test(status["residency"])) {
+            residencyState = LOOM_SAFE_STATE.test(status["residency"]) ? `status=${status["residency"]}` : "status reports residency loss";
+          } else {
+            for (const key of ["phase", "state"] as const) {
+              const value = status[key];
+              if (typeof value === "string" && LOOM_LOSS_STATE_RE.test(value)) {
+                residencyState = `status=${value}`;
+                break;
+              }
+            }
           }
         }
       }
@@ -356,17 +369,32 @@ export function detectLoomResidencyIssue(
   };
 }
 
-/** GET over the arm's UNIX socket; null while the server is not listening yet. */
+/** GET over the arm's UNIX socket with a hard total deadline; null while the server is not listening yet. */
 export function socketGet(socketPath: string, path: string, timeoutMs = 5_000): Promise<string | null> {
   return new Promise((done) => {
+    let settled = false;
+    const finish = (value: string | null): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(deadline);
+      done(value);
+    };
     const req = request({ socketPath, path, method: "GET", timeout: timeoutMs }, (res) => {
       const chunks: Buffer[] = [];
       res.on("data", (c: Buffer) => chunks.push(c));
-      res.on("end", () => done(Buffer.concat(chunks).toString("utf8")));
-      res.on("error", () => done(null));
+      res.on("end", () => finish(Buffer.concat(chunks).toString("utf8")));
+      res.on("error", () => finish(null));
     });
-    req.on("timeout", () => req.destroy(new Error("timeout")));
-    req.on("error", () => done(null));
+    const deadline = setTimeout(() => {
+      req.destroy(new Error("timeout"));
+      finish(null);
+    }, timeoutMs);
+    deadline.unref?.();
+    req.on("timeout", () => {
+      req.destroy(new Error("timeout"));
+      finish(null);
+    });
+    req.on("error", () => finish(null));
     req.end();
   });
 }

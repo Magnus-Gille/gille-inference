@@ -19,6 +19,7 @@ import {
   loomTreeOf,
   loomWeightsProblem,
   parseLoomManifest,
+  recordLoomStatusSnapshot,
   startLoomRelay,
   stopLoomRelay,
   socketPathProblem,
@@ -479,6 +480,30 @@ describe("Loom arm against a stand-in server", () => {
       routeErrorCount: 1,
       summary: "residency loss detected (status=waiting_for_capacity; 1 loom_route_error/waiting-for-capacity occurrence)",
     });
+    // Never classify startup failure as mid-run residency loss when wasReady is false.
+    expect(detectLoomResidencyIssue(
+      JSON.stringify({ data: [{ loom: { registration: "failed", error: { message: "waiting for capacity" }, status: { phase: "waiting_for_capacity" } } }] }),
+      [JSON.stringify({ error: { message: "model residency is waiting for capacity", type: "loom_route_error" } })],
+      false,
+    )).toEqual({ residencyDropped: false, routeErrorCount: 0, summary: null });
+    // Structured status check avoids cross-key false positives.
+    expect(detectLoomResidencyIssue(
+      JSON.stringify({ data: [{ loom: { registration: "ready", status: { residency: "loaded", allow_eviction: true } } }] }),
+      [],
+      true,
+    )).toEqual({ residencyDropped: false, routeErrorCount: 0, summary: null });
+    // Null/non-JSON status still reports residency loss from multiple HTTP 503 evidence hits.
+    const errBody = JSON.stringify({ error: { message: "model residency is waiting for capacity", type: "loom_route_error" } });
+    expect(detectLoomResidencyIssue(null, [`${errBody}\n${errBody}`, errBody], true)).toEqual({
+      residencyDropped: true,
+      routeErrorCount: 3,
+      summary: "residency loss detected (3 loom_route_error/waiting-for-capacity occurrences)",
+    });
+    expect(detectLoomResidencyIssue("not json", [errBody], true)).toEqual({
+      residencyDropped: true,
+      routeErrorCount: 1,
+      summary: "residency loss detected (1 loom_route_error/waiting-for-capacity occurrence)",
+    });
     const config = parseCanaryConfig(TEXT);
     const cleanArm = { label: "loom-mtp2", required: true, skipped: null, serverReady: true, loadSeconds: 10, suiteExit: 0, suitePassed: 1, suiteTotal: 1, failedChecks: [], toolcallVerdict: null, peakGttBytes: null, minUsableBytes: null, serverStopped: true, error: null };
     const cleanSummary = renderCanarySummary({ config, verdict: "EVIDENCE_ONLY", arms: [cleanArm], stopReason: null, windowClosed: true, closeError: null, residency: [] });
@@ -494,6 +519,34 @@ describe("Loom arm against a stand-in server", () => {
     });
     expect(droppedSummary).toContain("Loom diagnostics: loom-mtp2: residency loss detected (registration=waiting_for_capacity)");
   }, 60_000);
+
+  it("enforces a hard total deadline in recordLoomStatusSnapshot against a slow-drip response (INFER-745)", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "loom-drip-"));
+    const socket = join(dir, "s");
+    const statusLog = join(dir, "loom-status.jsonl");
+    const timers: NodeJS.Timeout[] = [];
+    const server = createServer((_q, r) => {
+      r.writeHead(200, { "content-type": "application/json" });
+      r.write("{");
+      const timer = setInterval(() => {
+        if (!r.destroyed) r.write(" ");
+      }, 40);
+      timers.push(timer);
+      r.on("close", () => clearInterval(timer));
+    });
+    await new Promise<void>((done) => server.listen(socket, done));
+    try {
+      const started = Date.now();
+      const text = await recordLoomStatusSnapshot(socket, statusLog, 200, "final");
+      expect(text).toBeNull();
+      expect(Date.now() - started).toBeLessThan(1_000);
+      const line = JSON.parse(readFileSync(statusLog, "utf8").trim()) as { answered: boolean; phase?: string; model: unknown };
+      expect(line).toMatchObject({ answered: false, phase: "final", model: null });
+    } finally {
+      for (const t of timers) clearInterval(t);
+      server.close();
+    }
+  });
 
   it("refuses a manifest that pins other target weights than the llama.cpp arm", async () => {
     const t = stagedTree("x");
