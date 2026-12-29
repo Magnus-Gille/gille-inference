@@ -20,6 +20,11 @@ import {
   maintenanceRouteAllowed,
 } from "./gateway-admin-handlers.js";
 import { tryHandleDiscoveryRoute } from "./gateway-discovery-routes.js";
+import {
+  gatewayModelStartAdmission,
+  sendModelStartRefusal,
+} from "./gateway-delegate-handlers.js";
+import { tryHandleDelegateRoute } from "./gateway-delegate-routes.js";
 import { tryHandleGovernanceRoute } from "./gateway-governance-routes.js";
 import { tryHandleImageRoute } from "./gateway-image-routes.js";
 import { tryHandleLedgerFeedbackRoute } from "./gateway-ledger-routes.js";
@@ -39,7 +44,7 @@ import {
   systemOneGranted,
   type UtilityHandlerDeps,
 } from "./gateway-utility-handlers.js";
-import { LOOM_MODEL_IDS, delegatedFormat, loomConstraintIds, prepareLoomRequest } from "./loom-request-guard.js";
+import { LOOM_MODEL_IDS, loomConstraintIds, prepareLoomRequest } from "./loom-request-guard.js";
 import { createServer, type Server, type IncomingHttpHeaders, type IncomingMessage, type ServerResponse } from "node:http";
 import { attributeGpuMemory, type GpuAttribution } from "./gpu-attribution.js";
 import {
@@ -67,19 +72,12 @@ import {
   type BackendActivityEvidence,
   RunningSnapshotUnavailableError,
 } from "./model-admin.js";
-import { currentModel, delegate, getDelegateTelemetryModel, resolveTaskType, type DelegationOutcome } from "./orchestrator.js";
-import type { Verifier } from "./verifier.js";
-import { buildVerifier, isVerifierBuildError } from "./verifier-registry.js";
-import type { ResponseFormat } from "../runner/openrouter-client.js";
-import { parseResponseFormat } from "./response-format.js";
+import { currentModel } from "./orchestrator.js";
 export { parseResponseFormat } from "./response-format.js";
 import { getDelegationById } from "./ledger.js";
-import { bindExecutionFeedback, executionFeedbackOwner, type ExecutionFeedbackOwner } from "./execution-feedback.js";
-import { parseExecutionTrafficPurpose, type ExecutionTrafficPurpose } from "./execution-feedback-contract.js";
 import {
   lookupKey,
   lookupActiveKeyByAlias,
-  lookupActiveKeyByHash,
   listKeys,
   creditsWouldFit,
   reconcileCredits,
@@ -95,7 +93,7 @@ import { reserveCreditsAndQuota } from "./credit-quota-reservation.js";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, join, resolve } from "node:path";
-import { AdmissionCancelled, AdmissionController, AdmissionRejected, MAINTENANCE_RETRY_AFTER_DEFAULT, type AdmissionState, type Lane } from "./admission.js";
+import { AdmissionCancelled, AdmissionController, AdmissionRejected, type AdmissionState, type Lane } from "./admission.js";
 import { acquireGpuLease, gpuLeaseHealth } from "./gpu-lease.js";
 import {
   ExclusiveMaintenanceWindow,
@@ -108,12 +106,12 @@ import { readUpstreamGenerations } from "./residency-generation.js";
 import { SocketJobWindowHold } from "./job-window-hold.js";
 import { StartLeaseFile } from "./start-lease-file.js";
 import { startGatewayActivityPublisher } from "./activity-file.js";
-import { abandonedStartLeaseMs, admitHostMemoryWithLease, dispatchHoldingLease, createModelStartAdmission, hostMemoryAdmissionActive, startLeaseGuard, StartLeaseRegistry, HostMemoryAdmissionError, type HostMemoryAdmissionDeps, type HostMemoryAdmissionMode, type HostMemoryReadResult, type ModelStartAdmission, type StartLease } from "./host-memory-admission.js";
+import { abandonedStartLeaseMs, admitHostMemoryWithLease, dispatchHoldingLease, hostMemoryAdmissionActive, StartLeaseRegistry, type HostMemoryAdmissionDeps, type HostMemoryAdmissionMode, type HostMemoryReadResult, type StartLease } from "./host-memory-admission.js";
 import { handleMcpPost, isAdoptionEvidenceToolCall, openAskJobs, type AskJobStoreHandle } from "./mcp.js";
 import { sweepCodeLoopSandboxes } from "./code-loop.js";
 import { stopTransientCodeLoopUnit } from "./code-loop-cage.js";
 import { probeCodeLoopTransport } from "./code-loop-transport.js";
-import { recordRequest, recordAdmissionRejection, recordRateLimited, recordTtft, recordDegeneracyDetected, recordEmptyCompletion, recordServedModelMismatchShadow, recordReviewCascade, inflightInc, inflightDec, currentM5InflightRequests, lastM5InferenceAt, isCodeLoopActive, renderMetrics } from "./metrics.js";
+import { recordRequest, recordAdmissionRejection, recordRateLimited, recordTtft, recordDegeneracyDetected, recordEmptyCompletion, recordServedModelMismatchShadow, inflightInc, inflightDec, currentM5InflightRequests, lastM5InferenceAt, isCodeLoopActive, renderMetrics } from "./metrics.js";
 import type { HostModel } from "./host-dashboard.js";
 import { poisonClearOnDisconnect, requestPoisonClear } from "./poison-clear.js";
 import { DegeneracyWatchdog } from "./degeneracy-watchdog.js";
@@ -124,8 +122,6 @@ import {
   parseContentCaptureHeader,
   type ContentCapture,
 } from "./content-capture.js";
-import { scheduleReviewCascadeShadow } from "./review-cascade-shadow.js";
-import { runLmStudioInference } from "../runner/lmstudio-client.js";
 import {
   ensureRequestLogSchema,
   recordRequestLog,
@@ -137,9 +133,9 @@ import { handleOAuthRequest, isOAuthAccessToken, OAUTH_PUBLIC_PATHS, protectedRe
 import { getCurrentModelLifecycleStartAtMsByModel } from "./model-lifecycle.js";
 import { activitySamplesFor, classifyModelActivity, diagnoseModelResidency, type ModelActivitySample, type ModelResidencyDiagnostic, type ModelResidencyFacts } from "./model-residency.js";
 import { startModelLifecycleObserver } from "./model-lifecycle-observer.js";
-import { canonicalizeModelFromTrustedCatalogue, canonicalizeModelTrusted, warmCatalogue } from "./catalogue.js";
+import { canonicalizeModelTrusted, warmCatalogue } from "./catalogue.js";
 import { modelFailureBackoffFor } from "./model-failure-backoff-state.js";
-import { configuredDelegateModelIds, isComputeNodeId, orinEnabled, probeOrin, runOrinChat } from "./nodes.js";
+import { isComputeNodeId, orinEnabled, probeOrin, runOrinChat } from "./nodes.js";
 import {
   PIANISSIMO_MODEL,
   tryHandleAudioRoute,
@@ -168,31 +164,13 @@ import {
 } from "./review-bounded.js";
 
 import {
-  LearningTaskContractError,
-  createLearningTaskGatewayEcho,
   createLearningTaskCapabilityEpoch,
-  learningTaskObservedRequestFingerprint,
-  parseHuginRequestStamp,
-  validateHuginRequestStamp,
-  type HuginRequestStamp,
-  type LearningTaskGatewayEcho,
   type LearningTaskCapabilityEpoch,
 } from "./learning-task-contract.js";
 import {
-  claimLearningTaskAdmission,
-  lookupLearningTaskAdmission,
-  releaseLearningTaskAdmission,
-  type LearningTaskAdmission,
-  type LearningTaskAdmissionIdentity,
-} from "./learning-task-admission-store.js";
-import {
   DEFAULT_DELEGATE_JOB_LIMITS,
   DelegateJobQueue,
-  getDelegateJob,
-  getDelegateJobByAdmission,
-  type DelegateJobRunner,
   type DelegateJobUsage,
-  type DelegateJobSubmission,
 } from "./delegate-jobs.js";
 import {
   ROSTER_PROPOSAL_PRINCIPAL,
@@ -1664,7 +1642,7 @@ function sendAdmissionBusy(res: ServerResponse, lctx: LogCtx, tier: Tier, err: A
 }
 
 /** What a metered handler answers on: a real response, or the captured one of an async job. */
-interface JsonSink {
+export interface JsonSink {
   readonly statusCode: number;
   writeHead(status: number, headers?: Record<string, string>): unknown;
   end(payload?: string): unknown;
@@ -2978,919 +2956,6 @@ function recordOwnerChat(
     // #487: owner-log.ts discards messages/completion for a suppressed row on every outcome.
     ...(contentCapture === "suppressed" ? { contentCapture } : {}),
   });
-}
-
-/** Validated /delegate params (the verifier is already built from its spec). */
-interface DelegateParams {
-  prompt: string;
-  trafficPurpose: ExecutionTrafficPurpose;
-  taskType?: string;
-  systemPrompt?: string;
-  modelId?: string;
-  nodeId?: "m5" | "orin";
-  frontierModelId?: string;
-  delegatorModelId?: string;
-  premiumBaselineModelId?: string;
-  verifier?: Verifier;
-  verifierName?: string;
-  responseFormat?: ResponseFormat;
-  temperature?: number;
-  topP?: number;
-  topK?: number;
-  minP?: number;
-  /** Explicit sampling seed (non-negative integer). Omitted = no seed sent. */
-  seed?: number;
-  /** Optional v1 handshake. Unstamped /delegate remains the legacy, learning-ineligible lane. */
-  learningTaskStamp?: HuginRequestStamp;
-  learningTaskObservedFingerprint?: string;
-}
-
-type DelegateParse =
-  | { ok: true; params: DelegateParams; requestedMax: number | null }
-  | { ok: false; param: string | null; message: string };
-
-/**
- * Parse + validate a /delegate body. PURE (no I/O) so the route can validate BEFORE admission —
- * a malformed/incomplete request must 400 even when the key is credit-exhausted or the box is busy,
- * and must never acquire a GPU admission slot just to be rejected (Codex finding 3).
- */
-function parseDelegateBody(rawBody: string, cfg: HomeserverConfig): DelegateParse {
-  let body: Record<string, unknown>;
-  try {
-    body = JSON.parse(rawBody) as Record<string, unknown>;
-  } catch {
-    return { ok: false, param: null, message: "Request body must be valid JSON." };
-  }
-  if (body === null || typeof body !== "object" || Array.isArray(body)) {
-    return { ok: false, param: null, message: "Request body must be an object." };
-  }
-  const trafficPurpose = parseExecutionTrafficPurpose(body["trafficPurpose"]);
-  if (!trafficPurpose.ok) return { ok: false, param: "trafficPurpose", message: "Invalid traffic purpose." };
-  if (typeof body["prompt"] !== "string" || (body["prompt"] as string).length === 0) {
-    return { ok: false, param: "prompt", message: "Missing required field 'prompt'." };
-  }
-  // #14: forward modelId / frontierModelId so the caller (Hugin's nightly sub-tasks, per ADR-004)
-  // can pin the local model and request a frontier-fallback arm. Validate types — a clean 400 beats
-  // a silently-ignored field.
-  for (const f of [
-    "modelId",
-    "frontierModelId",
-    "delegatorModelId",
-    "premiumBaselineModelId",
-    "taskType",
-    "systemPrompt",
-    "nodeId",
-  ] as const) {
-    if (body[f] !== undefined && typeof body[f] !== "string") {
-      return { ok: false, param: f, message: `'${f}' must be a string.` };
-    }
-  }
-  if (body["nodeId"] !== undefined && !isComputeNodeId(body["nodeId"])) {
-    return { ok: false, param: "nodeId", message: "'nodeId' must be 'm5' or 'orin'." };
-  }
-  const samplerSpecs = [
-    ["temperature", 0, 2, false],
-    ["topP", 0, 1, false],
-    ["topK", 0, Number.MAX_SAFE_INTEGER, true],
-    ["minP", 0, 1, false],
-    // uint32 range minus llama.cpp's "random" sentinel 0xFFFFFFFF (see runner/sampling.ts MAX_SEED).
-    ["seed", 0, 0xfffffffe, true],
-  ] as const;
-  for (const [field, min, max, integer] of samplerSpecs) {
-    const value = body[field];
-    if (value === undefined) continue;
-    if (
-      typeof value !== "number" ||
-      !Number.isFinite(value) ||
-      value < min ||
-      value > max ||
-      (integer && !Number.isInteger(value))
-    ) {
-      return {
-        ok: false,
-        param: field,
-        message: `'${field}' must be ${integer ? "an integer" : "a number"} in [${min}, ${max}].`,
-      };
-    }
-  }
-  // #14: an optional verifier SPEC lets the caller attach a deterministic pass/fail grader so the
-  // orchestrator records a real verdict into the capability ledger (without it, every delegated
-  // run is "unverified" and the ledger can't learn). The spec is an allow-list of parameterised
-  // verifiers — never arbitrary code.
-  let verifier: Verifier | undefined;
-  let verifierName: string | undefined;
-  if (body["verifier"] !== undefined) {
-    const built = buildVerifier(body["verifier"]);
-    if (isVerifierBuildError(built)) {
-      return { ok: false, param: "verifier", message: built.error };
-    }
-    verifier = built.verifier;
-    verifierName = built.name;
-  }
-  // #166: an optional response_format lets a caller (e.g. ratatoskr triage) request grammar-constrained
-  // JSON — a hard well-formedness guarantee that also side-steps gpt-oss-120b's harmony 500. Validated
-  // to an allow-list of shapes; JSON-shaped task types still get a json_object default when this is absent.
-  let responseFormat: ResponseFormat | undefined;
-  if (body["responseFormat"] !== undefined) {
-    const parsed = parseResponseFormat(body["responseFormat"]);
-    if (!parsed.ok) {
-      return { ok: false, param: "responseFormat", message: parsed.message };
-    }
-    const modelId = typeof body["modelId"] === "string" ? body["modelId"] : null;
-    const refusal = prepareLoomRequest(modelId, { response_format: parsed.value }, loomConstraintIds(cfg, modelId));
-    if (refusal !== null) {
-      return { ok: false, param: "responseFormat", message: refusal.message.replaceAll("response_format", "responseFormat") };
-    }
-    responseFormat = parsed.value;
-  }
-  let learningTaskStamp: HuginRequestStamp | undefined;
-  let learningTaskObservedFingerprint: string | undefined;
-  if (body["learningTaskStamp"] !== undefined) {
-    try {
-      learningTaskStamp = parseHuginRequestStamp(body["learningTaskStamp"]);
-      learningTaskObservedFingerprint = learningTaskObservedRequestFingerprint(body);
-    } catch (err) {
-      return {
-        ok: false,
-        param: "learningTaskStamp",
-        message: err instanceof LearningTaskContractError ? err.message : "Invalid 'learningTaskStamp'.",
-      };
-    }
-  }
-  return {
-    ok: true,
-    requestedMax: typeof body["maxTokens"] === "number" ? (body["maxTokens"] as number) : null,
-    params: {
-      prompt: body["prompt"] as string,
-      trafficPurpose: trafficPurpose.value,
-      taskType: body["taskType"] as string | undefined,
-      systemPrompt: body["systemPrompt"] as string | undefined,
-      modelId: body["modelId"] as string | undefined,
-      nodeId: body["nodeId"] as "m5" | "orin" | undefined,
-      frontierModelId: body["frontierModelId"] as string | undefined,
-      delegatorModelId: body["delegatorModelId"] as string | undefined,
-      premiumBaselineModelId: body["premiumBaselineModelId"] as string | undefined,
-      verifier,
-      verifierName,
-      responseFormat,
-      temperature: body["temperature"] as number | undefined,
-      topP: body["topP"] as number | undefined,
-      topK: body["topK"] as number | undefined,
-      minP: body["minP"] as number | undefined,
-      seed: body["seed"] as number | undefined,
-      learningTaskStamp,
-      learningTaskObservedFingerprint,
-    },
-  };
-}
-
-function sendLearningTaskAdmissionRecovery(
-  res: JsonSink,
-  lctx: LogCtx,
-  record: LearningTaskAdmission,
-): void {
-  // INFER-63: the same identity may have been admitted through POST /delegate/jobs.
-  const job = getDelegateJobByAdmission(record.admissionRecordId);
-  if (job !== null && job.result !== null) {
-    lctx.status = 200;
-    lctx.outcome = "learning_task_outcome_recovered";
-    sendJson(res, 200, job.result);
-    return;
-  }
-  lctx.status = 200;
-  lctx.outcome = "learning_task_admission_recovered";
-  lctx.errorClass = "learning_task_outcome_unavailable";
-  sendJson(res, 200, {
-    outcome: "error",
-    decisionReason:
-      "Exact LearningTaskContract admission recovered; the original delegation outcome is unavailable and inference was not replayed.",
-    learningTaskAdmission: {
-      recovered: true,
-      outcomeAvailable: false,
-      ...(job === null ? {} : { jobId: job.jobId }),
-    },
-    learningTaskGatewayEcho: record.gatewayEcho,
-  });
-}
-
-function gatewayModelStartAdmission(cfg: HomeserverConfig, deps: HostMemoryAdmissionDeps): ModelStartAdmission {
-  const configuredIds = [...configuredDelegateModelIds(cfg), cfg.codeLoopModel,
-    cfg.disagreementGateModel, cfg.shadowLane.model, cfg.reviewCascadeShadow.gptModel,
-    cfg.reviewCascadeShadow.qwenModel, ...cfg.hostMemoryAdmission.modelBudgetBytes.keys()];
-  return createModelStartAdmission(cfg.hostMemoryAdmission, deps,
-    (model) => canonicalizeModelFromTrustedCatalogue(model, configuredIds));
-}
-
-function sendModelStartRefusal(res: JsonSink, lctx: LogCtx, err: HostMemoryAdmissionError, allowRetry = true): MeteredResult {
-  const rejection = err.rejection;
-  lctx.status = 503;
-  lctx.outcome = "memory_refused";
-  lctx.errorClass = rejection.code;
-  if (allowRetry && rejection.retryAfterSeconds !== null) lctx.retryAfterS = rejection.retryAfterSeconds;
-  sendError(res, makeError(rejection.code, {
-    message: allowRetry ? rejection.message
-      : "Memory admission refused this task. Its admission remains reserved; an exact replay recovers the existing admission without repeating inference.",
-    ...(allowRetry && rejection.retryAfterSeconds !== null ? { retryAfterSeconds: rejection.retryAfterSeconds } : {}),
-  }));
-  return { ...ZERO_RESULT, traceOutcome: "memory_refused", traceErrorClass: rejection.code };
-}
-
-/** An admission that `/delegate/jobs` already committed together with its job row (INFER-63). */
-interface PreclaimedDelegateAdmission {
-  gatewayEcho: LearningTaskGatewayEcho;
-  admissionId: string;
-  /** Host-memory admission refused before any model call was made. */
-  onRefusedBeforeInference(): void;
-}
-
-/** The claim candidate for a stamped, validated `/delegate` request: a fresh principal-bound echo. */
-function delegateAdmissionCandidate(
-  stamp: HuginRequestStamp,
-  requestFingerprint: string,
-  principalId: string,
-  gatewayRequestId: string,
-): Omit<LearningTaskAdmission, "admissionRecordId"> {
-  return {
-    ...delegateAdmissionIdentity(stamp, requestFingerprint, principalId),
-    gatewayEcho: createLearningTaskGatewayEcho(stamp, {
-      authenticatedPrincipalId: principalId,
-      authentication: "gateway-owner-auth",
-      gatewayRequestId: `opaque:${gatewayRequestId}`,
-      admissionId: `opaque:${randomUUID()}`,
-      admittedAt: new Date(),
-    }),
-  };
-}
-
-function delegateAdmissionIdentity(
-  stamp: HuginRequestStamp,
-  requestFingerprint: string,
-  principalId: string,
-): LearningTaskAdmissionIdentity {
-  return {
-    principalId,
-    clientId: stamp.client_id,
-    taskInstanceId: stamp.task_instance_id,
-    attemptId: stamp.attempt_id,
-    requestId: stamp.request_id,
-    idempotencyKey: stamp.idempotency_key,
-    requestFingerprint,
-    surface: "delegate",
-  };
-}
-
-async function handleDelegate(
-  params: DelegateParams,
-  res: JsonSink,
-  effectiveMax: number,
-  keyAlias: string,
-  ownerContent: boolean,
-  cfg: HomeserverConfig,
-  controller: AdmissionController,
-  lctx: LogCtx,
-  feedbackOwner: ExecutionFeedbackOwner | null,
-  memoryDeps: HostMemoryAdmissionDeps,
-  preclaimed?: PreclaimedDelegateAdmission,
-): Promise<MeteredResult> {
-  if (params.nodeId === "orin") dropEnergy(lctx);
-  let learningTaskGatewayEcho = preclaimed?.gatewayEcho;
-  let learningTaskAdmissionId = preclaimed?.admissionId;
-  if (preclaimed === undefined && params.learningTaskStamp !== undefined) {
-    const stamp = params.learningTaskStamp;
-    if (params.learningTaskObservedFingerprint === undefined) {
-      throw new Error("stamped /delegate request is missing its observed request fingerprint");
-    }
-    const candidate = delegateAdmissionCandidate(stamp, params.learningTaskObservedFingerprint, keyAlias, lctx.requestId);
-    learningTaskGatewayEcho = candidate.gatewayEcho;
-    const claim = claimLearningTaskAdmission(candidate);
-    if (claim.kind === "existing") {
-      sendLearningTaskAdmissionRecovery(res, lctx, claim.record);
-      return ZERO_RESULT;
-    }
-    if (claim.kind === "conflict") {
-      lctx.status = 409;
-      lctx.outcome = "learning_task_conflict";
-      lctx.errorClass = "learning_task_conflict";
-      sendError(res, makeError("learning_task_conflict"));
-      return {
-        totalTokens: 0,
-        promptTokens: null,
-        completionTokens: null,
-        canonicalModel: null,
-        ttftMs: null,
-      };
-    }
-    learningTaskAdmissionId = claim.record.admissionRecordId;
-  }
-  const beforeModelStart = gatewayModelStartAdmission(cfg, memoryDeps);
-  let inferenceMayHaveStarted = false;
-  const runDelegate = () => delegate({
-    acquireBackground: (abort) => controller.snapshot().maintenanceMode
-      ? null : controller.tryAcquireBackground(abort),
-    beforeModelStart: async (model, options) => {
-      const lease = await beforeModelStart(model, options);
-      // From here an upstream attempt may occur. Preserve the stamped claim on any later
-      // retry refusal; only a first pre-inference refusal proves replay remains safe.
-      inferenceMayHaveStarted = true;
-      return lease;
-    },
-    prompt: params.prompt,
-    taskType: params.taskType,
-    systemPrompt: params.systemPrompt,
-    maxTokens: effectiveMax,
-    modelId: params.modelId,
-    nodeId: params.nodeId,
-    frontierModelId: params.frontierModelId,
-    delegatorModelId: params.delegatorModelId,
-    premiumBaselineModelId: params.premiumBaselineModelId,
-    verifier: params.verifier,
-    verifierName: params.verifierName,
-    responseFormat: params.responseFormat,
-    temperature: params.temperature,
-    topP: params.topP,
-    topK: params.topK,
-    minP: params.minP,
-    seed: params.seed,
-    source: "gateway",
-    keyAlias,
-    // #4: the stamp was structurally validated in parseDelegateBody and — on the live /delegate
-    // route — semantically validated by validateHuginRequestStamp before handleDelegate ever runs.
-    // raw_fingerprint.digest is the canonical logical-task identity; record it alongside (never
-    // instead of) the rendered `prompt` fingerprint the orchestrator already captures.
-    canonicalTaskFingerprintSha256: params.learningTaskStamp?.raw_fingerprint.digest ?? null,
-    // #5: the SAME admitted stamp, carried through in full so the delegate lane can bind ledger
-    // evidence to its mechanically-verified prompt/harness/tool-policy/taxonomy identity — see
-    // evidence-identity.ts's evidenceIdentityFromAdmittedStamp and orchestrator.ts's
-    // deriveEvidenceIdentity. Undefined for every unstamped request, exactly like the fingerprint.
-    learningTaskStamp: params.learningTaskStamp,
-    learningTaskAdmissionId,
-  });
-  // A stamped claim is the durable "execution may have begun" boundary. delegate() can throw
-  // after the upstream model has already answered (for example while persisting its ledger row),
-  // so no exception from this point proves that replay is safe. Preserve the claim on every
-  // failure; an exact retry will recover its echo with outcomeUnavailable instead of inferring
-  // twice. A typed first-attempt memory refusal proves no inference began, so that claim alone
-  // can be released safely. Later retry refusals preserve it.
-  let result: DelegationOutcome;
-  try {
-    result = await runDelegate();
-  } catch (err) {
-    if (!(err instanceof HostMemoryAdmissionError)) throw err;
-    let allowRetry: boolean = learningTaskAdmissionId === undefined || !inferenceMayHaveStarted;
-    if (preclaimed !== undefined) {
-      // The caller already holds a receipt for this admission, so it is never taken back.
-      allowRetry = false;
-      if (!inferenceMayHaveStarted) preclaimed.onRefusedBeforeInference();
-    } else if (learningTaskAdmissionId !== undefined && !inferenceMayHaveStarted) {
-      try {
-        releaseLearningTaskAdmission(learningTaskAdmissionId);
-      } catch {
-        // Preserve the ambiguous durable claim, and don't advertise a replay that cannot execute.
-        console.warn("[delegate] refused task admission could not be released; claim preserved");
-        allowRetry = false;
-      }
-    }
-    return sendModelStartRefusal(res, lctx, err, allowRetry);
-  }
-  let feedbackHandle: string | null = null;
-  try {
-    if (feedbackOwner && result.ledgerId) {
-      feedbackHandle = bindExecutionFeedback({ ledgerId: result.ledgerId, owner: feedbackOwner, surface: "delegate",
-        trafficPurpose: params.trafficPurpose,
-        outputAvailable: result.delegated && result.truncated === false && typeof result.output === "string" && result.output.length > 0 });
-    }
-  } catch {
-    // Advisory feedback must not discard completed inference or prevent normal metering.
-    console.error("[execution-feedback] delegate binding failed; completed output preserved");
-  }
-  sendJson(res, 200, {
-    ...result,
-    ...(feedbackHandle === null ? {} : { feedbackHandle }),
-    ...(learningTaskGatewayEcho === undefined
-      ? {}
-      : { learningTaskGatewayEcho }),
-  });
-  // #132 is attached only after the caller response *and* its foreground admission lease are
-  // complete. Otherwise its own queue-depth gate can see the just-finished request and skip.
-  const afterRelease = ownerContent && result.nodeId === "m5" && !result.delegated && result.escalate
-    ? () => scheduleReviewCascadeAfterDelegate(params.prompt, keyAlias, result, cfg, controller, beforeModelStart)
-    : undefined;
-  lctx.node = result.nodeId;
-  // C3/#179: the orchestrator bound one server-computed safe identity to this exact result before
-  // emitting delegate_decision. Reuse it verbatim so cache/config changes cannot make the gateway
-  // disagree, while response, routing, ledger, and accounting retain result.modelId unchanged.
-  lctx.model = getDelegateTelemetryModel(result);
-  const m = result.metrics;
-  if (m) {
-    return {
-      totalTokens: m.promptTokens + m.completionTokens,
-      promptTokens: m.promptTokens,
-      completionTokens: m.completionTokens,
-      // lctx.model now carries the catalogue/config-canonicalized served identity. Returning null
-      // tells the metering spine to preserve that safe label rather than overwrite it.
-      canonicalModel: null,
-      ttftMs: null,
-      afterRelease,
-    };
-  }
-  return { totalTokens: effectiveMax, promptTokens: null, completionTokens: null, canonicalModel: null, ttftMs: null, afterRelease };
-}
-
-/**
- * Parse and validate a `/delegate` or `/delegate/jobs` body before any metering or admission.
- * Null means the refusal was already sent. `recovered` is the earlier admission of an exact stamped
- * retry, which must never execute again.
- */
-function prepareDelegateRequest(
-  raw: string,
-  principal: PrincipalContext,
-  cfg: HomeserverConfig,
-  capabilityEpoch: LearningTaskCapabilityEpoch,
-  res: ServerResponse,
-  lctx: LogCtx,
-): { params: DelegateParams; requestedMax: number | null; recovered: LearningTaskAdmission | null } | null {
-  // Codex finding 3: validate BEFORE admission — a bad request must 400 (not 402/429/503) and
-  // must not acquire a GPU slot just to be rejected inside the metered handler.
-  const parsed = parseDelegateBody(raw, cfg);
-  if (!parsed.ok) {
-    lctx.status = 400;
-    lctx.outcome = "bad_request";
-    lctx.errorClass = "invalid_request_error";
-    lctx.admission = "n/a";
-    sendError(res, makeError("invalid_request_error", { param: parsed.param, message: parsed.message }));
-    return null;
-  }
-  // C3/#179: carry the caller's model override into request telemetry only after validation
-  // against server-owned identity. Principal allow-lists remain admission policy and cannot
-  // establish telemetry trust. The raw value continues unchanged through routing/response.
-  lctx.model = canonicalizeModelFromTrustedCatalogue(
-    parsed.params.modelId ?? null,
-    configuredDelegateModelIds(cfg),
-  );
-  setTraceDefaults({
-    taskType: "delegation",
-    lane: "default",
-    retryOrdinal: 0,
-    ...(parsed.params.learningTaskStamp
-      ? {
-          taskContractId: parsed.params.learningTaskStamp.contract_request.contract_version,
-          taskContractTimestamp: parsed.params.learningTaskStamp.stamped_at,
-        }
-      : {}),
-  });
-  if (parsed.params.learningTaskStamp !== undefined) {
-    if (parsed.params.taskType === undefined || parsed.params.taskType.trim() === "") {
-      lctx.status = 400;
-      lctx.outcome = "bad_request";
-      lctx.errorClass = "invalid_request_error";
-      lctx.admission = "n/a";
-      sendError(res, makeError("invalid_request_error", {
-        param: "taskType",
-        message: "Stamped /delegate requests must include an explicit 'taskType'.",
-      }));
-      return null;
-    }
-    const stamp = parsed.params.learningTaskStamp;
-    const observedFingerprint = parsed.params.learningTaskObservedFingerprint;
-    if (observedFingerprint === undefined) {
-      throw new Error("stamped /delegate request is missing its observed request fingerprint");
-    }
-    // A verified principal may recover only the exact, content-blind identity already bound
-    // to it. This read must precede epoch/freshness and all metering/admission gates: after a
-    // restart, the original epoch is intentionally gone, and a retry must never execute again.
-    const recovery = lookupLearningTaskAdmission(delegateAdmissionIdentity(stamp, observedFingerprint, principal.alias));
-    if (recovery.kind === "existing") {
-      lctx.admission = "n/a";
-      return { params: parsed.params, requestedMax: parsed.requestedMax, recovered: recovery.record };
-    }
-    if (recovery.kind === "conflict") {
-      lctx.status = 409;
-      lctx.outcome = "learning_task_conflict";
-      lctx.errorClass = "learning_task_conflict";
-      lctx.admission = "n/a";
-      sendError(res, makeError("learning_task_conflict"));
-      return null;
-    }
-    try {
-      validateHuginRequestStamp(stamp, {
-        capabilityEpoch,
-        authenticatedPrincipalId: principal.alias,
-        authentication: "gateway-owner-auth",
-        // #80: compare the stamp against the SAME value the delegation will record. The
-        // orchestrator resolves the caller's taskType through resolveTaskType (trimmed), so
-        // passing the raw param here could reject " review-bounded" with a confusing
-        // "stamped task type does not match" while the ledger bucket is the trimmed one.
-        effectiveTaskType: resolveTaskType({
-          taskType: parsed.params.taskType,
-          prompt: parsed.params.prompt,
-        }),
-      });
-    } catch (err) {
-      lctx.status = 400;
-      lctx.outcome = "bad_request";
-      lctx.errorClass = "invalid_request_error";
-      lctx.admission = "n/a";
-      sendError(res, makeError("invalid_request_error", {
-        param: "learningTaskStamp",
-        message: err instanceof LearningTaskContractError
-          ? err.message
-          : "LearningTaskContract validation failed.",
-      }));
-      return null;
-    }
-  }
-  return { params: parsed.params, requestedMax: parsed.requestedMax, recovered: null };
-}
-
-/** Collects the one JSON answer a metered handler gives when no client socket is attached. */
-class CapturedJsonResponse implements JsonSink {
-  statusCode = 0;
-  payload = "";
-  writeHead(status: number): void {
-    this.statusCode = status;
-  }
-  end(payload = ""): void {
-    this.payload = payload;
-  }
-}
-
-/** How long a job submission waits for the backend to show that it is up. */
-const DELEGATE_JOB_BACKEND_PROBE_MS = 1_500;
-
-async function backendAnswers(deps: HostMemoryAdmissionDeps): Promise<boolean> {
-  try {
-    await deps.getRunning(AbortSignal.timeout(DELEGATE_JOB_BACKEND_PROBE_MS));
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-interface DelegateJobRouteContext {
-  cfg: HomeserverConfig;
-  controller: AdmissionController;
-  principal: PrincipalContext;
-  lctx: LogCtx;
-  hostMemoryDeps: HostMemoryAdmissionDeps;
-  capabilityEpoch: LearningTaskCapabilityEpoch;
-  jobs: DelegateJobQueue | undefined;
-}
-
-/**
- * INFER-63: `POST /delegate/jobs` commits a receipt for stamped `/delegate` work and answers 202
- * before any queue wait, model load or inference; `GET /delegate/jobs/{id}` reads its state and,
- * once finished, the outcome. Same callers, body and orchestration as `POST /delegate`.
- */
-async function handleDelegateJobRoute(
-  req: IncomingMessage,
-  res: ServerResponse,
-  method: string,
-  path: string,
-  ctx: DelegateJobRouteContext,
-): Promise<void> {
-  const { cfg, principal, lctx, jobs } = ctx;
-  lctx.admission = "n/a";
-  const refuse = (status: number, outcome: string, code: "route_not_allowed" | "not_found" | "invalid_request_error", message: string, param: string | null = null): void => {
-    lctx.status = status;
-    lctx.outcome = outcome;
-    lctx.errorClass = code;
-    sendError(res, makeError(code, { param, message }));
-  };
-  if (principal.tier !== "owner" || !principal.isAdmin) {
-    refuse(403, "forbidden", "route_not_allowed", "/delegate/jobs is restricted to admin-scope owner keys.");
-    return;
-  }
-  // Answers carry the owner's own model output.
-  res.setHeader("cache-control", "no-store");
-  if (path !== "/delegate/jobs") {
-    const id = decodePathSegmentOrSend(path.slice("/delegate/jobs/".length), res, lctx);
-    if (id === null) return;
-    // Reads stay available when submission is switched off, so an accepted job is never stranded.
-    const job = method === "GET" ? getDelegateJob(principal.alias, id) : null;
-    if (job === null) {
-      refuse(404, "not_found", "not_found", "No such delegate job for this key.");
-      return;
-    }
-    lctx.status = 200;
-    sendJson(res, 200, job);
-    return;
-  }
-  if (method !== "POST" || cfg.delegateJobs !== "on" || jobs === undefined) {
-    refuse(404, "not_found", "not_found", `No route for ${method} ${path}.`);
-    return;
-  }
-  const raw = await readBody(req);
-  const prepared = prepareDelegateRequest(raw, principal, cfg, ctx.capabilityEpoch, res, lctx);
-  if (prepared === null) return;
-  const stamp = prepared.params.learningTaskStamp;
-  const fingerprint = prepared.params.learningTaskObservedFingerprint;
-  if (stamp === undefined || fingerprint === undefined) {
-    refuse(400, "bad_request", "invalid_request_error", "POST /delegate/jobs requires a 'learningTaskStamp'; its identity is what makes a retry safe.", "learningTaskStamp");
-    return;
-  }
-  if (prepared.recovered !== null) {
-    sendDelegateJobReplay(res, lctx, prepared.recovered);
-    return;
-  }
-
-  // Everything that can refuse the job is checked before the receipt exists.
-  if (principal.modelAllowList.length > 0) {
-    refuse(403, "forbidden", "route_not_allowed", "/delegate/jobs may pick any model, so it needs a key without a model allow-list.");
-    return;
-  }
-  const effectiveMax = clampMaxTokensForModel(cfg, prepared.params.modelId, prepared.requestedMax);
-  const estTokens = estimateTokens(raw, effectiveMax);
-  if (principal.keyHash !== null && principal.creditLimit > 0 && !creditsWouldFit(principal.keyHash, estTokens)) {
-    sendCreditsExhausted(res, lctx);
-    return;
-  }
-  const busy = delegateJobBusy(ctx.controller, principal, jobs);
-  if (busy !== null) {
-    ctx.controller.recordRejection(busy.reason);
-    sendAdmissionBusy(res, lctx, principal.tier, busy);
-    return;
-  }
-  if (prepared.params.nodeId !== "orin" && !(await backendAnswers(ctx.hostMemoryDeps))) {
-    lctx.status = 502;
-    lctx.outcome = "upstream_unavailable";
-    lctx.errorClass = "upstream_unavailable";
-    sendError(res, makeError("upstream_unavailable"));
-    return;
-  }
-  // The probe took time: another submission may have used the last place.
-  const full = delegateJobBusy(ctx.controller, principal, jobs);
-  if (full !== null) {
-    ctx.controller.recordRejection(full.reason);
-    sendAdmissionBusy(res, lctx, principal.tier, full);
-    return;
-  }
-  const reserved = reserveCreditsAndQuota({
-    keyHash: principal.keyHash,
-    creditLimit: principal.creditLimit,
-    alias: principal.alias,
-    limits: principal.limits,
-    estTokens,
-  });
-  if (!reserved.ok) {
-    if (reserved.reason === "credits") sendCreditsExhausted(res, lctx);
-    else sendQuotaRefusal(res, lctx, reserved.decision, estTokens, principal);
-    return;
-  }
-  const { creditReserved } = reserved;
-  const { reservation } = reserved.decision;
-  const refund = (): void => {
-    if (creditReserved) reconcileCredits(principal.keyHash!, estTokens, 0);
-    recordUsage(principal.alias, 0, Date.now(), reservation);
-  };
-  let submitted: DelegateJobSubmission;
-  try {
-    submitted = jobs.submit(
-      delegateAdmissionCandidate(stamp, fingerprint, principal.alias, lctx.requestId),
-      { keyHash: principal.keyHash, creditsReserved: creditReserved ? estTokens : 0, quota: reservation },
-      (admission) => delegateJobRunner({
-        cfg,
-        controller: ctx.controller,
-        hostMemoryDeps: ctx.hostMemoryDeps,
-        params: prepared.params,
-        effectiveMax,
-        estTokens,
-        reservation,
-        creditReserved,
-        // Named fields only: the full principal closes over the caller's bearer token.
-        principal: { alias: principal.alias, tier: principal.tier, keyHash: principal.keyHash, maxParallel: principal.maxParallel },
-        client: extractOwnerClientLabel(req.headers, principal.tier),
-        feedbackOwner: executionFeedbackOwner(principal),
-        admission,
-        model: lctx.model,
-      }),
-    );
-  } catch (error) {
-    refund();
-    throw error;
-  }
-  if (submitted.kind === "accepted") {
-    lctx.status = 202;
-    sendJson(res, 202, { ...submitted.job, replayed: false });
-    return;
-  }
-  refund();
-  // Another request bound this identity between the lookup and the claim.
-  if (submitted.kind === "existing") {
-    sendDelegateJobReplay(res, lctx, submitted.record);
-    return;
-  }
-  lctx.status = 409;
-  lctx.outcome = "learning_task_conflict";
-  lctx.errorClass = "learning_task_conflict";
-  sendError(res, makeError("learning_task_conflict"));
-}
-
-/** An exact retry: the job it already has, or the recovery answer for a synchronous admission. */
-function sendDelegateJobReplay(res: ServerResponse, lctx: LogCtx, record: LearningTaskAdmission): void {
-  const job = getDelegateJobByAdmission(record.admissionRecordId);
-  if (job === null) {
-    sendLearningTaskAdmissionRecovery(res, lctx, record);
-    return;
-  }
-  lctx.status = 200;
-  sendJson(res, 200, { ...job, replayed: true });
-}
-
-/** Would a new job be refused as busy right now? The same rules the controller applies to an owner. */
-function delegateJobBusy(controller: AdmissionController, principal: PrincipalContext, jobs: DelegateJobQueue): AdmissionRejected | null {
-  if (controller.maintenanceScopeNow() === "exclusive") return new AdmissionRejected(MAINTENANCE_RETRY_AFTER_DEFAULT, "maintenance");
-  const held = controller.modelHoldRefusal();
-  if (held !== null) return held;
-  if (principal.maxParallel <= 0) {
-    return new AdmissionRejected(MAINTENANCE_RETRY_AFTER_DEFAULT, "key_parallel_cap",
-      "The key's parallel limit is 0, so it cannot run any request. Retrying will not help until the operator raises the limit.");
-  }
-  const cap = jobs.capacityRefusal(principal.alias);
-  if (cap === null) return null;
-  return cap === "closing"
-    ? new AdmissionRejected(MAINTENANCE_RETRY_AFTER_DEFAULT, "maintenance", "The gateway is restarting; retry shortly.")
-    : new AdmissionRejected(MAINTENANCE_RETRY_AFTER_DEFAULT, cap);
-}
-
-/** Top-level on purpose: nothing here can reach the submitting request. */
-function delegateJobRunner(job: {
-  cfg: HomeserverConfig;
-  controller: AdmissionController;
-  hostMemoryDeps: HostMemoryAdmissionDeps;
-  params: DelegateParams;
-  effectiveMax: number;
-  estTokens: number;
-  reservation: QuotaReservation;
-  creditReserved: boolean;
-  principal: Pick<PrincipalContext, "alias" | "tier" | "keyHash" | "maxParallel">;
-  client: string | null;
-  feedbackOwner: ExecutionFeedbackOwner | null;
-  admission: LearningTaskAdmission;
-  model: string | null;
-}): DelegateJobRunner {
-  const { cfg, controller, principal, params } = job;
-  // The run is logged as `/delegate`, so every usage view counts it like a synchronous call. The
-  // submission has its own `/delegate/jobs` row with admission "n/a".
-  const newLog = (queueWaitMs: number): LogCtx => ({
-    ...emptyLogCtx("POST"),
-    route: "/delegate",
-    principal: principal.alias,
-    tier: principal.tier,
-    keyHash: principal.keyHash,
-    model: job.model,
-    queueWaitMs,
-  });
-  return {
-    authorized: () => {
-      // A static admin key has no record; it is valid for as long as this process runs.
-      if (principal.keyHash === null) return true;
-      const key = lookupActiveKeyByHash(principal.keyHash);
-      return key !== null && key.tier === "owner" && key.scope === "admin" && key.maxParallel > 0
-        && key.modelAllowList.length === 0;
-    },
-    acquire: (signal) => controller.acquire({
-      lane: principal.tier as Lane,
-      requestedModel: null,
-      keyMaxParallel: principal.maxParallel,
-      keyInflight: keyInflight.get(principal.alias) ?? 0,
-      keyId: principal.alias,
-      route: "delegate",
-      client: job.client,
-      // The job waits on; a refusal here is not one that any caller sees.
-      internalRetry: true,
-      ...(principal.keyHash !== null
-        ? { isolatedKey: principal.keyHash, resolveKeyMaxParallel: () => lookupActiveKeyByAlias(principal.alias)?.maxParallel }
-        : {}),
-    }, signal),
-    execute: async (release, queueWaitMs) => {
-      const startMs = Date.now();
-      const lctx = newLog(queueWaitMs);
-      lctx.admission = "admitted";
-      const sink = new CapturedJsonResponse();
-      let refusedBeforeInference = false;
-      let usage: DelegateJobUsage = { quotaTokens: 0, creditTokens: 0 };
-      const trace = beginGatewayTrace({}, cfg.tracing, { taskType: "delegation", lane: "default", retryOrdinal: 0 });
-      try {
-        await trace.run(() => runAdmitted({
-          res: sink,
-          principal,
-          lctx,
-          surface: "chat",
-          release,
-          reservation: job.reservation,
-          creditReserved: job.creditReserved,
-          creditReserve: job.estTokens,
-          settleUsage: (actual) => { usage = actual; },
-          handler: () => handleDelegate(params, sink, job.effectiveMax, principal.alias, principal.keyHash !== null,
-            cfg, controller, lctx, job.feedbackOwner, job.hostMemoryDeps, {
-              gatewayEcho: job.admission.gatewayEcho,
-              admissionId: job.admission.admissionRecordId,
-              onRefusedBeforeInference: () => { refusedBeforeInference = true; },
-            }),
-        }));
-      } catch (error) {
-        lctx.status = 500;
-        lctx.outcome = "error";
-        lctx.errorClass = "internal_error";
-        console.error("[delegate-jobs] run failed:", error instanceof Error ? error.name : "unknown");
-      }
-      lctx.totalMs = Date.now() - startMs;
-      if (lctx.outcome === "memory_refused") controller.recordRejection("memory_admission");
-      trace.finish({ outcome: lctx.outcome, errorClass: traceErrorClassForOutcome(lctx.outcome, lctx.errorClass) });
-      emitRequestTelemetry(lctx, cfg);
-      if (lctx.outcome === "memory_refused") {
-        return { ok: false, code: "memory_refused", inferenceMayHaveStarted: !refusedBeforeInference, usage };
-      }
-      return sink.statusCode === 200
-        ? { ok: true, outcome: JSON.parse(sink.payload) as Record<string, unknown>, usage }
-        : { ok: false, code: "internal_error", inferenceMayHaveStarted: true, usage };
-    },
-    abandoned: (code, queueWaitMs) => {
-      const lctx = newLog(queueWaitMs);
-      lctx.status = 503;
-      lctx.outcome = "job_not_run";
-      lctx.errorClass = code;
-      lctx.admission = "n/a";
-      lctx.totalMs = queueWaitMs;
-      emitRequestTelemetry(lctx, cfg);
-    },
-  };
-}
-
-function scheduleReviewCascadeAfterDelegate(
-  source: string,
-  keyAlias: string,
-  outcome: DelegationOutcome,
-  cfg: HomeserverConfig,
-  controller: AdmissionController,
-  beforeModelStart: ModelStartAdmission,
-): void {
-  scheduleReviewCascadeShadow(
-    { taskType: outcome.taskType, ownerContent: true, source },
-    {
-      config: cfg.reviewCascadeShadow,
-      queueDepth: () => controller.snapshot().inflight,
-      acquireBackground: (abort) => controller.snapshot().maintenanceMode
-        ? null : controller.tryAcquireBackground(abort),
-      infer: async (modelId, prompt, cascadeCfg, signal) => {
-        if (signal.aborted) return { ok: false, cancelled: true };
-        let lease: StartLease;
-        try {
-          lease = await beforeModelStart(modelId, { callTimeoutMs: cascadeCfg.timeoutMs });
-        } catch (error) {
-          if (error instanceof HostMemoryAdmissionError) return { ok: false, resourceRefused: true };
-          throw error;
-        }
-        const guard = startLeaseGuard(lease);
-        if (signal.aborted) {
-          guard.settle();
-          return { ok: false, cancelled: true };
-        }
-        const call = new AbortController();
-        const propagate = () => call.abort();
-        signal.addEventListener("abort", propagate, { once: true });
-        const timer = setTimeout(() => call.abort(), cascadeCfg.timeoutMs);
-        try {
-          const result = await runLmStudioInference(modelId, prompt, {
-            maxTokens: cascadeCfg.maxTokens,
-            temperature: 0,
-            ...delegatedFormat(cfg, modelId, { type: "json_object" as const }, false),
-            signal: call.signal,
-            deadlineMs: cascadeCfg.timeoutMs,
-            startLease: guard.hooks,
-          });
-          if (signal.aborted) return { ok: false, cancelled: true, latencyMs: result.durationMs };
-          return result.ok
-            ? { ok: true, response: result.response, latencyMs: result.durationMs }
-            : { ok: false, error: result.error, latencyMs: result.durationMs };
-        } catch (error) {
-          if (signal.aborted) return { ok: false, cancelled: true };
-          return { ok: false, error: error instanceof Error ? error.message : String(error) };
-        } finally {
-          guard.settle();
-          clearTimeout(timer);
-          signal.removeEventListener("abort", propagate);
-        }
-      },
-      recordAggregate: recordReviewCascade,
-      recordOwnerDetails: (details) => {
-        // Existing owner-log kill switch applies to ALL detailed cascade evidence.
-        if (cfg.ownerRequestLog !== "on") return;
-        recordOwnerRequest({
-          alias: keyAlias,
-          model: cfg.reviewCascadeShadow.qwenModel,
-          route: "review-cascade",
-          messagesJson: JSON.stringify({ source: details.source, findings: details.findings }),
-          completion: JSON.stringify({ adjudications: details.adjudications }),
-          promptTokens: null,
-          completionTokens: null,
-          latencyMs: (details.gptLatencyMs ?? 0) + (details.qwenLatencyMs ?? 0),
-          tokPerSec: null,
-          outcome: "shadow",
-        });
-      },
-    }
-  );
 }
 
 const adminHandlerDeps: AdminHandlerDeps = {
@@ -5250,65 +4315,36 @@ export async function handleRequest(
     ) {
       return;
     }
-    if (path === "/delegate/jobs" || path.startsWith("/delegate/jobs/")) {
-      await handleDelegateJobRoute(req, res, method, path, {
-        cfg, controller, principal, lctx, hostMemoryDeps,
+    if (
+      await tryHandleDelegateRoute({
+        req,
+        res,
+        cfg,
+        path,
+        method,
+        principal,
+        lctx,
+        controller,
+        hostMemoryDeps,
         capabilityEpoch: learningTaskCapabilityEpoch,
         jobs: delegateJobs,
-      });
-      return;
-    }
-    if (path === "/delegate" && method === "POST") {
-      // /delegate hands an unscoped prompt to the orchestrator, which then picks ANY model —
-      // bypassing per-key allow-lists and writing capability-ledger evidence. Until it honours
-      // allow-lists and has a narrower write capability, restrict it to admin-scope owner
-      // principals. Agent/guest keys are refused before any orchestration runs.
-      if (principal.tier !== "owner" || !principal.isAdmin) {
-        lctx.status = 403;
-        lctx.outcome = "forbidden";
-        lctx.errorClass = "route_not_allowed";
-        sendError(
-          res,
-          makeError("route_not_allowed", {
-            param: null,
-            message: "/delegate is restricted to admin-scope owner keys.",
-          })
-        );
-        return;
-      }
-      const raw = await readBody(req);
-      const prepared = prepareDelegateRequest(raw, principal, cfg, learningTaskCapabilityEpoch, res, lctx);
-      if (prepared === null) return;
-      if (prepared.recovered !== null) {
-        sendLearningTaskAdmissionRecovery(res, lctx, prepared.recovered);
-        return;
-      }
-      const parsed = prepared;
-      const effectiveMax = clampMaxTokensForModel(
-        cfg,
-        parsed.params.modelId,
-        parsed.requestedMax
-      );
-      // /delegate keeps the ordinary ceiling for every tier: its escalation can reach a paid
-      // frontier fallback, and its no-inference outcomes are billed at the requested allowance.
-      const est = estimateTokens(raw, effectiveMax);
-      await admitAndMeterLogged(res, controller, principal, null, est, lctx, () =>
-        handleDelegate(
-          parsed.params,
-          res,
-          effectiveMax,
-          principal.alias,
-          principal.tier === "owner" && principal.keyHash !== null,
-          cfg,
-          controller,
-          lctx,
-          executionFeedbackOwner(principal),
-          hostMemoryDeps,
-        ),
-        "chat",
-        "delegate",
-        extractOwnerClientLabel(req.headers, principal.tier),
-      );
+        readBody,
+        decodePathSegmentOrSend,
+        sendJson,
+        dropEnergy,
+        estimateTokens,
+        sendCreditsExhausted,
+        sendQuotaRefusal,
+        sendAdmissionBusy,
+        extractOwnerClientLabel,
+        getKeyInflight: (alias) => keyInflight.get(alias) ?? 0,
+        emptyLogCtx,
+        traceErrorClassForOutcome,
+        emitRequestTelemetry,
+        runAdmitted,
+        admitAndMeterLogged,
+      })
+    ) {
       return;
     }
 
