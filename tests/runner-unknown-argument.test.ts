@@ -134,6 +134,37 @@ describe("run:eval unknown-argument handling (INFER-722)", () => {
     expect(result.stdout).not.toContain("Dry run");
   });
 
+  it("rejects a one-dash option-like argument standing where --provider expects its value", () => {
+    // Pre-fix: `-dry-run` did not start with `--`, so it was taken as the provider value, the
+    // batch summary was printed, the database was opened, and the batch started.
+    const result = runRunner(["--batch", "x", "--provider", "-dry-run"]);
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain("unknown argument");
+    expect(result.stderr).toContain("-dry-run");
+    expect(result.stdout).not.toContain("Batch:");
+    expect(existsSync(dbPath)).toBe(false);
+  });
+
+  it("rejects a one-dash option-like provider value even when --dry-run stands at the end", () => {
+    // Pre-fix: `-dry-run` was swallowed as the provider value and the trailing --dry-run made
+    // the run exit 0 with no error at all.
+    const result = runRunner(["--batch", "x", "--provider", "-dry-run", "--dry-run"]);
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain("unknown argument");
+    expect(result.stderr).toContain("-dry-run");
+    expect(result.stdout).not.toContain("Batch:");
+    expect(result.stdout).not.toContain("Dry run");
+  });
+
+  it("still exits 1 when --seed is given the negative number -1", () => {
+    // `-1` is option-like, so takeValue refuses it and names it on stderr; either way the run
+    // must stop before the summary and the exit code must stay 1, as it always did.
+    const result = runRunner(["--batch", "x", "--seed", "-1"]);
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain("-1");
+    expect(result.stdout).not.toContain("Batch:");
+  });
+
   describe.each([
     "--batch",
     "--models",
@@ -147,6 +178,10 @@ describe("run:eval unknown-argument handling (INFER-722)", () => {
       const result = runRunner([opt, "--dryrun"]);
       expect(result.status).toBe(1);
       expect(result.stderr).toContain("--dryrun");
+      // The rejection must come from the unknown-argument check, not from a later validation
+      // (the old seed check already exited 1 on `--seed --dryrun` with a message that merely
+      // echoed the argument), so the failure text itself is asserted.
+      expect(result.stderr).toContain("unknown argument");
       expect(result.stdout).not.toContain("Batch:");
       expect(result.stdout).not.toContain("Dry run");
     });
