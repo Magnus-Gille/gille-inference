@@ -7,9 +7,11 @@ import { stripToolsForToolChoiceNone } from "./tool-choice-none.js";
 import { tryHandleAdminRoute } from "./gateway-admin-routes.js";
 import { tryHandleDiscoveryRoute } from "./gateway-discovery-routes.js";
 import { tryHandleGovernanceRoute } from "./gateway-governance-routes.js";
+import { tryHandleImageRoute } from "./gateway-image-routes.js";
 import { tryHandleLedgerFeedbackRoute } from "./gateway-ledger-routes.js";
 import { tryHandleOpsRoute } from "./gateway-ops-routes.js";
 import { tryHandlePublicPortalRoute } from "./gateway-portal-routes.js";
+import { tryHandleRenderRoute } from "./gateway-render-routes.js";
 import { tryHandleUtilityInferenceRoute } from "./gateway-utility-routes.js";
 import { LOOM_MODEL_IDS, delegatedFormat, loomConstraintIds, prepareLoomRequest } from "./loom-request-guard.js";
 import { createServer, type Server, type IncomingHttpHeaders, type IncomingMessage, type ServerResponse } from "node:http";
@@ -20,7 +22,7 @@ import {
 } from "./energy.js";
 import { parseUsagePeriod, queryApiKeyUsage } from "./energy-usage.js";
 import { timingSafeEqual, createHash, randomUUID } from "node:crypto";
-import { pipeline, Readable } from "node:stream";
+import { Readable } from "node:stream";
 import {
   reconcileCompletionIdentity,
   ServedIdentityGuard,
@@ -29,7 +31,7 @@ import {
   ServedIdentityMismatchError,
   unknownAliasRosterIds,
 } from "./served-model-identity.js";
-import { matchRenderRoute, RenderJobError, RenderJobs, renderSubmitBodyLimit, type RenderJobsConfig } from "./render-jobs.js";
+import { matchRenderRoute } from "./render-jobs.js";
 import { clampMaxTokensForModel, loadConfig, maxTokensTier, reservationMaxTokens, type HomeserverConfig } from "./config.js";
 import { countOverlappingStaticValues, effectiveStaticCounts, staticKeyStartupLine } from "./static-keys.js";
 import {
@@ -100,7 +102,7 @@ import { handleMcpPost, isAdoptionEvidenceToolCall, openAskJobs, type AskJobStor
 import { sweepCodeLoopSandboxes } from "./code-loop.js";
 import { stopTransientCodeLoopUnit } from "./code-loop-cage.js";
 import { probeCodeLoopTransport } from "./code-loop-transport.js";
-import { recordRequest, recordAdmissionRejection, recordRateLimited, recordTtft, recordAudioSeconds, recordImagesGenerated, recordDegeneracyDetected, recordEmptyCompletion, recordServedModelMismatchShadow, recordReviewCascade, inflightInc, inflightDec, currentM5InflightRequests, lastM5InferenceAt, isCodeLoopActive, renderMetrics } from "./metrics.js";
+import { recordRequest, recordAdmissionRejection, recordRateLimited, recordTtft, recordAudioSeconds, recordDegeneracyDetected, recordEmptyCompletion, recordServedModelMismatchShadow, recordReviewCascade, inflightInc, inflightDec, currentM5InflightRequests, lastM5InferenceAt, isCodeLoopActive, renderMetrics } from "./metrics.js";
 import type { HostModel } from "./host-dashboard.js";
 import type { GatewayQueueState } from "./queue-overview.js";
 import { poisonClearOnDisconnect, requestPoisonClear } from "./poison-clear.js";
@@ -130,7 +132,7 @@ import { modelFailureBackoffFor } from "./model-failure-backoff-state.js";
 import { configuredDelegateModelIds, isComputeNodeId, orinEnabled, probeOrin, runOrinChat } from "./nodes.js";
 import { parseMultipart } from "./multipart.js";
 import { AudioUploadAdmission } from "./audio-upload-admission.js";
-import { parseImageRequest, isImageRequestError, IMAGE_MODEL_IDS } from "./image-request.js";
+import { IMAGE_MODEL_IDS } from "./image-request.js";
 import { autoExcludedModels, grantOnlyDenied, readAttestation, readRootOwnedFile, type PublishedAttestation } from "./grant-only-models.js";
 import { SPEECH_MAX_BODY_BYTES, SPEECH_MAX_INFLIGHT, SPEECH_MODEL, SPEECH_TIMEOUT_MS, SpeechBackendError, parseSpeechRequest, synthesizeSpeech } from "./speech.js";
 import { evalCpuIdentityHeaders, evalCpuMemoryRefusal, evalCpuSocketPath, readEvalCpuKey } from "./eval-cpu-lane.js";
@@ -141,14 +143,9 @@ import { systemOneBillableTokens, systemOneModelContract } from "./systemone-req
 import { EMBEDDING_MODEL_ID, isEmbeddingModel, EmbeddingResponseError,
   validateAndShapeEmbeddingResponse, type EmbeddingRequest } from "./embedding-request.js";
 import { EmbeddingVideoProbeError, validateEmbeddingVideoBitstream } from "./embedding-video-probe.js";
-import { generateImages, ImageSidecarError } from "./image-sidecar.js";
 import {
   startImageWorker,
-  submitImageJob,
-  getImageJob,
-  cancelImageJob,
   listActiveImageJobs,
-  type ImageJobSubmission,
 } from "./image-jobs.js";
 import {
   configureTaskExposureFingerprintKey,
@@ -4852,356 +4849,6 @@ async function handleSpeech(
   }, "chat", "speech", extractOwnerClientLabel(req.headers, principal.tier));
 }
 
-// ─── Image generation (OpenAI /v1/images/generations) ─────────────────────────────────
-
-/**
- * Handle POST /v1/images/generations (text→image).
- *
- * Self-meters like the audio path (reserve worst-case credits → quota → admission → dispatch →
- * reconcile), but with a tier split:
- *   • fast tier  → SYNCHRONOUS: acquire a GPU slot, block on the sidecar, return {created, data}.
- *   • bal/high   → ASYNC: reserve credits+quota, enqueue a job, return 202. The single-slot worker
- *     then acquires admission, dispatches, and OWNS the reconcile/refund from there.
- *
- * Inert when HOMESERVER_IMAGE_URL is unset → 404 (so merging the code changes nothing on a box).
- */
-async function handleImageGeneration(
-  req: IncomingMessage,
-  res: ServerResponse,
-  cfg: HomeserverConfig,
-  controller: AdmissionController,
-  principal: PrincipalContext,
-  lctx: LogCtx
-): Promise<void> {
-  if (cfg.imageUrl === "") {
-    lctx.status = 404;
-    lctx.outcome = "not_found";
-    lctx.errorClass = "not_found";
-    sendError(res, makeError("not_found", { message: "Image generation is not enabled on this server." }));
-    return;
-  }
-
-  let raw: string;
-  try {
-    raw = await readBody(req);
-  } catch (err) {
-    if (err instanceof BodyTooLargeError) {
-      lctx.status = 413;
-      lctx.outcome = "payload_too_large";
-      lctx.errorClass = "payload_too_large";
-      sendError(res, makeError("payload_too_large"));
-      return;
-    }
-    throw err;
-  }
-
-  let json: unknown;
-  try {
-    json = JSON.parse(raw);
-  } catch {
-    lctx.status = 400;
-    lctx.outcome = "bad_request";
-    lctx.errorClass = "invalid_request_error";
-    sendError(res, makeError("invalid_request_error", { message: "Request body must be valid JSON." }));
-    return;
-  }
-
-  const parsed = parseImageRequest(json, cfg, principal.modelAllowList);
-  if (isImageRequestError(parsed)) {
-    lctx.status = parsed.error.status;
-    lctx.outcome = parsed.error.status === 403 ? "forbidden" : "bad_request";
-    lctx.errorClass = parsed.error.class;
-    sendError(res, makeError(parsed.error.class, { param: parsed.error.param, message: parsed.error.message }));
-    return;
-  }
-  lctx.model = parsed.model;
-
-  // Bench/maintenance mode (#108): refuse GUEST image work outright. This covers the ASYNC
-  // (balanced/high) path — which otherwise returns 202 and runs later on the shared GPU slot,
-  // bypassing the admission gate — as well as the sync path. Exclusive windows (including
-  // the startup fence) refuse owner submissions too, before credit/quota reservation or queueing.
-  // Guest-only maintenance keeps the existing owner behavior. Same server_busy envelope and
-  // maintenance Retry-After as chat/audio admission rejection.
-  const maintenance = controller.snapshot();
-  // INFER-700: an image job takes a GPU slot and names no llama-swap model, so a hold refuses it at
-  // submission, async jobs included. Jobs already queued wait in the worker. Read once, so that a
-  // hold ending here leaves the guest fence in force.
-  const holdRefusal = maintenance.maintenanceScope === "exclusive" ? null : controller.modelHoldRefusal();
-  if (holdRefusal === null && maintenance.maintenanceMode
-    && (maintenance.maintenanceScope === "exclusive" || principal.tier !== "owner")) {
-    const retryAfterSeconds = cfg.maintenanceRetryAfterSeconds;
-    lctx.status = 503;
-    lctx.outcome = "busy";
-    lctx.errorClass = "server_busy";
-    lctx.retryAfterS = retryAfterSeconds;
-    lctx.admission = "busy";
-    recordAdmissionRejection(principal.tier);
-    controller.recordRejection("maintenance");
-    sendError(res, makeError("server_busy", { retryAfterSeconds, busyReason: "maintenance" }));
-    return;
-  }
-  if (holdRefusal !== null) {
-    lctx.status = 503;
-    lctx.outcome = "busy";
-    lctx.errorClass = "server_busy";
-    lctx.retryAfterS = holdRefusal.retryAfterSeconds;
-    lctx.admission = "busy";
-    recordAdmissionRejection(principal.tier);
-    controller.recordRejection("model_hold");
-    sendError(res, makeError("server_busy", { message: holdRefusal.clientMessage, retryAfterSeconds: holdRefusal.retryAfterSeconds, busyReason: "model_hold" }));
-    return;
-  }
-
-  // ── Reserve worst-case credits up-front (mirror audio): n × per-image price, atomically against
-  //    the lifetime cap. A near-cap key is refused 402 BEFORE any work runs. ──
-  const creditsPerImage = cfg.imageCreditsPerImage[parsed.tier];
-  const worstCaseCost = parsed.n * creditsPerImage;
-  const capped = principal.keyHash !== null && principal.creditLimit > 0;
-  let creditReserved = false;
-  if (capped) {
-    if (!reserveCredits(principal.keyHash!, worstCaseCost).ok) {
-      lctx.status = 402;
-      lctx.outcome = "credits_exhausted";
-      lctx.errorClass = "credits_exhausted";
-      sendError(res, makeError("credits_exhausted"));
-      return;
-    }
-    creditReserved = true;
-  }
-  const releaseReserve = (): void => {
-    if (creditReserved) {
-      reconcileCredits(principal.keyHash!, worstCaseCost, 0);
-      creditReserved = false;
-    }
-  };
-
-  // ── Quota: meter n IMAGE UNITS through the same path audio meters seconds (1 request vs RPM,
-  //    n units vs the TPM-style budget). Reconciled to the delivered count after the call. ──
-  const q = checkQuota(principal.alias, principal.limits, parsed.n);
-  if (!q.ok) {
-    releaseReserve();
-    const failure = describeQuotaFailure(q, parsed.n, principal, "image_units");
-    lctx.status = 429;
-    lctx.outcome = "rate_limited";
-    lctx.errorClass = "rate_limit_exceeded";
-    lctx.retryAfterS = q.retryAfterSeconds;
-    lctx.admission = "n/a";
-    recordRateLimited("quota");
-    sendError(
-      res,
-      makeError("rate_limit_exceeded", {
-        retryAfterSeconds: q.retryAfterSeconds,
-        message: failure.message,
-        quota: failure.quota,
-        rateLimit: failure.rateLimit,
-      })
-    );
-    return;
-  }
-
-  const ownerCapture =
-    shouldCaptureOwnerContent(cfg.ownerRequestLog, principal);
-  const backendModel = cfg.imageBackendModels[parsed.tier];
-
-  // ── Async (balanced/high): hand to the worker; it owns the reconcile/refund from here. ──
-  if (!parsed.sync) {
-    try {
-      const sub: ImageJobSubmission = {
-        parsed,
-        alias: principal.alias,
-        keyHash: principal.keyHash,
-        lane: principal.tier as "owner" | "guest",
-        creditsReserved: creditReserved ? worstCaseCost : 0,
-        capped,
-        creditsPerImage,
-        quotaReservation: q.reservation,
-        backendModel,
-        ownerCapture,
-      };
-      const view = submitImageJob(controller, sub);
-      // The worker counts the delivered units on completion; don't double-count on the submit row.
-      lctx.status = 202;
-      lctx.outcome = "ok";
-      lctx.admission = "n/a";
-      sendJson(res, 202, {
-        id: view.id,
-        status: view.status,
-        model: view.model,
-        n: view.n,
-        created: view.created,
-        expires_at: view.expiresAt,
-      });
-    } catch (err) {
-      // Scheduling failed before the job was persisted → refund everything.
-      releaseReserve();
-      recordUsage(principal.alias, 0, Date.now(), q.reservation);
-      console.error("[gateway] image job submission failed:", err);
-      lctx.status = 500;
-      lctx.outcome = "error";
-      lctx.errorClass = "internal_error";
-      sendError(res, makeError("internal_error"));
-    }
-    return;
-  }
-
-  // ── Sync (fast): acquire a GPU slot (owner preempts guest), dispatch, reconcile in finally. ──
-  const admitStart = Date.now();
-  let release: () => void;
-  try {
-    release = await controller.acquire({
-      lane: principal.tier as Lane,
-      requestedModel: backendModel,
-      keyMaxParallel: principal.maxParallel,
-      keyInflight: keyInflight.get(principal.alias) ?? 0,
-      keyId: principal.alias,
-      route: "image",
-      client: extractOwnerClientLabel(req.headers, principal.tier),
-      ...(principal.keyHash !== null
-        ? { isolatedKey: principal.keyHash, resolveKeyMaxParallel: () => lookupActiveKeyByAlias(principal.alias)?.maxParallel }
-        : {}),
-      displayModel: parsed.model,
-    });
-    const waited = Date.now() - admitStart;
-    lctx.queueWaitMs = waited > 5 ? waited : null;
-    lctx.admission = "admitted";
-    startEnergy(lctx);
-  } catch (err) {
-    if (err instanceof AdmissionRejected) {
-      releaseReserve();
-      recordUsage(principal.alias, 0, Date.now(), q.reservation);
-      lctx.status = 503;
-      lctx.outcome = "busy";
-      lctx.errorClass = "server_busy";
-      lctx.retryAfterS = err.retryAfterSeconds;
-      lctx.admission = "busy";
-      recordAdmissionRejection(principal.tier);
-      sendError(res, makeError("server_busy", { message: err.clientMessage, retryAfterSeconds: err.retryAfterSeconds, busyReason: toBusyReason(err.reason) }));
-      return;
-    }
-    releaseReserve();
-    recordUsage(principal.alias, 0, Date.now(), q.reservation);
-    throw err;
-  }
-
-  incInflight(principal.alias);
-  inflightInc(principal.tier);
-  const callStart = Date.now();
-  let delivered = 0;
-  let actualCost = 0;
-  try {
-    let b64: string[];
-    try {
-      b64 = await generateImages(
-        cfg.imageUrl,
-        { prompt: parsed.prompt, model: backendModel, n: parsed.n, size: parsed.size },
-        cfg.imageJobTimeoutMs
-      );
-    } catch (err) {
-      if (err instanceof ImageSidecarError) {
-        if (err.kind === "upstream_timeout") {
-          lctx.status = 504;
-          lctx.outcome = "upstream_timeout";
-          lctx.errorClass = "upstream_timeout";
-          sendError(res, makeError("upstream_timeout", { retryAfterSeconds: cfg.busyRetryAfterSeconds }));
-          return;
-        }
-        lctx.status = 502;
-        lctx.outcome = "upstream_unavailable";
-        lctx.errorClass = "upstream_unavailable";
-        sendError(res, makeError("upstream_unavailable"));
-        return;
-      }
-      throw err;
-    }
-
-    delivered = b64.length;
-    actualCost = delivered * creditsPerImage;
-    lctx.totalTokens = delivered;
-    lctx.creditsCharged = actualCost;
-    lctx.status = 200;
-    lctx.outcome = "ok";
-    recordImagesGenerated(parsed.model, delivered);
-    if (ownerCapture) {
-      recordOwnerRequest({
-        alias: principal.alias,
-        model: parsed.model,
-        route: "image",
-        messagesJson: JSON.stringify({ prompt: parsed.prompt, size: parsed.size, n: parsed.n }),
-        completion: `${delivered} image(s) generated`,
-        promptTokens: null,
-        completionTokens: null,
-        latencyMs: Date.now() - callStart,
-        tokPerSec: null,
-        outcome: "ok",
-      });
-    }
-    sendJson(res, 200, { created: Math.floor(callStart / 1000), data: b64.map((s) => ({ b64_json: s })) });
-  } finally {
-    settlePostAdmissionUsage({
-      release,
-      principal,
-      quotaUsage: delivered,
-      quotaReservation: q.reservation,
-      creditReserved,
-      reservedCredits: worstCaseCost,
-      actualCredits: actualCost,
-    });
-  }
-}
-
-/**
- * GET /v1/images/generations/jobs/{id} — poll an async job. Scoped to the creator; a non-owner /
- * unknown id returns a bare 404 (no enumeration oracle).
- */
-function handleImageJobGet(res: ServerResponse, principal: PrincipalContext, id: string, lctx: LogCtx): void {
-  lctx.route = "/v1/images/generations/jobs/:id";
-  const view = getImageJob(id, { keyHash: principal.keyHash, alias: principal.alias });
-  if (!view) {
-    lctx.status = 404;
-    lctx.outcome = "not_found";
-    lctx.errorClass = "not_found";
-    sendError(res, makeError("not_found", { message: "No such image job." }));
-    return;
-  }
-  lctx.status = 200;
-  lctx.outcome = "ok";
-  lctx.admission = "n/a";
-  lctx.model = view.model;
-  sendJson(res, 200, {
-    id: view.id,
-    status: view.status,
-    model: view.model,
-    n: view.n,
-    created: view.created,
-    expires_at: view.expiresAt,
-    error: view.errorClass ? { code: view.errorClass } : undefined,
-    data: view.data,
-  });
-}
-
-/** DELETE /v1/images/generations/jobs/{id} — cancel + refund, idempotent. Scoped to the creator. */
-function handleImageJobCancel(
-  res: ServerResponse,
-  controller: AdmissionController,
-  principal: PrincipalContext,
-  id: string,
-  lctx: LogCtx
-): void {
-  lctx.route = "/v1/images/generations/jobs/:id";
-  const out = cancelImageJob(controller, id, { keyHash: principal.keyHash, alias: principal.alias });
-  if (!out.found) {
-    lctx.status = 404;
-    lctx.outcome = "not_found";
-    lctx.errorClass = "not_found";
-    sendError(res, makeError("not_found", { message: "No such image job." }));
-    return;
-  }
-  lctx.status = 200;
-  lctx.outcome = "ok";
-  lctx.admission = "n/a";
-  sendJson(res, 200, { id, status: out.status ?? "cancelled" });
-}
-
 async function handleAdminLoad(req: IncomingMessage, res: ServerResponse,
   controller: AdmissionController, principal: PrincipalContext, lctx: LogCtx,
   beforeModelStart: ModelStartAdmission,
@@ -6139,200 +5786,6 @@ function parseClientFeatures(raw: string | string[] | undefined): string[] {
   return text.split(",").map((part) => part.trim().toLowerCase()).filter((part) => /^[a-z0-9-]{1,32}$/.test(part)).slice(0, 8);
 }
 
-let renderJobsInstance: { cfg: RenderJobsConfig; jobs: RenderJobs } | null = null;
-let renderSubmitsInFlight = 0;
-/** Per-key budget on the lane (requests per minute) and concurrent result downloads per key. */
-const RENDER_RPM = 120;
-const RENDER_RESULT_STREAMS_PER_KEY = 2;
-const RENDER_BODY_DEADLINE_MS = 120_000;
-const renderRequestTimes = new Map<string, number[]>();
-const renderResultStreams = new Map<string, number>();
-const RENDER_LOG_RESPONSES_PER_KEY = 4;
-const RENDER_RESPONSE_IDLE_MS = 60_000;
-const renderLogResponses = new Map<string, number>();
-
-/** Counts an open response against a per-key cap until its socket closes. */
-function holdRenderSlot(slots: Map<string, number>, key: string, cap: number, res: ServerResponse): boolean {
-  const n = slots.get(key) ?? 0;
-  if (n >= cap) return false;
-  slots.set(key, n + 1);
-  // A client that stops reading must not hold the slot, the buffer or the file forever.
-  res.setTimeout(RENDER_RESPONSE_IDLE_MS, () => res.destroy());
-  res.once("close", () => {
-    const left = (slots.get(key) ?? 1) - 1;
-    if (left > 0) slots.set(key, left);
-    else slots.delete(key);
-  });
-  return true;
-}
-
-function renderRateOk(who: string, now = Date.now()): boolean {
-  const recent = (renderRequestTimes.get(who) ?? []).filter((t) => now - t < 60_000);
-  if (recent.length >= RENDER_RPM) {
-    renderRequestTimes.set(who, recent);
-    return false;
-  }
-  recent.push(now);
-  renderRequestTimes.set(who, recent);
-  return true;
-}
-
-function renderJobsFor(cfg: RenderJobsConfig): RenderJobs {
-  if (renderJobsInstance === null || renderJobsInstance.cfg !== cfg) {
-    renderJobsInstance = { cfg, jobs: new RenderJobs(cfg) };
-  }
-  return renderJobsInstance.jobs;
-}
-
-async function handleRenderRoute(
-  req: IncomingMessage,
-  res: ServerResponse,
-  method: string,
-  path: string,
-  principal: PrincipalContext,
-  cfg: RenderJobsConfig,
-  lctx: LogCtx,
-): Promise<void> {
-  lctx.admission = "n/a";
-  const refuse = (status: number, errorClass: "route_not_allowed" | "not_found" | "invalid_request_error" | "payload_too_large" | "rate_limited" | "service_unavailable" | "conflict", message: string): void => {
-    lctx.status = status;
-    // Expected answers of the lane (not ready yet, already ended, over a limit, lane off) are not
-    // gateway failures: keep them out of readiness. Only a broken runner queue counts as an error.
-    lctx.outcome = status === 403 ? "forbidden"
-      : status === 429 ? "rate_limited"
-      : status === 503 && errorClass === "service_unavailable" && message.startsWith("The render lane is not enabled") ? "bad_request"
-      : status >= 500 ? "error"
-      : "bad_request";
-    lctx.errorClass = errorClass;
-    res.setHeader("cache-control", "no-store");
-    sendJson(res, status, { error: { type: errorClass, code: errorClass, message } });
-  };
-  const route = matchRenderRoute(method, path);
-  lctx.route = route?.route ?? "/v1/render/*";
-  if (principal.scope !== "render" && !principal.isAdmin) {
-    refuse(403, "route_not_allowed", "Render jobs need a key with scope render.");
-    return;
-  }
-  if (principal.oauthGrantId !== undefined || principal.isMonitor) {
-    refuse(403, "route_not_allowed", "Render jobs need a key with scope render.");
-    return;
-  }
-  if (route === null) {
-    refuse(404, "not_found", "Unknown render route.");
-    return;
-  }
-  if (!cfg.enabled) {
-    refuse(503, "service_unavailable", "The render lane is not enabled on this gateway.");
-    return;
-  }
-  const jobs = renderJobsFor(cfg);
-  const who = { keyHash: principal.keyHash, isAdmin: principal.isAdmin };
-  const budgetKey = principal.keyHash ?? `static:${principal.alias}`;
-  if (!renderRateOk(budgetKey)) {
-    res.setHeader("retry-after", "60");
-    refuse(429, "rate_limited", `At most ${RENDER_RPM} render requests per minute per key.`);
-    return;
-  }
-  try {
-    if (route.id === undefined) {
-      // Bound gateway memory: a submission holds its body several times over while it is parsed
-      // and written (raw bytes, string, parsed patch, patch buffer), so only one at a time, with
-      // a total deadline on the upload, and a full queue is refused before reading anything.
-      if (renderSubmitsInFlight >= 1) {
-        refuse(429, "rate_limited", "A render submission is already in progress; retry shortly.");
-        return;
-      }
-      jobs.assertRoom();
-      renderSubmitsInFlight++;
-      const deadline = setTimeout(() => req.destroy(), RENDER_BODY_DEADLINE_MS);
-      let body;
-      try {
-        body = await readBoundedJsonBody(req, renderSubmitBodyLimit(cfg));
-      } finally {
-        clearTimeout(deadline);
-        renderSubmitsInFlight--;
-      }
-      if (!body.ok) {
-        sendBoundedJsonBodyError(body, res, lctx);
-        return;
-      }
-      // The upload may have taken a while: the exact credential must still be valid and render or
-      // admin before anything is queued.
-      const again = principal.revalidate?.();
-      if (principal.revalidate !== undefined && (again === null || again === undefined
-        || again.keyHash !== principal.keyHash || (again.scope !== "render" && again.scope !== "admin"))) {
-        refuse(403, "route_not_allowed", "The key is no longer valid for render jobs.");
-        return;
-      }
-      const out = jobs.submit(who, body.value);
-      res.setHeader("cache-control", "no-store");
-      sendJson(res, 202, out);
-      lctx.status = 202;
-      lctx.outcome = "ok";
-      return;
-    }
-    if (route.action === undefined) {
-      res.setHeader("cache-control", "no-store");
-      sendJson(res, 200, jobs.status(who, route.id));
-    } else if (route.action === "cancel") {
-      res.setHeader("cache-control", "no-store");
-      sendJson(res, 202, jobs.cancel(who, route.id));
-      lctx.status = 202;
-      lctx.outcome = "ok";
-      return;
-    } else if (route.action === "log") {
-      const raw = new URL(req.url ?? "/", "http://x").searchParams.get("offset") ?? "0";
-      if (!/^[0-9]{1,15}$/.test(raw)) {
-        refuse(400, "invalid_request_error", "offset must be a non-negative integer.");
-        return;
-      }
-      if (!holdRenderSlot(renderLogResponses, budgetKey, RENDER_LOG_RESPONSES_PER_KEY, res)) {
-        refuse(429, "rate_limited", `At most ${RENDER_LOG_RESPONSES_PER_KEY} log reads at a time per key.`);
-        return;
-      }
-      const chunk = jobs.log(who, route.id, Number(raw));
-      res.writeHead(200, {
-        "content-type": "text/plain; charset=utf-8",
-        "x-content-type-options": "nosniff",
-        "cache-control": "no-store",
-        "x-log-next-offset": String(chunk.next),
-        "content-length": String(chunk.bytes.length),
-      });
-      res.end(chunk.bytes);
-    } else {
-      if (!holdRenderSlot(renderResultStreams, budgetKey, RENDER_RESULT_STREAMS_PER_KEY, res)) {
-        refuse(429, "rate_limited", `At most ${RENDER_RESULT_STREAMS_PER_KEY} result downloads at a time per key.`);
-        return;
-      }
-      const out = jobs.result(who, route.id);
-      try {
-        res.writeHead(200, {
-          "content-type": "application/x-tar",
-          "content-disposition": `attachment; filename="${route.id}.tar"`,
-          "x-content-type-options": "nosniff",
-          "cache-control": "no-store",
-          "content-length": String(out.size),
-        });
-        // pipeline closes the file on every path, also when the client is already gone. Only a
-        // completed transfer counts as success.
-        const failed = await new Promise<boolean>((resolve) => pipeline(out.stream, res, (err) => resolve(Boolean(err))));
-        lctx.status = failed ? 499 : 200;
-        lctx.outcome = failed ? "client_closed" : "ok";
-        if (failed) lctx.errorClass = "stream_aborted";
-      } finally {
-        out.stream.destroy();
-      }
-      return;
-    }
-    lctx.status = 200;
-    lctx.outcome = "ok";
-  } catch (err) {
-    if (!(err instanceof RenderJobError)) throw err;
-    const cls = ({ 400: "invalid_request_error", 404: "not_found", 409: "conflict", 413: "payload_too_large", 429: "rate_limited", 503: "service_unavailable" } as const)[err.status];
-    refuse(err.status, cls, err.message);
-  }
-}
-
 /**
  * INFER-638: the admin admission view shows a model only when it is a server-owned id: the trusted
  * backend catalogue or a model this gateway is configured to serve. Anything else is "unknown".
@@ -6798,8 +6251,20 @@ export async function handleRequest(
     // INFER-562: the krutrok render-job lane (see render-jobs.ts). Only `render` keys and admin keys;
     // every other scope is refused here. Content-blind: nothing from the spec, patch, log or
     // result enters any log.
-    if (path === "/v1/render/jobs" || path.startsWith("/v1/render/")) {
-      await handleRenderRoute(req, res, method, path, principal, cfg.renderJobs, lctx);
+    if (
+      await tryHandleRenderRoute({
+        req,
+        res,
+        method,
+        path,
+        principal,
+        cfg: cfg.renderJobs,
+        lctx,
+        readBoundedJsonBody,
+        sendBoundedJsonBodyError,
+        sendJson,
+      })
+    ) {
       return;
     }
 
@@ -7063,25 +6528,28 @@ export async function handleRequest(
       return;
     }
     // ─── Image generation (text→image). Inert when HOMESERVER_IMAGE_URL is unset (→ 404). ───
-    if (path === "/v1/images/generations" && method === "POST") {
-      await handleImageGeneration(req, res, cfg, controller, principal, lctx);
+    if (
+      await tryHandleImageRoute({
+        req,
+        res,
+        cfg,
+        controller,
+        path,
+        method,
+        principal,
+        lctx,
+        readBody,
+        isBodyTooLargeError: (err) => err instanceof BodyTooLargeError,
+        sendJson,
+        decodePathSegmentOrSend,
+        extractOwnerClientLabel,
+        keyInflight: (alias) => keyInflight.get(alias) ?? 0,
+        incInflight,
+        startEnergy,
+        settlePostAdmissionUsage,
+      })
+    ) {
       return;
-    }
-    {
-      const jobMatch = /^\/v1\/images\/generations\/jobs\/([^/]+)$/.exec(path);
-      if (jobMatch) {
-        lctx.route = "/v1/images/generations/jobs/:id";
-        const jobId = decodePathSegmentOrSend(jobMatch[1]!, res, lctx);
-        if (jobId === null) return;
-        if (method === "GET") {
-          handleImageJobGet(res, principal, jobId, lctx);
-          return;
-        }
-        if (method === "DELETE") {
-          handleImageJobCancel(res, controller, principal, jobId, lctx);
-          return;
-        }
-      }
     }
     if (path === "/delegate/jobs" || path.startsWith("/delegate/jobs/")) {
       await handleDelegateJobRoute(req, res, method, path, {
