@@ -164,9 +164,12 @@ export async function runInference(
         ?? (msg.reasoning_content as string | null)
         ?? null;
 
+      // Without a usage report the counts are left out, so that a failed answer is not saved as free.
       const used = {
-        promptTokens: completion.usage?.prompt_tokens ?? 0,
-        completionTokens: completion.usage?.completion_tokens ?? 0,
+        ...(completion.usage ? {
+          promptTokens: completion.usage.prompt_tokens,
+          completionTokens: completion.usage.completion_tokens,
+        } : {}),
         durationMs,
         provider: (completion as unknown as { provider?: string }).provider,
         sampling,
@@ -174,13 +177,15 @@ export async function runInference(
       // OpenRouter also sends 'error', which the SDK's type does not know.
       const finishReason: string | null = choice.finish_reason;
 
-      // Part of an answer is a failure, as in the local clients (INFER-757).
-      if (finishReason === 'length') {
+      // Part of an answer is a failure, as in the local clients (INFER-757). Some providers give another
+      // reason for an answer that used every token it was allowed; more than that is no sign of a
+      // cut, since some count reasoning outside the limit.
+      if (finishReason === 'length' || used.completionTokens === maxTokens) {
         return {
           ok: false,
           error:
-            `OpenRouter completion truncated: finish_reason=length, max_tokens=${maxTokens}, ` +
-            `completion_tokens=${used.completionTokens}, visible_content_chars=${content?.length ?? 0}`,
+            `OpenRouter completion truncated: finish_reason=${finishReason}, max_tokens=${maxTokens}, ` +
+            `completion_tokens=${used.completionTokens ?? 'unknown'}, visible_content_chars=${content?.length ?? 0}`,
           finishReason,
           truncated: true,
           ...used,
@@ -194,7 +199,7 @@ export async function runInference(
         return { ok: false, error: `Empty response from model (finish_reason: ${finishReason ?? 'unknown'})`, finishReason, ...used };
       }
 
-      return { ok: true, response: content, ...used };
+      return { ok: true, response: content, promptTokens: 0, completionTokens: 0, ...used };
     } catch (err) {
       lastError = err;
       if (!isRetryableError(err) || attempt === RETRY_DELAYS_MS.length) {

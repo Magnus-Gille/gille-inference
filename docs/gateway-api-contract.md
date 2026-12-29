@@ -1139,7 +1139,9 @@ escalation remains available. A clean backend finish may expose its terminal rea
 `truncated: false`; backends without a terminal-reason signal omit both fields.
 
 A cloud answer from `frontierModelId` that is cut at its token limit is not returned either:
-`frontierOutput` is absent and `frontierError` says why. The limit is the request's `maxTokens`, 4096 without one.
+`frontierOutput` is absent and `frontierError` says why. The limit is the one
+the local call got: the request's `maxTokens` within the gateway's ceiling, or
+`HOMESERVER_PER_REQUEST_MAX_TOKENS` when the request has none.
 
 Supplying `learningTaskStamp` opts this real Hugin inference path into LearningTaskContract v1 and
 requires an explicit matching `taskType`. The gateway validates the fresh preflight and actual

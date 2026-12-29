@@ -42,10 +42,11 @@ describe("runInference", () => {
     ["text", answer("length")],
     ["reasoning only", answer("length", null, { reasoning_content: "Let me think" })],
     ["nothing visible", answer("length", "")],
+    ["every allowed token used, with another reason", answer("stop")],
   ])("fails an answer cut at the token limit (%s), without a paid retry", async (_, completion) => {
     create.mockResolvedValue(completion);
     const result = await runInference("m", "p", { maxTokens: 500 });
-    expect(result).toMatchObject({ ok: false, truncated: true, finishReason: "length", error: expect.stringContaining("max_tokens=500"), ...used });
+    expect(result).toMatchObject({ ok: false, truncated: true, finishReason: completion.choices[0]!.finish_reason, error: expect.stringContaining("max_tokens=500"), ...used });
     expect(result).not.toHaveProperty("response");
     expect(create).toHaveBeenCalledTimes(1);
   });
@@ -56,6 +57,16 @@ describe("runInference", () => {
     expect(broken).toMatchObject({ ok: false, finishReason: "error", ...used });
     expect(broken).not.toHaveProperty("truncated");
     expect(await runInference("m", "p")).toMatchObject({ ok: false, error: expect.stringContaining("Empty response"), ...used });
+  });
+
+  it("leaves the counts out of a failure when the provider sends none", async () => {
+    create.mockResolvedValue({ ...answer("length"), usage: undefined });
+    const result = await runInference("m", "p");
+    expect(result).toMatchObject({ ok: false, truncated: true });
+    expect(result).not.toHaveProperty("completionTokens");
+    await runBatch({ batchId: "b", modelIds: ["qwen/qwen3-14b"], taskIds: ["simple-001"] });
+    expect(getDb().prepare("SELECT status, completion_tokens, cost_usd FROM runs").get())
+      .toEqual({ status: "failed", completion_tokens: null, cost_usd: null });
   });
 
   it.each(["stop", null])("returns a whole answer (finish_reason %s)", async (reason) => {
