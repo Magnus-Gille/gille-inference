@@ -14,7 +14,10 @@ The free-space floor is checked against the bytes still to write before the firs
 A config with a second tree (loomBaseline) needs both staged. Stage that one first, with --baseline: the
 changed tree then links its unchanged files instead of downloading them again.
 
+A release that no canary measures (Nimble, INFER-731) is staged from its manifest alone, with --manifest.
+
 Usage: stage-loom-canary.py [--repo DIR] [--min-free-gb 60] [--dry-run] [--baseline] CONFIG
+       stage-loom-canary.py [--repo DIR] [--min-free-gb 60] [--dry-run] --manifest FILE SHA256 ROOT
 """
 from __future__ import annotations
 
@@ -30,8 +33,12 @@ import urllib.request
 import zipfile
 from pathlib import Path, PurePosixPath
 
-REPO_FILE = re.compile(r"deploy/canary/loom/[A-Za-z0-9._/-]+")
-GENERATORS = {"constraint-vocabulary": ("scripts/loom-constraint-vocabulary.py", "package/tokenizer.json")}
+REPO_FILE = re.compile(r"deploy/canary/loom/[A-Za-z0-9._/-]+|scripts/systemone-[a-z-]+\.py")
+# Script, the staged file it reads, and its options.
+GENERATORS = {
+    "constraint-vocabulary": ("scripts/loom-constraint-vocabulary.py", "package/tokenizer.json", ()),
+    "constraint-vocabulary-tools": ("scripts/loom-constraint-vocabulary.py", "package/tokenizer.json", ("--tool-call",)),
+}
 ALLOWED_HOSTS = {"files.pythonhosted.org", "huggingface.co"}
 CHUNK = 8 * 1024 * 1024
 
@@ -103,13 +110,14 @@ def write_checked(target: Path, size: int, digest: str, produce) -> None:
 
 
 def generate(repo: Path, root: Path, name: str, partial: Path) -> None:
-    script, source = GENERATORS[name]
-    subprocess.run([sys.executable, "-I", str(repo / script), str(root / source), str(partial)], check=True, stdout=subprocess.DEVNULL)
+    script, source, options = GENERATORS[name]
+    subprocess.run([sys.executable, "-I", str(repo / script), str(root / source), str(partial), *options], check=True, stdout=subprocess.DEVNULL)
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("config")
+    parser.add_argument("config", nargs="?")
+    parser.add_argument("--manifest", nargs=3, metavar=("FILE", "SHA256", "ROOT"))
     parser.add_argument("--repo", default=str(Path(__file__).resolve().parent.parent))
     parser.add_argument("--min-free-gb", type=float, default=60.0)
     parser.add_argument("--dry-run", action="store_true", help="report what is present, linkable or missing; write nothing")
@@ -117,7 +125,12 @@ def main() -> int:
     args = parser.parse_args()
 
     repo = Path(args.repo)
-    config = json.loads((repo / args.config).read_text())
+    if (args.config is None) == (args.manifest is None) or (args.manifest and args.baseline):
+        parser.error("give either a config or --manifest")
+    if args.manifest:
+        config = {"loom": dict(zip(("manifest", "manifestSha256", "root"), args.manifest))}
+    else:
+        config = json.loads((repo / args.config).read_text())
     if args.baseline and "loomBaseline" not in config:
         raise SystemExit("the config has no loomBaseline")
     loom = config["loomBaseline" if args.baseline else "loom"]
@@ -142,8 +155,9 @@ def main() -> int:
             source = entry["repoFile"]
             if not REPO_FILE.fullmatch(source) or ".." in source.split("/"):
                 raise SystemExit(f"unsafe repository path in the manifest: {source}")
-            if not (repo / source).resolve().is_relative_to((repo / "deploy/canary/loom").resolve()):
-                raise SystemExit(f"{source} leads out of deploy/canary/loom")
+            home = "scripts" if source.startswith("scripts/") else "deploy/canary/loom"
+            if not (repo / source).resolve().is_relative_to((repo / home).resolve()):
+                raise SystemExit(f"{source} leads out of {home}")
             if not matches(repo / source, size, digest):
                 raise SystemExit(f"{source} does not match its pinned size and sha256")
             action = "repo"
@@ -160,6 +174,10 @@ def main() -> int:
             to_fetch += size
         else:
             raise SystemExit(f"{entry['path']}: the local copy is missing or differs, and the manifest has no download")
+        # A link keeps the mode of its source, and the canary would only notice inside the GPU window.
+        program = {"link": entry.get("linkFrom"), "present": target}.get(action)
+        if entry["path"] == "bin/loom-serve" and program is not None and not os.access(program, os.X_OK):
+            raise SystemExit(f"{program} is not executable; set mode 0555 on it")
         plan.append((action, entry, target))
         print(f"{action:9} {size / 1e9:8.3f} GB  {entry['path']}", flush=True)
 

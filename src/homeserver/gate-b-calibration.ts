@@ -26,7 +26,7 @@ export const GATE_B_LIMITS = {
   maxWindowMs: 3 * 60 * 60_000,
 } as const;
 
-export const DEFAULT_BIG_MODELS = ["qwen3-coder-next-80b", "gpt-oss-120b", "qwen35-122b-a10b"] as const;
+export const DEFAULT_BIG_MODELS = ["qwen3-coder-next-80b", "gpt-oss-120b"] as const;
 
 export type GateBStep =
   | { kind: "unbudgeted"; model: string }
@@ -121,12 +121,12 @@ export function requiredUsableBytes(plan: GateBPlan, budgets: ReadonlyMap<string
 }
 
 /**
- * True when the llama-swap config defines no `groups:`, so every model is in the default swap group
+ * True when the llama-swap config defines no `groups:`, `matrix:` or `routing:` (INFER-746), so every model is in the default swap group
  * and llama-swap stops the running model before it starts the next one.
  */
 export function rosterEvictsBeforeLoad(configText: string): boolean {
   // Fails closed (pair = sum) unless a block-YAML config with a top-level `models:` key positively
-  // shows no `groups` key: a key-only roster snapshot, flow/JSON style, or a quoted key does not
+  // shows none of those keys: a key-only roster snapshot, flow/JSON style, or a quoted key does not
   // prove one-model-at-a-time (INFER-624, agy r1).
   const text = configText.replace(/^\uFEFF/, "");
   // Flow/JSON style (after leading comments), and top-level merge, complex, alias, tagged, anchored
@@ -135,7 +135,7 @@ export function rosterEvictsBeforeLoad(configText: string): boolean {
   if (/^(<<|\?|\*|!|&|%|---)/m.test(text)) return false;
   if (/^"(?:[^"\\]|\\.)*\\(?:[^"\\]|\\.)*"\s*:/m.test(text)) return false; // escaped quoted key
   if (!/^models\s*:\s*(#.*)?$/m.test(text)) return false;
-  return !/^["']?groups["']?\s*:/m.test(text);
+  return !/^["']?(?:groups|matrix|routing)["']?\s*:/m.test(text);
 }
 
 export interface HostSample {

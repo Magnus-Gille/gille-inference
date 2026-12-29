@@ -24,7 +24,7 @@ project's agent asks the owner in the thread for one run, and the ask is the eva
 - host M5; the llama.cpp runtime (config `runtimeBin` release) and the live gateway commit
   (`.deployed-commit`); the GGUF (and draft) paths with their pinned sha256 prefixes;
 - what the run changes, and nothing else: units `canary-<run>-dryrun` and `canary-<run>`
-  (transient, as the owner, GPU groups only on the live unit); a short-lived admin key
+  (transient, as the owner, GPU groups only on the live unit); a short-lived maintenance key
   `op-canary-<run>-k<n>` minted, held in `/run/m5-op/<run>/` and revoked at `finish`/`abort`; the
   exclusive maintenance window opened and released by the runner; a transient loopback
   llama-server on the config's port; files under `~/m5-op/` (run state, launch records, staged
@@ -97,7 +97,7 @@ behind such a gateway. Not covered by the gateway mode: histories with `tool_ref
 (deferred tools), which the gateway forwards with tools unchanged; a model that needs that path
 gets its own blocking case first.
 
-The tool checks the checkout and the box, asks for the sudo password, mints a short-lived admin
+The tool checks the checkout and the box, asks for the sudo password, mints a short-lived maintenance
 key `op-canary-<run>-k<n>` (2.5 h) that nobody sees, dry-runs the runner in the unit's exact
 identity, and asks the owner to type `canary`. It then starts the transient system unit and waits
 in the same terminal. When the unit has exited it verifies the receipt, asks for sudo once more,
@@ -244,6 +244,9 @@ manifest under `deploy/canary/loom/`, the manifest's sha256, the staged tree and
   together. Without it both engines must load the same file.
 - **Production-like arm.** `rows` (1–4) sets how many requests decode together. `promptCache: true`
   leaves the package's caches on and requires `--unique-prompts`, so speed prompts are never cached.
+  `prefillCapacity` and `prefixCacheCapacity` override the package's prefill step and the number of saved
+  prefixes. `--cache-clients N` lets N conversations take turns and reports `cache-<k>k-x<N>`. `--cache-variants`
+  adds a repeated question and a reasoned answer sent back with and without its reasoning.
 
 The opt-in suite groups `sampling`, `parallel` and `cache` (see the suite's header) run only when `--only`
 names them. `sampling-spread` and `cache-*` report numbers to compare between arms; they are not
@@ -261,6 +264,66 @@ by about 3 %, because its first chunk may hold several speculative tokens.
 `deploy/canary/infer-537-loom-qwen4.json` compares the production llama.cpp
 text settings for `qwen4-35b-a3b` (without the image projector) with Loom on the same target weights, with and without Loom's MTP head. It measures
 one stream at a time and does not test images or tool calls.
+
+### Gufo arms (INFER-730)
+
+An arm with a `gufo` object (`context`, `sessions`, `speculative`, `cacheRamGiB`) runs on Gufo; its `serverArgs`
+must be empty. The config's `gufo` block names a root-installed release and pins its launcher, its env file and
+every weight file, all shards included. The runner checks them in preflight and again before the arm, and a
+mismatch stops the whole run. Gufo starts through the production launcher, which binds loopback, with its state
+in the arm's own directory. The runner waits for `/ready`, because `/health` only says that the process lives.
+Gufo always keeps earlier prompts, so the arm needs `--unique-prompts`. The verdict is `EVIDENCE_ONLY` at best and
+`NO-GO` when any check of a required arm fails, so judge the run by its failed checks.
+
+`deploy/canary/infer-730-gufo-nemochonk.json` measures NemoChonk on Gufo 0.45.0 with MTP: text, images, 32K and
+100K prompts, speed on prose and code, 2 and 4 parallel streams, four conversations taking turns, JSON schemas,
+forced tool calls and the tool-call gate. Today's llama.cpp settings follow as an optional reference, for speed
+only, at 4K and 16K. NemoChonk always reasons, so the Gufo arm asks for `effort-low`; the reference keeps its
+template's default effort, so compare its rates and waits, not its answers.
+
+Gufo refuses two of the suite's JSON cases with 400, and the config leaves them out with `--json-cases`: a schema
+whose root is an array (`list`), and a `strict` schema with an optional property (`person`). A client that sends
+either today would need a change before a switch.
+
+Before the first run, from a checkout of the approved commit and each on the owner's explicit approval:
+
+1. Download the weights (about 60 GB) to `/home/magnus/models/nemochonk-nano-95b-a7b-ud-q4-k-xl/`. Gufo refuses
+   production's own GGUF, whose dense layers are BF16. As `magnus`:
+
+   ```bash
+   base=https://huggingface.co/unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF/resolve/25d0e9572ce7fec24a70273d1b1e745f5f052290
+   dir=/home/magnus/models/nemochonk-nano-95b-a7b-ud-q4-k-xl
+   node -e 'const g=JSON.parse(require("fs").readFileSync("deploy/canary/infer-730-gufo-nemochonk.json")).gufo;
+     for (const f of [...g.weights,g.mtp,g.mmproj]) console.log(f.sha256+"  "+f.path)' > /tmp/infer-730.sha256
+   while read -r _ path; do
+     mkdir -p "$(dirname "$path")"
+     curl -fL --retry 5 -C - -o "$path" "$base/${path#"$dir"/}"
+   done < /tmp/infer-730.sha256
+   sha256sum -c /tmp/infer-730.sha256
+   ```
+
+2. Pull the image by digest with `podman pull` (3.2 GB), then prepare and install the runtime with
+   `scripts/stage-gufo-runtime.sh` ([deploy/README.md](../deploy/README.md)) from
+   `ghcr.io/gufo-org/toolboxes/gufo-runtime@sha256:1a01863b63d4342e5c0f2ca0fc2be33e152421cee1f3f1ffc2b1a37603d25946`
+   into `/opt/gille-inference/gufo/0.45.0-1a01863b63d4/bin`. It stands beside 0.38.1, which Inkling keeps:
+   Gufo 0.40 removed Inkling's DSpark drafter. Compare the env file's sha256 with the config before installing.
+
+Measured 2026-12-28 (`canary-20261228t153206z`). Every check passed: 34 on Gufo, 5 on the reference.
+
+| | Gufo 0.45.0, UD-Q4_K_XL, MTP | llama.cpp `87a9305f`, MXFP4 |
+| --- | --- | --- |
+| Decode, prose 4K / 16K | 91.5 / 86.7 tok/s | 20.1 / 19.8 tok/s |
+| Decode, code 4K / 16K | 86.8 / 92.3 tok/s | 20.1 / 19.8 tok/s |
+| First token, prose 4K / 16K | 1.8 / 7.0 s | 10.6 / 42.1 s |
+| Peak GPU memory | 66.1 GiB | 57.5 GiB |
+| Load | 24 s | 28 s |
+
+- Medians of three requests on Gufo (single requests ranged from 75 to 95 tok/s); one request each on llama.cpp.
+  The arms differ in weights and reasoning effort, and llama.cpp ran without MTP, so the gap is not the engine's alone.
+- Two and four streams with prompts of about 870 tokens gave 118 and 159 tok/s, counted over the whole round,
+  prefill included.
+- The second turn of a 20K conversation waited 0.3 s instead of 9.0 s, also with four conversations taking turns.
+- A JSON format cost 9 % (94.8 to 86.5 tok/s). Lowest usable host memory was 41.6 GiB, from about 113 before the load. The tool-call gate is QUALIFIED.
 
 ### Loom results per model (INFER-537)
 
@@ -312,6 +375,148 @@ programs are in `deploy/canary/loom/qwen4-json-package/`; weights and engine are
 - **What to read.** Validity in `json-*`. The cost of a format in `json-speed` (`decode_tps_constrained` against
   `decode_tps_free`). The cost for ordinary requests in `speed-*` and `parallel-4`, `loom-json` against
   `loom-stock`.
+
+**First run** (`canary-20261228t083616z`, 2026-12-28). All 31 answers under a format were valid: 24 in the six
+`json-*` checks, 2 in `json-mixed` and 5 in `json-speed`. Ordinary requests, changed against stock package,
+median decode of five: 80.4 / 77.7 tok/s at 100 tokens in, 71.3 / 79.7 at 4,000, 77.8 / 81.4 at 16,000; four
+parallel streams 159 / 161. The limit set beforehand, at most 3 % slower, is exceeded at two of three lengths,
+but single runs overlap, so this run left the cost unsettled; the INFER-701 run below settled it. The verdict was NO-GO for `tool_choice_required` alone.
+The llama.cpp arm was skipped for half a GiB of memory, read before the stopped server's memory had
+returned. A later arm now waits up to 30 s for it.
+
+### Forced tool calls (INFER-701)
+
+`deploy/canary/infer-701-loom-qwen4-tools.json` measures the package in `deploy/canary/loom/qwen4-tools-package/`,
+which adds demanded tool calls to the JSON support. Arms, baseline and staging are as above.
+
+- **`forced` group.** Only offered tools may be called, as often as the request allows and with arguments that
+  satisfy their schema. `forced-several` does not demand two calls; read `calls_per_answer`. `forced-reluctant` asks for a call where the model would rather chat. The tables come
+  from the gateway's own request code: after a change to it, run `npx tsx scripts/build-loom-tool-cases.ts`.
+- **`tool_choice_required` still fails** in the tool-call gate. That gate sends no table, because only the
+  gateway makes one, so read `forced-*` instead. The run's verdict is
+  therefore NO-GO even when every forced call is right.
+- **Speed.** Fifteen repetitions per length on both Loom arms, to settle the question the JSON run left open.
+  Speculative decoding makes the rate depend on the text, so random prompts vary by up to 23 % within one arm.
+  `--paired-prompts` therefore gives both Loom arms the same prompts: compare run by run where `filler_chars`
+  agree, not only the medians. `parallel-4` and an engine with another chat template are not paired.
+
+**Run** (`canary-20261228t095529z`, 2026-12-28). All 28 checks passed on the changed package, 8 of 8 on the stock
+one and 25 of 27 on production llama.cpp, which made no call in `forced-reluctant` and the wrong one in `forced-named`.
+
+- **Validity.** 32 of 32 forced calls and 24 of 24 JSON answers.
+- **Ordinary requests.** 45 pairs with equal token counts: mean difference -0.21 % decode against stock (95 %
+  interval -0.57 to +0.11), within the 3 % limit. Four parallel streams 164 / 166 tok/s.
+- **With a constraint.** JSON 109 against 121 tok/s, forced calls 113 against 117.
+- **Memory.** Peak 59.0 GiB on the GPU, 57.8 for stock.
+- **Content is not guaranteed.** `forced-reluctant` got a valid call with an invented city, and two of four
+  `forced-several` answers called the tool for one city of two.
+
+`deploy/canary/infer-744-glimmer-draft-and-loom.json` (INFER-744, prepared, not run) compares three ways to serve
+Glimmer 1.5: Loom with a repaired prefix cache, production llama.cpp as it is, and production llama.cpp with
+Meta's drafter.
+
+- **The repaired server.** loom-serve 0.3.0 stops saving useful prefixes once its cache is full, so a follow-up
+  question rereads almost the whole conversation. `deploy/canary/loom/loom-serve-prefix/README.md` has the cause, the
+  three upstream commits and the build steps. Model programs and weights are those of the stock Loom package.
+- **Different weights.** Loom runs UD-Q4_K_XL and its own drafter, llama.cpp Meta's INT4-Q4_K. That gap covers engine,
+  quantization and drafter together. Only `llama-draft6` against `llama-prod` isolates one change.
+- **Staging.** Put the pinned build at `/home/magnus/loom/build/loom-serve-0.3.0-prefix-r2` (mode 0555) first; the
+  stager links it. The package download is about 18 GB.
+- **`--speed-tasks story,code`.** A drafter guesses code better than prose, and INFER-647 measured prose only.
+  `speed-code-*` holds the code answers.
+- **What to read.** `cache-20k`: cached tokens and time to first token of the second turn, after the speed prompts
+  have filled the cache. The stock server reused 512 of about 20,500 tokens and took 38.4 s; llama.cpp took 1.7 s.
+  Compare `prompt_tokens` before any time to first token: sizes are accepted within 15 %, so engines can differ.
+- **Not covered.** Images and forced tool calls, which the Glimmer package lacks.
+
+`deploy/canary/infer-745-loom-qwen4-cache.json` (INFER-745) looks for the settings that stop Qwen 4
+on Loom from rereading long conversations. Same package and weights in every Loom arm:
+
+| Arm | Server | Saved prefixes | Prefill step |
+| --- | --- | --- | --- |
+| `loom-live` | 0.3.0, as in production | the server's choice (at most 2) | 16,384 |
+| `loom-dense` | repaired | 16 | 4,096 |
+| `llama-prod` | production llama.cpp | 16 GiB in RAM | its own |
+| `loom-fixed` | repaired | 16 | 16,384 |
+
+- **Staging.** This config pins the first, broken build, `/home/magnus/loom/build/loom-serve-0.3.0-prefix`. Do not run
+  it again; use the second run's config below. Everything else links from the staged INFER-701 tree, so nothing is downloaded.
+- **What to read.** Second-turn cached tokens and time to first token at 12K and 40K: `cache-*` (history sent back
+  unchanged, thinking off), `cache-*-x5` (five conversations take turns), `-repeat`, `-reasoning-kept` and
+  `-reasoning-dropped`. INFER-745 is met when no follow-up waits over 2 s longer than on llama.cpp; for `-x5`, compare
+  `ttft_s_max`, because the median hides one slow conversation.
+- **The price.** `speed-16000` and `speed-100000` show what the smaller step costs a first read. The arm's memory peak
+  may only follow Loom's 60 GiB budget, and in `loom-dense` it includes the JSON cases, so equal peaks do not show that
+  the saved prefixes are free. llama.cpp reads one 16K prompt and skips 100K, which takes it about 95 s.
+- **Guard.** `loom-dense` also runs the JSON and forced tool call cases of INFER-701, with the same token limits.
+- **Order.** The arms that answer the question come first, and their deadlines leave `llama-prod` room to start even when
+  both use all of theirs. `loom-fixed` runs only if time remains. In `loom-dense` the JSON and forced cases run last, so
+  a slow run loses those and keeps the cache results; the guard has then not passed.
+
+**First run, `canary-20261228t142330z` (2026-12-28).** The bug is confirmed and the repair is unmeasured: the pinned
+server build could not load the package (`input format 'cxx' is not linked into this tool`), so `loom-dense` and
+`loom-fixed` never served. Seconds to the first token of the next question, at 12K / 40K tokens:
+
+| Case | Loom 0.3.0 | llama.cpp |
+| --- | --- | --- |
+| History sent back unchanged, with or without thinking | 0.08 / 0.08 | 0.24 / 0.27 |
+| Reasoning left out | 3.36 / 6.75 | 0.61 / 0.72 |
+| Five conversations take turns (median) | 3.35 / 11.07 | 0.31 / 0.47 |
+| Five conversations take turns (longest) | 3.37 / 11.09 | 0.32 / 0.54 |
+| Same question again | 3.27 / 6.76 | 0.07 / 0.09 |
+
+All but the five conversations are single follow-ups. Loom reads a new prompt faster: 4.2 s against 16.0 s at 16K, and
+27.1 s at 100K. Peak GPU memory was 60.4 against 27.4 GiB.
+
+**Second run, `infer-745-loom-qwen4-cache-r2.json`, `canary-20261228t160858z` (2026-12-28).** Only the two repaired arms,
+with a new server build in a new tree. The repair works. Seconds to the first token of the next question, at 12K / 40K:
+
+| Case | `loom-dense` | `loom-fixed` |
+| --- | --- | --- |
+| History sent back unchanged | 0.08 / 0.08 | 0.15 / 0.08 |
+| Reasoning kept | 0.08 / 0.08 | 0.09 / 0.16 |
+| Reasoning left out | 1.32 / 2.47 | 3.40 / 2.35 |
+| Five conversations take turns (longest) | 1.33 / 2.48 | 3.43 / 2.36 |
+| Same question again | 1.16 / 2.32 | 3.36 / 2.29 |
+
+`loom-dense` is within 2 s of llama.cpp except for the same question at 40K (2.23 s longer, one measurement). First read
+and decode speed match the first run's Loom. All its JSON and forced cases passed. The verdict was NO-GO: the tool-call
+gate's `tool_choice_required` sends no table past the gateway, which is expected here. Peak GPU memory was 48.5 GiB.
+
+`loom-fixed` peaked at 61.6 GiB, at its budget, and from the first JSON case answered every request with 503 at once while
+its process lived on. The run kept no answer text, so the cause is unknown. A related fault is reproduced on a CPU, also
+with AMD's released 0.3.0: with the budget spent, a fifth concurrent request makes the server double its rows, that
+growth never finishes, and every request hangs. The launcher and the canary's relay therefore let at most `rows` requests
+into the engine and hold the rest. A request whose client left counts until the engine's own status shows it is gone.
+On the CPU, at budgets of 2,150-2,300 KiB with half the clients leaving early, 0 of 18 runs hung. Freeing the place as
+soon as the client left was not enough: at 2,150-2,240 KiB, 14 of 18 runs had timeouts.
+That run never had more than four requests at once, so this does not explain it. The launcher therefore also
+exits, so that llama-swap can start the model again, when a ready model has not been ready for 120 s, or refuses
+even a one-token request after a row of refusals. Both rules are tested against a stand-in server only, not against the real fault.
+
+Do not use Loom's own `max_sessions` for this. It also sets how many spans the kernels are compiled for. With 4, the
+Qwen 4 package's `head_q6_k_wmma_m32` does not compile (`TARGET/034`), so the first full-memory run,
+`canary-20261228t175703z`, loaded neither arm. Check a changed setting with
+[`compile-check.c`](../deploy/canary/loom/loom-serve-prefix/compile-check.c) before a window: it compiles for the M5's
+GPU without one. For that failure:
+
+```bash
+compile-check linked.loom flash_next_verify_stream flash_next.span_capacity=4 flash_next.verification_width=8 \
+  flash_next.token_count=4096 flash_next.dflash_enabled=2 flash_next.dot_packet=0 flash_next.head_screen=0 \
+  runner.qwen38.mixed_inputs=0 flash_next.context_capacity=262144 flash_next.pool_capacity=262144 \
+  qwen38.packet_capacity=4096 flash_next.epoch_capacity=4096 flash_next.draft_depth=3 flash_next.wide_stage=0
+```
+
+1 of 120 kernels fails; with `flash_next.span_capacity=4096` none does.
+
+**Full-memory run, `infer-745-loom-qwen4-full-memory.json` (to be repeated).** The same arms with a budget of 40 GiB,
+well below what `loom-dense` used, 100K prompts and a round of six streams, two more than `rows`. The suite now keeps the
+text and time of HTTP errors, and `loom-status.jsonl` holds the engine's own status every 5 s.
+
+- **Valid only if memory ran out:** the peak must reach about 40 GiB. Otherwise the run says nothing.
+- **Pass:** every suite check of `loom-dense` passes, and its tool-call gate fails nothing but `tool_choice_required`.
+  The overall verdict is then still NO-GO, for that one reason. Speed and waits may be worse than at 60 GiB.
+- **Read as well:** whether `/v1/status` answers in time during a 100K read, and what it says when `loom-fixed` stops.
 
 ## Adding the next model
 

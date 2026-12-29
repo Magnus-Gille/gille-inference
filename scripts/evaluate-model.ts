@@ -319,15 +319,21 @@ export async function quiesceLlamaSwapForEvaluation(
   }
 }
 
+/** The at most one ready model that restoration can bring back; throws when there are more. */
+function restorableModels(runningModels: MaintenanceWindowOpeningEvidence["runningModels"]): MaintenanceWindowOpeningEvidence["runningModels"] {
+  const readyModels = runningModels.filter((entry) => entry.state === "ready");
+  if (readyModels.length > 1) {
+    throw new Error(`cannot restore ambiguous serial-GPU residency (${readyModels.length} ready models)`);
+  }
+  return readyModels;
+}
+
 async function restoreRunningModels(
   runningModels: MaintenanceWindowOpeningEvidence["runningModels"],
   signal: AbortSignal,
 ): Promise<void> {
-  const readyModels = runningModels.filter((entry) => entry.state === "ready");
+  const readyModels = restorableModels(runningModels);
   if (readyModels.length === 0) return;
-  if (readyModels.length > 1) {
-    throw new Error(`cannot restore ambiguous serial-GPU residency (${readyModels.length} ready models)`);
-  }
   const model = readyModels[0]!.model;
   const response = await fetch(`${LLAMASWAP_URL}/v1/chat/completions`, {
     method: "POST",
@@ -513,6 +519,8 @@ export async function runProtectedEvaluation(
         apiKey: deps.apiKey,
         signal: effectiveTerminationSignal,
         runChild: async (_command, opened, windowSignal) => {
+          // Before the evaluation unloads anything: what cannot be restored must stay loaded (INFER-746).
+          restorableModels(opened.runningModels);
           const workSignal = AbortSignal.any([windowSignal, effectiveTerminationSignal]);
           let evaluationError: unknown;
           try {

@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Queue eval replays on the M5 (INFER-677). For the owner account; needs no sudo.
+"""Queue eval replays and model tests on the M5 (INFER-677, INFER-748). For the owner account; needs no sudo.
 
   git archive <sha> | ssh m5 m5-evals stage <sha>     hand over an evals checkout
-  m5-evals submit <name> < plan.json                  queue {"evals": "<sha>", "args": [...]}
+  m5-evals submit <name> < plan.json                  queue {"evals": "<sha>", "args": [...]}; a model
+                                                      test also has "script", see the README
   m5-evals file <name> <file> < content               hand over a file the plan reads as {plan}/<file>
   m5-evals status [<name>]    m5-evals log <name>
   m5-evals pause | resume                             takes effect before the next plan
@@ -75,8 +76,8 @@ def submit(name):
         plan = json.loads(raw)
     except ValueError as error:
         fail(f"the plan is not JSON: {error}")
-    if not isinstance(plan, dict) or set(plan) != {"evals", "args"}:
-        fail("a plan has exactly the keys evals and args")
+    if not isinstance(plan, dict) or set(plan) - {"script"} != {"evals", "args"}:
+        fail("a plan has the keys evals and args, and script for a model test")
     if not (INBOX / "evals" / str(plan["evals"])).is_dir():
         fail(f"evals {plan['evals']} is not staged")
     if (RESULTS / name).exists():
@@ -104,6 +105,8 @@ def status(only=None):
                 except (ValueError, KeyError):
                     continue   # the line being written right now
                 outcomes[outcome] = outcomes.get(outcome, 0) + 1
+        if (results / "rows.jsonl").exists():
+            outcomes["rows"] = (results / "rows.jsonl").read_bytes().count(b"\n")
         detail = " ".join(f"{k}={v}" for k, v in sorted(outcomes.items()))
         why = state.get("reason") or (f"exit {state['exit']}" if "exit" in state else "")
         print("  ".join(filter(None, (plan.stem, state["state"], state.get("at", ""), detail, why))))

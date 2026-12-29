@@ -27,6 +27,7 @@ const SPEC_FIELDS = new Set([
   "runtime_kind",
   "server_script",
   "checkpoint",
+  "llama_server",
   "gguf",
   "runtime_bin",
   "ctx",
@@ -51,7 +52,10 @@ const SPEC_FIELDS = new Set([
   "draft_model",
   "draft_depth",
   "memory_gib",
+  "prefill_capacity",
+  "prefix_cache_capacity",
   "image",
+  "python",
   "ttl",
 ]);
 
@@ -108,6 +112,8 @@ export interface NativeServingSpec {
   runtimeBin: string;
   serverScript: string;
   checkpoint: string;
+  /** INFER-731: the adapter runs these weights in a llama-server child instead of in PyTorch. */
+  llama: { serverBin: string; gguf: string } | null;
   ttl: number;
 }
 
@@ -125,7 +131,8 @@ export interface GufoServingSpec {
   mmproj: string | null;
   ctx: number;
   sessions: number;
-  speculative: "off" | "dspark";
+  /** `mtp` needs Gufo 0.45 (INFER-730); `dspark` exists only before 0.40. */
+  speculative: "off" | "dspark" | "mtp";
   draftModel: string | null;
   /** Prompt-cache RAM budget; 0 disables it. */
   cacheRamMib: number;
@@ -153,12 +160,32 @@ export interface LoomServingSpec {
   draftDepth: number;
   /** Shared budget for weights, KV state and workspace. */
   memoryGib: number;
+  /** Prompt tokens read per step, and so how often a prefix can be saved (INFER-745); null keeps the package's own. */
+  prefillCapacity: number | null;
+  /** Saved prompt prefixes; null keeps the server's own choice of at most 2. */
+  prefixCacheCapacity: number | null;
   /** The package preset takes image input, and the promotion must prove it. */
   image: boolean;
   ttl: number;
 }
 
-export type ManualServingSpec = LlamaServingSpec | NativeServingSpec | GufoServingSpec | LoomServingSpec;
+/**
+ * Nimble on AMD Loom (INFER-731): the same kind of release directory, but the launcher is
+ * `deploy/loom-nimble-server.py`, which starts our System One adapter from the release. The adapter
+ * needs `transformers` for the tokenizer, so the spec names a root-owned Python that has it.
+ */
+export interface LoomDecisionSpec {
+  runtimeKind: "loom";
+  key: "bespoke-nimble-9b";
+  api: "systemone";
+  runtimeBin: string;
+  gguf: string;
+  python: string;
+  memoryGib: number;
+  ttl: number;
+}
+
+export type ManualServingSpec = LlamaServingSpec | NativeServingSpec | GufoServingSpec | LoomServingSpec | LoomDecisionSpec;
 
 export function manualWarmupRequest(spec: ManualServingSpec, modelId: string): {
   path: string;
@@ -191,7 +218,7 @@ export interface CapabilityProbe {
  * transaction, so an engine that starts but cannot call tools or see images is rolled back.
  */
 export function engineCapabilityProbes(spec: ManualServingSpec): CapabilityProbe[] {
-  if (!("runtimeKind" in spec) || spec.runtimeKind === "native") return [];
+  if (!("runtimeKind" in spec) || spec.api === "systemone") return [];
   const common = { model: spec.key, max_tokens: 2048, temperature: 0, reasoning_effort: "low" };
   const probes: CapabilityProbe[] = [{
     name: "tool call",
@@ -341,8 +368,9 @@ export function parseManualSpec(text: string): ManualServingSpec {
   if (raw.has("runtime_kind") && !native) fail("spec field 'runtime_kind' must be 'native', 'gufo' or 'loom'");
   if (native) {
     const nativeFields = new Set(["key", "api", "runtime_kind", "runtime_bin", "server_script", "checkpoint", "ttl"]);
+    const llamaFields = ["llama_server", "gguf"];
     for (const field of raw.keys()) {
-      if (!nativeFields.has(field)) fail(`field '${field}' is not supported by a native runtime`);
+      if (!nativeFields.has(field) && !llamaFields.includes(field)) fail(`field '${field}' is not supported by a native runtime`);
     }
     for (const field of nativeFields) {
       if (!raw.has(field)) fail(`missing required spec field '${field}'`);
@@ -352,11 +380,22 @@ export function parseManualSpec(text: string): ManualServingSpec {
       fail("native runtime key must be a reviewed decision model");
     }
     if (raw.get("api") !== "systemone") fail("native runtime requires the System One API");
+    const llama = llamaFields.some((field) => raw.has(field));
+    if (llama && !llamaFields.every((field) => raw.has(field))) fail("spec fields 'llama_server' and 'gguf' must be set together");
+    if (llama && key !== "bespoke-nimble-9b") fail("only bespoke-nimble-9b has a reviewed llama.cpp adapter");
+    // Each adapter script takes only its own arguments, so a mix-up must fail here and not at start.
+    if (llama !== (raw.get("server_script") ?? "").endsWith("/systemone-nimble-llama.py")) {
+      fail("'llama_server' and 'gguf' belong to systemone-nimble-llama.py, and that script needs both");
+    }
     return {
       runtimeKind: "native", key, api: "systemone",
       runtimeBin: commandPath(raw.get("runtime_bin"), "runtime_bin"),
       serverScript: commandPath(raw.get("server_script"), "server_script"),
       checkpoint: commandPath(raw.get("checkpoint"), "checkpoint"),
+      llama: llama ? {
+        serverBin: commandPath(raw.get("llama_server"), "llama_server"),
+        gguf: commandPath(raw.get("gguf"), "gguf"),
+      } : null,
       ttl: boundedInt(parseIntStrict(raw.get("ttl") ?? "", "ttl"), "ttl", 60, 86400),
     };
   }
@@ -423,7 +462,8 @@ export function parseManualSpec(text: string): ManualServingSpec {
 }
 
 const OTHER_ENGINE_FIELDS = [
-  "sessions", "speculative", "draft_model", "server_script", "checkpoint", "draft_depth", "memory_gib", "image",
+  "sessions", "speculative", "draft_model", "server_script", "checkpoint", "llama_server", "draft_depth", "memory_gib", "prefill_capacity",
+  "prefix_cache_capacity", "image", "python",
 ] as const;
 
 const GUFO_FIELDS = new Set([
@@ -453,10 +493,10 @@ function parseGufoSpec(raw: Map<string, string>): GufoServingSpec {
   }
   if ((raw.get("api") ?? "chat") !== "chat") fail("gufo runtime serves the chat API only");
   const speculative = raw.get("speculative");
-  if (speculative !== "off" && speculative !== "dspark") fail("spec field 'speculative' must be 'off' or 'dspark'");
+  if (speculative !== "off" && speculative !== "dspark" && speculative !== "mtp") fail("spec field 'speculative' must be 'off', 'dspark' or 'mtp'");
   const draft = raw.get("draft_model");
-  if ((speculative === "dspark") !== (draft !== undefined)) {
-    fail("spec field 'draft_model' is required with speculative: dspark and forbidden otherwise");
+  if ((speculative !== "off") !== (draft !== undefined)) {
+    fail("spec field 'draft_model' is required with speculative: dspark or mtp and forbidden otherwise");
   }
   const mmproj = raw.get("mmproj");
   return {
@@ -480,15 +520,39 @@ function parseGufoSpec(raw: Map<string, string>): GufoServingSpec {
 const LOOM_FIELDS = [
   "key", "runtime_kind", "runtime_bin", "gguf", "ctx", "sessions", "draft_depth", "memory_gib", "image", "ttl",
 ] as const;
+const LOOM_OPTIONAL_FIELDS = ["prefill_capacity", "prefix_cache_capacity"] as const;
 
-function parseLoomSpec(raw: Map<string, string>): LoomServingSpec {
+const LOOM_DECISION_FIELDS = ["key", "api", "runtime_kind", "runtime_bin", "gguf", "python", "memory_gib", "ttl"] as const;
+
+function parseLoomDecisionSpec(raw: Map<string, string>): LoomDecisionSpec {
   for (const field of raw.keys()) {
-    if (field !== "api" && !(LOOM_FIELDS as readonly string[]).includes(field)) fail(`field '${field}' is not supported by the loom runtime`);
+    if (!(LOOM_DECISION_FIELDS as readonly string[]).includes(field)) fail(`field '${field}' is not supported by a loom decision model`);
+  }
+  for (const field of LOOM_DECISION_FIELDS) {
+    if (!raw.has(field)) fail(`missing required spec field '${field}'`);
+  }
+  const key = raw.get("key");
+  if (key !== "bespoke-nimble-9b") fail("only bespoke-nimble-9b has a reviewed Loom adapter");
+  return {
+    runtimeKind: "loom", key, api: "systemone",
+    runtimeBin: commandPath(raw.get("runtime_bin"), "runtime_bin"),
+    gguf: commandPath(raw.get("gguf"), "gguf"),
+    python: commandPath(raw.get("python"), "python"),
+    // The adapter's own bounds.
+    memoryGib: boundedInt(parseIntStrict(raw.get("memory_gib") ?? "", "memory_gib"), "memory_gib", 11, 32),
+    ttl: boundedInt(parseIntStrict(raw.get("ttl") ?? "", "ttl"), "ttl", 60, 86400),
+  };
+}
+
+function parseLoomSpec(raw: Map<string, string>): LoomServingSpec | LoomDecisionSpec {
+  if (raw.get("api") === "systemone") return parseLoomDecisionSpec(raw);
+  for (const field of raw.keys()) {
+    if (field !== "api" && !([...LOOM_FIELDS, ...LOOM_OPTIONAL_FIELDS] as readonly string[]).includes(field)) fail(`field '${field}' is not supported by the loom runtime`);
   }
   for (const field of LOOM_FIELDS) {
     if (!raw.has(field)) fail(`missing required spec field '${field}'`);
   }
-  if ((raw.get("api") ?? "chat") !== "chat") fail("loom runtime serves the chat API only");
+  if ((raw.get("api") ?? "chat") !== "chat") fail("loom spec field 'api' must be 'chat' or 'systemone'");
   const image = raw.get("image");
   if (image !== "true" && image !== "false") fail("spec field 'image' must be true or false");
   // The same bounds as deploy/loom-server.py, so a bad value fails in review, not at start.
@@ -504,19 +568,37 @@ function parseLoomSpec(raw: Map<string, string>): LoomServingSpec {
     draftDepth: int("draft_depth", 0, 7),
     // The llama-swap unit is capped at 96 GiB; the rest is for the host side of the engine.
     memoryGib: int("memory_gib", 8, 88),
+    prefillCapacity: raw.has("prefill_capacity") ? int("prefill_capacity", 64, 32_768) : null,
+    prefixCacheCapacity: raw.has("prefix_cache_capacity") ? int("prefix_cache_capacity", 1, 64) : null,
     image: image === "true",
     ttl: int("ttl", 60, 86400),
   };
 }
 
+/**
+ * All files of a served GGUF, in order. The engines are given the first shard of a split model and
+ * open the others beside it, so whoever checks or pins the model must cover every one.
+ */
+export function ggufShards(first: string): string[] {
+  const m = /^(.*)-00001-of-(\d{5})\.gguf$/.exec(first);
+  if (m === null) return [first];
+  return Array.from({ length: Number(m[2]) }, (_, i) => `${m[1]}-${String(i + 1).padStart(5, "0")}-of-${m[2]}.gguf`);
+}
+
 /** Paths a spec requires on disk before the roster may be touched. */
 function requiredArtifacts(spec: ManualServingSpec): Array<readonly [string, string]> {
   if ("runtimeKind" in spec && spec.runtimeKind === "native") {
-    return [["runtime binary", spec.runtimeBin], ["server script", spec.serverScript], ["checkpoint", spec.checkpoint]];
+    return [["runtime binary", spec.runtimeBin], ["server script", spec.serverScript], ["checkpoint", spec.checkpoint],
+      ...(spec.llama === null ? [] : [
+        ["llama-server", spec.llama.serverBin], ["gguf", spec.llama.gguf],
+        // The llama.cpp adapter loads the PyTorch adapter's contract code from the same directory.
+        ["shared adapter script", spec.serverScript.replace(/[^/]+$/, "systemone-native-server.py")],
+      ] as [string, string][])];
   }
   if ("runtimeKind" in spec) {
     const paths: Array<readonly [string, string]> = [["runtime launcher", spec.runtimeBin], ["served GGUF", spec.gguf]];
-    if (spec.runtimeKind === "loom") return paths;
+    if (spec.runtimeKind === "loom") return spec.api === "systemone" ? [...paths, ["Python runtime", spec.python]] : paths;
+    for (const shard of ggufShards(spec.gguf).slice(1)) paths.push(["served GGUF shard", shard]);
     if (spec.mmproj !== null) paths.push(["served mmproj", spec.mmproj]);
     if (spec.draftModel !== null) paths.push(["draft model", spec.draftModel]);
     return paths;
@@ -547,12 +629,24 @@ export function renderManualEntry(spec: ManualServingSpec): string {
     if (spec.mmproj !== null) lines.push(`      --mmproj ${spec.mmproj}`);
     lines.push(
       spec.draftModel !== null
-        ? `      --speculative dspark --dspark-model ${spec.draftModel}`
+        ? `      --speculative ${spec.speculative} --${spec.speculative}-model ${spec.draftModel}`
         : "      --speculative off",
     );
     lines.push(`      --cache-ram-bytes ${spec.cacheRamMib * 1024 * 1024}`);
     lines.push("    checkEndpoint: /ready", `    ttl: ${spec.ttl}`, "");
     return lines.join("\n");
+  }
+  if ("runtimeKind" in spec && spec.runtimeKind === "loom" && spec.api === "systemone") {
+    return [
+      `  "${spec.key}":`,
+      "    cmd: |",
+      `      ${spec.runtimeBin} --port \${PORT}`,
+      `      --model ${spec.gguf} --served-model-name ${spec.key}`,
+      `      --python ${spec.python} --memory-gib ${spec.memoryGib}`,
+      "    checkEndpoint: /health",
+      `    ttl: ${spec.ttl}`,
+      "",
+    ].join("\n");
   }
   if ("runtimeKind" in spec && spec.runtimeKind === "loom") {
     // The gateway reads the context length from --ctx-size and the evidence identity from --model.
@@ -562,7 +656,9 @@ export function renderManualEntry(spec: ManualServingSpec): string {
       `      ${spec.runtimeBin} --port \${PORT}`,
       `      --model ${spec.gguf} --served-model-name ${spec.key}`,
       `      --ctx-size ${spec.ctx} --rows ${spec.sessions} --draft-depth ${spec.draftDepth}`,
-      `      --memory-gib ${spec.memoryGib}`,
+      `      --memory-gib ${spec.memoryGib}` +
+        (spec.prefillCapacity === null ? "" : ` --prefill-capacity ${spec.prefillCapacity}`) +
+        (spec.prefixCacheCapacity === null ? "" : ` --prefix-cache-capacity ${spec.prefixCacheCapacity}`),
       "    checkEndpoint: /health",
       `    ttl: ${spec.ttl}`,
       "",
@@ -573,6 +669,7 @@ export function renderManualEntry(spec: ManualServingSpec): string {
       `  "${spec.key}":`,
       "    cmd: |",
       `      ${spec.runtimeBin} ${spec.serverScript} --model ${spec.key} --checkpoint ${spec.checkpoint} --port \${PORT}`,
+      ...(spec.llama === null ? [] : [`      --llama-server ${spec.llama.serverBin} --gguf ${spec.llama.gguf}`]),
       "    checkEndpoint: /health",
       `    ttl: ${spec.ttl}`,
       "",
@@ -685,6 +782,145 @@ export interface ManualPromotionResult {
  * and the result is checked to differ from the input only inside that entry.
  */
 export function replaceEntryBlock(configText: string, key: string, block: string): string {
+  const { lines, start, end } = locateEntry(configText, key);
+  const replacement = block.endsWith("\n") ? block.slice(0, -1).split("\n") : block.split("\n");
+  return spliceEntry(lines, start, end, replacement);
+}
+
+/**
+ * Remove exactly one entry block from the top-level `models:` map (INFER-750). Pure. Uses the same
+ * locator as a replacement. Refuses to empty the map, and refuses while any other line that is not a
+ * comment still names the key or one of the entry's own aliases (a preload hook, a group member), or
+ * uses a YAML anchor the entry defines: the rest of the config would then point at something gone.
+ * It does not look for shared weight files; deleting files is a separate step with its own check. But
+ * a path of another entry with a directory named exactly like the key also refuses, on the safe side.
+ */
+export function removeEntryBlock(configText: string, key: string): string {
+  const located = locateEntry(configText, key);
+  const { lines, start } = located;
+  let { end } = located;
+  // The locator leaves trailing comments to the next entry. One indented deeper than an entry header
+  // belongs to this entry; left behind it could become part of the previous entry's `cmd: |` text.
+  for (let i = end; i < lines.length && /^(?:\s*|\s{3,}#.*)$/.test(lines[i] as string); i += 1) {
+    if (/^\s{3,}#/.test(lines[i] as string)) end = i + 1;
+  }
+  const result = spliceEntry(lines, start, end, []);
+  const code = (text: string[]): string[] => text.filter((line) => !/^\s*#/.test(line));
+  const block = code(lines.slice(start, end));
+  const rest = code(result.split("\n"));
+  const lineNaming = (name: string): string | undefined => {
+    const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const mention = new RegExp(`(?<![A-Za-z0-9._-])${escaped}(?![A-Za-z0-9._-])`);
+    return rest.find((line) => mention.test(line));
+  };
+  const naming = [key, ...entryAliases(block)].map(lineNaming).find((line) => line !== undefined);
+  if (naming !== undefined) {
+    // A directory with the model's name counts too; the line number tells the operator which it is.
+    fail(`the config still names '${key}' or one of its aliases outside its own entry (line ${lines.indexOf(naming) + 1}) — refusing to remove it`);
+  }
+  const anchors = block.flatMap((line) => [...line.matchAll(/(?:^|[\s:,[{])&([A-Za-z0-9_-]+)/g)].map((m) => m[1] as string));
+  if (anchors.some((anchor) => rest.some((line) => new RegExp(`\\*${anchor}(?![A-Za-z0-9_-])`).test(line)))) {
+    fail(`the config still uses a YAML anchor defined in '${key}' — refusing to remove it`);
+  }
+  if (existingKeys(result).size === 0) fail(`'${key}' is the only entry — refusing to empty the roster`);
+  return result;
+}
+
+/** What `op roster residents` changes (INFER-746): the sets kept loaded together, and entry idle timeouts. */
+export interface ResidentChange {
+  /** Each set names models that may be loaded together; none removes the block again. */
+  sets: string[][];
+  /** New `ttl:` per entry, in seconds; 0 never unloads by itself. */
+  ttl: Record<string, number>;
+}
+
+const RESIDENTS_BEGIN = "# BEGIN resident sets (INFER-746), written by `op roster residents`; keep HOMESERVER_RESIDENT_SETS the same";
+const RESIDENTS_END = "# END resident sets";
+
+/** The llama-swap `matrix` for the sets. Variables, because v227 accepts only short alphanumeric names in a set. */
+function renderResidentBlock(sets: string[][]): string[] {
+  const models = [...new Set(sets.flat())];
+  const name = (model: string): string => `m${models.indexOf(model) + 1}`;
+  return [
+    RESIDENTS_BEGIN,
+    "routing:",
+    "  router:",
+    "    use: matrix",
+    "    settings:",
+    "      matrix:",
+    "        vars:",
+    ...models.map((model) => `          ${name(model)}: "${model}"`),
+    "        sets:",
+    ...sets.map((set, i) => `          s${i + 1}: "${set.map(name).join(" & ")}"`),
+    RESIDENTS_END,
+  ];
+}
+
+/** Lines of our own block, or null without one. Anything else that groups models, or an edited block, throws. */
+function residentBlock(lines: string[]): { start: number; end: number; sets: string[][] } | null {
+  const start = lines.indexOf(RESIDENTS_BEGIN);
+  const end = lines.indexOf(RESIDENTS_END);
+  const outside = start < 0 && end < 0 ? lines : [...lines.slice(0, start), ...lines.slice(end + 1)];
+  if ((start < 0) !== (end < 0) || end < start || outside.some((line) => line === RESIDENTS_BEGIN || line === RESIDENTS_END || /^["']?(?:routing|matrix|groups)["']?\s*:/.test(line))) {
+    fail("the config groups models in a way `op roster residents` did not write — refusing");
+  }
+  if (start < 0) return null;
+  const block = lines.slice(start, end + 1);
+  const vars = new Map(block.flatMap((line) => [...line.matchAll(/^ {10}(m\d+): "([^"]+)"$/g)].map((m) => [m[1]!, m[2]!] as const)));
+  const sets = block.flatMap((line) => [...line.matchAll(/^ {10}s\d+: "([^"]+)"$/g)].map((m) => m[1]!.split(" & ").map((v) => vars.get(v) ?? "")));
+  if (renderResidentBlock(sets).join("\n") !== block.join("\n")) fail("the resident sets in the config were edited by hand — refusing");
+  return { start, end, sets };
+}
+
+/** The sets that `op roster residents` wrote into this config; none without its block. */
+export function residentSetsIn(configText: string): string[][] {
+  return residentBlock(configText.split("\n"))?.sets ?? [];
+}
+
+/** Write (or, without sets, remove) the resident block just before `models:`, and set the entries' `ttl:`. Pure. */
+export function applyResidentChange(configText: string, change: ResidentChange): string {
+  const keys = existingKeys(configText);
+  for (const model of new Set([...change.sets.flat(), ...Object.keys(change.ttl)])) {
+    if (!keys.has(model)) fail(`'${model}' is not in the roster`);
+  }
+  let text = configText;
+  for (const [model, ttl] of Object.entries(change.ttl)) {
+    const { lines, start, end } = locateEntry(text, model);
+    const at = lines.slice(start, end).flatMap((line, i) => (/^ {4}ttl:\s*\d+\s*$/.test(line) ? [start + i] : []));
+    if (at.length !== 1) fail(`expected exactly one plain 'ttl:' in '${model}', found ${at.length}`);
+    text = spliceEntry(lines, at[0]!, at[0]! + 1, [`    ttl: ${ttl}`]);
+  }
+  const lines = text.split("\n");
+  const block = residentBlock(lines);
+  for (const model of new Set(block?.sets.flat() ?? [])) {
+    if (change.sets.some((set) => set.includes(model)) || !keys.has(model)) continue;
+    const entry = locateEntry(text, model);
+    if (entry.lines.slice(entry.start, entry.end).some((line) => /^ {4}ttl:\s*0+\s*$/.test(line))) fail(`'${model}' leaves the resident sets but keeps ttl 0; give it a ttl`);
+  }
+  if (block !== null) lines.splice(block.start, block.end - block.start + 1);
+  const models = lines.flatMap((line, i) => (/^models:\s*(?:#.*)?$/.test(line) ? [i] : []));
+  if (models.length !== 1) fail("expected exactly one top-level 'models:' map");
+  if (change.sets.length > 0) lines.splice(models[0]!, 0, ...renderResidentBlock(change.sets));
+  return lines.join("\n");
+}
+
+/** The names in an entry's own `aliases:` list, in flow or block style. */
+function entryAliases(block: string[]): string[] {
+  const at = block.findIndex((line) => /^\s+["']?aliases["']?:/.test(line));
+  if (at === -1) return [];
+  const header = block[at] as string;
+  const indent = header.search(/\S/);
+  const list = [header.slice(header.indexOf(":") + 1)];
+  // List items may sit at the header's own indent; the next key there ends the list.
+  for (const line of block.slice(at + 1)) {
+    const depth = line.search(/\S/);
+    if (depth !== -1 && (depth < indent || (depth === indent && !/^\s*[-\]]/.test(line)))) break;
+    list.push(line);
+  }
+  return list.flatMap((line) => line.replace(/\s#.*$/, "").match(/[A-Za-z0-9._/:-]*[A-Za-z0-9][A-Za-z0-9._/:-]*/g) ?? []);
+}
+
+function locateEntry(configText: string, key: string): { lines: string[]; start: number; end: number } {
   const lines = configText.split("\n");
   const escaped = key.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   const headerRe = new RegExp(`^ {2}(?:"${escaped}"|'${escaped}'|${escaped}):\\s*(?:#.*)?$`);
@@ -700,19 +936,46 @@ export function replaceEntryBlock(configText: string, key: string, block: string
     if (index > modelsStart && index < modelsEnd && headerRe.test(line)) starts.push(index);
     else fail(`key '${key}' also appears outside a models entry header (line ${index + 1}) — refusing`);
   });
-  if (starts.length !== 1) fail(`expected exactly one entry '${key}' to replace, found ${starts.length}`);
+  if (starts.length !== 1) fail(`expected exactly one entry '${key}', found ${starts.length}`);
   const start = starts[0] as number;
   let end = start + 1;
   while (end < modelsEnd && !/^ {0,2}[^\s#]/.test(lines[end] as string)) end += 1;
   // Keep trailing blank/comment lines that separate this entry from the next one.
   while (end > start + 1 && /^\s*(?:#.*)?$/.test(lines[end - 1] as string)) end -= 1;
-  const replacement = block.endsWith("\n") ? block.slice(0, -1).split("\n") : block.split("\n");
+  return { lines, start, end };
+}
+
+function spliceEntry(lines: string[], start: number, end: number, replacement: string[]): string {
   const result = [...lines.slice(0, start), ...replacement, ...lines.slice(end)];
   const prefix = lines.slice(0, start).join("\n");
   const suffix = lines.slice(end).join("\n");
   const joined = result.join("\n");
   if (!joined.startsWith(prefix) || !joined.endsWith(suffix)) fail("replacement changed bytes outside the entry");
   return joined;
+}
+
+/**
+ * How a replacement differs from the live entry, without quoting it (INFER-731). `replaceEntryBlock`
+ * drops every field the spec does not render, such as `env:` or `aliases:`, so name those first.
+ * `identical` also answers whether a rollback spec describes the entry that is live today.
+ */
+export function compareLiveEntry(configText: string, spec: ManualServingSpec): { identical: boolean; droppedFields: string[] } {
+  const { lines, start, end } = locateEntry(configText, spec.key);
+  // The entry's own fields share the indentation of the first one; anything deeper belongs to a field.
+  const fields = (block: string[]): string[] => {
+    const found = block.slice(1).flatMap((line) => {
+      const m = /^( {3,})(["']?)([A-Za-z][A-Za-z0-9_-]*)\2\s*:/.exec(line);
+      return m === null ? [] : [{ indent: m[1]!.length, name: m[3]! }];
+    });
+    return found.filter((field) => field.indent === found[0]!.indent).map((field) => field.name);
+  };
+  const rendered = renderManualEntry(spec);
+  const kept = new Set(fields(rendered.split("\n")));
+  const live = lines.slice(start, end);
+  return {
+    identical: replaceEntryBlock(configText, spec.key, rendered) === configText,
+    droppedFields: [...new Set(fields(live))].filter((field) => !kept.has(field)),
+  };
 }
 
 export interface ManualPromotionOptions {
@@ -737,8 +1000,6 @@ export async function applyManualPromotion(
   options: ManualPromotionOptions = {},
 ): Promise<ManualPromotionResult> {
   const maxServed = deps.maxServed ?? PROMOTION_DEFAULTS.maxServed;
-  const restartCommand = deps.restartCommand ?? PROMOTION_DEFAULTS.restartCommand.split(" ");
-  const listTimeoutMs = deps.listTimeoutMs ?? 60_000;
   const replace = options.replace === true;
 
   const configText = deps.readConfig();
@@ -769,6 +1030,93 @@ export async function applyManualPromotion(
       ? configText + entryBlock
       : configText + "\n" + entryBlock;
   if (newText === configText) return { key: spec.key, backupPath: "", restored: false, unchanged: true };
+  const backupPath = await applyConfigTransaction(configText, newText, deps, async (deadline) => {
+    let listed = false;
+    while (Date.now() < deadline) {
+      try {
+        if ((await deps.modelsListed()).includes(spec.key)) {
+          listed = true;
+          break;
+        }
+      } catch {
+        // Service still coming up after restart — retry until deadline.
+      }
+      await deps.sleep(2000);
+    }
+    if (!listed) throw new Error(`'${spec.key}' did not appear in /v1/models within timeout`);
+    await deps.warmupModel(spec.key);
+  });
+  return { key: spec.key, backupPath, restored: false };
+}
+
+/**
+ * Remove one served entry under the same transaction (INFER-750): backup → apply → read back →
+ * restart → verify → restore on any failure. Verified means the service lists exactly the models it
+ * listed before, without this one. Weights and runtime stay on disk; deleting them is a separate step.
+ */
+export async function applyManualRemoval(
+  key: string,
+  deps: Omit<ManualPromotionDeps, "fileExists" | "warmupModel" | "maxServed">,
+): Promise<ManualPromotionResult> {
+  const configText = deps.readConfig();
+  const newText = removeEntryBlock(configText, key);
+  const before = await deps.modelsListed();
+  if (!before.includes(key)) fail(`the running service does not list '${key}' — it does not run the config on disk`);
+  const want = before.filter((id) => id !== key).sort().join("\n");
+  const backupPath = await applyConfigTransaction(configText, newText, deps, (deadline) =>
+    verifyListed(deps, deadline, want, `/v1/models is not the previous list without '${key}'`));
+  return { key, backupPath, restored: false };
+}
+
+/**
+ * Change which models stay loaded together, under the same transaction (INFER-746). Verified means that
+ * the service lists the models it listed before and that `prove` holds; otherwise the old config returns.
+ */
+export async function applyManualResidents(
+  change: ResidentChange,
+  deps: Omit<ManualPromotionDeps, "fileExists" | "warmupModel" | "maxServed">,
+  prove: () => Promise<void>,
+): Promise<ManualPromotionResult> {
+  const configText = deps.readConfig();
+  const newText = applyResidentChange(configText, change);
+  const key = "resident sets";
+  if (newText === configText) {
+    // The same text proves nothing: the memory floor, a member's spec or the running service may differ.
+    await prove();
+    return { key, backupPath: "", restored: false, unchanged: true };
+  }
+  const want = (await deps.modelsListed()).sort().join("\n");
+  const backupPath = await applyConfigTransaction(configText, newText, deps, async (deadline) => {
+    await verifyListed(deps, deadline, want, "/v1/models is not the previous list");
+    await prove();
+  });
+  return { key, backupPath, restored: false };
+}
+
+/** Wait until the restarted service answers, then require exactly the models in `want` (sorted, one per line). */
+async function verifyListed(deps: Pick<ManualPromotionDeps, "modelsListed" | "sleep">, deadline: number, want: string, problem: string): Promise<void> {
+  let after: string[] | null = null;
+  while (after === null && Date.now() < deadline) {
+    try {
+      after = await deps.modelsListed();
+    } catch {
+      // Service still coming up after restart — retry until deadline.
+      await deps.sleep(2000);
+    }
+  }
+  if (after === null) throw new Error("the service did not answer /v1/models within timeout");
+  if ([...after].sort().join("\n") !== want) throw new Error(problem);
+}
+
+/** Backup → apply → read back → restart → `verify`; any failure after the backup restores the exact prior bytes. */
+async function applyConfigTransaction(
+  configText: string,
+  newText: string,
+  deps: Omit<ManualPromotionDeps, "fileExists" | "warmupModel" | "maxServed">,
+  verify: (deadline: number) => Promise<void>,
+): Promise<string> {
+  const restartCommand = deps.restartCommand ?? PROMOTION_DEFAULTS.restartCommand.split(" ");
+  const listTimeoutMs = deps.listTimeoutMs ?? 60_000;
   const stamp = deps
     .now()
     .toISOString()
@@ -810,25 +1158,11 @@ export async function applyManualPromotion(
     }
     const restart = await deps.runCommand(restartCommand);
     if (restart.code !== 0) throw new Error(`restart command exited ${restart.code}`);
-    const deadline = Date.now() + listTimeoutMs;
-    let listed = false;
-    while (Date.now() < deadline) {
-      try {
-        if ((await deps.modelsListed()).includes(spec.key)) {
-          listed = true;
-          break;
-        }
-      } catch {
-        // Service still coming up after restart — retry until deadline.
-      }
-      await deps.sleep(2000);
-    }
-    if (!listed) throw new Error(`'${spec.key}' did not appear in /v1/models within timeout`);
-    await deps.warmupModel(spec.key);
+    await verify(Date.now() + listTimeoutMs);
   } catch (error) {
     await rollback(error);
   }
-  return { key: spec.key, backupPath, restored: false };
+  return backupPath;
 }
 
 export interface PromotionRecoveryDeps {

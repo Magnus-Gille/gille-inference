@@ -243,6 +243,8 @@ is copied to a root-owned release under `/opt`, which the unit can already read;
 changes. After `scripts/stage-loom-canary.py` has staged the package and the owner has approved the two
 hashes:
 `sudo /usr/bin/python3 -I scripts/install-loom-runtime.py install <staged-root> <manifest> <manifest-sha256> deploy/loom-server.py <launcher-sha256> /opt/gille-inference/loom/<name>-<manifest12>`.
+Add an earlier release directory as the last argument to hard-link the files that did not change (an update that keeps
+the weights then needs almost no disk); every linked file is hashed first, and either release can be removed later.
 It hashes the bytes it copies, keeps 60 GB of disk free, publishes with one rename and is a verified
 no-op when the release exists; `verify` re-checks it without root. `loom-serve` has unauthenticated
 model administration on its listener, so [`loom-server.py`](loom-server.py) gives it only a UNIX
@@ -299,8 +301,9 @@ For a reviewed roster release:
    gateway, and verify private-network health plus the authenticated model list.
 7. Roll back through the private ticket's recorded backups and re-run the same health checks.
 
-`npm run op -- roster` accepts chat models only, so a live System One roster change has no permitted
-path yet; dry runs of the spec work. The transaction itself supports them:
+`npm run op -- roster` accepts chat models and Nimble
+([Nimble on Loom, and back](../docs/roster-change-runbook.md#nimble-on-loom-and-back-infer-731)). Other
+System One models have no permitted path yet; dry runs of their specs work. The transaction itself supports them:
 For a System One decision model, use a spec with `api: systemone` so the transactional
 promoter warms `/v1/systemone` and verifies a typed probability rather than sending a chat
 completion. The [customer System One contract](../docs/systemone-customer-access.md) records
@@ -319,9 +322,10 @@ otherwise a model can appear in `/v1/models` before its
 decision endpoint is enabled. Existing customer keys receive access only through an explicit
 System One grant and continue using their ordinary credits and quotas.
 
-The 2026-07-28 `qwen35-122b-a10b` release uses a pinned llama.cpp `9a3bf2b84` runtime, 32K
+**Retired (INFER-750, owner decision 2026-12-28):** `qwen35-122b-a10b` is no longer part of the
+roster. Its 2026-07-28 release used a pinned llama.cpp `9a3bf2b84` runtime, 32K
 context, reasoning off, F16 KV, a 2 GiB prompt cache, one slot, and the service-level 96 GiB/no-swap
-ceiling. It is an explicit/shadow precision specialist; `gpt-oss-120b` remains the standard large
+ceiling. `gpt-oss-120b` remains the standard large
 model and preferred 64K tier. The measured rationale and authority boundary are in
 [`docs/gpt-oss-qwen35-production-decision-2026-07-28.md`](../docs/gpt-oss-qwen35-production-decision-2026-07-28.md).
 The origin-relative production rebuild's `llama-server` SHA-256 is
@@ -397,6 +401,11 @@ npm run deploy:gateway -- verify                                    # also: stat
 - It accepts only a full SHA on `origin/main`, creates a temporary worktree at exactly that commit,
   and starts that release's own `scripts/deploy-gateway.sh` from its root, so the source-identity
   gate and the immutable payload apply as usual.
+- `plan` and `run` list the merged pull requests by title and say what is going on at the M5: running
+  canary, gate B or roster units, a maintenance fence, a model hold, and calls that a restart may end.
+  This is read over ssh (`sudo -n cat` of the gateway's activity file), without the key, and shown as
+  `okänt` when it cannot be read. It is only information and can be 15 seconds old; the deploy script
+  makes the binding check itself.
 - `--live` names the release that `plan` showed as running (`none` when the marker is missing). `run`
   refuses if another release is live, and checks again right before it starts.
 - It reads the owner key from Keychain through `m5-auth` and puts it only in the environment of the
@@ -453,7 +462,7 @@ deployment it did not actually probe):
 | `DEPLOY_HEALTH_TAILNET_URL` | `http://<tailnet-ip>:8080/healthz` — export it locally; never commit the literal address |
 | `DEPLOY_CAPABILITY_URL` | `http://<tailnet-ip>:8080/v1/capabilities/learning-task` — cheap authenticated smoke test, no model call |
 | `DEPLOY_PUBLIC_HTTP_URL` / `DEPLOY_PUBLIC_HTTPS_URL` | Required credential-free public-edge verification origins. Export the private live hostname locally; public examples use `inference.example.com`. |
-| `HOMESERVER_OWNER_KEY` (or the var named by `DEPLOY_CAPABILITY_KEY_ENV`) | An owner-tier, **admin-scoped** bearer key (required for `GET /admin/maintenance/window`; non-admin keys get HTTP 403). Read from the environment; never printed, logged, or passed on the command line. |
+| `HOMESERVER_OWNER_KEY` (or the var named by `DEPLOY_CAPABILITY_KEY_ENV`) | An owner-tier, **admin-scoped** bearer key (required for `GET /admin/maintenance/window`; keys with neither `admin` nor `maintenance` scope get HTTP 403). Read from the environment; never printed, logged, or passed on the command line. |
 | `DEPLOY_MAINTENANCE_WINDOW_URL` | Optional `http(s)` override for `GET /admin/maintenance/window` (otherwise derived from `DEPLOY_CAPABILITY_URL`'s origin). |
 | `DEPLOY_ALLOW_DURING_MAINTENANCE` | Set to `1` only for explicit incident containment (including rollback when a crashed gateway cannot answer `/admin/maintenance/window`). Downgrades active canary/gate-b/roster unit matches, active window state, an active model hold (INFER-700), and maintenance probe failures to warnings (INFER-657). The check runs once, before the sync: do not start a long run or set a hold while a deploy is running. |
 
@@ -1023,10 +1032,10 @@ without network, on a UNIX socket that only root and the gateway's group can rea
 `POST /v1/audio/speech` to `tts`-scoped keys once `HOMESERVER_TTS_SOCKET` is set. It copies Python, Piper and the
 voice from the Hermes release above. Owner steps: [`deploy/tts/README.md`](tts/README.md).
 
-### Eval replays (INFER-677)
+### Eval replays and model tests (INFER-677, INFER-748)
 
 `deploy/evals-runner/install.sh` (owner-run root) provisions the locked `gille-evals` account and a
-timer-started unit that works through a queue of eval replays. The unit has no network except a proxy
+timer-started unit that works through a queue of eval replays and model tests. The unit has no network except a proxy
 to the gateway. Runbook and design: [`deploy/evals-runner/README.md`](evals-runner/README.md).
 
 ### Host guard: no model servers outside supervised units (INFER-595)
@@ -1264,6 +1273,7 @@ The ones that shape best-effort behaviour:
 | `HOMESERVER_PORT` | `8080` | gateway configured listen port |
 | `HOMESERVER_MAX_INFLIGHT` | `2` | global GPU slots; guests get `503` past this |
 | `HOMESERVER_OWNER_QUEUE_MAX_MS` | `5000` | how long an owner request may queue before `503` |
+| `HOMESERVER_RESIDENT_SETS` / `HOMESERVER_RESIDENT_LANE_MODEL` | empty | models that stay loaded together, and the decision model with its own slot; must match the `matrix` in the live llama-swap config, see [`src/homeserver/README.md`](../src/homeserver/README.md#resident-decision-model-infer-746) |
 | `HOMESERVER_DELEGATE_JOBS` | `on` | `off` refuses new `POST /delegate/jobs`; accepted jobs can still be read |
 | `HOMESERVER_DELEGATE_JOB_QUEUE_MAX_MS` | `900000` | how long an accepted delegate job may wait for a slot before it fails with `queue_timeout`; at most `2147483647` (about 24 days) |
 | `HOMESERVER_BUSY_RETRY_AFTER_S` | `2` | `Retry-After` seconds on `503` |

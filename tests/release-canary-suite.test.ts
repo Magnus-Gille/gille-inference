@@ -61,6 +61,14 @@ describe("release-canary-suite", () => {
     expect(run.byName["speed-50"]!.draft_acceptance).toBe(0.7);
   });
 
+  it("keeps the text and time of a refused request, also from a stream's own process (INFER-745)", async () => {
+    const url = await startStub("refused");
+    const run = runSuite(url, ["--only", "text,parallel", "--parallel", "2", "--unique-prompts"]);
+    expect(run.byName["text-arith"]).toMatchObject({ passed: false, at: expect.stringMatching(/Z$/), body: expect.stringContaining("text service is stopping") });
+    expect(run.byName["parallel-2"]!.passed).toBe(false);
+    expect(JSON.stringify(run.byName["parallel-2"])).toContain("text service is stopping");
+  });
+
   it.each([
     ["stream_error", "speed-50"],
     ["no_done", "speed-50"],
@@ -145,10 +153,43 @@ describe("release-canary-suite", () => {
     expect(unique.passed).toBe(true);
   });
 
+  it("repeats one series of distinct first lines with --paired-prompts", async () => {
+    const run = pythonUnit([
+      "import types",
+      "series = lambda paired: (lambda a: [canary.speed_note(a, c) for c in (100, 100, 400, 100)])(types.SimpleNamespace(paired_prompts=paired, speed_notes={}))",
+      "print(series(True) == series(True), len(set(series(True))), series(False) == series(False))",
+    ].join("\n"));
+    expect([run.stderr, run.stdout.trim()]).toEqual(["", "True 4 False"]);
+    expect(runSuite(await startStub("good"), ["--only", "speed", "--paired-prompts"]).stderr).toMatch(/needs --unique-prompts/);
+  });
+
   it("fails unique speed prompts and the cache group when the endpoint reports no cached tokens", async () => {
     const run = runSuite(await startStub("good"), ["--only", "speed,cache", "--cache-k", "2", "--unique-prompts"]);
     expect(run.byName["speed-50"]).toMatchObject({ passed: false, cache_ok: false, size_verified: true });
     expect(run.byName["cache-2k"]!.passed).toBe(false);
+  });
+
+  it("lets several conversations take turns with --cache-clients", async () => {
+    const url = await startStub("loom_caching");
+    const run = runSuite(url, ["--only", "cache", "--cache-k", "2", "--cache-clients", "3", ...CLIENT]);
+    expect(run.byName["cache-2k-x3"]).toMatchObject({ passed: true, cached_prompt_tokens: [1000, 1000, 1000] });
+    expect((run.byName["cache-2k-x3"] as unknown as { runs: unknown[] }).runs).toHaveLength(6);
+    expect(runSuite(url, ["--only", "cache", "--cache-clients", "9"]).stderr).toMatch(/--cache-clients must be/);
+  });
+
+  it("repeats a question, and sends a reasoned answer back with and without the reasoning", async () => {
+    const url = await startStub("loom_thinking");
+    const run = runSuite(url, ["--only", "cache", "--cache-k", "2", "--cache-variants", "repeat,reasoning-kept,reasoning-dropped", ...CLIENT]);
+    expect(run.byName["cache-2k-repeat"]).toMatchObject({ passed: true, cached_prompt_tokens: [0, 1000] });
+    // The stub reuses a reasoned turn only when the reasoning comes back, as loom-serve does.
+    expect(run.byName["cache-2k-reasoning-kept"]).toMatchObject({ passed: true, answer_complete: true, cached_prompt_tokens: [0, 1000] });
+    expect(run.byName["cache-2k-reasoning-dropped"]).toMatchObject({ passed: true, answer_complete: true, cached_prompt_tokens: [0, 0] });
+    expect(runSuite(url, ["--only", "cache", "--cache-variants", "reasoning"]).stderr).toMatch(/--cache-variants must be/);
+  });
+
+  it("fails a reasoning variant when the endpoint never reasons", async () => {
+    const run = runSuite(await startStub("loom_caching"), ["--only", "cache", "--cache-k", "2", "--cache-variants", "reasoning-dropped", ...CLIENT]);
+    expect(run.byName["cache-2k-reasoning-dropped"]).toMatchObject({ passed: false, answer_complete: false });
   });
 
   it("refuses a client-clock rate from a buffered answer", async () => {
@@ -156,6 +197,13 @@ describe("release-canary-suite", () => {
     const check = runSuite(url, ["--only", "speed", "--decode-clock", "client"]).byName["speed-50"]!;
     expect(check.passed).toBe(false);
     expect(check.decode_sources).toEqual(["unavailable"]);
+  });
+
+  it("measures speed on code beside prose, each under its own name", async () => {
+    const run = runSuite(await startStub("good"), ["--only", "speed", "--speed-tasks", "story,code", "--speed-prompts", "100"]);
+    expect(Object.keys(run.byName).filter((name) => name.startsWith("speed-")).sort()).toEqual(["speed-100", "speed-code-100"]);
+    expect(run.byName["speed-code-100"]).toMatchObject({ passed: true, size_verified: true });
+    expect(runSuite(await startStub("good"), ["--only", "speed", "--speed-tasks", "poem"]).stderr).toMatch(/--speed-tasks must be/);
   });
 
   it("calibrates small speed prompts within a tight tolerance", async () => {
@@ -622,6 +670,29 @@ describe("release-canary-suite internals (INFER-546)", () => {
     expect(run.stdout.trim().split("\n")).toEqual([
       "valid|breaks the schema|breaks the schema|breaks the schema", "valid|breaks the schema", "valid|breaks the schema|breaks the schema",
       "unfinished (length)|not JSON|not JSON|not JSON", "False|False|False|True", "the validator does not know ['minimum']",
+    ]);
+  });
+
+  it("judges demanded tool calls by choice, count and schema, also when streamed (INFER-701)", () => {
+    const run = pythonUnit([
+      "import json",
+      "cases = {c['name']: c for c in json.loads(canary.TOOL_CASES.read_text())}",
+      "call = lambda name, **a: {'function': {'name': name, 'arguments': json.dumps(a)}}",
+      "v = lambda case, *calls, finish='tool_calls': canary.forced_verdict(cases[case], list(calls), finish)",
+      "oslo, web = call('get_weather', city='Oslo'), call('search_web', query='x')",
+      "print(v('required', oslo), v('required', oslo, web), v('required', finish='stop'), v('required', call('other')), v('required', oslo, finish='length'), v('named', web, finish='stop'), v('required', oslo, finish='other'), sep='|')",
+      "print(v('named', web), v('named', oslo), v('named', web, web), v('single', oslo, oslo), sep='|')",
+      "print(v('required', call('get_weather', city=1)), v('required', call('get_weather')), v('required', {'function': {'name': 'get_weather', 'arguments': '{'}}), sep='|')",
+      "parts = [{'index': 0, 'function': {'name': 'get_weather', 'arguments': ''}}, {'index': 0, 'function': {'arguments': '{\"city\": '}}, {'index': 1, 'function': {'name': 'search_web', 'arguments': '{\"query\": \"x\"}'}}, {'index': 0, 'function': {'arguments': '\"Oslo\"}'}}]",
+      "print(v('required', *canary.joined_calls(parts)), len(canary.joined_calls(parts)))",
+      "class A: json_constraint = True",
+      "print(sorted(canary.forced_fields(A, cases['single'])))",
+    ].join("\n"));
+    expect(run.stderr).toBe("");
+    expect(run.stdout.trim().split("\n")).toEqual([
+      "valid|valid|no call|called other|unfinished (length)|valid|finish_reason other", "valid|called get_weather|more than one call|more than one call",
+      "arguments break the schema|arguments break the schema|arguments are not a JSON text", "valid 2",
+      "['constraint', 'parallel_tool_calls', 'tool_choice', 'tools']",
     ]);
   });
 });

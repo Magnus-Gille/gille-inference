@@ -1,3 +1,4 @@
+import { createServer, type ServerResponse } from "node:http";
 import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, statSync, symlinkSync, writeFileSync } from "node:fs";
@@ -13,9 +14,12 @@ import {
   loomArgv,
   loomDeployment,
   loomLoadFailure,
+  loomStatusLine,
   loomTreeOf,
   loomWeightsProblem,
   parseLoomManifest,
+  startLoomRelay,
+  stopLoomRelay,
   socketPathProblem,
   verifyLoomTree,
   type LoomManifest,
@@ -25,6 +29,7 @@ import { canaryVerdict, isEvidenceOnly, parseCanaryConfig, type ArmResult, type 
 
 const CONFIG_PATH = "deploy/canary/infer-537-loom-qwen4.json";
 const XL_PATH = "deploy/canary/infer-537-loom-qwen4-xl.json";
+const TOOLS_PATH = "deploy/canary/infer-701-loom-qwen4-tools.json";
 const TEXT = readFileSync(CONFIG_PATH, "utf8");
 const sha = (data: string | Buffer): string => createHash("sha256").update(data).digest("hex");
 
@@ -128,6 +133,78 @@ describe("Loom canary config", () => {
     expect(c.arms[1]!.minChildSecondsLeft).toBeGreaterThan(Number(prod["--suite-deadline"]));
   });
 
+  it("passes an arm's prefill step and number of saved prefixes to loom-serve", () => {
+    const c = JSON.parse(readFileSync(XL_PATH, "utf8")) as Raw;
+    Object.assign(c.arms[0]!["loom"] as object, { prefillCapacity: 4096, prefixCacheCapacity: 16 });
+    const arm = parseCanaryConfig(JSON.stringify(c)).arms[0]!.loom!;
+    expect(loomDeployment("/r", "chat", "m", arm)).toMatchObject({ definition: { prefill_capacity: 4096, prefix_cache_capacity: 16 } });
+  });
+
+  it("INFER-745: changes only the server and its cache settings between the Loom arms", () => {
+    const c = parseCanaryConfig(readFileSync("deploy/canary/infer-745-loom-qwen4-cache.json", "utf8"));
+    const live = parseCanaryConfig(readFileSync("deploy/canary/infer-701-loom-qwen4-tools.json", "utf8"));
+    const files = (loom: { manifest: string; manifestSha256: string }, dir: string) =>
+      parseLoomManifest(readFileSync(loom.manifest, "utf8"), loom.manifestSha256).files.filter((f) => f.path.startsWith(dir));
+    // The baseline is the tree in production; the other tree has its package and another server.
+    expect(c.loomBaseline).toEqual(live.loom);
+    expect(files(c.loom!, "package/")).toEqual(files(c.loomBaseline!, "package/"));
+    const [stock, dense, llama, fixed] = c.arms;
+    expect(stock!.loom).toEqual({ ...live.arms[0]!.loom, baseline: true });
+    expect(fixed!.loom).toEqual({ ...live.arms[0]!.loom, prefixCacheCapacity: 16 });
+    expect(dense!.loom).toEqual({ ...fixed!.loom, prefillCapacity: 4096 });
+    expect(llama!.serverArgs).toEqual(live.arms[2]!.serverArgs);
+    for (const arm of c.arms) expect(arm.suiteArgs.join(" ")).toContain("--cache-k 12,40 --cache-clients 5 --cache-variants repeat,reasoning-kept,reasoning-dropped");
+    expect(dense!.suiteArgs[1]).toContain("json,forced");
+    // An optional arm starts only with room for its model load as well: a suite that is cut off saves nothing.
+    for (const arm of c.arms.slice(1)) expect(arm.minChildSecondsLeft).toBe(Number(arm.suiteArgs[arm.suiteArgs.indexOf("--suite-deadline") + 1]) + 200);
+  });
+
+  it("INFER-745: the second run repeats the repaired arms with a new server build and all guards", () => {
+    const first = parseCanaryConfig(readFileSync("deploy/canary/infer-745-loom-qwen4-cache.json", "utf8"));
+    const c = parseCanaryConfig(readFileSync("deploy/canary/infer-745-loom-qwen4-cache-r2.json", "utf8"));
+    const files = (loom: { manifest: string; manifestSha256: string }, dir: string) =>
+      parseLoomManifest(readFileSync(loom.manifest, "utf8"), loom.manifestSha256).files.filter((f) => f.path.startsWith(dir));
+    expect(files(c.loom!, "package/")).toEqual(files(first.loom!, "package/"));
+    // The first build could not load the package, and its tree still exists on the machine.
+    expect(files(c.loom!, "bin/")[0]!.sha256).not.toBe(files(first.loom!, "bin/")[0]!.sha256);
+    expect(c.loom!.root).not.toBe(first.loom!.root);
+    // INFER-744 runs the same build, not the broken one.
+    const glimmer = parseCanaryConfig(readFileSync("deploy/canary/infer-744-glimmer-draft-and-loom.json", "utf8"));
+    expect(files(c.loom!, "bin/")).toEqual(files(glimmer.loom!, "bin/"));
+    const [dense, fixed] = c.arms;
+    expect([dense!.loom, fixed!.loom]).toEqual([first.arms[1]!.loom, first.arms[3]!.loom]);
+    // Comparable with the first run's live and llama.cpp arms, and both settings are fully checked.
+    for (const arm of c.arms) expect([arm.suiteArgs, arm.toolcallTrials]).toEqual([first.arms[1]!.suiteArgs, 2]);
+    expect(fixed!.minChildSecondsLeft).toBe(1400);
+  });
+
+  it("INFER-745: the full-memory run repeats the second run's arms with a smaller budget and more streams than rows", () => {
+    const second = parseCanaryConfig(readFileSync("deploy/canary/infer-745-loom-qwen4-cache-r2.json", "utf8"));
+    const c = parseCanaryConfig(readFileSync("deploy/canary/infer-745-loom-qwen4-full-memory.json", "utf8"));
+    // The second run's smaller peak was 48.5 GiB, with the same 100K prompts.
+    expect(c.loom).toEqual({ ...second.loom!, memoryGiB: 40 });
+    expect(c.arms.map((a) => [a.label, a.loom])).toEqual(second.arms.map((a) => [a.label, a.loom]));
+    for (const arm of c.arms) expect(arm.suiteArgs.join(" ")).toMatch(/^--only text,speed,parallel,cache,json,forced --json-constraint .*--speed-prompts 100000 .*--parallel 4,6 --cache-k 12,40 --cache-clients 5/);
+  });
+
+  it("INFER-744: compares production Glimmer, its drafter and Loom with the repaired prefix cache", () => {
+    const c = parseCanaryConfig(readFileSync("deploy/canary/infer-744-glimmer-draft-and-loom.json", "utf8"));
+    const before = parseCanaryConfig(readFileSync("deploy/canary/infer-537-loom-glimmer-xl.json", "utf8"));
+    const files = (loom: { manifest: string; manifestSha256: string }) => parseLoomManifest(readFileSync(loom.manifest, "utf8"), loom.manifestSha256).files;
+    // Only the server differs from the package measured before: programs, tokenizer and weights are the same.
+    const packageOf = (loom: { manifest: string; manifestSha256: string }) => files(loom).filter((f) => f.path.startsWith("package/"));
+    expect(packageOf(c.loom!)).toEqual(packageOf(before.loom!));
+    expect(files(c.loom!).filter((f) => f.path.startsWith("bin/")).map((f) => f.path)).toEqual(["bin/loom-serve"]);
+    const [loom, prod, draft] = c.arms;
+    expect(loom!.loom).toEqual(before.arms[0]!.loom);
+    expect(prod!.serverArgs).toEqual(before.arms[1]!.serverArgs);
+    expect(draft!.serverArgs).toEqual([...prod!.serverArgs, "--spec-type", "draft-dflash", "--spec-draft-n-max", "6", "-ngld", "999"]);
+    // The same questions in every arm; only the time limit differs.
+    const questions = c.arms.map((a) => a.suiteArgs.filter((_, i) => a.suiteArgs[i - 1] !== "--suite-deadline").join(" "));
+    expect(new Set(questions).size).toBe(1);
+    expect(questions[0]).toContain("--speed-tasks story,code");
+  });
+
   it.each([
     ["a Loom arm without a pinned tree", (c: Raw) => { delete c.loom; }],
     ["a pinned tree no arm uses", (c: Raw) => { c.arms = [c.arms[0]!]; }],
@@ -140,6 +217,8 @@ describe("Loom canary config", () => {
     ["an unknown loom arm field", (c: Raw) => { (c.arms[1]!["loom"] as Record<string, unknown>)["device"] = "task"; }],
     ["prompt caches with repeated prompts", (c: Raw) => { (c.arms[1]!["loom"] as Record<string, unknown>)["promptCache"] = true; }],
     ["more rows than the package serves", (c: Raw) => { (c.arms[1]!["loom"] as Record<string, unknown>)["rows"] = 5; }],
+    ["saved prefixes with the caches off", (c: Raw) => { (c.arms[1]!["loom"] as Record<string, unknown>)["prefixCacheCapacity"] = 16; }],
+    ["a prefill step above the package's limit", (c: Raw) => { (c.arms[1]!["loom"] as Record<string, unknown>)["prefillCapacity"] = 65_536; }],
     ["a malformed target sha256", (c: Raw) => { c.loom!["targetSha256"] = "abc"; }],
     ["a draft depth the package refuses", (c: Raw) => { (c.arms[1]!["loom"] as Record<string, unknown>)["draftDepth"] = 8; }],
   ])("refuses %s", (_name, fn) => {
@@ -165,17 +244,25 @@ describe("Loom canary config", () => {
       expect(json!.suiteArgs).toContain("--json-constraint");
     });
 
-    it("pins the stock files plus the changed ones, whose repository copies match", () => {
+    it.each([[path, "constraint-vocabulary"], [TOOLS_PATH, "constraint-vocabulary-tools"]])("%s pins the stock files plus the changed ones, whose repository copies match", (file, generator) => {
+      const config = parseCanaryConfig(readFileSync(file, "utf8"));
       type Entry = { path: string; bytes: number; sha256: string; repoFile?: string; generator?: string };
       const read = (file: string) => JSON.parse(readFileSync(file, "utf8")) as { files: Entry[] };
       parseLoomManifest(readFileSync(config.loom!.manifest, "utf8"), config.loom!.manifestSha256);
       const stock = new Map(read(config.loomBaseline!.manifest).files.map((f) => [f.path, f.sha256]));
       const differing = read(config.loom!.manifest).files.filter((f) => stock.get(f.path) !== f.sha256);
       expect(differing).toHaveLength(15);
-      expect(differing.filter((f) => f.generator === "constraint-vocabulary")).toHaveLength(1);
+      expect(differing.filter((f) => f.generator === generator)).toHaveLength(1);
       for (const f of differing) if (f.repoFile !== undefined) expect(sha(readFileSync(f.repoFile))).toBe(f.sha256);
       expect(differing.every((f) => f.repoFile !== undefined || f.generator !== undefined)).toBe(true);
       expect(differing.some((f) => /\.gguf$|^bin\//.test(f.path))).toBe(false);
+    });
+
+    it("measures forced tool calls on the same baseline, with the tables the gateway would send (INFER-701)", () => {
+      const tools = parseCanaryConfig(readFileSync(TOOLS_PATH, "utf8"));
+      expect(tools.loomBaseline).toEqual(config.loomBaseline);
+      expect(tools.loom!.root).not.toBe(config.loom!.root);
+      expect(tools.arms.map((arm) => [arm.suiteArgs.includes("--json-constraint"), arm.suiteArgs[1]!.split(",").includes("forced")])).toEqual([[true, true], [false, false], [false, true]]);
     });
 
     it("refuses trees whose weight files differ, also beyond the target's first shard", () => {
@@ -273,6 +360,61 @@ describe("Loom arm against a stand-in server", () => {
     expect(statSync(dir).mode & 0o777).toBe(0o700);
   }, 60_000);
 
+  it("lets at most `rows` requests into the engine and starts the next when one ends or leaves (INFER-745)", async () => {
+    const socket = join(mkdtempSync(join(tmpdir(), "loom-relay-")), "s");
+    const held: ServerResponse[] = [];
+    let inside = 0;
+    let most = 0;
+    const engine = createServer((q, r) => {
+      if (q.method === "GET") return r.end(JSON.stringify({ data: [{ loom: { status: { active_requests: inside, queued_requests: 0 } } }] }));
+      most = Math.max(most, (inside += 1));
+      q.resume();
+      held.push(r);
+      // As the engine: a request whose client left keeps its row for a while.
+      r.on("close", () => { if (r.writableFinished) inside -= 1; else setTimeout(() => { inside -= 1; }, 2_000); });
+    });
+    await new Promise<void>((done) => engine.listen(socket, done));
+    const relay = await startLoomRelay(5929, socket, 2);
+    const post = (signal?: AbortSignal, body = "{}"): Promise<string | null> =>
+      fetch("http://127.0.0.1:5929/v1/chat/completions", { method: "POST", body, ...(signal === undefined ? {} : { signal }) }).then((r) => r.text(), () => null);
+    const reached = async (n: number): Promise<void> => { for (let i = 0; i < 300 && held.length < n; i += 1) await new Promise((r) => setTimeout(r, 20)); expect(held.length).toBe(n); };
+    const [leave, waiter] = [new AbortController(), new AbortController()];
+    const first = [post(leave.signal), post()];
+    await reached(2);
+    const rest = [post(waiter.signal, JSON.stringify({ x: "a".repeat(900_000) })), post(), post()];
+    await new Promise((r) => setTimeout(r, 300));
+    expect(held.length).toBe(2);
+    expect((await fetch("http://127.0.0.1:5929/health")).status).toBe(200); // never waits
+    waiter.abort(); // leaves while it waits: never reaches the engine
+    leave.abort();
+    await reached(3);
+    held.slice(1, 3).forEach((r) => r.end("ok"));
+    await reached(4);
+    held[3]!.end("ok");
+    expect((await Promise.all([...first, ...rest])).filter((x) => x !== null)).toHaveLength(3);
+    expect(most).toBe(2);
+    // Steady requests of 0.6 s are both recent and counted: the place of one that left must still come back.
+    held.length = 0;
+    const gone = new AbortController();
+    void post(gone.signal);
+    await reached(1);
+    gone.abort();
+    let on = true;
+    const steady = [1, 2, 3].map(async () => { while (on) await post(); });
+    const answer = setInterval(() => { for (const r of held.slice(1)) if (!r.writableEnded) setTimeout(() => r.end("ok"), 600); }, 100);
+    for (let i = 0; i < 400 && inside < 2; i += 1) await new Promise((r) => setTimeout(r, 20));
+    await new Promise((r) => setTimeout(r, 4_000));
+    let both = 0;
+    for (let i = 0; i < 50; i += 1) { both += Number(inside === 2); await new Promise((r) => setTimeout(r, 20)); }
+    on = false;
+    await Promise.all(steady);
+    clearInterval(answer);
+    expect(both).toBeGreaterThan(25);
+    expect(most).toBe(2);
+    await stopLoomRelay(relay);
+    engine.close();
+  }, 20_000);
+
   it("stops at once with the reason when the model fails to load", async () => {
     const t = stagedTree(fakeServer(`
       if (q.url === "/v1/status") return r.end(JSON.stringify({ data: [{ loom: { registration: "failed", error: { message: "RESOURCE_EXHAUSTED" } } }] }));
@@ -286,6 +428,11 @@ describe("Loom arm against a stand-in server", () => {
     expect(result.suiteExit).toBeNull();
     expect(Date.now() - started).toBeLessThan(20_000);
     expect(loomLoadFailure("not json")).toBeNull();
+    const line = (text: string | null): unknown => JSON.parse(loomStatusLine("t", 7, text));
+    expect(line(JSON.stringify({ data: [{ loom: { registration: "ready", status: { phase: "idle" }, other: 1 } }] })))
+      .toEqual({ at: "t", milliseconds: 7, answered: true, model: { registration: "ready", status: { phase: "idle" } } });
+    expect(line("not json")).toMatchObject({ answered: true, model: null });
+    expect(line(null)).toMatchObject({ answered: false, model: null });
   }, 60_000);
 
   it("refuses a manifest that pins other target weights than the llama.cpp arm", async () => {
@@ -351,6 +498,21 @@ describe("stage-loom-canary.py", () => {
     expect(String(again.stdout).match(/^present/gm)).toHaveLength(2);
   });
 
+  it("refuses a linked server that is not executable, before and after staging", () => {
+    const f = fixture();
+    const server = join(f.repo, "loom-serve");
+    writeFileSync(server, "own", { mode: 0o644 });
+    const manifest = JSON.stringify({ preset: "chat", sdk: {}, files: [{ path: "bin/loom-serve", bytes: 3, sha256: sha("own"), linkFrom: server }] });
+    writeFileSync(join(f.repo, "m.json"), manifest);
+    writeFileSync(join(f.repo, "c.json"), JSON.stringify({ loom: { manifest: "m.json", manifestSha256: sha(manifest), root: f.root } }));
+    expect(String(f.stage().stderr)).toMatch(/not executable/);
+    expect(existsSync(f.root)).toBe(false);
+    chmodSync(server, 0o555);
+    expect(f.stage().status).toBe(0);
+    chmodSync(server, 0o444);
+    expect(String(f.stage().stderr)).toMatch(/not executable/);
+  });
+
   it("refuses differing local weights without a download, foreign files and too little disk", () => {
     const f = fixture();
     writeFileSync(f.local, "changed");
@@ -399,6 +561,20 @@ describe("stage-loom-canary.py", () => {
     writeFileSync(join(f.repo, repoFile), "// other\n");
     expect(f.stage().status).toBe(0);
     expect(readFileSync(join(f.root, "package/a.loom"), "utf8")).toBe(program);
+
+    // The tool variant of the table gives the two call tags a byte each.
+    const calls = JSON.stringify({ added_tokens: [{ id: 2, content: "<tool_call>" }, { id: 3, content: "</tool_call>" }], model: { vocab: { a: 0, b: 1 } } });
+    writeFileSync(join(f.repo, "tokenizer.json"), calls);
+    writeFileSync(source, calls);
+    expect(spawnSync("python3", ["-I", "scripts/loom-constraint-vocabulary.py", source, generated, "--tool-call"], { encoding: "utf8" }).stderr).toBe("");
+    const manifest = JSON.stringify({ preset: "chat", sdk: {}, files: [
+      pin("package/v.loom", readFileSync(generated, "utf8"), { generator: "constraint-vocabulary-tools" }),
+      pin("package/tokenizer.json", calls, { linkFrom: join(f.repo, "tokenizer.json") }),
+    ] });
+    writeFileSync(join(f.repo, "m.json"), manifest);
+    writeFileSync(join(f.repo, "c.json"), JSON.stringify({ loom: { manifest: "m.json", manifestSha256: sha(manifest), root: join(f.repo, "tools") } }));
+    expect(f.stage().stderr).toBe("");
+    expect(readFileSync(join(f.repo, "tools/package/v.loom"), "utf8")).toContain("6162fffe");
   });
 
   it("stages the baseline first and never downloads what it should hold", () => {

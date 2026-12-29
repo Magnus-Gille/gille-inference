@@ -51,6 +51,28 @@ function addMarker(name: string, usedAt: number, kind = "complete"): void {
   utimesSync(marker, usedAt, usedAt);
 }
 
+describe("lifted packages (INFER-756)", () => {
+  const LOCK = readFileSync(resolve("deploy/hermes-voice/requirements/hermes.txt"), "utf8");
+  const repins = [...SCRIPT.matchAll(/^repin (\S+) (\S+) (\S+)$/gm)].map((m) => m.slice(1) as [string, string, string]);
+  const run = (pyproject: string) => {
+    mkdirSync(join(dir, "src"));
+    writeFileSync(join(dir, "src/pyproject.toml"), pyproject);
+    const r = bash(["repin"], `cd "$DIR"\n${repins.map((r) => `repin ${r.join(" ")}`).join("\n")}`, { DIR: dir });
+    return { ...r, text: readFileSync(join(dir, "src/pyproject.toml"), "utf8") };
+  };
+  const pins = (at: 1 | 2) => `dependencies = [\n  "certifi==${repins[0]![at]}",\n  "PyJWT[crypto]==${repins[1]![at]}",  # why\n  "Pillow==${repins[2]![at]}",\n]\n`;
+
+  it("changes Hermes's own pins to the locked versions", () => {
+    expect(repins.map((r) => r[0])).toEqual(["certifi", "PyJWT", "Pillow"]);
+    for (const [name, , version] of repins) expect(LOCK).toMatch(new RegExp(`^${name}(\\[crypto\\])?==${version.replaceAll(".", "\\.")} `, "im"));
+    expect(run(pins(1))).toMatchObject({ status: 0, text: pins(2) });
+  });
+
+  it("stops the build when Hermes pins something else", () => {
+    expect(run(pins(2))).toMatchObject({ status: 1, out: expect.stringContaining("no longer pins certifi") });
+  });
+});
+
 describe("releases", () => {
   const ready = () => bash(["release_ready"], "release_ready && echo ready || echo build").out.trim();
 

@@ -1042,6 +1042,51 @@ describe("runCanaryArmLoop per-arm gateway revision check (INFER-657)", () => {
     expect(canaryVerdict(results, stopReason)).toBe("GO");
   });
 
+  it.each([
+    ["starts a later arm once the stopped server's memory is back", 71.5, 30_000, null],
+    ["skips it when the memory stays away", 0, 1, /below the start floor/],
+  ])("%s (INFER-693)", async (_name, late, floorWaitMs, skip) => {
+    const readings = [100, late, 100].map((gib) => gib * 1024 ** 3);
+    const results = await runCanaryArmLoop({
+      config: { ...twoArmConfig, minStartUsableGiB: 72, arms: twoArmConfig.arms.slice(0, 2).map((arm, i) => ({ ...arm, required: i === 0, minChildSecondsLeft: 0 })) },
+      childDeadlineAt: Date.now() + 3600_000,
+      signal: new AbortController().signal,
+      getStopReason: () => null,
+      trip: (reason) => { throw new Error(reason); },
+      checkWindow: async () => undefined,
+      approvedGateway: approved,
+      readDeployedCommit: () => `${approved}\n`,
+      readUsableBytes: async () => (skip === null ? readings.shift()! : readings.length > 2 ? readings.shift()! : 0),
+      floorWaitMs,
+      executeArm: async (arm) => okArm(arm),
+      skippedArm: skipped,
+      activeServersCount: () => 0,
+    });
+    if (skip === null) expect(results[1]!.skipped).toBeNull();
+    else expect(results[1]!.skipped).toMatch(skip);
+  });
+
+  it("names the real stop reason when the run stops while an arm waits for memory (INFER-693)", async () => {
+    const ac = new AbortController();
+    const readings = [100, 0].map((gib) => gib * 1024 ** 3);
+    const results = await runCanaryArmLoop({
+      config: { ...twoArmConfig, minStartUsableGiB: 72, arms: twoArmConfig.arms.slice(0, 2).map((arm) => ({ ...arm, minChildSecondsLeft: 0 })) },
+      childDeadlineAt: Date.now() + 3600_000,
+      signal: ac.signal,
+      getStopReason: () => (ac.signal.aborted ? "window lost" : null),
+      trip: () => undefined,
+      checkWindow: async () => undefined,
+      approvedGateway: approved,
+      readDeployedCommit: () => `${approved}\n`,
+      readUsableBytes: async () => { if (readings.length === 1) setTimeout(() => ac.abort(new Error("x")), 20); return readings.shift()!; },
+      floorWaitMs: 30_000,
+      executeArm: async (arm) => okArm(arm),
+      skippedArm: skipped,
+      activeServersCount: () => 0,
+    });
+    expect(results[1]!.skipped).toBe("window lost");
+  });
+
   it("stops before executeArm when .deployed-commit drifts during readUsableBytes()", async () => {
     let live: string | null = `${approved}\n`;
     let stopReason: string | null = null;

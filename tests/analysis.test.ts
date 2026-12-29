@@ -127,6 +127,32 @@ describe("calculateCostComparison", () => {
     )!;
     expect(macStudio.savingsAfter36Months).toBeLessThan(0);
   });
+
+  it("counts the purchase price exactly once (INFER-723)", () => {
+    // Regression: the purchase price used to be amortized into the monthly
+    // cost AND subtracted again in the 36-month savings, counting it twice.
+    // Heavy usage API cost: (300M * 0.10 + 700M * 0.30) / 1M * 10.5
+    //                      = 2520 SEK/month.
+    // Mac Studio M4 Max 128GB: 40,000 SEK purchase, 100 SEK/month electricity.
+    const result = calculateCostComparison("test/model", pricing, usdToSek);
+    const heavyComparison = result.find((c) => c.usageProfile.name === "heavy")!;
+    expect(heavyComparison.apiMonthlyCostSEK).toBeCloseTo(2_520, 6);
+
+    const macStudio = heavyComparison.hardwareOptions.find(
+      (h) => h.hardware.name === "Mac Studio M4 Max 128GB"
+    )!;
+
+    // Monthly saving = API cost - running cost (electricity only, no purchase
+    // price) = 2520 - 100 = 2420 SEK/month.
+    // Break-even = 40,000 / 2,420 ≈ 16.5 months (not ~30.6 when the price is
+    // also amortized monthly).
+    expect(macStudio.breakEvenMonths).toBeCloseTo(40_000 / 2_420, 6);
+    expect(macStudio.breakEvenMonths).toBeCloseTo(16.53, 1);
+
+    // Savings after 36 months = 36 * 2420 - 40,000 = 47,120 SEK
+    // (not 7,120 SEK when the price is counted twice).
+    expect(macStudio.savingsAfter36Months).toBeCloseTo(47_120, 6);
+  });
 });
 
 // ─── hardware.ts ─────────────────────────────────────────────────────────────

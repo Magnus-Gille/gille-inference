@@ -12,10 +12,15 @@
  *
  * The reviewed config is deploy/roster/current.json. The spec keeps its /operator-resolve/
  * placeholders; the config maps each placeholder prefix to a real directory on the box.
+ *
+ * Removing an entry (INFER-750) goes through the same window with its own config, deploy/roster/remove.json,
+ * and so does changing which models stay loaded together (INFER-746), with deploy/roster/residents.json.
  */
 import { GateBAbort } from "./gate-b-calibration.js";
-import type { GufoServingSpec, LlamaServingSpec, LoomServingSpec, ManualServingSpec } from "./manual-promotion.js";
-import { parseManualSpec } from "./manual-promotion.js";
+import type { GufoServingSpec, LlamaServingSpec, LoomDecisionSpec, LoomServingSpec, ManualServingSpec, NativeServingSpec } from "./manual-promotion.js";
+import { ggufShards, parseManualSpec } from "./manual-promotion.js";
+import { mayStayLoaded, parseResidentSets } from "./resident-lane.js";
+import { gateBWarmupRequest } from "./strix-residency.js";
 import { gatewayRevisionProblem, pinnedInputsProblems, residentDriftProblem } from "./release-canary.js";
 
 /**
@@ -31,6 +36,8 @@ export interface GufoPins {
   /** Required exactly when the spec has a draft model or a projector. */
   draftSha256?: string;
   mmprojSha256?: string;
+  /** Shards 2..n of a split GGUF, in order (INFER-730); `ggufSha256` pins the first. */
+  shardSha256s?: string[];
 }
 
 /**
@@ -43,7 +50,16 @@ export interface LoomPins {
   launcherSha256: string;
 }
 
-export type RosterServingSpec = LlamaServingSpec | GufoServingSpec | LoomServingSpec;
+/**
+ * The PyTorch Nimble release (INFER-731), kept as the way back from Loom. Its directory is
+ * root-owned and named by the commit it was installed from. `ggufSha256` pins its adapter weights.
+ */
+export interface NativePins {
+  release: string;
+  serverScriptSha256: string;
+}
+
+export type RosterServingSpec = LlamaServingSpec | GufoServingSpec | LoomServingSpec | LoomDecisionSpec | NativeServingSpec;
 
 export interface RosterConfig {
   ticket: string;
@@ -55,10 +71,12 @@ export interface RosterConfig {
   ggufSha256: string;
   /** Full llama.cpp commit the runtime binary must report (short form in `--version`); llama.cpp specs only. */
   runtimeCommit?: string;
-  /** Pins of a Gufo spec (INFER-545); exactly one of `runtimeCommit`, `gufo` and `loom` is set. */
+  /** Pins of a Gufo spec (INFER-545); exactly one of `runtimeCommit`, `gufo`, `loom` and `native` is set. */
   gufo?: GufoPins;
   /** Pins of a Loom spec (INFER-537). */
   loom?: LoomPins;
+  /** Pins of the PyTorch Nimble spec (INFER-731). */
+  native?: NativePins;
   windowSeconds: number;
   /**
    * Served-entry ceiling for an add (promote-manual's guard against an unbounded roster). Reviewed
@@ -75,6 +93,27 @@ export interface RosterConfig {
    * stripping mode (`strip-tools-v1`); refuse promotion if the running gateway does not advertise it.
    */
   requireToolChoiceNoneStrip?: boolean;
+}
+
+/** Remove one served entry (INFER-750). Names only the model: its files stay on disk. */
+export interface RosterRemoveConfig {
+  ticket: string;
+  action: "remove";
+  model: string;
+  windowSeconds: number;
+}
+
+/** Change which models stay loaded together (INFER-746). The first set is the heaviest: the run proves it. */
+export interface RosterResidentsConfig {
+  ticket: string;
+  action: "residents";
+  /** Empty removes the resident sets again. */
+  sets: string[][];
+  /** Entry idle timeouts to set, in seconds; 0 never unloads by itself. */
+  ttl: Record<string, number>;
+  /** Usable host memory that must be left with the first set loaded. */
+  minFreeGib: number;
+  windowSeconds: number;
 }
 
 /**
@@ -188,9 +227,15 @@ function parseGufoPins(raw: unknown): GufoPins {
   if (typeof raw !== "object" || raw === null || Array.isArray(raw)) fail("gufo must be an object");
   const pins = raw as Record<string, unknown>;
   const required = ["imageSha256", "launcherSha256", "envSha256"];
-  const known = new Set([...required, "draftSha256", "mmprojSha256"]);
+  const known = new Set([...required, "draftSha256", "mmprojSha256", "shardSha256s"]);
   for (const [name, value] of Object.entries(pins)) {
     if (!known.has(name)) fail(`unknown field gufo.${name}`);
+    if (name === "shardSha256s") {
+      if (!Array.isArray(value) || value.length < 1 || value.length > 19 || !value.every((v) => typeof v === "string" && /^[0-9a-f]{64}$/.test(v))) {
+        fail("gufo.shardSha256s must be 1–19 sha256 values of 64 lowercase hex");
+      }
+      continue;
+    }
     if (typeof value !== "string" || !/^[0-9a-f]{64}$/.test(value)) fail(`gufo.${name} must be 64 lowercase hex`);
   }
   for (const name of required) if (pins[name] === undefined) fail(`gufo.${name} is required`);
@@ -207,9 +252,19 @@ function parseLoomPins(raw: unknown): LoomPins {
   return { manifestSha256, launcherSha256 };
 }
 
-/** What identifies the runtime in approvals and summaries: llama.cpp commit, Gufo image or Loom manifest. */
+function parseNativePins(raw: unknown): NativePins {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) fail("native must be an object");
+  const pins = raw as Record<string, unknown>;
+  for (const name of Object.keys(pins)) if (name !== "release" && name !== "serverScriptSha256") fail(`unknown field native.${name}`);
+  const { release, serverScriptSha256 } = pins;
+  if (typeof release !== "string" || !/^[0-9a-f]{40}$/.test(release)) fail("native.release must be a full 40-hex commit");
+  if (typeof serverScriptSha256 !== "string" || !/^[0-9a-f]{64}$/.test(serverScriptSha256)) fail("native.serverScriptSha256 must be 64 lowercase hex");
+  return { release, serverScriptSha256 };
+}
+
+/** What identifies the runtime in approvals and summaries: llama.cpp commit, Gufo image, Loom manifest or PyTorch release. */
 export function runtimeIdentity(config: RosterConfig): string {
-  return config.runtimeCommit ?? config.gufo?.imageSha256 ?? config.loom?.manifestSha256 ?? "";
+  return config.runtimeCommit ?? config.gufo?.imageSha256 ?? config.loom?.manifestSha256 ?? config.native?.release ?? "";
 }
 
 export function parseRosterConfig(text: string): RosterConfig {
@@ -220,9 +275,9 @@ export function parseRosterConfig(text: string): RosterConfig {
     fail("not valid JSON");
   }
   if (typeof raw !== "object" || raw === null || Array.isArray(raw)) fail("must be an object");
-  const known = new Set(["ticket", "action", "spec", "resolve", "ggufSha256", "runtimeCommit", "gufo", "loom", "windowSeconds", "maxServed", "grantOnly", "requireToolChoiceNoneStrip"]);
+  const known = new Set(["ticket", "action", "spec", "resolve", "ggufSha256", "runtimeCommit", "gufo", "loom", "native", "windowSeconds", "maxServed", "grantOnly", "requireToolChoiceNoneStrip"]);
   for (const key of Object.keys(raw)) if (!known.has(key)) fail(`unknown field ${key}`);
-  const { ticket, action, spec, resolve, ggufSha256, runtimeCommit, gufo, loom, windowSeconds, maxServed, grantOnly, requireToolChoiceNoneStrip } = raw;
+  const { ticket, action, spec, resolve, ggufSha256, runtimeCommit, gufo, loom, native, windowSeconds, maxServed, grantOnly, requireToolChoiceNoneStrip } = raw;
   if (typeof ticket !== "string" || !/^INFER-\d{1,5}$/.test(ticket)) fail("ticket must be INFER-<n>");
   if (action !== "add" && action !== "replace") fail("action must be add or replace");
   if (typeof spec !== "string" || !SPEC_PATH.test(spec)) fail("spec must be deploy/specs/<name>.yaml");
@@ -233,17 +288,18 @@ export function parseRosterConfig(text: string): RosterConfig {
     if (typeof to !== "string" || !REAL_PREFIX.test(to) || to.split("/").includes("..")) fail(`resolve value for ${from} must be /home/magnus/<dir>/`);
     map[from] = to;
   }
-  // A Loom spec names only its root-owned release directory, so it has nothing to resolve.
-  if ((Object.keys(map).length === 0) !== (loom !== undefined) || Object.keys(map).length > 4) {
-    fail("resolve must map 1–4 prefixes (none with loom pins)");
+  // A Loom or PyTorch spec names only root-owned release directories, so it has nothing to resolve.
+  if ((Object.keys(map).length === 0) !== (loom !== undefined || native !== undefined) || Object.keys(map).length > 4) {
+    fail("resolve must map 1–4 prefixes (none with loom or native pins)");
   }
   if (typeof ggufSha256 !== "string" || !/^[0-9a-f]{64}$/.test(ggufSha256)) fail("ggufSha256 must be 64 lowercase hex");
-  if ([runtimeCommit, gufo, loom].filter((x) => x !== undefined).length !== 1) fail("exactly one of runtimeCommit, gufo and loom is required");
+  if ([runtimeCommit, gufo, loom, native].filter((x) => x !== undefined).length !== 1) fail("exactly one of runtimeCommit, gufo, loom and native is required");
   if (runtimeCommit !== undefined && (typeof runtimeCommit !== "string" || !/^[0-9a-f]{40}$/.test(runtimeCommit))) {
     fail("runtimeCommit must be a full 40-hex commit");
   }
   const pins = gufo === undefined ? undefined : parseGufoPins(gufo);
   const loomPins = loom === undefined ? undefined : parseLoomPins(loom);
+  const nativePins = native === undefined ? undefined : parseNativePins(native);
   if (
     typeof windowSeconds !== "number" || !Number.isInteger(windowSeconds) ||
     windowSeconds < ROSTER_LIMITS.minWindowSeconds || windowSeconds > ROSTER_LIMITS.maxWindowSeconds
@@ -266,11 +322,77 @@ export function parseRosterConfig(text: string): RosterConfig {
     ...(runtimeCommit === undefined ? {} : { runtimeCommit: runtimeCommit as string }),
     ...(pins === undefined ? {} : { gufo: pins }),
     ...(loomPins === undefined ? {} : { loom: loomPins }),
+    ...(nativePins === undefined ? {} : { native: nativePins }),
     windowSeconds,
     maxServed,
     grantOnly,
     ...(requireToolChoiceNoneStrip === undefined ? {} : { requireToolChoiceNoneStrip }),
   };
+}
+
+export function parseRosterRemoveConfig(text: string): RosterRemoveConfig {
+  let raw: Record<string, unknown>;
+  try {
+    raw = JSON.parse(text) as Record<string, unknown>;
+  } catch {
+    fail("not valid JSON");
+  }
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) fail("must be an object");
+  for (const key of Object.keys(raw)) if (!["ticket", "action", "model", "windowSeconds"].includes(key)) fail(`unknown field ${key}`);
+  const { ticket, action, model, windowSeconds } = raw;
+  if (typeof ticket !== "string" || !/^INFER-\d{1,5}$/.test(ticket)) fail("ticket must be INFER-<n>");
+  if (action !== "remove") fail("action must be remove");
+  if (typeof model !== "string" || !/^[a-z0-9][a-z0-9.-]{0,63}$/.test(model)) fail("model must be a served model id");
+  if (
+    typeof windowSeconds !== "number" || !Number.isInteger(windowSeconds) ||
+    windowSeconds < ROSTER_LIMITS.minWindowSeconds || windowSeconds > ROSTER_LIMITS.maxWindowSeconds
+  ) {
+    fail(`windowSeconds must be ${ROSTER_LIMITS.minWindowSeconds}–${ROSTER_LIMITS.maxWindowSeconds}`);
+  }
+  return { ticket, action, model, windowSeconds };
+}
+
+export function parseRosterResidentsConfig(text: string): RosterResidentsConfig {
+  let raw: Record<string, unknown>;
+  try {
+    raw = JSON.parse(text) as Record<string, unknown>;
+  } catch {
+    fail("not valid JSON");
+  }
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) fail("must be an object");
+  for (const key of Object.keys(raw)) if (!["ticket", "action", "sets", "ttl", "minFreeGib", "windowSeconds"].includes(key)) fail(`unknown field ${key}`);
+  const { ticket, action, sets, ttl, minFreeGib, windowSeconds } = raw;
+  const isModel = (m: unknown): m is string => typeof m === "string" && /^[a-z0-9][a-z0-9.-]{0,63}$/.test(m);
+  if (typeof ticket !== "string" || !/^INFER-\d{1,5}$/.test(ticket)) fail("ticket must be INFER-<n>");
+  if (action !== "residents") fail("action must be residents");
+  if (!Array.isArray(sets) || sets.length > 8 || !sets.every((set) => Array.isArray(set) && set.length >= 2 && set.length <= 3 && set.every(isModel) && new Set(set).size === set.length)) {
+    fail("sets must be at most 8 lists of 2–3 different served model ids");
+  }
+  if (typeof ttl !== "object" || ttl === null || Array.isArray(ttl)) fail("ttl must be an object");
+  for (const [model, seconds] of Object.entries(ttl as Record<string, unknown>)) {
+    if (!isModel(model) || typeof seconds !== "number" || !Number.isInteger(seconds) || (seconds !== 0 && (seconds < 60 || seconds > 86400))) {
+      fail("ttl must map served model ids to 0 or 60–86400 seconds");
+    }
+    if (seconds === 0 && !(sets as string[][]).some((set) => set.includes(model))) fail(`ttl 0 is only for a model in a set (${model})`);
+  }
+  if (typeof minFreeGib !== "number" || !Number.isInteger(minFreeGib) || minFreeGib < 8 || minFreeGib > 64) fail("minFreeGib must be 8–64");
+  if (
+    typeof windowSeconds !== "number" || !Number.isInteger(windowSeconds) ||
+    windowSeconds < ROSTER_LIMITS.minWindowSeconds || windowSeconds > ROSTER_LIMITS.maxWindowSeconds
+  ) {
+    fail(`windowSeconds must be ${ROSTER_LIMITS.minWindowSeconds}–${ROSTER_LIMITS.maxWindowSeconds}`);
+  }
+  return { ticket, action, sets: sets as string[][], ttl: ttl as Record<string, number>, minFreeGib, windowSeconds };
+}
+
+/** The sets in the form of HOMESERVER_RESIDENT_SETS, which must say the same. */
+export function residentSetsText(sets: ReadonlyArray<readonly string[]>): string {
+  return sets.length === 0 ? "none" : sets.map((set) => set.join("+")).join(",");
+}
+
+/** The sets the gateway counts on (HOMESERVER_RESIDENT_SETS) that these sets would no longer keep loaded together. */
+export function promisedSetsBroken(promised: string | undefined, sets: string[][]): string[][] {
+  return parseResidentSets(promised).filter((set) => set.some((a) => set.some((b) => !mayStayLoaded(sets, a, b))));
 }
 
 /**
@@ -309,11 +431,28 @@ export function loomRelease(runtimeBin: string): { dir: string; manifest12: stri
   return m === null ? null : { dir: m[1]!, manifest12: m[2]! };
 }
 
-/** The resolved llama.cpp, Gufo or Loom spec, with the checks the roster lane adds on top of parseManualSpec. */
+/** Root-owned System One release that holds the Python environment both Nimble engines use. */
+const DECISION_RELEASE = /^(\/var\/lib\/gille-inference\/systemone\/releases\/([0-9a-f]{40}))\/bin\/launch-python$/;
+
+/** The adapter script is installed apart from the release, so that a newer one needs no new environment. */
+const DECISION_ADAPTER = /^\/opt\/gille-systemone-adapters\/sha256-[0-9a-f]{64}\/systemone-native-server\.py$/;
+
+/** The resolved spec, with the checks the roster lane adds on top of parseManualSpec. */
 export function resolvedRosterSpec(specText: string, config: RosterConfig): RosterServingSpec {
   const spec: ManualServingSpec = parseManualSpec(resolveSpecText(specText, config.resolve));
-  if ("runtimeKind" in spec && spec.runtimeKind === "native") fail("only llama.cpp, Gufo and Loom specs can go through the roster lane");
-  if (spec.api !== "chat") fail("only chat models can go through the roster lane");
+  if ("runtimeKind" in spec && spec.runtimeKind === "native") {
+    const pins = config.native;
+    if (pins === undefined) fail("a native spec needs native pins");
+    if (config.grantOnly) fail("a native spec cannot be grant-only yet");
+    if (spec.key !== "bespoke-nimble-9b" || spec.llama !== null) fail("only the PyTorch version of bespoke-nimble-9b can go through the roster lane");
+    const release = DECISION_RELEASE.exec(spec.runtimeBin);
+    if (release === null || release[2] !== pins.release) fail("runtime_bin is not the release directory of native.release");
+    if (spec.checkpoint !== `${release[1]}/models/Bespoke-Nimble-9B`) fail("checkpoint must be the release's own");
+    if (!DECISION_ADAPTER.test(spec.serverScript)) fail("server_script must be an installed System One adapter under /opt/gille-systemone-adapters");
+    return spec;
+  }
+  // The gateway serves only reviewed decision models on /v1/systemone; a llama.cpp one has no path here yet.
+  if (spec.api !== "chat" && !("runtimeKind" in spec)) fail("a llama.cpp decision model cannot go through the roster lane yet");
   let userPaths: string[];
   if ("runtimeKind" in spec && spec.runtimeKind === "loom") {
     const pins = config.loom;
@@ -323,6 +462,7 @@ export function resolvedRosterSpec(specText: string, config: RosterConfig): Rost
     const release = loomRelease(spec.runtimeBin);
     if (release === null || !pins.manifestSha256.startsWith(release.manifest12)) fail("runtime_bin is not the release directory of loom.manifestSha256");
     if (!spec.gguf.startsWith(`${release.dir}/tree/package/`)) fail("gguf must lie in the Loom release's own package");
+    if (spec.api === "systemone" && !DECISION_RELEASE.test(spec.python)) fail("python must be bin/launch-python of a root-owned System One release");
     userPaths = [];
   } else if ("runtimeKind" in spec) {
     const pins = config.gufo;
@@ -333,6 +473,12 @@ export function resolvedRosterSpec(specText: string, config: RosterConfig): Rost
     if (digest12 === undefined || !pins.imageSha256.startsWith(digest12)) fail("runtime_bin is not the release directory of gufo.imageSha256");
     if ((spec.draftModel !== null) !== (pins.draftSha256 !== undefined)) fail("gufo.draftSha256 is required exactly when the spec has a draft model");
     if ((spec.mmproj !== null) !== (pins.mmprojSha256 !== undefined)) fail("gufo.mmprojSha256 is required exactly when the spec has an mmproj");
+    // Gufo opens the other shards by itself, so an unpinned one would be served unverified.
+    // It accepts split names of any width; ggufShards knows only the usual five digits, so the rest are refused.
+    const split = /-\d+-of-\d+\.gguf$/;
+    if (split.test(spec.gguf) && !/-00001-of-(?!00000)\d{5}\.gguf$/.test(spec.gguf)) fail("gguf must name the first shard of a split model, as -00001-of-000NN.gguf");
+    if ([spec.draftModel, spec.mmproj].some((p) => p !== null && split.test(p))) fail("draft_model and mmproj must not be split files");
+    if (ggufShards(spec.gguf).length - 1 !== (pins.shardSha256s?.length ?? 0)) fail("gufo.shardSha256s must pin every shard after the first, and nothing else");
     userPaths = artifactPaths(spec).filter((p) => p !== spec.runtimeBin);
   } else {
     if (spec.lora !== null) fail("a LoRA spec cannot go through the roster lane yet");
@@ -349,14 +495,21 @@ export function resolvedRosterSpec(specText: string, config: RosterConfig): Rost
   return spec;
 }
 
+/** The weights that `ggufSha256` pins: the first GGUF, or the adapter weights of the PyTorch release. */
+export function servedWeights(spec: RosterServingSpec): string {
+  return "runtimeKind" in spec && spec.runtimeKind === "native" ? `${spec.checkpoint}/adapter_model.safetensors` : spec.gguf;
+}
+
 /** Files the change serves: model, runtime and (optional) projector and draft model. */
 export function artifactPaths(spec: RosterServingSpec): string[] {
-  if ("runtimeKind" in spec && spec.runtimeKind === "loom") return [spec.gguf, spec.runtimeBin];
+  if ("runtimeKind" in spec && spec.runtimeKind === "native") return [servedWeights(spec), spec.runtimeBin, spec.serverScript];
+  if ("runtimeKind" in spec && spec.runtimeKind === "loom") return [spec.gguf, spec.runtimeBin, ...(spec.api === "systemone" ? [spec.python] : [])];
   return [
     spec.gguf,
     spec.runtimeBin,
     ...(spec.mmproj === null ? [] : [spec.mmproj]),
     ...("runtimeKind" in spec && spec.draftModel !== null ? [spec.draftModel] : []),
+    ...("runtimeKind" in spec ? ggufShards(spec.gguf).slice(1) : []),
   ];
 }
 
@@ -393,24 +546,42 @@ export function rosterWindowTtlSeconds(nowMs: number, windowEndMs: number, windo
   return ttl;
 }
 
-/**
- * The model to reload after the change: the single model that was ready when the window opened.
- * Two or more ready models cannot be restored on the serial GPU, so the change does not start.
- */
-export function restoreTarget(running: Array<{ model: string; state: string }>): { model: string | null } {
-  const ready = running.filter((r) => r.state === "ready");
-  if (ready.length > 1) throw new Error(`cannot restore ambiguous residency (${ready.length} ready models); not changing the roster`);
-  return { model: ready.length === 1 ? ready[0]!.model : null };
+/** The models that were ready when the window opened. */
+export function readyModels(running: Array<{ model: string; state: string }>): string[] {
+  return running.filter((r) => r.state === "ready").map((r) => r.model);
 }
 
-/** Residency after restoration must be exactly the restore target (or nothing), and ready. */
-export function residencyMatches(after: Array<{ model: string; state: string }>, target: string | null): string[] {
+/**
+ * The models to reload after the change: those that were ready when the window opened. Several can be
+ * restored only when the resident sets (INFER-746) keep them loaded together; otherwise it does not start.
+ */
+export function restoreTargets(running: Array<{ model: string; state: string }>, sets: ReadonlyArray<readonly string[]> = []): string[] {
+  const ready = readyModels(running);
+  if (!fitTogether(ready, sets)) throw new Error(`cannot restore ambiguous residency (${ready.length} ready models); not changing the roster`);
+  return ready;
+}
+
+function fitTogether(models: readonly string[], sets: ReadonlyArray<readonly string[]>): boolean {
+  return models.length < 2 || sets.some((set) => models.every((m) => set.includes(m)));
+}
+
+/**
+ * What can be loaded again under the sets that hold after the change: all of it, or, when the sets that
+ * kept it together are gone, the chat model alone.
+ */
+export function restorableUnder(models: readonly string[], sets: ReadonlyArray<readonly string[]>): string[] {
+  if (fitTogether(models, sets)) return [...models];
+  return [models.find((m) => gateBWarmupRequest(m).path === "/v1/chat/completions") ?? models[0]!];
+}
+
+/** Residency after restoration must be exactly the restore targets (or nothing), and ready. */
+export function residencyMatches(after: Array<{ model: string; state: string }>, targets: readonly string[]): string[] {
   const problems: string[] = [];
   for (const row of after) {
-    if (row.model !== target) problems.push(`${row.model} is resident (${row.state})`);
+    if (!targets.includes(row.model)) problems.push(`${row.model} is resident (${row.state})`);
     else if (row.state !== "ready") problems.push(`${row.model} is ${row.state}, not ready`);
   }
-  if (target !== null && !after.some((r) => r.model === target && r.state === "ready")) problems.push(`${target} was not restored`);
+  for (const target of targets) if (!after.some((r) => r.model === target && r.state === "ready")) problems.push(`${target} was not restored`);
   return problems;
 }
 
@@ -422,6 +593,8 @@ export interface Attestation {
   runtimeCommit?: string;
   /** Gufo entries: the pinned image digest instead of a llama.cpp commit. */
   runtimeImageSha256?: string;
+  /** PyTorch Nimble: the commit its release was installed from. */
+  runtimeRelease?: string;
   /** Loom entries: the package manifest, which pins the engine, the model programs and all weights. */
   runtimeManifestSha256?: string;
   specSha256: string;
@@ -436,7 +609,8 @@ export function attestationFor(input: {
   specSha256: string;
   at: Date;
 }): Attestation {
-  const file = input.spec.gguf.slice(input.spec.gguf.lastIndexOf("/") + 1);
+  const weights = servedWeights(input.spec);
+  const file = weights.slice(weights.lastIndexOf("/") + 1);
   return {
     schema: 1,
     model: input.spec.key,
@@ -445,6 +619,7 @@ export function attestationFor(input: {
     ...(input.config.runtimeCommit === undefined ? {} : { runtimeCommit: input.config.runtimeCommit }),
     ...(input.config.gufo === undefined ? {} : { runtimeImageSha256: input.config.gufo.imageSha256 }),
     ...(input.config.loom === undefined ? {} : { runtimeManifestSha256: input.config.loom.manifestSha256 }),
+    ...(input.config.native === undefined ? {} : { runtimeRelease: input.config.native.release }),
     specSha256: input.specSha256,
     ticket: input.config.ticket,
     attestedAt: input.at.toISOString(),
@@ -452,7 +627,7 @@ export function attestationFor(input: {
 }
 
 export interface RosterReceipt {
-  mode?: "change" | "recover";
+  mode?: "change" | "recover" | "remove" | "residents";
   verdict?: unknown;
   startError?: unknown;
   closeError?: unknown;
@@ -469,6 +644,10 @@ export interface RosterReceipt {
   residencyRead?: unknown;
   anomaly?: unknown;
   attestationWritten?: unknown;
+  /** A removal deletes the model's attestation instead of writing one. */
+  attestationRemoved?: unknown;
+  /** A change of resident sets proves the first set loaded together (true also when there are no sets to prove). */
+  residentsProven?: unknown;
   keySelfRevoked?: unknown;
   childError?: unknown;
   /** False when the window opened but nothing on the backend was changed. */
@@ -490,7 +669,7 @@ export function rosterFinishChecks(r: RosterReceipt): Array<[boolean, string]> {
         (r.residencyRead === true && residency !== null && residency.length === 0),
       r.mutated === false && residency !== null && residency.length === 0
         ? "llama-swap rördes inte (inget ändrades i fönstret)"
-        : "llama-swap har samma laddade modell som före fönstret",
+        : r.mode === "residents" || r.mode === "recover" ? "llama-swap har laddat det som var laddat före fönstret, så långt uppsättningarna tillåter" : "llama-swap har samma laddade modell som före fönstret",
     ],
     [r.anomaly === null, "ingen OOM-kill och inga ändrade skyddade tjänster"],
   ];
@@ -500,6 +679,13 @@ export function rosterFinishChecks(r: RosterReceipt): Array<[boolean, string]> {
       [r.recovered === true, "avbruten ändring återställd från säkerhetskopia"],
     ];
   }
+  if (r.mode === "remove") {
+    return [
+      ...common,
+      [r.promoteOk === false || r.attestationRemoved === true, "den borttagna modellens attestering är också borta"],
+    ];
+  }
+  if (r.mode === "residents") return [...common, [r.promoteOk !== true || r.residentsProven === true, r.promoteOk === true ? "den första uppsättningen låg laddad med tillräckligt minne kvar, eller så finns ingen uppsättning" : "ändringen eller provet misslyckades: fanns uppsättningen redan i configen är den kvar där"]];
   return [
     ...common,
     [r.promoted !== true || r.attestationWritten === true, "attesteringen är skriven för den ändrade modellen"],
@@ -534,7 +720,7 @@ export function renderRosterRecoverSummary(input: {
 }
 
 export function renderRosterSummary(input: {
-  config: RosterConfig;
+  config: RosterConfig | RosterRemoveConfig | RosterResidentsConfig;
   model: string;
   verdict: string;
   promoted: boolean;
@@ -545,16 +731,24 @@ export function renderRosterSummary(input: {
   closeError: string | null;
   anomaly: string | null;
   startError: string | null;
+  backupId?: string | null;
+  proof?: { usableGib: number; seconds: number } | null;
 }): string {
   const out = [
     `# Roster change ${input.model} (${input.config.ticket})`,
     "",
     `- Result: **${input.verdict}**`,
-    `- Action: ${input.config.action}, spec ${input.config.spec}, runtime ${runtimeIdentity(input.config).slice(0, 12)}`,
-    `- Promoted: ${input.promoted ? "yes" : "no"}${input.rolledBack ? " (rolled back to the previous config)" : ""}`,
+    input.config.action === "remove"
+      ? "- Action: remove (weights and runtime stay on disk)"
+      : input.config.action === "residents"
+      ? `- Action: residents, sets ${residentSetsText(input.config.sets)}`
+      : `- Action: ${input.config.action}, spec ${input.config.spec}, runtime ${runtimeIdentity(input.config).slice(0, 12)}`,
+    `- ${input.config.action === "remove" ? "Removed" : "Promoted"}: ${input.promoted ? "yes" : "no"}${input.rolledBack ? " (rolled back to the previous config)" : ""}`,
     `- Restored resident: ${input.restore ?? "none was loaded"}`,
     `- Window released: ${input.windowClosed ? "yes" : "NO"}${input.closeError === null ? "" : ` (${input.closeError})`}`,
   ];
+  if (input.proof) out.push(`- Loaded together: ${input.proof.usableGib} GiB usable left, ${input.proof.seconds} s`);
+  if (input.backupId) out.push(`- Config before the change: ${input.backupId}.yaml`);
   if (input.startError !== null) out.push(`- Did not start: ${input.startError}`);
   if (input.anomaly !== null) out.push(`- Host anomaly: ${input.anomaly}`);
   if (input.residency.length > 0) out.push(`- Residency problems: ${input.residency.join("; ")}`);
@@ -566,11 +760,12 @@ export function renderRosterSummary(input: {
  * INFER-671 (INFER-655 pattern): the unit of a real run gets the runner commit, config digest and
  * spec digest the dry run saw, and on an agent start also the resident set and live gateway commit
  * the owner approved in chat. Checked in the unit before the window opens. No ROSTER_APPROVED_*
- * variable at all (an older op) returns no problems; op always sets the first three.
+ * variable at all (an older op) returns no problems; op always sets the first three. A removal or
+ * a change of resident sets has no spec (`specSha256: null`), so only the runner and config digests are required for it.
  */
 export function rosterApprovalPinProblems(
   env: NodeJS.ProcessEnv,
-  inputs: { configSha256: string; specSha256: string },
+  inputs: { configSha256: string; specSha256: string | null },
   runnerRelease: string | null,
   worktreeClean: boolean,
 ): string[] {
@@ -581,7 +776,9 @@ export function rosterApprovalPinProblems(
     problems.push(...pinnedInputsProblems(env["ROSTER_APPROVED_CONFIG_SHA12"], env["ROSTER_APPROVED_RUNNER"], inputs.configSha256, runnerRelease, worktreeClean)
       .map((p) => p.replaceAll("CANARY_", "ROSTER_")));
     const spec12 = env["ROSTER_APPROVED_SPEC_SHA12"];
-    if (spec12 === undefined || !/^[0-9a-f]{12}$/.test(spec12)) problems.push("the approved spec digest (ROSTER_APPROVED_SPEC_SHA12) is missing or invalid");
+    if (inputs.specSha256 === null) {
+      if (spec12 !== undefined) problems.push("a spec digest was approved, but this change has no spec");
+    } else if (spec12 === undefined || !/^[0-9a-f]{12}$/.test(spec12)) problems.push("the approved spec digest (ROSTER_APPROVED_SPEC_SHA12) is missing or invalid");
     else if (!inputs.specSha256.startsWith(spec12)) problems.push("the spec changed since the dry run");
   }
   if (agent) {

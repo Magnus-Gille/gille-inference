@@ -125,6 +125,22 @@ export function readAttestation(
   return value;
 }
 
+/**
+ * The sha256 of the Loom package manifest that the roster procedure attested for `modelId` (INFER-701);
+ * null when there is no such attestation or it is unsafe or invalid. The roster procedure removes the
+ * file before it changes the entry, so the value always describes what is served. Not cached.
+ */
+export function readAttestedManifest(dir: string, modelId: string, ownerUid = 0): string | null {
+  if (dir === "" || !MODEL_ID.test(modelId)) return null;
+  try {
+    const raw = JSON.parse(readRootOwnedFile(dir, `${modelId}.json`, ownerUid)) as Record<string, unknown> | null;
+    const digest = raw?.["runtimeManifestSha256"];
+    return raw?.["schema"] === 1 && raw["model"] === modelId && typeof digest === "string" && HEX64.test(digest) ? digest : null;
+  } catch {
+    return null;
+  }
+}
+
 export function clearAttestationCacheForTests(): void {
   cache.clear();
 }
