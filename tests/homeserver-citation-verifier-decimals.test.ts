@@ -135,6 +135,8 @@ describe("[INFER-724] number values at the edges", () => {
   it("takes several periods as thousands only in groups of three", () => {
     expect(matched("1234567 users", "1.234.567 users")).toBe(true);
     expect(matched("version 123", "version 1.2.3")).toBe(false);
+    expect(matched("version 1", "version 0.000.001")).toBe(false);
+    expect(matched("version 123456", "version 0.123.456")).toBe(false);
     expect(matched("version 1.2.3", "version 1.2.3")).toBe(true);
   });
 

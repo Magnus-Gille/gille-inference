@@ -118,14 +118,14 @@ const isDigitCode = (code: number): boolean => code >= 48 && code <= 57;
 /**
  * One spelling per numeric value: "2,500,000" → "2500000", "3.20" → "3.2", "007" → "7". A comma
  * between digits groups thousands; a single period is a decimal point. Several periods are
- * thousands only in the shape "1.234.567"; anything else ("10.0.0.1") is kept as written. Works on
+ * thousands only in the shape "1.234.567"; anything else ("10.0.0.1", "0.123.456") is kept as written. Works on
  * digits, never on a JavaScript number, so long totals keep their last digits.
  */
 function canonicalNumber(raw: string): string {
   let digits = raw.includes(",") ? raw.replaceAll(",", "") : raw;
   let point = digits.indexOf(".");
   if (point !== -1 && digits.includes(".", point + 1)) {
-    if (!/^\d{1,3}(?:\.\d{3})+$/.test(digits)) return digits;
+    if (!/^[1-9]\d{0,2}(?:\.\d{3})+$/.test(digits)) return digits;
     digits = digits.replaceAll(".", "");
     point = -1;
   }
