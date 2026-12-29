@@ -1,7 +1,7 @@
 import { describe, it, expect, beforeAll, afterAll, beforeEach, vi } from "vitest";
 import { createServer, type Server, type IncomingMessage, type ServerResponse } from "node:http";
 import { createServer as createNetServer, type Server as NetServer } from "node:net";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { closeDb, initDb } from "../src/db.js";
@@ -9,6 +9,7 @@ import { getRequestLog } from "../src/homeserver/request-log.js";
 import { runChatCompletion } from "../src/homeserver/mcp.js";
 import { AdmissionController } from "../src/homeserver/admission.js";
 import { loadConfig } from "../src/homeserver/config.js";
+import { LOOM_CONSTRAINT_MANIFESTS } from "../src/homeserver/loom-request-guard.js";
 
 /**
  * R6 — graceful degradation: UPSTREAM + STREAMING failure cases.
@@ -61,6 +62,8 @@ let mockMode:
 // BEFORE it finished sending all chunks — i.e. the gateway aborted the upstream fetch because the
 // client disconnected. Proves the GPU generation was cancelled, not left running to completion.
 let sseSlowInterrupted = false;
+// The last chat body that reached the upstream.
+let lastChatBody: Record<string, unknown> | null = null;
 
 // A marker string standing in for internal detail an upstream error body might carry
 // (file/model paths, host:port, stack frames). #23: it must NEVER reach the client.
@@ -80,6 +83,9 @@ function startUpstream(): Promise<void> {
         res.writeHead(200, { "content-type": "application/json" });
         res.end(JSON.stringify({ running: [] }));
         return;
+      }
+      if (req.url === "/v1/chat/completions") {
+        try { lastChatBody = JSON.parse(Buffer.concat(chunks).toString("utf8")) as Record<string, unknown>; } catch { lastChatBody = null; }
       }
       if (mockMode === "hang") {
         // Never respond — the gateway's AbortSignal.timeout fires → upstream_timeout.
@@ -265,9 +271,9 @@ let warmCatalogue: typeof import("../src/homeserver/catalogue.js").warmCatalogue
 let gatewayPort = 0;
 let stopGateway: (() => Promise<void>) | null = null;
 
-// A second, never-listening port for the connection-refused case: we bind a throwaway server,
-// capture its port, then close it so nothing is listening there.
-let deadPort = 0;
+// A never-listening port for the connection-refused case. It lies below the range that Linux and
+// macOS hand out for port 0: a port that was opened and closed here can go to a parallel test file.
+const deadPort = 23517;
 let refusedGatewayPort = 0;
 let stopRefusedGateway: (() => Promise<void>) | null = null;
 
@@ -278,21 +284,13 @@ let bodyResetPort = 0;
 let bodyResetGatewayPort = 0;
 let stopBodyResetGateway: (() => Promise<void>) | null = null;
 let runtimeDir = "";
+let attestationDir = "";
 const ORIGINAL_FEEDBACK_FILE = process.env["HOMESERVER_FEEDBACK_FILE"];
 
 beforeAll(async () => {
   runtimeDir = mkdtempSync(join(tmpdir(), "hs-degrade-test-"));
   initDb(join(runtimeDir, "test.db"));
   await startUpstream();
-
-  // Find a dead port (bind then immediately close) for the connection-refused gateway.
-  await new Promise<void>((resolve) => {
-    const probe = createServer(() => {});
-    probe.listen(0, "127.0.0.1", () => {
-      deadPort = (probe.address() as { port: number }).port;
-      probe.close(() => resolve());
-    });
-  });
 
   process.env["LMSTUDIO_BASE_URL"] = `http://127.0.0.1:${upstreamPort}/v1`;
   process.env["HOMESERVER_HOST"] = "127.0.0.1";
@@ -321,6 +319,11 @@ beforeAll(async () => {
   resetQuotaWindows = q.resetQuotaWindows;
   setConfig = cfgMod.setConfig;
   warmCatalogue = catMod.warmCatalogue;
+
+  // Every gateway below keeps its own copy of the config, so this is set before the first one.
+  attestationDir = join(runtimeDir, "attestations");
+  mkdirSync(attestationDir, { mode: 0o755 });
+  cfgMod.setConfig({ modelAttestationDir: attestationDir, modelAttestationOwnerUid: process.getuid!() });
 
   const handle = await startGateway();
   gatewayPort = handle.port;
@@ -961,6 +964,51 @@ describe("R6 graceful degradation — upstream + streaming failures", () => {
     expect([delegated.status, ((await delegated.json()) as { error: { param: string } }).error.param]).toEqual([400, "responseFormat"]);
   });
 
+  it("INFER-701: chat and /delegate send the compiled constraint while the attested package enforces it", async () => {
+    const model = "qwen4-35b-a3b-loom";
+    const k = mintKey({ alias: "loom-constraint", tier: "owner", scope: "admin" }, DEFAULTS);
+    const attest = (manifest: string) => writeFileSync(join(attestationDir, `${model}.json`), JSON.stringify({ schema: 1, model, runtimeManifestSha256: manifest }), { mode: 0o644 });
+    const json = { type: "json_object" } as const;
+    const tools = [{ type: "function", function: { name: "f", parameters: { type: "object", properties: {} } } }];
+    const table = { constraint: expect.any(String) };
+    try {
+      attest([...LOOM_CONSTRAINT_MANIFESTS][0]!);
+      for (const extra of [{ response_format: json }, { tools, tool_choice: "required" }]) {
+        const res = await chat(gatewayPort, k.plaintextKey, { model, ...extra });
+        expect(res.status).toBe(200);
+        await res.text();
+        expect(lastChatBody).toMatchObject({ ...extra, ...table });
+      }
+      const plain = await chat(gatewayPort, k.plaintextKey, { model });
+      await plain.text();
+      expect(lastChatBody).not.toHaveProperty("constraint");
+      const stop = await chat(gatewayPort, k.plaintextKey, { model, stop: ["END"] });
+      expect([stop.status, ((await stop.json()) as { error: { param: string } }).error.param]).toEqual([400, "stop"]);
+
+      mockMode = "sse-complete";
+      const explicit = await delegateReq(k.plaintextKey, { prompt: "x", modelId: model, responseFormat: json });
+      expect(explicit.status).toBe(200);
+      await explicit.text();
+      expect(lastChatBody).toMatchObject({ response_format: json, ...table });
+      // A task type that implies JSON: with its table here, without a format on the stock package.
+      const implied = () => delegateReq(k.plaintextKey, { prompt: "x", modelId: model, taskType: "triage" });
+      await (await implied()).text();
+      expect(lastChatBody).toMatchObject({ response_format: json, ...table });
+      attest("0".repeat(64));
+      lastChatBody = null;
+      await (await implied()).text();
+      expect(lastChatBody).toMatchObject({ model });
+      expect(lastChatBody).not.toHaveProperty("response_format");
+      expect(lastChatBody).not.toHaveProperty("constraint");
+      const refused = await chat(gatewayPort, k.plaintextKey, { model, response_format: json });
+      expect(refused.status).toBe(400);
+      await refused.text();
+    } finally {
+      mockMode = "ok";
+      rmSync(join(attestationDir, `${model}.json`), { force: true });
+    }
+  });
+
   it("#14 /delegate missing prompt → 400 invalid_request_error param=prompt", async () => {
     const k = mintKey({ alias: "del-noprompt", tier: "owner", scope: "admin" }, DEFAULTS);
     const res = await delegateReq(k.plaintextKey, {});
@@ -1083,6 +1131,20 @@ describe("R6 graceful degradation — MCP runChatCompletion upstream failures", 
     });
     expect(await ask("qwen4-35b-a3b-loom")).toMatchObject({ ok: false, code: "invalid_request" });
     expect(await ask("qwen4-35b-a3b")).toMatchObject({ ok: false, code: "upstream_error" });
+  });
+
+  it("INFER-701: ask sends the compiled constraint while the attested package enforces it", async () => {
+    const model = "qwen4-35b-a3b-loom";
+    const k = mintKey({ alias: "mcp-loom-constraint", tier: "guest", creditLimit: 1_000_000 }, DEFAULTS);
+    const file = join(attestationDir, `${model}.json`);
+    writeFileSync(file, JSON.stringify({ schema: 1, model, runtimeManifestSha256: [...LOOM_CONSTRAINT_MANIFESTS][0] }), { mode: 0o644 });
+    const cfg = { ...loadConfig(), lmStudioBaseUrl: `http://127.0.0.1:${upstreamPort}/v1` };
+    const controller = new AdmissionController({ maxInflight: 2, ownerQueueMaxMs: 1000, retryAfterAtCapSeconds: 2 });
+    expect(await runChatCompletion(makePrincipal(lookupKey(k.plaintextKey)!), cfg, controller, noopInflight, {
+      model, messages: [{ role: "user", content: "hi" }], maxTokens: 16, responseFormat: { type: "json_object" },
+    })).toMatchObject({ ok: true });
+    expect(lastChatBody).toMatchObject({ response_format: { type: "json_object" }, constraint: expect.any(String) });
+    rmSync(file);
   });
 
   it("connection refused → ok:false upstream_error, credits reconciled to 0", async () => {

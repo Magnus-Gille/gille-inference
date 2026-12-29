@@ -3,7 +3,7 @@ import { execFileSync, spawnSync } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { ERRORS, parseArgs, runGuide } from "../scripts/deploy-guide.mjs";
+import { ERRORS, describeCommit, parseArgs, readActivity, runGuide } from "../scripts/deploy-guide.mjs";
 
 // Real git and real child processes; `ssh`, `tailscale`, `m5-auth` and the release's deploy script
 // are stand-ins, so nothing here can reach the M5 or a Keychain.
@@ -32,7 +32,7 @@ function setup() {
     writeFileSync(join(bin, name), `#!/usr/bin/env bash\n${body}`);
     chmodSync(join(bin, name), 0o755);
   };
-  tool("ssh", 'echo ssh >> "$HOME/ssh.log"; [ ! -e "$HOME/ssh-down" ] || exit 255\ncat "$HOME/live" 2>/dev/null || echo none\n');
+  tool("ssh", 'echo ssh >> "$HOME/ssh.log"; [ ! -e "$HOME/ssh-down" ] || exit 255\ncase "$*" in *activity.json*) cat "$HOME/activity"; exit;; esac\ncat "$HOME/live" 2>/dev/null || echo none\n');
   tool("tailscale", "echo 100.64.0.10\n");
   tool("m5-auth", `if [ "\${1:-}" = --check ]; then exit "$(cat "$HOME/auth" 2>/dev/null || echo 0)"; fi\nprintf %s ${KEY}\n`);
   const git = (...args: string[]) => execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@example.com", ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
@@ -71,6 +71,11 @@ function setup() {
   return { home, repo, first, second, unmerged, lines, stateDir, guide, deployLog, journal, worktrees };
 }
 
+/** What the read-only look at the M5 prints: units, a separator, the M5's clock and the activity file. */
+const activityText = (fields = {}, units = "") => `${units}\n---\n1000\n${JSON.stringify({
+  schema: "home-gateway-activity/v1", written_at_ms: 990_000, inflight: 0, queued: 0, async_jobs: 0, model_hold: false, maintenance: "off", ...fields,
+})}\n`;
+
 const modes = (log: string[]) => log.map((line) => line.split(" ")[0].slice(5));
 const live12 = (sha: string) => sha.slice(0, 12);
 
@@ -80,10 +85,61 @@ describe("guided gateway deploy", () => {
     await s.guide(["plan", s.second]);
     expect(modes(s.deployLog())).toEqual(["dry-run"]);
     expect(s.deployLog()[0]).toContain("key=none");
+    expect(s.deployLog()[0]).toContain("health=http://100.64.0.10:8080/healthz");
     const text = s.lines.join("\n");
     expect(text).toContain("second release");
     expect(text).toContain(`run ${s.second} --live ${live12(s.first)}`);
     expect(s.worktrees()).toBe(1);
+  });
+
+  it("plan says what is going on, and does not depend on knowing it", async () => {
+    const s = setup();
+    const plan = async () => { s.lines.length = 0; await s.guide(["plan", s.second]); return s.lines.join("\n"); };
+    expect(await plan()).toContain("Pågår nu:     okänt");
+    writeFileSync(join(s.home, "activity"), activityText());
+    expect(await plan()).toContain("Pågår nu:     inget som stoppar");
+    writeFileSync(join(s.home, "activity"), activityText({ model_hold: true, inflight: 2 }, "canary-x.service loaded active running Canary\n"));
+    const busy = await plan();
+    expect(busy).toContain("Pågår nu:     canary-x.service, en modellspärr");
+    expect(busy).toContain("kan stoppas så länge");
+    expect(busy).toContain("OBS: 2 anrop");
+    expect(modes(s.deployLog())).toEqual(["dry-run", "dry-run", "dry-run"]);
+  });
+
+  it("trusts only a fresh and complete activity file", () => {
+    expect(readActivity(activityText())).toEqual({ blocking: [], notes: [] });
+    // null: a job store could not be read, which is not the same as no jobs.
+    expect(readActivity(activityText({ maintenance: "exclusive", async_jobs: null }))).toEqual({ blocking: ["en exklusiv underhållsspärr"], notes: [expect.stringContaining("det går inte att se")] });
+    expect(readActivity(activityText({ maintenance: "guest" }))).toEqual({ blocking: [], notes: [expect.stringContaining("gästerna")] });
+    expect(readActivity(activityText({}, "canary-a\\x2db.service loaded\n\u25cf odd\n"))?.blocking).toEqual(["canary-a\\x2db.service", "en okänd enhet"]);
+    for (const bad of ["", "\n---\n1000\n", activityText({ written_at_ms: 900_000 }), activityText({ schema: "other" }), activityText({ maintenance: "maybe" }), activityText({ model_hold: undefined }), activityText({ queued: "1" })]) {
+      expect(readActivity(bad), bad).toBeUndefined();
+    }
+  });
+
+  it("names a merged pull request by its title", () => {
+    expect(describeCommit("abc1234", "Merge pull request #12 from me/branch", "\nExplain the change\n\nMore")).toBe("abc1234 Explain the change (#12)");
+    expect(describeCommit("abc1234", "Merge pull request #12 from me/branch", "")).toBe("abc1234 Merge pull request #12 from me/branch");
+    expect(describeCommit("abc1234", "feat: squashed (#13)", "Details")).toBe("abc1234 feat: squashed (#13)");
+    expect(describeCommit("abc1234", "Merge pull request #12 from me/branch", "\u001b[2JSafe\u202e title\r")).toBe("abc1234 [2JSafe title (#12)");
+  });
+
+  it("lists commits whose text holds the separators", async () => {
+    const s = setup();
+    execFileSync("git", ["-C", s.repo, "checkout", "-q", "-B", "main", s.second]);
+    execFileSync("git", ["-C", s.repo, "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "--allow-empty", "-m", "odd one", "-m", "body \u001e tail \u001f end"]);
+    execFileSync("git", ["-C", s.repo, "push", "-q", "origin", "main"], { stdio: "ignore" });
+    const sha = execFileSync("git", ["-C", s.repo, "rev-parse", "HEAD"], { encoding: "utf8" }).trim();
+    await s.guide(["plan", sha]);
+    expect(s.lines.join("\n")).toMatch(/Tillkommer \(2\):\n {2}[0-9a-f]+ odd one\n {2}[0-9a-f]+ second release/);
+  });
+
+  it("does not deploy after Ctrl-C while it looks at the M5", async () => {
+    const s = setup();
+    // The terminal signals the guide and its child; ssh then fails, which the look itself tolerates.
+    writeFileSync(join(s.home, "bin", "ssh"), '#!/usr/bin/env bash\ncase "$*" in *activity.json*) kill -INT "$PPID"; sleep 0.3; exit 130;; esac\ncat "$HOME/live"\n');
+    await expect(s.guide(["run", s.second, "--live", live12(s.first), "--approved-by-chat", "cmsg_example123"])).rejects.toMatchObject({ code: "INTERRUPTED" });
+    expect(s.deployLog()).toEqual([]);
   });
 
   it("run deploys from a worktree at the release, gives the key to that child only, and hides it", async () => {

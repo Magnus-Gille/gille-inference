@@ -1,0 +1,1254 @@
+{
+  "preset": "vision-mtp-256k",
+  "sdk": {
+    "version": "0.3.0",
+    "commit": "e2c41a720363911c04606ce0f4417e2d55630352",
+    "build": "deploy/canary/loom/loom-serve-prefix/README.md"
+  },
+  "files": [
+    {
+      "path": "bin/loom-serve",
+      "bytes": 20323544,
+      "sha256": "8abc4c36ae08f85326b3908d08aa69a9ccab51f2e95cd596f345f67f251c08bf",
+      "linkFrom": "/home/magnus/loom/build/loom-serve-0.3.0-prefix"
+    },
+    {
+      "path": "package/llm_config.json",
+      "bytes": 8294,
+      "sha256": "c6ccba764cf4501f1726e372789f438a7d9f500ddf70649bf2960247f084958b",
+      "url": "https://huggingface.co/loom-fun/Qwen4-35B-A3B-UD-Q4_K_XL-loom/resolve/da3648458a5fd85b7e354a98f38bb69aec30bc90/llm_config.json",
+      "linkFrom": "/home/magnus/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-sdk-0.3.0/package/llm_config.json"
+    },
+    {
+      "path": "package/model.json",
+      "bytes": 28211,
+      "sha256": "c7faf1dcdcb74365e4ef66f9771c151a31f7f407e7870c0e5f9eec84449bad7c",
+      "repoFile": "deploy/canary/loom/qwen4-json-package/model.json"
+    },
+    {
+      "path": "package/parameter/Qwen4-35B-A3B-DFlash2-Q8_0.gguf",
+      "bytes": 420178784,
+      "sha256": "5f3749e9b08b03a3de426dd5bdbc847bb156aaf9b170297aafafcb8bb6a18581",
+      "url": "https://huggingface.co/loom-fun/Qwen4-35B-A3B-dflash2-GGUF/resolve/fa5e3c75a6f798427e28345ae7716dc4c0af20f9/Qwen4-35B-A3B-DFlash2-Q8_0.gguf",
+      "linkFrom": "/home/magnus/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-sdk-0.3.0/package/parameter/Qwen4-35B-A3B-DFlash2-Q8_0.gguf"
+    },
+    {
+      "path": "package/parameter/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+      "bytes": 24719106144,
+      "sha256": "df7f699db92f4950ec820c89925eb40d912ea6a4c3f0388610b37ffe8a9421e6",
+      "url": "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/400b9113d44de8dfb8541a690aebbeaf8f597d3b/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+      "linkFrom": "/home/magnus/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-sdk-0.3.0/package/parameter/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf"
+    },
+    {
+      "path": "package/parameter/Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf",
+      "bytes": 11520258240,
+      "sha256": "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4",
+      "url": "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/400b9113d44de8dfb8541a690aebbeaf8f597d3b/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf",
+      "linkFrom": "/home/magnus/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-sdk-0.3.0/package/parameter/Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf"
+    },
+    {
+      "path": "package/parameter/mmproj-BF16.gguf",
+      "bytes": 902822144,
+      "sha256": "db3ccef727493272bd338ca87a3e186caaf5fe442118de1c561f7e07ac15a70e",
+      "url": "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/400b9113d44de8dfb8541a690aebbeaf8f597d3b/mmproj-BF16.gguf",
+      "linkFrom": "/home/magnus/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-sdk-0.3.0/package/parameter/mmproj-BF16.gguf"
+    },
+    {
+      "path": "package/parameter/mtp-Qwen4-35B-A3B-Q8_0.gguf",
+      "bytes": 2006805984,
+      "sha256": "09ee7bbed8eb6e8108c4d5eadbfb34f24e899a74ebae65a6675e7b0d660d7cf6",
+      "url": "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/400b9113d44de8dfb8541a690aebbeaf8f597d3b/MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf",
+      "linkFrom": "/home/magnus/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-sdk-0.3.0/package/parameter/mtp-Qwen4-35B-A3B-Q8_0.gguf"
+    },
+    {
+      "path": "package/program/attention.loom",
+      "bytes": 2437,
+      "sha256": "53ded0ffe2c21affd092a2c60a1edbd54417c8a17a0d116932aea36247cd01fc",
+      "url": "https://huggingface.co/loom-fun/Qwen4-35B-A3B-UD-Q4_K_XL-loom/resolve/da3648458a5fd85b7e354a98f38bb69aec30bc90/program/attention.loom",
+      "linkFrom": "/home/magnus/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-sdk-0.3.0/package/program/attention.loom"
+    },
+    {
+      "path": "package/program/config.loom",
+      "bytes": 8188,
+      "sha256": "221f63f2dfcd3d171c46d27082b89a0620f72ca1e9566c8c774463692ce77e70",
+      "url": "https://huggingface.co/loom-fun/Qwen4-35B-A3B-UD-Q4_K_XL-loom/resolve/da3648458a5fd85b7e354a98f38bb69aec30bc90/program/config.loom",
+      "linkFrom": "/home/magnus/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-sdk-0.3.0/package/program/config.loom"
+    },
+    {
+      "path": "package/program/dflash_propose.loom",
+      "bytes": 37528,
+      "sha256": "054c75951e9fb87dbee5821f827eaec6b4a8a954ff4abc2bcbe94d1e2d3e0ecf",
+      "url": "https://huggingface.co/loom-fun/Qwen4-35B-A3B-UD-Q4_K_XL-loom/resolve/da3648458a5fd85b7e354a98f38bb69aec30bc90/program/dflash_propose.loom",
+      "linkFrom": "/home/magnus/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-sdk-0.3.0/package/program/dflash_propose.loom"
+    },
+    {
+      "path": "package/program/dflash_propose_q4k.loom",
+      "bytes": 20037,
+      "sha256": "735e44e5d476c3c84a8a21c9ace1f860ab782ff3c850f30f5249c2ecedad6c35",
+      "url": "https://huggingface.co/loom-fun/Qwen4-35B-A3B-UD-Q4_K_XL-loom/resolve/da3648458a5fd85b7e354a98f38bb69aec30bc90/program/dflash_propose_q4k.loom",
+      "linkFrom": "/home/magnus/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-sdk-0.3.0/package/program/dflash_propose_q4k.loom"
+    },
+    {
+      "path": "package/program/dflash_sketch_weights.loom",
+      "bytes": 1585,
+      "sha256": "f44d6229e6dfa9c10f5a0f89496ef246615b153cb835a2107add8796c936b6a2",
+      "url": "https://huggingface.co/loom-fun/Qwen4-35B-A3B-UD-Q4_K_XL-loom/resolve/da3648458a5fd85b7e354a98f38bb69aec30bc90/program/dflash_sketch_weights.loom",
+      "linkFrom": "/home/magnus/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-sdk-0.3.0/package/program/dflash_sketch_weights.loom"
+    },
+    {
+      "path": "package/program/dflash_warm.loom",
+      "bytes": 6975,
+      "sha256": "7853c3f18bbe5204912d8a59f7d0b3e149b8041050ec88e6c81d25ab58ad560c",
+      "url": "https://huggingface.co/loom-fun/Qwen4-35B-A3B-UD-Q4_K_XL-loom/resolve/da3648458a5fd85b7e354a98f38bb69aec30bc90/program/dflash_warm.loom",
+      "linkFrom": "/home/magnus/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-sdk-0.3.0/package/program/dflash_warm.loom"
+    },
+    {
+      "path": "package/program/dflash_warm_q4k.loom",
+      "bytes": 7177,
+      "sha256": "7db343f59bf03a4545e9e313b12cfecad919e1d6ffafabaaa44b0dc1e5a46afe",
+      "url": "https://huggingface.co/loom-fun/Qwen4-35B-A3B-UD-Q4_K_XL-loom/resolve/da3648458a5fd85b7e354a98f38bb69aec30bc90/program/dflash_warm_q4k.loom",
+      "linkFrom": "/home/magnus/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-sdk-0.3.0/package/program/dflash_warm_q4k.loom"
+    },
+    {
+      "path": "package/program/dflash_weights.loom",
+      "bytes": 432,
+      "sha256": "72736b89cb88fc950774fd02d19b3117eaac2bacfadc08b5838c239bc3f0f214",
+      "url": "https://huggingface.co/loom-fun/Qwen4-35B-A3B-UD-Q4_K_XL-loom/resolve/da3648458a5fd85b7e354a98f38bb69aec30bc90/program/dflash_weights.loom",
+      "linkFrom": "/home/magnus/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-sdk-0.3.0/package/program/dflash_weights.loom"
+    },
+    {
+      "path": "package/program/dispatch/capture.loom",
+      "bytes": 6030,
+      "sha256": "074d747ef6adc8f6111e726e0eaf4a17a961c8e13a88c6d51cd35dadebc8f8f8",
+      "url": "https://huggingface.co/loom-fun/Qwen4-35B-A3B-UD-Q4_K_XL-loom/resolve/da3648458a5fd85b7e354a98f38bb69aec30bc90/program/dispatch/capture.loom",
+      "linkFrom": "/home/magnus/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-sdk-0.3.0/package/program/dispatch/capture.loom"
+    },
+    {
+      "path": "package/program/dispatch/embedding.loom",
+      "bytes": 644,
+      "sha256": "27f2d73ca053b7b35c6095ba61dd6f33c7480e836e05c0a4b5e3a47171394c25",
+      "url": "https://huggingface.co/loom-fun/Qwen4-35B-A3B-UD-Q4_K_XL-loom/resolve/da3648458a5fd85b7e354a98f38bb69aec30bc90/program/dispatch/embedding.loom",
+      "linkFrom": "/home/magnus/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-sdk-0.3.0/package/program/dispatch/embedding.loom"
+    },
+    {
+      "path": "package/program/dispatch/experts.loom",
+      "bytes": 48547,
+      "sha256": "7a63d163e567495a7301a8496d7407b7e851e4e24c92cd7c6cb5250446e6c2b0",
+      "url": "https://huggingface.co/loom-fun/Qwen4-35B-A3B-UD-Q4_K_XL-loom/resolve/da3648458a5fd85b7e354a98f38bb69aec30bc90/program/dispatch/experts.loom",
+      "linkFrom": "/home/magnus/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-sdk-0.3.0/package/program/dispatch/experts.loom"
+    },
+    {
+      "path": "package/program/dispatch/gdn.loom",
+      "bytes": 38271,
+      "sha256": "d30ce0cb52dd0286d878afd73a0ac256cfaf3a6ca7468d0e781e09a7b529ffb1",
+      "url": "https://huggingface.co/loom-fun/Qwen4-35B-A3B-UD-Q4_K_XL-loom/resolve/da3648458a5fd85b7e354a98f38bb69aec30bc90/program/dispatch/gdn.loom",
+      "linkFrom": "/home/magnus/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-sdk-0.3.0/package/program/dispatch/gdn.loom"
+    },
+    {
+      "path": "package/program/dispatch/gdn_fusion.loom",
+      "bytes": 2462,
+      "sha256": "15ca3982201326e1704d12d5bba689ed22f4b64f08fe970b8fd4966b1f3e018e",
+      "url": "https://huggingface.co/loom-fun/Qwen4-35B-A3B-UD-Q4_K_XL-loom/resolve/da3648458a5fd85b7e354a98f38bb69aec30bc90/program/dispatch/gdn_fusion.loom",
+      "linkFrom": "/home/magnus/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-sdk-0.3.0/package/program/dispatch/gdn_fusion.loom"
+    },
+    {
+      "path": "package/program/dispatch/hyperconnection.loom",
+      "bytes": 33961,
+      "sha256": "2350f750d49a69148e14652b11337fdea330e5e934bb8403670271782d44aa85",
+      "url": "https://huggingface.co/loom-fun/Qwen4-35B-A3B-UD-Q4_K_XL-loom/resolve/da3648458a5fd85b7e354a98f38bb69aec30bc90/program/dispatch/hyperconnection.loom",
+      "linkFrom": "/home/magnus/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-sdk-0.3.0/package/program/dispatch/hyperconnection.loom"
+    },
+    {
+      "path": "package/program/dispatch/ple_consumer.loom",
+      "bytes": 2671,
+      "sha256": "db7763d37a8222587720180570095931c2562f5d7e57ef45352feadebd6cf22b",
+      "url": "https://huggingface.co/loom-fun/Qwen4-35B-A3B-UD-Q4_K_XL-loom/resolve/da3648458a5fd85b7e354a98f38bb69aec30bc90/program/dispatch/ple_consumer.loom",
+      "linkFrom": "/home/magnus/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-sdk-0.3.0/package/program/dispatch/ple_consumer.loom"
+    },
+    {
+      "path": "package/program/dispatch/ple_hash.loom",
+      "bytes": 1942,
+      "sha256": "47aea288990be00b3a6bc1c07e98a0125b7924e09461ba2900c6ac51c9efff47",
+      "url": "https://huggingface.co/loom-fun/Qwen4-35B-A3B-UD-Q4_K_XL-loom/resolve/da3648458a5fd85b7e354a98f38bb69aec30bc90/program/dispatch/ple_hash.loom",
+      "linkFrom": "/home/magnus/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-sdk-0.3.0/package/program/dispatch/ple_hash.loom"
+    },
+    {
+      "path": "package/program/dispatch/ple_lookup.loom",
+      "bytes": 679,
+      "sha256": "06699fdaede3d1d4d5181c43c8266090a829e600c3fc1237298dc81b4b270f31",
+      "url": "https://huggingface.co/loom-fun/Qwen4-35B-A3B-UD-Q4_K_XL-loom/resolve/da3648458a5fd85b7e354a98f38bb69aec30bc90/program/dispatch/ple_lookup.loom",
+      "linkFrom": "/home/magnus/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-sdk-0.3.0/package/program/dispatch/ple_lookup.loom"
+    },
+    {
+      "path": "package/program/dispatch/projection.loom",
+      "bytes": 21910,
+      "sha256": "b0159ea14163cf2cc4a028169ba063c0ebd2925b60a56be06afbc410791aed8a",
+      "url": "https://huggingface.co/loom-fun/Qwen4-35B-A3B-UD-Q4_K_XL-loom/resolve/da3648458a5fd85b7e354a98f38bb69aec30bc90/program/dispatch/projection.loom",
+      "linkFrom": "/home/magnus/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-sdk-0.3.0/package/program/dispatch/projection.loom"
+    },
+    {
+      "path": "package/program/dispatch/qsa_split_attention.loom",
+      "bytes": 5695,
+      "sha256": "a0a6c37dd1456abd8784f94dcedcd4b0e472b98faa1ad431d075954ddfc95ce9",
+      "url": "https://huggingface.co/loom-fun/Qwen4-35B-A3B-UD-Q4_K_XL-loom/resolve/da3648458a5fd85b7e354a98f38bb69aec30bc90/program/dispatch/qsa_split_attention.loom",
+      "linkFrom": "/home/magnus/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-sdk-0.3.0/package/program/dispatch/qsa_split_attention.loom"
+    },
+    {
+      "path": "package/program/dispatch/routing.loom",
+      "bytes": 14550,
+      "sha256": "3f0b78ec80e00b012559d5a78ddf6f358f6d9fc71840e8eef8e2bdaa5a72b296",
+      "url": "https://huggingface.co/loom-fun/Qwen4-35B-A3B-UD-Q4_K_XL-loom/resolve/da3648458a5fd85b7e354a98f38bb69aec30bc90/program/dispatch/routing.loom",
+      "linkFrom": "/home/magnus/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-sdk-0.3.0/package/program/dispatch/routing.loom"
+    },
+    {
+      "path": "package/program/dispatch/vision.loom",
+      "bytes": 19445,
+      "sha256": "a4c8db8e7913f9699a8ebbeefa401570db766d17bd7d233dcd4dfb8ec80eee76",
+      "url": "https://huggingface.co/loom-fun/Qwen4-35B-A3B-UD-Q4_K_XL-loom/resolve/da3648458a5fd85b7e354a98f38bb69aec30bc90/program/dispatch/vision.loom",
+      "linkFrom": "/home/magnus/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-sdk-0.3.0/package/program/dispatch/vision.loom"
+    },
+    {
+      "path": "package/program/dispatch/weights_prepare.loom",
+      "bytes": 4442,
+      "sha256": "860b5b24317aba0701732c6bf6197d3f7f348bad1ab66c7907992dd918a79268",
+      "url": "https://huggingface.co/loom-fun/Qwen4-35B-A3B-UD-Q4_K_XL-loom/resolve/da3648458a5fd85b7e354a98f38bb69aec30bc90/program/dispatch/weights_prepare.loom",
+      "linkFrom": "/home/magnus/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-sdk-0.3.0/package/program/dispatch/weights_prepare.loom"
+    },
+    {
+      "path": "package/program/epoch.loom",
+      "bytes": 36580,
+      "sha256": "ad53f1e0fb931846b37055e42e5b4b815a7fe6de0c0b7ce0a4166bc411f8329a",
+      "repoFile": "deploy/canary/loom/qwen4-json-package/program/epoch.loom"
+    },
+    {
+      "path": "package/program/ffn.loom",
+      "bytes": 3840,
+      "sha256": "1f0d9888ca188575b14b86288df29ef1503e24e9c16abddc4ed88b9f8cd94b48",
+      "url": "https://huggingface.co/loom-fun/Qwen4-35B-A3B-UD-Q4_K_XL-loom/resolve/da3648458a5fd85b7e354a98f38bb69aec30bc90/program/ffn.loom",
+      "linkFrom": "/home/magnus/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-sdk-0.3.0/package/program/ffn.loom"
+    },
+    {
+      "path": "package/program/head.loom",
+      "bytes": 108999,
+      "sha256": "c3ba41d87923718a21b4ddbd20b6f2159f03f6c79b7861cb69a85e1361f6f53f",
+      "repoFile": "deploy/canary/loom/qwen4-json-package/program/head.loom"
+    },
+    {
+      "path": "package/program/hybrid_router.loom",
+      "bytes": 19955,
+      "sha256": "c44be7d84fd32f0f368cc78d76fd43f86f8416573e8b7e6a4139b257137a03d4",
+      "url": "https://huggingface.co/loom-fun/Qwen4-35B-A3B-UD-Q4_K_XL-loom/resolve/da3648458a5fd85b7e354a98f38bb69aec30bc90/program/hybrid_router.loom",
+      "linkFrom": "/home/magnus/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-sdk-0.3.0/package/program/hybrid_router.loom"
+    },
+    {
+      "path": "package/program/hybrid_warm.loom",
+      "bytes": 17554,
+      "sha256": "df51769dc4342818fd49edd3e8e3960c7a57956198b4a57fba3deebd1610b3ea",
+      "url": "https://huggingface.co/loom-fun/Qwen4-35B-A3B-UD-Q4_K_XL-loom/resolve/da3648458a5fd85b7e354a98f38bb69aec30bc90/program/hybrid_warm.loom",
+      "linkFrom": "/home/magnus/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-sdk-0.3.0/package/program/hybrid_warm.loom"
+    },
+    {
+      "path": "package/program/identity.loom",
+      "bytes": 258,
+      "sha256": "25bcd1efbb86eff61b12361c0d028f094cba57b5c6eeb936d7dcd70371297d63",
+      "url": "https://huggingface.co/loom-fun/Qwen4-35B-A3B-UD-Q4_K_XL-loom/resolve/da3648458a5fd85b7e354a98f38bb69aec30bc90/program/identity.loom",
+      "linkFrom": "/home/magnus/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-sdk-0.3.0/package/program/identity.loom"
+    },
+    {
+      "path": "package/program/kernel/constraint.loom",
+      "bytes": 6497,
+      "sha256": "2c0e4445dbb8b950f70d167e2ea455cac9f035c5ba2d1ac893328e436e1f90a8",
+      "repoFile": "deploy/canary/loom/qwen4-json-package/program/kernel/constraint.loom"
+    },
+    {
+      "path": "package/program/kernel/dflash_attn_lds.loom",
+      "bytes": 29661,
+      "sha256": "5a8bcd1e3a75ead32d61ef09f314e4c5e9296257177eb2a9ce3c5500cb43b17e",
+      "url": "https://huggingface.co/loom-fun/Qwen4-35B-A3B-UD-Q4_K_XL-loom/resolve/da3648458a5fd85b7e354a98f38bb69aec30bc90/program/kernel/dflash_attn_lds.loom",
+      "linkFrom": "/home/magnus/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-sdk-0.3.0/package/program/kernel/dflash_attn_lds.loom"
+    },
+    {
+      "path": "package/program/kernel/dflash_ops.loom",
+      "bytes": 76684,
+      "sha256": "14415d68def3ed9b4578b3e831cf534452c12fc5bac7eef7e3020b783c59c8a4",
+      "url": "https://huggingface.co/loom-fun/Qwen4-35B-A3B-UD-Q4_K_XL-loom/resolve/da3648458a5fd85b7e354a98f38bb69aec30bc90/program/kernel/dflash_ops.loom",
+      "linkFrom": "/home/magnus/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-sdk-0.3.0/package/program/kernel/dflash_ops.loom"
+    },
+    {
+      "path": "package/program/kernel/dflash_q4k.loom",
+      "bytes": 27011,
+      "sha256": "6e7471af1e4aca4191d7c5927e6736f215f5c454b48683982c1962a863194c71",
+      "url": "https://huggingface.co/loom-fun/Qwen4-35B-A3B-UD-Q4_K_XL-loom/resolve/da3648458a5fd85b7e354a98f38bb69aec30bc90/program/kernel/dflash_q4k.loom",
+      "linkFrom": "/home/magnus/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-sdk-0.3.0/package/program/kernel/dflash_q4k.loom"
+    },
+    {
+      "path": "package/program/kernel/dflash_selector.loom",
+      "bytes": 52531,
+      "sha256": "152f20427f9b53ec7e9238606ddeba6f83110a305fb868ef53bf150a1a32d622",
+      "url": "https://huggingface.co/loom-fun/Qwen4-35B-A3B-UD-Q4_K_XL-loom/resolve/da3648458a5fd85b7e354a98f38bb69aec30bc90/program/kernel/dflash_selector.loom",
+      "linkFrom": "/home/magnus/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-sdk-0.3.0/package/program/kernel/dflash_selector.loom"
+    },
+    {
+      "path": "package/program/kernel/dflash_sketch.loom",
+      "bytes": 72116,
+      "sha256": "1f369a09df05075b5568a3a4578da7c77a639bb935a2767e1cab353bde60e823",
+      "url": "https://huggingface.co/loom-fun/Qwen4-35B-A3B-UD-Q4_K_XL-loom/resolve/da3648458a5fd85b7e354a98f38bb69aec30bc90/program/kernel/dflash_sketch.loom",
+      "linkFrom": "/home/magnus/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-sdk-0.3.0/package/program/kernel/dflash_sketch.loom"
+    },
+    {
+      "path": "package/program/kernel/dflash_wmma_le8.loom",
+      "bytes": 62020,
+      "sha256": "23cb6aaca4ea5f474f5bbfa4134dc845689f250e26698ee8d2de7cec92588e55",
+      "url": "https://huggingface.co/loom-fun/Qwen4-35B-A3B-UD-Q4_K_XL-loom/resolve/da3648458a5fd85b7e354a98f38bb69aec30bc90/program/kernel/dflash_wmma_le8.loom",
+      "linkFrom": "/home/magnus/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-sdk-0.3.0/package/program/kernel/dflash_wmma_le8.loom"
+    },
+    {
+      "path": "package/program/kernel/draft_vocab.loom",
+      "bytes": 18716,
+      "sha256": "90940dd20c5db0dbbbfa025871f77176ba8cd57c7e3ec880d32971416cc3cfe5",
+      "url": "https://huggingface.co/loom-fun/Qwen4-35B-A3B-UD-Q4_K_XL-loom/resolve/da3648458a5fd85b7e354a98f38bb69aec30bc90/program/kernel/draft_vocab.loom",
+      "linkFrom": "/home/magnus/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-sdk-0.3.0/package/program/kernel/draft_vocab.loom"
+    },
+    {
+      "path": "package/program/kernel/embedding.loom",
+      "bytes": 10352,
+      "sha256": "7f1d120101058d2c63096c90abb87222cdb94cd1172b3d97f7fd9fefe9253701",
+      "url": "https://huggingface.co/loom-fun/Qwen4-35B-A3B-UD-Q4_K_XL-loom/resolve/da3648458a5fd85b7e354a98f38bb69aec30bc90/program/kernel/embedding.loom",
+      "linkFrom": "/home/magnus/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-sdk-0.3.0/package/program/kernel/embedding.loom"
+    },
+    {
+      "path": "package/program/kernel/expert_block.loom",
+      "bytes": 95664,
+      "sha256": "b7792069a0d4f62be7704902b0c67de32fc649c8770f4c3c7e266c4134512f1e",
+      "url": "https://huggingface.co/loom-fun/Qwen4-35B-A3B-UD-Q4_K_XL-loom/resolve/da3648458a5fd85b7e354a98f38bb69aec30bc90/program/kernel/expert_block.loom",
+      "linkFrom": "/home/magnus/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-sdk-0.3.0/package/program/kernel/expert_block.loom"
+    },
+    {
+      "path": "package/program/kernel/expert_buckets.loom",
+      "bytes": 153185,
+      "sha256": "131070de9ad2e74294d2123c9b667b6fe7a903aa6460f905fc68ece656f4327a",
+      "url": "https://huggingface.co/loom-fun/Qwen4-35B-A3B-UD-Q4_K_XL-loom/resolve/da3648458a5fd85b7e354a98f38bb69aec30bc90/program/kernel/expert_buckets.loom",
+      "linkFrom": "/home/magnus/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-sdk-0.3.0/package/program/kernel/expert_buckets.loom"
+    },
+    {
+      "path": "package/program/kernel/expert_buckets_f16.loom",
+      "bytes": 96165,
+      "sha256": "5bf1e564c712995bce50dfbe7baad6bd1240e1e4842698390b207df90b8abf2d",
+      "url": "https://huggingface.co/loom-fun/Qwen4-35B-A3B-UD-Q4_K_XL-loom/resolve/da3648458a5fd85b7e354a98f38bb69aec30bc90/program/kernel/expert_buckets_f16.loom",
+      "linkFrom": "/home/magnus/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-sdk-0.3.0/package/program/kernel/expert_buckets_f16.loom"
+    },
+    {
+      "path": "package/program/kernel/expert_down.loom",
+      "bytes": 112742,
+      "sha256": "db93128222c354c28925df9eaab92672234e6087c2e75efe73d0fa1f09fe5f03",
+      "url": "https://huggingface.co/loom-fun/Qwen4-35B-A3B-UD-Q4_K_XL-loom/resolve/da3648458a5fd85b7e354a98f38bb69aec30bc90/program/kernel/expert_down.loom",
+      "linkFrom": "/home/magnus/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-sdk-0.3.0/package/program/kernel/expert_down.loom"
+    },
+    {
+      "path": "package/program/kernel/expert_matrix.loom",
+      "bytes": 64000,
+      "sha256": "d54ebe2f47627157e4e56c90a072e84edbf0b63b66a52ddcc76af857507522ed",
+      "url": "https://huggingface.co/loom-fun/Qwen4-35B-A3B-UD-Q4_K_XL-loom/resolve/da3648458a5fd85b7e354a98f38bb69aec30bc90/program/kernel/expert_matrix.loom",
+      "linkFrom": "/home/magnus/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-sdk-0.3.0/package/program/kernel/expert_matrix.loom"
+    },
+    {
+      "path": "package/program/kernel/experts.loom",
+      "bytes": 25847,
+      "sha256": "0d7f5d7d77a349165e143f2956aa5edfa6873983ec9bb52740e0876a3fa6a2e3",
+      "url": "https://huggingface.co/loom-fun/Qwen4-35B-A3B-UD-Q4_K_XL-loom/resolve/da3648458a5fd85b7e354a98f38bb69aec30bc90/program/kernel/experts.loom",
+      "linkFrom": "/home/magnus/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-sdk-0.3.0/package/program/kernel/experts.loom"
+    },
+    {
+      "path": "package/program/kernel/f32_projection.loom",
+      "bytes": 38077,
+      "sha256": "32fe4a17ff3a3488fd16ac755688561f42bf7ea47335abd03bcbbfd83912e13a",
+      "url": "https://huggingface.co/loom-fun/Qwen4-35B-A3B-UD-Q4_K_XL-loom/resolve/da3648458a5fd85b7e354a98f38bb69aec30bc90/program/kernel/f32_projection.loom",
+      "linkFrom": "/home/magnus/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-sdk-0.3.0/package/program/kernel/f32_projection.loom"
+    },
+    {
+      "path": "package/program/kernel/gdn.loom",
+      "bytes": 33910,
+      "sha256": "c9ac39a9462a4fdf9bb086787f105cbb83fcf63066d2cdc9eb820f254ec4cfd9",
+      "url": "https://huggingface.co/loom-fun/Qwen4-35B-A3B-UD-Q4_K_XL-loom/resolve/da3648458a5fd85b7e354a98f38bb69aec30bc90/program/kernel/gdn.loom",
+      "linkFrom": "/home/magnus/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-sdk-0.3.0/package/program/kernel/gdn.loom"
+    },
+    {
+      "path": "package/program/kernel/gdn_beta_alpha_q8.loom",
+      "bytes": 8781,
+      "sha256": "93526e8f510ebc9c394670b22242ee4dcf238445ba170c8c6c3c88c2db8cdb18",
+      "url": "https://huggingface.co/loom-fun/Qwen4-35B-A3B-UD-Q4_K_XL-loom/resolve/da3648458a5fd85b7e354a98f38bb69aec30bc90/program/kernel/gdn_beta_alpha_q8.loom",
+      "linkFrom": "/home/magnus/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-sdk-0.3.0/package/program/kernel/gdn_beta_alpha_q8.loom"
+    },
+    {
+      "path": "package/program/kernel/gdn_commit_fused.loom",
+      "bytes": 76015,
+      "sha256": "c54685fe423c4d2ca2ed073cf717a75edba3fc8a841dfbb50fdbe9eca11dc9b4",
+      "url": "https://huggingface.co/loom-fun/Qwen4-35B-A3B-UD-Q4_K_XL-loom/resolve/da3648458a5fd85b7e354a98f38bb69aec30bc90/program/kernel/gdn_commit_fused.loom",
+      "linkFrom": "/home/magnus/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-sdk-0.3.0/package/program/kernel/gdn_commit_fused.loom"
+    },
+    {
+      "path": "package/program/kernel/gdn_decode.loom",
+      "bytes": 119063,
+      "sha256": "32674a83e26032ea46ae2994ab0547ed1c58d41b3e14631bc7126dfbb6c6a325",
+      "url": "https://huggingface.co/loom-fun/Qwen4-35B-A3B-UD-Q4_K_XL-loom/resolve/da3648458a5fd85b7e354a98f38bb69aec30bc90/program/kernel/gdn_decode.loom",
+      "linkFrom": "/home/magnus/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-sdk-0.3.0/package/program/kernel/gdn_decode.loom"
+    },
+    {
+      "path": "package/program/kernel/gdn_fusion.loom",
+      "bytes": 34966,
+      "sha256": "55200399096cda5a1600dff141f08565b22935fdfbad108bfe57975206c5ee0c",
+      "url": "https://huggingface.co/loom-fun/Qwen4-35B-A3B-UD-Q4_K_XL-loom/resolve/da3648458a5fd85b7e354a98f38bb69aec30bc90/program/kernel/gdn_fusion.loom",
+      "linkFrom": "/home/magnus/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-sdk-0.3.0/package/program/kernel/gdn_fusion.loom"
+    },
+    {
+      "path": "package/program/kernel/gdn_window.loom",
+      "bytes": 237738,
+      "sha256": "55618a08d7a96eade9756c7715b627a51764a2b252155dcb10e3336eb9c390ee",
+      "url": "https://huggingface.co/loom-fun/Qwen4-35B-A3B-UD-Q4_K_XL-loom/resolve/da3648458a5fd85b7e354a98f38bb69aec30bc90/program/kernel/gdn_window.loom",
+      "linkFrom": "/home/magnus/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-sdk-0.3.0/package/program/kernel/gdn_window.loom"
+    },
+    {
+      "path": "package/program/kernel/head_q6_k.loom",
+      "bytes": 82259,
+      "sha256": "f880efb0263d27514ec3d84c3ed00994c689e97ca599fc923a72dd39b7aad0e5",
+      "url": "https://huggingface.co/loom-fun/Qwen4-35B-A3B-UD-Q4_K_XL-loom/resolve/da3648458a5fd85b7e354a98f38bb69aec30bc90/program/kernel/head_q6_k.loom",
+      "linkFrom": "/home/magnus/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-sdk-0.3.0/package/program/kernel/head_q6_k.loom"
+    },
+    {
+      "path": "package/program/kernel/hyperconnection.loom",
+      "bytes": 223096,
+      "sha256": "657f23b98817862dcf387307fd61c0704813a9bd28f2547635f3bb31e5d1a10d",
+      "url": "https://huggingface.co/loom-fun/Qwen4-35B-A3B-UD-Q4_K_XL-loom/resolve/da3648458a5fd85b7e354a98f38bb69aec30bc90/program/kernel/hyperconnection.loom",
+      "linkFrom": "/home/magnus/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-sdk-0.3.0/package/program/kernel/hyperconnection.loom"
+    },
+    {
+      "path": "package/program/kernel/hyperconnection_matrix.loom",
+      "bytes": 193126,
+      "sha256": "fa789e7285d6306df6dd947f3115bf7bab932e495c3888dda05c23e02f6d3854",
+      "url": "https://huggingface.co/loom-fun/Qwen4-35B-A3B-UD-Q4_K_XL-loom/resolve/da3648458a5fd85b7e354a98f38bb69aec30bc90/program/kernel/hyperconnection_matrix.loom",
+      "linkFrom": "/home/magnus/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-sdk-0.3.0/package/program/kernel/hyperconnection_matrix.loom"
+    },
+    {
+      "path": "package/program/kernel/hyperconnection_s4.loom",
+      "bytes": 59798,
+      "sha256": "c12e007f91547d8e03b3c2fcb76446e32cdd8eabe1e3fb6ccadd137c0dd02f36",
+      "url": "https://huggingface.co/loom-fun/Qwen4-35B-A3B-UD-Q4_K_XL-loom/resolve/da3648458a5fd85b7e354a98f38bb69aec30bc90/program/kernel/hyperconnection_s4.loom",
+      "linkFrom": "/home/magnus/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-sdk-0.3.0/package/program/kernel/hyperconnection_s4.loom"
+    },
+    {
+      "path": "package/program/kernel/last_layer.loom",
+      "bytes": 13456,
+      "sha256": "909dc919d46af75859a1c836e6d71ab028f486d75698582c827b878ad64d848b",
+      "url": "https://huggingface.co/loom-fun/Qwen4-35B-A3B-UD-Q4_K_XL-loom/resolve/da3648458a5fd85b7e354a98f38bb69aec30bc90/program/kernel/last_layer.loom",
+      "linkFrom": "/home/magnus/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-sdk-0.3.0/package/program/kernel/last_layer.loom"
+    },
+    {
+      "path": "package/program/kernel/lookup.loom",
+      "bytes": 22536,
+      "sha256": "3a606dcb45a1f6df1b555bb0abc17aeb6235f1b5bcb963c904fdfd2ae1a0884f",
+      "url": "https://huggingface.co/loom-fun/Qwen4-35B-A3B-UD-Q4_K_XL-loom/resolve/da3648458a5fd85b7e354a98f38bb69aec30bc90/program/kernel/lookup.loom",
+      "linkFrom": "/home/magnus/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-sdk-0.3.0/package/program/kernel/lookup.loom"
+    },
+    {
+      "path": "package/program/kernel/lookup_cohort.loom",
+      "bytes": 30527,
+      "sha256": "c8fc55696bc5c2937a555b050d7d8b5eeefa144ffc1a26b92d287671ddd86e96",
+      "url": "https://huggingface.co/loom-fun/Qwen4-35B-A3B-UD-Q4_K_XL-loom/resolve/da3648458a5fd85b7e354a98f38bb69aec30bc90/program/kernel/lookup_cohort.loom",
+      "linkFrom": "/home/magnus/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-sdk-0.3.0/package/program/kernel/lookup_cohort.loom"
+    },
+    {
+      "path": "package/program/kernel/mtp.loom",
+      "bytes": 24973,
+      "sha256": "e6fa77adbd630c84ef2a6eb2d40323e96f0f252e35ec4c1a2a745afedaca5589",
+      "url": "https://huggingface.co/loom-fun/Qwen4-35B-A3B-UD-Q4_K_XL-loom/resolve/da3648458a5fd85b7e354a98f38bb69aec30bc90/program/kernel/mtp.loom",
+      "linkFrom": "/home/magnus/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-sdk-0.3.0/package/program/kernel/mtp.loom"
+    },
+    {
+      "path": "package/program/kernel/mtp_compact_head.loom",
+      "bytes": 173138,
+      "sha256": "620c008b8910ee9717167fc05821aa9421d6fff4185f918879ff476a0e69d7e1",
+      "url": "https://huggingface.co/loom-fun/Qwen4-35B-A3B-UD-Q4_K_XL-loom/resolve/da3648458a5fd85b7e354a98f38bb69aec30bc90/program/kernel/mtp_compact_head.loom",
+      "linkFrom": "/home/magnus/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-sdk-0.3.0/package/program/kernel/mtp_compact_head.loom"
+    },
+    {
+      "path": "package/program/kernel/mtp_matrix.loom",
+      "bytes": 8884,
+      "sha256": "b8aa5a41aa696c4adc71f7606cb08c9b22c758189416fc60de24fa7e0e7d6376",
+      "url": "https://huggingface.co/loom-fun/Qwen4-35B-A3B-UD-Q4_K_XL-loom/resolve/da3648458a5fd85b7e354a98f38bb69aec30bc90/program/kernel/mtp_matrix.loom",
+      "linkFrom": "/home/magnus/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-sdk-0.3.0/package/program/kernel/mtp_matrix.loom"
+    },
+    {
+      "path": "package/program/kernel/mtp_state.loom",
+      "bytes": 16801,
+      "sha256": "254298d6266248c0481097ff17243b37fb8432ed1a8a588dc28e7291fa5af139",
+      "url": "https://huggingface.co/loom-fun/Qwen4-35B-A3B-UD-Q4_K_XL-loom/resolve/da3648458a5fd85b7e354a98f38bb69aec30bc90/program/kernel/mtp_state.loom",
+      "linkFrom": "/home/magnus/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-sdk-0.3.0/package/program/kernel/mtp_state.loom"
+    },
+    {
+      "path": "package/program/kernel/pages.loom",
+      "bytes": 12186,
+      "sha256": "0bbae23660f1f5bce5812688f6fce5391d98a911d370742d4b05c6da896e365b",
+      "url": "https://huggingface.co/loom-fun/Qwen4-35B-A3B-UD-Q4_K_XL-loom/resolve/da3648458a5fd85b7e354a98f38bb69aec30bc90/program/kernel/pages.loom",
+      "linkFrom": "/home/magnus/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-sdk-0.3.0/package/program/kernel/pages.loom"
+    },
+    {
+      "path": "package/program/kernel/ple_cache.loom",
+      "bytes": 9936,
+      "sha256": "9803343d8e4f2a808890f7278cf7dc5fc01a1a2d5986d0db33df5d46ef7acd30",
+      "url": "https://huggingface.co/loom-fun/Qwen4-35B-A3B-UD-Q4_K_XL-loom/resolve/da3648458a5fd85b7e354a98f38bb69aec30bc90/program/kernel/ple_cache.loom",
+      "linkFrom": "/home/magnus/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-sdk-0.3.0/package/program/kernel/ple_cache.loom"
+    },
+    {
+      "path": "package/program/kernel/ple_cache_lookup.loom",
+      "bytes": 4275,
+      "sha256": "b714b0c364e95ae4458583e10f4fd3bad8a05fbcccad1c2b90a01555d17863ef",
+      "url": "https://huggingface.co/loom-fun/Qwen4-35B-A3B-UD-Q4_K_XL-loom/resolve/da3648458a5fd85b7e354a98f38bb69aec30bc90/program/kernel/ple_cache_lookup.loom",
+      "linkFrom": "/home/magnus/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-sdk-0.3.0/package/program/kernel/ple_cache_lookup.loom"
+    },
+    {
+      "path": "package/program/kernel/ple_consumer.loom",
+      "bytes": 30877,
+      "sha256": "154deb74436c9ceac1bf4cd144984a1f5f5715dafea46948ce4fb3595d86b1f8",
+      "url": "https://huggingface.co/loom-fun/Qwen4-35B-A3B-UD-Q4_K_XL-loom/resolve/da3648458a5fd85b7e354a98f38bb69aec30bc90/program/kernel/ple_consumer.loom",
+      "linkFrom": "/home/magnus/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-sdk-0.3.0/package/program/kernel/ple_consumer.loom"
+    },
+    {
+      "path": "package/program/kernel/ple_hash.loom",
+      "bytes": 18923,
+      "sha256": "8c289e5ce54e357c5183a58cd4a1629af3cf51c7b5c26eb7e90d13f18f7a795d",
+      "url": "https://huggingface.co/loom-fun/Qwen4-35B-A3B-UD-Q4_K_XL-loom/resolve/da3648458a5fd85b7e354a98f38bb69aec30bc90/program/kernel/ple_hash.loom",
+      "linkFrom": "/home/magnus/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-sdk-0.3.0/package/program/kernel/ple_hash.loom"
+    },
+    {
+      "path": "package/program/kernel/ple_lookup.loom",
+      "bytes": 3833,
+      "sha256": "a85018d93deb3404167a043c5442e1e90305a9b0a84fbf37649d7e77979df7d5",
+      "url": "https://huggingface.co/loom-fun/Qwen4-35B-A3B-UD-Q4_K_XL-loom/resolve/da3648458a5fd85b7e354a98f38bb69aec30bc90/program/kernel/ple_lookup.loom",
+      "linkFrom": "/home/magnus/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-sdk-0.3.0/package/program/kernel/ple_lookup.loom"
+    },
+    {
+      "path": "package/program/kernel/projection.loom",
+      "bytes": 40530,
+      "sha256": "ea86ad6e671353f03f7bc3f4085d27c52600e4c56cbc6ce4c53f5b7b5d9b3546",
+      "url": "https://huggingface.co/loom-fun/Qwen4-35B-A3B-UD-Q4_K_XL-loom/resolve/da3648458a5fd85b7e354a98f38bb69aec30bc90/program/kernel/projection.loom",
+      "linkFrom": "/home/magnus/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-sdk-0.3.0/package/program/kernel/projection.loom"
+    },
+    {
+      "path": "package/program/kernel/projection_qkv.loom",
+      "bytes": 33300,
+      "sha256": "dabaeb956884422de9863260da2d263f39bdf96ddd65c3f46f8fd7c486246812",
+      "url": "https://huggingface.co/loom-fun/Qwen4-35B-A3B-UD-Q4_K_XL-loom/resolve/da3648458a5fd85b7e354a98f38bb69aec30bc90/program/kernel/projection_qkv.loom",
+      "linkFrom": "/home/magnus/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-sdk-0.3.0/package/program/kernel/projection_qkv.loom"
+    },
+    {
+      "path": "package/program/kernel/q8.loom",
+      "bytes": 19372,
+      "sha256": "aa3ff5989a98c6d8a5ae31a6e6488973c82b1a074ef1e7fd7f1317d3129d224c",
+      "url": "https://huggingface.co/loom-fun/Qwen4-35B-A3B-UD-Q4_K_XL-loom/resolve/da3648458a5fd85b7e354a98f38bb69aec30bc90/program/kernel/q8.loom",
+      "linkFrom": "/home/magnus/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-sdk-0.3.0/package/program/kernel/q8.loom"
+    },
+    {
+      "path": "package/program/kernel/q8_decode_sk8.loom",
+      "bytes": 106718,
+      "sha256": "9ed5b3084ffc1816eb40ca2250582bb6071f01d8f1015a09910d4a5a44d6a5f3",
+      "url": "https://huggingface.co/loom-fun/Qwen4-35B-A3B-UD-Q4_K_XL-loom/resolve/da3648458a5fd85b7e354a98f38bb69aec30bc90/program/kernel/q8_decode_sk8.loom",
+      "linkFrom": "/home/magnus/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-sdk-0.3.0/package/program/kernel/q8_decode_sk8.loom"
+    },
+    {
+      "path": "package/program/kernel/q8_matrix.loom",
+      "bytes": 20927,
+      "sha256": "3e2c3f0d768122a86532cf4e2783580a28a37da667386c0ceeb0dea9718dd157",
+      "url": "https://huggingface.co/loom-fun/Qwen4-35B-A3B-UD-Q4_K_XL-loom/resolve/da3648458a5fd85b7e354a98f38bb69aec30bc90/program/kernel/q8_matrix.loom",
+      "linkFrom": "/home/magnus/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-sdk-0.3.0/package/program/kernel/q8_matrix.loom"
+    },
+    {
+      "path": "package/program/kernel/q8_matrix_pfmoe.loom",
+      "bytes": 29434,
+      "sha256": "bf13bb64b45ea4db5f29148b3c35ba83d8da72a224598228f0537aac5622d58e",
+      "url": "https://huggingface.co/loom-fun/Qwen4-35B-A3B-UD-Q4_K_XL-loom/resolve/da3648458a5fd85b7e354a98f38bb69aec30bc90/program/kernel/q8_matrix_pfmoe.loom",
+      "linkFrom": "/home/magnus/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-sdk-0.3.0/package/program/kernel/q8_matrix_pfmoe.loom"
+    },
+    {
+      "path": "package/program/kernel/q8_projection.loom",
+      "bytes": 25705,
+      "sha256": "aa83183b823ba80fe701550036be347127c64ab7defdd033053e5a327f7dbe0c",
+      "url": "https://huggingface.co/loom-fun/Qwen4-35B-A3B-UD-Q4_K_XL-loom/resolve/da3648458a5fd85b7e354a98f38bb69aec30bc90/program/kernel/q8_projection.loom",
+      "linkFrom": "/home/magnus/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-sdk-0.3.0/package/program/kernel/q8_projection.loom"
+    },
+    {
+      "path": "package/program/kernel/qsa_attention.loom",
+      "bytes": 11611,
+      "sha256": "d2a61097c406c9dc9884848308fb373a772ac2dcbbc4a4ef09c8a2d084aa1076",
+      "url": "https://huggingface.co/loom-fun/Qwen4-35B-A3B-UD-Q4_K_XL-loom/resolve/da3648458a5fd85b7e354a98f38bb69aec30bc90/program/kernel/qsa_attention.loom",
+      "linkFrom": "/home/magnus/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-sdk-0.3.0/package/program/kernel/qsa_attention.loom"
+    },
+    {
+      "path": "package/program/kernel/qsa_attention_decode.loom",
+      "bytes": 95221,
+      "sha256": "f43a041164f703b2a5b1c99c6e3c1f1a53832183a6cc3e5c36225b17909c367a",
+      "url": "https://huggingface.co/loom-fun/Qwen4-35B-A3B-UD-Q4_K_XL-loom/resolve/da3648458a5fd85b7e354a98f38bb69aec30bc90/program/kernel/qsa_attention_decode.loom",
+      "linkFrom": "/home/magnus/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-sdk-0.3.0/package/program/kernel/qsa_attention_decode.loom"
+    },
+    {
+      "path": "package/program/kernel/qsa_cohorts.loom",
+      "bytes": 22336,
+      "sha256": "0f6a3d3a187e5f45ef7fa3df49f865acddfd5ee3feee2bd03f7ec47506660be8",
+      "url": "https://huggingface.co/loom-fun/Qwen4-35B-A3B-UD-Q4_K_XL-loom/resolve/da3648458a5fd85b7e354a98f38bb69aec30bc90/program/kernel/qsa_cohorts.loom",
+      "linkFrom": "/home/magnus/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-sdk-0.3.0/package/program/kernel/qsa_cohorts.loom"
+    },
+    {
+      "path": "package/program/kernel/qsa_fused_qkv.loom",
+      "bytes": 39846,
+      "sha256": "94a9de9e221cec1caae303be5d5a29438bbb9fc052d995f44aeeef1c9b05fc4e",
+      "url": "https://huggingface.co/loom-fun/Qwen4-35B-A3B-UD-Q4_K_XL-loom/resolve/da3648458a5fd85b7e354a98f38bb69aec30bc90/program/kernel/qsa_fused_qkv.loom",
+      "linkFrom": "/home/magnus/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-sdk-0.3.0/package/program/kernel/qsa_fused_qkv.loom"
+    },
+    {
+      "path": "package/program/kernel/qsa_indexer.loom",
+      "bytes": 83083,
+      "sha256": "2f19f979aa406064fea90b65bcc19ef45f517bff3e1994c3de02f8587944e94c",
+      "url": "https://huggingface.co/loom-fun/Qwen4-35B-A3B-UD-Q4_K_XL-loom/resolve/da3648458a5fd85b7e354a98f38bb69aec30bc90/program/kernel/qsa_indexer.loom",
+      "linkFrom": "/home/magnus/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-sdk-0.3.0/package/program/kernel/qsa_indexer.loom"
+    },
+    {
+      "path": "package/program/kernel/qsa_matrix.loom",
+      "bytes": 47095,
+      "sha256": "fad7e1b1aa3dae3eeef7a6214a09bf5de89546cf547e8c961a8e11802cdb48d2",
+      "url": "https://huggingface.co/loom-fun/Qwen4-35B-A3B-UD-Q4_K_XL-loom/resolve/da3648458a5fd85b7e354a98f38bb69aec30bc90/program/kernel/qsa_matrix.loom",
+      "linkFrom": "/home/magnus/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-sdk-0.3.0/package/program/kernel/qsa_matrix.loom"
+    },
+    {
+      "path": "package/program/kernel/qsa_rotary.loom",
+      "bytes": 4011,
+      "sha256": "218dde50b1172f9365705c592baabbcf0a586e166002578a20b7775b38e04123",
+      "url": "https://huggingface.co/loom-fun/Qwen4-35B-A3B-UD-Q4_K_XL-loom/resolve/da3648458a5fd85b7e354a98f38bb69aec30bc90/program/kernel/qsa_rotary.loom",
+      "linkFrom": "/home/magnus/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-sdk-0.3.0/package/program/kernel/qsa_rotary.loom"
+    },
+    {
+      "path": "package/program/kernel/qsa_score_fused.loom",
+      "bytes": 178089,
+      "sha256": "8a99a61577cf51dc69e4d4ef04053ef5fc217d20f4dd9aec94d64b3e120d5d8a",
+      "url": "https://huggingface.co/loom-fun/Qwen4-35B-A3B-UD-Q4_K_XL-loom/resolve/da3648458a5fd85b7e354a98f38bb69aec30bc90/program/kernel/qsa_score_fused.loom",
+      "linkFrom": "/home/magnus/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-sdk-0.3.0/package/program/kernel/qsa_score_fused.loom"
+    },
+    {
+      "path": "package/program/kernel/qsa_score_tiled.loom",
+      "bytes": 89282,
+      "sha256": "646e8467d26a0a7ed29122f4829670bb1e9c9ef0433d618772cd570875e8c6e3",
+      "url": "https://huggingface.co/loom-fun/Qwen4-35B-A3B-UD-Q4_K_XL-loom/resolve/da3648458a5fd85b7e354a98f38bb69aec30bc90/program/kernel/qsa_score_tiled.loom",
+      "linkFrom": "/home/magnus/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-sdk-0.3.0/package/program/kernel/qsa_score_tiled.loom"
+    },
+    {
+      "path": "package/program/kernel/qsa_select_decode.loom",
+      "bytes": 153433,
+      "sha256": "4d2a5933ad21ca65f22626c98685be68601ef872eb0e7ab28264d6d9d85ba14d",
+      "url": "https://huggingface.co/loom-fun/Qwen4-35B-A3B-UD-Q4_K_XL-loom/resolve/da3648458a5fd85b7e354a98f38bb69aec30bc90/program/kernel/qsa_select_decode.loom",
+      "linkFrom": "/home/magnus/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-sdk-0.3.0/package/program/kernel/qsa_select_decode.loom"
+    },
+    {
+      "path": "package/program/kernel/qsa_selection.loom",
+      "bytes": 114146,
+      "sha256": "f4be371056c0206a12581f8e11fb39ec86fcf355bcdc4482948db07c25026bf8",
+      "url": "https://huggingface.co/loom-fun/Qwen4-35B-A3B-UD-Q4_K_XL-loom/resolve/da3648458a5fd85b7e354a98f38bb69aec30bc90/program/kernel/qsa_selection.loom",
+      "linkFrom": "/home/magnus/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-sdk-0.3.0/package/program/kernel/qsa_selection.loom"
+    },
+    {
+      "path": "package/program/kernel/qsa_split_attention.loom",
+      "bytes": 181444,
+      "sha256": "47c3bbf2c421d4df93245807d22b7e59f85f66f5294cab47cb710627299fb286",
+      "url": "https://huggingface.co/loom-fun/Qwen4-35B-A3B-UD-Q4_K_XL-loom/resolve/da3648458a5fd85b7e354a98f38bb69aec30bc90/program/kernel/qsa_split_attention.loom",
+      "linkFrom": "/home/magnus/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-sdk-0.3.0/package/program/kernel/qsa_split_attention.loom"
+    },
+    {
+      "path": "package/program/kernel/qsa_wmma_packed.loom",
+      "bytes": 193419,
+      "sha256": "5918ab15df5653f19fddafe69f6025b6c279ffd0b5f4829d8657ca6bb3d3a401",
+      "url": "https://huggingface.co/loom-fun/Qwen4-35B-A3B-UD-Q4_K_XL-loom/resolve/da3648458a5fd85b7e354a98f38bb69aec30bc90/program/kernel/qsa_wmma_packed.loom",
+      "linkFrom": "/home/magnus/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-sdk-0.3.0/package/program/kernel/qsa_wmma_packed.loom"
+    },
+    {
+      "path": "package/program/kernel/quantized.loom",
+      "bytes": 17053,
+      "sha256": "da7f3da276eefbe81ec4cc7a88a9a48caffe0a4391481dc4561240dcf5a9c041",
+      "url": "https://huggingface.co/loom-fun/Qwen4-35B-A3B-UD-Q4_K_XL-loom/resolve/da3648458a5fd85b7e354a98f38bb69aec30bc90/program/kernel/quantized.loom",
+      "linkFrom": "/home/magnus/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-sdk-0.3.0/package/program/kernel/quantized.loom"
+    },
+    {
+      "path": "package/program/kernel/qwen4_moe_decode_coal.loom",
+      "bytes": 9438,
+      "sha256": "e45c0730043a30af1020e829a6a40524ebf4191a3641d827f9aefc4b37d0ac4e",
+      "url": "https://huggingface.co/loom-fun/Qwen4-35B-A3B-UD-Q4_K_XL-loom/resolve/da3648458a5fd85b7e354a98f38bb69aec30bc90/program/kernel/qwen4_moe_decode_coal.loom",
+      "linkFrom": "/home/magnus/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-sdk-0.3.0/package/program/kernel/qwen4_moe_decode_coal.loom"
+    },
+    {
+      "path": "package/program/kernel/qwen4_moe_down_0ulp.loom",
+      "bytes": 48596,
+      "sha256": "ea7d71a85754941b5dca0eb89fc56c0c9e797e850dea53efdf2891cc49d5194a",
+      "url": "https://huggingface.co/loom-fun/Qwen4-35B-A3B-UD-Q4_K_XL-loom/resolve/da3648458a5fd85b7e354a98f38bb69aec30bc90/program/kernel/qwen4_moe_down_0ulp.loom",
+      "linkFrom": "/home/magnus/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-sdk-0.3.0/package/program/kernel/qwen4_moe_down_0ulp.loom"
+    },
+    {
+      "path": "package/program/kernel/qwen4_moe_gate_0ulp.loom",
+      "bytes": 39046,
+      "sha256": "c013db3b751902394ce13b9506f93b13f732c311058dcf42c5f8f89d83e3d044",
+      "url": "https://huggingface.co/loom-fun/Qwen4-35B-A3B-UD-Q4_K_XL-loom/resolve/da3648458a5fd85b7e354a98f38bb69aec30bc90/program/kernel/qwen4_moe_gate_0ulp.loom",
+      "linkFrom": "/home/magnus/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-sdk-0.3.0/package/program/kernel/qwen4_moe_gate_0ulp.loom"
+    },
+    {
+      "path": "package/program/kernel/qwen4_moe_prefill.loom",
+      "bytes": 117097,
+      "sha256": "16c2f6a439915d1815c44298bfee692df09ccf8112a0492db5d298e3190d5d48",
+      "url": "https://huggingface.co/loom-fun/Qwen4-35B-A3B-UD-Q4_K_XL-loom/resolve/da3648458a5fd85b7e354a98f38bb69aec30bc90/program/kernel/qwen4_moe_prefill.loom",
+      "linkFrom": "/home/magnus/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-sdk-0.3.0/package/program/kernel/qwen4_moe_prefill.loom"
+    },
+    {
+      "path": "package/program/kernel/qwen4_moe_s4_0ulp.loom",
+      "bytes": 98469,
+      "sha256": "98588f65e89c6e7bf64ac13edc93b932b7b334ab26a0c5b4b9a17766af295c95",
+      "url": "https://huggingface.co/loom-fun/Qwen4-35B-A3B-UD-Q4_K_XL-loom/resolve/da3648458a5fd85b7e354a98f38bb69aec30bc90/program/kernel/qwen4_moe_s4_0ulp.loom",
+      "linkFrom": "/home/magnus/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-sdk-0.3.0/package/program/kernel/qwen4_moe_s4_0ulp.loom"
+    },
+    {
+      "path": "package/program/kernel/qwen4_router_sk8.loom",
+      "bytes": 87479,
+      "sha256": "a3b78526390f5ee1566aebcb73a86c1b8aaf558ea748ef711495091b7150570e",
+      "url": "https://huggingface.co/loom-fun/Qwen4-35B-A3B-UD-Q4_K_XL-loom/resolve/da3648458a5fd85b7e354a98f38bb69aec30bc90/program/kernel/qwen4_router_sk8.loom",
+      "linkFrom": "/home/magnus/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-sdk-0.3.0/package/program/kernel/qwen4_router_sk8.loom"
+    },
+    {
+      "path": "package/program/kernel/qwen4_shared_bf16_exact.loom",
+      "bytes": 67397,
+      "sha256": "8170e072bae422133fc81fe6e118e4f7b2f53040adde8d41e4910b410518fa5d",
+      "url": "https://huggingface.co/loom-fun/Qwen4-35B-A3B-UD-Q4_K_XL-loom/resolve/da3648458a5fd85b7e354a98f38bb69aec30bc90/program/kernel/qwen4_shared_bf16_exact.loom",
+      "linkFrom": "/home/magnus/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-sdk-0.3.0/package/program/kernel/qwen4_shared_bf16_exact.loom"
+    },
+    {
+      "path": "package/program/kernel/routing.loom",
+      "bytes": 34628,
+      "sha256": "9c7dc0f6aa5543fb794a2a5f7471a96dcc30e0dfaadd4ed3d891f60de0fe7f78",
+      "url": "https://huggingface.co/loom-fun/Qwen4-35B-A3B-UD-Q4_K_XL-loom/resolve/da3648458a5fd85b7e354a98f38bb69aec30bc90/program/kernel/routing.loom",
+      "linkFrom": "/home/magnus/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-sdk-0.3.0/package/program/kernel/routing.loom"
+    },
+    {
+      "path": "package/program/kernel/routing_matrix.loom",
+      "bytes": 10427,
+      "sha256": "a11c5f74be751144874bbfc2fed67b4e6e257d2e5ae9510cb9b1569327340c08",
+      "url": "https://huggingface.co/loom-fun/Qwen4-35B-A3B-UD-Q4_K_XL-loom/resolve/da3648458a5fd85b7e354a98f38bb69aec30bc90/program/kernel/routing_matrix.loom",
+      "linkFrom": "/home/magnus/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-sdk-0.3.0/package/program/kernel/routing_matrix.loom"
+    },
+    {
+      "path": "package/program/kernel/speculation.loom",
+      "bytes": 24623,
+      "sha256": "0e3eea7be7cfb6d3d8974b6d4d3f074a34b7c36c1425b372008ac5734187dfa1",
+      "url": "https://huggingface.co/loom-fun/Qwen4-35B-A3B-UD-Q4_K_XL-loom/resolve/da3648458a5fd85b7e354a98f38bb69aec30bc90/program/kernel/speculation.loom",
+      "linkFrom": "/home/magnus/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-sdk-0.3.0/package/program/kernel/speculation.loom"
+    },
+    {
+      "path": "package/program/kernel/weights_prepare.loom",
+      "bytes": 13645,
+      "sha256": "96b5168b688eb884c22511af1141eeea1772defa2a0e9d8931fd17865f0ed29e",
+      "url": "https://huggingface.co/loom-fun/Qwen4-35B-A3B-UD-Q4_K_XL-loom/resolve/da3648458a5fd85b7e354a98f38bb69aec30bc90/program/kernel/weights_prepare.loom",
+      "linkFrom": "/home/magnus/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-sdk-0.3.0/package/program/kernel/weights_prepare.loom"
+    },
+    {
+      "path": "package/program/kernel/work.loom",
+      "bytes": 13170,
+      "sha256": "3f02d1dbead711dffd14339775afffd9b33ef1ada5242c999e2fed36f88f87bd",
+      "url": "https://huggingface.co/loom-fun/Qwen4-35B-A3B-UD-Q4_K_XL-loom/resolve/da3648458a5fd85b7e354a98f38bb69aec30bc90/program/kernel/work.loom",
+      "linkFrom": "/home/magnus/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-sdk-0.3.0/package/program/kernel/work.loom"
+    },
+    {
+      "path": "package/program/last_layer.loom",
+      "bytes": 13979,
+      "sha256": "c88e9c904b5231925fef0b7de60cb33a006c03e1815fb729bca1c31500c6de0f",
+      "url": "https://huggingface.co/loom-fun/Qwen4-35B-A3B-UD-Q4_K_XL-loom/resolve/da3648458a5fd85b7e354a98f38bb69aec30bc90/program/last_layer.loom",
+      "linkFrom": "/home/magnus/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-sdk-0.3.0/package/program/last_layer.loom"
+    },
+    {
+      "path": "package/program/layer.loom",
+      "bytes": 1824,
+      "sha256": "4b5efedc2cccac4069357d55ce456bb18843d2ffd711370ae8bd8f4323316487",
+      "url": "https://huggingface.co/loom-fun/Qwen4-35B-A3B-UD-Q4_K_XL-loom/resolve/da3648458a5fd85b7e354a98f38bb69aec30bc90/program/layer.loom",
+      "linkFrom": "/home/magnus/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-sdk-0.3.0/package/program/layer.loom"
+    },
+    {
+      "path": "package/program/mtp.loom",
+      "bytes": 17533,
+      "sha256": "f74cd533862c66911795d7c1ecc38604208589169512b4a36fe867dc73013cdd",
+      "url": "https://huggingface.co/loom-fun/Qwen4-35B-A3B-UD-Q4_K_XL-loom/resolve/da3648458a5fd85b7e354a98f38bb69aec30bc90/program/mtp.loom",
+      "linkFrom": "/home/magnus/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-sdk-0.3.0/package/program/mtp.loom"
+    },
+    {
+      "path": "package/program/mtp_compact_head_weights.loom",
+      "bytes": 3627,
+      "sha256": "a6ec9433f8071a5fcbdbe4d5dbfe413e62a61c821fb666d579410debe2615018",
+      "url": "https://huggingface.co/loom-fun/Qwen4-35B-A3B-UD-Q4_K_XL-loom/resolve/da3648458a5fd85b7e354a98f38bb69aec30bc90/program/mtp_compact_head_weights.loom",
+      "linkFrom": "/home/magnus/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-sdk-0.3.0/package/program/mtp_compact_head_weights.loom"
+    },
+    {
+      "path": "package/program/ple_cache_layout.loom",
+      "bytes": 6979,
+      "sha256": "6e2635e793944e38142cc754cbc935433180d958d952811b999c1add06ecfc1c",
+      "url": "https://huggingface.co/loom-fun/Qwen4-35B-A3B-UD-Q4_K_XL-loom/resolve/da3648458a5fd85b7e354a98f38bb69aec30bc90/program/ple_cache_layout.loom",
+      "linkFrom": "/home/magnus/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-sdk-0.3.0/package/program/ple_cache_layout.loom"
+    },
+    {
+      "path": "package/program/ple_control.loom",
+      "bytes": 14052,
+      "sha256": "3652026d256da4beed24df0db960a360e49ca8bc81bf404ee9a759e6e4784b21",
+      "url": "https://huggingface.co/loom-fun/Qwen4-35B-A3B-UD-Q4_K_XL-loom/resolve/da3648458a5fd85b7e354a98f38bb69aec30bc90/program/ple_control.loom",
+      "linkFrom": "/home/magnus/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-sdk-0.3.0/package/program/ple_control.loom"
+    },
+    {
+      "path": "package/program/ple_epoch.loom",
+      "bytes": 4125,
+      "sha256": "d6171e39a97513c3eb51a29c94c3effcb9df8b904eaaaee7f709fcea04d37813",
+      "repoFile": "deploy/canary/loom/qwen4-json-package/program/ple_epoch.loom"
+    },
+    {
+      "path": "package/program/ple_prepare.loom",
+      "bytes": 6688,
+      "sha256": "9eb73732e0ae21e80d4414a848e8c21188e5334735958d51c01480e226054362",
+      "url": "https://huggingface.co/loom-fun/Qwen4-35B-A3B-UD-Q4_K_XL-loom/resolve/da3648458a5fd85b7e354a98f38bb69aec30bc90/program/ple_prepare.loom",
+      "linkFrom": "/home/magnus/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-sdk-0.3.0/package/program/ple_prepare.loom"
+    },
+    {
+      "path": "package/program/ple_residual.loom",
+      "bytes": 3780,
+      "sha256": "63530f2f0ab90396507c97339cdc1f4a79c90aef2cbf3078a5bd277205b8863c",
+      "url": "https://huggingface.co/loom-fun/Qwen4-35B-A3B-UD-Q4_K_XL-loom/resolve/da3648458a5fd85b7e354a98f38bb69aec30bc90/program/ple_residual.loom",
+      "linkFrom": "/home/magnus/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-sdk-0.3.0/package/program/ple_residual.loom"
+    },
+    {
+      "path": "package/program/prepare.loom",
+      "bytes": 101306,
+      "sha256": "9e946a04702b9b22e77c04c1a93d1ac3379a1f0f218d213958a544511249e438",
+      "url": "https://huggingface.co/loom-fun/Qwen4-35B-A3B-UD-Q4_K_XL-loom/resolve/da3648458a5fd85b7e354a98f38bb69aec30bc90/program/prepare.loom",
+      "linkFrom": "/home/magnus/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-sdk-0.3.0/package/program/prepare.loom"
+    },
+    {
+      "path": "package/program/propose.loom",
+      "bytes": 15605,
+      "sha256": "7d4edba84e3ef4622125a4436937e658bdc4832584596dc178ccd9747197ad90",
+      "url": "https://huggingface.co/loom-fun/Qwen4-35B-A3B-UD-Q4_K_XL-loom/resolve/da3648458a5fd85b7e354a98f38bb69aec30bc90/program/propose.loom",
+      "linkFrom": "/home/magnus/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-sdk-0.3.0/package/program/propose.loom"
+    },
+    {
+      "path": "package/program/qsa_attention.loom",
+      "bytes": 53473,
+      "sha256": "3691024a8012596dd556371057b7460eacdad1a706c99efe5e048c81fbdbd434",
+      "url": "https://huggingface.co/loom-fun/Qwen4-35B-A3B-UD-Q4_K_XL-loom/resolve/da3648458a5fd85b7e354a98f38bb69aec30bc90/program/qsa_attention.loom",
+      "linkFrom": "/home/magnus/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-sdk-0.3.0/package/program/qsa_attention.loom"
+    },
+    {
+      "path": "package/program/qsa_residual.loom",
+      "bytes": 2923,
+      "sha256": "18a32ad85c073ae536b784363092a43ebb087b0e9ee74000d8a87ae0e088d5aa",
+      "url": "https://huggingface.co/loom-fun/Qwen4-35B-A3B-UD-Q4_K_XL-loom/resolve/da3648458a5fd85b7e354a98f38bb69aec30bc90/program/qsa_residual.loom",
+      "linkFrom": "/home/magnus/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-sdk-0.3.0/package/program/qsa_residual.loom"
+    },
+    {
+      "path": "package/program/screen_weights.loom",
+      "bytes": 1618,
+      "sha256": "be6536bab3dbf0042286d9e30b082982f71a71f48c13871572edbbbf717546fd",
+      "url": "https://huggingface.co/loom-fun/Qwen4-35B-A3B-UD-Q4_K_XL-loom/resolve/da3648458a5fd85b7e354a98f38bb69aec30bc90/program/screen_weights.loom",
+      "linkFrom": "/home/magnus/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-sdk-0.3.0/package/program/screen_weights.loom"
+    },
+    {
+      "path": "package/program/shared/kernel/sequence/qwen3_8/accept.loom",
+      "bytes": 14410,
+      "sha256": "2a14e1c8ac330728d3a639ae35ce75e58a4ca8417208985b1ceb69aee294ae13",
+      "url": "https://huggingface.co/loom-fun/Qwen4-35B-A3B-UD-Q4_K_XL-loom/resolve/da3648458a5fd85b7e354a98f38bb69aec30bc90/program/shared/kernel/sequence/qwen3_8/accept.loom",
+      "linkFrom": "/home/magnus/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-sdk-0.3.0/package/program/shared/kernel/sequence/qwen3_8/accept.loom"
+    },
+    {
+      "path": "package/program/shared/kernel/sequence/qwen3_8/mtp_proposal.loom",
+      "bytes": 15268,
+      "sha256": "6213adfd3aa3138b8cb729b26c0da61c6a20252570101ca9d3f475d27b555146",
+      "url": "https://huggingface.co/loom-fun/Qwen4-35B-A3B-UD-Q4_K_XL-loom/resolve/da3648458a5fd85b7e354a98f38bb69aec30bc90/program/shared/kernel/sequence/qwen3_8/mtp_proposal.loom",
+      "linkFrom": "/home/magnus/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-sdk-0.3.0/package/program/shared/kernel/sequence/qwen3_8/mtp_proposal.loom"
+    },
+    {
+      "path": "package/program/shared/motif/cache/cohort.loom",
+      "bytes": 6683,
+      "sha256": "38c18faaa9788b94dff7d0a5a00d1a7e4e46d3d1711b6683e3e75957b15cee37",
+      "url": "https://huggingface.co/loom-fun/Qwen4-35B-A3B-UD-Q4_K_XL-loom/resolve/da3648458a5fd85b7e354a98f38bb69aec30bc90/program/shared/motif/cache/cohort.loom",
+      "linkFrom": "/home/magnus/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-sdk-0.3.0/package/program/shared/motif/cache/cohort.loom"
+    },
+    {
+      "path": "package/program/shared/motif/format/ggml/iq4_nl.loom",
+      "bytes": 1951,
+      "sha256": "09ec63875cd42b4baf3d582080f568d464e0908a7dbd6e50c4e2be19c25169b1",
+      "url": "https://huggingface.co/loom-fun/Qwen4-35B-A3B-UD-Q4_K_XL-loom/resolve/da3648458a5fd85b7e354a98f38bb69aec30bc90/program/shared/motif/format/ggml/iq4_nl.loom",
+      "linkFrom": "/home/magnus/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-sdk-0.3.0/package/program/shared/motif/format/ggml/iq4_nl.loom"
+    },
+    {
+      "path": "package/program/shared/motif/format/ggml/q4_k.loom",
+      "bytes": 11801,
+      "sha256": "1974fb591273c0442ad55b6b475ebe9e8b8c8d0dc71294bff1dd8830c49640d3",
+      "url": "https://huggingface.co/loom-fun/Qwen4-35B-A3B-UD-Q4_K_XL-loom/resolve/da3648458a5fd85b7e354a98f38bb69aec30bc90/program/shared/motif/format/ggml/q4_k.loom",
+      "linkFrom": "/home/magnus/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-sdk-0.3.0/package/program/shared/motif/format/ggml/q4_k.loom"
+    },
+    {
+      "path": "package/program/shared/motif/format/ggml/q5_1.loom",
+      "bytes": 4240,
+      "sha256": "295d579541955ef40245785c85f3ee9a5aeeebc7f310228d481d0ae8bf1ae492",
+      "url": "https://huggingface.co/loom-fun/Qwen4-35B-A3B-UD-Q4_K_XL-loom/resolve/da3648458a5fd85b7e354a98f38bb69aec30bc90/program/shared/motif/format/ggml/q5_1.loom",
+      "linkFrom": "/home/magnus/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-sdk-0.3.0/package/program/shared/motif/format/ggml/q5_1.loom"
+    },
+    {
+      "path": "package/program/shared/motif/format/ggml/q5_k.loom",
+      "bytes": 9177,
+      "sha256": "97acf57389b15ef3bc3bab3ce71af0d9482263531ca128cde87c3b55ecccd46c",
+      "url": "https://huggingface.co/loom-fun/Qwen4-35B-A3B-UD-Q4_K_XL-loom/resolve/da3648458a5fd85b7e354a98f38bb69aec30bc90/program/shared/motif/format/ggml/q5_k.loom",
+      "linkFrom": "/home/magnus/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-sdk-0.3.0/package/program/shared/motif/format/ggml/q5_k.loom"
+    },
+    {
+      "path": "package/program/shared/motif/format/ggml/q6_k.loom",
+      "bytes": 7881,
+      "sha256": "f49cd839da593024235ce395fb4f68b4db5c4dfa6f874448441ff5bf5f2b0c11",
+      "url": "https://huggingface.co/loom-fun/Qwen4-35B-A3B-UD-Q4_K_XL-loom/resolve/da3648458a5fd85b7e354a98f38bb69aec30bc90/program/shared/motif/format/ggml/q6_k.loom",
+      "linkFrom": "/home/magnus/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-sdk-0.3.0/package/program/shared/motif/format/ggml/q6_k.loom"
+    },
+    {
+      "path": "package/program/shared/motif/format/ggml/q8_0.loom",
+      "bytes": 3543,
+      "sha256": "dee338d4faa5eb4d919caa066fd308455800bb715851c572eabaa7e3ac402631",
+      "url": "https://huggingface.co/loom-fun/Qwen4-35B-A3B-UD-Q4_K_XL-loom/resolve/da3648458a5fd85b7e354a98f38bb69aec30bc90/program/shared/motif/format/ggml/q8_0.loom",
+      "linkFrom": "/home/magnus/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-sdk-0.3.0/package/program/shared/motif/format/ggml/q8_0.loom"
+    },
+    {
+      "path": "package/program/shared/motif/linear/ggml/q8_0_bf16_matrix.loom",
+      "bytes": 65037,
+      "sha256": "d8fd82517a51435a41339dae9250cba1db0a5d20d0b1c3b3a4d0923c7c2d430d",
+      "url": "https://huggingface.co/loom-fun/Qwen4-35B-A3B-UD-Q4_K_XL-loom/resolve/da3648458a5fd85b7e354a98f38bb69aec30bc90/program/shared/motif/linear/ggml/q8_0_bf16_matrix.loom",
+      "linkFrom": "/home/magnus/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-sdk-0.3.0/package/program/shared/motif/linear/ggml/q8_0_bf16_matrix.loom"
+    },
+    {
+      "path": "package/program/shared/motif/sequence/qwen3_8/constraint.loom",
+      "bytes": 19827,
+      "sha256": "499c8702cdf20c2798ec7a6c1fa58b484dcc1d30e79552c2dbec3beb17ba9a21",
+      "repoFile": "deploy/canary/loom/qwen4-tools-package/program/shared/motif/sequence/qwen3_8/constraint.loom"
+    },
+    {
+      "path": "package/program/shared/motif/sequence/qwen3_8/constraint_automaton.loom",
+      "bytes": 12187,
+      "sha256": "23c27f9d61be11b274bf68faf45015bc798514998e856f62dfa211e94a3071e1",
+      "repoFile": "deploy/canary/loom/qwen4-json-package/program/shared/motif/sequence/qwen3_8/constraint_automaton.loom"
+    },
+    {
+      "path": "package/program/shared/motif/sequence/qwen3_8/continuation.loom",
+      "bytes": 17618,
+      "sha256": "52383a80217ca1de0deb406ac0a7744efb75317daba54d1d14aeeb7609ee597f",
+      "url": "https://huggingface.co/loom-fun/Qwen4-35B-A3B-UD-Q4_K_XL-loom/resolve/da3648458a5fd85b7e354a98f38bb69aec30bc90/program/shared/motif/sequence/qwen3_8/continuation.loom",
+      "linkFrom": "/home/magnus/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-sdk-0.3.0/package/program/shared/motif/sequence/qwen3_8/continuation.loom"
+    },
+    {
+      "path": "package/program/shared/motif/sequence/qwen3_8/draft_vocabulary.loom",
+      "bytes": 9390,
+      "sha256": "7f747c305f4f699502a2859ec94775d0104d711b43fe056e6351a78ad824d5c3",
+      "url": "https://huggingface.co/loom-fun/Qwen4-35B-A3B-UD-Q4_K_XL-loom/resolve/da3648458a5fd85b7e354a98f38bb69aec30bc90/program/shared/motif/sequence/qwen3_8/draft_vocabulary.loom",
+      "linkFrom": "/home/magnus/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-sdk-0.3.0/package/program/shared/motif/sequence/qwen3_8/draft_vocabulary.loom"
+    },
+    {
+      "path": "package/program/shared/motif/sequence/qwen3_8/feedback.loom",
+      "bytes": 4797,
+      "sha256": "3fff9f3bccc1da8a04a77c44879e4c2043fe7812bd61e0defe7e0de8360c981a",
+      "url": "https://huggingface.co/loom-fun/Qwen4-35B-A3B-UD-Q4_K_XL-loom/resolve/da3648458a5fd85b7e354a98f38bb69aec30bc90/program/shared/motif/sequence/qwen3_8/feedback.loom",
+      "linkFrom": "/home/magnus/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-sdk-0.3.0/package/program/shared/motif/sequence/qwen3_8/feedback.loom"
+    },
+    {
+      "path": "package/program/shared/motif/sequence/qwen3_8/input.loom",
+      "bytes": 4241,
+      "sha256": "c4ec2f00686a19243dfd4fd561a5cd03787c3d92f5c3812faf84c1742a87742b",
+      "url": "https://huggingface.co/loom-fun/Qwen4-35B-A3B-UD-Q4_K_XL-loom/resolve/da3648458a5fd85b7e354a98f38bb69aec30bc90/program/shared/motif/sequence/qwen3_8/input.loom",
+      "linkFrom": "/home/magnus/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-sdk-0.3.0/package/program/shared/motif/sequence/qwen3_8/input.loom"
+    },
+    {
+      "path": "package/program/shared/motif/sequence/qwen3_8/packet.loom",
+      "bytes": 10740,
+      "sha256": "846143505ef03202035489bafc43b471125fb1d8c45e5bc54b887cb18f77126a",
+      "repoFile": "deploy/canary/loom/qwen4-json-package/program/shared/motif/sequence/qwen3_8/packet.loom"
+    },
+    {
+      "path": "package/program/shared/motif/sequence/qwen3_8/span.loom",
+      "bytes": 11491,
+      "sha256": "6b327ba9e213087a2f96e01c22a16200477b82994d78890dedce8e0a8a576a7f",
+      "url": "https://huggingface.co/loom-fun/Qwen4-35B-A3B-UD-Q4_K_XL-loom/resolve/da3648458a5fd85b7e354a98f38bb69aec30bc90/program/shared/motif/sequence/qwen3_8/span.loom",
+      "linkFrom": "/home/magnus/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-sdk-0.3.0/package/program/shared/motif/sequence/qwen3_8/span.loom"
+    },
+    {
+      "path": "package/program/shared/motif/tensor/gated_delta.loom",
+      "bytes": 7702,
+      "sha256": "86c778fb9fbe3aa6d8ad72350991b39ddf79b37c5e7b72cd4336a1cc62759682",
+      "url": "https://huggingface.co/loom-fun/Qwen4-35B-A3B-UD-Q4_K_XL-loom/resolve/da3648458a5fd85b7e354a98f38bb69aec30bc90/program/shared/motif/tensor/gated_delta.loom",
+      "linkFrom": "/home/magnus/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-sdk-0.3.0/package/program/shared/motif/tensor/gated_delta.loom"
+    },
+    {
+      "path": "package/program/shared/motif/tensor/matrix_publication.loom",
+      "bytes": 3436,
+      "sha256": "5d8bf98d5102585e3e46017162c9a9b6eadba11d5aab083fd96ed3dc4f62f516",
+      "url": "https://huggingface.co/loom-fun/Qwen4-35B-A3B-UD-Q4_K_XL-loom/resolve/da3648458a5fd85b7e354a98f38bb69aec30bc90/program/shared/motif/tensor/matrix_publication.loom",
+      "linkFrom": "/home/magnus/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-sdk-0.3.0/package/program/shared/motif/tensor/matrix_publication.loom"
+    },
+    {
+      "path": "package/program/shared/motif/tensor/random.loom",
+      "bytes": 3787,
+      "sha256": "ef2ff1cf0fd03cc975284bae8ebb1450a3480230ff1ceef5139c1d2c560f6b6d",
+      "url": "https://huggingface.co/loom-fun/Qwen4-35B-A3B-UD-Q4_K_XL-loom/resolve/da3648458a5fd85b7e354a98f38bb69aec30bc90/program/shared/motif/tensor/random.loom",
+      "linkFrom": "/home/magnus/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-sdk-0.3.0/package/program/shared/motif/tensor/random.loom"
+    },
+    {
+      "path": "package/program/shared/motif/tensor/sampling.loom",
+      "bytes": 22482,
+      "sha256": "d147efec7a2d778665407ed38898c764079eb426728ec4a8bef81ec0f7188a5e",
+      "url": "https://huggingface.co/loom-fun/Qwen4-35B-A3B-UD-Q4_K_XL-loom/resolve/da3648458a5fd85b7e354a98f38bb69aec30bc90/program/shared/motif/tensor/sampling.loom",
+      "linkFrom": "/home/magnus/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-sdk-0.3.0/package/program/shared/motif/tensor/sampling.loom"
+    },
+    {
+      "path": "package/program/shared/motif/vision/qwen3_8/attention.loom",
+      "bytes": 52113,
+      "sha256": "2a54a997aaa9f876503489995a1f197609594925106e58641a642f702c4a6126",
+      "url": "https://huggingface.co/loom-fun/Qwen4-35B-A3B-UD-Q4_K_XL-loom/resolve/da3648458a5fd85b7e354a98f38bb69aec30bc90/program/shared/motif/vision/qwen3_8/attention.loom",
+      "linkFrom": "/home/magnus/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-sdk-0.3.0/package/program/shared/motif/vision/qwen3_8/attention.loom"
+    },
+    {
+      "path": "package/program/shared/motif/vision/qwen3_8/ffn.loom",
+      "bytes": 31904,
+      "sha256": "ea10277eb31882b878539ba17bb3e284e09424b97a8df72cde3c95cb90171040",
+      "url": "https://huggingface.co/loom-fun/Qwen4-35B-A3B-UD-Q4_K_XL-loom/resolve/da3648458a5fd85b7e354a98f38bb69aec30bc90/program/shared/motif/vision/qwen3_8/ffn.loom",
+      "linkFrom": "/home/magnus/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-sdk-0.3.0/package/program/shared/motif/vision/qwen3_8/ffn.loom"
+    },
+    {
+      "path": "package/program/shared/motif/vision/qwen3_8/key_value.loom",
+      "bytes": 34315,
+      "sha256": "ce364e950cf857658cad351f15ae1a45ca15df2385dfbced3fe40af7ec9470fa",
+      "url": "https://huggingface.co/loom-fun/Qwen4-35B-A3B-UD-Q4_K_XL-loom/resolve/da3648458a5fd85b7e354a98f38bb69aec30bc90/program/shared/motif/vision/qwen3_8/key_value.loom",
+      "linkFrom": "/home/magnus/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-sdk-0.3.0/package/program/shared/motif/vision/qwen3_8/key_value.loom"
+    },
+    {
+      "path": "package/program/shared/motif/vision/qwen3_8/merger.loom",
+      "bytes": 26088,
+      "sha256": "e2a29230911bf12cba3d6bba1a3c293fdf6c5cf9b74a7280f849aaafc67375ba",
+      "url": "https://huggingface.co/loom-fun/Qwen4-35B-A3B-UD-Q4_K_XL-loom/resolve/da3648458a5fd85b7e354a98f38bb69aec30bc90/program/shared/motif/vision/qwen3_8/merger.loom",
+      "linkFrom": "/home/magnus/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-sdk-0.3.0/package/program/shared/motif/vision/qwen3_8/merger.loom"
+    },
+    {
+      "path": "package/program/shared/motif/vision/qwen3_8/normalization.loom",
+      "bytes": 13285,
+      "sha256": "e7316195f5c40a9ce7c9a813d98118c59811aa1b8d2b5e878a6cf1e9523ab080",
+      "url": "https://huggingface.co/loom-fun/Qwen4-35B-A3B-UD-Q4_K_XL-loom/resolve/da3648458a5fd85b7e354a98f38bb69aec30bc90/program/shared/motif/vision/qwen3_8/normalization.loom",
+      "linkFrom": "/home/magnus/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-sdk-0.3.0/package/program/shared/motif/vision/qwen3_8/normalization.loom"
+    },
+    {
+      "path": "package/program/shared/motif/vision/qwen3_8/panels.loom",
+      "bytes": 4032,
+      "sha256": "555761969cb4a5c44bc7209f6ee68c79ffd6827d03d3e8e984ce0af710026798",
+      "url": "https://huggingface.co/loom-fun/Qwen4-35B-A3B-UD-Q4_K_XL-loom/resolve/da3648458a5fd85b7e354a98f38bb69aec30bc90/program/shared/motif/vision/qwen3_8/panels.loom",
+      "linkFrom": "/home/magnus/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-sdk-0.3.0/package/program/shared/motif/vision/qwen3_8/panels.loom"
+    },
+    {
+      "path": "package/program/shared/motif/vision/qwen3_8/patch.loom",
+      "bytes": 17723,
+      "sha256": "6e05db2c8213c1655fdc0533b0c9b8a3923fe1018b3a81a1a8a9fe7a8e5b5551",
+      "url": "https://huggingface.co/loom-fun/Qwen4-35B-A3B-UD-Q4_K_XL-loom/resolve/da3648458a5fd85b7e354a98f38bb69aec30bc90/program/shared/motif/vision/qwen3_8/patch.loom",
+      "linkFrom": "/home/magnus/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-sdk-0.3.0/package/program/shared/motif/vision/qwen3_8/patch.loom"
+    },
+    {
+      "path": "package/program/shared/motif/vision/qwen3_8/precision.loom",
+      "bytes": 6089,
+      "sha256": "ad79f0390060802c57d02c3cd8579b151047ae8e3c42d8d47a020a701d9ed3b9",
+      "url": "https://huggingface.co/loom-fun/Qwen4-35B-A3B-UD-Q4_K_XL-loom/resolve/da3648458a5fd85b7e354a98f38bb69aec30bc90/program/shared/motif/vision/qwen3_8/precision.loom",
+      "linkFrom": "/home/magnus/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-sdk-0.3.0/package/program/shared/motif/vision/qwen3_8/precision.loom"
+    },
+    {
+      "path": "package/program/shared/motif/vision/qwen3_8/resize.loom",
+      "bytes": 21219,
+      "sha256": "396cdbfd2630f115de2ebbab9b6b83323eb0572d3ceb3756b35ce4615ac304a2",
+      "url": "https://huggingface.co/loom-fun/Qwen4-35B-A3B-UD-Q4_K_XL-loom/resolve/da3648458a5fd85b7e354a98f38bb69aec30bc90/program/shared/motif/vision/qwen3_8/resize.loom",
+      "linkFrom": "/home/magnus/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-sdk-0.3.0/package/program/shared/motif/vision/qwen3_8/resize.loom"
+    },
+    {
+      "path": "package/program/shared/motif/vision/qwen3_8/workspace.loom",
+      "bytes": 3979,
+      "sha256": "b1551695f477083c97d147a64db91c787745ceecd6734fdfbff559315b94d933",
+      "url": "https://huggingface.co/loom-fun/Qwen4-35B-A3B-UD-Q4_K_XL-loom/resolve/da3648458a5fd85b7e354a98f38bb69aec30bc90/program/shared/motif/vision/qwen3_8/workspace.loom",
+      "linkFrom": "/home/magnus/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-sdk-0.3.0/package/program/shared/motif/vision/qwen3_8/workspace.loom"
+    },
+    {
+      "path": "package/program/shared/program/text/publication.h",
+      "bytes": 2329,
+      "sha256": "b0daed695a786b992e66c2a06b24bc17cada14d342ca217dc368e3cc6b20870f",
+      "url": "https://huggingface.co/loom-fun/Qwen4-35B-A3B-UD-Q4_K_XL-loom/resolve/da3648458a5fd85b7e354a98f38bb69aec30bc90/program/shared/program/text/publication.h",
+      "linkFrom": "/home/magnus/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-sdk-0.3.0/package/program/shared/program/text/publication.h"
+    },
+    {
+      "path": "package/program/shared/program/text/qwen3_8/chat.loom",
+      "bytes": 108368,
+      "sha256": "94ec519dfe6896a36b25d3279033a8e77c36826629f16f9f6dbd73bb47133487",
+      "repoFile": "deploy/canary/loom/qwen4-json-package/program/shared/program/text/qwen3_8/chat.loom"
+    },
+    {
+      "path": "package/program/shared/program/text/qwen3_8/chat_history.loom",
+      "bytes": 15093,
+      "sha256": "e8c73b3d3ca9c8d061c826825319c07dab3e9e8cfc8f2c886914b45903c4f5ed",
+      "url": "https://huggingface.co/loom-fun/Qwen4-35B-A3B-UD-Q4_K_XL-loom/resolve/da3648458a5fd85b7e354a98f38bb69aec30bc90/program/shared/program/text/qwen3_8/chat_history.loom",
+      "linkFrom": "/home/magnus/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-sdk-0.3.0/package/program/shared/program/text/qwen3_8/chat_history.loom"
+    },
+    {
+      "path": "package/program/shared/program/text/qwen3_8/chat_media.loom",
+      "bytes": 15741,
+      "sha256": "9cee80326bc59c8dbe0ecb11f6df7ad3db4c7bc2ee7813ff842d23394b233fef",
+      "url": "https://huggingface.co/loom-fun/Qwen4-35B-A3B-UD-Q4_K_XL-loom/resolve/da3648458a5fd85b7e354a98f38bb69aec30bc90/program/shared/program/text/qwen3_8/chat_media.loom",
+      "linkFrom": "/home/magnus/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-sdk-0.3.0/package/program/shared/program/text/qwen3_8/chat_media.loom"
+    },
+    {
+      "path": "package/program/shared/program/text/qwen3_8/constraint.loom",
+      "bytes": 20024,
+      "sha256": "ef5e91525fc706354f4d1af068d67d70e414dd5082c488ae1608d8684de1a5b8",
+      "repoFile": "deploy/canary/loom/qwen4-tools-package/program/shared/program/text/qwen3_8/constraint.loom"
+    },
+    {
+      "path": "package/program/shared/program/text/qwen3_8/constraint_request.loom",
+      "bytes": 10059,
+      "sha256": "cde529290de87d07058bc5b3f71404bf8c2d0a58ed5aa0dc0887d7701e0fb926",
+      "repoFile": "deploy/canary/loom/qwen4-tools-package/program/shared/program/text/qwen3_8/constraint_request.loom"
+    },
+    {
+      "path": "package/program/shared/program/text/qwen3_8/constraint_vocabulary.loom",
+      "bytes": 5671156,
+      "sha256": "fd750aaac9a27863156f262bd1da8d5ed82550a6d8711bbfd32bbbe9aa506977",
+      "generator": "constraint-vocabulary-tools"
+    },
+    {
+      "path": "package/program/shared/program/text/qwen3_8/encode.loom",
+      "bytes": 34772,
+      "sha256": "91fb45459258da3253ab418375750e9596701679036944bdbd57c2bd48b83e8a",
+      "repoFile": "deploy/canary/loom/qwen4-json-package/program/shared/program/text/qwen3_8/encode.loom"
+    },
+    {
+      "path": "package/program/shared/program/text/qwen3_8/epoch.loom",
+      "bytes": 10689,
+      "sha256": "399259d04386b96dec0d7200f82421d73ec500e23f9a7d2bfa7f401bd48ba06c",
+      "url": "https://huggingface.co/loom-fun/Qwen4-35B-A3B-UD-Q4_K_XL-loom/resolve/da3648458a5fd85b7e354a98f38bb69aec30bc90/program/shared/program/text/qwen3_8/epoch.loom",
+      "linkFrom": "/home/magnus/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-sdk-0.3.0/package/program/shared/program/text/qwen3_8/epoch.loom"
+    },
+    {
+      "path": "package/program/shared/program/text/qwen3_8/epoch_target.loom",
+      "bytes": 1345,
+      "sha256": "17f4c05df6cdd80e740059c7a191884b8d8435b44e992ee55883809641923135",
+      "url": "https://huggingface.co/loom-fun/Qwen4-35B-A3B-UD-Q4_K_XL-loom/resolve/da3648458a5fd85b7e354a98f38bb69aec30bc90/program/shared/program/text/qwen3_8/epoch_target.loom",
+      "linkFrom": "/home/magnus/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-sdk-0.3.0/package/program/shared/program/text/qwen3_8/epoch_target.loom"
+    },
+    {
+      "path": "package/program/shared/program/text/qwen3_8/media.loom",
+      "bytes": 14262,
+      "sha256": "9e2e3da917f2bff2cabaf964e526f63e338a455503b39952d9429a531f6faee2",
+      "url": "https://huggingface.co/loom-fun/Qwen4-35B-A3B-UD-Q4_K_XL-loom/resolve/da3648458a5fd85b7e354a98f38bb69aec30bc90/program/shared/program/text/qwen3_8/media.loom",
+      "linkFrom": "/home/magnus/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-sdk-0.3.0/package/program/shared/program/text/qwen3_8/media.loom"
+    },
+    {
+      "path": "package/program/shared/program/text/qwen3_8/publish.cxx",
+      "bytes": 9333,
+      "sha256": "10b0fd1974f538559f9ef2c5e6fddd15b74d801fedce5e70563c2b5daae8c099",
+      "url": "https://huggingface.co/loom-fun/Qwen4-35B-A3B-UD-Q4_K_XL-loom/resolve/da3648458a5fd85b7e354a98f38bb69aec30bc90/program/shared/program/text/qwen3_8/publish.cxx",
+      "linkFrom": "/home/magnus/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-sdk-0.3.0/package/program/shared/program/text/qwen3_8/publish.cxx"
+    },
+    {
+      "path": "package/program/shared/program/text/qwen3_8/speculation.loom",
+      "bytes": 8933,
+      "sha256": "a4ed232aa8310bc72997afebef7344f7bcfe4216a521bb01a2dc1fed8dd4c773",
+      "url": "https://huggingface.co/loom-fun/Qwen4-35B-A3B-UD-Q4_K_XL-loom/resolve/da3648458a5fd85b7e354a98f38bb69aec30bc90/program/shared/program/text/qwen3_8/speculation.loom",
+      "linkFrom": "/home/magnus/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-sdk-0.3.0/package/program/shared/program/text/qwen3_8/speculation.loom"
+    },
+    {
+      "path": "package/program/shared/program/text/qwen3_8/storage.loom",
+      "bytes": 11587,
+      "sha256": "b637e7a7751505359682c41bc198425421b360e75ea16c6fd6e95472a82191f1",
+      "repoFile": "deploy/canary/loom/qwen4-json-package/program/shared/program/text/qwen3_8/storage.loom"
+    },
+    {
+      "path": "package/program/shared/program/text/qwen3_8/vision_control.loom",
+      "bytes": 10984,
+      "sha256": "e0c00c8085f6af8bbc36cc7a7b67ed7470f7a5ca3e217e73577fa4ab06fc3e20",
+      "url": "https://huggingface.co/loom-fun/Qwen4-35B-A3B-UD-Q4_K_XL-loom/resolve/da3648458a5fd85b7e354a98f38bb69aec30bc90/program/shared/program/text/qwen3_8/vision_control.loom",
+      "linkFrom": "/home/magnus/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-sdk-0.3.0/package/program/shared/program/text/qwen3_8/vision_control.loom"
+    },
+    {
+      "path": "package/program/shared/program/text/qwen3_8/vision_geometry.loom",
+      "bytes": 10165,
+      "sha256": "0a4b9483967192d10050eff4eeeb21059d2fdad20fbec427eefff8327919a0a4",
+      "url": "https://huggingface.co/loom-fun/Qwen4-35B-A3B-UD-Q4_K_XL-loom/resolve/da3648458a5fd85b7e354a98f38bb69aec30bc90/program/shared/program/text/qwen3_8/vision_geometry.loom",
+      "linkFrom": "/home/magnus/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-sdk-0.3.0/package/program/shared/program/text/qwen3_8/vision_geometry.loom"
+    },
+    {
+      "path": "package/program/shared/program/text/qwen3_8/vision_pixels.loom",
+      "bytes": 16987,
+      "sha256": "eaee8eb0aa966dc1bf06602535aac8694c8f81a1594ad7efaa6fffe462ec6b67",
+      "url": "https://huggingface.co/loom-fun/Qwen4-35B-A3B-UD-Q4_K_XL-loom/resolve/da3648458a5fd85b7e354a98f38bb69aec30bc90/program/shared/program/text/qwen3_8/vision_pixels.loom",
+      "linkFrom": "/home/magnus/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-sdk-0.3.0/package/program/shared/program/text/qwen3_8/vision_pixels.loom"
+    },
+    {
+      "path": "package/program/shared/program/text/qwen3_8/vision_prepare.loom",
+      "bytes": 3540,
+      "sha256": "01aab5015c007664f9d9e1d2c7c205cd4f3a7690b1e093efc1e4a6b9e117498f",
+      "url": "https://huggingface.co/loom-fun/Qwen4-35B-A3B-UD-Q4_K_XL-loom/resolve/da3648458a5fd85b7e354a98f38bb69aec30bc90/program/shared/program/text/qwen3_8/vision_prepare.loom",
+      "linkFrom": "/home/magnus/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-sdk-0.3.0/package/program/shared/program/text/qwen3_8/vision_prepare.loom"
+    },
+    {
+      "path": "package/program/shared/program/text/qwen3_8/vision_stages.loom",
+      "bytes": 1981,
+      "sha256": "661fdc64cac8e55f07e86d2653566cd5f7301589d6f7435f8a39c7af73b84b20",
+      "url": "https://huggingface.co/loom-fun/Qwen4-35B-A3B-UD-Q4_K_XL-loom/resolve/da3648458a5fd85b7e354a98f38bb69aec30bc90/program/shared/program/text/qwen3_8/vision_stages.loom",
+      "linkFrom": "/home/magnus/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-sdk-0.3.0/package/program/shared/program/text/qwen3_8/vision_stages.loom"
+    },
+    {
+      "path": "package/program/speculation.loom",
+      "bytes": 13127,
+      "sha256": "01c0f774542d8d55a6662160b761a040d4f249f045b29ed678be447d741a7c26",
+      "url": "https://huggingface.co/loom-fun/Qwen4-35B-A3B-UD-Q4_K_XL-loom/resolve/da3648458a5fd85b7e354a98f38bb69aec30bc90/program/speculation.loom",
+      "linkFrom": "/home/magnus/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-sdk-0.3.0/package/program/speculation.loom"
+    },
+    {
+      "path": "package/program/verify.loom",
+      "bytes": 13138,
+      "sha256": "9b48c3511f21a82405ce876c4605cdc849bfdeeb1f34dd4a2355444d9c5b89c4",
+      "repoFile": "deploy/canary/loom/qwen4-json-package/program/verify.loom"
+    },
+    {
+      "path": "package/program/vision_control.loom",
+      "bytes": 2658,
+      "sha256": "2d07cd23e35912fb527754c5e36891337dc603facbb5e8f972bd8fa3e3418389",
+      "url": "https://huggingface.co/loom-fun/Qwen4-35B-A3B-UD-Q4_K_XL-loom/resolve/da3648458a5fd85b7e354a98f38bb69aec30bc90/program/vision_control.loom",
+      "linkFrom": "/home/magnus/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-sdk-0.3.0/package/program/vision_control.loom"
+    },
+    {
+      "path": "package/program/vision_prepare.loom",
+      "bytes": 1026,
+      "sha256": "478770ca87935245ce3b72561f5cabc51d4778ab32ec0f01addf94d64aaf94bf",
+      "url": "https://huggingface.co/loom-fun/Qwen4-35B-A3B-UD-Q4_K_XL-loom/resolve/da3648458a5fd85b7e354a98f38bb69aec30bc90/program/vision_prepare.loom",
+      "linkFrom": "/home/magnus/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-sdk-0.3.0/package/program/vision_prepare.loom"
+    },
+    {
+      "path": "package/program/vision_projector.loom",
+      "bytes": 11565,
+      "sha256": "fb1bdb91d9b2cd9e5f2e728173129d9dbc07faf19d777b01f0f9382a83a6ec05",
+      "url": "https://huggingface.co/loom-fun/Qwen4-35B-A3B-UD-Q4_K_XL-loom/resolve/da3648458a5fd85b7e354a98f38bb69aec30bc90/program/vision_projector.loom",
+      "linkFrom": "/home/magnus/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-sdk-0.3.0/package/program/vision_projector.loom"
+    },
+    {
+      "path": "package/program/weights.loom",
+      "bytes": 6971,
+      "sha256": "fc5e870bdfcee02438b14a9944d31ab10d4d749603135f96806a4435d2091f08",
+      "url": "https://huggingface.co/loom-fun/Qwen4-35B-A3B-UD-Q4_K_XL-loom/resolve/da3648458a5fd85b7e354a98f38bb69aec30bc90/program/weights.loom",
+      "linkFrom": "/home/magnus/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-sdk-0.3.0/package/program/weights.loom"
+    },
+    {
+      "path": "package/tokenizer.json",
+      "bytes": 12809301,
+      "sha256": "378d919ad285da71cdeb2c1785f5eafb160c23cf551c3d8da7f08982a86addde",
+      "url": "https://huggingface.co/loom-fun/Qwen4-35B-A3B-UD-Q4_K_XL-loom/resolve/da3648458a5fd85b7e354a98f38bb69aec30bc90/tokenizer.json",
+      "linkFrom": "/home/magnus/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-sdk-0.3.0/package/tokenizer.json"
+    }
+  ]
+}

@@ -1,0 +1,28 @@
+# Mistral x NVIDIA NemoChonk Nano 95B-A7B on Gufo + MTP (INFER-730): a comparison entry beside
+# nemochonk-nano-95b-a7b (llama.cpp), which stays as it is.
+# Evidence: canary-20261228t153206z (2026-12-28, EVIDENCE_ONLY; a Gufo arm cannot get GO), 34/34
+#   checks passed and the tool-call gate QUALIFIED. Decode 86.7-92.3 tok/s against 19.8-20.1 for
+#   today's entry at 4K and 16K; first token 1.8 against 10.6 s at 4K, 7.0 against 42.1 s at 16K;
+#   second turn at 20K 0.3 s, also with four conversations taking turns. Peak GTT 66.1 GiB, load 24 s.
+#   The arms used different weight files and reasoning efforts: answer quality is NOT compared.
+# Runtime: Gufo 0.45.0, installed by scripts/stage-gufo-runtime.sh from
+#   ghcr.io/gufo-org/toolboxes/gufo-runtime@sha256:1a01863b63d4342e5c0f2ca0fc2be33e152421cee1f3f1ffc2b1a37603d25946
+#   beside 0.38.1, which Inkling keeps (0.40 removed its DSpark drafter).
+# Artifacts: unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF revision 25d0e9572ce7fec24a70273d1b1e745f5f052290,
+#   UD-Q4_K_XL in two shards, MTP layer Q8_0, projector BF16. Hashes: deploy/roster/current.json.
+#   Gufo refuses the GGUF of nemochonk-nano-95b-a7b (its dense layers are BF16).
+# License: Mistral 5 Ecosystem Open-Weight License, the same limits as nemochonk-nano-95b-a7b.
+# Serving: as measured, 128K context per session, 4 sessions, 8 GiB for saved prompts.
+# /operator-resolve/ paths are resolved by deploy/roster/current.json.
+key: nemochonk-nano-95b-a7b-gufo
+api: chat
+runtime_kind: gufo
+runtime_bin: /opt/gille-inference/gufo/0.45.0-1a01863b63d4/bin/gufo-server.sh
+gguf: /operator-resolve/models/nemochonk-nano-95b-a7b-ud-q4-k-xl/UD-Q4_K_XL/NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf
+mmproj: /operator-resolve/models/nemochonk-nano-95b-a7b-ud-q4-k-xl/mmproj-BF16.gguf
+ctx: 131072
+sessions: 4
+speculative: mtp
+draft_model: /operator-resolve/models/nemochonk-nano-95b-a7b-ud-q4-k-xl/mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf
+cache_ram_mib: 8192
+ttl: 1800

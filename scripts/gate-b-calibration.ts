@@ -24,12 +24,12 @@
  * and redirects are refused.
  *
  * --check-key (with --dry-run) adds exactly one gateway request, GET /admin/maintenance/window, to
- * prove the key has admin scope and that no window is active. Nothing is loaded or changed.
+ * prove the key has maintenance (or admin) scope and that no window is active. Nothing is loaded or changed.
  *
  * ENV (all optional except a key for a real run)
  *   CREDENTIALS_DIRECTORY     systemd LoadCredential= directory; `maintenance-key` there wins
  *                             (the INFER-577 operator tool delivers the key this way)
- *   M5_MAINTENANCE_KEY        owner/admin gateway key (never in argv); fallback when no credential
+ *   M5_MAINTENANCE_KEY        owner maintenance or admin gateway key (never in argv); fallback when no credential
  *   GATE_B_KEY_ALIAS          op-gate-b-* alias of a short-lived key; revoked by the runner itself
  *                             over HTTP after a verified, released run
  *   LLAMASWAP_CONFIG          roster source; the runbook points it at a sanitized owner snapshot
@@ -80,19 +80,17 @@ const run = promisify(execFile);
 export const DEFAULT_PROTECTED_UNITS = ["home-gateway.service", "llama-swap.service", "cloudflared.service"] as const;
 export const DEFAULT_PAIRS: ReadonlyArray<readonly [string, string]> = [
   ["qwen3-coder-next-80b", "gpt-oss-120b"],
-  ["gpt-oss-120b", "qwen35-122b-a10b"],
-  ["qwen35-122b-a10b", "qwen3-coder-next-80b"],
 ];
 /**
  * The pairs a run measures. `--no-pairs` and `--pair a:b` choose explicitly. Without either, the
  * default pairs are used only when the run may count a pair as the larger of its two budgets.
  *
- * Why (INFER-558, 2026-12-19): under the conservative sum rule every default pair joins two of the
- * three big models. The sum is 135–176 GiB, more than the host has, so the headroom check refused
- * every default plan ("needs 176 GiB") and gate B could not run at all. A pair that cannot fit
+ * Why (INFER-558, 2026-12-19): under the conservative sum rule every default pair joins two big
+ * models. The sum is 133 GiB or more, more than the host has, so the headroom check refused
+ * every default plan and gate B could not run at all. A pair that cannot fit
  * under the sum rule would also only measure an OOM if llama-swap does not evict. The pairs return
  * by default once eviction is verified against the running backend (INFER-624).
- * Why not drop only the pairs that do not fit: all three default pairs exceed the host, and a
+ * Why not drop only the pairs that do not fit: the default pairs exceed the host, and a
  * silent per-host filter would make the plan depend on the day's free memory.
  */
 export function selectPairs(args: readonly string[], evictsBeforeLoad: boolean): ReadonlyArray<readonly [string, string]> {
@@ -142,7 +140,7 @@ export const SELF_REVOKE_ALIAS = /^op-gate-b-[a-z0-9-]{1,40}-k[0-9]{1,4}$/;
 
 export interface KeyCheck {
   httpStatus: number | null;
-  /** True when the gateway answered 200, which it does only for admin scope. */
+  /** True when the gateway answered 200, which it does only for maintenance and admin scope. */
   admin: boolean;
   windowActive: boolean | null;
   error: string | null;
@@ -150,7 +148,7 @@ export interface KeyCheck {
   toolChoiceNone?: string | null;
 }
 
-/** One read-only GET /admin/maintenance/window: proves admin scope and that no window is active. */
+/** One read-only GET /admin/maintenance/window: proves maintenance or admin scope and that no window is active. */
 export async function checkKey(gatewayOrigin: string, apiKey: string, fetchImpl: typeof fetch): Promise<KeyCheck> {
   try {
     assertKeyShape(apiKey);
@@ -172,7 +170,7 @@ export async function checkKey(gatewayOrigin: string, apiKey: string, fetchImpl:
 }
 
 export function keyCheckProblems(check: KeyCheck): string[] {
-  if (check.httpStatus === 403) return ["the key is not admin scope (HTTP 403)"];
+  if (check.httpStatus === 403) return ["the key has neither maintenance nor admin scope (HTTP 403)"];
   if (check.httpStatus === 401) return ["the key was rejected (HTTP 401)"];
   if (check.httpStatus === null) return [`the key check failed: ${check.error ?? "unknown"}`];
   if (check.httpStatus !== 200) return [`the key check returned HTTP ${check.httpStatus}`];

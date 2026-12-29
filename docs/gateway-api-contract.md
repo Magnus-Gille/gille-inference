@@ -36,7 +36,7 @@ privacy/admission tier, route scope, and model allow-list:
 | Scope | `agent` | `ask` + `code_loop` and ordinary owner inference, but never `/delegate`, `/admin/*`, or `/ledger`. |
 | Scope | `ask` | Owner tier only (INFER-450). MCP `ask` and `ask_batch` plus the read-only helpers `list_models`, `model_status`, `tokenize`; and the preflight reads `GET /portal/me`, `GET /portal/capture-policy`, `GET /v1/models`, `GET /healthz`. Enforced as a closed route allow-list (every other route, including `/v1/chat/completions`, returns `403 route_not_allowed`), and per MCP tool: `tools/list` omits, and `tools/call` answers the unknown-tool error for, `code_loop_*` and `record_adoption_evidence`; `ask.files` is rejected and not advertised unless the operator granted that exact key file roots with `keys files` (INFER-524; the roots only narrow `HOMESERVER_BLIND_CONTEXT_ROOTS`, and rotation drops the grant); `ask_batch` (INFER-525) is available because every task runs through `ask`; the asynchronous job tools `submit_batch`, `job_status`, `job_result`, `job_cancel` and `list_jobs` (INFER-573) are available on the same grounds, each job bound to the exact submitting key or OAuth grant; no execution-feedback handle. The read-only `host_snapshot` tool (INFER-594) is never available to a bare `ask` key (so `keys restrict` to `ask` cannot add it); only an owner-consented connector sign-in whose OAuth grant id is listed in `HOMESERVER_HOST_SNAPSHOT_OAUTH_GRANTS` gets it, whatever its backing key's owner scope, so narrowing never adds access. Otherwise it is omitted and unknown-tool-shaped. Intended for an unprivileged on-box agent account. `ask` keys are owner tier: prompts enter the owner content log and get owner-priority admission, so always mint them with `--models` and credit/quota limits. A gateway older than this scope reads the stored value as owner `inference`; run `keys revoke --scope ask --confirm` before any rollback below this version. |
 | Scope | `inference` | Ordinary inference only. Legacy guest-key default. |
-| Scope | `monitor` | Read-only `GET /healthz`, `/models*`, `/metrics`, `/ledger*`, and `/ops/summary`; no inference or mutation. |
+| Scope | `monitor` | Read-only `GET /healthz`, `/models*`, `/metrics`, `/ledger*`, `/ops/summary`, and `/ops/queue`; no inference or mutation. |
 | Scope | `render` | Guest or owner (INFER-562). The krutrok render lane only: `POST /v1/render/jobs`, `GET /v1/render/jobs/{id}`, `GET …/log?offset=N`, `POST …/cancel`, `GET …/result`, plus `GET /healthz`. Closed route allow-list: every other route, including `/portal/*`, `/v1/models` and `/mcp`, returns `403 route_not_allowed`. A key sees only the jobs it submitted. Off unless `HOMESERVER_RENDER_JOBS=on`. A gateway older than this scope reads the stored value as `inference`; run `keys revoke --scope render --confirm` against the live keystore before any rollback below this version (deploy/README.md "Rollback"). API: `src/homeserver/README.md`. |
 | Scope | `tts` | Guest or owner (INFER-706), at most 90 days. `POST /v1/audio/speech` and `GET /healthz` only. Closed route allow-list: every other route returns `403 route_not_allowed`. A gateway older than this scope reads the stored value as `inference`, so revoke active ones (`keys revoke --scope tts --confirm`) before a rollback below this version. |
 | Scope | `maintenance` | Owner tier only (INFER-341), at most 24 hours. What the operator runners call: `GET` and `POST /admin/maintenance/window`, `GET /admin/models/grant-only`, `DELETE /admin/keys/{its own alias}` and `GET /healthz`. Closed route allow-list; it can never create a key. A gateway older than this scope reads the stored value as owner `inference`, so revoke active ones (`keys revoke --scope maintenance`) before a rollback below this version. |
@@ -215,7 +215,7 @@ Mid-stream failures (`stream:true`) cannot change the already-sent `200`; the ga
 
 ### Admission queue and `503 server_busy`
 
-- **Queueing:** Owner-lane requests that hit global capacity (`HOMESERVER_MAX_INFLIGHT`) or their own positive, tracked per-key `max_parallel` cap wait in a bounded queue (FIFO within each key) up to `HOMESERVER_OWNER_QUEUE_MAX_MS` (code default `5000` ms). While one key is capped, other keys proceed immediately whenever global slots are free. Guest requests never queue and receive an immediate `503 server_busy`. Owners with `max_parallel <= 0`, a missing/empty `keyId`, or a failed live cap lookup also reject immediately as `key_parallel_cap`. Disconnecting while queued removes the waiter without consuming a slot or counting a refusal.
+- **Queueing:** Owner-lane requests that hit global capacity (`HOMESERVER_MAX_INFLIGHT`) or their own positive, tracked per-key `max_parallel` cap wait in a bounded queue (FIFO within each key) up to `HOMESERVER_OWNER_QUEUE_MAX_MS` (code default `5000` ms). While one key is capped, other keys proceed immediately whenever global slots are free. Guest requests never queue and receive an immediate `503 server_busy`, except for a decision model with its own slot (`HOMESERVER_RESIDENT_LANE_MODEL`, INFER-746): there a guest may wait up to `HOMESERVER_RESIDENT_LANE_QUEUE_MS` (default 10 s, at most 8 guests at once and at most `max_parallel` per key) before it gets `at_capacity`, or `key_parallel_cap` when its own key was the reason. `GET /admin/maintenance` adds that slot to `inflight` and `maxInflight` from the first such request on. Owners with `max_parallel <= 0`, a missing/empty `keyId`, or a failed live cap lookup also reject immediately as `key_parallel_cap`. Disconnecting while queued removes the waiter without consuming a slot or counting a refusal.
 - **Timeout and `Retry-After`:** When a queued owner exceeds `HOMESERVER_OWNER_QUEUE_MAX_MS` (waiting on either a global slot or its per-key `max_parallel` cap), the gateway removes the waiter, records `owner_queue_timeout`, and returns `503 server_busy` with `Retry-After: HOMESERVER_BUSY_RETRY_AFTER_S`: the caller has already waited the whole bound, and a retry waits in the queue again. Other rejections return `Retry-After: HOMESERVER_BUSY_RETRY_AFTER_S` (guest at capacity, failed live cap lookup, or an already-queued owner evicted at drain time because its live cap dropped to `<= 0`), `Retry-After: max(1, ceil(HOMESERVER_OWNER_QUEUE_MAX_MS / 1000))` (owner `max_parallel <= 0` or missing/empty `keyId` at cap), `Retry-After: 1` (guest per-key cap), `Retry-After: HOMESERVER_MAINTENANCE_RETRY_AFTER_S` (maintenance), or the remaining time of a model hold, at most 900 s (`model_hold`).
 - **Growing `Retry-After`:** For a guest's `at_capacity` and `key_parallel_cap`, the values above are the first answer. While the same minted key keeps being refused, the wait becomes as long as the refusals have lasted so far, up to 30 s (or the configured value, if higher). It starts over when a request from the key is admitted, or after 90 s without a refusal. It is advice, not an estimate of when a slot opens (the gateway cannot know that) and not a block: an early retry is judged like any other. Shared static keys always get the first value, so that one caller cannot see another's refusals.
 - **Message:** `error.message` (and the MCP text) says why the request was refused, that the request itself is fine, and how many seconds to wait, because many harnesses show only the text. The wording may change; decide on `busy_reason`.
@@ -388,6 +388,7 @@ logging, authorization, quota, admission and billing apply. See [reliability dia
 | GET | `/models/residency` | admin or monitor | Read-only, content-blind residency diagnostic |
 | GET | `/ops/incidents?from=EPOCH_MS&to=EPOCH_MS&limit=N` | minted owner-admin only | Read-only retained request metadata, maximum 24h/500 rows, default 100; private no-store. Closed projection excludes content/key hashes/backend messages. Labels `coverage:retained_rows_only`, `causality:not_established`, truncation and logging/schema gaps. Agent/guest/monitor/static/implicit callers denied; invalid windows 400. |
 | GET | `/ops/host` | minted owner, scope agent or admin | Host overview data for the page `GET /host` (INFER-601): memory, swap, GPU, alerts, listeners, processes outside supervised units and 48 h of history from the M5 observer, plus `models` (INFER-376): each loaded model's `model`, `state`, `activity` (`active`\|`idle`\|`unknown`) and `active_count`, observed live by the gateway, or `null` when it could not be. 403 for all other keys; 503 `{status:"unavailable"\|"busy"}`; private no-store |
+| GET | `/ops/queue` | admin or monitor | Running and waiting work on the M5 (INFER-753, `schema: "m5-queue/v1"`): eval plans, heavy jobs, async `ask`/`delegate`/image jobs and code loops, `modelCalls` (all admitted model calls, those of the listed jobs included), what holds work back (`blocks`) and planned eval-queue switches. Names, states, counts and times only; no job id, key alias or caller, and a held key is shown without its alias. A source that cannot be read is listed in `unknown`, never as empty. 503 `busy` with `Retry-After` when the observer snapshot is being read by others. |
 | GET | `/ops/summary` | admin or monitor | Durable, content-blind M5 activity summary for Heimdall; includes `filterEpoch: "m5-admitted-compute-v2"` so pre-epoch route-only history is a documented historical break |
 | GET | `/v1/capabilities/learning-task` | owner or guest | LearningTaskContract v1 preflight for Hugin's stamped task handoff |
 | POST | `/v1/roster-proposals` | minted `service:hugin` owner | Validate and persist one content-blind roster proposal; no actuator |
@@ -435,6 +436,11 @@ automatically replay a request with an unknown response outcome.
 The pre-admission maximum-reservation refusal is `400 request_exceeds_quota`; a later
 temporary TPM/daily quota hit is `429 rate_limit_exceeded` with the normal retry/reset
 guidance.
+
+Chat completions (streaming and not) and embeddings carry `usage.emissions` when the request's energy was
+measured from start to end; clients must accept its absence. `GET /v1/api-keys/{id}/usage` sums it per key:
+a key reads only itself, an admin key reads any alias and the host total. Fields, method and limits:
+[energy-methodology.md](energy-methodology.md) (INFER-747).
 
 `GET /portal/me` returns top-level alias, tier and scope plus the content-blind balance projection
 `credits:{remaining,status,percentUsed,resets:false,includesReservations:true}`. Its quota
@@ -1255,7 +1261,7 @@ interface AdmissionView {
     keyCapped: boolean;             // held back by its own key's parallel cap, not a global slot
   }>;                               // the oldest 50 waiters
   queuedTotal: number;              // full owner-queue depth
-  lanes: Array<{                    // linked non-GPU lanes, e.g. the CPU eval lane ("eval_cpu")
+  lanes: Array<{                    // linked lanes with their own slots: the CPU eval lane ("eval_cpu"), the resident decision model ("resident", GPU)
     lane: string; maxInflight: number; inflight: number;
     slots: AdmissionView["slots"]; queued: AdmissionView["queued"]; queuedTotal: number;
   }>;
@@ -1294,14 +1300,17 @@ admission, model or service state. Ask jobs
 omit their owner because the owner binding is a credential hash; each running task appears in
 `slots` under its key alias with route `ask`. Code-loop turns appear as `chat` slots.
 
-### GET/POST `/admin/maintenance/model-hold` (admin scope only, INFER-700)
+### GET/POST `/admin/maintenance/model-hold` (admin scope only, INFER-700, INFER-751)
 
-Reserves the GPU lane for one model until a deadline, so that a long owner run is not disturbed by
-model swaps. Off by default, held in memory, ends by itself.
+Reserves the GPU lane for one model, or for one owner key with any model, until a deadline, so that a
+long owner run is not disturbed by model swaps. Off by default, held in memory, ends by itself.
 
 - **POST** `{ on: true, model: string, ttlSeconds: number }` sets it. `model` is one exact id from the
-  current catalogue; `ttlSeconds` is required, at most 172800 (48 h). Repeating the call for the same
-  model moves the deadline and keeps `id`; another model is `400` until the hold is lifted,
+  current catalogue; `ttlSeconds` is required, at most 172800 (48 h). With `key` instead of `model`, the
+  exact alias of an active minted owner key that may call models, the hold serves that key and its models
+  (INFER-751); the key must not expire before the hold ends.
+  Repeating the call for the same model or key moves the deadline and keeps `id`; another one is `400`
+  until the hold is lifted,
   and `502` means that the catalogue could not be read and nothing changed.
   `{ on: false }` lifts it. While an exclusive fence is active, setting a hold is `503`.
 - **GET** and a successful **POST** answer `{ active: boolean, hold: ModelHold | null }`:
@@ -1309,17 +1318,21 @@ model swaps. Off by default, held in memory, ends by itself.
 ```ts
 interface ModelHold {
   id: string;            // changes when a new hold starts
-  model: string;         // in GET /admin/admission: "unknown" if no longer in the catalogue
+  model: string | null;  // in GET /admin/admission: "unknown" if no longer in the catalogue
+  key: string | null;    // exactly one of model and key is set
   startedAt: string; expiresAt: string;
-  otherInflight: number; // admitted earlier for anything but this model, or an unload being sent
+  otherInflight: number; // admitted earlier but outside the hold, or an unload being sent
   ready: boolean;        // otherInflight === 0
 }
 ```
 
 While it is active: guests get `503 server_busy` with `busy_reason: "model_hold"`, even for the held
 model, because they would take a slot. Owners are served for the held model and refused for any
-other, and for requests whose model is not known at admission (`/delegate`, images). Queued owners
-for other models are refused at once, queued image jobs wait, background measurements and `code_loop`
+other, and for requests whose model is not known at admission (`/delegate`, images). A hold for a key
+instead serves that key for any model and refuses every other key, also for a model that is loaded.
+Images, `/delegate/jobs` and `code_loop` are refused for the held key too. Revoking or rotating that key does not
+lift the hold, which then serves nobody until it is lifted or ends. `GET /admin/maintenance/window` leaves `key` out.
+Owners queued outside the hold are refused at once, queued image jobs wait, background measurements and `code_loop`
 do not start (`code_loop_start` answers `refusal: "model_hold"` with `retry_after_seconds`), and `POST /admin/models/unload`, an exclusive window and the gateway deploy are
 refused. The CPU eval lane is unaffected. Neither maintenance fence lifts the hold.
 

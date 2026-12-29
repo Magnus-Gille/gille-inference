@@ -171,6 +171,15 @@ BUILD_SCRIPT='cd "$0"
 git init -q src && git -C src fetch -q --depth 1 "$1" "$2" && git -C src -c advice.detachedHead=false checkout -q FETCH_HEAD
 [ "$(git -C src rev-parse HEAD)" = "$2" ] || { echo "commit mismatch"; exit 1; }
 rm -rf src/.git
+# Upstream pins these exactly, at versions with published advisories (INFER-756). The new versions are
+# the ones in requirements/; pip check below fails when they differ. Drop this at a Hermes upgrade.
+repin() {
+  [ "$(grep -cE "^ *\"$1(\[[a-z]+\])?==$2\"," src/pyproject.toml)" = 1 ] || { echo "Hermes no longer pins $1 $2"; exit 1; }
+  sed -i -E "s/^( *\"$1(\[[a-z]+\])?==)$2\",/\1$3\",/" src/pyproject.toml
+}
+repin certifi 2026.5.20 2026.11.20
+repin PyJWT 2.13.0 2.15.1
+repin Pillow 12.3.0 13.0.0
 curl -fsSL --max-time 300 -o python.tgz "$3"
 echo "$8  python.tgz" | sha256sum -c --quiet
 tar -xzf python.tgz --no-same-owner python/

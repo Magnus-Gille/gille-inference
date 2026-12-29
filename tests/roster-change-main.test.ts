@@ -171,6 +171,87 @@ describe("roster-change --dry-run", () => {
   });
 });
 
+describe("roster-change --dry-run for the PyTorch Nimble release (INFER-731)", () => {
+  it("compares the weights and the script with the pins, and executes nothing of the release", async () => {
+    const release = "/var/lib/gille-inference/systemone/releases/05229559ae26db8ec1d5f5f60cc6d961106f1e59";
+    const files = [`${release}/models/Bespoke-Nimble-9B/adapter_model.safetensors`, `${release}/bin/launch-python`, "/opt/gille-systemone-adapters/sha256-1d902afdc030428487aeb0b51cf4bb3ba67d5ea54c3226c0c4a435ff90242747/systemone-native-server.py"];
+    for (const f of files) put(f, "nimble", 0o755);
+    put(LIVE_CONFIG, LIVE_TEXT.replace("other", "bespoke-nimble-9b"));
+    const native = (serverScriptSha256: string) => ({
+      ...baseConfig, runtimeCommit: undefined, action: "replace", spec: "deploy/specs/bespoke-nimble-9b-pytorch.yaml", resolve: {},
+      ggufSha256: sha256("nimble"), native: { release: "05229559ae26db8ec1d5f5f60cc6d961106f1e59", serverScriptSha256 },
+    });
+    putConfig(native(sha256("nimble")));
+    const out = await dryRun();
+    expect(out).toMatchObject({ model: "bespoke-nimble-9b", ggufSha256Ok: true });
+    // The test's own files may not pass the ownership check, nor does the machine's real /opt where others
+    // can write to it (GitHub's runners); nothing else may be wrong.
+    if (out.problems.length > 0) expect(out.problems).toEqual([expect.stringMatching(/not root-owned|^\/opt is group- or world-writable$/)]);
+    fs.rmSync(files[0]!);
+    expect(await dryRun()).toMatchObject({ ready: false, ggufSha256Ok: false, runtimeCommitOk: false });
+    expect(host.commands.filter((c) => c[0]?.includes("systemone"))).toEqual([]);
+    put(LIVE_CONFIG, LIVE_TEXT);
+  });
+});
+
+describe("roster-change --remove (INFER-750)", () => {
+  const putRemoval = (model: string): void =>
+    put(join(host.root, "roster.json"), JSON.stringify({ ticket: "INFER-750", action: "remove", model, windowSeconds: 1800 }));
+  const TWO = `${LIVE_TEXT}  "gone-1":\n    cmd: /bin/gone\n    ttl: 60\n`;
+  afterEach(() => put(LIVE_CONFIG, LIVE_TEXT));
+
+  it("is ready when the entry can be taken out, without weights, runtime or a request", async () => {
+    putRemoval("gone-1");
+    put(LIVE_CONFIG, TWO);
+    fs.rmSync(GGUF);
+    expect(await dryRun("--remove")).toMatchObject({ ready: true, problems: [], mode: "remove", model: "gone-1", removable: true, gatewayRequests: 0 });
+    expect(await dryRun("--remove", "--check-key")).toMatchObject({ ready: true, gatewayRequests: 1 });
+    expect(gateway.requests).toEqual(["GET /admin/maintenance/window"]);
+  });
+
+  it.each<[string, () => void, RegExp]>([
+    ["a model that is not served", () => putRemoval("absent"), /exactly one entry|not in the roster/],
+    ["the only entry", () => put(LIVE_CONFIG, LIVE_TEXT.replace("other", "gone-1")), /only entry/],
+    ["a model the config names elsewhere", () => put(LIVE_CONFIG, `hooks:\n  preload: [gone-1]\n${TWO}`), /still names/],
+    ["an interrupted promotion", () => put(`${LIVE_CONFIG}.promote.pending`, `${BACKUP_ID}\n`), /earlier promotion was interrupted/],
+    ["a stopped tunnel", () => { host.units["cloudflared.service"]!.active = "failed"; }, /cloudflared\.service is failed/],
+  ])("refuses %s", async (_name, disturb, want) => {
+    putRemoval("gone-1");
+    put(LIVE_CONFIG, TWO);
+    disturb();
+    const out = await dryRun("--remove");
+    expect(out.problems).toEqual([expect.stringMatching(want)]);
+    expect(out.ready).toBe(false);
+  });
+});
+
+describe("roster-change --remove real run, before the window (INFER-750)", () => {
+  const TWO = `${LIVE_TEXT}  "gone-1":\n    cmd: /bin/gone\n    ttl: 60\n`;
+  const start = (leftMs = 1800_000): Promise<void> => runMain("--remove", "--window-end", utc(Date.now() + leftMs), "--run-id", "r1");
+  beforeEach(() => {
+    put(join(host.root, "roster.json"), JSON.stringify({ ticket: "INFER-750", action: "remove", model: "gone-1", windowSeconds: 1800 }));
+    put(LIVE_CONFIG, TWO);
+  });
+  afterEach(() => put(LIVE_CONFIG, LIVE_TEXT));
+
+  it.each<[string, () => void, number, RegExp]>([
+    ["another config than the approved one", () => {
+      vi.stubEnv("ROSTER_APPROVED_RUNNER", RUNNER_COMMIT);
+      vi.stubEnv("ROSTER_APPROVED_CONFIG_SHA12", "0".repeat(12));
+    }, 1800_000, /config changed since/],
+    ["too little time left", () => {}, 600_000, /less than 23 minutes/],
+    ["an entry that is gone", () => put(LIVE_CONFIG, LIVE_TEXT), 1800_000, /exactly one entry 'gone-1', found 0/],
+  ])("refuses %s with a NO-GO receipt and no window", async (_name, disturb, left, want) => {
+    disturb();
+    await expect(start(left)).rejects.toThrow(want);
+    expect(receipts()).toEqual([expect.objectContaining({
+      mode: "remove", verdict: "NO-GO", windowOpened: false, windowClosed: true, mutated: false, attestationRemoved: false,
+      startError: expect.stringMatching(want) as string,
+    })]);
+    expect(gateway.requests).toEqual(["GET /admin/maintenance/window"]);
+  });
+});
+
 describe("roster-change real run, before the window", () => {
   const end = (): string => utc(Date.now() + 1800_000);
 

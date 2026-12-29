@@ -1,6 +1,6 @@
 name: Evals runner
 
-# INFER-677: installs the M5 evals runner with its real installer and runs a plan through its units.
+# INFER-677: installs the M5 evals runner with its real installer and runs plans through its units.
 
 on:
   push:

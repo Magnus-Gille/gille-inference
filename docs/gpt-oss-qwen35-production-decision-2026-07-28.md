@@ -2,6 +2,10 @@
 
 Date: 2026-07-28
 
+> **Superseded in part, 2026-12-28 (INFER-750):** the owner decided to retire `qwen35-122b-a10b`. It
+> leaves the roster and its weights are deleted last, as a separate step. The measurements below
+> stand as history; the GPT-OSS-120B decision is unchanged.
+
 ## Decision
 
 Keep `gpt-oss-120b` as the standard large-model lane and preferred 64K tier. Add

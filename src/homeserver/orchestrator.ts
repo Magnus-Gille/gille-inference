@@ -1,5 +1,5 @@
 import { autoExcludedModels } from "./grant-only-models.js";
-import { LOOM_MODEL_IDS } from "./loom-request-guard.js";
+import { LOOM_MODEL_IDS, delegatedFormat } from "./loom-request-guard.js";
 import { loadConfig } from "./config.js";
 import { classifyTask, isKnownTaskType, taskTypeEmitsJson } from "./taxonomy.js";
 import { policyTaskTypeIdentity } from "./task-type-identity.js";
@@ -341,7 +341,7 @@ function maybeScheduleEscalationShadow(
             systemPrompt: job.systemPrompt,
             maxTokens: laneCfg.maxTokens,
             ...sampling,
-            responseFormat,
+            ...delegatedFormat(cfg, modelId, responseFormat, task.responseFormat !== undefined),
             signal: controller.signal,
             deadlineMs: laneCfg.timeoutMs,
             startLease: lease.hooks,
@@ -497,7 +497,7 @@ async function runSecondaryInference(
   secondaryModelId: string,
   maxTokens: number,
   timeoutMs: number,
-  responseFormat: ResponseFormat | undefined
+  format: ReturnType<typeof delegatedFormat<ResponseFormat>>
 ): Promise<{ ok: true; response: string; latencyMs: number } | { ok: false; error: string; resourceRefused?: boolean }> {
   const controller = new AbortController();
   let timedOut = false;
@@ -525,7 +525,7 @@ async function runSecondaryInference(
       ...sampling,
       // Same grammar constraint as the primary (#166) — a fair second opinion on a JSON task must not
       // itself trip the harmony 500, and should be graded on the same output shape.
-      responseFormat,
+      ...format,
       signal: controller.signal,
       deadlineMs: timeoutMs,
       startLease: lease.hooks,
@@ -954,7 +954,7 @@ async function delegateImpl(
                 systemPrompt: task.systemPrompt,
                 maxTokens,
                 ...attemptSampling,
-                responseFormat,
+                ...delegatedFormat(cfg, modelId, responseFormat, task.responseFormat !== undefined),
                 signal: controller.signal,
                 deadlineMs: cfg.callTimeoutMs,
                 startLease: lease.hooks,
@@ -1087,7 +1087,7 @@ async function delegateImpl(
       gateCfg.secondaryModel,
       maxTokens,
       cfg.callTimeoutMs,
-      responseFormat
+      delegatedFormat(cfg, gateCfg.secondaryModel, responseFormat, false)
     );
     const mode = gateCfg.mode as "shadow" | "on";
     if (sec.ok) {

@@ -46,14 +46,21 @@ loopback or IP endpoint inside a GPU window still avoids the lookup entirely.
   json-mixed     two constrained and two ordinary streams at once; the ordinary ones must answer 391
   json-speed     decode tokens/s of one prompt with and without the format, reported but not judged; the
                  streamed answers under the format must be valid
+  forced-<case>  opt-in: calls demanded by tool_choice, from deploy/canary/loom/tool-cases.json, without
+                 and with thinking; only offered tools with arguments that satisfy their schema may be
+                 called. --json-constraint also sends the compiled table (INFER-701)
+  forced-stream  two of those calls streamed; forced-mixed: two forced and two ordinary streams at once
+  forced-speed   completion tokens per wall second of one call, demanded and left to the model; reported,
+                 and only the demanded calls are judged
   creative       only with --creative-out: a single-file HTML animation, saved as generated output
                  and statically screened for external resources (render it in an isolated browser
                  with network blocked before calling it self-contained)
 
 Usage:
   release-canary-suite.py --base-url http://127.0.0.1:5920 --model qwen4-35b-a3b --out-dir DIR
-    [--only text,reasoning,image,long,speed,sampling,parallel,cache,json,creative] [--long-k 32,128]
-    [--long-tolerance 0.15] [--unique-prompts] [--parallel 2,4] [--cache-k 20]
+    [--only text,reasoning,image,long,speed,sampling,parallel,cache,json,forced,creative] [--long-k 32,128]
+    [--long-tolerance 0.15] [--unique-prompts [--paired-prompts]] [--parallel 2,4] [--cache-k 20]
+    [--json-cases object,invoice,tree]
     [--speed-prompts 100,4000,16000] [--speed-reps 3] [--max-tokens 256] [--long-max-tokens 50] [--timeout 900]
     [--request-deadline S] [--max-response-bytes N] [--max-line-bytes N]
     [--creative-out FILE]
@@ -63,6 +70,7 @@ from __future__ import annotations
 import argparse
 import base64
 import contextlib
+import hashlib
 import http.client
 import html as htmllib
 import ipaddress
@@ -87,9 +95,10 @@ import urllib.request
 import zlib
 from pathlib import Path
 
-GROUPS = ("text", "reasoning", "image", "long", "speed", "sampling", "parallel", "cache", "json", "creative")
-OPT_IN_GROUPS = {"sampling", "parallel", "cache", "json", "creative"}
+GROUPS = ("text", "reasoning", "image", "long", "speed", "sampling", "parallel", "cache", "json", "forced", "creative")
+OPT_IN_GROUPS = {"sampling", "parallel", "cache", "json", "forced", "creative"}
 JSON_CASES = Path(__file__).resolve().parent.parent / "deploy/canary/loom/json-cases.json"
+TOOL_CASES = JSON_CASES.with_name("tool-cases.json")
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -507,6 +516,22 @@ def model_identity_check(args, results) -> None:
            accepted=sorted(accepted), observed=observed, responses_without_model=missing, unexpected=unexpected)
 
 
+def http_error_fields(exc: Exception) -> dict:
+    """When a request was refused and what the server said; nothing for other errors."""
+    if not isinstance(exc, urllib.error.HTTPError):
+        return {}
+    try:
+        body = exc.read(2000).decode("utf-8", "replace")
+    except Exception:  # noqa: BLE001 - the answer may be cut off or already closed
+        body = None
+    return {"at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "body": body}
+
+
+def worker_error(exc: Exception) -> str:
+    fields = http_error_fields(exc)
+    return f"{type(exc).__name__}: {exc}"[:300] + (f" at {fields['at']}: {(fields['body'] or '')[:300]}" if fields else "")
+
+
 def run_check(results, name, fn):
     if time.monotonic() >= results_suite_end(results):
         record(results, name, False, error="not run: suite deadline reached", limit="suite_deadline")
@@ -515,6 +540,7 @@ def run_check(results, name, fn):
         fn()
     except Exception as exc:  # transport or protocol failure is a FAIL, never a skip
         extra = {"limit": exc.limit} if isinstance(exc, ResponseLimit) else {}
+        extra.update(http_error_fields(exc))
         record(results, name, False, error=f"{type(exc).__name__}: {exc}"[:500], **extra)
 
 
@@ -712,6 +738,12 @@ def long_checks(args, results):
 
 
 SPEED_INSTRUCTION = "\nWrite a short story (about 200 words) about a lighthouse keeper."
+# Speculative decoding guesses code far better than prose, so a drafter needs both to be judged.
+SPEED_TASKS = {
+    "story": SPEED_INSTRUCTION,
+    "code": "\nIgnore the notes above. Write a complete Python module with a class LRUCache (get, put, delete, resize, "
+            "statistics), type hints, docstrings and unittest tests. Reply with the code only.",
+}
 
 
 def filler_chars(chars: int) -> str:
@@ -721,13 +753,24 @@ def filler_chars(chars: int) -> str:
     return cut[:cut.rfind(" ")] if " " in cut and len(cut) < len(text) else cut
 
 
+def speed_note(args, chars: int) -> str:
+    """A random note, or with --paired-prompts the same series in every run of the suite: at temperature 0
+    two servers then answer the same prompts, and their speeds are compared on nearly the same text."""
+    if not args.paired_prompts:
+        return secrets.token_hex(4)
+    args.speed_notes[chars] = args.speed_notes.get(chars, 0) + 1
+    return hashlib.sha256(f"{chars}-{args.speed_notes[chars]}".encode()).hexdigest()[:8]
+
+
 def stream_once(args, chars: int, *, messages=None, cache_prompt: bool = False, extra: dict | None = None,
-                texts: list | None = None) -> dict:
-    """One measured stream. `messages` replaces the filler prompt; `texts` receives the answer text."""
+                texts: list | None = None, calls: list | None = None, instruction: str = SPEED_INSTRUCTION,
+                thoughts: list | None = None) -> dict:
+    """One measured stream. `messages` replaces the filler prompt; `texts` receives the answer text,
+    `thoughts` the reasoning and `calls` the tool call deltas."""
     if messages is None:
-        # A random first line makes every prompt new, so no cache can hold its prefix.
-        nonce = f"Note {secrets.token_hex(4)}.\n" if args.unique_prompts else ""
-        messages = [{"role": "user", "content": nonce + filler_chars(chars) + SPEED_INSTRUCTION}]
+        # A new first line makes every prompt new, so no cache can hold its prefix.
+        nonce = f"Note {speed_note(args, chars)}.\n" if args.unique_prompts else ""
+        messages = [{"role": "user", "content": nonce + filler_chars(chars) + instruction}]
     body = {
         "model": args.model,
         "messages": messages,
@@ -772,7 +815,11 @@ def stream_once(args, chars: int, *, messages=None, cache_prompt: bool = False, 
                 finish = choice.get("finish_reason") or finish
                 if texts is not None and isinstance(delta.get("content"), str):
                     texts.append(delta["content"])
-                if delta.get("content") or delta.get("reasoning_content"):
+                if thoughts is not None and isinstance(delta.get("reasoning_content"), str):
+                    thoughts.append(delta["reasoning_content"])
+                if calls is not None:
+                    calls.extend(delta.get("tool_calls") or [])
+                if delta.get("content") or delta.get("reasoning_content") or (calls is not None and delta.get("tool_calls")):
                     now = time.monotonic()
                     chunks += 1
                     first = first if first is not None else now
@@ -861,7 +908,7 @@ def speed_tolerance(args, size: int) -> float:
     return max(args.long_tolerance * size, SPEED_MIN_TOLERANCE)
 
 
-def next_speed_chars(history: list, target: int, budget_chars: int):
+def next_speed_chars(history: list, target: int, budget_chars: int, instruction_chars: int = len(SPEED_INSTRUCTION)):
     """Next filler size from (chars, prompt_tokens) probes: secant over the last two (the chat
     template adds a fixed overhead), proportional for the first. None when a report is implausible
     (a non-positive count or more than MAX_PROMPT_CHARS_PER_TOKEN characters per token), the step
@@ -869,15 +916,15 @@ def next_speed_chars(history: list, target: int, budget_chars: int):
     chars, measured = history[-1]
     if not is_count(measured) or measured <= 0:
         return None
-    if (chars + len(SPEED_INSTRUCTION)) / measured > MAX_PROMPT_CHARS_PER_TOKEN:
+    if (chars + instruction_chars) / measured > MAX_PROMPT_CHARS_PER_TOKEN:
         return None
     if len(history) >= 2 and is_count(history[-2][1]) and history[-2][1] != measured:
         c0, m0 = history[-2]
         nxt = chars + (target - measured) * (chars - c0) / (measured - m0)
     else:
-        nxt = (chars + len(SPEED_INSTRUCTION)) * target / measured - len(SPEED_INSTRUCTION)
+        nxt = (chars + instruction_chars) * target / measured - instruction_chars
     nxt = max(0, round(nxt))
-    if nxt > max(chars, 1) * MAX_GROWTH or nxt + len(SPEED_INSTRUCTION) > budget_chars:
+    if nxt > max(chars, 1) * MAX_GROWTH or nxt + instruction_chars > budget_chars:
         return None
     return nxt
 
@@ -890,19 +937,22 @@ def draft_pair(run: dict):
 
 
 def speed_checks(args, results):
-    for size in args.speed_sizes:
-        def fn(size=size):
+    for task, size in ((t, s) for t in args.speed_task_names for s in args.speed_sizes):
+        instruction = SPEED_TASKS[task]
+        name = f"speed-{size}" if task == "story" else f"speed-{task}-{size}"
+
+        def fn(size=size, instruction=instruction, name=name):
             tolerance = speed_tolerance(args, size)
             budget = max(size, 100) * MAX_PROMPT_CHARS_PER_TOKEN
 
             def sized(run):
                 return is_count(run["prompt_tokens"]) and abs(run["prompt_tokens"] - size) <= tolerance
 
-            chars = max(0, size * 4 - len(SPEED_INSTRUCTION))  # first guess: about 4 characters per token
+            chars = max(0, size * 4 - len(instruction))  # first guess: about 4 characters per token
             calibration, history = [], []
             accepted = None
             for _ in range(4):  # calibrate on the endpoint's prompt_tokens, bounded like long-context
-                probe = stream_once(args, chars)
+                probe = stream_once(args, chars, instruction=instruction)
                 calibration.append({"filler_chars": chars, "prompt_tokens": probe["prompt_tokens"]})
                 history.append((chars, probe["prompt_tokens"]))
                 if sized(probe):
@@ -918,14 +968,14 @@ def speed_checks(args, results):
                 ):
                     calibration.append({"calibration": "floor: template + instruction exceeds target"})
                     break
-                nxt = next_speed_chars(history, size, budget)
+                nxt = next_speed_chars(history, size, budget, len(instruction))
                 if nxt is None:
                     calibration.append({"calibration": "refused: implausible prompt_tokens or prompt over budget"})
                     break
                 chars = nxt
             runs = [accepted] if accepted else []
             if accepted:
-                runs += [stream_once(args, chars) for _ in range(args.speed_reps - 1)]
+                runs += [stream_once(args, chars, instruction=instruction) for _ in range(args.speed_reps - 1)]
 
             def med(key):
                 vals = [r[key] for r in runs if isinstance(r.get(key), (int, float)) and not isinstance(r.get(key), bool)]
@@ -950,7 +1000,7 @@ def speed_checks(args, results):
                 calibration[-2].get("prompt_tokens")
             record(
                 results,
-                f"speed-{size}",
+                name,
                 valid and uncached and len(runs) == args.speed_reps,
                 size_verified=size_ok,
                 cache_ok=uncached,
@@ -971,7 +1021,7 @@ def speed_checks(args, results):
                 calibration=calibration,
                 runs=runs,
             )
-        run_check(results, f"speed-{size}", fn)
+        run_check(results, name, fn)
 
 
 RECOMMENDED_SAMPLING = {"temperature": 1.0, "top_p": 0.95, "top_k": 20}
@@ -1039,7 +1089,7 @@ def parallel_worker(args, code: str, barrier, conn) -> None:
         run = stream_once(args, 4000, messages=[{"role": "user", "content": content}], texts=texts)
         conn.send({"run": run, "start": start, "end": time.monotonic(), "text": "".join(texts), "models": args.observed_models})
     except Exception as exc:  # noqa: BLE001 - reported by the parent as a failed stream
-        conn.send({"error": f"{type(exc).__name__}: {exc}"[:300]})
+        conn.send({"error": worker_error(exc)})
     finally:
         conn.close()
 
@@ -1124,6 +1174,66 @@ def cache_checks(args, results):
                    ttft_s=[first["ttft_s"], second["ttft_s"]], cached_prompt_tokens=[first["cache_n"], second["cache_n"]],
                    runs=[first, second])
         run_check(results, f"cache-{k}k", fn)
+        if args.cache_clients > 1:
+            interleaved_cache_check(args, results, k)
+        for variant in args.cache_variant_names:
+            cache_variant_check(args, results, k, variant)
+
+
+CACHE_VARIANTS = ("repeat", "reasoning-kept", "reasoning-dropped")
+CACHE_THINKING_TOKENS = 4096  # a cut answer would not end as the server's own history does
+
+
+def cache_variant_check(args, results, k: int, variant: str) -> None:
+    """repeat: the same question twice. reasoning-*: the model thinks, and the follow-up sends its answer back
+    with or without the reasoning."""
+    name = f"cache-{k}k-{variant}"
+
+    def fn():
+        texts, thoughts = [], []
+        history = [{"role": "user", "content": f"Note {secrets.token_hex(4)}.\n" + filler_chars(k * 5000) + SPEED_INSTRUCTION}]
+        thinking = {} if variant == "repeat" else {**thinking_fields(args, True), "max_tokens": CACHE_THINKING_TOKENS}
+        first = stream_once(args, 0, messages=history, cache_prompt=True, texts=texts, thoughts=thoughts, extra=thinking)
+        complete = variant == "repeat" or (first["finish_reason"] == "stop" and bool(texts) and bool(thoughts))
+        if variant != "repeat":
+            answer = {"role": "assistant", "content": "".join(texts)}
+            if variant == "reasoning-kept":
+                answer["reasoning_content"] = "".join(thoughts)
+            history += [answer, {"role": "user", "content": "Now write another story, about 150 words, about the keeper's boat."}]
+        second = stream_once(args, 0, messages=history, cache_prompt=True, extra=thinking)
+        size = first["prompt_tokens"]
+        size_ok = is_count(size) and abs(size - k * 1000) <= CACHE_TOLERANCE * k * 1000
+        record(results, name, complete and size_ok and is_count(second["cache_n"]), size_verified=size_ok, answer_complete=complete,
+               prompt_tokens=[size, second["prompt_tokens"]], ttft_s=[first["ttft_s"], second["ttft_s"]],
+               cached_prompt_tokens=[first["cache_n"], second["cache_n"]], runs=[first, second])
+
+    run_check(results, name, fn)
+
+
+def interleaved_cache_check(args, results, k: int) -> None:
+    """Several conversations take turns: first all their opening questions, then all their follow-ups. As in
+    cache-*, the answers go back without the reasoning, as most clients send them."""
+    name = f"cache-{k}k-x{args.cache_clients}"
+
+    def fn():
+        histories, first, second = [], [], []
+        for _ in range(args.cache_clients):
+            texts: list = []
+            history = [{"role": "user", "content": f"Note {secrets.token_hex(4)}.\n" + filler_chars(k * 5000) + SPEED_INSTRUCTION}]
+            first.append(stream_once(args, 0, messages=history, cache_prompt=True, texts=texts))
+            histories.append(history + [{"role": "assistant", "content": "".join(texts)},
+                                        {"role": "user", "content": "Now write another story, about 150 words, about the keeper's boat."}])
+        for history in histories:
+            second.append(stream_once(args, 0, messages=history, cache_prompt=True))
+        size_ok = all(is_count(r["prompt_tokens"]) and abs(r["prompt_tokens"] - k * 1000) <= CACHE_TOLERANCE * k * 1000 for r in first)
+        waits = [r["ttft_s"] for r in second]
+        record(results, name, size_ok and all(is_count(r["cache_n"]) for r in second), size_verified=size_ok,
+               prompt_tokens=[r["prompt_tokens"] for r in second], cached_prompt_tokens=[r["cache_n"] for r in second],
+               ttft_s_median=round(statistics.median(waits), 3) if all(w is not None for w in waits) else None,
+               ttft_s_max=round(max(waits), 3) if all(w is not None for w in waits) else None,
+               runs=[*first, *second])
+
+    run_check(results, name, fn)
 
 
 JSON_TYPES = {"null": lambda v: v is None, "boolean": lambda v: isinstance(v, bool),
@@ -1134,7 +1244,7 @@ JSON_TYPES = {"null": lambda v: v is None, "boolean": lambda v: isinstance(v, bo
 
 def is_json_number(value) -> bool:
     """A number that a client can hold: 1e309 is JSON, but Python reads it as infinity."""
-    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and abs(value) <= sys.float_info.max
 
 
 def same_json(a, b) -> bool:
@@ -1199,25 +1309,80 @@ def json_verdict(case: dict, text: str, finish) -> str:
     return "valid" if satisfies(value, schema, schema) else "breaks the schema"
 
 
+def forced_fields(args, case: dict) -> dict:
+    return {**case["request"], "constraint": case["constraint"]} if args.json_constraint else dict(case["request"])
+
+
+def forced_verdict(case: dict, calls, finish) -> str:
+    """`calls` is the message's tool_calls. Text beside the call is not judged."""
+    if finish == "length":
+        return "unfinished (length)"
+    if not calls:
+        return "no call"
+    # Some servers end a named choice with "stop", as OpenAI does; the raw value is kept with the run.
+    if finish not in ("tool_calls", "stop"):
+        return f"finish_reason {finish}"
+    request = case["request"]
+    choice = request["tool_choice"]
+    tools = {tool["function"]["name"]: tool["function"]["parameters"] for tool in request["tools"]}
+    if choice != "required":
+        tools = {choice["function"]["name"]: tools[choice["function"]["name"]]}
+    if len(calls) > 1 and (choice != "required" or request.get("parallel_tool_calls") is False):
+        return "more than one call"
+    for call in calls:
+        name = call["function"].get("name")
+        if name not in tools:
+            return f"called {str(name)[:60]}"
+        try:
+            value = json.loads(call["function"]["arguments"], parse_constant=refuse_constant)
+        except (TypeError, ValueError):
+            return "arguments are not a JSON text"
+        if not satisfies(value, tools[name], tools[name]):
+            return "arguments break the schema"
+    return "valid"
+
+
+def joined_calls(deltas: list) -> list:
+    """Whole calls from a stream's deltas: the name comes once, the arguments in pieces."""
+    calls: dict = {}
+    for delta in deltas:
+        if "index" not in delta:
+            raise RuntimeError("a streamed tool call has no index")
+        function = calls.setdefault(delta["index"], {"function": {"name": None, "arguments": ""}})["function"]
+        part = delta.get("function") or {}
+        function["name"] = part.get("name") or function["name"]
+        function["arguments"] += part.get("arguments") or ""
+    return [calls[index] for index in sorted(calls)]
+
+
+def case_fields(args, case: dict) -> dict:
+    return forced_fields(args, case) if "request" in case else json_fields(args, case)
+
+
+def case_verdict(case: dict, data: dict) -> str:
+    finish = telemetry(data)["finish_reason"]
+    return forced_verdict(case, message_of(data).get("tool_calls"), finish) if "request" in case else json_verdict(case, content_of(data), finish)
+
+
 def json_worker(args, case, conn) -> None:
     """One stream of the mixed round; without a case it is an ordinary question."""
     args.observed_models = {}
     try:
         if case is None:
-            data = chat(args, [{"role": "user", "content": "What is 17 * 23? Reply with the number only."}], max_tokens=64, **thinking_fields(args, False))
+            data = chat(args, [{"role": "user", "content": "What is 17 * 23? Reply with the number only."}], max_tokens=args.text_max_tokens, **thinking_fields(args, False))
             verdict = "valid" if whole(content_of(data), "391") else "wrong answer"
         else:
-            data = chat(args, [{"role": "user", "content": case["prompt"]}], max_tokens=args.max_tokens * 4, **thinking_fields(args, False), **json_fields(args, case))
-            verdict = json_verdict(case, content_of(data), telemetry(data)["finish_reason"])
+            data = chat(args, [{"role": "user", "content": case["prompt"]}], max_tokens=args.max_tokens * 4, **thinking_fields(args, False), **case_fields(args, case))
+            verdict = case_verdict(case, data)
         conn.send({"verdict": verdict, "models": args.observed_models})
     except Exception as exc:  # noqa: BLE001 - reported by the parent as a failed stream
-        conn.send({"verdict": f"{type(exc).__name__}: {exc}"[:300], "models": {}})
+        conn.send({"verdict": worker_error(exc), "models": {}})
     finally:
         conn.close()
 
 
-def json_checks(args, results):
-    cases = json.loads(JSON_CASES.read_text())
+def case_checks(args, results, prefix: str, cases: list, mixed_names: tuple) -> None:
+    """Every case without and with thinking, then two of them beside two ordinary streams."""
     for case in cases:
         def fn(case=case):
             runs = []
@@ -1226,21 +1391,23 @@ def json_checks(args, results):
                     # The first answer follows the suite's temperature; the rest are sampled.
                     sampled = {**RECOMMENDED_SAMPLING, "seed": n} if n else {}
                     data = chat(args, [{"role": "user", "content": case["prompt"]}], max_tokens=args.max_tokens * (16 if thinking else 4),
-                                **thinking_fields(args, thinking), **{**json_fields(args, case), **sampled})
+                                **thinking_fields(args, thinking), **{**case_fields(args, case), **sampled})
                     detail = telemetry(data)
-                    runs.append({"thinking": thinking, "sampled": n > 0, "verdict": json_verdict(case, content_of(data), detail["finish_reason"]),
-                                 **detail, "wall_s": round(data["_wall_s"], 3), "answer": content_of(data)[:2000]})
+                    runs.append({"thinking": thinking, "sampled": n > 0, "verdict": case_verdict(case, data),
+                                 **detail, "wall_s": round(data["_wall_s"], 3), "answer": content_of(data)[:2000],
+                                 **({"call_count": len(message_of(data).get("tool_calls") or []), "calls": json.dumps(message_of(data).get("tool_calls"))[:4000]} if "request" in case else {})})
             verdicts = [r["verdict"] for r in runs]
-            record(results, f"json-{case['name']}", all(v == "valid" for v in verdicts), valid=f"{verdicts.count('valid')}/{len(runs)}",
-                   problems=sorted({v for v in verdicts if v != "valid"}), runs=runs)
-        run_check(results, f"json-{case['name']}", fn)
+            record(results, f"{prefix}-{case['name']}", all(v == "valid" for v in verdicts), valid=f"{verdicts.count('valid')}/{len(runs)}",
+                   problems=sorted({v for v in verdicts if v != "valid"}),
+                   **({"calls_per_answer": [r["call_count"] for r in runs]} if "request" in case else {}), runs=runs)
+        run_check(results, f"{prefix}-{case['name']}", fn)
 
     def mixed():
         by_name = {case["name"]: case for case in cases}
         ctx = multiprocessing.get_context("fork")
         workers, verdicts = [], []
         try:
-            for case in (by_name["invoice"], None, by_name["tree"], None):
+            for case in (by_name[mixed_names[0]], None, by_name[mixed_names[1]], None):
                 parent, child = ctx.Pipe(duplex=False)
                 proc = ctx.Process(target=json_worker, args=(args, case, child), daemon=True)
                 proc.start()
@@ -1263,8 +1430,13 @@ def json_checks(args, results):
                     proc.kill()
                     proc.join()
                 parent.close()
-        record(results, "json-mixed", all(v == "valid" for v in verdicts), verdicts=verdicts)
-    run_check(results, "json-mixed", mixed)
+        record(results, f"{prefix}-mixed", all(v == "valid" for v in verdicts), verdicts=verdicts)
+    run_check(results, f"{prefix}-mixed", mixed)
+
+
+def json_checks(args, results):
+    cases = json.loads(JSON_CASES.read_text())
+    case_checks(args, results, "json", [case for case in cases if case["name"] in args.json_case_names], ("invoice", "tree"))
 
     def speed():
         case = next(case for case in cases if case["name"] == "invoice")
@@ -1285,6 +1457,41 @@ def json_checks(args, results):
                verdicts=verdicts,
                **{f"{key}_{name}": median(name, key) for name in rows for key in ("decode_tps", "ttft_s")}, runs=rows)
     run_check(results, "json-speed", speed)
+
+
+def forced_checks(args, results):
+    cases = json.loads(TOOL_CASES.read_text())
+    case_checks(args, results, "forced", cases, ("strict", "code"))
+    by_name = {case["name"]: case for case in cases}
+
+    def stream():
+        verdicts, counts = [], []
+        for name in ("several", "code"):
+            deltas = []
+            row = stream_once(args, 0, messages=[{"role": "user", "content": by_name[name]["prompt"]}],
+                              extra={"max_tokens": args.max_tokens * 4, **forced_fields(args, by_name[name])}, calls=deltas)
+            calls = joined_calls(deltas)
+            counts.append(len(calls))
+            verdicts.append(forced_verdict(by_name[name], calls, row["finish_reason"]))
+        record(results, "forced-stream", all(v == "valid" for v in verdicts), verdicts=verdicts, calls_per_answer=counts)
+    run_check(results, "forced-stream", stream)
+
+    def speed():
+        case = by_name["code"]
+        rows = {"free": [], "forced": []}
+        for name, extra in (("free", {**case["request"], "tool_choice": "auto"}), ("forced", forced_fields(args, case))):
+            for _ in range(args.speed_reps):
+                # A new first line per request, so no cache holds the prompt.
+                data = chat(args, [{"role": "user", "content": f"Note {secrets.token_hex(4)}.\n{case['prompt']}"}],
+                            max_tokens=args.max_tokens * 4, **thinking_fields(args, False), **extra)
+                tokens = telemetry(data)["completion_tokens"]
+                rows[name].append({"completion_tokens": tokens, "wall_s": round(data["_wall_s"], 3),
+                                   "tokens_per_s": round(tokens / data["_wall_s"], 2) if tokens else None, "verdict": case_verdict(case, data)})
+        verdicts = [row["verdict"] for row in rows["forced"]]
+        rates = {name: [row["tokens_per_s"] for row in rows[name] if row["tokens_per_s"] is not None] for name in rows}
+        record(results, "forced-speed", all(v == "valid" for v in verdicts) and all(rates.values()), verdicts=verdicts,
+               **{f"tokens_per_s_{name}": round(statistics.median(values), 2) if values else None for name, values in rates.items()}, runs=rows)
+    run_check(results, "forced-speed", speed)
 
 
 CREATIVE_PROMPT = (
@@ -1441,7 +1648,7 @@ def parse_args(argv=None):
     ap.add_argument("--model", required=True)
     ap.add_argument("--out-dir", required=True)
     ap.add_argument("--only", default=None,
-                    help="default: every group except the opt-in sampling, parallel, cache and json (creative only with --creative-out)")
+                    help="default: every group except the opt-in sampling, parallel, cache, json and forced (creative only with --creative-out)")
     ap.add_argument("--long-k", default="32,128")
     ap.add_argument("--long-tolerance", type=float, default=0.15)
     ap.add_argument("--long-max-tokens", type=int, default=50,
@@ -1451,6 +1658,7 @@ def parse_args(argv=None):
     ap.add_argument("--image-max-tokens", type=int, default=60,
                     help="answer budget for the image check; raise it for models that always think (INFER-647)")
     ap.add_argument("--speed-prompts", default="100,4000,16000")
+    ap.add_argument("--speed-tasks", default="story", help="what the speed answers are: story, code or both, comma-separated")
     ap.add_argument("--speed-reps", type=int, default=3)
     ap.add_argument("--max-tokens", type=int, default=256)
     ap.add_argument("--timeout", type=float, default=900, help="socket timeout per read, seconds")
@@ -1467,11 +1675,19 @@ def parse_args(argv=None):
                     help="send this temperature on every request (default: the server's own sampling default)")
     ap.add_argument("--unique-prompts", action="store_true",
                     help="start every speed prompt with a random line, so no prompt cache can hold it")
+    ap.add_argument("--paired-prompts", action="store_true",
+                    help="with --unique-prompts: the same series of first lines in every run, for a server started "
+                         "for this run only (its caches must be empty)")
     ap.add_argument("--parallel", default="2,4", help="stream counts for the parallel group (at most 8)")
     ap.add_argument("--cache-k", default="20", help="history sizes for the cache group, in thousands of tokens")
+    ap.add_argument("--cache-clients", type=int, default=1, help="above 1, the cache group also lets this many conversations take turns (at most 8)")
+    ap.add_argument("--cache-variants", default="", help=f"extra cache checks, comma-separated: {', '.join(CACHE_VARIANTS)}")
     ap.add_argument("--json-constraint", action="store_true",
-                    help="send each JSON case's compiled constraint too (a constrained Loom package)")
-    ap.add_argument("--json-reps", type=int, default=3, help="answers per JSON case and thinking mode")
+                    help="send each JSON or forced case's compiled constraint too (a constrained Loom package)")
+    ap.add_argument("--json-cases", default=None,
+                    help="only these cases of the json group, comma-separated; must include invoice and tree. For a server that "
+                         "documents a narrower schema subset and would answer the others with 400")
+    ap.add_argument("--json-reps", type=int, default=3, help="answers per JSON or forced case and thinking mode")
     ap.add_argument("--suite-deadline", type=float, default=3600,
                     help="wall-clock limit for the whole run, seconds; later checks are not started")
     ap.add_argument("--accept-model", action="append", default=[],
@@ -1491,6 +1707,10 @@ def parse_args(argv=None):
             raise SystemExit("--only creative requires --creative-out")
     if args.speed_reps < 1 or args.max_tokens < 2 or args.timeout <= 0:
         raise SystemExit("--speed-reps must be >= 1, --max-tokens >= 2, --timeout > 0")
+    known_cases = [case["name"] for case in json.loads(JSON_CASES.read_text())]
+    args.json_case_names = known_cases if args.json_cases is None else [name.strip() for name in args.json_cases.split(",")]
+    if not {"invoice", "tree"} <= set(args.json_case_names) <= set(known_cases):
+        raise SystemExit(f"--json-cases must be names from {','.join(known_cases)}, with invoice and tree among them")
     if not 1 <= args.json_reps <= 20:
         raise SystemExit("--json-reps must be between 1 and 20")
     if not 8 <= args.long_max_tokens <= 8192:
@@ -1511,14 +1731,25 @@ def parse_args(argv=None):
         raise SystemExit("--request-deadline must be > 0, --max-response-bytes and --max-line-bytes >= 1024")
     if not 0 < args.long_tolerance < 1:
         raise SystemExit("--long-tolerance must be between 0 and 1")
+    if args.paired_prompts and not args.unique_prompts:
+        raise SystemExit("--paired-prompts needs --unique-prompts")
+    args.speed_notes = {}
     args.long_sizes = positive_ints(args.long_k, "--long-k")
     args.speed_sizes = positive_ints(args.speed_prompts, "--speed-prompts")
     if min(args.speed_sizes) < SPEED_MIN_SIZE:
         raise SystemExit(f"--speed-prompts sizes must be >= {SPEED_MIN_SIZE} tokens")
+    args.speed_task_names = [t.strip() for t in args.speed_tasks.split(",")]
+    if len(set(args.speed_task_names)) != len(args.speed_task_names) or not set(args.speed_task_names) <= set(SPEED_TASKS):
+        raise SystemExit(f"--speed-tasks must be distinct names from {','.join(SPEED_TASKS)}")
     args.parallel_sizes = positive_ints(args.parallel, "--parallel")
     if max(args.parallel_sizes) > 8:
         raise SystemExit("--parallel must be at most 8 streams")
     args.cache_sizes = positive_ints(args.cache_k, "--cache-k")
+    if not 1 <= args.cache_clients <= 8:
+        raise SystemExit("--cache-clients must be between 1 and 8")
+    args.cache_variant_names = [v.strip() for v in args.cache_variants.split(",") if v.strip()]
+    if len(set(args.cache_variant_names)) != len(args.cache_variant_names) or not set(args.cache_variant_names) <= set(CACHE_VARIANTS):
+        raise SystemExit(f"--cache-variants must be distinct names from {','.join(CACHE_VARIANTS)}")
     validate_endpoint(args.base_url)
     return args
 
@@ -1533,7 +1764,7 @@ def main(argv=None) -> int:
     results.suite_end = args.suite_end
     for group, runner in (("text", text_checks), ("reasoning", reasoning_checks), ("image", image_check),
                           ("long", long_checks), ("speed", speed_checks), ("sampling", sampling_checks),
-                          ("parallel", parallel_checks), ("cache", cache_checks), ("json", json_checks), ("creative", creative_check)):
+                          ("parallel", parallel_checks), ("cache", cache_checks), ("json", json_checks), ("forced", forced_checks), ("creative", creative_check)):
         if group in args.groups:
             runner(args, results)
     model_identity_check(args, results)

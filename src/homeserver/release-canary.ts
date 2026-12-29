@@ -11,6 +11,7 @@ import { createHash } from "node:crypto";
 import { posix } from "node:path";
 
 import type { HostSample, ProtectedUnitState } from "./gate-b-calibration.js";
+import { parseGufoArm, parseGufoConfig, type GufoArm, type GufoConfig } from "./gufo-canary.js";
 import { parseLoomArm, parseLoomConfig, type LoomArm, type LoomConfig } from "./loom-canary.js";
 import { hashDraftSettings, hashServerArgsForAxis, STRIX_COMPARISON_AXES, validateServerProvenance, type StrixComparisonAxis, type StrixServerProvenance, type StrixServerSummary } from "./strix-server-benchmark.js";
 import { TOOL_CHOICE_NONE_CONTRACT } from "./tool-choice-none.js";
@@ -49,6 +50,8 @@ export interface CanaryArm {
   benchmark?: CanaryBenchmark;
   /** Runs this arm on loom-serve instead of llama-server (INFER-537); serverArgs must be empty. */
   loom?: LoomArm;
+  /** Runs this arm on Gufo instead of llama-server (INFER-730); serverArgs must be empty. */
+  gufo?: GufoArm;
 }
 
 export interface CanaryConfig {
@@ -75,6 +78,8 @@ export interface CanaryConfig {
   loom: LoomConfig | null;
   /** A second pinned tree, for arms with `loom.baseline`: the package the candidate is compared with (INFER-693). */
   loomBaseline: LoomConfig | null;
+  /** Pinned Gufo release and weights for arms with `gufo` (INFER-730), or null. */
+  gufo: GufoConfig | null;
   port: number;
   windowSeconds: number;
   /**
@@ -129,8 +134,8 @@ export const DRAFT_MODEL_SPEC_TYPES: ReadonlySet<string> = new Set(["draft-dflas
 const SUITE_FLAGS = new Set([
   "--only", "--long-k", "--long-tolerance", "--long-max-tokens", "--text-max-tokens", "--image-max-tokens",
   "--thinking-control", "--suite-deadline", "--speed-prompts", "--temperature", "--decode-clock",
-  "--speed-reps", "--max-tokens", "--timeout", "--request-deadline", "--unique-prompts", "--parallel", "--cache-k",
-  "--json-constraint", "--json-reps",
+  "--speed-tasks", "--speed-reps", "--max-tokens", "--timeout", "--request-deadline", "--unique-prompts", "--paired-prompts", "--parallel", "--cache-k", "--cache-clients", "--cache-variants",
+  "--json-constraint", "--json-cases", "--json-reps",
 ]);
 
 function fail(message: string): never {
@@ -236,7 +241,7 @@ export function parseCanaryConfig(text: string): CanaryConfig {
     fail("not valid JSON");
   }
   if (typeof raw !== "object" || raw === null || Array.isArray(raw)) fail("must be an object");
-  const known = new Set(["ticket", "model", "gguf", "ggufSha256", "draftGguf", "draftGgufSha256", "mmproj", "mmprojSha256", "runtimeBin", "loom", "loomBaseline", "port", "windowSeconds", "minStartUsableGiB", "arms"]);
+  const known = new Set(["ticket", "model", "gguf", "ggufSha256", "draftGguf", "draftGgufSha256", "mmproj", "mmprojSha256", "runtimeBin", "loom", "loomBaseline", "gufo", "port", "windowSeconds", "minStartUsableGiB", "arms"]);
   for (const key of Object.keys(raw)) if (!known.has(key)) fail(`unknown field ${key}`);
   const { ticket, model, gguf, ggufSha256, runtimeBin, port, windowSeconds, arms } = raw;
   // Default only when the field is absent: an explicit null is invalid, never a lower floor.
@@ -251,6 +256,7 @@ export function parseCanaryConfig(text: string): CanaryConfig {
     if (loomBaseline.root === loom.root || loomBaseline.manifest === loom.manifest) fail("loomBaseline must be another tree than loom");
     if (loomBaseline.targetSha256 !== loom.targetSha256) fail("loomBaseline and loom must serve the same target weights");
   }
+  const gufo = Object.hasOwn(raw, "gufo") ? parseGufoConfig(raw["gufo"]) : null;
   if (typeof ticket !== "string" || !/^INFER-\d{1,5}$/.test(ticket)) fail("ticket must be INFER-<n>");
   if (typeof model !== "string" || !MODEL.test(model)) fail("model must be a lowercase model id");
   for (const [name, p] of [["gguf", gguf], ["runtimeBin", runtimeBin]] as const) {
@@ -292,7 +298,7 @@ export function parseCanaryConfig(text: string): CanaryConfig {
   const parsed = arms.map((a: unknown, i): CanaryArm => {
     if (typeof a !== "object" || a === null || Array.isArray(a)) fail(`arm ${i} must be an object`);
     const arm = a as Record<string, unknown>;
-    const armKnown = new Set(["label", "required", "minChildSecondsLeft", "serverArgs", "suiteArgs", "toolcallTrials", "benchmark", "loom"]);
+    const armKnown = new Set(["label", "required", "minChildSecondsLeft", "serverArgs", "suiteArgs", "toolcallTrials", "benchmark", "loom", "gufo"]);
     for (const key of Object.keys(arm)) if (!armKnown.has(key)) fail(`arm ${i} has unknown field ${key}`);
     if (typeof arm["label"] !== "string" || !LABEL.test(arm["label"]) || labels.has(arm["label"])) fail(`arm ${i} needs a unique lowercase label`);
     labels.add(arm["label"]);
@@ -311,6 +317,17 @@ export function parseCanaryConfig(text: string): CanaryConfig {
       if (serverArgs.length > 0) fail(`arm ${i} uses loom, so serverArgs (llama-server flags) must be empty`);
       if (loomArm.promptCache && !suiteArgs.includes("--unique-prompts")) fail(`arm ${i} keeps Loom's prompt cache on, so suiteArgs need --unique-prompts`);
       if (benchmark !== undefined) fail(`arm ${i} cannot combine loom with benchmark: its provenance describes llama.cpp`);
+    }
+    const gufoArm = Object.hasOwn(arm, "gufo") ? parseGufoArm(arm["gufo"], `arm ${i} gufo`) : undefined;
+    if (gufoArm !== undefined) {
+      if (gufo === null) fail(`arm ${i} uses gufo but the config pins no Gufo release`);
+      if (loomArm !== undefined || benchmark !== undefined) fail(`arm ${i} cannot combine gufo with loom or benchmark`);
+      if (serverArgs.length > 0) fail(`arm ${i} uses gufo, so serverArgs (llama-server flags) must be empty`);
+      if (gufoArm.speculative === "mtp" && gufo.mtp === null) fail(`arm ${i} drafts with MTP but the config pins no gufo.mtp`);
+      // Gufo always keeps earlier prompts, so a repeated speed prompt would skip the prefill it measures.
+      if (!suiteArgs.includes("--unique-prompts")) fail(`arm ${i} uses gufo, so suiteArgs need --unique-prompts`);
+      // Without --only the suite runs its default groups, images among them.
+      if (gufo.mmproj === null && (!suiteArgs.includes("--only") || (suiteArgs[suiteArgs.indexOf("--only") + 1] ?? "").split(",").includes("image"))) fail(`arm ${i} tests images but the config pins no gufo.mmproj`);
     }
     if (benchmark !== undefined) {
       const parseExplicitInt = (flag: string, min: number): void => {
@@ -341,12 +358,14 @@ export function parseCanaryConfig(text: string): CanaryConfig {
       toolcallTrials: trials,
       ...(benchmark === undefined ? {} : { benchmark }),
       ...(loomArm === undefined ? {} : { loom: loomArm }),
+      ...(gufoArm === undefined ? {} : { gufo: gufoArm }),
     };
   });
   if (!parsed.some((a) => a.required)) fail("at least one arm must be required");
   if (hasDraftPath && !parsed.some((a) => usesDraftModel(a.serverArgs))) fail("draftGguf is set but no arm uses a draft-model --spec-type");
   if (loom !== null && !parsed.some((a) => a.loom !== undefined && a.loom.baseline !== true)) fail("loom is set but no arm uses it");
   if (loomBaseline !== null && !parsed.some((a) => a.loom?.baseline === true)) fail("loomBaseline is set but no arm uses it");
+  if (gufo !== null && !parsed.some((a) => a.gufo !== undefined)) fail("gufo is set but no arm uses it");
   if (hasMmprojPath && parsed.some((a) => a.benchmark !== undefined)) {
     fail("mmproj cannot be combined with benchmark arms until provenance records mmprojArtifactSha256");
   }
@@ -357,16 +376,16 @@ export function parseCanaryConfig(text: string): CanaryConfig {
     ticket, model, gguf: gguf as string, ggufSha256,
     draftGguf: draftGguf as string | null, draftGgufSha256: draftGgufSha256 as string | null,
     mmproj: mmproj as string | null, mmprojSha256: mmprojSha256 as string | null,
-    runtimeBin: runtimeBin as string, loom, loomBaseline, port, windowSeconds, minStartUsableGiB, arms: parsed,
+    runtimeBin: runtimeBin as string, loom, loomBaseline, gufo, port, windowSeconds, minStartUsableGiB, arms: parsed,
   };
 }
 
 /**
- * Benchmark arms and Loom arms compare engines or settings. Their run is evidence for a decision,
+ * Benchmark, Loom and Gufo arms compare engines or settings. Their run is evidence for a decision,
  * never a release GO, and the compared model may already be resident in llama-swap.
  */
 export function isEvidenceOnly(config: Pick<CanaryConfig, "arms">): boolean {
-  return config.arms.some((a) => a.benchmark !== undefined || a.loom !== undefined);
+  return config.arms.some((a) => a.benchmark !== undefined || a.loom !== undefined || a.gufo !== undefined);
 }
 
 /** Why the first server may not start, or null: usable memory below the config's start floor. */
