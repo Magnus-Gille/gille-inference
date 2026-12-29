@@ -5,6 +5,7 @@ import {
 } from "./compute-request-filter.js";
 import { stripToolsForToolChoiceNone } from "./tool-choice-none.js";
 import { tryHandleAdminRoute } from "./gateway-admin-routes.js";
+import { tryHandleGovernanceRoute } from "./gateway-governance-routes.js";
 import { tryHandleLedgerFeedbackRoute } from "./gateway-ledger-routes.js";
 import { tryHandleOpsRoute } from "./gateway-ops-routes.js";
 import { tryHandlePublicPortalRoute } from "./gateway-portal-routes.js";
@@ -48,8 +49,6 @@ export { parseResponseFormat } from "./response-format.js";
 import { ledgerReport, recentDelegations, getDelegationById } from "./ledger.js";
 import { bindExecutionFeedback, executionFeedbackOwner, type ExecutionFeedbackOwner } from "./execution-feedback.js";
 import { parseExecutionTrafficPurpose, type ExecutionTrafficPurpose } from "./execution-feedback-contract.js";
-import { resetRoutingTable, loadRoutingTable } from "./routing-table.js";
-import { parseHuginExperimentOutcomeBundle, importHuginExperimentOutcome } from "./experiment-import.js";
 import {
   lookupKey,
   lookupActiveKeyByAlias,
@@ -161,29 +160,17 @@ import {
   configureTaskExposureFingerprintKey,
   initializeTaskExposureRegistry,
   isKeyedExposureFingerprintAvailable,
-  lookupTaskExposures,
-  parseTaskExposureLookupRequest,
   recordMessageTaskExposuresBestEffort,
-  recordExternalProducerHeartbeat,
   runTaskExposureBackfillChunked,
 } from "./task-exposure.js";
-import { ingestExposureReceipt } from "./exposure-receipt-intake.js";
-import { exposureReceiptSurfaceSchema } from "./exposure-receipt-schema.js";
 import {
-  REVIEW_LANE_KNOWN_TASK_TYPES,
-  REVIEW_LANE_CAPABILITY_ENDPOINT,
-  REVIEW_BOUNDED_CONTRACT_VERSION,
   REVIEWER_USEFULNESS_ROUTE_SUFFIX,
-  reviewLaneCapability,
   reviewerUsefulnessRecordingCapabilityForPrincipal,
   type ReviewLaneReviewerUsefulness,
   type ReviewerUsefulnessPrincipal,
 } from "./review-bounded.js";
 
-import { ingressTaskType } from "./task-type-identity.js";
 import {
-  LEARNING_TASK_PREFLIGHT_ENDPOINT,
-  LEARNING_TASK_PREFLIGHT_TTL_MS,
   LearningTaskContractError,
   createLearningTaskGatewayEcho,
   createLearningTaskCapabilityEpoch,
@@ -212,11 +199,8 @@ import {
 } from "./delegate-jobs.js";
 import {
   ROSTER_PROPOSAL_PRINCIPAL,
-  RosterProposalContractError,
-  admitRosterProposal,
   ensureRosterProposalSchema,
   expireRosterProposals,
-  getRosterProposalForPrincipal,
   type RosterAdmissionDependencies,
 } from "./roster-proposal.js";
 import {
@@ -1226,7 +1210,7 @@ class BodyTooLargeError extends Error {
   }
 }
 
-type BoundedJsonBodyResult =
+export type BoundedJsonBodyResult =
   | { ok: true; value: unknown }
   | { ok: false; reason: "too_large" | "read_error" | "invalid_json" };
 
@@ -6825,163 +6809,6 @@ export async function handleRequest(
       return;
     }
 
-    // W5: authenticated Hugin proposal admission only. This surface persists a
-    // zero-mutation armed-canary record; it cannot apply, re-arm, widen, list,
-    // route, load, unload, download, restart, or alter configuration.
-    if (path === "/v1/roster-proposals" && method === "POST") {
-      if (
-        principal.logicalAlias !== ROSTER_PROPOSAL_PRINCIPAL
-        || principal.tier !== "owner"
-        || principal.keyHash === null
-      ) {
-        lctx.status = 403;
-        lctx.outcome = "forbidden";
-        lctx.errorClass = "route_not_allowed";
-        sendError(
-          res,
-          makeError("route_not_allowed", {
-            param: null,
-            message: "Roster proposal admission requires the authenticated Hugin service principal.",
-          }),
-        );
-        return;
-      }
-      let body: unknown;
-      try {
-        body = JSON.parse(await readBody(req)) as unknown;
-      } catch {
-        lctx.status = 400;
-        lctx.outcome = "bad_request";
-        lctx.errorClass = "invalid_request_error";
-        sendError(
-          res,
-          makeError("invalid_request_error", {
-            param: null,
-            message: "Roster proposal body must be valid JSON.",
-          }),
-        );
-        return;
-      }
-      try {
-        const result = await admitRosterProposal(body, principal.logicalAlias, {
-          credentialBindingDigest: `sha256:${principal.keyHash}`,
-          dependencies: rosterAdmissionDependencies,
-        });
-        if (result.kind === "conflict") {
-          lctx.status = 409;
-          lctx.outcome = "conflict";
-          lctx.errorClass = "idempotency_conflict";
-          sendError(
-            res,
-            makeError("invalid_request_error", {
-              param: "idempotency_key",
-              message: "Roster proposal identity is already bound to different content.",
-            }),
-          );
-          return;
-        }
-        const status = result.kind === "armed"
-          ? 201
-          : result.kind === "rejected"
-            ? 422
-            : 200;
-        sendJson(res, status, result.record);
-        lctx.status = status;
-        lctx.outcome = result.record.state;
-        lctx.admission = result.record.state;
-        return;
-      } catch (err) {
-        if (err instanceof RosterProposalContractError) {
-          lctx.status = 400;
-          lctx.outcome = "bad_request";
-          lctx.errorClass = "invalid_request_error";
-          sendError(
-            res,
-            makeError("invalid_request_error", {
-              param: null,
-              message: err.message,
-            }),
-          );
-          return;
-        }
-        throw err;
-      }
-    }
-    if (path.startsWith("/v1/roster-proposals/") && method === "GET") {
-      lctx.route = "/v1/roster-proposals/:proposalId";
-      const proposalId = decodePathSegmentOrSend(
-        path.slice("/v1/roster-proposals/".length),
-        res,
-        lctx,
-      );
-      if (proposalId === null) return;
-      const record = getRosterProposalForPrincipal(
-        principal.logicalAlias,
-        proposalId,
-      );
-      if (!record) {
-        lctx.status = 404;
-        lctx.outcome = "not_found";
-        lctx.errorClass = "not_found";
-        sendError(
-          res,
-          makeError("not_found", {
-            message: "No roster proposal exists for this authenticated principal.",
-          }),
-        );
-        return;
-      }
-      sendJson(res, 200, record);
-      lctx.status = 200;
-      lctx.outcome = "ok";
-      lctx.admission = "n/a";
-      return;
-    }
-
-    // Authenticated, content-blind LearningTaskContract negotiation. The response shape is the
-    // accepted Grimnir v1 schema exactly; feature count is the closed four-item array, advertised_at
-    // is the observation clock, and advertisement_id binds this process/configuration epoch.
-    if (path === LEARNING_TASK_PREFLIGHT_ENDPOINT && method === "GET") {
-      res.setHeader("cache-control", `private, max-age=${LEARNING_TASK_PREFLIGHT_TTL_MS / 1_000}`);
-      sendJson(res, 200, learningTaskCapabilityEpoch.advertise());
-      lctx.status = 200;
-      lctx.outcome = "ok";
-      lctx.admission = "n/a";
-      return;
-    }
-
-    // #74: content-blind, no-I/O preflight — an orchestrator can ask which lane a task TYPE will
-    // get (frontier-only vs local-advisory) before spending a `/delegate` round trip, and never
-    // waits on a local review result for a task type that always escalates. Always includes both
-    // known review lanes (code-review, review-bounded); an explicit `?taskType=` is echoed too
-    // (falls back to the generic "no local-eligible lane" reason for anything unrecognized).
-    if (path === REVIEW_LANE_CAPABILITY_ENDPOINT && method === "GET") {
-      // #80: resolve the caller's `?taskType=` the way ingress will (trim only) and key the
-      // response by that, so `?taskType=review-bounded%20` is not mislabelled "no local-eligible
-      // lane" — and so a case variant, which really is a different bucket downstream, is not
-      // advertised as a lane it will not get.
-      const requestedTaskType = ingressTaskType(parsedUrl.searchParams.get("taskType") ?? "");
-      const lanes: Record<string, ReturnType<typeof reviewLaneCapability>> = {};
-      for (const t of REVIEW_LANE_KNOWN_TASK_TYPES) lanes[t] = reviewLaneCapability(t, cfg.delegatePolicy.promotedAdvisoryTaskTypes);
-      if (requestedTaskType && !(requestedTaskType in lanes)) {
-        lanes[requestedTaskType] = reviewLaneCapability(requestedTaskType, cfg.delegatePolicy.promotedAdvisoryTaskTypes);
-      }
-      res.setHeader("cache-control", "private, max-age=60");
-      sendJson(res, 200, {
-        endpoint: REVIEW_LANE_CAPABILITY_ENDPOINT,
-        contract_version: REVIEW_BOUNDED_CONTRACT_VERSION,
-        generated_at: new Date().toISOString(),
-        reviewerUsefulnessRecording: reviewerUsefulnessRecordingCapabilityForPrincipal(
-          reviewerUsefulnessPrincipal(principal)
-        ),
-        lanes,
-      });
-      lctx.status = 200;
-      lctx.outcome = "ok";
-      lctx.admission = "n/a";
-      return;
-    }
-
     const requireAdmin = (): boolean => {
       if (!principal.isAdmin) {
         lctx.status = 403;
@@ -7006,197 +6833,28 @@ export async function handleRequest(
     // Routes a `maintenance` key may also use; its closed allow-list has already been enforced.
     const requireMaintenance = (): boolean => principal.scope === "maintenance" || requireAdmin();
 
-    // ─── Owner-only, content-blind task exposure lookup (#257) ───
-    // A real minted owner-admin key is required. Agent scope deliberately retains owner-content
-    // learning without receiving this privacy-sensitive operator oracle. Legacy static/implicit
-    // admins have no per-principal identity and are also excluded. SELECT-only.
-    if (path === "/admin/task-exposures/lookup" && method === "POST") {
-      lctx.admission = "n/a";
-      if (!principal.isAdmin || principal.tier !== "owner" || principal.keyHash === null) {
-        lctx.status = 403;
-        lctx.outcome = "forbidden";
-        lctx.errorClass = "route_not_allowed";
-        sendError(
-          res,
-          makeError("route_not_allowed", {
-            message: "This endpoint requires a minted owner-admin key.",
-          })
-        );
-        return;
-      }
-      const body = await readBoundedJsonBody(req, 32 * 1024);
-      if (!body.ok) {
-        sendBoundedJsonBodyError(body, res, lctx);
-        return;
-      }
-      const parsed = parseTaskExposureLookupRequest(body.value);
-      if (!parsed.ok) {
-        lctx.status = 400;
-        lctx.outcome = "bad_request";
-        lctx.errorClass = "invalid_request_error";
-        sendError(
-          res,
-          makeError("invalid_request_error", { param: parsed.param, message: parsed.message })
-        );
-        return;
-      }
-      res.setHeader("cache-control", "no-store");
-      sendJson(res, 200, lookupTaskExposures(parsed.value));
-      lctx.status = 200;
-      lctx.outcome = "ok";
-      return;
-    }
-
-    // ─── External-surface exposure-receipt intake (#10) ───
-    // Authenticated, content-blind producer-receipt path for Codex App/Codex CLI/Pi exposure
-    // observations — gille's half of the pair with Magnus-Gille/hugin#237. Same boundary as
-    // /admin/task-exposures/lookup: a real minted owner-admin key is required (every external producer/
-    // subscription is provisioned its own minted key); legacy static admins have no
-    // per-principal identity to bind a subscription alias to and are denied. The authenticated
-    // principal's OWN alias — never a body-supplied claim — becomes the receipt's subscription
-    // alias, so a receipt can never impersonate a different subscription.
-    if (path === "/admin/exposure-receipts" && method === "POST") {
-      lctx.admission = "n/a";
-      if (!principal.isAdmin || principal.tier !== "owner" || principal.keyHash === null) {
-        lctx.status = 403;
-        lctx.outcome = "forbidden";
-        lctx.errorClass = "route_not_allowed";
-        sendError(res, makeError("route_not_allowed", { message: "This endpoint requires a minted owner-admin key." }));
-        return;
-      }
-      const body = await readBoundedJsonBody(req, 16 * 1024);
-      if (!body.ok) {
-        sendBoundedJsonBodyError(body, res, lctx);
-        return;
-      }
-      const result = ingestExposureReceipt(body.value, principal.alias);
-      res.setHeader("cache-control", "no-store");
-      if (result.status === "rejected") {
-        sendJson(res, 400, result);
-        lctx.status = 400;
-        lctx.outcome = "bad_request";
-        lctx.errorClass = `exposure_receipt_${result.reason}`;
-        return;
-      }
-      sendJson(res, 200, result);
-      lctx.status = 200;
-      lctx.outcome = "ok";
-      return;
-    }
-
-    // ─── External-surface producer heartbeat (#10) ───
-    // Lightweight liveness signal with nothing to expose (an idle Codex App/Codex CLI/Pi
-    // session) — same authenticated-owner-key boundary as the receipt endpoint above. A missing
-    // or stale heartbeat for a REGISTERED surface prevents an "unseen"-covered claim anywhere in
-    // /admin/task-exposures/lookup (see task-exposure.ts's externalProducerSurfaceHeartbeats).
-    if (path === "/admin/exposure-receipts/heartbeat" && method === "POST") {
-      lctx.admission = "n/a";
-      if (!principal.isAdmin || principal.tier !== "owner" || principal.keyHash === null) {
-        lctx.status = 403;
-        lctx.outcome = "forbidden";
-        lctx.errorClass = "route_not_allowed";
-        sendError(res, makeError("route_not_allowed", { message: "This endpoint requires a minted owner-admin key." }));
-        return;
-      }
-      const body = await readBoundedJsonBody(req, 4 * 1024);
-      if (!body.ok) {
-        sendBoundedJsonBodyError(body, res, lctx);
-        return;
-      }
-      const surfaceParsed = exposureReceiptSurfaceSchema.safeParse(
-        body.value !== null && typeof body.value === "object"
-          ? (body.value as Record<string, unknown>)["surface"]
-          : undefined
-      );
-      if (!surfaceParsed.success) {
-        lctx.status = 400;
-        lctx.outcome = "bad_request";
-        lctx.errorClass = "invalid_request_error";
-        sendError(
-          res,
-          makeError("invalid_request_error", {
-            param: "surface",
-            message: "surface must be one of codex_app, codex_cli, pi.",
-          })
-        );
-        return;
-      }
-      recordExternalProducerHeartbeat({ surface: surfaceParsed.data, principalAlias: principal.alias });
-      res.setHeader("cache-control", "no-store");
-      sendJson(res, 200, { status: "ok", surface: surfaceParsed.data, subscriptionAlias: principal.alias });
-      lctx.status = 200;
-      lctx.outcome = "ok";
-      return;
-    }
-
-    // ─── Hugin experiment-outcome import (#8) ───
-    // Owner/admin authenticated service path, same idiom as the rest of the /admin surface
-    // (requireAdmin() — no new auth scheme). This bridges a completed Hugin champion/challenger
-    // experiment into the capability ledger as durable, content-addressed evidence; it never
-    // touches routing (see experiment-import.ts's module doc). A structurally malformed bundle is
-    // a 400; a structurally valid but business-inadmissible ARM is a 200 with that arm's specific
-    // rejection reason — one bad arm must not block the rest of the same bundle from being admitted.
-    if (path === "/admin/experiments/import" && method === "POST") {
-      lctx.admission = "n/a";
-      if (!requireAdmin()) return;
-      const body = await readBoundedJsonBody(req, 1 * 1024 * 1024);
-      if (!body.ok) {
-        sendBoundedJsonBodyError(body, res, lctx);
-        return;
-      }
-      const parsed = parseHuginExperimentOutcomeBundle(body.value);
-      if (!parsed.ok) {
-        lctx.status = 400;
-        lctx.outcome = "bad_request";
-        lctx.errorClass = "invalid_request_error";
-        sendError(
-          res,
-          makeError("invalid_request_error", { param: parsed.param, message: parsed.message })
-        );
-        return;
-      }
-      const result = importHuginExperimentOutcome(parsed.value);
-      res.setHeader("cache-control", "no-store");
-      sendJson(res, 200, result);
-      lctx.status = 200;
-      lctx.outcome = "ok";
-      return;
-    }
-
-    // ─── Reviewed routing-table reload (#7) ───
-    // The atomic-reload seam the reviewed lifecycle depends on: scripts/routing-lifecycle-cli.ts's
-    // `adopt` writes docs/m5-routing.json on disk, then calls THIS endpoint so the LIVE gateway
-    // process picks it up WITHOUT a restart (AC: "gateway adoption does not depend on an
-    // undocumented manual restart"). Same requireAdmin() idiom as the rest of /admin — no new auth
-    // scheme. Never writes the file itself; it only re-parses whatever is currently on disk, so a
-    // malformed write is reported as a 500 (and the caller rolls back) rather than crashing the
-    // gateway's already-loaded table.
-    if (path === "/admin/routing-table/reload" && method === "POST") {
-      lctx.admission = "n/a";
-      if (!requireAdmin()) return;
-      resetRoutingTable();
-      try {
-        const reloaded = loadRoutingTable();
-        sendJson(res, 200, {
-          reloaded: true,
-          routableTaskTypes: Object.keys(reloaded.routing).length,
-          escalateToFrontier: reloaded.escalateToFrontier.length,
-        });
-        lctx.status = 200;
-        lctx.outcome = "ok";
-      } catch (err) {
-        // A corrupt/missing table on disk must not crash the process — surface it as a failed
-        // reload so the caller (adoptRoutingTable) rolls back to the last-known-good snapshot.
-        sendError(
-          res,
-          makeError("internal_error", {
-            message: `routing-table reload failed: ${err instanceof Error ? err.message : String(err)}`,
-          })
-        );
-        lctx.status = 500;
-        lctx.outcome = "error";
-        lctx.errorClass = "internal_error";
-      }
+    // Extracted governance, capability-preflight, exposure, experiment-import, and routing-table routes (INFER-712 stage 3).
+    if (
+      await tryHandleGovernanceRoute({
+        req,
+        res,
+        cfg,
+        path,
+        method,
+        parsedUrl,
+        principal,
+        lctx,
+        learningTaskCapabilityEpoch,
+        rosterAdmissionDependencies,
+        readBody,
+        readBoundedJsonBody,
+        sendBoundedJsonBodyError,
+        sendJson,
+        decodePathSegmentOrSend,
+        reviewerUsefulnessPrincipal,
+        requireAdmin,
+      })
+    ) {
       return;
     }
 
