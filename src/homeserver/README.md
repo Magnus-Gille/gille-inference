@@ -1333,7 +1333,7 @@ e.g. `gille-inference`, `munin-memory`, `mariefred-lidar`). The gateway surfaces
   ```toml
   [[providers]]
   name = "m5"
-  api_base = "https://inference.gille.ai/v1"
+  api_base = "https://inference.example.com/v1"
   api_key_env_var = "M5_API_KEY"
   env_http_headers = { "X-M5-Client" = "M5_CLIENT" }
   # Or pin a static project slug in a project-local .vibe/config.toml:
