@@ -237,7 +237,7 @@ export function askJobToolDefs(askDef: McpToolDef, deps: AskJobToolDefDeps): Mcp
     },
     {
       name: "job_cancel",
-      description: "Cancel one of your asynchronous ask jobs: no further task starts; tasks already running finish and are kept. Results already produced stay readable.",
+      description: "Cancel one of your asynchronous ask jobs: no further task starts and any task in flight is aborted at once. The job is reported as cancelled (stop_reason 'cancelled') immediately and stays queryable until its results expire. Results already produced stay readable.",
       inputSchema: idOnly,
     },
     {
@@ -488,7 +488,8 @@ export async function runAskJobTool(
       for (let attempt = 0; ; attempt++) {
         if (signal.aborted || shouldStop()) return null;
         // `signal` also reaches admission (a cancelled or expired job leaves the GPU queue and
-        // releases its reservations); it is never attached to a request already at the backend.
+        // releases its reservations) and, via the upstream fetch signal, an attempt already at
+        // the backend (INFER-779: job_cancel aborts in-flight generation, freeing the GPU).
         // The final pre-dispatch gate also re-reads the job's stop state (deadline included), so
         // quota or admission work that crosses the run-time limit cannot still dispatch.
         let stoppedAtGate = false;
@@ -503,8 +504,10 @@ export async function runAskJobTool(
         const out = await deps.callTool("ask", taskArgs, { ...jobCtxBase, principal: current, clientClosed: signal, signal, jobStillAuthorized: finalGate, jobBeforeDispatch: beforeDispatch });
         const entry = deps.askBatchEntry(index, out);
         const code = entry.error?.m5_code ?? null;
-        // Stopped (cancel, run-time limit, shutdown) before this attempt reached the backend: not run.
-        if (!entry.ok && code === "client_closed" && signal.aborted) return null;
+        // Stopped (cancel, run-time limit, shutdown) before this attempt reached the backend, or
+        // aborted in flight by the job signal (INFER-779): not run, so the store records the
+        // job's stop reason for it instead of a spurious upstream/client error.
+        if (!entry.ok && signal.aborted) return null;
         // Refused at the final gate because the job stopped (e.g. its deadline passed): not run.
         if (stoppedAtGate && !entry.ok) return null;
         // The final pre-dispatch lookup failed for THIS attempt (refused before dispatch, unbilled):

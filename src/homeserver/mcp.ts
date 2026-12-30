@@ -841,9 +841,9 @@ export interface RunChatArgs {
   trafficPurpose?: ExecutionTrafficPurpose;
   /** #487: "suppressed" records metadata only in the owner log and capability ledger. */
   contentCapture?: ContentCapture;
-  /** ask_batch: aborted when the client has gone; passed to admission and re-checked before dispatch. */
+  /** ask_batch / async jobs: aborted when the client has gone or the job is cancelled; passed to admission, re-checked before dispatch, and combined into the upstream fetch signal (INFER-779). */
   abortSignal?: AbortSignal;
-  /** Plain ask (INFER-352): aborted when the client has gone; re-checked before dispatch only. */
+  /** Plain ask (INFER-352): aborted when the client has gone; re-checked before dispatch and combined into the upstream fetch signal (INFER-779). */
   clientClosed?: AbortSignal;
   /** ask_batch: re-checked after admission, before dispatch; false rolls the item back unbilled. */
   stillAuthorized?: () => boolean;
@@ -1012,6 +1012,29 @@ function badRequestTrace(): McpTraceOverride {
 
 function genericToolErrorTrace(): McpTraceOverride {
   return { traceOutcome: "error", traceErrorClass: "mcp_tool_error" };
+}
+
+/**
+ * INFER-779: the upstream fetch must stop when the caller goes away, not only on the call
+ * timeout. Combine the call deadline with the job/client abort signals so `job_cancel` (and a
+ * disconnected interactive client) aborts an in-flight request and frees the GPU/prefix-cache
+ * at once, instead of letting generation run to completion. Falls back to forwarding listeners
+ * on runtimes without `AbortSignal.any`.
+ */
+function combinedUpstreamSignal(timeoutMs: number, ...signals: Array<AbortSignal | undefined>): AbortSignal {
+  const present = signals.filter((signal): signal is AbortSignal => signal !== undefined);
+  const timeout = AbortSignal.timeout(timeoutMs);
+  if (present.length === 0) return timeout;
+  if (typeof AbortSignal.any === "function") return AbortSignal.any([timeout, ...present]);
+  const controller = new AbortController();
+  for (const signal of [timeout, ...present]) {
+    if (signal.aborted) {
+      controller.abort(signal.reason);
+      break;
+    }
+    signal.addEventListener("abort", () => controller.abort(signal.reason), { once: true });
+  }
+  return controller.signal;
 }
 
 /**
@@ -1546,7 +1569,7 @@ export async function runChatCompletion(
       // #8: a single completion only — the MCP path never forwards an `n` parameter, so it cannot
       // be abused for GPU amplification / credit under-reservation.
       body: requestBody,
-      signal: AbortSignal.timeout(cfg.callTimeoutMs),
+      signal: combinedUpstreamSignal(cfg.callTimeoutMs, args.abortSignal, args.clientClosed),
     }, cfg.callTimeoutMs)));
     // INFER-352: dispatchHoldingLease ends the lease on the backend's HTTP answer; a failed call keeps it.
     // Dispatch has been initiated: record the exposure before awaiting the result, so it is
@@ -1681,6 +1704,20 @@ export async function runChatCompletion(
     // actualTokens is still 0, so the finally below reconciles credits + quota to ZERO (C2 — a
     // failed call is never billed) and records the failure row (status 502, errorClass
     // upstream_error). A non-upstream error is NOT masked: re-throw so a real logic bug surfaces.
+    // INFER-779: an abort from the job/client signal (not the call timeout) is a cancellation,
+    // not an upstream timeout: report it as client_closed so the job runner records the task
+    // as not run (cancelled) instead of a spurious upstream_error.
+    const signalAborted = (s: AbortSignal | undefined): boolean => s?.aborted === true;
+    if (signalAborted(args.abortSignal) || signalAborted(args.clientClosed)) {
+      return {
+        ok: false,
+        requestId: inferenceRequestId,
+        code: "client_closed",
+        message: "Not run: the request was cancelled while it was in flight.",
+        traceOutcome: "client_closed",
+        traceErrorClass: "client_closed",
+      };
+    }
     const kind = classifyUpstreamError(err);
     if (kind === "upstream_timeout") {
       const backendFailure = BACKEND_FAILURE_DESCRIPTORS.upstream_timeout;

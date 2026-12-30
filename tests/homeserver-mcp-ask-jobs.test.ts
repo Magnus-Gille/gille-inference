@@ -51,6 +51,9 @@ beforeAll(async () => {
       if (user.includes("REVOKE-NOW")) revokeDoomed();
       if (user.includes("NARROW-NOW")) narrowKey();
       if (user.includes("HOLD") && hold !== null) await hold;
+      // INFER-779: a cancelled job aborts its in-flight fetch; the socket is gone by the time
+      // the hold releases, so never write to a destroyed response.
+      if (res.destroyed || req.destroyed) return;
       if (user.includes("BUSY-503")) {
         inflight--;
         res.writeHead(503, { "content-type": "application/json" });
@@ -58,6 +61,7 @@ beforeAll(async () => {
         return;
       }
       setTimeout(() => {
+        if (res.destroyed || req.destroyed) return;
         inflight--;
         const echo = /TASK-(\d+)/.exec(user)?.[0] ?? "none";
         res.writeHead(200, { "content-type": "application/json" });
@@ -254,7 +258,7 @@ describe("asynchronous ask jobs", () => {
     expect(rejectionsAfter.total).toBe(rejectionsBefore.total + 1);
 
     const cancelled = (await tool(keys["serial"]!, "job_cancel", { job_id: second })).result.structuredContent;
-    expect(cancelled).toMatchObject({ state: "cancelled", done: 2, succeeded: 0 });
+    expect(cancelled).toMatchObject({ state: "cancelled", stop_reason: "cancelled", done: 2, succeeded: 0 });
     release();
     hold = null;
     await mcp.askJobsIdleForTests();
@@ -316,22 +320,44 @@ describe("asynchronous ask jobs", () => {
     expect(r.map((e: any) => e.error?.m5_code)).toEqual(["job_time_limit", "job_time_limit"]);
   });
 
-  it("cancels a running job: the task in flight finishes, no further task starts", async () => {
+  it("INFER-779: cancelling a running job aborts the in-flight request and reports cancelled at once", async () => {
     let release!: () => void;
     hold = new Promise<void>((r) => { release = r; });
     const before = upstreamHits;
     const id = await submit(keys["serial"]!, [task(0, { prompt: "TASK-0 HOLD" }), task(1), task(2)]);
     for (let i = 0; i < 50 && upstreamHits === before; i++) await new Promise((r) => setTimeout(r, 10));
-    const running = (await tool(keys["serial"]!, "job_cancel", { job_id: id })).result.structuredContent;
-    expect(running.state).toBe("running");
+    expect(upstreamHits - before).toBe(1);
+    // The upstream is still held: the job must not wait for it to finish.
+    const cancelled = (await tool(keys["serial"]!, "job_cancel", { job_id: id })).result.structuredContent;
+    expect(cancelled).toMatchObject({ state: "cancelled", stop_reason: "cancelled" });
+    expect(cancelled.state).not.toBe("running");
+    // Idle resolves without releasing the hold: only an aborted in-flight fetch can do that.
+    await mcp.askJobsIdleForTests();
     release();
     hold = null;
-    await mcp.askJobsIdleForTests();
     expect(upstreamHits - before).toBe(1);
     const status = (await tool(keys["serial"]!, "job_status", { job_id: id })).result.structuredContent;
-    expect(status).toMatchObject({ state: "cancelled", done: 3, succeeded: 1 });
+    expect(status).toMatchObject({ state: "cancelled", stop_reason: "cancelled", done: 3, succeeded: 0 });
+    expect(status.finished_at).not.toBeNull();
+    expect(status.expires_at).not.toBeNull();
+    // The cancelled job stays queryable (retention TTL), it does not vanish as unknown.
+    const again = await tool(keys["serial"]!, "job_status", { job_id: id });
+    expect(again.result.isError).toBe(false);
+    expect(again.result.structuredContent).toMatchObject({ state: "cancelled", stop_reason: "cancelled" });
+    expect((await tool(keys["serial"]!, "list_jobs", {})).result.structuredContent.jobs.map((j: any) => j.job_id)).toContain(id);
     const r = (await tool(keys["serial"]!, "job_result", { job_id: id })).result.structuredContent.results;
-    expect(r.map((e: any) => e.error?.m5_code ?? "ok")).toEqual(["ok", "job_cancelled", "job_cancelled"]);
+    expect(r.map((e: any) => e.error?.m5_code ?? "ok")).toEqual(["job_cancelled", "job_cancelled", "job_cancelled"]);
+  });
+
+  it("INFER-779: cancelling a completed job leaves its terminal state untouched", async () => {
+    const id = await submit(keys["ask"]!, [task(0)]);
+    await mcp.askJobsIdleForTests();
+    const cancelled = (await tool(keys["ask"]!, "job_cancel", { job_id: id })).result.structuredContent;
+    expect(cancelled).toMatchObject({ state: "completed", stop_reason: null, done: 1, succeeded: 1 });
+    const status = (await tool(keys["ask"]!, "job_status", { job_id: id })).result.structuredContent;
+    expect(status).toMatchObject({ state: "completed", stop_reason: null });
+    const r = (await tool(keys["ask"]!, "job_result", { job_id: id })).result.structuredContent.results;
+    expect(r[0]).toMatchObject({ ok: true, text: "ANSWER TASK-0" });
   });
 
   it("hides the job tools from installed m5 clients on an ask key, but they stay callable", async () => {
