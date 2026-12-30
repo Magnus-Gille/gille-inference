@@ -1,10 +1,17 @@
 import type Database from "better-sqlite3";
 
+import type {
+  LiveActivityActiveItem,
+  LiveActivityWaitingItem,
+  M5LiveActivity,
+} from "./admission.js";
 import {
   COMPUTE_REQUEST_FILTER_EPOCH,
   COMPUTE_REQUEST_FILTER_SQL,
   M5_COMPUTE_ROUTES,
 } from "./compute-request-filter.js";
+
+export type { LiveActivityActiveItem, LiveActivityWaitingItem, M5LiveActivity };
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
@@ -153,17 +160,29 @@ export interface M5FrictionSummary {
   hourly: M5FrictionHourlyBucket[];
 }
 
+/** One owner-only client/project aggregate for the trailing 24-hour window (INFER-780). */
+export interface M5ClientUsage {
+  client: string;
+  requests: number;
+  totalTokens: number;
+  activeMs: number;
+}
+
 export interface M5UsageSummary {
   generatedAt: string;
   /** Shared compute-request filter epoch; historical epochs are not directly comparable. */
   filterEpoch: typeof COMPUTE_REQUEST_FILTER_EPOCH;
   activeRequests: number;
+  /** Content-blind live active & waiting attribution; guest entries always have `client: null` (INFER-780). */
+  liveActivity: M5LiveActivity;
   lastUsedAt: string | null;
   last24Hours: UsageWindow;
   /** Content-blind aggregate split for the same trailing 24-hour window. */
   last24HoursByTier: M5UsageByTier;
   /** Content-blind workload-surface split for the trailing 24-hour window (INFER-761). */
   last24HoursBySurface: M5UsageBySurface;
+  /** Owner-only client/project breakdown over trailing 24h compute rows, bounded to top 10 + "other" (INFER-780). */
+  last24HoursByClient: M5ClientUsage[];
   /** Content-blind performance aggregates for the trailing 24-hour window (INFER-772). */
   last24HoursPerformance: M5PerformanceSummary;
   /** Content-blind friction breakdown for the trailing 24-hour window (INFER-778). */
@@ -682,17 +701,144 @@ function queryFriction(db: Database.Database, now: number): M5FrictionSummary {
   return { byTier, hourly };
 }
 
+const OWNER_CLIENT_LABEL_RE = /^[A-Za-z0-9._:@/-]{1,64}$/;
+const MAX_CLIENT_BREAKDOWN_ENTRIES = 10;
+
+interface DbOwnerClientAggregateRow {
+  client: string | null;
+  requests: number;
+  total_tokens: number | null;
+  active_ms: number | null;
+}
+
+/**
+ * Owner-only client/project breakdown over admitted M5 compute rows in `[since, now]` (INFER-780).
+ * Strictly filters `tier = 'owner'` and aggregates in SQL by `client`, selecting only `client`,
+ * counts, non-negative token sums, and positive `total_ms` sums — guest rows, aliases, key hashes,
+ * principals, and content never enter this function.
+ * Named labels are validated against the bounded owner-client pattern, capped to the top N
+ * (`MAX_CLIENT_BREAKDOWN_ENTRIES`), and any overflow, unattributed (`NULL`), or literal `"other"`
+ * owner rows roll up into a single trailing `"other"` bucket so sums reconcile with
+ * `last24HoursByTier.owner`. Safe on legacy schemas lacking a `client` column.
+ */
+function queryUsageByClient(
+  db: Database.Database,
+  columnNames: ReadonlySet<string>,
+  since: number,
+  now: number,
+  topN = MAX_CLIENT_BREAKDOWN_ENTRIES,
+): M5ClientUsage[] {
+  const clientExpr = columnNames.has("client") ? "client" : "NULL";
+  const rows = db.prepare(`
+    SELECT
+      ${clientExpr} AS client,
+      COUNT(*) AS requests,
+      COALESCE(SUM(
+        CASE
+          WHEN total_tokens IS NOT NULL THEN CASE WHEN total_tokens > 0 THEN total_tokens ELSE 0 END
+          ELSE (CASE WHEN prompt_tokens > 0 THEN prompt_tokens ELSE 0 END)
+             + (CASE WHEN completion_tokens > 0 THEN completion_tokens ELSE 0 END)
+        END
+      ), 0) AS total_tokens,
+      COALESCE(SUM(CASE WHEN total_ms > 0 THEN total_ms ELSE 0 END), 0) AS active_ms
+    FROM request_log
+    WHERE ${COMPUTE_REQUEST_FILTER_SQL}
+      AND tier = 'owner'
+      AND ts >= @since
+      AND ts <= @now
+    GROUP BY ${clientExpr}
+  `).all({ since, now }) as DbOwnerClientAggregateRow[];
+
+  const byClient = new Map<string, M5ClientUsage>();
+  const other: M5ClientUsage = { client: "other", requests: 0, totalTokens: 0, activeMs: 0 };
+
+  for (const row of rows) {
+    const requests = finiteOrZero(row.requests);
+    if (requests <= 0) continue;
+    const tokens = Math.max(0, finiteOrZero(row.total_tokens));
+    const activeMs = Math.max(0, finiteOrZero(row.active_ms));
+
+    const raw = typeof row.client === "string" ? row.client.trim() : "";
+    const isValidNamed = raw.length > 0 && raw !== "other" && OWNER_CLIENT_LABEL_RE.test(raw);
+    if (!isValidNamed) {
+      other.requests += requests;
+      other.totalTokens += tokens;
+      other.activeMs += activeMs;
+      continue;
+    }
+
+    const entry = byClient.get(raw) ?? { client: raw, requests: 0, totalTokens: 0, activeMs: 0 };
+    entry.requests += requests;
+    entry.totalTokens += tokens;
+    entry.activeMs += activeMs;
+    byClient.set(raw, entry);
+  }
+
+  const sorted = [...byClient.values()].sort(
+    (a, b) =>
+      b.requests - a.requests
+      || b.activeMs - a.activeMs
+      || (a.client < b.client ? -1 : a.client > b.client ? 1 : 0),
+  );
+
+  const result = sorted.slice(0, topN);
+  for (const overflow of sorted.slice(topN)) {
+    other.requests += overflow.requests;
+    other.totalTokens += overflow.totalTokens;
+    other.activeMs += overflow.activeMs;
+  }
+  if (other.requests > 0) result.push(other);
+  return result;
+}
+
+function sanitizeLiveClient(tier: "owner" | "guest", client: string | null): string | null {
+  if (tier !== "owner" || typeof client !== "string") return null;
+  const trimmed = client.trim();
+  return OWNER_CLIENT_LABEL_RE.test(trimmed) ? trimmed : null;
+}
+
+function sanitizeLiveActivity(live?: M5LiveActivity): M5LiveActivity {
+  if (!live) return { active: [], waiting: [] };
+  return {
+    active: live.active
+      .filter((item) => item.tier === "owner" || item.tier === "guest")
+      .map((item) => ({
+        tier: item.tier,
+        client: sanitizeLiveClient(item.tier, item.client),
+        model: typeof item.model === "string" && item.model.length > 0 ? item.model : null,
+        route: typeof item.route === "string" && item.route.length > 0 ? item.route : "unknown",
+        elapsedMs: Number.isFinite(item.elapsedMs) ? Math.max(0, Math.trunc(item.elapsedMs)) : 0,
+      })),
+    waiting: live.waiting
+      .filter((item) => item.tier === "owner" || item.tier === "guest")
+      .map((item) => ({
+        tier: item.tier,
+        client: sanitizeLiveClient(item.tier, item.client),
+        model: typeof item.model === "string" && item.model.length > 0 ? item.model : null,
+        route: typeof item.route === "string" && item.route.length > 0 ? item.route : "unknown",
+        waitMs: Number.isFinite(item.waitMs) ? Math.max(0, Math.trunc(item.waitMs)) : 0,
+      })),
+  };
+}
+
 /**
  * Read the small, content-blind usage shape used by Heimdall. Only admitted requests on the M5
  * compute node are counted. No aliases, key hashes, or content leave this function; the guest
  * breakdown (INFER-771) exposes only guest token/latency aggregates by model and outcome, and
  * the performance aggregates (INFER-772) expose only outcome counts, decode throughput, and
  * prefix-cache observations. The friction breakdown (INFER-778) exposes only outcome/error-class
- * counts, queue-wait percentiles, and model-switch counts.
+ * counts, queue-wait percentiles, and model-switch counts. `liveActivity` and `last24HoursByClient`
+ * (INFER-780) expose bounded owner project labels only; guest traffic stays strictly `client: null`
+ * and never enters `last24HoursByClient`.
  */
 export function queryM5UsageSummary(
   db: Database.Database,
-  options: { now?: number; days?: number; activeRequests?: number } = {},
+  options: {
+    now?: number;
+    days?: number;
+    activeRequests?: number;
+    liveActivity?: M5LiveActivity;
+  } = {},
 ): M5UsageSummary {
   const now = options.now ?? Date.now();
   const days = options.days ?? 7;
@@ -749,6 +895,7 @@ export function queryM5UsageSummary(
   const hasWorkloadSurfaceCol = columnNames.has("workload_surface");
   const last24HoursBySurface = queryUsageBySurface(db, hasWorkloadSurfaceCol, now - DAY_MS, now);
   const last7DaysBySurface = queryUsageBySurface(db, hasWorkloadSurfaceCol, calendarStart, now);
+  const last24HoursByClient = queryUsageByClient(db, columnNames, now - DAY_MS, now);
   const last7DaysGuestBreakdown = queryGuestBreakdown(db, calendarStart, now);
   const last24HoursPerformance = queryPerformance(db, columnNames, now - DAY_MS, now);
   const last7DaysPerformance = queryPerformance(db, columnNames, calendarStart, now);
@@ -778,6 +925,7 @@ export function queryM5UsageSummary(
     generatedAt: new Date(now).toISOString(),
     filterEpoch: COMPUTE_REQUEST_FILTER_EPOCH,
     activeRequests,
+    liveActivity: sanitizeLiveActivity(options.liveActivity),
     lastUsedAt: latest.last_used_at === null ? null : new Date(latest.last_used_at).toISOString(),
     last24Hours: windowOf(last24Row),
     last24HoursByTier: {
@@ -795,6 +943,7 @@ export function queryM5UsageSummary(
       },
     },
     last24HoursBySurface,
+    last24HoursByClient,
     last24HoursPerformance,
     last24HoursFriction,
     last7Days,

@@ -426,6 +426,7 @@ function delegateJobRunner(job: {
     keyHash: principal.keyHash,
     model: job.model,
     queueWaitMs,
+    ...(principal.tier === "owner" && job.client !== null ? { client: job.client } : {}),
   });
   return {
     authorized: () => {

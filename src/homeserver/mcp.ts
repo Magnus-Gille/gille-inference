@@ -1109,6 +1109,7 @@ export async function runChatCompletion(
       totalMs: Date.now() - attemptStart,
       admission,
       workloadSurface: "mcp",
+      client: principal.tier === "owner" ? (args.client ?? null) : null,
     });
   };
 
@@ -1853,6 +1854,7 @@ export async function runChatCompletion(
         energyKwh: energy?.energyKwh,
         energyShareMs: energy?.shareMs,
         workloadSurface: "mcp",
+        client: principal.tier === "owner" ? (args.client ?? null) : null,
       });
     }
 

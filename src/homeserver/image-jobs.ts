@@ -144,6 +144,8 @@ export interface ImageJobSubmission {
   backendModel: string;
   /** Capture the prompt to the owner-log (owner tier + real key + ownerRequestLog on). */
   ownerCapture: boolean;
+  /** Owner-only bounded client/project label (INFER-780); always null for guests. */
+  client?: string | null;
 }
 
 /** The client-facing job view (202 submit + GET poll). */
@@ -532,7 +534,7 @@ function delay(ms: number, signal: AbortSignal): Promise<void> {
 async function acquireSlot(
   ctx: WorkerCtx,
   signal: AbortSignal,
-  display: { key: string; model: string; lane: Lane },
+  display: { key: string; model: string; lane: Lane; client?: string | null },
 ): Promise<() => void> {
   for (;;) {
     if (signal.aborted) throw new ImageSidecarError("cancelled before dispatch", "upstream_unavailable");
@@ -546,6 +548,7 @@ async function acquireSlot(
         keyInflight: 0,
         keyId: "image-worker",
         route: "image",
+        client: display.lane === "owner" ? (display.client ?? null) : null,
         // INFER-638: show the job's own alias/model, and keep worker retries out of busy counts.
         displayKey: display.key,
         displayModel: display.model,
@@ -584,7 +587,12 @@ async function processJob(ctx: WorkerCtx, id: string): Promise<void> {
   let held = false;
   let requeued = false;
   try {
-    release = await acquireSlot(ctx, spec.abort.signal, { key: spec.submission.alias, model: spec.submission.parsed.model, lane: spec.submission.lane });
+    release = await acquireSlot(ctx, spec.abort.signal, {
+      key: spec.submission.alias,
+      model: spec.submission.parsed.model,
+      lane: spec.submission.lane,
+      client: spec.submission.lane === "owner" ? (spec.submission.client ?? null) : null,
+    });
     inflightInc("owner");
     held = true;
     spec.energy = energyMeter()?.begin();
@@ -700,6 +708,7 @@ function logCompletion(
     admission: "admitted",
     energyKwh: energy?.energyKwh,
     energyShareMs: energy?.shareMs,
+    client: sub.lane === "owner" ? (sub.client ?? null) : null,
   });
 }
 

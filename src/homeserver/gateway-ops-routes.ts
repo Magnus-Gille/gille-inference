@@ -5,6 +5,7 @@ import type { LogCtx, PrincipalContext } from "./gateway.js";
 import { getDb } from "../db.js";
 import { getTrustedCatalogue } from "./catalogue.js";
 import { makeError, sendError } from "./errors.js";
+import { adminTrustedModel } from "./gateway-admin-handlers.js";
 import { readHostDashboard, type HostModel } from "./host-dashboard.js";
 import { acquireHostSnapshotSlot, isHostSnapshotReader, releaseSlotWhenSent } from "./host-snapshot.js";
 import { IncidentWindowOptionsError, queryIncidentWindow } from "./incident-window.js";
@@ -158,7 +159,7 @@ async function handleOpsHost(ctx: OpsRouteContext): Promise<void> {
 }
 
 function handleOpsSummary(ctx: OpsRouteContext): void {
-  const { res, principal, lctx, sendJson } = ctx;
+  const { res, cfg, principal, lctx, controller, sendJson } = ctx;
   if (!principal.isAdmin && !principal.isMonitor) {
     lctx.status = 403;
     lctx.outcome = "forbidden";
@@ -175,6 +176,7 @@ function handleOpsSummary(ctx: OpsRouteContext): void {
   }
   const summary = queryM5UsageSummary(getDb(), {
     activeRequests: currentM5InflightRequests(),
+    liveActivity: controller.liveActivity(adminTrustedModel(cfg)),
   });
   res.setHeader("cache-control", "private, no-store");
   sendJson(res, 200, summary);

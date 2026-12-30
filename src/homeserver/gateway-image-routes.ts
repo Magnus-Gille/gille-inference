@@ -220,6 +220,7 @@ async function handleImageGeneration(deps: ImageRouteDeps): Promise<void> {
         quotaReservation: q.reservation,
         backendModel,
         ownerCapture,
+        client: extractOwnerClientLabel(req.headers, principal.tier),
       };
       const view = submitImageJob(controller, sub);
       // The worker counts the delivered units on completion; don't double-count on the submit row.

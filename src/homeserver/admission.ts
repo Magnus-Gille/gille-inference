@@ -199,6 +199,32 @@ export interface AdmissionQueuedView {
   keyCapped: boolean;
 }
 
+/** One active GPU/lane slot for `GET /ops/summary` `liveActivity` (INFER-780). */
+export interface LiveActivityActiveItem {
+  tier: Lane;
+  /** Owner-only bounded client/project label; always `null` for guest traffic. */
+  client: string | null;
+  model: string | null;
+  route: string;
+  elapsedMs: number;
+}
+
+/** One queued request waiting for a slot in `GET /ops/summary` `liveActivity` (INFER-780). */
+export interface LiveActivityWaitingItem {
+  tier: Lane;
+  /** Owner-only bounded client/project label; always `null` for guest traffic. */
+  client: string | null;
+  model: string | null;
+  route: string;
+  waitMs: number;
+}
+
+/** Content-blind live active & waiting attribution across GPU and linked lanes (INFER-780). */
+export interface M5LiveActivity {
+  active: LiveActivityActiveItem[];
+  waiting: LiveActivityWaitingItem[];
+}
+
 /**
  * Top-level owner-vs-guest summary on `GET /admin/admission` (INFER-663) so the owner can tell at
  * a glance whether their own sessions/tools or guest traffic are using the box.
@@ -1103,6 +1129,60 @@ export class AdmissionController {
         total: ADMISSION_REJECTION_REASONS.reduce((sum, reason) => sum + byReason[reason], 0),
         byReason,
       },
+    };
+  }
+
+  /**
+   * Content-blind live active & waiting attribution for `GET /ops/summary` (INFER-780).
+   * Spans the main GPU controller and every linked lane, using each request's true `activityLane`
+   * so guest async image jobs scheduled via the owner-lane worker still appear as `tier: "guest"`
+   * with `client: null`. Never exposes key aliases, hashes, or content; untrusted models collapse
+   * to `"unknown"` via `trustedModel`.
+   */
+  liveActivity(trustedModel?: TrustedModelPredicate): M5LiveActivity {
+    const nowMs = this.now();
+    const activeEntries: Array<{ admittedAtMs: number; id: number; item: LiveActivityActiveItem }> = [];
+    const waitingEntries: Array<{ enqueuedAtMs: number; id: number; item: LiveActivityWaitingItem }> = [];
+
+    for (const controller of [this, ...this.lanes]) {
+      for (const s of controller.slots.values()) {
+        if (s.kind === "background") continue;
+        if (s.activityLane !== "owner" && s.activityLane !== "guest") continue;
+        activeEntries.push({
+          admittedAtMs: s.admittedAtMs,
+          id: s.id,
+          item: {
+            tier: s.activityLane,
+            client: s.activityLane === "owner" ? s.client : null,
+            model: displayModel(s.model, trustedModel),
+            route: s.route ?? "unknown",
+            elapsedMs: Math.max(0, nowMs - s.admittedAtMs),
+          },
+        });
+      }
+      for (const w of controller.ownerWaiters) {
+        const tier = w.req.activityLane ?? w.req.lane;
+        if (tier !== "owner" && tier !== "guest") continue;
+        const rawModel = w.req.displayModel !== undefined ? w.req.displayModel : w.req.requestedModel;
+        waitingEntries.push({
+          enqueuedAtMs: w.enqueuedAtMs,
+          id: w.id,
+          item: {
+            tier,
+            client: tier === "owner" ? (w.req.client ?? null) : null,
+            model: displayModel(rawModel, trustedModel),
+            route: w.req.route ?? "unknown",
+            waitMs: Math.max(0, nowMs - w.enqueuedAtMs),
+          },
+        });
+      }
+    }
+
+    activeEntries.sort((a, b) => a.admittedAtMs - b.admittedAtMs || a.id - b.id);
+    waitingEntries.sort((a, b) => a.enqueuedAtMs - b.enqueuedAtMs || a.id - b.id);
+    return {
+      active: activeEntries.map((entry) => entry.item),
+      waiting: waitingEntries.slice(0, ADMISSION_QUEUE_VIEW_LIMIT).map((entry) => entry.item),
     };
   }
 

@@ -10,6 +10,9 @@ import {
   createM5Client,
   diagnoseProfile,
   normalizeEvidenceRecovery,
+  parseRepoNameFromRemoteUrl,
+  resolveOwnerClientLabel,
+  sanitizeClientLabel,
   validateProfileConfig,
 } from "../client/m5-client.mjs";
 
@@ -3450,4 +3453,103 @@ describe("gateway fallback failover (INFER-769)", () => {
       expect(calls[2]?.headers["mcp-session-id"]).toBeUndefined();
     },
   );
+});
+
+describe("INFER-780 X-M5-Client project attribution", () => {
+  it("parses canonical repo slugs from HTTPS, SSH, SCP-style, and local remote URLs", () => {
+    expect(parseRepoNameFromRemoteUrl("https://github.com/Magnus-Gille/gille-inference.git")).toBe("gille-inference");
+    expect(parseRepoNameFromRemoteUrl("https://github.com/org/foo:bar.git")).toBe("foo:bar");
+    expect(parseRepoNameFromRemoteUrl("git@github.com:Magnus-Gille/munin-memory.git")).toBe("munin-memory");
+    expect(parseRepoNameFromRemoteUrl("ssh://git@github.com/Magnus-Gille/mariefred-lidar/")).toBe("mariefred-lidar");
+    expect(parseRepoNameFromRemoteUrl("ssh://git@host:2222")).toBeNull();
+    expect(parseRepoNameFromRemoteUrl("/srv/repos/heimdall.git")).toBe("heimdall");
+    expect(parseRepoNameFromRemoteUrl("   ")).toBeNull();
+  });
+
+  it("sanitizes labels into the gateway bounded X-M5-Client alphabet", () => {
+    expect(sanitizeClientLabel("gille-inference")).toBe("gille-inference");
+    expect(sanitizeClientLabel("  my project (v2)!  ")).toBe("my-project-v2");
+    expect(sanitizeClientLabel("   !!!   ")).toBeNull();
+    expect(sanitizeClientLabel("a".repeat(80))).toHaveLength(64);
+  });
+
+  it("resolves M5_CLIENT env first, then remote.origin.url, then git-common-dir (handling worktrees and stripping GIT_DIR)", () => {
+    const seenEnvs: Array<Record<string, string | undefined>> = [];
+    const fakeSpawn = (
+      responses: Record<string, string | Error>,
+    ) => (_cmd: string, args: string[], opts?: { env?: Record<string, string | undefined> }) => {
+      if (opts?.env) seenEnvs.push(opts.env);
+      const key = args.join(" ");
+      const res = responses[key];
+      if (res instanceof Error) return { error: res, status: null, stdout: "" };
+      if (res === undefined) return { error: undefined, status: 1, stdout: "" };
+      return { error: undefined, status: 0, stdout: res };
+    };
+
+    // Explicit M5_CLIENT env var wins over git.
+    expect(resolveOwnerClientLabel({
+      env: { M5_CLIENT: "explicit-project" },
+      cwd: "/workspace",
+      spawnSync: fakeSpawn({ "config --get remote.origin.url": "https://github.com/org/other.git\n" }) as never,
+    })).toBe("explicit-project");
+
+    // Remote origin works even from container mount `/workspace` or a worktree, stripping inherited GIT_DIR/GIT_WORK_TREE.
+    expect(resolveOwnerClientLabel({
+      env: { GIT_DIR: "/other/.git", GIT_WORK_TREE: "/other" },
+      cwd: "/workspace",
+      spawnSync: fakeSpawn({ "config --get remote.origin.url": "https://github.com/Magnus-Gille/gille-inference.git\n" }) as never,
+    })).toBe("gille-inference");
+    expect(seenEnvs.at(-1)?.GIT_DIR).toBeUndefined();
+    expect(seenEnvs.at(-1)?.GIT_WORK_TREE).toBeUndefined();
+
+    // Sibling worktree without a remote resolves via --git-common-dir to the canonical repo name.
+    expect(resolveOwnerClientLabel({
+      env: {},
+      cwd: "/Users/magnus/work/mariefred-lidar-worktrees/feat-x",
+      spawnSync: fakeSpawn({ "rev-parse --git-common-dir": "/Users/magnus/work/mariefred-lidar/.git\n" }) as never,
+    })).toBe("mariefred-lidar");
+
+    // Non-git directory returns null without throwing.
+    expect(resolveOwnerClientLabel({
+      env: {},
+      cwd: "/tmp",
+      spawnSync: fakeSpawn({}) as never,
+    })).toBeNull();
+
+    // Explicit null disables auto-detection.
+    expect(resolveOwnerClientLabel({
+      clientLabel: null,
+      env: { M5_CLIENT: "should-not-use" },
+      cwd: "/workspace",
+    })).toBeNull();
+  });
+
+  it("sends x-m5-client on MCP requests and omits it when clientLabel is null", async () => {
+    const seen: Array<Record<string, string>> = [];
+    const fetchMock = async (_url: unknown, init?: RequestInit) => {
+      seen.push((init?.headers ?? {}) as Record<string, string>);
+      return rpcResult(1, { tools: [] });
+    };
+    const credentialStore = { async resolve() { return SECRET; } };
+
+    const tagged = await createM5Client({
+      gatewayUrl: PROFILE.publicGatewayUrl,
+      profile: "claude",
+      credentialStore,
+      fetch: fetchMock as typeof fetch,
+      clientLabel: "munin-memory",
+    });
+    await tagged.rpc({ jsonrpc: "2.0", id: 1, method: "tools/list" });
+    expect(seen[0]?.["x-m5-client"]).toBe("munin-memory");
+
+    const untagged = await createM5Client({
+      gatewayUrl: PROFILE.publicGatewayUrl,
+      profile: "claude",
+      credentialStore,
+      fetch: fetchMock as typeof fetch,
+      clientLabel: null,
+    });
+    await untagged.rpc({ jsonrpc: "2.0", id: 1, method: "tools/list" });
+    expect(seen[1]?.["x-m5-client"]).toBeUndefined();
+  });
 });

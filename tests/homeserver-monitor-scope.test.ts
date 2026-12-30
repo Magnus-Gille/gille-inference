@@ -24,6 +24,22 @@ import { COMPUTE_REQUEST_FILTER_EPOCH } from "../src/homeserver/compute-request-
 
 let upstream: Server;
 let upstreamPort = 0;
+let upstreamGate: { promise: Promise<void>; release: () => void } | null = null;
+let onUpstreamChatReached: (() => void) | null = null;
+
+function holdNextUpstreamChat(): { reached: Promise<void>; release: () => void } {
+  let releaseGate!: () => void;
+  const gatePromise = new Promise<void>((resolve) => { releaseGate = resolve; });
+  upstreamGate = { promise: gatePromise, release: releaseGate };
+  const reached = new Promise<void>((resolve) => { onUpstreamChatReached = resolve; });
+  return {
+    reached,
+    release: () => {
+      upstreamGate = null;
+      releaseGate();
+    },
+  };
+}
 
 function startUpstream(): Promise<void> {
   upstream = createServer((req: IncomingMessage, res: ServerResponse) => {
@@ -40,14 +56,24 @@ function startUpstream(): Promise<void> {
     const chunks: Buffer[] = [];
     req.on("data", (c: Buffer) => chunks.push(c));
     req.on("end", () => {
-      res.writeHead(200, { "content-type": "application/json" });
-      res.end(
-        JSON.stringify({
-          id: "cmpl-1",
-          choices: [{ message: { role: "assistant", content: "ok" } }],
-          usage: { prompt_tokens: 5, completion_tokens: 5, total_tokens: 10 },
-        })
-      );
+      const reply = () => {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            id: "cmpl-1",
+            choices: [{ message: { role: "assistant", content: "ok" } }],
+            usage: { prompt_tokens: 5, completion_tokens: 5, total_tokens: 10 },
+          })
+        );
+      };
+      if (upstreamGate !== null) {
+        const gate = upstreamGate;
+        onUpstreamChatReached?.();
+        onUpstreamChatReached = null;
+        void gate.promise.then(reply);
+        return;
+      }
+      reply();
     });
   });
   return new Promise((resolve) =>
@@ -314,13 +340,79 @@ describe("read-only monitor scope (#35)", () => {
     const body = (await res.json()) as Record<string, unknown>;
     expect(body).toHaveProperty("generatedAt");
     expect(body).toHaveProperty("activeRequests");
+    expect(body).toHaveProperty("liveActivity");
     expect(body).toHaveProperty("last24Hours");
     expect(body).toHaveProperty("last24HoursByTier");
+    expect(body).toHaveProperty("last24HoursByClient");
     expect(body).toHaveProperty("last24HoursFriction");
     expect(body).toHaveProperty("last7Days");
     expect(body).toHaveProperty("daily");
     expect(body).toHaveProperty("filterEpoch", COMPUTE_REQUEST_FILTER_EPOCH);
     expect(JSON.stringify(body)).not.toMatch(/"alias"|"key_hash"|"prompt"|"response"|"content"/i);
+  });
+
+  it("INFER-780: GET /ops/summary exposes live and 24h owner project attribution while keeping guests strictly client-blind", async () => {
+    const ownerHold = holdNextUpstreamChat();
+    const ownerReq = fetch(url("/v1/chat/completions"), {
+      method: "POST",
+      headers: {
+        ...auth(ADMIN_KEY),
+        "content-type": "application/json",
+        "x-m5-client": "gille-inference",
+      },
+      body: JSON.stringify({ model: "mellum", messages: [{ role: "user", content: "hi" }] }),
+    });
+    await ownerHold.reached;
+
+    const liveOwnerRes = await fetch(url("/ops/summary"), { headers: auth(MONITOR_KEY) });
+    expect(liveOwnerRes.status).toBe(200);
+    const liveOwner = (await liveOwnerRes.json()) as {
+      liveActivity: { active: Array<{ tier: string; client: string | null; model: string | null; route: string; elapsedMs: number }>; waiting: unknown[] };
+    };
+    expect(liveOwner.liveActivity.active).toEqual([
+      expect.objectContaining({ tier: "owner", client: "gille-inference", model: "mellum", route: "chat" }),
+    ]);
+    ownerHold.release();
+    expect((await ownerReq).status).toBe(200);
+
+    // Guest request carrying an X-M5-Client header must stay strictly client-blind both live and in 24h rollups.
+    const guestHold = holdNextUpstreamChat();
+    const guestReq = fetch(url("/v1/chat/completions"), {
+      method: "POST",
+      headers: {
+        ...auth(USER_KEY),
+        "content-type": "application/json",
+        "x-m5-client": "guest-private-project",
+      },
+      body: JSON.stringify({ model: "mellum", messages: [{ role: "user", content: "hi" }] }),
+    });
+    await guestHold.reached;
+
+    const liveGuestRes = await fetch(url("/ops/summary"), { headers: auth(MONITOR_KEY) });
+    expect(liveGuestRes.status).toBe(200);
+    const liveGuest = (await liveGuestRes.json()) as {
+      liveActivity: { active: Array<{ tier: string; client: string | null; model: string | null; route: string; elapsedMs: number }> };
+    };
+    expect(liveGuest.liveActivity.active).toEqual([
+      expect.objectContaining({ tier: "guest", client: null, model: "mellum", route: "chat" }),
+    ]);
+    expect(JSON.stringify(liveGuest)).not.toContain("guest-private-project");
+    guestHold.release();
+    expect((await guestReq).status).toBe(200);
+
+    const afterRes = await fetch(url("/ops/summary"), { headers: auth(MONITOR_KEY) });
+    expect(afterRes.status).toBe(200);
+    const after = (await afterRes.json()) as {
+      liveActivity: { active: unknown[]; waiting: unknown[] };
+      last24HoursByClient: Array<{ client: string; requests: number; totalTokens: number; activeMs: number }>;
+    };
+    expect(after.liveActivity).toEqual({ active: [], waiting: [] });
+    expect(after.last24HoursByClient).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ client: "gille-inference", requests: 1, totalTokens: 10 }),
+      ]),
+    );
+    expect(JSON.stringify(after)).not.toContain("guest-private-project");
   });
 
   it("INFER-753: monitor key CAN read the content-blind queue; others cannot", async () => {

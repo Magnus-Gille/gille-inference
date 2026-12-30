@@ -7,7 +7,9 @@ import { describe, expect, it } from "vitest";
 
 import {
   buildVibeCommandArgs,
+  parseRepoNameFromRemoteUrl,
   parseVibeDogfoodArgs,
+  resolveVibeClientLabel,
   summarizeVibeSessionMeta,
 } from "../scripts/vibe-dogfood.js";
 
@@ -264,8 +266,47 @@ describe("CLI --dry-run", () => {
         ],
         { encoding: "utf8", env },
       );
-      const plan = JSON.parse(stdout) as { args: string[] };
+      const plan = JSON.parse(stdout) as { args: string[]; client: string | null };
       expect(plan.args[plan.args.indexOf("-p") + 1]).toBe("file prompt");
+      expect(plan.client).toBe(resolveVibeClientLabel(process.cwd(), env));
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("INFER-780 resolveVibeClientLabel", () => {
+  it("parses remote URLs and prefers M5_CLIENT env when set", () => {
+    expect(parseRepoNameFromRemoteUrl("git@github.com:Magnus-Gille/munin-memory.git")).toBe("munin-memory");
+    expect(parseRepoNameFromRemoteUrl("https://github.com/org/foo:bar.git")).toBe("foo:bar");
+    expect(parseRepoNameFromRemoteUrl("ssh://git@host:2222")).toBeNull();
+    expect(resolveVibeClientLabel(process.cwd(), { M5_CLIENT: "custom-proj" })).toBe("custom-proj");
+    expect(resolveVibeClientLabel(process.cwd(), {})).toBeTruthy();
+  });
+
+  it("collapses a sibling git worktree without a remote to the canonical repository name", () => {
+    const base = mkdtempSync(join(tmpdir(), "vibe-wt-client-"));
+    try {
+      const repoDir = join(base, "mariefred-lidar");
+      const wtDir = join(base, "mariefred-lidar-worktrees", "feat-test");
+      execFileSync("git", ["init", repoDir], { stdio: "ignore" });
+      execFileSync("git", ["-C", repoDir, "config", "user.name", "Test"], { stdio: "ignore" });
+      execFileSync("git", ["-C", repoDir, "config", "user.email", "test@example.com"], { stdio: "ignore" });
+      writeFileSync(join(repoDir, "README.md"), "hi\n");
+      execFileSync("git", ["-C", repoDir, "add", "README.md"], { stdio: "ignore" });
+      execFileSync("git", ["-C", repoDir, "commit", "-m", "init"], { stdio: "ignore" });
+      execFileSync("git", ["-C", repoDir, "worktree", "add", "-b", "feat-test", wtDir], { stdio: "ignore" });
+
+      expect(resolveVibeClientLabel(wtDir, {})).toBe("mariefred-lidar");
+    } finally {
+      rmSync(base, { recursive: true, force: true });
+    }
+  });
+
+  it("returns null in a non-git directory without M5_CLIENT", () => {
+    const dir = mkdtempSync(join(tmpdir(), "vibe-nogit-"));
+    try {
+      expect(resolveVibeClientLabel(dir, {})).toBeNull();
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
