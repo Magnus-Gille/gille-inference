@@ -111,9 +111,10 @@ describe("Loom canary config", () => {
   });
 
   it.each([
-    ["nemochonk-nano-95b-a7b", "deploy/canary/infer-537-loom-nemochonk-xl.json", "chat-256k", "deploy/specs/nemochonk-nano-95b-a7b.yaml"],
-    ["muse-glimmer-1.5-30b", "deploy/canary/infer-537-loom-glimmer-xl.json", "chat-64k", "deploy/specs/muse-glimmer-1.5-30b.yaml"],
-  ])("accepts the INFER-537 config for %s and measures it against its production settings", (model, path, preset, specPath) => {
+    ["nemochonk-nano-95b-a7b", "deploy/canary/infer-537-loom-nemochonk-xl.json", "chat-256k", "deploy/specs/nemochonk-nano-95b-a7b.yaml", null],
+    // INFER-537 ran before INFER-744/INFER-768 bumped muse-glimmer-1.5-30b cache_ram_mib from 2048 to 16384.
+    ["muse-glimmer-1.5-30b", "deploy/canary/infer-537-loom-glimmer-xl.json", "chat-64k", "deploy/specs/muse-glimmer-1.5-30b.yaml", 2048],
+  ])("accepts the INFER-537 config for %s and measures it against its production settings", (model, path, preset, specPath, historicalCacheRamMib) => {
     const c = parseCanaryConfig(readFileSync(path, "utf8"));
     const manifest = parseLoomManifest(readFileSync(c.loom!.manifest, "utf8"), c.loom!.manifestSha256);
     expect([c.model, manifest.preset]).toEqual([model, preset]);
@@ -122,7 +123,7 @@ describe("Loom canary config", () => {
     expect(c.runtimeBin.split("/").at(-3)).toBe(spec.runtimeBin.split("/").at(-3));
     expect(c.gguf.split("/").at(-1)).toBe(spec.gguf.split("/").at(-1));
     const flags = c.arms[1]!.serverArgs.join(" ");
-    expect(flags).toBe(`-c ${spec.ctx} -ngl ${spec.ngl} -ub ${spec.ubatch} -np ${spec.np} --jinja -fa ${spec.fa} -ctk ${spec.ctk} -ctv ${spec.ctv} --cache-ram ${spec.cacheRamMib}`);
+    expect(flags).toBe(`-c ${spec.ctx} -ngl ${spec.ngl} -ub ${spec.ubatch} -np ${spec.np} --jinja -fa ${spec.fa} -ctk ${spec.ctk} -ctv ${spec.ctv} --cache-ram ${historicalCacheRamMib ?? spec.cacheRamMib}`);
     const options = (args: string[]): Record<string, string> => {
       const pairs = args.filter((a) => a !== "--unique-prompts");
       return Object.fromEntries(Array.from({ length: pairs.length / 2 }, (_, i) => [pairs[2 * i]!, pairs[2 * i + 1]!]));
