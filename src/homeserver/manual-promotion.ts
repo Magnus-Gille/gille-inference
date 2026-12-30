@@ -45,6 +45,7 @@ const SPEC_FIELDS = new Set([
   "lora",
   "spec_type",
   "spec_draft_n_max",
+  "ngld",
   "reasoning_format",
   "reasoning",
   "sessions",
@@ -100,6 +101,8 @@ export interface LlamaServingSpec {
   lora: string | null;
   specType: string | null;
   specDraftNMax: number | null;
+  draftModel: string | null;
+  ngld: number | null;
   reasoningFormat: string | null;
   reasoning: string | null;
   ttl: number;
@@ -426,6 +429,14 @@ export function parseManualSpec(text: string): ManualServingSpec {
     fail("spec fields 'spec_type' and 'spec_draft_n_max' must be set together");
   }
   if (specType !== null) flagToken(specType, "spec_type", /^[a-z][a-z0-9-]*$/);
+  const draftModel = opt("draft_model") === null ? null : commandPath(opt("draft_model"), "draft_model");
+  const ngld = raw.has("ngld") ? boundedInt(parseIntStrict(get("ngld"), "ngld"), "ngld", 0, 999) : null;
+  if (draftModel !== null && specType === null) {
+    fail("spec field 'draft_model' requires 'spec_type' and 'spec_draft_n_max'");
+  }
+  if (ngld !== null && draftModel === null) {
+    fail("spec field 'ngld' requires 'draft_model'");
+  }
   const reasoningFormat = opt("reasoning_format");
   const reasoning = opt("reasoning");
   if ((reasoningFormat === null) !== (reasoning === null)) {
@@ -454,6 +465,8 @@ export function parseManualSpec(text: string): ManualServingSpec {
     lora: opt("lora") === null ? null : commandPath(opt("lora"), "lora"),
     specType,
     specDraftNMax,
+    draftModel,
+    ngld,
     reasoningFormat:
       reasoningFormat === null ? null : flagToken(reasoningFormat, "reasoning_format", /^[a-z]+$/),
     reasoning: reasoning === null ? null : flagToken(reasoning, "reasoning", /^[a-z]+$/),
@@ -462,7 +475,7 @@ export function parseManualSpec(text: string): ManualServingSpec {
 }
 
 const OTHER_ENGINE_FIELDS = [
-  "sessions", "speculative", "draft_model", "server_script", "checkpoint", "llama_server", "draft_depth", "memory_gib", "prefill_capacity",
+  "sessions", "speculative", "server_script", "checkpoint", "llama_server", "draft_depth", "memory_gib", "prefill_capacity",
   "prefix_cache_capacity", "image", "python",
 ] as const;
 
@@ -606,6 +619,7 @@ function requiredArtifacts(spec: ManualServingSpec): Array<readonly [string, str
   const paths: Array<readonly [string, string]> = [["served GGUF", spec.gguf]];
   if (spec.mmproj !== null) paths.push(["served mmproj", spec.mmproj]);
   if (spec.lora !== null) paths.push(["served LoRA adapter", spec.lora]);
+  if (spec.draftModel !== null) paths.push(["served draft model", spec.draftModel]);
   return paths;
 }
 
@@ -698,7 +712,11 @@ export function renderManualEntry(spec: ManualServingSpec): string {
       ` -fa ${spec.fa}`,
   );
   if (spec.specType !== null) {
-    lines.push(`      --spec-type ${spec.specType} --spec-draft-n-max ${spec.specDraftNMax as number}`);
+    lines.push(
+      `      --spec-type ${spec.specType} --spec-draft-n-max ${spec.specDraftNMax as number}` +
+      (spec.draftModel !== null ? ` -md ${spec.draftModel}` : "") +
+      (spec.ngld !== null ? ` -ngld ${spec.ngld}` : ""),
+    );
   }
   if (spec.reasoningFormat !== null) {
     lines.push(`      --reasoning-format ${spec.reasoningFormat} --reasoning ${spec.reasoning as string}`);

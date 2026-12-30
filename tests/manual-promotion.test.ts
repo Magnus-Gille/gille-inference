@@ -151,6 +151,8 @@ describe("manual-promotion spec contract (#217)", () => {
       lora: null,
       specType: "draft-mtp",
       specDraftNMax: 2,
+      draftModel: null,
+      ngld: null,
       reasoningFormat: "auto",
       reasoning: "auto",
       ttl: 1800,
@@ -302,7 +304,7 @@ describe("manual-promotion spec contract (#217)", () => {
     expect(manualWarmupRequest(spec, spec.key).path).toBe("/v1/chat/completions");
   });
 
-  it("serves Muse Glimmer 1.5 INT4-Q4_K with Q8_0 mmproj on 055a5ff6: 128K, one slot, no draft (INFER-647)", () => {
+  it("serves Muse Glimmer 1.5 INT4-Q4_K with Q8_0 mmproj and DFlash draft on 055a5ff6: 128K, one slot (INFER-647, INFER-744)", () => {
     const fixture = readFileSync(new URL("../deploy/specs/muse-glimmer-1.5-30b.yaml", import.meta.url), "utf8");
     const spec = parseManualSpec(fixture);
     expect(spec).toMatchObject({
@@ -313,13 +315,16 @@ describe("manual-promotion spec contract (#217)", () => {
       runtimeBin: "/operator-resolve/llama-runtime/releases/055a5ff6dc75d2d1bd8b98ea808ee3dac367a904/bin/llama-server",
       ctx: 131072,
       np: 1,
-      specType: null,
+      specType: "draft-dflash",
+      specDraftNMax: 6,
+      draftModel: "/operator-resolve/models/staging/infer-647-glimmer15-int4/dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+      ngld: 999,
     });
     const entry = renderManualEntry(spec);
     expect(entry).toContain("      --alias muse-glimmer-1.5-30b\n");
     expect(entry).toContain("      -mm /operator-resolve/models/muse-glimmer-1.5-30b/mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf\n");
     expect(entry).toContain(" -c 131072 -np 1 ");
-    expect(entry).not.toMatch(/--spec-|-md |--draft/);
+    expect(entry).toContain("      --spec-type draft-dflash --spec-draft-n-max 6 -md /operator-resolve/models/staging/infer-647-glimmer15-int4/dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf -ngld 999\n");
   });
 
   it("serves NemoChonk Nano 95B-A7B MXFP4 on 87a9305f: 128K, F16 KV, text-only, no MTP (INFER-637)", () => {
@@ -448,7 +453,21 @@ describe("manual-promotion spec contract (#217)", () => {
       parseManualSpec(base.filter((l) => !l.startsWith("cache_ram")).concat("speculative: off").join("\n")),
     ).toThrow(/cache_ram_mib/);
     expect(() => parseManualSpec(`${FULL_SPEC_TEXT}\nsessions: 4`)).toThrow(/not supported by the llama.cpp runtime/);
-    expect(() => parseManualSpec(`${FULL_SPEC_TEXT}\ndraft_model: /m/d.gguf`)).toThrow(/not supported by the llama.cpp runtime/);
+    expect(() => parseManualSpec(`${FULL_SPEC_TEXT.split("\n").filter((l) => !l.startsWith("spec_")).join("\n")}\ndraft_model: /m/d.gguf`)).toThrow(/requires 'spec_type'/);
+    expect(() => parseManualSpec(`${FULL_SPEC_TEXT}\nngld: 999`)).toThrow(/requires 'draft_model'/);
+    expect(() => parseManualSpec(`${FULL_SPEC_TEXT}\ndraft_model: /m/d;bad.gguf`)).toThrow(/unsupported command characters/);
+    expect(() => parseManualSpec(`${FULL_SPEC_TEXT}\ndraft_model: /m/d.gguf\nngld: 1000`)).toThrow(/0\.\.999/);
+    const dflash = parseManualSpec(readFileSync(new URL("../deploy/specs/muse-glimmer-1.5-30b.yaml", import.meta.url), "utf8"));
+    expect(dflash).toMatchObject({
+      key: "muse-glimmer-1.5-30b",
+      specType: "draft-dflash",
+      specDraftNMax: 6,
+      draftModel: "/operator-resolve/models/staging/infer-647-glimmer15-int4/dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+      ngld: 999,
+    });
+    expect(renderManualEntry(dflash)).toContain(
+      "      --spec-type draft-dflash --spec-draft-n-max 6 -md /operator-resolve/models/staging/infer-647-glimmer15-int4/dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf -ngld 999\n",
+    );
     const minimal = parseManualSpec([...base, "speculative: off"].join("\n"));
     expect(renderManualEntry(minimal)).toContain("      --speculative off\n");
     expect(renderManualEntry(minimal)).not.toContain("--mmproj");
