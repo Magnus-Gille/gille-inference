@@ -255,6 +255,32 @@ describe.skipIf(ROOT_SKIP)("accounted allocation intent ledger v3", () => {
     expect(await fs.readFile(join(f.directory,"journal.json"),"utf8")).toBe(f.bootstrap.bytes);
   });
 
+  it("binds its pin to the backend identity and detects persistent replacement without a configured pin", async () => {
+    const f=await seeded(); // No directoryIdentity: the pin is still bound to the backend's held root.
+    expect((await f.ledger.read(signal())).reservation).toBeNull();
+    const moved=f.directory+"-moved";await fs.rename(f.directory,moved);roots.push(moved);
+    await fs.mkdir(f.directory,{mode:0o700});
+    await fs.writeFile(join(f.directory,"journal.json"),f.bootstrap.bytes,{mode:0o600,flag:"wx"});
+    await expect(f.ledger.read(signal())).rejects.toMatchObject({code:"ledger_directory_identity"});
+    await expect(f.ledger.reserve(signal())).rejects.toMatchObject({code:"reservation_not_attempted",outcome:"refused",attemptConsumed:false,cause:{code:"ledger_directory_identity"}});
+    // The replacement is neither adopted nor mutated: only its valid bootstrap journal remains.
+    expect(await fs.readdir(f.directory)).toEqual(["journal.json"]);
+    expect(await fs.readFile(join(f.directory,"journal.json"),"utf8")).toBe(f.bootstrap.bytes);
+  });
+
+  it("refuses a valid replacement journal on reopen with the pinned identity", async () => {
+    const f=await seeded(),identity=await fs.stat(f.directory,{bigint:true});
+    const directoryIdentity={device:identity.dev.toString(),inode:identity.ino.toString()};
+    const opened=await openAccountedAllocationIntentLedgerV3({directory:f.directory,ownerUid,initialVersion:f.bootstrap.version,acceptedIntent:f.intent,directoryIdentity});
+    handles.push(opened);await opened.close();handles.splice(handles.indexOf(opened),1);
+    const moved=f.directory+"-moved";await fs.rename(f.directory,moved);roots.push(moved);
+    await fs.mkdir(f.directory,{mode:0o700});
+    await fs.writeFile(join(f.directory,"journal.json"),f.bootstrap.bytes,{mode:0o600,flag:"wx"});
+    await expect(openAccountedAllocationIntentLedgerV3({directory:f.directory,ownerUid,initialVersion:f.bootstrap.version,acceptedIntent:f.intent,directoryIdentity})).rejects.toMatchObject({code:"ledger_directory_identity"});
+    expect(await fs.readdir(f.directory)).toEqual(["journal.json"]);
+    expect(await fs.readFile(join(f.directory,"journal.json"),"utf8")).toBe(f.bootstrap.bytes);
+  });
+
   it("requires a physical directory pin for the root production path before filesystem access", async () => {
     await expect(openAccountedAllocationIntentLedgerV3({directory:"/var/lib/gille-inference-accounted/allocations",ownerUid:0,initialVersion:H("f"),acceptedIntent:accepted()})).rejects.toMatchObject({code:"ledger_directory_pin_required"});
   });

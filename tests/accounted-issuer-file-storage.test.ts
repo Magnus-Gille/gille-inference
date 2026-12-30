@@ -222,6 +222,22 @@ describe.skipIf(ROOT_SKIP)("LOCAL physical-file issuer CAS backend", () => {
     try {await expect(f.backend.storage.compareAndSwap(f.initial.version,{value:1},f.signal)).rejects.toThrow();expect(await fs.readdir(f.directory)).toEqual(['unrelated']);}
     finally {await fs.unlink(join(f.directory,"unrelated"));await fs.rmdir(f.directory);await fs.rename(old,f.directory);}
   });
+  it("exposes its pinned directory identity and refuses a persistent replacement holding a valid journal", async()=>{
+    const f=await seeded();
+    const original=await fs.lstat(f.directory,{bigint:true});
+    expect(f.backend.directoryIdentity).toEqual({device:original.dev.toString(),inode:original.ino.toString()});
+    const old=f.directory+'-saved';await fs.rename(f.directory,old);await fs.mkdir(f.directory,{mode:0o700});
+    await fs.writeFile(join(f.directory,"journal.json"),f.initial.bytes,{mode:0o600,flag:"wx"});
+    try{
+      await expect(f.backend.storage.read(f.signal)).rejects.toMatchObject({code:'directory_changed'});
+      await expect(f.backend.storage.compareAndSwap(f.initial.version,{value:1},f.signal)).rejects.toMatchObject({code:'directory_changed'});
+      // The replacement is neither adopted nor mutated: only its valid journal remains.
+      expect(await fs.readdir(f.directory)).toEqual(['journal.json']);
+      expect(await fs.readFile(join(f.directory,"journal.json"),'utf8')).toBe(f.initial.bytes);
+    }finally{
+      await fs.rm(f.directory,{recursive:true});await fs.rename(old,f.directory);
+    }
+  });
   it("cannot publish an admission", async()=>{
     const f=await seeded();await expect(f.backend.storage.publishOnce('a'.repeat(32),'{}','1000',f.signal)).rejects.toThrow();expect(await fs.readdir(f.directory)).toEqual(['journal.json']);
   });
