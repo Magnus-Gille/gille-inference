@@ -210,6 +210,7 @@ export function makeSweepChat(
       ],
       max_tokens: req.maxTokens,
       temperature: req.temperature ?? 0,
+      ...(req.reasoningEffort !== undefined ? { reasoning_effort: req.reasoningEffort } : {}),
     };
     try {
       const answer = await retryWhileBusy(

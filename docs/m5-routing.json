@@ -78,20 +78,20 @@
       "note": "viable 13/13 (rate 1)"
     },
     "extract": {
-      "model": "mellum",
-      "passRate": 1,
-      "tokPerSec": 121.3,
+      "model": "qwen4-35b-a3b-loom",
+      "passRate": 0.988,
+      "tokPerSec": null,
       "verdict": "delegate-local",
-      "attempts": 12,
-      "note": "viable 12/12 (rate 1)"
+      "attempts": 60,
+      "note": "INFER-760 / ADR 0026 small-models eval (2026-12-29): qwen4-35b-a3b-loom non-thinking 98.8% (0.44s median) vs mellum 95.4% (0.77s)"
     },
     "classify": {
-      "model": "mellum",
-      "passRate": 1,
-      "tokPerSec": 171.8,
+      "model": "qwen4-35b-a3b-loom",
+      "passRate": 0.957,
+      "tokPerSec": null,
       "verdict": "delegate-local",
-      "attempts": 12,
-      "note": "viable 12/12 (rate 1)"
+      "attempts": 70,
+      "note": "INFER-760 / ADR 0026 small-models eval (2026-12-29): qwen4-35b-a3b-loom non-thinking 95.7% (0.40s median) vs mellum 66.7% (0.61s)"
     },
     "data-transform": {
       "model": "mellum",
@@ -268,6 +268,14 @@
       "role": "Qwen3.6-35B-A3B non-thinking MoE workhorse (2026-07-02 upgrade of 3.5).",
       "attempts": 0,
       "note": "overallPass pending — no ledger evidence and no manual model evaluation yet"
+    },
+    "qwen4-35b-a3b-loom": {
+      "overallPass": 0.971,
+      "tokPerSec": null,
+      "thinking": true,
+      "role": "Qwen 4 35B-A3B on AMD Loom; approved in non-thinking mode for classify and extract (INFER-760 / ADR 0026), explicit use elsewhere.",
+      "attempts": 130,
+      "note": "INFER-760 / ADR 0026 small-models eval (2026-12-29): classify 95.7%, extract 98.8% (callers send reasoning_effort: none)"
     }
   }
 }

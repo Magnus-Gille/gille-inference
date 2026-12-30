@@ -26,6 +26,7 @@ import { runAgentResearch } from "./deep-research-agent.js";
 import { makeSearchProvider } from "./search-provider.js";
 import { makeReader } from "./reader.js";
 import { recordDelegation } from "./ledger.js";
+import { LOOM_MODEL_IDS } from "./loom-request-guard.js";
 import type {
   ChatFn,
   ResearchDeps,
@@ -61,6 +62,7 @@ export function makeChatFn(baseUrl: string, apiKey: string, model: string, tempe
       ...(req.stop ? { stop: req.stop } : {}),
       ...(req.topP !== undefined ? { top_p: req.topP } : {}),
       ...(req.presencePenalty !== undefined ? { presence_penalty: req.presencePenalty } : {}),
+      ...(req.reasoningEffort !== undefined ? { reasoning_effort: req.reasoningEffort } : {}),
     });
     const choice = resp.choices[0];
     return {
@@ -78,15 +80,20 @@ export function makeChatFn(baseUrl: string, apiKey: string, model: string, tempe
  * original fn unchanged when there is nothing to apply (temp 0 + no floor) — zero overhead on the
  * non-thinking default roster. This is the productized form of the benchmark's `withAOverrides`.
  */
-export function applyChatParams(fn: ChatFn, opts: { temperature?: number; minTokens?: number }): ChatFn {
+export function applyChatParams(
+  fn: ChatFn,
+  opts: { temperature?: number; minTokens?: number; reasoningEffort?: "none" | "low" | "medium" | "high" },
+): ChatFn {
   const temp = opts.temperature ?? 0;
   const floor = opts.minTokens ?? 0;
-  if (temp <= 0 && floor <= 0) return fn;
+  const effort = opts.reasoningEffort;
+  if (temp <= 0 && floor <= 0 && effort === undefined) return fn;
   return (req) =>
     fn({
       ...req,
       ...(temp > 0 ? { temperature: req.temperature ?? temp } : {}),
       ...(floor > 0 ? { maxTokens: Math.max(req.maxTokens ?? 0, floor) } : {}),
+      ...(effort !== undefined ? { reasoningEffort: req.reasoningEffort ?? effort } : {}),
     });
 }
 
@@ -137,6 +144,8 @@ export function buildResearchDeps(
       distiller: applyChatParams(local(config.distillModel), {
         temperature: config.distillTemp,
         minTokens: config.distillMinTokens,
+        // INFER-760: Qwen 4 Loom runs with thinking ON by default; disable reasoning for fast JSON distillation.
+        ...(LOOM_MODEL_IDS.has(config.distillModel) ? { reasoningEffort: "none" as const } : {}),
       }),
       synthesizer: applyChatParams(wantHybrid ? hybrid(config.hybridSynthModel) : local(config.synthModel), {
         temperature: config.synthTemp,

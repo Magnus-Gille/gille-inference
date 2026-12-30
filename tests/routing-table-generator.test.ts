@@ -153,6 +153,20 @@ describe("generateRoutingTable — per-task-type selection", () => {
     expect(doc.routing["reason-math"]?.model).toBe("qwen4-35b-a3b");
   });
 
+  it("allows qwen4-35b-a3b-loom on approved classify and extract lanes while keeping summarize off Loom (INFER-760)", () => {
+    const evidence = { attempts: 12, recommendation: "delegate-local" as const, avgTokPerSec: 60 };
+    const doc = generateRoutingTable(baseInputs([
+      row("classify", "mellum", { ...evidence, successRate: 0.90, avgTokPerSec: 120 }),
+      row("classify", "qwen4-35b-a3b-loom", { ...evidence, successRate: 0.96 }),
+      row("extract", "mellum", { ...evidence, successRate: 0.94, avgTokPerSec: 120 }),
+      row("extract", "qwen4-35b-a3b-loom", { ...evidence, successRate: 0.99 }),
+      row("summarize", "qwen4-35b-a3b-loom", { ...evidence, successRate: 1.0 }),
+    ]));
+    expect(doc.routing["classify"]?.model).toBe("qwen4-35b-a3b-loom");
+    expect(doc.routing["extract"]?.model).toBe("qwen4-35b-a3b-loom");
+    expect(doc.routing["summarize"]?.model).toBeNull();
+  });
+
   it("does not route to a model with stale evidence when it is not currently servable", () => {
     const inputs = baseInputs([
       row("reason-math", "qwen35-a3b", {
