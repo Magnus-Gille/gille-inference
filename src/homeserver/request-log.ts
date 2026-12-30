@@ -82,6 +82,8 @@ export interface RequestLogRow {
   energyShareMs?: number | null;
   /** Closed workload-surface category for content-blind Heimdall rollups (INFER-761). */
   workloadSurface?: M5WorkloadSurface | null;
+  /** Owner-only bounded client/project label (INFER-780); forced to null for non-owner tiers. */
+  client?: string | null;
 }
 
 /** The ordered column list — the single source of truth for the schema AND the privacy assertion. */
@@ -112,6 +114,7 @@ const COLUMNS = [
   "energy_kwh",
   "energy_share_ms",
   "workload_surface",
+  "client",
 ] as const;
 
 /** Expose the column names so tests can assert no content column exists. */
@@ -155,7 +158,8 @@ function ensureSchema(db: Database.Database): void {
       decode_tokens     INTEGER,
       total_ms          INTEGER NOT NULL,
       admission         TEXT,
-      compute_filter_epoch TEXT
+      compute_filter_epoch TEXT,
+      client            TEXT
     );
     CREATE INDEX IF NOT EXISTS idx_request_log_ts    ON request_log(ts);
     DROP INDEX IF EXISTS idx_request_log_alias;
@@ -190,6 +194,9 @@ function ensureSchema(db: Database.Database): void {
   if (!cols.some((c) => c.name === "workload_surface")) {
     db.exec("ALTER TABLE request_log ADD COLUMN workload_surface TEXT");
   }
+  if (!cols.some((c) => c.name === "client")) {
+    db.exec("ALTER TABLE request_log ADD COLUMN client TEXT");
+  }
   db.exec(`
     CREATE INDEX IF NOT EXISTS idx_request_log_node ON request_log(node);
     DROP INDEX IF EXISTS idx_request_log_model_ts_id;
@@ -223,12 +230,12 @@ export function recordRequestLog(row: RequestLogRow): void {
            (id, ts, alias, tier, key_hash, model, node, route, status, outcome, error_class,
             prompt_tokens, completion_tokens, total_tokens, queue_wait_ms, ttft_ms,
             prefill_ms, decode_ms, prefill_tokens, decode_tokens, total_ms, admission,
-            compute_filter_epoch, energy_kwh, energy_share_ms, workload_surface)
+            compute_filter_epoch, energy_kwh, energy_share_ms, workload_surface, client)
          VALUES
            (@id, @ts, @alias, @tier, @keyHash, @model, @node, @route, @status, @outcome, @errorClass,
             @promptTokens, @completionTokens, @totalTokens, @queueWaitMs, @ttftMs,
             @prefillMs, @decodeMs, @prefillTokens, @decodeTokens, @totalMs, @admission,
-            @computeFilterEpoch, @energyKwh, @energyShareMs, @workloadSurface)`
+            @computeFilterEpoch, @energyKwh, @energyShareMs, @workloadSurface, @client)`
       )
       .run({
         id: row.requestId,
@@ -260,6 +267,8 @@ export function recordRequestLog(row: RequestLogRow): void {
           row.workloadSurface && (M5_WORKLOAD_SURFACES as readonly string[]).includes(row.workloadSurface)
             ? row.workloadSurface
             : null,
+        // Owner-only: a client label is never persisted for guest or any non-owner tier.
+        client: row.tier === "owner" ? (row.client ?? null) : null,
       });
   } catch (err) {
     // Never let a log write break a request. Surface the detail server-side only.
@@ -307,6 +316,7 @@ interface RequestLogDbRow {
   energy_kwh: number | null;
   energy_share_ms: number | null;
   workload_surface?: M5WorkloadSurface | null;
+  client?: string | null;
 }
 
 /** The content-blind request-log facts safe for model-residency diagnostics. */
@@ -465,5 +475,6 @@ export function getRequestLog(limit = 100): RequestLogEntry[] {
     energyKwh: r.energy_kwh,
     energyShareMs: r.energy_share_ms,
     workloadSurface: r.workload_surface ?? null,
+    client: r.client ?? null,
   }));
 }
