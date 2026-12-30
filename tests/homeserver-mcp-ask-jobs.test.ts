@@ -235,6 +235,7 @@ describe("asynchronous ask jobs", () => {
     ["a content_capture the gateway cannot honour", { tasks: [task(0)], content_capture: "none" }],
     ["a later item with a bad response_format", { tasks: [task(0), task(1, { response_format: { type: "xml" } })] }],
     ["a later item with a bad output_profile", { tasks: [task(0), task(1, { output_profile: "long" })] }],
+    ["a later item with a bad reasoning_effort", { tasks: [task(0), task(1, { reasoning_effort: "max" })] }],
     ["a later item with a non-boolean include_reasoning", { tasks: [task(0), task(1, { include_reasoning: "yes" })] }],
     ["a later item with a bad traffic_purpose", { tasks: [task(0), task(1, { traffic_purpose: "prod" })] }],
     ["an item with server-side files", { tasks: [task(0, { files: ["/tmp/x"] })] }],

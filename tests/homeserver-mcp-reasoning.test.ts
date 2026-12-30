@@ -82,6 +82,27 @@ function backendResponse(model: string): Record<string, unknown> {
       usage: { prompt_tokens: 5, completion_tokens: 64, total_tokens: 69, reasoning_tokens: 31 },
     };
   }
+  if (model === "reasoning-consumed-empty-stop") {
+    return {
+      id: "reasoning-consumed-empty-stop",
+      choices: [{ message: { role: "assistant", content: "", reasoning_content: REASONING_SENTINEL }, finish_reason: "stop" }],
+      usage: { prompt_tokens: 5, completion_tokens: 34, total_tokens: 39, reasoning_tokens: 34 },
+    };
+  }
+  if (model === "reasoning-consumed-whitespace-stop") {
+    return {
+      id: "reasoning-consumed-whitespace-stop",
+      choices: [{ message: { role: "assistant", content: "  \n\t ", reasoning_content: REASONING_SENTINEL }, finish_reason: "stop" }],
+      usage: { prompt_tokens: 5, completion_tokens: 18, total_tokens: 23, reasoning_tokens: 18 },
+    };
+  }
+  if (model === "reasoning-consumed-empty-length") {
+    return {
+      id: "reasoning-consumed-empty-length",
+      choices: [{ message: { role: "assistant", content: "", reasoning_content: REASONING_SENTINEL }, finish_reason: "length" }],
+      usage: { prompt_tokens: 5, completion_tokens: 64, total_tokens: 69, reasoning_tokens: 64 },
+    };
+  }
   return {
     id: "reasoning-default",
     choices: [{ message: { role: "assistant", content: "DEFAULT ANSWER", reasoning_content: REASONING_SENTINEL }, finish_reason: "stop" }],
@@ -366,5 +387,77 @@ describe("MCP ask reasoning opt-in (#441)", () => {
     expect(JSON.stringify(requestRows)).not.toContain(REASONING_SENTINEL);
     const metrics = await fetch(`http://127.0.0.1:${gatewayPort}/metrics`, { headers: { authorization: `Bearer ${ownerKey}` } });
     expect(await metrics.text()).not.toContain(REASONING_SENTINEL);
+  });
+
+  it("INFER-782: advertises and forwards reasoning_effort to upstream, omitting it when unset", async () => {
+    const toolsRes = await fetch(`http://127.0.0.1:${gatewayPort}/mcp`, {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: `Bearer ${ownerKey}` },
+      body: JSON.stringify({ jsonrpc: "2.0", id: "tools-list-782", method: "tools/list", params: {} }),
+    });
+    expect(toolsRes.status).toBe(200);
+    const toolsBody = (await toolsRes.json()) as { result: { tools: Array<{ name: string; inputSchema: { properties: Record<string, any> } }> } };
+    const askTool = toolsBody.result.tools.find((t) => t.name === "ask");
+    expect(askTool?.inputSchema.properties["reasoning_effort"]).toMatchObject({
+      type: "string",
+      enum: ["none", "low", "medium", "high"],
+    });
+
+    const startIdx = upstreamBodies.length;
+    await ask("reasoning-default", "effort-none-782", { reasoning_effort: "none" });
+    await ask("reasoning-default", "effort-low-782", { reasoning_effort: "low" });
+    await ask("reasoning-default", "effort-unset-782", {});
+
+    const sentNone = JSON.parse(upstreamBodies[startIdx]!) as Record<string, unknown>;
+    const sentLow = JSON.parse(upstreamBodies[startIdx + 1]!) as Record<string, unknown>;
+    const sentUnset = JSON.parse(upstreamBodies[startIdx + 2]!) as Record<string, unknown>;
+    expect(sentNone["reasoning_effort"]).toBe("none");
+    expect(sentLow["reasoning_effort"]).toBe("low");
+    expect("reasoning_effort" in sentUnset).toBe(false);
+  });
+
+  it("INFER-782: flags empty final content when completion tokens were produced without leaking reasoning", async () => {
+    const guestRes = await ask("reasoning-consumed-empty-stop", "empty-stop-guest-782", {}, guestKey);
+    expect(guestRes.result.isError).toBe(true);
+    expect(guestRes.result.content[0].text).toContain("34 completion token(s)");
+    expect(guestRes.result.content[0].text).toContain("reasoning_effort='none'");
+    expect(guestRes.result._meta).toMatchObject({ m5_code: "empty_completion_output", retryable: false });
+    expect(guestRes.result.structuredContent).toMatchObject({
+      text: "",
+      finish_reason: "stop",
+      metered: true,
+      usage: { completion_tokens: 34, reasoning_tokens: 34 },
+    });
+    expect(JSON.stringify(guestRes.result)).not.toContain(REASONING_SENTINEL);
+
+    const ownerOptIn = await ask("reasoning-consumed-empty-stop", "empty-stop-owner-782", { include_reasoning: true });
+    expect(ownerOptIn.result.isError).toBe(true);
+    expect(ownerOptIn.result.structuredContent).toMatchObject({
+      text: "",
+      reasoning_content: REASONING_SENTINEL,
+      usage: { completion_tokens: 34 },
+    });
+    expect(ownerOptIn.result.content[0].text).not.toContain(REASONING_SENTINEL);
+
+    // Whitespace-only content with completion_tokens > 0 is treated as empty and must NOT mint a feedback_handle.
+    const wsRes = await ask("reasoning-consumed-whitespace-stop", "whitespace-stop-782");
+    expect(wsRes.result.isError).toBe(true);
+    expect(wsRes.result._meta).toMatchObject({ m5_code: "empty_completion_output", retryable: false });
+    expect(wsRes.result.structuredContent).not.toHaveProperty("feedback_handle");
+
+    // Token-limit truncation with empty content gives reasoning_effort guidance instead of "Partial response follows:".
+    const emptyLength = await ask("reasoning-consumed-empty-length", "empty-length-782");
+    expect(emptyLength.result.isError).toBe(true);
+    expect(emptyLength.result.content[0].text).toContain("reasoning_effort='none'");
+    expect(emptyLength.result.content[0].text).not.toContain("Partial response follows:");
+
+    // Explicit reasoning_effort overrides output_profile='complete-within-budget' gpt-oss 'low' default.
+    const idx = upstreamBodies.length;
+    await ask("gpt-oss-120b", "override-budget-782", {
+      output_profile: "complete-within-budget",
+      reasoning_effort: "none",
+    });
+    const sentOverride = JSON.parse(upstreamBodies[idx]!) as Record<string, unknown>;
+    expect(sentOverride["reasoning_effort"]).toBe("none");
   });
 });
