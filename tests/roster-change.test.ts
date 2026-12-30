@@ -1,6 +1,6 @@
 import { rootOnlyPathProblem, writableByOthers } from "../src/homeserver/root-only-path.js";
 import { createHash } from "node:crypto";
-import { chmodSync, mkdtempSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -328,21 +328,61 @@ describe("spec resolution", () => {
 
     // On-disk sha256 verification via llamaPinProblems
     const dir = mkdtempSync(join(tmpdir(), "llama-pins-"));
-    const draftPath = join(dir, "draft.gguf");
-    const mmprojPath = join(dir, "mmproj.gguf");
-    writeFileSync(draftPath, "draft-bytes", { mode: 0o644 });
-    writeFileSync(mmprojPath, "mmproj-bytes", { mode: 0o644 });
-    const draftHash = createHash("sha256").update("draft-bytes").digest("hex");
-    const mmprojHash = createHash("sha256").update("mmproj-bytes").digest("hex");
-    const localSpec: LlamaServingSpec = { ...spec, draftModel: draftPath, mmproj: mmprojPath };
-    const localConfig = { ...current, draftSha256: draftHash, mmprojSha256: mmprojHash };
-    expect(await llamaPinProblems(localSpec, localConfig)).toEqual([]);
-    expect(await llamaPinProblems(localSpec, { ...localConfig, draftSha256: "0".repeat(64) })).toEqual([
-      "the draft model sha256 does not match the config",
-    ]);
-    expect(await llamaPinProblems(localSpec, { ...localConfig, mmprojSha256: "0".repeat(64) })).toEqual([
-      "the mmproj sha256 does not match the config",
-    ]);
+    try {
+      const draftPath = join(dir, "draft.gguf");
+      const mmprojPath = join(dir, "mmproj.gguf");
+      writeFileSync(draftPath, "draft-bytes", { mode: 0o644 });
+      writeFileSync(mmprojPath, "mmproj-bytes", { mode: 0o644 });
+      const draftHash = createHash("sha256").update("draft-bytes").digest("hex");
+      const mmprojHash = createHash("sha256").update("mmproj-bytes").digest("hex");
+      const localSpec: LlamaServingSpec = { ...spec, draftModel: draftPath, mmproj: mmprojPath };
+      const localConfig = { ...current, draftSha256: draftHash, mmprojSha256: mmprojHash };
+      expect(await llamaPinProblems(localSpec, localConfig)).toEqual([]);
+      expect(await llamaPinProblems(localSpec, { ...localConfig, draftSha256: "0".repeat(64) })).toEqual([
+        "the draft model sha256 does not match the config",
+      ]);
+      expect(await llamaPinProblems(localSpec, { ...localConfig, mmprojSha256: "0".repeat(64) })).toEqual([
+        "the mmproj sha256 does not match the config",
+      ]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+
+    // Top-level draftSha256/mmprojSha256 must be rejected on non-llama.cpp configs (gufo/loom/native).
+    const sha = "a".repeat(64);
+    const nonLlamaConfigs = [
+      {
+        label: "gufo",
+        raw: {
+          ticket: "INFER-545", action: "replace", spec: "deploy/specs/inkling-2-mini.yaml",
+          resolve: { "/operator-resolve/models/": "/home/magnus/models/" }, ggufSha256: sha,
+          gufo: { imageSha256: sha, launcherSha256: sha, envSha256: sha, draftSha256: sha, mmprojSha256: sha },
+          windowSeconds: 1800, maxServed: 26, grantOnly: false,
+        },
+      },
+      {
+        label: "loom",
+        raw: {
+          ticket: "INFER-745", action: "replace", spec: "deploy/specs/qwen4-35b-a3b-loom.yaml",
+          resolve: {}, ggufSha256: sha,
+          loom: { manifestSha256: sha, launcherSha256: sha },
+          windowSeconds: 1800, maxServed: 26, grantOnly: false,
+        },
+      },
+      {
+        label: "native",
+        raw: {
+          ticket: "INFER-731", action: "replace", spec: "deploy/specs/bespoke-nimble-9b.yaml",
+          resolve: {}, ggufSha256: sha,
+          native: { release: "b".repeat(40), serverScriptSha256: sha },
+          windowSeconds: 1800, maxServed: 26, grantOnly: false,
+        },
+      },
+    ];
+    for (const { label, raw } of nonLlamaConfigs) {
+      expect(() => parseRosterConfig(JSON.stringify({ ...raw, draftSha256: sha })), `${label} draftSha256`).toThrow(/only valid with runtimeCommit/);
+      expect(() => parseRosterConfig(JSON.stringify({ ...raw, mmprojSha256: sha })), `${label} mmprojSha256`).toThrow(/only valid with runtimeCommit/);
+    }
   });
 });
 

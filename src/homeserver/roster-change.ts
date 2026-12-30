@@ -307,6 +307,9 @@ export function parseRosterConfig(text: string): RosterConfig {
   if (runtimeCommit !== undefined && (typeof runtimeCommit !== "string" || !/^[0-9a-f]{40}$/.test(runtimeCommit))) {
     fail("runtimeCommit must be a full 40-hex commit");
   }
+  if (runtimeCommit === undefined && (mmprojSha256 !== undefined || draftSha256 !== undefined)) {
+    fail("top-level mmprojSha256 and draftSha256 are only valid with runtimeCommit (llama.cpp specs)");
+  }
   const pins = gufo === undefined ? undefined : parseGufoPins(gufo);
   const loomPins = loom === undefined ? undefined : parseLoomPins(loom);
   const nativePins = native === undefined ? undefined : parseNativePins(native);
@@ -619,9 +622,9 @@ export function attestationFor(input: {
   const weights = servedWeights(input.spec);
   const file = weights.slice(weights.lastIndexOf("/") + 1);
   const draftModel = "draftModel" in input.spec ? input.spec.draftModel : null;
-  const draftSha256 = input.config.draftSha256 ?? input.config.gufo?.draftSha256;
+  const draftSha256 = input.config.gufo?.draftSha256 ?? input.config.draftSha256;
   const mmproj = "mmproj" in input.spec ? input.spec.mmproj : null;
-  const mmprojSha256 = input.config.mmprojSha256 ?? input.config.gufo?.mmprojSha256;
+  const mmprojSha256 = input.config.gufo?.mmprojSha256 ?? input.config.mmprojSha256;
   return {
     schema: 1,
     model: input.spec.key,
