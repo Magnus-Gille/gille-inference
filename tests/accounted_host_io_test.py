@@ -1,10 +1,13 @@
 """Unprivileged local I/O tests; no native Linux, root or M5 evidence."""
+import ctypes
 import errno
 import importlib.util
 import os
 from pathlib import Path
+import struct
 import sys
 import tempfile
+import types
 import unittest
 from unittest.mock import patch
 
@@ -123,6 +126,68 @@ class FileTests(unittest.TestCase):
         with self.assertRaises(io.Refusal):
             self.directory.read_file('record.json', maximum=100)
 
+    def test_read_file_refuses_when_inode_generation_changes_mid_read(self):
+        self.publish()
+        # Same fd, same stat fields: only the FS_IOC_GETVERSION generation
+        # moves between the before/after samples, as on immediate inode reuse.
+        # The before sample must be taken before os.read and the after sample
+        # after it, or a change during the read would go undetected.
+        events = []
+        generations = iter([11, 12])
+        real_read = os.read
+
+        def generation_with_event(fd):
+            events.append('generation')
+            return next(generations)
+
+        def read_with_event(fd, count):
+            events.append('read')
+            return real_read(fd, count)
+
+        with patch.object(io, '_inode_generation', side_effect=generation_with_event), \
+                patch.object(os, 'read', side_effect=read_with_event):
+            with self.assertRaises(io.Refusal) as failure:
+                self.directory.read_file('record.json', maximum=100)
+        self.assertEqual(failure.exception.code, 'file_changed')
+        self.assertEqual(events.count('generation'), 2)
+        self.assertLess(events.index('generation'), events.index('read'))
+        last_generation = max(i for i, event in enumerate(events) if event == 'generation')
+        last_read = max(i for i, event in enumerate(events) if event == 'read')
+        self.assertGreater(last_generation, last_read)
+
+    def test_read_file_refuses_when_ctime_changes_mid_read(self):
+        self.publish()
+        # Same fd, same dev/ino/uid/mode and a constant generation: only
+        # st_ctime_ns moves between the before/after fstat samples, as when
+        # the inode is replaced (or chmod/chown/linked) mid-read. The
+        # directory-pin fstats must pass through untouched.
+        pin_fds = {pin[0] for pin in self.directory.pins}
+        real_fstat = os.fstat
+        file_samples = []
+
+        def fstat_with_ctime_drift(fd):
+            result = real_fstat(fd)
+            if fd in pin_fds:
+                return result
+            file_samples.append(fd)
+            if len(file_samples) == 2:  # the 'after' sample only
+                fields = {name: getattr(result, name, None) for name in (
+                    'st_mode', 'st_ino', 'st_dev', 'st_nlink', 'st_uid', 'st_gid',
+                    'st_size', 'st_atime', 'st_mtime', 'st_ctime', 'st_atime_ns',
+                    'st_mtime_ns', 'st_ctime_ns', 'st_blksize', 'st_blocks',
+                    'st_flags', 'st_gen', 'st_rdev')}
+                fields['st_ctime_ns'] = result.st_ctime_ns + 1
+                fields['st_ctime'] = result.st_ctime + 1e-9
+                return types.SimpleNamespace(**fields)
+            return result
+
+        with patch.object(os, 'fstat', side_effect=fstat_with_ctime_drift), \
+                patch.object(io, '_inode_generation', return_value=7):
+            with self.assertRaises(io.Refusal) as failure:
+                self.directory.read_file('record.json', maximum=100)
+        self.assertEqual(failure.exception.code, 'file_changed')
+        self.assertEqual(len(file_samples), 2)
+
     def test_public_config_directory_can_only_be_opened_for_reading(self):
         self.directory.close(); os.chmod(self.path, 0o755)
         reader = io.PinnedDirectory(str(self.path), owner_uid=os.geteuid(), private_target=False)
@@ -135,6 +200,64 @@ class FileTests(unittest.TestCase):
             self.assertFalse((self.path/'new.json').exists())
         finally:
             reader.close()
+
+
+class IdentityTests(unittest.TestCase):
+    def _stat(self, **overrides):
+        values = dict(st_dev=1, st_ino=42, st_uid=os.geteuid(), st_mode=0o100600,
+                      st_nlink=1, st_size=3, st_mtime_ns=100, st_ctime_ns=200)
+        values.update(overrides)
+        return types.SimpleNamespace(**values)
+
+    def test_ctime_change_is_drift_even_when_dev_ino_uid_mode_match(self):
+        before, after = self._stat(), self._stat(st_ctime_ns=201)
+        self.assertEqual(io._identity(before), io._identity(after))  # old signal misses it
+        self.assertNotEqual(io._control_identity(before), io._control_identity(after))
+        with patch.object(io, '_inode_generation', return_value=None):
+            self.assertNotEqual(io._fd_control_identity(3, before), io._fd_control_identity(3, after))
+
+    def test_generation_change_is_drift_even_when_ctime_matches(self):
+        sample = self._stat()
+        generations = iter([11, 12])
+        with patch.object(io, '_inode_generation', side_effect=lambda fd: next(generations)):
+            self.assertNotEqual(io._fd_control_identity(3, sample), io._fd_control_identity(3, sample))
+        # ctime alone cannot see a generation-only change.
+        self.assertEqual(io._control_identity(sample), io._control_identity(sample))
+
+    def test_generation_identity_detects_generation_but_not_ctime_drift(self):
+        # Virtual files (/proc, cgroupfs): ctime is synthetic, so this helper
+        # trusts only the generation -- the mirror image of _control_identity.
+        before, after = self._stat(), self._stat(st_ctime_ns=201)
+        generations = iter([11, 12])
+        with patch.object(io, '_inode_generation', side_effect=lambda fd: next(generations)):
+            self.assertNotEqual(io._generation_identity(3, before), io._generation_identity(3, before))
+        with patch.object(io, '_inode_generation', return_value=11):
+            self.assertEqual(io._generation_identity(3, before), io._generation_identity(3, after))
+
+    def test_inode_generation_is_none_when_unavailable(self):
+        with patch.object(io.sys, 'platform', 'darwin'):
+            self.assertIsNone(io._inode_generation(3))
+
+    def test_fs_ioc_getversion_is_0x80087601_on_64_bit_long(self):
+        if ctypes.sizeof(ctypes.c_long) != 8:
+            self.skipTest('FS_IOC_GETVERSION value is specific to 64-bit long')
+        self.assertEqual(io._FS_IOC_GETVERSION, 0x80087601)
+
+    def test_inode_generation_unpacks_packed_long_from_ioctl(self):
+        def fake_ioctl(fd, request, buf, *args):
+            self.assertEqual(fd, 3)
+            self.assertEqual(request, io._FS_IOC_GETVERSION)
+            buf[:] = struct.pack('l', 42)
+            return 0
+
+        with patch.object(io.sys, 'platform', 'linux'), \
+                patch.object(io.fcntl, 'ioctl', side_effect=fake_ioctl):
+            self.assertEqual(io._inode_generation(3), 42)
+
+    def test_inode_generation_is_none_when_ioctl_raises_oserror(self):
+        with patch.object(io.sys, 'platform', 'linux'), \
+                patch.object(io.fcntl, 'ioctl', side_effect=OSError('unsupported')):
+            self.assertIsNone(io._inode_generation(3))
 
 
 class ClockTests(unittest.TestCase):
