@@ -25,6 +25,7 @@ import { runOutsideTrace } from "./tracing.js";
 export type AskJobState = "queued" | "running" | "completed" | "cancelled" | "stopped";
 
 export type AskJobStopReason =
+  | "cancelled"
   | "credential_revoked"
   | "time_limit"
   | "gateway_shutdown"
@@ -72,10 +73,10 @@ export interface AskJobRunner<R> {
   /**
    * Run one task (with any retries). Must not throw; a thrown value becomes `onFault`. `signal` is
    * aborted as soon as the job is cancelled, reaches its run-time limit or the gateway stops: it
-   * must prevent any attempt that has not yet been dispatched (admission waits, retry backoff),
-   * while an attempt already at the backend may finish. `shouldStop` reports the same state.
-   * Resolve null when the task was not dispatched because of that stop; the store then records
-   * the job's stop reason for it.
+   * must prevent any attempt that has not yet been dispatched (admission waits, retry backoff)
+   * and abort an attempt already at the backend, so the GPU/prefix-cache is freed at once.
+   * `shouldStop` reports the same state. Resolve null when the task did not complete because of
+   * that stop; the store then records the job's stop reason for it.
    */
   runTask(index: number, task: unknown, signal: AbortSignal, shouldStop: () => boolean): Promise<R | null>;
   /** The entry recorded for a task that never ran, or whose result was dropped. */
@@ -290,7 +291,15 @@ export class AskJobStore<R> {
     return { summary: this.summarize(job), results, nextOffset: index < job.taskCount ? index : null };
   }
 
-  /** Stop starting tasks. A queued job finishes at once; a running one after its in-flight tasks. */
+  /**
+   * Stop starting tasks. A queued job finishes at once. A running job is reported as cancelled
+   * immediately (INFER-779): `cancelRequested` + `stopReason: "cancelled"` are set and the job
+   * signal is aborted, which interrupts admission waits, retry backoff and any in-flight upstream
+   * fetch. The job stays in the store (internal state still `running` until its workers settle)
+   * so `job_status` keeps reporting the cancelled state, and `run()` finalizes it as cancelled
+   * with a `finishedAt` once the aborted attempts settle — retained for the normal retention TTL.
+   * Cancelling a finished job is a no-op that returns its terminal summary unchanged.
+   */
   cancel(owner: string, id: unknown): AskJobSummary | null {
     const job = this.owned(owner, id);
     if (job === null) return null;
@@ -298,10 +307,11 @@ export class AskJobStore<R> {
       const at = this.queue.indexOf(job.id);
       if (at >= 0) this.queue.splice(at, 1);
       this.fillNotRun(job, "cancelled");
-      this.finish(job, "cancelled", null);
+      this.finish(job, "cancelled", "cancelled");
     } else if (job.state === "running") {
       job.cancelRequested = true;
-      job.abort.abort(); // interrupts admission waits and retry backoff of undispatched attempts
+      job.stopReason = "cancelled";
+      job.abort.abort(); // interrupts admission waits, retry backoff and in-flight upstream fetches
     }
     return this.summarize(job);
   }
@@ -463,8 +473,8 @@ export class AskJobStore<R> {
 
     const reason: AskJobNotRunReason = job.cancelRequested && stop === null ? "cancelled" : (stop ?? "cancelled");
     this.fillNotRun(job, reason);
-    if (stop !== null) this.finish(job, "stopped", stop);
-    else if (job.cancelRequested) this.finish(job, "cancelled", null);
+    if (stop !== null && !job.cancelRequested) this.finish(job, "stopped", stop);
+    else if (job.cancelRequested) this.finish(job, "cancelled", "cancelled");
     else this.finish(job, "completed", null);
   }
 
@@ -533,10 +543,14 @@ export class AskJobStore<R> {
   private summarize(job: AskJob<R>): AskJobSummary {
     const position = job.state === "queued" ? this.queue.indexOf(job.id) : -1;
     const iso = (ms: number | null) => (ms === null ? null : new Date(ms).toISOString());
+    // INFER-779: a running job whose cancel was requested is already cancelled from the caller's
+    // point of view, even while its aborted attempts settle. The internal state stays `running`
+    // until `run()` finalizes it, so the job is not dropped or evicted mid-drain.
+    const cancelling = job.state === "running" && job.cancelRequested;
     return {
       job_id: job.id,
-      state: job.state,
-      stop_reason: job.stopReason,
+      state: cancelling ? "cancelled" : job.state,
+      stop_reason: cancelling ? "cancelled" : job.stopReason,
       task_count: job.taskCount,
       done: job.done,
       succeeded: job.succeeded,

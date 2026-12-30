@@ -624,13 +624,13 @@ the gateway, so the same **credit metering** (`reserveCredits`/`reconcileCredits
   `model_temporarily_unavailable`, `rate_limited` or `insufficient_memory` is retried up to three
   times (waiting `retry_after_seconds`, else 15/30/45 s, clamped to 1–120 s); any other failure,
   including an upstream timeout that may have used the GPU, is reported and not repeated. No retry
-  starts after `job_cancel`, the run-time limit or gateway shutdown, and these also take a waiting
-  task out of the admission queue (a request already at the backend finishes). A refusal whose
+  starts after `job_cancel`, the run-time limit or gateway shutdown; these take any waiting
+  task out of the admission queue and abort any in-flight backend request immediately (INFER-779). A refusal whose
   `retry_after_seconds` exceeds 120 s (such as a daily quota) is reported at once, not retried.
   Server-side `files` attachments are refused in job tasks (use `ask`/`ask_batch`): a stored
   answer outlives its dispatch, so a file grant removed later could not be enforced on it.
   `job_status {job_id}` reports `state` (`queued`, `running`, `completed`, `cancelled`, `stopped`
-  with `stop_reason` `credential_revoked`/`time_limit`/`gateway_shutdown`/`internal_error`) and counts;
+  with `stop_reason` `cancelled`/`credential_revoked`/`credential_check_failed`/`time_limit`/`gateway_shutdown`/`internal_error`) and counts;
   `job_result {job_id, offset?, limit?}` pages finished entries (the `ask_batch` entry shape,
   default 25, max 100; a page stops at the first unfinished task and `next_offset` points at it,
   so polling a running job never skips a task; `next_offset` is null once every task is read); `job_cancel` starts no further task;

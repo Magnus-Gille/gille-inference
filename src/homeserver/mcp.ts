@@ -841,9 +841,9 @@ export interface RunChatArgs {
   trafficPurpose?: ExecutionTrafficPurpose;
   /** #487: "suppressed" records metadata only in the owner log and capability ledger. */
   contentCapture?: ContentCapture;
-  /** ask_batch: aborted when the client has gone; passed to admission and re-checked before dispatch. */
+  /** ask_batch / async jobs: aborted when the client has gone or the job is cancelled; passed to admission, re-checked before dispatch, and combined into the upstream fetch signal (INFER-779). */
   abortSignal?: AbortSignal;
-  /** Plain ask (INFER-352): aborted when the client has gone; re-checked before dispatch only. */
+  /** Plain ask (INFER-352): aborted when the client has gone; re-checked before dispatch and combined into the upstream fetch signal (INFER-779). */
   clientClosed?: AbortSignal;
   /** ask_batch: re-checked after admission, before dispatch; false rolls the item back unbilled. */
   stillAuthorized?: () => boolean;
@@ -1012,6 +1012,44 @@ function badRequestTrace(): McpTraceOverride {
 
 function genericToolErrorTrace(): McpTraceOverride {
   return { traceOutcome: "error", traceErrorClass: "mcp_tool_error" };
+}
+
+/**
+ * INFER-779: the upstream fetch must stop when the caller goes away, not only on the call
+ * timeout. Combine the call deadline with the job/client abort signals so `job_cancel` (and a
+ * disconnected interactive client) aborts an in-flight request and frees the GPU/prefix-cache
+ * at once, instead of letting generation run to completion. Falls back to forwarding listeners
+ * on runtimes without `AbortSignal.any`.
+ */
+function combinedUpstreamSignal(
+  timeoutMs: number,
+  ...signals: Array<AbortSignal | undefined>
+): { signal: AbortSignal; cleanup: () => void } {
+  const unique = Array.from(new Set(signals.filter((signal): signal is AbortSignal => signal !== undefined)));
+  const timeout = AbortSignal.timeout(timeoutMs);
+  if (unique.length === 0) return { signal: timeout, cleanup: () => {} };
+  if (typeof AbortSignal.any === "function") return { signal: AbortSignal.any([timeout, ...unique]), cleanup: () => {} };
+  const controller = new AbortController();
+  const sources = [timeout, ...unique];
+  const listeners: Array<{ source: AbortSignal; handler: () => void }> = [];
+  const cleanup = () => {
+    for (const { source, handler } of listeners) source.removeEventListener("abort", handler);
+    listeners.length = 0;
+  };
+  for (const source of sources) {
+    if (source.aborted) {
+      controller.abort(source.reason);
+      cleanup();
+      break;
+    }
+    const handler = () => {
+      cleanup();
+      controller.abort(source.reason);
+    };
+    listeners.push({ source, handler });
+    source.addEventListener("abort", handler, { once: true });
+  }
+  return { signal: controller.signal, cleanup };
 }
 
 /**
@@ -1535,10 +1573,11 @@ export async function runChatCompletion(
   // M2: carries the classified upstream failure kind so the finally / request_log row records
   // the distinct outcome + status label (upstream_unavailable → 502 / upstream_timeout → 504)
   // instead of collapsing both into the generic "error"/502. Mirrors the HTTP path's lctx.
-  let upstreamFailureKind: "upstream_unavailable" | "upstream_timeout" | "upstream_busy" | null = null;
+  let upstreamFailureKind: "upstream_unavailable" | "upstream_timeout" | "upstream_busy" | "client_closed" | null = null;
   // M3: metrics breakdown, populated only on a successful completion (finally records it).
   let metricPrompt: number | null = null;
   let metricCompletion: number | null = null;
+  const upstreamAbort = combinedUpstreamSignal(cfg.callTimeoutMs, args.abortSignal, args.clientClosed);
   try {
     const upstreamPromise = dispatchHoldingLease(startLease, () => fetch(`${cfg.lmStudioBaseUrl}/chat/completions`, backendInit({
       method: "POST",
@@ -1546,7 +1585,7 @@ export async function runChatCompletion(
       // #8: a single completion only — the MCP path never forwards an `n` parameter, so it cannot
       // be abused for GPU amplification / credit under-reservation.
       body: requestBody,
-      signal: AbortSignal.timeout(cfg.callTimeoutMs),
+      signal: upstreamAbort.signal,
     }, cfg.callTimeoutMs)));
     // INFER-352: dispatchHoldingLease ends the lease on the backend's HTTP answer; a failed call keeps it.
     // Dispatch has been initiated: record the exposure before awaiting the result, so it is
@@ -1681,7 +1720,23 @@ export async function runChatCompletion(
     // actualTokens is still 0, so the finally below reconciles credits + quota to ZERO (C2 — a
     // failed call is never billed) and records the failure row (status 502, errorClass
     // upstream_error). A non-upstream error is NOT masked: re-throw so a real logic bug surfaces.
+    // INFER-779: an abort from the job/client signal (not the call timeout) is a cancellation,
+    // not an upstream timeout: report it as client_closed so the job runner records the task
+    // as not run (cancelled) instead of a spurious upstream_error.
     const kind = classifyUpstreamError(err);
+    const signalAborted = (s: AbortSignal | undefined): boolean => s?.aborted === true;
+    const isAbortErr = err instanceof Error && err.name === "AbortError";
+    if ((isAbortErr || kind === "upstream_timeout") && (signalAborted(args.abortSignal) || signalAborted(args.clientClosed))) {
+      upstreamFailureKind = "client_closed";
+      return {
+        ok: false,
+        requestId: inferenceRequestId,
+        code: "client_closed",
+        message: "Not run: the request was cancelled while it was in flight.",
+        traceOutcome: "client_closed",
+        traceErrorClass: "client_closed",
+      };
+    }
     if (kind === "upstream_timeout") {
       const backendFailure = BACKEND_FAILURE_DESCRIPTORS.upstream_timeout;
       // M2: set the failure kind so the finally / request_log row records the distinct 504 label.
@@ -1742,19 +1797,22 @@ export async function runChatCompletion(
         console.error("ask credit reconciliation failed", { request_id: inferenceRequestId, alias: principal.alias, reason: error instanceof Error ? error.name : "unknown" });
       }
     }
+    upstreamAbort.cleanup();
     const totalMs = Date.now() - callStart;
     const ok = actualTokens > 0;
-    // M2: map the classified upstream failure kind to distinct outcome/status labels so the
-    // request_log row mirrors the HTTP path (upstream_unavailable→502, upstream_timeout→504)
-    // rather than collapsing both into the generic "error"/502.
+    // M2 / INFER-779: map the classified upstream failure kind to distinct outcome/status labels
+    // so the request_log row mirrors the HTTP path (client_closed→499, upstream_unavailable→502,
+    // upstream_timeout→504) rather than collapsing cancellations into generic "error"/502.
     const failOutcome = upstreamFailureKind === "upstream_busy"
       ? "upstream_unavailable"
       : (upstreamFailureKind ?? "error");
-    const failStatus = upstreamFailureKind === "upstream_timeout"
-      ? 504
-      : upstreamFailureKind === "upstream_busy"
-        ? 503
-        : 502;
+    const failStatus = upstreamFailureKind === "client_closed"
+      ? 499
+      : upstreamFailureKind === "upstream_timeout"
+        ? 504
+        : upstreamFailureKind === "upstream_busy"
+          ? 503
+          : 502;
     const failErrorClass = upstreamFailureKind === "upstream_busy"
       ? "server_busy"
       : (upstreamFailureKind ?? "upstream_error");
