@@ -143,6 +143,15 @@ V2 admission publication targets only `/run/brokkr-accounted/admissions/<attempt
 
 `accounted-host-io.ts` uses one fixed Python executable/helper/argument protocol, a minimal environment, finite subprocess/output bounds and no shell. A helper failure or malformed/lost acknowledgement after any clock/journal/audit/admission write remains unknown. These subprocess limits are not an isolation boundary or proof that blocked kernel I/O terminates on schedule. An admitted parent unit, independent recovery and actual timing evidence remain required.
 
+### Build mapping: live bundle vs closed entry (do not swap)
+
+| Source | Role | Release artifact |
+|---|---|---|
+| `scripts/accounted-host-issuer-live.ts` | Live entry: root/Linux-only, fixed release/config paths, sole `--self-test` branch | The ONLY source that may be bundled as `accounted-host-issuer.mjs` (installed at `/opt/gille-inference-accounted/releases/<digest>/accounted-host-issuer.mjs`) |
+| `scripts/accounted-host-issuer.ts` | Closed entry: no host I/O, no `--self-test` branch, refuses with `providers_unavailable` | Never bundle as `accounted-host-issuer.mjs` |
+
+The `-live` suffix is the live marker, not a variant of the closed entry. There is no in-repo bundler script for this mapping, so the release process must select `scripts/accounted-host-issuer-live.ts` explicitly by name. Bundling the closed entry under the live name would ship a bundle that refuses before any host I/O while the release manifest claims the live self-test entry. The live entry narrows its host-IO bridge into the self-test facade with arrow delegates (`() => io.<method>()`), never by extracting unbound method references, so a stateful facade whose methods read `this` keeps its receiver.
+
 The staged `scripts/accounted-host-issuer-live.ts` implements only the explicit `--self-test` branch. It binds the same bundle release, root configuration and source/native context, initializes and rechecks the clock, and creates the fixed eight-field root self-test receipt with `self_test:true, admission_evidence:false`. The branch receives a narrow facade and has no publication/replay call path; the facade and TypeScript types are not an OS sandbox. The helper additionally refuses admission and journal initialization for self-test configuration. This result cannot become admission or rootless-success evidence. The normal diagnostic branch explicitly refuses with `live_provider_integration_required`; it does not emit ready or mint a permit from incomplete inputs.
 
 Still missing are actual accepted complete protected/resident inventory, real allocation and independently verifiable six-component accounting records, their current trusted collectors/verifiers, the finished diagnostic orchestration, privileged deployment/source binding and native proof of startup/limits/cleanup/restoration. Root JSON assertions or digest-shaped strings do not fill these gaps. The local R2 work does not authorize a new host observation, installation, key action, native run, publication or merge. A complete fixed evaluation envelope remains a separate owner decision after real host evidence exists.

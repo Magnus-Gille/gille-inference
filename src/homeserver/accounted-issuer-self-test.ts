@@ -31,13 +31,24 @@ function clockValue(clock: IssuerClock): bigint {
 /** The branch calls only these startup operations. Callers pass a narrow frozen
  * facade; TypeScript types/facades are not an OS sandbox. The root helper also
  * rejects admission/replay initialization under a self-test configuration.
+ *
+ * Facade calls are wrapped in arrow delegates below, never extracted as
+ * unbound method references (`const {configuration} = io`). Extraction would
+ * drop the receiver, so a stateful class/object facade whose methods read
+ * `this` state would throw or read the wrong state. The delegates invoke the
+ * methods on `io` itself, preserving `this` for every implementation.
  */
 export function runAccountedIssuerSelfTest(rawExpected: unknown, io: AccountedIssuerSelfTestIo) {
+  const readConfiguration = () => io.configuration();
+  const readContext = () => io.context();
+  const initializeClock = () => io.initializeClock();
+  const readClock = () => io.clock();
+  const recordSelfTest = () => io.recordSelfTest();
   const expected = expectedSchema.parse(JSON.parse(canonicalNative(rawExpected)));
-  const configuration = configSchema.parse(JSON.parse(canonicalNative(io.configuration())));
+  const configuration = configSchema.parse(JSON.parse(canonicalNative(readConfiguration())));
   requireFact(configuration.io.attempt_id === expected.attemptId
     && configuration.io.issuer_release_digest === expected.issuerReleaseDigest);
-  const context = parseNativeJson(canonicalNative(io.context())) as Record<string,unknown>;
+  const context = parseNativeJson(canonicalNative(readContext())) as Record<string,unknown>;
   requireFact(context && context.version === 1n && context.attempt_id === expected.attemptId
     && context.config_digest === configuration.io.brokkr_config_digest
     && context.descriptor_digest === ACCOUNTED_DESCRIPTOR
@@ -50,9 +61,9 @@ export function runAccountedIssuerSelfTest(rawExpected: unknown, io: AccountedIs
   // The helper independently verifies this process's kernel cgroup/namespaces,
   // finite AS and exact effective limits BEFORE initializing the clock file.
   // Local injected-capability tests cannot establish any of those native facts.
-  const initial = io.initializeClock(), last = io.clock();
+  const initial = initializeClock(), last = readClock();
   requireFact(clockValue(last) >= clockValue(initial));
-  const receipt = JSON.parse(canonicalNative(io.recordSelfTest())) as Record<string,unknown>;
+  const receipt = JSON.parse(canonicalNative(recordSelfTest())) as Record<string,unknown>;
   requireFact(receipt.version === 1 && receipt.attempt_id === expected.attemptId
     && receipt.issuer_release_digest === expected.issuerReleaseDigest && receipt.issuer_config_digest === expected.configurationDigest
     && receipt.boot_id === identity.boot_id && receipt.invocation_id === identity.invocation_id

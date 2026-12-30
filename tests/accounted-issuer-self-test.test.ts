@@ -26,6 +26,29 @@ describe("issuer runtime self-test; never admission",()=>{
     const f=fixture();expect(runAccountedIssuerSelfTest(f.expected,f.io)).toMatchObject({status:"self_test_complete",admissionPublished:false,executionAuthorized:false});
     expect(f.calls).toEqual(["configuration","context","initialize-clock","clock","self-test-receipt"]);
   });
+  it("preserves `this` for a stateful class facade instead of extracting unbound methods",()=>{
+    const f=fixture();
+    // Every method reads instance state through `this`. Extracting the
+    // methods as unbound references (e.g. `const {configuration} = io`)
+    // would invoke them with no receiver and throw; bound delegates must
+    // invoke them on the instance itself.
+    class StatefulIo {
+      calls:string[]=[];
+      #clockReads=0;
+      #config:unknown; #context:Record<string,any>;
+      constructor(config:unknown, context:Record<string,any>){this.#config=config;this.#context=context;}
+      configuration(){this.calls.push("configuration");return this.#config;}
+      context(){this.calls.push("context");return this.#context;}
+      initializeClock(){this.calls.push("initialize-clock");return {boottimeNs:"123",utc:"2030-01-01T00:00:00.000000Z"};}
+      clock(){this.calls.push("clock");this.#clockReads++;return {boottimeNs:String(123+this.#clockReads),utc:"2030-01-01T00:00:00.000000Z"};}
+      recordSelfTest(){this.calls.push("self-test-receipt");const c=this.#config as any;return {version:1,attempt_id:f.expected.attemptId,
+        issuer_release_digest:f.expected.issuerReleaseDigest,issuer_config_digest:f.expected.configurationDigest,
+        boot_id:c.io.host_boot_id,invocation_id:this.#context.identity.invocation_id,self_test:true,admission_evidence:false};}
+    }
+    const io=new StatefulIo(f.config,f.context as Record<string,any>);
+    expect(runAccountedIssuerSelfTest(f.expected,io)).toMatchObject({status:"self_test_complete",admissionPublished:false,executionAuthorized:false});
+    expect(io.calls).toEqual(["configuration","context","initialize-clock","clock","self-test-receipt"]);
+  });
   it("rejects diagnostic-mode or extra provider data before clock initialization",()=>{
     for(const change of [(f:ReturnType<typeof fixture>)=>{f.config.policy.mode="diagnostic";},
       (f:ReturnType<typeof fixture>)=>{Object.assign(f.config.registry,{verifier:"pretend"});}]){
