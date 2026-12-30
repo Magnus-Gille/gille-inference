@@ -400,7 +400,7 @@ export function gatewayHttpRemediation(profile, diagnosticCode) {
   return `The gateway or its upstream returned an HTTP error; the specific cause is unknown. Check gateway and tunnel logs, then run ${command}.`;
 }
 
-async function gatewayHttpError(response, profile, endpoint, operation) {
+async function gatewayHttpError(response, profile, endpoint, operation, bodyPrefix) {
   let diagnosticCode = "gateway_http_error";
   let failureLayer = "gateway_health";
   let message = `The ${operation} returned HTTP ${response.status}.`;
@@ -408,20 +408,22 @@ async function gatewayHttpError(response, profile, endpoint, operation) {
       response.headers?.get("server")?.toLowerCase().includes("cloudflare")) {
     // Cloudflare puts its 1xxx code in the error body. Inspect only a small prefix and
     // never include any of that untrusted page in diagnostics or logs.
-    let prefix = "";
-    try {
-      const reader = response.body?.getReader();
-      if (reader) {
-        const decoder = new TextDecoder();
-        while (prefix.length < 4096) {
-          const chunk = await reader.read();
-          if (chunk.done) break;
-          prefix += decoder.decode(chunk.value.subarray(0, 4096 - prefix.length), { stream: true });
+    let prefix = typeof bodyPrefix === "string" ? bodyPrefix.slice(0, 4096) : "";
+    if (bodyPrefix === undefined) {
+      try {
+        const reader = response.body?.getReader();
+        if (reader) {
+          const decoder = new TextDecoder();
+          while (prefix.length < 4096) {
+            const chunk = await reader.read();
+            if (chunk.done) break;
+            prefix += decoder.decode(chunk.value.subarray(0, 4096 - prefix.length), { stream: true });
+          }
+          await reader.cancel().catch(() => {});
         }
-        await reader.cancel().catch(() => {});
+      } catch {
+        // A failed error-page read cannot hide the original HTTP failure.
       }
-    } catch {
-      // A failed error-page read cannot hide the original HTTP failure.
     }
     diagnosticCode = /\b1033\b/.test(prefix)
       ? "cloudflare_tunnel_unavailable" : "cloudflare_origin_unresolved";
@@ -1952,12 +1954,14 @@ export async function createM5Client({
   // byte-for-byte identical to the pre-fallback client.
   async function request(message, retrySession = true) {
     for (let index = 0; index < origins.length; index += 1) {
+      const attemptEndpoint = index === 0 ? endpoint : "public";
       try {
         return await requestViaOrigin(
           message,
           origins[index],
           retrySession,
           index === origins.length - 1,
+          attemptEndpoint,
         );
       } catch (error) {
         // The final origin always classifies its own failure, so this loop always
@@ -1969,7 +1973,13 @@ export async function createM5Client({
     throw new M5ClientError("client_error", "M5 client request failed.");
   }
 
-  async function requestViaOrigin(message, attemptOrigin, retrySession, isLastOrigin) {
+  async function requestViaOrigin(
+    message,
+    attemptOrigin,
+    retrySession,
+    isLastOrigin,
+    attemptEndpoint = endpoint,
+  ) {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     let headersReceived = false;
@@ -2003,7 +2013,7 @@ export async function createM5Client({
         // A stale-session retry is an HTTP-level recovery on the same origin, not a
         // transport failover: stay on the origin that answered.
         sessionIds.delete(attemptOrigin);
-        return requestViaOrigin(message, attemptOrigin, false, isLastOrigin);
+        return requestViaOrigin(message, attemptOrigin, false, isLastOrigin, attemptEndpoint);
       }
       if (response.status === 401 || response.status === 403) {
         throw new M5ClientError(
@@ -2017,7 +2027,7 @@ export async function createM5Client({
         );
       }
       if (response.status >= 400) {
-        throw await gatewayHttpError(response, profile, endpoint, "MCP gateway");
+        throw await gatewayHttpError(response, profile, attemptEndpoint, "MCP gateway");
       }
 
       const returnedSession = response.headers.get("mcp-session-id");
@@ -2101,7 +2111,7 @@ export async function createM5Client({
         throw new PreResponseTransportFailure();
       }
       if (controller.signal.aborted) {
-        if (endpoint === "private" && preHeaders) {
+        if (attemptEndpoint === "private" && preHeaders) {
           const tailnet = await probeTailnetStatus(localProbes?.tailnet);
           if (tailnet === "down") {
             throw new M5ClientError("timeout", "The private M5 gateway request timed out because the local tailnet is unavailable. Start Tailscale and check the route.", {
@@ -2112,7 +2122,7 @@ export async function createM5Client({
             });
           }
         }
-        throw new M5ClientError("timeout", gatewayTimeoutMessage(endpoint, preHeaders, "M5 gateway request"), {
+        throw new M5ClientError("timeout", gatewayTimeoutMessage(attemptEndpoint, preHeaders, "M5 gateway request"), {
           diagnosticCode: "connect_timeout",
           failureLayer: "gateway_transport",
           retryable: true,
@@ -2121,7 +2131,7 @@ export async function createM5Client({
       }
       if (error instanceof M5ClientError) throw error;
       const diagnosticCode = networkDiagnosticCode(error);
-      if (endpoint === "private" && preHeaders) {
+      if (attemptEndpoint === "private" && preHeaders) {
         const tailnet = await probeTailnetStatus(localProbes?.tailnet);
         if (tailnet === "down") {
           throw new M5ClientError(
@@ -2155,12 +2165,14 @@ export async function createM5Client({
   // the next origin; any HTTP response is fail-closed.
   async function requestExecutionFeedback(feedbackHandle, usefulness) {
     for (let index = 0; index < origins.length; index += 1) {
+      const attemptEndpoint = index === 0 ? endpoint : "public";
       try {
         return await requestExecutionFeedbackViaOrigin(
           feedbackHandle,
           usefulness,
           origins[index],
           index === origins.length - 1,
+          attemptEndpoint,
         );
       } catch (error) {
         if (error instanceof PreResponseTransportFailure) continue;
@@ -2170,7 +2182,13 @@ export async function createM5Client({
     throw new M5ClientError("client_error", "M5 client request failed.");
   }
 
-  async function requestExecutionFeedbackViaOrigin(feedbackHandle, usefulness, attemptOrigin, isLastOrigin) {
+  async function requestExecutionFeedbackViaOrigin(
+    feedbackHandle,
+    usefulness,
+    attemptOrigin,
+    isLastOrigin,
+    attemptEndpoint = endpoint,
+  ) {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     let headersReceived = false;
@@ -2254,7 +2272,7 @@ export async function createM5Client({
           { httpStatus: response.status, failureLayer: "gateway_protocol", retryable: false },
         );
       }
-      throw await gatewayHttpError(response, profile, endpoint, "execution-feedback gateway");
+      throw await gatewayHttpError(response, profile, attemptEndpoint, "execution-feedback gateway", text);
     } catch (error) {
       // The tailnet layer applies only before response headers: a reset
       // after HTTP 200 means the gateway was reached (and may have accepted
@@ -2268,7 +2286,7 @@ export async function createM5Client({
         throw new PreResponseTransportFailure();
       }
       if (controller.signal.aborted) {
-        if (endpoint === "private" && preHeaders) {
+        if (attemptEndpoint === "private" && preHeaders) {
           const tailnet = await probeTailnetStatus(localProbes?.tailnet);
           if (tailnet === "down") {
             throw new M5ClientError("timeout", "The private execution-feedback request timed out because the local tailnet is unavailable. Start Tailscale and check the route.", {
@@ -2279,7 +2297,7 @@ export async function createM5Client({
             });
           }
         }
-        throw new M5ClientError("timeout", gatewayTimeoutMessage(endpoint, preHeaders, "execution-feedback request"), {
+        throw new M5ClientError("timeout", gatewayTimeoutMessage(attemptEndpoint, preHeaders, "execution-feedback request"), {
           diagnosticCode: "connect_timeout",
           failureLayer: "gateway_transport",
           retryable: true,
@@ -2288,7 +2306,7 @@ export async function createM5Client({
       }
       if (error instanceof M5ClientError) throw error;
       const diagnosticCode = networkDiagnosticCode(error);
-      if (endpoint === "private" && preHeaders) {
+      if (attemptEndpoint === "private" && preHeaders) {
         const tailnet = await probeTailnetStatus(localProbes?.tailnet);
         if (tailnet === "down") {
           throw new M5ClientError(

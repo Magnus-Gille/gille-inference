@@ -61,11 +61,14 @@ export function loadM5Config(path = defaultConfigPath()) {
   return parsed;
 }
 
+const ENDPOINT_MODES = new Set(["public", "private", "auto"]);
+
 function parseGlobalArgs(argv) {
   let profile;
-  let endpoint = "public";
+  let endpointMode = "public";
   let privateRequested = false;
   let publicRequested = false;
+  let autoRequested = false;
   let routeFlagCount = 0;
   let publicGatewayUrl;
   let sshTarget;
@@ -88,13 +91,28 @@ function parseGlobalArgs(argv) {
       profile = value;
       index += 1;
     } else if (arg === "--private") {
-      endpoint = "private";
+      endpointMode = "private";
       privateRequested = true;
       routeFlagCount += 1;
     } else if (arg === "--public") {
-      endpoint = "public";
+      endpointMode = "public";
       publicRequested = true;
       routeFlagCount += 1;
+    } else if (arg === "--auto") {
+      endpointMode = "auto";
+      autoRequested = true;
+      routeFlagCount += 1;
+    } else if (arg === "--endpoint") {
+      const value = argv[index + 1];
+      if (!value || !ENDPOINT_MODES.has(value)) {
+        throw new M5ClientError("invalid_args", "--endpoint requires one of: public, private, auto.");
+      }
+      endpointMode = value;
+      if (value === "private") privateRequested = true;
+      else if (value === "public") publicRequested = true;
+      else if (value === "auto") autoRequested = true;
+      routeFlagCount += 1;
+      index += 1;
     } else if (arg === "--probe-inference") {
       if (probeInferenceModel !== undefined) {
         throw new M5ClientError("invalid_args", "--probe-inference may be specified only once.");
@@ -196,9 +214,10 @@ function parseGlobalArgs(argv) {
   }
   return {
     profile,
-    endpoint,
+    endpointMode,
     privateRequested,
     publicRequested,
+    autoRequested,
     routeFlagCount,
     positional,
     publicGatewayUrl,
@@ -301,8 +320,8 @@ function help() {
       "m5 --profile <claude|codex> [--public|--private] doctor [--check-latest] [--no-inference]",
       "m5 --profile <claude|codex> [--public|--private] doctor --probe-inference <model>",
       "eval \"$(m5 --profile <name> deploy-env --auth-helper <absolute-path>)\"",
-      "m5 --profile <claude|codex> [--public|--private] mcp",
-      "m5 --profile <claude|codex> [--public|--private] models",
+      "m5 --profile <claude|codex> [--public|--private|--auto|--endpoint <public|private|auto>] mcp",
+      "m5 --profile <claude|codex> [--public|--private|--auto|--endpoint <public|private|auto>] models",
       "printf '%s' '<json>' | m5 --profile <claude|codex> [--timeout-ms <1000-600000>] [--content-capture none] ask",
       "printf '%s' '<content-free-json>' | m5 --profile <claude|codex> adoption report",
       "printf '%s' '{\"feedback_handle\":\"<uuid>\",\"usefulness\":\"pass\"}' | m5 --profile <claude|codex> feedback submit",
@@ -316,6 +335,57 @@ function help() {
     credential_source: "macOS Keychain or protected Linux profile file (internal only)",
     security_boundary:
       "The gateway sandbox and diff-only server result are authoritative; CLI defaults are not enforcement.",
+  };
+}
+
+/**
+ * INFER-776: map a validated profile and CLI endpoint mode (`public`, `private`, `auto`)
+ * onto `createM5Client` transport arguments.
+ *
+ * - `public`: explicit public HTTPS origin only (no failover).
+ * - `private`: explicit private origin only; fails closed if unconfigured (no silent fallback).
+ * - `auto`: Tailscale-first when `privateGatewayUrl` is configured, failing over on pre-response
+ *   transport errors to the HTTPS `publicGatewayUrl`; degrades cleanly to public-only on
+ *   single-URL profiles.
+ */
+export function resolveEndpointTargets(profileConfig, endpointMode, profile) {
+  if (!ENDPOINT_MODES.has(endpointMode)) {
+    throw new M5ClientError("invalid_args", "--endpoint requires one of: public, private, auto.");
+  }
+  const safeProfile = /^[a-z][a-z0-9_-]{0,31}$/i.test(profile ?? "") ? profile : "selected";
+  if (endpointMode === "auto") {
+    if (profileConfig.privateGatewayUrl) {
+      return {
+        endpoint: "private",
+        gatewayUrl: profileConfig.privateGatewayUrl,
+        fallbackGatewayUrl: profileConfig.publicGatewayUrl,
+      };
+    }
+    return {
+      endpoint: "public",
+      gatewayUrl: profileConfig.publicGatewayUrl,
+      fallbackGatewayUrl: undefined,
+    };
+  }
+  const gatewayUrl =
+    endpointMode === "private"
+      ? profileConfig.privateGatewayUrl
+      : profileConfig.publicGatewayUrl;
+  if (!gatewayUrl) {
+    throw new M5ClientError(
+      "endpoint_not_configured",
+      "The selected profile does not configure that gateway path.",
+      {
+        failureLayer: endpointMode === "private" ? "private_route_unconfigured" : "public_route_unconfigured",
+        retryable: false,
+        remediation: `Configure the ${endpointMode} gateway path for the profile, then verify it: m5 --profile ${safeProfile} doctor. Never point a profile at a loopback address as a substitute for a configured route.`,
+      },
+    );
+  }
+  return {
+    endpoint: endpointMode,
+    gatewayUrl,
+    fallbackGatewayUrl: undefined,
   };
 }
 
@@ -414,9 +484,10 @@ export async function main(
     }
     const {
       profile,
-      endpoint,
+      endpointMode,
       privateRequested,
       publicRequested,
+      autoRequested,
       routeFlagCount,
       positional,
       publicGatewayUrl,
@@ -462,8 +533,51 @@ export async function main(
     if (noInference && probeInferenceModel !== undefined) {
       throw new M5ClientError("invalid_args", "--no-inference cannot be combined with --probe-inference.");
     }
+    if (command === "doctor" && autoRequested) {
+      throw new M5ClientError(
+        "invalid_args",
+        "--auto / --endpoint auto is not valid with doctor; use --public or --private to target one route.",
+      );
+    }
+    if (command === "provision" && autoRequested) {
+      throw new M5ClientError(
+        "invalid_args",
+        "--auto / --endpoint auto is not valid with provision.",
+      );
+    }
+    if (command === "deploy-env") {
+      if (privateRequested) {
+        throw new M5ClientError(
+          "invalid_args",
+          "--private is not valid with deploy-env; tailnet URLs come from m5-auth.",
+        );
+      }
+      if (autoRequested) {
+        throw new M5ClientError(
+          "invalid_args",
+          "--auto / --endpoint auto is not valid with deploy-env; tailnet URLs come from m5-auth.",
+        );
+      }
+      if (routeFlagCount > 1) {
+        throw new M5ClientError(
+          "invalid_args",
+          "Specify at most one route flag (--public, --private, --auto, or --endpoint).",
+        );
+      }
+    }
     if (command === "doctor" && routeFlagCount > 1) {
       throw new M5ClientError("invalid_args", "Specify at most one of --public or --private with doctor.");
+    }
+    if (
+      command !== "doctor" &&
+      command !== "deploy-env" &&
+      command !== "rotate-owner" &&
+      routeFlagCount > 1
+    ) {
+      throw new M5ClientError(
+        "invalid_args",
+        "Specify at most one route flag (--public, --private, --auto, or --endpoint).",
+      );
     }
     let inferenceProbe;
     if (probeInferenceModel !== undefined) {
@@ -545,7 +659,7 @@ export async function main(
     }
     if (command === "rotate-owner") {
       // INFER-602: owner-attended overlap rotation of the dedicated gateway-owner credential.
-      if (positional.length !== 1 || publicGatewayUrl !== undefined || privateRequested || publicRequested) {
+      if (positional.length !== 1 || publicGatewayUrl !== undefined || privateRequested || publicRequested || autoRequested) {
         throw new M5ClientError("invalid_args", "rotate-owner accepts only --profile, --m5-host, --auth-helper, --overlap and --yubikey.");
       }
       if (sshTarget === undefined) throw new M5ClientError("invalid_args", "--m5-host is required with rotate-owner.");
@@ -573,12 +687,6 @@ export async function main(
     const config = configLoader();
     const profileConfig = selectedProfile(config, profile);
     if (command === "deploy-env") {
-      if (privateRequested) {
-        throw new M5ClientError(
-          "invalid_args",
-          "--private is not valid with deploy-env; tailnet URLs come from m5-auth.",
-        );
-      }
       writeDeployEnv(output, profileConfig.publicGatewayUrl, authHelper);
       return 0;
     }
@@ -597,24 +705,15 @@ export async function main(
       return result.status === "mcp_reachable" ? 0 : 1;
     }
 
-    const gatewayUrl =
-      endpoint === "private"
-        ? profileConfig.privateGatewayUrl
-        : profileConfig.publicGatewayUrl;
-    if (!gatewayUrl) {
-      throw new M5ClientError(
-        "endpoint_not_configured",
-        "The selected profile does not configure that gateway path.",
-        {
-          failureLayer: endpoint === "private" ? "private_route_unconfigured" : "public_route_unconfigured",
-          retryable: false,
-          remediation: `Configure the ${endpoint} gateway path for the profile, then verify it: m5 --profile ${/^[a-z][a-z0-9_-]{0,31}$/i.test(profile ?? "") ? profile : "selected"} doctor. Never point a profile at a loopback address as a substitute for a configured route.`,
-        },
-      );
-    }
+    const { endpoint, gatewayUrl, fallbackGatewayUrl } = resolveEndpointTargets(
+      profileConfig,
+      endpointMode,
+      profile,
+    );
     const createClient = () =>
       createM5Client({
         gatewayUrl,
+        ...(fallbackGatewayUrl === undefined ? {} : { fallbackGatewayUrl }),
         endpoint,
         profile,
         credentialStore,

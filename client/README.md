@@ -107,6 +107,15 @@ allows up to 105 seconds of admission, coding and verification. Its terminal res
 persistence. External dispatch-to-terminal timing and proved cleanup are required for acceptance.
 Omitting the field preserves the separate engine/check limits.
 
+### Tailscale-first failover (`--endpoint auto` / `--auto`, INFER-776)
+
+Pass `--endpoint auto` (or `--auto`) to `m5 mcp`, `m5 models`, `m5 ask`, `m5 code`, `m5 feedback`,
+`m5 adoption`, or `m5 review` to prefer `privateGatewayUrl` over Tailscale when configured and fail
+over cleanly to the HTTPS `publicGatewayUrl` on pre-response transport errors (off-Tailnet). Any
+HTTP response (including `401`/`403`/`429`/`5xx`) stays fail-closed without failover; single-URL
+profiles route directly to `publicGatewayUrl`, and `--public` / `--endpoint public` or `--private` /
+`--endpoint private` pin a single route explicitly.
+
 ### Default doctor inference probe (1.6.1)
 
 The default `m5 --profile <name> [--public|--private] doctor` runs one minimal synthetic `ask`
