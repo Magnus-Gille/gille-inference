@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import Database from "better-sqlite3";
 
+import { AdmissionController } from "../src/homeserver/admission.js";
 import {
   classifyWorkloadSurface,
   COMPUTE_REQUEST_FILTER_EPOCH,
@@ -215,6 +216,7 @@ describe("queryM5UsageSummary", () => {
       "filterEpoch",
       "generatedAt",
       "last24Hours",
+      "last24HoursByClient",
       "last24HoursBySurface",
       "last24HoursByTier",
       "last24HoursFriction",
@@ -224,6 +226,7 @@ describe("queryM5UsageSummary", () => {
       "last7DaysGuestBreakdown",
       "last7DaysPerformance",
       "lastUsedAt",
+      "liveActivity",
     ]);
     expect(json).not.toContain("private-operator-alias");
     // Aggregate field names (byModel, promptTokens, …) are allowed; identity/content keys are not.
@@ -290,6 +293,24 @@ describe("queryM5UsageSummary", () => {
     // Guest headers cannot spoof harness classification.
     expect(classifyWorkloadSurface({ route: "/v1/chat/completions", tier: "guest", clientLabel: "opencode" })).toBe("direct_api");
     expect(classifyWorkloadSurface({ route: "/v1/chat/completions", tier: "owner", clientLabel: "curl/8.7" })).toBe("direct_api");
+    // INFER-780: owner harness sending a project slug in X-M5-Client still classifies as harness via User-Agent.
+    expect(classifyWorkloadSurface({
+      route: "/v1/chat/completions",
+      tier: "owner",
+      clientLabel: "gille-inference",
+      userAgent: "mistral-vibe/1.4.0",
+    })).toBe("harness");
+    expect(classifyWorkloadSurface({
+      route: "/v1/chat/completions",
+      tier: "owner",
+      clientLabel: "vibe:gille-inference",
+    })).toBe("harness");
+    expect(classifyWorkloadSurface({
+      route: "/v1/chat/completions",
+      tier: "guest",
+      clientLabel: "gille-inference",
+      userAgent: "mistral-vibe/1.4.0",
+    })).toBe("direct_api");
   });
 
   it("falls back cleanly by route on pre-migration request_log schemas without workload_surface", () => {
@@ -866,5 +887,209 @@ describe("queryM5UsageSummary", () => {
     expect(friction.hourly.reduce((sum, b) => sum + b.guest.pain, 0)).toBe(2);
     // Pre-admission rejected rows for beta/gamma must NOT trigger modelSwitches between alpha -> alpha.
     expect(friction.hourly.reduce((sum, b) => sum + b.modelSwitches, 0)).toBe(0);
+  });
+
+  // INFER-780: owner-only last24HoursByClient + content-blind liveActivity.
+  it("aggregates last24HoursByClient for owner rows only, capped at top 10 + other, reconciling with owner totals", () => {
+    db.exec("ALTER TABLE request_log ADD COLUMN client TEXT");
+    const addClientRow = (over: {
+      tier?: string | null;
+      client?: string | null;
+      ts?: number;
+      totalTokens?: number | null;
+      promptTokens?: number | null;
+      completionTokens?: number | null;
+      totalMs?: number;
+      admission?: string;
+      route?: string;
+      alias?: string;
+    }) => {
+      db.prepare(`
+        INSERT INTO request_log
+          (id, ts, alias, tier, model, node, route, status, outcome,
+           prompt_tokens, completion_tokens, total_tokens, total_ms, admission, client)
+        VALUES
+          (@id, @ts, @alias, @tier, 'qwen4-35b-a3b', 'm5', @route, 200, 'ok',
+           @promptTokens, @completionTokens, @totalTokens, @totalMs, @admission, @client)
+      `).run({
+        id: `c-${Math.random().toString(36).slice(2)}`,
+        ts: over.ts ?? NOW,
+        alias: over.alias ?? "private-owner-alias",
+        tier: over.tier === undefined ? "owner" : over.tier,
+        route: over.route ?? "/v1/chat/completions",
+        promptTokens: over.promptTokens ?? null,
+        completionTokens: over.completionTokens ?? null,
+        totalTokens: over.totalTokens ?? null,
+        totalMs: over.totalMs ?? 1_000,
+        admission: over.admission ?? "admitted",
+        client: over.client ?? null,
+      });
+    };
+
+    // 12 distinct owner projects: proj-01 (12 reqs) down to proj-12 (1 req).
+    for (let idx = 1; idx <= 12; idx += 1) {
+      const name = `proj-${String(idx).padStart(2, "0")}`;
+      const count = 13 - idx;
+      for (let n = 0; n < count; n += 1) {
+        addClientRow({
+          client: name,
+          totalTokens: idx === 1 ? null : 100,
+          promptTokens: idx === 1 ? 60 : null,
+          completionTokens: idx === 1 ? 40 : null,
+          totalMs: 500,
+        });
+      }
+    }
+    // Unattributed owner row, literal "other", and invalid client label all fold into one "other" bucket.
+    addClientRow({ client: null, totalTokens: 50, totalMs: 200 });
+    addClientRow({ client: "other", totalTokens: 30, totalMs: -10 }); // non-positive total_ms -> 0 activeMs
+    addClientRow({ client: "invalid space label!", totalTokens: 20, totalMs: 100 });
+    // Distractors that MUST be excluded: guest row (even if DB had a client value!), null tier, >24h old, non-admitted.
+    addClientRow({ tier: "guest", alias: "private-guest-alias", client: "guest-secret-project", totalTokens: 9_999, totalMs: 9_999 });
+    addClientRow({ tier: null, alias: "legacy-alias", client: "legacy-project", totalTokens: 8_888, totalMs: 8_888 });
+    addClientRow({ ts: NOW - 2 * DAY_MS, client: "stale-project", totalTokens: 7_777, totalMs: 7_777 });
+    addClientRow({ admission: "busy", client: "rejected-project", totalTokens: 6_666, totalMs: 6_666 });
+
+    const summary = queryM5UsageSummary(db, { now: NOW });
+    const byClient = summary.last24HoursByClient;
+
+    // Top 10 named + 1 trailing "other" bucket = 11 entries.
+    expect(byClient).toHaveLength(11);
+    expect(byClient.slice(0, 10).map((c) => c.client)).toEqual([
+      "proj-01", "proj-02", "proj-03", "proj-04", "proj-05",
+      "proj-06", "proj-07", "proj-08", "proj-09", "proj-10",
+    ]);
+    // proj-01 fell back to prompt_tokens (60) + completion_tokens (40) = 100 per req * 12 = 1200.
+    expect(byClient[0]).toEqual({ client: "proj-01", requests: 12, totalTokens: 1_200, activeMs: 6_000 });
+    // "other" merges proj-11 (2 reqs, 200 tok, 1000ms) + proj-12 (1 req, 100 tok, 500ms) + null + literal "other" + invalid.
+    expect(byClient[10]).toEqual({ client: "other", requests: 6, totalTokens: 400, activeMs: 1_800 });
+
+    // Reconciles with last24HoursByTier.owner.
+    expect(byClient.reduce((sum, c) => sum + c.requests, 0)).toBe(summary.last24HoursByTier.owner.requests);
+    expect(byClient.reduce((sum, c) => sum + c.activeMs, 0)).toBe(summary.last24HoursByTier.owner.requestTimeMs);
+
+    // Strictly content-blind: no guest labels, aliases, or banned keys.
+    const serialized = JSON.stringify(byClient);
+    expect(serialized).not.toContain("guest-secret-project");
+    expect(serialized).not.toContain("legacy-project");
+    expect(serialized).not.toContain("private-owner-alias");
+    expect(serialized).not.toContain("private-guest-alias");
+    for (const entry of byClient) {
+      expect(Object.keys(entry).sort()).toEqual(["activeMs", "client", "requests", "totalTokens"]);
+    }
+  });
+
+  it("handles legacy request_log schemas without a client column cleanly in last24HoursByClient", () => {
+    // beforeEach creates request_log WITHOUT a client column.
+    expect(queryM5UsageSummary(db, { now: NOW }).last24HoursByClient).toEqual([]);
+    insert({ tier: "owner", totalTokens: 120, totalMs: 750 });
+    insert({ tier: "guest", totalTokens: 500, totalMs: 900 });
+
+    const summary = queryM5UsageSummary(db, { now: NOW });
+    expect(summary.last24HoursByClient).toEqual([
+      { client: "other", requests: 1, totalTokens: 120, activeMs: 750 },
+    ]);
+  });
+
+  it("exposes owner liveActivity across main and linked lanes while keeping guests strictly client-blind", async () => {
+    let clock = NOW;
+    const main = new AdmissionController({
+      maxInflight: 2,
+      ownerQueueMaxMs: 5_000,
+      retryAfterAtCapSeconds: 5,
+      now: () => clock,
+    });
+    const residentLane = new AdmissionController({
+      maxInflight: 1,
+      ownerQueueMaxMs: 5_000,
+      retryAfterAtCapSeconds: 5,
+      maintenanceSource: main,
+      laneName: "resident",
+      now: () => clock,
+    });
+
+    // Owner request active on main GPU controller.
+    const relOwner = await main.acquire({
+      lane: "owner",
+      requestedModel: "qwen4-35b-a3b",
+      keyMaxParallel: 2,
+      keyInflight: 0,
+      keyId: "private-owner-key",
+      route: "chat",
+      client: "gille-inference",
+    });
+    clock += 1_000;
+    // Guest async image job scheduled via owner lane with activityLane: "guest" — MUST stay guest + client: null.
+    const relGuestImage = await main.acquire({
+      lane: "owner",
+      activityLane: "guest",
+      requestedModel: "image-balanced",
+      keyMaxParallel: 2,
+      keyInflight: 0,
+      keyId: "image-worker",
+      displayKey: "private-guest-alias",
+      route: "image",
+      client: "spoofed-guest-label",
+    });
+    clock += 500;
+    // Owner request active on linked resident lane with an untrusted model name.
+    const relLinked = await residentLane.acquire({
+      lane: "owner",
+      requestedModel: "untrusted-secret-model",
+      keyMaxParallel: 2,
+      keyInflight: 0,
+      keyId: "private-owner-key-2",
+      route: "ask",
+      client: "munin-memory",
+    });
+    clock += 500;
+    // Owner request waiting in main queue (both slots full).
+    const waitingPromise = main.acquire({
+      lane: "owner",
+      requestedModel: "qwen4-35b-a3b",
+      keyMaxParallel: 2,
+      keyInflight: 1,
+      keyId: "private-owner-key",
+      route: "delegate",
+      client: "mariefred-lidar",
+    });
+    clock += 250;
+
+    const trusted = (model: string) => model === "qwen4-35b-a3b" || model === "image-balanced";
+    const live = main.liveActivity(trusted);
+    const summary = queryM5UsageSummary(db, { now: clock, activeRequests: 3, liveActivity: live });
+
+    expect(summary.liveActivity).toEqual({
+      active: [
+        { tier: "owner", client: "gille-inference", model: "qwen4-35b-a3b", route: "chat", elapsedMs: 2_250 },
+        { tier: "guest", client: null, model: "image-balanced", route: "image", elapsedMs: 1_250 },
+        { tier: "owner", client: "munin-memory", model: "unknown", route: "ask", elapsedMs: 750 },
+      ],
+      waiting: [
+        { tier: "owner", client: "mariefred-lidar", model: "qwen4-35b-a3b", route: "delegate", waitMs: 250 },
+      ],
+    });
+    const serialized = JSON.stringify(summary.liveActivity);
+    expect(serialized).not.toContain("private-owner-key");
+    expect(serialized).not.toContain("private-guest-alias");
+    expect(serialized).not.toContain("spoofed-guest-label");
+    expect(serialized).not.toContain("untrusted-secret-model");
+
+    // Defense-in-depth: even a manually constructed guest item with a client string is scrubbed to null.
+    const scrubbed = queryM5UsageSummary(db, {
+      now: clock,
+      liveActivity: {
+        active: [{ tier: "guest", client: "leak-attempt", model: "mellum", route: "chat", elapsedMs: 100 }],
+        waiting: [{ tier: "guest", client: "leak-attempt-2", model: "mellum", route: "chat", waitMs: 50 }],
+      },
+    }).liveActivity;
+    expect(scrubbed.active[0]?.client).toBeNull();
+    expect(scrubbed.waiting[0]?.client).toBeNull();
+
+    relOwner();
+    const relWaiting = await waitingPromise;
+    relWaiting();
+    relGuestImage();
+    relLinked();
   });
 });

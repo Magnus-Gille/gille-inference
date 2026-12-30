@@ -90,6 +90,20 @@ const HARNESS_CLIENT_PREFIXES = [
   "claude-code",
 ] as const;
 
+function matchesHarnessLabel(value: string | null | undefined): boolean {
+  if (typeof value !== "string") return false;
+  const firstToken = value.trim().split(/\s+/)[0]?.toLowerCase() ?? "";
+  if (firstToken.length === 0) return false;
+  return HARNESS_CLIENT_PREFIXES.some(
+    (prefix) =>
+      firstToken === prefix
+      || firstToken.startsWith(`${prefix}/`)
+      || firstToken.startsWith(`${prefix}-`)
+      || firstToken.startsWith(`${prefix}:`)
+      || (prefix.endsWith(":") && firstToken.startsWith(prefix)),
+  );
+}
+
 /**
  * Classify one M5 compute request into a closed, content-blind workload surface (INFER-761).
  *
@@ -103,25 +117,18 @@ const HARNESS_CLIENT_PREFIXES = [
 export function classifyWorkloadSurface(input: {
   route: string;
   clientLabel?: string | null;
+  userAgent?: string | null;
   principalAlias?: string | null;
   tier?: string | null;
 }): M5WorkloadSurface {
   if (input.route === "/mcp/ask") return "mcp";
   if (input.route === "/delegate") return "delegate";
   if (input.route === "/v1/chat/completions") {
-    if (input.tier === "owner" && typeof input.clientLabel === "string") {
-      const lower = input.clientLabel.trim().toLowerCase();
-      if (
-        HARNESS_CLIENT_PREFIXES.some(
-          (prefix) =>
-            lower === prefix
-            || lower.startsWith(`${prefix}/`)
-            || lower.startsWith(`${prefix}-`)
-            || (prefix.endsWith(":") && lower.startsWith(prefix)),
-        )
-      ) {
-        return "harness";
-      }
+    if (
+      input.tier === "owner"
+      && (matchesHarnessLabel(input.clientLabel) || matchesHarnessLabel(input.userAgent))
+    ) {
+      return "harness";
     }
     if (typeof input.principalAlias === "string") {
       const lowerAlias = input.principalAlias.trim().toLowerCase();

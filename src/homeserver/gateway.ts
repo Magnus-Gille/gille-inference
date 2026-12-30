@@ -2087,10 +2087,14 @@ export async function handleRequest(
     lctx.tier = principal.tier;
     // keyHash is stored only in the owner-queryable request_log (never in the access log / metrics).
     lctx.keyHash = principal.keyHash;
+    const ownerClientLabel = extractOwnerClientLabel(req.headers, principal.tier);
+    if (ownerClientLabel !== null) lctx.client = ownerClientLabel;
     if ((M5_COMPUTE_ROUTES as readonly string[]).includes(path)) {
+      const rawUa = req.headers["user-agent"];
       lctx.workloadSurface = classifyWorkloadSurface({
         route: path,
-        clientLabel: extractOwnerClientLabel(req.headers, principal.tier),
+        clientLabel: ownerClientLabel,
+        userAgent: typeof rawUa === "string" ? rawUa : null,
         principalAlias: principal.alias,
         tier: principal.tier,
       });
@@ -2192,7 +2196,7 @@ export async function handleRequest(
         controller,
         gatewayRequestId: `opaque:${lctx.requestId}`,
         userAgent: typeof req.headers["user-agent"] === "string" ? req.headers["user-agent"] : null,
-        client: extractOwnerClientLabel(req.headers, principal.tier),
+        client: ownerClientLabel,
         learningTaskCapabilityEpoch,
         hostMemoryAdmission: hostMemoryDeps,
         ...(askJobStore === undefined ? {} : { askJobs: askJobStore }),

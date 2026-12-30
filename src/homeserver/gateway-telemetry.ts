@@ -51,6 +51,8 @@ export interface LogCtx {
   energyShareMs?: number;
   /** Closed workload-surface category for content-blind Heimdall rollups (INFER-761). */
   workloadSurface?: M5WorkloadSurface;
+  /** Owner-only bounded client/project label (INFER-780); never populated for guests. */
+  client?: string | null;
 }
 
 /** Kept beside the log context, which is written to the access log as it stands. */
@@ -174,6 +176,7 @@ export function emitRequestTelemetry(lctx: LogCtx, cfg: HomeserverConfig, logThi
       energyKwh: lctx.energyKwh,
       energyShareMs: lctx.energyShareMs,
       workloadSurface: lctx.workloadSurface ?? null,
+      client: lctx.tier === "owner" ? (lctx.client ?? null) : null,
     });
   }
   if (logThis) defaultLogger.log({ event: "gateway_request", ...lctx });

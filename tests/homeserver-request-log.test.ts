@@ -101,6 +101,7 @@ describe("request_log — content-blind schema", () => {
       "decode_tokens",
       "total_ms",
       "compute_filter_epoch",
+      "client",
     ]) {
       expect(cols).toContain(expected);
     }
@@ -622,5 +623,18 @@ describe("cachedRequestLogTotals — origin-side TTL cache", () => {
     const t = cachedRequestLogTotals();
     expect(t.totalRequests).toBe(1);
     expect(t.totalTokens).toBe(7);
+  });
+
+  it("persists client label for owner rows only and forces null for guest/non-owner tiers (INFER-780)", () => {
+    ensureRequestLogSchema();
+    recordRequestLog(row({ requestId: "owner-client", tier: "owner", client: "gille-inference" }));
+    recordRequestLog(row({ requestId: "guest-client", tier: "guest", client: "should-not-persist" }));
+    recordRequestLog(row({ requestId: "null-tier-client", tier: null, client: "also-not-persist" }));
+
+    const entries = getRequestLog(10);
+    const byId = new Map(entries.map((e) => [e.id, e]));
+    expect(byId.get("owner-client")?.client).toBe("gille-inference");
+    expect(byId.get("guest-client")?.client).toBeNull();
+    expect(byId.get("null-tier-client")?.client).toBeNull();
   });
 });

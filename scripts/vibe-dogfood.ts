@@ -19,6 +19,65 @@ export const DEFAULT_VIBE_BIN = "vibe";
 export const MIN_MAX_TURNS = 1;
 export const MAX_MAX_TURNS = 200;
 
+const OWNER_CLIENT_LABEL_RE = /^[A-Za-z0-9._:@/-]{1,64}$/;
+
+/** Sanitize a project slug into the gateway's bounded `X-M5-Client` alphabet (INFER-780). */
+export function sanitizeClientLabel(value: string): string | null {
+  const cleaned = value
+    .trim()
+    .replace(/[^A-Za-z0-9._:@/-]+/g, "-")
+    .replace(/-{2,}/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 64)
+    .replace(/-+$/g, "");
+  return cleaned.length > 0 && OWNER_CLIENT_LABEL_RE.test(cleaned) ? cleaned : null;
+}
+
+/** Extract the canonical repository slug from a git remote URL (HTTPS, SSH, SCP-style, or path). */
+export function parseRepoNameFromRemoteUrl(raw: string): string | null {
+  const trimmed = raw.trim().replace(/[?#].*$/, "").replace(/\/+$/, "");
+  if (trimmed.length === 0) return null;
+  const lastSep = Math.max(trimmed.lastIndexOf("/"), trimmed.lastIndexOf(":"));
+  const segment = (lastSep >= 0 ? trimmed.slice(lastSep + 1) : trimmed).replace(/\.git$/i, "");
+  return sanitizeClientLabel(segment);
+}
+
+/**
+ * Resolve the canonical `M5_CLIENT` / `X-M5-Client` project label for a vibe dogfood run (INFER-780).
+ * Precedence: `M5_CLIENT` env var → `remote.origin.url` repo slug → `git rev-parse --git-common-dir`
+ * canonical repo directory (correctly collapsing `<repo>-worktrees/<branch>` to `<repo>`).
+ */
+export function resolveVibeClientLabel(
+  dir: string,
+  env: NodeJS.ProcessEnv = process.env,
+): string | null {
+  if (typeof env.M5_CLIENT === "string") {
+    const fromEnv = sanitizeClientLabel(env.M5_CLIENT);
+    if (fromEnv !== null) return fromEnv;
+  }
+  const remoteRes = spawnSync("git", ["config", "--get", "remote.origin.url"], {
+    cwd: dir,
+    encoding: "utf8",
+    timeout: 1_000,
+  });
+  if (!remoteRes.error && remoteRes.status === 0 && remoteRes.stdout.trim() !== "") {
+    const fromRemote = parseRepoNameFromRemoteUrl(remoteRes.stdout);
+    if (fromRemote !== null) return fromRemote;
+  }
+  const commonRes = spawnSync("git", ["rev-parse", "--git-common-dir"], {
+    cwd: dir,
+    encoding: "utf8",
+    timeout: 1_000,
+  });
+  if (!commonRes.error && commonRes.status === 0 && commonRes.stdout.trim() !== "") {
+    const resolved = path.resolve(dir, commonRes.stdout.trim());
+    const base = path.basename(resolved);
+    const candidate = base === ".git" ? path.basename(path.dirname(resolved)) : base.replace(/\.git$/i, "");
+    return sanitizeClientLabel(candidate);
+  }
+  return null;
+}
+
 export interface VibeDogfoodOptions {
   branch: string;
   worktree: string;
@@ -386,6 +445,10 @@ export function main(argv: string[] = process.argv.slice(2)): number {
 
   const worktreeDir = path.resolve(opts.worktree);
   const vibeArgs = buildVibeCommandArgs({ model: opts.model, maxTurns: opts.maxTurns, prompt });
+  const plannedClient = resolveVibeClientLabel(
+    existsSync(worktreeDir) ? worktreeDir : process.cwd(),
+    process.env,
+  );
 
   if (opts.dryRun) {
     console.log(
@@ -397,6 +460,7 @@ export function main(argv: string[] = process.argv.slice(2)): number {
           model: opts.model,
           maxTurns: opts.maxTurns,
           vibeBin: opts.vibeBin,
+          client: plannedClient,
           args: vibeArgs,
         },
         null,
@@ -423,6 +487,8 @@ export function main(argv: string[] = process.argv.slice(2)): number {
     encoding: "utf8",
   });
   const repoRoot = repoRootResult.status === 0 ? repoRootResult.stdout.trim() : process.cwd();
+  const clientLabel = resolveVibeClientLabel(worktreeDir, process.env)
+    ?? resolveVibeClientLabel(repoRoot, process.env);
 
   let linkedNodeModules = false;
   try {
@@ -430,7 +496,11 @@ export function main(argv: string[] = process.argv.slice(2)): number {
     const result = spawnSync(opts.vibeBin, vibeArgs, {
       cwd: worktreeDir,
       stdio: "inherit",
-      env: { ...process.env, M5_API_KEY: apiKey },
+      env: {
+        ...process.env,
+        M5_API_KEY: apiKey,
+        ...(clientLabel === null ? {} : { M5_CLIENT: clientLabel }),
+      },
     });
     if (result.error) {
       console.error(`failed to run ${opts.vibeBin}: ${result.error.message}`);

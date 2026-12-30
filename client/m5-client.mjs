@@ -1,9 +1,9 @@
-import { execFile as nodeExecFile } from "node:child_process";
+import { execFile as nodeExecFile, spawnSync as nodeSpawnSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { constants as fsConstants } from "node:fs";
 import { lstat, mkdir, open, readdir, realpath, unlink, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { isAbsolute, join, resolve as resolvePath } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve as resolvePath } from "node:path";
 import { getBackendFailureDescriptor } from "./backend-failure-contract.mjs";
 
 export const M5_CLIENT_VERSION = "1.6.1";
@@ -1741,6 +1741,91 @@ export function defaultTailnetProbe(execImpl = nodeExecFile) {
   });
 }
 
+const OWNER_CLIENT_LABEL_PATTERN = /^[A-Za-z0-9._:@/-]{1,64}$/;
+const CLIENT_LABEL_GIT_TIMEOUT_MS = 1_000;
+
+/**
+ * Sanitize an owner project/client label into the gateway's bounded `X-M5-Client` alphabet
+ * (`[A-Za-z0-9._:@/-]{1,64}`, INFER-780). Returns `null` when nothing valid remains.
+ */
+export function sanitizeClientLabel(value) {
+  if (typeof value !== "string") return null;
+  const cleaned = value
+    .trim()
+    .replace(/[^A-Za-z0-9._:@/-]+/g, "-")
+    .replace(/-{2,}/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 64)
+    .replace(/-+$/g, "");
+  return cleaned.length > 0 && OWNER_CLIENT_LABEL_PATTERN.test(cleaned) ? cleaned : null;
+}
+
+/**
+ * Extract the canonical repository slug from a git remote URL (HTTPS, SSH, SCP-style, or path).
+ */
+export function parseRepoNameFromRemoteUrl(raw) {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim().replace(/[?#].*$/, "").replace(/\/+$/, "");
+  if (trimmed.length === 0) return null;
+  const lastSep = Math.max(trimmed.lastIndexOf("/"), trimmed.lastIndexOf(":"));
+  const segment = (lastSep >= 0 ? trimmed.slice(lastSep + 1) : trimmed).replace(/\.git$/i, "");
+  return sanitizeClientLabel(segment);
+}
+
+function runGitCaptureSync(args, cwd, spawnImpl) {
+  try {
+    const result = spawnImpl("git", args, {
+      cwd,
+      encoding: "utf8",
+      maxBuffer: 4096,
+      timeout: CLIENT_LABEL_GIT_TIMEOUT_MS,
+      killSignal: "SIGTERM",
+    });
+    if (result?.error || result?.status !== 0 || typeof result?.stdout !== "string") {
+      return null;
+    }
+    const trimmed = result.stdout.trim();
+    return trimmed.length > 0 ? trimmed : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Resolve the bounded `X-M5-Client` project label for owner traffic (INFER-780).
+ * Precedence: explicit `clientLabel` option (`null` disables), `M5_CLIENT` env var,
+ * canonical git repository name from `remote.origin.url` (handles worktrees and container
+ * mounts like `/workspace`), then `git rev-parse --git-common-dir` (handles local-only repos
+ * and sibling worktrees like `<repo>-worktrees/<branch>`). Synchronous and never throws so
+ * fake-timer callers and startup paths never race with async subprocess I/O.
+ */
+export function resolveOwnerClientLabel({
+  clientLabel,
+  env = process.env,
+  cwd = process.cwd(),
+  spawnSync = nodeSpawnSync,
+} = {}) {
+  if (clientLabel === null) return null;
+  if (typeof clientLabel === "string") return sanitizeClientLabel(clientLabel);
+  if (typeof env?.M5_CLIENT === "string") {
+    const fromEnv = sanitizeClientLabel(env.M5_CLIENT);
+    if (fromEnv !== null) return fromEnv;
+  }
+  const remoteUrl = runGitCaptureSync(["config", "--get", "remote.origin.url"], cwd, spawnSync);
+  if (remoteUrl !== null) {
+    const fromRemote = parseRepoNameFromRemoteUrl(remoteUrl);
+    if (fromRemote !== null) return fromRemote;
+  }
+  const commonDir = runGitCaptureSync(["rev-parse", "--git-common-dir"], cwd, spawnSync);
+  if (commonDir !== null) {
+    const resolved = resolvePath(cwd, commonDir);
+    const base = basename(resolved);
+    const candidate = base === ".git" ? basename(dirname(resolved)) : base.replace(/\.git$/i, "");
+    return sanitizeClientLabel(candidate);
+  }
+  return null;
+}
+
 /**
  * Resolve the selected credential once, then retain it only in closure scope.
  */
@@ -1755,6 +1840,7 @@ export async function createM5Client({
   sleep = delay,
   adoptionSpool = createFileAdoptionSpool(),
   localProbes,
+  clientLabel,
 }) {
   if (localProbes !== undefined && (typeof localProbes !== "object" || localProbes === null || Array.isArray(localProbes))) {
     throw new M5ClientError(
@@ -1796,6 +1882,7 @@ export async function createM5Client({
         });
   const origins =
     fallbackOrigin === undefined || fallbackOrigin === origin ? [origin] : [origin, fallbackOrigin];
+  const resolvedClientLabel = resolveOwnerClientLabel({ clientLabel });
   let nextId = 1;
   // INFER-769: session ids are per-origin. A session established on one origin must
   // never be presented to another origin.
@@ -1880,6 +1967,7 @@ export async function createM5Client({
           "user-agent": `m5-cli/${M5_CLIENT_VERSION}`,
           // INFER-573: this client accepts the async job tools on an ask-scope key.
           "x-m5-client-features": "ask-jobs",
+          ...(resolvedClientLabel === null ? {} : { "x-m5-client": resolvedClientLabel }),
           ...(sessionId === null ? {} : { "mcp-session-id": sessionId }),
         },
         body,
@@ -2077,6 +2165,7 @@ export async function createM5Client({
           accept: "application/json",
           authorization: `Bearer ${resolvedToken}`,
           "user-agent": `m5-cli/${M5_CLIENT_VERSION}`,
+          ...(resolvedClientLabel === null ? {} : { "x-m5-client": resolvedClientLabel }),
         },
         body,
         signal: controller.signal,
