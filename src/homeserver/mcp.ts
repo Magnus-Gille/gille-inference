@@ -1021,20 +1021,35 @@ function genericToolErrorTrace(): McpTraceOverride {
  * at once, instead of letting generation run to completion. Falls back to forwarding listeners
  * on runtimes without `AbortSignal.any`.
  */
-function combinedUpstreamSignal(timeoutMs: number, ...signals: Array<AbortSignal | undefined>): AbortSignal {
-  const present = signals.filter((signal): signal is AbortSignal => signal !== undefined);
+function combinedUpstreamSignal(
+  timeoutMs: number,
+  ...signals: Array<AbortSignal | undefined>
+): { signal: AbortSignal; cleanup: () => void } {
+  const unique = Array.from(new Set(signals.filter((signal): signal is AbortSignal => signal !== undefined)));
   const timeout = AbortSignal.timeout(timeoutMs);
-  if (present.length === 0) return timeout;
-  if (typeof AbortSignal.any === "function") return AbortSignal.any([timeout, ...present]);
+  if (unique.length === 0) return { signal: timeout, cleanup: () => {} };
+  if (typeof AbortSignal.any === "function") return { signal: AbortSignal.any([timeout, ...unique]), cleanup: () => {} };
   const controller = new AbortController();
-  for (const signal of [timeout, ...present]) {
-    if (signal.aborted) {
-      controller.abort(signal.reason);
+  const sources = [timeout, ...unique];
+  const listeners: Array<{ source: AbortSignal; handler: () => void }> = [];
+  const cleanup = () => {
+    for (const { source, handler } of listeners) source.removeEventListener("abort", handler);
+    listeners.length = 0;
+  };
+  for (const source of sources) {
+    if (source.aborted) {
+      controller.abort(source.reason);
+      cleanup();
       break;
     }
-    signal.addEventListener("abort", () => controller.abort(signal.reason), { once: true });
+    const handler = () => {
+      cleanup();
+      controller.abort(source.reason);
+    };
+    listeners.push({ source, handler });
+    source.addEventListener("abort", handler, { once: true });
   }
-  return controller.signal;
+  return { signal: controller.signal, cleanup };
 }
 
 /**
@@ -1558,10 +1573,11 @@ export async function runChatCompletion(
   // M2: carries the classified upstream failure kind so the finally / request_log row records
   // the distinct outcome + status label (upstream_unavailable → 502 / upstream_timeout → 504)
   // instead of collapsing both into the generic "error"/502. Mirrors the HTTP path's lctx.
-  let upstreamFailureKind: "upstream_unavailable" | "upstream_timeout" | "upstream_busy" | null = null;
+  let upstreamFailureKind: "upstream_unavailable" | "upstream_timeout" | "upstream_busy" | "client_closed" | null = null;
   // M3: metrics breakdown, populated only on a successful completion (finally records it).
   let metricPrompt: number | null = null;
   let metricCompletion: number | null = null;
+  const upstreamAbort = combinedUpstreamSignal(cfg.callTimeoutMs, args.abortSignal, args.clientClosed);
   try {
     const upstreamPromise = dispatchHoldingLease(startLease, () => fetch(`${cfg.lmStudioBaseUrl}/chat/completions`, backendInit({
       method: "POST",
@@ -1569,7 +1585,7 @@ export async function runChatCompletion(
       // #8: a single completion only — the MCP path never forwards an `n` parameter, so it cannot
       // be abused for GPU amplification / credit under-reservation.
       body: requestBody,
-      signal: combinedUpstreamSignal(cfg.callTimeoutMs, args.abortSignal, args.clientClosed),
+      signal: upstreamAbort.signal,
     }, cfg.callTimeoutMs)));
     // INFER-352: dispatchHoldingLease ends the lease on the backend's HTTP answer; a failed call keeps it.
     // Dispatch has been initiated: record the exposure before awaiting the result, so it is
@@ -1707,8 +1723,11 @@ export async function runChatCompletion(
     // INFER-779: an abort from the job/client signal (not the call timeout) is a cancellation,
     // not an upstream timeout: report it as client_closed so the job runner records the task
     // as not run (cancelled) instead of a spurious upstream_error.
+    const kind = classifyUpstreamError(err);
     const signalAborted = (s: AbortSignal | undefined): boolean => s?.aborted === true;
-    if (signalAborted(args.abortSignal) || signalAborted(args.clientClosed)) {
+    const isAbortErr = err instanceof Error && err.name === "AbortError";
+    if ((isAbortErr || kind === "upstream_timeout") && (signalAborted(args.abortSignal) || signalAborted(args.clientClosed))) {
+      upstreamFailureKind = "client_closed";
       return {
         ok: false,
         requestId: inferenceRequestId,
@@ -1718,7 +1737,6 @@ export async function runChatCompletion(
         traceErrorClass: "client_closed",
       };
     }
-    const kind = classifyUpstreamError(err);
     if (kind === "upstream_timeout") {
       const backendFailure = BACKEND_FAILURE_DESCRIPTORS.upstream_timeout;
       // M2: set the failure kind so the finally / request_log row records the distinct 504 label.
@@ -1779,19 +1797,22 @@ export async function runChatCompletion(
         console.error("ask credit reconciliation failed", { request_id: inferenceRequestId, alias: principal.alias, reason: error instanceof Error ? error.name : "unknown" });
       }
     }
+    upstreamAbort.cleanup();
     const totalMs = Date.now() - callStart;
     const ok = actualTokens > 0;
-    // M2: map the classified upstream failure kind to distinct outcome/status labels so the
-    // request_log row mirrors the HTTP path (upstream_unavailable→502, upstream_timeout→504)
-    // rather than collapsing both into the generic "error"/502.
+    // M2 / INFER-779: map the classified upstream failure kind to distinct outcome/status labels
+    // so the request_log row mirrors the HTTP path (client_closed→499, upstream_unavailable→502,
+    // upstream_timeout→504) rather than collapsing cancellations into generic "error"/502.
     const failOutcome = upstreamFailureKind === "upstream_busy"
       ? "upstream_unavailable"
       : (upstreamFailureKind ?? "error");
-    const failStatus = upstreamFailureKind === "upstream_timeout"
-      ? 504
-      : upstreamFailureKind === "upstream_busy"
-        ? 503
-        : 502;
+    const failStatus = upstreamFailureKind === "client_closed"
+      ? 499
+      : upstreamFailureKind === "upstream_timeout"
+        ? 504
+        : upstreamFailureKind === "upstream_busy"
+          ? 503
+          : 502;
     const failErrorClass = upstreamFailureKind === "upstream_busy"
       ? "server_busy"
       : (upstreamFailureKind ?? "upstream_error");

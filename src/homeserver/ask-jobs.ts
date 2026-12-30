@@ -473,7 +473,7 @@ export class AskJobStore<R> {
 
     const reason: AskJobNotRunReason = job.cancelRequested && stop === null ? "cancelled" : (stop ?? "cancelled");
     this.fillNotRun(job, reason);
-    if (stop !== null) this.finish(job, "stopped", stop);
+    if (stop !== null && !job.cancelRequested) this.finish(job, "stopped", stop);
     else if (job.cancelRequested) this.finish(job, "cancelled", "cancelled");
     else this.finish(job, "completed", null);
   }

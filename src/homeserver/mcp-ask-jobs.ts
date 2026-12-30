@@ -506,8 +506,8 @@ export async function runAskJobTool(
         const code = entry.error?.m5_code ?? null;
         // Stopped (cancel, run-time limit, shutdown) before this attempt reached the backend, or
         // aborted in flight by the job signal (INFER-779): not run, so the store records the
-        // job's stop reason for it instead of a spurious upstream/client error.
-        if (!entry.ok && signal.aborted) return null;
+        // job's stop reason for it instead of a spurious client_closed entry.
+        if (!entry.ok && code === "client_closed" && signal.aborted) return null;
         // Refused at the final gate because the job stopped (e.g. its deadline passed): not run.
         if (stoppedAtGate && !entry.ok) return null;
         // The final pre-dispatch lookup failed for THIS attempt (refused before dispatch, unbilled):
