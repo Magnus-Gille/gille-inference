@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import ctypes
 import datetime
+import fcntl
 import hashlib
 import json
 import os
@@ -22,6 +23,7 @@ import secrets
 import select
 import signal
 import stat
+import struct
 import sys
 import time
 from dataclasses import dataclass
@@ -87,12 +89,80 @@ class ClockBridge:
                 'utc': date.strftime('%Y-%m-%dT%H:%M:%S') + f'.{fractional//1000:06d}Z'}
 
 
+# _identity stays stat-only and ctime-free on purpose: directory pins and the
+# post-rename destination check must survive legitimate ctime/version changes
+# from entry creation/rename. Regular control-file reads use
+# _control_identity/_fd_control_identity instead (see below).
 def _identity(s):
     return s.st_dev, s.st_ino, s.st_uid, s.st_mode
 
 
 def _full_identity(s):
     return _identity(s) + (s.st_nlink, s.st_size, s.st_mtime_ns, s.st_ctime_ns)
+
+
+# linux/fs.h: FS_IOC_GETVERSION is _IOR('v', 1, long), i.e.
+# _IOC(_IOC_READ, 'v', 1, sizeof(long)). _IOC_READ is 2, so the number is
+# (2 << 30) | (sizeof(long) << 16) | (ord('v') << 8) | 1 -- 0x80087601 on
+# 64-bit Linux. Derive it instead of hard-coding a platform-specific value.
+_FS_IOC_GETVERSION = (2 << 30) | (ctypes.sizeof(ctypes.c_long) << 16) | (ord('v') << 8) | 1
+
+
+def _inode_generation(fd):
+    """Linux inode generation via FS_IOC_GETVERSION, or None when unavailable.
+
+    Detected only on Linux filesystems that implement it (e.g. ext4/xfs/btrfs).
+    Returns None -- never raises -- on non-Linux (macOS), unsupported
+    filesystems (tmpfs, cgroupfs, procfs, ...), a missing fcntl/ioctl, or any
+    ioctl error. None means 'generation not observed', never generation 0:
+    two None values only mean both samples were unobserved.
+    """
+    if sys.platform != 'linux':
+        return None
+    try:
+        buf = bytearray(struct.calcsize('l'))
+        fcntl.ioctl(fd, _FS_IOC_GETVERSION, buf, True)
+        return struct.unpack('l', buf)[0]
+    except (OSError, ValueError, AttributeError, struct.error):
+        return None
+
+
+def _control_identity(s):
+    """Stat-only identity for regular control files, hardened against inode reuse.
+
+    _identity plus st_ctime_ns: a replacement inode reusing (st_dev, st_ino)
+    normally has a fresh ctime, and any chmod/chown/link/unlink/rename of the
+    same inode also moves ctime, so ctime drift is detected even when
+    dev/ino/uid/mode coincide. ctime is not a generation counter: a replacement
+    created within the same ctime tick (or on a coarse-timestamp filesystem)
+    can alias, which is why _fd_control_identity adds the generation where an
+    fd is available. Path-only comparisons have no fd to ioctl, so they use
+    only this ctime signal and must assume the generation is unchanged.
+    """
+    return _identity(s) + (s.st_ctime_ns,)
+
+
+def _generation_identity(fd, s):
+    """_identity plus FS_IOC_GETVERSION generation, when an fd exists.
+
+    For virtual filesystems (/proc, cgroupfs) whose st_ctime is synthetic and
+    may move on lookup, so ctime is not trusted there; generation is None on
+    those filesystems, leaving behaviour unchanged. Generation is detected
+    here, on before/after reads of the same opened fd, and assumed unchanged
+    in path-only stat comparisons, which have no fd to ioctl.
+    """
+    return _identity(s) + (_inode_generation(fd),)
+
+
+def _fd_control_identity(fd, s):
+    """_control_identity plus FS_IOC_GETVERSION generation, when an fd exists.
+
+    For real regular files only (PinnedDirectory.read_file, the interpreter
+    behind /proc/<pid>/exe), where a read does not move ctime. Generation is
+    detected here, on before/after reads of the same opened fd, and assumed
+    unchanged in path-only stat comparisons (see _control_identity).
+    """
+    return _control_identity(s) + (_inode_generation(fd),)
 
 
 def rename_noreplace(directory_fd, source, target):
@@ -190,6 +260,9 @@ class PinnedDirectory:
             self.check()
             fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=self.fd)
             before = os.fstat(fd); self._file(before, maximum)
+            # Sample the before identity immediately, before any read, so a
+            # generation/ctime change during the read is detected.
+            before_id = _fd_control_identity(fd, before)
             chunks, size = [], 0
             while True:
                 chunk = os.read(fd, min(65536, maximum+1-size))
@@ -197,6 +270,9 @@ class PinnedDirectory:
                     break
                 size += len(chunk); require(size <= maximum, 'read_bound'); chunks.append(chunk)
             after = os.fstat(fd); self._file(after, maximum)
+            # Generation is detected on this fd; the path lookup below has no
+            # fd, so it relies on _full_identity's ctime (see _control_identity).
+            require(before_id == _fd_control_identity(fd, after), 'file_changed')
             require(_full_identity(before) == _full_identity(after)
                     == _full_identity(os.stat(name, dir_fd=self.fd, follow_symlinks=False))
                     and size == after.st_size, 'file_changed')
@@ -540,8 +616,14 @@ def read_kernel_file(path, maximum):
         before = os.fstat(fd)
         require(stat.S_ISREG(before.st_mode) and before.st_uid == 0 and not before.st_mode & 0o022,
                 'kernel_file_identity')
+        # Sample the before identity immediately, before any read, so a
+        # generation change during the read is detected. Virtual file:
+        # generation only on this fd (None on procfs/cgroupfs); ctime is
+        # synthetic there, so the path lookup stays _identity.
+        before_id = _generation_identity(fd, before)
         raw = os.read(fd, maximum+1)
         require(0 < len(raw) <= maximum and os.read(fd, 1) == b'', 'kernel_read_bound')
+        require(before_id == _generation_identity(fd, os.fstat(fd)), 'kernel_file_changed')
         require(_identity(os.fstat(fd)) == _identity(before)
                 == _identity(os.stat(path, follow_symlinks=False)), 'kernel_file_changed')
         return raw.decode('ascii').strip()
@@ -869,7 +951,10 @@ def _cgroup_read(fd, name, owner_uid, device, pins):
                 and before.st_dev == device and before.st_nlink == 1
                 and not before.st_mode & 0o022, 'cgroup_control_identity')
         key = (os.fstat(fd).st_ino, name)
-        stamp = _identity(before) + (before.st_gid, before.st_nlink)
+        # Virtual file: generation only on this fd (None on cgroupfs, where
+        # FS_IOC_GETVERSION is unsupported); ctime is synthetic there, so the
+        # path lookup stays _identity.
+        stamp = _generation_identity(opened, before) + (before.st_gid, before.st_nlink)
         require(key not in pins or pins[key] == stamp, 'cgroup_control_drift')
         pins[key] = stamp
         chunks, size = [], 0
@@ -882,7 +967,8 @@ def _cgroup_read(fd, name, owner_uid, device, pins):
             chunks.append(chunk)
         after = os.fstat(opened)
         named = os.stat(name, dir_fd=fd, follow_symlinks=False)
-        require(stamp == _identity(after) + (after.st_gid, after.st_nlink)
+        require(stamp == _generation_identity(opened, after) + (after.st_gid, after.st_nlink), 'cgroup_control_drift')
+        require(_identity(before) + (before.st_gid, before.st_nlink)
                 == _identity(named) + (named.st_gid, named.st_nlink), 'cgroup_control_drift')
         try:
             return b''.join(chunks).decode('ascii').strip()
@@ -1248,10 +1334,15 @@ def _worker_v3_proc(path):
         require(stat.S_ISREG(before.st_mode) and before.st_uid == 0
                 and not before.st_mode & 0o022, 'worker_v3_proc_identity')
         _worker_v3_fs(fd, 0x9fa0)  # PROC_SUPER_MAGIC, not a regular-file fixture.
+        # Sample the before identity immediately, before any read, so a
+        # generation change during the read is detected. Virtual file:
+        # generation only on this fd (None on procfs); ctime is synthetic
+        # there, so the path lookup stays _identity.
+        before_id = _generation_identity(fd, before)
         raw = os.read(fd, 4097)
         require(0 < len(raw) <= 4096 and os.read(fd, 1) == b'', 'worker_v3_proc_bound')
-        require(_identity(before) == _identity(os.fstat(fd))
-                == _identity(os.stat(path, follow_symlinks=False)), 'worker_v3_proc_drift')
+        require(before_id == _generation_identity(fd, os.fstat(fd)), 'worker_v3_proc_drift')
+        require(_identity(before) == _identity(os.stat(path, follow_symlinks=False)), 'worker_v3_proc_drift')
         try:
             return raw.decode('ascii')
         except UnicodeError as error:
@@ -1304,12 +1395,18 @@ def _worker_v3_binary(pid, expected_sha256):
         require(stat.S_ISREG(before.st_mode) and before.st_uid == 0
                 and not before.st_mode & 0o022 and before.st_nlink == 1
                 and 0 < before.st_size <= 16777216, 'worker_v3_interpreter_identity')
+        # Sample the before identity immediately, before the read loop, so a
+        # generation/ctime change during the read is detected. Generation is
+        # detected on this fd; _full_identity (ctime) covers the path lookup.
+        before_id = _fd_control_identity(fd, before)
         digest = hashlib.sha256(); size = 0
         while True:
             chunk = os.read(fd, min(65536, 16777217-size))
             if not chunk:
                 break
             size += len(chunk); require(size <= 16777216, 'worker_v3_interpreter_bound'); digest.update(chunk)
+        require(before_id == _fd_control_identity(fd, os.fstat(fd)),
+                'worker_v3_interpreter_binding')
         require(size == before.st_size and _full_identity(before) == _full_identity(os.fstat(fd))
                 == _full_identity(os.stat(path)) and digest.hexdigest() == expected_sha256, 'worker_v3_interpreter_binding')
         return _identity(before)
