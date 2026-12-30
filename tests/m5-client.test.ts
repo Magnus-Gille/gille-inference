@@ -3209,4 +3209,245 @@ describe("gateway fallback failover (INFER-769)", () => {
     ).rejects.toMatchObject({ code: "invalid_config" });
     expect(fetchImpl).not.toHaveBeenCalled();
   });
+
+  it("rejects an http fallbackGatewayUrl for a private endpoint before any fetch", async () => {
+    const fetchImpl = vi.fn(async () => rpcResult(1, tools([])));
+    await expect(
+      createM5Client({
+        gatewayUrl: "http://private.invalid:8080",
+        fallbackGatewayUrl: "http://fallback.invalid",
+        endpoint: "private",
+        profile: "codex",
+        credentialStore: { resolve: async () => SECRET },
+        fetch: fetchImpl as typeof globalThis.fetch,
+      }),
+    ).rejects.toMatchObject({ code: "invalid_config" });
+    expect(fetchImpl).not.toHaveBeenCalled();
+  });
+
+  it("does not send the primary session id to the fallback origin on failover", async () => {
+    const calls: Array<{ url: string; headers: Record<string, string> }> = [];
+    const client = await fallbackClient(async (input, init) => {
+      calls.push({ url: String(input), headers: (init?.headers ?? {}) as Record<string, string> });
+      if (calls.length === 1) {
+        return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: { tools: [] } }), {
+          status: 200,
+          headers: { "mcp-session-id": "primary-session" },
+        });
+      }
+      if (String(input).startsWith(PRIMARY)) {
+        throw Object.assign(new Error("connection refused"), { code: "ECONNREFUSED" });
+      }
+      return rpcResult(2, tools(["list_models"]));
+    });
+
+    await expect(
+      client.rpc({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+    ).resolves.toMatchObject({ id: 1 });
+    await expect(
+      client.rpc({ jsonrpc: "2.0", id: 2, method: "tools/list" }),
+    ).resolves.toMatchObject({ id: 2, result: { tools: [{ name: "list_models" }] } });
+
+    expect(calls.map((call) => call.url)).toEqual([
+      `${PRIMARY}/mcp`,
+      `${PRIMARY}/mcp`,
+      `${FALLBACK}/mcp`,
+    ]);
+    expect(calls[1]?.headers["mcp-session-id"]).toBe("primary-session");
+    expect(calls[2]?.headers["mcp-session-id"]).toBeUndefined();
+  });
+
+  it("does not fail over when credential resolution fails before fetch", async () => {
+    let resolutions = 0;
+    const fetchImpl = vi.fn(async () => rpcResult(1, tools([])));
+    const client = await createM5Client({
+      gatewayUrl: PRIMARY,
+      fallbackGatewayUrl: FALLBACK,
+      profile: "codex",
+      credentialStore: {
+        resolve: async () => {
+          resolutions += 1;
+          if (resolutions === 1) throw new M5ClientError("missing_credential", "no credential");
+          return SECRET;
+        },
+      },
+      fetch: fetchImpl as typeof globalThis.fetch,
+    });
+
+    await expect(
+      client.rpc({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+    ).rejects.toMatchObject({ code: "missing_credential" });
+    expect(fetchImpl).not.toHaveBeenCalled();
+    expect(resolutions).toBe(1);
+  });
+
+  it("does not fail over when the deadline expires during credential resolution", async () => {
+    vi.useFakeTimers();
+    try {
+      let resolutions = 0;
+      const fetchImpl = vi.fn(async () => rpcResult(1, tools([])));
+      const client = await createM5Client({
+        gatewayUrl: PRIMARY,
+        fallbackGatewayUrl: FALLBACK,
+        profile: "codex",
+        timeoutMs: 1_000,
+        credentialStore: {
+          resolve: async () => {
+            resolutions += 1;
+            if (resolutions === 1) {
+              await new Promise((resolve) => setTimeout(resolve, 2_000));
+              throw new Error("credential lookup failed after the deadline");
+            }
+            return SECRET;
+          },
+        },
+        fetch: fetchImpl as typeof globalThis.fetch,
+      });
+
+      const pending = client.rpc({ jsonrpc: "2.0", id: 1, method: "tools/list" });
+      const assertion = expect(pending).rejects.toMatchObject({ code: "timeout" });
+      await vi.advanceTimersByTimeAsync(2_000);
+      await assertion;
+      expect(fetchImpl).not.toHaveBeenCalled();
+      expect(resolutions).toBe(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("does not fail over execution feedback when credential resolution fails before fetch", async () => {
+    let resolutions = 0;
+    const fetchImpl = vi.fn(async () => new Response(JSON.stringify({ kind: "recorded" }), { status: 201 }));
+    const client = await createM5Client({
+      gatewayUrl: PRIMARY,
+      fallbackGatewayUrl: FALLBACK,
+      profile: "codex",
+      credentialStore: {
+        resolve: async () => {
+          resolutions += 1;
+          if (resolutions === 1) throw new M5ClientError("missing_credential", "no credential");
+          return SECRET;
+        },
+      },
+      fetch: fetchImpl as typeof globalThis.fetch,
+    });
+
+    await expect(
+      client.recordExecutionFeedback({ feedback_handle: FEEDBACK_HANDLE, usefulness: "pass" }),
+    ).rejects.toMatchObject({ code: "missing_credential" });
+    expect(fetchImpl).not.toHaveBeenCalled();
+    expect(resolutions).toBe(1);
+  });
+
+  it("deduplicates identical primary and fallback origins", async () => {
+    const urls: string[] = [];
+    const client = await createM5Client({
+      gatewayUrl: PRIMARY,
+      fallbackGatewayUrl: PRIMARY,
+      profile: "codex",
+      credentialStore: { resolve: async () => SECRET },
+      fetch: async (input) => {
+        urls.push(String(input));
+        throw Object.assign(new Error("connection refused"), { code: "ECONNREFUSED" });
+      },
+    });
+
+    await expect(
+      client.rpc({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+    ).rejects.toMatchObject({ code: "network_failure", diagnosticCode: "connection_refused" });
+    expect(urls).toEqual([`${PRIMARY}/mcp`]);
+  });
+
+  it("fails over execution feedback on a pre-response transport error", async () => {
+    const urls: string[] = [];
+    const client = await fallbackClient(async (input) => {
+      urls.push(String(input));
+      if (String(input).startsWith(PRIMARY)) {
+        throw Object.assign(new Error("connection refused"), { code: "ECONNREFUSED" });
+      }
+      return new Response(JSON.stringify({ kind: "recorded" }), {
+        status: 201,
+        headers: { "content-type": "application/json" },
+      });
+    });
+
+    await expect(
+      client.recordExecutionFeedback({ feedback_handle: FEEDBACK_HANDLE, usefulness: "pass" }),
+    ).resolves.toEqual({ kind: "recorded" });
+    expect(urls).toEqual([
+      `${PRIMARY}/execution-feedback/${FEEDBACK_HANDLE}`,
+      `${FALLBACK}/execution-feedback/${FEEDBACK_HANDLE}`,
+    ]);
+  });
+
+  it.each([
+    [401, "rejected_credential"],
+    [503, "upstream_http_error"],
+  ])("does not fail over execution feedback on HTTP %s (fail-closed)", async (status, code) => {
+    const urls: string[] = [];
+    const client = await fallbackClient(async (input) => {
+      urls.push(String(input));
+      return new Response("gateway error", { status });
+    });
+
+    await expect(
+      client.recordExecutionFeedback({ feedback_handle: FEEDBACK_HANDLE, usefulness: "pass" }),
+    ).rejects.toMatchObject({ code, httpStatus: status });
+    expect(urls).toEqual([`${PRIMARY}/execution-feedback/${FEEDBACK_HANDLE}`]);
+  });
+
+  it.each([404, 410])(
+    "does not fail over on HTTP %s without an active session",
+    async (status) => {
+      const urls: string[] = [];
+      const client = await fallbackClient(async (input) => {
+        urls.push(String(input));
+        return new Response("not found", { status });
+      });
+
+      await expect(
+        client.rpc({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+      ).rejects.toMatchObject({ code: "upstream_http_error", httpStatus: status });
+      expect(urls).toEqual([`${PRIMARY}/mcp`]);
+    },
+  );
+
+  it.each([404, 410])(
+    "retries HTTP %s with a stale session on the primary origin only",
+    async (status) => {
+      const calls: Array<{ url: string; headers: Record<string, string> }> = [];
+      const client = await fallbackClient(async (input, init) => {
+        calls.push({ url: String(input), headers: (init?.headers ?? {}) as Record<string, string> });
+        const request = JSON.parse(String(init?.body)) as { id: number };
+        if (calls.length === 1) {
+          return new Response(
+            JSON.stringify({ jsonrpc: "2.0", id: request.id, result: { tools: [] } }),
+            { status: 200, headers: { "mcp-session-id": "session-1" } },
+          );
+        }
+        if (calls.length === 2) {
+          return new Response("stale session", { status });
+        }
+        return new Response(
+          JSON.stringify({ jsonrpc: "2.0", id: request.id, result: { tools: [] } }),
+          { status: 200 },
+        );
+      });
+
+      await expect(
+        client.rpc({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+      ).resolves.toMatchObject({ id: 1 });
+      await expect(
+        client.rpc({ jsonrpc: "2.0", id: 2, method: "tools/list" }),
+      ).resolves.toMatchObject({ id: 2, result: { tools: [] } });
+
+      expect(calls.map((call) => call.url)).toEqual([
+        `${PRIMARY}/mcp`,
+        `${PRIMARY}/mcp`,
+        `${PRIMARY}/mcp`,
+      ]);
+      expect(calls[1]?.headers["mcp-session-id"]).toBe("session-1");
+      expect(calls[2]?.headers["mcp-session-id"]).toBeUndefined();
+    },
+  );
 });

@@ -1790,11 +1790,16 @@ export async function createM5Client({
     fallbackGatewayUrl === undefined
       ? undefined
       : normalizeGatewayUrl(fallbackGatewayUrl, "fallbackGatewayUrl", {
-          allowHttp: endpoint === "private",
+          // INFER-769: the fallback is the public tunnel, so it must always use HTTPS,
+          // even when the primary is a private (possibly http) tailnet endpoint.
+          allowHttp: false,
         });
-  const origins = fallbackOrigin === undefined ? [origin] : [origin, fallbackOrigin];
+  const origins =
+    fallbackOrigin === undefined || fallbackOrigin === origin ? [origin] : [origin, fallbackOrigin];
   let nextId = 1;
-  let sessionId = null;
+  // INFER-769: session ids are per-origin. A session established on one origin must
+  // never be presented to another origin.
+  const sessionIds = new Map();
   let token;
   let tokenPromise;
   const secrets = [];
@@ -1859,8 +1864,12 @@ export async function createM5Client({
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     let headersReceived = false;
+    let fetchStarted = false;
     try {
       const resolvedToken = await resolveToken();
+      const sessionId = sessionIds.get(attemptOrigin) ?? null;
+      const body = JSON.stringify(message);
+      fetchStarted = true;
       const response = await fetchImpl(`${attemptOrigin}/mcp`, {
         method: "POST",
         redirect: "error",
@@ -1873,7 +1882,7 @@ export async function createM5Client({
           "x-m5-client-features": "ask-jobs",
           ...(sessionId === null ? {} : { "mcp-session-id": sessionId }),
         },
-        body: JSON.stringify(message),
+        body,
         signal: controller.signal,
       });
       // Fetch resolving means response headers have arrived, even when an error-status body
@@ -1883,7 +1892,7 @@ export async function createM5Client({
       if ((response.status === 404 || response.status === 410) && sessionId !== null && retrySession) {
         // A stale-session retry is an HTTP-level recovery on the same origin, not a
         // transport failover: stay on the origin that answered.
-        sessionId = null;
+        sessionIds.delete(attemptOrigin);
         return requestViaOrigin(message, attemptOrigin, false, isLastOrigin);
       }
       if (response.status === 401 || response.status === 403) {
@@ -1902,7 +1911,7 @@ export async function createM5Client({
       }
 
       const returnedSession = response.headers.get("mcp-session-id");
-      if (returnedSession) sessionId = returnedSession;
+      if (returnedSession) sessionIds.set(attemptOrigin, returnedSession);
       // Keep the same abort deadline active through body consumption. Fetch resolving headers
       // is not completion: a peer can otherwise hold this sequential stdio bridge forever.
       const text = await response.text();
@@ -1975,8 +1984,10 @@ export async function createM5Client({
       // INFER-769: fail over to the next configured origin only on a transport failure
       // before any HTTP response arrived. Any HTTP response — including 401/403/404/429/5xx —
       // and any post-header failure is fail-closed and classified below, never failed over.
-      if (!isLastOrigin && preHeaders &&
-          (controller.signal.aborted || !(error instanceof M5ClientError))) {
+      // Only a failure after fetchImpl was actually invoked counts: a timeout or
+      // M5ClientError during resolveToken() or a pre-fetch serialization error must
+      // not trigger a bogus failover.
+      if (!isLastOrigin && fetchStarted && preHeaders && !(error instanceof M5ClientError)) {
         throw new PreResponseTransportFailure();
       }
       if (controller.signal.aborted) {
@@ -2053,8 +2064,11 @@ export async function createM5Client({
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     let headersReceived = false;
+    let fetchStarted = false;
     try {
       const resolvedToken = await resolveToken();
+      const body = JSON.stringify({ usefulness });
+      fetchStarted = true;
       const response = await fetchImpl(`${attemptOrigin}/execution-feedback/${feedbackHandle}`, {
         method: "PUT",
         redirect: "error",
@@ -2064,7 +2078,7 @@ export async function createM5Client({
           authorization: `Bearer ${resolvedToken}`,
           "user-agent": `m5-cli/${M5_CLIENT_VERSION}`,
         },
-        body: JSON.stringify({ usefulness }),
+        body,
         signal: controller.signal,
       });
 
@@ -2136,9 +2150,10 @@ export async function createM5Client({
       // the operation), so it must never be relabeled local.
       const preHeaders = !headersReceived;
       // INFER-769: fail over only on a transport failure before any HTTP response; every
-      // HTTP response stays fail-closed and is classified below.
-      if (!isLastOrigin && preHeaders &&
-          (controller.signal.aborted || !(error instanceof M5ClientError))) {
+      // HTTP response stays fail-closed and is classified below. Only a failure after
+      // fetchImpl was actually invoked counts, and never an M5ClientError raised before
+      // fetch (for example during resolveToken()).
+      if (!isLastOrigin && fetchStarted && preHeaders && !(error instanceof M5ClientError)) {
         throw new PreResponseTransportFailure();
       }
       if (controller.signal.aborted) {
