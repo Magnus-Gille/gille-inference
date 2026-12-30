@@ -88,10 +88,25 @@ A public-path Claude registration has this data shape:
 }
 ```
 
-For a private-network registration, append `--private`. The private locator still comes from the
-local `m5` profile file; it is not copied into harness configuration or diagnostic output.
-Without `--private`, MCP and OpenAI commands use the profile's public HTTPS origin. With
-`--private`, they use the configured private origin. `m5-auth --env` is a separate on-machine
+For a private-network-only registration, append `--private` (or `--endpoint private`). For
+Tailscale-first routing with automatic pre-response failover to the public HTTPS tunnel when
+off-Tailnet (INFER-769 / INFER-776), append `--endpoint auto` (or `--auto`):
+
+```json
+{
+  "command": "m5",
+  "args": ["--profile", "claude", "--endpoint", "auto", "mcp"]
+}
+```
+
+The private locator still comes from the local `m5` profile file; it is not copied into harness
+configuration or diagnostic output. Without a route flag (or with `--public` / `--endpoint public`),
+MCP and OpenAI commands use the profile's public HTTPS origin only. With `--private` /
+`--endpoint private`, they use only the configured private origin (failing closed if unconfigured,
+with no silent public fallback). With `--auto` / `--endpoint auto`, dual-URL profiles try
+`privateGatewayUrl` first and fail over to the HTTPS `publicGatewayUrl` only on pre-response
+transport errors (every HTTP response — including 401/403/429/5xx — remains fail-closed, and
+single-URL profiles use `publicGatewayUrl` directly). `m5-auth --env` is a separate on-machine
 helper: its non-tailnet URL may be a direct IP origin and must not be interpreted as the profile's
 Cloudflare route. `m5-auth --env --tailnet` emits its explicit tailnet origin.
 

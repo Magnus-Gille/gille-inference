@@ -3453,6 +3453,107 @@ describe("gateway fallback failover (INFER-769)", () => {
       expect(calls[2]?.headers["mcp-session-id"]).toBeUndefined();
     },
   );
+
+  it("classifies public fallback errors as public-endpoint errors rather than local tailnet faults (INFER-776)", async () => {
+    const credentialStore = { async resolve() { return SECRET; } };
+
+    // When private primary fails over to public HTTPS fallback and Cloudflare returns 530/1033,
+    // diagnostics must classify the public Cloudflare Tunnel failure accurately on both /mcp and /execution-feedback.
+    const cfFetch = (async (input: unknown) => {
+      if (String(input).startsWith(PROFILE.privateGatewayUrl)) {
+        const err = new Error("connect EHOSTUNREACH") as Error & { code: string };
+        err.code = "EHOSTUNREACH";
+        throw err;
+      }
+      return new Response("Error 1033 Argo Tunnel error", {
+        status: 530,
+        headers: { server: "cloudflare" },
+      });
+    }) as typeof fetch;
+    const cfClient = await createM5Client({
+      gatewayUrl: PROFILE.privateGatewayUrl,
+      fallbackGatewayUrl: PROFILE.publicGatewayUrl,
+      endpoint: "private",
+      profile: "claude",
+      credentialStore,
+      fetch: cfFetch,
+    });
+    await expect(cfClient.rpc({ jsonrpc: "2.0", id: 1, method: "tools/list" })).rejects.toMatchObject({
+      code: "upstream_http_error",
+      diagnosticCode: "cloudflare_tunnel_unavailable",
+      failureLayer: "gateway_transport",
+    });
+    await expect(cfClient.recordExecutionFeedback({ feedback_handle: FEEDBACK_HANDLE, usefulness: "pass" })).rejects.toMatchObject({
+      code: "upstream_http_error",
+      diagnosticCode: "cloudflare_tunnel_unavailable",
+      failureLayer: "gateway_transport",
+    });
+
+    // When both private and public fallback fail (network error or pre-header abort timeout) while
+    // Tailscale is down, the final error comes from the public fallback and must not be mislabeled
+    // as local_tailnet_unavailable.
+    const netClient = await createM5Client({
+      gatewayUrl: PROFILE.privateGatewayUrl,
+      fallbackGatewayUrl: PROFILE.publicGatewayUrl,
+      endpoint: "private",
+      profile: "claude",
+      credentialStore,
+      localProbes: { tailnet: async () => "down" },
+      fetch: (async () => {
+        const err = new Error("getaddrinfo ENOTFOUND") as Error & { code: string };
+        err.code = "ENOTFOUND";
+        throw err;
+      }) as typeof fetch,
+    });
+    await expect(netClient.rpc({ jsonrpc: "2.0", id: 1, method: "tools/list" })).rejects.toMatchObject({
+      code: "network_failure",
+      diagnosticCode: "dns_failure",
+      failureLayer: "gateway_transport",
+      retryable: true,
+    });
+    await expect(netClient.recordExecutionFeedback({ feedback_handle: FEEDBACK_HANDLE, usefulness: "pass" })).rejects.toMatchObject({
+      code: "network_failure",
+      diagnosticCode: "dns_failure",
+      failureLayer: "gateway_transport",
+      retryable: true,
+    });
+
+    // Pre-header timeout on public fallback while Tailscale is down stays public gateway_transport.
+    vi.useFakeTimers();
+    try {
+      const timeoutClient = await createM5Client({
+        gatewayUrl: PROFILE.privateGatewayUrl,
+        fallbackGatewayUrl: PROFILE.publicGatewayUrl,
+        endpoint: "private",
+        profile: "claude",
+        timeoutMs: 1_000,
+        credentialStore,
+        localProbes: { tailnet: async () => "down" },
+        fetch: (async (input: unknown, init?: RequestInit) => {
+          if (String(input).startsWith(PROFILE.privateGatewayUrl)) {
+            const err = new Error("connect EHOSTUNREACH") as Error & { code: string };
+            err.code = "EHOSTUNREACH";
+            throw err;
+          }
+          return new Promise<Response>((_resolve, reject) => {
+            init?.signal?.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")), { once: true });
+          });
+        }) as typeof fetch,
+      });
+      const pending = timeoutClient.rpc({ jsonrpc: "2.0", id: 1, method: "tools/list" }).catch((err) => err);
+      await vi.advanceTimersByTimeAsync(1_000);
+      const err = await pending;
+      expect(err).toMatchObject({
+        code: "timeout",
+        diagnosticCode: "connect_timeout",
+        failureLayer: "gateway_transport",
+        retryable: true,
+      });
+      expect(err.message).toMatch(/public M5 gateway request timed out/i);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
 
 describe("INFER-780 X-M5-Client project attribution", () => {

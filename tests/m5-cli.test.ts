@@ -4,7 +4,7 @@ import { Readable } from "node:stream";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
-import { main } from "../client/m5.mjs";
+import { main, resolveEndpointTargets } from "../client/m5.mjs";
 import { M5ClientError } from "../client/m5-client.mjs";
 
 const SECRET = "hs_cli_secret-never-print";
@@ -1667,5 +1667,247 @@ describe("m5 build command", () => {
       credentialStore:{resolve:async()=>{credentialLookups++;return SECRET;}},buildRunner,
     });
     expect(exit).toBe(9); expect(configLoads).toBe(0); expect(credentialLookups).toBe(0); expect(buildRunner).toHaveBeenCalledOnce();
+  });
+});
+
+describe("INFER-776 Tailscale-first failover wiring (--auto / --endpoint auto)", () => {
+  it("resolveEndpointTargets maps public, private, and auto modes cleanly", () => {
+    const dual = { publicGatewayUrl: PUBLIC_URL, privateGatewayUrl: PRIVATE_URL };
+    const publicOnly = { publicGatewayUrl: PUBLIC_URL };
+
+    expect(resolveEndpointTargets(dual, "auto", "codex")).toEqual({
+      endpoint: "private",
+      gatewayUrl: PRIVATE_URL,
+      fallbackGatewayUrl: PUBLIC_URL,
+    });
+    expect(resolveEndpointTargets(publicOnly, "auto", "codex")).toEqual({
+      endpoint: "public",
+      gatewayUrl: PUBLIC_URL,
+      fallbackGatewayUrl: undefined,
+    });
+    expect(resolveEndpointTargets(dual, "public", "codex")).toEqual({
+      endpoint: "public",
+      gatewayUrl: PUBLIC_URL,
+      fallbackGatewayUrl: undefined,
+    });
+    expect(resolveEndpointTargets(dual, "private", "codex")).toEqual({
+      endpoint: "private",
+      gatewayUrl: PRIVATE_URL,
+      fallbackGatewayUrl: undefined,
+    });
+    expect(() => resolveEndpointTargets(publicOnly, "private", "codex")).toThrow(
+      /does not configure that gateway path/i,
+    );
+  });
+
+  it.each([
+    ["--endpoint auto", ["--profile", "codex", "--endpoint", "auto", "models"]],
+    ["--auto", ["--profile", "codex", "--auto", "models"]],
+  ])("%s prefers privateGatewayUrl when reachable without touching publicGatewayUrl", async (_label, argv) => {
+    const output = sink();
+    const error = sink();
+    const seen: string[] = [];
+    const exitCode = await main(argv, {
+      input: Readable.from([]),
+      output: output.stream,
+      error: error.stream,
+      configLoader,
+      credentialStore: { resolve: async () => SECRET },
+      fetch: async (input, init) => {
+        seen.push(String(input));
+        const request = JSON.parse(String(init?.body)) as { id: number };
+        return new Response(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: request.id,
+            result: { content: [{ type: "text", text: "No models are available to this key." }], isError: false },
+          }),
+          { status: 200 },
+        );
+      },
+    });
+
+    expect(exitCode).toBe(0);
+    expect(seen).toEqual([`${PRIVATE_URL}/mcp`]);
+    expect(error.text()).toBe("");
+  });
+
+  it("--endpoint auto fails over from unreachable privateGatewayUrl to publicGatewayUrl", async () => {
+    const output = sink();
+    const error = sink();
+    const seen: string[] = [];
+    const exitCode = await main(["--profile", "codex", "--endpoint", "auto", "models"], {
+      input: Readable.from([]),
+      output: output.stream,
+      error: error.stream,
+      configLoader,
+      credentialStore: { resolve: async () => SECRET },
+      fetch: async (input, init) => {
+        const target = String(input);
+        seen.push(target);
+        if (target.startsWith(PRIVATE_URL)) {
+          const err = new Error("connect EHOSTUNREACH") as Error & { code: string };
+          err.code = "EHOSTUNREACH";
+          throw err;
+        }
+        const request = JSON.parse(String(init?.body)) as { id: number };
+        return new Response(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: request.id,
+            result: { content: [{ type: "text", text: "No models are available to this key." }], isError: false },
+          }),
+          { status: 200 },
+        );
+      },
+    });
+
+    expect(exitCode).toBe(0);
+    expect(seen).toEqual([`${PRIVATE_URL}/mcp`, `${PUBLIC_URL}/mcp`]);
+    expect(error.text()).toBe("");
+  });
+
+  it("--endpoint auto stays fail-closed on HTTP 401/503 from privateGatewayUrl (no public failover)", async () => {
+    for (const status of [401, 503]) {
+      const output = sink();
+      const error = sink();
+      const seen: string[] = [];
+      const exitCode = await main(["--profile", "codex", "--endpoint", "auto", "models"], {
+        input: Readable.from([]),
+        output: output.stream,
+        error: error.stream,
+        configLoader,
+        credentialStore: { resolve: async () => SECRET },
+        fetch: async (input) => {
+          seen.push(String(input));
+          return new Response("denied", { status });
+        },
+      });
+
+      expect(exitCode).toBe(1);
+      expect(seen).toEqual([`${PRIVATE_URL}/mcp`]);
+      expect(output.text()).toBe("");
+    }
+  });
+
+  it("--endpoint public forces publicGatewayUrl only even when privateGatewayUrl is configured", async () => {
+    const output = sink();
+    const error = sink();
+    const seen: string[] = [];
+    const exitCode = await main(["--profile", "codex", "--endpoint", "public", "models"], {
+      input: Readable.from([]),
+      output: output.stream,
+      error: error.stream,
+      configLoader,
+      credentialStore: { resolve: async () => SECRET },
+      fetch: async (input, init) => {
+        seen.push(String(input));
+        const request = JSON.parse(String(init?.body)) as { id: number };
+        return new Response(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: request.id,
+            result: { content: [{ type: "text", text: "No models are available to this key." }], isError: false },
+          }),
+          { status: 200 },
+        );
+      },
+    });
+
+    expect(exitCode).toBe(0);
+    expect(seen).toEqual([`${PUBLIC_URL}/mcp`]);
+  });
+
+  it("explicit --private never silently fails over to publicGatewayUrl", async () => {
+    const output = sink();
+    const error = sink();
+    const seen: string[] = [];
+    const exitCode = await main(["--profile", "codex", "--private", "models"], {
+      input: Readable.from([]),
+      output: output.stream,
+      error: error.stream,
+      configLoader,
+      credentialStore: { resolve: async () => SECRET },
+      fetch: async (input) => {
+        seen.push(String(input));
+        const err = new Error("connect ECONNREFUSED") as Error & { code: string };
+        err.code = "ECONNREFUSED";
+        throw err;
+      },
+    });
+
+    expect(exitCode).toBe(1);
+    expect(seen).toEqual([`${PRIVATE_URL}/mcp`]);
+  });
+
+  it("--endpoint auto works cleanly on single-URL profiles (publicGatewayUrl only)", async () => {
+    const output = sink();
+    const error = sink();
+    const seen: string[] = [];
+    const exitCode = await main(["--profile", "codex", "--endpoint", "auto", "models"], {
+      input: Readable.from([]),
+      output: output.stream,
+      error: error.stream,
+      configLoader: () => ({ version: 1, profiles: { codex: { publicGatewayUrl: PUBLIC_URL } } }),
+      credentialStore: { resolve: async () => SECRET },
+      fetch: async (input, init) => {
+        seen.push(String(input));
+        const request = JSON.parse(String(init?.body)) as { id: number };
+        return new Response(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: request.id,
+            result: { content: [{ type: "text", text: "No models are available to this key." }], isError: false },
+          }),
+          { status: 200 },
+        );
+      },
+    });
+
+    expect(exitCode).toBe(0);
+    expect(seen).toEqual([`${PUBLIC_URL}/mcp`]);
+  });
+
+  it.each([
+    ["invalid --endpoint value", ["--profile", "codex", "--endpoint", "bogus", "models"]],
+    ["missing --endpoint value", ["--profile", "codex", "--endpoint"]],
+    ["conflicting --auto and --public", ["--profile", "codex", "--auto", "--public", "models"]],
+    ["conflicting --endpoint public and --private", ["--profile", "codex", "--endpoint", "public", "--private", "models"]],
+    ["duplicate --public on deploy-env", ["--profile", "codex", "--public", "--public", "deploy-env", "--auth-helper", AUTH_HELPER]],
+    ["--auto on doctor", ["--profile", "codex", "--auto", "doctor"]],
+    ["--auto on provision", ["--profile", "codex", "--auto", "provision"]],
+    ["--endpoint auto on deploy-env", ["--profile", "codex", "--endpoint", "auto", "deploy-env", "--auth-helper", AUTH_HELPER]],
+    ["--auto on rotate-owner", ["--profile", "codex", "--auto", "--m5-host", "m5", "--auth-helper", AUTH_HELPER, "rotate-owner"]],
+  ])("rejects %s before config, credential lookup, or network", async (_label, argv) => {
+    const output = sink();
+    const error = sink();
+    let configLoads = 0;
+    let credentialLookups = 0;
+    let networkCalls = 0;
+    const exitCode = await main(argv, {
+      input: Readable.from([]),
+      output: output.stream,
+      error: error.stream,
+      configLoader: () => {
+        configLoads += 1;
+        return configLoader();
+      },
+      credentialStore: {
+        resolve: async () => {
+          credentialLookups += 1;
+          return SECRET;
+        },
+      },
+      fetch: async () => {
+        networkCalls += 1;
+        throw new Error("must not call fetch");
+      },
+    });
+
+    expect(exitCode).toBe(1);
+    expect(configLoads).toBe(0);
+    expect(credentialLookups).toBe(0);
+    expect(networkCalls).toBe(0);
+    expect(JSON.parse(error.text())).toMatchObject({ error: { code: "invalid_args" } });
   });
 });

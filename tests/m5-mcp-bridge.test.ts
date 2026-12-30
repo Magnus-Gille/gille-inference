@@ -1,4 +1,6 @@
+import { Readable } from "node:stream";
 import { describe, expect, it } from "vitest";
+import { main } from "../client/m5.mjs";
 import { createM5Client, M5ClientError } from "../client/m5-client.mjs";
 import { createMcpStdioBridge } from "../client/m5-stdio-bridge.mjs";
 
@@ -1126,5 +1128,58 @@ describe("mixed-health connector regression (#242)", () => {
       expect(serialized).not.toContain(SECRET);
       expect(serialized).not.toContain("gateway.invalid");
     }
+  });
+});
+
+describe("INFER-776 MCP launcher Tailscale-first failover wiring", () => {
+  const PRIVATE_URL = "http://private.tailnet.invalid:8080";
+  const PUBLIC_URL = "https://public.tunnel.invalid";
+
+  it("wires privateGatewayUrl -> publicGatewayUrl failover into m5 mcp under --endpoint auto", async () => {
+    const calls: Array<{ url: string; sessionId: string | undefined }> = [];
+    let privateUp = true;
+    const answers: string[] = [];
+
+    const exitCode = await main(["--profile", "codex", "--endpoint", "auto", "mcp"], {
+      input: Readable.from([]),
+      output: { write: () => true },
+      error: { write: () => true },
+      configLoader: () => ({
+        version: 1,
+        profiles: { codex: { publicGatewayUrl: PUBLIC_URL, privateGatewayUrl: PRIVATE_URL } },
+      }),
+      credentialStore: { resolve: async () => SECRET },
+      fetch: async (input, init) => {
+        const url = String(input);
+        const headers = (init?.headers ?? {}) as Record<string, string>;
+        calls.push({ url, sessionId: headers["mcp-session-id"] });
+        const request = JSON.parse(String(init?.body)) as { id: number };
+        if (url.startsWith(PRIVATE_URL)) {
+          if (!privateUp) {
+            const err = new Error("connect EHOSTUNREACH") as Error & { code: string };
+            err.code = "EHOSTUNREACH";
+            throw err;
+          }
+          return rpcResponse(request.id, { tools: [{ name: "ask" }] }, { "mcp-session-id": "private-sess" });
+        }
+        return rpcResponse(request.id, { tools: [{ name: "ask" }] }, { "mcp-session-id": "public-sess" });
+      },
+      bridgeRunner: async ({ bridge }) => {
+        answers.push((await bridge.handleLine('{"jsonrpc":"2.0","id":1,"method":"tools/list"}'))!);
+        // Simulate going off-Tailnet mid-session: next RPC fails over cleanly without leaking private session id.
+        privateUp = false;
+        answers.push((await bridge.handleLine('{"jsonrpc":"2.0","id":2,"method":"tools/list"}'))!);
+      },
+    });
+
+    expect(exitCode).toBe(0);
+    expect(calls).toEqual([
+      { url: `${PRIVATE_URL}/mcp`, sessionId: undefined },
+      { url: `${PRIVATE_URL}/mcp`, sessionId: "private-sess" },
+      { url: `${PUBLIC_URL}/mcp`, sessionId: undefined },
+    ]);
+    expect(JSON.parse(answers[0]!)).toMatchObject({ id: 1, result: { tools: [{ name: "ask" }] } });
+    expect(JSON.parse(answers[1]!)).toMatchObject({ id: 2, result: { tools: [{ name: "ask" }] } });
+    expect(JSON.stringify(answers)).not.toContain(SECRET);
   });
 });
