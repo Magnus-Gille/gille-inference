@@ -14,6 +14,7 @@ import {
   canaryVerdict,
   floorViolation,
   hostAnomaly,
+  isEvidenceOnly,
   parseCanaryConfig,
   parseProcStatusRssBytes,
   parseVmstatSwapPages,
@@ -217,6 +218,42 @@ describe("canary config", () => {
     expect(c.arms[0]!.suiteArgs).toContain("effort-low");
     expect(c.arms[0]!.suiteArgs).toContain("--text-max-tokens");
     expect(c.arms[0]!.suiteArgs).toContain("--image-max-tokens");
+  });
+
+  it("accepts the INFER-744 Glimmer 1.5 DFlash drafter verification gate config", () => {
+    const c = parseCanaryConfig(readFileSync(new URL("../deploy/canary/infer-744-glimmer-drafter-gate.json", import.meta.url), "utf8"));
+    const prev = parseCanaryConfig(readFileSync(new URL("../deploy/canary/infer-744-glimmer-draft-and-loom.json", import.meta.url), "utf8"));
+    const vision = parseCanaryConfig(readFileSync(new URL("../deploy/canary/infer-647-glimmer15-int4.json", import.meta.url), "utf8"));
+    expect(c.ticket).toBe("INFER-744");
+    expect(c.model).toBe("muse-glimmer-1.5-30b");
+    expect(c.gguf).toBe(prev.gguf);
+    expect(c.ggufSha256).toBe(prev.ggufSha256);
+    expect(c.draftGguf).toBe(prev.draftGguf);
+    expect(c.draftGgufSha256).toBe(prev.draftGgufSha256);
+    expect(c.mmproj).toBe(vision.mmproj);
+    expect(c.mmprojSha256).toBe(vision.mmprojSha256);
+    expect(c.runtimeBin).toBe(prev.runtimeBin);
+    expect(c.windowSeconds).toBe(3600);
+    expect(c.minStartUsableGiB).toBe(32);
+    expect(isEvidenceOnly(c)).toBe(false);
+    expect(c.arms).toHaveLength(1);
+    const arm = c.arms[0]!;
+    const prevArm = prev.arms.find((a) => a.label === "llama-draft6")!;
+    expect(arm.label).toBe("llama-draft6");
+    expect(arm.required).toBe(true);
+    expect(arm.serverArgs).toEqual(prevArm.serverArgs);
+    expect(arm.toolcallTrials).toBe(3);
+    const argv = serverArgv(c, arm);
+    expect(argv.slice(1, 7)).toEqual(["-m", c.gguf, "-md", c.draftGguf, "-mm", c.mmproj]);
+    expect(argv.filter((a) => a === "-md")).toHaveLength(1);
+    expect(argv.filter((a) => a === "-mm")).toHaveLength(1);
+    const onlyIdx = arm.suiteArgs.indexOf("--only");
+    expect(onlyIdx).toBeGreaterThanOrEqual(0);
+    expect(arm.suiteArgs[onlyIdx + 1]!.split(",")).toEqual(["text", "image", "json", "forced"]);
+    expect(arm.suiteArgs).toContain("--thinking-control");
+    expect(arm.suiteArgs).toContain("effort-low");
+    expect(arm.suiteArgs).toContain("--text-max-tokens");
+    expect(arm.suiteArgs).toContain("--image-max-tokens");
   });
 
   describe("pinned multimodal projector (mmproj, INFER-647)", () => {
