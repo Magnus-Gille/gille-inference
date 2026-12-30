@@ -1,6 +1,20 @@
 /** LOCAL staged entrypoint. The no-admission branch is implemented; diagnostic
  * providers still require real accepted inventory/allocation/coverage evidence.
  * Neither a root file nor this executable creates owner execution authority.
+ *
+ * BUILD MAPPING — LIVE BUNDLE (do not swap with the closed entry):
+ * This file, `scripts/accounted-host-issuer-live.ts`, is the ONLY source that
+ * may be bundled as the release artifact `accounted-host-issuer.mjs` (installed
+ * at `/opt/gille-inference-accounted/releases/<digest>/accounted-host-issuer.mjs`,
+ * whose digest the `--self-test` branch below binds). It is the live entry:
+ * root/Linux-only, fixed release/config paths, and the sole `--self-test`
+ * branch. `scripts/accounted-host-issuer.ts` (no `-live` suffix) is the closed
+ * entry — it performs no host I/O and has no `--self-test` branch — and must
+ * NEVER be bundled as `accounted-host-issuer.mjs`. Bundling the closed entry
+ * under the live name would ship a bundle that refuses before any host I/O
+ * while the release manifest claims the live self-test entry. There is no
+ * in-repo bundler script for this mapping; the release process must select
+ * this file explicitly by name.
  */
 import {dirname} from "node:path";
 import {fileURLToPath, pathToFileURL} from "node:url";
@@ -37,8 +51,18 @@ export function main(argv: readonly string[] = process.argv.slice(2), dependenci
   try {
     const io = dependencies.openIo({helperPath:dirname(dependencies.entryPath)+"/accounted-host-io.py",
       configurationPath:argv[0],configurationDigest:argv[1]});
-    const selfTestIo=Object.freeze({configuration:io.configuration,context:io.context,initializeClock:io.initializeClock,
-      clock:io.clock,recordSelfTest:io.recordSelfTest});
+    // Wrap, do not extract: `configuration: io.configuration` would copy an
+    // unbound method reference and drop its receiver. The current bridge
+    // happens to use closures, but a stateful facade whose methods read
+    // `this` would break (or read the wrong state) once extracted. Arrow
+    // delegates invoke each method on `io` itself, preserving `this`.
+    const selfTestIo=Object.freeze({
+      configuration: () => io.configuration(),
+      context: () => io.context(),
+      initializeClock: () => io.initializeClock(),
+      clock: () => io.clock(),
+      recordSelfTest: () => io.recordSelfTest(),
+    });
     const result = dependencies.selfTest({attemptId:configuration[1],issuerReleaseDigest:entry[1],configurationDigest:argv[1]},selfTestIo);
     emit(result); return 0;
   } catch (error) {
