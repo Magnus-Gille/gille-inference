@@ -327,6 +327,40 @@ describe("manual-promotion spec contract (#217)", () => {
     expect(entry).toContain("      --spec-type draft-dflash --spec-draft-n-max 6 -md /operator-resolve/models/staging/infer-647-glimmer15-int4/dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf -ngld 999\n");
   });
 
+  it("serves Muse Glimmer 1.5 Thinkingless Q4_K_M side-by-side with shared Q8_0 mmproj and DFlash draft on 055a5ff6 (INFER-768)", () => {
+    const fixture = readFileSync(new URL("../deploy/specs/muse-glimmer-1.5-30b-thinkingless.yaml", import.meta.url), "utf8");
+    const spec = parseManualSpec(fixture);
+    expect(spec).toMatchObject({
+      key: "muse-glimmer-1.5-30b-thinkingless",
+      api: "chat",
+      gguf: "/operator-resolve/models/muse-glimmer-1.5-30b-thinkingless/Muse-Glimmer-1.5-30B-Thinkingless-Q4_K_M.gguf",
+      mmproj: "/operator-resolve/models/muse-glimmer-1.5-30b/mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf",
+      runtimeBin: "/operator-resolve/llama-runtime/releases/055a5ff6dc75d2d1bd8b98ea808ee3dac367a904/bin/llama-server",
+      ctx: 131072,
+      ngl: 999,
+      ubatch: 512,
+      np: 1,
+      jinja: true,
+      fa: "on",
+      specType: "draft-dflash",
+      specDraftNMax: 6,
+      draftModel: "/operator-resolve/models/staging/infer-647-glimmer15-int4/dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+      ngld: 999,
+      cacheRamMib: 16384,
+      ctk: "f16",
+      ctv: "f16",
+      ttl: 1800,
+    });
+    const entry = renderManualEntry(spec);
+    expect(entry).toContain("      -m /operator-resolve/models/muse-glimmer-1.5-30b-thinkingless/Muse-Glimmer-1.5-30B-Thinkingless-Q4_K_M.gguf\n");
+    expect(entry).toContain("      --alias muse-glimmer-1.5-30b-thinkingless\n");
+    expect(entry).toContain("      -mm /operator-resolve/models/muse-glimmer-1.5-30b/mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf\n");
+    expect(entry).toContain("      -ngl 999 -ub 512 -c 131072 -np 1 --jinja -fa on\n");
+    expect(entry).toContain("      --spec-type draft-dflash --spec-draft-n-max 6 -md /operator-resolve/models/staging/infer-647-glimmer15-int4/dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf -ngld 999\n");
+    expect(entry).toContain("      --cache-ram 16384 -ctk f16 -ctv f16\n");
+    expect(manualWarmupRequest(spec, spec.key).path).toBe("/v1/chat/completions");
+  });
+
   it("serves NemoChonk Nano 95B-A7B MXFP4 on 87a9305f: 128K, F16 KV, text-only, no MTP (INFER-637)", () => {
     const fixture = readFileSync(new URL("../deploy/specs/nemochonk-nano-95b-a7b.yaml", import.meta.url), "utf8");
     const spec = parseManualSpec(fixture);
