@@ -1767,15 +1767,37 @@ export function parseRepoNameFromRemoteUrl(raw) {
   if (typeof raw !== "string") return null;
   const trimmed = raw.trim().replace(/[?#].*$/, "").replace(/\/+$/, "");
   if (trimmed.length === 0) return null;
-  const lastSep = Math.max(trimmed.lastIndexOf("/"), trimmed.lastIndexOf(":"));
-  const segment = (lastSep >= 0 ? trimmed.slice(lastSep + 1) : trimmed).replace(/\.git$/i, "");
+  let pathPart = trimmed;
+  if (/^[A-Za-z][A-Za-z0-9+.-]*:\/\//.test(trimmed)) {
+    try {
+      pathPart = new URL(trimmed).pathname.replace(/\/+$/, "");
+    } catch {
+      return null;
+    }
+    if (pathPart.length === 0) return null;
+  } else if (/^[^/]+:/.test(trimmed) && !/^[A-Za-z]:\\/.test(trimmed)) {
+    // SCP-style remote such as git@github.com:org/repo.git
+    pathPart = trimmed.slice(trimmed.indexOf(":") + 1).replace(/\/+$/, "");
+  }
+  const slashIdx = pathPart.lastIndexOf("/");
+  const segment = (slashIdx >= 0 ? pathPart.slice(slashIdx + 1) : pathPart).replace(/\.git$/i, "");
   return sanitizeClientLabel(segment);
 }
 
-function runGitCaptureSync(args, cwd, spawnImpl) {
+function cleanGitEnv(env) {
+  const cleaned = { ...(env ?? process.env) };
+  delete cleaned.GIT_DIR;
+  delete cleaned.GIT_WORK_TREE;
+  delete cleaned.GIT_INDEX_FILE;
+  delete cleaned.GIT_COMMON_DIR;
+  return cleaned;
+}
+
+function runGitCaptureSync(args, cwd, env, spawnImpl) {
   try {
     const result = spawnImpl("git", args, {
       cwd,
+      env: cleanGitEnv(env),
       encoding: "utf8",
       maxBuffer: 4096,
       timeout: CLIENT_LABEL_GIT_TIMEOUT_MS,
@@ -1811,12 +1833,12 @@ export function resolveOwnerClientLabel({
     const fromEnv = sanitizeClientLabel(env.M5_CLIENT);
     if (fromEnv !== null) return fromEnv;
   }
-  const remoteUrl = runGitCaptureSync(["config", "--get", "remote.origin.url"], cwd, spawnSync);
+  const remoteUrl = runGitCaptureSync(["config", "--get", "remote.origin.url"], cwd, env, spawnSync);
   if (remoteUrl !== null) {
     const fromRemote = parseRepoNameFromRemoteUrl(remoteUrl);
     if (fromRemote !== null) return fromRemote;
   }
-  const commonDir = runGitCaptureSync(["rev-parse", "--git-common-dir"], cwd, spawnSync);
+  const commonDir = runGitCaptureSync(["rev-parse", "--git-common-dir"], cwd, env, spawnSync);
   if (commonDir !== null) {
     const resolved = resolvePath(cwd, commonDir);
     const base = basename(resolved);

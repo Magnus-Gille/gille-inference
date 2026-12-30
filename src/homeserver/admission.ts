@@ -1160,7 +1160,7 @@ export class AdmissionController {
           },
         });
       }
-      for (const w of controller.ownerWaiters.slice(0, ADMISSION_QUEUE_VIEW_LIMIT)) {
+      for (const w of controller.ownerWaiters) {
         const tier = w.req.activityLane ?? w.req.lane;
         if (tier !== "owner" && tier !== "guest") continue;
         const rawModel = w.req.displayModel !== undefined ? w.req.displayModel : w.req.requestedModel;
@@ -1182,7 +1182,7 @@ export class AdmissionController {
     waitingEntries.sort((a, b) => a.enqueuedAtMs - b.enqueuedAtMs || a.id - b.id);
     return {
       active: activeEntries.map((entry) => entry.item),
-      waiting: waitingEntries.map((entry) => entry.item),
+      waiting: waitingEntries.slice(0, ADMISSION_QUEUE_VIEW_LIMIT).map((entry) => entry.item),
     };
   }
 

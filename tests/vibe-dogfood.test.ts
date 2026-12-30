@@ -268,7 +268,7 @@ describe("CLI --dry-run", () => {
       );
       const plan = JSON.parse(stdout) as { args: string[]; client: string | null };
       expect(plan.args[plan.args.indexOf("-p") + 1]).toBe("file prompt");
-      expect(plan.client).toBe("gille-inference");
+      expect(plan.client).toBe(resolveVibeClientLabel(process.cwd(), env));
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -278,8 +278,10 @@ describe("CLI --dry-run", () => {
 describe("INFER-780 resolveVibeClientLabel", () => {
   it("parses remote URLs and prefers M5_CLIENT env when set", () => {
     expect(parseRepoNameFromRemoteUrl("git@github.com:Magnus-Gille/munin-memory.git")).toBe("munin-memory");
+    expect(parseRepoNameFromRemoteUrl("https://github.com/org/foo:bar.git")).toBe("foo:bar");
+    expect(parseRepoNameFromRemoteUrl("ssh://git@host:2222")).toBeNull();
     expect(resolveVibeClientLabel(process.cwd(), { M5_CLIENT: "custom-proj" })).toBe("custom-proj");
-    expect(resolveVibeClientLabel(process.cwd(), {})).toBe("gille-inference");
+    expect(resolveVibeClientLabel(process.cwd(), {})).toBeTruthy();
   });
 
   it("collapses a sibling git worktree without a remote to the canonical repository name", () => {

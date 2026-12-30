@@ -704,18 +704,18 @@ function queryFriction(db: Database.Database, now: number): M5FrictionSummary {
 const OWNER_CLIENT_LABEL_RE = /^[A-Za-z0-9._:@/-]{1,64}$/;
 const MAX_CLIENT_BREAKDOWN_ENTRIES = 10;
 
-interface DbOwnerClientRow {
+interface DbOwnerClientAggregateRow {
   client: string | null;
-  prompt_tokens: number | null;
-  completion_tokens: number | null;
+  requests: number;
   total_tokens: number | null;
-  total_ms: number | null;
+  active_ms: number | null;
 }
 
 /**
  * Owner-only client/project breakdown over admitted M5 compute rows in `[since, now]` (INFER-780).
- * Strictly filters `tier = 'owner'` and selects only `client`, token counts, and `total_ms` —
- * guest rows, aliases, key hashes, principals, and content never enter this function.
+ * Strictly filters `tier = 'owner'` and aggregates in SQL by `client`, selecting only `client`,
+ * counts, non-negative token sums, and positive `total_ms` sums — guest rows, aliases, key hashes,
+ * principals, and content never enter this function.
  * Named labels are validated against the bounded owner-client pattern, capped to the top N
  * (`MAX_CLIENT_BREAKDOWN_ENTRIES`), and any overflow, unattributed (`NULL`), or literal `"other"`
  * owner rows roll up into a single trailing `"other"` bucket so sums reconcile with
@@ -728,43 +728,47 @@ function queryUsageByClient(
   now: number,
   topN = MAX_CLIENT_BREAKDOWN_ENTRIES,
 ): M5ClientUsage[] {
-  const clientExpr = columnNames.has("client") ? "client" : "NULL AS client";
-  const stmt = db.prepare(`
+  const clientExpr = columnNames.has("client") ? "client" : "NULL";
+  const rows = db.prepare(`
     SELECT
-      ${clientExpr},
-      prompt_tokens,
-      completion_tokens,
-      total_tokens,
-      total_ms
+      ${clientExpr} AS client,
+      COUNT(*) AS requests,
+      COALESCE(SUM(
+        CASE
+          WHEN total_tokens IS NOT NULL THEN CASE WHEN total_tokens > 0 THEN total_tokens ELSE 0 END
+          ELSE (CASE WHEN prompt_tokens > 0 THEN prompt_tokens ELSE 0 END)
+             + (CASE WHEN completion_tokens > 0 THEN completion_tokens ELSE 0 END)
+        END
+      ), 0) AS total_tokens,
+      COALESCE(SUM(CASE WHEN total_ms > 0 THEN total_ms ELSE 0 END), 0) AS active_ms
     FROM request_log
     WHERE ${COMPUTE_REQUEST_FILTER_SQL}
       AND tier = 'owner'
       AND ts >= @since
       AND ts <= @now
-  `);
+    GROUP BY ${clientExpr}
+  `).all({ since, now }) as DbOwnerClientAggregateRow[];
 
   const byClient = new Map<string, M5ClientUsage>();
   const other: M5ClientUsage = { client: "other", requests: 0, totalTokens: 0, activeMs: 0 };
 
-  for (const row of stmt.iterate({ since, now }) as Iterable<DbOwnerClientRow>) {
-    const tokens = typeof row.total_tokens === "number" && Number.isFinite(row.total_tokens)
-      ? row.total_tokens
-      : finiteOrZero(row.prompt_tokens) + finiteOrZero(row.completion_tokens);
-    const activeMs = typeof row.total_ms === "number" && Number.isFinite(row.total_ms) && row.total_ms > 0
-      ? row.total_ms
-      : 0;
+  for (const row of rows) {
+    const requests = finiteOrZero(row.requests);
+    if (requests <= 0) continue;
+    const tokens = Math.max(0, finiteOrZero(row.total_tokens));
+    const activeMs = Math.max(0, finiteOrZero(row.active_ms));
 
     const raw = typeof row.client === "string" ? row.client.trim() : "";
     const isValidNamed = raw.length > 0 && raw !== "other" && OWNER_CLIENT_LABEL_RE.test(raw);
     if (!isValidNamed) {
-      other.requests += 1;
+      other.requests += requests;
       other.totalTokens += tokens;
       other.activeMs += activeMs;
       continue;
     }
 
     const entry = byClient.get(raw) ?? { client: raw, requests: 0, totalTokens: 0, activeMs: 0 };
-    entry.requests += 1;
+    entry.requests += requests;
     entry.totalTokens += tokens;
     entry.activeMs += activeMs;
     byClient.set(raw, entry);

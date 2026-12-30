@@ -3458,8 +3458,10 @@ describe("gateway fallback failover (INFER-769)", () => {
 describe("INFER-780 X-M5-Client project attribution", () => {
   it("parses canonical repo slugs from HTTPS, SSH, SCP-style, and local remote URLs", () => {
     expect(parseRepoNameFromRemoteUrl("https://github.com/Magnus-Gille/gille-inference.git")).toBe("gille-inference");
+    expect(parseRepoNameFromRemoteUrl("https://github.com/org/foo:bar.git")).toBe("foo:bar");
     expect(parseRepoNameFromRemoteUrl("git@github.com:Magnus-Gille/munin-memory.git")).toBe("munin-memory");
     expect(parseRepoNameFromRemoteUrl("ssh://git@github.com/Magnus-Gille/mariefred-lidar/")).toBe("mariefred-lidar");
+    expect(parseRepoNameFromRemoteUrl("ssh://git@host:2222")).toBeNull();
     expect(parseRepoNameFromRemoteUrl("/srv/repos/heimdall.git")).toBe("heimdall");
     expect(parseRepoNameFromRemoteUrl("   ")).toBeNull();
   });
@@ -3471,10 +3473,12 @@ describe("INFER-780 X-M5-Client project attribution", () => {
     expect(sanitizeClientLabel("a".repeat(80))).toHaveLength(64);
   });
 
-  it("resolves M5_CLIENT env first, then remote.origin.url, then git-common-dir (handling worktrees)", () => {
+  it("resolves M5_CLIENT env first, then remote.origin.url, then git-common-dir (handling worktrees and stripping GIT_DIR)", () => {
+    const seenEnvs: Array<Record<string, string | undefined>> = [];
     const fakeSpawn = (
       responses: Record<string, string | Error>,
-    ) => (_cmd: string, args: string[]) => {
+    ) => (_cmd: string, args: string[], opts?: { env?: Record<string, string | undefined> }) => {
+      if (opts?.env) seenEnvs.push(opts.env);
       const key = args.join(" ");
       const res = responses[key];
       if (res instanceof Error) return { error: res, status: null, stdout: "" };
@@ -3489,12 +3493,14 @@ describe("INFER-780 X-M5-Client project attribution", () => {
       spawnSync: fakeSpawn({ "config --get remote.origin.url": "https://github.com/org/other.git\n" }) as never,
     })).toBe("explicit-project");
 
-    // Remote origin works even from container mount `/workspace` or a worktree.
+    // Remote origin works even from container mount `/workspace` or a worktree, stripping inherited GIT_DIR/GIT_WORK_TREE.
     expect(resolveOwnerClientLabel({
-      env: {},
+      env: { GIT_DIR: "/other/.git", GIT_WORK_TREE: "/other" },
       cwd: "/workspace",
       spawnSync: fakeSpawn({ "config --get remote.origin.url": "https://github.com/Magnus-Gille/gille-inference.git\n" }) as never,
     })).toBe("gille-inference");
+    expect(seenEnvs.at(-1)?.GIT_DIR).toBeUndefined();
+    expect(seenEnvs.at(-1)?.GIT_WORK_TREE).toBeUndefined();
 
     // Sibling worktree without a remote resolves via --git-common-dir to the canonical repo name.
     expect(resolveOwnerClientLabel({

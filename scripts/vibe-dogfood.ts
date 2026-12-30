@@ -37,9 +37,47 @@ export function sanitizeClientLabel(value: string): string | null {
 export function parseRepoNameFromRemoteUrl(raw: string): string | null {
   const trimmed = raw.trim().replace(/[?#].*$/, "").replace(/\/+$/, "");
   if (trimmed.length === 0) return null;
-  const lastSep = Math.max(trimmed.lastIndexOf("/"), trimmed.lastIndexOf(":"));
-  const segment = (lastSep >= 0 ? trimmed.slice(lastSep + 1) : trimmed).replace(/\.git$/i, "");
+  let pathPart = trimmed;
+  if (/^[A-Za-z][A-Za-z0-9+.-]*:\/\//.test(trimmed)) {
+    try {
+      pathPart = new URL(trimmed).pathname.replace(/\/+$/, "");
+    } catch {
+      return null;
+    }
+    if (pathPart.length === 0) return null;
+  } else if (/^[^/]+:/.test(trimmed) && !/^[A-Za-z]:\\/.test(trimmed)) {
+    pathPart = trimmed.slice(trimmed.indexOf(":") + 1).replace(/\/+$/, "");
+  }
+  const slashIdx = pathPart.lastIndexOf("/");
+  const segment = (slashIdx >= 0 ? pathPart.slice(slashIdx + 1) : pathPart).replace(/\.git$/i, "");
   return sanitizeClientLabel(segment);
+}
+
+function cleanGitEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const cleaned: NodeJS.ProcessEnv = { ...env };
+  delete cleaned.GIT_DIR;
+  delete cleaned.GIT_WORK_TREE;
+  delete cleaned.GIT_INDEX_FILE;
+  delete cleaned.GIT_COMMON_DIR;
+  return cleaned;
+}
+
+function runGitCapture(args: string[], cwd: string, env: NodeJS.ProcessEnv): string | null {
+  try {
+    const res = spawnSync("git", args, {
+      cwd,
+      env: cleanGitEnv(env),
+      encoding: "utf8",
+      maxBuffer: 4096,
+      timeout: 1_000,
+      killSignal: "SIGTERM",
+    });
+    if (res.error || res.status !== 0 || typeof res.stdout !== "string") return null;
+    const trimmed = res.stdout.trim();
+    return trimmed.length > 0 ? trimmed : null;
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -55,22 +93,14 @@ export function resolveVibeClientLabel(
     const fromEnv = sanitizeClientLabel(env.M5_CLIENT);
     if (fromEnv !== null) return fromEnv;
   }
-  const remoteRes = spawnSync("git", ["config", "--get", "remote.origin.url"], {
-    cwd: dir,
-    encoding: "utf8",
-    timeout: 1_000,
-  });
-  if (!remoteRes.error && remoteRes.status === 0 && remoteRes.stdout.trim() !== "") {
-    const fromRemote = parseRepoNameFromRemoteUrl(remoteRes.stdout);
+  const remoteUrl = runGitCapture(["config", "--get", "remote.origin.url"], dir, env);
+  if (remoteUrl !== null) {
+    const fromRemote = parseRepoNameFromRemoteUrl(remoteUrl);
     if (fromRemote !== null) return fromRemote;
   }
-  const commonRes = spawnSync("git", ["rev-parse", "--git-common-dir"], {
-    cwd: dir,
-    encoding: "utf8",
-    timeout: 1_000,
-  });
-  if (!commonRes.error && commonRes.status === 0 && commonRes.stdout.trim() !== "") {
-    const resolved = path.resolve(dir, commonRes.stdout.trim());
+  const commonDir = runGitCapture(["rev-parse", "--git-common-dir"], dir, env);
+  if (commonDir !== null) {
+    const resolved = path.resolve(dir, commonDir);
     const base = path.basename(resolved);
     const candidate = base === ".git" ? path.basename(path.dirname(resolved)) : base.replace(/\.git$/i, "");
     return sanitizeClientLabel(candidate);
@@ -445,10 +475,8 @@ export function main(argv: string[] = process.argv.slice(2)): number {
 
   const worktreeDir = path.resolve(opts.worktree);
   const vibeArgs = buildVibeCommandArgs({ model: opts.model, maxTurns: opts.maxTurns, prompt });
-  const plannedClient = resolveVibeClientLabel(
-    existsSync(worktreeDir) ? worktreeDir : process.cwd(),
-    process.env,
-  );
+  const plannedClient = (existsSync(worktreeDir) ? resolveVibeClientLabel(worktreeDir, process.env) : null)
+    ?? resolveVibeClientLabel(process.cwd(), process.env);
 
   if (opts.dryRun) {
     console.log(

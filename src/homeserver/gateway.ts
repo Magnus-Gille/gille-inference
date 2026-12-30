@@ -2091,10 +2091,11 @@ export async function handleRequest(
     if (ownerClientLabel !== null) lctx.client = ownerClientLabel;
     if ((M5_COMPUTE_ROUTES as readonly string[]).includes(path)) {
       const rawUa = req.headers["user-agent"];
+      const uaVal = Array.isArray(rawUa) ? rawUa[0] : rawUa;
       lctx.workloadSurface = classifyWorkloadSurface({
         route: path,
         clientLabel: ownerClientLabel,
-        userAgent: typeof rawUa === "string" ? rawUa : null,
+        userAgent: typeof uaVal === "string" ? uaVal : null,
         principalAlias: principal.alias,
         tier: principal.tier,
       });
