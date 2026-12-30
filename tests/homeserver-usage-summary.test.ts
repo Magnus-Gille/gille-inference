@@ -338,6 +338,31 @@ describe("queryM5UsageSummary", () => {
     ]);
   });
 
+  it("excludes non-positive totalMs and negative queueWaitMs from guest latency percentiles, interpolating two-element samples", () => {
+    const guest = (over: Parameters<typeof insert>[0]) => insert({ tier: "guest", alias: "private-guest", ...over });
+    // delta: two valid samples plus one row whose latencies must be excluded from percentiles
+    // (but which still counts toward requests and token sums).
+    guest({ model: "delta", totalMs: 100, queueWaitMs: 10, promptTokens: 10, completionTokens: 1, totalTokens: 11 });
+    guest({ model: "delta", totalMs: 300, queueWaitMs: 30, promptTokens: 30, completionTokens: 3, totalTokens: 33 });
+    guest({ model: "delta", totalMs: -50, queueWaitMs: -5 });
+    // epsilon: only non-positive total_ms and negative queue_wait_ms -> null percentiles.
+    guest({ model: "epsilon", totalMs: 0, queueWaitMs: -1 });
+    guest({ model: "epsilon", totalMs: -10, queueWaitMs: -2 });
+
+    const summary = queryM5UsageSummary(db, { now: NOW, days: 7 });
+
+    expect(summary.last7DaysGuestBreakdown.byModel).toEqual([
+      {
+        model: "delta", requests: 3, promptTokens: 40, completionTokens: 4, totalTokens: 44,
+        medianTotalMs: 200, p95TotalMs: 290, medianQueueWaitMs: 20, p95QueueWaitMs: 29,
+      },
+      {
+        model: "epsilon", requests: 2, promptTokens: 0, completionTokens: 0, totalTokens: 0,
+        medianTotalMs: null, p95TotalMs: null, medianQueueWaitMs: null, p95QueueWaitMs: null,
+      },
+    ]);
+  });
+
   it("counts guest outcomes by outcome and errorClass, sorted by requests then outcome then errorClass", () => {
     const guest = (over: Parameters<typeof insert>[0]) => insert({ tier: "guest", alias: "private-guest", ...over });
     guest({ outcome: "error", errorClass: "timeout" });

@@ -48,10 +48,10 @@ export interface GuestModelBreakdown {
   promptTokens: number;
   completionTokens: number;
   totalTokens: number;
-  /** Linear-interpolation percentile over finite `total_ms` values; null when none are recorded. */
+  /** Linear-interpolation percentile over positive (`total_ms > 0`) values; null when none are recorded. */
   medianTotalMs: number | null;
   p95TotalMs: number | null;
-  /** Linear-interpolation percentile over finite `queue_wait_ms` values; null when none are recorded. */
+  /** Linear-interpolation percentile over non-negative (`queue_wait_ms >= 0`) values; null when none are recorded. */
   medianQueueWaitMs: number | null;
   p95QueueWaitMs: number | null;
 }
@@ -190,9 +190,8 @@ function windowOf(row: DbUsageWindow): UsageWindow {
   };
 }
 
-/** Linear-interpolation percentile (numpy "linear"); null when no finite values are present. */
-function percentile(values: number[], p: number): number | null {
-  const sorted = values.filter(Number.isFinite).sort((a, b) => a - b);
+/** Linear-interpolation percentile (numpy "linear") over an already-sorted array; null when empty. */
+function percentileFromSorted(sorted: number[], p: number): number | null {
   if (sorted.length === 0) return null;
   if (sorted.length === 1) return sorted[0]!;
   const rank = (p / 100) * (sorted.length - 1);
@@ -200,6 +199,12 @@ function percentile(values: number[], p: number): number | null {
   const hi = Math.ceil(rank);
   if (lo === hi) return sorted[lo]!;
   return sorted[lo]! + (rank - lo) * (sorted[hi]! - sorted[lo]!);
+}
+
+/** Sort once and compute both p50 and p95 from the same sorted array; nulls when no finite values. */
+function percentiles(values: number[]): { p50: number | null; p95: number | null } {
+  const sorted = values.filter(Number.isFinite).sort((a, b) => a - b);
+  return { p50: percentileFromSorted(sorted, 50), p95: percentileFromSorted(sorted, 95) };
 }
 
 function finiteOrZero(value: number | null | undefined): number {
@@ -223,7 +228,7 @@ interface DbGuestRow {
  * columns never enter this function, so no identity or content can leak into the result.
  */
 function queryGuestBreakdown(db: Database.Database, since: number, now: number): GuestBreakdown {
-  const rows = db.prepare(`
+  const stmt = db.prepare(`
     SELECT model, outcome, error_class, prompt_tokens, completion_tokens, total_tokens,
            queue_wait_ms, total_ms
     FROM request_log
@@ -231,7 +236,7 @@ function queryGuestBreakdown(db: Database.Database, since: number, now: number):
       AND tier = 'guest'
       AND ts >= @since
       AND ts <= @now
-  `).all({ since, now }) as DbGuestRow[];
+  `);
 
   interface ModelAccumulator {
     requests: number;
@@ -244,7 +249,7 @@ function queryGuestBreakdown(db: Database.Database, since: number, now: number):
   const byModelMap = new Map<string, ModelAccumulator>();
   const byOutcomeMap = new Map<string, GuestOutcomeBreakdown>();
 
-  for (const row of rows) {
+  for (const row of stmt.iterate({ since, now }) as Iterable<DbGuestRow>) {
     const model = byModelMap.get(row.model) ?? {
       requests: 0,
       promptTokens: 0,
@@ -260,8 +265,8 @@ function queryGuestBreakdown(db: Database.Database, since: number, now: number):
     model.totalTokens += typeof row.total_tokens === "number" && Number.isFinite(row.total_tokens)
       ? row.total_tokens
       : finiteOrZero(row.prompt_tokens) + finiteOrZero(row.completion_tokens);
-    if (Number.isFinite(row.total_ms)) model.totalMsValues.push(row.total_ms);
-    if (typeof row.queue_wait_ms === "number" && Number.isFinite(row.queue_wait_ms)) {
+    if (Number.isFinite(row.total_ms) && row.total_ms > 0) model.totalMsValues.push(row.total_ms);
+    if (typeof row.queue_wait_ms === "number" && Number.isFinite(row.queue_wait_ms) && row.queue_wait_ms >= 0) {
       model.queueWaitValues.push(row.queue_wait_ms);
     }
     byModelMap.set(row.model, model);
@@ -277,17 +282,21 @@ function queryGuestBreakdown(db: Database.Database, since: number, now: number):
   }
 
   const byModel: GuestModelBreakdown[] = [...byModelMap.entries()]
-    .map(([model, acc]) => ({
-      model,
-      requests: acc.requests,
-      promptTokens: acc.promptTokens,
-      completionTokens: acc.completionTokens,
-      totalTokens: acc.totalTokens,
-      medianTotalMs: percentile(acc.totalMsValues, 50),
-      p95TotalMs: percentile(acc.totalMsValues, 95),
-      medianQueueWaitMs: percentile(acc.queueWaitValues, 50),
-      p95QueueWaitMs: percentile(acc.queueWaitValues, 95),
-    }))
+    .map(([model, acc]) => {
+      const total = percentiles(acc.totalMsValues);
+      const queueWait = percentiles(acc.queueWaitValues);
+      return {
+        model,
+        requests: acc.requests,
+        promptTokens: acc.promptTokens,
+        completionTokens: acc.completionTokens,
+        totalTokens: acc.totalTokens,
+        medianTotalMs: total.p50,
+        p95TotalMs: total.p95,
+        medianQueueWaitMs: queueWait.p50,
+        p95QueueWaitMs: queueWait.p95,
+      };
+    })
     .sort((a, b) => b.requests - a.requests || (a.model < b.model ? -1 : a.model > b.model ? 1 : 0));
 
   const byOutcome: GuestOutcomeBreakdown[] = [...byOutcomeMap.values()].sort(
