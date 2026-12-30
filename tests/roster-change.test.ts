@@ -65,15 +65,17 @@ const COMMIT = "74e7f44650e264c311e777cd894e24f9847dc050";
 describe("roster config", () => {
   it("parses the reviewed live config and resolves its spec", () => {
     const current = parseRosterConfig(CURRENT_TEXT);
-    // INFER-768: Muse Glimmer 1.5 30B Thinkingless side-by-side with muse-glimmer-1.5-30b and Meta's DFlash drafter.
-    expect(current).toMatchObject({ ticket: "INFER-768", action: "add", spec: "deploy/specs/muse-glimmer-1.5-30b-thinkingless.yaml", maxServed: 26, grantOnly: false });
-    expect(resolvedRosterSpec(readFileSync(new URL(`../${current.spec}`, import.meta.url), "utf8"), current)).toMatchObject({
-      key: "muse-glimmer-1.5-30b-thinkingless",
-      api: "chat",
-      specType: "draft-dflash",
-      specDraftNMax: 6,
-      ngld: 999,
-    });
+    const spec = readFileSync(new URL(`../${current.spec}`, import.meta.url), "utf8");
+    const resolved = resolvedRosterSpec(spec, current);
+    // INFER-745: the live config promotes Qwen 4 on AMD Loom from the constraint package with the repaired prefix cache.
+    expect(current).toMatchObject({ ticket: "INFER-745", action: "replace", spec: "deploy/specs/qwen4-35b-a3b-loom.yaml", maxServed: 26, grantOnly: false });
+    expect(current.loom?.launcherSha256).toBe(createHash("sha256").update(readFileSync(new URL("../deploy/loom-server.py", import.meta.url))).digest("hex"));
+    const manifest = readFileSync(new URL("../deploy/canary/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-prefix-r2-sdk-0.3.0.json", import.meta.url), "utf8");
+    expect(current.loom?.manifestSha256).toBe(createHash("sha256").update(manifest).digest("hex"));
+    expect(resolved.key).toBe("qwen4-35b-a3b-loom");
+    expect(resolved).toMatchObject({ runtimeKind: "loom", ctx: 262144, sessions: 4 });
+    const served = (JSON.parse(manifest) as { files: Array<{ path: string; sha256: string }> }).files.find((f) => resolved.gguf.endsWith(`/tree/${f.path}`));
+    expect(served?.sha256).toBe(current.ggufSha256);
   });
 
   it("still resolves the reviewed Qwen 4 on Loom config (INFER-745)", () => {
@@ -85,7 +87,8 @@ describe("roster config", () => {
     expect(current.loom?.launcherSha256).toBe(createHash("sha256").update(readFileSync(new URL("../deploy/loom-server.py", import.meta.url))).digest("hex"));
     const manifest = readFileSync(new URL("../deploy/canary/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-prefix-r2-sdk-0.3.0.json", import.meta.url), "utf8");
     expect(current.loom?.manifestSha256).toBe(createHash("sha256").update(manifest).digest("hex"));
-    expect(resolved).toMatchObject({ runtimeKind: "loom", key: "qwen4-35b-a3b-loom", ctx: 262144, sessions: 4 });
+    expect(resolved.key).toBe("qwen4-35b-a3b-loom");
+    expect(resolved).toMatchObject({ runtimeKind: "loom", ctx: 262144, sessions: 4 });
     const served = (JSON.parse(manifest) as { files: Array<{ path: string; sha256: string }> }).files.find((f) => resolved.gguf.endsWith(`/tree/${f.path}`));
     expect(served?.sha256).toBe(current.ggufSha256);
   });
@@ -281,7 +284,23 @@ describe("spec resolution", () => {
 
   it("pins, verifies, rejects split files, and attests llama.cpp draft_model and mmproj (INFER-768)", async () => {
     const glimmerSpecText = readFileSync(new URL("../deploy/specs/muse-glimmer-1.5-30b-thinkingless.yaml", import.meta.url), "utf8");
-    const current = parseRosterConfig(CURRENT_TEXT);
+    const glimmerConfigText = JSON.stringify({
+      ticket: "INFER-768",
+      action: "add",
+      spec: "deploy/specs/muse-glimmer-1.5-30b-thinkingless.yaml",
+      resolve: {
+        "/operator-resolve/models/": "/home/magnus/models/",
+        "/operator-resolve/llama-runtime/": "/home/magnus/llama.cpp/",
+      },
+      ggufSha256: "0acd1cb62b6f9cbfd421e7ddaf9306a12818931addf1278238d7401f69dae5c2",
+      mmprojSha256: "c4710bf65bd1434e801932207a8912944b0b00153c748949fd76b266f7e5eb48",
+      draftSha256: "f60ab6dee1087d830cea161e8b9aa0190fe4e1dd857a78caa892aa2664f461d2",
+      runtimeCommit: "055a5ff6dc75d2d1bd8b98ea808ee3dac367a904",
+      windowSeconds: 1800,
+      maxServed: 26,
+      grantOnly: false,
+    });
+    const current = parseRosterConfig(glimmerConfigText);
     expect(current.ticket).toBe("INFER-768");
     expect(current.action).toBe("add");
     expect(current.spec).toBe("deploy/specs/muse-glimmer-1.5-30b-thinkingless.yaml");
