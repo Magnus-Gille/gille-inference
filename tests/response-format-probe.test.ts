@@ -339,8 +339,12 @@ describe("runResponseFormatProbe", () => {
 
   const unacknowledged: Array<[string, () => Response | Error, number | null, string]> = [
     ["timeout", () => namedError("TimeoutError"), null, "request_timeout"],
+    ["abort error", () => namedError("AbortError"), null, "request_timeout"],
     ["network error", () => new Error("socket hang up"), null, "network_error"],
-    ["redirect", () => new Response(null, { status: 302, headers: { location: "https://evil.test" } }), 302, "unexpected_redirect"],
+    ["301 redirect", () => new Response(null, { status: 301, headers: { location: "https://evil.test" } }), 301, "unexpected_redirect"],
+    ["302 redirect", () => new Response(null, { status: 302, headers: { location: "https://evil.test" } }), 302, "unexpected_redirect"],
+    ["307 redirect", () => new Response(null, { status: 307, headers: { location: "https://evil.test" } }), 307, "unexpected_redirect"],
+    ["308 redirect", () => new Response(null, { status: 308, headers: { location: "https://evil.test" } }), 308, "unexpected_redirect"],
     ["401", () => new Response("unauthorized", { status: 401 }), 401, "auth_rejected"],
     ["403", () => new Response("forbidden", { status: 403 }), 403, "auth_rejected"],
   ];
@@ -387,6 +391,122 @@ describe("runResponseFormatProbe", () => {
       baseUrl: "https://gateway.test", apiKey: FAKE_KEY, fetchImpl,
     })).rejects.toThrow("model-invalid");
     expect(seen).toHaveLength(0);
+  });
+
+  const invalidModelLists: Array<[string, readonly string[], string]> = [
+    ["empty list", [], "models-required"],
+    ["empty string", [""], "model-invalid"],
+    ["whitespace-only string", ["   "], "model-invalid"],
+    ["tab/newline-only string", ["\t\n"], "model-invalid"],
+    ["leading whitespace", [" m1"], "model-invalid"],
+    ["trailing whitespace", ["m1 "], "model-invalid"],
+    ["embedded space", ["bad model"], "model-invalid"],
+    ["leading dash", ["-m1"], "model-invalid"],
+    ["illegal character", ["m1!"], "model-invalid"],
+    ["empty string after a valid model", ["m1", ""], "model-invalid"],
+    ["invalid model after valid models", ["m1", "m2", "bad model"], "model-invalid"],
+  ];
+
+  it.each(invalidModelLists)(
+    "rejects %s before any HTTP call",
+    async (_name, models, expectedError) => {
+      const { fetchImpl, seen } = makeSequenceFetch([]);
+      await expect(runResponseFormatProbe(models, {
+        baseUrl: "https://gateway.test", apiKey: FAKE_KEY, fetchImpl,
+      })).rejects.toThrow(expectedError);
+      expect(seen).toHaveLength(0);
+    },
+  );
+
+  // Direct library callers in untyped JS can pass non-strings; RegExp.test
+  // coerces them ("null", "undefined", "123", "m1"), so these must be
+  // rejected by an explicit typeof check, not by the regex alone.
+  const nonStringModelLists: Array<[string, unknown, string]> = [
+    ["null entry", [null], "model-invalid"],
+    ["undefined entry", [undefined], "model-invalid"],
+    ["numeric entry", [123], "model-invalid"],
+    ["boolean entry", [true], "model-invalid"],
+    ["array entry", [["m1"]], "model-invalid"],
+    ["valid model followed by null", ["m1", null], "model-invalid"],
+    ["bare string instead of a list", "m1", "models-required"],
+    ["null instead of a list", null, "models-required"],
+    ["undefined instead of a list", undefined, "models-required"],
+    ["number instead of a list", 42, "models-required"],
+  ];
+
+  it.each(nonStringModelLists)(
+    "rejects %s before any HTTP call",
+    async (_name, models, expectedError) => {
+      const { fetchImpl, seen } = makeSequenceFetch([]);
+      await expect(runResponseFormatProbe(models as readonly string[], {
+        baseUrl: "https://gateway.test", apiKey: FAKE_KEY, fetchImpl,
+      })).rejects.toThrow(expectedError);
+      expect(seen).toHaveLength(0);
+    },
+  );
+
+  it("aborts on an unacknowledged timeout for a later model and never probes the remaining models", async () => {
+    const { fetchImpl, seen } = makeSequenceFetch([
+      modelChatResponse("m1", "one two three"), // m1 json_object control
+      modelChatResponse("m1", '{"words":"ignored"}'), // m1 json_object formatted
+      modelChatResponse("m1", '{"verdict":"neutral","count":1,"notes":"extra"}'), // m1 json_schema control
+      modelChatResponse("m1", '{"verdict":"pass","count":1}'), // m1 json_schema formatted
+      namedError("TimeoutError"), // m2 json_object control: no capture ack
+    ]);
+    const report = await runResponseFormatProbe(["m1", "m2", "m3"], {
+      baseUrl: "https://gateway.test", apiKey: FAKE_KEY, mode: "both", fetchImpl,
+    });
+    expect(seen).toHaveLength(5);
+    expect(seen.map((call) => call.body["model"])).toEqual(["m1", "m1", "m1", "m1", "m2"]);
+    expect(report.allConformed).toBe(false);
+    expect(report.abortedCaptureUnsuppressed).toBe(true);
+    expect(report.results).toHaveLength(2);
+    expect(report.results[0]!.allConformed).toBe(true);
+    expect(report.results[1]).toEqual({
+      model: "m2",
+      allConformed: false,
+      checks: [{ check: "json_object", verdict: "inconclusive", httpStatus: null, controlHttpStatus: null, reasons: ["request_timeout"] }],
+    });
+  });
+
+  it("aborts on an unacknowledged 401 on the second check's control and never sends its formatted call or the next model", async () => {
+    const { fetchImpl, seen } = makeSequenceFetch([
+      modelChatResponse("m1", "one two three"), // m1 json_object control
+      modelChatResponse("m1", '{"words":"ignored"}'), // m1 json_object formatted
+      new Response("unauthorized", { status: 401 }), // m1 json_schema control: no capture ack
+    ]);
+    const report = await runResponseFormatProbe(["m1", "m2"], {
+      baseUrl: "https://gateway.test", apiKey: FAKE_KEY, mode: "both", fetchImpl,
+    });
+    expect(seen).toHaveLength(3);
+    expect(seen.map((call) => call.body["model"])).toEqual(["m1", "m1", "m1"]);
+    expect(report.allConformed).toBe(false);
+    expect(report.abortedCaptureUnsuppressed).toBe(true);
+    expect(report.results).toHaveLength(1);
+    expect(report.results[0]!.checks).toEqual([
+      { check: "json_object", verdict: "conformed", httpStatus: 200, controlHttpStatus: 200, reasons: ["grammar_not_proven"] },
+      { check: "json_schema", verdict: "inconclusive", httpStatus: null, controlHttpStatus: 401, reasons: ["auth_rejected"] },
+    ]);
+  });
+
+  it("aborts on an unacknowledged 307 redirect on the second check's formatted call and never probes the next model", async () => {
+    const { fetchImpl, seen } = makeSequenceFetch([
+      modelChatResponse("m1", "one two three"), // m1 json_object control
+      modelChatResponse("m1", '{"words":"ignored"}'), // m1 json_object formatted
+      modelChatResponse("m1", '{"verdict":"neutral","count":1,"notes":"extra"}'), // m1 json_schema control
+      new Response(null, { status: 307, headers: { location: "https://evil.test" } }), // formatted: no capture ack
+    ]);
+    const report = await runResponseFormatProbe(["m1", "m2"], {
+      baseUrl: "https://gateway.test", apiKey: FAKE_KEY, mode: "both", fetchImpl,
+    });
+    expect(seen).toHaveLength(4);
+    expect(seen.map((call) => call.body["model"])).toEqual(["m1", "m1", "m1", "m1"]);
+    expect(report.allConformed).toBe(false);
+    expect(report.abortedCaptureUnsuppressed).toBe(true);
+    expect(report.results).toHaveLength(1);
+    expect(report.results[0]!.checks[1]).toEqual({
+      check: "json_schema", verdict: "inconclusive", httpStatus: 307, controlHttpStatus: 200, reasons: ["unexpected_redirect"],
+    });
   });
 });
 
