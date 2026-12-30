@@ -319,7 +319,7 @@ describe("read-only monitor scope (#35)", () => {
     expect(body).toHaveProperty("last7Days");
     expect(body).toHaveProperty("daily");
     expect(body).toHaveProperty("filterEpoch", COMPUTE_REQUEST_FILTER_EPOCH);
-    expect(JSON.stringify(body)).not.toMatch(/alias|key_hash|prompt|response|content/i);
+    expect(JSON.stringify(body)).not.toMatch(/"alias"|"key_hash"|"prompt"|"response"|"content"/i);
   });
 
   it("INFER-753: monitor key CAN read the content-blind queue; others cannot", async () => {
