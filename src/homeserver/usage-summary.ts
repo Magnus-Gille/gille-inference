@@ -100,6 +100,59 @@ export interface M5PerformanceSummary {
   prefixCacheHitRatePct: number | null;
 }
 
+/** One tier's friction counts over the trailing 24-hour window (INFER-778). */
+export interface M5FrictionTierSummary {
+  /** `outcome === 'ok'` with `queue_wait_ms` null or below 2000 ms. */
+  smoothOk: number;
+  /** `outcome === 'ok'` with `queue_wait_ms >= 2000` ms. */
+  queuedOk: number;
+  /** Contention refusals recorded on admitted rows: `busy` / `memory_refused` / `model_hold` outcomes or busy/memory/admission-rejection error classes. */
+  rejectedBusy: number;
+  /** 429 / `rate_limited`, including `credits_exhausted` (402 quota exhaustion, a quota refusal rather than a client error). */
+  rateLimited: number;
+  /** Timeout / upstream failures and 5xx server errors. */
+  timedOutOrUpstream: number;
+  /** 400 / `bad_request` and other 4xx client errors, distinct from contention. */
+  clientError: number;
+  /** p95 of finite `queue_wait_ms >= 0`, rounded to integer ms; `null` when no such value was recorded. */
+  p95QueueWaitMs: number | null;
+}
+
+/** One tier's friction counts inside a single hourly bucket (INFER-778). */
+export interface M5FrictionHourlyTier {
+  smoothOk: number;
+  queuedOk: number;
+  /** `rejectedBusy + rateLimited + timedOutOrUpstream` for this tier and bucket. */
+  pain: number;
+}
+
+/** One fixed one-hour bucket of the trailing 24-hour friction window (INFER-778). */
+export interface M5FrictionHourlyBucket {
+  /** UTC hour start, ISO 8601 without fractional seconds, e.g. `2026-12-30T16:00:00Z`. */
+  hourUtc: string;
+  owner: M5FrictionHourlyTier;
+  guest: M5FrictionHourlyTier;
+  /** Consecutive admitted requests in the trailing-24h sequence whose non-null `model` changed from the previous non-null `model`, attributed to the switching request's bucket. */
+  modelSwitches: number;
+}
+
+/**
+ * Content-blind friction breakdown over admitted M5 compute rows (INFER-778).
+ * Only outcome/error-class/status counts, queue-wait percentiles, and model-switch counts
+ * leave this shape — never aliases, keys, principals, IPs, prompts, responses, or any
+ * user-identifying label. Pre-admission rejections (`admission <> 'admitted'`) are excluded
+ * by the shared compute filter, exactly as in every other rollup here; the categories below
+ * classify the friction recorded on admitted rows.
+ */
+export interface M5FrictionSummary {
+  byTier: {
+    owner: M5FrictionTierSummary;
+    guest: M5FrictionTierSummary;
+  };
+  /** Exactly 24 fixed one-hour buckets, oldest to newest, ending at the current UTC hour. */
+  hourly: M5FrictionHourlyBucket[];
+}
+
 export interface M5UsageSummary {
   generatedAt: string;
   /** Shared compute-request filter epoch; historical epochs are not directly comparable. */
@@ -113,6 +166,8 @@ export interface M5UsageSummary {
   last24HoursBySurface: M5UsageBySurface;
   /** Content-blind performance aggregates for the trailing 24-hour window (INFER-772). */
   last24HoursPerformance: M5PerformanceSummary;
+  /** Content-blind friction breakdown for the trailing 24-hour window (INFER-778). */
+  last24HoursFriction: M5FrictionSummary;
   last7Days: UsageWindow;
   /** Content-blind workload-surface split for the same calendar-day window as last7Days (INFER-761). */
   last7DaysBySurface: M5UsageBySurface;
@@ -454,12 +509,186 @@ function queryPerformance(
   };
 }
 
+type FrictionCategory =
+  | "smoothOk"
+  | "queuedOk"
+  | "rejectedBusy"
+  | "rateLimited"
+  | "timedOutOrUpstream"
+  | "clientError";
+
+/**
+ * Classify one admitted row into a friction category, or `null` when it matches none.
+ * Precedence is contention first (a busy backend answering 503 with `server_busy` is
+ * backpressure, not an upstream failure), then rate limiting, then upstream/5xx, then
+ * client errors. `ok` rows split on the 2000 ms queue-wait threshold.
+ */
+function classifyFriction(row: {
+  outcome: string | null;
+  error_class: string | null;
+  status: number | null;
+  queue_wait_ms: number | null;
+}): FrictionCategory | null {
+  if (row.outcome === "ok") {
+    return typeof row.queue_wait_ms === "number" && row.queue_wait_ms >= 2000 ? "queuedOk" : "smoothOk";
+  }
+  const outcome = row.outcome ?? "";
+  const errorClass = row.error_class ?? "";
+  const status = typeof row.status === "number" && Number.isFinite(row.status) ? row.status : null;
+
+  if (
+    outcome === "busy" || outcome === "memory_refused" || outcome === "model_hold"
+    || errorClass === "server_busy" || errorClass === "m5_memory_busy"
+    || errorClass === "insufficient_memory" || errorClass === "memory_admission_unavailable"
+    || errorClass === "memory_admission" || errorClass === "model_hold"
+    || errorClass === "host_snapshot_busy" || errorClass === "model_temporarily_unavailable"
+    || errorClass === "upstream_busy" || errorClass === "lane_busy" || errorClass === "at_capacity"
+    || errorClass === "key_parallel_cap" || errorClass === "owner_queue_timeout"
+    || errorClass === "gpu_lease" || errorClass === "maintenance"
+  ) {
+    return "rejectedBusy";
+  }
+  if (
+    status === 429
+    || outcome === "rate_limited" || outcome === "credits_exhausted"
+    || errorClass === "rate_limited" || errorClass === "rate_limit_exceeded"
+    || errorClass === "credits_exhausted"
+  ) {
+    return "rateLimited";
+  }
+  if (
+    outcome === "timeout" || outcome === "upstream_timeout" || outcome === "upstream_unavailable"
+    || outcome === "upstream_error" || outcome === "upstream_model_mismatch"
+    || errorClass === "timeout" || errorClass === "upstream_timeout"
+    || errorClass === "upstream_unavailable" || errorClass === "upstream_error"
+    || errorClass === "upstream_model_mismatch" || errorClass === "internal_error"
+    || (status !== null && status >= 500)
+  ) {
+    return "timedOutOrUpstream";
+  }
+  if (
+    outcome === "bad_request" || outcome === "client_error"
+    || errorClass === "bad_request" || errorClass === "invalid_request_error"
+    || errorClass === "model_not_found" || errorClass === "request_exceeds_quota"
+    || errorClass === "model_not_allowed" || errorClass === "payload_too_large"
+    || errorClass === "client_closed"
+    || (status !== null && status >= 400 && status < 500)
+  ) {
+    return "clientError";
+  }
+  return null;
+}
+
+interface DbFrictionRow {
+  ts: number;
+  tier: string | null;
+  model: string | null;
+  admission: string | null;
+  status: number | null;
+  outcome: string | null;
+  error_class: string | null;
+  queue_wait_ms: number | null;
+}
+
+const HOUR_MS = 60 * 60 * 1000;
+const FRICTION_ROUTES_SQL = M5_COMPUTE_ROUTES.map((route) => `'${route}'`).join(",");
+
+/**
+ * Content-blind friction breakdown over M5 compute routes (INFER-778).
+ * Includes both admitted compute calls AND pre-admission rejections (e.g. 503 busy / 429 rate
+ * limited / 402 credits_exhausted) on M5 compute routes so real contention is never hidden,
+ * while gating `modelSwitches` strictly on admitted calls with a real model id (rejected calls
+ * never swap GPU residency). Only `ts`, `tier`, `model`, `admission`, `status`, `outcome`,
+ * `error_class`, and `queue_wait_ms` are selected — alias, key hash, and content never enter.
+ * The window is the 24 fixed one-hour buckets ending at the current UTC hour: the first
+ * bucket starts 23 hours before the current hour start and the last bucket is the current
+ * (partial) hour, so `byTier` and `hourly` cover exactly the same rows. Rows are streamed
+ * with `stmt.iterate()` in chronological order; `rowid` breaks same-`ts` ties in insertion
+ * order for the model-switch sequence.
+ */
+function queryFriction(db: Database.Database, now: number): M5FrictionSummary {
+  const currentHourStart = Math.floor(now / HOUR_MS) * HOUR_MS;
+  const firstBucketStart = currentHourStart - 23 * HOUR_MS;
+
+  const hourly: M5FrictionHourlyBucket[] = [];
+  for (let i = 0; i < 24; i += 1) {
+    hourly.push({
+      hourUtc: new Date(firstBucketStart + i * HOUR_MS).toISOString().slice(0, 19) + "Z",
+      owner: { smoothOk: 0, queuedOk: 0, pain: 0 },
+      guest: { smoothOk: 0, queuedOk: 0, pain: 0 },
+      modelSwitches: 0,
+    });
+  }
+
+  const tierCounts: Record<"owner" | "guest", Omit<M5FrictionTierSummary, "p95QueueWaitMs">> = {
+    owner: { smoothOk: 0, queuedOk: 0, rejectedBusy: 0, rateLimited: 0, timedOutOrUpstream: 0, clientError: 0 },
+    guest: { smoothOk: 0, queuedOk: 0, rejectedBusy: 0, rateLimited: 0, timedOutOrUpstream: 0, clientError: 0 },
+  };
+  const queueWaits: Record<"owner" | "guest", number[]> = { owner: [], guest: [] };
+
+  const stmt = db.prepare(`
+    SELECT ts, tier, model, admission, status, outcome, error_class, queue_wait_ms
+    FROM request_log
+    WHERE node = 'm5'
+      AND route IN (${FRICTION_ROUTES_SQL})
+      AND ts >= @since
+      AND ts <= @now
+    ORDER BY ts ASC, rowid ASC
+  `);
+
+  let previousModel: string | null = null;
+  for (const row of stmt.iterate({ since: firstBucketStart, now }) as Iterable<DbFrictionRow>) {
+    const bucketIndex = Math.min(23, Math.max(0, Math.floor((row.ts - firstBucketStart) / HOUR_MS)));
+    const bucket = hourly[bucketIndex]!;
+
+    if (row.tier === "owner" || row.tier === "guest") {
+      const category = classifyFriction(row);
+      if (category !== null) {
+        tierCounts[row.tier][category] += 1;
+        if (category === "smoothOk" || category === "queuedOk") {
+          bucket[row.tier][category] += 1;
+        } else if (category !== "clientError") {
+          bucket[row.tier].pain += 1;
+        }
+      }
+      if (typeof row.queue_wait_ms === "number" && Number.isFinite(row.queue_wait_ms) && row.queue_wait_ms >= 0) {
+        queueWaits[row.tier].push(row.queue_wait_ms);
+      }
+    }
+
+    // Model switches span all tiers for admitted compute requests only (a pre-admission
+    // rejected request never swaps GPU residency); null/"none" models neither count nor reset.
+    if (row.admission === "admitted" && typeof row.model === "string" && row.model.length > 0 && row.model !== "none") {
+      if (previousModel !== null && row.model !== previousModel) bucket.modelSwitches += 1;
+      previousModel = row.model;
+    }
+  }
+
+  const byTier = {
+    owner: {
+      ...tierCounts.owner,
+      p95QueueWaitMs: queueWaits.owner.length === 0
+        ? null
+        : Math.round(percentileFromSorted([...queueWaits.owner].sort((a, b) => a - b), 95) ?? 0),
+    },
+    guest: {
+      ...tierCounts.guest,
+      p95QueueWaitMs: queueWaits.guest.length === 0
+        ? null
+        : Math.round(percentileFromSorted([...queueWaits.guest].sort((a, b) => a - b), 95) ?? 0),
+    },
+  };
+
+  return { byTier, hourly };
+}
+
 /**
  * Read the small, content-blind usage shape used by Heimdall. Only admitted requests on the M5
  * compute node are counted. No aliases, key hashes, or content leave this function; the guest
  * breakdown (INFER-771) exposes only guest token/latency aggregates by model and outcome, and
  * the performance aggregates (INFER-772) expose only outcome counts, decode throughput, and
- * prefix-cache observations.
+ * prefix-cache observations. The friction breakdown (INFER-778) exposes only outcome/error-class
+ * counts, queue-wait percentiles, and model-switch counts.
  */
 export function queryM5UsageSummary(
   db: Database.Database,
@@ -523,6 +752,7 @@ export function queryM5UsageSummary(
   const last7DaysGuestBreakdown = queryGuestBreakdown(db, calendarStart, now);
   const last24HoursPerformance = queryPerformance(db, columnNames, now - DAY_MS, now);
   const last7DaysPerformance = queryPerformance(db, columnNames, calendarStart, now);
+  const last24HoursFriction = queryFriction(db, now);
 
   const latest = db.prepare(`
     SELECT MAX(ts) AS last_used_at
@@ -566,6 +796,7 @@ export function queryM5UsageSummary(
     },
     last24HoursBySurface,
     last24HoursPerformance,
+    last24HoursFriction,
     last7Days,
     last7DaysBySurface,
     last7DaysGuestBreakdown,

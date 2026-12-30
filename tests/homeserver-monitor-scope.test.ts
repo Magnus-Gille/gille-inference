@@ -316,6 +316,7 @@ describe("read-only monitor scope (#35)", () => {
     expect(body).toHaveProperty("activeRequests");
     expect(body).toHaveProperty("last24Hours");
     expect(body).toHaveProperty("last24HoursByTier");
+    expect(body).toHaveProperty("last24HoursFriction");
     expect(body).toHaveProperty("last7Days");
     expect(body).toHaveProperty("daily");
     expect(body).toHaveProperty("filterEpoch", COMPUTE_REQUEST_FILTER_EPOCH);
