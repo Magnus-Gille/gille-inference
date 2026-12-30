@@ -9,64 +9,25 @@ import {
   validateAccountedLeaseV3,
   validateAccountedNativeScopesV3,
 } from "../src/homeserver/accounted-native-envelope-v3.js";
+import {
+  allocation as allocationValue,
+  attemptId,
+  bootId,
+  challengeValue as sharedChallengeValue,
+  configDigest as digestA,
+  releaseDigest as digestB,
+  revision,
+  uuidA,
+  uuidB,
+  uuidC,
+  workerUnit,
+} from "./fixtures/accounted-kernel-fixture-v1.js";
 
-const attemptId = "a".repeat(32);
-const parentUnit = `brokkr_accounted_${attemptId}.slice`;
-const parentPath = `/${parentUnit}`;
-const workerUnit = `brokkr-accounted-eval-${attemptId}.service`;
-const observerUnit = `brokkr-accounted-observer-${attemptId}.service`;
-const recoveryUnit = `brokkr-accounted-recovery-${attemptId}.service`;
-const bootId = "11111111-1111-4111-8111-111111111111";
-const uuidA = "22222222-2222-4222-8222-222222222222";
-const uuidB = "33333333-3333-4333-8333-333333333333";
-const uuidC = "44444444-4444-4444-8444-444444444444";
-const revision = "b".repeat(40);
-const digestA = "c".repeat(64);
-const digestB = "d".repeat(64);
-
-const workerLimits = () => ({memory_bytes: 64n * 1024n * 1024n, cpu_quota_us: 2000n, cpu_period_us: 100000n, pids_max: 4n, swap_bytes: 0n});
-const observerLimits = () => ({memory_bytes: 32n * 1024n * 1024n, cpu_quota_us: 1000n, cpu_period_us: 100000n, pids_max: 4n, swap_bytes: 0n});
-const recoveryLimits = () => ({memory_bytes: 32n * 1024n * 1024n, cpu_quota_us: 1000n, cpu_period_us: 100000n, pids_max: 4n, swap_bytes: 0n});
-const parentLimits = () => ({memory_bytes: 128n * 1024n * 1024n, cpu_quota_us: 9000n, cpu_period_us: 100000n, pids_max: 12n, swap_bytes: 0n});
-
-function identity(path: string, inode: bigint, invocation: string) {
-  return {
-    boot_id: bootId,
-    invocation_id: invocation,
-    cgroup_path: path,
-    cgroup_device: 77n,
-    cgroup_inode: inode,
-    namespace_inodes: {mnt: inode + 10n, net: inode + 11n, ipc: inode + 12n, pid: inode === 101n ? 114n : 115n},
-  };
-}
-
-function challengeValue(observed = 200n) {
-  const workerIdentity = identity(`${parentPath}/${workerUnit}`, 101n, "1".repeat(32));
-  const roles = [
-    {role: "worker" as const, unit: workerUnit, identity: workerIdentity, limits: workerLimits(), address_space_limit_bytes: 16n * 1024n * 1024n, started_boottime_lower_ns: 100n, stop_by_boottime_ns: 300n},
-    {role: "observer" as const, unit: observerUnit, identity: identity(`${parentPath}/${observerUnit}`, 102n, "2".repeat(32)), limits: observerLimits(), address_space_limit_bytes: 16n * 1024n * 1024n, started_boottime_lower_ns: 100n, stop_by_boottime_ns: 300n},
-    {role: "recovery" as const, unit: recoveryUnit, identity: identity(`${parentPath}/${recoveryUnit}`, 103n, "3".repeat(32)), limits: recoveryLimits(), address_space_limit_bytes: 16n * 1024n * 1024n, started_boottime_lower_ns: 100n, stop_by_boottime_ns: 300n},
-  ];
-  return {
-    version: 2n,
-    attempt_id: attemptId,
-    unit: workerUnit,
-    source_revision: revision,
-    release_id: digestA,
-    config_digest: digestB,
-    descriptor_digest: "7d97cb1f350f1aaa25b9abfef518f5b8f5b42af77ace1dfa49216692e42f5bde",
-    identity: workerIdentity,
-    limits: {memory_bytes: 64n * 1024n * 1024n, cpu_quota_us: 2000n, cpu_period_us: 100000n, pids_max: 4n},
-    observed_boottime_ns: observed,
-    native_envelope: {version: 1n, unit: parentUnit, cgroup_path: parentPath, cgroup_device: 77n, cgroup_inode: 100n, limits: parentLimits()},
-    native_role_scopes: roles,
-  };
-}
-
+// This suite's challenge swaps the shared release/config digests and uses a
+// 100n..300n role window; bind those overrides once instead of redefining
+// the builder.
+const challengeValue = (observed = 200n) => sharedChallengeValue({observedBoottimeNs: observed, releaseId: digestA, configDigest: digestB, startedBoottimeLowerNs: 100n, stopByBoottimeNs: 300n});
 function rawChallenge(value = challengeValue()) { return canonicalNative(value); }
-function allocationValue() {
-  return {chargedMemoryMaxBytes: 128 * 1024 * 1024, swapMaxBytes: 0, cpuQuotaMicros: 9000, cpuPeriodMicros: 100000, tasksMax: 12, addressSpaceLimitBytes: 16 * 1024 * 1024};
-}
 function expectRefusal(action: () => unknown) { expect(action).toThrow(); }
 
 it("requires the worker private PID namespace and one shared observer/recovery PID namespace", () => {
