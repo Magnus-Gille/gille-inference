@@ -90,7 +90,11 @@ const ALLOWED_SCHEMA_VERDICTS = new Set(["pass", "fail"]);
 const REQUIRED_SCHEMA_KEYS = ["verdict", "count"] as const;
 
 export function validateProbeModel(model: string): string {
-  if (!SAFE_MODEL_RE.test(model)) throw new Error("model-invalid");
+  // Reject non-strings explicitly: RegExp.test coerces its argument, so
+  // null/undefined/123/["m1"] would otherwise pass as "null"/"undefined"/"123"/"m1"
+  // and reach the network. The regex then rejects empty, whitespace-only,
+  // whitespace-padded, and otherwise malformed model strings.
+  if (typeof model !== "string" || !SAFE_MODEL_RE.test(model)) throw new Error("model-invalid");
   return model;
 }
 
@@ -426,7 +430,7 @@ export async function runResponseFormatProbe(
   models: readonly string[],
   options: ResponseFormatProbeOptions,
 ): Promise<ResponseFormatProbeReport> {
-  if (models.length === 0) throw new Error("models-required");
+  if (!Array.isArray(models) || models.length === 0) throw new Error("models-required");
   // Validate every model before the first request so a bad later entry cannot waste a partial run.
   const validatedModels = models.map((model) => validateProbeModel(model));
   const baseUrl = parseBaseUrl(options.baseUrl);
@@ -482,7 +486,7 @@ export function planResponseFormatProbe(
   mode: ResponseFormatProbeMode = "both",
   maxTokens?: number,
 ) {
-  if (models.length === 0) throw new Error("models-required");
+  if (!Array.isArray(models) || models.length === 0) throw new Error("models-required");
   if (maxTokens !== undefined) validateMaxTokens(maxTokens);
   const checks = checksForMode(mode);
   const maxTokensByCheck = Object.fromEntries(checks.map((c) => [c, maxTokensForCheck(c, maxTokens)]));
