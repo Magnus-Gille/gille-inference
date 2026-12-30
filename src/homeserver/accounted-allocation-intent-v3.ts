@@ -22,6 +22,7 @@ import * as fs from "node:fs/promises";
 import {constants} from "node:fs";
 import {ACCOUNTED_DESCRIPTOR,AccountedIssuerStorageError,canonicalNative} from "./accounted-host-issuer.js";
 import {encodeInitialAccountedIssuerFileRecord,openAccountedIssuerFileStorage} from "./accounted-issuer-file-storage.js";
+import {AccountedNativeV3Error,parseAccountedRunBindingV1} from "./accounted-native-envelope-v3.js";
 
 const hex=z.string().regex(/^[0-9a-f]{64}$(?![\s\S])/);
 const uuid=z.string().regex(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$(?![\s\S])/);
@@ -77,6 +78,109 @@ function validateState(value:unknown,hostBootId:string):State{
       && state.reservation.intentDigest===digestAccountedAllocationIntentV3(intent),"ledger_intent_binding");
   }
   return state;
+}
+
+/** Verified binding between a run binding and an allocation-intent ledger receipt. */
+export interface AccountedLeaseReceiptBindingV3 {
+  leaseId:string;ledgerRevision:string;intentDigest:string;hostBootId:string;
+  physicalEvidenceVerified:false;executionAuthorized:false;
+}
+function receiptFail(code:string):never { throw new AccountedNativeV3Error(code); }
+function isRecord(value:unknown):value is Record<string,unknown> {
+  return value!==null && typeof value==="object" && !Array.isArray(value);
+}
+function hexField(value:unknown,missingCode:string,invalidCode:string):string {
+  if(value===undefined||value===null)receiptFail(missingCode);
+  if(typeof value!=="string"||!/^[0-9a-f]{64}$/.test(value))receiptFail(invalidCode);
+  return value;
+}
+function uuidField(value:unknown,missingCode:string,invalidCode:string):string {
+  if(value===undefined||value===null)receiptFail(missingCode);
+  if(typeof value!=="string"||!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(value))receiptFail(invalidCode);
+  return value;
+}
+/**
+ * Fail-closed binding between a run's `lease_id`/`ledger_revision` and an
+ * allocation-intent ledger receipt. This is the only place that check exists:
+ * `parseAccountedRunBindingV1`, `validateAccountedLeaseV3` and the cgroup
+ * channel validate the binding's shape and windows, but none of them knows
+ * which ledger reservation (if any) the binding claims.
+ *
+ * The receipt must carry the reservation itself (the shape returned by
+ * `ledger.read()`, or a `reserve()` receipt merged with its reservation):
+ * a bare `reserve()` receipt proves only that *some* intent was persisted,
+ * not that it is this run's intent, so it is refused. The intent digest is
+ * recomputed from the reservation's intent, so a forged or swapped receipt
+ * whose digest was not computed over its own intent is refused even when
+ * every other field is internally consistent. When a receipt-level field
+ * (`ledgerRevision`/`ledger_revision`, `hostBootId`/`host_boot_id`,
+ * `intentDigest`/`intent_digest`, `lease_id`) is present it must agree with
+ * the reservation; when it is absent the reservation is authoritative.
+ * Every mismatch, missing field, or malformed value throws
+ * `AccountedNativeV3Error` with a `lease_receipt_*` code; this function
+ * never returns a partial or best-effort result.
+ */
+export function verifyAccountedAllocationIntentReceiptV3(binding:unknown,receipt:unknown):AccountedLeaseReceiptBindingV3 {
+  let run;
+  try {
+    run=parseAccountedRunBindingV1(typeof binding==="string"?binding:canonicalNative(binding));
+  } catch {
+    receiptFail("lease_receipt_binding_invalid");
+  }
+  let parsedReceipt:unknown;
+  try { parsedReceipt=snapshot(receipt); } catch { receiptFail("lease_receipt_invalid"); }
+  if(!isRecord(parsedReceipt))receiptFail("lease_receipt_invalid");
+  // A reserve() receipt that is not a successful reservation binds nothing.
+  if("status" in parsedReceipt && parsedReceipt.status!=="reserved")receiptFail("lease_receipt_not_reserved");
+  if("reason" in parsedReceipt && parsedReceipt.reason!=="intent_persisted")receiptFail("lease_receipt_not_reserved");
+  if("attemptConsumed" in parsedReceipt && parsedReceipt.attemptConsumed!==true)receiptFail("lease_receipt_attempt_not_consumed");
+  if("actualAllocationVerified" in parsedReceipt && parsedReceipt.actualAllocationVerified!==false)receiptFail("lease_receipt_authority_claim");
+  if("executionAuthorized" in parsedReceipt && parsedReceipt.executionAuthorized!==false)receiptFail("lease_receipt_authority_claim");
+  if(!isRecord(parsedReceipt.reservation))receiptFail("lease_receipt_reservation_missing");
+  const reservation=parsedReceipt.reservation;
+  if(!isRecord(reservation.intent))receiptFail("lease_receipt_reservation_intent_missing");
+  let intent:Intent;
+  try { intent=validateIntent(reservation.intent); } catch { receiptFail("lease_receipt_intent_invalid"); }
+  const intentDigestCandidates=[reservation.intentDigest,parsedReceipt.intentDigest,parsedReceipt.intent_digest]
+    .filter(value=>value!==undefined&&value!==null);
+  if(intentDigestCandidates.length===0)receiptFail("lease_receipt_intent_digest_missing");
+  const intentDigest=hexField(intentDigestCandidates[0],"lease_receipt_intent_digest_missing","lease_receipt_intent_digest_invalid");
+  if(intentDigestCandidates.some(value=>value!==intentDigest))receiptFail("lease_receipt_intent_digest_mismatch");
+  if(intentDigest!==digestAccountedAllocationIntentV3(intent))receiptFail("lease_receipt_intent_digest_mismatch");
+  const ledgerRevision=hexField(parsedReceipt.ledgerRevision??parsedReceipt.ledger_revision,
+    "lease_receipt_ledger_revision_missing","lease_receipt_ledger_revision_invalid");
+  if(ledgerRevision!==run.ledger_revision)receiptFail("lease_receipt_ledger_revision_mismatch");
+  const receiptHostBootId=parsedReceipt.hostBootId??parsedReceipt.host_boot_id;
+  if(receiptHostBootId!==undefined&&receiptHostBootId!==null) {
+    const hostBootId=uuidField(receiptHostBootId,"lease_receipt_host_boot_id_missing","lease_receipt_host_boot_id_invalid");
+    if(hostBootId!==intent.host_boot_id)receiptFail("lease_receipt_host_boot_id_mismatch");
+  }
+  if(intent.host_boot_id!==run.boot_id)receiptFail("lease_receipt_host_boot_id_mismatch");
+  for(const leaseCandidate of [parsedReceipt.lease_id,reservation.lease_id]) {
+    if(leaseCandidate!==undefined&&leaseCandidate!==null) {
+      hexField(leaseCandidate,"lease_receipt_lease_id_missing","lease_receipt_lease_id_invalid");
+      if(leaseCandidate!==intent.lease_id)receiptFail("lease_receipt_lease_id_mismatch");
+    }
+  }
+  if(intent.lease_id!==run.lease_id)receiptFail("lease_receipt_lease_id_mismatch");
+  // The remaining binding fields must describe the same reservation, not
+  // merely a lease with the same id: a swapped intent with a recomputed
+  // digest still fails here if it belongs to another mandate/attempt/window.
+  if(run.mandate_id!==intent.mandate_id||run.native_attempt_id!==intent.native_attempt_id
+    ||run.request_id!==intent.request_id||run.policy_attempt_id!==intent.policy_attempt_id
+    ||run.brokkr_source_revision!==intent.brokkr_source_revision
+    ||run.brokkr_config_digest!==intent.brokkr_config_digest
+    ||run.brokkr_release_digest!==intent.brokkr_release_digest
+    ||run.descriptor_digest!==intent.descriptor_digest
+    ||run.issuer_release_digest!==intent.issuer_release_digest
+    ||run.producer_release_digest!==intent.producer_release_digest
+    ||run.producer_config_digest!==intent.producer_config_digest
+    ||run.allocated_from_boottime_ns!==BigInt(intent.allocated_from_boottime_ns)
+    ||run.allocated_until_boottime_ns!==BigInt(intent.allocated_until_boottime_ns)) {
+    receiptFail("lease_receipt_binding_mismatch");
+  }
+  return Object.freeze({leaseId:run.lease_id,ledgerRevision:run.ledger_revision,intentDigest,
+    hostBootId:run.boot_id,physicalEvidenceVerified:false as const,executionAuthorized:false as const});
 }
 
 /** Pure initial bytes only. Installation must create and authenticate them

@@ -10,6 +10,7 @@ import {
   digestAccountedNativeEnvelopeV3,digestAccountedNativeRoleScopesV3,
   validateAccountedNativeScopesV3,type AccountedAggregateLimitsV3,
 } from "./accounted-native-envelope-v3.js";
+import {verifyAccountedAllocationIntentReceiptV3} from "./accounted-allocation-intent-v3.js";
 
 const digest=z.string().regex(/^[0-9a-f]{64}$(?![\s\S])/);
 const attempt=z.string().regex(/^[0-9a-f]{32}$(?![\s\S])/);
@@ -29,11 +30,20 @@ export function parseCgroupChannelV1(raw:string){return envelope.parse(native(ra
 
 export interface CgroupChannelExpectationV1 {
   challengeJson:string;runBindingJson:string;allocation:AccountedAggregateLimitsV3;nowNs:bigint;maximumAgeNs:bigint;
+  /** Allocation-intent ledger receipt (the `ledger.read()` view, or a
+   * `reserve()` receipt merged with its reservation). When supplied, the
+   * run binding's `lease_id`/`ledger_revision` must match the receipt's
+   * reservation, failing closed on any mismatch or missing field; when
+   * omitted, existing callers keep their previous behaviour. */
+  allocationIntentReceipt?:unknown;
 }
 export function validateCgroupChannelV1(raw:string,expected:CgroupChannelExpectationV1){
   const packet=parseCgroupChannelV1(raw),value=packet.value;
   const challenge=validateAccountedNativeScopesV3(expected.challengeJson,expected.allocation).challenge,
     run=parseAccountedRunBindingV1(expected.runBindingJson);
+  if(expected.allocationIntentReceipt!==undefined) {
+    verifyAccountedAllocationIntentReceiptV3(run,expected.allocationIntentReceipt);
+  }
   need(typeof expected.nowNs==="bigint" && expected.nowNs>=0n && expected.nowNs<2n**63n
     && typeof expected.maximumAgeNs==="bigint" && expected.maximumAgeNs>0n && expected.maximumAgeNs<=5000000000n,"cgroup_clock_bounds");
   const challengeDigest=createHash("sha256").update(expected.challengeJson).digest("hex");
