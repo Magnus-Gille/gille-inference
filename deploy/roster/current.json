@@ -1,12 +1,12 @@
 {
-  "ticket": "INFER-744",
-  "action": "replace",
-  "spec": "deploy/specs/muse-glimmer-1.5-30b.yaml",
+  "ticket": "INFER-768",
+  "action": "add",
+  "spec": "deploy/specs/muse-glimmer-1.5-30b-thinkingless.yaml",
   "resolve": {
     "/operator-resolve/models/": "/home/magnus/models/",
     "/operator-resolve/llama-runtime/": "/home/magnus/llama.cpp/"
   },
-  "ggufSha256": "ded20b3bb3e98b9872a53e6e4c59b4b2e4c77d793c9559ac5c534d415addeb91",
+  "ggufSha256": "0acd1cb62b6f9cbfd421e7ddaf9306a12818931addf1278238d7401f69dae5c2",
   "mmprojSha256": "c4710bf65bd1434e801932207a8912944b0b00153c748949fd76b266f7e5eb48",
   "draftSha256": "f60ab6dee1087d830cea161e8b9aa0190fe4e1dd857a78caa892aa2664f461d2",
   "runtimeCommit": "055a5ff6dc75d2d1bd8b98ea808ee3dac367a904",

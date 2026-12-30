@@ -65,10 +65,10 @@ const COMMIT = "74e7f44650e264c311e777cd894e24f9847dc050";
 describe("roster config", () => {
   it("parses the reviewed live config and resolves its spec", () => {
     const current = parseRosterConfig(CURRENT_TEXT);
-    // INFER-744: Muse Glimmer 1.5 30B with Meta's DFlash drafter.
-    expect(current).toMatchObject({ ticket: "INFER-744", action: "replace", spec: "deploy/specs/muse-glimmer-1.5-30b.yaml", maxServed: 26, grantOnly: false });
+    // INFER-768: Muse Glimmer 1.5 30B Thinkingless side-by-side with muse-glimmer-1.5-30b and Meta's DFlash drafter.
+    expect(current).toMatchObject({ ticket: "INFER-768", action: "add", spec: "deploy/specs/muse-glimmer-1.5-30b-thinkingless.yaml", maxServed: 26, grantOnly: false });
     expect(resolvedRosterSpec(readFileSync(new URL(`../${current.spec}`, import.meta.url), "utf8"), current)).toMatchObject({
-      key: "muse-glimmer-1.5-30b",
+      key: "muse-glimmer-1.5-30b-thinkingless",
       api: "chat",
       specType: "draft-dflash",
       specDraftNMax: 6,
@@ -279,13 +279,13 @@ describe("spec resolution", () => {
     expect(() => resolvedRosterSpec(SPEC_TEXT, other)).toThrow(/runtimeCommit/);
   });
 
-  it("pins, verifies, rejects split files, and attests llama.cpp draft_model and mmproj (INFER-744)", async () => {
-    const glimmerSpecText = readFileSync(new URL("../deploy/specs/muse-glimmer-1.5-30b.yaml", import.meta.url), "utf8");
+  it("pins, verifies, rejects split files, and attests llama.cpp draft_model and mmproj (INFER-768)", async () => {
+    const glimmerSpecText = readFileSync(new URL("../deploy/specs/muse-glimmer-1.5-30b-thinkingless.yaml", import.meta.url), "utf8");
     const current = parseRosterConfig(CURRENT_TEXT);
-    expect(current.ticket).toBe("INFER-744");
-    expect(current.action).toBe("replace");
-    expect(current.spec).toBe("deploy/specs/muse-glimmer-1.5-30b.yaml");
-    expect(current.ggufSha256).toBe("ded20b3bb3e98b9872a53e6e4c59b4b2e4c77d793c9559ac5c534d415addeb91");
+    expect(current.ticket).toBe("INFER-768");
+    expect(current.action).toBe("add");
+    expect(current.spec).toBe("deploy/specs/muse-glimmer-1.5-30b-thinkingless.yaml");
+    expect(current.ggufSha256).toBe("0acd1cb62b6f9cbfd421e7ddaf9306a12818931addf1278238d7401f69dae5c2");
     expect(current.mmprojSha256).toBe("c4710bf65bd1434e801932207a8912944b0b00153c748949fd76b266f7e5eb48");
     expect(current.draftSha256).toBe("f60ab6dee1087d830cea161e8b9aa0190fe4e1dd857a78caa892aa2664f461d2");
     expect(current.runtimeCommit).toBe("055a5ff6dc75d2d1bd8b98ea808ee3dac367a904");
@@ -296,7 +296,7 @@ describe("spec resolution", () => {
     expect(spec.ngld).toBe(999);
     expect(spec.draftModel).toBe("/home/magnus/models/staging/infer-647-glimmer15-int4/dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf");
     expect(artifactPaths(spec)).toEqual([
-      "/home/magnus/models/muse-glimmer-1.5-30b/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+      "/home/magnus/models/muse-glimmer-1.5-30b-thinkingless/Muse-Glimmer-1.5-30B-Thinkingless-Q4_K_M.gguf",
       "/home/magnus/llama.cpp/releases/055a5ff6dc75d2d1bd8b98ea808ee3dac367a904/bin/llama-server",
       "/home/magnus/models/muse-glimmer-1.5-30b/mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf",
       "/home/magnus/models/staging/infer-647-glimmer15-int4/dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
@@ -304,15 +304,15 @@ describe("spec resolution", () => {
 
     const att = attestationFor({ spec, config: current, specSha256: "b".repeat(64), at: new Date("2026-12-30T10:00:00Z") });
     expect(att).toMatchObject({
-      model: "muse-glimmer-1.5-30b",
-      ggufFile: "Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+      model: "muse-glimmer-1.5-30b-thinkingless",
+      ggufFile: "Muse-Glimmer-1.5-30B-Thinkingless-Q4_K_M.gguf",
       ggufSha256: current.ggufSha256,
       mmprojFile: "mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf",
       mmprojSha256: current.mmprojSha256,
       draftFile: "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
       draftSha256: current.draftSha256,
       runtimeCommit: current.runtimeCommit,
-      ticket: "INFER-744",
+      ticket: "INFER-768",
     });
     expect(JSON.stringify(att)).not.toContain("/home/");
 
