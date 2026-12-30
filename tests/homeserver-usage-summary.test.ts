@@ -53,6 +53,11 @@ function insert(over: Partial<{
   route: string;
   status: number;
   outcome: string;
+  errorClass: string | null;
+  promptTokens: number | null;
+  completionTokens: number | null;
+  totalTokens: number | null;
+  queueWaitMs: number | null;
   totalMs: number;
   admission: string | null;
   model: string;
@@ -66,6 +71,11 @@ function insert(over: Partial<{
     route: "/v1/chat/completions",
     status: 200,
     outcome: "ok",
+    errorClass: null,
+    promptTokens: null,
+    completionTokens: null,
+    totalTokens: null,
+    queueWaitMs: null,
     totalMs: 1_000,
     admission: "admitted",
     model: "mellum",
@@ -73,9 +83,11 @@ function insert(over: Partial<{
   };
   db.prepare(`
     INSERT INTO request_log
-      (id, ts, alias, tier, model, node, route, status, outcome, total_ms, admission)
+      (id, ts, alias, tier, model, node, route, status, outcome, error_class,
+       prompt_tokens, completion_tokens, total_tokens, queue_wait_ms, total_ms, admission)
     VALUES
-      (@id, @ts, @alias, @tier, @model, @node, @route, @status, @outcome, @totalMs, @admission)
+      (@id, @ts, @alias, @tier, @model, @node, @route, @status, @outcome, @errorClass,
+       @promptTokens, @completionTokens, @totalTokens, @queueWaitMs, @totalMs, @admission)
   `).run(row);
 }
 
@@ -193,10 +205,12 @@ describe("queryM5UsageSummary", () => {
       "last24HoursByTier",
       "last7Days",
       "last7DaysBySurface",
+      "last7DaysGuestBreakdown",
       "lastUsedAt",
     ]);
     expect(json).not.toContain("private-operator-alias");
-    expect(json).not.toMatch(/alias|key|hash|token|prompt|response|content|model/i);
+    // Aggregate field names (byModel, promptTokens, …) are allowed; identity/content keys are not.
+    expect(json).not.toMatch(/"alias"|"keyHash"|"key_hash"|"principal"|"principalId"|"ipAddress"|"prompt"|"response"|"content"|"toolCall"|"tool_calls"/i);
   });
 
   it("splits 24h and 7d usage by workload surface (directApi, mcp, delegate, harness)", () => {
@@ -275,5 +289,133 @@ describe("queryM5UsageSummary", () => {
       harness: { requests: 0, requestTimeMs: 0 },
     });
     expect(summary.last7DaysBySurface).toEqual(summary.last24HoursBySurface);
+  });
+
+  it("returns empty guest breakdown arrays when there is no guest traffic in the window", () => {
+    insert({ tier: "owner", alias: "private-owner" });
+    insert({ tier: null, alias: "legacy-caller" });
+    // Guest traffic outside the 7-day window must not leak into the breakdown.
+    insert({ tier: "guest", alias: "private-guest", ts: NOW - 8 * DAY_MS, totalMs: 9_000 });
+
+    const summary = queryM5UsageSummary(db, { now: NOW, days: 7 });
+
+    expect(summary.last7DaysGuestBreakdown).toEqual({ byModel: [], byOutcome: [] });
+  });
+
+  it("aggregates guest traffic by model with token sums and p50/p95 latencies, ignoring other tiers", () => {
+    const guest = (over: Parameters<typeof insert>[0]) => insert({ tier: "guest", alias: "private-guest", ...over });
+    // alpha: 3 rows — median is the middle value, p95 interpolates 90% of the way to the max.
+    guest({ model: "alpha", totalMs: 100, queueWaitMs: 10, promptTokens: 10, completionTokens: 1, totalTokens: 11 });
+    guest({ model: "alpha", totalMs: 200, queueWaitMs: 20, promptTokens: 20, completionTokens: 2, totalTokens: 22 });
+    guest({ model: "alpha", totalMs: 300, queueWaitMs: 30, promptTokens: 30, completionTokens: 3, totalTokens: 33 });
+    // beta: 3 rows, tying alpha on requests so model-asc ordering decides.
+    guest({ model: "beta", totalMs: 1_000, queueWaitMs: 100, promptTokens: 100, completionTokens: 10, totalTokens: 110 });
+    guest({ model: "beta", totalMs: 2_000, queueWaitMs: 200, promptTokens: 200, completionTokens: 20, totalTokens: 220 });
+    guest({ model: "beta", totalMs: 3_000, queueWaitMs: 300, promptTokens: 300, completionTokens: 30, totalTokens: 330 });
+    // gamma: single row with no queue wait or token counts recorded.
+    guest({ model: "gamma", totalMs: 500 });
+    // Distractors that must be ignored: owner/other tiers, stale guest rows, non-admitted guest rows.
+    insert({ tier: "owner", alias: "private-owner", model: "alpha", totalMs: 99_000, queueWaitMs: 99_000, promptTokens: 9_999, completionTokens: 9_999, totalTokens: 19_998 });
+    insert({ tier: null, alias: "legacy-caller", model: "alpha", totalMs: 88_000, queueWaitMs: 88_000, promptTokens: 8_888, completionTokens: 8_888, totalTokens: 17_776 });
+    guest({ model: "alpha", ts: NOW - 8 * DAY_MS, totalMs: 77_000, queueWaitMs: 77_000, promptTokens: 7_777, completionTokens: 7_777, totalTokens: 15_554 });
+    guest({ model: "alpha", admission: "busy", status: 503, outcome: "busy", totalMs: 66_000, queueWaitMs: 66_000, promptTokens: 6_666, completionTokens: 6_666, totalTokens: 13_332 });
+
+    const summary = queryM5UsageSummary(db, { now: NOW, days: 7 });
+
+    expect(summary.last7DaysGuestBreakdown.byModel).toEqual([
+      {
+        model: "alpha", requests: 3, promptTokens: 60, completionTokens: 6, totalTokens: 66,
+        medianTotalMs: 200, p95TotalMs: 290, medianQueueWaitMs: 20, p95QueueWaitMs: 29,
+      },
+      {
+        model: "beta", requests: 3, promptTokens: 600, completionTokens: 60, totalTokens: 660,
+        medianTotalMs: 2_000, p95TotalMs: 2_900, medianQueueWaitMs: 200, p95QueueWaitMs: 290,
+      },
+      {
+        model: "gamma", requests: 1, promptTokens: 0, completionTokens: 0, totalTokens: 0,
+        medianTotalMs: 500, p95TotalMs: 500, medianQueueWaitMs: null, p95QueueWaitMs: null,
+      },
+    ]);
+  });
+
+  it("counts guest outcomes by outcome and errorClass, sorted by requests then outcome then errorClass", () => {
+    const guest = (over: Parameters<typeof insert>[0]) => insert({ tier: "guest", alias: "private-guest", ...over });
+    guest({ outcome: "error", errorClass: "timeout" });
+    guest({ outcome: "error", errorClass: "timeout" });
+    guest({ outcome: "error", errorClass: "timeout" });
+    guest({ outcome: "ok", errorClass: null });
+    guest({ outcome: "ok", errorClass: null });
+    guest({ outcome: "error", errorClass: "upstream_unavailable" });
+    guest({ outcome: "error", errorClass: null });
+    guest({ outcome: "busy", errorClass: null });
+    // Owner rows with the same outcomes must not be counted.
+    insert({ tier: "owner", alias: "private-owner", outcome: "error", errorClass: "timeout" });
+    insert({ tier: "owner", alias: "private-owner", outcome: "ok", errorClass: null });
+
+    const summary = queryM5UsageSummary(db, { now: NOW, days: 7 });
+
+    expect(summary.last7DaysGuestBreakdown.byOutcome).toEqual([
+      { outcome: "error", errorClass: "timeout", requests: 3 },
+      { outcome: "ok", errorClass: null, requests: 2 },
+      { outcome: "busy", errorClass: null, requests: 1 },
+      { outcome: "error", errorClass: null, requests: 1 },
+      { outcome: "error", errorClass: "upstream_unavailable", requests: 1 },
+    ]);
+  });
+
+  it("keeps the guest breakdown strictly content-blind: no identity or content keys or values", () => {
+    insert({
+      tier: "guest", alias: "private-guest-alias-771", model: "alpha",
+      outcome: "error", errorClass: "timeout", totalMs: 250, queueWaitMs: 25,
+      promptTokens: 42, completionTokens: 7, totalTokens: 49,
+    });
+    insert({ tier: "owner", alias: "private-owner-alias-771", model: "alpha", totalMs: 250 });
+
+    const summary = queryM5UsageSummary(db, { now: NOW, days: 7 });
+    const breakdown = summary.last7DaysGuestBreakdown;
+    const serialized = JSON.stringify(breakdown);
+
+    // No identifying values anywhere in the serialized breakdown.
+    expect(serialized).not.toContain("private-guest-alias-771");
+    expect(serialized).not.toContain("private-owner-alias-771");
+    expect(serialized).not.toMatch(/"alias"|"keyHash"|"key_hash"|"principal"|"principalId"|"ipAddress"|"ip"|"prompt"|"response"|"content"|"toolCall"|"tool_calls"/i);
+
+    // The key set is exactly the aggregate shape — nothing else can appear, present or future.
+    const collectKeys = (value: unknown, into: Set<string>): void => {
+      if (Array.isArray(value)) {
+        for (const item of value) collectKeys(item, into);
+      } else if (value !== null && typeof value === "object") {
+        for (const [key, child] of Object.entries(value)) {
+          into.add(key);
+          collectKeys(child, into);
+        }
+      }
+    };
+    const keys = new Set<string>();
+    collectKeys(breakdown, keys);
+    expect([...keys].sort()).toEqual([
+      "byModel",
+      "byOutcome",
+      "completionTokens",
+      "errorClass",
+      "medianQueueWaitMs",
+      "medianTotalMs",
+      "model",
+      "outcome",
+      "p95QueueWaitMs",
+      "p95TotalMs",
+      "promptTokens",
+      "requests",
+      "totalTokens",
+    ]);
+    for (const entry of breakdown.byModel) {
+      expect(Object.keys(entry).sort()).toEqual([
+        "completionTokens", "medianQueueWaitMs", "medianTotalMs", "model", "p95QueueWaitMs",
+        "p95TotalMs", "promptTokens", "requests", "totalTokens",
+      ]);
+    }
+    for (const entry of breakdown.byOutcome) {
+      expect(Object.keys(entry).sort()).toEqual(["errorClass", "outcome", "requests"]);
+    }
   });
 });

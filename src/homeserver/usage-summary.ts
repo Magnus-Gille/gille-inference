@@ -41,6 +41,39 @@ export interface M5UsageBySurface {
   harness: UsageWindow;
 }
 
+/** One guest-only, content-blind per-model aggregate for the trailing 7-day window (INFER-771). */
+export interface GuestModelBreakdown {
+  model: string;
+  requests: number;
+  promptTokens: number;
+  completionTokens: number;
+  totalTokens: number;
+  /** Linear-interpolation percentile over finite `total_ms` values; null when none are recorded. */
+  medianTotalMs: number | null;
+  p95TotalMs: number | null;
+  /** Linear-interpolation percentile over finite `queue_wait_ms` values; null when none are recorded. */
+  medianQueueWaitMs: number | null;
+  p95QueueWaitMs: number | null;
+}
+
+/** One guest-only outcome/error-class aggregate for the trailing 7-day window (INFER-771). */
+export interface GuestOutcomeBreakdown {
+  outcome: string;
+  /** `error_class` as recorded, or null when the row carried none. */
+  errorClass: string | null;
+  requests: number;
+}
+
+/**
+ * Guest-only telemetry breakdown (INFER-771). Strictly content-blind: only model, outcome,
+ * error class, token counts, and latency aggregates leave this shape — never prompts, responses,
+ * tool calls, key aliases, principal IDs, IP addresses, or any user-identifying label.
+ */
+export interface GuestBreakdown {
+  byModel: GuestModelBreakdown[];
+  byOutcome: GuestOutcomeBreakdown[];
+}
+
 export interface M5UsageSummary {
   generatedAt: string;
   /** Shared compute-request filter epoch; historical epochs are not directly comparable. */
@@ -55,6 +88,8 @@ export interface M5UsageSummary {
   last7Days: UsageWindow;
   /** Content-blind workload-surface split for the same calendar-day window as last7Days (INFER-761). */
   last7DaysBySurface: M5UsageBySurface;
+  /** Guest-only content-blind breakdown for the same calendar-day window as last7Days (INFER-771). */
+  last7DaysGuestBreakdown: GuestBreakdown;
   /** Newest day first. Zero-activity days are present explicitly. */
   daily: DailyM5Usage[];
 }
@@ -155,10 +190,119 @@ function windowOf(row: DbUsageWindow): UsageWindow {
   };
 }
 
+/** Linear-interpolation percentile (numpy "linear"); null when no finite values are present. */
+function percentile(values: number[], p: number): number | null {
+  const sorted = values.filter(Number.isFinite).sort((a, b) => a - b);
+  if (sorted.length === 0) return null;
+  if (sorted.length === 1) return sorted[0]!;
+  const rank = (p / 100) * (sorted.length - 1);
+  const lo = Math.floor(rank);
+  const hi = Math.ceil(rank);
+  if (lo === hi) return sorted[lo]!;
+  return sorted[lo]! + (rank - lo) * (sorted[hi]! - sorted[lo]!);
+}
+
+function finiteOrZero(value: number | null | undefined): number {
+  return typeof value === "number" && Number.isFinite(value) ? value : 0;
+}
+
+interface DbGuestRow {
+  model: string;
+  outcome: string;
+  error_class: string | null;
+  prompt_tokens: number | null;
+  completion_tokens: number | null;
+  total_tokens: number | null;
+  queue_wait_ms: number | null;
+  total_ms: number;
+}
+
+/**
+ * Guest-only, content-blind breakdown over admitted M5 compute rows in `[since, now]`.
+ * Only the aggregate columns above are selected — alias, key hash, and any content-bearing
+ * columns never enter this function, so no identity or content can leak into the result.
+ */
+function queryGuestBreakdown(db: Database.Database, since: number, now: number): GuestBreakdown {
+  const rows = db.prepare(`
+    SELECT model, outcome, error_class, prompt_tokens, completion_tokens, total_tokens,
+           queue_wait_ms, total_ms
+    FROM request_log
+    WHERE ${COMPUTE_REQUEST_FILTER_SQL}
+      AND tier = 'guest'
+      AND ts >= @since
+      AND ts <= @now
+  `).all({ since, now }) as DbGuestRow[];
+
+  interface ModelAccumulator {
+    requests: number;
+    promptTokens: number;
+    completionTokens: number;
+    totalTokens: number;
+    totalMsValues: number[];
+    queueWaitValues: number[];
+  }
+  const byModelMap = new Map<string, ModelAccumulator>();
+  const byOutcomeMap = new Map<string, GuestOutcomeBreakdown>();
+
+  for (const row of rows) {
+    const model = byModelMap.get(row.model) ?? {
+      requests: 0,
+      promptTokens: 0,
+      completionTokens: 0,
+      totalTokens: 0,
+      totalMsValues: [] as number[],
+      queueWaitValues: [] as number[],
+    };
+    model.requests += 1;
+    model.promptTokens += finiteOrZero(row.prompt_tokens);
+    model.completionTokens += finiteOrZero(row.completion_tokens);
+    // Prefer the recorded total; fall back to prompt + completion when it was not recorded.
+    model.totalTokens += typeof row.total_tokens === "number" && Number.isFinite(row.total_tokens)
+      ? row.total_tokens
+      : finiteOrZero(row.prompt_tokens) + finiteOrZero(row.completion_tokens);
+    if (Number.isFinite(row.total_ms)) model.totalMsValues.push(row.total_ms);
+    if (typeof row.queue_wait_ms === "number" && Number.isFinite(row.queue_wait_ms)) {
+      model.queueWaitValues.push(row.queue_wait_ms);
+    }
+    byModelMap.set(row.model, model);
+
+    const outcomeKey = JSON.stringify([row.outcome, row.error_class]);
+    const outcome = byOutcomeMap.get(outcomeKey) ?? {
+      outcome: row.outcome,
+      errorClass: row.error_class,
+      requests: 0,
+    };
+    outcome.requests += 1;
+    byOutcomeMap.set(outcomeKey, outcome);
+  }
+
+  const byModel: GuestModelBreakdown[] = [...byModelMap.entries()]
+    .map(([model, acc]) => ({
+      model,
+      requests: acc.requests,
+      promptTokens: acc.promptTokens,
+      completionTokens: acc.completionTokens,
+      totalTokens: acc.totalTokens,
+      medianTotalMs: percentile(acc.totalMsValues, 50),
+      p95TotalMs: percentile(acc.totalMsValues, 95),
+      medianQueueWaitMs: percentile(acc.queueWaitValues, 50),
+      p95QueueWaitMs: percentile(acc.queueWaitValues, 95),
+    }))
+    .sort((a, b) => b.requests - a.requests || (a.model < b.model ? -1 : a.model > b.model ? 1 : 0));
+
+  const byOutcome: GuestOutcomeBreakdown[] = [...byOutcomeMap.values()].sort(
+    (a, b) => b.requests - a.requests
+      || (a.outcome < b.outcome ? -1 : a.outcome > b.outcome ? 1 : 0)
+      || ((a.errorClass ?? "") < (b.errorClass ?? "") ? -1 : (a.errorClass ?? "") > (b.errorClass ?? "") ? 1 : 0),
+  );
+
+  return { byModel, byOutcome };
+}
+
 /**
  * Read the small, content-blind usage shape used by Heimdall. Only admitted requests on the M5
- * compute node are counted. No aliases, key hashes, content, tokens, or per-model dimensions leave
- * this function.
+ * compute node are counted. No aliases, key hashes, or content leave this function; the guest
+ * breakdown (INFER-771) exposes only guest token/latency aggregates by model and outcome.
  */
 export function queryM5UsageSummary(
   db: Database.Database,
@@ -218,6 +362,7 @@ export function queryM5UsageSummary(
   const hasWorkloadSurfaceCol = cols.some((c) => c.name === "workload_surface");
   const last24HoursBySurface = queryUsageBySurface(db, hasWorkloadSurfaceCol, now - DAY_MS, now);
   const last7DaysBySurface = queryUsageBySurface(db, hasWorkloadSurfaceCol, calendarStart, now);
+  const last7DaysGuestBreakdown = queryGuestBreakdown(db, calendarStart, now);
 
   const latest = db.prepare(`
     SELECT MAX(ts) AS last_used_at
@@ -262,6 +407,7 @@ export function queryM5UsageSummary(
     last24HoursBySurface,
     last7Days,
     last7DaysBySurface,
+    last7DaysGuestBreakdown,
     daily,
   };
 }
