@@ -3043,3 +3043,170 @@ describe("whole-job budget dispatch", () => {
     }
   });
 });
+
+describe("gateway fallback failover (INFER-769)", () => {
+  const PRIMARY = "https://primary.invalid";
+  const FALLBACK = "https://fallback.invalid";
+
+  function fallbackClient(fetchImpl: typeof globalThis.fetch, extra: Record<string, unknown> = {}) {
+    return createM5Client({
+      gatewayUrl: PRIMARY,
+      fallbackGatewayUrl: FALLBACK,
+      profile: "codex",
+      credentialStore: { resolve: async () => SECRET },
+      fetch: fetchImpl,
+      ...extra,
+    });
+  }
+
+  it("uses the primary URL and never calls the fallback when it succeeds", async () => {
+    const urls: string[] = [];
+    const client = await fallbackClient(async (input) => {
+      urls.push(String(input));
+      return rpcResult(1, tools(["list_models"]));
+    });
+
+    await expect(
+      client.rpc({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+    ).resolves.toMatchObject({ id: 1, result: { tools: [{ name: "list_models" }] } });
+    expect(urls).toEqual([`${PRIMARY}/mcp`]);
+  });
+
+  it.each([
+    ["connect timeout", Object.assign(new Error("connect timed out"), { code: "UND_ERR_CONNECT_TIMEOUT" })],
+    ["connection refused", Object.assign(new Error("connection refused"), { code: "ECONNREFUSED" })],
+    ["DNS failure", Object.assign(new Error("getaddrinfo ENOTFOUND"), { code: "ENOTFOUND" })],
+    ["generic fetch failure", new TypeError("fetch failed")],
+  ])("falls back to fallbackGatewayUrl on a pre-response %s", async (_label, primaryError) => {
+    const urls: string[] = [];
+    const client = await fallbackClient(async (input) => {
+      urls.push(String(input));
+      if (String(input).startsWith(PRIMARY)) throw primaryError;
+      return rpcResult(1, tools(["list_models"]));
+    });
+
+    await expect(
+      client.rpc({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+    ).resolves.toMatchObject({ id: 1, result: { tools: [{ name: "list_models" }] } });
+    expect(urls).toEqual([`${PRIMARY}/mcp`, `${FALLBACK}/mcp`]);
+  });
+
+  it("falls back when the primary connect times out via the abort deadline", async () => {
+    vi.useFakeTimers();
+    try {
+      const urls: string[] = [];
+      const client = await fallbackClient(async (input, init) => {
+        urls.push(String(input));
+        if (String(input).startsWith(PRIMARY)) {
+          return new Promise((_resolve, reject) => {
+            init?.signal?.addEventListener(
+              "abort",
+              () => reject(new DOMException("connect aborted", "AbortError")),
+              { once: true },
+            );
+          });
+        }
+        return rpcResult(1, tools(["list_models"]));
+      }, { timeoutMs: 1_000 });
+
+      const pending = client.rpc({ jsonrpc: "2.0", id: 1, method: "tools/list" });
+      const assertion = expect(pending).resolves.toMatchObject({
+        id: 1,
+        result: { tools: [{ name: "list_models" }] },
+      });
+      await vi.advanceTimersByTimeAsync(1_000);
+      await assertion;
+      expect(urls).toEqual([`${PRIMARY}/mcp`, `${FALLBACK}/mcp`]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("classifies the fallback failure when both origins fail at the transport layer", async () => {
+    const urls: string[] = [];
+    const client = await fallbackClient(async (input) => {
+      urls.push(String(input));
+      throw Object.assign(new Error("connection refused"), { code: "ECONNREFUSED" });
+    });
+
+    await expect(
+      client.rpc({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+    ).rejects.toMatchObject({
+      code: "network_failure",
+      diagnosticCode: "connection_refused",
+    });
+    expect(urls).toEqual([`${PRIMARY}/mcp`, `${FALLBACK}/mcp`]);
+  });
+
+  it.each([
+    [401, "rejected_credential"],
+    [403, "rejected_credential"],
+    [429, "upstream_http_error"],
+    [503, "upstream_http_error"],
+  ])("does not fall back on HTTP %s (fail-closed)", async (status, code) => {
+    const urls: string[] = [];
+    const client = await fallbackClient(async (input) => {
+      urls.push(String(input));
+      return new Response("gateway error", { status });
+    });
+
+    await expect(
+      client.rpc({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+    ).rejects.toMatchObject({ code, httpStatus: status });
+    expect(urls).toEqual([`${PRIMARY}/mcp`]);
+  });
+
+  it("keeps single-URL behaviour when no fallbackGatewayUrl is configured", async () => {
+    const urls: string[] = [];
+    const client = await createM5Client({
+      gatewayUrl: PRIMARY,
+      profile: "codex",
+      credentialStore: { resolve: async () => SECRET },
+      fetch: async (input) => {
+        urls.push(String(input));
+        throw Object.assign(new Error("connection refused"), { code: "ECONNREFUSED" });
+      },
+    });
+
+    await expect(
+      client.rpc({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+    ).rejects.toMatchObject({
+      code: "network_failure",
+      diagnosticCode: "connection_refused",
+    });
+    expect(urls).toEqual([`${PRIMARY}/mcp`]);
+  });
+
+  it("does not fall back on a post-headers body read error after HTTP 200", async () => {
+    const urls: string[] = [];
+    const client = await fallbackClient(async (input) => {
+      urls.push(String(input));
+      return {
+        status: 200,
+        headers: new Headers(),
+        text: async () => {
+          throw Object.assign(new Error("body read failed"), { code: "ECONNRESET" });
+        },
+      } as Response;
+    });
+
+    await expect(
+      client.rpc({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+    ).rejects.toMatchObject({ code: "network_failure" });
+    expect(urls).toEqual([`${PRIMARY}/mcp`]);
+  });
+
+  it("rejects an invalid fallbackGatewayUrl before any fetch", async () => {
+    const fetchImpl = vi.fn(async () => rpcResult(1, tools([])));
+    await expect(
+      createM5Client({
+        gatewayUrl: PRIMARY,
+        fallbackGatewayUrl: "http://fallback.invalid",
+        profile: "codex",
+        credentialStore: { resolve: async () => SECRET },
+        fetch: fetchImpl as typeof globalThis.fetch,
+      }),
+    ).rejects.toMatchObject({ code: "invalid_config" });
+    expect(fetchImpl).not.toHaveBeenCalled();
+  });
+});

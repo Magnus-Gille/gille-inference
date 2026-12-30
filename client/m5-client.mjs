@@ -339,6 +339,19 @@ export class M5ClientError extends Error {
   }
 }
 
+/**
+ * INFER-769: internal signal that a request failed at the transport layer before any HTTP
+ * response arrived, so the origin loop can fail over to the next configured gateway URL.
+ * Never escapes createM5Client: the final origin always classifies the failure into an
+ * M5ClientError, and every HTTP response — including 4xx/5xx — is fail-closed.
+ */
+class PreResponseTransportFailure extends Error {
+  constructor() {
+    super("Pre-response transport failure; failing over to the next gateway origin.");
+    this.name = "PreResponseTransportFailure";
+  }
+}
+
 function safeProfileForDiagnostic(profile) {
   return typeof profile === "string" && /^[a-z][a-z0-9_-]{0,31}$/i.test(profile)
     ? profile
@@ -1733,6 +1746,7 @@ export function defaultTailnetProbe(execImpl = nodeExecFile) {
  */
 export async function createM5Client({
   gatewayUrl,
+  fallbackGatewayUrl,
   profile,
   endpoint = "public",
   credentialStore = createPlatformCredentialStore(),
@@ -1769,6 +1783,16 @@ export async function createM5Client({
   const origin = normalizeGatewayUrl(gatewayUrl, "gatewayUrl", {
     allowHttp: endpoint === "private",
   });
+  // INFER-769: an optional second origin (for example a public Cloudflare Tunnel behind a
+  // Tailscale primary). It is tried only when the primary fails at the transport layer
+  // before any HTTP response; every HTTP response — including 4xx/5xx — stays fail-closed.
+  const fallbackOrigin =
+    fallbackGatewayUrl === undefined
+      ? undefined
+      : normalizeGatewayUrl(fallbackGatewayUrl, "fallbackGatewayUrl", {
+          allowHttp: endpoint === "private",
+        });
+  const origins = fallbackOrigin === undefined ? [origin] : [origin, fallbackOrigin];
   let nextId = 1;
   let sessionId = null;
   let token;
@@ -1807,13 +1831,37 @@ export async function createM5Client({
     }
   }
 
+  // INFER-769: try each configured origin in order. A transport failure before any HTTP
+  // response (connect timeout, DNS failure, refused/reset connection) fails over to the
+  // next origin. Any HTTP response — including 401/403/404/429/5xx — is fail-closed and
+  // returned directly; it never triggers failover. With a single origin the behaviour is
+  // byte-for-byte identical to the pre-fallback client.
   async function request(message, retrySession = true) {
+    for (let index = 0; index < origins.length; index += 1) {
+      try {
+        return await requestViaOrigin(
+          message,
+          origins[index],
+          retrySession,
+          index === origins.length - 1,
+        );
+      } catch (error) {
+        // The final origin always classifies its own failure, so this loop always
+        // returns or throws; the continue is only reachable with a fallback left.
+        if (error instanceof PreResponseTransportFailure) continue;
+        throw error;
+      }
+    }
+    throw new M5ClientError("client_error", "M5 client request failed.");
+  }
+
+  async function requestViaOrigin(message, attemptOrigin, retrySession, isLastOrigin) {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     let headersReceived = false;
     try {
       const resolvedToken = await resolveToken();
-      const response = await fetchImpl(`${origin}/mcp`, {
+      const response = await fetchImpl(`${attemptOrigin}/mcp`, {
         method: "POST",
         redirect: "error",
         headers: {
@@ -1833,8 +1881,10 @@ export async function createM5Client({
       headersReceived = true;
 
       if ((response.status === 404 || response.status === 410) && sessionId !== null && retrySession) {
+        // A stale-session retry is an HTTP-level recovery on the same origin, not a
+        // transport failover: stay on the origin that answered.
         sessionId = null;
-        return request(message, false);
+        return requestViaOrigin(message, attemptOrigin, false, isLastOrigin);
       }
       if (response.status === 401 || response.status === 403) {
         throw new M5ClientError(
@@ -1919,6 +1969,16 @@ export async function createM5Client({
       // after HTTP 200 means the gateway was reached (and may have accepted
       // the operation), so it must never be relabeled local.
       const preHeaders = !headersReceived;
+      // A nested origin attempt (the stale-session retry below) may have signalled failover;
+      // re-throw it so the origin loop acts on it instead of classifying it as a final error.
+      if (error instanceof PreResponseTransportFailure) throw error;
+      // INFER-769: fail over to the next configured origin only on a transport failure
+      // before any HTTP response arrived. Any HTTP response — including 401/403/404/429/5xx —
+      // and any post-header failure is fail-closed and classified below, never failed over.
+      if (!isLastOrigin && preHeaders &&
+          (controller.signal.aborted || !(error instanceof M5ClientError))) {
+        throw new PreResponseTransportFailure();
+      }
       if (controller.signal.aborted) {
         if (endpoint === "private" && preHeaders) {
           const tailnet = await probeTailnetStatus(localProbes?.tailnet);
@@ -1970,13 +2030,32 @@ export async function createM5Client({
     }
   }
 
+  // INFER-769: same origin failover as `request` — a pre-response transport failure moves to
+  // the next origin; any HTTP response is fail-closed.
   async function requestExecutionFeedback(feedbackHandle, usefulness) {
+    for (let index = 0; index < origins.length; index += 1) {
+      try {
+        return await requestExecutionFeedbackViaOrigin(
+          feedbackHandle,
+          usefulness,
+          origins[index],
+          index === origins.length - 1,
+        );
+      } catch (error) {
+        if (error instanceof PreResponseTransportFailure) continue;
+        throw error;
+      }
+    }
+    throw new M5ClientError("client_error", "M5 client request failed.");
+  }
+
+  async function requestExecutionFeedbackViaOrigin(feedbackHandle, usefulness, attemptOrigin, isLastOrigin) {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     let headersReceived = false;
     try {
       const resolvedToken = await resolveToken();
-      const response = await fetchImpl(`${origin}/execution-feedback/${feedbackHandle}`, {
+      const response = await fetchImpl(`${attemptOrigin}/execution-feedback/${feedbackHandle}`, {
         method: "PUT",
         redirect: "error",
         headers: {
@@ -2056,6 +2135,12 @@ export async function createM5Client({
       // after HTTP 200 means the gateway was reached (and may have accepted
       // the operation), so it must never be relabeled local.
       const preHeaders = !headersReceived;
+      // INFER-769: fail over only on a transport failure before any HTTP response; every
+      // HTTP response stays fail-closed and is classified below.
+      if (!isLastOrigin && preHeaders &&
+          (controller.signal.aborted || !(error instanceof M5ClientError))) {
+        throw new PreResponseTransportFailure();
+      }
       if (controller.signal.aborted) {
         if (endpoint === "private" && preHeaders) {
           const tailnet = await probeTailnetStatus(localProbes?.tailnet);
