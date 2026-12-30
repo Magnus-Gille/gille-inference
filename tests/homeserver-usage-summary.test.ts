@@ -36,6 +36,10 @@ beforeEach(() => {
       total_tokens INTEGER,
       queue_wait_ms INTEGER,
       ttft_ms INTEGER,
+      prefill_ms REAL,
+      decode_ms REAL,
+      prefill_tokens INTEGER,
+      decode_tokens INTEGER,
       total_ms INTEGER NOT NULL,
       admission TEXT
     )
@@ -58,6 +62,10 @@ function insert(over: Partial<{
   completionTokens: number | null;
   totalTokens: number | null;
   queueWaitMs: number | null;
+  prefillMs: number | null;
+  decodeMs: number | null;
+  prefillTokens: number | null;
+  decodeTokens: number | null;
   totalMs: number;
   admission: string | null;
   model: string;
@@ -76,6 +84,10 @@ function insert(over: Partial<{
     completionTokens: null,
     totalTokens: null,
     queueWaitMs: null,
+    prefillMs: null,
+    decodeMs: null,
+    prefillTokens: null,
+    decodeTokens: null,
     totalMs: 1_000,
     admission: "admitted",
     model: "mellum",
@@ -84,10 +96,12 @@ function insert(over: Partial<{
   db.prepare(`
     INSERT INTO request_log
       (id, ts, alias, tier, model, node, route, status, outcome, error_class,
-       prompt_tokens, completion_tokens, total_tokens, queue_wait_ms, total_ms, admission)
+       prompt_tokens, completion_tokens, total_tokens, queue_wait_ms,
+       prefill_ms, decode_ms, prefill_tokens, decode_tokens, total_ms, admission)
     VALUES
       (@id, @ts, @alias, @tier, @model, @node, @route, @status, @outcome, @errorClass,
-       @promptTokens, @completionTokens, @totalTokens, @queueWaitMs, @totalMs, @admission)
+       @promptTokens, @completionTokens, @totalTokens, @queueWaitMs,
+       @prefillMs, @decodeMs, @prefillTokens, @decodeTokens, @totalMs, @admission)
   `).run(row);
 }
 
@@ -203,9 +217,11 @@ describe("queryM5UsageSummary", () => {
       "last24Hours",
       "last24HoursBySurface",
       "last24HoursByTier",
+      "last24HoursPerformance",
       "last7Days",
       "last7DaysBySurface",
       "last7DaysGuestBreakdown",
+      "last7DaysPerformance",
       "lastUsedAt",
     ]);
     expect(json).not.toContain("private-operator-alias");
@@ -441,6 +457,170 @@ describe("queryM5UsageSummary", () => {
     }
     for (const entry of breakdown.byOutcome) {
       expect(Object.keys(entry).sort()).toEqual(["errorClass", "outcome", "requests"]);
+    }
+  });
+
+  // INFER-772: content-blind performance aggregates.
+  it("returns null performance rates on an empty DB", () => {
+    const summary = queryM5UsageSummary(db, { now: NOW, days: 7 });
+    const empty = {
+      okCount: 0,
+      errorCount: 0,
+      okRatePct: null,
+      decodeTokPerSecMedian: null,
+      decodeTokPerSecMean: null,
+      prefixCacheHitRatePct: null,
+    };
+    expect(summary.last24HoursPerformance).toEqual(empty);
+    expect(summary.last7DaysPerformance).toEqual(empty);
+  });
+
+  it("computes ok/error counts and okRatePct over admitted rows, split by window", () => {
+    insert({ outcome: "ok" });
+    insert({ outcome: "ok" });
+    insert({ outcome: "ok" });
+    insert({ outcome: "error", status: 500 });
+    insert({ outcome: "busy", status: 503 });
+    // Outside 24h but inside 7d; non-admitted rows must not count anywhere.
+    insert({ outcome: "ok", ts: NOW - 2 * DAY_MS });
+    insert({ outcome: "error", status: 503, admission: "busy" });
+
+    const summary = queryM5UsageSummary(db, { now: NOW, days: 7 });
+
+    expect(summary.last24HoursPerformance.okCount).toBe(3);
+    expect(summary.last24HoursPerformance.errorCount).toBe(2);
+    expect(summary.last24HoursPerformance.okRatePct).toBe(60.0);
+    expect(summary.last7DaysPerformance.okCount).toBe(4);
+    expect(summary.last7DaysPerformance.errorCount).toBe(2);
+    expect(summary.last7DaysPerformance.okRatePct).toBe(66.7);
+  });
+
+  it("computes decode tok/s median and mean, preferring decode phase and falling back to completion/total", () => {
+    // 24h rates: 10 (decode), 20 (fallback: decode_tokens 0), 30 (fallback: decode_ms 0), 40 (decode).
+    insert({ decodeTokens: 10, decodeMs: 1_000, completionTokens: 999, totalMs: 1_000 });
+    insert({ decodeTokens: 0, decodeMs: 1_000, completionTokens: 20, totalMs: 1_000 });
+    insert({ decodeTokens: 30, decodeMs: 0, completionTokens: 30, totalMs: 1_000 });
+    insert({ decodeTokens: 40, decodeMs: 1_000, completionTokens: 1, totalMs: 1_000 });
+    // Invalid samples: negative/zero durations and non-positive token counts.
+    insert({ decodeTokens: 100, decodeMs: -5, completionTokens: 100, totalMs: 0 });
+    insert({ decodeTokens: null, decodeMs: null, completionTokens: 0, totalMs: 1_000 });
+    insert({ decodeTokens: -1, decodeMs: 1_000, completionTokens: -5, totalMs: 1_000 });
+    // 7d-only sample: 100 tok/s.
+    insert({ ts: NOW - 2 * DAY_MS, decodeTokens: 100, decodeMs: 1_000 });
+
+    const summary = queryM5UsageSummary(db, { now: NOW, days: 7 });
+
+    expect(summary.last24HoursPerformance.decodeTokPerSecMedian).toBe(25.0);
+    expect(summary.last24HoursPerformance.decodeTokPerSecMean).toBe(25.0);
+    expect(summary.last7DaysPerformance.decodeTokPerSecMedian).toBe(30.0);
+    expect(summary.last7DaysPerformance.decodeTokPerSecMean).toBe(40.0);
+  });
+
+  it("derives prefixCacheHitRatePct from prompt_tokens vs prefill_tokens, ignoring unobserved rows", () => {
+    insert({ promptTokens: 100, prefillTokens: 25 }); // cached 75
+    insert({ promptTokens: 100, prefillTokens: 100 }); // cached 0
+    insert({ promptTokens: 50, prefillTokens: null }); // unobserved
+    insert({ promptTokens: 0, prefillTokens: 0 }); // prompt_tokens must be > 0
+    insert({ promptTokens: 100, prefillTokens: 150 }); // prefill > prompt: invalid
+    insert({ promptTokens: 100, prefillTokens: -1 }); // negative prefill: invalid
+    insert({ ts: NOW - 2 * DAY_MS, promptTokens: 100, prefillTokens: 0 }); // 7d-only, cached 100
+
+    const summary = queryM5UsageSummary(db, { now: NOW, days: 7 });
+
+    expect(summary.last24HoursPerformance.prefixCacheHitRatePct).toBe(37.5);
+    expect(summary.last7DaysPerformance.prefixCacheHitRatePct).toBe(58.3);
+  });
+
+  it("returns null prefixCacheHitRatePct when prefill_tokens is never recorded", () => {
+    insert({ promptTokens: 100, prefillTokens: null });
+    insert({ promptTokens: 200, prefillTokens: null, completionTokens: 10 });
+
+    const summary = queryM5UsageSummary(db, { now: NOW, days: 7 });
+
+    expect(summary.last24HoursPerformance.prefixCacheHitRatePct).toBeNull();
+    expect(summary.last7DaysPerformance.prefixCacheHitRatePct).toBeNull();
+  });
+
+  it("prefers a cached_prompt_tokens column when present, falling back to prefill per row", () => {
+    db.exec("ALTER TABLE request_log ADD COLUMN cached_prompt_tokens INTEGER");
+    const insertCached = (promptTokens: number, cached: number | null, prefillTokens: number | null) => {
+      db.prepare(`
+        INSERT INTO request_log
+          (id, ts, alias, tier, model, node, route, status, outcome,
+           prompt_tokens, prefill_tokens, cached_prompt_tokens, total_ms, admission)
+        VALUES
+          (@id, @ts, 'owner', 'owner', 'mellum', 'm5', '/v1/chat/completions', 200, 'ok',
+           @promptTokens, @prefillTokens, @cached, 1_000, 'admitted')
+      `).run({
+        id: `c-${Math.random().toString(36).slice(2)}`, ts: NOW,
+        promptTokens, prefillTokens, cached,
+      });
+    };
+    insertCached(100, 80, null);
+    insertCached(100, 20, null);
+    insertCached(100, null, 50); // no cached value: prefill derivation gives cached 50
+
+    const summary = queryM5UsageSummary(db, { now: NOW, days: 7 });
+
+    expect(summary.last24HoursPerformance.prefixCacheHitRatePct).toBe(50.0);
+  });
+
+  it("never fails on a legacy request_log without decode/prefill/cached columns", () => {
+    const legacy = new Database(":memory:");
+    try {
+      legacy.exec(`
+        CREATE TABLE request_log (
+          id TEXT PRIMARY KEY, ts INTEGER NOT NULL, alias TEXT, tier TEXT, key_hash TEXT,
+          model TEXT NOT NULL, node TEXT NOT NULL DEFAULT 'm5', route TEXT NOT NULL,
+          status INTEGER NOT NULL, outcome TEXT NOT NULL, error_class TEXT,
+          prompt_tokens INTEGER, completion_tokens INTEGER, total_tokens INTEGER,
+          queue_wait_ms INTEGER, ttft_ms INTEGER, total_ms INTEGER NOT NULL, admission TEXT
+        )
+      `);
+      legacy.prepare(`
+        INSERT INTO request_log
+          (id, ts, alias, tier, model, node, route, status, outcome, prompt_tokens,
+           completion_tokens, total_ms, admission)
+        VALUES ('legacy-1', @ts, 'private-legacy', 'owner', 'mellum', 'm5',
+                '/v1/chat/completions', 200, 'ok', 100, 10, 1_000, 'admitted')
+      `).run({ ts: NOW });
+
+      const summary = queryM5UsageSummary(legacy, { now: NOW, days: 7 });
+
+      expect(summary.last24HoursPerformance).toEqual({
+        okCount: 1,
+        errorCount: 0,
+        okRatePct: 100.0,
+        decodeTokPerSecMedian: 10.0,
+        decodeTokPerSecMean: 10.0,
+        prefixCacheHitRatePct: null,
+      });
+    } finally {
+      legacy.close();
+    }
+  });
+
+  it("keeps performance aggregates strictly content-blind: closed key set, no identity or content", () => {
+    insert({
+      alias: "private-performance-alias", promptTokens: 100, prefillTokens: 25,
+      decodeTokens: 10, decodeMs: 1_000, completionTokens: 10, totalMs: 1_000,
+    });
+    insert({ alias: "private-performance-alias", outcome: "error", status: 500 });
+
+    const summary = queryM5UsageSummary(db, { now: NOW, days: 7 });
+    const serialized = JSON.stringify([summary.last24HoursPerformance, summary.last7DaysPerformance]);
+
+    expect(serialized).not.toContain("private-performance-alias");
+    expect(serialized).not.toMatch(/"alias"|"keyHash"|"key_hash"|"principal"|"principalId"|"ipAddress"|"ip"|"prompt"|"response"|"content"|"toolCall"|"tool_calls"/i);
+    for (const perf of [summary.last24HoursPerformance, summary.last7DaysPerformance]) {
+      expect(Object.keys(perf).sort()).toEqual([
+        "decodeTokPerSecMean",
+        "decodeTokPerSecMedian",
+        "errorCount",
+        "okCount",
+        "okRatePct",
+        "prefixCacheHitRatePct",
+      ]);
     }
   });
 });

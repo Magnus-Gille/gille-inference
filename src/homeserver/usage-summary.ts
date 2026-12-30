@@ -74,6 +74,32 @@ export interface GuestBreakdown {
   byOutcome: GuestOutcomeBreakdown[];
 }
 
+/**
+ * Content-blind performance aggregates over admitted M5 compute rows (INFER-772).
+ * Only outcome counts, decode throughput, and prefix-cache observations leave this shape —
+ * never aliases, keys, principals, IPs, prompts, responses, or any user-identifying label.
+ * Every rate is `null` when its underlying observation is absent, never fabricated.
+ */
+export interface M5PerformanceSummary {
+  /** Rows with `outcome === 'ok'`. */
+  okCount: number;
+  /** All other admitted rows (`total - okCount`); any non-`ok` outcome counts here. */
+  errorCount: number;
+  /** `okCount / (okCount + errorCount) * 100`, rounded to 1 decimal; `null` when total is 0. */
+  okRatePct: number | null;
+  /** Median decode tokens/sec, rounded to 1 decimal; `null` when no valid sample exists. */
+  decodeTokPerSecMedian: number | null;
+  /** Mean decode tokens/sec, rounded to 1 decimal; `null` when no valid sample exists. */
+  decodeTokPerSecMean: number | null;
+  /**
+   * Aggregate prefix-cache hit rate, `sum(cached) / sum(prompt_tokens) * 100`, rounded to
+   * 1 decimal; `null` when no row carries a cache/prefill observation. Cached tokens come
+   * from a `cached_prompt_tokens`/`cached_tokens` column when present, otherwise from
+   * `prompt_tokens - prefill_tokens` on rows that actually recorded `prefill_tokens`.
+   */
+  prefixCacheHitRatePct: number | null;
+}
+
 export interface M5UsageSummary {
   generatedAt: string;
   /** Shared compute-request filter epoch; historical epochs are not directly comparable. */
@@ -85,11 +111,15 @@ export interface M5UsageSummary {
   last24HoursByTier: M5UsageByTier;
   /** Content-blind workload-surface split for the trailing 24-hour window (INFER-761). */
   last24HoursBySurface: M5UsageBySurface;
+  /** Content-blind performance aggregates for the trailing 24-hour window (INFER-772). */
+  last24HoursPerformance: M5PerformanceSummary;
   last7Days: UsageWindow;
   /** Content-blind workload-surface split for the same calendar-day window as last7Days (INFER-761). */
   last7DaysBySurface: M5UsageBySurface;
   /** Guest-only content-blind breakdown for the same calendar-day window as last7Days (INFER-771). */
   last7DaysGuestBreakdown: GuestBreakdown;
+  /** Content-blind performance aggregates for the same calendar-day window as last7Days (INFER-772). */
+  last7DaysPerformance: M5PerformanceSummary;
   /** Newest day first. Zero-activity days are present explicitly. */
   daily: DailyM5Usage[];
 }
@@ -308,10 +338,128 @@ function queryGuestBreakdown(db: Database.Database, since: number, now: number):
   return { byModel, byOutcome };
 }
 
+function round1(value: number): number {
+  return Math.round(value * 10) / 10;
+}
+
+function isFiniteNumber(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value);
+}
+
+interface DbPerformanceRow {
+  outcome: string | null;
+  prompt_tokens: number | null;
+  completion_tokens: number | null;
+  total_ms: number | null;
+  decode_tokens: number | null;
+  decode_ms: number | null;
+  prefill_tokens: number | null;
+  cached_prompt_tokens: number | null;
+  cached_tokens: number | null;
+}
+
+/**
+ * Content-blind performance aggregates over admitted M5 compute rows in `[since, now]` (INFER-772).
+ * Only `outcome`, token counts, and timings are selected — alias, key hash, and any
+ * content-bearing columns never enter this function.
+ *
+ * Optional columns (`decode_tokens`, `decode_ms`, `prefill_tokens`, `cached_prompt_tokens`,
+ * `cached_tokens`) are detected via the caller-supplied PRAGMA column set and selected as
+ * `NULL` when absent, so older `request_log` schemas never fail. A cached-token column is
+ * preferred per row when it carries a valid observation; otherwise the prefill derivation
+ * applies only when `prefill_tokens` was actually recorded on that row. No rate is ever
+ * fabricated from missing observations.
+ */
+function queryPerformance(
+  db: Database.Database,
+  columnNames: ReadonlySet<string>,
+  since: number,
+  now: number,
+): M5PerformanceSummary {
+  const selectColumn = (name: string): string =>
+    columnNames.has(name) ? name : `NULL AS ${name}`;
+  const stmt = db.prepare(`
+    SELECT
+      ${selectColumn("outcome")},
+      ${selectColumn("prompt_tokens")},
+      ${selectColumn("completion_tokens")},
+      ${selectColumn("total_ms")},
+      ${selectColumn("decode_tokens")},
+      ${selectColumn("decode_ms")},
+      ${selectColumn("prefill_tokens")},
+      ${selectColumn("cached_prompt_tokens")},
+      ${selectColumn("cached_tokens")}
+    FROM request_log
+    WHERE ${COMPUTE_REQUEST_FILTER_SQL}
+      AND ts >= @since
+      AND ts <= @now
+  `);
+
+  let okCount = 0;
+  let total = 0;
+  const decodeRates: number[] = [];
+  let cachedTokensSum = 0;
+  let promptTokensObservedSum = 0;
+  let hasCacheObservation = false;
+
+  for (const row of stmt.iterate({ since, now }) as Iterable<DbPerformanceRow>) {
+    total += 1;
+    if (row.outcome === "ok") okCount += 1;
+
+    // Prefer the decode-phase rate; fall back to completion over total wall-clock time.
+    if (isFiniteNumber(row.decode_tokens) && row.decode_tokens > 0
+      && isFiniteNumber(row.decode_ms) && row.decode_ms > 0) {
+      decodeRates.push(row.decode_tokens / (row.decode_ms / 1000));
+    } else if (isFiniteNumber(row.completion_tokens) && row.completion_tokens > 0
+      && isFiniteNumber(row.total_ms) && row.total_ms > 0) {
+      decodeRates.push(row.completion_tokens / (row.total_ms / 1000));
+    }
+
+    // Prefix-cache observation: a recorded cached-token column wins per row; otherwise
+    // derive cached = prompt - prefill only when prefill_tokens was actually recorded.
+    const cachedColumn = isFiniteNumber(row.cached_prompt_tokens)
+      ? row.cached_prompt_tokens
+      : isFiniteNumber(row.cached_tokens) ? row.cached_tokens : null;
+    if (isFiniteNumber(row.prompt_tokens) && row.prompt_tokens > 0 && cachedColumn !== null
+      && cachedColumn >= 0 && cachedColumn <= row.prompt_tokens) {
+      cachedTokensSum += cachedColumn;
+      promptTokensObservedSum += row.prompt_tokens;
+      hasCacheObservation = true;
+    } else if (isFiniteNumber(row.prompt_tokens) && row.prompt_tokens > 0
+      && isFiniteNumber(row.prefill_tokens) && row.prefill_tokens >= 0
+      && row.prefill_tokens <= row.prompt_tokens) {
+      cachedTokensSum += row.prompt_tokens - row.prefill_tokens;
+      promptTokensObservedSum += row.prompt_tokens;
+      hasCacheObservation = true;
+    }
+  }
+
+  decodeRates.sort((a, b) => a - b);
+  const decodeTokPerSecMedian = decodeRates.length === 0
+    ? null
+    : round1(percentileFromSorted(decodeRates, 50) ?? 0);
+  const decodeTokPerSecMean = decodeRates.length === 0
+    ? null
+    : round1(decodeRates.reduce((sum, rate) => sum + rate, 0) / decodeRates.length);
+
+  return {
+    okCount,
+    errorCount: total - okCount,
+    okRatePct: total === 0 ? null : round1((okCount / total) * 100),
+    decodeTokPerSecMedian,
+    decodeTokPerSecMean,
+    prefixCacheHitRatePct: hasCacheObservation && promptTokensObservedSum > 0
+      ? round1((cachedTokensSum / promptTokensObservedSum) * 100)
+      : null,
+  };
+}
+
 /**
  * Read the small, content-blind usage shape used by Heimdall. Only admitted requests on the M5
  * compute node are counted. No aliases, key hashes, or content leave this function; the guest
- * breakdown (INFER-771) exposes only guest token/latency aggregates by model and outcome.
+ * breakdown (INFER-771) exposes only guest token/latency aggregates by model and outcome, and
+ * the performance aggregates (INFER-772) expose only outcome counts, decode throughput, and
+ * prefix-cache observations.
  */
 export function queryM5UsageSummary(
   db: Database.Database,
@@ -368,10 +516,13 @@ export function queryM5UsageSummary(
   `).get({ since: now - DAY_MS, now }) as DbUsageByTier;
 
   const cols = db.prepare("PRAGMA table_info(request_log)").all() as Array<{ name: string }>;
-  const hasWorkloadSurfaceCol = cols.some((c) => c.name === "workload_surface");
+  const columnNames = new Set(cols.map((c) => c.name));
+  const hasWorkloadSurfaceCol = columnNames.has("workload_surface");
   const last24HoursBySurface = queryUsageBySurface(db, hasWorkloadSurfaceCol, now - DAY_MS, now);
   const last7DaysBySurface = queryUsageBySurface(db, hasWorkloadSurfaceCol, calendarStart, now);
   const last7DaysGuestBreakdown = queryGuestBreakdown(db, calendarStart, now);
+  const last24HoursPerformance = queryPerformance(db, columnNames, now - DAY_MS, now);
+  const last7DaysPerformance = queryPerformance(db, columnNames, calendarStart, now);
 
   const latest = db.prepare(`
     SELECT MAX(ts) AS last_used_at
@@ -414,9 +565,11 @@ export function queryM5UsageSummary(
       },
     },
     last24HoursBySurface,
+    last24HoursPerformance,
     last7Days,
     last7DaysBySurface,
     last7DaysGuestBreakdown,
+    last7DaysPerformance,
     daily,
   };
 }
