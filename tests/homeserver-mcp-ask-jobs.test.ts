@@ -52,8 +52,12 @@ beforeAll(async () => {
       if (user.includes("NARROW-NOW")) narrowKey();
       if (user.includes("HOLD") && hold !== null) await hold;
       // INFER-779: a cancelled job aborts its in-flight fetch; the socket is gone by the time
-      // the hold releases, so never write to a destroyed response.
-      if (res.destroyed || req.destroyed) return;
+      // the hold releases, so never write to a destroyed response (note: req.destroyed is true
+      // once the request body stream finishes in Node 24, so check res.destroyed only).
+      if (res.destroyed || res.writableEnded) {
+        inflight--;
+        return;
+      }
       if (user.includes("BUSY-503")) {
         inflight--;
         res.writeHead(503, { "content-type": "application/json" });
@@ -61,7 +65,10 @@ beforeAll(async () => {
         return;
       }
       setTimeout(() => {
-        if (res.destroyed || req.destroyed) return;
+        if (res.destroyed || res.writableEnded) {
+          inflight--;
+          return;
+        }
         inflight--;
         const echo = /TASK-(\d+)/.exec(user)?.[0] ?? "none";
         res.writeHead(200, { "content-type": "application/json" });
