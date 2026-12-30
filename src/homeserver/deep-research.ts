@@ -64,9 +64,9 @@ export function stripThink(text: string): string {
 
 // ─── JSON helpers (the "don't trust the model" gate) ────────────────────────────
 
-/** Loose-parse JSON from model output: strip <think>, try a ```json fence, then a {…}/[…] slice. */
+/** Loose-parse JSON from model output: strip <think> (closed or unclosed), try a ```json fence, then a {…}/[…] slice. */
 export function looseJson(text: string): unknown {
-  const cleaned = text.replace(/<think>[\s\S]*?<\/think>/gi, "").trim();
+  const cleaned = stripThink(text);
   const fence = cleaned.match(/```(?:json)?\s*\n?([\s\S]*?)```/i);
   const candidates: string[] = [];
   if (fence && fence[1]) candidates.push(fence[1].trim());

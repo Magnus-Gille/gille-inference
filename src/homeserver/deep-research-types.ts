@@ -220,6 +220,8 @@ export interface ChatRequest {
   topP?: number;
   /** Presence penalty (OpenAI `presence_penalty`). Tongyi-DR native = 1.1. Optional/back-compat. */
   presencePenalty?: number;
+  /** Explicit reasoning effort override (e.g. `"none"` for non-thinking Qwen 4 Loom classify/distill, INFER-760). */
+  reasoningEffort?: "none" | "low" | "medium" | "high";
 }
 
 export interface ChatResponse {

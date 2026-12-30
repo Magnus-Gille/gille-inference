@@ -1456,7 +1456,9 @@ live `GET /v1/models` readback. It has 262,144 context per request and up to 4 p
 the release canary it decoded 69–82 tok/s against 46–50 on llama.cpp, with 4.2 s against 16.0 s to the
 first token at 16K, and used 59.7 against 27.4 GiB of GPU memory. Both engines fail
 `tool_choice_required` in the tool-call gate. Loom reports no `timings` and serves no `tokenize` or
-`apply-template`. It is not a route and not a default. Before the add, give it a host-memory budget in
+`apply-template`. Under `INFER-760`, it is routed for `classify` and `extract` (with
+`reasoning_effort: "none"` in callers) and is the default `RESEARCH_DISTILL_MODEL`, while
+`summarize` stays on `mellum` and requests that name no model are never given this id. Before the add, give it a host-memory budget in
 `HOMESERVER_HOST_MEMORY_MODEL_BUDGETS_GIB` when admission is `enforce` or `HOMESERVER_HOST_MEMORY_JOB_ENFORCE`
 is `on`; without one its starts are refused (`budget_unknown`), always under `enforce` and otherwise while a
 batch job runs. Quality and load

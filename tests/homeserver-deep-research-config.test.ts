@@ -49,7 +49,7 @@ describe("deep-research config", () => {
   it("uses the M5-tuned defaults when env is unset", () => {
     const c = loadDeepResearchConfig();
     expect(c.plannerModel).toBe("qwen3-coder-next-80b");
-    expect(c.distillModel).toBe("mellum");
+    expect(c.distillModel).toBe("qwen4-35b-a3b-loom");
     expect(c.synthModel).toBe("qwen3-coder-next-80b");
     expect(c.brain).toBe("local");
     expect(c.maxIters).toBe(3);
@@ -153,7 +153,7 @@ describe("deep-research config", () => {
     expect(c.maxIters).toBe(7);
     expect(c.brain).toBe("hybrid");
     // unrelated fields keep their defaults
-    expect(c.distillModel).toBe("mellum");
+    expect(c.distillModel).toBe("qwen4-35b-a3b-loom");
   });
 
   it("agentAutoCite defaults ON for tongyi, OFF for generic (#46), and env overrides both", () => {

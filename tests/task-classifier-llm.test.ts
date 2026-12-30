@@ -217,4 +217,85 @@ describe("classifyTaskLLM", () => {
     expect(result.taskType).toBe("other");
     expect(result.fellBack).toBe(true);
   });
+
+  // ── INFER-760: Qwen 4 Loom Markdown code-fence & JSON unwrapping ────────────
+
+  it("INFER-760: strips Markdown code fences (bare, text, and json) around labels and JSON objects", async () => {
+    const bareFence = await classifyTaskLLM("Classify this.", makeMockChat("```\nclassify\n```"));
+    expect(bareFence).toMatchObject({ taskType: "classify", fellBack: false });
+
+    const textFence = await classifyTaskLLM("Extract emails.", makeMockChat("```text\nextract\n```"));
+    expect(textFence).toMatchObject({ taskType: "extract", fellBack: false });
+
+    const jsonObjFence = await classifyTaskLLM(
+      "Classify this.",
+      makeMockChat('```json\n{"taskType": "classify"}\n```'),
+    );
+    expect(jsonObjFence).toMatchObject({ taskType: "classify", fellBack: false });
+
+    const idFence = await classifyTaskLLM(
+      "Extract entities.",
+      makeMockChat('```json\n{"id": "extract", "confidence": 0.99}\n```'),
+    );
+    expect(idFence).toMatchObject({ taskType: "extract", fellBack: false });
+
+    const thinkPlusFence = await classifyTaskLLM(
+      "Extract fields.",
+      makeMockChat('<think>This is clearly an extraction task, not sql or classify.</think>\n```json\n{"task_type": "extract"}\n```'),
+    );
+    expect(thinkPlusFence).toMatchObject({ taskType: "extract", fellBack: false });
+  });
+
+  it("INFER-760: preserves multi-id ambiguity fallback inside fenced prose and conflicting JSON keys", async () => {
+    const ambiguousFence = await classifyTaskLLM(
+      "Write a SQL query.",
+      makeMockChat("```text\nnot code-implement; use sql\n```"),
+    );
+    expect(ambiguousFence.fellBack).toBe(true);
+
+    const conflictingJson = await classifyTaskLLM(
+      "Write a SQL query.",
+      makeMockChat('```json\n{"taskType": "sql", "label": "extract"}\n```'),
+    );
+    expect(conflictingJson.fellBack).toBe(true);
+
+    // Conflicting JSON where one value is unknown must still force ambiguity fallback (not match "sql").
+    const conflictingWithUnknown = await classifyTaskLLM(
+      "Write a SQL query.",
+      makeMockChat('```json\n{"taskType": "sql", "label": "banana"}\n```'),
+    );
+    expect(conflictingWithUnknown.fellBack).toBe(true);
+  });
+
+  it("INFER-760: handles inline bare fences, JSON string literals, unclosed fences/think blocks, and never leaks ```sql tags", async () => {
+    const inlineBare = await classifyTaskLLM("Classify this.", makeMockChat("```classify```"));
+    expect(inlineBare).toMatchObject({ taskType: "classify", fellBack: false });
+
+    const jsonString = await classifyTaskLLM("Extract items.", makeMockChat('```json\n"extract"\n```'));
+    expect(jsonString).toMatchObject({ taskType: "extract", fellBack: false });
+
+    // Unclosed fence with ```sql language tag must NOT leak "sql" as a false match.
+    const unclosedSqlTag = await classifyTaskLLM("Do something.", makeMockChat("```sql\nbanana"));
+    expect(unclosedSqlTag.fellBack).toBe(true);
+
+    const prosePlusSqlTag = await classifyTaskLLM("Classify this.", makeMockChat("Answer:\n```sql\nclassify\n```"));
+    expect(prosePlusSqlTag).toMatchObject({ taskType: "classify", fellBack: false });
+
+    const crlfProsePlusSqlTag = await classifyTaskLLM("Classify this.", makeMockChat("Answer:\r\n```sql\r\nclassify\r\n```"));
+    expect(crlfProsePlusSqlTag).toMatchObject({ taskType: "classify", fellBack: false });
+
+    const unclosedThink = await classifyTaskLLM("Do something.", makeMockChat("<think>considering sql vs extract"));
+    expect(unclosedThink.fellBack).toBe(true);
+  });
+
+  it("INFER-760: passes reasoningEffort='none' by default and allows opting out with null", async () => {
+    const seen: Array<string | undefined> = [];
+    const spyChat: ChatFn = async (req) => {
+      seen.push(req.reasoningEffort);
+      return { text: "classify" };
+    };
+    await classifyTaskLLM("Classify this.", spyChat);
+    await classifyTaskLLM("Classify this.", spyChat, { reasoningEffort: null });
+    expect(seen).toEqual(["none", undefined]);
+  });
 });

@@ -31,6 +31,8 @@ import type { DelegationRecord as LedgerRecord } from "../src/homeserver/ledger.
 describe("deep-research: JSON parsing (the don't-trust-the-model gate)", () => {
   it("looseJson parses a fenced block, raw JSON, and an embedded slice", () => {
     expect(looseJson('```json\n{"a":1}\n```')).toEqual({ a: 1 });
+    expect(looseJson('<think>extracting structured claims</think>\n```json\n{"claims":["c1"]}\n```')).toEqual({ claims: ["c1"] });
+    expect(looseJson('<think>truncated reasoning without closing tag {"a":9}')).toBeNull();
     expect(looseJson('{"a":2}')).toEqual({ a: 2 });
     expect(looseJson('here is the result: {"a":3} done')).toEqual({ a: 3 });
   });

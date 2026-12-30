@@ -14,10 +14,9 @@ export type AgentDialect = "generic" | "tongyi";
  * Deep-research harness configuration (env-driven, mirrors `config.ts`).
  *
  * Defaults are tuned to the live M5 (docs/deep-research-harness-design.md §1b/§4c, validated
- * 2026-06-20): the box has ~64 GB fast VRAM, NO Docker, and already serves `mellum`,
- * `qwen3-coder-next-80b`, `qwen35-a3b`, `gemma4` behind llama-swap. Cartography measured
- * `mellum` = 100% on summarize/extract at 138 t/s (→ distiller) and `qwen3-coder-next-80b`
- * = best generalist (→ planner/synthesizer). Tongyi-DR-30B-A3B is the Phase-0 upgrade for
+ * 2026-06-20; distiller default updated to `qwen4-35b-a3b-loom` non-thinking under INFER-760 /
+ * ADR 0026): the box has ~64 GB fast VRAM, NO Docker, and originally ran `mellum` as distiller
+ * and `qwen3-coder-next-80b` as planner/synthesizer. Tongyi-DR-30B-A3B is the Phase-0 upgrade for
  * the plan/gap/synth roles; until it is pulled, these defaults run the MVP end-to-end.
  */
 
@@ -25,7 +24,7 @@ export interface DeepResearchConfig {
   // ── Model role assignment (see §4c) ──
   /** PLAN + GAP brain. Default: the box's best generalist. Upgrade target: tongyi-dr. */
   plannerModel: string;
-  /** Per-source DISTILL extractor (high volume). Default: mellum (100% summarize @138 t/s). */
+  /** Per-source DISTILL extractor (high volume). Default: qwen4-35b-a3b-loom (non-thinking, INFER-760). */
   distillModel: string;
   /** SYNTHESIS + popular-summary model (quality-critical). */
   synthModel: string;
@@ -198,7 +197,7 @@ export function loadDeepResearchConfig(): DeepResearchConfig {
 
   _drConfig = {
     plannerModel: envStr("RESEARCH_PLANNER_MODEL", "qwen3-coder-next-80b"),
-    distillModel: envStr("RESEARCH_DISTILL_MODEL", "mellum"),
+    distillModel: envStr("RESEARCH_DISTILL_MODEL", "qwen4-35b-a3b-loom"),
     synthModel: envStr("RESEARCH_SYNTH_MODEL", "qwen3-coder-next-80b"),
     verifyModel: envStr("RESEARCH_VERIFY_MODEL", ""),
 

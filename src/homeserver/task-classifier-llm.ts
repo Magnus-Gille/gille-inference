@@ -13,7 +13,7 @@
  * ADDITIVE ONLY: does not modify the inline `classifyTask()` or any routing/ledger code.
  */
 
-import type { ChatFn } from "./deep-research-types.js";
+import type { ChatFn, ChatRequest } from "./deep-research-types.js";
 import { TASK_TYPES, classifyTask } from "./taxonomy.js";
 import type { TaskType } from "./taxonomy.js";
 
@@ -43,6 +43,12 @@ export interface ClassifyLLMResult {
 export interface ClassifyLLMOptions {
   /** Override the candidate type universe. Defaults to GENERIC_TASK_TYPES. */
   candidates?: TaskType[];
+  /**
+   * Reasoning effort passed to the ChatFn. Defaults to `"none"` so thinking-by-default
+   * models (e.g. `qwen4-35b-a3b-loom`, INFER-760) emit the label directly without exhausting
+   * `maxTokens: 16` in reasoning. Pass `null` to omit the field for strict non-thinking backends.
+   */
+  reasoningEffort?: ChatRequest["reasoningEffort"] | null;
 }
 
 /**
@@ -92,13 +98,16 @@ export async function classifyTaskLLM(
     `--- BEGIN TASK TEXT ---\n${prompt}\n--- END TASK TEXT ---\n\n` +
     `The single best task type id is:`;
 
+  const reasoningEffort = opts?.reasoningEffort === undefined ? "none" : opts.reasoningEffort;
   const response = await chat({
     prompt: classificationPrompt,
     maxTokens: 16,
+    ...(reasoningEffort !== null ? { reasoningEffort } : {}),
   });
 
   const raw = response.text;
-  const normalized = raw.toLowerCase().trim();
+  const cleaned = unwrapClassifierOutput(raw);
+  const normalized = cleaned.toLowerCase().trim();
 
   // 1. Exact match after normalizing.
   if (candidateIds.has(normalized)) {
@@ -138,6 +147,74 @@ export async function classifyTaskLLM(
   const fallbackType = classifyTask(prompt).taskType;
   const safeFallback = candidateIds.has(fallbackType) ? fallbackType : "other";
   return { taskType: safeFallback, raw, fellBack: true };
+}
+
+/**
+ * Unwrap raw LLM classifier output into a clean candidate-id string (INFER-760).
+ *
+ * Handles:
+ *   1. Stripping `<think>…</think>` (closed or unclosed) and stray `</?think>` tags.
+ *   2. Unwrapping a Markdown code fence (e.g. ```` ```json\n…\n``` ````) so language tags never
+ *      leak into downstream token scanning.
+ *   3. Parsing JSON string literals and JSON objects carrying a single unambiguous classification
+ *      field (`taskType`, `task_type`, `id`, `label`).
+ *   4. Falling through to the unwrapped trimmed text so exact-match, single-token-scan, and
+ *      multi-id ambiguity fallback invariants remain intact.
+ */
+export function unwrapClassifierOutput(raw: string): string {
+  let text = raw
+    .replace(/<think>[\s\S]*?(?:<\/think>|$)/gi, "")
+    .replace(/<\/?think>/gi, "")
+    .trim();
+
+  // Strip Markdown code fences cleanly without leaking language tags (e.g. ```sql) into token scan.
+  const fencedWithNewline = text.match(/^```[A-Za-z0-9_-]*[ \t]*\r?\n([\s\S]*?)```$/);
+  const inlineBareFence = !fencedWithNewline ? text.match(/^```[ \t]*([^`\r\n]+?)[ \t]*```$/) : null;
+  const unclosedFence = !fencedWithNewline && !inlineBareFence
+    ? text.match(/^```[A-Za-z0-9_-]*[ \t]*\r?\n([\s\S]*)$/)
+    : null;
+  if (fencedWithNewline) {
+    text = fencedWithNewline[1]!;
+  } else if (inlineBareFence) {
+    text = inlineBareFence[1]!;
+  } else if (unclosedFence) {
+    text = unclosedFence[1]!;
+  }
+  // Remove any remaining fenced-block opener/closer lines (e.g. prose + fence or nested fence tags)
+  // so language tags like ```sql never pollute downstream candidate-id token scanning.
+  text = text.replace(/^[ \t]*```[A-Za-z0-9_-]*[ \t]*\r?$/gm, "").trim();
+
+  const trimmed = text.trim();
+  try {
+    const parsed: unknown = JSON.parse(trimmed);
+    if (typeof parsed === "string") {
+      return parsed.trim();
+    }
+    if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) {
+      const obj = parsed as Record<string, unknown>;
+      const candidateKeys = ["taskType", "task_type", "id", "label"] as const;
+      const distinct = new Map<string, string>();
+      for (const key of candidateKeys) {
+        const val = obj[key];
+        if (typeof val === "string" && val.trim().length > 0) {
+          const norm = val.trim().toLowerCase();
+          if (!distinct.has(norm)) distinct.set(norm, val.trim());
+        }
+      }
+      if (distinct.size === 1) {
+        return [...distinct.values()][0]!;
+      }
+      if (distinct.size > 1) {
+        // Conflicting classification keys in JSON: force ambiguity fallback rather than letting
+        // raw JSON leak one valid id alongside an unknown value into token scanning.
+        return "";
+      }
+    }
+  } catch {
+    // Not valid JSON — fall through to plain-text matching.
+  }
+
+  return trimmed;
 }
 
 /** Escape special regex characters in an id string (hyphen in ids is safe but be thorough). */

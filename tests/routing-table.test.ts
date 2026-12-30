@@ -86,6 +86,9 @@ describe("loadRoutingTable", () => {
 describe("routingTarget", () => {
   it("maps a local task type to its serving model id", () => {
     expect(routingTarget("code-implement")).toBe("mellum");
+    expect(routingTarget("classify")).toBe("qwen4-35b-a3b-loom");
+    expect(routingTarget("extract")).toBe("qwen4-35b-a3b-loom");
+    expect(routingTarget("summarize")).toBe("mellum");
     expect(routingTarget("reason-math")).toBe("qwen3-coder-next-80b");
   });
 

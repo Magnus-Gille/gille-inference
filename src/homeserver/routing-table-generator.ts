@@ -80,7 +80,7 @@ export const MODEL_META: Record<string, ModelMeta> = {
   },
   "qwen4-35b-a3b-loom": {
     thinking: true,
-    role: "Qwen 4 35B-A3B on AMD Loom, a comparison entry beside qwen4-35b-a3b; explicit use only.",
+    role: "Qwen 4 35B-A3B on AMD Loom; approved in non-thinking mode for classify and extract (INFER-760 / ADR 0026), explicit use elsewhere.",
     unsafeFor: [],
   },
   "nemochonk-nano-95b-a7b": {
@@ -269,17 +269,29 @@ function resolveRoutableTypes(verdicts: LedgerReportRow[], override?: string[]):
   return [...base, ...extras];
 }
 
+function isEffectiveThinking(
+  modelId: string,
+  taskType: string | undefined,
+  meta: Record<string, ModelMeta>
+): boolean {
+  if (taskType && LOOM_APPROVED_ROUTING_TASKS.has(taskType) && LOOM_MODEL_IDS.has(modelId)) {
+    return false;
+  }
+  return Boolean(meta[modelId]?.thinking);
+}
+
 /**
  * Rank candidate rows: NON-THINKING first, then higher pass-rate, then faster (tok/s; null last),
  * then model id (asc) for a fully-deterministic tiebreak. Returns a new sorted array.
  */
 function rankCandidates(
   rows: LedgerReportRow[],
-  meta: Record<string, ModelMeta>
+  meta: Record<string, ModelMeta>,
+  taskType?: string
 ): LedgerReportRow[] {
   return [...rows].sort((a, b) => {
-    const ta = meta[a.modelId]?.thinking ? 1 : 0;
-    const tb = meta[b.modelId]?.thinking ? 1 : 0;
+    const ta = isEffectiveThinking(a.modelId, taskType, meta) ? 1 : 0;
+    const tb = isEffectiveThinking(b.modelId, taskType, meta) ? 1 : 0;
     if (ta !== tb) return ta - tb; // non-thinking (0) first
     if (b.successRate !== a.successRate) return b.successRate - a.successRate;
     const sa = a.avgTokPerSec ?? -1;
@@ -293,6 +305,9 @@ function isUnsafe(modelId: string, taskType: string, meta: Record<string, ModelM
   return (meta[modelId]?.unsafeFor ?? []).includes(taskType);
 }
 
+/** INFER-760 / ADR 0026: lanes explicitly approved for qwen4-35b-a3b-loom (non-thinking). */
+const LOOM_APPROVED_ROUTING_TASKS: ReadonlySet<string> = new Set(["classify", "extract"]);
+
 /** Select the routing entry for one task type from its ledger rows. */
 export function selectRoutingEntry(
   taskType: string,
@@ -301,14 +316,15 @@ export function selectRoutingEntry(
   minSamples: number,
   servableModelIds?: ReadonlySet<string>
 ): GeneratedRoutingEntry {
-  // INFER-685: a Loom entry is an explicit choice, so its evidence never makes it a route.
-  const forTypeAll = rows.filter((r) => r.taskType === taskType && !LOOM_MODEL_IDS.has(r.modelId));
+  // INFER-685 / INFER-760: a Loom entry stays explicit-only outside the approved classify/extract lanes.
+  const allowLoom = LOOM_APPROVED_ROUTING_TASKS.has(taskType);
+  const forTypeAll = rows.filter((r) => r.taskType === taskType && (allowLoom || !LOOM_MODEL_IDS.has(r.modelId)));
   const forType = servableModelIds
     ? forTypeAll.filter((r) => servableModelIds.has(r.modelId))
     : forTypeAll;
   const unavailableNote = (candidateRows: LedgerReportRow[], selectedModelId?: string): string => {
     if (!servableModelIds) return "";
-    const best = rankCandidates(candidateRows, meta)[0];
+    const best = rankCandidates(candidateRows, meta, taskType)[0];
     if (!best || servableModelIds.has(best.modelId) || best.modelId === selectedModelId) return "";
     return ` (unavailable: ${best.modelId})`;
   };
@@ -347,7 +363,7 @@ export function selectRoutingEntry(
     excluded.length > 0 ? ` (safety-excluded: ${[...new Set(excluded)].sort().join(", ")})` : "";
 
   if (delegate.length > 0) {
-    const best = rankCandidates(delegate, meta)[0]!;
+    const best = rankCandidates(delegate, meta, taskType)[0]!;
     return {
       model: best.modelId,
       passRate: round2(best.successRate),
@@ -362,7 +378,7 @@ export function selectRoutingEntry(
   }
 
   if (explore.length > 0) {
-    const best = rankCandidates(explore, meta)[0]!;
+    const best = rankCandidates(explore, meta, taskType)[0]!;
     return {
       model: best.modelId,
       passRate: round2(best.successRate),
@@ -380,7 +396,7 @@ export function selectRoutingEntry(
   // null route a characterized capability gap instead of promising that a future job will fill it.
   const measuredGap = safe.filter((r) => r.recommendation === "escalate-frontier" && r.attempts >= minSamples);
   if (measuredGap.length > 0) {
-    const best = rankCandidates(measuredGap, meta)[0]!;
+    const best = rankCandidates(measuredGap, meta, taskType)[0]!;
     return {
       model: null,
       passRate: round2(best.successRate),
@@ -393,7 +409,7 @@ export function selectRoutingEntry(
 
   // No local model is viable, or the only signal is too thin → escalate. Summarise for context,
   // distinguishing "insufficient evidence" (thin) from "measured not-viable".
-  const bestSeen = rankCandidates(forType, meta)[0]!;
+  const bestSeen = rankCandidates(forType, meta, taskType)[0]!;
   const thin = bestSeen.attempts < minSamples;
   return {
     model: null,
