@@ -256,6 +256,46 @@ describe("canary config", () => {
     expect(arm.suiteArgs).toContain("--image-max-tokens");
   });
 
+  it("accepts the INFER-768 Glimmer Thinkingless + DFlash + vision canary config", () => {
+    const c = parseCanaryConfig(readFileSync(new URL("../deploy/canary/infer-768-glimmer-thinkingless-dflash.json", import.meta.url), "utf8"));
+    expect(c.ticket).toBe("INFER-768");
+    expect(c.model).toBe("muse-glimmer-1.5-30b");
+    expect(isEvidenceOnly(c)).toBe(false);
+    expect(c.gguf).toBe("/home/magnus/models/muse-glimmer-1.5-30b-thinkingless/Muse-Glimmer-1.5-30B-Thinkingless-Q4_K_M.gguf");
+    expect(c.ggufSha256).toBe("0acd1cb62b6f9cbfd421e7ddaf9306a12818931addf1278238d7401f69dae5c2");
+    expect(c.draftGguf).toBe("/home/magnus/models/staging/infer-647-glimmer15-int4/dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf");
+    expect(c.draftGgufSha256).toBe("f60ab6dee1087d830cea161e8b9aa0190fe4e1dd857a78caa892aa2664f461d2");
+    expect(c.mmproj).toBe("/home/magnus/models/muse-glimmer-1.5-30b/mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf");
+    expect(c.mmprojSha256).toBe("c4710bf65bd1434e801932207a8912944b0b00153c748949fd76b266f7e5eb48");
+    expect(c.runtimeBin).toBe("/home/magnus/llama.cpp/releases/055a5ff6dc75d2d1bd8b98ea808ee3dac367a904/bin/llama-server");
+    expect(c.port).toBe(5924);
+    expect(c.windowSeconds).toBe(3600);
+    expect(c.minStartUsableGiB).toBe(32);
+    expect(c.arms).toHaveLength(1);
+    const arm = c.arms[0]!;
+    expect(arm.label).toBe("thinkless-draft6");
+    expect(arm.required).toBe(true);
+    expect(arm.toolcallTrials).toBe(3);
+    expect(arm.serverArgs.slice(-6)).toEqual(["--spec-type", "draft-dflash", "--spec-draft-n-max", "6", "-ngld", "999"]);
+    const argv = serverArgv(c, arm);
+    expect(argv.slice(0, 7)).toEqual([c.runtimeBin, "-m", c.gguf, "-md", c.draftGguf, "-mm", c.mmproj]);
+    expect(argv.filter((a) => a === "-md")).toHaveLength(1);
+    expect(argv.filter((a) => a === "-mm")).toHaveLength(1);
+    expect(arm.suiteArgs).toEqual([
+      "--only", "text,speed,image,json,forced",
+      "--speed-prompts", "4000,16000",
+      "--speed-tasks", "story,code",
+      "--speed-reps", "2",
+      "--json-reps", "2",
+      "--thinking-control", "effort-low",
+      "--text-max-tokens", "1024",
+      "--image-max-tokens", "1024",
+      "--max-tokens", "1024",
+      "--temperature", "0",
+      "--suite-deadline", "1800",
+    ]);
+  });
+
   describe("pinned multimodal projector (mmproj, INFER-647)", () => {
     const MMPROJ = "/home/magnus/models/mmproj.gguf";
     const SHA = "b".repeat(64);
