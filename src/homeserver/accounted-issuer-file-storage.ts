@@ -1,4 +1,20 @@
-/** LOCAL physical-file CAS candidate. No bootstrap, recovery, collector, CLI or admission publisher. */
+/** LOCAL physical-file CAS candidate. No bootstrap, recovery, collector, CLI or admission publisher.
+ *
+ * Directory pinning and the Node.js `openat(2)` limitation: Node exposes no
+ * directory-relative `openat`, so child files are opened by lexical path
+ * (`join(directory, name)`), never relative to the held root FD. The pin is
+ * therefore a held root FD plus `lstat` re-checks of every ancestor component
+ * and the target (`assertRoot`, before and after each file operation),
+ * comparing dev+ino+uid+mode against the identities captured at open. That
+ * detects a *persistent* directory replacement/swap: a different inode at the
+ * same path fails closed. It does not make the check-then-open sequence
+ * atomic, so a concurrent symlink/rename race between `assertRoot` and a
+ * path-based open is not prevented; those operations rely on the
+ * trusted-ancestor assumption (pinned ancestors, owner/mode checks, and a
+ * sticky root-owned parent where present). Callers that need an externally
+ * anchored identity must compare the returned `directoryIdentity` against
+ * their own pin, as the allocation-intent layer does.
+ */
 import * as fs from "node:fs/promises";
 import { constants, type BigIntStats } from "node:fs";
 import { createHash, randomBytes } from "node:crypto";
@@ -70,7 +86,12 @@ export interface AccountedIssuerFileStorageOptions {
   directory: string; ownerUid: number; initialVersion: string;
 }
 
-export async function openAccountedIssuerFileStorage(options: AccountedIssuerFileStorageOptions): Promise<{storage: IssuerDurableStorage; close(): Promise<void>}> {
+export async function openAccountedIssuerFileStorage(options: AccountedIssuerFileStorageOptions): Promise<{storage: IssuerDurableStorage; close(): Promise<void>;
+  /** The backend's own pinned target-directory identity (dev+ino of the held
+   * root FD, verified against the `lstat` pin at open). A caller pin must be
+   * bound to this value; it is a snapshot of the held inode, not a live
+   * re-check — `assertRoot` re-verifies the named path on every operation. */
+  directoryIdentity: {device: string; inode: string}}> {
   const {directory, ownerUid, initialVersion} = options;
   need(typeof directory === "string" && directory.length <= 512 && /^[A-Za-z0-9_./-]+$/.test(directory)
     && isAbsolute(directory) && normalize(directory) === directory && directory !== "/" && !directory.endsWith("/"), "directory_path");
@@ -97,7 +118,11 @@ export async function openAccountedIssuerFileStorage(options: AccountedIssuerFil
       need(s.dev === pin.stat.dev && s.ino === pin.stat.ino && s.uid === pin.stat.uid && s.mode === pin.stat.mode, "directory_changed");
     }
     const s = await root.stat({bigint: true}), last = pins[pins.length - 1].stat;
-    signal.throwIfAborted(); validDirectory(s, true); need(s.dev === last.dev && s.ino === last.ino, "directory_changed");
+    signal.throwIfAborted(); validDirectory(s, true);
+    // Bind the held root FD to the named-path pin on every field that
+    // identifies it, not just dev+ino: a chmod/chown of the same inode is
+    // also a change of the pinned directory.
+    need(s.dev === last.dev && s.ino === last.ino && s.uid === last.uid && s.mode === last.mode, "directory_changed");
   }
   function validFile(s: BigIntStats, max: number): void {
     need(s.isFile() && s.uid === BigInt(ownerUid) && (s.mode & 0o7777n) === 0o600n && s.nlink === 1n
@@ -220,6 +245,7 @@ export async function openAccountedIssuerFileStorage(options: AccountedIssuerFil
       throw new AccountedIssuerStorageError(unchanged ? "storage_unavailable" : "storage_outcome_unresolved", stage, error, unchanged);
     } finally {active--;}
   }
+  let directoryIdentity: {device: string; inode: string};
   try {
     let path = "/";
     for (const component of ["", ...directory.slice(1).split("/")]) {
@@ -227,6 +253,14 @@ export async function openAccountedIssuerFileStorage(options: AccountedIssuerFil
       const stat = await fs.lstat(path, {bigint: true}); validDirectory(stat, path === directory); pins.push({path, stat});
     }
     root = await fs.open(directory, constants.O_RDONLY | DIRECTORY | NOFOLLOW);
+    // Expose the identity of the directory this backend actually holds, not
+    // merely the path it was asked for. The held FD must agree with the
+    // `lstat` pin on dev+ino+uid+mode; a swap between the two opens is
+    // refused here rather than silently binding a caller to the wrong inode.
+    const held = await root.stat({bigint: true}), last = pins[pins.length - 1].stat;
+    validDirectory(held, true);
+    need(held.dev === last.dev && held.ino === last.ino && held.uid === last.uid && held.mode === last.mode, "directory_changed");
+    directoryIdentity = {device: held.dev.toString(), inode: held.ino.toString()};
     await current(new AbortController().signal); // Refuse absent, corrupt or incomplete state; never initialize.
   } catch (error) {
     if (root) await root.close();
@@ -272,6 +306,7 @@ export async function openAccountedIssuerFileStorage(options: AccountedIssuerFil
   };
   return {
     storage,
+    directoryIdentity,
     async close() {
       if (closed) return; need(active === 0, "storage_busy"); closed = true; await root!.close();
     },

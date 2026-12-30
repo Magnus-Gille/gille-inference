@@ -1,6 +1,20 @@
 /** Physical, host-global reservation primitive. An intent is NOT allocation,
  * native activation, cleanup, owner authority or permission to execute.
  * No initialization, expiry release, recovery, CLI or default loader is supplied.
+ *
+ * Directory pinning and the Node.js `openat(2)` limitation: Node exposes no
+ * directory-relative `openat`, so the backend opens child files by lexical
+ * path and this layer cannot open through its held directory FD. The pin is
+ * therefore a held directory FD plus `lstat` re-checks of the named path
+ * (`assertPin`, before and after every backend operation), bound at open to
+ * the storage backend's own held-root identity (`directoryIdentity`). That
+ * detects a *persistent* directory replacement/swap — a different inode at
+ * the same path fails closed — but it does not make the check-then-open
+ * sequence atomic: a concurrent symlink/rename race between a check and a
+ * path-based open is not prevented, and the pin relies on the
+ * trusted-ancestor assumption (the backend pins every ancestor component
+ * and checks owner/mode). The same limitation applies in
+ * `accounted-issuer-file-storage.ts`.
  */
 import {createHash} from "node:crypto";
 import {z} from "zod";
@@ -80,6 +94,10 @@ export interface AccountedAllocationIntentOptions{
   /** Actual shared directory identity from the accepted host installation
    * receipt, not a per-mandate self-observation or requester declaration.
    * Mandatory for root; non-root filesystem tests may also exercise this pin.
+   * When supplied, the held pin and the backend's own held-root identity
+   * must both equal it at open; without it, the pin is still bound to the
+   * backend's held-root identity, so a persistent replacement is detected
+   * even though no external identity was supplied.
    */
   directoryIdentity?:{device:string;inode:string};
 }
@@ -100,26 +118,43 @@ export async function openAccountedAllocationIntentLedgerV3(options:Readonly<Acc
   // Retain only canonical immutable bytes, never caller-owned nested objects.
   const accepted=validateIntent(options.acceptedIntent),pin=canonicalNative(accepted);
   const intentDigest=digestAccountedAllocationIntentV3(accepted),hostBootId=accepted.host_boot_id;
-  const opened=await openAccountedIssuerFileStorage({directory,ownerUid,initialVersion});
   let directoryPin:Awaited<ReturnType<typeof fs.open>>|undefined;
+  let opened:Awaited<ReturnType<typeof openAccountedIssuerFileStorage>>|undefined;
   async function assertPin(signal:AbortSignal){
-    if(identity===null)return;
     signal.throwIfAborted();need(directoryPin!==undefined,"ledger_directory_identity");
     const [held,named]=await Promise.all([directoryPin.stat({bigint:true}),fs.lstat(directory,{bigint:true})]);
     signal.throwIfAborted();
-    for(const sample of [held,named])need(sample.isDirectory() && sample.uid===BigInt(ownerUid)
-      && (sample.mode&0o7777n)===0o700n && sample.dev===BigInt(identity.device)
-      && sample.ino===BigInt(identity.inode),"ledger_directory_identity");
+    // The held FD and the named path must be the same directory on every
+    // identifying field (dev+ino+uid+mode). A persistent replacement at the
+    // same path changes the named inode and fails here, even when no
+    // external `directoryIdentity` was supplied. When one was supplied,
+    // both samples must also equal it.
+    need(held.isDirectory() && named.isDirectory() && held.uid===BigInt(ownerUid) && named.uid===BigInt(ownerUid)
+      && (held.mode&0o7777n)===0o700n && (named.mode&0o7777n)===0o700n
+      && held.dev===named.dev && held.ino===named.ino,"ledger_directory_identity");
+    if(identity!==null)need(held.dev===BigInt(identity.device) && held.ino===BigInt(identity.inode),"ledger_directory_identity");
   }
   try{
-    if(identity!==null){
-      directoryPin=await fs.open(directory,constants.O_RDONLY|constants.O_DIRECTORY|constants.O_NOFOLLOW|constants.O_NONBLOCK);
-      await assertPin(new AbortController().signal);
-    }
+    // Pin first, then require the backend to hold the same inode. Opening
+    // the pin after the backend would let a swap between the two opens bind
+    // this layer to one directory and the backend to another; the
+    // re-check and the `directoryIdentity` cross-check below refuse that.
+    // Node has no `openat(2)`, so this binds the two held FDs to each
+    // other at open and re-verifies the named path around every operation
+    // — it does not make a later path-based open atomic (see header).
+    directoryPin=await fs.open(directory,constants.O_RDONLY|constants.O_DIRECTORY|constants.O_NOFOLLOW|constants.O_NONBLOCK);
+    await assertPin(new AbortController().signal);
+    opened=await openAccountedIssuerFileStorage({directory,ownerUid,initialVersion});
+    await assertPin(new AbortController().signal);
+    const held=await directoryPin.stat({bigint:true});
+    need(opened.directoryIdentity.device===held.dev.toString()
+      && opened.directoryIdentity.inode===held.ino.toString(),"ledger_directory_identity");
   }catch(error){
-    try{await directoryPin?.close();}finally{await opened.close();}
+    try{await directoryPin?.close();}finally{await opened?.close();}
     throw error;
   }
+  if(opened===undefined)throw new AccountedAllocationIntentError("ledger_directory_identity","refused",false);
+  const backend=opened;
   let closed=false,closeRequested=false,active=0;
   let closing:Promise<void>|undefined,drained:(()=>void)|undefined;
   async function operation<T>(action:()=>Promise<T>):Promise<T>{
@@ -129,8 +164,13 @@ export async function openAccountedAllocationIntentLedgerV3(options:Readonly<Acc
   }
   async function current(signal:AbortSignal){
     need(!closed,"ledger_closed");
+    // Re-verify the pin on both sides of the backend operation: the
+    // backend's own `assertRoot` runs inside `storage.read`, so a
+    // persistent replacement is caught by either pin. A concurrent swap
+    // between these checks and the backend's path-based open is the
+    // trusted-ancestor race documented in the header, not a pinned open.
     await assertPin(signal);
-    const view=await opened.storage.read(signal);
+    const view=await backend.storage.read(signal);
     await assertPin(signal);
     return {version:view.version,state:validateState(view.state,hostBootId)};
   }
@@ -157,7 +197,7 @@ export async function openAccountedAllocationIntentLedgerV3(options:Readonly<Acc
         // Checking the WHOLE host-global state and acquiring it are one CAS.
         // Never scan independent lease files and then O_EXCL only one lease ID.
         phase="cas";
-        const changed=await opened.storage.compareAndSwap(view.version,next,signal);
+        const changed=await backend.storage.compareAndSwap(view.version,next,signal);
         phase="after";
         if(!changed)return receipt("refused","transition_in_progress",view.version,false);
         const observed=await current(signal);
@@ -185,7 +225,7 @@ export async function openAccountedAllocationIntentLedgerV3(options:Readonly<Acc
         // Keep BOTH pins alive while a read/CAS is in flight. Closing forbids
         // new work but never interrupts an atomic transition or loses cleanup.
         if(active>0)await new Promise<void>(resolve=>{drained=resolve;});
-        await opened.close();await directoryPin?.close();closed=true;
+        await backend.close();await directoryPin?.close();closed=true;
       })();
       try{await closing;}catch(error){closing=undefined;throw error;}
     },
