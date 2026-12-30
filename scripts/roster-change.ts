@@ -93,6 +93,7 @@ import {
   removeEntryBlock,
   residentSetsIn,
   type GufoServingSpec,
+  type LlamaServingSpec,
   type LoomServingSpec,
   type LoomDecisionSpec,
   type NativeServingSpec,
@@ -427,6 +428,32 @@ export async function nativePinProblems(
   }
 }
 
+/**
+ * INFER-744: optional llama.cpp draft model and projector pins. Verified only on regular,
+ * non-group/world-writable files (already checked by staticProblems before calling).
+ */
+export async function llamaPinProblems(
+  spec: LlamaServingSpec,
+  config: RosterConfig,
+): Promise<string[]> {
+  const out: string[] = [];
+  const pinned: Array<readonly [string, string, string]> = [];
+  if (spec.draftModel !== null && config.draftSha256 !== undefined) {
+    pinned.push(["draft model", spec.draftModel, config.draftSha256]);
+  }
+  if (spec.mmproj !== null && config.mmprojSha256 !== undefined) {
+    pinned.push(["mmproj", spec.mmproj, config.mmprojSha256]);
+  }
+  for (const [label, path, want] of pinned) {
+    try {
+      if ((await sha256File(path)) !== want) out.push(`the ${label} sha256 does not match the config`);
+    } catch {
+      out.push(`the ${label} cannot be read`);
+    }
+  }
+  return out;
+}
+
 /** The gateway's and llama-swap's listeners must belong to their own units (read-only). */
 async function listenerProblems(gatewayOrigin: string): Promise<string[]> {
   const problems: string[] = [];
@@ -471,10 +498,12 @@ async function staticProblems(inputs: Inputs): Promise<{ problems: string[]; fac
   /** The runtime may be executed as root only after its path and permissions are proven safe. */
   let runtimeSafe = false;
   let ggufSafe = false;
+  let draftSafe = false;
+  let mmprojSafe = false;
   /** Every artifact is a regular file that no one else can write; nothing else is hashed. */
   let filesSafe = true;
   const pathsOk = problems.length === beforeDirs;
-  for (const [label, path] of [["GGUF", weights], ["runtime binary", spec.runtimeBin], ...(isLoom || isNative || spec.mmproj === null ? [] : [["mmproj", spec.mmproj] as const]), ...(isGufo && spec.draftModel !== null ? [["draft model", spec.draftModel] as const] : []), ...(isGufo ? ggufShards(spec.gguf).slice(1).map((path, i) => [`GGUF shard ${i + 2}`, path] as const) : [])] as const) {
+  for (const [label, path] of [["GGUF", weights], ["runtime binary", spec.runtimeBin], ...(isLoom || isNative || spec.mmproj === null ? [] : [["mmproj", spec.mmproj] as const]), ...(!isLoom && !isNative && spec.draftModel !== null ? [["draft model", spec.draftModel] as const] : []), ...(isGufo ? ggufShards(spec.gguf).slice(1).map((path, i) => [`GGUF shard ${i + 2}`, path] as const) : [])] as const) {
     let fileSafe = false;
     try {
       const st = lstatSync(path);
@@ -489,6 +518,10 @@ async function staticProblems(inputs: Inputs): Promise<{ problems: string[]; fac
         runtimeSafe = pathsOk;
       } else if (label === "GGUF") {
         ggufSafe = pathsOk;
+      } else if (label === "draft model") {
+        draftSafe = pathsOk;
+      } else if (label === "mmproj") {
+        mmprojSafe = pathsOk;
       }
     } catch {
       problems.push(`the ${label} is missing`);
@@ -528,6 +561,18 @@ async function staticProblems(inputs: Inputs): Promise<{ problems: string[]; fac
     if (!runtimeOk) problems.push("the runtime binary does not report runtimeCommit");
   } catch {
     problems.push("the runtime binary is missing, not executable or has no --version");
+  }
+  if (!isLoom && !isGufo && !isNative) {
+    const needDraft = spec.draftModel !== null && config.draftSha256 !== undefined;
+    const needMmproj = spec.mmproj !== null && config.mmprojSha256 !== undefined;
+    if (needDraft && !draftSafe) problems.push("the draft model was not hashed: its path or permissions are not proven safe");
+    if (needMmproj && !mmprojSafe) problems.push("the mmproj was not hashed: its path or permissions are not proven safe");
+    const safeSpec: LlamaServingSpec = {
+      ...spec,
+      draftModel: needDraft && draftSafe ? spec.draftModel : null,
+      mmproj: needMmproj && mmprojSafe ? spec.mmproj : null,
+    };
+    problems.push(...await llamaPinProblems(safeSpec, config));
   }
   if (config.grantOnly && !inputs.grantOnlyListed) {
     problems.push(`${spec.key} is not in the gateway's HOMESERVER_GRANT_ONLY_MODELS (deploy the gateway env first)`);

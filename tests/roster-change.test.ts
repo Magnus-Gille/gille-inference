@@ -1,12 +1,12 @@
 import { rootOnlyPathProblem, writableByOthers } from "../src/homeserver/root-only-path.js";
 import { createHash } from "node:crypto";
-import { chmodSync, mkdtempSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { describe, expect, it, vi } from "vitest";
 
-import { PromotionRolledBackError, renderManualEntry, type GufoServingSpec } from "../src/homeserver/manual-promotion.js";
+import { PromotionRolledBackError, renderManualEntry, type GufoServingSpec, type LlamaServingSpec } from "../src/homeserver/manual-promotion.js";
 import type { HostSample, ProtectedUnitState } from "../src/homeserver/gate-b-calibration.js";
 import type { MaintenanceWindowOpeningEvidence } from "../src/homeserver/maintenance-window-client.js";
 import {
@@ -43,6 +43,7 @@ import {
   executeRosterRecoverWindow,
   executeRosterWindow,
   gufoPinProblems,
+  llamaPinProblems,
   LLAMASWAP_ORIGIN,
   ownerGitEnv,
   readResidentSets,
@@ -64,9 +65,15 @@ const COMMIT = "74e7f44650e264c311e777cd894e24f9847dc050";
 describe("roster config", () => {
   it("parses the reviewed live config and resolves its spec", () => {
     const current = parseRosterConfig(CURRENT_TEXT);
-    // INFER-731: Nimble goes from PyTorch to Loom. tests/loom-nimble-release.test.ts covers its pins.
-    expect(CURRENT_TEXT).toBe(readFileSync(new URL("../deploy/roster/nimble-loom.json", import.meta.url), "utf8"));
-    expect(resolvedRosterSpec(readFileSync(new URL(`../${current.spec}`, import.meta.url), "utf8"), current)).toMatchObject({ key: "bespoke-nimble-9b", api: "systemone" });
+    // INFER-744: Muse Glimmer 1.5 30B with Meta's DFlash drafter.
+    expect(current).toMatchObject({ ticket: "INFER-744", action: "replace", spec: "deploy/specs/muse-glimmer-1.5-30b.yaml", maxServed: 26, grantOnly: false });
+    expect(resolvedRosterSpec(readFileSync(new URL(`../${current.spec}`, import.meta.url), "utf8"), current)).toMatchObject({
+      key: "muse-glimmer-1.5-30b",
+      api: "chat",
+      specType: "draft-dflash",
+      specDraftNMax: 6,
+      ngld: 999,
+    });
   });
 
   it("still resolves the reviewed Qwen 4 on Loom config (INFER-745)", () => {
@@ -270,6 +277,112 @@ describe("spec resolution", () => {
   it("refuses a runtime that is not the release directory of the pinned commit", () => {
     const other = { ...CONFIG, runtimeCommit: "0".repeat(40) };
     expect(() => resolvedRosterSpec(SPEC_TEXT, other)).toThrow(/runtimeCommit/);
+  });
+
+  it("pins, verifies, rejects split files, and attests llama.cpp draft_model and mmproj (INFER-744)", async () => {
+    const glimmerSpecText = readFileSync(new URL("../deploy/specs/muse-glimmer-1.5-30b.yaml", import.meta.url), "utf8");
+    const current = parseRosterConfig(CURRENT_TEXT);
+    expect(current.ticket).toBe("INFER-744");
+    expect(current.action).toBe("replace");
+    expect(current.spec).toBe("deploy/specs/muse-glimmer-1.5-30b.yaml");
+    expect(current.ggufSha256).toBe("ded20b3bb3e98b9872a53e6e4c59b4b2e4c77d793c9559ac5c534d415addeb91");
+    expect(current.mmprojSha256).toBe("c4710bf65bd1434e801932207a8912944b0b00153c748949fd76b266f7e5eb48");
+    expect(current.draftSha256).toBe("f60ab6dee1087d830cea161e8b9aa0190fe4e1dd857a78caa892aa2664f461d2");
+    expect(current.runtimeCommit).toBe("055a5ff6dc75d2d1bd8b98ea808ee3dac367a904");
+
+    const spec = resolvedRosterSpec(glimmerSpecText, current) as LlamaServingSpec;
+    expect(spec.specType).toBe("draft-dflash");
+    expect(spec.specDraftNMax).toBe(6);
+    expect(spec.ngld).toBe(999);
+    expect(spec.draftModel).toBe("/home/magnus/models/staging/infer-647-glimmer15-int4/dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf");
+    expect(artifactPaths(spec)).toEqual([
+      "/home/magnus/models/muse-glimmer-1.5-30b/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+      "/home/magnus/llama.cpp/releases/055a5ff6dc75d2d1bd8b98ea808ee3dac367a904/bin/llama-server",
+      "/home/magnus/models/muse-glimmer-1.5-30b/mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf",
+      "/home/magnus/models/staging/infer-647-glimmer15-int4/dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+    ]);
+
+    const att = attestationFor({ spec, config: current, specSha256: "b".repeat(64), at: new Date("2026-12-30T10:00:00Z") });
+    expect(att).toMatchObject({
+      model: "muse-glimmer-1.5-30b",
+      ggufFile: "Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+      ggufSha256: current.ggufSha256,
+      mmprojFile: "mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf",
+      mmprojSha256: current.mmprojSha256,
+      draftFile: "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+      draftSha256: current.draftSha256,
+      runtimeCommit: current.runtimeCommit,
+      ticket: "INFER-744",
+    });
+    expect(JSON.stringify(att)).not.toContain("/home/");
+
+    // Fail-closed config/spec checks
+    const { draftSha256: _noDraft, ...missingDraft } = current;
+    expect(() => resolvedRosterSpec(glimmerSpecText, missingDraft)).toThrow(/draftSha256 is required/);
+    expect(() => resolvedRosterSpec(SPEC_TEXT, { ...CONFIG, draftSha256: "a".repeat(64) })).toThrow(/draftSha256 is only allowed/);
+    expect(() => resolvedRosterSpec(SPEC_TEXT, { ...CONFIG, mmprojSha256: "a".repeat(64) })).toThrow(/mmprojSha256 is only allowed/);
+    expect(() => parseRosterConfig(JSON.stringify({ ...current, draftSha256: "not-hex" }))).toThrow(/draftSha256/);
+    expect(() => parseRosterConfig(JSON.stringify({ ...current, mmprojSha256: "not-hex" }))).toThrow(/mmprojSha256/);
+    expect(() => resolvedRosterSpec(glimmerSpecText.replaceAll("dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf", "dflash-00001-of-00002.gguf"), current)).toThrow(/split file/);
+    expect(() => resolvedRosterSpec(glimmerSpecText.replaceAll("mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf", "mmproj-00001-of-00002.gguf"), current)).toThrow(/split file/);
+
+    // On-disk sha256 verification via llamaPinProblems
+    const dir = mkdtempSync(join(tmpdir(), "llama-pins-"));
+    try {
+      const draftPath = join(dir, "draft.gguf");
+      const mmprojPath = join(dir, "mmproj.gguf");
+      writeFileSync(draftPath, "draft-bytes", { mode: 0o644 });
+      writeFileSync(mmprojPath, "mmproj-bytes", { mode: 0o644 });
+      const draftHash = createHash("sha256").update("draft-bytes").digest("hex");
+      const mmprojHash = createHash("sha256").update("mmproj-bytes").digest("hex");
+      const localSpec: LlamaServingSpec = { ...spec, draftModel: draftPath, mmproj: mmprojPath };
+      const localConfig = { ...current, draftSha256: draftHash, mmprojSha256: mmprojHash };
+      expect(await llamaPinProblems(localSpec, localConfig)).toEqual([]);
+      expect(await llamaPinProblems(localSpec, { ...localConfig, draftSha256: "0".repeat(64) })).toEqual([
+        "the draft model sha256 does not match the config",
+      ]);
+      expect(await llamaPinProblems(localSpec, { ...localConfig, mmprojSha256: "0".repeat(64) })).toEqual([
+        "the mmproj sha256 does not match the config",
+      ]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+
+    // Top-level draftSha256/mmprojSha256 must be rejected on non-llama.cpp configs (gufo/loom/native).
+    const sha = "a".repeat(64);
+    const nonLlamaConfigs = [
+      {
+        label: "gufo",
+        raw: {
+          ticket: "INFER-545", action: "replace", spec: "deploy/specs/inkling-2-mini.yaml",
+          resolve: { "/operator-resolve/models/": "/home/magnus/models/" }, ggufSha256: sha,
+          gufo: { imageSha256: sha, launcherSha256: sha, envSha256: sha, draftSha256: sha, mmprojSha256: sha },
+          windowSeconds: 1800, maxServed: 26, grantOnly: false,
+        },
+      },
+      {
+        label: "loom",
+        raw: {
+          ticket: "INFER-745", action: "replace", spec: "deploy/specs/qwen4-35b-a3b-loom.yaml",
+          resolve: {}, ggufSha256: sha,
+          loom: { manifestSha256: sha, launcherSha256: sha },
+          windowSeconds: 1800, maxServed: 26, grantOnly: false,
+        },
+      },
+      {
+        label: "native",
+        raw: {
+          ticket: "INFER-731", action: "replace", spec: "deploy/specs/bespoke-nimble-9b.yaml",
+          resolve: {}, ggufSha256: sha,
+          native: { release: "b".repeat(40), serverScriptSha256: sha },
+          windowSeconds: 1800, maxServed: 26, grantOnly: false,
+        },
+      },
+    ];
+    for (const { label, raw } of nonLlamaConfigs) {
+      expect(() => parseRosterConfig(JSON.stringify({ ...raw, draftSha256: sha })), `${label} draftSha256`).toThrow(/only valid with runtimeCommit/);
+      expect(() => parseRosterConfig(JSON.stringify({ ...raw, mmprojSha256: sha })), `${label} mmprojSha256`).toThrow(/only valid with runtimeCommit/);
+    }
   });
 });
 

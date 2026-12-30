@@ -69,6 +69,10 @@ export interface RosterConfig {
   /** Placeholder prefix → real directory prefix, both ending in "/". */
   resolve: Record<string, string>;
   ggufSha256: string;
+  /** Pins the projector GGUF when a llama.cpp spec sets `mmproj` (INFER-744). */
+  mmprojSha256?: string;
+  /** Pins the draft model GGUF when a llama.cpp spec sets `draft_model` (INFER-744). */
+  draftSha256?: string;
   /** Full llama.cpp commit the runtime binary must report (short form in `--version`); llama.cpp specs only. */
   runtimeCommit?: string;
   /** Pins of a Gufo spec (INFER-545); exactly one of `runtimeCommit`, `gufo`, `loom` and `native` is set. */
@@ -275,9 +279,9 @@ export function parseRosterConfig(text: string): RosterConfig {
     fail("not valid JSON");
   }
   if (typeof raw !== "object" || raw === null || Array.isArray(raw)) fail("must be an object");
-  const known = new Set(["ticket", "action", "spec", "resolve", "ggufSha256", "runtimeCommit", "gufo", "loom", "native", "windowSeconds", "maxServed", "grantOnly", "requireToolChoiceNoneStrip"]);
+  const known = new Set(["ticket", "action", "spec", "resolve", "ggufSha256", "mmprojSha256", "draftSha256", "runtimeCommit", "gufo", "loom", "native", "windowSeconds", "maxServed", "grantOnly", "requireToolChoiceNoneStrip"]);
   for (const key of Object.keys(raw)) if (!known.has(key)) fail(`unknown field ${key}`);
-  const { ticket, action, spec, resolve, ggufSha256, runtimeCommit, gufo, loom, native, windowSeconds, maxServed, grantOnly, requireToolChoiceNoneStrip } = raw;
+  const { ticket, action, spec, resolve, ggufSha256, mmprojSha256, draftSha256, runtimeCommit, gufo, loom, native, windowSeconds, maxServed, grantOnly, requireToolChoiceNoneStrip } = raw;
   if (typeof ticket !== "string" || !/^INFER-\d{1,5}$/.test(ticket)) fail("ticket must be INFER-<n>");
   if (action !== "add" && action !== "replace") fail("action must be add or replace");
   if (typeof spec !== "string" || !SPEC_PATH.test(spec)) fail("spec must be deploy/specs/<name>.yaml");
@@ -293,9 +297,18 @@ export function parseRosterConfig(text: string): RosterConfig {
     fail("resolve must map 1–4 prefixes (none with loom or native pins)");
   }
   if (typeof ggufSha256 !== "string" || !/^[0-9a-f]{64}$/.test(ggufSha256)) fail("ggufSha256 must be 64 lowercase hex");
+  if (mmprojSha256 !== undefined && (typeof mmprojSha256 !== "string" || !/^[0-9a-f]{64}$/.test(mmprojSha256))) {
+    fail("mmprojSha256 must be 64 lowercase hex");
+  }
+  if (draftSha256 !== undefined && (typeof draftSha256 !== "string" || !/^[0-9a-f]{64}$/.test(draftSha256))) {
+    fail("draftSha256 must be 64 lowercase hex");
+  }
   if ([runtimeCommit, gufo, loom, native].filter((x) => x !== undefined).length !== 1) fail("exactly one of runtimeCommit, gufo, loom and native is required");
   if (runtimeCommit !== undefined && (typeof runtimeCommit !== "string" || !/^[0-9a-f]{40}$/.test(runtimeCommit))) {
     fail("runtimeCommit must be a full 40-hex commit");
+  }
+  if (runtimeCommit === undefined && (mmprojSha256 !== undefined || draftSha256 !== undefined)) {
+    fail("top-level mmprojSha256 and draftSha256 are only valid with runtimeCommit (llama.cpp specs)");
   }
   const pins = gufo === undefined ? undefined : parseGufoPins(gufo);
   const loomPins = loom === undefined ? undefined : parseLoomPins(loom);
@@ -319,6 +332,8 @@ export function parseRosterConfig(text: string): RosterConfig {
     spec,
     resolve: map,
     ggufSha256,
+    ...(mmprojSha256 === undefined ? {} : { mmprojSha256: mmprojSha256 as string }),
+    ...(draftSha256 === undefined ? {} : { draftSha256: draftSha256 as string }),
     ...(runtimeCommit === undefined ? {} : { runtimeCommit: runtimeCommit as string }),
     ...(pins === undefined ? {} : { gufo: pins }),
     ...(loomPins === undefined ? {} : { loom: loomPins }),
@@ -484,6 +499,12 @@ export function resolvedRosterSpec(specText: string, config: RosterConfig): Rost
     if (spec.lora !== null) fail("a LoRA spec cannot go through the roster lane yet");
     if (config.runtimeCommit === undefined) fail("a llama.cpp spec needs runtimeCommit");
     if (!spec.runtimeBin.includes(`/${config.runtimeCommit}/`)) fail("runtime_bin is not the release directory of runtimeCommit");
+    if (spec.draftModel !== null && config.draftSha256 === undefined) fail("draftSha256 is required when a llama.cpp spec has a draft model");
+    if (spec.draftModel === null && config.draftSha256 !== undefined) fail("draftSha256 is only allowed when the spec has a draft model");
+    if (spec.mmproj === null && config.mmprojSha256 !== undefined) fail("mmprojSha256 is only allowed when the spec has an mmproj");
+    const split = /-\d+-of-\d+\.gguf$/;
+    if (spec.draftModel !== null && split.test(spec.draftModel)) fail("draft_model must not be a split file");
+    if (spec.mmproj !== null && split.test(spec.mmproj)) fail("mmproj must not be a split file");
     userPaths = artifactPaths(spec);
   }
   for (const p of userPaths) {
@@ -508,7 +529,7 @@ export function artifactPaths(spec: RosterServingSpec): string[] {
     spec.gguf,
     spec.runtimeBin,
     ...(spec.mmproj === null ? [] : [spec.mmproj]),
-    ...("runtimeKind" in spec && spec.draftModel !== null ? [spec.draftModel] : []),
+    ...("draftModel" in spec && spec.draftModel !== null ? [spec.draftModel] : []),
     ...("runtimeKind" in spec ? ggufShards(spec.gguf).slice(1) : []),
   ];
 }
@@ -575,6 +596,10 @@ export interface Attestation {
   model: string;
   ggufFile: string;
   ggufSha256: string;
+  draftFile?: string;
+  draftSha256?: string;
+  mmprojFile?: string;
+  mmprojSha256?: string;
   runtimeCommit?: string;
   /** Gufo entries: the pinned image digest instead of a llama.cpp commit. */
   runtimeImageSha256?: string;
@@ -596,11 +621,21 @@ export function attestationFor(input: {
 }): Attestation {
   const weights = servedWeights(input.spec);
   const file = weights.slice(weights.lastIndexOf("/") + 1);
+  const draftModel = "draftModel" in input.spec ? input.spec.draftModel : null;
+  const draftSha256 = input.config.gufo?.draftSha256 ?? input.config.draftSha256;
+  const mmproj = "mmproj" in input.spec ? input.spec.mmproj : null;
+  const mmprojSha256 = input.config.gufo?.mmprojSha256 ?? input.config.mmprojSha256;
   return {
     schema: 1,
     model: input.spec.key,
     ggufFile: file,
     ggufSha256: input.config.ggufSha256,
+    ...(draftModel !== null && draftSha256 !== undefined
+      ? { draftFile: draftModel.slice(draftModel.lastIndexOf("/") + 1), draftSha256 }
+      : {}),
+    ...(mmproj !== null && mmprojSha256 !== undefined
+      ? { mmprojFile: mmproj.slice(mmproj.lastIndexOf("/") + 1), mmprojSha256 }
+      : {}),
     ...(input.config.runtimeCommit === undefined ? {} : { runtimeCommit: input.config.runtimeCommit }),
     ...(input.config.gufo === undefined ? {} : { runtimeImageSha256: input.config.gufo.imageSha256 }),
     ...(input.config.loom === undefined ? {} : { runtimeManifestSha256: input.config.loom.manifestSha256 }),
