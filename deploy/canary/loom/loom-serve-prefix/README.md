@@ -46,6 +46,15 @@ python3 -I deploy/canary/loom/loom-serve-prefix/load-check.py <manifest.json> <w
 ```
 
 It loads the real package without a GPU and compares how far the release and the new build get.
+For manifests with `linkFrom`-only weight entries (such as INFER-789's
+`muse-glimmer-1.5-30b-thinkingless-q4-k-m-prefix-sdk-0.3.0.json`, which links the owner-verified
+`Muse-Glimmer-1.5-30B-Thinkingless-Q4_K_M.gguf` — `17366411808` bytes, sha256
+`0acd1cb62b6f9cbfd421e7ddaf9306a12818931addf1278238d7401f69dae5c2` — into the upstream
+`model.json`'s `package/parameter/Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf` slot), `load-check.py`
+reads the first 40 MB of the local GGUF and verifies that `loom-serve --device=task` accepts its
+metadata and tensor layout against `weights.loom`/`llm.loom` offline before opening an exclusive
+GPU window. If promoted to production (Stage 3 / INFER-791), rename the parameter slot via a
+patched `model.json` so `--model` provenance is explicit.
 
 It does not compile the GPU kernels. `compile-check.c` does that, also without a GPU, for one program and one set of
 config values at a time. Run it when a deployment setting that reaches the package changes.

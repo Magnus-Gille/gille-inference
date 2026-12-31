@@ -208,6 +208,88 @@ describe("Loom canary config", () => {
     expect(questions[0]).toContain("--speed-tasks story,code");
   });
 
+  it("INFER-789: pins Glimmer 1.5 Thinkingless on Loom with DFlash, sessions=4, regular tool calls and text-only", () => {
+    const c = parseCanaryConfig(readFileSync("deploy/canary/infer-789-loom-glimmer-thinkingless.json", "utf8"));
+    const base = parseCanaryConfig(readFileSync("deploy/canary/infer-744-glimmer-draft-and-loom.json", "utf8"));
+    const manifestText = readFileSync(c.loom!.manifest, "utf8");
+    const manifest = parseLoomManifest(manifestText, c.loom!.manifestSha256);
+    const rawManifest = JSON.parse(manifestText) as { files: Array<{ path: string; bytes: number; sha256: string; linkFrom?: string; url?: string }> };
+    const baseManifest = parseLoomManifest(readFileSync(base.loom!.manifest, "utf8"), base.loom!.manifestSha256);
+
+    expect(c.ticket).toBe("INFER-789");
+    expect(c.model).toBe("muse-glimmer-1.5-30b-thinkingless-loom");
+    expect(isEvidenceOnly(c)).toBe(true);
+    expect(c.gguf).toBe("/home/magnus/models/muse-glimmer-1.5-30b-thinkingless/Muse-Glimmer-1.5-30B-Thinkingless-Q4_K_M.gguf");
+    expect(c.ggufSha256).toBe("0acd1cb62b6f9cbfd421e7ddaf9306a12818931addf1278238d7401f69dae5c2");
+    expect(c.mmproj).toBeNull();
+    expect(c.mmprojSha256).toBeNull();
+    expect(c.draftGguf).toBeNull();
+    expect(c.loom!.targetSha256).toBeNull();
+    expect(manifest.preset).toBe("chat-64k");
+
+    // Target GGUF is swapped to Thinkingless Q4_K_M via linkFrom; every other pinned file matches INFER-744 (loom-serve-0.3.0-prefix-r2 + DFlash).
+    const targetPath = "package/parameter/Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf";
+    const targetEntry = rawManifest.files.find((f) => f.path === targetPath)!;
+    expect(targetEntry).toEqual({
+      path: targetPath,
+      bytes: 17366411808,
+      sha256: "0acd1cb62b6f9cbfd421e7ddaf9306a12818931addf1278238d7401f69dae5c2",
+      linkFrom: "/home/magnus/models/muse-glimmer-1.5-30b-thinkingless/Muse-Glimmer-1.5-30B-Thinkingless-Q4_K_M.gguf",
+    });
+    expect(manifest.files.filter((f) => f.path !== targetPath)).toEqual(baseManifest.files.filter((f) => f.path !== targetPath));
+    // Text-only: no mmproj or vision programs in the manifest.
+    expect(manifest.files.some((f) => /mmproj|vision/i.test(f.path))).toBe(false);
+
+    expect(c.arms).toHaveLength(1);
+    expect(c.windowSeconds).toBe(4800);
+    const arm = c.arms[0]!;
+    expect(arm.label).toBe("loom-dflash");
+    expect(arm.required).toBe(true);
+    expect(arm.serverArgs).toEqual([]);
+    expect(arm.loom).toEqual({ contextCapacity: 131072, draftDepth: 7, rows: 4, promptCache: true });
+    expect(arm.toolcallTrials).toBe(3);
+    const onlyGroups = arm.suiteArgs[arm.suiteArgs.indexOf("--only") + 1]!.split(",");
+    expect(onlyGroups).not.toContain("image");
+    expect(onlyGroups).toEqual(["text", "speed", "parallel", "cache"]);
+    expect(arm.suiteArgs).toContain("--unique-prompts");
+    expect(loomDeployment(c.loom!.root, manifest.preset, c.model, arm.loom!)).toMatchObject({
+      name: "muse-glimmer-1.5-30b-thinkingless-loom",
+      definition: { kind: "text", rows: 4, context_capacity: 131072, draft_depth: 7 },
+    });
+  });
+
+  it("INFER-789: load-check.py supports linkFrom-only weight entries without KeyError", () => {
+    const dir = mkdtempSync(join(tmpdir(), "loom-load-check-"));
+    const smallSrc = join(dir, "small.gguf");
+    writeFileSync(smallSrc, "small-weights");
+    const largeSrc = join(dir, "large.gguf");
+    writeFileSync(largeSrc, Buffer.alloc(128, 0x42));
+    const script = `
+import importlib.util, pathlib, sys
+spec = importlib.util.spec_from_file_location("lc", "deploy/canary/loom/loom-serve-prefix/load-check.py")
+lc = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(lc)
+lc.HEAD = 32
+root = pathlib.Path(sys.argv[1])
+lc.fetch({"path": "package/parameter/small.gguf", "bytes": 13, "sha256": "${sha("small-weights")}", "linkFrom": sys.argv[2]}, root)
+lc.fetch({"path": "package/parameter/large.gguf", "bytes": 128, "sha256": "${"0".repeat(64)}", "linkFrom": sys.argv[3]}, root)
+assert (root / "package/parameter/small.gguf").read_bytes() == b"small-weights"
+large_out = root / "package/parameter/large.gguf"
+assert large_out.stat().st_size == 128
+assert large_out.read_bytes()[:32] == b"\\x42" * 32
+try:
+    lc.fetch({"path": "package/parameter/missing.gguf", "bytes": 10, "sha256": "${"0".repeat(64)}", "linkFrom": str(root / "nope.gguf")}, root)
+    raise AssertionError("expected SystemExit")
+except SystemExit as e:
+    assert "local linkFrom is missing and manifest has no url" in str(e), str(e)
+print("OK")
+`;
+    const res = spawnSync("python3", ["-I", "-c", script, join(dir, "out"), smallSrc, largeSrc], { encoding: "utf8" });
+    expect(res.stderr).toBe("");
+    expect(res.status).toBe(0);
+    expect(res.stdout.trim()).toBe("OK");
+  });
+
   it.each([
     ["a Loom arm without a pinned tree", (c: Raw) => { delete c.loom; }],
     ["a pinned tree no arm uses", (c: Raw) => { c.arms = [c.arms[0]!]; }],
