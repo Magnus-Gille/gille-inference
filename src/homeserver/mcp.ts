@@ -1,6 +1,5 @@
 import { backendInit } from "./backend-fetch.js";
 import {
-  ASK_REASONING_MAX_BYTES,
   ASK_TRUNCATION_FINISH_REASON,
   InvalidAskResponse,
   parseAskChatResponse,
@@ -21,11 +20,9 @@ import { quotaScopeForPrincipal, describeQuotaFailure, type QuotaFailureDetail }
 import { reconcileCredits, recordUsage as recordCreditUsage } from "./keystore.js";
 import { reserveCreditsAndQuota } from "./credit-quota-reservation.js";
 import { recordOwnerRequest, shouldCaptureOwnerContent } from "./owner-log.js";
-import { HOST_SNAPSHOT_BUSY, HOST_SNAPSHOT_SEND_DEADLINE_MS, HOST_SNAPSHOT_SEND_IDLE_MS, hostSnapshotArgumentProblem, HOST_SNAPSHOT_TOOL, HOST_SNAPSHOT_TOOL_NAME, acquireHostSnapshotSlot, isHostSnapshotReader, readHostSnapshot } from "./host-snapshot.js";
+import { HOST_SNAPSHOT_BUSY, HOST_SNAPSHOT_SEND_DEADLINE_MS, HOST_SNAPSHOT_SEND_IDLE_MS, hostSnapshotArgumentProblem, HOST_SNAPSHOT_TOOL_NAME, acquireHostSnapshotSlot, isHostSnapshotReader, readHostSnapshot } from "./host-snapshot.js";
 import { isKeyedExposureFingerprintAvailable } from "./task-exposure.js";
 import {
-  CONTENT_CAPTURE_NONE,
-  CONTENT_CAPTURE_OPT_OUT_CONTRACT,
   CONTENT_CAPTURE_SUPPRESSED,
   combineContentCapture,
   parseContentCaptureArgument,
@@ -37,7 +34,6 @@ import { recordDelegation } from "./ledger.js";
 import { bindExecutionFeedback, executionFeedbackOwner } from "./execution-feedback.js";
 import { type ExecutionTrafficPurpose } from "./execution-feedback-contract.js";
 import {
-  ASK_REASONING_EFFORT_VALUES,
   normalizeAskArgs,
   type AskReasoningEffort,
 } from "./mcp-ask-arguments.js";
@@ -50,25 +46,19 @@ import { modelFailureBackoffFor } from "./model-failure-backoff-state.js";
 import type { ModelFailureBackoff } from "./model-failure-backoff.js";
 import { busyMessage, classifyUpstreamError, makeError, toBusyReason, type BusyReason } from "./errors.js";
 import {
-  describeBlindContextAvailability,
-  describeKeyScopedBlindContextAvailability,
   expandBlindContext,
-  MAX_BLIND_CONTEXT_ROOTS,
   type BlindContextConfig,
 } from "./blind-context.js";
-import { codeLoopToolDefs, isCodeLoopToolName } from "./code-loop.js";
+import { isCodeLoopToolName } from "./code-loop.js";
 import { handleCodeLoopTool } from "./code-loop-runtime.js";
 import { noteTaskExposureCaptureFailure, recordMessageTaskExposuresBestEffort } from "./task-exposure.js";
 import {
   allowAdoptionEvidenceReportForPrincipal,
   parseAdoptionEvidence,
   recordAdoptionEvidenceWithOutcome,
-  type AdoptionEvidenceParseError,
-  type AdoptionEvidenceRetention,
 } from "./adoption-evidence.js";
 import type { HuginRequestStamp, LearningTaskCapabilityEpoch } from "./learning-task-contract.js";
-import { getKeyFileRootsByHash, isKeyHashActive, type KeyScope } from "./keystore.js";
-import { isOAuthGrantActive } from "./oauth.js";
+import { getKeyFileRootsByHash } from "./keystore.js";
 import { lookupActiveKeyByAlias, lookupActiveKeyByHash } from "./keystore.js";
 import {
   askJobOwner,
@@ -86,21 +76,68 @@ export {
   resetAskJobsForTests,
   type AskJobStoreHandle,
 } from "./mcp-ask-jobs.js";
-import type { KeyFileRoot } from "./blind-context.js";
 // #33: reuse PR #32's exact derivation VERBATIM (never fork it) — see orchestrator.ts's
 // deriveEvidenceIdentity doc comment for why this is lane-agnostic and safe to share.
 import { deriveEvidenceIdentity } from "./orchestrator.js";
 import { currentTraceHeaders } from "./tracing.js";
 import { isSystemOneDecisionModel } from "./systemone-request.js";
 import { isEmbeddingModel } from "./embedding-request.js";
-import { TOKENIZE_TOOL, runTokenize } from "./tokenize.js";
-import { parseMcpEnvelope, type JsonRpcRequest } from "./mcp-envelope.js";
+import { runTokenize } from "./tokenize.js";
+import { parseMcpEnvelope } from "./mcp-envelope.js";
 import { BACKEND_FAILURE_DESCRIPTORS } from "../../client/backend-failure-contract.mjs";
 import type { BackendFailureReason } from "../../client/backend-failure-contract.mjs";
 import { parseResponseFormat } from "./response-format.js";
 import { energyMeter } from "./energy.js";
 import { loomConstraintIds, prepareLoomRequest } from "./loom-request-guard.js";
 import type { ResponseFormat } from "../runner/openrouter-client.js";
+import {
+  ASK_BATCH_MAX_CONCURRENCY,
+  COMPLETE_WITHIN_BUDGET_PROFILE,
+  COMPLETE_WITHIN_BUDGET_SYSTEM,
+  CODE_LOOP_OWNER_INSTRUCTIONS,
+  acceptAdoptionReport,
+  askFilesAccess,
+  askFilesCapability,
+  badRequestTrace,
+  buildListModelsStructuredContent,
+  defaultsLowReasoningEffortForBudget,
+  genericToolErrorTrace,
+  isAdoptionReporter,
+  isCodeLoopOwner,
+  rejectAdoptionReport,
+  renderListModelsText,
+  supportsStructuredListModelsContent,
+  toolDefs,
+  withoutProperty,
+  type McpPrincipal,
+  type McpTraceOverride,
+  type ToolCallOutcome,
+} from "./mcp-tool-defs.js";
+import {
+  ASK_BATCH_NOT_RUN_META,
+  askBatchCredentialStillValid,
+  askBatchEntry,
+  askBatchItemProblem,
+  faultClass,
+  isPlainObject,
+  renderAskBatchText,
+  runAskBatch,
+  safeCredentialCheck,
+} from "./mcp-batch.js";
+export {
+  ASK_BATCH_MAX_CONCURRENCY,
+  ASK_BATCH_MAX_TASKS,
+  ASK_FILES_META_KEY,
+  ASK_JOBS_CLIENT_FEATURE,
+  HOST_SNAPSHOT_CLIENT_FEATURE,
+  isAdoptionEvidenceToolCall,
+  isCodeLoopOwner,
+  type McpPrincipal,
+  type McpToolDef,
+  type McpTraceOverride,
+  type ToolCallOutcome,
+} from "./mcp-tool-defs.js";
+export { type AskBatchEntry } from "./mcp-batch.js";
 
 /**
  * MCP (Model Context Protocol) Streamable-HTTP transport for the gateway.
@@ -119,31 +156,6 @@ import type { ResponseFormat } from "../runner/openrouter-client.js";
  * We are stateless: `initialize` emits an `Mcp-Session-Id` header for clients that expect
  * one, but we never require it back.
  */
-
-// ─── The principal shape this module needs (a structural subset of the gateway's) ──────
-
-export interface McpPrincipal {
-  alias: string;
-  tier: "owner" | "guest";
-  scope: KeyScope;
-  modelAllowList: string[];
-  limits: { rpm: number; tpm: number; dailyTokenBudget: number };
-  maxParallel: number;
-  keyHash: string | null;
-  creditLimit: number;
-  /** Set when the credential is an OAuth access token (INFER-518); re-checked between batch items. */
-  oauthGrantId?: string;
-  /**
-   * Re-resolves the EXACT presented credential (minted key or OAuth access token) to its current
-   * scope and hash, or null when it no longer authenticates. ask_batch calls it before each item.
-   */
-  revalidate?: () => { scope: KeyScope; keyHash: string | null } | null;
-}
-
-export interface McpTraceOverride {
-  traceOutcome: string;
-  traceErrorClass?: string;
-}
 
 interface McpPostResult {
   trace?: McpTraceOverride;
@@ -174,633 +186,7 @@ function rpcError(id: string | number | null, code: number, message: string): st
   return JSON.stringify({ jsonrpc: "2.0", id, error: { code, message } });
 }
 
-// ─── Tool definitions ──────────────────────────────────────────────────────────────────
-
-const ASK_DESCRIPTION =
-  "Offload a self-contained sub-task to the user's PRIVATE home inference server (local models, " +
-  "no data leaves the box). Ideal for code generation/refactoring, drafting, classification, " +
-  "summarization, extraction, and short reasoning where you would otherwise spend frontier tokens. " +
-  "Pick a model from list_models; pass the full prompt (and an optional system instruction). " +
-  "For grammar-constrained JSON output, explicitly pass response_format {type:'json_object'} or {type:'json_schema',json_schema:{name,schema,strict?}}; omission preserves the model's default output. " +
-  "Successful calls return the model text plus structuredContent {model,text,finish_reason,truncated,metered,usage}. " +
-  "A token-limit finish (finish_reason=length) returns isError:true while preserving the partial text in content and the same structuredContent; the truncated call is already metered and any retry is a new billable call. " +
-  "Any other failure returns isError:true with the reason as text and the cause in _meta {m5_code, retryable, retry_after_seconds}, plus busy_reason for server_busy; rate limits also include quota details {reason, scope, window, limit, requested, counted, retry_after_seconds}. Isolated keys also receive used_before; shared static tiers do not. Retry only when retryable is true, after retry_after_seconds when given. " +
-  "For multi-section work that must finish inside max_tokens, opt into output_profile='complete-within-budget'; it prioritizes structural completion and uses low reasoning effort on gpt-oss, muse-glimmer-1.5, and nemochonk-nano models unless reasoning_effort is explicitly specified. " +
-  "Pass optional reasoning_effort ('none'|'low'|'medium'|'high') to control thinking depth on models that support it (e.g. 'none' disables thinking on qwen4-35b-a3b-loom). " +
-  "If a model produces completion tokens but returns empty final content (e.g. reasoning consumed the output), ask returns isError:true with _meta.m5_code='empty_completion_output' (retryable:false, metered) while preserving structuredContent. " +
-  "Use this liberally for bounded work to save cost and keep data local. " +
-  "Call list_models for the live, content-blind ask.files capability state before using file " +
-  "attachments. " +
-  "OWNER-TIER KEYS ONLY: an optional `files` array of absolute paths on the box is expanded " +
-  "SERVER-SIDE into the prompt as local context, so this tool can orchestrate over local data it " +
-  "never ingests — only the box reads the file and the local model sees its content. Requires " +
-  "HOMESERVER_BLIND_CONTEXT_ROOTS to be configured (disabled by default); an ask-scope key also " +
-  "needs an explicit per-key file-root grant. Secret, credential, VCS-internal and database " +
-  "files are refused by a best-effort name and content backstop, so granted roots must be clean mirrors. A guest key supplying `files` is always rejected, never silently ignored.";
-
-/** INFER-525: one MCP call carrying several independent `ask` tasks. */
-export const ASK_BATCH_MAX_TASKS = 16;
-export const ASK_BATCH_MAX_CONCURRENCY = 4;
-const ASK_BATCH_DESCRIPTION =
-  `Run 1–${ASK_BATCH_MAX_TASKS} independent ask tasks in ONE call (for example ten small classifications or ` +
-  "summaries). Each item in `tasks` takes exactly the ask tool's arguments and goes through the same " +
-  "authorization, model allow-list, credits, quotas and admission as a single ask; nothing is shared " +
-  "between tasks. Tasks run with at most min(key max_parallel, " + `${ASK_BATCH_MAX_CONCURRENCY}` + ") at a time. " +
-  "One task failing never aborts the others. structuredContent.results[] keeps input order: each entry has " +
-  "index and ok, plus model/text/finish_reason/truncated/usage when the model answered, and " +
-  "error {message, m5_code, retryable, retry_after_seconds} when it did not. isError is true only when every task failed.";
-
-const ASK_FILES_REASON_VALUES = ["enabled", "owner_tier_required", "unconfigured", "no_resolved_roots"] as const;
-const COMPLETE_WITHIN_BUDGET_PROFILE = "complete-within-budget" as const;
-const COMPLETE_WITHIN_BUDGET_SYSTEM =
-  "Output contract: complete every explicitly requested section within the available completion-token budget. " +
-  "Allocate space across all required sections before writing and treat explicit section counts and word limits as hard. " +
-  "Prefer concise, structurally complete sections over extra detail. If space is tight, compress every remaining section; " +
-  "never omit a required section or stop mid-sentence. Once all requested sections or the requested verdict are present, " +
-  "stop immediately; do not re-evaluate, restate, or reopen resolved points. Answer directly without a preamble.";
-
-/** Model families that default to reasoning_effort="low" under output_profile="complete-within-budget". */
-function defaultsLowReasoningEffortForBudget(model: string): boolean {
-  return /^(?:gpt-oss|muse-glimmer-1\.5|nemochonk-nano)(?:-|$)/i.test(model);
-}
-const MAX_SAFE_ROOT_COUNT = MAX_BLIND_CONTEXT_ROOTS;
-const STRUCTURED_LIST_MODELS_MIN_M5_CLIENT_VERSION = [1, 2, 1] as const;
-
-type AskFilesReason = (typeof ASK_FILES_REASON_VALUES)[number];
-
-interface AskFilesCapability {
-  files_enabled: boolean;
-  files_reason: AskFilesReason;
-  resolved_root_count: number | null;
-}
-
-interface ListModelsStructuredContent {
-  models: Array<{ id: string; description: string }>;
-  ask_capabilities: AskFilesCapability;
-}
-
-export interface McpToolDef {
-  name: string;
-  description: string;
-  inputSchema: Record<string, unknown>;
-  outputSchema?: Record<string, unknown>;
-  _meta?: Record<string, unknown>;
-}
-
-export const ASK_FILES_META_KEY = "gille-inference/ask_capabilities";
-
-const ASK_FILES_CAPABILITY_SCHEMA = {
-  type: "object",
-  additionalProperties: false,
-  properties: {
-    files_enabled: { type: "boolean" },
-    files_reason: { type: "string", enum: ASK_FILES_REASON_VALUES },
-    resolved_root_count: {
-      oneOf: [
-        { type: "integer", minimum: 0, maximum: MAX_SAFE_ROOT_COUNT },
-        { type: "null" },
-      ],
-    },
-  },
-  required: ["files_enabled", "files_reason", "resolved_root_count"],
-  oneOf: [
-    {
-      properties: {
-        files_enabled: { const: true },
-        files_reason: { const: "enabled" },
-        resolved_root_count: { type: "integer", minimum: 1, maximum: MAX_SAFE_ROOT_COUNT },
-      },
-    },
-    {
-      properties: {
-        files_enabled: { const: false },
-        files_reason: { const: "owner_tier_required" },
-        resolved_root_count: { type: "null" },
-      },
-    },
-    {
-      properties: {
-        files_enabled: { const: false },
-        files_reason: { const: "unconfigured" },
-        resolved_root_count: { const: 0 },
-      },
-    },
-    {
-      properties: {
-        files_enabled: { const: false },
-        files_reason: { const: "no_resolved_roots" },
-        resolved_root_count: { const: 0 },
-      },
-    },
-  ],
-} as const;
-
-const LIST_MODELS_OUTPUT_SCHEMA = {
-  type: "object",
-  additionalProperties: false,
-  properties: {
-    models: {
-      type: "array",
-      items: {
-        type: "object",
-        additionalProperties: false,
-        properties: {
-          id: { type: "string" },
-          description: { type: "string" },
-        },
-        required: ["id", "description"],
-      },
-    },
-    ask_capabilities: ASK_FILES_CAPABILITY_SCHEMA,
-  },
-  required: ["models", "ask_capabilities"],
-} as const;
-
-const ASK_USAGE_OUTPUT_SCHEMA = {
-  type: "object",
-  properties: {
-    prompt_tokens: { type: ["integer", "null"], minimum: 0 },
-    completion_tokens: { type: ["integer", "null"], minimum: 0 },
-    total_tokens: { type: ["integer", "null"], minimum: 0 },
-    reasoning_tokens: { type: ["integer", "null"], minimum: 0 },
-    cache_creation_input_tokens: { type: ["integer", "null"], minimum: 0 },
-    cache_read_input_tokens: { type: ["integer", "null"], minimum: 0 },
-  },
-  required: [
-    "prompt_tokens",
-    "completion_tokens",
-    "total_tokens",
-    "reasoning_tokens",
-    "cache_creation_input_tokens",
-    "cache_read_input_tokens",
-  ],
-} as const;
-
-const ASK_OUTPUT_SCHEMA = {
-  type: "object",
-  properties: {
-    model: { type: "string" },
-    text: { type: "string" },
-    finish_reason: { type: ["string", "null"] },
-    truncated: { type: ["boolean", "null"] },
-    metered: { const: true },
-    usage: ASK_USAGE_OUTPUT_SCHEMA,
-    feedback_handle: { type: "string" },
-  },
-  required: ["model", "text", "finish_reason", "truncated", "metered", "usage"],
-} as const;
-
 export { ASK_REASONING_MAX_BYTES } from "./mcp-chat-response.js";
-const ASK_OWNER_OUTPUT_SCHEMA = {
-  ...ASK_OUTPUT_SCHEMA,
-  properties: {
-    ...ASK_OUTPUT_SCHEMA.properties,
-    reasoning_content: { type: ["string", "null"], maxLength: ASK_REASONING_MAX_BYTES,
-      description: "Only with include_reasoning:true: upstream reasoning text, limited to 16384 UTF-8 bytes, or null when unavailable." },
-    reasoning_truncated: { type: ["boolean", "null"],
-      description: "Whether the reasoning field was clipped by the response byte cap; null when unavailable. Independent of generation finish_reason." },
-  },
-} as const;
-
-const ASK_BATCH_OUTPUT_SCHEMA = {
-  type: "object",
-  properties: {
-    results: {
-      type: "array",
-      items: {
-        type: "object",
-        properties: {
-          index: { type: "integer", minimum: 0 },
-          ok: { type: "boolean" },
-          model: { type: ["string", "null"] },
-          text: { type: ["string", "null"] },
-          finish_reason: { type: ["string", "null"] },
-          truncated: { type: ["boolean", "null"] },
-          usage: { oneOf: [ASK_USAGE_OUTPUT_SCHEMA, { type: "null" }] },
-          reasoning_content: { type: ["string", "null"] },
-          reasoning_truncated: { type: ["boolean", "null"] },
-          feedback_handle: { type: "string" },
-          content_capture: { type: "string", enum: [CONTENT_CAPTURE_SUPPRESSED] },
-          error: {
-            oneOf: [
-              { type: "null" },
-              {
-                type: "object",
-                properties: {
-                  message: { type: "string" },
-                  m5_code: { type: ["string", "null"] },
-                  retryable: { type: "boolean" },
-                  retry_after_seconds: { type: ["number", "null"] },
-                },
-                required: ["message", "m5_code", "retryable", "retry_after_seconds"],
-              },
-            ],
-          },
-        },
-        required: ["index", "ok", "model", "text", "finish_reason", "truncated", "usage", "error"],
-      },
-    },
-    succeeded: { type: "integer", minimum: 0 },
-    failed: { type: "integer", minimum: 0 },
-  },
-  required: ["results", "succeeded", "failed"],
-} as const;
-
-const CODE_LOOP_OWNER_INSTRUCTIONS =
-  "code_loop is OWNER-AGENT ONLY, async, and OS-caged. Delegate only self-contained seed-file work; never credentials, network, live checkouts, or side effects. Caller reviews/applies the diff.";
-
-/**
- * The code_loop owner-agent gate. A real minted owner key preserves the deliberate
- * owner-content/privacy boundary; agent or admin scope supplies route authority. Legacy static
- * admins (keyHash === null), inference scope, and guests are excluded.
- */
-export function isCodeLoopOwner(principal: McpPrincipal): boolean {
-  return (
-    principal.tier === "owner"
-    && principal.keyHash !== null
-    && (principal.scope === "admin" || principal.scope === "agent")
-  );
-}
-
-/**
- * Adoption evidence is written only by a real, minted owner credential with agent/admin scope.
- * The report itself intentionally carries no principal/session identity, but an authenticated
- * gate prevents guests and legacy static keys from poisoning the operator's adoption measure.
- */
-function isAdoptionReporter(principal: McpPrincipal): boolean {
-  return isCodeLoopOwner(principal);
-}
-
-/**
- * Blind-context `files` expansion is read by the gateway's own service account, so the `ask` scope
- * does not get it by default: an on-box agent account must not be able to use the gateway as a
- * confused deputy for files it cannot read itself (INFER-450). INFER-524 adds an explicit,
- * per-credential operator grant (`keys files`) that lets ONE ask-scope key read files under its
- * granted roots, which only ever NARROW HOMESERVER_BLIND_CONTEXT_ROOTS.
- *
- * Returns the access mode: "global" (agent/admin/inference owner keys: the server's roots),
- * "key" (ask scope with a grant: the key's roots narrowed by the server's roots), or null.
- */
-function askFilesAccess(principal: McpPrincipal): { mode: "global" } | { mode: "key"; roots: KeyFileRoot[] } | null {
-  if (principal.tier !== "owner") return null;
-  if (principal.scope !== "ask") return { mode: "global" };
-  const roots = getKeyFileRootsByHash(principal.keyHash);
-  return roots.length === 0 ? null : { mode: "key", roots };
-}
-
-function askFilesCapability(principal: McpPrincipal, cfg: HomeserverConfig): AskFilesCapability {
-  const access = askFilesAccess(principal);
-  if (access === null) {
-    // Kept as the stable wire value for an ungranted ask-scope key too, so deployed clients that
-    // validate the closed reason set keep parsing (INFER-524).
-    return {
-      files_enabled: false,
-      files_reason: "owner_tier_required",
-      resolved_root_count: null,
-    };
-  }
-  const availability = access.mode === "global"
-    ? describeBlindContextAvailability(cfg.blindContextRoots)
-    : describeKeyScopedBlindContextAvailability(cfg.blindContextRoots, access.roots);
-  return {
-    files_enabled: availability.enabled,
-    files_reason: availability.reason,
-    resolved_root_count: availability.resolvedRootCount,
-  };
-}
-
-function buildListModelsStructuredContent(models: readonly string[], capability: AskFilesCapability): ListModelsStructuredContent {
-  return {
-    models: models.map((id) => ({ id, description: strengthHint(id) })),
-    ask_capabilities: capability,
-  };
-}
-
-function parseSemverTriplet(raw: string): [number, number, number] | null {
-  const match = /^(\d+)\.(\d+)\.(\d+)$/.exec(raw);
-  if (!match) return null;
-  return [Number(match[1]), Number(match[2]), Number(match[3])];
-}
-
-function compareSemverTriplets(
-  left: readonly [number, number, number],
-  right: readonly [number, number, number]
-): number {
-  for (let i = 0; i < left.length; i++) {
-    if (left[i] === right[i]) continue;
-    return left[i]! < right[i]! ? -1 : 1;
-  }
-  return 0;
-}
-
-function supportsStructuredListModelsContent(userAgent: string | null | undefined): boolean {
-  if (!userAgent) return true;
-  const match = /\bm5-cli\/([^\s]+)/.exec(userAgent);
-  if (!match) return true;
-  const version = parseSemverTriplet(match[1]!);
-  if (!version) return false;
-  return compareSemverTriplets(version, STRUCTURED_LIST_MODELS_MIN_M5_CLIENT_VERSION) >= 0;
-}
-
-function renderListModelsText(content: ListModelsStructuredContent): string {
-  const lines =
-    content.models.length === 0
-      ? ["No models are available to this key."]
-      : ["Models available to you:", ...content.models.map((model) => `- ${model.id} — ${model.description}`)];
-  lines.push(
-    "",
-    "Current ask.files capability:",
-    `files_enabled: ${content.ask_capabilities.files_enabled}`,
-    `files_reason: ${content.ask_capabilities.files_reason}`,
-    `resolved_root_count: ${content.ask_capabilities.resolved_root_count === null ? "null" : content.ask_capabilities.resolved_root_count}`
-  );
-  return lines.join("\n");
-}
-
-const ADOPTION_REPORT_DESCRIPTION =
-  "Record one content-free M5 adoption observation for the private operator dashboard. " +
-  "Use this when an eligible task was completed, refused, failed, or could not even attempt M5; " +
-  "report missing M5 tool and missing/auth-unavailable credentials distinctly. After the daily retained-row cap, valid reports are aggregated as telemetry; this is non-fatal and does not affect inference availability, and only that telemetry write should not be retried until the next UTC day. Ask, code_loop, model access, and owner usage continue normally. Never include task text, output, paths, repositories, or identifiers.";
-
-type AdoptionReportRejectionReason =
-  | "invalid_report"
-  | "telemetry_rate_limited"
-  | "storage_unavailable";
-
-type AdoptionReportResponse = {
-  accepted: boolean;
-  telemetry_recorded: boolean;
-  retention: AdoptionEvidenceRetention | "dropped";
-  inference_availability: "unaffected";
-  reason?: AdoptionReportRejectionReason | "telemetry_daily_cap";
-  retry_telemetry?: "next_utc_day";
-  diagnostic?: AdoptionEvidenceParseError;
-};
-
-function rejectAdoptionReport(reason: AdoptionReportRejectionReason, diagnostic?: AdoptionEvidenceParseError): {
-  text: string;
-  isError: true;
-  structuredContent: AdoptionReportResponse;
-} {
-  return {
-    text: `Adoption telemetry was not recorded (${reason}); M5 inference availability is unaffected.`,
-    isError: true,
-    structuredContent: {
-      accepted: false,
-      telemetry_recorded: false,
-      retention: "dropped",
-      inference_availability: "unaffected",
-      reason,
-      ...(diagnostic ? { diagnostic } : {}),
-    },
-  };
-}
-
-function acceptAdoptionReport(retention: AdoptionEvidenceRetention): {
-  text: string;
-  isError: false;
-  structuredContent: AdoptionReportResponse;
-} {
-  return retention === "aggregated"
-    ? {
-        text: "Adoption telemetry aggregated after the daily retained-row cap; only this telemetry write should not be retried until the next UTC day. M5 inference availability is unaffected; ask, code_loop, model access, and owner usage continue normally.",
-        isError: false,
-        structuredContent: {
-          accepted: true,
-          telemetry_recorded: true,
-          retention,
-          inference_availability: "unaffected",
-          reason: "telemetry_daily_cap",
-          retry_telemetry: "next_utc_day",
-        },
-      }
-    : {
-        text: "Accepted.",
-        isError: false,
-        structuredContent: {
-          accepted: true,
-          telemetry_recorded: true,
-          retention,
-          inference_availability: "unaffected",
-        },
-      };
-}
-
-/**
- * The gateway needs this narrow transport classifier before its finally block emits per-request
- * telemetry. It intentionally recognizes only a parseable `tools/call` envelope by exact name;
- * normal MCP methods and every other tool retain their ordinary access/request logging.
- */
-export function isAdoptionEvidenceToolCall(rawBody: string): boolean {
-  try {
-    const message = JSON.parse(rawBody) as JsonRpcRequest;
-    if (!message || typeof message !== "object" || Array.isArray(message) || message.method !== "tools/call") return false;
-    const params = message.params;
-    return Boolean(
-      params &&
-      typeof params === "object" &&
-      !Array.isArray(params) &&
-      (params as { name?: unknown }).name === "record_adoption_evidence"
-    );
-  } catch {
-    return false;
-  }
-}
-
-/**
- * Static tool catalogue. inputSchemas are fixed; the *visible model set* is conveyed at call
- * time (list_models) and enforced server-side (ask), not by mutating these schemas. The
- * owner-agent code_loop_* tools (#116) are appended only for a real minted owner key carrying
- * agent or admin scope — everyone else never sees them in tools/list.
- */
-function toolDefs(principal: McpPrincipal, cfg: HomeserverConfig, userAgent?: string | null, clientFeatures: readonly string[] = []): McpToolDef[] {
-  const filesCapability = askFilesCapability(principal, cfg);
-  const base: McpToolDef[] = [
-    TOKENIZE_TOOL,
-    {
-      name: "list_models",
-      description:
-        "List the local models THIS key is permitted to use, each with a one-line strength hint, " +
-        "plus the live call-time ask.files capability state for this request. Use model_status for a non-inference residency and limit observation.",
-      inputSchema: { type: "object", properties: {}, required: [] },
-      outputSchema: LIST_MODELS_OUTPUT_SCHEMA,
-    },
-    {
-      name: "model_status",
-      description: "Observe one granted model's residency, live content-blind slot/queue occupancy (including this caller's direct slot/queue counts; async image worker jobs excluded; guests do not see owner queue depth, global counts, or per-model activity), and this caller's configured limits without loading a model or running inference. A resident model is loaded, not necessarily generating: only activity.state says active, idle or unknown (owner keys; activity is null for guests, and for a model that is not loaded and has no admitted request), and unknown never means free. Neither residency nor activity says that it is safe to start an experiment. Loadability, swap cost and protection remain unknown when not proven.",
-      inputSchema: { type: "object", properties: { model: { type: "string" } }, required: ["model"], additionalProperties: false },
-    },
-    {
-      name: "ask",
-      description: ASK_DESCRIPTION,
-      _meta: { [ASK_FILES_META_KEY]: filesCapability },
-      inputSchema: {
-        type: "object",
-        properties: {
-          model: { type: "string", description: "one of the available model ids (see list_models)" },
-          prompt: { type: "string", description: "the task / question for the model" },
-          traffic_purpose: { type: "string", enum: ["organic", "evaluation", "synthetic"], description: "Purpose fixed before execution; omission remains unknown." },
-          system: { type: "string", description: "optional system instruction" },
-          max_tokens: { type: "number", description: "optional cap on the completion length" },
-          response_format: {
-            type: "object",
-            description: "optional OpenAI output format; JSON formats request grammar-constrained decoding from the backend",
-            oneOf: [
-              { properties: { type: { enum: ["text", "json_object"] } }, required: ["type"] },
-              {
-                properties: {
-                  type: { const: "json_schema" },
-                  json_schema: {
-                    type: "object",
-                    properties: {
-                      name: { type: "string", pattern: "^[A-Za-z0-9_-]{1,64}$" },
-                      schema: { type: "object" },
-                      strict: { type: "boolean" },
-                    },
-                    required: ["name", "schema"],
-                  },
-                },
-                required: ["type", "json_schema"],
-              },
-            ],
-          },
-          output_profile: {
-            type: "string",
-            enum: [COMPLETE_WITHIN_BUDGET_PROFILE],
-            description:
-              "optional bounded-output profile that prioritizes completing every requested section/structure within max_tokens",
-          },
-          require_resident: {
-            type: "boolean",
-            description:
-              "optional: when true, re-check the backend running snapshot after admission (holding the slot) immediately before forwarding and fail closed with _meta.m5_code='not_resident' (unbilled, no backend chat call) unless the model is currently ready",
-          },
-          temperature: { type: "number", minimum: 0, maximum: 2, description: "sampling temperature" },
-          top_p: { type: "number", minimum: 0, maximum: 1, description: "nucleus sampling probability" },
-          top_k: { type: "integer", minimum: 0, description: "top-k cutoff; 0 disables it in llama.cpp" },
-          min_p: { type: "number", minimum: 0, maximum: 1, description: "min-p cutoff; 0 disables it" },
-          reasoning_effort: {
-            type: "string",
-            enum: [...ASK_REASONING_EFFORT_VALUES],
-            description:
-              "optional reasoning effort forwarded upstream as reasoning_effort ('none' disables thinking on models that support it, e.g. qwen4-35b-a3b-loom; 'low' reduces thinking depth on always-thinking models)",
-          },
-          delegator_model_id: {
-            type: "string",
-            description:
-              "optional actual known cloud delegator model id for savings accounting; omit when unknown, never guess",
-          },
-          // #487: advertised only when the gateway can honour it (keyed exposure fingerprint key).
-          ...(isKeyedExposureFingerprintAvailable() ? {
-            content_capture: {
-              type: "string",
-              enum: [CONTENT_CAPTURE_NONE],
-              description:
-                `optional per-call opt-out (${CONTENT_CAPTURE_OPT_OUT_CONTRACT}): 'none' stores metadata only — no prompt or ` +
-                "completion text in owner logs, ledger excerpts or harvest datasets; echoed as _meta.content_capture='suppressed'",
-            },
-          } : {}),
-          ...(principal.tier === "owner" ? {
-            include_reasoning: { type: "boolean", default: false,
-              description: "OWNER-ONLY opt-in: return native reasoning_content separately (up to 16384 UTF-8 bytes). Does not request a generated explanation or change reasoning effort; absent backend data stays null." },
-          } : {}),
-          // An ask-scope key reads server-side files only with an explicit grant (INFER-524).
-          ...(principal.tier === "owner" && principal.scope === "ask" && !filesCapability.files_enabled ? {} : {
-            files: {
-              type: "array",
-              items: { type: "string" },
-              description:
-                "OWNER-ONLY: absolute paths on the box, expanded server-side into the prompt as " +
-                "local context (allow-listed roots only; see HOMESERVER_BLIND_CONTEXT_ROOTS). A " +
-                "guest key supplying this is rejected, never silently ignored.",
-            },
-          }),
-        },
-        required: ["model", "prompt"],
-      },
-      outputSchema: principal.tier === "owner" ? ASK_OWNER_OUTPUT_SCHEMA : ASK_OUTPUT_SCHEMA,
-    },
-  ];
-  const askDef = base.find((tool) => tool.name === "ask")!;
-  base.push({
-    name: "ask_batch",
-    description: ASK_BATCH_DESCRIPTION,
-    _meta: { [ASK_FILES_META_KEY]: filesCapability },
-    inputSchema: {
-      type: "object",
-      additionalProperties: false,
-      properties: {
-        tasks: {
-          type: "array",
-          minItems: 1,
-          maxItems: ASK_BATCH_MAX_TASKS,
-          description: `1–${ASK_BATCH_MAX_TASKS} independent ask calls; each item takes the ask tool's arguments (set content_capture on the batch, not on single tasks)`,
-          // INFER-533: the opt-out is confirmed for the whole batch only, so the item schema does
-          // not advertise a per-task content_capture (the batch-level property below carries it).
-          items: withoutProperty(askDef.inputSchema, "content_capture"),
-        },
-        ...(isKeyedExposureFingerprintAvailable() ? {
-          content_capture: {
-            type: "string",
-            enum: [CONTENT_CAPTURE_NONE],
-            description: "optional opt-out applied to every task (same contract as ask.content_capture)",
-          },
-        } : {}),
-      },
-      required: ["tasks"],
-    },
-    outputSchema: ASK_BATCH_OUTPUT_SCHEMA,
-  });
-  if (isAdoptionReporter(principal)) {
-    base.push({
-      name: "record_adoption_evidence",
-      description: ADOPTION_REPORT_DESCRIPTION,
-      inputSchema: {
-        type: "object",
-        additionalProperties: false,
-        properties: {
-          harness: { type: "string", enum: ["claude", "codex_cli", "codex_app", "pi", "direct_cli", "evaluation_runner"] },
-          execution_mode: { type: "string", enum: ["ask", "code_loop", "delegate"] },
-          traffic_purpose: { type: "string", enum: ["organic", "evaluation", "synthetic"] },
-          result: { type: "string", enum: ["completed", "refused", "failed", "not_attempted"] },
-          deterministic_check: { type: "string", enum: ["pass", "fail", "not_run"] },
-          reviewer_usefulness: { type: "string", enum: ["pass", "partial", "redo", "wrong", "not_reported"] },
-          fallback_reason: { type: "string", enum: ["none", "m5_tool_missing", "m5_auth_unavailable", "m5_unreachable", "m5_busy", "m5_refused", "local_result_unusable", "other_known"] },
-          eligible_opportunities: { type: "integer", minimum: 0, maximum: 10_000 },
-        },
-        required: ["harness", "execution_mode", "traffic_purpose", "result", "deterministic_check", "reviewer_usefulness", "fallback_reason", "eligible_opportunities"],
-      },
-    });
-  }
-  if (askJobsAvailable(principal, cfg) && advertiseAskJobs(principal, userAgent, clientFeatures)) {
-    base.push(...askJobToolDefs(askDef, { askBatchMaxConcurrency: ASK_BATCH_MAX_CONCURRENCY, withoutProperty }));
-  }
-  if (isCodeLoopOwner(principal)) base.push(...(codeLoopToolDefs() as McpToolDef[]));
-  // INFER-594: owner-only read-only host observer snapshot; invisible to everyone else.
-  // Like the job tools, it is left out of the catalogue for installed m5-cli clients on an ask key
-  // (closed tool set) unless they opt in with `X-M5-Client-Features: host-snapshot`; still callable.
-  if (isHostSnapshotReader(principal) && advertiseOptionalOwnerTool(principal, userAgent, clientFeatures, HOST_SNAPSHOT_CLIENT_FEATURE)) {
-    base.push(HOST_SNAPSHOT_TOOL as McpToolDef);
-  }
-  return base;
-}
-
-// ─── Model strength hints (substring-matched against the live model ids) ───────────────
-
-/**
- * One-line capability hint per model. Matched on substrings of the model key so it survives
- * minor id/version drift (qwen3-coder-next-80b-mlx etc.) without a hardcoded id list.
- */
-function strengthHint(modelKey: string): string {
-  const k = modelKey.toLowerCase();
-  if (k.includes("vibethinker")) return "verifiable math, code, and STEM reasoning";
-  if (k.includes("coder")) return "best for hard agentic coding";
-  if (k.includes("mellum")) return "very fast, simple code completions";
-  if (k.includes("gemma")) return "general / multimodal-capable";
-  if (k.includes("qwen3") || k.includes("a3b")) return "general";
-  return "general";
-}
-
 /**
  * The model ids this principal may use.
  *   • Scoped key (non-empty allow-list): the allow-list IS the grant and is authoritative —
@@ -1042,14 +428,6 @@ function toAskStructuredContent(
       cache_read_input_tokens: result.usage.cacheReadInputTokens,
     },
   };
-}
-
-function badRequestTrace(): McpTraceOverride {
-  return { traceOutcome: "bad_request", traceErrorClass: "invalid_request_error" };
-}
-
-function genericToolErrorTrace(): McpTraceOverride {
-  return { traceOutcome: "error", traceErrorClass: "mcp_tool_error" };
 }
 
 /**
@@ -2055,9 +1433,9 @@ async function callTool(
   name: string,
   args: Record<string, unknown>,
   ctx: ToolCallContext
-): Promise<{ text: string; isError: boolean; structuredContent?: unknown; meta?: Record<string, unknown>; trace?: McpTraceOverride; release?: () => void }> {
+): Promise<ToolCallOutcome> {
   if (name === "tokenize") return runTokenize(args, ctx);
-  if (name === "ask_batch") return runAskBatch(args, ctx);
+  if (name === "ask_batch") return runAskBatch(args, ctx, (taskArgs, taskCtx) => callTool("ask", taskArgs, taskCtx));
   if (isAskJobToolName(name)) {
     return runAskJobTool(name, args, ctx, {
       callTool,
@@ -2433,8 +1811,6 @@ async function callTool(
   return { text: `Unknown tool '${name}'.`, isError: true, trace: badRequestTrace() };
 }
 
-export type ToolCallOutcome = Awaited<ReturnType<typeof callTool>>;
-
 /** Host-memory admission refusals (INFER-604): resource answers, never gateway faults. */
 const MEMORY_REFUSAL_CODES: ReadonlySet<string> = new Set(["insufficient_memory", "memory_admission_unavailable", "m5_memory_busy"]);
 /** INFER-638: code_loop start refusals that mean "busy", by admission reason. */
@@ -2445,101 +1821,6 @@ const CODE_LOOP_BUSY_REASONS: ReadonlyMap<string, AdmissionRejectionReason> = ne
   ["lease-unavailable", "gpu_lease"],
   ...[...MEMORY_REFUSAL_CODES].map((code) => [code, "memory_admission"] as const),
 ]);
-
-export interface AskBatchEntry {
-  reasoning_content?: string | null;
-  reasoning_truncated?: boolean | null;
-  index: number;
-  ok: boolean;
-  model: string | null;
-  text: string | null;
-  finish_reason: string | null;
-  truncated: boolean | null;
-  usage: unknown;
-  feedback_handle?: string;
-  content_capture?: typeof CONTENT_CAPTURE_SUPPRESSED;
-  error: { message: string; m5_code: string | null; retryable: boolean; retry_after_seconds: number | null } | null;
-}
-
-/** Content-free class of a thrown value for logs: the error's name, never its message. */
-function faultClass(error: unknown): string {
-  return error instanceof Error ? error.name : "unknown";
-}
-
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function askBatchEntry(index: number, out: ToolCallOutcome): AskBatchEntry {
-  const structured = isPlainObject(out.structuredContent) ? out.structuredContent : null;
-  const meta = out.meta ?? {};
-  const retryAfter = meta["retry_after_seconds"];
-  return {
-    index,
-    ok: !out.isError,
-    model: typeof structured?.["model"] === "string" ? structured["model"] : null,
-    text: structured !== null && typeof structured["text"] === "string" ? structured["text"] : (out.isError ? null : out.text),
-    finish_reason: typeof structured?.["finish_reason"] === "string" ? structured["finish_reason"] : null,
-    truncated: typeof structured?.["truncated"] === "boolean" ? structured["truncated"] : null,
-    usage: structured?.["usage"] ?? null,
-    ...(structured !== null && "reasoning_content" in structured ? {
-      reasoning_content: (structured["reasoning_content"] as string | null | undefined) ?? null,
-      reasoning_truncated: (structured["reasoning_truncated"] as boolean | null | undefined) ?? null,
-    } : {}),
-    // INFER-533: keep the per-item feedback handle a single ask would have returned.
-    ...(typeof structured?.["feedback_handle"] === "string" ? { feedback_handle: structured["feedback_handle"] } : {}),
-    // PR #539 Low 6: report per-item suppression so mixed-capture batches identify suppressed items.
-    ...(meta["content_capture"] === CONTENT_CAPTURE_SUPPRESSED ? { content_capture: CONTENT_CAPTURE_SUPPRESSED } : {}),
-    error: out.isError
-      ? {
-          message: out.text,
-          m5_code: typeof meta["m5_code"] === "string" ? meta["m5_code"] : (structured?.["finish_reason"] === "length" ? "token_limit" : null),
-          retryable: meta["retryable"] === true,
-          retry_after_seconds: typeof retryAfter === "number" ? retryAfter : null,
-        }
-      : null,
-  };
-}
-
-function renderAskBatchText(results: readonly AskBatchEntry[]): string {
-  return results.map((entry) => {
-    const head = entry.ok
-      ? `===== TASK ${entry.index} (${entry.model ?? "unknown"}) ok =====`
-      : `===== TASK ${entry.index} failed${entry.error?.m5_code ? ` (${entry.error.m5_code})` : ""} =====`;
-    const body = entry.ok ? entry.text ?? "" : [entry.error?.message ?? "", entry.text ?? ""].filter((part) => part !== "").join("\n");
-    return `${head}\n${body}`;
-  }).join("\n\n");
-}
-
-/** Type checks the shared ask normalizer is lenient about; a bad item fails on its own (review L5). */
-function askBatchItemProblem(task: unknown): string | null {
-  if (!isPlainObject(task)) return "Each ask_batch task must be an object of ask arguments.";
-  if (task["system"] !== undefined && typeof task["system"] !== "string") return "'system' must be a string.";
-  const maxTokens = task["max_tokens"];
-  if (maxTokens !== undefined && (typeof maxTokens !== "number" || !Number.isFinite(maxTokens) || maxTokens < 1)) {
-    return "'max_tokens' must be a positive number.";
-  }
-  if (task["files"] !== undefined && (!Array.isArray(task["files"]) || task["files"].some((f) => typeof f !== "string"))) {
-    return "'files' must be an array of strings.";
-  }
-  return null;
-}
-
-/**
- * Re-check, before each item, that the credential that authenticated the batch is still active
- * (review M4): a key revoked or rotated mid-batch must not keep spending or reading files.
- */
-function askBatchCredentialStillValid(principal: McpPrincipal): boolean {
-  if (principal.oauthGrantId !== undefined && !isOAuthGrantActive(principal.oauthGrantId)) return false;
-  if (principal.keyHash !== null && !isKeyHashActive(principal.keyHash)) return false;
-  if (principal.revalidate !== undefined) {
-    // Exact presented token (expiry/refresh) and current scope: a key narrowed in place mid-batch
-    // must not keep using its old, wider scope for later items.
-    const current = principal.revalidate();
-    if (current === null || current.scope !== principal.scope || current.keyHash !== principal.keyHash) return false;
-  }
-  return true;
-}
 
 /**
  * INFER-594: host_snapshot's re-check of the exact credential: the presented token must still
@@ -2575,139 +1856,11 @@ const HOST_SNAPSHOT_GONE = {
   trace: { traceOutcome: "client_closed", traceErrorClass: "client_closed" },
 };
 
-/** A lookup error fails only this item closed (logged without content), never the whole batch. */
-function safeCredentialCheck(principal: McpPrincipal): boolean {
-  try {
-    return askBatchCredentialStillValid(principal);
-  } catch (error) {
-    console.warn("ask_batch credential re-check failed", { reason: error instanceof Error ? error.name : "unknown" });
-    return false;
-  }
-}
-
-/** A copy of an object schema without one property (and without it in `required`). */
-function withoutProperty<T extends { properties?: Record<string, unknown>; required?: readonly string[] }>(schema: T, name: string): T {
-  const { [name]: _dropped, ...properties } = schema.properties ?? {};
-  return {
-    ...schema,
-    ...(schema.properties ? { properties } : {}),
-    ...(schema.required ? { required: schema.required.filter((key) => key !== name) } : {}),
-  };
-}
-
-/** Marks a whole-batch refusal returned before any task ran (INFER-533). */
-const ASK_BATCH_NOT_RUN_META = Object.freeze({ m5_code: "invalid_request", retryable: false });
-
-/**
- * INFER-525: run several independent `ask` tasks in one tool call. Every task is dispatched through
- * callTool("ask") itself, so authorization, model allow-lists, files grants, credits, quotas,
- * admission, logging and metering are exactly those of a single ask — the batch adds no authority.
- * Concurrency is bounded by the key's own max_parallel (and ASK_BATCH_MAX_CONCURRENCY) so a batch
- * cannot exceed the key's parallel limit by itself.
- */
-async function runAskBatch(args: Record<string, unknown>, ctx: ToolCallContext): Promise<ToolCallOutcome> {
-  const unknownKeys = Object.keys(args).filter((key) => key !== "tasks" && key !== "content_capture");
-  if (unknownKeys.length > 0) {
-    return { text: `ask_batch: unknown argument '${unknownKeys[0]}'.`, isError: true, meta: ASK_BATCH_NOT_RUN_META, trace: badRequestTrace() };
-  }
-  const tasks = args["tasks"];
-  if (!Array.isArray(tasks) || tasks.length === 0 || tasks.length > ASK_BATCH_MAX_TASKS) {
-    return { text: `ask_batch requires 'tasks': an array of 1–${ASK_BATCH_MAX_TASKS} ask argument objects.`, isError: true, meta: ASK_BATCH_NOT_RUN_META, trace: badRequestTrace() };
-  }
-  const batchCapture = args["content_capture"];
-  if (batchCapture !== undefined && batchCapture !== CONTENT_CAPTURE_NONE) {
-    return { text: `ask_batch: 'content_capture' must be '${CONTENT_CAPTURE_NONE}' when given.`, isError: true, meta: ASK_BATCH_NOT_RUN_META, trace: badRequestTrace() };
-  }
-  if (batchCapture === CONTENT_CAPTURE_NONE && !isKeyedExposureFingerprintAvailable()) {
-    return {
-      text: "content_capture 'none' is not available on this gateway (exposure fingerprint key not provisioned); nothing was run.",
-      isError: true,
-      meta: { m5_code: "content_capture_unavailable", retryable: false },
-      trace: badRequestTrace(),
-    };
-  }
-
-  const results: AskBatchEntry[] = new Array(tasks.length);
-  const traces: Array<McpTraceOverride | undefined> = new Array(tasks.length);
-  const concurrency = Math.max(1, Math.min(ctx.principal.maxParallel > 0 ? ctx.principal.maxParallel : 1, ASK_BATCH_MAX_CONCURRENCY, tasks.length));
-  let next = 0;
-  const worker = async (): Promise<void> => {
-    while (next < tasks.length) {
-      const index = next++;
-      const task = tasks[index];
-      let out: ToolCallOutcome;
-      const invalid = askBatchItemProblem(task);
-      if (ctx.signal?.aborted === true) {
-        // The client is gone: never START another billable task for a response nobody reads.
-        out = { text: "Not started: the client disconnected before this task began.", isError: true,
-          meta: { m5_code: "client_closed", retryable: true }, trace: { traceOutcome: "client_closed" } };
-      } else if (!safeCredentialCheck(ctx.principal)) {
-        out = { text: "Not started: this key or its grant was revoked or expired during the batch.", isError: true,
-          meta: { m5_code: "invalid_api_key", retryable: false },
-          trace: { traceOutcome: "auth_failed", traceErrorClass: "invalid_api_key" } };
-      } else if (invalid !== null) {
-        out = { text: invalid, isError: true, trace: badRequestTrace() };
-      } else {
-        const item = task as Record<string, unknown>;
-        // A task's own content_capture is validated by ask itself; the batch value fills the gap.
-        const taskArgs = batchCapture === undefined || "content_capture" in item ? item : { ...item, content_capture: batchCapture };
-        try {
-          out = await callTool("ask", taskArgs, ctx);
-        } catch (error) {
-          // INFER-533: keep the cause (its class only, never content) of an item turned into an error.
-          console.warn("ask_batch: task failed inside the gateway", { index, reason: faultClass(error) });
-          out = { text: "This task failed inside the gateway; other tasks were not affected.", isError: true,
-            meta: { m5_code: "upstream_error", retryable: false }, trace: genericToolErrorTrace() };
-        }
-      }
-      results[index] = askBatchEntry(index, out);
-      traces[index] = out.trace ?? (out.isError ? genericToolErrorTrace() : undefined);
-    }
-  };
-  await Promise.all(Array.from({ length: concurrency }, () => worker()));
-
-  const succeeded = results.filter((entry) => entry.ok).length;
-  const failed = results.length - succeeded;
-  const structuredContent = { results, succeeded, failed };
-  return {
-    text: renderAskBatchText(results),
-    isError: succeeded === 0,
-    structuredContent,
-    // INFER-533: every task of an accepted opt-out batch runs, if at all, with content_capture
-    // "none" (a task's own value can only be "none"; anything else is refused before dispatch), so
-    // the batch confirms suppression whatever its items' outcomes. A client then needs no guess
-    // about which failed items never ran.
-    ...(batchCapture === CONTENT_CAPTURE_NONE ? { meta: { content_capture: CONTENT_CAPTURE_SUPPRESSED } } : {}),
-    ...(succeeded === 0 ? { trace: traces.find((trace) => trace !== undefined) ?? genericToolErrorTrace() } : {}),
-  };
-}
-
 // ─── INFER-573: asynchronous ask jobs (implementation in mcp-ask-jobs.ts) ────────────
 
 function askJobsAvailable(principal: McpPrincipal, cfg: HomeserverConfig): boolean {
   return cfg.askJobs === "on" && askJobOwner(principal) !== null;
 }
-
-/**
- * Installed `m5` clients (m5-cli/1.6.0 and older) hold an ask-scope key to a closed tool set and
- * report any extra advertised tool as unhealthy. They never call the job tools, so the catalogue
- * omits them for an ask-scope key presenting an m5-cli user-agent, unless the client opts in with
- * `X-M5-Client-Features: ask-jobs` (the updated client does). The tools stay callable either way.
- */
-function advertiseAskJobs(principal: McpPrincipal, userAgent: string | null | undefined, clientFeatures: readonly string[]): boolean {
-  return advertiseOptionalOwnerTool(principal, userAgent, clientFeatures, ASK_JOBS_CLIENT_FEATURE);
-}
-
-function advertiseOptionalOwnerTool(principal: McpPrincipal, userAgent: string | null | undefined, clientFeatures: readonly string[], feature: string): boolean {
-  if (clientFeatures.includes(feature)) return true;
-  return !(principal.scope === "ask" && typeof userAgent === "string" && /\bm5-cli\//.test(userAgent));
-}
-
-/** INFER-594: the `X-M5-Client-Features` token that shows host_snapshot to an m5-cli ask key. */
-export const HOST_SNAPSHOT_CLIENT_FEATURE = "host-snapshot";
-
-/** The `X-M5-Client-Features` token an updated m5 client sends to see the job tools on an ask key. */
-export const ASK_JOBS_CLIENT_FEATURE = "ask-jobs";
 
 // ─── HTTP dispatch (one JSON-RPC message per POST body) ────────────────────────────────
 
@@ -2774,7 +1927,17 @@ export async function handleMcpPost(rawBody: string, res: ServerResponse, ctx: T
 
   if (method === "tools/list") {
     res.writeHead(200, { "content-type": "application/json" });
-    res.end(rpcResult(id, { tools: toolDefs(ctx.principal, ctx.cfg, ctx.userAgent, ctx.clientFeatures ?? []) }));
+    res.end(rpcResult(id, {
+      tools: toolDefs(
+        ctx.principal,
+        ctx.cfg,
+        ctx.userAgent,
+        ctx.clientFeatures ?? [],
+        askJobsAvailable(ctx.principal, ctx.cfg)
+          ? (askDef) => askJobToolDefs(askDef, { askBatchMaxConcurrency: ASK_BATCH_MAX_CONCURRENCY, withoutProperty })
+          : undefined,
+      ),
+    }));
     return {};
   }
 
