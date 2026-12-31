@@ -28,9 +28,8 @@ import {
   normalizeLoggedRoute,
   settleEnergy,
   startEnergy,
-  type LogCtx,
 } from "./gateway-telemetry.js";
-export type { LogCtx };
+export type { LogCtx } from "./gateway-telemetry.js";
 import {
   type AdminHandlerDeps,
   adminAsyncJobs,
@@ -43,7 +42,6 @@ import {
   handleExistingChatKeyGrant,
   handleKeysMint,
   handleSystemOneKeyGrant,
-  maintenanceRouteAllowed,
 } from "./gateway-admin-handlers.js";
 import { tryHandleDiscoveryRoute } from "./gateway-discovery-routes.js";
 import {
@@ -69,15 +67,8 @@ import {
   systemOneGranted,
   type UtilityHandlerDeps,
 } from "./gateway-utility-handlers.js";
-import { createServer, type Server, type IncomingMessage, type ServerResponse } from "node:http";
-import { queryHostEnergy, startEnergyMeter } from "./energy.js";
-import { parseUsagePeriod, queryApiKeyUsage } from "./energy-usage.js";
-import {
-  unknownAliasRosterIds,
-} from "./served-model-identity.js";
-import { matchRenderRoute } from "./render-jobs.js";
-import { loadConfig, type HomeserverConfig } from "./config.js";
-import { countOverlappingStaticValues, effectiveStaticCounts, staticKeyStartupLine } from "./static-keys.js";
+import type { IncomingMessage, ServerResponse } from "node:http";
+import { type HomeserverConfig } from "./config.js";
 import { getRunningSnapshot } from "./model-admin.js";
 export { parseResponseFormat } from "./response-format.js";
 import {
@@ -90,81 +81,33 @@ import {
   reviewerUsefulnessWriteResponse,
 } from "./gateway-ledger-helpers.js";
 import { hsMjs, portalHtml, sendPinnedHtml } from "./gateway-static-pages.js";
-import {
-  listKeys,
-  recordKeyUse,
-} from "./keystore.js";
+import { recordKeyUse } from "./keystore.js";
 import { checkRateWindow } from "./quota.js";
 import {
   extractOwnerClientLabel,
   resolvePrincipal,
-  type PrincipalContext,
 } from "./gateway-principal.js";
 export type { PrincipalContext } from "./gateway-principal.js";
 export { extractOwnerClientLabel } from "./gateway-principal.js";
-import { quotaScopeForPrincipal } from "./quota-error.js";
-import { resolve } from "node:path";
 import { AdmissionController } from "./admission.js";
-import { acquireGpuLease, gpuLeaseHealth } from "./gpu-lease.js";
-import {
-  ExclusiveMaintenanceWindow,
-  type MaintenanceWindowDependencies,
-} from "./maintenance-window.js";
-import { makeError, sendError, type ErrorCode } from "./errors.js";
-import { createAccessLogger, setDefaultLogger } from "./access-log.js";
-import { readUpstreamGenerations } from "./residency-generation.js";
-import { SocketJobWindowHold } from "./job-window-hold.js";
-import { StartLeaseFile } from "./start-lease-file.js";
-import { startGatewayActivityPublisher } from "./activity-file.js";
-import { abandonedStartLeaseMs, StartLeaseRegistry, type HostMemoryAdmissionDeps } from "./host-memory-admission.js";
-import { handleMcpPost, isAdoptionEvidenceToolCall, openAskJobs, type AskJobStoreHandle } from "./mcp.js";
-import { sweepCodeLoopSandboxes } from "./code-loop.js";
-import { stopTransientCodeLoopUnit } from "./code-loop-cage.js";
+import { gpuLeaseHealth } from "./gpu-lease.js";
+import { ExclusiveMaintenanceWindow } from "./maintenance-window.js";
+import { makeError, sendError } from "./errors.js";
+import { type HostMemoryAdmissionDeps } from "./host-memory-admission.js";
+import { handleMcpPost, isAdoptionEvidenceToolCall, type AskJobStoreHandle } from "./mcp.js";
 import { probeCodeLoopTransport } from "./code-loop-transport.js";
-import { recordRateLimited, currentM5InflightRequests, lastM5InferenceAt, isCodeLoopActive, renderMetrics } from "./metrics.js";
-import {
-  CONTENT_CAPTURE_HEADER,
-  CONTENT_CAPTURE_SUPPRESSED,
-  parseContentCaptureHeader,
-  type ContentCapture,
-} from "./content-capture.js";
-import { ensureRequestLogSchema } from "./request-log.js";
-import { getDb } from "../db.js";
+import { recordRateLimited, renderMetrics } from "./metrics.js";
 import { handleOAuthRequest, OAUTH_PUBLIC_PATHS, protectedResourceMetadataUrl } from "./oauth.js";
-import { startModelLifecycleObserver } from "./model-lifecycle-observer.js";
-import { warmCatalogue } from "./catalogue.js";
 import { probeOrin } from "./nodes.js";
 import {
   PIANISSIMO_MODEL,
   tryHandleAudioRoute,
   WHISPER_MODEL,
 } from "./gateway-audio-routes.js";
-import { readAttestation, readRootOwnedFile, type PublishedAttestation } from "./grant-only-models.js";
-import {
-  startImageWorker,
-  listActiveImageJobs,
-} from "./image-jobs.js";
-import {
-  configureTaskExposureFingerprintKey,
-  initializeTaskExposureRegistry,
-  isKeyedExposureFingerprintAvailable,
-  runTaskExposureBackfillChunked,
-} from "./task-exposure.js";
 
-import {
-  createLearningTaskCapabilityEpoch,
-  type LearningTaskCapabilityEpoch,
-} from "./learning-task-contract.js";
-import {
-  DEFAULT_DELEGATE_JOB_LIMITS,
-  DelegateJobQueue,
-} from "./delegate-jobs.js";
-import {
-  ROSTER_PROPOSAL_PRINCIPAL,
-  ensureRosterProposalSchema,
-  expireRosterProposals,
-  type RosterAdmissionDependencies,
-} from "./roster-proposal.js";
+import { type LearningTaskCapabilityEpoch } from "./learning-task-contract.js";
+import { DelegateJobQueue } from "./delegate-jobs.js";
+import { type RosterAdmissionDependencies } from "./roster-proposal.js";
 import {
   beginGatewayTrace,
   recordReadinessObservation,
@@ -185,6 +128,23 @@ import {
   runAdmitted,
 } from "./gateway-admission-spine.js";
 export type { MeteredResult } from "./gateway-admission-spine.js";
+import {
+  decodePathSegmentOrSend,
+  estimateTokens,
+  evalLaneController,
+  gatewayReadinessOutcome,
+  gatewayTraceTaskType,
+  handleApiKeyUsage,
+  parseChatBody,
+  parseClientFeatures,
+  readEvalAttestation,
+  traceErrorClassForOutcome,
+} from "./gateway-request-helpers.js";
+import { enforceContentCapturePolicy, enforcePrincipalRouteScope } from "./gateway-request-guards.js";
+import { startGatewayServer, type GatewayComposition, type GatewayHandle } from "./gateway-lifecycle.js";
+export type { GatewayHandle, GatewayComposition, GatewayRegistryInitializers } from "./gateway-lifecycle.js";
+export { initializeGatewayRegistries } from "./gateway-lifecycle.js";
+export type { ParsedChatBody } from "./gateway-request-helpers.js";
 
 /**
  * Authenticated LAN gateway — the "endpoint with suitable auth" that sits in front of
@@ -203,105 +163,14 @@ export type { MeteredResult } from "./gateway-admission-spine.js";
  * you cannot accidentally expose an unauthenticated endpoint to the LAN.
  */
 
-/** Closed route allow-list for scope `ask` (INFER-450). Keys are `${METHOD} ${pathname}`. */
-const ASK_SCOPE_ROUTES: ReadonlySet<string> = new Set([
-  "POST /mcp",
-  "GET /portal/me",
-  "GET /portal/capture-policy",
-  "GET /v1/models",
-  "GET /healthz",
-]);
-
-/** Estimate request token cost: prompt chars/4 + the (capped) max_tokens reservation. */
-function estimateTokens(rawBody: string, effectiveMax: number): number {
-  return Math.ceil(rawBody.length / 4) + effectiveMax;
-}
-
-
-export interface ParsedChatBody {
-  obj: Record<string, unknown>;
-  model: string | null;
-  requestedMax: number | null;
-  stream: boolean;
-  node: unknown;
-}
-
-function parseChatBody(raw: string): ParsedChatBody {
-  const obj = JSON.parse(raw) as Record<string, unknown>;
-  const model = typeof obj["model"] === "string" ? (obj["model"] as string) : null;
-  // INFER-678: `max_completion_tokens` is OpenAI's current name for the same cap and what pi sends by
-  // default. Ignoring it silently replaced the caller's limit with the fleet default.
-  const mt = obj["max_tokens"] ?? obj["maxTokens"] ?? obj["max_completion_tokens"];
-  const requestedMax = typeof mt === "number" ? mt : null;
-  const stream = obj["stream"] === true;
-  return { obj, model, requestedMax, stream, node: obj["node"] };
-}
-
 // ─── Route handlers ──────────────────────────────────────────────────────────────────
 
-function gatewayTraceTaskType(route: string): string {
-  if (route === "/delegate") return "delegation";
-  if (route === "/v1/chat/completions") return "chat";
-  if (route === "/mcp") return "mcp";
-  return "gateway";
-}
-
-function gatewayReadinessOutcome(status: number | null, outcome: string): "ok" | "degraded" | "failed" | "unknown" {
-  if (outcome === "client_closed") return "unknown";
-  if (outcome === "bad_request" || outcome === "forbidden" || outcome === "credits_exhausted") return "unknown";
-  if (outcome === "busy" || outcome === "rate_limited" || outcome === "memory_refused") return "degraded";
-  if (
-    outcome === "stream_failed"
-    || outcome === "degenerate"
-    || outcome === "upstream_timeout"
-    || outcome === "upstream_unavailable"
-    || outcome === "upstream_model_mismatch"
-    || outcome === "error"
-  ) {
-    return "failed";
-  }
-  if (status === null) return "unknown";
-  if (status !== null && status >= 200 && status < 400) return "ok";
-  if (status >= 500) return "failed";
-  return "unknown";
-}
-
-function traceErrorClassForOutcome(outcome: string, errorClass: string | null): string | undefined {
-  return errorClass ?? (outcome === "error" ? "internal_error" : undefined);
-}
 
 // L1 (Codex LOW): the stale exported canonicalizeModel() helper was removed. It pre-dated the
 // trusted-catalogue contract and contradicted it (it collapsed ALL empty-allow-list keys to "none",
 // whereas canonicalizeModelTrusted() validates them against the resident catalogue → real id). No
 // HTTP path imported it; every record site now uses canonicalizeModelTrusted() (catalogue.ts).
 
-/**
- * INFER-597: the CPU eval lane's own admission controller, one per main controller. It has its own
- * slots (the lane never takes the serial GPU slot) and follows the main controller's maintenance
- * fence, so an exclusive window or guest maintenance closes it too.
- */
-function readEvalAttestation(cfg: HomeserverConfig, model: string): PublishedAttestation | null {
-  return readAttestation(cfg.modelAttestationDir ?? "", model, Date.now,
-    (dir, file) => readRootOwnedFile(dir, file, cfg.modelAttestationOwnerUid ?? 0));
-}
-
-const evalLaneControllers = new WeakMap<AdmissionController, AdmissionController>();
-function evalLaneController(controller: AdmissionController, cfg: HomeserverConfig): AdmissionController {
-  let lane = evalLaneControllers.get(controller);
-  if (lane === undefined) {
-    lane = new AdmissionController({
-      laneName: "eval_cpu",
-      maxInflight: cfg.evalCpuMaxInflight ?? 4,
-      // Owners wait briefly for a CPU slot; guests get 503 at the cap, as on the main lane.
-      ownerQueueMaxMs: Math.min(cfg.ownerQueueMaxMs, 30_000),
-      retryAfterAtCapSeconds: cfg.busyRetryAfterSeconds,
-      maintenanceRetryAfterSeconds: cfg.maintenanceRetryAfterSeconds,
-      maintenanceSource: controller,
-    });
-    evalLaneControllers.set(controller, lane);
-  }
-  return lane;
-}
 
 const utilityHandlerDeps: UtilityHandlerDeps = {
   sendJson,
@@ -321,486 +190,8 @@ const adminHandlerDeps: AdminHandlerDeps = {
   decInflight,
 };
 
-// ─── Server ──────────────────────────────────────────────────────────────────────────
-
-export interface GatewayHandle {
-  /** The bound port (useful when HOMESERVER_PORT=0 picks an ephemeral port). */
-  port: number;
-  /** Stop the server (resolves when fully closed). */
-  stop: () => Promise<void>;
-}
-
-export interface GatewayComposition {
-  /** Test seam for the whole-host memory admission readers/log sink (#350). Production uses real host files. */
-  hostMemoryAdmissionDependencies?: Partial<HostMemoryAdmissionDeps>;
-  /**
-   * Protected local provider for server-owned roster observations and registries.
-   * The default is deliberately empty/fail-closed; deployment wrappers may inject
-   * a private adapter without putting locators or registry material in source.
-   */
-  rosterAdmissionDependencies?: RosterAdmissionDependencies;
-  /** Injectable only for deterministic maintenance-window tests. Production uses the canonical lease. */
-  maintenanceWindowDependencies?: MaintenanceWindowDependencies;
-  /** Test seam for the bounded, content-free dedicated user-bus transport probe. */
-  codeLoopTransportProbe?: () => Promise<boolean>;
-  /** Test seam for the activity file (INFER-681). Production uses the RuntimeDirectory, every 15 s. */
-  activityFile?: { path: string; intervalMs: number };
-}
-
-export interface GatewayRegistryInitializers {
-  initializeTaskExposureRegistry: typeof initializeTaskExposureRegistry;
-  ensureRosterProposalSchema: typeof ensureRosterProposalSchema;
-  expireRosterProposals: typeof expireRosterProposals;
-}
-
-/**
- * Initialize the independent startup registries before accepting traffic.
- * Keep their failure attribution separate: the recovery path for an incompatible
- * roster-proposal schema is different from the task-exposure registry path.
- */
-export function initializeGatewayRegistries(
-  initializers: GatewayRegistryInitializers = {
-    initializeTaskExposureRegistry,
-    ensureRosterProposalSchema,
-    expireRosterProposals,
-  },
-  options?: { deferTaskExposureBackfill?: boolean; db?: ReturnType<typeof getDb> },
-): void {
-  try {
-    if (options?.deferTaskExposureBackfill === true) {
-      initializers.initializeTaskExposureRegistry(options.db, undefined, { deferBackfill: true });
-    } else if (options?.db !== undefined) {
-      initializers.initializeTaskExposureRegistry(options.db);
-    } else {
-      initializers.initializeTaskExposureRegistry();
-    }
-  } catch (err) {
-    throw new Error(
-      `Could not initialize task exposure registry: ${(err as Error).message}`,
-      { cause: err },
-    );
-  }
-  try {
-    initializers.ensureRosterProposalSchema();
-    initializers.expireRosterProposals();
-  } catch (err) {
-    throw new Error(
-      `Could not initialize roster proposal registry: ${(err as Error).message}`,
-      { cause: err },
-    );
-  }
-}
-
-export function startGateway(
-  composition: GatewayComposition = {},
-): Promise<GatewayHandle> {
-  const cfg = loadConfig();
-  // #487: install the keyed exposure fingerprint key before traffic. Without a valid key the
-  // per-call content-capture opt-out is neither advertised nor accepted (fail closed). Only the
-  // status is logged, never the value.
-  const exposureKeyStatus = configureTaskExposureFingerprintKey(cfg.exposureFingerprintKey);
-  if (exposureKeyStatus !== "configured") {
-    console.warn(
-      `[content-capture] HOMESERVER_EXPOSURE_FINGERPRINT_KEY ${exposureKeyStatus === "invalid" ? "is shorter than 32 bytes" : "is not set"}; ` +
-      "the per-call content-capture opt-out is unavailable.",
-    );
-  }
-  let taskExposureDb: ReturnType<typeof getDb>;
-  try {
-    // Install independent task-exposure and roster-proposal registries before
-    // the port accepts traffic; each preserves its own diagnostic cause.
-    // Defer historical backfill until after server.listen() opens the port (INFER-649).
-    taskExposureDb = getDb();
-    initializeGatewayRegistries(undefined, { deferTaskExposureBackfill: true, db: taskExposureDb });
-  } catch (err) {
-    const wrapped = err instanceof Error && err.message.startsWith("Could not initialize ")
-      ? err
-      : new Error(`Could not initialize task exposure registry: ${(err as Error).message}`, { cause: err });
-    return Promise.reject(wrapped);
-  }
-  if (cfg.requestLog === "on") {
-    try {
-      // Initialize the enabled collector once before the first history read. Keep the
-      // read-only metadata route free of schema/index work on every doctor request.
-      ensureRequestLogSchema();
-    } catch (error) {
-      const code = (error as { code?: unknown } | null)?.code;
-      const reason = ["SQLITE_ERROR", "SQLITE_READONLY", "SQLITE_BUSY", "SQLITE_LOCKED", "SQLITE_CANTOPEN", "SQLITE_IOERR", "SQLITE_CORRUPT"]
-        .includes(String(code)) ? String(code) : "unknown";
-      console.warn("Request-log initialization unavailable; inference history remains unavailable", { reason });
-    }
-  }
-  const loopback =
-    cfg.gatewayHost === "127.0.0.1" || cfg.gatewayHost === "localhost" || cfg.gatewayHost === "::1";
-  // "No keys" now means no legacy keys AND no store keys.
-  const noStoreKeys = listKeys().length === 0;
-  // Static lists disabled by HOMESERVER_DISABLE_STATIC_KEYS cannot authenticate, so they do not
-  // count as configured keys for the LAN-bind safety check. One content-free line (counts only).
-  const staticCounts = {
-    admin: cfg.adminApiKeys.length,
-    user: cfg.apiKeys.length,
-    monitor: cfg.monitorApiKeys.length,
-    total: cfg.adminApiKeys.length + cfg.apiKeys.length + cfg.monitorApiKeys.length,
-  };
-  console.log(staticKeyStartupLine(staticCounts, cfg.disableStaticKeys));
-  const sharedStatic = countOverlappingStaticValues([cfg.adminApiKeys, cfg.apiKeys, cfg.monitorApiKeys]);
-  if (sharedStatic > 0) {
-    console.warn(
-      `[auth] ${sharedStatic} static credential value(s) are configured in more than one list; ` +
-      "with HOMESERVER_DISABLE_STATIC_KEYS such a value is refused if ANY list containing it is disabled."
-    );
-  }
-  const noKeys = effectiveStaticCounts(staticCounts, cfg.disableStaticKeys).total === 0 && noStoreKeys;
-
-  if (noKeys && !loopback) {
-    return Promise.reject(
-      new Error(
-        `Refusing to bind ${cfg.gatewayHost} with no API keys — set HOMESERVER_API_KEYS (and HOMESERVER_ADMIN_API_KEYS) or mint a key before exposing to the LAN.`
-      )
-    );
-  }
-
-  // Install a no-op access logger when logging is disabled (HOMESERVER_ACCESS_LOG=off).
-  if (cfg.accessLog === "off") {
-    setDefaultLogger(createAccessLogger(() => { /* no-op */ }));
-  }
-
-  const startLeaseRegistry = new StartLeaseRegistry(undefined, abandonedStartLeaseMs(cfg.hostMemoryAdmission.backendStartTimeoutSeconds));
-  const startLeaseFile = cfg.hostMemoryAdmission.startLeasesFile === undefined ? undefined
-    : new StartLeaseFile(cfg.hostMemoryAdmission.startLeasesFile, cfg.hostMemoryAdmission.modelBudgetBytes);
-  if (startLeaseFile !== undefined) {
-    // A released or new start is republished at once; expired ones are dropped by m5-jobd itself.
-    startLeaseRegistry.onChange(() => { startLeaseFile.write(startLeaseRegistry.startLeases()); });
-    startLeaseFile.write([]);
-  }
-  const hostMemoryDeps: HostMemoryAdmissionDeps = {
-    // Ports are parsed only when the residency generation uses them (INFER-557).
-    getRunning: (signal) => getRunningSnapshot(signal, { withPorts: cfg.hostMemoryAdmission.residencyGeneration === "procfs" }),
-    // INFER-352: one start-lease registry for every admission path of this gateway. A lease the
-    // holder never releases ends with its call: the upstream call timeout plus a margin, or
-    // the abandoned-start bound after a call that ended without an answer (INFER-691).
-    leases: startLeaseRegistry,
-    // INFER-604: publish cold starts for the job queue's start fence when configured.
-    ...(startLeaseFile === undefined ? {} : { startLeaseFile }),
-    leaseTtlMs: cfg.callTimeoutMs + 30_000,
-    // INFER-557: bind eviction credit to the upstream process identity when the operator opts in.
-    ...(cfg.hostMemoryAdmission.residencyGeneration === "procfs"
-      ? { readGenerations: (signal: AbortSignal) => readUpstreamGenerations({ signal }) }
-      : {}),
-    ...composition.hostMemoryAdmissionDependencies,
-  };
-  if (cfg.hostMemoryAdmission.mode === "enforce" && cfg.hostMemoryAdmission.residencyGeneration !== "procfs") {
-    console.warn("[host-memory-admission] enforce without a residency generation keeps the same-id reload gap (ADR-008, INFER-557)");
-  }
-  const controller = new AdmissionController({
-    maxInflight: cfg.maxInflight,
-    ownerQueueMaxMs: cfg.ownerQueueMaxMs,
-    retryAfterAtCapSeconds: cfg.busyRetryAfterSeconds,
-    maintenanceRetryAfterSeconds: cfg.maintenanceRetryAfterSeconds,
-    maintenanceMode: cfg.maintenanceModeAtStart,
-    startupExclusiveUntilMs: cfg.startupExclusiveUntilMs,
-  });
-  const maintenanceWindow = new ExclusiveMaintenanceWindow(
-    controller,
-    composition.maintenanceWindowDependencies ?? {
-      acquireLease: (options) =>
-        acquireGpuLease({
-          ...options,
-          dir: cfg.gpuLeaseDir,
-          staleMs: cfg.gpuLeaseStaleMs,
-          signal: options.signal,
-          onLeaseLost: options.onLeaseLost,
-        }),
-      observeRunning: getRunningSnapshot,
-      jobHold: new SocketJobWindowHold({ jobEnforce: cfg.hostMemoryAdmission.jobEnforce === true }),
-    },
-  );
-  if (cfg.startupExclusiveUntilMs !== undefined && Date.now() < cfg.startupExclusiveUntilMs) {
-    console.warn("Startup exclusive maintenance fence engaged; all inference admission refused until operator deadline.");
-  } else if (cfg.maintenanceModeAtStart) {
-    console.warn("⚠  bench/maintenance mode ENGAGED at startup — guest admission is refused (#108).");
-  }
-
-  // Start the single-slot diffusion worker only when an image sidecar is configured. When unset the
-  // whole image surface is inert, so there is nothing to schedule. Runs restart-recovery on start.
-  const imageWorker = cfg.imageUrl !== "" ? startImageWorker(cfg, controller) : null;
-
-  // Process/configuration epoch for LearningTaskContract advertisements. Its secret rotates on
-  // every gateway start, so cached preflight evidence from an earlier deployment fails closed.
-  const learningTaskCapabilityEpoch = createLearningTaskCapabilityEpoch();
-
-  // Warm the trusted-catalogue cache in the background so empty-allow-list (owner/admin) requests
-  // get a per-model label from the first request onward. Fire-and-forget — never blocks startup,
-  // and a failure just leaves the cache empty (→ "unknown" labels) until the next refresh.
-  void warmCatalogue().then((roster) => {
-    // INFER-343: alias keys must be roster IDs. A cold (empty) catalogue proves nothing, so stay
-    // quiet then. Only keys matching a strict roster-ID pattern (no "/") are named, so a swapped
-    // pair can never log a private path; anything else is reported as a count only. Served values
-    // are never logged.
-    if (roster.size === 0) return;
-    const safe = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
-    let unnamed = 0;
-    for (const id of unknownAliasRosterIds(cfg.servedModelAliases, roster)) {
-      if (safe.test(id)) {
-        console.warn("[served-model-identity] HOMESERVER_SERVED_MODEL_ALIASES names a roster ID that is not in the roster:", id);
-      } else {
-        unnamed++;
-      }
-    }
-    if (unnamed > 0) {
-      console.warn(`[served-model-identity] HOMESERVER_SERVED_MODEL_ALIASES has ${unnamed} key(s) that are not roster IDs (not shown)`);
-    }
-    // INFER-604 / INFER-582: in enforce, jobEnforce, or shadow mode, warn at startup when served
-    // models lack a declared budget (roster IDs only, never raw env values).
-    if (
-      cfg.hostMemoryAdmission.jobEnforce === true
-      || cfg.hostMemoryAdmission.mode === "enforce"
-      || cfg.hostMemoryAdmission.mode === "shadow"
-    ) {
-      const uncovered = [...roster].filter((id) => !cfg.hostMemoryAdmission.modelBudgetBytes.has(id));
-      const named = uncovered.filter((id) => safe.test(id));
-      if (uncovered.length > 0) {
-        const enforcing = cfg.hostMemoryAdmission.jobEnforce === true || cfg.hostMemoryAdmission.mode === "enforce";
-        const verb = enforcing ? "new starts will be refused while memory admission enforces" : "new starts will be refused if memory admission enforces";
-        console.warn(`[host-memory-admission] ${uncovered.length} served model(s) have no HOMESERVER_HOST_MEMORY_MODEL_BUDGETS_GIB entry and ${verb}: ${named.join(", ")}${named.length < uncovered.length ? ` (+${uncovered.length - named.length} not shown)` : ""}`);
-      }
-    }
-  }).catch(() => {
-    // Advisory only; never affects startup.
-  });
-
-  // code_loop (#116): sweep at startup AND periodically. Source-bearing durable results must
-  // expire without requiring a gateway restart; no-overlap keeps maintenance work bounded.
-  let codeLoopSweepTimer: NodeJS.Timeout | null = null;
-  if (cfg.codeLoop === "on") {
-    const sweepCfg = { workroot: resolve(cfg.codeLoopWorkroot), retentionTtlMs: 24 * 60 * 60 * 1000 };
-    const sweepDeps = {
-      now: Date.now,
-      // The helper derives the native user-manager transport and propagates real stop failures;
-      // a sweep must never mark a still-running detached cage orphaned.
-      stopUnit: (unit: string) => stopTransientCodeLoopUnit(unit),
-    };
-    let sweepInFlight = false;
-    const sweepOnce = (): void => {
-      if (sweepInFlight) return;
-      sweepInFlight = true;
-      void sweepCodeLoopSandboxes(sweepCfg, sweepDeps)
-        .catch((err) => console.error("[code-loop] periodic sweep failed (ignored):", err))
-        .finally(() => { sweepInFlight = false; });
-    };
-    sweepOnce();
-    codeLoopSweepTimer = setInterval(sweepOnce, 60_000);
-    codeLoopSweepTimer.unref();
-  }
-  // W5 proposals expire and disarm durably without requiring a caller, request,
-  // or external observer. This timer is state-only and owns no model/routing
-  // actuator. The startup sweep above covers restarts and downtime.
-  const rosterProposalExpiryTimer = setInterval(() => {
-    try {
-      expireRosterProposals();
-    } catch (err) {
-      console.error("[roster-proposal] expiry sweep failed closed:", err);
-    }
-  }, 1_000);
-  rosterProposalExpiryTimer.unref();
-  const modelLifecycleObserver = startModelLifecycleObserver();
-  // INFER-573: async ask jobs belong to this gateway instance (memory only, swept on a timer).
-  const askJobs = openAskJobs();
-  // INFER-63: durable `/delegate/jobs` receipts; the queue itself belongs to this instance.
-  const delegateJobs = new DelegateJobQueue({ ...DEFAULT_DELEGATE_JOB_LIMITS, queueMaxMs: cfg.delegateJobQueueMaxMs });
-  // INFER-681: tells m5-restart-guard whether a planned restart would interrupt work.
-  const energy = startEnergyMeter(cfg.energy);
-  const activityPublisher = startGatewayActivityPublisher(() => {
-    const occupancy = controller.occupancy();
-    const lanes = occupancy.lanes.reduce((sum, lane) => ({ inflight: sum.inflight + lane.inflight, queued: sum.queued + lane.queuedTotal }), { inflight: 0, queued: 0 });
-    let asyncJobs: number | null = null;
-    try {
-      asyncJobs = (askJobs.store?.activeAcrossOwners().length ?? 0) + (cfg.imageUrl !== "" ? listActiveImageJobs(0).total : 0)
-        + delegateJobs.activeCount()
-        // A code_loop run can work for a long time without a request to a model.
-        + (isCodeLoopActive() ? 1 : 0);
-    } catch { /* unknown: the reader treats null as busy */ }
-    return {
-      lastInferenceAtMs: lastM5InferenceAt(),
-      // Slots and the in-flight gauge cover different stages of a request, so take the larger.
-      inflight: Math.max(occupancy.inflight + lanes.inflight, currentM5InflightRequests()),
-      queued: occupancy.queuedTotal + lanes.queued,
-      asyncJobs,
-      modelHold: occupancy.modelHold !== null,
-      maintenance: occupancy.maintenance,
-    };
-  }, composition.activityFile ?? {});
-  if (activityPublisher === null) {
-    console.log("[activity-file] no runtime directory; gateway activity is not published (INFER-681)");
-  }
-
-  const server: Server = createServer((req, res) => {
-    void handleRequest(
-      req,
-      res,
-      cfg,
-      controller,
-      learningTaskCapabilityEpoch,
-      composition.rosterAdmissionDependencies,
-      maintenanceWindow,
-      hostMemoryDeps,
-      composition.codeLoopTransportProbe,
-      askJobs.store,
-      delegateJobs,
-    ).catch((err) => {
-      // Never leak raw error detail (SQLite internals, stack traces, etc.) to the client.
-      // Log the detail server-side; return a generic uniform envelope.
-      console.error("[gateway] unhandled request error:", err);
-      if (!res.headersSent) sendError(res, makeError("internal_error"));
-      else res.end();
-    });
-  });
-
-  return new Promise((resolve) => {
-    server.listen(cfg.gatewayPort, cfg.gatewayHost, () => {
-      // Only now is it certain that no other gateway serves this port and its jobs.
-      try {
-        const ended = delegateJobs.recover();
-        if (ended > 0) console.warn(`[delegate-jobs] ended ${ended} job(s) interrupted by the last stop`);
-      } catch (error) {
-        console.error("[delegate-jobs] recovery failed:", error instanceof Error ? error.name : "unknown");
-      }
-      const addr = server.address();
-      const port = typeof addr === "object" && addr ? addr.port : cfg.gatewayPort;
-      console.log(`home-server gateway on http://${cfg.gatewayHost}:${port}`);
-      if (noKeys)
-        console.warn(
-          "⚠  No API keys configured (loopback only). Protected routes still require a bearer; mint the first key with the local CLI."
-        );
-      console.log(`   proxying inference upstream at ${cfg.lmStudioBaseUrl}`);
-      // INFER-582: emit only after bind succeeds so a failed launch never overwrites the latest
-      // serving gateway's startup config summary in shadow reports.
-      console.log(JSON.stringify({
-        event: "host_memory_admission_config",
-        ts: new Date().toISOString(),
-        mode: cfg.hostMemoryAdmission.mode,
-        budgetCount: cfg.hostMemoryAdmission.modelBudgetBytes.size,
-        reclaimCount: cfg.hostMemoryAdmission.modelReclaimBytes.size,
-        reserveGiB: Math.round((cfg.hostMemoryAdmission.reserveBytes / 1024 ** 3) * 100) / 100,
-        jobEnforce: cfg.hostMemoryAdmission.jobEnforce === true,
-      }));
-      const backfillAbort = new AbortController();
-      const backfillTask = runTaskExposureBackfillChunked(taskExposureDb, undefined, {
-        signal: backfillAbort.signal,
-      }).catch((err) => {
-        console.error("[task-exposure] deferred historical backfill failed:", err);
-      });
-      resolve({
-        port,
-        stop: async () => {
-            backfillAbort.abort();
-            if (imageWorker) imageWorker.stop();
-            if (codeLoopSweepTimer !== null) clearInterval(codeLoopSweepTimer);
-            clearInterval(rosterProposalExpiryTimer);
-            activityPublisher?.stop();
-            modelLifecycleObserver.stop();
-            // Stop accepting new HTTP connections BEFORE draining async ask jobs (INFER-575),
-            // and bound lingering keep-alive/streaming sockets so systemd shutdown never hangs.
-            const stopped = new Promise<void>((r) => server.close(() => r()));
-            const closeTimer = setTimeout(() => {
-              try { server.closeAllConnections?.(); } catch { /* ignore */ }
-            }, 15_000);
-            closeTimer.unref?.();
-            try {
-              await Promise.all([askJobs.close(), delegateJobs.close()]);
-              await backfillTask;
-              await maintenanceWindow.shutdown();
-              await stopped;
-            } finally {
-              clearTimeout(closeTimer);
-              energy.stop();
-            }
-          },
-      });
-    });
-  });
-}
-
-/**
- * Percent-decode a raw `:id`/`:alias` path segment. decodeURIComponent throws a URIError on
- * malformed percent-encoding (e.g. a bare '%' or an incomplete escape) — without this guard
- * that surfaced as an unhandled 500 instead of a 400 (#229). On failure this writes the
- * invalid_request_error response itself (400 — malformed input is a client error, not a
- * missing-resource 404) and updates lctx; callers just check for null and return.
- */
-function decodePathSegmentOrSend(raw: string, res: ServerResponse, lctx: LogCtx): string | null {
-  try {
-    return decodeURIComponent(raw);
-  } catch {
-    lctx.status = 400;
-    lctx.outcome = "bad_request";
-    lctx.errorClass = "invalid_request_error";
-    lctx.admission = "n/a";
-    sendError(
-      res,
-      makeError("invalid_request_error", { message: "Malformed percent-encoding in the URL path." })
-    );
-    return null;
-  }
-}
-
-/**
- * INFER-747: one key's requests, tokens and energy. A key reads only itself (`me` or its own alias);
- * any other id is answered as unknown, so aliases cannot be probed. An admin key reads every key and
- * also gets the host total, which includes the energy that no request accounts for.
- */
-function handleApiKeyUsage(
-  path: string,
-  params: URLSearchParams,
-  res: ServerResponse,
-  cfg: HomeserverConfig,
-  principal: PrincipalContext,
-  lctx: LogCtx,
-): void {
-  lctx.admission = "n/a";
-  const refuse = (code: ErrorCode, message: string, param: string | null, status?: number): void => {
-    const envelope = makeError(code, { message, param });
-    if (status !== undefined) envelope.status = status;
-    lctx.status = envelope.status;
-    lctx.outcome = "bad_request";
-    lctx.errorClass = code;
-    sendError(res, envelope);
-  };
-  const id = decodePathSegmentOrSend(path.split("/")[3]!, res, lctx);
-  if (id === null) return;
-  const own = id === "me" || id === principal.alias;
-  if (!own && !principal.isAdmin) {
-    refuse("invalid_request_error", "Unknown API key. Use 'me' for the key you sign in with.", "id", 404);
-    return;
-  }
-  // A shared static key has several users; none of them may see the others' use.
-  if (!principal.isAdmin && quotaScopeForPrincipal(principal) !== "key") {
-    refuse("route_not_allowed", "Usage is not available for a shared key.", null);
-    return;
-  }
-  const period = parseUsagePeriod(params);
-  if (!period.ok) {
-    refuse("invalid_request_error", period.message, null, period.status);
-    return;
-  }
-  if (cfg.requestLog !== "on") {
-    refuse("upstream_unavailable", "Usage is not recorded on this gateway.", null, 503);
-    return;
-  }
-  const subject = own ? { alias: principal.alias, keyHash: principal.keyHash } : { alias: id, keyHash: null };
-  const usage = queryApiKeyUsage(getDb(), subject, period, cfg.energy);
-  res.setHeader("cache-control", "no-store");
-  sendJson(res, 200, principal.isAdmin
-    ? { ...usage, host: { daily: queryHostEnergy(period.startDate, period.endDate) } } : usage);
-  lctx.status = 200;
-  lctx.outcome = "ok";
-}
-
-/** INFER-573: comma-separated `X-M5-Client-Features` tokens (bounded, lower-case, no content). */
-function parseClientFeatures(raw: string | string[] | undefined): string[] {
-  const text = Array.isArray(raw) ? raw.join(",") : raw;
-  if (typeof text !== "string" || text.length > 256) return [];
-  return text.split(",").map((part) => part.trim().toLowerCase()).filter((part) => /^[a-z0-9-]{1,32}$/.test(part)).slice(0, 8);
+export function startGateway(composition: GatewayComposition = {}): Promise<GatewayHandle> {
+  return startGatewayServer(handleRequest, composition);
 }
 
 export async function handleRequest(
@@ -851,173 +242,10 @@ export async function handleRequest(
       // keyHash is stored only in the owner-queryable request_log (never in the access log / metrics).
       lctx.keyHash = principal.keyHash;
     }
-    if (principal?.isMonitor) {
-      const monitorOk =
-        method === "GET" &&
-        (path === "/ledger" || path.startsWith("/ledger/") || path === "/healthz" || path === "/metrics" || path === "/models" || path === "/models/residency" || path === "/ops/summary" || path === "/ops/queue");
-      if (!monitorOk) {
-        lctx.status = 403;
-        lctx.outcome = "forbidden";
-        lctx.errorClass = "route_not_allowed";
-        sendError(
-          res,
-          makeError("route_not_allowed", {
-            param: null,
-            message: "This is a read-only monitor key (allowed: GET /healthz, /ledger, /metrics, /models, /models/residency, /ops/summary and /ops/queue).",
-          })
-        );
-        return;
-      }
-    }
+    if (enforcePrincipalRouteScope(principal, method, path, res, lctx)) return;
 
-    // INFER-450: the `ask` scope is a CLOSED route allow-list, enforced before any other dispatch
-    // (public, inference, admin, residency, delegate, code_loop). It carries MCP `ask` (tool-level
-    // gating lives in mcp.ts) plus the read-only preflight GETs the m5 client doctor uses.
-    // Anything not listed — including ordinary /v1 inference — is refused here, never per-route.
-    if (principal?.scope === "ask" && !ASK_SCOPE_ROUTES.has(`${method} ${path}`)) {
-      lctx.status = 403;
-      lctx.outcome = "forbidden";
-      lctx.errorClass = "route_not_allowed";
-      sendError(
-        res,
-        makeError("route_not_allowed", {
-          param: null,
-          message: "This is an ask-only key (allowed: POST /mcp, GET /portal/me, GET /portal/capture-policy, GET /v1/models and GET /healthz).",
-        })
-      );
-      return;
-    }
-
-    // INFER-562: the `render` scope is a CLOSED route allow-list too: the render-job lane and
-    // GET /healthz, nothing else (no inference, MCP, portal or admin route).
-    if (principal?.scope === "render" && matchRenderRoute(method, path) === null && !(method === "GET" && path === "/healthz")) {
-      lctx.status = 403;
-      lctx.outcome = "forbidden";
-      lctx.errorClass = "route_not_allowed";
-      sendError(
-        res,
-        makeError("route_not_allowed", {
-          param: null,
-          message: "This is a render-only key (allowed: POST /v1/render/jobs, GET /v1/render/jobs/{id}[/log|/result], POST /v1/render/jobs/{id}/cancel and GET /healthz).",
-        })
-      );
-      return;
-    }
-
-    // INFER-706: the `tts` scope is a CLOSED route allow-list: speech and GET /healthz, nothing else.
-    if (principal?.scope === "tts" && !(method === "POST" && path === "/v1/audio/speech") && !(method === "GET" && path === "/healthz")) {
-      lctx.status = 403;
-      lctx.outcome = "forbidden";
-      lctx.errorClass = "route_not_allowed";
-      sendError(
-        res,
-        makeError("route_not_allowed", {
-          param: null,
-          message: "This is a speech-only key (allowed: POST /v1/audio/speech and GET /healthz).",
-        })
-      );
-      return;
-    }
-
-    // INFER-341: the `maintenance` scope is a CLOSED route allow-list: what the operator runners
-    // call during an exclusive window. It may revoke itself and no other key, and can never mint.
-    if (principal?.scope === "maintenance" && !maintenanceRouteAllowed(method, path, principal.alias)) {
-      lctx.status = 403;
-      lctx.outcome = "forbidden";
-      lctx.errorClass = "route_not_allowed";
-      sendError(
-        res,
-        makeError("route_not_allowed", {
-          param: null,
-          message: "This is a maintenance-only key (allowed: GET and POST /admin/maintenance/window, GET /admin/models/grant-only, DELETE /admin/keys/{its own alias} and GET /healthz).",
-        })
-      );
-      return;
-    }
-
-    // INFER-518: an OAuth access token is audience-bound to the MCP resource. It is refused on
-    // every other route, including the public portal routes, before any further dispatch.
-    if (principal?.oauthGrantId !== undefined && !(method === "POST" && path === "/mcp")) {
-      lctx.status = 403;
-      lctx.outcome = "forbidden";
-      lctx.errorClass = "route_not_allowed";
-      sendError(
-        res,
-        makeError("route_not_allowed", {
-          param: null,
-          message: "This OAuth access token is valid only for POST /mcp.",
-        })
-      );
-      return;
-    }
-
-    // The Hugin roster credential is a route-scoped service principal, not a
-    // general owner/admin key. Enforce its closed allowlist before public,
-    // inference, or generic admin dispatch so tier=owner cannot widen it.
-    if (principal?.logicalAlias === ROSTER_PROPOSAL_PRINCIPAL) {
-      const rosterPost = method === "POST" && path === "/v1/roster-proposals";
-      const rosterOwnGet =
-        method === "GET"
-        && /^\/v1\/roster-proposals\/[^/]+$/.test(path);
-      if (!rosterPost && !rosterOwnGet) {
-        lctx.status = 403;
-        lctx.outcome = "forbidden";
-        lctx.errorClass = "route_not_allowed";
-        sendError(
-          res,
-          makeError("route_not_allowed", {
-            param: null,
-            message: "The Hugin roster service principal is limited to proposal submit and own-read.",
-          }),
-        );
-        return;
-      }
-    }
-
-    // #487: per-call "do not log content" opt-out. Validate before any route work so an invalid
-    // value is never treated as the default, honour it only where every content sink implements
-    // suppression, and refuse it on any other request that may carry content. Content-free reads
-    // are unaffected. Neither the bad value nor any body is echoed.
-    const captureHeader = parseContentCaptureHeader(req.headers[CONTENT_CAPTURE_HEADER]);
-    if (!captureHeader.ok) {
-      lctx.status = 400;
-      lctx.outcome = "bad_request";
-      lctx.errorClass = "invalid_request_error";
-      sendError(res, makeError("invalid_request_error", { param: CONTENT_CAPTURE_HEADER, message: captureHeader.message }));
-      return;
-    }
-    const requestContentCapture: ContentCapture = captureHeader.capture;
-    if (requestContentCapture === "suppressed") {
-      const honoured = method === "POST" && (path === "/v1/chat/completions" || path === "/mcp");
-      const contentFreeRead = method === "GET" || method === "HEAD" || method === "OPTIONS";
-      if (honoured && !isKeyedExposureFingerprintAvailable()) {
-        // Fail closed: without the keyed exposure fingerprint the call could only be recorded with
-        // an unkeyed (brute-forceable) digest of its prompt.
-        lctx.status = 400;
-        lctx.outcome = "bad_request";
-        lctx.errorClass = "invalid_request_error";
-        sendError(res, makeError("invalid_request_error", {
-          param: CONTENT_CAPTURE_HEADER,
-          message:
-            "X-Content-Capture: none is not available on this gateway (exposure fingerprint key not provisioned); " +
-            "the request was not processed.",
-        }));
-        return;
-      }
-      if (!honoured && !contentFreeRead) {
-        lctx.status = 400;
-        lctx.outcome = "bad_request";
-        lctx.errorClass = "invalid_request_error";
-        sendError(res, makeError("invalid_request_error", {
-          param: CONTENT_CAPTURE_HEADER,
-          message:
-            "X-Content-Capture: none is not supported on this route; the request was not processed. " +
-            "Use POST /v1/chat/completions or the MCP ask/code_loop_start tools.",
-        }));
-        return;
-      }
-      if (honoured) res.setHeader(CONTENT_CAPTURE_HEADER, CONTENT_CAPTURE_SUPPRESSED);
-    }
+    const requestContentCapture = enforceContentCapturePolicy(req, res, method, path, lctx);
+    if (requestContentCapture === null) return;
 
     // Health is unauthenticated (for router/uptime checks) — minimal liveness only.
     // Gate healthz logging behind the config toggle (default: off, to avoid noise).
