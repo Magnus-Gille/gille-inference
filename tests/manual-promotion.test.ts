@@ -13,7 +13,7 @@ import {
   applyManualRemoval,
   applyManualResidents,
   applyResidentChange,
-  removeEntryBlock,
+  removeEntryBlocks,
   residentSetsIn,
   existingKeys,
   ggufShards,
@@ -1370,63 +1370,99 @@ describe("removing an entry (INFER-750)", () => {
   }
 
   it("takes out exactly the entry and leaves every other byte", () => {
-    const out = removeEntryBlock(TWO, "gone-1");
+    const out = removeEntryBlocks(TWO, ["gone-1"]);
     expect(TWO.split("\n").filter((l) => !out.split("\n").includes(l))).toEqual(['  "gone-1":', "      /bin/llama-server -m /models/gone-1.gguf"]);
     expect(out).toContain('  "keep-a":\n    cmd: |\n      /bin/llama-server -m /models/a.gguf\n    ttl: 1800\n');
     expect(out.endsWith("\n  # b\n  keep-b:\n    cmd: /bin/llama-server\n")).toBe(true);
   });
 
   it("refuses a missing entry, the only entry, and an id something else still names", () => {
-    expect(() => removeEntryBlock(TWO, "absent")).toThrow(/exactly one entry/);
-    expect(() => removeEntryBlock('models:\n  "gone-1":\n    cmd: x\n', "gone-1")).toThrow(/only entry/);
-    expect(() => removeEntryBlock(`hooks:\n  on_startup:\n    preload: [gone-1]\n${TWO}`, "gone-1")).toThrow(/still names/);
-    expect(() => removeEntryBlock(`groups:\n  g:\n    members:\n      - "gone-1"\n${TWO}`, "gone-1")).toThrow(/still names/);
-    expect(() => removeEntryBlock(TWO.replace("/models/a.gguf", "/models/gone-1/a.gguf"), "gone-1")).toThrow(/still names/);
+    expect(() => removeEntryBlocks(TWO, ["absent"])).toThrow(/exactly one entry/);
+    expect(() => removeEntryBlocks('models:\n  "gone-1":\n    cmd: x\n', ["gone-1"])).toThrow(/no other entry/);
+    expect(() => removeEntryBlocks(`hooks:\n  on_startup:\n    preload: [gone-1]\n${TWO}`, ["gone-1"])).toThrow(/still names/);
+    expect(() => removeEntryBlocks(`groups:\n  g:\n    members:\n      - "gone-1"\n${TWO}`, ["gone-1"])).toThrow(/still names/);
+    expect(() => removeEntryBlocks(TWO.replace("/models/a.gguf", "/models/gone-1/a.gguf"), ["gone-1"])).toThrow(/still names/);
     // A longer id that merely starts with it is another model.
-    expect(() => removeEntryBlock(TWO.replaceAll("keep-b", "gone-1-q8"), "gone-1")).not.toThrow();
+    expect(() => removeEntryBlocks(TWO.replaceAll("keep-b", "gone-1-q8"), ["gone-1"])).not.toThrow();
   });
 
   it("refuses while the config uses the entry's aliases or anchors", () => {
     const withAlias = (aliases: string): string => TWO.replace('  "gone-1":\n', `  "gone-1":\n${aliases}`);
     const group = "groups:\n  g:\n    members: [keep-a, big]\n";
     for (const aliases of ["    aliases: [big]\n", '    aliases:\n      - "big"\n', "    aliases:\n    - other\n    - big # old name\n"]) {
-      expect(() => removeEntryBlock(group + withAlias(aliases), "gone-1")).toThrow(/one of its aliases/);
-      expect(() => removeEntryBlock(withAlias(aliases), "gone-1")).not.toThrow();
+      expect(() => removeEntryBlocks(group + withAlias(aliases), ["gone-1"])).toThrow(/one of its aliases/);
+      expect(() => removeEntryBlocks(withAlias(aliases), ["gone-1"])).not.toThrow();
     }
     const anchored = TWO.replace("    cmd: |\n      /bin/llama-server -m /models/gone-1.gguf", "    cmd: &c /bin/x");
-    expect(() => removeEntryBlock(anchored.replace("cmd: /bin/llama-server\n", "cmd: *c\n"), "gone-1")).toThrow(/anchor/);
-    expect(() => removeEntryBlock(anchored, "gone-1")).not.toThrow();
+    expect(() => removeEntryBlocks(anchored.replace("cmd: /bin/llama-server\n", "cmd: *c\n"), ["gone-1"])).toThrow(/anchor/);
+    expect(() => removeEntryBlocks(anchored, ["gone-1"])).not.toThrow();
+  });
+
+  describe("several entries at once (INFER-773)", () => {
+    const FOUR = [
+      "models:", '  "keep-a":', "    cmd: /bin/a", '  "gone-1":', "    cmd: &c /bin/x -m /m/gone-2/draft.gguf", "    aliases: [old-1]", "",
+      "  # b", "  keep-b:", "    cmd: /bin/b", '  "gone-2":', "    cmd: *c", "",
+    ].join("\n");
+    const LEFT = 'models:\n  "keep-a":\n    cmd: /bin/a\n\n  # b\n  keep-b:\n    cmd: /bin/b\n';
+
+    it("takes them out together in any order, also when they name each other or share an anchor", () => {
+      expect(removeEntryBlocks(FOUR, ["gone-1", "gone-2"])).toBe(LEFT);
+      expect(removeEntryBlocks(FOUR, ["gone-2", "gone-1"])).toBe(LEFT);
+      expect(() => removeEntryBlocks(FOUR, ["gone-2"])).toThrow(/still names 'gone-2'/);
+      expect(() => removeEntryBlocks(FOUR, ["gone-1"])).toThrow(/YAML anchor/);
+    });
+
+    it("refuses the whole batch when one of them cannot go", () => {
+      const both = ["gone-1", "gone-2"];
+      expect(() => removeEntryBlocks(FOUR, ["gone-1", "absent"])).toThrow(/exactly one entry 'absent'/);
+      expect(() => removeEntryBlocks(FOUR, ["keep-a", "keep-b", ...both])).toThrow(/no other entry/);
+      expect(() => removeEntryBlocks(`hooks:\n  preload: [gone-2]\n${FOUR}`, both)).toThrow(/still names 'gone-2'.*line 2/);
+      expect(() => removeEntryBlocks(FOUR.replace("/bin/b", "/bin/b --draft old-1"), both)).toThrow(/still names 'gone-1' or one of its aliases/);
+      expect(() => removeEntryBlocks(FOUR.replace("/bin/b", "*c"), both)).toThrow(/YAML anchor defined in 'gone-1'/);
+    });
+
+    it("applies them with one restart, and writes nothing when one is not listed", async () => {
+      const h = removalDeps({ text: FOUR, before: ["keep-a", "gone-1", "keep-b", "gone-2"] });
+      await expect(applyManualRemoval(["gone-1", "gone-2"], h.deps)).resolves.toMatchObject({ key: "gone-1,gone-2", restored: false });
+      expect(h.state()).toEqual({ live: LEFT, backup: FOUR, restarts: 1 });
+      const missing = removalDeps({ text: FOUR, before: ["keep-a", "gone-1", "keep-b"] });
+      await expect(applyManualRemoval(["gone-1", "gone-2"], missing.deps)).rejects.toThrow(/does not list 'gone-2'/);
+      expect(missing.state()).toEqual({ live: FOUR, backup: null, restarts: 0 });
+      const partial = removalDeps({ text: FOUR, before: ["keep-a", "gone-1", "keep-b", "gone-2"], after: ["keep-a", "keep-b", "gone-2"] });
+      await expect(applyManualRemoval(["gone-1", "gone-2"], partial.deps)).rejects.toBeInstanceOf(PromotionRolledBackError);
+      expect(partial.state()).toMatchObject({ live: FOUR, restarts: 2 });
+    });
   });
 
   it("takes the entry's own trailing comments with it, never into the previous command", () => {
     const text = 'models:\n  "keep-a":\n    cmd: |\n      /bin/a\n  "gone-1":\n    cmd: |\n      /bin/b\n\n      # --flag\n\n  # next\n  keep-b:\n    cmd: x\n';
-    expect(removeEntryBlock(text, "gone-1")).toBe('models:\n  "keep-a":\n    cmd: |\n      /bin/a\n\n  # next\n  keep-b:\n    cmd: x\n');
+    expect(removeEntryBlocks(text, ["gone-1"])).toBe('models:\n  "keep-a":\n    cmd: |\n      /bin/a\n\n  # next\n  keep-b:\n    cmd: x\n');
   });
 
   it("leaves the next entry's comments, and names the line that blocks a removal", () => {
     const text = TWO.replace("  # b\n", "  # b\n      # detail about b\n");
-    expect(removeEntryBlock(text, "gone-1")).toContain("  # b\n      # detail about b\n  keep-b:");
+    expect(removeEntryBlocks(text, ["gone-1"])).toContain("  # b\n      # detail about b\n  keep-b:");
     const shared = TWO.replace("/models/a.gguf", "/models/gone-1/a.gguf");
-    expect(() => removeEntryBlock(shared, "gone-1")).toThrow(/\(line 5\)/);
+    expect(() => removeEntryBlocks(shared, ["gone-1"])).toThrow(/\(line 5\)/);
   });
 
   it("restarts once and succeeds when exactly the other models are listed", async () => {
     const h = removalDeps();
-    await expect(applyManualRemoval("gone-1", h.deps)).resolves.toMatchObject({ key: "gone-1", restored: false });
-    expect(h.state()).toEqual({ live: removeEntryBlock(TWO, "gone-1"), backup: TWO, restarts: 1 });
+    await expect(applyManualRemoval(["gone-1"], h.deps)).resolves.toMatchObject({ key: "gone-1", restored: false });
+    expect(h.state()).toEqual({ live: removeEntryBlocks(TWO, ["gone-1"]), backup: TWO, restarts: 1 });
   });
 
   it("restores the exact config when the restart fails, another model disappears, the entry stays or nothing answers", async () => {
     for (const bad of [{ restart: 1 }, { after: ["keep-a"] }, { after: ["keep-a", "gone-1", "keep-b"] }, { after: [] }, { after: new Error("down") }]) {
       const h = removalDeps(bad);
-      await expect(applyManualRemoval("gone-1", h.deps)).rejects.toBeInstanceOf(PromotionRolledBackError);
+      await expect(applyManualRemoval(["gone-1"], h.deps)).rejects.toBeInstanceOf(PromotionRolledBackError);
       expect(h.state()).toMatchObject({ live: TWO, restarts: 2 });
     }
   });
 
   it("writes nothing when the running service does not list the model", async () => {
     const h = removalDeps({ before: ["keep-a", "keep-b"] });
-    await expect(applyManualRemoval("gone-1", h.deps)).rejects.toThrow(/does not list/);
+    await expect(applyManualRemoval(["gone-1"], h.deps)).rejects.toThrow(/does not list/);
     expect(h.state()).toEqual({ live: TWO, backup: null, restarts: 0 });
   });
 
@@ -1465,7 +1501,7 @@ describe("removing an entry (INFER-750)", () => {
     });
 
     it("does not remove an entry that a resident set names", () => {
-      expect(() => removeEntryBlock(applyResidentChange(TWO, change), "gone-1")).toThrow(/still names/);
+      expect(() => removeEntryBlocks(applyResidentChange(TWO, change), ["gone-1"])).toThrow(/still names/);
     });
 
     it("keeps the change only when the same models are listed and the proof holds", async () => {

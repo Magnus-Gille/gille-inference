@@ -21,7 +21,7 @@
  *    surfaced in the manifest; they are the only non-evidence input.
  *  - MISSING DATA IS SURFACED, NEVER GUESSED. A routable task type with no evidence, or a model
  *    whose overall pass-rate cannot be asserted (< minSamples), emits an explicit null + a reason
- *    (e.g. the qwen36-a3b `overallPass` hole pending a fresh cartography). An operator may add a
+ *    (an `overallPass` hole pending a fresh cartography). An operator may add a
  *    fresh manual evaluation later — this generator consumes that evidence and never schedules or
  *    mutates an evaluation.
  *  - FAIL-SAFE: an unknown/absent route escalates to a frontier model, never a blank local id.
@@ -61,16 +61,6 @@ export const MODEL_META: Record<string, ModelMeta> = {
   gemma4: {
     thinking: true,
     role: "solid but slower; reasons efficiently. multimodal-capable.",
-    unsafeFor: [],
-  },
-  "qwen36-a3b": {
-    thinking: false,
-    role: "Qwen3.6-35B-A3B non-thinking MoE workhorse (2026-07-02 upgrade of 3.5).",
-    unsafeFor: [],
-  },
-  "qwen38-27b": {
-    thinking: true,
-    role: "dense multimodal release candidate with native MTP; explicit use until task evidence qualifies routing.",
     unsafeFor: [],
   },
   "qwen4-35b-a3b": {
@@ -115,8 +105,6 @@ export const MODEL_META: Record<string, ModelMeta> = {
 export const MODEL_FAMILY: Record<string, string> = {
   mellum: "mellum",
   "qwen3-coder-next-80b": "qwen",
-  "qwen36-a3b": "qwen",
-  "qwen38-27b": "qwen",
   "qwen4-35b-a3b": "qwen",
   "qwen4-35b-a3b-loom": "qwen",
   "nemochonk-nano-95b-a7b": "mistral",

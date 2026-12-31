@@ -806,14 +806,46 @@ export function replaceEntryBlock(configText: string, key: string, block: string
 }
 
 /**
- * Remove exactly one entry block from the top-level `models:` map (INFER-750). Pure. Uses the same
- * locator as a replacement. Refuses to empty the map, and refuses while any other line that is not a
- * comment still names the key or one of the entry's own aliases (a preload hook, a group member), or
- * uses a YAML anchor the entry defines: the rest of the config would then point at something gone.
+ * Remove the named entry blocks, exactly one per key, from the top-level `models:` map (INFER-750,
+ * several at once since INFER-773). Pure. Uses the same locator as a replacement. Refuses to empty the
+ * map, and refuses while any line that stays and is not a comment still names a key or one of the
+ * entries' own aliases (a preload hook, a group member), or uses a YAML anchor that a removed entry
+ * defines: the rest of the config would then point at something gone. Entries that go together may name
+ * each other.
  * It does not look for shared weight files; deleting files is a separate step with its own check. But
  * a path of another entry with a directory named exactly like the key also refuses, on the safe side.
  */
-export function removeEntryBlock(configText: string, key: string): string {
+export function removeEntryBlocks(configText: string, keys: readonly string[]): string {
+  const code = (text: string[]): string[] => text.filter((line) => !/^\s*#/.test(line));
+  let result = configText;
+  const blocks = keys.map((key) => {
+    const cut = cutEntry(result, key);
+    result = cut.rest;
+    return { key, block: code(cut.block) };
+  });
+  const rest = code(result.split("\n"));
+  const lineNaming = (name: string): string | undefined => {
+    const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const mention = new RegExp(`(?<![A-Za-z0-9._-])${escaped}(?![A-Za-z0-9._-])`);
+    return rest.find((line) => mention.test(line));
+  };
+  for (const { key, block } of blocks) {
+    const naming = [key, ...entryAliases(block)].map(lineNaming).find((line) => line !== undefined);
+    if (naming !== undefined) {
+      // A directory with the model's name counts too; the line number tells the operator which it is.
+      fail(`the config still names '${key}' or one of its aliases outside the removed entries (line ${configText.split("\n").indexOf(naming) + 1}) — refusing to remove it`);
+    }
+    const anchors = block.flatMap((line) => [...line.matchAll(/(?:^|[\s:,[{])&([A-Za-z0-9_-]+)/g)].map((m) => m[1] as string));
+    if (anchors.some((anchor) => rest.some((line) => new RegExp(`\\*${anchor}(?![A-Za-z0-9_-])`).test(line)))) {
+      fail(`the config still uses a YAML anchor defined in '${key}' — refusing to remove it`);
+    }
+  }
+  if (existingKeys(result).size === 0) fail(`${keys.map((key) => `'${key}'`).join(", ")}: no other entry — refusing to empty the roster`);
+  return result;
+}
+
+/** The text without one entry, and the entry's own lines. */
+function cutEntry(configText: string, key: string): { rest: string; block: string[] } {
   const located = locateEntry(configText, key);
   const { lines, start } = located;
   let { end } = located;
@@ -822,26 +854,7 @@ export function removeEntryBlock(configText: string, key: string): string {
   for (let i = end; i < lines.length && /^(?:\s*|\s{3,}#.*)$/.test(lines[i] as string); i += 1) {
     if (/^\s{3,}#/.test(lines[i] as string)) end = i + 1;
   }
-  const result = spliceEntry(lines, start, end, []);
-  const code = (text: string[]): string[] => text.filter((line) => !/^\s*#/.test(line));
-  const block = code(lines.slice(start, end));
-  const rest = code(result.split("\n"));
-  const lineNaming = (name: string): string | undefined => {
-    const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    const mention = new RegExp(`(?<![A-Za-z0-9._-])${escaped}(?![A-Za-z0-9._-])`);
-    return rest.find((line) => mention.test(line));
-  };
-  const naming = [key, ...entryAliases(block)].map(lineNaming).find((line) => line !== undefined);
-  if (naming !== undefined) {
-    // A directory with the model's name counts too; the line number tells the operator which it is.
-    fail(`the config still names '${key}' or one of its aliases outside its own entry (line ${lines.indexOf(naming) + 1}) — refusing to remove it`);
-  }
-  const anchors = block.flatMap((line) => [...line.matchAll(/(?:^|[\s:,[{])&([A-Za-z0-9_-]+)/g)].map((m) => m[1] as string));
-  if (anchors.some((anchor) => rest.some((line) => new RegExp(`\\*${anchor}(?![A-Za-z0-9_-])`).test(line)))) {
-    fail(`the config still uses a YAML anchor defined in '${key}' — refusing to remove it`);
-  }
-  if (existingKeys(result).size === 0) fail(`'${key}' is the only entry — refusing to empty the roster`);
-  return result;
+  return { rest: spliceEntry(lines, start, end, []), block: lines.slice(start, end) };
 }
 
 /** What `op roster residents` changes (INFER-746): the sets kept loaded together, and entry idle timeouts. */
@@ -1068,22 +1081,23 @@ export async function applyManualPromotion(
 }
 
 /**
- * Remove one served entry under the same transaction (INFER-750): backup → apply → read back →
- * restart → verify → restore on any failure. Verified means the service lists exactly the models it
- * listed before, without this one. Weights and runtime stay on disk; deleting them is a separate step.
+ * Remove served entries under the same transaction (INFER-750, INFER-773): backup → apply → read back →
+ * restart once → verify → restore on any failure. Verified means the service lists exactly the models it
+ * listed before, without these. Weights and runtime stay on disk; deleting them is a separate step.
  */
 export async function applyManualRemoval(
-  key: string,
+  keys: readonly string[],
   deps: Omit<ManualPromotionDeps, "fileExists" | "warmupModel" | "maxServed">,
 ): Promise<ManualPromotionResult> {
   const configText = deps.readConfig();
-  const newText = removeEntryBlock(configText, key);
+  const newText = removeEntryBlocks(configText, keys);
   const before = await deps.modelsListed();
-  if (!before.includes(key)) fail(`the running service does not list '${key}' — it does not run the config on disk`);
-  const want = before.filter((id) => id !== key).sort().join("\n");
+  const unlisted = keys.find((key) => !before.includes(key));
+  if (unlisted !== undefined) fail(`the running service does not list '${unlisted}' — it does not run the config on disk`);
+  const want = before.filter((id) => !keys.includes(id)).sort().join("\n");
   const backupPath = await applyConfigTransaction(configText, newText, deps, (deadline) =>
-    verifyListed(deps, deadline, want, `/v1/models is not the previous list without '${key}'`));
-  return { key, backupPath, restored: false };
+    verifyListed(deps, deadline, want, `/v1/models is not the previous list without ${keys.join(", ")}`));
+  return { key: keys.join(","), backupPath, restored: false };
 }
 
 /**

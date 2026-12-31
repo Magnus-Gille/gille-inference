@@ -512,7 +512,7 @@ Operator flow:
 ```bash
 # 1. Mint the backing key (ask scope: list_models, model_status, tokenize, ask; nothing else).
 tsx src/homeserver/cli.ts keys mint --alias cloud-claude --tier owner --scope ask \
-  --models qwen38-27b,mellum --credits 2000000 --ttl 2592000
+  --models qwen4-35b-a3b,mellum --credits 2000000 --ttl 2592000
 #    The plaintext key it prints is not needed for OAuth; do not store it anywhere.
 # 2. Mint a one-time consent code (default 15 minutes).
 tsx src/homeserver/cli.ts oauth consent-code --key cloud-claude
@@ -1385,11 +1385,11 @@ e.g. `gille-inference`, `munin-memory`, `mariefred-lidar`). The gateway surfaces
 
 llama-swap serves one model at a time. The production roster, including `qwen4-35b-a3b` and `nemochonk-nano-95b-a7b` once authenticated `GET /v1/models`
 readback confirms each entry (`qwen4-35b-a3b` approved 2026-12-04; `nemochonk-nano-95b-a7b` rollout pending `op roster`), has
-19 entries: the sixteen chat models below plus three separately gated System One entries. The chat roster IDs are `mellum`,
-`qwen3-30b-instruct`, `gemma4`, `qwen36-a3b`, `vibethinker-3b`,
-`qwen3-coder-next-80b`, `gpt-oss-120b`, `muse-glimmer-30b`, `muse-glimmer-1.5-30b`,
-`nemotron-3.5-lightning-30b-a3b`, `qwen38-27b`, `qwen4-35b-a3b`, `qwen4-35b-a3b-loom` (not live until readback confirms it), `nemochonk-nano-95b-a7b`,
-`nemochonk-nano-95b-a7b-gufo` (not live until readback confirms it), and `ornith-1.5-35b`.
+the chat models below plus three separately gated System One entries. The chat roster IDs are `mellum`,
+`qwen3-30b-instruct`, `gemma4`, `vibethinker-3b`,
+`qwen3-coder-next-80b`, `gpt-oss-120b`, `muse-glimmer-1.5-30b`,
+`qwen4-35b-a3b`, `qwen4-35b-a3b-loom` (not live until readback confirms it), `nemochonk-nano-95b-a7b`
+and `nemochonk-nano-95b-a7b-gufo` (not live until readback confirms it).
 The additional ordinary chat entry `flint` uses the official
 Recursive Flint 40B-A2.5B INT4/Q4_1 model at revision
 `9c47151036bc2c34331142dda04488bceab2bc9f` with GGUF SHA-256
@@ -1464,9 +1464,7 @@ it only with the verified sidecar and gateway settings, then verify the rendered
 The authenticated `GET /v1/models` response is the customer-facing availability check.
 
 `gpt-oss-120b` remains the standard large reasoning model and a preferred 64K tier.
-`qwen38-27b` and `ornith-1.5-35b` are 64K multimodal Q4_K_M models served with Q8 KV and native
-MTP; thinking is on by default and can be disabled per request with
-`chat_template_kwargs.enable_thinking=false`. `qwen4-35b-a3b` (Qwen4-35B-A3B, released 2026-12-04; spec
+`qwen4-35b-a3b` (Qwen4-35B-A3B, released 2026-12-04; spec
 [`deploy/specs/qwen4-35b-a3b.yaml`](../../deploy/specs/qwen4-35b-a3b.yaml)) is a multimodal
 Q4_K_M MoE on llama.cpp `74e7f446` with Q8 KV and no speculation (the vendor's MTP sidecar
 reached only ~25 % draft acceptance and slowed decode); its serving spec targets
@@ -1536,18 +1534,16 @@ cut the answer off before the call is complete. A call forced where none was nee
 
 **Turning thinking off from pi (`INFER-678`).** pi sends no thinking field unless the model entry has
 `"compat": { "thinkingFormat": "qwen-chat-template" }`, so `--thinking off` alone changes nothing.
-Set it for `qwen38-27b`, `qwen4-35b-a3b`, `ornith-1.5-35b` and `gemma4`; the owner template is
+Set it for `qwen4-35b-a3b` and `gemma4`; the owner template is
 `pi/m5-provider.json` in `claude-config`. Measured 2026-12-25 on scanned handwritten pages, one run
-each: `qwen38-27b` with thinking on ran to a 420 s client timeout with no answer on two pages; with
+each: `qwen38-27b` (retired in INFER-773) with thinking on ran to a 420 s client timeout with no answer on two pages; with
 `enable_thinking=false` the same pages finished in 58 s and 59 s, `finish_reason: "stop"`, no
 reasoning content. To keep thinking on but bounded, send llama.cpp's `reasoning_budget_tokens`:
 2,048 gave a complete answer in 146 s on one of those pages. The gateway passes that field through
 and sets no default budget. Transcription accuracy was not assessed. `gemma4` returned no reasoning
 either, but wrote until its 3,000-token limit on its page.
 
-`muse-glimmer-30b` and `nemotron-3.5-lightning-30b-a3b` remain reversible canaries;
-Glimmer delegation requires a grounded task plus an explicit deterministic verifier, and Nemotron
-is served reasoning-off. `muse-glimmer-1.5-30b` (spec
+`muse-glimmer-1.5-30b` (spec
 [`deploy/specs/muse-glimmer-1.5-30b.yaml`](../../deploy/specs/muse-glimmer-1.5-30b.yaml)) was
 promoted with `op roster` on 2026-12-25 (`roster-20261225t013046z`, GO, window 22 s, attestation
 spec SHA-256 `4c42636b577864e2a11630d858c0c43197e9f63a2bb3d442882732688f6d9f5c`; post-switch

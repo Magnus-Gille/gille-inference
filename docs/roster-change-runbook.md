@@ -78,27 +78,28 @@ hash that was verified at promotion time; it does not re-hash the file later.
 
 ## Removing an entry (INFER-750)
 
-`npm run op -- roster remove` takes one entry out of the roster. Its config is
-`deploy/roster/remove.json` (`ticket`, `action: "remove"`, `model`, `windowSeconds`), so `current.json`
+`npm run op -- roster remove` takes entries out of the roster: up to eight in one window with one restart,
+all of them or none (INFER-773). Its config is `deploy/roster/remove.json` (`ticket`,
+`action: "remove"`, `models`, `windowSeconds`), so `current.json`
 keeps describing the entry it last changed. The window, key, dry run, confirmation (type `remove`),
 backup, rollback, restoration and `roster recover` are the same as for a change. What differs:
 
-- **It refuses before anything changes** when the entry is missing or ambiguous, when it is the only
-  one, when any other line of the live config that is not a comment still names the model or one of its
+- **It refuses before anything changes** when an entry is missing or ambiguous, when no other entry would
+  be left, when any line that stays and is not a comment still names a removed model or one of its
   aliases (a preload hook, a group, or a path with a directory named exactly like the model; the error
-  gives the line), or when the model itself is loaded: residency must be the same
+  gives the line), or when one of the models is loaded: residency must be the same
   afterwards, so load another model or let it idle out first. It does not check whether another entry
-  uses the same weight files; check that before deleting them.
-- **Success means** that llama-swap lists exactly the models it listed before, without this one. Any
-  other list restores the backup. The model's attestation is deleted only after that.
+  uses the same weight files; check that before deleting them. Only entries removed together may name each other.
+- **Success means** that llama-swap lists exactly the models it listed before, without the removed ones.
+  Any other list restores the backup. Their attestations are deleted only after that.
 - **It deletes no files.** Weights and runtime stay until the owner approves the deletion in a separate
   step. Until then the way back is a new `add` with a reviewed spec. Write it from the old entry in
   `<backupId>.yaml` beside the live config (the receipt and summary name it). Never copy that file back
   or restart by hand (INFER-563).
 - **If only the attestation is left** (the receipt says `promoted: true`, `attestationRemoved: false`, or
   the runner died before writing a receipt and the entry is already gone from the live config),
-  a rerun refuses because the entry is already gone. Run `op roster remove abort`, then delete
-  `/etc/gille-inference/attestations/<model>.json` as root with the owner's approval.
+  a rerun refuses because the entries are already gone. Run `op roster remove abort`, then delete
+  `/etc/gille-inference/attestations/<model>.json` for each removed model as root with the owner's approval.
 - Remove the model's `HOMESERVER_HOST_MEMORY_MODEL_BUDGETS_GIB` entry afterwards; a budget for a model
   that is not served is harmless but misleading.
 
@@ -106,7 +107,7 @@ An agent start after the owner's yes uses these facts and no `spec`, `gguf` or `
 
 ```bash
 npm run op -- roster remove run --approved-by-chat <msg-ref> --not-after <UTC> --residents <models|-> \
-  --expect runner=<sha12> --expect model=<key> --expect action=remove \
+  --expect runner=<sha12> --expect model=<key,key,…> --expect action=remove \
   --expect config=<sha12 of deploy/roster/remove.json> --expect gateway=<first 12 of .deployed-commit>
 ```
 

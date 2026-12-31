@@ -333,7 +333,9 @@ The origin-relative production rebuild's `llama-server` SHA-256 is
 dependencies must all resolve inside the rendered
 `<runtime-root>/releases/9a3bf2b84/bin`.
 
-The 2026-08-14 `qwen38-27b` release candidate uses official model revision
+**Retired (INFER-773, owner decision 2026-12-31):** `qwen38-27b` leaves the roster together with
+`qwen36-a3b`, `ornith-1.5-35b`, `muse-glimmer-30b` and `nemotron-3.5-lightning-30b-a3b`. Its 2026-08-14
+release used official model revision
 `1d4bf0f2ff6012fd82039f2fa52739d0dd7c60c0` and pinned llama.cpp
 `9b05354ec6fb58b4e665e9a39ebc40285c015638`. Its reviewed serving contract is 64K context,
 Q4_K_M weights plus the BF16 multimodal projector, Q8 KV, one slot, a 2 GiB prompt cache,

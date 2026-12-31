@@ -136,12 +136,12 @@ describe("generateRoutingTable — per-task-type selection", () => {
     expect(doc.routing["reason-hard"]?.model).toBe("qwen3-coder-next-80b");
   });
 
-  it("classifies Qwen3.8 as a thinking multimodal candidate without promoting it", () => {
-    expect(MODEL_META["qwen38-27b"]).toMatchObject({
+  it("classifies Qwen 4 as a thinking multimodal candidate without promoting it", () => {
+    expect(MODEL_META["qwen4-35b-a3b"]).toMatchObject({
       thinking: true,
       unsafeFor: [],
     });
-    expect(MODEL_META["qwen38-27b"]?.role).toContain("multimodal");
+    expect(MODEL_META["qwen4-35b-a3b"]?.role).toContain("multimodal");
   });
 
   it("never routes to the Loom comparison entry, however good its evidence", () => {

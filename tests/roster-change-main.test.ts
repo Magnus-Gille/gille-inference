@@ -195,8 +195,8 @@ describe("roster-change --dry-run for the PyTorch Nimble release (INFER-731)", (
 });
 
 describe("roster-change --remove (INFER-750)", () => {
-  const putRemoval = (model: string): void =>
-    put(join(host.root, "roster.json"), JSON.stringify({ ticket: "INFER-750", action: "remove", model, windowSeconds: 1800 }));
+  const putRemoval = (...models: string[]): void =>
+    put(join(host.root, "roster.json"), JSON.stringify({ ticket: "INFER-750", action: "remove", models, windowSeconds: 1800 }));
   const TWO = `${LIVE_TEXT}  "gone-1":\n    cmd: /bin/gone\n    ttl: 60\n`;
   afterEach(() => put(LIVE_CONFIG, LIVE_TEXT));
 
@@ -210,8 +210,8 @@ describe("roster-change --remove (INFER-750)", () => {
   });
 
   it.each<[string, () => void, RegExp]>([
-    ["a model that is not served", () => putRemoval("absent"), /exactly one entry|not in the roster/],
-    ["the only entry", () => put(LIVE_CONFIG, LIVE_TEXT.replace("other", "gone-1")), /only entry/],
+    ["a model that is not served", () => putRemoval("gone-1", "absent"), /exactly one entry|not in the roster/],
+    ["the only entry", () => put(LIVE_CONFIG, LIVE_TEXT.replace("other", "gone-1")), /no other entry/],
     ["a model the config names elsewhere", () => put(LIVE_CONFIG, `hooks:\n  preload: [gone-1]\n${TWO}`), /still names/],
     ["an interrupted promotion", () => put(`${LIVE_CONFIG}.promote.pending`, `${BACKUP_ID}\n`), /earlier promotion was interrupted/],
     ["a stopped tunnel", () => { host.units["cloudflared.service"]!.active = "failed"; }, /cloudflared\.service is failed/],
@@ -229,7 +229,7 @@ describe("roster-change --remove real run, before the window (INFER-750)", () =>
   const TWO = `${LIVE_TEXT}  "gone-1":\n    cmd: /bin/gone\n    ttl: 60\n`;
   const start = (leftMs = 1800_000): Promise<void> => runMain("--remove", "--window-end", utc(Date.now() + leftMs), "--run-id", "r1");
   beforeEach(() => {
-    put(join(host.root, "roster.json"), JSON.stringify({ ticket: "INFER-750", action: "remove", model: "gone-1", windowSeconds: 1800 }));
+    put(join(host.root, "roster.json"), JSON.stringify({ ticket: "INFER-750", action: "remove", models: ["gone-1"], windowSeconds: 1800 }));
     put(LIVE_CONFIG, TWO);
   });
   afterEach(() => put(LIVE_CONFIG, LIVE_TEXT));

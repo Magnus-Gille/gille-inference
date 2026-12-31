@@ -1,5 +1,8 @@
 # Qwen3.8-27B M5 release decision
 
+> **Superseded, 2026-12-31 (INFER-773):** the owner decided to retire `qwen38-27b`. It leaves the roster in a
+> guided removal; deleting its weights is a separate step. The measurements below stand as history.
+
 Date: 2026-08-14
 
 ## Decision

@@ -295,12 +295,6 @@
         <td>~62</td>
       </tr>
       <tr>
-        <td><span class="badge mono">qwen36-a3b</span></td>
-        <td>Qwen3.6-35B-A3B — mid-sized MoE workhorse, non-thinking (answers directly)</td>
-        <td>Code and general tasks &#8212; the reliable mid-tier between mellum and the 80B coder</td>
-        <td>~62</td>
-      </tr>
-      <tr>
         <td><span class="badge mono">vibethinker-3b</span></td>
         <td>WeiboAI VibeThinker-3B — compact dense thinking model (Q8_0)</td>
         <td>Verifiable math, coding and STEM reasoning; use a general model for broad knowledge/chat</td>
@@ -319,28 +313,10 @@
         <td>~30</td>
       </tr>
       <tr>
-        <td><span class="badge mono">muse-glimmer-30b</span></td>
-        <td>Meta Muse Glimmer 30B — reasoning model with DFlash draft decoding</td>
-        <td>Grounded code/data canary with an explicit verifier; not a broad chat default</td>
-        <td>~25<br><span style="font-size:11px;color:var(--muted)">short canary</span></td>
-      </tr>
-      <tr>
         <td><span class="badge mono">muse-glimmer-1.5-30b</span></td>
         <td>Meta Muse Glimmer 1.5 30B — Meta QAD INT4-Q4_K, 128K context, vision enabled (055a5ff6 + Q8_0 mmproj; live since 2026-12-25 after canary GO 8/8 on 2026-12-22, replacing Q8_0)</td>
         <td>Explicit authenticated choice; ~14 tok/s dense decode (up from ~8 tok/s on Q8_0); reasons at length by default, so pass <span class="badge mono">reasoning_effort: "low"</span> for short answers</td>
         <td>~14<br><span style="font-size:11px;color:var(--muted)">INT4-Q4_K canary</span></td>
-      </tr>
-      <tr>
-        <td><span class="badge mono">nemotron-3.5-lightning-30b-a3b</span></td>
-        <td>NVIDIA Nemotron 3.5 Lightning 30B-A3B — reasoning-off Q4_K_M canary</td>
-        <td>Fast direct answers and structured work; begin with moderate context on Strix Halo</td>
-        <td>~52<br><span style="font-size:11px;color:var(--muted)">sustained decode</span></td>
-      </tr>
-      <tr>
-        <td><span class="badge mono">qwen38-27b</span></td>
-        <td>Qwen3.8-27B — dense Q4_K_M, multimodal, thinking-capable, native MTP</td>
-        <td>New-generation coding, reasoning, image understanding and release evaluation</td>
-        <td>~21&#8211;25 MTP<br><span style="font-size:11px;color:var(--muted)">~13 direct</span></td>
       </tr>
       <tr>
         <td><span class="badge mono">qwen4-35b-a3b</span></td>
@@ -371,12 +347,6 @@
         <td>Recursive Flint 40B-A2.5B — official INT4/Q4_1</td>
         <td>Text, coding, tool use and reasoning</td>
         <td>Not measured</td>
-      </tr>
-      <tr>
-        <td><span class="badge mono">ornith-1.5-35b</span></td>
-        <td>Ornith-1.5-35B — multimodal Q4_K_M MoE, thinking-capable, native MTP</td>
-        <td>Fast explicit coding, reasoning and image work; still evaluation-only for routing</td>
-        <td>~75<br><span style="font-size:11px;color:var(--muted)">served canary</span></td>
       </tr>
       <tr>
         <td><span class="badge mono">inkling-2-mini</span></td>
@@ -494,11 +464,10 @@
     </p>
     <p style="margin-top:4px;font-size:12.5px">
       Context window: 131,072 tokens for <span class="badge mono">mellum</span>,
-      <span class="badge mono">gemma4</span>, <span class="badge mono">qwen36-a3b</span>,
+      <span class="badge mono">gemma4</span>,
       <span class="badge mono">qwen3-30b-instruct</span>,
       <span class="badge mono">qwen3-coder-next-80b</span>, <span class="badge mono">qwen4-35b-a3b</span>, <span class="badge mono">nemochonk-nano-95b-a7b</span>, and <span class="badge mono">nemochonk-nano-95b-a7b-gufo</span>; <span class="badge mono">vibethinker-3b</span>,
-      <span class="badge mono">gpt-oss-120b</span>, <span class="badge mono">qwen38-27b</span>,
-      <span class="badge mono">ornith-1.5-35b</span>, and <span class="badge mono">inkling-2-mini</span> provide 65,536 per request. The
+      <span class="badge mono">gpt-oss-120b</span>, and <span class="badge mono">inkling-2-mini</span> provide 65,536 per request. The
       <span class="badge mono">flint</span> configuration uses 262,144 tokens. Prompt and completion tokens share that window; the output limits documented below
       still apply. VibeThinker works best on
       answer-verifiable reasoning with sampling enabled: <span class="badge mono">temperature: 1.0</span>,
@@ -508,15 +477,11 @@
       Guest keys keep these output limits. The owner&rsquo;s unbudgeted keys may explicitly request up to the
       configured owner ceiling (262,144 by default) on any model; the context window, shared with the prompt,
       still bounds what is generated.
-      Qwen3.8 thinking is on by default; callers can request a direct answer with
+      Qwen 4 thinking is on by default; callers can request a direct answer with
       <span class="badge mono">chat_template_kwargs: {"enable_thinking": false}</span>.
     </p>
     <p style="margin-top:4px;font-size:12.5px">
-      <span class="badge mono">muse-glimmer-30b</span> and
-      <span class="badge mono">nemotron-3.5-lightning-30b-a3b</span> are reversible canaries;
-      Glimmer production delegation requires a grounded task and explicit deterministic verifier,
-      while Nemotron is served reasoning-off. <span class="badge mono">ornith-1.5-35b</span> is an explicit authenticated choice, not
-      an automatic route. Canary speeds above are directional measurements rather than a capacity guarantee.
+      Canary speeds above are directional measurements rather than a capacity guarantee.
     </p>
     <p style="margin-top:10px;font-size:12.5px">
       <strong>Speech-to-text:</strong> <span class="badge mono">whisper-1</span>

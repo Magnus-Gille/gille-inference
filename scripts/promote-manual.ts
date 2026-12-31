@@ -267,11 +267,11 @@ export async function promoteTransactionally(spec: ManualServingSpec, options: P
 }
 
 /**
- * Remove one served entry under the same lock, backup, recovery record and rollback (INFER-750).
+ * Remove served entries under the same lock, backup, recovery record and rollback (INFER-750).
  * Used only by the window-safe roster runner; there is no command-line entry for it here.
  */
-export async function removeTransactionally(key: string, options: { restartCommand?: string[] } = {}): Promise<ManualPromotionResult> {
-  return underPromotionLock(options.restartCommand, (deps) => applyManualRemoval(key, deps));
+export async function removeTransactionally(keys: readonly string[], options: { restartCommand?: string[] } = {}): Promise<ManualPromotionResult> {
+  return underPromotionLock(options.restartCommand, (deps) => applyManualRemoval(keys, deps));
 }
 
 /** Change the resident sets under the same lock, backup, recovery record and rollback (INFER-746); roster runner only. */
