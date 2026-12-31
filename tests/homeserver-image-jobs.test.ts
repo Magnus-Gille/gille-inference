@@ -227,7 +227,8 @@ describe("image_jobs — worker lifecycle", () => {
     const theirs = makeSub("job-guest", 1);
     const a = submitImageJob(controller, { ...mine.sub, lane: "owner", client: "heimdall" });
     const b = submitImageJob(controller, { ...theirs.sub, lane: "guest", client: "guest-secret" });
-    expect(listActiveImageJobs().jobs.map((j) => [j.key, j.client])).toEqual([["job-owner", "heimdall"], ["job-guest", null]]);
+    // By key: two jobs of the same millisecond are listed in random id order.
+    expect(Object.fromEntries(listActiveImageJobs().jobs.map((j) => [j.key, j.client]))).toEqual({ "job-owner": "heimdall", "job-guest": null });
     cancelImageJob(controller, b.id, { keyHash: theirs.keyHash, alias: "job-guest" });
     await expect.poll(() => releaseGate).not.toBeNull();
     openGate();
