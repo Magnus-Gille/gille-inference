@@ -1,0 +1,59 @@
+--- a/internal/event/event_test.go
++++ b/internal/event/event_test.go
+@@ -190,7 +190,7 @@
+ 	})
+ 
+ 	// Wait for all events to be processed
+-	time.Sleep(50 * time.Millisecond)
++	waitUntil(func() bool { return atomic.LoadInt64(&receivedCount) >= int64(expectedTypes) })
+ 
+ 	// Verify that we received at least the expected number of events
+ 	// (there might be more if multiple goroutines subscribed to the same event type)
+@@ -203,6 +203,13 @@
+ 		"Should have exactly %d unique event types", numEventTypes)
+ }
+ 
++// waitUntil returns once done reports true, or after 10 s; the caller's assertions decide the result.
++func waitUntil(done func() bool) {
++	for deadline := time.Now().Add(10 * time.Second); !done() && time.Now().Before(deadline); {
++		time.Sleep(time.Millisecond)
++	}
++}
++
+ func TestConcurrentHandlerRegistration(t *testing.T) {
+ 	const numGoroutines = 100
+ 
+@@ -230,7 +237,7 @@
+ 		Publish(d, MyEvent1{})
+ 
+ 		// Small delay to ensure all handlers have executed
+-		time.Sleep(10 * time.Millisecond)
++		waitUntil(func() bool { return atomic.LoadInt64(&handlerCount) >= numGoroutines })
+ 
+ 		assert.Equal(t, int64(numGoroutines), atomic.LoadInt64(&handlerCount),
+ 			"Not all handlers were registered due to race condition")
+@@ -265,7 +272,14 @@
+ 		}
+ 
+ 		// Small delay to ensure all handlers have executed
+-		time.Sleep(10 * time.Millisecond)
++		waitUntil(func() bool {
++			for _, counter := range receivedEvents {
++				if atomic.LoadInt64(counter) < 1 {
++					return false
++				}
++			}
++			return true
++		})
+ 
+ 		// Verify all event types received their events
+ 		for eventType, counter := range receivedEvents {
+@@ -290,7 +304,7 @@
+ 		Publish(d, MyEvent3{ID: 0x200})
+ 	}
+ 
+-	time.Sleep(100 * time.Millisecond)
++	waitUntil(func() bool { return atomic.LoadInt64(&processedCount) >= eventsToPublish })
+ 
+ 	// Verify all events were eventually processed
+ 	finalProcessed := atomic.LoadInt64(&processedCount)

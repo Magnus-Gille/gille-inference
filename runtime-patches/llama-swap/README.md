@@ -46,6 +46,8 @@ fixtures test credential rejection, exact protocol, bounds and owned cleanup. CI
 requires a behavioral red result on uninstrumented upstream, then green targeted and existing
 router/process/server tests. The candidate includes the upstream UI using its pinned lockfile;
 the resulting binary is hashed but not published or deployed.
+`event-test-waits.patch` changes only upstream's `internal/event/event_test.go`: its fixed sleeps
+become waits of at most 10 s, and every assertion stays, so a lost event still fails.
 
 This is a candidate patch, not a complete producer-coverage claim. Full event/lifecycle auditing,
 all active downstream producers, actual running-byte/source identity on the target, integration

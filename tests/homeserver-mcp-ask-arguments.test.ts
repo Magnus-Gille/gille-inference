@@ -17,6 +17,8 @@ const MODEL = "mcp-ask-arguments-model";
 let upstream: Server;
 let upstreamPort = 0;
 let upstreamHits = 0;
+/** When set, the backend refuses every completion with HTTP 400 and this body. */
+let refusal: string | null = null;
 let gatewayPort = 0;
 let stopGateway: (() => Promise<void>) | null = null;
 let ownerKey = "";
@@ -37,6 +39,11 @@ function startUpstream(): Promise<void> {
     upstreamHits++;
     req.resume();
     req.once("end", () => {
+      if (refusal !== null) {
+        res.writeHead(400, { "content-type": "application/json" });
+        res.end(refusal);
+        return;
+      }
       res.writeHead(200, { "content-type": "application/json" });
       res.end(JSON.stringify({
         id: "mcp-ask-arguments-completion",
@@ -192,6 +199,29 @@ describe("MCP ask argument validation priority", () => {
     });
     expect(body.result).toMatchObject({ isError: false, content: [{ type: "text", text: "OK" }] });
     expect(upstreamHits).toBe(hitsBefore + 1);
+  });
+
+  it("INFER-815: names reasoning_effort when the backend refuses it, without relaying the backend's text", async () => {
+    const text = async (args: Record<string, unknown>) => {
+      const { result } = await ask({ model: MODEL, prompt: "effort", ...args });
+      expect(result).toMatchObject({ isError: true, _meta: { m5_code: "upstream_error" } });
+      expect(result.content[0].text).not.toContain("jinja");
+      return result.content[0].text as string;
+    };
+    try {
+      refusal = JSON.stringify({ error: { message: "jinja: Unsupported reasoning_effort value" } });
+      expect(await text({ reasoning_effort: "medium" })).toBe(`The model '${MODEL}' does not accept reasoning_effort 'medium'. Omit reasoning_effort or use another level.`);
+      refusal = JSON.stringify({ error: { message: "jinja exception" } });
+      expect(await text({ reasoning_effort: "medium" })).toContain("reasoning_effort 'medium'");
+      expect(await text({})).toBe("Upstream model error (HTTP 400).");
+      // The profile chose the effort, so "omit reasoning_effort" would be advice the caller cannot follow.
+      const profile = { model: "gpt-oss-120b", output_profile: "complete-within-budget" };
+      expect(await text(profile)).toBe("Upstream model error (HTTP 400).");
+      refusal = JSON.stringify({ error: { message: "jinja: Unsupported reasoning_effort value" } });
+      expect(await text(profile)).toContain("Pass another reasoning_effort or omit output_profile.");
+    } finally {
+      refusal = null;
+    }
   });
 
   it("INFER-782: rejects invalid reasoning_effort without hitting upstream and keeps earlier checks first", async () => {

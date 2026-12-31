@@ -220,6 +220,8 @@ export interface RunChatArgs {
   topK?: number;
   minP?: number;
   reasoningEffort?: AskReasoningEffort;
+  /** True when output_profile, not the caller, chose reasoningEffort; only the refusal text differs. */
+  reasoningEffortFromProfile?: boolean;
   /** Explicit caller format, validated before the shared metered path. Omitted by default. */
   responseFormat?: ResponseFormat;
   /** Expose native reasoning only when true AND the authenticated caller is owner-tier. */
@@ -335,6 +337,29 @@ const ASK_FAILURE_RETRYABLE: Partial<Record<Extract<RunChatResult, { ok: false }
   client_closed: true,
   invalid_api_key: false,
 };
+
+/**
+ * INFER-815: which reasoning levels a model accepts depends on its chat template, so an unsupported
+ * one is first refused by the backend. Name the caller's own argument; never relay the backend's text.
+ */
+function upstreamRefusalMessage(
+  status: number,
+  backendText: string,
+  args: Pick<RunChatArgs, "model" | "reasoningEffort" | "reasoningEffortFromProfile">
+): string {
+  const generic = `Upstream model error (HTTP ${status}).`;
+  const effort = args.reasoningEffort;
+  if (status !== 400 || effort === undefined) return generic;
+  const named = /reasoning[\s_-]?effort/i.test(backendText);
+  if (args.reasoningEffortFromProfile) {
+    return named
+      ? `The model '${args.model}' does not accept reasoning_effort '${effort}', which output_profile '${COMPLETE_WITHIN_BUDGET_PROFILE}' chose. Pass another reasoning_effort or omit output_profile.`
+      : generic;
+  }
+  return named
+    ? `The model '${args.model}' does not accept reasoning_effort '${effort}'. Omit reasoning_effort or use another level.`
+    : `${generic} The backend refused the request. One possible cause is reasoning_effort '${effort}', which '${args.model}' may not support; the prompt's length or the output format are others.`;
+}
 
 export function askFailureMeta(failure: Extract<RunChatResult, { ok: false }>): Record<string, unknown> {
   const retryable = failure.retryable ?? (failure.reason !== undefined ? true : ASK_FAILURE_RETRYABLE[failure.code]);
@@ -1056,7 +1081,7 @@ export async function runChatCompletion(
         ok: false,
         requestId: inferenceRequestId,
         code: "upstream_error",
-        message: `Upstream model error (HTTP ${upstream.status}).`,
+        message: upstreamRefusalMessage(upstream.status, text, args),
         traceOutcome: "error",
         traceErrorClass: "upstream_error",
       };
@@ -1750,6 +1775,7 @@ async function callTool(
         (outputProfile === COMPLETE_WITHIN_BUDGET_PROFILE && defaultsLowReasoningEffortForBudget(model)
           ? "low"
           : undefined),
+      reasoningEffortFromProfile: reasoningEffort === undefined,
     }, ctx.hostMemoryAdmission, modelFailureBackoffFor(ctx.controller, ctx.principal));
     if (r.ok) {
       const structuredContent = toAskStructuredContent(model, r);
