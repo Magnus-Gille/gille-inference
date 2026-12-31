@@ -6,7 +6,7 @@
  * no GPU device, capped memory, a UNIX socket only the gateway can reach), not in llama-swap. A
  * request to them never restarts llama-swap, never changes GPU residency and never takes the
  * serial GPU admission slot. Loading a sidecar's model is still an owner step inside the exclusive
- * maintenance window (deploy/eval-cpu/install.sh) or happens at boot before the gateway starts, and a crashed sidecar is not restarted by itself.
+ * maintenance window (deploy/eval-cpu/install.sh), and a crashed sidecar is not restarted by itself.
  *
  * The gateway still owns everything a caller sees: the key must name the model in its allow-list
  * (an open guest key never reaches it; owner keys follow the decision-model rules), quota and credits

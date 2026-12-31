@@ -1,10 +1,9 @@
 import { describe, it, expect, beforeAll, afterAll, beforeEach } from "vitest";
 import { createServer, type Server, type IncomingMessage, type ServerResponse } from "node:http";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, renameSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
-import { spawnSync } from "node:child_process";
 import { initDb } from "../src/db.js";
 import type { HostMemoryReadResult } from "../src/homeserver/host-memory-admission.js";
 import {
@@ -430,86 +429,5 @@ describe("CPU eval lane through the gateway (INFER-597)", () => {
       await fetch(url("/admin/maintenance"), { method: "POST", headers: admin, body: JSON.stringify({ on: false }) });
     }
     expect((await decide(key.plaintextKey, "laya")).status).toBe(200);
-  });
-});
-
-describe("CPU eval lane sidecars across a reboot (INFER-803)", () => {
-  const read = (file: string): string => readFileSync(new URL(`../deploy/eval-cpu/${file}`, import.meta.url), "utf8");
-
-  it("starts at boot and holds the gateway until it answers, but never restarts itself", () => {
-    const unit = read("gille-eval-cpu@.service").split("\n");
-    expect(unit).toContain("WantedBy=multi-user.target");
-    expect(unit).toContain("Before=home-gateway.service");
-    expect(unit).toContain("Restart=no");
-    expect(unit.some((line) => line.startsWith("ExecStartPost=/usr/bin/timeout 60 ") && line.includes("/health"))).toBe(true);
-  });
-
-  // "static" is what a unit installed before INFER-803 reports, and is-enabled exits 0 for it: the
-  // first upgrade on a live host must not mistake it for enabled.
-  it.each([["enabled", 0, true], ["enabled-runtime", 0, true], ["static", 0, false], ["disabled", 1, false], ["not-found", 4, false]] as const)(
-    "reads the boot state %s (exit %i) as starts at boot = %s", (state, code, expected) => {
-      const helper = read("install.sh").split("\n").find((line) => line.startsWith("starts_at_boot()"));
-      const run = spawnSync("bash", ["-c", `set -euo pipefail\nsystemctl() { echo ${state}; return ${code}; }\n${helper}\nif starts_at_boot x; then echo yes; else echo no; fi`], { encoding: "utf8" });
-      expect(run.stdout.trim()).toBe(expected ? "yes" : "no");
-    });
-
-  describe("start-check", () => {
-    const GIB = 1048576;
-    const check = (opts: { gateway?: string; attested?: boolean; freeGib?: number; instances?: number; permitMs?: number }) => {
-      const dir = mkdtempSync(join(tmpdir(), "eval-start-check-"));
-      for (const sub of ["permits", "etc", "att", "bin"]) mkdirSync(join(dir, sub));
-      for (let i = 0; i < (opts.instances ?? 2); i++) writeFileSync(join(dir, "etc", `m${i}.env`), "");
-      if (opts.attested ?? true) writeFileSync(join(dir, "att", "laya.json"), "{}");
-      if (opts.permitMs !== undefined) writeFileSync(join(dir, "permits", "laya"), `${Date.now() + opts.permitMs}\n`);
-      writeFileSync(join(dir, "meminfo"), `MemAvailable: ${((opts.freeGib ?? 100) + 1) * GIB} kB\nCmaFree: ${GIB} kB\n`);
-      writeFileSync(join(dir, "bin", "systemctl"), `#!/bin/sh\necho "${opts.gateway ?? "inactive"}"\n`, { mode: 0o755 });
-      const script = read("start-check.sh")
-        .replace(/^PERMITS=.*$/m, `PERMITS=${dir}/permits`).replace(/^ETC=.*$/m, `ETC=${dir}/etc`)
-        .replace(/^ATT=.*$/m, `ATT=${dir}/att`).replace(/^MEMINFO=.*$/m, `MEMINFO=${dir}/meminfo`);
-      const run = spawnSync("bash", ["-c", script, "start-check", "laya"], { encoding: "utf8", env: { PATH: `${dir}/bin:${process.env["PATH"]}` } });
-      return { ok: run.status === 0, why: run.stderr };
-    };
-
-    it("lets an attested instance load at boot, before the gateway runs", () => {
-      expect(check({})).toEqual({ ok: true, why: "" });
-      expect(check({ freeGib: 22 }).ok).toBe(true);
-    });
-
-    it.each([
-      ["the gateway already serves", { gateway: "active" }, "gateway is active"],
-      ["the gateway is starting", { gateway: "activating" }, "gateway is activating"],
-      ["the gateway's state is unknown", { gateway: "" }, "unknown state"],
-      ["it is not attested", { attested: false }, "no attestation"],
-      ["memory is short for all instances together", { freeGib: 21 }, "only 21 GiB"],
-      ["the installer's permit has ended", { gateway: "active", permitMs: -1000 }, "gateway is active"],
-    ])("refuses when %s", (_label, opts, why) => {
-      const out = check(opts);
-      expect(out.ok).toBe(false);
-      expect(out.why).toContain(why);
-    });
-
-    it("lets install.sh add load inside its window, beside a fenced gateway", () => {
-      expect(check({ gateway: "active", attested: false, permitMs: 60_000 }).ok).toBe(true);
-    });
-
-    it("is what the unit runs, with the unit's own memory cap", () => {
-      const unit = read("gille-eval-cpu@.service").split("\n");
-      expect(unit).toContain("ExecCondition=+/opt/gille-inference/eval-cpu/start-check %i");
-      expect(unit).toContain("MemoryMax=6G");
-      expect(read("start-check.sh")).toContain("\nINSTANCE_GIB=6\n");
-    });
-  });
-
-  it("is enabled only once attested, and disabled before a new run, on failure and on removal", () => {
-    const script = read("install.sh");
-    const add = script.slice(script.indexOf("\nadd)"), script.indexOf("\nremove)"));
-    expect(add.slice(add.indexOf("  fail() {"), add.indexOf("  set -E\n"))).toContain('systemctl disable "$unit"');
-    const run = add.slice(add.indexOf("  ARMED=1\n"));
-    const order = ['systemctl disable "$unit"', 'systemctl restart "$unit"', "returned no noul probability",
-      "an OOM kill happened during start", 'mv -f "$tmp" "$ATT/$id.json"', 'systemctl enable "$unit"', "trap - ERR TERM INT HUP"];
-    const at = order.map((step) => run.indexOf(step));
-    expect(at.every((index) => index >= 0)).toBe(true);
-    expect(at).toEqual([...at].sort((a, b) => a - b));
-    expect(script.slice(script.indexOf("\nremove)"))).toContain('systemctl disable "gille-eval-cpu@$id"');
   });
 });

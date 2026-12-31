@@ -23,7 +23,6 @@ ROOT=/opt/gille-inference/eval-cpu
 ETC=/etc/gille-inference/eval-cpu
 ATT=/etc/gille-inference/attestations
 UNIT=gille-eval-cpu@.service
-PERMITS=/run/gille-eval-cpu-permits  # read by start-check.sh
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 MIN_FREE_GIB=${EVAL_CPU_MIN_FREE_GIB:-16}
 GATEWAY_GROUP=${EVAL_CPU_GATEWAY_GROUP:-gille-gateway}
@@ -45,9 +44,6 @@ copy_verified() { # src dest sha mode: copy into a root-owned temp file, hash th
   chown root:root "$tmp"; chmod "$4" "$tmp"; mv -f "$tmp" "$2"
 }
 oom_kills() { awk '$1 == "oom_kill" { print $2 }' /proc/vmstat; }
-# Only the enabled states count: is-enabled also succeeds for "static", which is what a unit
-# installed before INFER-803 reports, since it has no [Install] section.
-starts_at_boot() { local state; state=$(systemctl is-enabled "$1" 2>/dev/null || true); [[ $state == enabled* ]]; }
 usable_free_gib() { awk '$1=="MemAvailable:"{a=$2} $1=="CmaFree:"{c=$2} END{print int((a-c)/1048576)}' /proc/meminfo; }
 
 install -d -o root -g root -m 0755 /opt/gille-inference "$ROOT" "$ROOT/runtime" "$ROOT/models" "$ROOT/instances" "$ETC"
@@ -95,28 +91,22 @@ add)
   sock=/run/gille-eval-cpu/$id/llama.sock
 
   # From here every failure, error or signal stops the instance and leaves no attestation: no
-  # half-installed or unverified instance keeps serving, now or after a reboot.
+  # half-installed or unverified instance keeps serving (it is never enabled at boot either).
   fail() {
     # With set -E a failing $( ) runs this in the subshell first: leave the cleanup to the parent.
     [[ $BASHPID == "$$" ]] || exit 1
     ARMED=0
     trap - ERR TERM INT HUP
-    # start-check.sh refuses a boot start without the attestation, so each of these is enough alone.
-    systemctl disable "$unit" >/dev/null 2>&1 || true
-    rm -f "$ATT/$id.json" "$PERMITS/$id"
+    rm -f "$ATT/$id.json"
     journalctl -u "$unit" -n 20 --no-pager >&2 || true
     systemctl stop "$unit" >/dev/null 2>&1 || true
     systemctl is-active --quiet "$unit" && die "$1; and $unit could NOT be stopped: look at it now"
-    starts_at_boot "$unit" && die "$1; $unit stopped, but it could NOT be disabled and would start at boot: look at it now"
-    die "$1; $unit stopped, no attestation left"
+    die "$1; $unit stopped, no attestation written"
   }
   set -E
   trap 'fail "a command failed (line $LINENO)"' ERR
   trap 'fail "interrupted (window expired or stopped)"' TERM INT HUP
   ARMED=1
-  # Not started at boot until this run has passed: a power cut halfway must not leave it enabled.
-  systemctl disable "$unit" >/dev/null 2>&1 || true
-  if starts_at_boot "$unit"; then fail "$unit could not be disabled"; fi
   rm -f "$ATT/$id.json"
 
   # Content-addressed: one directory per GGUF hash, so another instance's model with the same file
@@ -131,7 +121,6 @@ add)
     tmp=$(mktemp "$ETC/keys/.$id.XXXXXX"); head -c 32 /dev/urandom | sha256sum | cut -d' ' -f1 >"$tmp"
     chown "root:$GATEWAY_GROUP" "$tmp"; chmod 0640 "$tmp"; mv -f "$tmp" "$ETC/keys/$id.key"
   fi
-  install -o root -g root -m 0755 "$HERE/start-check.sh" "$ROOT/.start-check.new"; mv -f "$ROOT/.start-check.new" "$ROOT/start-check"
   cmp -s "$HERE/$UNIT" "/etc/systemd/system/$UNIT" || install -o root -g root -m 0644 "$HERE/$UNIT" "/etc/systemd/system/$UNIT"
   printf 'MODEL=%s\nCTX=8192\nTHREADS=8\n' "$model" >"$ETC/$id.env.tmp"
   chmod 0644 "$ETC/$id.env.tmp"; mv -f "$ETC/$id.env.tmp" "$ETC/$id.env"
@@ -139,11 +128,7 @@ add)
   window_left 240
   before=$(oom_kills)
   systemctl daemon-reload
-  # The permit ends with the window, so one left by a killed run opens nothing later.
-  install -d -o root -g root -m 0700 "$PERMITS"
-  printf '%s\n' "$deadline" >"$PERMITS/$id"
   bg_wait systemctl restart "$unit"
-  rm -f "$PERMITS/$id"
   ucurl() { bg_wait curl --unix-socket "$sock" "$@"; }
   up=no
   for _ in $(seq 120); do
@@ -176,14 +161,12 @@ add)
     || fail "the authenticated decision returned no noul probability in [0,1]"
   [[ $(oom_kills) == "$before" ]] || fail "an OOM kill happened during start"
   window_left 30
+
   spec=$(cat "/etc/systemd/system/$UNIT" "$ETC/$id.env" | sha256sum | cut -d' ' -f1)
   tmp=$(mktemp "$ATT/.$id.XXXXXX")
   printf '{"schema":1,"model":"%s","ggufFile":"%s","ggufSha256":"%s","runtimeCommit":"%s","specSha256":"%s","attestedAt":"%s"}\n' \
     "$id" "$file" "$sha" "$commit" "$spec" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" >"$tmp"
   chmod 0644 "$tmp"; mv -f "$tmp" "$ATT/$id.json"
-  # Proven and attested: start it at boot from now on (INFER-803), ahead of the gateway.
-  systemctl enable "$unit"
-  starts_at_boot "$unit" || fail "$unit could not be enabled"
   trap - ERR TERM INT HUP
   echo "$unit serves $file with runtime $commit on $sock ($(systemctl show -p MemoryCurrent --value "$unit") bytes)."
   echo "Gateway env: add $id to HOMESERVER_EVAL_CPU_MODELS (comma-separated ids)."
@@ -191,12 +174,9 @@ add)
 remove)
   id=${2:?id}; valid_id "$id"
   echo "Remove $id from HOMESERVER_EVAL_CPU_MODELS and redeploy the gateway first."
-  systemctl disable "gille-eval-cpu@$id" 2>/dev/null || true
   rm -f "$ATT/$id.json"
   systemctl stop "gille-eval-cpu@$id" 2>/dev/null || true
   rm -f "$ETC/$id.env" "$ETC/keys/$id.key"
-  if systemctl is-active --quiet "gille-eval-cpu@$id"; then die "gille-eval-cpu@$id could NOT be stopped: look at it now"; fi
-  if starts_at_boot "gille-eval-cpu@$id"; then die "gille-eval-cpu@$id could NOT be disabled: look at it now"; fi
   echo "stopped; model and runtime files stay in $ROOT"
   ;;
 *) die "usage: install.sh runtime|add|remove ..." ;;

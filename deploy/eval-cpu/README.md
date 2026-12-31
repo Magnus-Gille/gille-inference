@@ -19,20 +19,10 @@ attestation and on every health poll; a signal from the expiring window stops th
 `maintenance:run` sets: it guards against operator mistakes and is not a security boundary. Inside the window it also refuses with less than
 16 GiB of usable memory free, fails on any OOM kill during the start, and requires an authenticated
 decision with a valid probability before it enables and attests the unit. Any failure stops and
-disables the unit and leaves no attestation. `remove` only frees memory and needs no window.
-
-**After a crash** the gateway answers 502 for that model until the owner runs `add` again: units never
-restart themselves (`Restart=no`), so no model loads outside a window while the host is up.
-
-**After a reboot** the models come back by themselves (INFER-803). `add` enables an instance only once
-it has passed every check. The gateway waits for that start (`Before=home-gateway.service`), which ends
-when the model answers, when its process ends, or after 60 seconds (then at most 10 more to stop it), so
-the load is over before any request can be admitted. This boot load is an exception to the window rule
-and rests on the owner's approval recorded in INFER-803. It is the same root-owned, hash-checked model and runtime, with `MemoryMax=6G`.
-A failed start does not stop the gateway. `start-check.sh` refuses every other start: outside `add`, an
-instance loads only while the gateway is not running, with its attestation in place, and with at least
-10 GiB usable memory free plus 6 GiB for each installed instance. An instance installed before this change is not enabled: run
-`add` once.
+stops the unit and leaves no attestation. Units never restart themselves (`Restart=no`) and are
+not enabled at boot, so no model ever loads outside a window: after a crash or a reboot the gateway
+answers 502 for that model until the owner runs `add` again. `remove` only frees memory and needs
+no window.
 
 ## Only the gateway can use a sidecar
 
@@ -88,10 +78,6 @@ npm run maintenance:run -- --base-url <gateway> --ttl-seconds 900 -- sudo --pres
   bash deploy/eval-cpu/install.sh add josev-2b ~/system1-drone-sim/models/Josev-2B-Q8_0.gguf 8ed6b50a4dc6853182abbb8955ebf794af7ff03cda459edc8fc63e96cae8da92 8ea3a8cca4b68d767486c86d16d291d6884ffcd3
 npm run maintenance:run -- --base-url <gateway> --ttl-seconds 900 -- sudo --preserve-env=M5_MAINTENANCE_CHILD_DEADLINE_AT \
   bash deploy/eval-cpu/install.sh add laya ~/system1-drone-sim/models/Laya-Q8_0.gguf ac6a51fd7a7907bc9dd61e85f7e6b989f57a635e2232a8f0345f5c51ca6cb3ea 8ea3a8cca4b68d767486c86d16d291d6884ffcd3
-#    Again after a crash: the installed copy (/opt/gille-inference/eval-cpu/models/<sha256>/<file>) can
-#    be the source; add checks its hash and does not copy it. Always one window per model with sudo as
-#    the direct command: maintenance:run signals only its direct child, so a shell around two adds
-#    could end, and the window open, while an add still runs.
 # 4. Gateway env (gateway.env), then the normal gateway deploy:
 #    HOMESERVER_EVAL_CPU_MODELS=josev-2b,laya
 # 5. An eval key for the project whose model allow-list names only these models (the System One

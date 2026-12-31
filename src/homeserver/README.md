@@ -1942,8 +1942,7 @@ loopback sidecar, one `gille-eval-cpu@<id>.service` per model (`-ngl 0`, no GPU 
 `MemoryMax=6G`, `Nice=10`, `CPUWeight=20`), not in llama-swap. First users: drone-lab's
 `josev-2b` (Josev-2B Q8_0) and `laya` (Laya Q8_0). Install and remove with
 [`deploy/eval-cpu/`](../../deploy/eval-cpu/README.md); then list them in
-`HOMESERVER_EVAL_CPU_MODELS` and redeploy. A verified sidecar starts again at boot, before the
-gateway; after a crash it stays down until the owner runs `install.sh add` again (INFER-803).
+`HOMESERVER_EVAL_CPU_MODELS` and redeploy.
 
 - `POST /v1/systemone` with such an id goes to its sidecar's UNIX socket
   (`HOMESERVER_EVAL_CPU_SOCKET_DIR/<id>/llama.sock`, reachable only by root and the gateway's
@@ -1959,7 +1958,7 @@ gateway; after a crash it stays down until the owner runs `install.sh add` again
 - The gateway authenticates to each sidecar with that sidecar's bearer key from
   `HOMESERVER_EVAL_CPU_KEY_DIR`; other local processes get 401. A missing or malformed key file
   gives `502 upstream_unavailable` without dispatch, and so does a stopped sidecar (its socket is
-  gone; a crashed sidecar never restarts itself and needs `install.sh add` inside a window again).
+  gone; sidecars never restart themselves and need `install.sh add` inside a window again).
 - Below `HOMESERVER_EVAL_CPU_MIN_AVAILABLE_GIB` (default 8) of usable free memory, or when memory
   cannot be read, a call gets `503 m5_memory_busy` with `Retry-After` and reaches no sidecar.
 - A successful response carries `x-gille-model: <id>` and, when the same valid root-owned
