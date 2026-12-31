@@ -590,3 +590,119 @@ describe("deep-research: triangulate (pairwise contradiction)", () => {
     expect(clusters.some((c) => c.status === "disputed")).toBe(true);
   });
 });
+
+// ─── INFER-734: numeric normalization in triangulate ────────────────────────────
+
+describe("deep-research: triangulate number normalization (INFER-734)", () => {
+  function statusFor(a: string, b: string): string | undefined {
+    const notes: DistilledNote[] = [
+      { sourceId: "S1", tier: "primary", claims: [{ text: a, quote: "" }] },
+      { sourceId: "S2", tier: "secondary", claims: [{ text: b, quote: "" }] },
+    ];
+    return triangulate(notes)[0]?.status;
+  }
+
+  it("agrees when a sentence-ending period follows a number (2025. == 2025)", () => {
+    expect(statusFor("The plant produced 40 tonnes in 2025.", "The plant produced 40 tonnes in 2025")).toBe("agreed");
+  });
+  it("agrees on trailing decimal zeros (5.0 == 5)", () => {
+    expect(statusFor("Output at the main plant grew 5.0 percent", "Output at the main plant grew 5 percent")).toBe("agreed");
+  });
+  it("agrees on a hyphenated year range vs a spaced range (2024-2025 == 2024 - 2025)", () => {
+    expect(statusFor("Output grew 2024-2025 at the main plant", "Output grew 2024 - 2025 at the main plant")).toBe("agreed");
+  });
+  it("agrees on thousands separators and trailing fractional zeros (1,000.0 == 1000)", () => {
+    expect(statusFor("Output reached 1,000.0 tonnes at the main plant", "Output reached 1000 tonnes at the main plant")).toBe("agreed");
+  });
+  it("agrees on a bare fraction vs a padded one (.5 == 0.50)", () => {
+    expect(statusFor("The share was .5 of the total", "The share was 0.50 of the total")).toBe("agreed");
+  });
+  it("agrees on leading zeros in the integer part (007 == 7)", () => {
+    expect(statusFor("Batch 007 was rejected at the main plant", "Batch 7 was rejected at the main plant")).toBe("agreed");
+  });
+  it("still disputes a sign difference (-5 vs 5)", () => {
+    expect(statusFor("Output changed by -5 percent at the main plant", "Output changed by 5 percent at the main plant")).toBe("disputed");
+  });
+  it("still disputes a decimal vs integer magnitude (3.2 vs 32)", () => {
+    expect(statusFor("Output grew 3.2 percent at the main plant", "Output grew 32 percent at the main plant")).toBe("disputed");
+  });
+  it("still disputes 5.1 vs 5.0 (trailing-zero normalization does not mask a real difference)", () => {
+    expect(statusFor("Output grew 5.1 percent at the main plant", "Output grew 5.0 percent at the main plant")).toBe("disputed");
+  });
+  it("treats -0 as 0 (agrees, not disputed)", () => {
+    expect(statusFor("Output changed by -0 percent at the main plant", "Output changed by 0 percent at the main plant")).toBe("agreed");
+  });
+  it("still disputes large integers beyond Number precision (…993 vs …992)", () => {
+    expect(
+      statusFor("Output reached 9007199254740993 units at the main plant", "Output reached 9007199254740992 units at the main plant")
+    ).toBe("disputed");
+  });
+  it("strips trailing commas, semicolons, and closing parens and normalizes 3.20 / 0.0", () => {
+    expect(statusFor("The plant produced 40 tonnes in 2025, 3.20 percent up", "The plant produced 40 tonnes in 2025; 3.2 percent up")).toBe("agreed");
+    expect(statusFor("Growth was 0.0 percent (2025)", "Growth was 0 percent in 2025")).toBe("agreed");
+  });
+  it("keeps negative bare decimals (-.5 == -0.5, -.5 != 0.5) and parenthesized negatives ((-5) != 5)", () => {
+    expect(statusFor("Output changed by -.5 percent at the main plant", "Output changed by -0.5 percent at the main plant")).toBe("agreed");
+    expect(statusFor("Output changed by -.5 percent at the main plant", "Output changed by 0.5 percent at the main plant")).toBe("disputed");
+    expect(statusFor("Output changed by (-5) percent at the main plant", "Output changed by 5 percent at the main plant")).toBe("disputed");
+  });
+  it("treats unit-suffixed ranges (5%-10%) as positive ranges and keeps non-thousands comma pairs distinct", () => {
+    expect(statusFor("Output grew 5%-10% at the main plant", "Output grew 5% - 10% at the main plant")).toBe("agreed");
+    expect(statusFor("Output grew 1,2 percent at the main plant", "Output grew 1, 2 percent at the main plant")).toBe("agreed");
+    expect(statusFor("Output grew 1,2 percent at the main plant", "Output grew 12 percent at the main plant")).toBe("disputed");
+  });
+});
+
+// ─── INFER-738: splitPopular title/body split ───────────────────────────────────
+
+describe("deep-research: splitPopular title/body split (INFER-738)", () => {
+  it("extracts a heading title and strips the title line from the body", () => {
+    expect(splitPopular("# My title\n\nBody text here.")).toEqual({ title: "My title", markdown: "Body text here." });
+  });
+  it("extracts a plain (non-heading) first-line title and strips it from the body", () => {
+    expect(splitPopular("My title\n\nBody text here.")).toEqual({ title: "My title", markdown: "Body text here." });
+  });
+  it("returns an empty body for a single-line short title", () => {
+    expect(splitPopular("# Only title")).toEqual({ title: "Only title", markdown: "" });
+  });
+  it("returns the default title and empty body for empty or blank input", () => {
+    expect(splitPopular("")).toEqual({ title: "Research summary", markdown: "" });
+    expect(splitPopular("  \n  ")).toEqual({ title: "Research summary", markdown: "" });
+  });
+  it("keeps the FULL first line in the body when it is longer than 140 chars (no text loss)", () => {
+    const long = "x".repeat(200);
+    const r = splitPopular(`${long}\n\nSecond paragraph.`);
+    expect(r.title).toBe("x".repeat(140));
+    expect(r.markdown).toBe(`${long}\n\nSecond paragraph.`);
+  });
+  it("treats a first line of exactly 140 chars as a title (stripped from the body)", () => {
+    const exact = "y".repeat(140);
+    expect(splitPopular(`${exact}\n\nBody.`)).toEqual({ title: exact, markdown: "Body." });
+  });
+  it("renders the title exactly ONCE in the CLI's popular.md layout", () => {
+    // runCli writes `# ${title}\n\n${markdown}\n` — the old splitPopular left the title line in
+    // markdown, duplicating it at the top of popular.md.
+    const r = splitPopular("# My title\n\nBody text here.");
+    const popularMd = `# ${r.title}\n\n${r.markdown}\n`;
+    expect(popularMd.match(/My title/g)).toHaveLength(1);
+    expect(popularMd).toBe("# My title\n\nBody text here.\n");
+  });
+  it("handles leading blank lines, CRLF line endings, #-only heading, and closed/unclosed think tags", () => {
+    expect(splitPopular("\r\n\r\n# My title\r\n\r\nLine 1\r\nLine 2")).toEqual({
+      title: "My title",
+      markdown: "Line 1\nLine 2",
+    });
+    expect(splitPopular("# \n\nBody text.")).toEqual({
+      title: "Research summary",
+      markdown: "Body text.",
+    });
+    expect(splitPopular("<think>plan</think>\n# Clean title\n\nBody.")).toEqual({
+      title: "Clean title",
+      markdown: "Body.",
+    });
+    expect(splitPopular("<think>unclosed reasoning")).toEqual({
+      title: "Research summary",
+      markdown: "",
+    });
+  });
+});

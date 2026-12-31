@@ -100,6 +100,9 @@ describe("deep-research-agent: runAgentResearch (offline, DI)", () => {
         report:
           "## Overview\nParis is the capital of France [S1]. France is a country in Western Europe [S2].",
       }),
+      // The popular-summary call reuses the planner; give it a realistic title + body so
+      // splitPopular yields a non-empty body (INFER-738 strips the title line from markdown).
+      "Paris, briefly\n\nParis is the capital of France and home to about 2.1 million people in the city.",
     ];
     const { deps } = makeDeps({ planner: scriptedChat(script) });
     const res = await runAgentResearch(deps, REQ);

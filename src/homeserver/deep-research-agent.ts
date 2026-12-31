@@ -458,7 +458,7 @@ async function buildPopular(
   const srcLine = sources.length
     ? `Based on ${sources.length} source${sources.length === 1 ? "" : "s"} read.`
     : "No sources were available.";
-  return { title, markdown: `${title}\n\n${srcLine}\n\n${body.trim()}` };
+  return { title, markdown: `${srcLine}\n\n${body.trim()}` };
 }
 
 // ─── The ReAct loop ──────────────────────────────────────────────────────────────────
