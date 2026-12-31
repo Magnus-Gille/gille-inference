@@ -98,8 +98,9 @@ from pathlib import Path
 GROUPS = ("text", "reasoning", "image", "long", "speed", "sampling", "parallel", "cache", "json", "forced", "creative")
 OPT_IN_GROUPS = {"sampling", "parallel", "cache", "json", "forced", "creative"}
 JSON_CASES = Path(__file__).resolve().parent.parent / "deploy/canary/loom/json-cases.json"
+TOOL_CASES = JSON_CASES.with_name("tool-cases.json")
 TOOL_CASES_FILES = {
-    "tool-cases.json": JSON_CASES.with_name("tool-cases.json"),
+    "tool-cases.json": TOOL_CASES,
     "tool-cases-atem15.json": JSON_CASES.with_name("tool-cases-atem15.json"),
 }
 
@@ -1502,7 +1503,8 @@ def json_checks(args, results):
 
 
 def forced_checks(args, results):
-    cases = json.loads(TOOL_CASES_FILES[args.tool_cases].read_text())
+    cases_path = TOOL_CASES_FILES[getattr(args, "tool_cases", "tool-cases.json")]
+    cases = json.loads(cases_path.read_text())
     case_checks(args, results, "forced", cases, ("strict", "code"))
     by_name = {case["name"]: case for case in cases}
 
