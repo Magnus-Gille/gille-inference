@@ -429,6 +429,7 @@ function delegateJobRunner(job: {
     ...(principal.tier === "owner" && job.client !== null ? { client: job.client } : {}),
   });
   return {
+    client: principal.tier === "owner" ? job.client : null,
     authorized: () => {
       // A static admin key has no record; it is valid for as long as this process runs.
       if (principal.keyHash === null) return true;

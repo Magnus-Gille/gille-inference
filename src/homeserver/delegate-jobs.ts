@@ -90,6 +90,8 @@ export type DelegateJobRunResult = { usage: DelegateJobUsage } & (
  * and the request holds the caller's bearer token.
  */
 export interface DelegateJobRunner {
+  /** Owner-only project or client label for the operator views (INFER-805). */
+  readonly client?: string | null;
   /** Is the submitting key still allowed to run this job? A throw counts as no. */
   authorized(): boolean;
   /** Ask for a GPU slot; resolves with its release. */
@@ -264,6 +266,8 @@ export class DelegateJobQueue {
   private readonly pumps = new Set<string>();
   private readonly work = new Set<Promise<void>>();
   private readonly active = new Map<string, number>();
+  /** Labels of this process's unfinished jobs, by job id. */
+  private readonly clients = new Map<string, string>();
   /** Jobs whose end could not be written yet. They still count as active, which bounds them. */
   private readonly unstored = new Set<EndedJob>();
   private readonly closing = new AbortController();
@@ -325,14 +329,14 @@ export class DelegateJobQueue {
   }
 
   /** Content-blind list of queued and running jobs for the admin admission view. */
-  activeJobs(): Array<{ id: string; state: string; createdAt: string; startedAt: string | null }> {
+  activeJobs(): Array<{ id: string; state: string; createdAt: string; startedAt: string | null; client: string | null }> {
     const db = getDb();
     ensureSchema(db);
     const rows = db.prepare(
       `SELECT id, state, accepted_at_ms, started_at_ms FROM delegate_jobs
         WHERE state IN ('queued', 'running') ORDER BY accepted_at_ms, rowid LIMIT ?`,
     ).all(this.limits.maxActive) as Array<Pick<JobRow, "id" | "state" | "accepted_at_ms" | "started_at_ms">>;
-    return rows.map((r) => ({ id: r.id, state: r.state, createdAt: iso(r.accepted_at_ms)!, startedAt: iso(r.started_at_ms) }));
+    return rows.map((r) => ({ id: r.id, state: r.state, createdAt: iso(r.accepted_at_ms)!, startedAt: iso(r.started_at_ms), client: this.clients.get(r.id) ?? null }));
   }
 
   /**
@@ -383,6 +387,7 @@ export class DelegateJobQueue {
     const queue = this.waiting.get(admission.principalId) ?? [];
     queue.push({ id, principalId: admission.principalId, acceptedAtMs, reservation, runner: runner! });
     this.waiting.set(admission.principalId, queue);
+    if (runner!.client) this.clients.set(id, runner!.client);
     this.pump(admission.principalId);
     return { kind: "accepted", job: job! };
   }
@@ -544,6 +549,7 @@ export class DelegateJobQueue {
       return typeof code === "string" && code.startsWith("SQLITE_BUSY") ? "locked" : "failed";
     }
     this.unstored.delete(ended);
+    this.clients.delete(ended.job.id);
     const { principalId } = ended.job;
     const left = (this.active.get(principalId) ?? 1) - 1;
     if (left > 0) this.active.set(principalId, left);
