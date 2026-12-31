@@ -14,7 +14,9 @@ import { resetQuotaWindows } from "../src/homeserver/quota.js";
  */
 
 const COMMENT = ": keepalive\n\n";
-const AFTER_MS = 200;
+// Wide margins: a loaded CI machine must still finish a fast call before the threshold.
+const AFTER_MS = 800;
+const LATE_MS = 1300;
 const DEFAULTS = { rpm: 1000, tpm: 1_000_000, dailyTokenBudget: 0, maxParallel: 1 };
 const ROLE = 'data: {"choices":[{"index":0,"delta":{"role":"assistant"},"finish_reason":null}]}\n\n';
 const REST =
@@ -29,6 +31,7 @@ let upstreamAborted = false;
 let runtimeDir = "";
 let port = 0;
 let offPort = 0;
+let untrustedPort = 0;
 const stops: Array<() => Promise<void>> = [];
 
 const wait = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
@@ -69,7 +72,7 @@ beforeAll(async () => {
   process.env["LMSTUDIO_BASE_URL"] = `http://127.0.0.1:${(upstream.address() as { port: number }).port}/v1`;
   process.env["HOMESERVER_HOST"] = "127.0.0.1";
   process.env["HOMESERVER_PORT"] = "0";
-  process.env["HOMESERVER_CALL_TIMEOUT_MS"] = "1500";
+  process.env["HOMESERVER_CALL_TIMEOUT_MS"] = "2500";
   process.env["HOMESERVER_BUSY_RETRY_AFTER_S"] = "2";
   process.env["HOMESERVER_FEEDBACK_FILE"] = join(runtimeDir, "feedback.jsonl");
   process.env["HOMESERVER_SSE_KEEPALIVE_AFTER_MS"] = String(AFTER_MS);
@@ -85,6 +88,10 @@ beforeAll(async () => {
   const off = await startGateway();
   offPort = off.port;
   stops.push(off.stop);
+  setConfig({ sseKeepaliveAfterMs: AFTER_MS, trustedProxies: [] });
+  const untrusted = await startGateway();
+  untrustedPort = untrusted.port;
+  stops.push(untrusted.stop);
 });
 
 afterAll(async () => {
@@ -134,7 +141,7 @@ function lateError(text: string): Record<string, unknown> {
 
 describe("INFER-793 SSE keepalive through the gateway", () => {
   it("keeps a slow call alive, then streams and bills it as usual", async () => {
-    respond = later(600, success);
+    respond = later(LATE_MS, success);
     const r = await call("ka-slow-ok");
     expect(r.status).toBe(200);
     expect(r.headers.get("content-type")).toContain("text/event-stream");
@@ -155,7 +162,7 @@ describe("INFER-793 SSE keepalive through the gateway", () => {
   });
 
   it("a later 503 arrives in the stream with status and wait, and is not billed", async () => {
-    respond = later(500, busy);
+    respond = later(LATE_MS, busy);
     const r = await call("ka-late-503");
     expect(r.status).toBe(200);
     expect(comments(r.text)).toBeGreaterThanOrEqual(1);
@@ -174,7 +181,7 @@ describe("INFER-793 SSE keepalive through the gateway", () => {
   });
 
   it("a late refusal by the backend is not logged as ok", async () => {
-    respond = later(500, (res) => json(res, 404, { error: { message: "model not found" } }));
+    respond = later(LATE_MS, (res) => json(res, 404, { error: { message: "model not found" } }));
     const r = await call("ka-late-404");
     expect(r.status).toBe(200);
     const row = logOf("ka-late-404")!;
@@ -185,15 +192,22 @@ describe("INFER-793 SSE keepalive through the gateway", () => {
   });
 
   it("a direct call gets the real HTTP status however late it is", async () => {
-    respond = later(500, busy);
+    respond = later(LATE_MS, busy);
     const r = await call("ka-direct", { cloudflare: false });
     expect(r.status).toBe(503);
     expect(r.headers.get("retry-after")).toBe("2");
     expect(comments(r.text)).toBe(0);
   });
 
+  it("a Cloudflare header from an untrusted peer changes nothing", async () => {
+    respond = later(LATE_MS, busy);
+    const r = await call("ka-untrusted", { port: untrustedPort });
+    expect(r.status).toBe(503);
+    expect(comments(r.text)).toBe(0);
+  });
+
   it("sends nothing extra when turned off", async () => {
-    respond = later(500, success);
+    respond = later(LATE_MS, success);
     const r = await call("ka-off", { port: offPort });
     expect(r.status).toBe(200);
     expect(comments(r.text)).toBe(0);
@@ -201,7 +215,7 @@ describe("INFER-793 SSE keepalive through the gateway", () => {
   });
 
   it("leaves a non-streaming call alone", async () => {
-    respond = later(500, (res) => json(res, 200, {
+    respond = later(LATE_MS, (res) => json(res, 200, {
       choices: [{ index: 0, message: { role: "assistant", content: "hello" }, finish_reason: "stop" }],
       usage: { prompt_tokens: 3, completion_tokens: 2, total_tokens: 5 },
     }));
@@ -213,13 +227,25 @@ describe("INFER-793 SSE keepalive through the gateway", () => {
   it("fills a silent gap inside a running stream without changing the events", async () => {
     respond = (res) => {
       sse(res, ROLE);
-      setTimeout(() => { sse(res, REST); res.end(); }, 500);
+      setTimeout(() => { sse(res, REST); res.end(); }, LATE_MS);
     };
     const gap = await call("ka-gap");
     expect(gap.text.indexOf(COMMENT)).toBeGreaterThan(gap.text.indexOf('"role":"assistant"'));
     expect(gap.text.lastIndexOf(COMMENT)).toBeLessThan(gap.text.indexOf('"content":"hello"'));
     const direct = await call("ka-gap-direct", { cloudflare: false });
     expect(gap.text.replaceAll(COMMENT, "")).toBe(direct.text);
+  });
+
+  it("never puts a comment inside an event that the backend sends in two parts", async () => {
+    const cut = REST.indexOf("hello");
+    respond = (res) => {
+      sse(res, ROLE + REST.slice(0, cut));
+      setTimeout(() => { sse(res, REST.slice(cut)); res.end(); }, LATE_MS);
+    };
+    const r = await call("ka-split");
+    expect(r.text.replaceAll(COMMENT, "")).toContain('"content":"hello"');
+    for (const event of events(r.text).slice(0, -1)) JSON.parse(event.slice("data: ".length));
+    expect(r.text).toContain('"content":"hello"');
   });
 
   it("a client that leaves while kept alive frees the backend call", async () => {

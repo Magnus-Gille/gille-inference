@@ -288,7 +288,8 @@ export async function ask({ prompt, model, system, maxTokens, temperature, topP,
   // If the stream carried a terminal error frame, raise it now (partial content was already shown).
   if (streamError) {
     const { message, ...details } = streamError;
-    throw Object.assign(new Error(message), { ...details, midStream: true });
+    // With a status it is an ordinary error that came late; without one the answer was cut off.
+    throw Object.assign(new Error(message), details.httpStatus === undefined ? { ...details, midStream: true } : details);
   }
   if (!done) throw new Error("Incomplete response stream: missing [DONE] marker.");
 

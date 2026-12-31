@@ -319,7 +319,10 @@ describe("hs stream parser", () => {
       out: { write: (_value: string) => {} } as any,
     });
 
-    await expect(pending).rejects.toMatchObject({ message: "busy", code: "server_busy", httpStatus: 503, retryAfter: "2" });
+    const err = await pending.catch((e: unknown) => e);
+    expect(err).toMatchObject({ message: "busy", code: "server_busy", httpStatus: 503, retryAfter: "2" });
+    expect(err).not.toHaveProperty("midStream"); // else the CLI would say "Stream truncated" for a late 400
+
   });
 
   it("keeps a terminal error frame authoritative when followed by [DONE]", async () => {
