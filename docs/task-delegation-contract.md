@@ -151,3 +151,9 @@ result is blocked and returned to L1 for a human/policy decision.
 - Capability-policy and judge-version semantics still need to support safe rejudging when
   interpretation changes.
 - Data classification is not yet consistently attached to every task at creation time.
+
+## Operational playbook
+
+For the concrete L1-to-M5 delegation workflow (harness vs MCP `ask` selection, model and thinking
+settings, worktree hygiene, mandatory L1 adversarial review checklist, and net-savings
+measurement), see [`docs/m5-delegation-playbook.md`](./m5-delegation-playbook.md).

@@ -179,6 +179,9 @@ See [`SECURITY.md`](./SECURITY.md),
 - [`docs/nomenclature.md`](./docs/nomenclature.md) — L1/L2/L3 and harness vocabulary.
 - [`docs/task-delegation-contract.md`](./docs/task-delegation-contract.md) — authority and lifecycle
   of work passed from L1 to Hugin.
+- [`docs/m5-delegation-playbook.md`](./docs/m5-delegation-playbook.md) — practical L1-to-M5
+  delegation playbook (surface choice, model/thinking settings, worktree hygiene, L1 review
+  checklist, and net-savings measurement).
 - [`docs/trust-and-routing-policy.md`](./docs/trust-and-routing-policy.md) — trust zones, sensitivity,
   and routing precedence.
 - [`docs/adr-004-m5-routing-ownership.md`](./docs/adr-004-m5-routing-ownership.md) — Hugin/M5 routing
