@@ -409,6 +409,12 @@ several steps. Its `tool_choice_required` case sends no table, so it is expected
 above. Any other failed case counts. The run has no arm with the unmodified package, so it does not measure what the
 constraint kernels cost ordinary requests.
 
+**Qwen 4 with closed reasoning (INFER-812).** `deploy/canary/infer-812-loom-qwen4-reasoning.json` repeats the live
+arm of INFER-745's second run with one changed program (`deploy/canary/loom/qwen4-reasoning-package/`). Compare it with
+that run's `loom-dense`: `json-*` and `forced-*` must pass and speed must not fall, because the mask now also reads
+each token's text while a constrained row reasons. The verdict is NO-GO on `tool_choice_required` alone, as above. The
+run does not provoke the fault itself. Not run yet.
+
 **Run** (`canary-20261228t095529z`, 2026-12-28). All 28 checks passed on the changed package, 8 of 8 on the stock
 one and 25 of 27 on production llama.cpp, which made no call in `forced-reluctant` and the wrong one in `forced-named`.
 
