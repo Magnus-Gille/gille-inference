@@ -562,7 +562,7 @@ export interface EvidenceSummary {
   ledgerRows: number;
   /** Total verdict-relevant attempts across ALL rows (incl. excluded types) — reported for transparency. */
   ledgerAttempts: number;
-  /** Attempts on ROUTABLE task types only — the clobber guard keys on this, not the total. */
+  /** Attempts on ROUTABLE task types by models that are not retired — the clobber guard keys on this, not the total. */
   routableAttempts: number;
   taskTypesWithEvidence: number;
   routableTaskTypes: number;
@@ -571,7 +571,7 @@ export interface EvidenceSummary {
 /**
  * Summarise how much evidence backs a generation — lets the script refuse to clobber on empty data.
  * `routableAttempts`/`taskTypesWithEvidence` count ONLY routable task types, so evidence for excluded
- * types (other / deep-research roles) can never masquerade as routable coverage and slip past the guard.
+ * types (other / deep-research roles) or from retired models can never masquerade as routable coverage and slip past the guard.
  */
 export function summarizeEvidence(inputs: Pick<GenerateInputs, "verdicts" | "routableTaskTypes">): EvidenceSummary {
   const types = resolveRoutableTypes(inputs.verdicts, inputs.routableTaskTypes);
@@ -581,7 +581,7 @@ export function summarizeEvidence(inputs: Pick<GenerateInputs, "verdicts" | "rou
   let routableAttempts = 0;
   for (const r of inputs.verdicts) {
     attempts += r.attempts;
-    if (routableSet.has(r.taskType)) {
+    if (routableSet.has(r.taskType) && !RETIRED_MODEL_IDS.has(r.modelId)) {
       withEvidence.add(r.taskType);
       routableAttempts += r.attempts;
     }

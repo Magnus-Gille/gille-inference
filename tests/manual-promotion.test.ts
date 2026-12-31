@@ -1412,6 +1412,13 @@ describe("removing an entry (INFER-750)", () => {
       expect(() => removeEntryBlocks(FOUR, ["gone-1"])).toThrow(/YAML anchor/);
     });
 
+    it("does not depend on the order when one entry uses another's id as a field name", () => {
+      const text = 'models:\n  keep-a:\n    cmd: x\n  alpha:\n    cmd: y\n    ttl: 60\n  ttl:\n    cmd: z\n';
+      for (const keys of [["ttl", "alpha"], ["alpha", "ttl"]]) expect(removeEntryBlocks(text, keys)).toBe("models:\n  keep-a:\n    cmd: x\n");
+      const kept = text.replace("    cmd: x\n", "    cmd: x\n    ttl: 60\n");
+      for (const keys of [["ttl", "alpha"], ["alpha", "ttl"]]) expect(() => removeEntryBlocks(kept, keys)).toThrow(/key 'ttl' also appears outside/);
+    });
+
     it("refuses the whole batch when one of them cannot go", () => {
       const both = ["gone-1", "gone-2"];
       expect(() => removeEntryBlocks(FOUR, ["gone-1", "absent"])).toThrow(/exactly one entry 'absent'/);

@@ -820,12 +820,26 @@ export function removeEntryBlocks(configText: string, keys: readonly string[]): 
   let result = configText;
   /** The line number in `configText` of each line that is left. */
   const numbers = configText.split("\n").map((_, index) => index + 1);
-  const blocks = keys.map((key) => {
-    const cut = cutEntry(result, key);
-    result = cut.rest;
-    numbers.splice(cut.start, cut.block.length);
-    return { key, block: code(cut.block) };
-  });
+  const blocks: Array<{ key: string; block: string[] }> = [];
+  // The locator refuses a key that another entry uses as a field name. That entry may be going too, so
+  // go around until nothing more can be cut: the order of the keys then never decides the outcome.
+  for (let waiting = [...keys]; waiting.length > 0;) {
+    const blocked: string[] = [];
+    let problem: unknown;
+    for (const key of waiting) {
+      try {
+        const cut = cutEntry(result, key);
+        result = cut.rest;
+        numbers.splice(cut.start, cut.block.length);
+        blocks.push({ key, block: code(cut.block) });
+      } catch (err) {
+        problem ??= err;
+        blocked.push(key);
+      }
+    }
+    if (blocked.length === waiting.length) throw problem;
+    waiting = blocked;
+  }
   const left = result.split("\n");
   const rest = code(left);
   const lineNaming = (name: string): string | undefined => {

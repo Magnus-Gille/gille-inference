@@ -357,6 +357,11 @@ describe("summarizeEvidence — only routable evidence counts toward coverage", 
     expect(s.ledgerAttempts).toBe(35); // total is still reported for transparency
   });
 
+  it("reports zero routable coverage when only retired models have evidence (INFER-773)", () => {
+    const s = summarizeEvidence({ verdicts: [row("classify", "qwen36-a3b", { successRate: 1, attempts: 20, recommendation: "delegate-local" })] });
+    expect(s).toMatchObject({ taskTypesWithEvidence: 0, routableAttempts: 0, ledgerAttempts: 20 });
+  });
+
   it("counts routable attempts separately from excluded ones", () => {
     const s = summarizeEvidence({
       verdicts: [
