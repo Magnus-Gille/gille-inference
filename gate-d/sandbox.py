@@ -70,9 +70,14 @@ MACOS_SYSTEM = (
     "/private/etc/localtime", "/private/etc/shells", "/private/var/db/timezone", "/private/var/db/dyld",
     "/private/var/db/xcode_select_link", "/private/var/select",
 )
-# Homebrew by subdirectory: its etc/ and var/ hold service configuration and data.
+# Homebrew by subdirectory: its etc/ and var/ hold service configuration and data, so only the
+# named entries below are exposed — never the whole of <prefix>/etc. The openssl@N entries are
+# fallbacks; brew_roots() adds any versioned config directory actually present on disk (INFER-755).
 BREW_DIRS = ("bin", "sbin", "lib", "libexec", "opt", "Cellar", "share", "Frameworks", "include",
-             "etc/ca-certificates", "etc/openssl@3")
+             "etc/ca-certificates", "etc/gitconfig", "etc/openssl@3", "etc/openssl@4")
+# Versioned OpenSSL config directories Homebrew installs as openssl@N (INFER-755): discovered on
+# disk so a future major version needs no edit here.
+OPENSSL_ETC = re.compile(r"\Aopenssl@[0-9]+(?:\.[0-9]+)*\Z")
 
 
 class SandboxError(Exception):
@@ -92,10 +97,36 @@ def inside(path, root):
     return path == root or path.startswith(root.rstrip("/") + "/")
 
 
+def brew_roots(prefixes=("/opt/homebrew", "/usr/local")):
+    """The Homebrew subdirectories a sandbox may expose: BREW_DIRS under each prefix, plus any
+    versioned openssl@N config directory actually present under <prefix>/etc (INFER-755). Names
+    that do not match the versioned pattern and symlinks are ignored: etc/ holds other services'
+    configuration, and a link may point outside the prefix."""
+    roots = [os.path.join(b, d) for b in prefixes for d in BREW_DIRS]
+    for prefix in prefixes:
+        etc = os.path.join(prefix, "etc")
+        if os.path.islink(etc):
+            continue
+        real_prefix = os.path.realpath(prefix)
+        try:
+            names = os.listdir(etc)
+        except OSError:
+            continue
+        for name in sorted(names):
+            if not OPENSSL_ETC.match(name):
+                continue
+            path = os.path.join(etc, name)
+            if os.path.islink(path) or not os.path.isdir(path):
+                continue
+            if not inside(os.path.realpath(path), real_prefix):
+                continue
+            roots.append(path)
+    return list(dict.fromkeys(roots))
+
+
 def system_roots():
     if sys.platform == "darwin":
-        brew = [os.path.join(b, d) for b in ("/opt/homebrew", "/usr/local") for d in BREW_DIRS]
-        return list(MACOS_SYSTEM) + brew
+        return list(MACOS_SYSTEM) + brew_roots()
     return list(LINUX_SYSTEM)
 
 

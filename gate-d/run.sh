@@ -27,6 +27,17 @@ set -o pipefail
 unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY \
       GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_NAMESPACE
 unset CDPATH   # a relative CDPATH makes `cd` print, corrupting $(cd ... && pwd)
+# INFER-754: GATE_D_SANDBOX_RO (colon-separated extra read-only paths for sandbox.py) must be read
+# here, before the arm's `unset $GD_RUNNER_VARS` and grading's `env -i` strip it from the
+# environment: the paths ride into `sandbox.py arm` and the sandboxed grader as explicit --ro
+# arguments instead, while the variable itself stays away from the arm and the graded child.
+# Portable bash 3.2: split on ':' and skip empty entries.
+EXTRA_SANDBOX_RO=()
+_raw_ro=()
+IFS=':' read -r -a _raw_ro <<< "${GATE_D_SANDBOX_RO:-}"
+for _p in ${_raw_ro[@]+"${_raw_ro[@]}"}; do
+  [ -n "$_p" ] && EXTRA_SANDBOX_RO+=("--ro=$_p")
+done
 ROOT="$(cd "$(dirname "$0")" && pwd -P)"
 REPO_ROOT="$(cd "$ROOT/.." && pwd -P)"
 . "$ROOT/prompt-identity.sh"   # gd_git (isolated runner-owned Git) and the prompt resolver
@@ -206,6 +217,9 @@ GRADE_RO=(--ro "$REPO_ROOT/node_modules")
 for f in "$ROOT"/*.sh "$ROOT"/*.mjs "$ROOT"/*.py "$REPO_ROOT/package.json"; do
   [ -f "$f" ] && GRADE_RO+=(--ro "$f")
 done
+# INFER-754: the operator's extra read-only paths ride along as explicit --ro arguments; `env -i`
+# still strips GATE_D_SANDBOX_RO itself from the graded child.
+GRADE_RO+=(${EXTRA_SANDBOX_RO[@]+"${EXTRA_SANDBOX_RO[@]}"})
 run_check(){
   local home rc=0 sbx=(env)
   if [ "$EXTERNAL" != 1 ] && [ "$SANDBOX" = none ]; then
@@ -460,6 +474,10 @@ PY
     arm_sbx=("$SANDBOX_PY" -I "$ROOT/sandbox.py" arm --arm "$ARM" --work "$W" --ro "$REPO_ROOT/node_modules")
     [ -n "$PROMPT_FILE" ] && arm_sbx+=(--ro "$PROMPT_FILE")
     [ "$ARM" = aider ] && arm_sbx+=(--ro "$ROOT/aider-model-settings.yml" --ro "$ROOT/aider-model-metadata.json")
+    # INFER-754: the operator's extra read-only paths reach `sandbox.py arm` as explicit --ro
+    # arguments, even though `unset $GD_RUNNER_VARS` keeps GATE_D_SANDBOX_RO (and every other
+    # GATE_D_* variable) away from the arm itself.
+    arm_sbx+=(${EXTRA_SANDBOX_RO[@]+"${EXTRA_SANDBOX_RO[@]}"})
     arm_sbx+=(--)
   fi
   local t0 t1 status="ran" arm_rc=0
