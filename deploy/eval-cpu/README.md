@@ -29,7 +29,9 @@ it has passed every check. The gateway waits for that start (`Before=home-gatewa
 when the model answers, when its process ends, or after 60 seconds (then at most 10 more to stop it), so
 the load is over before any request can be admitted. This boot load is an exception to the window rule
 and rests on the owner's approval recorded in INFER-803. It is the same root-owned, hash-checked model and runtime, with `MemoryMax=6G`.
-A failed start does not stop the gateway. An instance installed before this change is not enabled: run
+A failed start does not stop the gateway. `start-check.sh` refuses every other start: outside `add`, an
+instance loads only while the gateway is not running, with its attestation in place, and with at least
+10 GiB usable memory free plus 6 GiB for each installed instance. An instance installed before this change is not enabled: run
 `add` once.
 
 ## Only the gateway can use a sidecar

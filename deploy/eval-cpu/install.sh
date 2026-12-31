@@ -23,6 +23,7 @@ ROOT=/opt/gille-inference/eval-cpu
 ETC=/etc/gille-inference/eval-cpu
 ATT=/etc/gille-inference/attestations
 UNIT=gille-eval-cpu@.service
+PERMITS=/run/gille-eval-cpu-permits  # read by start-check.sh
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 MIN_FREE_GIB=${EVAL_CPU_MIN_FREE_GIB:-16}
 GATEWAY_GROUP=${EVAL_CPU_GATEWAY_GROUP:-gille-gateway}
@@ -100,8 +101,9 @@ add)
     [[ $BASHPID == "$$" ]] || exit 1
     ARMED=0
     trap - ERR TERM INT HUP
-    rm -f "$ATT/$id.json"
+    # start-check.sh refuses a boot start without the attestation, so each of these is enough alone.
     systemctl disable "$unit" >/dev/null 2>&1 || true
+    rm -f "$ATT/$id.json" "$PERMITS/$id"
     journalctl -u "$unit" -n 20 --no-pager >&2 || true
     systemctl stop "$unit" >/dev/null 2>&1 || true
     systemctl is-active --quiet "$unit" && die "$1; and $unit could NOT be stopped: look at it now"
@@ -129,6 +131,7 @@ add)
     tmp=$(mktemp "$ETC/keys/.$id.XXXXXX"); head -c 32 /dev/urandom | sha256sum | cut -d' ' -f1 >"$tmp"
     chown "root:$GATEWAY_GROUP" "$tmp"; chmod 0640 "$tmp"; mv -f "$tmp" "$ETC/keys/$id.key"
   fi
+  install -o root -g root -m 0755 "$HERE/start-check.sh" "$ROOT/.start-check.new"; mv -f "$ROOT/.start-check.new" "$ROOT/start-check"
   cmp -s "$HERE/$UNIT" "/etc/systemd/system/$UNIT" || install -o root -g root -m 0644 "$HERE/$UNIT" "/etc/systemd/system/$UNIT"
   printf 'MODEL=%s\nCTX=8192\nTHREADS=8\n' "$model" >"$ETC/$id.env.tmp"
   chmod 0644 "$ETC/$id.env.tmp"; mv -f "$ETC/$id.env.tmp" "$ETC/$id.env"
@@ -136,7 +139,11 @@ add)
   window_left 240
   before=$(oom_kills)
   systemctl daemon-reload
+  # The permit ends with the window, so one left by a killed run opens nothing later.
+  install -d -o root -g root -m 0700 "$PERMITS"
+  printf '%s\n' "$deadline" >"$PERMITS/$id"
   bg_wait systemctl restart "$unit"
+  rm -f "$PERMITS/$id"
   ucurl() { bg_wait curl --unix-socket "$sock" "$@"; }
   up=no
   for _ in $(seq 120); do
@@ -184,10 +191,12 @@ add)
 remove)
   id=${2:?id}; valid_id "$id"
   echo "Remove $id from HOMESERVER_EVAL_CPU_MODELS and redeploy the gateway first."
-  rm -f "$ATT/$id.json"
   systemctl disable "gille-eval-cpu@$id" 2>/dev/null || true
+  rm -f "$ATT/$id.json"
   systemctl stop "gille-eval-cpu@$id" 2>/dev/null || true
   rm -f "$ETC/$id.env" "$ETC/keys/$id.key"
+  if systemctl is-active --quiet "gille-eval-cpu@$id"; then die "gille-eval-cpu@$id could NOT be stopped: look at it now"; fi
+  if starts_at_boot "gille-eval-cpu@$id"; then die "gille-eval-cpu@$id could NOT be disabled: look at it now"; fi
   echo "stopped; model and runtime files stay in $ROOT"
   ;;
 *) die "usage: install.sh runtime|add|remove ..." ;;

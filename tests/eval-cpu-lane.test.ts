@@ -441,6 +441,53 @@ describe("CPU eval lane sidecars across a reboot (INFER-803)", () => {
       expect(run.stdout.trim()).toBe(expected ? "yes" : "no");
     });
 
+  describe("start-check", () => {
+    const GIB = 1048576;
+    const check = (opts: { gateway?: string; attested?: boolean; freeGib?: number; instances?: number; permitMs?: number }) => {
+      const dir = mkdtempSync(join(tmpdir(), "eval-start-check-"));
+      for (const sub of ["permits", "etc", "att", "bin"]) mkdirSync(join(dir, sub));
+      for (let i = 0; i < (opts.instances ?? 2); i++) writeFileSync(join(dir, "etc", `m${i}.env`), "");
+      if (opts.attested ?? true) writeFileSync(join(dir, "att", "laya.json"), "{}");
+      if (opts.permitMs !== undefined) writeFileSync(join(dir, "permits", "laya"), `${Date.now() + opts.permitMs}\n`);
+      writeFileSync(join(dir, "meminfo"), `MemAvailable: ${((opts.freeGib ?? 100) + 1) * GIB} kB\nCmaFree: ${GIB} kB\n`);
+      writeFileSync(join(dir, "bin", "systemctl"), `#!/bin/sh\necho "${opts.gateway ?? "inactive"}"\n`, { mode: 0o755 });
+      const script = read("start-check.sh")
+        .replace(/^PERMITS=.*$/m, `PERMITS=${dir}/permits`).replace(/^ETC=.*$/m, `ETC=${dir}/etc`)
+        .replace(/^ATT=.*$/m, `ATT=${dir}/att`).replace(/^MEMINFO=.*$/m, `MEMINFO=${dir}/meminfo`);
+      const run = spawnSync("bash", ["-c", script, "start-check", "laya"], { encoding: "utf8", env: { PATH: `${dir}/bin:${process.env["PATH"]}` } });
+      return { ok: run.status === 0, why: run.stderr };
+    };
+
+    it("lets an attested instance load at boot, before the gateway runs", () => {
+      expect(check({})).toEqual({ ok: true, why: "" });
+      expect(check({ freeGib: 22 }).ok).toBe(true);
+    });
+
+    it.each([
+      ["the gateway already serves", { gateway: "active" }, "gateway is active"],
+      ["the gateway is starting", { gateway: "activating" }, "gateway is activating"],
+      ["the gateway's state is unknown", { gateway: "" }, "unknown state"],
+      ["it is not attested", { attested: false }, "no attestation"],
+      ["memory is short for all instances together", { freeGib: 21 }, "only 21 GiB"],
+      ["the installer's permit has ended", { gateway: "active", permitMs: -1000 }, "gateway is active"],
+    ])("refuses when %s", (_label, opts, why) => {
+      const out = check(opts);
+      expect(out.ok).toBe(false);
+      expect(out.why).toContain(why);
+    });
+
+    it("lets install.sh add load inside its window, beside a fenced gateway", () => {
+      expect(check({ gateway: "active", attested: false, permitMs: 60_000 }).ok).toBe(true);
+    });
+
+    it("is what the unit runs, with the unit's own memory cap", () => {
+      const unit = read("gille-eval-cpu@.service").split("\n");
+      expect(unit).toContain("ExecCondition=+/opt/gille-inference/eval-cpu/start-check %i");
+      expect(unit).toContain("MemoryMax=6G");
+      expect(read("start-check.sh")).toContain("\nINSTANCE_GIB=6\n");
+    });
+  });
+
   it("is enabled only once attested, and disabled before a new run, on failure and on removal", () => {
     const script = read("install.sh");
     const add = script.slice(script.indexOf("\nadd)"), script.indexOf("\nremove)"));
