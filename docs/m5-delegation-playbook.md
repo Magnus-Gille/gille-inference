@@ -73,7 +73,7 @@ MCP `ask`, `ask_batch` and `submit_batch` take text only. For an image task (`IN
 - **Model:** pick one that `list_models` marks as accepting images. Text-only siblings such as
   `muse-glimmer-1.5-30b-thinkingless-loom` are not marked.
 - **Route:** `POST /v1/chat/completions` with an `image_url` part (a base64 `data:image/png;base64,…`
-  URL works), or a harness that sends images the same way. `pi --provider inference-gille --model
+  URL works), or a harness that sends images the same way. An ask-only key cannot use this route. `pi --provider inference-gille --model
   qwen38-27b` was used for this on 2026-12-31. Each image part reserves 4,096 tokens before admission.
 - **Time:** not measured properly. In that run (`qwen38-27b`, 1600×350 PNG, about 100 words of JSON per
   answer, two requests at a time) five of six cards answered; the sixth gave nothing within 150 s, and

@@ -214,6 +214,11 @@ describe("MCP ask argument validation priority", () => {
       refusal = JSON.stringify({ error: { message: "jinja exception" } });
       expect(await text({ reasoning_effort: "medium" })).toContain("reasoning_effort 'medium'");
       expect(await text({})).toBe("Upstream model error (HTTP 400).");
+      // The profile chose the effort, so "omit reasoning_effort" would be advice the caller cannot follow.
+      const profile = { model: "gpt-oss-120b", output_profile: "complete-within-budget" };
+      expect(await text(profile)).toBe("Upstream model error (HTTP 400).");
+      refusal = JSON.stringify({ error: { message: "jinja: Unsupported reasoning_effort value" } });
+      expect(await text(profile)).toContain("Pass another reasoning_effort or omit output_profile.");
     } finally {
       refusal = null;
     }

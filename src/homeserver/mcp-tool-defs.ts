@@ -81,7 +81,7 @@ const ASK_DESCRIPTION =
   "For multi-section work that must finish inside max_tokens, opt into output_profile='complete-within-budget'; it prioritizes structural completion and uses low reasoning effort on gpt-oss, muse-glimmer-1.5, and nemochonk-nano models unless reasoning_effort is explicitly specified. " +
   "Pass optional reasoning_effort ('none'|'low'|'medium'|'high') to control thinking depth on models that support it (e.g. 'none' disables thinking on qwen4-35b-a3b-loom). Not every model accepts every level; a refusal names the argument. " +
   "If a model produces completion tokens but returns empty final content (e.g. reasoning consumed the output), ask returns isError:true with _meta.m5_code='empty_completion_output' (retryable:false, metered) while preserving structuredContent. " +
-  "Text only: ask takes no images. Send those as image_url parts to POST /v1/chat/completions, with a model that list_models marks as accepting images. " +
+  "Text only: ask takes no images. Send those as image_url parts to POST /v1/chat/completions, with a model that list_models marks as accepting images and a key with inference access (an ask-only key cannot use that route). " +
   "Use this liberally for bounded work to save cost and keep data local. " +
   "Call list_models for the live, content-blind ask.files capability state before using file " +
   "attachments. " +
