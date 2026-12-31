@@ -2,7 +2,7 @@
 
 **Status:** operational playbook (dogfooding-validated; evidence-bounded)
 
-**Last updated:** 2026-12-30
+**Last updated:** 2026-12-31
 
 ## Purpose
 
@@ -13,7 +13,7 @@ complements the authority and lifecycle rules in
 decision in [`docs/adr-005-hybrid-steady-state.md`](./adr-005-hybrid-steady-state.md).
 
 All observations below are labeled honestly as **dogfooding measurements** from bounded runs on
-2026-12-30, not general guarantees across future weights, runtimes, or hardware.
+2026-12-30 and 2026-12-31, not general guarantees across future weights, runtimes, or hardware.
 
 ---
 
@@ -21,7 +21,7 @@ All observations below are labeled honestly as **dogfooding measurements** from 
 
 | Work shape | Surface | Notes |
 |---|---|---|
-| Bounded multi-file edit + test loop (1–3 small/medium files, clear spec & unit tests) | `scripts/vibe-dogfood.ts` (`vibe --trust --agent auto-approve`) | Runs on the **operator workstation (or isolated code sandbox) only — never on the M5 host** (`AGENTS.md` / [`docs/adr-010-m5-host-security-ownership.md`](./adr-010-m5-host-security-ownership.md)). Isolates changes in a dedicated git worktree, links/unlinks `node_modules`, supports `--model auto` and `--stream-progress`, and leaves commits/PRs to L1. |
+| Bounded multi-file edit + test loop (1–3 small/medium files, clear spec & unit tests) | `scripts/vibe-dogfood.ts` (`vibe --trust --agent auto-approve`) | Runs on the **operator workstation (or isolated code sandbox) only — never on the M5 host** (`AGENTS.md` / [`docs/adr-010-m5-host-security-ownership.md`](./adr-010-m5-host-security-ownership.md)). Isolates changes in a dedicated git worktree, links/unlinks `node_modules`, supports `--model auto`, `--thinking off\|on`, `--stream-progress`, and bounded retry-with-`--resume` on transient gateway `503`/`429` (`INFER-781`), leaving commits/PRs to L1. |
 | Single-shot classify, extract, distill, summarize, or isolated function drafting | MCP `ask` (`m5 --profile <name> ask`) or `POST /v1/chat/completions` | Fastest path with lowest prompt overhead. Pass explicit `reasoning_effort` (`INFER-782`) and bounded `max_tokens`. |
 | Long unattended batch (10–100 independent items) | MCP `submit_batch` / `job_status` / `job_result` | Runs asynchronously FIFO inside the gateway with bounded retries and proper `job_cancel` abort (`INFER-779`). |
 | Architecture, ambiguous requirements, cross-file PR review, gateway restarts/deploys | **Keep on L1** | Frontier judgment remains authoritative; never delegate final PR approval or live host/gateway mutations. |
@@ -42,7 +42,7 @@ the GPU is idle, it falls back safely to `muse-glimmer-1.5-30b-thinkingless` (`n
 and the staged `muse-glimmer-1.5-30b-thinkingless-loom` are not auto-selected; invoke the latter
 explicitly via `--model muse-glimmer-1.5-30b-thinkingless-loom` for smoke testing until qualified).
 
-### Observed model roles (2026-12-30 dogfooding runs)
+### Observed model roles (2026-12-30 – 2026-12-31 dogfooding runs)
 
 Model availability is always conditional on live `GET /v1/models` readback. Under `INFER-760`,
 `qwen4-35b-a3b-loom` is routed for `classify` and `extract` (non-thinking); `muse-glimmer-1.5-30b-thinkingless`
@@ -50,8 +50,8 @@ and `nemochonk-nano-95b-a7b-gufo` are explicit caller choices, not enforced `/de
 
 | Model | Engine & slots | Best suited for | Required settings & observed caveats |
 |---|---|---|---|
-| `qwen4-35b-a3b-loom` | AMD Loom (`sessions: 4`) | Fast `classify`, `extract`, `RESEARCH_DISTILL_MODEL` (`INFER-760`), single-file helper generation & refactors | **Thinking is ON by default.** Pass `reasoning_effort: "none"` on MCP `ask` (`INFER-782`) or `POST /v1/chat/completions` (`chat_template_kwargs.enable_thinking=false` is also accepted on raw `/v1/chat/completions` only) — measured ~125 tok/s (999 completion tokens in 8 s) and <1 s on 2-token `classify`. Without it, direct `vibe` is ~3× more verbose (848 vs 285 tok/step with direct `vibe --thinking off`, which is not yet exposed in `scripts/vibe-dogfood.ts`), and tight `max_tokens` can exhaust output inside reasoning (guarded on MCP `ask` by `INFER-782` via `isError: true` + `m5_code: "empty_completion_output"`, `retryable: false`, whereas raw `/v1/chat/completions` still returns empty `content`). Default `vibe-dogfood.ts` budget: `60` turns. Give exact line numbers to prevent excessive tiny reads/greps. |
-| `muse-glimmer-1.5-30b-thinkingless` | llama.cpp + DFlash draft6 (`np: 1`, 16 GiB RAM cache) | Bounded multi-file TypeScript edits & test loops inside `vibe` | Produces clean, idiomatic code in `vibe` (measured 92.9% cache hit, 26–29 tok/s decode, 35–41% DFlash acceptance). Under `np: 1`, concurrent calls serialize cleanly FIFO and reuse prefix cache (97.2% hit on queued call B; 5.7× faster prefill: 389 ms vs 2,219 ms). **Caveat (`INFER-783`):** "Thinkingless" is a reduced-thinking checkpoint (not zero-thinking); llama.cpp ignores `reasoning_effort: "none"` / `enable_thinking: false` and rejects `chat_template_kwargs: { reasoning_effort: "none" }` (surfaced as HTTP 502 by the gateway). Pass top-level `reasoning_effort: "low"` (or MCP `output_profile: "complete-within-budget"`, which defaults to `reasoning_effort: "low"` on `gpt-oss`, `muse-glimmer-1.5`, and `nemochonk-nano`): measured 4.8× faster latency (64.1 s → 13.4 s) and 5.2× fewer completion tokens (1,579 → 304) on a 3-bug code prompt at `max_tokens: 2048`. Default `vibe-dogfood.ts` budget: `45` turns. |
+| `qwen4-35b-a3b-loom` | AMD Loom (`sessions: 4`) | Fast `classify`, `extract`, `RESEARCH_DISTILL_MODEL` (`INFER-760`), parallel bounded bug fixes, unit-test drafting & small/medium single-file refactors | **Thinking is ON by default.** Pass `reasoning_effort: "none"` on MCP `ask` (`INFER-782`) or `POST /v1/chat/completions` (`chat_template_kwargs.enable_thinking=false` is also accepted on raw `/v1/chat/completions` only) — measured ~125 tok/s (999 completion tokens in 8 s) and <1 s on 2-token `classify`. In `vibe`, pass `--thinking off` (exposed in `scripts/vibe-dogfood.ts --thinking off`, `INFER-781`): cuts verbosity ~3× (285 vs 848 tok/step) and completed 7/7 bounded bug/refactor tracks one-shot in 1–5 min with 95.2%–97.4% prefix-cache hit across 2–3 parallel worktrees. **Caveat:** on very large extractions (~450+ lines from a >2,000-line file, as `gateway.ts` was then), Loom can loop reading without emitting edits; prefer `muse-glimmer-1.5-30b-thinkingless` for large multi-file TS refactors. Tight `max_tokens` with thinking enabled can exhaust output inside reasoning: MCP `ask` then returns `isError: true` + `m5_code: "empty_completion_output"`, `retryable: false` (`INFER-782`), whereas raw `/v1/chat/completions` still returns empty `content`. Default `vibe-dogfood.ts` budget: `60` turns. Give exact line numbers to prevent excessive tiny reads/greps. |
+| `muse-glimmer-1.5-30b-thinkingless` | llama.cpp + DFlash draft6 (`np: 1`, 16 GiB RAM cache) | Larger clean multi-file TypeScript refactors (`INFER-712` stage 15: 476 extracted lines with 0 char diffs) & bounded multi-file edit/test loops inside `vibe` | Produces clean, idiomatic code in `vibe` (measured 92.9%–95.7% cache hit, 26–29 tok/s decode, 35–41% DFlash acceptance). Under `np: 1`, concurrent calls serialize cleanly FIFO and reuse prefix cache (97.2% hit on queued call B; 5.7× faster prefill: 389 ms vs 2,219 ms) — run one heavy `vibe` track at a time on Glimmer. **Caveat (`INFER-783`):** "Thinkingless" is a reduced-thinking checkpoint (not zero-thinking); llama.cpp ignores `reasoning_effort: "none"` / `enable_thinking: false` and rejects `chat_template_kwargs: { reasoning_effort: "none" }` (surfaced as HTTP 502 by the gateway). Pass top-level `reasoning_effort: "low"` (or MCP `output_profile: "complete-within-budget"`, which defaults to `reasoning_effort: "low"` on `gpt-oss`, `muse-glimmer-1.5`, and `nemochonk-nano`): measured 4.8× faster latency (64.1 s → 13.4 s) and 5.2× fewer completion tokens (1,579 → 304) on a 3-bug code prompt at `max_tokens: 2048`. Default `vibe-dogfood.ts` budget: `45` turns. |
 | `muse-glimmer-1.5-30b-thinkingless-loom` *(staged / Stage 1 canary only — `canary-20261231t161810z`, NOT yet live or `vibe`-dogfooded)* | AMD Loom (`sessions: 4`, `ctx: 131072`, `draft_depth: 7`, `memory_gib: 44`, text-only) | Staged Loom sibling of `muse-glimmer-1.5-30b-thinkingless` (`INFER-791`; pending rollout and `vibe` smoke test) | **Stage 1 canary measurements (`INFER-789`):** 4 s load, 22.8 GiB peak GTT, 55.6–57.9 tok/s code decode, 49.4 tok/s N=4 aggregate, 20,480/20,784 prefix-cached tokens (TTFT 36.44 s → 0.987 s), 9/9 agentic `tool_choice: "auto"`. **Caveats:** text-only (`image: false` — keep `muse-glimmer-1.5-30b-thinkingless` for images); `response_format`, `stop`, and `tool_choice: "required"`/named return HTTP 400 (`loom-request-guard.ts`) until `INFER-790` Part 2 lands; reduced-thinking checkpoint (pass `reasoning_effort: "low"` or MCP `output_profile: "complete-within-budget"`); default `vibe-dogfood.ts` budget: `45` turns; not routed for `INFER-760` `classify`/`extract` (`qwen4-35b-a3b-loom` remains the sole Loom route). |
 | `nemochonk-nano-95b-a7b-gufo` | Gufo + MTP (`sessions: 4`) | Isolated high-complexity reasoning, tricky bug-finding on bounded code snippets, parallel small/medium bursts | Fast decode: measured 83.8–91.4 tok/s single-stream and 119.5–123.3 aggregate tok/s across 2 concurrent slots (90.4% prefix-cache hit). Caught 7/8 real subtle bugs on an isolated async-retry snippet. **Always thinks** (cannot disable): on `/v1/chat/completions` Gufo accepts `low`/`high`/`max` (mapping `"none"` to `"low"`); on MCP `ask` (`INFER-782`), valid values are `none`/`low`/`medium`/`high` (`"max"` is rejected). Always set `max_tokens >= 4096` (6,000–8,192 for diff analysis) even at `reasoning_effort: "low"` or thinking exhausts the budget before emitting `content`. **Not a substitute for L1 PR review:** diff-only runs miss cross-file invariants and can hallucinate control-flow issues on partial hunks. |
 
@@ -59,15 +59,26 @@ and `nemochonk-nano-95b-a7b-gufo` are explicit caller choices, not enforced `/de
 
 - **Share one house model** across concurrent projects when possible so parallel callers hit the
   same warm weights and prefix cache instead of thrashing GPU residency.
-- **Watch the per-key TPM ceiling (`GRIM-284`):** gateway TPM accounting counts the full estimated
-  request (`prompt_tokens + max_tokens`), including prefix-cached tokens. On a 60,000-TPM key:
-  - Do **not** launch two heavy multi-file `vibe` sessions concurrently (they collide with HTTP 429,
-    and `vibe` aborts without retrying).
-  - Keep `vibe` file scope tight (1–3 small/medium files); reading several large files in one
-    session can push a single turn above 60,000 estimated tokens, at which point even waiting does
-    not recover the session.
+- **Parallelism matches engine slots and key TPM (`GRIM-284`, `INFER-784`):**
+  - On high-TPM owner keys (e.g. 1M TPM; `INFER-784`, live since 2026-12-31, also discounts
+    backend-confirmed prefix-cached prompt tokens from owner 60s TPM accounting), **2–3 concurrent
+    `vibe --thinking off` worktrees on warm `qwen4-35b-a3b-loom` (`sessions: 4`)** run cleanly
+    with zero 429s and 95%–97% prefix-cache hit.
+  - On `muse-glimmer-1.5-30b-thinkingless` (`np: 1`), run **1 heavy `vibe` track at a time** (a
+    second call queues FIFO cleanly but does not add parallel decode throughput).
+  - On constrained keys (e.g. 60,000 TPM without cache discount), keep `vibe` to 1 active session
+    and 1–3 small/medium files, and use `scripts/vibe-dogfood.ts` (`INFER-781`, bounded automatic
+    retry-with-`--resume` on transient `503`/`429`). A single turn above the key's TPM limit does not
+    recover by waiting or retrying: split the work instead.
   - Parallel bursts of small direct calls (e.g. 2–4 requests of ~1,000–2,000 tokens each) run
     cleanly within key concurrency limits (`max_parallel`) and scale aggregate throughput.
+- **A model swap can outlast the MCP client (`INFER-801`):** an MCP client may give up on `ask` after
+  60 s, for example a Claude cloud session, and the answer is then lost although the M5 may still
+  produce it. Call `model_status` first. If the model is not resident, or the answer will be long, use
+  `submit_batch` (one task is fine; needs an owner minted key or OAuth grant, and jobs run one at a
+  time across the gateway) and fetch it with `job_result`. After a timeout, do not repeat the `ask`
+  until `caller_key_in_flight` and `caller_key_queued` in `model_status` are both 0. Other sessions on
+  the same key count too, and a shared static key always shows 0.
 - **Per-model gateway concurrency (`INFER-792` Alternative B):** the gateway supports per-model
   slot caps (`HOMESERVER_MODEL_MAX_INFLIGHT`, `HOMESERVER_DEFAULT_MODEL_MAX_INFLIGHT`) beneath
   `HOMESERVER_MAX_INFLIGHT`. When enabled on the M5 host (a separate owner-attended `.env` change
@@ -77,6 +88,27 @@ and `nemochonk-nano-95b-a7b-gufo` are explicit caller choices, not enforced `/de
   `max_parallel` and TPM limits), while `np: 1` models stay serialized at 1 slot with
   owner-preemption and queue control. Check live gateway config/occupancy before assuming 4-slot
   parallelism is already active on M5.
+
+### Autonomous code-factory orchestration (3-layer effort & context discipline)
+
+When running multi-PR autonomous waves from an L1 Conductor (e.g. Antigravity, Claude Code, or
+Codex), split effort and context across three layers so frontier quota is spent where it matters:
+
+1. **L1 Coordinator — Medium effort:** Orchestration turns (reading tickets, locating exact line
+   numbers, writing tight M5 briefs, rebasing, watching CI, merging, updating Plane/Munin) gain
+   little from High/Extra thinking. Medium keeps turn latency and per-turn context replay low.
+2. **Independent Adversarial PR Reviewer (isolated read-only subagent) — High / Pro effort:**
+   Spawn a fresh, short-context read-only reviewer per PR/diff. Because it starts with an empty
+   history (the diff plus read-only access to the repository), High effort is cheap per PR while catching real
+   P0/P1 edge cases (CI contract regressions, signal traps, flag injection, regex corner cases)
+   that local models routinely miss.
+3. **L3 Local Workers (M5) — Thinking off / low:** Execute bounded implementation and test loops
+   locally via `vibe --thinking off` (Loom) or Glimmer 1.5 in isolated git worktrees.
+4. **Keep coordinator context short automatically:** Instead of one 10-hour thread whose history
+   re-sends on every tool call, either (a) use the harness's workflow tool if it has one (for example
+   `run_workflow` with `phase()` + `parallel()`), so each ticket worker and each reviewer runs in an ephemeral isolated context returning only a
+   compact structured summary, or (b) run **short, fresh wave sessions** (3–6 PRs per session)
+   persisting state to Git, Plane, and Munin Memory between waves.
 
 ---
 
@@ -105,6 +137,7 @@ Before invoking a local harness, L1 writes a self-contained brief that prevents 
      --stream-progress \
      --prompt-file /path/to/prompt.md
    ```
+   Add `--thinking off` when the run uses `qwen4-35b-a3b-loom`; the wrapper does not set it by itself.
    `scripts/vibe-dogfood.ts` automatically unlinks its `node_modules` symlink in `finally`. Before
    removing a worktree (or after a `SIGKILL` / manual symlink), defensively confirm no symlink
    remains (`rm -f <worktree>/node_modules && git worktree remove <worktree>`) and never commit a
