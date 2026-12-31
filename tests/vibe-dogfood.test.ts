@@ -6,19 +6,27 @@ import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 
 import {
+  DEFAULT_MAX_RETRIES,
   DEFAULT_MODEL,
+  MAX_MAX_RETRIES,
+  MIN_MAX_RETRIES,
   QUALIFIED_AUTO_MODELS,
+  RESUME_PROMPT,
   buildVibeCommandArgs,
+  computeRetryDelayMs,
   defaultMaxTurnsForModel,
+  findLatestSessionId,
   findSessionSummary,
   formatVibeStreamEvent,
   linkNodeModules,
   parseRepoNameFromRemoteUrl,
+  parseTransientVibeFailure,
   parseVibeDogfoodArgs,
   resolveAutoModel,
   resolveM5ApiKey,
   resolveVibeClientLabel,
   runVibeStreaming,
+  runVibeText,
   summarizeVibeSessionMeta,
   unlinkNodeModules,
 } from "../scripts/vibe-dogfood.js";
@@ -39,6 +47,8 @@ describe("parseVibeDogfoodArgs", () => {
     expect(opts.worktree).toBe("/tmp/wt-dogfood");
     expect(opts.prompt).toBe("do the thing");
     expect(opts.promptFile).toBeNull();
+    expect(opts.maxRetries).toBe(DEFAULT_MAX_RETRIES);
+    expect(opts.thinking).toBeNull();
   });
 
   it("applies model-aware default max-turns and lets explicit --max-turns win (INFER-775)", () => {
@@ -159,6 +169,53 @@ describe("parseVibeDogfoodArgs", () => {
   });
 });
 
+describe("INFER-781 --max-retries and --thinking parsing", () => {
+  it("defaults maxRetries to 3 and thinking to null", () => {
+    const opts = parseVibeDogfoodArgs(BASE);
+    expect(opts.maxRetries).toBe(3);
+    expect(DEFAULT_MAX_RETRIES).toBe(3);
+    expect(opts.thinking).toBeNull();
+  });
+
+  it("accepts the max-retries boundaries 0 and 10 and the --flag=value form", () => {
+    expect(MIN_MAX_RETRIES).toBe(0);
+    expect(MAX_MAX_RETRIES).toBe(10);
+    expect(parseVibeDogfoodArgs([...BASE, "--max-retries", "0"]).maxRetries).toBe(0);
+    expect(parseVibeDogfoodArgs([...BASE, "--max-retries", "10"]).maxRetries).toBe(10);
+    expect(parseVibeDogfoodArgs([...BASE, "--max-retries=5"]).maxRetries).toBe(5);
+  });
+
+  it.each(["11", "-1", "1.5", "abc", "10x", ""])(
+    "rejects invalid --max-retries %j",
+    (value) => {
+      expect(() => parseVibeDogfoodArgs([...BASE, "--max-retries", value])).toThrow(/--max-retries/);
+    },
+  );
+
+  it("rejects a missing --max-retries value", () => {
+    expect(() => parseVibeDogfoodArgs([...BASE, "--max-retries"])).toThrow(/--max-retries/);
+  });
+
+  it("accepts --thinking off and on", () => {
+    expect(parseVibeDogfoodArgs([...BASE, "--thinking", "off"]).thinking).toBe("off");
+    expect(parseVibeDogfoodArgs([...BASE, "--thinking=on"]).thinking).toBe("on");
+  });
+
+  it.each(["high", "OFF", "yes", ""])(
+    "rejects invalid --thinking %j",
+    (value) => {
+      expect(() => parseVibeDogfoodArgs([...BASE, "--thinking", value])).toThrow(/--thinking/);
+    },
+  );
+
+  it("rejects a missing --thinking value and duplicate flags", () => {
+    expect(() => parseVibeDogfoodArgs([...BASE, "--thinking"])).toThrow(/--thinking/);
+    expect(() =>
+      parseVibeDogfoodArgs([...BASE, "--thinking", "off", "--thinking", "on"]),
+    ).toThrow(/only be specified once/);
+  });
+});
+
 describe("buildVibeCommandArgs", () => {
   it("always includes --trust, auto-approve, and the bounded flags in order", () => {
     expect(
@@ -188,6 +245,43 @@ describe("buildVibeCommandArgs", () => {
     expect(args.slice(-2)).toEqual(["--output", "streaming"]);
   });
 
+  it("passes --thinking through only when off or on (INFER-781)", () => {
+    const base = { model: "m", maxTurns: 3, prompt: "hi" };
+    const off = buildVibeCommandArgs({ ...base, thinking: "off" });
+    expect(off).toContain("--thinking");
+    expect(off[off.indexOf("--thinking") + 1]).toBe("off");
+    const on = buildVibeCommandArgs({ ...base, thinking: "on" });
+    expect(on[on.indexOf("--thinking") + 1]).toBe("on");
+    // Omitted or null leaves argv 100% unchanged.
+    expect(buildVibeCommandArgs({ ...base, thinking: null })).toEqual(buildVibeCommandArgs(base));
+    expect(buildVibeCommandArgs(base)).not.toContain("--thinking");
+  });
+
+  it("resumes with --resume <id> and the fixed continuation prompt instead of the original (INFER-781)", () => {
+    const args = buildVibeCommandArgs({
+      model: "m",
+      maxTurns: 3,
+      prompt: "the original prompt",
+      resumeSessionId: "sess-abc-123",
+    });
+    expect(args).toContain("--resume");
+    expect(args[args.indexOf("--resume") + 1]).toBe("sess-abc-123");
+    expect(args).not.toContain("the original prompt");
+    expect(args).toContain(RESUME_PROMPT);
+    expect(args[args.indexOf("-p") + 1]).toBe(RESUME_PROMPT);
+  });
+
+  it("treats empty or null resumeSessionId as a clean run (INFER-781)", () => {
+    const base = { model: "m", maxTurns: 3, prompt: "hi" };
+    expect(buildVibeCommandArgs({ ...base, resumeSessionId: "" })).toEqual(
+      buildVibeCommandArgs(base),
+    );
+    expect(buildVibeCommandArgs({ ...base, resumeSessionId: null })).toEqual(
+      buildVibeCommandArgs(base),
+    );
+    expect(buildVibeCommandArgs({ ...base, resumeSessionId: "" })).not.toContain("--resume");
+  });
+
   it("never includes secrets or keys in argv", () => {
     const secret = "sk-m5-super-secret-sentinel";
     const args = buildVibeCommandArgs({
@@ -210,6 +304,217 @@ describe("buildVibeCommandArgs", () => {
     expect(() => buildVibeCommandArgs({ model: "m", maxTurns: 201, prompt: "x" })).toThrow();
     expect(() => buildVibeCommandArgs({ model: "m", maxTurns: 1.5, prompt: "x" })).toThrow();
     expect(() => buildVibeCommandArgs({ model: "m", maxTurns: 1, prompt: "  " })).toThrow();
+  });
+});
+
+describe("INFER-781 parseTransientVibeFailure", () => {
+  it("detects a real-shaped 503 queue timeout with a Retry-After hint", () => {
+    const stderr = [
+      "Error: POST /v1/chat/completions failed: 503 Service Unavailable",
+      "server_busy: model loading, retry after 30s",
+    ].join("\n");
+    expect(parseTransientVibeFailure(stderr)).toEqual({
+      statusCode: 503,
+      retryAfterSeconds: 30,
+    });
+  });
+
+  it("detects a real-shaped 429 tokens-per-minute rate limit", () => {
+    const stderr =
+      "Error: gateway rate_limit: 429 Too Many Requests (tokens per minute exceeded); Retry-After: 45";
+    expect(parseTransientVibeFailure(stderr)).toEqual({
+      statusCode: 429,
+      retryAfterSeconds: 45,
+    });
+  });
+
+  it("recognizes status/503, Python SDK Status 503/429, and Error code: 503/429 forms without a hint", () => {
+    expect(parseTransientVibeFailure("upstream status/503")).toEqual({
+      statusCode: 503,
+      retryAfterSeconds: null,
+    });
+    expect(parseTransientVibeFailure("upstream status/429")).toEqual({
+      statusCode: 429,
+      retryAfterSeconds: null,
+    });
+    expect(parseTransientVibeFailure("API error occurred: Status 503")).toEqual({
+      statusCode: 503,
+      retryAfterSeconds: null,
+    });
+    expect(parseTransientVibeFailure("Error code: 429 - {'error': {'type': 'rate_limit'}}")).toEqual({
+      statusCode: 429,
+      retryAfterSeconds: null,
+    });
+  });
+
+  it("parses 'retry after N seconds', ms units, and JSON retry_after_seconds without misparsing words starting with 'm'", () => {
+    expect(
+      parseTransientVibeFailure("503 Service Unavailable, retry after 60 seconds")
+        ?.retryAfterSeconds,
+    ).toBe(60);
+    expect(
+      parseTransientVibeFailure("503 Service Unavailable, retry after 500ms")?.retryAfterSeconds,
+    ).toBe(1);
+    expect(
+      parseTransientVibeFailure("503 Service Unavailable, retry after 2 more attempts")
+        ?.retryAfterSeconds,
+    ).toBe(2);
+    expect(
+      parseTransientVibeFailure('HTTP 503 {"code":"server_busy","retry_after_seconds":15}')
+        ?.retryAfterSeconds,
+    ).toBe(15);
+  });
+
+  it("clamps Retry-After to [1, 120] seconds", () => {
+    expect(
+      parseTransientVibeFailure("503 Service Unavailable, retry after 0s")?.retryAfterSeconds,
+    ).toBe(1);
+    expect(
+      parseTransientVibeFailure("429 Too Many Requests, Retry-After: 500")?.retryAfterSeconds,
+    ).toBe(120);
+  });
+
+  it.each([
+    "400 Bad Request: invalid request body",
+    "401 Unauthorized: invalid API credentials",
+    "403 Forbidden: access denied",
+    "404 Not Found: unknown model",
+    "402 credits_exhausted: payment required",
+    "503 tests passed, 1 failed",
+    "at src/foo.ts:429:12",
+    "listening on port 5030 (ref INFER-503)",
+    "test name: server_busy handling works",
+    "session completed successfully",
+    "exit status 0",
+    "",
+  ])("returns null for non-transient or incidental output %j", (text) => {
+    expect(parseTransientVibeFailure(text)).toBeNull();
+  });
+});
+
+describe("INFER-781 computeRetryDelayMs", () => {
+  it("honors an explicit Retry-After up to 120s (1s floor) and guards non-finite inputs", () => {
+    expect(computeRetryDelayMs(1, 5)).toBe(5000);
+    expect(computeRetryDelayMs(1, 0)).toBe(1000);
+    expect(computeRetryDelayMs(1, 90)).toBe(90_000);
+    expect(computeRetryDelayMs(1, 300)).toBe(120_000);
+    expect(computeRetryDelayMs(0, null)).toBe(2000);
+    expect(computeRetryDelayMs(Number.NaN, Number.NaN)).toBe(2000);
+  });
+
+  it("applies bounded exponential backoff without a hint", () => {
+    expect(computeRetryDelayMs(1, null)).toBe(2000);
+    expect(computeRetryDelayMs(2, null)).toBe(4000);
+    expect(computeRetryDelayMs(3, null)).toBe(8000);
+    // 2000 * 2^9 = 1_024_000 ms is capped at the 60s default.
+    expect(computeRetryDelayMs(10, null)).toBe(60_000);
+  });
+
+  it("respects custom base and max delays", () => {
+    expect(computeRetryDelayMs(1, null, 500, 1000)).toBe(500);
+    expect(computeRetryDelayMs(3, null, 500, 1000)).toBe(1000);
+    expect(computeRetryDelayMs(1, 2, 500, 1500)).toBe(1500);
+  });
+});
+
+describe("INFER-781 findLatestSessionId", () => {
+  function sessionMeta(sessionId: string, worktree: string): string {
+    return JSON.stringify({
+      session_id: sessionId,
+      environment: { working_directory: worktree },
+      config: { active_model: "muse-glimmer-1.5-30b-thinkingless" },
+    });
+  }
+
+  it("returns the newest session id for the worktree, honoring minMtimeMs", () => {
+    const base = mkdtempSync(join(tmpdir(), "vibe-session-id-"));
+    try {
+      const oldSession = join(base, "old-session");
+      const newSession = join(base, "new-session");
+      mkdirSync(oldSession, { recursive: true });
+      mkdirSync(newSession, { recursive: true });
+      const oldMetaPath = join(oldSession, "meta.json");
+      const newMetaPath = join(newSession, "meta.json");
+      writeFileSync(oldMetaPath, sessionMeta("old-sess", WORKTREE));
+      writeFileSync(newMetaPath, sessionMeta("new-sess", WORKTREE));
+      const oldTime = new Date(Date.now() - 60_000);
+      utimesSync(oldMetaPath, oldTime, oldTime);
+
+      const cutoffMs = Date.now() - 5_000;
+      expect(findLatestSessionId(WORKTREE, cutoffMs, base)).toBe("new-sess");
+      // Without a cutoff the stale session still matches, newest first.
+      expect(findLatestSessionId(WORKTREE, undefined, base)).toBe("new-sess");
+      // A cutoff in the future rejects everything.
+      expect(findLatestSessionId(WORKTREE, Date.now() + 60_000, base)).toBeNull();
+    } finally {
+      rmSync(base, { recursive: true, force: true });
+    }
+  });
+
+  it("isolates sessions by worktree directory and skips unattributed or flag-like session_ids", () => {
+    const base = mkdtempSync(join(tmpdir(), "vibe-session-iso-"));
+    try {
+      const otherSession = join(base, "other-session");
+      const unattributed = join(base, "unattributed-session");
+      const flagSession = join(base, "flag-session");
+      mkdirSync(otherSession, { recursive: true });
+      mkdirSync(unattributed, { recursive: true });
+      mkdirSync(flagSession, { recursive: true });
+      writeFileSync(join(otherSession, "meta.json"), sessionMeta("other-sess", "/tmp/other-worktree"));
+      writeFileSync(
+        join(unattributed, "meta.json"),
+        JSON.stringify({ session_id: "unattributed-sess", config: { active_model: "m" } }),
+      );
+      writeFileSync(join(flagSession, "meta.json"), sessionMeta("--agent", WORKTREE));
+      expect(findLatestSessionId(WORKTREE, undefined, base)).toBeNull();
+      expect(() =>
+        buildVibeCommandArgs({ model: "m", maxTurns: 5, prompt: "hi", resumeSessionId: "--agent" }),
+      ).toThrow(/resumeSessionId/);
+    } finally {
+      rmSync(base, { recursive: true, force: true });
+    }
+  });
+
+  it("runVibeText tees redacted stderr asynchronously without leaking active secrets", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "vibe-text-runner-"));
+    try {
+      const syntheticVal = ["hs", "owner", "c".repeat(20)].join("_");
+      const fakeBin = join(dir, "fake-vibe-text.mjs");
+      writeFileSync(
+        fakeBin,
+        `process.stderr.write("HTTP 503 Service Unavailable auth=${syntheticVal} Retry after 2s\\n"); process.exit(2);\n`,
+      );
+      const teed: string[] = [];
+      const captured: string[] = [];
+      const res = await runVibeText(process.execPath, [fakeBin], dir, process.env, {
+        redactSecrets: [syntheticVal],
+        writeStderr: (chunk) => teed.push(chunk),
+        onStderr: (chunk) => captured.push(chunk),
+      });
+      expect(res.status).toBe(2);
+      expect(teed.join("")).not.toContain(syntheticVal);
+      expect(teed.join("")).toContain("[REDACTED]");
+      expect(captured.join("")).not.toContain(syntheticVal);
+      expect(parseTransientVibeFailure(captured.join(""))).toEqual({
+        statusCode: 503,
+        retryAfterSeconds: 2,
+      });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("returns null when the unified directory is missing or metas are malformed", () => {
+    const base = mkdtempSync(join(tmpdir(), "vibe-session-missing-"));
+    try {
+      expect(findLatestSessionId(WORKTREE, undefined, join(base, "nope"))).toBeNull();
+      const broken = join(base, "broken-session");
+      mkdirSync(broken, { recursive: true });
+      writeFileSync(join(broken, "meta.json"), "{not json");
+      expect(findLatestSessionId(WORKTREE, undefined, base)).toBeNull();
+    } finally {
+      rmSync(base, { recursive: true, force: true });
+    }
   });
 });
 
@@ -342,6 +647,27 @@ describe("CLI --dry-run", () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  it("includes maxRetries and thinking in the dry-run plan (INFER-781)", () => {
+    const env = { ...process.env };
+    delete env.M5_API_KEY;
+    const stdout = execFileSync(
+      process.execPath,
+      ["--import", "tsx", "scripts/vibe-dogfood.ts", ...BASE, "--max-retries", "5", "--thinking", "off", "--dry-run"],
+      { encoding: "utf8", env },
+    );
+    const plan = JSON.parse(stdout) as {
+      dryRun: boolean;
+      maxRetries: number;
+      thinking: string | null;
+      args: string[];
+    };
+    expect(plan.dryRun).toBe(true);
+    expect(plan.maxRetries).toBe(5);
+    expect(plan.thinking).toBe("off");
+    expect(plan.args[plan.args.indexOf("--thinking") + 1]).toBe("off");
+    expect(plan.args).not.toContain("--resume");
   });
 });
 
