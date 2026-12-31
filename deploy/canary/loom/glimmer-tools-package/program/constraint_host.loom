@@ -1,0 +1,477 @@
+// Host side of per-row output constraints for Glimmer 1.5 (INFER-790).
+//
+// A request carries its compiled automaton in the "constraint" field as base64.
+// The options packet is the 32-byte sampling record, optionally followed by
+// {request i64, mode i32, table_bytes i32} and the validated table (up to 256 KiB).
+//
+// Host control state stores three i64 offsets at [1976..2000):
+//   [1976] constraint_origin       (offset of constraint region in Allocation 2 %metadata)
+//   [1984] constraint_control_base (offset of host constraint area in %control_state)
+//   [1992] constraint_transfer_base (offset of 20x5xi64 transfer table in %control_state)
+//
+// The host constraint area starts with two i32 words {last_flag, vocab_uploaded},
+// followed by 16 slots of 262,160 bytes (matching resident rows 0..15).
+
+func.decl import("json") @members(%text: buffer) -> (buffer, i32, i64)
+
+func.decl import("json") @unescape(%source: buffer, %offset: i64, %length: i64, %target: buffer, %target_offset: i64) -> (i64)
+
+func.decl import("input") @require(%condition: i32, %diagnostic: buffer)
+
+func.decl @json_key(%source: buffer, %begin: i64, %length: i64) -> (buffer)
+
+func.decl @equal(%a: buffer, %b: buffer) -> (i1)
+
+func.decl @constraint_decode(%text: buffer, %length: i64) -> (buffer)
+
+func.decl @constraint_validate(%table: buffer)
+
+func.decl @glimmer15_constraint_vocabulary() -> (buffer)
+
+func.decl @plan_capacity(%plan: buffer) -> (index)
+
+func.def public pure @constraint_table_capacity() -> (i64) {
+  %bytes = scalar.constant 262144 : i64
+  func.return %bytes : i64
+}
+
+func.def public pure @glimmer15_constraint_region_bytes() -> (i64) {
+  // 2,221,056 (flag + vocab + pad) + 16 * 262,400 (slots) = 6,419,456 bytes
+  %bytes = scalar.constant 6419456 : i64
+  func.return %bytes : i64
+}
+
+func.def public pure @glimmer15_constraint_control_bytes() -> (offset) {
+  // 8 (header) + 16 * 262,160 (host shadow slots) = 4,194,568 bytes
+  %bytes = index.constant 4194568 : offset
+  func.return %bytes : offset
+}
+
+func.def public pure @glimmer15_constraint_transfer_bytes() -> (offset) {
+  // 20 * 5 * 8 = 800 bytes
+  %bytes = index.constant 800 : offset
+  func.return %bytes : offset
+}
+
+func.def @glimmer15_format_is_text(%source: buffer, %begin: i64, %length: i64, %type: i64) -> (i1) {
+  %object_type = scalar.constant 2 : i64
+  %is_object = scalar.cmpi eq, %type, %object_type : i64
+  %false = scalar.constant false : i1
+  %result = scf.if %is_object -> (i1) {
+    %c0_i64 = scalar.constant 0 : i64
+    %origin = index.constant 0 : offset
+    %bounded = scalar.assume %length [range(%length, 0, 2147483647)] : i64
+    %bytes = index.cast %bounded : i64 to offset
+    %begin_bound = scalar.assume %begin [range(%begin, 0, 9223372036854775807)] : i64
+    %begin_offset = index.cast %begin_bound : i64 to offset
+    %text = buffer.alloca<private> align(8) %bytes : buffer
+    buffer.copy %source[%begin_offset], %text[%origin], %bytes
+    %fields, %kind, %count = func.call @members(%text) : (buffer) -> (buffer, i32, i64)
+    %one64 = scalar.constant 1 : i64
+    %single = scalar.cmpi eq, %count, %one64 : i64
+    %is_text = scf.if %single -> (i1) {
+      %record = buffer.view %fields[%origin] : buffer -> view<1x5xi64>
+      %key_begin = view.load %record[0, 0] : view<1x5xi64> -> i64
+      %key_length = view.load %record[0, 1] : view<1x5xi64> -> i64
+      %value_begin = view.load %record[0, 2] : view<1x5xi64> -> i64
+      %value_length = view.load %record[0, 3] : view<1x5xi64> -> i64
+      %value_type = view.load %record[0, 4] : view<1x5xi64> -> i64
+      %key = func.call @json_key(%text, %key_begin, %key_length) : (buffer, i64, i64) -> (buffer)
+      %type_key = buffer.constant utf8("type") : buffer
+      %named = func.call @equal(%key, %type_key) : (buffer, buffer) -> (i1)
+      %string = scalar.cmpi eq, %value_type, %c0_i64 : i64
+      %readable = scalar.andi %named, %string : i1
+      %plain = scf.if %readable -> (i1) {
+        %value = func.call @json_key(%text, %value_begin, %value_length) : (buffer, i64, i64) -> (buffer)
+        %text_name = buffer.constant utf8("text") : buffer
+        %eq = func.call @equal(%value, %text_name) : (buffer, buffer) -> (i1)
+        scf.yield %eq : i1
+      } else {
+        scf.yield %false : i1
+      }
+      scf.yield %plain : i1
+    } else {
+      scf.yield %false : i1
+    }
+    scf.yield %is_text : i1
+  } else {
+    scf.yield %false : i1
+  }
+  func.return %result : i1
+}
+
+func.def @glimmer15_array_filled(%source: buffer, %begin: i64, %length: i64) -> (i1) {
+  %c0_i64 = scalar.constant 0 : i64
+  %origin = index.constant 0 : offset
+  %bounded = scalar.assume %length [range(%length, 0, 2147483647)] : i64
+  %bytes = index.cast %bounded : i64 to offset
+  %begin_bound = scalar.assume %begin [range(%begin, 0, 9223372036854775807)] : i64
+  %begin_offset = index.cast %begin_bound : i64 to offset
+  %text = buffer.alloca<private> align(8) %bytes : buffer
+  buffer.copy %source[%begin_offset], %text[%origin], %bytes
+  %fields, %kind, %count = func.call @members(%text) : (buffer) -> (buffer, i32, i64)
+  %result = scalar.cmpi ne, %count, %c0_i64 : i64
+  func.return %result : i1
+}
+
+// Extends Glimmer's 32-byte sampling record with the request's validated constraint.
+func.def public @glimmer15_constraint_options(%configuration: buffer, %request: buffer, %nonce: i64) -> (buffer) {
+  %origin = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c0_i64 = scalar.constant 0 : i64
+  %null_type = scalar.constant 6 : i64
+  %array_type = scalar.constant 3 : i64
+  %false = scalar.constant false : i1
+  %true = scalar.constant true : i1
+  %fields, %type, %count = func.call @members(%request) : (buffer) -> (buffer, i32, i64)
+  %bounded_count = scalar.assume %count [range(%count, 0, 2147483647)] : i64
+  %extent = index.cast %bounded_count : i64 to index
+  %records = buffer.view %fields[%origin] : buffer -> view<[%extent]x5xi64>
+  %constraint_key = buffer.constant utf8("constraint") : buffer
+  %format_key = buffer.constant utf8("response_format") : buffer
+  %tools_key = buffer.constant utf8("tools") : buffer
+  %tool_choice_key = buffer.constant utf8("tool_choice") : buffer
+  %none_val = buffer.constant utf8("none") : buffer
+  %result, %found, %needs, %tools, %tc_none = scf.for %i = [%c0 to %extent step %c1](%held = %configuration : buffer, %found = %false : i1, %needs = %false : i1, %tools = %false : i1, %tc_none = %false : i1) -> (buffer, i1, i1, i1, i1) {
+    %key_begin = view.load %records[%i, 0] : view<[%extent]x5xi64> -> i64
+    %key_length = view.load %records[%i, 1] : view<[%extent]x5xi64> -> i64
+    %value_begin = view.load %records[%i, 2] : view<[%extent]x5xi64> -> i64
+    %value_length = view.load %records[%i, 3] : view<[%extent]x5xi64> -> i64
+    %value_type = view.load %records[%i, 4] : view<[%extent]x5xi64> -> i64
+    %key = func.call @json_key(%request, %key_begin, %key_length) : (buffer, i64, i64) -> (buffer)
+    %present = scalar.cmpi ne, %value_type, %null_type : i64
+    %named_constraint = func.call @equal(%key, %constraint_key) : (buffer, buffer) -> (i1)
+    %named_format = func.call @equal(%key, %format_key) : (buffer, buffer) -> (i1)
+    %named_tools = func.call @equal(%key, %tools_key) : (buffer, buffer) -> (i1)
+    %named_tc = func.call @equal(%key, %tool_choice_key) : (buffer, buffer) -> (i1)
+    %is_constraint = scalar.andi %named_constraint, %present : i1
+    %is_format = scalar.andi %named_format, %present : i1
+    %array = scalar.cmpi eq, %value_type, %array_type : i64
+    %lists = scalar.andi %named_tools, %array : i1
+    %offers = scf.if %lists -> (i1) {
+      %filled = func.call @glimmer15_array_filled(%request, %value_begin, %value_length) : (buffer, i64, i64) -> (i1)
+      scf.yield %filled : i1
+    } else {
+      scf.yield %false : i1
+    }
+    %is_str = scalar.cmpi eq, %value_type, %c0_i64 : i64
+    %tc_str = scalar.andi %named_tc, %is_str : i1
+    %is_none = scf.if %tc_str -> (i1) {
+      %v = func.call @json_key(%request, %value_begin, %value_length) : (buffer, i64, i64) -> (buffer)
+      %eq = func.call @equal(%v, %none_val) : (buffer, buffer) -> (i1)
+      scf.yield %eq : i1
+    } else {
+      scf.yield %false : i1
+    }
+    %next = scf.if %is_constraint -> (buffer) {
+      %once = scalar.xori %found, %true : i1
+      %valid = scalar.andi %is_str, %once : i1
+      %valid32 = scalar.extui %valid : i1 to i32
+      %type_error = buffer.constant utf8("constraint must be one base64 string") : buffer
+      func.call @require(%valid32, %type_error) : (i32, buffer)
+      %bounded = scalar.assume %value_length [range(%value_length, 0, 2147483647)] : i64
+      %storage_bytes = index.cast %bounded : i64 to offset
+      %storage = buffer.alloca<private> align(8) %storage_bytes : buffer
+      %encoded_length = func.call @unescape(%request, %value_begin, %value_length, %storage, %c0_i64) : (buffer, i64, i64, buffer, i64) -> (i64)
+      %table = func.call @constraint_decode(%storage, %encoded_length) : (buffer, i64) -> (buffer)
+      func.call @constraint_validate(%table) : (buffer)
+      %table_bytes = buffer.length %table
+      %prefix = index.constant 48 : offset
+      %packet_bytes = index.add %prefix, %table_bytes : offset
+      %packet = buffer.alloca<private> align(8) %packet_bytes : buffer
+      %sampling_bytes = index.constant 32 : offset
+      buffer.copy %configuration[%origin], %packet[%origin], %sampling_bytes
+      %requests = buffer.view %packet[%sampling_bytes] : buffer -> view<1xi64>
+      view.store %nonce, %requests[0] : i64, view<1xi64>
+      %mode_origin = index.constant 40 : offset
+      %modes = buffer.view %packet[%mode_origin] : buffer -> view<2xi32>
+      %one = scalar.constant 1 : i32
+      %length32 = index.cast %table_bytes : offset to i32
+      view.store %one, %modes[0] : i32, view<2xi32>
+      view.store %length32, %modes[1] : i32, view<2xi32>
+      buffer.copy %table[%origin], %packet[%prefix], %table_bytes
+      scf.yield %packet : buffer
+    } else {
+      scf.yield %held : buffer
+    }
+    %format_needs = scf.if %is_format -> (i1) {
+      %text = func.call @glimmer15_format_is_text(%request, %value_begin, %value_length, %value_type) : (buffer, i64, i64, i64) -> (i1)
+      %structured = scalar.xori %text, %true : i1
+      scf.yield %structured : i1
+    } else {
+      scf.yield %false : i1
+    }
+    %next_found = scalar.ori %found, %is_constraint : i1
+    %next_needs = scalar.ori %needs, %format_needs : i1
+    %next_tools = scalar.ori %tools, %offers : i1
+    %next_none = scalar.ori %tc_none, %is_none : i1
+    scf.yield %next, %next_found, %next_needs, %next_tools, %next_none : buffer, i1, i1, i1, i1
+  }
+  %unneeded = scalar.xori %needs, %true : i1
+  %satisfied = scalar.ori %unneeded, %found : i1
+  %satisfied32 = scalar.extui %satisfied : i1 to i32
+  %format_error = buffer.constant utf8("response_format needs a compiled constraint") : buffer
+  func.call @require(%satisfied32, %format_error) : (i32, buffer)
+  scf.if %found {
+    %magic_origin = index.constant 48 : offset
+    %head = buffer.view %result[%magic_origin] : buffer -> view<1xi32>
+    %magic = view.load %head[0] : view<1xi32> -> i32
+    %tool_magic = scalar.constant 843273292 : i32
+    %calls = scalar.cmpi eq, %magic, %tool_magic : i32
+    %differs = scalar.xori %tools, %calls : i1
+    %apart = scalar.xori %differs, %true : i1
+    %apart32 = scalar.extui %apart : i1 to i32
+    %tools_error = buffer.constant utf8("tools go together with a tool call constraint and with no other") : buffer
+    func.call @require(%apart32, %tools_error) : (i32, buffer)
+    %document = scalar.xori %calls, %true : i1
+    %single = scalar.ori %document, %unneeded : i1
+    %single32 = scalar.extui %single : i1 to i32
+    %single_error = buffer.constant utf8("a tool call constraint cannot enforce response_format") : buffer
+    func.call @require(%single32, %single_error) : (i32, buffer)
+    %callable = scalar.xori %tc_none, %true : i1
+    %possible = scalar.ori %document, %callable : i1
+    %possible32 = scalar.extui %possible : i1 to i32
+    %none_error = buffer.constant utf8("a tool call constraint cannot go with tool_choice none") : buffer
+    func.call @require(%possible32, %none_error) : (i32, buffer)
+  }
+  func.return %result : buffer
+}
+
+func.def @glimmer15_control_slot_origin(%base: offset, %row: index) -> (offset) {
+  %header = index.constant 8 : offset
+  %first = index.add %base, %header : offset
+  %stride = index.constant 262160 : offset
+  %rel = index.scale %row, %stride : index, offset -> offset
+  %origin = index.add %first, %rel : offset
+  func.return %origin : offset
+}
+
+func.def public @glimmer15_constraint_bind(%state: buffer, %row: i32, %options: buffer) {
+  %limit = scalar.constant 16 : i32
+  %has_slot = scalar.cmpi ult, %row, %limit : i32
+  %bytes = buffer.length %options
+  %sampling_bytes = index.constant 32 : offset
+  %constrained = index.cmp ugt, %bytes, %sampling_bytes : offset
+  %true = scalar.constant true : i1
+  %free = scalar.xori %constrained, %true : i1
+  %valid = scalar.ori %has_slot, %free : i1
+  %valid32 = scalar.extui %valid : i1 to i32
+  %error = buffer.constant utf8("only the first 16 rows accept a constraint") : buffer
+  func.call @require(%valid32, %error) : (i32, buffer)
+  scf.if %has_slot {
+    %meta_at = index.constant 1984 : offset
+    %meta_view = buffer.view %state[%meta_at] : buffer -> view<1xi64>
+    %base64 = view.load %meta_view[0] : view<1xi64> -> i64
+    %base_b = scalar.assume %base64 [range(%base64, 2048, 2147483647)] : i64
+    %base = index.cast %base_b : i64 to offset
+    %row_b = scalar.assume %row [range(%row, 0, 15)] : i32
+    %row_ix = index.cast %row_b : i32 to index
+    %target = func.call @glimmer15_control_slot_origin(%base, %row_ix) : (offset, index) -> (offset)
+    scf.if %constrained {
+      %tail = index.sub %bytes, %sampling_bytes : offset
+      buffer.copy %options[%sampling_bytes], %state[%target], %tail
+    } else {
+      %key_bytes = index.constant 16 : offset
+      %zero = scalar.constant 0 : i32
+      buffer.fill %zero, %state[%target], %key_bytes : i32
+    }
+  }
+  func.return
+}
+
+func.def @glimmer15_write_transfer(%table: view<20x5xi64>, %slot_value: index, %binding: i64, %begin: offset, %length: i64) {
+  %slot = index.assume %slot_value [range(%slot_value, 0, 19)] : index
+  %position = index.cast %begin : offset to i64
+  view.store %binding, %table[%slot, 0] : i64, view<20x5xi64>
+  view.store %position, %table[%slot, 1] : i64, view<20x5xi64>
+  view.store %binding, %table[%slot, 2] : i64, view<20x5xi64>
+  view.store %position, %table[%slot, 3] : i64, view<20x5xi64>
+  view.store %length, %table[%slot, 4] : i64, view<20x5xi64>
+  func.return
+}
+
+// Writes the constraint region of host %metadata and builds the expanded transfer table.
+// Returns (transfer_begin, transfer_length) covering metadata + any constraint uploads + tokens.
+func.def public @glimmer15_constraint_encode(%control_state: buffer, %metadata: buffer, %plan: buffer, %first_count: i32, %meta_len: i64, %input_len: i64) -> (i64, i64) {
+  %origin = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c16 = index.constant 16 : index
+  %zero = scalar.constant 0 : i32
+  %one = scalar.constant 1 : i32
+  %zero64 = scalar.constant 0 : i64
+  %one64 = scalar.constant 1 : i64
+  %false = scalar.constant false : i1
+  %true = scalar.constant true : i1
+  %offs_at = index.constant 1976 : offset
+  %offs_view = buffer.view %control_state[%offs_at] : buffer -> view<3xi64>
+  %region64 = view.load %offs_view[0] : view<3xi64> -> i64
+  %base64 = view.load %offs_view[1] : view<3xi64> -> i64
+  %xfer64 = view.load %offs_view[2] : view<3xi64> -> i64
+  %region_b = scalar.assume %region64 [range(%region64, 0, 2147483647)] : i64
+  %region = index.cast %region_b : i64 to offset
+  %base_b = scalar.assume %base64 [range(%base64, 2048, 2147483647)] : i64
+  %base = index.cast %base_b : i64 to offset
+  %xfer_b = scalar.assume %xfer64 [range(%xfer64, 2048, 2147483647)] : i64
+  %xfer_off = index.cast %xfer_b : i64 to offset
+  %transfers = buffer.view %control_state[%xfer_off] : buffer -> view<20x5xi64>
+  // Slot 0: ordinary metadata (header + plan + M-RoPE table + penalties).
+  func.call @glimmer15_write_transfer(%transfers, %c0, %zero64, %origin, %meta_len) : (view<20x5xi64>, index, i64, offset, i64)
+  %bounded_first = scalar.assume %first_count [range(%first_count, 1, 8192)] : i32
+  %spans = index.cast %bounded_first : i32 to index
+  %plan_extent = func.call @plan_capacity(%plan) : (buffer) -> (index)
+  %plan_view = buffer.view %plan[%origin] : buffer -> view<[%plan_extent]x9xi32>
+  %hdr16 = index.constant 16 : offset
+  %dev_spans = buffer.view %metadata[%hdr16] : buffer -> view<[%spans]x9xi32>
+  %c40_off = index.constant 40 : offset
+  %c16_off = index.constant 16 : offset
+  %plan_and_table = index.scale %spans, %c40_off : index, offset -> offset
+  %penalty_base = index.add %hdr16, %plan_and_table : offset
+  %penalty_flag = scalar.constant 32 : i32
+  %zero_f = scalar.constant 0.0 : f32
+  %one_f = scalar.constant 1.0 : f32
+  %limit = scalar.constant 16 : i32
+  // Check whether any span in this epoch has a constrained resident row.
+  // For each constrained span, ensure flags bit 5 (32) is set with a neutral penalty record
+  // {0.0, 0.0, 1.0, 0.0} if not already penalized, so g_head_topk / g_head_select always read
+  // the constraint-masked logits instead of pre-mask greedy partials (INFER-790).
+  %any = scf.for %s = [%c0 to %spans step %c1](%acc = %false : i1) -> (i1) {
+    %sr = index.assume %s [lt(%s, %plan_extent)] : index
+    %row32 = view.load %plan_view[%sr, 3] : view<[%plan_extent]x9xi32> -> i32
+    %has_slot = scalar.cmpi ult, %row32, %limit : i32
+    %hit = scf.if %has_slot -> (i1) {
+      %row_b = scalar.assume %row32 [range(%row32, 0, 15)] : i32
+      %row_ix = index.cast %row_b : i32 to index
+      %ctrl_slot = func.call @glimmer15_control_slot_origin(%base, %row_ix) : (offset, index) -> (offset)
+      %key = buffer.view %control_state[%ctrl_slot] : buffer -> view<4xi32>
+      %mode = view.load %key[2] : view<4xi32> -> i32
+      %req = scalar.cmpi ne, %mode, %zero : i32
+      scf.if %req {
+        %dflags = view.load %dev_spans[%s, 6] : view<[%spans]x9xi32> -> i32
+        %pbit = scalar.andi %dflags, %penalty_flag : i32
+        %unpenalized = scalar.cmpi eq, %pbit, %zero : i32
+        scf.if %unpenalized {
+          %marked = scalar.ori %dflags, %penalty_flag : i32
+          view.store %marked, %dev_spans[%s, 6] : i32, view<[%spans]x9xi32>
+          %pen_rel = index.scale %s, %c16_off : index, offset -> offset
+          %pen_at = index.add %penalty_base, %pen_rel : offset
+          %pen_view = buffer.view %metadata[%pen_at] : buffer -> view<4xf32>
+          view.store %zero_f, %pen_view[0] : f32, view<4xf32>
+          view.store %zero_f, %pen_view[1] : f32, view<4xf32>
+          view.store %one_f, %pen_view[2] : f32, view<4xf32>
+          view.store %zero_f, %pen_view[3] : f32, view<4xf32>
+        }
+      }
+      scf.yield %req : i1
+    } else {
+      scf.yield %false : i1
+    }
+    %next = scalar.ori %acc, %hit : i1
+    scf.yield %next : i1
+  }
+  %header = buffer.view %control_state[%base] : buffer -> view<2xi32>
+  %last_flag = view.load %header[0] : view<2xi32> -> i32
+  %vocab_done = view.load %header[1] : view<2xi32> -> i32
+  %flag_val = scf.select %any, %one, %zero : i32
+  %flag_changed = scalar.cmpi ne, %flag_val, %last_flag : i32
+  %slot1 = scf.if %flag_changed -> (index) {
+    %flag_view = buffer.view %metadata[%region] : buffer -> view<1xi32>
+    view.store %flag_val, %flag_view[0] : i32, view<1xi32>
+    view.store %flag_val, %header[0] : i32, view<2xi32>
+    %c4_i64 = scalar.constant 4 : i64
+    func.call @glimmer15_write_transfer(%transfers, %c1, %zero64, %region, %c4_i64) : (view<20x5xi64>, index, i64, offset, i64)
+    %next = index.add %c1, %c1 : index
+    scf.yield %next : index
+  } else {
+    scf.yield %c1 : index
+  }
+  // Upload vocabulary once, on the first constrained epoch; also seed host dkey slots with -1
+  // so a request with nonce == 0 is always detected as dirty on first upload.
+  %need_vocab_flag = scalar.cmpi eq, %vocab_done, %zero : i32
+  %upload_vocab = scalar.andi %any, %need_vocab_flag : i1
+  %slot2 = scf.if %upload_vocab -> (index) {
+    %vocab = func.call @glimmer15_constraint_vocabulary() : () -> (buffer)
+    %vocab_bytes = buffer.length %vocab
+    %vocab_len64 = index.cast %vocab_bytes : offset to i64
+    %hdr64 = index.constant 64 : offset
+    %vocab_dst = index.add %region, %hdr64 : offset
+    buffer.copy %vocab[%origin], %metadata[%vocab_dst], %vocab_bytes
+    view.store %one, %header[1] : i32, view<2xi32>
+    %seed_slots_rel = index.constant 2221056 : offset
+    %seed_slots_base = index.add %region, %seed_slots_rel : offset
+    %seed_stride = index.constant 262400 : offset
+    %minus_one = scalar.constant -1 : i32
+    scf.for %sr_i = [%c0 to %c16 step %c1] {
+      %sd_rel = index.scale %sr_i, %seed_stride : index, offset -> offset
+      %sd_slot = index.add %seed_slots_base, %sd_rel : offset
+      %sd_key = buffer.view %metadata[%sd_slot] : buffer -> view<4xi32>
+      view.store %minus_one, %sd_key[0] : i32, view<4xi32>
+      view.store %minus_one, %sd_key[1] : i32, view<4xi32>
+      view.store %zero, %sd_key[2] : i32, view<4xi32>
+    }
+    func.call @glimmer15_write_transfer(%transfers, %slot1, %zero64, %vocab_dst, %vocab_len64) : (view<20x5xi64>, index, i64, offset, i64)
+    %next = index.add %slot1, %c1 : index
+    scf.yield %next : index
+  } else {
+    scf.yield %slot1 : index
+  }
+  // Upload any constrained row slot whose request nonce or mode changed on host %metadata.
+  // Also sync cleared slots when transitioning from constrained -> unconstrained so dkey never goes stale.
+  %sync_slots = scalar.ori %any, %flag_changed : i1
+  %slot3 = scf.if %sync_slots -> (index) {
+    %slots_rel = index.constant 2221056 : offset
+    %slots_base = index.add %region, %slots_rel : offset
+    %dev_stride = index.constant 262400 : offset
+    %key_bytes = index.constant 16 : offset
+    %out_slot = scf.for %r = [%c0 to %c16 step %c1](%cur = %slot2 : index) -> (index) {
+      %ctrl_slot = func.call @glimmer15_control_slot_origin(%base, %r) : (offset, index) -> (offset)
+      %dev_rel = index.scale %r, %dev_stride : index, offset -> offset
+      %dev_slot = index.add %slots_base, %dev_rel : offset
+      %ckey = buffer.view %control_state[%ctrl_slot] : buffer -> view<4xi32>
+      %dkey = buffer.view %metadata[%dev_slot] : buffer -> view<4xi32>
+      %c0w = view.load %ckey[0] : view<4xi32> -> i32
+      %c1w = view.load %ckey[1] : view<4xi32> -> i32
+      %cmode = view.load %ckey[2] : view<4xi32> -> i32
+      %clen = view.load %ckey[3] : view<4xi32> -> i32
+      %d0w = view.load %dkey[0] : view<4xi32> -> i32
+      %d1w = view.load %dkey[1] : view<4xi32> -> i32
+      %dmode = view.load %dkey[2] : view<4xi32> -> i32
+      %same0 = scalar.cmpi eq, %c0w, %d0w : i32
+      %same1 = scalar.cmpi eq, %c1w, %d1w : i32
+      %samem = scalar.cmpi eq, %cmode, %dmode : i32
+      %s01 = scalar.andi %same0, %same1 : i1
+      %same = scalar.andi %s01, %samem : i1
+      %dirty = scalar.xori %same, %true : i1
+      %next_cur = scf.if %dirty -> (index) {
+        %is_on = scalar.cmpi ne, %cmode, %zero : i32
+        %copy_len = scf.if %is_on -> (offset) {
+          %clen_b = scalar.assume %clen [range(%clen, 0, 262144)] : i32
+          %tbytes = index.cast %clen_b : i32 to offset
+          %total = index.add %key_bytes, %tbytes : offset
+          scf.yield %total : offset
+        } else {
+          scf.yield %key_bytes : offset
+        }
+        buffer.copy %control_state[%ctrl_slot], %metadata[%dev_slot], %copy_len
+        %copy_len64 = index.cast %copy_len : offset to i64
+        func.call @glimmer15_write_transfer(%transfers, %cur, %zero64, %dev_slot, %copy_len64) : (view<20x5xi64>, index, i64, offset, i64)
+        %nxt = index.add %cur, %c1 : index
+        scf.yield %nxt : index
+      } else {
+        scf.yield %cur : index
+      }
+      scf.yield %next_cur : index
+    }
+    scf.yield %out_slot : index
+  } else {
+    scf.yield %slot2 : index
+  }
+  // Final transfer: input tokens (binding 1).
+  func.call @glimmer15_write_transfer(%transfers, %slot3, %one64, %origin, %input_len) : (view<20x5xi64>, index, i64, offset, i64)
+  %total_slots = index.add %slot3, %c1 : index
+  %total_slots64 = index.cast %total_slots : index to i64
+  %c40_i64 = scalar.constant 40 : i64
+  %xfer_len = scalar.muli %total_slots64, %c40_i64 : i64
+  func.return %xfer64, %xfer_len : i64, i64
+}

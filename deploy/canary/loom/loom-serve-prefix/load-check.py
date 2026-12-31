@@ -15,11 +15,17 @@ import socket
 import subprocess
 import sys
 import time
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
 HEAD = 40_000_000
-GENERATORS = {"constraint-vocabulary": [], "constraint-vocabulary-tools": ["--tool-call"]}
+ALLOWED_HOSTS = {"huggingface.co"}
+GENERATORS = {
+    "constraint-vocabulary": [],
+    "constraint-vocabulary-tools": ["--tool-call"],
+    "constraint-vocabulary-glimmer15": ["--profile", "glimmer15", "--tool-call"],
+}
 
 
 def fetch(entry: dict, root: Path) -> None:
@@ -31,8 +37,30 @@ def fetch(entry: dict, root: Path) -> None:
             return
     target.parent.mkdir(parents=True, exist_ok=True)
     if "generator" in entry:
-        subprocess.run([sys.executable, "-I", "scripts/loom-constraint-vocabulary.py", str(root / "package/tokenizer.json"),
-                        str(target), *GENERATORS[entry["generator"]]], check=True, stdout=subprocess.DEVNULL)
+        if entry["generator"] == "patch-glimmer15-llm":
+            upstream = target.with_name(target.name + ".upstream")
+            up_bytes = entry["upstreamBytes"]
+            up_sha = entry["upstreamSha256"]
+            try:
+                link_src = Path(entry["linkFrom"]) if "linkFrom" in entry else None
+                if link_src is not None and link_src.is_file() and link_src.stat().st_size == up_bytes and hashlib.sha256(link_src.read_bytes()).hexdigest() == up_sha:
+                    src = link_src
+                else:
+                    parsed = urllib.parse.urlparse(entry["url"])
+                    if parsed.scheme != "https" or parsed.hostname not in ALLOWED_HOSTS:
+                        raise SystemExit(f"{entry['path']}: refused upstream url {entry['url']}")
+                    with urllib.request.urlopen(entry["url"], timeout=120) as response:
+                        up_data = response.read(up_bytes + 1)
+                    if len(up_data) != up_bytes or hashlib.sha256(up_data).hexdigest() != up_sha:
+                        raise SystemExit(f"{entry['path']} upstream does not match manifest")
+                    upstream.write_bytes(up_data)
+                    src = upstream
+                subprocess.run([sys.executable, "-I", "scripts/loom-patch-glimmer-llm.py", str(src), str(target)], check=True, stdout=subprocess.DEVNULL)
+            finally:
+                upstream.unlink(missing_ok=True)
+        else:
+            subprocess.run([sys.executable, "-I", "scripts/loom-constraint-vocabulary.py", str(root / "package/tokenizer.json"),
+                            str(target), *GENERATORS[entry["generator"]]], check=True, stdout=subprocess.DEVNULL)
         data = target.read_bytes()
         target.unlink()
     elif "repoFile" in entry:

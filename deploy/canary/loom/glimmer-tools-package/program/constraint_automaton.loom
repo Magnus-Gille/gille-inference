@@ -1,0 +1,228 @@
+// Constrains selected tokens to a byte automaton supplied with the request.
+//
+// A table is little-endian i32 words:
+//   [0] magic, [1] states, [2] classes, [3] start state, [4] words, [5..7] zero
+//   [8..71]    one byte per input byte: its class
+//   [72..]     states x (classes + 1) moves; the last column is 1 when the
+//              rule may end in that state
+// A move is zero to reject. Its low 13 bits hold the next state plus one, and
+// bits 13-15 the frames that the document needs at least after the move. A move
+// that needs more than 24 frames in total is refused, so an accepted prefix can
+// always be completed. A zero high half consumes the byte. Otherwise the move enters another rule
+// without consuming it: 65535 leaves no frame, any other value is the state to
+// return to, plus one. A
+// state that may end but cannot consume the byte pops a frame and retries.
+//
+// A record is 36 i32 words: [0] active, [1] state, [2] depth, [3] zero,
+// [4..35] return states. Programs own where tables and records live.
+
+func.def pure inline @constraint_record_bytes() -> (offset) {
+  %bytes = index.constant 144 : offset
+  func.return %bytes : offset
+}
+
+func.def inline @constraint_move(%table: buffer, %origin: offset, %state: i32, %column: i32) -> (i32) {
+  %c2 = index.constant 2 : index
+  %header = buffer.view %table[%origin] : buffer -> view<8xi32>
+  %classes = view.load %header[%c2] : view<8xi32> -> i32
+  %c1_i32 = scalar.constant 1 : i32
+  %stride = scalar.addi %classes, %c1_i32 : i32
+  %row = scalar.muli %state, %stride : i32
+  %cell = scalar.addi %row, %column : i32
+  %bounded = scalar.assume %cell [range(%cell, 0, 268435455)] : i32
+  %ordinal = index.cast %bounded : i32 to index
+  %word = index.constant 4 : offset
+  %relative = index.scale %ordinal, %word : index, offset -> offset
+  %moves = index.constant 288 : offset
+  %base = index.add %origin, %moves : offset
+  %address = index.add %base, %relative : offset
+  %view = buffer.view %table[%address] : buffer -> view<1xi32>
+  %move = view.load %view[0] : view<1xi32> -> i32
+  func.return %move : i32
+}
+
+func.def inline @constraint_can_end(%table: buffer, %origin: offset, %state: i32) -> (i1) {
+  %header = buffer.view %table[%origin] : buffer -> view<8xi32>
+  %classes = view.load %header[2] : view<8xi32> -> i32
+  %flag = func.call @constraint_move(%table, %origin, %state, %classes) : (buffer, offset, i32, i32) -> (i32)
+  %c0 = scalar.constant 0 : i32
+  %result = scalar.cmpi ne, %flag, %c0 : i32
+  func.return %result : i1
+}
+
+// Runs one token without changing the record. Frames pushed by the token stay
+// in %pushed, newest in the low 16 bits; %kept counts the record's surviving
+// frames. A token that would hold more than four new frames is refused, which
+// narrows the choice but never admits an invalid document. A step budget bounds
+// the work even for a table whose rules enter each other without end.
+func.def inline @constraint_run(%table: buffer, %origin: offset, %record: view<36xi32>, %size: index, %bytes: view<[%size]xi8>, %begin: i32, %end: i32) -> (i1, i32, i32, i32, i64) {
+  %c0 = scalar.constant 0 : i32
+  %c1 = scalar.constant 1 : i32
+  %c4 = scalar.constant 4 : i32
+  %c16 = scalar.constant 16 : i32
+  %c0_i64 = scalar.constant 0 : i64
+  %c16_i64 = scalar.constant 16 : i64
+  %low_i64 = scalar.constant 65535 : i64
+  %tail = scalar.constant 65535 : i32
+  %next_mask = scalar.constant 8191 : i32
+  %need_mask = scalar.constant 7 : i32
+  %stack_limit = scalar.constant 32 : i32
+  %c13 = scalar.constant 13 : i32
+  %nest_limit = scalar.constant 24 : i32
+  %false = scalar.constant false : i1
+  %true = scalar.constant true : i1
+  %first_state = view.load %record[1] : view<36xi32> -> i32
+  %first_depth = view.load %record[2] : view<36xi32> -> i32
+  // Tokens without text, such as control tokens, never match.
+  %has_text = scalar.cmpi ult, %begin, %end : i32
+  %length = scalar.subi %end, %begin : i32
+  %c3 = scalar.constant 3 : i32
+  %scaled = scalar.shli %length, %c3 : i32
+  %slack = scalar.constant 64 : i32
+  %budget = scalar.addi %scaled, %slack : i32
+  %at, %alive, %state, %kept, %count, %pushed, %fuel = scf.while(%at = %begin : i32, %alive = %has_text : i1, %state = %first_state : i32, %kept = %first_depth : i32, %count = %c0 : i32, %pushed = %c0_i64 : i64, %fuel = %budget : i32) -> (i32, i1, i32, i32, i32, i64, i32) {
+    %more = scalar.cmpi ult, %at, %end : i32
+    %run = scalar.andi %more, %alive : i1
+    scf.condition %run, %at, %alive, %state, %kept, %count, %pushed, %fuel : i1, i32, i1, i32, i32, i32, i64, i32
+  } do(%at: i32, %alive: i1, %state: i32, %kept: i32, %count: i32, %pushed: i64, %fuel: i32) {
+    %at_bound = scalar.assume %at [range(%at, 0, 2147483646)] : i32
+    %at_value = index.cast %at_bound : i32 to index
+    %at_index = index.assume %at_value [lt(%at_value, %size)] : index
+    %byte8 = view.load %bytes[%at_index] : view<[%size]xi8> -> i8
+    %byte = scalar.extui %byte8 : i8 to i32
+    %byte_bound = scalar.assume %byte [range(%byte, 0, 255)] : i32
+    %byte_index = index.cast %byte_bound : i32 to index
+    %map_offset = index.constant 32 : offset
+    %map_origin = index.add %origin, %map_offset : offset
+    %map = buffer.view %table[%map_origin] : buffer -> view<256xi8>
+    %class8 = view.load %map[%byte_index] : view<256xi8> -> i8
+    %class = scalar.extui %class8 : i8 to i32
+    %move = func.call @constraint_move(%table, %origin, %state, %class) : (buffer, offset, i32, i32) -> (i32)
+    %rejected = scalar.cmpi eq, %move, %c0 : i32
+    %n_at, %n_alive, %n_state, %n_kept, %n_count, %n_pushed = scf.if %rejected -> (i32, i1, i32, i32, i32, i64) {
+      %ends = func.call @constraint_can_end(%table, %origin, %state) : (buffer, offset, i32) -> (i1)
+      %has_pushed = scalar.cmpi ne, %count, %c0 : i32
+      %has_kept = scalar.cmpi ne, %kept, %c0 : i32
+      %has_frame = scalar.ori %has_pushed, %has_kept : i1
+      %pops = scalar.andi %ends, %has_frame : i1
+      %p_state, %p_kept, %p_count, %p_pushed = scf.if %pops -> (i32, i32, i32, i64) {
+        %a, %b, %c, %d = scf.if %has_pushed -> (i32, i32, i32, i64) {
+          %top = scalar.andi %pushed, %low_i64 : i64
+          %top32 = scalar.trunci %top : i64 to i32
+          %rest = scalar.shrui %pushed, %c16_i64 : i64
+          %fewer = scalar.subi %count, %c1 : i32
+          scf.yield %top32, %kept, %fewer, %rest : i32, i32, i32, i64
+        } else {
+          %fewer = scalar.subi %kept, %c1 : i32
+          %fewer_bound = scalar.assume %fewer [range(%fewer, 0, 31)] : i32
+          %slot = index.cast %fewer_bound : i32 to index
+          %frames = index.constant 4 : index
+          %field = index.add %frames, %slot : index
+          %top32 = view.load %record[%field] : view<36xi32> -> i32
+          scf.yield %top32, %fewer, %count, %pushed : i32, i32, i32, i64
+        }
+        scf.yield %a, %b, %c, %d : i32, i32, i32, i64
+      } else {
+        scf.yield %state, %kept, %count, %pushed : i32, i32, i32, i64
+      }
+      scf.yield %at, %pops, %p_state, %p_kept, %p_count, %p_pushed : i32, i1, i32, i32, i32, i64
+    } else {
+      %next_plus = scalar.andi %move, %next_mask : i32
+      %next = scalar.subi %next_plus, %c1 : i32
+      %target = scalar.shrui %move, %c16 : i32
+      %consumes = scalar.cmpi eq, %target, %c0 : i32
+      %step = scalar.extui %consumes : i1 to i32
+      %new_at = scalar.addi %at, %step : i32
+      %is_tail = scalar.cmpi eq, %target, %tail : i32
+      %frameless = scalar.ori %consumes, %is_tail : i1
+      %f_alive, %f_count, %f_pushed = scf.if %frameless -> (i1, i32, i64) {
+        scf.yield %true, %count, %pushed : i1, i32, i64
+      } else {
+        %held = scalar.addi %kept, %count : i32
+        %shallow = scalar.cmpi ult, %held, %stack_limit : i32
+        %few = scalar.cmpi ult, %count, %c4 : i32
+        %room = scalar.andi %shallow, %few : i1
+        %return_state = scalar.subi %target, %c1 : i32
+        %return64 = scalar.extui %return_state : i32 to i64
+        %shifted = scalar.shli %pushed, %c16_i64 : i64
+        %joined = scalar.ori %shifted, %return64 : i64
+        %more = scalar.addi %count, %c1 : i32
+        scf.yield %room, %more, %joined : i1, i32, i64
+      }
+      %need_bits = scalar.shrui %move, %c13 : i32
+      %need = scalar.andi %need_bits, %need_mask : i32
+      %needs_none = scalar.cmpi eq, %need, %c0 : i32
+      %depth = scalar.addi %kept, %count : i32
+      %total = scalar.addi %depth, %need : i32
+      %within = scalar.cmpi ule, %total, %nest_limit : i32
+      %completes = scalar.ori %needs_none, %within : i1
+      %n_ok = scalar.andi %f_alive, %completes : i1
+      scf.yield %new_at, %n_ok, %next, %kept, %f_count, %f_pushed : i32, i1, i32, i32, i32, i64
+    }
+    %left = scalar.subi %fuel, %c1 : i32
+    %has_fuel = scalar.cmpi ne, %left, %c0 : i32
+    %goes_on = scalar.andi %n_alive, %has_fuel : i1
+    scf.yield %n_at, %goes_on, %n_state, %n_kept, %n_count, %n_pushed, %left : i32, i1, i32, i32, i32, i64, i32
+  }
+  func.return %alive, %state, %kept, %count, %pushed : i1, i32, i32, i32, i64
+}
+
+func.def public inline @constraint_permits(%table: buffer, %origin: offset, %record: view<36xi32>, %size: index, %bytes: view<[%size]xi8>, %begin: i32, %end: i32) -> (i1) {
+  %alive, %state, %kept, %count, %pushed = func.call @constraint_run(%table, %origin, %record, %size, %bytes, %begin, %end) : (buffer, offset, view<36xi32>, index, view<[%size]xi8>, i32, i32) -> (i1, i32, i32, i32, i64)
+  func.return %alive : i1
+}
+
+// The document may end when the current rule and every caller may end.
+func.def public inline @constraint_complete(%table: buffer, %origin: offset, %record: view<36xi32>) -> (i1) {
+  %state = view.load %record[1] : view<36xi32> -> i32
+  %depth = view.load %record[2] : view<36xi32> -> i32
+  %depth_bound = scalar.assume %depth [range(%depth, 0, 32)] : i32
+  %frames = index.cast %depth_bound : i32 to index
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c4 = index.constant 4 : index
+  %first = func.call @constraint_can_end(%table, %origin, %state) : (buffer, offset, i32) -> (i1)
+  %result = scf.for %i = [%c0 to %frames step %c1](%all = %first : i1) -> (i1) {
+    %slot = index.assume %i [range(%i, 0, 31)] : index
+    %field = index.add %c4, %slot : index
+    %caller = view.load %record[%field] : view<36xi32> -> i32
+    %ends = func.call @constraint_can_end(%table, %origin, %caller) : (buffer, offset, i32) -> (i1)
+    %both = scalar.andi %all, %ends : i1
+    scf.yield %both : i1
+  }
+  func.return %result : i1
+}
+
+// Applies a permitted token to the record.
+func.def public inline @constraint_commit(%table: buffer, %origin: offset, %record: view<36xi32>, %size: index, %bytes: view<[%size]xi8>, %begin: i32, %end: i32) -> (i1) {
+  %alive, %state, %kept, %count, %pushed = func.call @constraint_run(%table, %origin, %record, %size, %bytes, %begin, %end) : (buffer, offset, view<36xi32>, index, view<[%size]xi8>, i32, i32) -> (i1, i32, i32, i32, i64)
+  scf.if %alive {
+    %c0 = index.constant 0 : index
+    %c1 = index.constant 1 : index
+    %c4 = index.constant 4 : index
+    %c1_i32 = scalar.constant 1 : i32
+    %c4_i32 = scalar.constant 4 : i32
+    %low = scalar.constant 65535 : i64
+    %count_bound = scalar.assume %count [range(%count, 0, 4)] : i32
+    %frames = index.cast %count_bound : i32 to index
+    scf.for %i = [%c0 to %frames step %c1] {
+      %i32 = index.cast %i : index to i32
+      %after = scalar.subi %count, %i32 : i32
+      %age = scalar.subi %after, %c1_i32 : i32
+      %shift = scalar.shli %age, %c4_i32 : i32
+      %shift64 = scalar.extui %shift : i32 to i64
+      %moved = scalar.shrui %pushed, %shift64 : i64
+      %frame64 = scalar.andi %moved, %low : i64
+      %frame = scalar.trunci %frame64 : i64 to i32
+      %slot32 = scalar.addi %kept, %i32 : i32
+      %slot_bound = scalar.assume %slot32 [range(%slot32, 0, 31)] : i32
+      %slot = index.cast %slot_bound : i32 to index
+      %field = index.add %c4, %slot : index
+      view.store %frame, %record[%field] : i32, view<36xi32>
+    }
+    %depth = scalar.addi %kept, %count : i32
+    view.store %state, %record[1] : i32, view<36xi32>
+    view.store %depth, %record[2] : i32, view<36xi32>
+  }
+  func.return %alive : i1
+}

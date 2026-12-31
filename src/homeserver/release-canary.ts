@@ -135,7 +135,7 @@ const SUITE_FLAGS = new Set([
   "--only", "--long-k", "--long-tolerance", "--long-max-tokens", "--text-max-tokens", "--image-max-tokens",
   "--thinking-control", "--suite-deadline", "--speed-prompts", "--temperature", "--decode-clock",
   "--speed-tasks", "--speed-reps", "--max-tokens", "--timeout", "--request-deadline", "--unique-prompts", "--paired-prompts", "--parallel", "--cache-k", "--cache-clients", "--cache-variants",
-  "--json-constraint", "--json-cases", "--json-reps",
+  "--json-constraint", "--json-cases", "--json-reps", "--tool-cases", "--json-tables",
 ]);
 
 function fail(message: string): never {

@@ -1,5 +1,5 @@
 /**
- * Writes deploy/canary/loom/json-cases.json: the canary suite's JSON cases with their compiled
+ * Writes deploy/canary/loom/json-cases.json and json-cases-atem15.json (Glimmer 1.5): the canary suite's JSON cases with their compiled
  * constraints (INFER-693). The suite talks to loom-serve without the gateway, so it needs the table
  * the gateway would send. Run it after every change to src/homeserver/json-constraint.ts; a test
  * fails while the file is out of date.
@@ -11,6 +11,7 @@ import { fileURLToPath } from "node:url";
 import { compileResponseFormat, type JsonValue, type ResponseFormat } from "../src/homeserver/json-constraint.js";
 
 export const CASES_PATH = "deploy/canary/loom/json-cases.json";
+export const ATEM15_CASES_PATH = "deploy/canary/loom/json-cases-atem15.json";
 
 const text: JsonValue = { type: "string" };
 const integer: JsonValue = { type: "integer" };
@@ -56,12 +57,15 @@ const SCHEMAS: Array<{ name: string; prompt: string; schema: JsonValue | null }>
   },
 ];
 
-export function buildCases(): string {
+export function buildCases(syntax: "qwen4" | "atem15" = "qwen4"): string {
   const cases = SCHEMAS.map(({ name, prompt, schema }) => {
     const format: ResponseFormat = schema === null ? { type: "json_object" } : { type: "json_schema", json_schema: { name, strict: true, schema } };
-    return { name, prompt, response_format: format, constraint: Buffer.from(compileResponseFormat(format)!.table).toString("base64") };
+    return { name, prompt, response_format: format, constraint: Buffer.from(compileResponseFormat(format, syntax)!.table).toString("base64") };
   });
   return `${JSON.stringify(cases, null, 1)}\n`;
 }
 
-if (process.argv[1] === fileURLToPath(import.meta.url)) writeFileSync(CASES_PATH, buildCases());
+if (process.argv[1] === fileURLToPath(import.meta.url)) {
+  writeFileSync(CASES_PATH, buildCases());
+  writeFileSync(ATEM15_CASES_PATH, buildCases("atem15"));
+}

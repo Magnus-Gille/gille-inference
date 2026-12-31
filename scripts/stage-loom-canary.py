@@ -34,10 +34,12 @@ import zipfile
 from pathlib import Path, PurePosixPath
 
 REPO_FILE = re.compile(r"deploy/canary/loom/[A-Za-z0-9._/-]+|scripts/systemone-[a-z-]+\.py")
-# Script, the staged file it reads, and its options.
+# Script, the staged file it reads (or None when reading upstream linkFrom/url), and its options.
 GENERATORS = {
     "constraint-vocabulary": ("scripts/loom-constraint-vocabulary.py", "package/tokenizer.json", ()),
     "constraint-vocabulary-tools": ("scripts/loom-constraint-vocabulary.py", "package/tokenizer.json", ("--tool-call",)),
+    "constraint-vocabulary-glimmer15": ("scripts/loom-constraint-vocabulary.py", "package/tokenizer.json", ("--profile", "glimmer15", "--tool-call")),
+    "patch-glimmer15-llm": ("scripts/loom-patch-glimmer-llm.py", None, ()),
 }
 ALLOWED_HOSTS = {"files.pythonhosted.org", "huggingface.co"}
 CHUNK = 8 * 1024 * 1024
@@ -109,9 +111,26 @@ def write_checked(target: Path, size: int, digest: str, produce) -> None:
         partial.unlink(missing_ok=True)
 
 
-def generate(repo: Path, root: Path, name: str, partial: Path) -> None:
-    script, source, options = GENERATORS[name]
-    subprocess.run([sys.executable, "-I", str(repo / script), str(root / source), str(partial), *options], check=True, stdout=subprocess.DEVNULL)
+def generate(repo: Path, root: Path, entry: dict, partial: Path) -> None:
+    script, source, options = GENERATORS[entry["generator"]]
+    if source is not None:
+        subprocess.run([sys.executable, "-I", str(repo / script), str(root / source), str(partial), *options], check=True, stdout=subprocess.DEVNULL)
+        return
+    upstream = partial.with_name(partial.name + ".upstream")
+    try:
+        link_from = entry.get("linkFrom")
+        up_bytes = entry["upstreamBytes"]
+        up_sha = entry["upstreamSha256"]
+        if link_from and matches(Path(link_from), up_bytes, up_sha):
+            src_path = Path(link_from)
+        elif "url" in entry:
+            download(entry["url"], upstream, up_bytes, up_sha)
+            src_path = upstream
+        else:
+            raise SystemExit(f"{entry['path']}: upstream source missing for generator {entry['generator']}")
+        subprocess.run([sys.executable, "-I", str(repo / script), str(src_path), str(partial), *options], check=True, stdout=subprocess.DEVNULL)
+    finally:
+        upstream.unlink(missing_ok=True)
 
 
 def main() -> int:
@@ -214,7 +233,7 @@ def main() -> int:
     # Generated files come last: they read other staged files.
     for action, entry, target in plan:
         if action == "generate":
-            write_checked(target, entry["bytes"], entry["sha256"], lambda partial: generate(repo, root, entry["generator"], partial))
+            write_checked(target, entry["bytes"], entry["sha256"], lambda partial, e=entry: generate(repo, root, e, partial))
     print(f"staged {len(plan)} files in {root}")
     return 0
 

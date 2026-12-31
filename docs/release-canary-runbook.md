@@ -371,7 +371,9 @@ programs are in `deploy/canary/loom/qwen4-json-package/`; weights and engine are
   tokenizer. It refuses to download a file that the stock tree should hold.
 - **`json` group.** Every answer must finish and satisfy its schema. The suite talks to loom-serve without the
   gateway, so `--json-constraint` sends the table that the gateway would send. After a change to
-  `src/homeserver/json-constraint.ts`, run `npx tsx scripts/build-loom-json-cases.ts`.
+  `src/homeserver/json-constraint.ts`, run `npx tsx scripts/build-loom-json-cases.ts`. Glimmer 1.5
+  needs its own tables (`--json-tables json-cases-atem15.json`): its output parser takes `<|eom|>` or `<|start|>`
+  inside a string for a channel marker, so its JSON always escapes `<|`.
 - **What to read.** Validity in `json-*`. The cost of a format in `json-speed` (`decode_tps_constrained` against
   `decode_tps_free`). The cost for ordinary requests in `speed-*` and `parallel-4`, `loom-json` against
   `loom-stock`.
@@ -399,6 +401,13 @@ which adds demanded tool calls to the JSON support. Arms, baseline and staging a
   Speculative decoding makes the rate depend on the text, so random prompts vary by up to 23 % within one arm.
   `--paired-prompts` therefore gives both Loom arms the same prompts: compare run by run where `filler_chars`
   agree, not only the medians. `parallel-4` and an engine with another chat template are not paired.
+
+**Glimmer 1.5 (INFER-790).** `deploy/canary/infer-790-loom-glimmer-tools.json` measures
+`deploy/canary/loom/glimmer-tools-package/` in one arm. Read it the same way: `json-*` and `forced-*` decide, with
+Glimmer's own tables. The tool-call gate stays in the arm because it is the only check of `tool_choice: "auto"` over
+several steps. Its `tool_choice_required` case sends no table, so it is expected to fail and the run then says NO-GO, as
+above. Any other failed case counts. The run has no arm with the unmodified package, so it does not measure what the
+constraint kernels cost ordinary requests.
 
 **Run** (`canary-20261228t095529z`, 2026-12-28). All 28 checks passed on the changed package, 8 of 8 on the stock
 one and 25 of 27 on production llama.cpp, which made no call in `forced-reluctant` and the wrong one in `forced-named`.

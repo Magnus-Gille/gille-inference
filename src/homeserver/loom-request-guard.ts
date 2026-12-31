@@ -53,7 +53,7 @@ const LOOM_TOOL_CALL_SYNTAX: Readonly<Record<string, ToolCallSyntax>> = {
   "muse-glimmer-1.5-30b-thinkingless-loom": "atem15",
 };
 
-/** Returns the forced tool-call wire syntax configured for a Loom model, failing closed if unknown. */
+/** Returns the wire syntax (forced tool calls, and the markers that JSON answers escape) configured for a Loom model, failing closed if unknown. */
 export function loomToolCallSyntax(model: string): ToolCallSyntax {
   const syntax = Object.hasOwn(LOOM_TOOL_CALL_SYNTAX, model) ? LOOM_TOOL_CALL_SYNTAX[model] : undefined;
   if (syntax === undefined) throw new UnsupportedSchemaError(`no tool-call syntax configured for '${model}'`);
@@ -88,7 +88,7 @@ const COMPILED_LIMIT = 32;
 const compiled = new Map<string, string | UnsupportedSchemaError>();
 
 /** The base64 table for a format or a forced call, or its refusal; repeated requests reuse either. */
-function constraintFor(source: { format: ResponseFormat } | { choice: ToolChoice }): string {
+function constraintFor(source: { format: ResponseFormat; syntax: ToolCallSyntax } | { choice: ToolChoice }): string {
   let key: string;
   try {
     key = createHash("sha256").update(JSON.stringify(source, finite)).digest("hex");
@@ -99,7 +99,7 @@ function constraintFor(source: { format: ResponseFormat } | { choice: ToolChoice
   let table = compiled.get(key);
   if (table === undefined) {
     try {
-      const constraint = "format" in source ? compileResponseFormat(source.format)! : compileToolChoice(source.choice);
+      const constraint = "format" in source ? compileResponseFormat(source.format, source.syntax)! : compileToolChoice(source.choice);
       table = Buffer.from(constraint.table).toString("base64");
     } catch (error) {
       if (!(error instanceof UnsupportedSchemaError)) throw error;
@@ -198,7 +198,7 @@ export function prepareLoomRequest(
     return refuse("'response_format' must be text, json_object, or json_schema with a schema.");
   }
   try {
-    body["constraint"] = constraintFor({ format: format as ResponseFormat });
+    body["constraint"] = constraintFor({ format: format as ResponseFormat, syntax: loomToolCallSyntax(model) });
   } catch (error) {
     if (!(error instanceof UnsupportedSchemaError)) throw error;
     return refuse(`'${model}' cannot enforce this schema: ${error.message}`);

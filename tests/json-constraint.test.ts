@@ -256,3 +256,35 @@ describe("Loom request preparation (INFER-694)", () => {
     expect(prepareLoomRequest(LOOM, body as Record<string, unknown>, ON)?.param).toBe(param);
   });
 });
+
+describe("JSON answers for Glimmer 1.5 (INFER-790, PR #924)", () => {
+  const matches15 = (schema: JsonValue, text: string): boolean => {
+    const matcher = new Matcher(compileResponseFormat({ type: "json_schema", json_schema: { schema } }, "atem15")!);
+    return matcher.accept(encoder.encode(text)) && matcher.complete;
+  };
+  // The package's output parser takes a channel marker for the end of the message, also inside a string.
+  it.each<[JsonValue, string, boolean]>([
+    [{ type: "string" }, "\"<|eom|>\"", false],
+    [{ type: "string" }, "\"a<<|start|>\"", false],
+    [{ type: "string" }, "\"\\u003c|eom|>\"", true],
+    [{ type: "string" }, "\"a < b | c << d <b>\"", true],
+    [{ type: "string", minLength: 1 }, "\"<|\"", false],
+    [{ type: "string", maxLength: 1 }, "\"<\"", true],
+    [{ const: "<|eom|>" }, "\"<|eom|>\"", false],
+    [{ const: "<|eom|>" }, "\"\\u003c|eom|>\"", true],
+    [{ type: "object", properties: { "<|k": { type: "null" } } }, "{\"\\u003c|k\":null}", true],
+    [{ type: "object", properties: { "<|k": { type: "null" } } }, "{\"<|k\":null}", false],
+  ])("%j / %s -> %s", (schema, text, valid) => expect(matches15(schema, text)).toBe(valid));
+
+  it("is chosen by the model and cached apart from Qwen 4's table", () => {
+    const table = (model: string): unknown => {
+      const body: Record<string, unknown> = { response_format: { type: "json_schema", json_schema: { schema: { const: "<|eom|>" } } } };
+      expect(prepareLoomRequest(model, body, new Set([model]))).toBeNull();
+      return body["constraint"];
+    };
+    const qwen = table("qwen4-35b-a3b-loom");
+    const glimmer = table("muse-glimmer-1.5-30b-thinkingless-loom");
+    expect(glimmer).not.toBe(qwen);
+    expect(table("qwen4-35b-a3b-loom")).toBe(qwen);
+  });
+});

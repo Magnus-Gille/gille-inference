@@ -98,7 +98,15 @@ from pathlib import Path
 GROUPS = ("text", "reasoning", "image", "long", "speed", "sampling", "parallel", "cache", "json", "forced", "creative")
 OPT_IN_GROUPS = {"sampling", "parallel", "cache", "json", "forced", "creative"}
 JSON_CASES = Path(__file__).resolve().parent.parent / "deploy/canary/loom/json-cases.json"
+JSON_CASES_FILES = {
+    "json-cases.json": JSON_CASES,
+    "json-cases-atem15.json": JSON_CASES.with_name("json-cases-atem15.json"),
+}
 TOOL_CASES = JSON_CASES.with_name("tool-cases.json")
+TOOL_CASES_FILES = {
+    "tool-cases.json": TOOL_CASES,
+    "tool-cases-atem15.json": JSON_CASES.with_name("tool-cases-atem15.json"),
+}
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -1474,7 +1482,7 @@ def case_checks(args, results, prefix: str, cases: list, mixed_names: tuple) -> 
 
 
 def json_checks(args, results):
-    cases = json.loads(JSON_CASES.read_text())
+    cases = json.loads(JSON_CASES_FILES[getattr(args, "json_tables", "json-cases.json")].read_text())
     case_checks(args, results, "json", [case for case in cases if case["name"] in args.json_case_names], ("invoice", "tree"))
 
     def speed():
@@ -1499,7 +1507,8 @@ def json_checks(args, results):
 
 
 def forced_checks(args, results):
-    cases = json.loads(TOOL_CASES.read_text())
+    cases_path = TOOL_CASES_FILES[getattr(args, "tool_cases", "tool-cases.json")]
+    cases = json.loads(cases_path.read_text())
     case_checks(args, results, "forced", cases, ("strict", "code"))
     by_name = {case["name"]: case for case in cases}
 
@@ -1726,6 +1735,10 @@ def parse_args(argv=None):
     ap.add_argument("--json-cases", default=None,
                     help="only these cases of the json group, comma-separated; must include invoice and tree. For a server that "
                          "documents a narrower schema subset and would answer the others with 400")
+    ap.add_argument("--json-tables", default="json-cases.json", choices=sorted(JSON_CASES_FILES),
+                    help="compiled JSON case file under deploy/canary/loom/ (default: json-cases.json)")
+    ap.add_argument("--tool-cases", default="tool-cases.json", choices=sorted(TOOL_CASES_FILES),
+                    help="compiled forced tool-call case file under deploy/canary/loom/ (default: tool-cases.json)")
     ap.add_argument("--json-reps", type=int, default=3, help="answers per JSON or forced case and thinking mode")
     ap.add_argument("--suite-deadline", type=float, default=3600,
                     help="wall-clock limit for the whole run, seconds; later checks are not started")
