@@ -108,6 +108,10 @@ export interface ParsedAskChatResponse {
   finishReason: string | null;
   truncated: boolean | null;
   actualTokens: number;
+  /** True when actualTokens came from backend-reported usage (not the promptChars/4 fallback). */
+  hasReportedUsage: boolean;
+  /** Optional llama.cpp timings.cache_n fallback for owner TPM discounting (never changes structuredContent). */
+  timingsCacheReadTokens: number | null;
 }
 
 /** The caller must authorize reasoning and reconcile the returned token count. */
@@ -118,6 +122,7 @@ export function parseAskChatResponse(
   const json = JSON.parse(text) as {
     choices?: Array<{ message?: { content?: string; reasoning_content?: unknown }; finish_reason?: string | null }>;
     usage?: unknown;
+    timings?: { cache_n?: unknown };
   };
   // Preserve the existing permissive contract for absent/null choices and messages.
   if (json === null || typeof json !== "object" || Array.isArray(json) ||
@@ -127,15 +132,24 @@ export function parseAskChatResponse(
       (message.content != null && typeof message.content !== "string"))) throw new InvalidAskResponse();
   const usage = parseAskUsageMetadata(json.usage);
   const finishReason = typeof json.choices?.[0]?.finish_reason === "string" ? json.choices[0].finish_reason : null;
+  const reportedTotal =
+    usage.totalTokens ??
+    (usage.promptTokens !== null && usage.completionTokens !== null
+      ? usage.promptTokens + usage.completionTokens
+      : null);
+  const timingsObj =
+    json.timings !== null && typeof json.timings === "object" && !Array.isArray(json.timings)
+      ? json.timings
+      : null;
+  const timingsCacheReadTokens = nonNegativeIntegerOrNull(timingsObj?.cache_n);
   return {
     content: message?.content ?? "",
     ...(options.includeReasoning ? { reasoning: boundedAskReasoning(message?.reasoning_content) } : {}),
     usage,
     finishReason,
     truncated: askTruncatedOfFinishReason(finishReason),
-    actualTokens: usage.totalTokens ??
-      (usage.promptTokens !== null && usage.completionTokens !== null
-        ? usage.promptTokens + usage.completionTokens
-        : Math.ceil(options.promptChars / 4)),
+    actualTokens: reportedTotal ?? Math.ceil(options.promptChars / 4),
+    hasReportedUsage: reportedTotal !== null,
+    timingsCacheReadTokens,
   };
 }

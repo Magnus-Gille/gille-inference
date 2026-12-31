@@ -233,6 +233,55 @@ export function parseTrailingTimings(tail: string): RequestTimings {
 }
 
 /**
+ * Extract backend-confirmed prefix-cached prompt tokens from `usage` or llama.cpp `timings`
+ * without trusting field shape or types (INFER-784).
+ */
+export function extractCachedPromptTokens(rawUsage: unknown, rawTimings?: unknown): number | null {
+  if (rawUsage !== null && typeof rawUsage === "object" && !Array.isArray(rawUsage)) {
+    const u = rawUsage as Record<string, unknown>;
+    const details =
+      u["prompt_tokens_details"] !== null &&
+      typeof u["prompt_tokens_details"] === "object" &&
+      !Array.isArray(u["prompt_tokens_details"])
+        ? (u["prompt_tokens_details"] as Record<string, unknown>)
+        : null;
+    const fromUsage =
+      nonNegInt(u["cache_read_input_tokens"]) ??
+      nonNegInt(details?.["cache_read_input_tokens"]) ??
+      nonNegInt(details?.["cached_tokens"]);
+    if (fromUsage !== null) return fromUsage;
+  }
+  if (rawTimings !== null && typeof rawTimings === "object" && !Array.isArray(rawTimings)) {
+    const t = rawTimings as Record<string, unknown>;
+    return nonNegInt(t["cache_n"]);
+  }
+  return null;
+}
+
+/** Best-effort confirmed cached prompt tokens from the trailing SSE usage/timings frames. */
+export function parseTrailingCachedPromptTokens(tail: string): number | null {
+  const lines = tail.split("\n");
+  let fromTimings: number | null = null;
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const line = lines[i]!.trim();
+    if (!line.startsWith("data:")) continue;
+    const payload = line.slice("data:".length).trim();
+    if (payload === "" || payload === "[DONE]") continue;
+    try {
+      const json = JSON.parse(payload) as { usage?: unknown; timings?: unknown };
+      const fromUsage = extractCachedPromptTokens(json.usage);
+      if (fromUsage !== null) return fromUsage;
+      if (fromTimings === null) {
+        fromTimings = extractCachedPromptTokens(null, json.timings);
+      }
+    } catch {
+      continue;
+    }
+  }
+  return fromTimings;
+}
+
+/**
  * Build and record one owner-log row for a chat completion. Best-effort (the record call itself
  * swallows errors). tok/s is completion_tokens / (latency seconds) when both are known.
  */

@@ -6,6 +6,7 @@ import { closeDb, initDb } from "../src/db.js";
 import {
   checkQuota,
   checkRateWindow,
+  computeOwnerTpmTokens,
   recordUsage,
   releaseQuotaReservation,
   resetQuotaWindows,
@@ -303,5 +304,117 @@ describe("retry-after is the time until the oldest event leaves the window", () 
 
   it("a limit of zero disables the bucket throttle", () => {
     for (let i = 0; i < 5; i++) expect(checkRateWindow("off", 0, 60_000, T0)).toEqual({ ok: true, retryAfterSeconds: 0 });
+  });
+});
+
+describe("INFER-784 owner TPM prefix-cache discount", () => {
+  it("computeOwnerTpmTokens discounts confirmed cached prompt tokens for owner only and never discounts completion tokens", () => {
+    // Owner with valid prompt/completion split: 1000 total - 700 cached = 300 uncached TPM tokens.
+    expect(
+      computeOwnerTpmTokens({
+        tier: "owner",
+        totalTokens: 1000,
+        promptTokens: 800,
+        completionTokens: 200,
+        cachedPromptTokens: 700,
+      }),
+    ).toBe(300);
+
+    // Guest tier NEVER gets a TPM discount even at 95% cache hit.
+    expect(
+      computeOwnerTpmTokens({
+        tier: "guest",
+        totalTokens: 1000,
+        promptTokens: 900,
+        completionTokens: 100,
+        cachedPromptTokens: 855,
+      }),
+    ).toBe(1000);
+
+    // Completion tokens are NEVER discounted even if upstream reports cachedPromptTokens > promptTokens or totalTokens.
+    expect(
+      computeOwnerTpmTokens({
+        tier: "owner",
+        totalTokens: 300,
+        promptTokens: 200,
+        completionTokens: 100,
+        cachedPromptTokens: 999,
+      }),
+    ).toBe(100);
+
+    // Missing promptTokens still bounds discount by (totalTokens - completionTokens).
+    expect(
+      computeOwnerTpmTokens({
+        tier: "owner",
+        totalTokens: 500,
+        promptTokens: null,
+        completionTokens: 120,
+        cachedPromptTokens: 450,
+      }),
+    ).toBe(120);
+
+    // Fail-closed when completionTokens is null (even if promptTokens is present or > totalTokens),
+    // or when cachedPromptTokens is invalid/0.
+    expect(
+      computeOwnerTpmTokens({
+        tier: "owner",
+        totalTokens: 500,
+        promptTokens: null,
+        completionTokens: null,
+        cachedPromptTokens: 400,
+      }),
+    ).toBe(500);
+    expect(
+      computeOwnerTpmTokens({
+        tier: "owner",
+        totalTokens: 300,
+        promptTokens: 500,
+        completionTokens: null,
+        cachedPromptTokens: 300,
+      }),
+    ).toBe(300);
+    for (const bad of [null, undefined, 0, -5, 12.5, Number.NaN]) {
+      expect(
+        computeOwnerTpmTokens({
+          tier: "owner",
+          totalTokens: 500,
+          promptTokens: 400,
+          completionTokens: 100,
+          cachedPromptTokens: bad,
+        }),
+      ).toBe(500);
+    }
+  });
+
+  it("recordUsage({ tpmTokens }) refunds 60s TPM window while preserving RPM, daily budget, clamping, and concurrent event isolation", () => {
+    const a = alias();
+    const limits: QuotaLimits = { rpm: 10, tpm: 1_000, dailyTokenBudget: 2_000 };
+
+    const r1 = checkQuota(a, limits, 900, T0);
+    expect(r1.ok).toBe(true);
+    if (!r1.ok) return;
+    // Actual total = 800, confirmed cached = 700 -> tpmTokens = 100.
+    recordUsage(a, 800, T0 + 1, r1.reservation, { tpmTokens: 100 });
+
+    const snap1 = snapshotQuota(a, limits, T0 + 2);
+    expect(snap1.tpmUsed).toBe(100);
+    expect(snap1.rpmUsed).toBe(1);
+    expect(snap1.dailyUsed).toBe(800);
+
+    // A second warm request (estimate 850) now fits in 60s TPM (100 + 850 <= 1000)!
+    const r2 = checkQuota(a, limits, 850, T0 + 3);
+    expect(r2.ok).toBe(true);
+    if (!r2.ok) return;
+
+    // Clamping: negative tpmTokens clamps to 0, tpmTokens > actualTokens clamps to actualTokens.
+    const r3 = checkQuota(a, { rpm: 10, tpm: 10_000, dailyTokenBudget: 10_000 }, 500, T0 + 4);
+    expect(r3.ok).toBe(true);
+    if (!r3.ok) return;
+    recordUsage(a, 400, T0 + 5, r2.reservation, { tpmTokens: -50 });
+    recordUsage(a, 200, T0 + 6, r3.reservation, { tpmTokens: 999 });
+    const snap2 = snapshotQuota(a, { rpm: 10, tpm: 10_000, dailyTokenBudget: 10_000 }, T0 + 7);
+    expect(snap2.tpmUsed).toBe(100 + 0 + 200);
+    expect(snap2.rpmUsed).toBe(3);
+    expect(snap2.dailyUsed).toBe(800 + 400 + 200);
   });
 });

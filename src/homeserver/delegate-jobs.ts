@@ -75,6 +75,7 @@ const RETRY_MAX_MS = 2_000;
 export interface DelegateJobUsage {
   quotaTokens: number;
   creditTokens: number;
+  tpmTokens?: number;
 }
 
 const NO_USAGE: DelegateJobUsage = { quotaTokens: 0, creditTokens: 0 };
@@ -577,7 +578,13 @@ export class DelegateJobQueue {
       }).changes === 1;
       if (!changed) return false;
       if (keyHash !== null) reconcileCredits(keyHash, creditsReserved, usage.creditTokens);
-      recordUsage(job.principalId, usage.quotaTokens, finishedAtMs, quota);
+      recordUsage(
+        job.principalId,
+        usage.quotaTokens,
+        finishedAtMs,
+        quota,
+        usage.tpmTokens !== undefined ? { tpmTokens: usage.tpmTokens } : undefined,
+      );
       return true;
     }).immediate();
   }

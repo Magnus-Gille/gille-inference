@@ -16,7 +16,7 @@ import type { RunningSnapshotEntry } from "./model-admin.js";
 import { activitySamplesFor, classifyModelActivity, type ActivitySampleSource } from "./model-residency.js";
 import { admitHostMemoryWithLease, dispatchHoldingLease, hostMemoryAdmissionActive, type HostMemoryAdmissionDeps, type StartLease } from "./host-memory-admission.js";
 import { AdmissionCancelled, AdmissionController, AdmissionRejected, type AdmissionRejectionReason, type Lane } from "./admission.js";
-import { recordUsage, releaseQuotaReservation, type QuotaReservation } from "./quota.js";
+import { computeOwnerTpmTokens, recordUsage, releaseQuotaReservation, type QuotaReservation } from "./quota.js";
 import { quotaScopeForPrincipal, describeQuotaFailure, type QuotaFailureDetail } from "./quota-error.js";
 import { reconcileCredits, recordUsage as recordCreditUsage } from "./keystore.js";
 import { reserveCreditsAndQuota } from "./credit-quota-reservation.js";
@@ -1616,6 +1616,7 @@ export async function runChatCompletion(
   // M3: metrics breakdown, populated only on a successful completion (finally records it).
   let metricPrompt: number | null = null;
   let metricCompletion: number | null = null;
+  let metricCachedPrompt: number | null = null;
   const upstreamAbort = combinedUpstreamSignal(cfg.callTimeoutMs, args.abortSignal, args.clientClosed);
   try {
     const upstreamPromise = dispatchHoldingLease(startLease, () => fetch(`${cfg.lmStudioBaseUrl}/chat/completions`, backendInit({
@@ -1719,6 +1720,9 @@ export async function runChatCompletion(
     const { promptTokens, completionTokens } = usageMetadata;
     metricPrompt = promptTokens;
     metricCompletion = completionTokens;
+    metricCachedPrompt = parsed.hasReportedUsage
+      ? (usageMetadata.cacheReadInputTokens ?? parsed.timingsCacheReadTokens)
+      : null;
     // C3 / M1: the model label is canonModel (computed once at the top via canonicalizeModelTrusted,
     // EXACTLY as the HTTP path does) — a trusted catalogue/allow-list id or "unknown"/"none", never a
     // raw user string. No second per-path canonicalization here.
@@ -1822,7 +1826,14 @@ export async function runChatCompletion(
     // Codex round 7: quota and credit reconciliation are attempted independently, so a failed
     // quota write never skips the credit reconciliation (and vice versa).
     try {
-      recordUsage(principal.alias, actualTokens, Date.now(), reservation);
+      const tpmTokens = computeOwnerTpmTokens({
+        tier: principal.tier,
+        totalTokens: actualTokens,
+        promptTokens: metricPrompt,
+        completionTokens: metricCompletion,
+        cachedPromptTokens: metricCachedPrompt,
+      });
+      recordUsage(principal.alias, actualTokens, Date.now(), reservation, { tpmTokens });
     } catch (error) {
       console.error("ask quota reconciliation failed", { request_id: inferenceRequestId, alias: principal.alias, reason: error instanceof Error ? error.name : "unknown" });
     }

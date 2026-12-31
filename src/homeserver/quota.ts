@@ -304,6 +304,62 @@ export function checkQuota(
 
 // ─── Post-call reconciliation ────────────────────────────────────────────────────────
 
+export interface RecordUsageOptions {
+  /**
+   * Optional override for the 60s in-memory TPM sliding-window charge (INFER-784).
+   * Clamped to [0, actualTokens] so confirmed prefix-cached prompt tokens can be discounted
+   * from owner TPM without ever altering RPM, the persisted daily budget, or credits.
+   */
+  tpmTokens?: number;
+}
+
+/**
+ * Compute the post-call 60s TPM sliding-window token charge (INFER-784).
+ *
+ * Owner-tier calls may discount backend-confirmed prefix-cached prompt tokens so warm
+ * multi-turn sessions are not artificially rate-limited by repeated system prompts or tool
+ * schemas. Guest-tier calls, missing/invalid prompt bounds, and completion tokens are NEVER
+ * discounted (fail-closed).
+ */
+export function computeOwnerTpmTokens(input: {
+  tier: string;
+  totalTokens: number;
+  promptTokens: number | null;
+  completionTokens: number | null;
+  cachedPromptTokens: number | null | undefined;
+}): number {
+  const { tier, totalTokens, promptTokens, completionTokens, cachedPromptTokens } = input;
+  if (tier !== "owner") return totalTokens;
+  if (!Number.isSafeInteger(totalTokens) || totalTokens <= 0) return totalTokens;
+  if (
+    cachedPromptTokens === null ||
+    cachedPromptTokens === undefined ||
+    !Number.isSafeInteger(cachedPromptTokens) ||
+    cachedPromptTokens <= 0
+  ) {
+    return totalTokens;
+  }
+
+  const validPrompt =
+    promptTokens !== null && Number.isSafeInteger(promptTokens) && promptTokens >= 0
+      ? promptTokens
+      : null;
+  const validCompletion =
+    completionTokens !== null && Number.isSafeInteger(completionTokens) && completionTokens >= 0
+      ? completionTokens
+      : null;
+
+  // Fail closed unless completionTokens is confirmed (completion tokens are never discounted).
+  if (validCompletion === null) return totalTokens;
+
+  const nonCompletionTokens = Math.max(0, totalTokens - validCompletion);
+  const maxDiscount =
+    validPrompt !== null ? Math.min(validPrompt, nonCompletionTokens) : nonCompletionTokens;
+
+  const discount = Math.min(cachedPromptTokens, maxDiscount);
+  return Math.max(0, totalTokens - discount);
+}
+
 /**
  * Commit actual usage after a call completes.
  *
@@ -319,14 +375,20 @@ export function recordUsage(
   alias: string,
   actualTokens: number,
   now: number = Date.now(),
-  reservation?: QuotaReservation
+  reservation?: QuotaReservation,
+  options?: RecordUsageOptions
 ): void {
+  const safeActual = Number.isFinite(actualTokens) ? Math.max(0, Math.trunc(actualTokens)) : 0;
+  const tpmTokens =
+    options?.tpmTokens !== undefined && Number.isFinite(options.tpmTokens)
+      ? Math.max(0, Math.min(safeActual, Math.trunc(options.tpmTokens)))
+      : safeActual;
   const ring = windows.get(alias);
   if (reservation) {
     // Reconcile the specific admitted event by id.
     if (ring) {
       const ev = ring.find((e) => e.id === reservation.eventId);
-      if (ev) ev.tokens = actualTokens;
+      if (ev) ev.tokens = tpmTokens;
     }
     // Daily was reserved (debited) at admission; adjust by the over/under-reservation only.
     adjustDaily(alias, reservation.day, actualTokens - reservation.reservedDaily);
@@ -335,7 +397,7 @@ export function recordUsage(
 
   // Legacy path: reconcile the latest in-window event, then add actual to the daily total.
   if (ring && ring.length > 0) {
-    ring[ring.length - 1]!.tokens = actualTokens;
+    ring[ring.length - 1]!.tokens = tpmTokens;
   }
   quotaDb()
     .prepare(
