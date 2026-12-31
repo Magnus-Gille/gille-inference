@@ -185,7 +185,7 @@ const ASK_DESCRIPTION =
   "Successful calls return the model text plus structuredContent {model,text,finish_reason,truncated,metered,usage}. " +
   "A token-limit finish (finish_reason=length) returns isError:true while preserving the partial text in content and the same structuredContent; the truncated call is already metered and any retry is a new billable call. " +
   "Any other failure returns isError:true with the reason as text and the cause in _meta {m5_code, retryable, retry_after_seconds}, plus busy_reason for server_busy; rate limits also include quota details {reason, scope, window, limit, requested, counted, retry_after_seconds}. Isolated keys also receive used_before; shared static tiers do not. Retry only when retryable is true, after retry_after_seconds when given. " +
-  "For multi-section work that must finish inside max_tokens, opt into output_profile='complete-within-budget'; it prioritizes structural completion and uses low reasoning effort on gpt-oss unless reasoning_effort is explicitly specified. " +
+  "For multi-section work that must finish inside max_tokens, opt into output_profile='complete-within-budget'; it prioritizes structural completion and uses low reasoning effort on gpt-oss, muse-glimmer-1.5, and nemochonk-nano models unless reasoning_effort is explicitly specified. " +
   "Pass optional reasoning_effort ('none'|'low'|'medium'|'high') to control thinking depth on models that support it (e.g. 'none' disables thinking on qwen4-35b-a3b-loom). " +
   "If a model produces completion tokens but returns empty final content (e.g. reasoning consumed the output), ask returns isError:true with _meta.m5_code='empty_completion_output' (retryable:false, metered) while preserving structuredContent. " +
   "Use this liberally for bounded work to save cost and keep data local. " +
@@ -219,8 +219,9 @@ const COMPLETE_WITHIN_BUDGET_SYSTEM =
   "never omit a required section or stop mid-sentence. Once all requested sections or the requested verdict are present, " +
   "stop immediately; do not re-evaluate, restate, or reopen resolved points. Answer directly without a preamble.";
 
-function supportsReasoningEffort(model: string): boolean {
-  return /^gpt-oss(?:-|$)/i.test(model);
+/** Model families that default to reasoning_effort="low" under output_profile="complete-within-budget". */
+function defaultsLowReasoningEffortForBudget(model: string): boolean {
+  return /^(?:gpt-oss|muse-glimmer-1\.5|nemochonk-nano)(?:-|$)/i.test(model);
 }
 const MAX_SAFE_ROOT_COUNT = MAX_BLIND_CONTEXT_ROOTS;
 const STRUCTURED_LIST_MODELS_MIN_M5_CLIENT_VERSION = [1, 2, 1] as const;
@@ -2339,7 +2340,7 @@ async function callTool(
       } : {}),
       reasoningEffort:
         reasoningEffort ??
-        (outputProfile === COMPLETE_WITHIN_BUDGET_PROFILE && supportsReasoningEffort(model)
+        (outputProfile === COMPLETE_WITHIN_BUDGET_PROFILE && defaultsLowReasoningEffortForBudget(model)
           ? "low"
           : undefined),
     }, ctx.hostMemoryAdmission, modelFailureBackoffFor(ctx.controller, ctx.principal));

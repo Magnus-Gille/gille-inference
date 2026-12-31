@@ -713,7 +713,8 @@ the gateway, so the same **credit metering** (`reserveCredits`/`reconcileCredits
   The existing `m5 ask` JSON-stdin client and generic MCP bridge forward it without an upgrade.
   `output_profile: "complete-within-budget"` is an opt-in profile for bounded multi-section work:
   it adds a hard structural-completion instruction and requests low reasoning effort from
-  `gpt-oss` (unless `reasoning_effort` is explicitly supplied) so required sections retain output budget.
+  `gpt-oss`, `muse-glimmer-1.5`, and `nemochonk-nano` (unless `reasoning_effort` is explicitly
+  supplied) so required sections retain output budget.
   Other models receive only the completion instruction, appended after any caller-supplied system text.
   The profile never hides `finish_reason="length"`: truncation still returns `isError:true` with the
   paid partial content, and it never retries a metered call. For bounded reviews it also requires

@@ -460,4 +460,71 @@ describe("MCP ask reasoning opt-in (#441)", () => {
     const sentOverride = JSON.parse(upstreamBodies[idx]!) as Record<string, unknown>;
     expect(sentOverride["reasoning_effort"]).toBe("none");
   });
+
+  it.each([
+    "muse-glimmer-1.5-30b-thinkingless",
+    "muse-glimmer-1.5-30b",
+    "MUSE-GLIMMER-1.5-30B",
+    "nemochonk-nano-95b-a7b-gufo",
+    "nemochonk-nano-95b-a7b",
+    "gpt-oss-120b",
+  ])("INFER-783: output_profile='complete-within-budget' defaults %s to reasoning_effort 'low'", async (model) => {
+    const idx = upstreamBodies.length;
+    const res = await ask(model, `budget-low-default-783-${model}`, { output_profile: "complete-within-budget" });
+    expect(res.result.isError).toBe(false);
+    expect(upstreamBodies).toHaveLength(idx + 1);
+    const sent = JSON.parse(upstreamBodies[idx]!) as Record<string, unknown>;
+    expect(sent["model"]).toBe(model);
+    expect(sent["reasoning_effort"]).toBe("low");
+  });
+
+  it.each(["high", "none"])(
+    "INFER-783: explicit reasoning_effort '%s' overrides the 'low' default on muse-glimmer-1.5-30b-thinkingless",
+    async (effort) => {
+      const idx = upstreamBodies.length;
+      const res = await ask("muse-glimmer-1.5-30b-thinkingless", `budget-explicit-783-${effort}`, {
+        output_profile: "complete-within-budget",
+        reasoning_effort: effort,
+      });
+      expect(res.result.isError).toBe(false);
+      expect(upstreamBodies).toHaveLength(idx + 1);
+      const sent = JSON.parse(upstreamBodies[idx]!) as Record<string, unknown>;
+      expect(sent["model"]).toBe("muse-glimmer-1.5-30b-thinkingless");
+      expect(sent["reasoning_effort"]).toBe(effort);
+    },
+  );
+
+  it.each([
+    "muse-glimmer-1.5-30b-thinkingless",
+    "nemochonk-nano-95b-a7b-gufo",
+  ])("INFER-783: omitting output_profile leaves reasoning_effort unset for %s", async (model) => {
+    const idx = upstreamBodies.length;
+    const res = await ask(model, `no-profile-783-${model}`, {});
+    expect(res.result.isError).toBe(false);
+    expect(upstreamBodies).toHaveLength(idx + 1);
+    const sent = JSON.parse(upstreamBodies[idx]!) as Record<string, unknown>;
+    expect(sent["model"]).toBe(model);
+    expect(sent).not.toHaveProperty("reasoning_effort");
+  });
+
+  it.each([
+    "muse-glimmer-30b",
+    "muse-glimmer-1X5-30b",
+    "muse-glimmer-1.50-30b",
+    "nemochonk-nano2-95b",
+    "not-muse-glimmer-1.5-30b",
+    "qwen4-35b-a3b-loom",
+    "reasoning-default",
+  ])(
+    "INFER-783: output_profile='complete-within-budget' does not add reasoning_effort for %s",
+    async (model) => {
+      const idx = upstreamBodies.length;
+      const res = await ask(model, `budget-no-default-783-${model}`, { output_profile: "complete-within-budget" });
+      expect(res.result.isError).toBe(false);
+      expect(upstreamBodies).toHaveLength(idx + 1);
+      const sent = JSON.parse(upstreamBodies[idx]!) as Record<string, unknown>;
+      expect(sent["model"]).toBe(model);
+      expect(sent).not.toHaveProperty("reasoning_effort");
+    },
+  );
 });
