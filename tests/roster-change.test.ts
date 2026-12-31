@@ -6,6 +6,8 @@ import { join } from "node:path";
 
 import { describe, expect, it, vi } from "vitest";
 
+import { initializeConstitutionalRouteDatabase } from "../src/homeserver/constitutional-route-database.js";
+import { safeValue } from "../src/homeserver/op/journal.js";
 import { PromotionRolledBackError, renderManualEntry, type GufoServingSpec, type LlamaServingSpec } from "../src/homeserver/manual-promotion.js";
 import type { HostSample, ProtectedUnitState } from "../src/homeserver/gate-b-calibration.js";
 import type { MaintenanceWindowOpeningEvidence } from "../src/homeserver/maintenance-window-client.js";
@@ -46,6 +48,7 @@ import {
   llamaPinProblems,
   LLAMASWAP_ORIGIN,
   ownerGitEnv,
+  activeRouteProblem,
   readResidentSets,
   type RosterRecoverWindowDeps,
   type RosterRecoverWindowParams,
@@ -193,11 +196,17 @@ describe("removal config (INFER-750)", () => {
   const TEXT = readFileSync(new URL("../deploy/roster/remove.json", import.meta.url), "utf8");
 
   it("parses the reviewed removal and refuses anything else", () => {
-    expect(parseRosterRemoveConfig(TEXT)).toEqual({ ticket: "INFER-750", action: "remove", model: "qwen35-122b-a10b", windowSeconds: 1800 });
+    expect(parseRosterRemoveConfig(TEXT)).toEqual({
+      ticket: "INFER-773", action: "remove", windowSeconds: 1800,
+      models: ["nemotron-3.5-lightning-30b-a3b", "ornith-1.5-35b", "qwen36-a3b", "muse-glimmer-30b"],
+    });
     const bad = (patch: Record<string, unknown>): string => JSON.stringify({ ...JSON.parse(TEXT), ...patch });
     expect(() => parseRosterRemoveConfig(bad({ action: "replace" }))).toThrow(/action/);
-    expect(() => parseRosterRemoveConfig(bad({ model: "../x" }))).toThrow(/model/);
-    expect(() => parseRosterRemoveConfig(bad({ model: undefined }))).toThrow(/model/);
+    for (const models of [undefined, "a", [], ["../x"], ["a", 1], ["a", "a"], Array.from({ length: 9 }, (_, i) => `m${i}`)]) {
+      expect(() => parseRosterRemoveConfig(bad({ models })), JSON.stringify(models)).toThrow(/models must be/);
+    }
+    expect(() => parseRosterRemoveConfig(bad({ models: Array.from({ length: 5 }, (_, i) => `${i}${"m".repeat(62)}`) }))).toThrow(/300 characters/);
+    expect(() => parseRosterRemoveConfig(bad({ model: "a" }))).toThrow(/unknown field/);
     expect(() => parseRosterRemoveConfig(bad({ windowSeconds: 60 }))).toThrow(/windowSeconds/);
     expect(() => parseRosterRemoveConfig(bad({ spec: "deploy/specs/x.yaml" }))).toThrow(/unknown field/);
     // The change lane never takes a removal, and the other way round.
@@ -221,12 +230,34 @@ describe("removal config (INFER-750)", () => {
     expect(rosterApprovalPinProblems({ ...env, ROSTER_APPROVED_SPEC_SHA12: "c".repeat(12) }, inputs, "a".repeat(40), true)).toEqual(["a spec digest was approved, but this change has no spec"]);
     expect(rosterApprovalPinProblems(env, { ...inputs, configSha256: "d".repeat(64) }, "a".repeat(40), true)).not.toEqual([]);
     const summary = renderRosterSummary({
-      config: parseRosterRemoveConfig(TEXT), model: "qwen35-122b-a10b", verdict: "GO", promoted: true, rolledBack: false,
+      config: parseRosterRemoveConfig(TEXT), model: "a,b", verdict: "GO", promoted: true, rolledBack: false,
       restore: null, residency: [], windowClosed: true, closeError: null, anomaly: null, startError: null, backupId: "manual-promotion-backup-x",
     });
     expect(summary).toContain("- Config before the change: manual-promotion-backup-x.yaml");
     expect(summary).toContain("- Action: remove (weights and runtime stay on disk)");
     expect(summary).toContain("- Removed: yes");
+  });
+});
+
+describe("activeRouteProblem (INFER-773)", () => {
+  it("reads the adopted database that gateway.env names, and refuses one it cannot read", () => {
+    const dir = mkdtempSync(join(tmpdir(), "routes-"));
+    try {
+      const path = join(dir, "m5-routing.db");
+      const env = `HOMESERVER_ROUTING_TABLE_PATH=${path}\n`;
+      initializeConstitutionalRouteDatabase(path, JSON.stringify({ routing: { sql: { model: "gone-1" }, rewrite: { model: null } } }));
+      expect(activeRouteProblem(["gone-2", "gone-1"], env)).toMatch(/still sends sql to gone-1;/);
+      expect(activeRouteProblem(["gone-2"], env)).toBeNull();
+      // op hides a detail over 400 characters, so a long list of routes is shortened.
+      const many = join(dir, "many.json");
+      writeFileSync(many, JSON.stringify({ routing: Object.fromEntries(Array.from({ length: 20 }, (_, i) => [`task-type-${i}`, { model: "nemotron-3.5-lightning-30b-a3b" }])) }));
+      const long = activeRouteProblem(["nemotron-3.5-lightning-30b-a3b"], `HOMESERVER_ROUTING_TABLE_PATH=${many}\n`) ?? "";
+      expect(long).toMatch(/and 17 more;/);
+      expect(safeValue(long)).toBe(long);
+      expect(activeRouteProblem(["gone-2"], `${env}HOMESERVER_ROUTING_TABLE_PATH=${path}.absent\n`)).toMatch(/cannot be read/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
 
@@ -679,8 +710,10 @@ describe("executeRosterWindow state machine (INFER-609)", () => {
     windowProbeBody?: Record<string, unknown>;
     windowProbeStatus?: number;
     promote?: RosterWindowDeps["promoteTransactionally"];
-    /** Remove this model instead of changing the CONFIG entry (INFER-750). */
-    removeModel?: string;
+    /** Remove these models instead of changing the CONFIG entry (INFER-750). */
+    removeModels?: string[];
+    /** What the gateway's routing table says inside the window (INFER-773). */
+    routed?: string;
     remove?: RosterWindowDeps["removeTransactionally"];
     /** Change the resident sets instead (INFER-746), from `liveSets`. */
     residents?: string[][];
@@ -703,9 +736,9 @@ describe("executeRosterWindow state machine (INFER-609)", () => {
     const params: RosterWindowParams = {
       ...(opts.residents !== undefined
         ? { config: { ticket: "INFER-746", action: "residents" as const, sets: opts.residents, ttl: {}, minFreeGib: 20, windowSeconds: 1800 } }
-        : opts.removeModel === undefined
+        : opts.removeModels === undefined
         ? { config, spec, specSha256: "f".repeat(64) }
-        : { config: { ticket: "INFER-750", action: "remove" as const, model: opts.removeModel, windowSeconds: 1800 } }),
+        : { config: { ticket: "INFER-750", action: "remove" as const, models: opts.removeModels, windowSeconds: 1800 } }),
       gatewayOrigin: GATEWAY,
       apiKey: "hs_admin_" + "a".repeat(32),
       ttlSeconds: 1800,
@@ -806,6 +839,7 @@ describe("executeRosterWindow state machine (INFER-609)", () => {
       removeTransactionally,
       residentsTransactionally,
       readResidentSets: () => liveSets,
+      activeRouteProblem: () => opts.routed ?? null,
       promotionPending: () => opts.pendingAfterFail ?? false,
       readUnits: async (units) => {
         readUnitsCalls++;
@@ -1061,20 +1095,20 @@ describe("executeRosterWindow state machine (INFER-609)", () => {
   });
 
   it("removes an entry, then its attestation, and restores the model that was loaded (INFER-750)", async () => {
-    const h = harness({ removeModel: "gone-1", modelsListed: [PREV_MODEL, "gone-1"] });
+    const h = harness({ removeModels: ["gone-1"], modelsListed: [PREV_MODEL, "gone-1"] });
     const res = await h.run();
     expect(res).toMatchObject({
       verdict: "GO", promoted: true, promoteOk: true, attestationWritten: false, attestationRemoved: true, backupId: "b",
       restoreTarget: PREV_MODEL, residency: [], residencyRead: true, windowClosed: true, keySelfRevoked: true,
     });
-    expect(h.removeTransactionally).toHaveBeenCalledWith("gone-1", { restartCommand: ["/usr/bin/systemctl", "restart", "llama-swap"] });
+    expect(h.removeTransactionally).toHaveBeenCalledWith(["gone-1"], { restartCommand: ["/usr/bin/systemctl", "restart", "llama-swap"] });
     expect(h.events.filter((e) => e !== "running")).toEqual(["remove:gone-1", "rm-att:gone-1", "unload", "restore"]);
     expect(h.promoteTransactionally).not.toHaveBeenCalled();
     expect(h.writeAttestation).not.toHaveBeenCalled();
   });
 
   it("does not remove the model that is loaded, and changes nothing (INFER-750)", async () => {
-    const h = harness({ removeModel: PREV_MODEL });
+    const h = harness({ removeModels: ["gone-1", PREV_MODEL], modelsListed: [PREV_MODEL, "gone-1"] });
     const res = await h.run();
     expect(res).toMatchObject({ verdict: "NO-GO", mutated: false, attestationRemoved: false, windowClosed: true });
     expect(res.childError).toContain("is loaded");
@@ -1083,7 +1117,7 @@ describe("executeRosterWindow state machine (INFER-609)", () => {
   });
 
   it("does not start a removal of a model that llama-swap does not list (INFER-750)", async () => {
-    const h = harness({ removeModel: "gone-1", modelsListed: [PREV_MODEL] });
+    const h = harness({ removeModels: ["gone-1"], modelsListed: [PREV_MODEL] });
     const res = await h.run();
     expect(res).toMatchObject({ verdict: "NO-GO", mutated: false, windowClosed: true });
     expect(res.childError).toContain("does not list gone-1");
@@ -1091,15 +1125,32 @@ describe("executeRosterWindow state machine (INFER-609)", () => {
   });
 
   it("keeps the attestation when a removal rolls back, and is NO-GO when it cannot be deleted (INFER-750)", async () => {
-    const back = harness({ removeModel: "gone-1", modelsListed: [PREV_MODEL, "gone-1"], remove: async () => { throw new PromotionRolledBackError("restored"); } });
+    const back = harness({ removeModels: ["gone-1"], modelsListed: [PREV_MODEL, "gone-1"], remove: async () => { throw new PromotionRolledBackError("restored"); } });
     expect(await back.run()).toMatchObject({ verdict: "NO-GO", rolledBack: true, promoted: false, windowClosed: true, residency: [] });
     expect(back.removeAttestation).not.toHaveBeenCalled();
-    const stuck = harness({ removeModel: "gone-1", modelsListed: [PREV_MODEL, "gone-1"], removeAttestation: () => { throw new Error("EROFS"); } });
+    const stuck = harness({ removeModels: ["gone-1"], modelsListed: [PREV_MODEL, "gone-1"], removeAttestation: () => { throw new Error("EROFS"); } });
     expect(await stuck.run()).toMatchObject({ verdict: "NO-GO", promoted: true, attestationRemoved: false });
   });
 
+  it("removes several entries in one go, and is NO-GO when one is unlisted or keeps its attestation (INFER-773)", async () => {
+    const batch = { removeModels: ["gone-1", "gone-2"], modelsListed: [PREV_MODEL, "gone-1", "gone-2"] };
+    const h = harness(batch);
+    expect(await h.run()).toMatchObject({ verdict: "GO", attestationRemoved: true, restoreTarget: PREV_MODEL });
+    expect(h.removeTransactionally).toHaveBeenCalledTimes(1);
+    expect(h.events.filter((e) => e !== "running")).toEqual(["remove:gone-1,gone-2", "rm-att:gone-1", "rm-att:gone-2", "unload", "restore"]);
+    const unlisted = harness({ ...batch, modelsListed: [PREV_MODEL, "gone-1"] });
+    expect(await unlisted.run()).toMatchObject({ verdict: "NO-GO", mutated: false, windowClosed: true });
+    expect(unlisted.removeTransactionally).not.toHaveBeenCalled();
+    const routed = harness({ ...batch, routed: "the gateway's routing table still sends sql to gone-2" });
+    expect(await routed.run()).toMatchObject({ verdict: "NO-GO", mutated: false, windowClosed: true, childError: expect.stringContaining("still sends sql") as string });
+    expect(routed.removeTransactionally).not.toHaveBeenCalled();
+    const left = harness({ ...batch, removeAttestation: (key) => { if (key === "gone-1") throw new Error("EROFS"); } });
+    expect(await left.run()).toMatchObject({ verdict: "NO-GO", promoted: true, attestationRemoved: false });
+    expect(left.removeAttestation).toHaveBeenCalledWith("gone-2");
+  });
+
   it("retains the window when an interrupted removal leaves its recovery record (INFER-750)", async () => {
-    const h = harness({ removeModel: "gone-1", modelsListed: [PREV_MODEL, "gone-1"], remove: async () => { throw new Error("crash"); }, pendingAfterFail: true, windowActiveAfter: true });
+    const h = harness({ removeModels: ["gone-1"], modelsListed: [PREV_MODEL, "gone-1"], remove: async () => { throw new Error("crash"); }, pendingAfterFail: true, windowActiveAfter: true });
     expect(await h.run()).toMatchObject({ verdict: "NO-GO", recoveryNeeded: true, windowClosed: false });
     expect(h.events).not.toContain("unload");
   });

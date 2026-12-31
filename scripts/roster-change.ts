@@ -22,9 +22,9 @@
  *
  *   npx tsx scripts/roster-change.ts --remove [--dry-run …] [--config deploy/roster/remove.json]
  *
- * --remove (INFER-750) takes one entry out of the roster in the same kind of window. It refuses when
- * the model is loaded or the live config still names it elsewhere, deletes its attestation, and
- * leaves the weights and runtime on disk.
+ * --remove (INFER-750) takes one or more entries out of the roster in the same kind of window, with one
+ * restart: all of them or none. It refuses when one is loaded or the live config still names it
+ * elsewhere, deletes their attestations, and leaves the weights and runtimes on disk.
  *
  *   npx tsx scripts/roster-change.ts --residents [--dry-run …] [--config deploy/roster/residents.json]
  *
@@ -90,7 +90,7 @@ import {
   PROMOTION_DEFAULTS,
   PromotionRolledBackError,
   applyResidentChange,
-  removeEntryBlock,
+  removeEntryBlocks,
   residentSetsIn,
   type GufoServingSpec,
   type LlamaServingSpec,
@@ -123,6 +123,7 @@ import {
   residencyMatches,
   resolvedRosterSpec,
   promisedSetsBroken,
+  removedModelsText,
   residentSetsText,
   restorableUnder,
   restoreTargets,
@@ -139,6 +140,8 @@ import {
   type RosterResidentsConfig,
   type RosterServingSpec,
 } from "../src/homeserver/roster-change.js";
+import { loadRoutingTable } from "../src/homeserver/routing-table.js";
+import { ConstitutionalRouteBlockedError } from "../src/homeserver/constitutional-route-database.js";
 import { rootOnlyPathProblem, writableByOthers } from "../src/homeserver/root-only-path.js";
 import { assertKeyShape, checkKey, keyCheckProblems, readMaintenanceKey, type KeyCheck } from "./gate-b-calibration.js";
 import { gateBWarmupRequest } from "../src/homeserver/strix-residency.js";
@@ -810,7 +813,7 @@ async function selfRevoke(gatewayOrigin: string, apiKey: string, alias: string |
   }
 }
 
-/** What the window changes: the entry a reviewed spec describes, one entry to take out, or the resident sets. */
+/** What the window changes: the entry a reviewed spec describes, entries to take out, or the resident sets. */
 export type RosterWindowChange =
   | { config: RosterConfig; spec: RosterServingSpec; specSha256: string }
   | { config: RosterRemoveConfig | RosterResidentsConfig };
@@ -829,6 +832,8 @@ export interface RosterWindowDeps {
   residentsTransactionally: typeof residentsTransactionally;
   /** The resident sets in the llama-swap config on disk right now (INFER-746). */
   readResidentSets: () => string[][];
+  /** Why these models may not leave the roster: the gateway's routing table still sends work to one (INFER-773). */
+  activeRouteProblem: (models: readonly string[]) => string | null;
   promotionPending: () => boolean;
   readUnits: (units: readonly string[]) => Promise<ProtectedUnitState[]>;
   readSample: () => Promise<HostSample>;
@@ -889,7 +894,7 @@ export async function executeRosterWindow(
   const change = "spec" in params ? params : null;
   const removal = config.action === "remove" ? config : null;
   const residents = config.action === "residents" ? config : null;
-  const key = change !== null ? change.spec.key : removal !== null ? removal.model : "the resident sets";
+  const key = change !== null ? change.spec.key : removal !== null ? removedModelsText(removal.models) : "the resident sets";
   const fetchImpl = deps.fetch;
   let windowOpened = false;
   /** Set just before the transaction starts: before it, nothing on the box has changed. */
@@ -947,8 +952,16 @@ export async function executeRosterWindow(
     residency = residencyMatches(before, targets);
     if (residency.length > 0) throw new Error(`residency differs from the window's evidence: ${residency.join("; ")}`);
     // Residency must be the same afterwards, and a removed model cannot be loaded again.
-    if (removal !== null && targets.includes(key)) throw new GateBAbort(`${key} is loaded; not removing it until another model is loaded or none is`);
-    if (removal !== null && !(await listedModels(fetchImpl)).includes(key)) throw new GateBAbort(`llama-swap does not list ${key}; it does not run the config on disk`);
+    if (removal !== null) {
+      const loaded = removal.models.find((model) => targets.includes(model));
+      if (loaded !== undefined) throw new GateBAbort(`${loaded} is loaded; not removing it until another model is loaded or none is`);
+      const listed = await listedModels(fetchImpl);
+      const unlisted = removal.models.find((model) => !listed.includes(model));
+      if (unlisted !== undefined) throw new GateBAbort(`llama-swap does not list ${unlisted}; it does not run the config on disk`);
+      // A route may have been adopted since the preflight looked.
+      const routed = deps.activeRouteProblem(removal.models);
+      if (routed !== null) throw new GateBAbort(routed);
+    }
     if (change?.config.requireToolChoiceNoneStrip === true) {
       const res = await fetchImpl(`${gatewayOrigin}/admin/maintenance/window`, {
         headers: { authorization: `Bearer ${apiKey}` },
@@ -998,11 +1011,11 @@ export async function executeRosterWindow(
         backupId = result.backupPath === "" ? null : result.backupPath;
         promoteOk = true;
         deps.log(promoted ? `resident sets are now ${residentSetsText(residents.sets)}` : "the live config already has these resident sets; proven again");
-      } else if (change === null) {
-        backupId = (await deps.removeTransactionally(key, { restartCommand: RESTART })).backupPath;
+      } else if (removal !== null) {
+        backupId = (await deps.removeTransactionally(removal.models, { restartCommand: RESTART })).backupPath;
         promoted = promoteOk = true;
         deps.log(`${key} removed from the roster`);
-      } else {
+      } else if (change !== null) {
         const result = await deps.promoteTransactionally(change.spec, { replace: change.config.action === "replace", restartCommand: RESTART, maxServed: change.config.maxServed });
         promoted = result.unchanged !== true;
         backupId = result.backupPath === "" ? null : result.backupPath;
@@ -1021,11 +1034,14 @@ export async function executeRosterWindow(
     }
     if (anomaly !== null) throw new Error(`stopping before touching llama-swap again: ${anomaly}`);
     if (promoteOk && removal !== null) {
-      try {
-        deps.removeAttestation(key);
-        attestationRemoved = true;
-      } catch (err) {
-        deps.log(`attestation not removed: ${errorText(err)}`);
+      attestationRemoved = true;
+      for (const model of removal.models) {
+        try {
+          deps.removeAttestation(model);
+        } catch (err) {
+          attestationRemoved = false;
+          deps.log(`attestation of ${model} not removed: ${errorText(err)}`);
+        }
       }
     }
     if (promoteOk && change !== null) {
@@ -1462,6 +1478,24 @@ export function readResidentSets(configPath: string = PROMOTION_DEFAULTS.configP
   }
 }
 
+/**
+ * INFER-773: the gateway keeps following its routing table after a removal, so none of its routes may name
+ * a model that goes. That is the adopted database when gateway.env names one, otherwise the deployed JSON.
+ * Checked whether or not routing by table is switched on; a table that cannot be read refuses too.
+ */
+export function activeRouteProblem(models: readonly string[], envText: string): string | null {
+  const path = lastEnvValue(envText, "HOMESERVER_ROUTING_TABLE_PATH") ?? join(dirname(GATEWAY_DEPLOYED_COMMIT_PATH), "docs/m5-routing.json");
+  try {
+    const routes = Object.entries(loadRoutingTable(path).routing).filter(([, route]) => route?.model != null && models.includes(route.model));
+    if (routes.length === 0) return null;
+    const shown = routes.slice(0, 3).map(([task, route]) => `${task} to ${route.model}`); // op hides a longer detail
+    return `the gateway's routing table still sends ${shown.join(", ")}${routes.length > shown.length ? ` and ${routes.length - shown.length} more` : ""}; adopt a reviewed table without it first`;
+  } catch (err) {
+    if (err instanceof ConstitutionalRouteBlockedError) return "the gateway's routing database is blocked, so its routes cannot be checked; resolve the block first";
+    return "the gateway's routing table cannot be read, so a route to a removed model cannot be ruled out";
+  }
+}
+
 /** Read-only checks of a change without a spec: the live config can take it, and the host is as healthy as any change requires. */
 async function staticConfigProblems(config: RosterRemoveConfig | RosterResidentsConfig, configSha256: string, gatewayOrigin: string, envText: string): Promise<{
   problems: string[];
@@ -1481,7 +1515,7 @@ async function staticConfigProblems(config: RosterRemoveConfig | RosterResidents
   let applicable = false;
   let liveSets: string | null = null;
   if (live !== null) try {
-    if (config.action === "remove") removeEntryBlock(live, config.model);
+    if (config.action === "remove") removeEntryBlocks(live, config.models);
     else {
       liveSets = residentSetsText(residentSetsIn(live));
       applyResidentChange(live, config);
@@ -1490,6 +1524,10 @@ async function staticConfigProblems(config: RosterRemoveConfig | RosterResidents
   } catch (err) {
     // Written by our own guard: it names the model id and line numbers, never the config's content.
     problems.push(err instanceof Error ? err.message : "the live config cannot take the change");
+  }
+  if (config.action === "remove") {
+    const routed = activeRouteProblem(config.models, envText);
+    if (routed !== null) problems.push(routed);
   }
   // The gateway may never count on models staying loaded together that llama-swap would evict.
   if (config.action === "residents") try {
@@ -1516,7 +1554,7 @@ async function staticConfigProblems(config: RosterRemoveConfig | RosterResidents
       mode: config.action,
       ticket: config.ticket,
       action: config.action,
-      ...(config.action === "remove" ? { model: config.model, removable: applicable } : { model: residentSetsText(config.sets), applicable, liveSets, minFreeGib: config.minFreeGib }),
+      ...(config.action === "remove" ? { model: removedModelsText(config.models), removable: applicable } : { model: residentSetsText(config.sets), applicable, liveSets, minFreeGib: config.minFreeGib }),
       configSha256,
       rosterSize: live === null ? 0 : existingKeys(live).size,
       gatewayOrigin,
@@ -1530,7 +1568,7 @@ async function staticConfigProblems(config: RosterRemoveConfig | RosterResidents
   };
 }
 
-/** Take one entry out of the roster (INFER-750) or change the resident sets (INFER-746) inside the same verified exclusive window. */
+/** Take entries out of the roster (INFER-750) or change the resident sets (INFER-746) inside the same verified exclusive window. */
 async function mainWithoutSpec(args: string[], action: "remove" | "residents"): Promise<void> {
   const text = readFileSync(resolve(process.cwd(), flag("--config", args) ?? (action === "remove" ? DEFAULT_REMOVE_CONFIG : DEFAULT_RESIDENTS_CONFIG)), "utf8");
   const config = action === "remove" ? parseRosterRemoveConfig(text) : parseRosterResidentsConfig(text);
@@ -1579,7 +1617,7 @@ async function mainWithoutSpec(args: string[], action: "remove" | "residents"): 
     throw new Error(`preflight failed: ${pre.problems.join("; ")}`);
   }
   const baseline: GuardBaseline = { oomKill: pre.sample.oomKill!, protectedUnits: pre.units.filter((u) => u.unit !== "llama-swap.service") };
-  await runWindow({ config, gatewayOrigin, apiKey, ttlSeconds, baseline }, config.action === "remove" ? config.model : "resident sets", summary, outDir, fetchImpl);
+  await runWindow({ config, gatewayOrigin, apiKey, ttlSeconds, baseline }, config.action === "remove" ? removedModelsText(config.models) : "resident sets", summary, outDir, fetchImpl);
 }
 
 export async function main(): Promise<void> {
@@ -1682,6 +1720,7 @@ async function runWindow(
       removeTransactionally,
       residentsTransactionally,
       readResidentSets,
+      activeRouteProblem: (models) => activeRouteProblem(models, readFileSync(GATEWAY_ENV, "utf8")),
       promotionPending,
       readUnits,
       readSample,

@@ -21,7 +21,7 @@
  *    surfaced in the manifest; they are the only non-evidence input.
  *  - MISSING DATA IS SURFACED, NEVER GUESSED. A routable task type with no evidence, or a model
  *    whose overall pass-rate cannot be asserted (< minSamples), emits an explicit null + a reason
- *    (e.g. the qwen36-a3b `overallPass` hole pending a fresh cartography). An operator may add a
+ *    (an `overallPass` hole pending a fresh cartography). An operator may add a
  *    fresh manual evaluation later — this generator consumes that evidence and never schedules or
  *    mutates an evaluation.
  *  - FAIL-SAFE: an unknown/absent route escalates to a frontier model, never a blank local id.
@@ -63,11 +63,6 @@ export const MODEL_META: Record<string, ModelMeta> = {
     role: "solid but slower; reasons efficiently. multimodal-capable.",
     unsafeFor: [],
   },
-  "qwen36-a3b": {
-    thinking: false,
-    role: "Qwen3.6-35B-A3B non-thinking MoE workhorse (2026-07-02 upgrade of 3.5).",
-    unsafeFor: [],
-  },
   "qwen38-27b": {
     thinking: true,
     role: "dense multimodal release candidate with native MTP; explicit use until task evidence qualifies routing.",
@@ -95,6 +90,14 @@ export const MODEL_META: Record<string, ModelMeta> = {
   },
 };
 
+/**
+ * Models that left the roster (INFER-750, INFER-773). Their ledger rows remain, and without a live model
+ * list to filter by they could otherwise win a route again.
+ */
+const RETIRED_MODEL_IDS: ReadonlySet<string> = new Set([
+  "qwen35-122b-a10b", "nemotron-3.5-lightning-30b-a3b", "ornith-1.5-35b", "qwen36-a3b", "muse-glimmer-30b",
+]);
+
 // ── Model family map (issue #48) ──────────────────────────────────────────────────
 //
 // Family-diversity is a no-self-grading rule for anchored-calibration.ts: an adjudicator/judge whose
@@ -115,7 +118,6 @@ export const MODEL_META: Record<string, ModelMeta> = {
 export const MODEL_FAMILY: Record<string, string> = {
   mellum: "mellum",
   "qwen3-coder-next-80b": "qwen",
-  "qwen36-a3b": "qwen",
   "qwen38-27b": "qwen",
   "qwen4-35b-a3b": "qwen",
   "qwen4-35b-a3b-loom": "qwen",
@@ -325,7 +327,7 @@ export function selectRoutingEntry(
 ): GeneratedRoutingEntry {
   // INFER-685 / INFER-760: a Loom entry stays explicit-only unless that specific model is approved for the lane.
   const forTypeAll = rows.filter(
-    (r) => r.taskType === taskType && (!LOOM_MODEL_IDS.has(r.modelId) || isLoomRoutingApproved(r.modelId, taskType)),
+    (r) => r.taskType === taskType && !RETIRED_MODEL_IDS.has(r.modelId) && (!LOOM_MODEL_IDS.has(r.modelId) || isLoomRoutingApproved(r.modelId, taskType)),
   );
   const forType = servableModelIds
     ? forTypeAll.filter((r) => servableModelIds.has(r.modelId))
@@ -566,7 +568,7 @@ export interface EvidenceSummary {
   ledgerRows: number;
   /** Total verdict-relevant attempts across ALL rows (incl. excluded types) — reported for transparency. */
   ledgerAttempts: number;
-  /** Attempts on ROUTABLE task types only — the clobber guard keys on this, not the total. */
+  /** Attempts on ROUTABLE task types by models that are not retired — the clobber guard keys on this, not the total. */
   routableAttempts: number;
   taskTypesWithEvidence: number;
   routableTaskTypes: number;
@@ -575,7 +577,7 @@ export interface EvidenceSummary {
 /**
  * Summarise how much evidence backs a generation — lets the script refuse to clobber on empty data.
  * `routableAttempts`/`taskTypesWithEvidence` count ONLY routable task types, so evidence for excluded
- * types (other / deep-research roles) can never masquerade as routable coverage and slip past the guard.
+ * types (other / deep-research roles) or from retired models can never masquerade as routable coverage and slip past the guard.
  */
 export function summarizeEvidence(inputs: Pick<GenerateInputs, "verdicts" | "routableTaskTypes">): EvidenceSummary {
   const types = resolveRoutableTypes(inputs.verdicts, inputs.routableTaskTypes);
@@ -585,7 +587,7 @@ export function summarizeEvidence(inputs: Pick<GenerateInputs, "verdicts" | "rou
   let routableAttempts = 0;
   for (const r of inputs.verdicts) {
     attempts += r.attempts;
-    if (routableSet.has(r.taskType)) {
+    if (routableSet.has(r.taskType) && !RETIRED_MODEL_IDS.has(r.modelId)) {
       withEvidence.add(r.taskType);
       routableAttempts += r.attempts;
     }
