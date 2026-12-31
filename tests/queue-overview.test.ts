@@ -25,9 +25,9 @@ describe("queue overview (INFER-753)", () => {
       evals: { status: "ok", paused: true, plans_total: 2, plans: [plan("live-b", "waiting"), plan("live-a", "queued")], planned: [{ action: "resume", at: S + 2400 }, { action: "pause", at: S - 1 }] },
     }), {
       ...idle,
-      ask: [{ state: "running", tasks: 10, done: 4, createdAt: at(S - 50), startedAt: at(S - 40) }],
-      delegate: [{ state: "queued", createdAt: at(S - 10), startedAt: null }],
-      image: { total: 2, jobs: [{ model: "krea", state: "queued", createdAt: at(S - 9) }] },
+      ask: [{ state: "running", tasks: 10, done: 4, createdAt: at(S - 50), startedAt: at(S - 40), client: "munin-memory" }],
+      delegate: [{ state: "queued", createdAt: at(S - 10), startedAt: null, client: null }],
+      image: { total: 2, jobs: [{ model: "krea", state: "queued", createdAt: at(S - 9), client: "<b>x</b>" }] },
       codeLoopActive: true, modelCalls: { running: 1, waiting: 2 },
     }, NOW);
     expect(out.items.map((i) => [i.source, i.name, i.state, i.waitsFor])).toEqual([
@@ -37,6 +37,8 @@ describe("queue overview (INFER-753)", () => {
       ["delegate", null, "waiting", null], ["image", "krea", "waiting", null],
     ]);
     expect(out.items[0]).toMatchObject({ startedAt: at(S - 60), endsBy: at(S + 3600) });
+    // INFER-805: the owner's project; null when nobody named one, or for an odd value.
+    expect(out.items.map((i) => i.client)).toEqual([null, "munin-memory", null, null, null, null, null, null, null]);
     expect(out.items[1]!.progress).toEqual({ done: 4, total: 10 });
     expect(out.total).toBe(11); // one more heavy job and one more image job than listed
     expect(out.modelCalls).toEqual({ running: 1, waiting: 2 });
