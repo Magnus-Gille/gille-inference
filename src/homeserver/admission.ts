@@ -63,11 +63,32 @@ function sameHold(a: ModelHoldFor, b: ModelHoldFor): boolean {
   return "key" in a ? "key" in b && a.key === b.key : "model" in b && a.model === b.model;
 }
 
+export function effectiveModelCap(
+  maxInflight: number,
+  model: string | null | undefined,
+  modelMaxInflight?: Readonly<Record<string, number>> | ReadonlyMap<string, number>,
+  defaultModelMaxInflight?: number,
+): number {
+  let raw: number | undefined;
+  if (model !== null && model !== undefined && modelMaxInflight !== undefined) {
+    if (modelMaxInflight instanceof Map) {
+      raw = modelMaxInflight.get(model);
+    } else if (Object.hasOwn(modelMaxInflight, model)) {
+      raw = (modelMaxInflight as Readonly<Record<string, number>>)[model];
+    }
+  }
+  return Math.min(maxInflight, raw ?? defaultModelMaxInflight ?? maxInflight);
+}
+
 export interface AdmissionState {
   maxInflight: number;
   inflight: number; // total slots in use across both lanes
   ownerQueued: number; // owner requests parked waiting for a slot
   activeModel: string | null;
+  /** Optional per-request active count for req.requestedModel (defaults to 0 in admit()). */
+  modelInflight?: number;
+  /** Optional effective cap for req.requestedModel (defaults to maxInflight in admit()). */
+  modelMaxInflight?: number;
   /**
    * Bench / maintenance mode (issue #108). When true, GUEST admission is refused outright
    * (503 + Retry-After) regardless of free slots, while OWNER traffic proceeds normally
@@ -392,8 +413,12 @@ export function admit(
     return { decision: "reject", status: 503, retryAfterSeconds, reason: "key_parallel_cap", wouldSwapModel };
   }
 
-  // Rule 2 — free slot.
-  if (state.inflight < state.maxInflight) {
+  // Rule 2 — free slot (both global and per-model).
+  const modelCap = state.modelMaxInflight === undefined
+    ? state.maxInflight
+    : Math.min(state.maxInflight, state.modelMaxInflight);
+  const modelActive = state.modelInflight ?? 0;
+  if (state.inflight < state.maxInflight && modelActive < modelCap) {
     return { decision: "admit", wouldSwapModel };
   }
 
@@ -439,6 +464,7 @@ interface SlotMeta {
   keyId: string | null;
   client: string | null;
   model: string | null;
+  requestedModel: string | null;
   route: string | null;
   admittedAtMs: number;
   queued: boolean;
@@ -469,6 +495,7 @@ function slotMeta(id: number, req: AdmissionRequest, admittedAtMs: number, queue
     // or if a caller passes `client`.
     client: activityLane === "owner" ? (req.client ?? null) : null,
     model: req.displayModel !== undefined ? req.displayModel : req.requestedModel,
+    requestedModel: req.requestedModel,
     route: req.route ?? null,
     admittedAtMs,
     queued,
@@ -559,9 +586,15 @@ export class AdmissionController {
   private readonly lanes: AdmissionController[] = [];
   /** Name of this controller when it is a linked lane, for the occupancy view (INFER-638). */
   private readonly laneName: string;
+  /** Per-model concurrent in-flight request caps (INFER-792). */
+  private readonly modelMaxInflight: Map<string, number>;
+  /** Default per-model concurrent in-flight cap for unlisted/null models (INFER-792). */
+  private readonly defaultModelMaxInflight: number | undefined;
 
   constructor(cfg: {
     maxInflight: number;
+    modelMaxInflight?: Record<string, number>;
+    defaultModelMaxInflight?: number;
     ownerQueueMaxMs: number;
     retryAfterAtCapSeconds: number;
     maintenanceRetryAfterSeconds?: number;
@@ -592,6 +625,22 @@ export class AdmissionController {
       this.keyInflight = this.maintenanceSource.keyInflight;
     }
     this.maxInflight = cfg.maxInflight;
+    this.modelMaxInflight = new Map<string, number>();
+    if (cfg.modelMaxInflight !== undefined) {
+      for (const [model, cap] of Object.entries(cfg.modelMaxInflight)) {
+        if (model === "" || !Number.isSafeInteger(cap) || cap < 1) {
+          throw new RangeError("modelMaxInflight entries must map non-empty model ids to positive safe integers");
+        }
+        this.modelMaxInflight.set(model, cap);
+      }
+    }
+    if (
+      cfg.defaultModelMaxInflight !== undefined &&
+      (!Number.isSafeInteger(cfg.defaultModelMaxInflight) || cfg.defaultModelMaxInflight < 1)
+    ) {
+      throw new RangeError("defaultModelMaxInflight must be a positive safe integer");
+    }
+    this.defaultModelMaxInflight = cfg.defaultModelMaxInflight;
     this.ownerQueueMaxMs = cfg.ownerQueueMaxMs;
     this.retryAfterAtCapSeconds = cfg.retryAfterAtCapSeconds;
     this.maintenanceRetryAfterSeconds =
@@ -705,9 +754,14 @@ export class AdmissionController {
     const hasKeyId = req.keyId !== undefined && req.keyId !== "";
     const ownKeyInflight = req.keyId !== undefined ? (this.keyInflight.get(req.keyId) ?? 0) : 0;
     const state = this.state();
+    // A free slot that would evict a model at work counts as taken.
+    const baseState = this.slotFree() ? state : { ...state, inflight: state.maxInflight };
     const baseDecision = admit(
-      // A free slot that would evict a model at work counts as taken.
-      this.slotFree() ? state : { ...state, inflight: state.maxInflight },
+      {
+        ...baseState,
+        modelInflight: this.activeForModel(req.requestedModel),
+        modelMaxInflight: this.effectiveModelCap(req.requestedModel),
+      },
       { ...req, keyMaxParallel: liveKeyMaxParallel, keyInflight: Math.max(req.keyInflight, ownKeyInflight) },
       {
         ownerQueueMaxMs: this.ownerQueueMaxMs,
@@ -801,7 +855,7 @@ export class AdmissionController {
     this.inflight++;
     const id = this.nextOccupancyId++;
     this.slots.set(id, {
-      id, kind: "background", lane: null, activityLane: null, key: null, keyId: null, client: null, model: null, route: "background",
+      id, kind: "background", lane: null, activityLane: null, key: null, keyId: null, client: null, model: null, requestedModel: null, route: "background",
       admittedAtMs: this.now(), queued: false,
     });
     let released = false;
@@ -938,6 +992,37 @@ export class AdmissionController {
         i++;
         continue;
       }
+      if (!this.modelSlotFree(w.req.requestedModel)) {
+        // This model is at its per-model cap; leave waiter queued and scan ahead (no HoL blocking).
+        i++;
+        continue;
+      }
+      // Preserve headroom for earlier waiters on the same key blocked by their per-model caps:
+      // sum min(earlierCountForModel, effectiveModelCap(model)) across distinct models so
+      // releasing any of those blocked models cannot starve an earlier waiter or lose its turn.
+      if (w.keyId !== undefined && w.keyId !== "") {
+        let earlierByModel: Map<string | null, number> | null = null;
+        for (let j = 0; j < i; j++) {
+          const earlier = this.ownerWaiters[j]!;
+          if (earlier.keyId === w.keyId) {
+            if (earlierByModel === null) earlierByModel = new Map();
+            earlierByModel.set(
+              earlier.req.requestedModel,
+              (earlierByModel.get(earlier.req.requestedModel) ?? 0) + 1,
+            );
+          }
+        }
+        if (earlierByModel !== null) {
+          let reserved = 0;
+          for (const [model, count] of earlierByModel) {
+            reserved += Math.min(count, this.effectiveModelCap(model));
+          }
+          if (currentKeyInflight + reserved >= liveCap) {
+            i++;
+            continue;
+          }
+        }
+      }
       // Admit this waiter.
       this.ownerWaiters.splice(i, 1);
       w.cleanup();
@@ -978,6 +1063,22 @@ export class AdmissionController {
     while (this.rejectionBuckets.length > 0 && this.rejectionBuckets[0].startMs + REJECTION_BUCKET_MS <= cutoff) {
       this.rejectionBuckets.shift();
     }
+  }
+
+  private activeForModel(model: string | null): number {
+    let count = 0;
+    for (const s of this.slots.values()) {
+      if (s.kind === "request" && s.requestedModel === model) count++;
+    }
+    return count;
+  }
+
+  private effectiveModelCap(model: string | null): number {
+    return effectiveModelCap(this.maxInflight, model, this.modelMaxInflight, this.defaultModelMaxInflight);
+  }
+
+  private modelSlotFree(model: string | null): boolean {
+    return this.activeForModel(model) < this.effectiveModelCap(model);
   }
 
   /** Read-only count of currently admitted gateway requests targeting `model`. */
@@ -1027,7 +1128,7 @@ export class AdmissionController {
       }
     }
     const held = this.activeModelHold();
-    const slotFree = this.slotFree() && (isOwner
+    const slotFree = this.slotFree() && this.modelSlotFree(model) && (isOwner
       ? scope !== "exclusive" && (held === null || holdServes(held.serves, model, keyId))
       : scope === "off" && held === null);
     const fence = scope !== "exclusive" && held !== null ? "model_hold" : scope;

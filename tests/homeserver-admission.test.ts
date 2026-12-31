@@ -974,3 +974,402 @@ describe("Retry-After while a key keeps being refused (INFER-640)", () => {
     expect((await refuse("guest-a", { keyMaxParallel: 0 })).clientMessage).toMatch(/limit is 0.*Retrying will not help/);
   });
 });
+
+describe("INFER-792 per-model capacity in admit() and AdmissionController", () => {
+  it("admit() enforces modelInflight < min(maxInflight, modelMaxInflight) and fails closed on 0", () => {
+    const cfg = { ownerQueueMaxMs: 5000, retryAfterAtCapSeconds: 2 };
+    const guestReq = reqFor("guest", { requestedModel: "muse", keyMaxParallel: 4 });
+    const ownerReq = reqFor("owner", { requestedModel: "muse", keyMaxParallel: 4 });
+
+    // Room in both global and model -> admit
+    expect(
+      admit(
+        { maxInflight: 4, inflight: 1, ownerQueued: 0, activeModel: "loom", modelInflight: 0, modelMaxInflight: 1 },
+        guestReq,
+        cfg,
+      ).decision,
+    ).toBe("admit");
+
+    // Global free (1/4) but model full (1/1) -> guest rejects at_capacity, owner queues
+    const guestRefused = admit(
+      { maxInflight: 4, inflight: 1, ownerQueued: 0, activeModel: "muse", modelInflight: 1, modelMaxInflight: 1 },
+      guestReq,
+      cfg,
+    );
+    expect(guestRefused).toMatchObject({ decision: "reject", status: 503, reason: "at_capacity" });
+    expect(
+      admit(
+        { maxInflight: 4, inflight: 1, ownerQueued: 0, activeModel: "muse", modelInflight: 1, modelMaxInflight: 1 },
+        ownerReq,
+        cfg,
+      ),
+    ).toMatchObject({ decision: "queue", maxWaitMs: 5000 });
+
+    // Clamps modelMaxInflight > maxInflight
+    expect(
+      admit(
+        { maxInflight: 2, inflight: 2, ownerQueued: 0, activeModel: "loom", modelInflight: 2, modelMaxInflight: 4 },
+        guestReq,
+        cfg,
+      ),
+    ).toMatchObject({ decision: "reject", reason: "at_capacity" });
+
+    // Fails closed when modelMaxInflight is 0
+    expect(
+      admit(
+        { maxInflight: 4, inflight: 0, ownerQueued: 0, activeModel: null, modelInflight: 0, modelMaxInflight: 0 },
+        guestReq,
+        cfg,
+      ),
+    ).toMatchObject({ decision: "reject", reason: "at_capacity" });
+  });
+
+  it("enforces per-model caps under global cap 4: unlisted caps at 1 while loom admits 3 more", async () => {
+    const ctrl = new AdmissionController({
+      maxInflight: 4,
+      defaultModelMaxInflight: 1,
+      modelMaxInflight: { loom: 4, gufo: 4 },
+      ownerQueueMaxMs: 5000,
+      retryAfterAtCapSeconds: 2,
+    });
+    const rMuse1 = await ctrl.acquire(reqFor("owner", { keyId: "o1", keyMaxParallel: 4, requestedModel: "muse" }));
+    // 2nd guest on muse gets 503 at_capacity even though 3 global slots are free
+    await expect(
+      ctrl.acquire(reqFor("guest", { keyId: "g1", keyMaxParallel: 4, requestedModel: "muse" })),
+    ).rejects.toMatchObject({ reason: "at_capacity" });
+    // 2nd owner on muse queues
+    let muse2Admitted = false;
+    const muse2Promise = ctrl
+      .acquire(reqFor("owner", { keyId: "o2", keyMaxParallel: 4, requestedModel: "muse" }))
+      .then((rel) => {
+        muse2Admitted = true;
+        return rel;
+      });
+    await Promise.resolve();
+    expect(muse2Admitted).toBe(false);
+    // Loom still admits 3 concurrent requests filling global cap 4
+    const rLoom1 = await ctrl.acquire(reqFor("owner", { keyId: "o3", keyMaxParallel: 4, requestedModel: "loom" }));
+    const rLoom2 = await ctrl.acquire(reqFor("owner", { keyId: "o3", keyMaxParallel: 4, requestedModel: "loom" }));
+    const rLoom3 = await ctrl.acquire(reqFor("owner", { keyId: "o3", keyMaxParallel: 4, requestedModel: "loom" }));
+    expect(ctrl.snapshot().inflight).toBe(4);
+    expect(muse2Admitted).toBe(false);
+
+    rMuse1();
+    const rMuse2 = await muse2Promise;
+    expect(muse2Admitted).toBe(true);
+    rMuse2();
+    rLoom1();
+    rLoom2();
+    rLoom3();
+  });
+
+  it("avoids head-of-line blocking and prevents starvation when releasing slots", async () => {
+    const ctrl = new AdmissionController({
+      maxInflight: 4,
+      defaultModelMaxInflight: 1,
+      modelMaxInflight: { loom: 4 },
+      ownerQueueMaxMs: 5000,
+      retryAfterAtCapSeconds: 2,
+    });
+    // B1 (cap 1) + A1..A3 (cap 4) active -> inflight = 4
+    const rB1 = await ctrl.acquire(reqFor("owner", { keyId: "kb1", keyMaxParallel: 4, requestedModel: "muse" }));
+    const rA1 = await ctrl.acquire(reqFor("owner", { keyId: "ka1", keyMaxParallel: 4, requestedModel: "loom" }));
+    const rA2 = await ctrl.acquire(reqFor("owner", { keyId: "ka2", keyMaxParallel: 4, requestedModel: "loom" }));
+    const rA3 = await ctrl.acquire(reqFor("owner", { keyId: "ka3", keyMaxParallel: 4, requestedModel: "loom" }));
+
+    // Queue [B2, A4]
+    const order: string[] = [];
+    const pB2 = ctrl.acquire(reqFor("owner", { keyId: "kb2", keyMaxParallel: 4, requestedModel: "muse" })).then((r) => {
+      order.push("B2");
+      return r;
+    });
+    const pA4 = ctrl.acquire(reqFor("owner", { keyId: "ka4", keyMaxParallel: 4, requestedModel: "loom" })).then((r) => {
+      order.push("A4");
+      return r;
+    });
+
+    // Release A1 -> B2 is model-capped, so A4 is admitted immediately (no HoL blocking)
+    rA1();
+    const rA4 = await pA4;
+    expect(order).toEqual(["A4"]);
+
+    // Queue A5 behind B2, then release B1 -> B2 is admitted immediately ahead of A5 (no starvation)
+    const pA5 = ctrl.acquire(reqFor("owner", { keyId: "ka5", keyMaxParallel: 4, requestedModel: "loom" })).then((r) => {
+      order.push("A5");
+      return r;
+    });
+    rB1();
+    const rB2 = await pB2;
+    expect(order).toEqual(["A4", "B2"]);
+
+    rA2();
+    const rA5 = await pA5;
+    expect(order).toEqual(["A4", "B2", "A5"]);
+    rB2();
+    rA3();
+    rA4();
+    rA5();
+  });
+
+  it("preserves global-slot FIFO when A1..A4 fill global cap and queue is [B2, A5]", async () => {
+    const ctrl = new AdmissionController({
+      maxInflight: 4,
+      defaultModelMaxInflight: 1,
+      modelMaxInflight: { loom: 4 },
+      ownerQueueMaxMs: 5000,
+      retryAfterAtCapSeconds: 2,
+    });
+    const rA1 = await ctrl.acquire(reqFor("owner", { keyId: "k1", keyMaxParallel: 4, requestedModel: "loom" }));
+    const rA2 = await ctrl.acquire(reqFor("owner", { keyId: "k2", keyMaxParallel: 4, requestedModel: "loom" }));
+    const rA3 = await ctrl.acquire(reqFor("owner", { keyId: "k3", keyMaxParallel: 4, requestedModel: "loom" }));
+    const rA4 = await ctrl.acquire(reqFor("owner", { keyId: "k4", keyMaxParallel: 4, requestedModel: "loom" }));
+
+    const order: string[] = [];
+    const pB2 = ctrl.acquire(reqFor("owner", { keyId: "kb", keyMaxParallel: 4, requestedModel: "muse" })).then((r) => {
+      order.push("B2");
+      return r;
+    });
+    const pA5 = ctrl.acquire(reqFor("owner", { keyId: "k5", keyMaxParallel: 4, requestedModel: "loom" })).then((r) => {
+      order.push("A5");
+      return r;
+    });
+
+    rA1();
+    const rB2 = await pB2;
+    expect(order).toEqual(["B2"]);
+    rA2();
+    const rA5 = await pA5;
+    expect(order).toEqual(["B2", "A5"]);
+    rB2();
+    rA3();
+    rA4();
+    rA5();
+  });
+
+  it("allows same key queued on full model B to immediately admit free model A when headroom remains", async () => {
+    const ctrl = new AdmissionController({
+      maxInflight: 4,
+      defaultModelMaxInflight: 1,
+      modelMaxInflight: { loom: 4 },
+      ownerQueueMaxMs: 5000,
+      retryAfterAtCapSeconds: 2,
+    });
+    const rB1 = await ctrl.acquire(reqFor("owner", { keyId: "other", keyMaxParallel: 4, requestedModel: "muse" }));
+    // k1 (maxParallel: 2) queues on full model muse
+    const pB2 = ctrl.acquire(reqFor("owner", { keyId: "k1", keyMaxParallel: 2, requestedModel: "muse" }));
+    // First free-model call leaves 1 key slot of headroom for pB2 -> admits immediately
+    const rA1 = await ctrl.acquire(reqFor("owner", { keyId: "k1", keyMaxParallel: 2, requestedModel: "loom" }));
+    expect(ctrl.snapshot().inflight).toBe(2);
+    // Second free-model call would consume k1's last key slot and starve pB2 -> waits behind pB2
+    let a2Admitted = false;
+    const pA2 = ctrl.acquire(reqFor("owner", { keyId: "k1", keyMaxParallel: 2, requestedModel: "loom" })).then((r) => {
+      a2Admitted = true;
+      return r;
+    });
+    await Promise.resolve();
+    expect(a2Admitted).toBe(false);
+    // When muse releases while rA1 is still active, pB2 takes its turn immediately
+    rB1();
+    const rB2 = await pB2;
+    expect(a2Admitted).toBe(false);
+    rA1();
+    const rA2 = await pA2;
+    expect(a2Admitted).toBe(true);
+    rB2();
+    rA2();
+  });
+
+  it("does not starve a key's queued waiter on full model B when keyMaxParallel is 1", async () => {
+    const ctrl = new AdmissionController({
+      maxInflight: 4,
+      defaultModelMaxInflight: 1,
+      modelMaxInflight: { loom: 4 },
+      ownerQueueMaxMs: 5000,
+      retryAfterAtCapSeconds: 2,
+    });
+    const rB1 = await ctrl.acquire(reqFor("owner", { keyId: "other", keyMaxParallel: 4, requestedModel: "muse" }));
+    const order: string[] = [];
+    const pB2 = ctrl.acquire(reqFor("owner", { keyId: "k1", keyMaxParallel: 1, requestedModel: "muse" })).then((r) => {
+      order.push("B2");
+      return r;
+    });
+    // With keyMaxParallel: 1, rA1 must not steal k1's only slot ahead of pB2
+    const pA1 = ctrl.acquire(reqFor("owner", { keyId: "k1", keyMaxParallel: 1, requestedModel: "loom" })).then((r) => {
+      order.push("A1");
+      return r;
+    });
+    await Promise.resolve();
+    expect(order).toEqual([]);
+    // Releasing muse immediately admits pB2 (preserving k1's turn on muse)
+    rB1();
+    const rB2 = await pB2;
+    expect(order).toEqual(["B2"]);
+    rB2();
+    const rA1 = await pA1;
+    expect(order).toEqual(["B2", "A1"]);
+    rA1();
+  });
+
+  it("reserves headroom across multiple distinct blocked models for the same key", async () => {
+    const ctrl = new AdmissionController({
+      maxInflight: 4,
+      defaultModelMaxInflight: 1,
+      modelMaxInflight: { loom: 4 },
+      ownerQueueMaxMs: 5000,
+      retryAfterAtCapSeconds: 2,
+    });
+    const rMuse = await ctrl.acquire(reqFor("owner", { keyId: "other1", keyMaxParallel: 4, requestedModel: "muse" }));
+    const rFoo = await ctrl.acquire(reqFor("owner", { keyId: "other2", keyMaxParallel: 4, requestedModel: "foo" }));
+
+    // k1 (maxParallel: 3) queues pB2 (muse) then pC2 (foo) -> 2 distinct blocked models require 2 reserved slots
+    const pB2 = ctrl.acquire(reqFor("owner", { keyId: "k1", keyMaxParallel: 3, requestedModel: "muse" }));
+    const pC2 = ctrl.acquire(reqFor("owner", { keyId: "k1", keyMaxParallel: 3, requestedModel: "foo" }));
+
+    // rA1 (loom): 0 + 2 < 3 -> admitted immediately, leaving 2 slots for pB2 and pC2
+    const rA1 = await ctrl.acquire(reqFor("owner", { keyId: "k1", keyMaxParallel: 3, requestedModel: "loom" }));
+    // rA2 (loom): 1 + 2 >= 3 -> waits behind pB2 and pC2 so neither can be starved
+    let a2Admitted = false;
+    const pA2 = ctrl.acquire(reqFor("owner", { keyId: "k1", keyMaxParallel: 3, requestedModel: "loom" })).then((r) => {
+      a2Admitted = true;
+      return r;
+    });
+    await Promise.resolve();
+    expect(a2Admitted).toBe(false);
+
+    // Releasing muse admits pB2, then releasing foo admits pC2 immediately while rA1 is still active
+    rMuse();
+    const rB2 = await pB2;
+    rFoo();
+    const rC2 = await pC2;
+    expect(a2Admitted).toBe(false);
+
+    rA1();
+    const rA2 = await pA2;
+    expect(a2Admitted).toBe(true);
+    rB2();
+    rC2();
+    rA2();
+  });
+
+  it("caps requestedModel: null under defaultModelMaxInflight and separates displayModel from requestedModel", async () => {
+    const ctrl = new AdmissionController({
+      maxInflight: 4,
+      defaultModelMaxInflight: 1,
+      modelMaxInflight: { "sdxl-turbo": 2, "image-fast": 4 },
+      ownerQueueMaxMs: 5000,
+      retryAfterAtCapSeconds: 2,
+    });
+    // requestedModel: null with displayModel: "image-flux" shares the null bucket (cap 1)
+    const rNull1 = await ctrl.acquire(
+      reqFor("owner", { keyId: "k1", keyMaxParallel: 4, requestedModel: null, displayModel: "image-flux" }),
+    );
+    await expect(
+      ctrl.acquire(reqFor("guest", { keyId: "g1", keyMaxParallel: 4, requestedModel: null })),
+    ).rejects.toMatchObject({ reason: "at_capacity" });
+
+    // requestedModel: "sdxl-turbo", displayModel: "image-fast" tracks under "sdxl-turbo" (cap 2), not "image-fast" (cap 4)
+    const rSd1 = await ctrl.acquire(
+      reqFor("owner", { keyId: "k2", keyMaxParallel: 4, requestedModel: "sdxl-turbo", displayModel: "image-fast" }),
+    );
+    const rSd2 = await ctrl.acquire(
+      reqFor("owner", { keyId: "k2", keyMaxParallel: 4, requestedModel: "sdxl-turbo", displayModel: "image-fast" }),
+    );
+    await expect(
+      ctrl.acquire(
+        reqFor("guest", { keyId: "g2", keyMaxParallel: 4, requestedModel: "sdxl-turbo", displayModel: "image-fast" }),
+      ),
+    ).rejects.toMatchObject({ reason: "at_capacity" });
+
+    rNull1();
+    rSd1();
+    rSd2();
+  });
+
+  it("validates constructor caps fail-closed and isolates against post-construction mutation", async () => {
+    expect(
+      () => new AdmissionController({ maxInflight: 4, ownerQueueMaxMs: 5000, retryAfterAtCapSeconds: 2, modelMaxInflight: { loom: 0 } }),
+    ).toThrow(RangeError);
+    expect(
+      () => new AdmissionController({ maxInflight: 4, ownerQueueMaxMs: 5000, retryAfterAtCapSeconds: 2, modelMaxInflight: { loom: -1 } }),
+    ).toThrow(RangeError);
+    expect(
+      () => new AdmissionController({ maxInflight: 4, ownerQueueMaxMs: 5000, retryAfterAtCapSeconds: 2, modelMaxInflight: { loom: 1.5 } }),
+    ).toThrow(RangeError);
+    expect(
+      () => new AdmissionController({ maxInflight: 4, ownerQueueMaxMs: 5000, retryAfterAtCapSeconds: 2, modelMaxInflight: { "": 2 } }),
+    ).toThrow(RangeError);
+    expect(
+      () => new AdmissionController({ maxInflight: 4, ownerQueueMaxMs: 5000, retryAfterAtCapSeconds: 2, defaultModelMaxInflight: 0 }),
+    ).toThrow(RangeError);
+    expect(
+      () => new AdmissionController({ maxInflight: 4, ownerQueueMaxMs: 5000, retryAfterAtCapSeconds: 2, defaultModelMaxInflight: 1.5 }),
+    ).toThrow(RangeError);
+
+    const caps: Record<string, number> = { loom: 1 };
+    const ctrl = new AdmissionController({
+      maxInflight: 4,
+      ownerQueueMaxMs: 5000,
+      retryAfterAtCapSeconds: 2,
+      modelMaxInflight: caps,
+      defaultModelMaxInflight: 1,
+    });
+    caps["loom"] = 4; // post-construction mutation must have no effect
+    const r1 = await ctrl.acquire(reqFor("owner", { keyId: "k1", keyMaxParallel: 4, requestedModel: "loom" }));
+    await expect(
+      ctrl.acquire(reqFor("guest", { keyId: "g1", keyMaxParallel: 4, requestedModel: "loom" })),
+    ).rejects.toMatchObject({ reason: "at_capacity" });
+    r1();
+  });
+
+  it("combines model_hold with per-model caps (loom admits 4; np:1 admits 1 and queues 2nd)", async () => {
+    const ctrl = new AdmissionController({
+      maxInflight: 4,
+      defaultModelMaxInflight: 1,
+      modelMaxInflight: { loom: 4 },
+      ownerQueueMaxMs: 5000,
+      retryAfterAtCapSeconds: 2,
+    });
+    ctrl.setModelHold({ model: "loom" }, 60_000);
+    const l1 = await ctrl.acquire(reqFor("owner", { keyId: "o1", keyMaxParallel: 4, requestedModel: "loom" }));
+    const l2 = await ctrl.acquire(reqFor("owner", { keyId: "o1", keyMaxParallel: 4, requestedModel: "loom" }));
+    const l3 = await ctrl.acquire(reqFor("owner", { keyId: "o1", keyMaxParallel: 4, requestedModel: "loom" }));
+    const l4 = await ctrl.acquire(reqFor("owner", { keyId: "o1", keyMaxParallel: 4, requestedModel: "loom" }));
+    expect(ctrl.snapshot().inflight).toBe(4);
+    l1();
+    l2();
+    l3();
+    l4();
+    ctrl.clearModelHold();
+
+    ctrl.setModelHold({ model: "muse" }, 60_000);
+    const m1 = await ctrl.acquire(reqFor("owner", { keyId: "o1", keyMaxParallel: 4, requestedModel: "muse" }));
+    let m2Ready = false;
+    const pM2 = ctrl.acquire(reqFor("owner", { keyId: "o2", keyMaxParallel: 4, requestedModel: "muse" })).then((r) => {
+      m2Ready = true;
+      return r;
+    });
+    await Promise.resolve();
+    expect(m2Ready).toBe(false);
+    m1();
+    const m2 = await pM2;
+    expect(m2Ready).toBe(true);
+    m2();
+    ctrl.clearModelHold();
+  });
+
+  it("stays 100% backwards-compatible when modelMaxInflight and defaultModelMaxInflight are omitted", async () => {
+    const ctrl = new AdmissionController({
+      maxInflight: 4,
+      ownerQueueMaxMs: 5000,
+      retryAfterAtCapSeconds: 2,
+    });
+    const rels = await Promise.all([
+      ctrl.acquire(reqFor("owner", { keyId: "o1", keyMaxParallel: 4, requestedModel: "muse" })),
+      ctrl.acquire(reqFor("owner", { keyId: "o1", keyMaxParallel: 4, requestedModel: "muse" })),
+      ctrl.acquire(reqFor("owner", { keyId: "o1", keyMaxParallel: 4, requestedModel: null })),
+      ctrl.acquire(reqFor("owner", { keyId: "o1", keyMaxParallel: 4, requestedModel: null })),
+    ]);
+    expect(ctrl.snapshot().inflight).toBe(4);
+    rels.forEach((r) => r());
+  });
+});

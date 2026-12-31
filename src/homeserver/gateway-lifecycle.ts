@@ -215,6 +215,8 @@ export function startGatewayServer(requestHandler: GatewayRequestHandler, compos
   }
   const controller = new AdmissionController({
     maxInflight: cfg.maxInflight,
+    ...(cfg.modelMaxInflight === undefined ? {} : { modelMaxInflight: cfg.modelMaxInflight }),
+    ...(cfg.defaultModelMaxInflight === undefined ? {} : { defaultModelMaxInflight: cfg.defaultModelMaxInflight }),
     ownerQueueMaxMs: cfg.ownerQueueMaxMs,
     retryAfterAtCapSeconds: cfg.busyRetryAfterSeconds,
     maintenanceRetryAfterSeconds: cfg.maintenanceRetryAfterSeconds,

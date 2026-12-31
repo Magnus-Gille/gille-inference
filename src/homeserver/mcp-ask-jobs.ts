@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import type { AdmissionRejectionReason } from "./admission.js";
+import { effectiveModelCap, type AdmissionRejectionReason } from "./admission.js";
 import {
   AskJobStore,
   DEFAULT_ASK_JOB_LIMITS,
@@ -168,7 +168,7 @@ function submitBatchDescription(askBatchMaxConcurrency: number): string {
     "Server-side `files` attachments are not available in jobs (use ask or ask_batch). Pass an idempotency_key to make a retried submission safe. " +
     "Only the job store is memory-only: each task is an ordinary ask, so owner content logging applies unless content_capture is 'none'. " +
     "One job runs at a time on the gateway (FIFO); inside a job tasks run at most min(key max_parallel - 1, " +
-    `${askBatchMaxConcurrency}) at a time (at least 1), leaving a slot for interactive calls. A task refused before dispatch as busy, rate-limited or short of memory is retried ` +
+    `gateway slots - 1, minimum per-model cap across tasks, ${askBatchMaxConcurrency}) at a time (at least 1), leaving a slot for interactive calls. A task refused before dispatch as busy, rate-limited or short of memory is retried ` +
     `up to ${ASK_JOB_MAX_RETRIES} times with backoff; other failures are reported, not retried. ` +
     "Then poll job_status and read job_result (paged, input order). Results live in gateway memory only, for " +
     `${DEFAULT_ASK_JOB_LIMITS.retentionMs / 3_600_000} h after the job finishes; a gateway restart drops them (job_status then says unknown job: resubmit). ` +
@@ -424,6 +424,16 @@ export async function runAskJobTool(
   let lookupFailed = false;
   // Computed now: no callback below may close over `ctx`, whose principal holds the bearer.
   const gatewaySlots = (ctx.cfg.maxInflight > 0 ? ctx.cfg.maxInflight : 1) - 1;
+  const batchModelCap = tasks.reduce<number>((cap, task) => {
+    const model = typeof (task as Record<string, unknown>)["model"] === "string"
+      ? (task as Record<string, unknown>)["model"] as string
+      : null;
+    return Math.min(
+      cap,
+      effectiveModelCap(ctx.cfg.maxInflight, model, ctx.cfg.modelMaxInflight, ctx.cfg.defaultModelMaxInflight),
+    );
+  }, ctx.cfg.maxInflight > 0 ? ctx.cfg.maxInflight : 1);
+  const maxConcurrencyCap = Math.min(gatewaySlots, batchModelCap, deps.askBatchMaxConcurrency);
   const checkCredential = (): number | null => {
     // OAuth: the grant must be active AND still hold a live access or refresh token, so a job
     // survives access-token expiry while refresh is possible, but not a grant nobody can use.
@@ -442,7 +452,7 @@ export async function runAskJobTool(
     // Leave one of the key's parallel slots, and one of the gateway's admission slots, free for
     // interactive calls when there is more than one.
     const keySlots = (rec.maxParallel > 0 ? rec.maxParallel : 1) - 1;
-    return Math.max(1, Math.min(keySlots, gatewaySlots, deps.askBatchMaxConcurrency));
+    return Math.max(1, Math.min(keySlots, maxConcurrencyCap));
   };
   // Long-lived gateway services only, picked by an explicit allow-list: neither the submitting
   // request's abort/close signals, its principal (whose revalidate closure holds the presented
