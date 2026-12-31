@@ -405,8 +405,9 @@ which adds demanded tool calls to the JSON support. Arms, baseline and staging a
 **Glimmer 1.5 (INFER-790).** `deploy/canary/infer-790-loom-glimmer-tools.json` measures
 `deploy/canary/loom/glimmer-tools-package/` in one arm. Read it the same way: `json-*` and `forced-*` decide, with
 Glimmer's own tables. The tool-call gate stays in the arm because it is the only check of `tool_choice: "auto"` over
-several steps. Its `tool_choice_required` case sends no table, so it fails and the run says NO-GO, as above. Any other
-failed case counts.
+several steps. Its `tool_choice_required` case sends no table, so it is expected to fail and the run then says NO-GO, as
+above. Any other failed case counts. The run has no arm with the unmodified package, so it does not measure what the
+constraint kernels cost ordinary requests.
 
 **Run** (`canary-20261228t095529z`, 2026-12-28). All 28 checks passed on the changed package, 8 of 8 on the stock
 one and 25 of 27 on production llama.cpp, which made no call in `forced-reluctant` and the wrong one in `forced-named`.

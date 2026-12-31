@@ -58,7 +58,7 @@ type Level = "schema" | "names" | "call";
 
 interface SyntaxSpec {
   endTag: string;
-  /** Text that the package's parser would also take for the end of a value. It cannot be written in plain text. */
+  /** Text that the package's parser would read as something else. It cannot be written in plain text. */
   forbidden: readonly string[];
   /** What a value read as JSON escapes. It starts the end tag and every forbidden text. */
   jsonMarker: string;
@@ -85,7 +85,8 @@ const SYNTAX_SPECS: Record<ToolCallSyntax, SyntaxSpec> = {
   atem15: {
     endTag: "</atem:parameter>",
     // The package rewrites the call in Qwen 4's spelling before loom-serve parses it.
-    forbidden: ["</parameter>"],
+    // The rewritten value ends in a line break, and the parser removes "\r\n" as a whole.
+    forbidden: ["</parameter>", "\r</atem:parameter>"],
     jsonMarker: "</",
     parameterOpen: 'atem:parameter name="',
     valueOpen: '">',
@@ -154,9 +155,10 @@ function makeTextToEnd(endTag: string, forbidden: readonly string[]): Fragment {
   return (rule, from) => {
     const loop = newState(rule);
     const end = newState(rule);
-    // A state for each text that starts the end tag or a forbidden text. Only their first character is "<".
+    // A state for each text that starts the end tag or a forbidden text.
+    const tags = [endTag, ...forbidden];
     const progress = new Map<string, number>([["", loop]]);
-    for (const tag of [endTag, ...forbidden]) {
+    for (const tag of tags) {
       for (let length = 1; length < tag.length; ++length) {
         const read = tag.slice(0, length);
         if (!progress.has(read)) progress.set(read, newState(rule));
@@ -166,17 +168,23 @@ function makeTextToEnd(endTag: string, forbidden: readonly string[]): Fragment {
     // Shared, so that these sequences exist once and not once per state.
     const other = newState(rule);
     rule.nfa[alt(...multibyte)(rule, other)]!.epsilon.push(loop);
+    const characters = [...new Set(tags.join(""))];
     for (const [read, at] of progress) {
-      const nexts = new Set([endTag, ...forbidden].filter((tag) => tag.startsWith(read)).map((tag) => tag.charCodeAt(read.length)));
-      for (const next of nexts) {
-        const text = read + String.fromCharCode(next);
-        // The last character of a forbidden text has no move.
-        const target = text === endTag ? end : progress.get(text);
-        if (target !== undefined) rule.nfa[at]!.ranges.push({ low: next, high: next, target });
+      const special: number[] = [];
+      for (const character of characters) {
+        const text = read + character;
+        // The longest end of the text that still starts a tag.
+        let kept = text;
+        while (!progress.has(kept) && kept !== "") kept = kept.slice(1);
+        const stops = forbidden.some((tag) => text.endsWith(tag));
+        const ends = !stops && text.endsWith(endTag);
+        if (!stops && !ends && kept === "") continue;
+        const byte = character.charCodeAt(0);
+        special.push(byte);
+        if (!stops) rule.nfa[at]!.ranges.push({ low: byte, high: byte, target: ends ? end : progress.get(kept)! });
       }
-      if (read !== "") rule.nfa[at]!.ranges.push({ low: LESS_THAN, high: LESS_THAN, target: progress.get("<")! });
       rule.nfa[at]!.epsilon.push(other);
-      rule.nfa[ascii(LESS_THAN, ...nexts)(rule, at)]!.epsilon.push(loop);
+      rule.nfa[ascii(...special)(rule, at)]!.epsilon.push(loop);
     }
     return end;
   };
