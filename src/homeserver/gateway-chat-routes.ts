@@ -15,10 +15,13 @@ import type { JsonSink, LogCtx, MeteredResult, ParsedChatBody, PrincipalContext 
 import {
   classifyChatUpstreamClientError,
   EMPTY_TIMINGS,
+  extractCachedPromptTokens,
   extractTimings,
   isUpstreamBusyStatus,
   makeChatUpstreamClientErrorEnvelope,
   modelNotFoundResult,
+  nonNegInt,
+  parseTrailingCachedPromptTokens,
   parseTrailingTimings,
   parseTrailingUsage,
   parseTrailingUsageBreakdown,
@@ -729,6 +732,7 @@ export async function handleChatProxy(
     const usage = parseTrailingUsage(tail);
     const { prompt, completion } = parseTrailingUsageBreakdown(tail);
     const timings = parseTrailingTimings(tail);
+    const cachedPromptTokens = parseTrailingCachedPromptTokens(tail);
     if (ttftMs !== null) {
       recordCompletedSpan("ttft", {
         startedAtMs: upstreamCallStart,
@@ -744,11 +748,11 @@ export async function handleChatProxy(
       recordOwnerChat(contentCapture, principal, parsed.model, reqMessages, assembled, prompt, completion, Date.now() - chatStart, "ok");
     }
     if (usage !== null) {
-      return { totalTokens: usage, promptTokens: prompt, completionTokens: completion, canonicalModel: servedModel, ttftMs, ...timings };
+      return { totalTokens: usage, promptTokens: prompt, completionTokens: completion, cachedPromptTokens, canonicalModel: servedModel, ttftMs, ...timings };
     }
     // A usage frame without total_tokens still carries both counts: bill what was reported.
     if (prompt !== null && completion !== null) {
-      return { totalTokens: prompt + completion, promptTokens: prompt, completionTokens: completion, canonicalModel: servedModel, ttftMs, ...timings };
+      return { totalTokens: prompt + completion, promptTokens: prompt, completionTokens: completion, cachedPromptTokens, canonicalModel: servedModel, ttftMs, ...timings };
     }
     // No usage frame: fall back to a conservative estimate (prompt + capped completion). An
     // owner's uplifted allowance is headroom, not observed output: bill the ordinary ceiling.
@@ -914,13 +918,19 @@ export async function handleChatProxy(
         "ok"
       );
     }
-    if (json.usage?.total_tokens !== undefined) {
+    const reportedPrompt = nonNegInt(json.usage?.prompt_tokens);
+    const reportedCompletion = nonNegInt(json.usage?.completion_tokens);
+    const reportedTotal =
+      nonNegInt(json.usage?.total_tokens) ??
+      (reportedPrompt !== null && reportedCompletion !== null ? reportedPrompt + reportedCompletion : null);
+    if (reportedTotal !== null) {
       emitInferenceTrace("ok");
       emitResponseTrace("ok");
       return {
-        totalTokens: json.usage.total_tokens,
-        promptTokens: json.usage.prompt_tokens ?? null,
-        completionTokens: json.usage.completion_tokens ?? null,
+        totalTokens: reportedTotal,
+        promptTokens: reportedPrompt,
+        completionTokens: reportedCompletion,
+        cachedPromptTokens: extractCachedPromptTokens(json.usage, json.timings),
         canonicalModel: servedModel,
         ttftMs: null,
         ...timings,

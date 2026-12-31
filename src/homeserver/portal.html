@@ -228,7 +228,9 @@
       <span class="badge mono">image_url</span> part in a chat request reserves 4,096 tokens against
       your TPM, daily and credit limits before admission, whatever its base64 size, on top of the
       text and your <span class="badge mono">max_tokens</span> allowance. The charge is reconciled
-      to the tokens the model reports.</p>
+      to the tokens the model reports. For owner keys on chat and MCP <span class="badge mono">ask</span>,
+      confirmed prefix-cached prompt tokens are discounted from the 60s TPM window on reconciliation
+      (RPM, daily budgets, lifetime credits and guest TPM remain on full tokens).</p>
     <p><strong>Render jobs:</strong> keys with the separate <span class="badge mono">render</span>
       scope (issued by the owner per project) can queue render jobs in a sandbox with no network,
       and fetch status, log and result. Jobs run on the CPU; one that asks for the GPU gets it only
@@ -729,8 +731,10 @@
         <p><strong>Credits and quota:</strong> the dashboard's lifetime credit balance includes
           reservations and never resets. Its quota snapshot is advisory; the endpoint snapshot may
           change before admission. Shared static-tier snapshots are intentionally <span class="badge mono">null</span>
-          to avoid disclosing other consumers. A top-up is a manual operator action only; there is
-          no automatic reset or payment flow.</p>
+          to avoid disclosing other consumers. For owner keys on chat and MCP <span class="badge mono">ask</span>,
+          backend-confirmed prefix-cached prompt tokens are discounted from the 60s TPM window on
+          reconciliation (RPM, daily budgets, lifetime credits and guest TPM count full tokens).
+          A top-up is a manual operator action only; there is no automatic reset or payment flow.</p>
 
         <p><strong>Choice question example:</strong></p>
         <pre id="systemone-choice-request">{

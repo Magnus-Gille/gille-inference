@@ -101,7 +101,7 @@ import {
   recordKeyUse,
   type Tier,
 } from "./keystore.js";
-import { recordUsage, checkRateWindow, type QuotaDecision, type QuotaReservation } from "./quota.js";
+import { computeOwnerTpmTokens, recordUsage, checkRateWindow, type QuotaDecision, type QuotaReservation } from "./quota.js";
 import {
   extractOwnerClientLabel,
   resolvePrincipal,
@@ -246,6 +246,8 @@ function settlePostAdmissionUsage(input: {
   principal: Pick<PrincipalContext, "alias" | "tier" | "keyHash">;
   node?: "m5" | "orin";
   quotaUsage: number;
+  /** Optional 60s TPM window charge when owner prefix-cache discount applies (INFER-784). */
+  tpmQuotaUsage?: number;
   quotaReservation: QuotaReservation;
   creditReserved: boolean;
   reservedCredits: number;
@@ -257,10 +259,20 @@ function settlePostAdmissionUsage(input: {
   decInflight(input.principal.alias);
   inflightDec(input.principal.tier, input.node);
   if (input.settleUsage !== undefined) {
-    input.settleUsage({ quotaTokens: input.quotaUsage, creditTokens: input.actualCredits });
+    input.settleUsage({
+      quotaTokens: input.quotaUsage,
+      creditTokens: input.actualCredits,
+      ...(input.tpmQuotaUsage !== undefined ? { tpmTokens: input.tpmQuotaUsage } : {}),
+    });
     return;
   }
-  recordUsage(input.principal.alias, input.quotaUsage, Date.now(), input.quotaReservation);
+  recordUsage(
+    input.principal.alias,
+    input.quotaUsage,
+    Date.now(),
+    input.quotaReservation,
+    input.tpmQuotaUsage !== undefined ? { tpmTokens: input.tpmQuotaUsage } : undefined,
+  );
   if (input.principal.keyHash !== null) {
     if (input.creditReserved) {
       reconcileCredits(input.principal.keyHash, input.reservedCredits, input.actualCredits);
@@ -595,6 +607,7 @@ async function runAdmitted(input: {
   // estimate to ZERO — a failed request is never billed at the full estimate.
   let actualTokens = 0;
   let actualCreditTokens = 0;
+  let cachedPromptTokens: number | null = null;
   let creditsCharged = 0;
   // A background measurement must not observe the foreground request as active. Defer it
   // until this wrapper has released the admission lease and completed accounting.
@@ -603,6 +616,7 @@ async function runAdmitted(input: {
     const result = await handler();
     actualTokens = result.totalTokens;
     actualCreditTokens = result.billableTokens ?? result.totalTokens;
+    cachedPromptTokens = result.cachedPromptTokens ?? null;
     afterRelease = result.afterRelease;
     // R6: the handler may already have classified a DISTINCT failure outcome (an upstream
     // connection/timeout failure, or a mid-stream abort that cannot change the already-sent 200
@@ -636,11 +650,19 @@ async function runAdmitted(input: {
     if (result.ttftMs !== null) recordTtft(lctx.model, result.ttftMs);
   } finally {
     settleEnergy(lctx);
+    const tpmQuotaUsage = computeOwnerTpmTokens({
+      tier: principal.tier,
+      totalTokens: actualTokens,
+      promptTokens: lctx.promptTokens,
+      completionTokens: lctx.completionTokens,
+      cachedPromptTokens,
+    });
     settlePostAdmissionUsage({
       release,
       principal,
       node: lctx.node === "orin" ? "orin" : "m5",
       quotaUsage: actualTokens,
+      tpmQuotaUsage,
       quotaReservation: reservation,
       creditReserved,
       reservedCredits: creditReserve,
@@ -671,6 +693,8 @@ export interface MeteredResult {
   billableTokens?: number;
   promptTokens: number | null;
   completionTokens: number | null;
+  /** Backend-confirmed prefix-cached prompt tokens, used only for owner 60s TPM discounting (INFER-784). */
+  cachedPromptTokens?: number | null;
   canonicalModel: string | null;
   /** Time-to-first-token (ms) for a streaming completion; null for non-streaming / no content. */
   ttftMs: number | null;
