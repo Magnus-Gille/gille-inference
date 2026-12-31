@@ -191,6 +191,13 @@ describe("gateway-supplied cause in _meta is preferred over the sentence (#357)"
     });
   });
 
+  it("tells an ask that goes on as a job from a failure, and names the job (INFER-801)", async () => {
+    const error = await askWith("The answer is not ready after 5 s. The call goes on as job job_abc123: do not send it again.", {
+      m5_code: "answer_pending", retryable: false, job_id: "job_abc123",
+    });
+    expect(error).toMatchObject({ code: "answer_pending", retryable: false, message: expect.stringContaining("job_abc123") });
+  });
+
   it("keeps unknown or malformed backend metadata generic without exposing backend details", async () => {
     const raw = "backend https://model.internal/v1 leaked detail";
     for (const meta of [
