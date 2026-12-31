@@ -1,5 +1,5 @@
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { spawn, spawnSync } from "node:child_process";
@@ -532,28 +532,56 @@ function units(): string[][] {
 }
 
 describe.skipIf(!HAS_TOOLS)("krutrok render runner (INFER-562)", () => {
+  // The stub tree, git origin and bare mirror are identical for every case, so they are built once
+  // and copied into each test's temp dir (INFER-785). The krutrok-render symlink stays per-test:
+  // it points at this checkout's client, not at anything the template can carry.
+  let fixtureTemplate: string | null = null;
+  beforeAll(() => {
+    const template = mkdtempSync(join(tmpdir(), "krutrok-render-template-"));
+    const savedEnv = env;
+    try {
+      env = { PATH: process.env.PATH, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null" };
+      for (const d of ["stub", "path", "etc", "bin", "templates", "state/incoming", "state/jobs", "state/spool", "state/cache"]) {
+        mkdirSync(join(template, d), { recursive: true });
+      }
+      for (const [name, body] of Object.entries(STUBS)) {
+        writeFileSync(join(template, "path", name), body);
+        chmodSync(join(template, "path", name), 0o755);
+      }
+      writeFileSync(join(template, "meminfo"), "MemTotal: 100000000 kB\nMemAvailable: 90000000 kB\n");
+      writeFileSync(join(template, "etc/verified"), "");
+      writeFileSync(join(template, "etc/tools.json"), JSON.stringify({ sh: "/bin/sh", bash: "/bin/bash", python3: "/usr/bin/python3" }));
+      const templateOrigin = join(template, "origin");
+      sh(`git init -q -b main ${templateOrigin} && cd ${templateOrigin} && echo base >file.txt && mkdir -p game && echo scene >game/scene.txt`
+        + ` && git add . && git -c user.name=t -c user.email=t@t commit -qm base`);
+      sh(`git init -q --bare ${join(template, "state/mirror.git")} && git -C ${join(template, "state/mirror.git")} remote add origin __ORIGIN__`);
+      fixtureTemplate = template;
+    } catch (err) {
+      rmSync(template, { recursive: true, force: true });
+      throw err;
+    } finally {
+      env = savedEnv;
+    }
+  });
+  afterAll(() => {
+    if (fixtureTemplate) {
+      rmSync(fixtureTemplate, { recursive: true, force: true });
+      fixtureTemplate = null;
+    }
+  });
   beforeEach(() => {
     T = mkdtempSync(join(tmpdir(), "krutrok-render-"));
-    for (const d of ["stub", "path", "etc", "bin", "templates", "state/incoming", "state/jobs", "state/spool", "state/cache"]) {
-      mkdirSync(join(T, d), { recursive: true });
-    }
-    for (const [name, body] of Object.entries(STUBS)) {
-      writeFileSync(join(T, "path", name), body);
-      chmodSync(join(T, "path", name), 0o755);
-    }
+    cpSync(fixtureTemplate!, T, { recursive: true });
     symlinkSync(join(DIR, "krutrok-render"), join(T, "path", "krutrok-render"));
-    writeFileSync(join(T, "meminfo"), "MemTotal: 100000000 kB\nMemAvailable: 90000000 kB\n");
-    writeFileSync(join(T, "etc/verified"), "");
-    writeFileSync(join(T, "etc/tools.json"), JSON.stringify({ sh: "/bin/sh", bash: "/bin/bash", python3: "/usr/bin/python3" }));
+    origin = join(T, "origin");
+    const mirrorConfig = join(T, "state/mirror.git/config");
+    writeFileSync(mirrorConfig, readFileSync(mirrorConfig, "utf8").replace("__ORIGIN__", () => origin));
     env = {
       PATH: `${join(T, "path")}:/usr/bin:/bin`, STUB_STATE: join(T, "stub"), STUB_ROOT: T, POLL: "0.05",
+      LEASE_POLL: "0.1",
       KRUTROK_RENDER_CONF: join(T, "render.conf"), HOME: T, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null",
     };
     conf();
-    origin = join(T, "origin");
-    sh(`git init -q -b main ${origin} && cd ${origin} && echo base >file.txt && mkdir -p game && echo scene >game/scene.txt`
-      + ` && git add . && git -c user.name=t -c user.email=t@t commit -qm base`);
-    sh(`git init -q --bare ${join(T, "state/mirror.git")} && git -C ${join(T, "state/mirror.git")} remote add origin ${origin}`);
   });
   afterEach(() => rmSync(T, { recursive: true, force: true }));
 
@@ -1041,6 +1069,24 @@ exec /usr/bin/find "$@"
     expect(dispatch().status).toBe(1);
     expect(readFileSync(join(T, "state/spool", id, "job.json"), "utf8")).toBe("{}");
     expect(status(id).state).toBe("waiting");
+  });
+
+  it("defaults LEASE_POLL to 5s in dispatch.sh when LEASE_POLL is unset", () => {
+    writeFileSync(join(T, "stub/lease-state"), "queued");
+    // Stub sleep to record the requested interval and immediately grant the lease so the test stays fast.
+    writeFileSync(join(T, "path/sleep"), `#!/bin/bash
+printf '%s\\n' "$1" >> "$STUB_STATE/sleep-args"
+rm -f "$STUB_STATE/lease-state"
+`);
+    chmodSync(join(T, "path/sleep"), 0o755);
+    conf({ LEASE_WAIT: "60" });
+    const id = spec({ commit: head(), steps: [{ argv: ["sh", "-c", "echo hi"] }] });
+    const envWithoutLeasePoll = { ...env };
+    delete envWithoutLeasePoll.LEASE_POLL;
+    const r = spawnSync("bash", [join(DIR, "dispatch.sh")], { env: envWithoutLeasePoll, encoding: "utf8" });
+    expect(r.status, r.stderr).toBe(0);
+    expect(status(id).state).toBe("done");
+    expect(readFileSync(join(T, "stub/sleep-args"), "utf8").trim().split("\n")).toContain("5");
   });
 
   it("rejects a job that found no slot within LEASE_WAIT and gives its place back", () => {

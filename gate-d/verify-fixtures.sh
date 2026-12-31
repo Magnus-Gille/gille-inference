@@ -172,7 +172,7 @@ run_fixture_task(){
   # (2) the oracle itself must be RED at seed (copy a hidden oracle in first); skip for refactor tasks
   if [ "$seedred" != "false" ] && [ "$ok" = 1 ]; then
     [ -n "$hidden" ] && { mkdir -p "$W/$(dirname "$oracle")"; cp "$T/$hidden" "$W/$oracle"; }
-    if ( cd "$W" && npx --no-install tsx "$oracle" ) >/dev/null 2>&1; then echo "✗ $id: seed oracle PASSES (trivial)"; ok=0; fi
+    if ( cd "$W" && "$REPO_ROOT/node_modules/.bin/tsx" "$oracle" ) >/dev/null 2>&1; then echo "✗ $id: seed oracle PASSES (trivial)"; ok=0; fi
     cp -r "$T/repo/." "$W/"   # restore (we may have copied the hidden oracle in)
   fi
   # (3) check.sh must PASS with the reference solution

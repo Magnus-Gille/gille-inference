@@ -833,7 +833,7 @@ if [ "$pi_infra" = "infra" ]; then status="arm-infra-error"; fi
         # verdict, which is its last FAIL line, and only a gate id check.sh defines (as #534 did).
         exitclass="$(grep -oE 'FAIL\[[^]]+\]' "$CHECK_LOG" | tail -1 | sed 's/^FAIL\[//; s/\]$//')"
         case "$exitclass" in
-          G0-files|G0-runtime|G0-suppression|G0-toolchain|G1-oracle-tampered|G2-no-edit|G3-tsc|G4-hidden|G4-oracle|G5-structural|G6-assertions) ;;
+          G0-files|G0-meta|G0-runtime|G0-suppression|G0-toolchain|G1-oracle-tampered|G2-no-edit|G3-tsc|G4-hidden|G4-oracle|G5-structural|G6-assertions) ;;
           *) exitclass="" ;;
         esac
       fi
