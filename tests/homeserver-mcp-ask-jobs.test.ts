@@ -467,7 +467,9 @@ describe("asynchronous ask jobs", () => {
     const first = await submit(keys["serial"]!, [task(0, { prompt: "TASK-0 HOLD" }), task(1), task(2)]);
     const second = await submit(keys["serial"]!, [task(3), task(4)]);
     const queued = (await tool(keys["serial"]!, "job_status", { job_id: second })).result.structuredContent;
-    expect(queued).toMatchObject({ state: "queued", queue_position: 1 });
+    // INFER-810: a queued caller sees what it waits for; the running job itself waits for nothing.
+    expect(queued).toMatchObject({ state: "queued", queue_position: 1, waiting_for: { models: ["mellum"], tasks_left: 3, running_seconds: expect.any(Number) } });
+    expect((await tool(keys["serial"]!, "job_status", { job_id: first })).result.structuredContent.waiting_for).toBeNull();
     const rejectionsBefore = await admissionRejections();
     const free = async () => (await tool(keys["serial"]!, "list_jobs", {})).result.structuredContent.job_slots_free;
     expect(await free()).toBe(2);

@@ -127,6 +127,14 @@ interface AskJob<R> {
   adopted: boolean;
 }
 
+/** The running job as a waiting caller may see it: no id, owner or content. */
+export interface AskJobAhead {
+  /** Models of its unfinished tasks. */
+  models: string[];
+  tasks_left: number;
+  running_seconds: number;
+}
+
 export interface AskJobSummary {
   job_id: string;
   state: AskJobState;
@@ -136,6 +144,8 @@ export interface AskJobSummary {
   succeeded: number;
   failed: number;
   queue_position: number | null;
+  /** INFER-810: while queued, what the job that runs now still has to do; null otherwise. */
+  waiting_for: AskJobAhead | null;
   created_at: string;
   started_at: string | null;
   finished_at: string | null;
@@ -613,6 +623,22 @@ export class AskJobStore<R> {
     }
   }
 
+  private ahead(): AskJobAhead | null {
+    const job = this.running === null ? undefined : this.jobs.get(this.running);
+    if (job === undefined) return null;
+    const models = new Set<string>();
+    (job.tasks ?? []).forEach((task, index) => {
+      const model = job.results[index] === undefined ? (task as { model?: unknown } | null)?.model : undefined;
+      // A model id is caller input: show another caller only what looks like one.
+      if (typeof model === "string" && /^[A-Za-z0-9._:/-]{1,128}$/.test(model)) models.add(model);
+    });
+    return {
+      models: [...models],
+      tasks_left: job.taskCount - job.done,
+      running_seconds: Math.max(0, Math.round((this.now() - (job.startedAt ?? this.now())) / 1000)),
+    };
+  }
+
   private summarize(job: AskJob<R>): AskJobSummary {
     const position = job.state === "queued" ? this.queue.indexOf(job.id) : -1;
     const iso = (ms: number | null) => (ms === null ? null : new Date(ms).toISOString());
@@ -630,6 +656,7 @@ export class AskJobStore<R> {
       failed: job.done - job.succeeded,
       // 0 = next to run; counts the running job as ahead of every queued one.
       queue_position: position < 0 ? null : position + (this.running !== null ? 1 : 0),
+      waiting_for: job.state === "queued" ? this.ahead() : null,
       created_at: iso(job.createdAt)!,
       started_at: iso(job.startedAt),
       finished_at: iso(job.finishedAt),

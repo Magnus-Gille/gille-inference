@@ -233,7 +233,7 @@ export function askJobToolDefs(askDef: McpToolDef, deps: AskJobToolDefDeps): Mcp
     },
     {
       name: "job_status",
-      description: "State and progress of one of your asynchronous ask jobs: queued, running, completed, cancelled or stopped (with stop_reason), task counts, queue position, and when its results expire.",
+      description: "State and progress of one of your asynchronous ask jobs: queued, running, completed, cancelled or stopped (with stop_reason), task counts, queue position, what the running job ahead still has to do while yours is queued (waiting_for: models, tasks_left, running_seconds), and when its results expire.",
       inputSchema: idOnly,
     },
     {

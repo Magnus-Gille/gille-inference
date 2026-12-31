@@ -631,7 +631,7 @@ the gateway, so the same **credit metering** (`reserveCredits`/`reconcileCredits
   Server-side `files` attachments are refused in job tasks (use `ask`/`ask_batch`): a stored
   answer outlives its dispatch, so a file grant removed later could not be enforced on it.
   `job_status {job_id}` reports `state` (`queued`, `running`, `completed`, `cancelled`, `stopped`
-  with `stop_reason` `cancelled`/`credential_revoked`/`credential_check_failed`/`time_limit`/`gateway_shutdown`/`internal_error`) and counts;
+  with `stop_reason` `cancelled`/`credential_revoked`/`credential_check_failed`/`time_limit`/`gateway_shutdown`/`internal_error`) and counts, and for a queued job `waiting_for: {models, tasks_left, running_seconds}`, what the running job still has to do (INFER-810; no id or owner);
   `job_result {job_id, offset?, limit?}` pages finished entries (the `ask_batch` entry shape,
   default 25, max 100; a page stops at the first unfinished task and `next_offset` points at it,
   so polling a running job never skips a task; `next_offset` is null once every task is read); `job_cancel` starts no further task;
