@@ -501,14 +501,14 @@ export function isAdoptionEvidenceToolCall(rawBody: string): boolean {
 
 /**
  * INFER-805: a connector caller cannot set the `X-M5-Client` header, so an owner names its project
- * here. Display only: it grants nothing and is never sent to a model. Owner keys only.
+ * here. A label for the owner's queue, usage and request-log views: it grants nothing and is never sent to a model. Owner keys only.
  */
 export const PROJECT_PROPERTY = {
   type: "string",
   pattern: OWNER_CLIENT_HEADER_RE.source,
   description:
     "ALWAYS set this: the project you are working for, as its repository name (e.g. 'gille-inference'). " +
-    "The owner sees it next to the job in the live queue; it does not change the answer. Letters, digits and . _ : @ / - only, at most 64.",
+    "The owner sees it in the live queue and usage totals; it does not change the answer. Letters, digits and . _ : @ / - only, at most 64.",
 } as const;
 
 /** A copy of an object schema without one property (and without it in `required`). */

@@ -1255,7 +1255,7 @@ interface AdmissionView {
     kind: "request" | "background"; // background = preemptible measurement lease
     lane: "owner" | "guest" | null;
     key: string | null;             // key alias (never the key or its hash); an image job shows its submitter
-    client: string | null;          // owner-only bounded label (X-M5-Client or first User-Agent token); always null for guests/background (INFER-663)
+    client: string | null;          // owner-only bounded label (MCP `project`, X-M5-Client or first User-Agent token); always null for guests/background (INFER-663)
     model: string | null;           // server-owned ids only (cached catalogue, never refreshed by this read, or configured models); else "unknown"
     route: string | null;           // chat | systemone | embedding | delegate | ask | tokenize | prompt_<utility> | audio | image | admin_load | background
     admittedAt: string;
@@ -1278,10 +1278,10 @@ interface AdmissionView {
     total: number;
     byReason: Record<"maintenance" | "model_hold" | "key_parallel_cap" | "at_capacity" | "owner_queue_timeout" | "memory_admission" | "lane_busy" | "upstream_busy" | "gpu_lease" | "job_key_limit" | "job_gateway_limit", number>;
   };
-  asyncJobs: {
-    ask: { enabled: boolean; jobs: Array<{ id: string; state: "queued" | "running"; tasks: number; done: number; failed: number; queuePosition: number | null; createdAt: string; startedAt: string | null }> };
-    image: { enabled: boolean; total: number; jobs: Array<{ id: string; key: string | null; model: string; state: string; n: number; createdAt: string }> }; // oldest 50 of `total`
-    delegate: { enabled: boolean; jobs: Array<{ id: string; state: "queued" | "running"; createdAt: string; startedAt: string | null }> };
+  asyncJobs: {                      // `client`: the same owner-only label as in slots (INFER-805)
+    ask: { enabled: boolean; jobs: Array<{ id: string; state: "queued" | "running"; tasks: number; done: number; failed: number; queuePosition: number | null; createdAt: string; startedAt: string | null; client: string | null }> };
+    image: { enabled: boolean; total: number; jobs: Array<{ id: string; key: string | null; model: string; state: string; n: number; createdAt: string; client: string | null }> }; // oldest 50 of `total`
+    delegate: { enabled: boolean; jobs: Array<{ id: string; state: "queued" | "running"; createdAt: string; startedAt: string | null; client: string | null }> };
     notCovered: Array<{ store: string; reason: string }>; // currently code_loop and render
   };
 }

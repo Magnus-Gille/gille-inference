@@ -1360,8 +1360,9 @@ e.g. `gille-inference`, `munin-memory`, `mariefred-lidar`). The gateway surfaces
 
 - **MCP callers that cannot set headers (the claude.ai connector, INFER-805):** pass `project` (same
   characters) to `ask`, `ask_batch` or `submit_batch`. It replaces the header's label for that call,
-  stays with an asynchronous job, and is never sent to a model. In a batch, set it on the batch;
-  `submit_batch` refuses it on a single task. Owner keys only: guests are not offered it, and a
+  stays with an asynchronous job, is stored in `request_log.client` like the header, and is never sent
+  to a model. In a batch, set it on the batch; a task's own value wins in `ask_batch` and is refused
+  in `submit_batch`. Owner keys only: guests are not offered it, and a
   guest's value is dropped unread.
 - **`GET /ops/queue`:** each async `ask`, `delegate` and image job carries the label as `client`.
   Without a header or `project` it is the first `User-Agent` token, which names a program, not a project.

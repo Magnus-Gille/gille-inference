@@ -234,6 +234,10 @@ describe("asynchronous ask jobs", () => {
       expect(out.result.content[0].text).toContain("project");
     }
     expect(upstreamHits).toBe(before);
+    // Not given, or only padded: runs, like the header would.
+    for (const project of [null, " heimdall "]) {
+      expect((await tool(keys["ask"]!, "ask", task(0, { project }))).result.isError).toBe(false);
+    }
   });
 
   it("accepts at once, runs every task through ask, and returns results in input order", async () => {

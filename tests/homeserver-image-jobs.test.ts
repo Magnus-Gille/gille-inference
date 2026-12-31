@@ -13,6 +13,7 @@ import {
   submitImageJob,
   getImageJob,
   cancelImageJob,
+  listActiveImageJobs,
   imageJobColumns,
   ensureImageJobsSchema,
   type ImageJobSubmission,
@@ -216,6 +217,22 @@ describe("image_jobs — worker lifecycle", () => {
     await waitForStatus(va.id, { keyHash: a.keyHash, alias: "ser-a" }, "succeeded");
     await waitForStatus(vb.id, { keyHash: b.keyHash, alias: "ser-b" }, "succeeded");
     expect(maxConcurrent).toBe(1);
+  });
+
+  it("INFER-805: lists an owner's project with its active job, never a guest's", async () => {
+    controller = freshController();
+    stopWorker = startImageWorker(cfg, controller).stop;
+    armGate();
+    const mine = makeSub("job-owner", 1);
+    const theirs = makeSub("job-guest", 1);
+    const a = submitImageJob(controller, { ...mine.sub, lane: "owner", client: "heimdall" });
+    const b = submitImageJob(controller, { ...theirs.sub, lane: "guest", client: "guest-secret" });
+    expect(listActiveImageJobs().jobs.map((j) => [j.key, j.client])).toEqual([["job-owner", "heimdall"], ["job-guest", null]]);
+    cancelImageJob(controller, b.id, { keyHash: theirs.keyHash, alias: "job-guest" });
+    await expect.poll(() => releaseGate).not.toBeNull();
+    openGate();
+    await waitForStatus(a.id, { keyHash: mine.keyHash, alias: "job-owner" }, "succeeded");
+    expect(listActiveImageJobs().jobs).toEqual([]);
   });
 
   it("refunds fully when the sidecar faults", async () => {

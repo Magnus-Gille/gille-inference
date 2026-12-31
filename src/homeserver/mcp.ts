@@ -1438,10 +1438,12 @@ async function callTool(
   if (name === "tokenize") return runTokenize(args, ctx);
   if ((name === "ask" || name === "ask_batch" || name === "submit_batch") && args["project"] !== undefined) {
     // INFER-805: a label for the owner's own views. A guest's is dropped unread, so guests stay anonymous.
-    const { project, ...rest } = args;
-    if (ctx.principal.tier === "owner") {
-      if (typeof project !== "string" || !OWNER_CLIENT_HEADER_RE.test(project)) {
-        return { text: `${name}: 'project' must be 1–64 characters of A–Z, a–z, 0–9, '.', '_', ':', '@', '/' or '-'. Nothing was run.`,
+    const { project: raw, ...rest } = args;
+    // null means "not given": the header's label, if any, stands. Trimmed like the header.
+    if (ctx.principal.tier === "owner" && raw !== null) {
+      const project = typeof raw === "string" ? raw.trim() : "";
+      if (!OWNER_CLIENT_HEADER_RE.test(project)) {
+        return { text: `${name}: 'project' must be 1–64 characters of A–Z, a–z, 0–9, '.', '_', ':', '@', '/' or '-'. This call was not run.`,
           isError: true, meta: ASK_BATCH_NOT_RUN_META, trace: badRequestTrace() };
       }
       ctx = { ...ctx, client: project };
