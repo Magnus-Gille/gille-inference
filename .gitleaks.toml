@@ -122,6 +122,16 @@ regexTarget = "match"
 paths = ['''^deploy/specs/qwen4-35b-a3b-q8-swarm\.yaml$''']
 regexes = ['''^key: qwen4-35b-a3b-q8-swarm$''']
 
+# Muse Glimmer 1.5 Thinkingless on AMD Loom's served ID is a model key, not a credential (INFER-791).
+# Scope the exception to that exact line in its spec.
+[[allowlists]]
+description = "Muse Glimmer 1.5 Thinkingless Loom model key"
+targetRules = ["generic-api-key"]
+condition = "AND"
+regexTarget = "match"
+paths = ['''^deploy/specs/muse-glimmer-1\.5-30b-thinkingless-loom\.yaml$''']
+regexes = ['''^key: muse-glimmer-1\.5-30b-thinkingless-loom$''']
+
 # Stale unmerged branch commits (INFER-652): bin entry in client/package.json (a26d5031, PR #598)
 # and synthetic test sentinel in retired tests/operator-gate-b.test.ts (2efd2c90, closed PR #590).
 # Both are pinned to their exact rule, file path and literal match so no other branch/file passes.

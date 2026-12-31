@@ -53,8 +53,13 @@ describe("parseVibeDogfoodArgs", () => {
 
   it("applies model-aware default max-turns and lets explicit --max-turns win (INFER-775)", () => {
     expect(defaultMaxTurnsForModel("muse-glimmer-1.5-30b-thinkingless")).toBe(45);
+    expect(defaultMaxTurnsForModel("muse-glimmer-1.5-30b-thinkingless-loom")).toBe(45);
     expect(defaultMaxTurnsForModel("qwen4-35b-a3b-loom")).toBe(60);
     expect(defaultMaxTurnsForModel("nemochonk-nano-95b-a7b-gufo")).toBe(50);
+
+    const glimmerLoomOpts = parseVibeDogfoodArgs([...BASE, "--model", "muse-glimmer-1.5-30b-thinkingless-loom"]);
+    expect(glimmerLoomOpts.maxTurns).toBe(45);
+    expect(glimmerLoomOpts.maxTurnsExplicit).toBe(false);
 
     const loomOpts = parseVibeDogfoodArgs([...BASE, "--model", "qwen4-35b-a3b-loom"]);
     expect(loomOpts.maxTurns).toBe(60);
@@ -740,6 +745,34 @@ describe("INFER-775 resolveAutoModel", () => {
     });
     expect(picked).toBe("qwen4-35b-a3b-loom");
     expect(seenHeaders[0]?.Authorization).toBe("Bearer test-key");
+
+    // Staged/un-dogfooded Glimmer Loom is NOT auto-selected even when resident (INFER-791).
+    const stagedOnly = await resolveAutoModel({
+      gatewayUrl: "https://inference.example.com",
+      fetchImpl: (async () => ({
+        status: 200,
+        ok: true,
+        json: async () => ({
+          models: [modelEntry("muse-glimmer-1.5-30b-thinkingless-loom", { loaded: true })],
+        }),
+      })) as unknown as typeof fetch,
+    });
+    expect(stagedOnly).toBe(DEFAULT_MODEL);
+
+    const stagedWithQwen4 = await resolveAutoModel({
+      gatewayUrl: "https://inference.example.com",
+      fetchImpl: (async () => ({
+        status: 200,
+        ok: true,
+        json: async () => ({
+          models: [
+            modelEntry("muse-glimmer-1.5-30b-thinkingless-loom", { loaded: true }),
+            { id: QUALIFIED_AUTO_MODELS[1], state: "resident" },
+          ],
+        }),
+      })) as unknown as typeof fetch,
+    });
+    expect(stagedWithQwen4).toBe("qwen4-35b-a3b-loom");
 
     // When both qualified models are resident, preference order picks Glimmer first.
     const bothLoaded = await resolveAutoModel({

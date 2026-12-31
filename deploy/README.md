@@ -1273,7 +1273,7 @@ The ones that shape best-effort behaviour:
 | `HOMESERVER_PORT` | `8080` | gateway configured listen port |
 | `HOMESERVER_MAX_INFLIGHT` | `2` | global GPU slots; guests get `503` past this |
 | `HOMESERVER_DEFAULT_MODEL_MAX_INFLIGHT` | unset | optional default per-model concurrent slot cap for unlisted or model-agnostic requests (integer `1–64`, fail-closed, clamped to `HOMESERVER_MAX_INFLIGHT`; unset inherits `HOMESERVER_MAX_INFLIGHT`); live `.env` activation is a separate owner-attended change under ADR-010 / INFER-792 |
-| `HOMESERVER_MODEL_MAX_INFLIGHT` | empty | optional comma-separated `model=cap` per-model concurrent slot overrides (integer `1–64`, fail-closed, clamped to `HOMESERVER_MAX_INFLIGHT`), e.g. `qwen4-35b-a3b-loom=4,nemochonk-nano-95b-a7b-gufo=4`; live `.env` activation is a separate owner-attended change under ADR-010 / INFER-792 |
+| `HOMESERVER_MODEL_MAX_INFLIGHT` | empty | optional comma-separated `model=cap` per-model concurrent slot overrides (integer `1–64`, fail-closed, clamped to `HOMESERVER_MAX_INFLIGHT`), e.g. `qwen4-35b-a3b-loom=4,muse-glimmer-1.5-30b-thinkingless-loom=4,nemochonk-nano-95b-a7b-gufo=4`; live `.env` activation is a separate owner-attended change under ADR-010 / INFER-792 |
 | `HOMESERVER_OWNER_QUEUE_MAX_MS` | `5000` | how long an owner request may queue before `503` |
 | `HOMESERVER_RESIDENT_SETS` / `HOMESERVER_RESIDENT_LANE_MODEL` | empty | models that stay loaded together, and the decision model with its own slot; must match the `matrix` in the live llama-swap config, see [`src/homeserver/README.md`](../src/homeserver/README.md#resident-decision-model-infer-746) |
 | `HOMESERVER_DELEGATE_JOBS` | `on` | `off` refuses new `POST /delegate/jobs`; accepted jobs can still be read |

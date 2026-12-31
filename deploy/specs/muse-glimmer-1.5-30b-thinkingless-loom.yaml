@@ -1,0 +1,36 @@
+# Muse Glimmer 1.5 30B Thinkingless on AMD Loom (INFER-791), served side-by-side under its own id
+# beside the llama.cpp entry (deploy/specs/muse-glimmer-1.5-30b-thinkingless.yaml), which stays
+# intact for images, response_format, and forced tool_choice until INFER-790 Part 2 lands.
+# Evidence: Stage 1 canary canary-20261231t161810z (2026-12-31, INFER-789, HEAD ca4efa38):
+#   4 s load, 22.8 GiB peak GTT, 11/11 suite PASS, 55.6-57.9 tok/s code decode, 49.4 tok/s N=4
+#   aggregate, 20,480/20,784 prefix-cached tokens (TTFT 36.44 s -> 0.987 s), 9/9 (100%) agentic
+#   tool calls (tool_choice: "auto").
+# Constraints: stock/unconstrained package. src/homeserver/loom-request-guard.ts fails closed (HTTP
+#   400) on response_format, stop, grammar, json_schema, function_call, and forced tool_choice
+#   ("required" or named) until INFER-790 Part 2 verifies and attests a constrained package.
+#   Note: engineCapabilityProbes still sends tool_choice: "required" directly to llama-swap during
+#   op roster run (bypassing the gateway guard); resolve or accept that risk before rollout.
+# Weights and runtime:
+#   deploy/canary/loom/muse-glimmer-1.5-30b-thinkingless-q4-k-m-prefix-sdk-0.3.0.json
+#   (manifestSha256 7f77fea1ee0cc45e1e8c2bfadaef26480abdad5b07cd8550a644503738d56ca5) pins
+#   loom-serve 0.3.0-prefix-r2 (INFER-744), upstream Glimmer 1.5 programs/DFlash drafter, and
+#   links pure-Q4_K Muse-Glimmer-1.5-30B-Thinkingless-Q4_K-loom.gguf (15686273472 bytes, SHA-256
+#   70b64b2e0ddd08511c980a7effb2a62bae18c9915ecf175ec56b39ccc5e9f3bc; 731/731 1:1 tensor match)
+#   into the package/parameter/Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf slot required by model.json.
+#   (Renaming that slot via a patched model.json is a Stage 3 / INFER-790 follow-up.)
+# The release directory is root-owned (scripts/install-loom-runtime.py) and started by
+#   deploy/loom-server.py, which gives loom-serve only a UNIX socket and relays the chat route.
+# Serving: text-only (image: false), 131,072 context per session, 4 sessions, draft_depth 7,
+#   memory_gib 44, package/server default prefix cache (prefill_capacity and prefix_cache_capacity
+#   omitted until measured on Glimmer).
+key: muse-glimmer-1.5-30b-thinkingless-loom
+api: chat
+runtime_kind: loom
+runtime_bin: /opt/gille-inference/loom/muse-glimmer-1.5-30b-thinkingless-q4-k-m-prefix-sdk-0.3.0-7f77fea1ee0c/loom-server.py
+gguf: /opt/gille-inference/loom/muse-glimmer-1.5-30b-thinkingless-q4-k-m-prefix-sdk-0.3.0-7f77fea1ee0c/tree/package/parameter/Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf
+ctx: 131072
+sessions: 4
+draft_depth: 7
+memory_gib: 44
+image: false
+ttl: 1800

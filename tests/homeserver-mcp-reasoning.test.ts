@@ -463,6 +463,7 @@ describe("MCP ask reasoning opt-in (#441)", () => {
 
   it.each([
     "muse-glimmer-1.5-30b-thinkingless",
+    "muse-glimmer-1.5-30b-thinkingless-loom",
     "muse-glimmer-1.5-30b",
     "MUSE-GLIMMER-1.5-30B",
     "nemochonk-nano-95b-a7b-gufo",
