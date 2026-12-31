@@ -504,6 +504,7 @@ export async function runGuide(argv, {
       throw error;
     }
     out(`✓ Klart: gatewayen kör ${args.sha}.${live === "none" ? "" : ` Förra versionen: ${live}.`}`);
+    out("Kvar att göra: anteckna driftsättningen i gateway-releases.json via en PR. Kommandot står efter NEXT ovan.");
     return 0;
   } finally {
     state.release();

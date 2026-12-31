@@ -1045,6 +1045,9 @@ cmd_deploy() (
   echo "==> All checks passed -- recording accepted deployment $sha..."
   remote_run DEPLOY_WRITE_MARKER_CMD "printf '%s\n' '$sha' > '$remote_dir/.deployed-commit.tmp' && mv '$remote_dir/.deployed-commit.tmp' '$remote_dir/.deployed-commit'"
   echo "Deployed $sha to $remote_dir."
+  # INFER-718: the release regression count is only right if every deployment is in the registry.
+  echo "NEXT: record this deployment in research/code-health-402/gateway-releases.json through a normal PR, from a checkout of main:"
+  echo "  node research/code-health-402/release-regressions-cli.mjs record --commit $sha --published-at $(date -u +%Y-%m-%dT%H:%M:%SZ)"
 )
 
 usage() {

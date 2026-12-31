@@ -157,6 +157,7 @@ describe("guided gateway deploy", () => {
     expect(log[0]).toContain("key=none");
     expect(log[2]).toContain("key=none");
     expect(s.lines.join("\n")).toContain("leaky line: [REDACTED]");
+    expect(s.lines.at(-1)).toContain("gateway-releases.json");
     expect(s.lines.join("\n") + JSON.stringify(s.journal())).not.toContain(KEY);
     expect(s.journal().map((event) => event.event)).toEqual(["prepared", "deploying", "deployed", "verified"]);
     expect(s.worktrees()).toBe(1);
