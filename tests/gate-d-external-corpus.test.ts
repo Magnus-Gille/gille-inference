@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { afterAll, afterEach, describe, expect, it } from "vitest";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
@@ -72,19 +72,37 @@ function git(cwd: string, ...args: string[]): string {
   return res.stdout;
 }
 
-function fixtureRepo(): string {
-  const repo = tmp("gd-ext-fixture-");
-  cpSync(join(REAL_ROOT, "gate-d"), join(repo, "gate-d"), { recursive: true });
-  mkdirSync(join(repo, "scripts"));
-  for (const f of ["pi-benchmark-telemetry.ts", "pi-verification-telemetry.ts"]) {
-    cpSync(join(REAL_ROOT, "scripts", f), join(repo, "scripts", f));
+let cachedFixtureTemplate: string | null = null;
+afterAll(() => {
+  if (cachedFixtureTemplate) {
+    rmSync(cachedFixtureTemplate, { recursive: true, force: true });
+    cachedFixtureTemplate = null;
   }
+});
+
+function fixtureRepo(): string {
+  if (!cachedFixtureTemplate) {
+    const template = realpathSync(mkdtempSync(join(TMP_PARENT, "gd-ext-template-")));
+    try {
+      cpSync(join(REAL_ROOT, "gate-d"), join(template, "gate-d"), { recursive: true });
+      mkdirSync(join(template, "scripts"));
+      for (const f of ["pi-benchmark-telemetry.ts", "pi-verification-telemetry.ts"]) {
+        cpSync(join(REAL_ROOT, "scripts", f), join(template, "scripts", f));
+      }
+      cpSync(join(REAL_ROOT, "package.json"), join(template, "package.json"));
+      writeFileSync(join(template, ".gitignore"), "node_modules\ndata/\n");
+      git(template, "init", "-q", "--template=");
+      git(template, "add", "-A");
+      git(template, "commit", "-q", "-m", "fixture");
+      cachedFixtureTemplate = template;
+    } catch (err) {
+      rmSync(template, { recursive: true, force: true });
+      throw err;
+    }
+  }
+  const repo = tmp("gd-ext-fixture-");
+  cpSync(cachedFixtureTemplate, repo, { recursive: true });
   symlinkSync(join(REAL_ROOT, "node_modules"), join(repo, "node_modules"));
-  cpSync(join(REAL_ROOT, "package.json"), join(repo, "package.json"));
-  writeFileSync(join(repo, ".gitignore"), "node_modules\ndata/\n");
-  git(repo, "init", "-q", "--template=");
-  git(repo, "add", "-A");
-  git(repo, "commit", "-q", "-m", "fixture");
   return repo;
 }
 
