@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -186,6 +186,8 @@ describe("asynchronous ask jobs", () => {
   it("INFER-805: shows the named project with the job and its model calls, and keeps guests anonymous", async () => {
     const admin = async (path: string) =>
       (await fetch(`http://127.0.0.1:${gatewayPort}${path}`, { headers: { authorization: `Bearer ${keys["admin"]}` } })).json() as Promise<any>;
+    // /ops/queue also lists the machine's own observer queues: point it at an empty directory.
+    vi.stubEnv("HOMESERVER_HOST_SNAPSHOT_DIR", mkdtempSync(join(tmpdir(), "hs-no-snapshot-")));
     let release!: () => void;
     hold = new Promise<void>((r) => { release = r; });
     try {
@@ -208,6 +210,7 @@ describe("asynchronous ask jobs", () => {
       release();
       for (const done of await Promise.all([direct, batch, guest])) expect(done.result.isError).toBe(false);
     } finally {
+      vi.unstubAllEnvs();
       release();
       hold = null;
       await mcp.askJobsIdleForTests();
