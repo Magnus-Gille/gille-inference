@@ -82,6 +82,79 @@ describe("Loom roster spec", () => {
     expect("runtimeCommit" in a || "runtimeImageSha256" in a).toBe(false);
     expect(runtimeIdentity(config)).toBe(sha(MANIFEST));
   });
+
+  it("renders, pins, probes, and attests muse-glimmer-1.5-30b-thinkingless-loom (INFER-791)", () => {
+    const glimmerSpecText = readFileSync("deploy/specs/muse-glimmer-1.5-30b-thinkingless-loom.yaml", "utf8");
+    const glimmerManifestText = readFileSync("deploy/canary/loom/muse-glimmer-1.5-30b-thinkingless-q4-k-m-prefix-sdk-0.3.0.json", "utf8");
+    const glimmerManifestSha = "7f77fea1ee0cc45e1e8c2bfadaef26480abdad5b07cd8550a644503738d56ca5";
+    const glimmerGgufSha = "70b64b2e0ddd08511c980a7effb2a62bae18c9915ecf175ec56b39ccc5e9f3bc";
+    const glimmerRelease = "/opt/gille-inference/loom/muse-glimmer-1.5-30b-thinkingless-q4-k-m-prefix-sdk-0.3.0-7f77fea1ee0c";
+    expect(sha(glimmerManifestText)).toBe(glimmerManifestSha);
+
+    const parsedManual = parseManualSpec(glimmerSpecText) as LoomServingSpec;
+    expect(parsedManual.key).toBe("muse-glimmer-1.5-30b-thinkingless-loom");
+
+    const glimmerConfig = parseRosterConfig(JSON.stringify({
+      ticket: "INFER-791",
+      action: "add",
+      spec: "deploy/specs/muse-glimmer-1.5-30b-thinkingless-loom.yaml",
+      resolve: {},
+      ggufSha256: glimmerGgufSha,
+      loom: {
+        manifestSha256: sha(glimmerManifestText),
+        launcherSha256: sha(readFileSync(LAUNCHER)),
+      },
+      windowSeconds: 1800,
+      maxServed: 27,
+      grantOnly: false,
+    }));
+    const spec = resolvedRosterSpec(glimmerSpecText, glimmerConfig) as LoomServingSpec;
+    expect(renderManualEntry(spec)).toBe([
+      '  "muse-glimmer-1.5-30b-thinkingless-loom":',
+      "    cmd: |",
+      `      ${glimmerRelease}/loom-server.py --port \${PORT}`,
+      `      --model ${glimmerRelease}/tree/package/parameter/Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf --served-model-name muse-glimmer-1.5-30b-thinkingless-loom`,
+      "      --ctx-size 131072 --rows 4 --draft-depth 7",
+      "      --memory-gib 44",
+      "    checkEndpoint: /health",
+      "    ttl: 1800",
+      "",
+    ].join("\n"));
+    expect(renderManualEntry(spec)).not.toContain("--prefill-capacity");
+    expect(renderManualEntry(spec)).not.toContain("--prefix-cache-capacity");
+
+    const manifestFiles = (JSON.parse(glimmerManifestText) as { files: Array<{ path: string; sha256: string }> }).files;
+    const pinnedGguf = manifestFiles.find((f) => `${glimmerRelease}/tree/${f.path}` === spec.gguf);
+    expect(pinnedGguf?.sha256).toBe(glimmerGgufSha);
+
+    expect(artifactPaths(spec)).toEqual([spec.gguf, spec.runtimeBin]);
+    expect(engineCapabilityProbes(spec).map((p) => p.name)).toEqual(["tool call"]);
+
+    const grantOnlyConfig = parseRosterConfig(JSON.stringify({
+      ticket: "INFER-791",
+      action: "add",
+      spec: "deploy/specs/muse-glimmer-1.5-30b-thinkingless-loom.yaml",
+      resolve: {},
+      ggufSha256: glimmerGgufSha,
+      loom: {
+        manifestSha256: sha(glimmerManifestText),
+        launcherSha256: sha(readFileSync(LAUNCHER)),
+      },
+      windowSeconds: 1800,
+      maxServed: 27,
+      grantOnly: true,
+    }));
+    expect(() => resolvedRosterSpec(glimmerSpecText, grantOnlyConfig)).toThrow(/grant-only/);
+
+    const a = attestationFor({ spec, config: glimmerConfig, specSha256: "f".repeat(64), at: new Date(0) });
+    expect(a).toMatchObject({
+      runtimeManifestSha256: glimmerManifestSha,
+      ggufSha256: glimmerGgufSha,
+      ggufFile: "Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf",
+    });
+    expect("runtimeCommit" in a || "runtimeImageSha256" in a).toBe(false);
+    expect(runtimeIdentity(glimmerConfig)).toBe(glimmerManifestSha);
+  });
 });
 
 /** A release directory with a stand-in loom-serve. */

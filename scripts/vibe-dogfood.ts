@@ -38,6 +38,7 @@ export type QualifiedAutoModel = (typeof QUALIFIED_AUTO_MODELS)[number];
 export function defaultMaxTurnsForModel(model: string): number {
   switch (model) {
     case "muse-glimmer-1.5-30b-thinkingless":
+    case "muse-glimmer-1.5-30b-thinkingless-loom":
       return 45;
     case "qwen4-35b-a3b-loom":
       return 60;

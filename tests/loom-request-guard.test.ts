@@ -22,7 +22,6 @@ afterEach(() => vi.unstubAllGlobals());
 
 const GLIMMER_MODEL = "muse-glimmer-1.5-30b-thinkingless-loom";
 const GLIMMER_STAGE1_MANIFEST = "7f77fea1ee0cc45e1e8c2bfadaef26480abdad5b07cd8550a644503738d56ca5";
-const STAGED_LOOM_MODEL_IDS = new Set([GLIMMER_MODEL]);
 
 describe("Loom request guard (INFER-685)", () => {
   it("covers every deployment spec that serves on Loom", () => {
@@ -33,10 +32,7 @@ describe("Loom request guard (INFER-685)", () => {
       // Decision models never take the chat route that this guard covers.
       .filter((text) => !/^api: systemone$/m.test(text))
       .map((text) => /^key: (\S+)$/m.exec(text)![1]!);
-    for (const staged of STAGED_LOOM_MODEL_IDS) {
-      expect(loomKeys).not.toContain(staged);
-    }
-    expect(new Set([...loomKeys, ...STAGED_LOOM_MODEL_IDS])).toEqual(LOOM_MODEL_IDS);
+    expect(new Set(loomKeys)).toEqual(LOOM_MODEL_IDS);
   });
 
   it.each([
