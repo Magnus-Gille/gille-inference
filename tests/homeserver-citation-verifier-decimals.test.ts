@@ -542,14 +542,19 @@ describe("[INFER-758] number-to-context binding, leading decimals, and sentence 
   });
 
   it("bounds CPU time on adversarial tied-window LCS and reordered-block inputs", () => {
+    // CPU time of this process, not wall time: other work on a busy runner must not count (INFER-818).
+    const cpuMsSince = (start: NodeJS.CpuUsage): number => {
+      const { user, system } = process.cpuUsage(start);
+      return (user + system) / 1000;
+    };
     const n1 = 300;
-    const t0 = performance.now();
+    const t0 = process.cpuUsage();
     findSpan("5 " + "a ".repeat(n1) + "z", "a ".repeat(n1 + 1) + "5 " + "a ".repeat(n1), 0.45);
-    expect(performance.now() - t0).toBeLessThan(200);
+    expect(cpuMsSince(t0)).toBeLessThan(200);
 
     const n2 = 200;
     const words = Array.from({ length: n2 }, (_, i) => `w${i}`);
-    const t1 = performance.now();
+    const t1 = process.cpuUsage();
     expect(
       matched(
         "5 " + words.join(" "),
@@ -557,7 +562,7 @@ describe("[INFER-758] number-to-context binding, leading decimals, and sentence 
         0.45
       )
     ).toBe(false);
-    expect(performance.now() - t1).toBeLessThan(200);
+    expect(cpuMsSince(t1)).toBeLessThan(200);
   });
 
   it("rejects numbered-entity swaps around stationary numeric blocks across non-conjunction joiners and stray commas", () => {

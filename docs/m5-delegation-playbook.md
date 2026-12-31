@@ -66,6 +66,20 @@ and `nemochonk-nano-95b-a7b-gufo` are explicit caller choices, not enforced `/de
 | `muse-glimmer-1.5-30b-thinkingless-loom` *(staged / Stage 1 canary only — `canary-20261231t161810z`, NOT yet live or `vibe`-dogfooded)* | AMD Loom (`sessions: 4`, `ctx: 131072`, `draft_depth: 7`, `memory_gib: 44`, text-only) | Staged Loom sibling of `muse-glimmer-1.5-30b-thinkingless` (`INFER-791`; pending rollout and `vibe` smoke test) | **Stage 1 canary measurements (`INFER-789`):** 4 s load, 22.8 GiB peak GTT, 55.6–57.9 tok/s code decode, 49.4 tok/s N=4 aggregate, 20,480/20,784 prefix-cached tokens (TTFT 36.44 s → 0.987 s), 9/9 agentic `tool_choice: "auto"`. **Caveats:** text-only (`image: false` — keep `muse-glimmer-1.5-30b-thinkingless` for images); `response_format`, `stop`, and `tool_choice: "required"`/named return HTTP 400 (`loom-request-guard.ts`) until `INFER-790` Part 2 lands; reduced-thinking checkpoint (pass `reasoning_effort: "low"` or MCP `output_profile: "complete-within-budget"`); default `vibe-dogfood.ts` budget: `45` turns; not routed for `INFER-760` `classify`/`extract` (`qwen4-35b-a3b-loom` remains the sole Loom route). |
 | `nemochonk-nano-95b-a7b-gufo` | Gufo + MTP (`sessions: 4`) | Isolated high-complexity reasoning, tricky bug-finding on bounded code snippets, parallel small/medium bursts | Fast decode: measured 83.8–91.4 tok/s single-stream and 119.5–123.3 aggregate tok/s across 2 concurrent slots (90.4% prefix-cache hit). Caught 7/8 real subtle bugs on an isolated async-retry snippet. **Always thinks** (cannot disable): on `/v1/chat/completions` Gufo accepts `low`/`high`/`max` (mapping `"none"` to `"low"`); on MCP `ask` (`INFER-782`), valid values are `none`/`low`/`medium`/`high` (`"max"` is rejected). Always set `max_tokens >= 4096` (6,000–8,192 for diff analysis) even at `reasoning_effort: "low"` or thinking exhausts the budget before emitting `content`. **Not a substitute for L1 PR review:** diff-only runs miss cross-file invariants and can hallucinate control-flow issues on partial hunks. |
 
+### Images
+
+MCP `ask`, `ask_batch` and `submit_batch` take text only. For an image task (`INFER-814`):
+
+- **Model:** pick one that `list_models` marks as accepting images. Text-only siblings such as
+  `muse-glimmer-1.5-30b-thinkingless-loom` are not marked.
+- **Route:** `POST /v1/chat/completions` with an `image_url` part (a base64 `data:image/png;base64,…`
+  URL works), or a harness that sends images the same way. `pi --provider inference-gille --model
+  qwen38-27b` was used for this on 2026-12-31. Each image part reserves 4,096 tokens before admission.
+- **Time:** not measured properly. In that run (`qwen38-27b`, 1600×350 PNG, about 100 words of JSON per
+  answer, two requests at a time) five of six cards answered; the sixth gave nothing within 150 s, and
+  nothing within 110 s when sent alone. The cause is unknown, so set a longer client limit.
+- **Review:** check each answer against the image. One of the five contradicted its picture.
+
 ### Concurrency & TPM budget discipline
 
 - **Share one house model** across concurrent projects when possible so parallel callers hit the

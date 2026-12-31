@@ -79,8 +79,9 @@ const ASK_DESCRIPTION =
   "A token-limit finish (finish_reason=length) returns isError:true while preserving the partial text in content and the same structuredContent; the truncated call is already metered and any retry is a new billable call. " +
   "Any other failure returns isError:true with the reason as text and the cause in _meta {m5_code, retryable, retry_after_seconds}, plus busy_reason for server_busy; rate limits also include quota details {reason, scope, window, limit, requested, counted, retry_after_seconds}. Isolated keys also receive used_before; shared static tiers do not. Retry only when retryable is true, after retry_after_seconds when given. " +
   "For multi-section work that must finish inside max_tokens, opt into output_profile='complete-within-budget'; it prioritizes structural completion and uses low reasoning effort on gpt-oss, muse-glimmer-1.5, and nemochonk-nano models unless reasoning_effort is explicitly specified. " +
-  "Pass optional reasoning_effort ('none'|'low'|'medium'|'high') to control thinking depth on models that support it (e.g. 'none' disables thinking on qwen4-35b-a3b-loom). " +
+  "Pass optional reasoning_effort ('none'|'low'|'medium'|'high') to control thinking depth on models that support it (e.g. 'none' disables thinking on qwen4-35b-a3b-loom). Not every model accepts every level; a refusal names the argument. " +
   "If a model produces completion tokens but returns empty final content (e.g. reasoning consumed the output), ask returns isError:true with _meta.m5_code='empty_completion_output' (retryable:false, metered) while preserving structuredContent. " +
+  "Text only: ask takes no images. Send those as image_url parts to POST /v1/chat/completions, with a model that list_models marks as accepting images. " +
   "Use this liberally for bounded work to save cost and keep data local. " +
   "Call list_models for the live, content-blind ask.files capability state before using file " +
   "attachments. " +
@@ -751,12 +752,36 @@ export function toolDefs(
  * One-line capability hint per model. Matched on substrings of the model key so it survives
  * minor id/version drift (qwen3-coder-next-80b-mlx etc.) without a hardcoded id list.
  */
+/**
+ * Served ids that take `image_url` parts in chat requests (INFER-814): exactly the ids whose
+ * deploy/specs entry has an `mmproj` or `image: true` (Loom), plus gemma4 and qwen38-27b, which
+ * are configured with one in deploy/*.yaml. Text-only siblings (for example qwen38-27b-pi) are left out on purpose.
+ */
+export const IMAGE_INPUT_MODELS: ReadonlySet<string> = new Set([
+  "gemma4",
+  "qwen38-27b",
+  "inkling-2-mini",
+  "muse-glimmer-1.5-30b",
+  "muse-glimmer-1.5-30b-thinkingless",
+  "nemochonk-nano-95b-a7b-gufo",
+  "qwen4-27b",
+  "qwen4-35b-a3b",
+  "qwen4-35b-a3b-loom",
+]);
+
 function strengthHint(modelKey: string): string {
+  const strength = textStrengthHint(modelKey);
+  return IMAGE_INPUT_MODELS.has(modelKey)
+    ? `${strength}; accepts images as image_url parts in POST /v1/chat/completions, not in ask`
+    : strength;
+}
+
+function textStrengthHint(modelKey: string): string {
   const k = modelKey.toLowerCase();
   if (k.includes("vibethinker")) return "verifiable math, code, and STEM reasoning";
   if (k.includes("coder")) return "best for hard agentic coding";
   if (k.includes("mellum")) return "very fast, simple code completions";
-  if (k.includes("gemma")) return "general / multimodal-capable";
+  if (k.includes("gemma")) return "general";
   if (k.includes("qwen3") || k.includes("a3b")) return "general";
   return "general";
 }

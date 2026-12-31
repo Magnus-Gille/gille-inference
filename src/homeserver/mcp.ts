@@ -336,6 +336,18 @@ const ASK_FAILURE_RETRYABLE: Partial<Record<Extract<RunChatResult, { ok: false }
   invalid_api_key: false,
 };
 
+/**
+ * INFER-815: which reasoning levels a model accepts depends on its chat template, so an unsupported
+ * one is first refused by the backend. Name the caller's own argument; never relay the backend's text.
+ */
+function upstreamRefusalMessage(status: number, backendText: string, args: Pick<RunChatArgs, "model" | "reasoningEffort">): string {
+  const effort = args.reasoningEffort;
+  if (status !== 400 || effort === undefined) return `Upstream model error (HTTP ${status}).`;
+  return /reasoning[\s_-]?effort/i.test(backendText)
+    ? `The model '${args.model}' does not accept reasoning_effort '${effort}'. Omit reasoning_effort or use another level.`
+    : `Upstream model error (HTTP 400). The call set reasoning_effort '${effort}', which '${args.model}' may not support: omit it or use another level.`;
+}
+
 export function askFailureMeta(failure: Extract<RunChatResult, { ok: false }>): Record<string, unknown> {
   const retryable = failure.retryable ?? (failure.reason !== undefined ? true : ASK_FAILURE_RETRYABLE[failure.code]);
   return {
@@ -1056,7 +1068,7 @@ export async function runChatCompletion(
         ok: false,
         requestId: inferenceRequestId,
         code: "upstream_error",
-        message: `Upstream model error (HTTP ${upstream.status}).`,
+        message: upstreamRefusalMessage(upstream.status, text, args),
         traceOutcome: "error",
         traceErrorClass: "upstream_error",
       };
