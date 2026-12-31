@@ -745,6 +745,16 @@ test('CI collector withholds the measured slot for unclassifiable known failures
     const workflowDigest = createHash('sha256')
       .update(await readFile(path.join(ROOT, '.github/workflows/ci.yml')))
       .digest('hex');
+    const makeCiJobs = (baseId, testConclusion = 'success') => [
+      { id: baseId + 1, name: 'Gitleaks', status: 'completed', conclusion: 'success' },
+      { id: baseId + 2, name: 'Typecheck and contracts', status: 'completed', conclusion: 'success' },
+      { id: baseId + 3, name: 'Gate D fixtures', status: 'completed', conclusion: 'success' },
+      { id: baseId + 4, name: 'Vitest shard 1/4', status: 'completed', conclusion: 'success' },
+      { id: baseId + 5, name: 'Vitest shard 2/4', status: 'completed', conclusion: 'success' },
+      { id: baseId + 6, name: 'Vitest shard 3/4', status: 'completed', conclusion: 'success' },
+      { id: baseId + 7, name: 'Vitest shard 4/4', status: 'completed', conclusion: 'success' },
+      { id: baseId + 8, name: 'test', status: 'completed', conclusion: testConclusion },
+    ];
     const fixtures = [
       {
         id: 61,
@@ -755,19 +765,13 @@ test('CI collector withholds the measured slot for unclassifiable known failures
       {
         id: 62,
         providerConclusion: 'failure',
-        jobs: [
-          { id: 6201, name: 'Gitleaks', status: 'completed', conclusion: 'success' },
-          { id: 6202, name: 'test', status: 'completed', conclusion: null },
-        ],
+        jobs: makeCiJobs(6200, null),
         expectedStatus: 'unknown',
       },
       {
         id: 63,
         providerConclusion: 'failure',
-        jobs: [
-          { id: 6301, name: 'Gitleaks', status: 'completed', conclusion: 'success' },
-          { id: 6302, name: 'test', status: 'completed', conclusion: 'failure' },
-        ],
+        jobs: makeCiJobs(6300, 'failure'),
         expectedStatus: 'measured',
       },
     ];
@@ -867,7 +871,13 @@ test('CI collector preserves every run version and first-attempt failure with th
           conclusion: failure ? 'failure' : 'success',
           jobs: [
             { id: Number(runId) * 10 + 1, name: 'Gitleaks', status: 'completed', conclusion: 'success' },
-            { id: Number(runId) * 10 + 2, name: 'test', status: 'completed', conclusion: failure ? 'failure' : 'success' },
+            { id: Number(runId) * 10 + 2, name: 'Typecheck and contracts', status: 'completed', conclusion: 'success' },
+            { id: Number(runId) * 10 + 3, name: 'Gate D fixtures', status: 'completed', conclusion: 'success' },
+            { id: Number(runId) * 10 + 4, name: 'Vitest shard 1/4', status: 'completed', conclusion: 'success' },
+            { id: Number(runId) * 10 + 5, name: 'Vitest shard 2/4', status: 'completed', conclusion: 'success' },
+            { id: Number(runId) * 10 + 6, name: 'Vitest shard 3/4', status: 'completed', conclusion: 'success' },
+            { id: Number(runId) * 10 + 7, name: 'Vitest shard 4/4', status: 'completed', conclusion: 'success' },
+            { id: Number(runId) * 10 + 8, name: 'test', status: 'completed', conclusion: failure ? 'failure' : 'success' },
           ],
         };
       },
@@ -967,7 +977,13 @@ test('CI attempt pool is bounded, preserves enumeration order, and keeps failure
             conclusion: failure ? 'failure' : 'success',
             jobs: [
               { id: id * 10 + 1, name: 'Gitleaks', status: 'completed', conclusion: 'success' },
-              { id: id * 10 + 2, name: 'test', status: 'completed', conclusion: failure ? 'failure' : 'success' },
+              { id: id * 10 + 2, name: 'Typecheck and contracts', status: 'completed', conclusion: 'success' },
+              { id: id * 10 + 3, name: 'Gate D fixtures', status: 'completed', conclusion: 'success' },
+              { id: id * 10 + 4, name: 'Vitest shard 1/4', status: 'completed', conclusion: 'success' },
+              { id: id * 10 + 5, name: 'Vitest shard 2/4', status: 'completed', conclusion: 'success' },
+              { id: id * 10 + 6, name: 'Vitest shard 3/4', status: 'completed', conclusion: 'success' },
+              { id: id * 10 + 7, name: 'Vitest shard 4/4', status: 'completed', conclusion: 'success' },
+              { id: id * 10 + 8, name: 'test', status: 'completed', conclusion: failure ? 'failure' : 'success' },
             ],
           };
         } finally {
@@ -1053,7 +1069,13 @@ test('CI collection hands each worker its own listed run, eight at a time, and c
         // A workflow-level failure without jobs makes the whole slot unknown.
         return { runAttempt: 1, status: 'completed', conclusion: runId === 101 ? 'startup_failure' : 'success', jobs: runId === 101 ? [] : [
           { id: runId * 10 + 1, name: 'Gitleaks', status: 'completed', conclusion: 'success' },
-          { id: runId * 10 + 2, name: 'test', status: 'completed', conclusion: 'success' },
+          { id: runId * 10 + 2, name: 'Typecheck and contracts', status: 'completed', conclusion: 'success' },
+          { id: runId * 10 + 3, name: 'Gate D fixtures', status: 'completed', conclusion: 'success' },
+          { id: runId * 10 + 4, name: 'Vitest shard 1/4', status: 'completed', conclusion: 'success' },
+          { id: runId * 10 + 5, name: 'Vitest shard 2/4', status: 'completed', conclusion: 'success' },
+          { id: runId * 10 + 6, name: 'Vitest shard 3/4', status: 'completed', conclusion: 'success' },
+          { id: runId * 10 + 7, name: 'Vitest shard 4/4', status: 'completed', conclusion: 'success' },
+          { id: runId * 10 + 8, name: 'test', status: 'completed', conclusion: 'success' },
         ] };
       },
     });

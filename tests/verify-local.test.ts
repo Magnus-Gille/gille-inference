@@ -87,7 +87,7 @@ describe('local verification manifest', () => {
       expect(manifest.checks.find(({ workflowName }) => workflowName === 'Informational code health')?.status).toBe('conformance-only');
       expect(manifest.checks.map(({ workflowName, rawName }) => `${workflowName} / ${rawName}`)).toContain('Native code-loop recovery / Real manager and cage recovery');
       expect(manifest.checks.map(({ workflowName, rawName }) => `${workflowName} / ${rawName}`)).toContain('Portal visual verification / Portal desktop and mobile states');
-      expect(manifest.checks).toHaveLength(23);
+      expect(manifest.checks).toHaveLength(29);
       expect(manifest.clientCompatibility).toEqual({ present: false, reason: 'workflow-absent-at-invoked-revision' });
     } finally { fs.rmSync(root, { recursive: true, force: true }); }
   });
@@ -192,7 +192,7 @@ describe('local verification manifest', () => {
       const manifest = buildManifest({ root, event: 'pull_request' });
       expect(manifest.checks.filter((check: any) => check.workflowFile === 'client-compatibility.yml').map((check: any) => check.rawName))
         .toEqual(['Client Node 18', 'Client Node 22']);
-      expect(manifest.checks).toHaveLength(25);
+      expect(manifest.checks).toHaveLength(31);
     } finally { fs.rmSync(root, { recursive: true, force: true }); }
   });
 
@@ -204,7 +204,7 @@ describe('local verification manifest', () => {
       const manifest = buildManifest({ root, event: 'pull_request' });
       expect(manifest.checks.filter((check: any) => check.workflowFile === 'client-compatibility.yml').map((check: any) => check.rawName))
         .toEqual(['Client Node 18', 'Client Node 22']);
-      expect(manifest.checks).toHaveLength(25);
+      expect(manifest.checks).toHaveLength(31);
     } finally { fs.rmSync(root, { recursive: true, force: true }); }
   });
 
