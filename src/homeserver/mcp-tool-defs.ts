@@ -16,6 +16,7 @@ import { ASK_REASONING_MAX_BYTES } from "./mcp-chat-response.js";
 import { isKeyedExposureFingerprintAvailable } from "./task-exposure.js";
 import { codeLoopToolDefs } from "./code-loop.js";
 import { HOST_SNAPSHOT_TOOL, isHostSnapshotReader } from "./host-snapshot.js";
+import { OWNER_CLIENT_HEADER_RE } from "./gateway-principal.js";
 import { TOKENIZE_TOOL } from "./tokenize.js";
 import {
   ADOPTION_FALLBACK_REASONS,
@@ -498,6 +499,18 @@ export function isAdoptionEvidenceToolCall(rawBody: string): boolean {
   }
 }
 
+/**
+ * INFER-805: a connector caller cannot set the `X-M5-Client` header, so an owner names its project
+ * here. A label for the owner's queue, usage and request-log views: it grants nothing and is never sent to a model. Owner keys only.
+ */
+export const PROJECT_PROPERTY = {
+  type: "string",
+  pattern: OWNER_CLIENT_HEADER_RE.source,
+  description:
+    "ALWAYS set this: the project you are working for, as its repository name (e.g. 'gille-inference'). " +
+    "The owner sees it in the live queue and usage totals; it does not change the answer. Letters, digits and . _ : @ / - only, at most 64.",
+} as const;
+
 /** A copy of an object schema without one property (and without it in `required`). */
 export function withoutProperty<T extends { properties?: Record<string, unknown>; required?: readonly string[] }>(schema: T, name: string): T {
   const { [name]: _dropped, ...properties } = schema.properties ?? {};
@@ -629,6 +642,7 @@ export function toolDefs(
             },
           } : {}),
           ...(principal.tier === "owner" ? {
+            project: PROJECT_PROPERTY,
             include_reasoning: { type: "boolean", default: false,
               description: "OWNER-ONLY opt-in: return native reasoning_content separately (up to 16384 UTF-8 bytes). Does not request a generated explanation or change reasoning effort; absent backend data stays null." },
           } : {}),
@@ -662,11 +676,12 @@ export function toolDefs(
           type: "array",
           minItems: 1,
           maxItems: ASK_BATCH_MAX_TASKS,
-          description: `1–${ASK_BATCH_MAX_TASKS} independent ask calls; each item takes the ask tool's arguments (set content_capture on the batch, not on single tasks)`,
+          description: `1–${ASK_BATCH_MAX_TASKS} independent ask calls; each item takes the ask tool's arguments (set content_capture${principal.tier === "owner" ? " and project" : ""} on the batch, not on single tasks)`,
           // INFER-533: the opt-out is confirmed for the whole batch only, so the item schema does
           // not advertise a per-task content_capture (the batch-level property below carries it).
-          items: withoutProperty(askDef.inputSchema, "content_capture"),
+          items: withoutProperty(withoutProperty(askDef.inputSchema, "content_capture"), "project"),
         },
+        ...(principal.tier === "owner" ? { project: PROJECT_PROPERTY } : {}),
         ...(isKeyedExposureFingerprintAvailable() ? {
           content_capture: {
             type: "string",

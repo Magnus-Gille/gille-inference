@@ -378,7 +378,7 @@ export function adminAsyncJobs(
   askJobStore: AskJobStoreHandle | undefined,
   delegateJobs: DelegateJobQueue | undefined,
 ): {
-  ask: { enabled: boolean; jobs: Array<{ id: string; state: string; tasks: number; done: number; failed: number; queuePosition: number | null; createdAt: string; startedAt: string | null }> };
+  ask: { enabled: boolean; jobs: Array<{ id: string; state: string; tasks: number; done: number; failed: number; queuePosition: number | null; createdAt: string; startedAt: string | null; client: string | null }> };
   image: { enabled: boolean; total: number; jobs: ReturnType<typeof listActiveImageJobs>["jobs"] };
   delegate: { enabled: boolean; jobs: ReturnType<DelegateJobQueue["activeJobs"]> };
   notCovered: Array<{ store: string; reason: string }>;
@@ -398,6 +398,7 @@ export function adminAsyncJobs(
             queuePosition: job.queue_position,
             createdAt: job.created_at,
             startedAt: job.started_at,
+            client: job.client,
           }))
         : [],
     },
@@ -411,7 +412,7 @@ export function adminAsyncJobs(
   };
 }
 
-/** INFER-753: the gateway's own part of `GET /ops/queue`; names no key and no caller. */
+/** INFER-753: the gateway's own part of `GET /ops/queue`; names no key, and no caller but an owner's project label. */
 export function gatewayQueueState(
   cfg: HomeserverConfig,
   controller: AdmissionController,

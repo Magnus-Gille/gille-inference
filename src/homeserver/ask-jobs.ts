@@ -121,6 +121,8 @@ interface AskJob<R> {
   idempotencyKey: string | null;
   /** Canonical authority/limits fingerprint recorded at submit time (INFER-575). */
   authorityFingerprint: string | null;
+  /** Owner-only project or client label for the operator views (INFER-805); null when none was given. */
+  client: string | null;
 }
 
 export interface AskJobSummary {
@@ -174,6 +176,7 @@ export class AskJobStore<R> {
     runner: AskJobRunner<R>,
     idempotencyKey: string | null = null,
     authorityFingerprint: string | null = null,
+    client: string | null = null,
   ):
     { ok: true; summary: AskJobSummary; replayed: boolean } | { ok: false; reason: AskJobSubmitRefusal } {
     if (this.closed) return { ok: false, reason: "gateway_active_limit" };
@@ -228,6 +231,7 @@ export class AskJobStore<R> {
       runner,
       idempotencyKey,
       authorityFingerprint,
+      client,
     };
     this.jobs.set(job.id, job);
     this.queue.push(job.id);
@@ -284,12 +288,12 @@ export class AskJobStore<R> {
    * binding is a credential hash, so it is deliberately left out; the job's tasks show up under
    * their key alias in the admission slots while they run.
    */
-  activeAcrossOwners(): AskJobSummary[] {
+  activeAcrossOwners(): Array<AskJobSummary & { client: string | null }> {
     // No sweep(): an admin read must never drop a job (sweep deletes on a failed credential check).
     return [...this.jobs.values()]
       .filter((job) => job.state === "queued" || job.state === "running")
       .sort((a, b) => a.createdAt - b.createdAt)
-      .map((job) => this.summarize(job));
+      .map((job) => ({ ...this.summarize(job), client: job.client }));
   }
 
   /** Finished entries from `offset`, in index order, up to `limit` or the first unfinished task. */

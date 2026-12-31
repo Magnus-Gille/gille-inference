@@ -10,6 +10,7 @@ import {
 } from "./ask-jobs.js";
 import { CONTENT_CAPTURE_NONE, CONTENT_CAPTURE_SUPPRESSED } from "./content-capture.js";
 import { lookupActiveKeyByHash } from "./keystore.js";
+import { PROJECT_PROPERTY } from "./mcp-tool-defs.js";
 import { normalizeAskArgs } from "./mcp-ask-arguments.js";
 import { isOAuthGrantUsable } from "./oauth.js";
 import { parseResponseFormat } from "./response-format.js";
@@ -146,6 +147,7 @@ function askJobItemProblem(task: unknown, deps: Pick<AskJobRunnerDeps, "askBatch
   const item = task as Record<string, unknown>;
   if (typeof item["model"] !== "string" || typeof item["prompt"] !== "string") return "'model' and 'prompt' must be strings.";
   if ("content_capture" in item) return "set content_capture on the job, not on single tasks.";
+  if ("project" in item) return "set project on the job, not on single tasks.";
   // Stored answers outlive the dispatch, so a file grant removed later could not be enforced on
   // them: server-side attachments are refused in jobs (use ask or ask_batch for those).
   if (item["files"] !== undefined) return "'files' attachments are not available in asynchronous jobs; use ask or ask_batch.";
@@ -165,7 +167,7 @@ function submitBatchDescription(askBatchMaxConcurrency: number): string {
     `Start an ASYNCHRONOUS batch of 1–${DEFAULT_ASK_JOB_LIMITS.maxTasks} independent ask tasks and return at once with a job_id. ` +
     "Use it for work that would outlast an MCP client timeout (an evaluation over many cases, a cold model load). " +
     "Each item takes the ask tool's arguments and runs through exactly the same authorization, model allow-list, " +
-    "credits, quotas, admission and content capture as a single ask (set content_capture on the job, not on items). " +
+    "credits, quotas, admission and content capture as a single ask (set content_capture and project on the job, not on items). " +
     "Give 'tasks', or 'template' to run the same inputs on one or more models without repeating shared text. " +
     "Server-side `files` attachments are not available in jobs (use ask or ask_batch). Pass an idempotency_key to make a retried submission safe. " +
     "Only the job store is memory-only: each task is an ordinary ask, so owner content logging applies unless content_capture is 'none'. " +
@@ -197,7 +199,7 @@ export function askJobToolDefs(askDef: McpToolDef, deps: AskJobToolDefDeps): Mcp
             maxItems: DEFAULT_ASK_JOB_LIMITS.maxTasks,
             description: `1–${DEFAULT_ASK_JOB_LIMITS.maxTasks} independent ask calls; each item takes the ask tool's arguments`,
             // Attachments are refused in jobs (see askJobItemProblem), so they are not advertised.
-            items: deps.withoutProperty(deps.withoutProperty(askDef.inputSchema, "content_capture"), "files"),
+            items: ["content_capture", "files", "project"].reduce((schema, name) => deps.withoutProperty(schema, name), askDef.inputSchema),
           },
           template: {
             type: "object",
@@ -212,6 +214,7 @@ export function askJobToolDefs(askDef: McpToolDef, deps: AskJobToolDefDeps): Mcp
             },
             required: ["models", "inputs"],
           },
+          project: PROJECT_PROPERTY,
           idempotency_key: {
             type: "string",
             pattern: "^[A-Za-z0-9_.:-]{1,128}$",
@@ -482,6 +485,8 @@ export async function runAskJobTool(
   // request's abort/close signals, its principal (whose revalidate closure holds the presented
   // token), nor any other per-request value is carried into the job.
   const jobCtxBase = askJobServices(ctx);
+  // The owner's project label is the one request value a job keeps (INFER-805): display only.
+  const client = ctx.client ?? null;
   const jobStillAuthorized = (): boolean => {
     // Latched: once a pre-dispatch lookup failed, no attempt of this job dispatches again.
     if (lookupFailed) return false;
@@ -535,7 +540,7 @@ export async function runAskJobTool(
           if (signal.aborted || shouldStop()) { stoppedAtGate = true; return false; }
           return true;
         };
-        const out = await deps.callTool("ask", taskArgs, { ...jobCtxBase, principal: current, clientClosed: signal, signal, jobStillAuthorized: finalGate, jobBeforeDispatch: beforeDispatch });
+        const out = await deps.callTool("ask", taskArgs, { ...jobCtxBase, client, principal: current, clientClosed: signal, signal, jobStillAuthorized: finalGate, jobBeforeDispatch: beforeDispatch });
         const entry = deps.askBatchEntry(index, out);
         const code = entry.error?.m5_code ?? null;
         // Stopped (cancel, run-time limit, shutdown) before this attempt reached the backend, or
@@ -581,7 +586,7 @@ export async function runAskJobTool(
     limits: current.limits,
     maxParallel: current.maxParallel,
     creditLimit: current.creditLimit,
-  })).digest("hex"));
+  })).digest("hex"), client);
   if (!submitted_.ok) {
     // INFER-638: a job-store capacity refusal is a retryable busy answer; count it once here.
     const busyReason = ASK_JOB_BUSY_REASONS.get(submitted_.reason);

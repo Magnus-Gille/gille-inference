@@ -399,7 +399,7 @@ logging, authorization, quota, admission and billing apply. See [reliability dia
 | GET | `/models/residency` | admin or monitor | Read-only, content-blind residency diagnostic |
 | GET | `/ops/incidents?from=EPOCH_MS&to=EPOCH_MS&limit=N` | minted owner-admin only | Read-only retained request metadata, maximum 24h/500 rows, default 100; private no-store. Closed projection excludes content/key hashes/backend messages. Labels `coverage:retained_rows_only`, `causality:not_established`, truncation and logging/schema gaps. Agent/guest/monitor/static/implicit callers denied; invalid windows 400. |
 | GET | `/ops/host` | minted owner, scope agent or admin | Host overview data for the page `GET /host` (INFER-601): memory, swap, GPU, alerts, listeners, processes outside supervised units and 48 h of history from the M5 observer, plus `models` (INFER-376): each loaded model's `model`, `state`, `activity` (`active`\|`idle`\|`unknown`) and `active_count`, observed live by the gateway, or `null` when it could not be. 403 for all other keys; 503 `{status:"unavailable"\|"busy"}`; private no-store |
-| GET | `/ops/queue` | admin or monitor | Running and waiting work on the M5 (INFER-753, `schema: "m5-queue/v1"`): eval plans, heavy jobs, async `ask`/`delegate`/image jobs and code loops, `modelCalls` (all admitted model calls, those of the listed jobs included), what holds work back (`blocks`) and planned eval-queue switches. Names, states, counts and times only; no job id, key alias or caller, and a held key is shown without its alias. A source that cannot be read is listed in `unknown`, never as empty. 503 `busy` with `Retry-After` when the observer snapshot is being read by others. |
+| GET | `/ops/queue` | admin or monitor | Running and waiting work on the M5 (INFER-753, `schema: "m5-queue/v1"`): eval plans, heavy jobs, async `ask`/`delegate`/image jobs and code loops, `modelCalls` (all admitted model calls, those of the listed jobs included), what holds work back (`blocks`) and planned eval-queue switches. Names, states, counts and times only. `client` on an owner's async job is the project named in `X-M5-Client` or the MCP `project` argument, else the calling program (INFER-805); it is null for guests, unlabelled callers and work outside the gateway. No job id or key alias, and a held key is shown without its alias. A source that cannot be read is listed in `unknown`, never as empty. 503 `busy` with `Retry-After` when the observer snapshot is being read by others. |
 | GET | `/ops/summary` | admin or monitor | Durable, content-blind M5 activity summary for Heimdall; includes `filterEpoch: "m5-admitted-compute-v2"` so pre-epoch route-only history is a documented historical break. `last24HoursBySurface` and `last7DaysBySurface` (INFER-761) split requests and request time into `directApi`, `mcp`, `delegate` and `harness`; the rules and the other fields are described under `GET /ops/summary` in [`src/homeserver/README.md`](../src/homeserver/README.md) |
 | GET | `/v1/capabilities/learning-task` | owner or guest | LearningTaskContract v1 preflight for Hugin's stamped task handoff |
 | POST | `/v1/roster-proposals` | minted `service:hugin` owner | Validate and persist one content-blind roster proposal; no actuator |
@@ -1263,7 +1263,7 @@ interface AdmissionView {
     kind: "request" | "background"; // background = preemptible measurement lease
     lane: "owner" | "guest" | null;
     key: string | null;             // key alias (never the key or its hash); an image job shows its submitter
-    client: string | null;          // owner-only bounded label (X-M5-Client or first User-Agent token); always null for guests/background (INFER-663)
+    client: string | null;          // owner-only bounded label (MCP `project`, X-M5-Client or first User-Agent token); always null for guests/background (INFER-663)
     model: string | null;           // server-owned ids only (cached catalogue, never refreshed by this read, or configured models); else "unknown"
     route: string | null;           // chat | systemone | embedding | delegate | ask | tokenize | prompt_<utility> | audio | image | admin_load | background
     admittedAt: string;
@@ -1286,10 +1286,10 @@ interface AdmissionView {
     total: number;
     byReason: Record<"maintenance" | "model_hold" | "key_parallel_cap" | "at_capacity" | "owner_queue_timeout" | "memory_admission" | "lane_busy" | "upstream_busy" | "gpu_lease" | "job_key_limit" | "job_gateway_limit", number>;
   };
-  asyncJobs: {
-    ask: { enabled: boolean; jobs: Array<{ id: string; state: "queued" | "running"; tasks: number; done: number; failed: number; queuePosition: number | null; createdAt: string; startedAt: string | null }> };
-    image: { enabled: boolean; total: number; jobs: Array<{ id: string; key: string | null; model: string; state: string; n: number; createdAt: string }> }; // oldest 50 of `total`
-    delegate: { enabled: boolean; jobs: Array<{ id: string; state: "queued" | "running"; createdAt: string; startedAt: string | null }> };
+  asyncJobs: {                      // `client`: the same owner-only label as in slots (INFER-805)
+    ask: { enabled: boolean; jobs: Array<{ id: string; state: "queued" | "running"; tasks: number; done: number; failed: number; queuePosition: number | null; createdAt: string; startedAt: string | null; client: string | null }> };
+    image: { enabled: boolean; total: number; jobs: Array<{ id: string; key: string | null; model: string; state: string; n: number; createdAt: string; client: string | null }> }; // oldest 50 of `total`
+    delegate: { enabled: boolean; jobs: Array<{ id: string; state: "queued" | "running"; createdAt: string; startedAt: string | null; client: string | null }> };
     notCovered: Array<{ store: string; reason: string }>; // currently code_loop and render
   };
 }
