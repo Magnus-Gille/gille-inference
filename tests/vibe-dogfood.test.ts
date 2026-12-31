@@ -313,6 +313,11 @@ describe("buildVibeCommandArgs", () => {
 });
 
 describe("INFER-781 parseTransientVibeFailure", () => {
+  it.each(["upstream_unavailable", "upstream_timeout"])("does not resume after %s, which is a 503 on the public route (INFER-804)", (code) => {
+    expect(parseTransientVibeFailure(`HTTP 503 {"error":{"code":"${code}"}}`)).toBeNull();
+    expect(parseTransientVibeFailure("HTTP 503 {}")).not.toBeNull();
+  });
+
   it("detects a real-shaped 503 queue timeout with a Retry-After hint", () => {
     const stderr = [
       "Error: POST /v1/chat/completions failed: 503 Service Unavailable",

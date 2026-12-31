@@ -795,7 +795,8 @@ EOF</pre>
           unsupported fields). Other <span class="badge mono">400</span> envelopes, such as
           <span class="badge mono">model_not_found</span>, have a different cause. A
           <span class="badge mono">502</span> means the gateway could not return a valid upstream
-          decision; it does not by itself prove that the request JSON caused the failure.
+          decision; it does not by itself prove that the request JSON caused the failure. On the public
+          address 502 and 504 arrive as 503 with the same error code.
         </p>
 
         <p><strong>Text or code embeddings (after model-list check):</strong></p>

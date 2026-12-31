@@ -217,7 +217,8 @@ A few **protocol/admin** endpoints intentionally keep their own structured shape
 **502 and 504 on the public route (INFER-804).** Cloudflare replaces the body of an origin 502 or 504
 with its own error page. A request that arrives through Cloudflare (header `cf-ray`) therefore gets
 **503** with the same JSON body, and the real status in the header `X-Gille-Status`. Branch on
-`error.code`, not on the status: `upstream_unavailable` and `upstream_timeout` keep their meaning. The
+`error.code`, not on the status: `upstream_unavailable`, `upstream_timeout` and
+`upstream_model_mismatch` keep their meaning. The
 tailnet route still answers 502 and 504. A Cloudflare page without JSON now means that the tunnel or
 the gateway itself did not answer.
 

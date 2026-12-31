@@ -20,10 +20,8 @@ import {
   sendError,
 } from "./errors.js";
 import {
-  EVAL_CPU_STOPPED,
   evalCpuIdentityHeaders,
   evalCpuMemoryRefusal,
-  evalCpuRunning,
   evalCpuSocketPath,
   readEvalCpuKey,
 } from "./eval-cpu-lane.js";
@@ -276,18 +274,6 @@ export async function handleSystemOneProxy(
       lctx.status = envelope.status;
       lctx.outcome = "upstream_unavailable";
       lctx.errorClass = "upstream_unavailable";
-      sendError(res, envelope);
-      return ZERO_RESULT;
-    }
-    // INFER-803: a stopped sidecar stays down until the owner starts it, so do not invite retries.
-    if (!evalCpuRunning(evalSocket)) {
-      const envelope = makeError("upstream_unavailable", {
-        message: "This evaluation model is not running on the M5. Retrying will not help until the operator starts it.",
-        upstreamReason: "connection_failed",
-      });
-      lctx.status = envelope.status;
-      lctx.outcome = "upstream_unavailable";
-      lctx.errorClass = EVAL_CPU_STOPPED;
       sendError(res, envelope);
       return ZERO_RESULT;
     }

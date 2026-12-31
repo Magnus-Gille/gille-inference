@@ -918,6 +918,9 @@ function extractRetryAfterSeconds(text: string): number | null {
 export function parseTransientVibeFailure(stderrOrStdout: string): TransientVibeFailure | null {
   if (typeof stderrOrStdout !== "string" || stderrOrStdout === "") return null;
   const text = stderrOrStdout;
+  // On the public route these arrive as 503 too (INFER-804). A backend that is down, or a call that
+  // used its whole timeout, is not a busy server: a resume could hold the GPU for as long again.
+  if (/\bupstream_(?:unavailable|timeout|model_mismatch)\b/i.test(text)) return null;
 
   const transient503 =
     /\b503\s+Service\s+Unavailable\b/i.test(text) ||

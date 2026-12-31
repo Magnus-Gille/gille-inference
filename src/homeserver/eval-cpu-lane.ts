@@ -75,9 +75,6 @@ export function evalCpuSocketPath(models: readonly EvalCpuModel[], model: string
   return models.find((m) => m.id === model)?.socketPath ?? null;
 }
 
-/** Log error class for a call to a stopped sidecar; it does not count as a model failure. */
-export const EVAL_CPU_STOPPED = "eval_cpu_stopped";
-
 /**
  * Whether a sidecar is up (INFER-803). systemd removes its socket directory when the unit stops, so
  * the socket's presence is enough; it says nothing about whether the model has finished loading.
