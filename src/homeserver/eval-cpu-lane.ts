@@ -6,7 +6,7 @@
  * no GPU device, capped memory, a UNIX socket only the gateway can reach), not in llama-swap. A
  * request to them never restarts llama-swap, never changes GPU residency and never takes the
  * serial GPU admission slot. Loading a sidecar's model is still an owner step inside the exclusive
- * maintenance window (deploy/eval-cpu/install.sh), and a crashed sidecar is not restarted by itself.
+ * maintenance window (deploy/eval-cpu/install.sh) or happens at boot before the gateway starts, and a crashed sidecar is not restarted by itself.
  *
  * The gateway still owns everything a caller sees: the key must name the model in its allow-list
  * (an open guest key never reaches it; owner keys follow the decision-model rules), quota and credits
@@ -15,7 +15,7 @@
  * clear 503 when the host has too little free memory. Each response names the model and, when
  * its root-owned attestation is present, the GGUF sha256 and runtime commit it was served by.
  */
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 
 /** One CPU eval model: its gateway id and the UNIX socket its sidecar serves on. */
@@ -73,6 +73,17 @@ export function parseEvalCpuModels(raw: string | undefined, reserved: readonly s
 /** The sidecar socket for `model`, or null when it is not a CPU eval model. */
 export function evalCpuSocketPath(models: readonly EvalCpuModel[], model: string): string | null {
   return models.find((m) => m.id === model)?.socketPath ?? null;
+}
+
+/** Log error class for a call to a stopped sidecar; it does not count as a model failure. */
+export const EVAL_CPU_STOPPED = "eval_cpu_stopped";
+
+/**
+ * Whether a sidecar is up (INFER-803). systemd removes its socket directory when the unit stops, so
+ * the socket's presence is enough; it says nothing about whether the model has finished loading.
+ */
+export function evalCpuRunning(socketPath: string): boolean {
+  return existsSync(socketPath);
 }
 
 /** Positive integer env setting with a default; anything else aborts startup. */

@@ -1945,8 +1945,10 @@ gateway; after a crash it stays down until the owner runs `install.sh add` again
 - A successful response carries `x-gille-model: <id>` and, when the same valid root-owned
   attestation (written by `install.sh add`) stood before dispatch and after the answer,
   `x-gille-model-sha256` (GGUF) and `x-gille-runtime-commit`. During an upgrade they are left out.
-  `GET /v1/models` lists the model only to keys granted it, with `lane: "eval-cpu"` and the same
-  `attestation` object as grant-only models.
+  `GET /v1/models` lists the model only to keys granted it, with `lane: "eval-cpu"`, the same
+  `attestation` object as grant-only models, and `available`: false while the sidecar is stopped. A
+  call then gets `502 upstream_unavailable` with a message that retrying will not help, and does not
+  start the model's failure cooldown (INFER-803).
 - Decision models return probabilities, not sampled text, so there are no sampling parameters to
   pin; the same request against the same attested build gives the same answer.
 

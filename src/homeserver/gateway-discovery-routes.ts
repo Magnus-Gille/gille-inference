@@ -9,6 +9,7 @@ import { describeCapturePolicy } from "./capture-policy.js";
 import { CONTENT_CAPTURE_OPT_OUT_CONTRACT } from "./content-capture.js";
 import { EMBEDDING_MODEL_ID, isEmbeddingModel } from "./embedding-request.js";
 import { makeError, sendError } from "./errors.js";
+import { evalCpuRunning } from "./eval-cpu-lane.js";
 import { gatewayRelease } from "./gateway-release.js";
 import { readAttestation, readRootOwnedFile } from "./grant-only-models.js";
 import { readHostMemory, readOomKillCount, readPciDeviceGttUsed } from "./host-memory-admission.js";
@@ -261,7 +262,7 @@ export async function tryHandleDiscoveryRoute(deps: DiscoveryRouteDeps): Promise
       const attestation = readAttestation(cfg.modelAttestationDir ?? "", evalModel.id, Date.now,
         (dir, file) => readRootOwnedFile(dir, file, cfg.modelAttestationOwnerUid ?? 0));
       data.push({ id: evalModel.id, object: "model", created: 0, owned_by: "home-gateway-systemone",
-        lane: "eval-cpu", ...(attestation === null ? {} : { attestation }) });
+        lane: "eval-cpu", available: evalCpuRunning(evalModel.socketPath), ...(attestation === null ? {} : { attestation }) });
     }
     const embeddingModalities = embeddingGranted(principal, EMBEDDING_MODEL_ID)
       ? await embeddingSidecarInputModalities(cfg) : null;

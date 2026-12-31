@@ -12,7 +12,7 @@ import {
   type EmbeddingRequest,
 } from "./embedding-request.js";
 import { makeError, sendError } from "./errors.js";
-import { evalCpuSocketPath } from "./eval-cpu-lane.js";
+import { EVAL_CPU_STOPPED, evalCpuSocketPath } from "./eval-cpu-lane.js";
 import { recordRateLimited } from "./metrics.js";
 import { modelFailureBackoffFor } from "./model-failure-backoff-state.js";
 import { matchPromptUtilityRoute, runPromptUtility } from "./prompt-utils.js";
@@ -153,7 +153,8 @@ export async function tryHandleUtilityInferenceRoute(deps: UtilityInferenceRoute
     await admitAndMeterLogged(res, laneController, principal, parsed.model, estimatedTokens, lctx,
       () => handleSystemOneProxy(parsed, res, cfg, lctx, hostMemoryDeps), "systemone", undefined,
       extractOwnerClientLabel(req.headers, principal.tier));
-    if (lctx.outcome === "upstream_unavailable") failureBackoff?.recordFailure(parsed.model, "upstream_unavailable");
+    if (lctx.errorClass === EVAL_CPU_STOPPED) { /* INFER-803: the cooldown would hide why it fails. */ }
+    else if (lctx.outcome === "upstream_unavailable") failureBackoff?.recordFailure(parsed.model, "upstream_unavailable");
     else if (lctx.outcome === "upstream_timeout") failureBackoff?.recordFailure(parsed.model, "upstream_timeout");
     else if (lctx.outcome === "ok") failureBackoff?.recordSuccess(parsed.model);
     return true;

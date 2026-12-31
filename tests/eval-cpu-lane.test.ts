@@ -279,9 +279,9 @@ beforeEach(() => {
 });
 
 const url = (path: string): string => `http://127.0.0.1:${gatewayPort}${path}`;
-const decide = (token: string, model: string): Promise<Response> => fetch(url("/v1/systemone"), {
+const decide = (token: string, model: string, extra: Record<string, string> = {}): Promise<Response> => fetch(url("/v1/systemone"), {
   method: "POST",
-  headers: { "content-type": "application/json", authorization: `Bearer ${token}` },
+  headers: { "content-type": "application/json", authorization: `Bearer ${token}`, ...extra },
   body: JSON.stringify({ model, state: "x", questions: { urgent: { type: "noul", instructions: "Urgent?" } } }),
 });
 
@@ -316,7 +316,7 @@ describe("CPU eval lane through the gateway (INFER-597)", () => {
     const key = mintKey({ alias: `list-${randomUUID()}`, tier: "guest", modelAllowList: ["laya"], creditLimit: 100000 }, DEFAULTS);
     const models = await (await fetch(url("/v1/models"), { headers: { authorization: `Bearer ${key.plaintextKey}` } })).json() as { data: Array<Record<string, any>> };
     const laya = models.data.find((m) => m["id"] === "laya");
-    expect(laya).toMatchObject({ lane: "eval-cpu", attestation: { gguf_file: "Laya-Q8_0.gguf" } });
+    expect(laya).toMatchObject({ lane: "eval-cpu", available: true, attestation: { gguf_file: "Laya-Q8_0.gguf" } });
     expect(models.data.map((m) => m["id"])).not.toContain("josev-2b");
   });
 
@@ -372,12 +372,22 @@ describe("CPU eval lane through the gateway (INFER-597)", () => {
     }
   });
 
-  it("answers 502 when a sidecar's socket is gone, without a 500", async () => {
+  it("says a stopped sidecar is down, in the model list and in every answer, also through Cloudflare", async () => {
     const key = mintKey({ alias: `gone-${randomUUID()}`, tier: "guest", modelAllowList: ["laya"], creditLimit: 100000 }, DEFAULTS);
     await new Promise<void>((r) => evalSidecar2.close(() => r()));
     try {
-      const res = await decide(key.plaintextKey, "laya");
-      expect(res.status).toBe(502);
+      // More calls than the failure cooldown allows: the reason must not turn into "try again later".
+      for (let i = 0; i < 5; i++) {
+        const res = await decide(key.plaintextKey, "laya");
+        expect(res.status).toBe(502);
+        expect(((await res.json()) as any).error).toMatchObject({ code: "upstream_unavailable", message: expect.stringContaining("not running") });
+      }
+      const viaCloudflare = await decide(key.plaintextKey, "laya", { "cf-ray": "test" });
+      expect(viaCloudflare.status).toBe(503);
+      expect(viaCloudflare.headers.get("x-gille-status")).toBe("502");
+      expect(((await viaCloudflare.json()) as any).error.code).toBe("upstream_unavailable");
+      const models = await (await fetch(url("/v1/models"), { headers: { authorization: `Bearer ${key.plaintextKey}` } })).json() as { data: Array<Record<string, any>> };
+      expect(models.data.find((m) => m["id"] === "laya")).toMatchObject({ available: false });
     } finally {
       await listenSocket(evalSidecar2, join(socketDir, "laya", "llama.sock"));
     }
