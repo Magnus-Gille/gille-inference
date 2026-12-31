@@ -216,6 +216,32 @@ A few **protocol/admin** endpoints intentionally keep their own structured shape
 
 Mid-stream failures (`stream:true`) cannot change the already-sent `200`; the gateway emits a terminal `data: {"error":{…,"code":"upstream_error"}}` frame then `data: [DONE]` so clients detect truncation. A stream that closes cleanly without a finish reason or a `[DONE]` marker, or that carries a backend error frame, is failed too: same terminal frame, billed `0` (INFER-640). A **client disconnect** mid-call aborts the upstream generation (the GPU is freed) and is billed `0` — recorded as the content-blind `client_closed` outcome. See `docs/errors.md` for the full user-facing table.
 
+#### Keepalive while a streaming call waits (INFER-793)
+
+Cloudflare answers HTTP 524 when a response stays silent for about 100 seconds, which queueing, a
+model load or a long prefill can exceed. For `POST /v1/chat/completions` with `stream:true` that
+arrived through Cloudflare (a `CF-Ray` or `CF-Connecting-IP` header from a trusted proxy peer), the gateway therefore:
+
+- sends nothing for the first `HOMESERVER_SSE_KEEPALIVE_AFTER_MS` (default 80 s). Every error in that
+  time keeps its real HTTP status, headers and `Retry-After`;
+- then answers `200` with `Content-Type: text/event-stream` and the SSE comment `: keepalive`, and
+  repeats the comment after each `HOMESERVER_SSE_KEEPALIVE_INTERVAL_MS` (default 15 s) of silence,
+  also between events of a running stream. SSE clients ignore comment lines;
+- sends a later error as the last event, because the status is already on the wire. It is the normal
+  envelope plus the status and wait the headers would have carried, followed by `data: [DONE]`:
+
+```
+data: {"error":{"message":"…","type":"server_error","code":"server_busy","param":null,"busy_reason":"owner_queue_timeout","status":503,"retry_after_seconds":2}}
+```
+
+`error.status` is always present on such an event; `error.retry_after_seconds` only when the error
+has a `Retry-After`. Treat them exactly like the HTTP status and header: a client that retries only
+on HTTP status does not see this error, but without the keepalive it would have received a 524 with
+no wait at all. Billing is the same as for the HTTP error, and the request log records the error
+status, not the `200`. A failure of the model's own stream after it started keeps the frame
+described under mid-stream failures above, without `error.status`. Requests that do not pass
+Cloudflare, non-streaming requests and MCP are unchanged.
+
 ### Admission queue and `503 server_busy`
 
 - **Queueing:** Owner-lane requests that hit global capacity (`HOMESERVER_MAX_INFLIGHT`) or their own positive, tracked per-key `max_parallel` cap wait in a bounded queue (FIFO within each key) up to `HOMESERVER_OWNER_QUEUE_MAX_MS` (code default `5000` ms). While one key is capped, other keys proceed immediately whenever global slots are free. Guest requests never queue and receive an immediate `503 server_busy`, except for a decision model with its own slot (`HOMESERVER_RESIDENT_LANE_MODEL`, INFER-746): there a guest may wait up to `HOMESERVER_RESIDENT_LANE_QUEUE_MS` (default 10 s, at most 8 guests at once and at most `max_parallel` per key) before it gets `at_capacity`, or `key_parallel_cap` when its own key was the reason. `GET /admin/maintenance` adds that slot to `inflight` and `maxInflight` from the first such request on. Owners with `max_parallel <= 0`, a missing/empty `keyId`, or a failed live cap lookup also reject immediately as `key_parallel_cap`. Disconnecting while queued removes the waiter without consuming a slot or counting a refusal.

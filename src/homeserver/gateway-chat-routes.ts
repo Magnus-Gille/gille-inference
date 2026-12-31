@@ -7,6 +7,7 @@ import { isEmbeddingModel } from "./embedding-request.js";
 import { makeError, sendError } from "./errors.js";
 import type { MeteredResult, ParsedChatBody } from "./gateway.js";
 import { handleChatProxy, type ChatProxyDeps } from "./gateway-chat-proxy.js";
+import { isTrustedProxy } from "./gateway-http-utils.js";
 import type { PrincipalContext } from "./gateway-principal.js";
 import type { LogCtx } from "./gateway-telemetry.js";
 import { autoExcludedModels, grantOnlyDenied } from "./grant-only-models.js";
@@ -16,6 +17,8 @@ import { listModels } from "./model-admin.js";
 import { modelFailureBackoffFor } from "./model-failure-backoff-state.js";
 import { isComputeNodeId, orinEnabled } from "./nodes.js";
 import { currentModel } from "./orchestrator.js";
+import { rosterIdentityOf } from "./served-model-identity.js";
+import { startSseKeepalive, type SseKeepalive } from "./sse-keepalive.js";
 import { isSystemOneDecisionModel } from "./systemone-request.js";
 import { estimateChatPromptTokens } from "./token-estimate.js";
 import { stripToolsForToolChoiceNone } from "./tool-choice-none.js";
@@ -183,22 +186,27 @@ export async function tryHandleChatRoute(deps: ChatRouteDeps): Promise<boolean> 
     }));
     return true;
   }
-  await deps.admitAndMeterLogged(res, controller, principal, parsed.model, est, lctx, async () => {
-    const result = await handleChatProxy(
-      parsed,
-      res,
-      cfg,
-      effectiveMax,
-      lctx,
-      principal,
-      hostMemoryDeps,
-      promptEstimate,
-      requestContentCapture,
-      deps,
-    );
-    deps.onTraceOverrides(result.traceOutcome ?? null, result.traceErrorClass ?? null);
-    return result;
-  }, "chat", undefined, deps.extractOwnerClientLabel(req.headers, principal.tier));
+  const keepalive = startKeepalive(req, res, cfg, parsed, lctx);
+  try {
+    await deps.admitAndMeterLogged(res, controller, principal, parsed.model, est, lctx, async () => {
+      const result = await handleChatProxy(
+        parsed,
+        res,
+        cfg,
+        effectiveMax,
+        lctx,
+        principal,
+        hostMemoryDeps,
+        promptEstimate,
+        requestContentCapture,
+        deps,
+      );
+      deps.onTraceOverrides(result.traceOutcome ?? null, result.traceErrorClass ?? null);
+      return result;
+    }, "chat", undefined, deps.extractOwnerClientLabel(req.headers, principal.tier));
+  } finally {
+    keepalive?.stop();
+  }
   if (lctx.status === 502 && ["upstream_error", "upstream_unavailable"].includes(lctx.errorClass ?? "")) {
     failureBackoff?.recordFailure(parsed.model, "upstream_unavailable");
   } else if (lctx.status === 504 && lctx.errorClass === "upstream_timeout") {
@@ -207,4 +215,32 @@ export async function tryHandleChatRoute(deps: ChatRouteDeps): Promise<boolean> 
     failureBackoff?.recordSuccess(parsed.model);
   }
   return true;
+}
+
+/**
+ * INFER-793: only Cloudflare cuts a silent response, so only calls that came through it are kept
+ * alive. Direct clients get a real HTTP error however long they waited.
+ */
+function startKeepalive(
+  req: IncomingMessage,
+  res: ServerResponse,
+  cfg: HomeserverConfig,
+  parsed: ParsedChatBody,
+  lctx: LogCtx,
+): SseKeepalive | null {
+  const afterMs = cfg.sseKeepaliveAfterMs ?? 0;
+  const viaCloudflare = isTrustedProxy(req.socket.remoteAddress ?? "", cfg.trustedProxies) &&
+    (req.headers["cf-ray"] !== undefined || req.headers["cf-connecting-ip"] !== undefined);
+  if (!parsed.stream || afterMs <= 0 || !viaCloudflare || lctx.node === "orin") return null;
+  const servedModel = cfg.servedModelIdentity !== "off" ? rosterIdentityOf(lctx.model) : null;
+  return startSseKeepalive(res, {
+    afterMs,
+    intervalMs: cfg.sseKeepaliveIntervalMs ?? 15_000,
+    headers: {
+      "content-type": "text/event-stream",
+      "cache-control": "no-cache, no-transform",
+      connection: "keep-alive",
+      ...(servedModel !== null ? { "x-served-model": servedModel } : {}),
+    },
+  });
 }

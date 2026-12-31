@@ -1,4 +1,5 @@
 import type { QuotaFailureDetail } from "./quota-error.js";
+import { sseKeepaliveFor } from "./sse-keepalive.js";
 
 /**
  * Uniform OpenAI-shaped error envelope for the gateway.
@@ -423,6 +424,13 @@ export function sendError(
   res: { writeHead(status: number, headers?: Record<string, string>): unknown; end(payload?: string): unknown },
   env: ErrorEnvelope,
 ): void {
+  // INFER-793: a keepalive already answered 200, so the error goes out as the stream's last event.
+  const keepalive = sseKeepaliveFor(res);
+  if (keepalive?.committed) {
+    keepalive.failLate(env); // no-op when the stream already ended
+    return;
+  }
+  keepalive?.stop();
   res.writeHead(env.status, env.headers);
   res.end(JSON.stringify(env.body));
 }

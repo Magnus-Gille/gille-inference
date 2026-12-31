@@ -398,6 +398,10 @@ export interface HomeserverConfig {
   defaultModelMaxInflight?: number;
   /** How long an owner request may wait (queue) for a slot before a 503. */
   ownerQueueMaxMs: number;
+  /** Silence before a streaming chat call that came through Cloudflare is answered 200 and kept alive (INFER-793). 0 or less = off. */
+  sseKeepaliveAfterMs?: number;
+  /** Silence between two keepalive comments after that. */
+  sseKeepaliveIntervalMs?: number;
   /** Retry-After (seconds) returned on a guest 503 when the box is at capacity. */
   busyRetryAfterSeconds: number;
   /** Retry-After (seconds) returned on a guest 503 caused by bench/maintenance mode (#108). */
@@ -1069,6 +1073,8 @@ export function loadConfig(): HomeserverConfig {
       return defaultModelMaxInflight === undefined ? {} : { defaultModelMaxInflight };
     })(),
     ownerQueueMaxMs: envNum("HOMESERVER_OWNER_QUEUE_MAX_MS", 5_000),
+    sseKeepaliveAfterMs: envNum("HOMESERVER_SSE_KEEPALIVE_AFTER_MS", 80_000),
+    sseKeepaliveIntervalMs: envNum("HOMESERVER_SSE_KEEPALIVE_INTERVAL_MS", 15_000),
     busyRetryAfterSeconds: envNum("HOMESERVER_BUSY_RETRY_AFTER_S", 2),
     maintenanceRetryAfterSeconds: envNum("HOMESERVER_MAINTENANCE_RETRY_AFTER_S", 30),
     maintenanceModeAtStart: (process.env["HOMESERVER_MAINTENANCE_MODE"] ?? "off") === "on",
