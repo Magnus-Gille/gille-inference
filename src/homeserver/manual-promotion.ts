@@ -817,31 +817,16 @@ export function replaceEntryBlock(configText: string, key: string, block: string
  */
 export function removeEntryBlocks(configText: string, keys: readonly string[]): string {
   const code = (text: string[]): string[] => text.filter((line) => !/^\s*#/.test(line));
-  let result = configText;
-  /** The line number in `configText` of each line that is left. */
-  const numbers = configText.split("\n").map((_, index) => index + 1);
-  const blocks: Array<{ key: string; block: string[] }> = [];
-  // The locator refuses a key that another entry uses as a field name. That entry may be going too, so
-  // go around until nothing more can be cut: the order of the keys then never decides the outcome.
-  for (let waiting = [...keys]; waiting.length > 0;) {
-    const blocked: string[] = [];
-    let problem: unknown;
-    for (const key of waiting) {
-      try {
-        const cut = cutEntry(result, key);
-        result = cut.rest;
-        numbers.splice(cut.start, cut.block.length);
-        blocks.push({ key, block: code(cut.block) });
-      } catch (err) {
-        problem ??= err;
-        blocked.push(key);
-      }
-    }
-    if (blocked.length === waiting.length) throw problem;
-    waiting = blocked;
-  }
-  const left = result.split("\n");
-  const rest = code(left);
+  const lines = configText.split("\n");
+  const removed = new Set<number>();
+  // Every block is found in the original text; what stays is checked for mentions only afterwards.
+  const blocks = keys.map((key) => {
+    const { start, end } = ownedSpan(lines, key);
+    for (let i = start; i < end; i += 1) removed.add(i);
+    return { key, block: code(lines.slice(start, end)) };
+  });
+  const result = lines.filter((_, i) => !removed.has(i)).join("\n");
+  const rest = code(result.split("\n"));
   const lineNaming = (name: string): string | undefined => {
     const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
     const mention = new RegExp(`(?<![A-Za-z0-9._-])${escaped}(?![A-Za-z0-9._-])`);
@@ -851,7 +836,7 @@ export function removeEntryBlocks(configText: string, keys: readonly string[]): 
     const naming = [key, ...entryAliases(block)].map(lineNaming).find((line) => line !== undefined);
     if (naming !== undefined) {
       // A directory with the model's name counts too; the line number tells the operator which it is.
-      fail(`the config still names '${key}' or one of its aliases outside the removed entries (line ${numbers[left.indexOf(naming)]}) — refusing to remove it`);
+      fail(`the config still names '${key}' or one of its aliases outside the removed entries (line ${lines.findIndex((line, i) => line === naming && !removed.has(i)) + 1}) — refusing to remove it`);
     }
     const anchors = block.flatMap((line) => [...line.matchAll(/(?:^|[\s:,[{])&([A-Za-z0-9_-]+)/g)].map((m) => m[1] as string));
     if (anchors.some((anchor) => rest.some((line) => new RegExp(`\\*${anchor}(?![A-Za-z0-9_-])`).test(line)))) {
@@ -862,17 +847,16 @@ export function removeEntryBlocks(configText: string, keys: readonly string[]): 
   return result;
 }
 
-/** The text without one entry, and the entry's own lines with the index of the first. */
-function cutEntry(configText: string, key: string): { rest: string; start: number; block: string[] } {
-  const located = locateEntry(configText, key);
-  const { lines, start } = located;
-  let { end } = located;
+/** An entry's lines for a removal: those of the locator plus its own trailing comments. */
+function ownedSpan(lines: string[], key: string): { start: number; end: number } {
+  const { start, end: located } = entrySpan(lines, key);
+  let end = located;
   // The locator leaves trailing comments to the next entry. One indented deeper than an entry header
   // belongs to this entry; left behind it could become part of the previous entry's `cmd: |` text.
   for (let i = end; i < lines.length && /^(?:\s*|\s{3,}#.*)$/.test(lines[i] as string); i += 1) {
     if (/^\s{3,}#/.test(lines[i] as string)) end = i + 1;
   }
-  return { rest: spliceEntry(lines, start, end, []), start, block: lines.slice(start, end) };
+  return { start, end };
 }
 
 /** What `op roster residents` changes (INFER-746): the sets kept loaded together, and entry idle timeouts. */
@@ -972,8 +956,18 @@ function entryAliases(block: string[]): string[] {
 function locateEntry(configText: string, key: string): { lines: string[]; start: number; end: number } {
   const lines = configText.split("\n");
   const escaped = key.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  const headerRe = new RegExp(`^ {2}(?:"${escaped}"|'${escaped}'|${escaped}):\\s*(?:#.*)?$`);
   const anywhereRe = new RegExp(`^\\s*(?:"${escaped}"|'${escaped}'|${escaped}):`);
+  const span = entrySpan(lines, key);
+  lines.forEach((line, index) => {
+    if (index !== span.start && anywhereRe.test(line)) fail(`key '${key}' also appears outside a models entry header (line ${index + 1}) — refusing`);
+  });
+  return { lines, ...span };
+}
+
+/** Where the one entry `key` of the top-level `models:` map stands; `end` is exclusive. */
+function entrySpan(lines: string[], key: string): { start: number; end: number } {
+  const escaped = key.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const headerRe = new RegExp(`^ {2}(?:"${escaped}"|'${escaped}'|${escaped}):\\s*(?:#.*)?$`);
   const modelsStarts = lines.flatMap((line, index) => (/^models:\s*(?:#.*)?$/.test(line) ? [index] : []));
   if (modelsStarts.length !== 1) fail("expected exactly one top-level 'models:' map");
   const modelsStart = modelsStarts[0] as number;
@@ -981,9 +975,7 @@ function locateEntry(configText: string, key: string): { lines: string[]; start:
   while (modelsEnd < lines.length && !/^[^\s#]/.test(lines[modelsEnd] as string)) modelsEnd += 1;
   const starts: number[] = [];
   lines.forEach((line, index) => {
-    if (!anywhereRe.test(line)) return;
     if (index > modelsStart && index < modelsEnd && headerRe.test(line)) starts.push(index);
-    else fail(`key '${key}' also appears outside a models entry header (line ${index + 1}) — refusing`);
   });
   if (starts.length !== 1) fail(`expected exactly one entry '${key}', found ${starts.length}`);
   const start = starts[0] as number;
@@ -991,7 +983,7 @@ function locateEntry(configText: string, key: string): { lines: string[]; start:
   while (end < modelsEnd && !/^ {0,2}[^\s#]/.test(lines[end] as string)) end += 1;
   // Keep trailing blank/comment lines that separate this entry from the next one.
   while (end > start + 1 && /^\s*(?:#.*)?$/.test(lines[end - 1] as string)) end -= 1;
-  return { lines, start, end };
+  return { start, end };
 }
 
 function spliceEntry(lines: string[], start: number, end: number, replacement: string[]): string {

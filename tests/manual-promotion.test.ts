@@ -1412,11 +1412,13 @@ describe("removing an entry (INFER-750)", () => {
       expect(() => removeEntryBlocks(FOUR, ["gone-1"])).toThrow(/YAML anchor/);
     });
 
-    it("does not depend on the order when one entry uses another's id as a field name", () => {
+    it("takes entries that use each other's ids as field names, in any order", () => {
       const text = 'models:\n  keep-a:\n    cmd: x\n  alpha:\n    cmd: y\n    ttl: 60\n  ttl:\n    cmd: z\n';
       for (const keys of [["ttl", "alpha"], ["alpha", "ttl"]]) expect(removeEntryBlocks(text, keys)).toBe("models:\n  keep-a:\n    cmd: x\n");
       const kept = text.replace("    cmd: x\n", "    cmd: x\n    ttl: 60\n");
-      for (const keys of [["ttl", "alpha"], ["alpha", "ttl"]]) expect(() => removeEntryBlocks(kept, keys)).toThrow(/key 'ttl' also appears outside/);
+      for (const keys of [["ttl", "alpha"], ["alpha", "ttl"]]) expect(() => removeEntryBlocks(kept, keys)).toThrow(/still names 'ttl'.*line 4/);
+      const mutual = 'models:\n  keep-a:\n    cmd: x\n  aliases:\n    ttl: 60\n  ttl:\n    aliases: [q]\n';
+      expect(removeEntryBlocks(mutual, ["ttl", "aliases"])).toBe("models:\n  keep-a:\n    cmd: x\n");
     });
 
     it("refuses the whole batch when one of them cannot go", () => {
