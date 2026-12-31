@@ -15,7 +15,6 @@ const servedModelIds = [
   "qwen38-27b",
   "qwen4-35b-a3b",
   "qwen4-35b-a3b-loom",
-  "nemochonk-nano-95b-a7b",
   "nemochonk-nano-95b-a7b-gufo",
 ] as const;
 
@@ -37,6 +36,9 @@ describe("production roster documentation", () => {
       expect(portal, modelId).not.toContain(modelId);
       expect(readmeIds, modelId).not.toContain(modelId);
     }
+    // The Gufo entry's id starts with the retired llama.cpp one.
+    expect(portal).not.toMatch(/nemochonk-nano-95b-a7b(?!-)/);
+    expect(readmeIds).not.toMatch(/nemochonk-nano-95b-a7b(?!-)/);
     for (const modelId of ["clef-flash", "bespoke-nimble-9b", "pplx-decider-v1-27b"]) {
       expect(portalRoster).toContain(modelId);
       expect(readmeRoster).toContain(modelId);

@@ -1391,12 +1391,12 @@ e.g. `gille-inference`, `munin-memory`, `mariefred-lidar`). The gateway surfaces
 
 ### Production text roster
 
-llama-swap serves one model at a time. The production roster, including `qwen4-35b-a3b` and `nemochonk-nano-95b-a7b` once authenticated `GET /v1/models`
-readback confirms each entry (`qwen4-35b-a3b` approved 2026-12-04; `nemochonk-nano-95b-a7b` rollout pending `op roster`), has
+llama-swap serves one model at a time. The production roster, including `qwen4-35b-a3b` once authenticated `GET /v1/models`
+readback confirms it (approved 2026-12-04), has
 the chat models below plus three separately gated System One entries. The chat roster IDs are `mellum`,
 `qwen3-30b-instruct`, `gemma4`, `vibethinker-3b`,
 `qwen3-coder-next-80b`, `gpt-oss-120b`, `muse-glimmer-1.5-30b`,
-`qwen38-27b`, `qwen4-35b-a3b`, `qwen4-35b-a3b-loom` (not live until readback confirms it), `nemochonk-nano-95b-a7b`
+`qwen38-27b`, `qwen4-35b-a3b`, `qwen4-35b-a3b-loom` (not live until readback confirms it)
 and `nemochonk-nano-95b-a7b-gufo` (not live until readback confirms it).
 The additional ordinary chat entry `flint` uses the official
 Recursive Flint 40B-A2.5B INT4/Q4_1 model at revision
@@ -1579,6 +1579,7 @@ Prior `Q8_0` gateway image smoke test (2026-12-21, 32×32 solid red PNG with
 `reasoning_effort: "low"`): HTTP 200, `"red"` in 8.3 s, `finish_reason: "stop"`, `oomKillCount`
 unchanged; earlier text-only `Q8_0` smoke test (2026-12-19, `87a9305f`): ~7.6 tok/s decode, ~120
 tok/s prefill.
+The llama.cpp entry `nemochonk-nano-95b-a7b` is retired (INFER-773); the Gufo entry below stays. Its record:
 `nemochonk-nano-95b-a7b` (Mistral x NVIDIA NemoChonk Nano 95B-A7B MXFP4, released 2026-12-17 under
 the Mistral 5 Ecosystem Open-Weight License / MEOW — free for personal and general commercial use;
 excludes commercial MaaS API resale and >$1B annual enterprise revenue without a separate agreement;
@@ -1595,18 +1596,16 @@ text-only (vision `mmproj` out of scope for `INFER-637`), and no MTP (`mtp2` A/B
 58.6 GiB, min usable 49.7 GiB, `oomKill` unchanged. The tool-call gate is **QUALIFIED**
 (`blockingCasePassRate` 1.0, `informationalCasePassRate` 0.667, `agenticSuccessRate` 1.0 across 9
 trials, median 5.0 steps, `parallel_calls` 3/3) behind the gateway's `strip-tools-v1` mode
-(`INFER-608`; not valid for `tool_reference` histories). It is an explicit authenticated choice, not a
-default or enforced route; availability is conditional on live `GET /v1/models` readback after
-`npm run op -- roster run`. A model being present in this roster
+(`INFER-608`; not valid for `tool_reference` histories). A model being present in this roster
 does not make it a default or an enforced route.
 `nemochonk-nano-95b-a7b-gufo` (`INFER-730`; spec
 [`deploy/specs/nemochonk-nano-95b-a7b-gufo.yaml`](../../deploy/specs/nemochonk-nano-95b-a7b-gufo.yaml)) is the
-same model as UD-Q4_K_XL on Gufo 0.45.0 with MTP, meant to stand beside `nemochonk-nano-95b-a7b` for a quality
-comparison and conditional on live `GET /v1/models` readback. It has 131,072 context per request, up to 4
+same model as UD-Q4_K_XL on Gufo 0.45.0 with MTP, added beside the llama.cpp entry for a quality
+comparison that was never run, and conditional on live `GET /v1/models` readback. It has 131,072 context per request, up to 4
 parallel requests, and reads images. In the measurement `canary-20261228t153206z` it decoded 87–92 tok/s against 20,
 with 1.8 against 10.6 s to the first token at 4K and 7.0 against 42.1 s at 16K, and used 66.1 against 57.5 GiB
 of GPU memory. JSON formats and forced tool calls were valid in every case and the tool-call gate is QUALIFIED.
-The two entries use different weight files, so the speeds say nothing about answer quality. Thinking cannot be
+The two entries used different weight files, so the speeds say nothing about answer quality. Thinking cannot be
 turned off: `reasoning_effort` takes `low`, `high` (the default) or `max`, and asking for no thinking gives `low`.
 Read in Gufo's source, not tested: a JSON schema whose root is an array, and a `strict` schema with an optional
 property, are answered with `400`. It is not a route and not a default. Before the add, give it a host-memory budget as

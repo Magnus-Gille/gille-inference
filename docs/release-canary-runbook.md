@@ -174,7 +174,8 @@ llama.cpp `87a9305`, start floor 72 GiB): required `bf16-mxfp4` (text, long 32K/
 2048-token needle budget because the template always thinks, speed, tool-call gate), then optional
 `mtp2` and its matched control `nomtp`, which differ only by `--spec-type draft-mtp
 --spec-draft-n-max 2`. Run it only after the INFER-608 gateway is live, so the dry run shows the
-gateway tool_choice none mode. Earlier configs are kept as test fixtures: INFER-647 Glimmer 1.5
+gateway tool_choice none mode. The model is retired (INFER-773) and its GGUF may be deleted: choose a new
+config before the next run. Earlier configs are kept as test fixtures: INFER-647 Glimmer 1.5
 (`tests/fixtures/canary-glimmer15.json`), NemoChonk canary 1 from 2026-12-19
 (`tests/fixtures/canary-nemochonk.json`) and INFER-583 LFM3 (`tests/fixtures/canary-lfm3.json`).
 

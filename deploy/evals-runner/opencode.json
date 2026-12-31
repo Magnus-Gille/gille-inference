@@ -23,7 +23,7 @@
       "models": {
         "qwen4-35b-a3b": { "limit": { "context": 131072, "output": 32768 } },
         "muse-glimmer-1.5-30b": { "limit": { "context": 131072, "output": 32768 } },
-        "nemochonk-nano-95b-a7b": { "limit": { "context": 131072, "output": 32768 } }
+        "nemochonk-nano-95b-a7b-gufo": { "limit": { "context": 131072, "output": 32768 } }
       }
     }
   }

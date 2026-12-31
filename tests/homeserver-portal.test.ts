@@ -811,7 +811,7 @@ describe("portal page content", () => {
     expect(body).toContain("gpt-oss-120b");
     expect(body).toContain("muse-glimmer-1.5-30b");
     expect(body).toContain("qwen38-27b");
-    expect(body).toContain("nemochonk-nano-95b-a7b");
+    expect(body).toContain("nemochonk-nano-95b-a7b-gufo");
     // Quant and context facts
     expect(body).toContain("Q4_K_M");
     expect(body).toContain("Q8_0");
