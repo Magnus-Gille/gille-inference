@@ -99,11 +99,12 @@ export interface RosterConfig {
   requireToolChoiceNoneStrip?: boolean;
 }
 
-/** Remove one served entry (INFER-750). Names only the model: its files stay on disk. */
+/** Remove served entries (INFER-750). Names only the models: their files stay on disk. */
 export interface RosterRemoveConfig {
   ticket: string;
   action: "remove";
-  model: string;
+  /** Taken out together, in one window with one restart (INFER-773). */
+  models: string[];
   windowSeconds: number;
 }
 
@@ -353,18 +354,30 @@ export function parseRosterRemoveConfig(text: string): RosterRemoveConfig {
     fail("not valid JSON");
   }
   if (typeof raw !== "object" || raw === null || Array.isArray(raw)) fail("must be an object");
-  for (const key of Object.keys(raw)) if (!["ticket", "action", "model", "windowSeconds"].includes(key)) fail(`unknown field ${key}`);
-  const { ticket, action, model, windowSeconds } = raw;
+  for (const key of Object.keys(raw)) if (!["ticket", "action", "models", "windowSeconds"].includes(key)) fail(`unknown field ${key}`);
+  const { ticket, action, models, windowSeconds } = raw;
   if (typeof ticket !== "string" || !/^INFER-\d{1,5}$/.test(ticket)) fail("ticket must be INFER-<n>");
   if (action !== "remove") fail("action must be remove");
-  if (typeof model !== "string" || !/^[a-z0-9][a-z0-9.-]{0,63}$/.test(model)) fail("model must be a served model id");
+  if (
+    !Array.isArray(models) || models.length < 1 || models.length > 8 || new Set(models).size !== models.length ||
+    !models.every((model) => typeof model === "string" && /^[a-z0-9][a-z0-9.-]{0,63}$/.test(model))
+  ) {
+    fail("models must be a list of 1–8 different served model ids");
+  }
+  // `op --expect model=<list>` takes at most 300 characters, so a longer list could never be approved.
+  if (removedModelsText(models as string[]).length > 300) fail("models must be at most 300 characters together");
   if (
     typeof windowSeconds !== "number" || !Number.isInteger(windowSeconds) ||
     windowSeconds < ROSTER_LIMITS.minWindowSeconds || windowSeconds > ROSTER_LIMITS.maxWindowSeconds
   ) {
     fail(`windowSeconds must be ${ROSTER_LIMITS.minWindowSeconds}–${ROSTER_LIMITS.maxWindowSeconds}`);
   }
-  return { ticket, action, model, windowSeconds };
+  return { ticket, action, models: models as string[], windowSeconds };
+}
+
+/** The removed models as one value, for the receipt and the approval fact `model`. */
+export function removedModelsText(models: readonly string[]): string {
+  return models.join(",");
 }
 
 export function parseRosterResidentsConfig(text: string): RosterResidentsConfig {
@@ -664,7 +677,7 @@ export interface RosterReceipt {
   residencyRead?: unknown;
   anomaly?: unknown;
   attestationWritten?: unknown;
-  /** A removal deletes the model's attestation instead of writing one. */
+  /** A removal deletes the attestations of all its models instead of writing one. */
   attestationRemoved?: unknown;
   /** A change of resident sets proves the first set loaded together (true also when there are no sets to prove). */
   residentsProven?: unknown;
@@ -702,7 +715,7 @@ export function rosterFinishChecks(r: RosterReceipt): Array<[boolean, string]> {
   if (r.mode === "remove") {
     return [
       ...common,
-      [r.promoteOk === false || r.attestationRemoved === true, "den borttagna modellens attestering är också borta"],
+      [r.promoteOk === false || r.attestationRemoved === true, "de borttagna modellernas attesteringar är också borta"],
     ];
   }
   if (r.mode === "residents") return [...common, [r.promoteOk !== true || r.residentsProven === true, r.promoteOk === true ? "den första uppsättningen låg laddad med tillräckligt minne kvar, eller så finns ingen uppsättning" : "ändringen eller provet misslyckades: fanns uppsättningen redan i configen är den kvar där"]];

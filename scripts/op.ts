@@ -33,7 +33,7 @@ function usage(host: OpHost): void {
   host.print("  npm run op -- canary plan|run [--config <namn>]   välj deploy/canary/<namn>.json (standard: current)");
   host.print("  npm run op -- gate-b plan|run [--models <m1,m2>]   mät bara dessa modeller, fem laddningar var (INFER-690)");
   host.print("  npm run op -- roster recover [plan|run|status|stop|finish|abort]   återställ avbruten modelländring i exklusivt fönster (INFER-620)");
-  host.print("  npm run op -- roster remove [plan|run|status|stop|finish|abort]   ta bort modellen i deploy/roster/remove.json, filerna ligger kvar (INFER-750)");
+  host.print("  npm run op -- roster remove [plan|run|status|stop|finish|abort]   ta bort modellerna i deploy/roster/remove.json, filerna ligger kvar (INFER-750)");
   host.print("  npm run op -- roster residents [plan|run|status|stop|finish|abort]   välj vilka modeller som ligger laddade ihop, enligt deploy/roster/residents.json (INFER-746)");
   host.print("  npm run op -- <uppgift> run              kontrollera, torrköra och starta (en bekräftelse)");
   host.print("  npm run op -- <uppgift> status           läge och journal");

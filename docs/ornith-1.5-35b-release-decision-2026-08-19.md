@@ -1,5 +1,8 @@
 # Ornith-1.5-35B-A3B M5 release decision
 
+> **Superseded, 2026-12-31 (INFER-773):** the owner decided to retire `ornith-1.5-35b`. It leaves the roster in a
+> guided removal; deleting its weights is a separate step. The measurements below stand as history.
+
 Date: 2026-08-19
 
 ## Decision

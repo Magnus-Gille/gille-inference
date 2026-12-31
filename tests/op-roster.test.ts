@@ -5,7 +5,7 @@ import { describe, expect, it } from "vitest";
 
 import { Engine, type Action, type EngineOptions } from "../src/homeserver/op/engine.js";
 import { createRosterProcedure, createRosterRecoverProcedure, createRosterRemoveProcedure, createRosterResidentsProcedure, KEY_TTL_SECONDS, MAX_WINDOW_SECONDS, STOP_TIMEOUT_SECONDS } from "../src/homeserver/op/procedures/roster.js";
-import { main as opMain } from "../scripts/op.js";
+import { main as opMain, parseRunFlags } from "../scripts/op.js";
 import { listRuns } from "../src/homeserver/op/state.js";
 import type { CommandResult, RunOptions } from "../src/homeserver/op/host.js";
 import { ROSTER_LIMITS, ROSTER_RUNS_ROOT } from "../src/homeserver/roster-change.js";
@@ -491,6 +491,7 @@ class RosterRecoverM5 extends FakeM5 {
 
 describe("op roster remove (INFER-750)", () => {
   const REMOVE = readFileSync(new URL("../deploy/roster/remove.json", import.meta.url), "utf8");
+  const REMOVED = "nemotron-3.5-lightning-30b-a3b,ornith-1.5-35b,qwen36-a3b,muse-glimmer-30b";
   const REMOVE_SHA256 = createHash("sha256").update(REMOVE).digest("hex");
   const removeEngine = (host: FakeM5, extra: Partial<EngineOptions> = {}) =>
     new Engine(createRosterRemoveProcedure(), { host, repo: REPO, node: NODE, pollMs: 1_000, progressMs: 60_000, ...extra });
@@ -499,7 +500,7 @@ describe("op roster remove (INFER-750)", () => {
     host.answer = "remove";
     host.files.set(`${REPO}/deploy/roster/remove.json`, { text: REMOVE, mode: 0o644 });
     host.dryRun = {
-      ticket: "INFER-750", action: "remove", model: "qwen35-122b-a10b", mode: "remove", removable: true, gatewayRequests: 1,
+      ticket: "INFER-773", action: "remove", model: REMOVED, mode: "remove", removable: true, gatewayRequests: 1,
       configSha256: REMOVE_SHA256, specSha256: undefined, ggufSha256Ok: undefined, runtimeCommitOk: undefined, grantOnlyLive: undefined,
     };
     host.receipt = { attestationWritten: false, attestationRemoved: true, promoteOk: true };
@@ -519,8 +520,8 @@ describe("op roster remove (INFER-750)", () => {
     expect(unit.argv).toContain(`Environment=ROSTER_APPROVED_CONFIG_SHA12=${REMOVE_SHA256.slice(0, 12)}`);
     expect(unit.argv.some((a) => a.startsWith("Environment=ROSTER_APPROVED_SPEC_SHA12="))).toBe(false);
     const text = host.out.join("\n");
-    expect(text).toContain("ta bort qwen35-122b-a10b");
-    expect(text).toContain("OK  den borttagna modellens attestering är också borta");
+    expect(text).toContain(`ta bort ${REMOVED.replaceAll(",", ", ")} (INFER-773)`);
+    expect(text).toContain("OK  de borttagna modellernas attesteringar är också borta");
     expect(text).toContain("Resultat: GO");
     expect(host.activeKeys()).toEqual([]);
     // `roster` never adopts a `roster-rm` run.
@@ -528,8 +529,13 @@ describe("op roster remove (INFER-750)", () => {
     expect(listRuns(host, "roster")).toEqual([]);
   });
 
+  it("takes the list of models as an approval fact on the command line", () => {
+    const flags = parseRunFlags(["--approved-by-chat", "cmsg_abc123", "--not-after", "2026-12-20T23:00Z", "--residents", "-", "--expect", "runner=aaaaaaaaaaaa", "--expect", `model=${REMOVED}`]);
+    expect(flags?.agentApproval?.expect["model"]).toBe(REMOVED);
+  });
+
   it("starts after a chat approval only when model, action, config and gateway match", async () => {
-    const approved = { runner: SHA.slice(0, 12), model: "qwen35-122b-a10b", action: "remove", config: REMOVE_SHA256.slice(0, 12), gateway: LIVE.slice(0, 12) };
+    const approved = { runner: SHA.slice(0, 12), model: REMOVED, action: "remove", config: REMOVE_SHA256.slice(0, 12), gateway: LIVE.slice(0, 12) };
     const start = async (ref: string, expected: Record<string, string>): Promise<{ code: number; host: RosterM5 }> => {
       const host = removeHost();
       host.answer = null;

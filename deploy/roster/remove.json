@@ -1,6 +1,11 @@
 {
-  "ticket": "INFER-750",
+  "ticket": "INFER-773",
   "action": "remove",
-  "model": "qwen35-122b-a10b",
+  "models": [
+    "nemotron-3.5-lightning-30b-a3b",
+    "ornith-1.5-35b",
+    "qwen36-a3b",
+    "muse-glimmer-30b"
+  ],
   "windowSeconds": 1800
 }

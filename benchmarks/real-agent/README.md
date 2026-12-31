@@ -40,7 +40,8 @@ npm run benchmark:real-agent -- --validate
 ```
 
 For an authenticated laptop run, load the canonical environment without printing the credential,
-then execute one model/task at a time:
+then execute one model/task at a time. Of the pinned models in `pi-models.json`,
+`qwen36-a3b` is retired (INFER-773); pin a served model before a new run:
 
 ```bash
 eval "$(m5-auth --env --tailnet)"
