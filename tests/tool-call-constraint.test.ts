@@ -6,7 +6,7 @@ import { describe, expect, it } from "vitest";
 import { Matcher, MAX_TABLE_BYTES, TOOL_TABLE_MAGIC, UnsupportedSchemaError, type JsonValue } from "../src/homeserver/json-constraint.js";
 import { prepareLoomRequest } from "../src/homeserver/loom-request-guard.js";
 import { buildToolCases, TOOL_CASES_PATH } from "../scripts/build-loom-tool-cases.js";
-import { compileToolChoice, type FunctionTool } from "../src/homeserver/tool-call-constraint.js";
+import { compileToolChoice, ATEM_EOM_BYTE, ATEM_MESSAGE_BYTE, ATEM_START_BYTE, type FunctionTool, type ToolCallSyntax } from "../src/homeserver/tool-call-constraint.js";
 
 /** The text as the package's vocabulary presents it. */
 const encode = (text: string): Uint8Array =>
@@ -228,5 +228,291 @@ describe("tool call package files (INFER-701)", () => {
 
   it("keeps the canary suite's forced calls up to date with the gateway", () => {
     expect(readFileSync(TOOL_CASES_PATH, "utf8")).toBe(buildToolCases());
+  });
+
+  it("passes the Python constraint vocabulary test suite", () => {
+    const res = spawnSync("python3", ["tests/test_loom_constraint_vocabulary.py", "-v"], { encoding: "utf8" });
+    expect(res.status, `${res.stdout}\n${res.stderr}`).toBe(0);
+  });
+});
+
+/** Encode ATEM 1.5 control tokens to their sentinel bytes (0xff, 0xfe, 0xfd). */
+const encodeAtem = (text: string): Uint8Array =>
+  Buffer.concat(text.split(/(<\|start\|>|<\|message\|>|<\|eom\|>)/).map((part) =>
+    part === "<|start|>" ? Buffer.of(ATEM_START_BYTE)
+      : part === "<|message|>" ? Buffer.of(ATEM_MESSAGE_BYTE)
+        : part === "<|eom|>" ? Buffer.of(ATEM_EOM_BYTE)
+          : Buffer.from(part)));
+
+/** Format a single ATEM 1.5 tool call matching Glimmer 1.5's render_tool wire spelling. */
+const atemCall = (name: string, values: Record<string, string>): string =>
+  `<|start|>assistant to=${name}<|message|><atem:function_calls>\n<atem:invoke name="${name}">\n${Object.entries(values).map(([key, value]) => `<atem:parameter name="${key}">${value}</atem:parameter>\n`).join("")}</atem:invoke>\n</atem:function_calls>`;
+
+/** Feed bytes one byte at a time through Matcher, verifying incremental acceptance. */
+function acceptBytesOneByOne(matcher: Matcher, input: Uint8Array): boolean {
+  for (let i = 0; i < input.length; i += 1) {
+    if (!matcher.accept(input.subarray(i, i + 1))) return false;
+  }
+  return matcher.complete;
+}
+
+function acceptsAtem(tools: FunctionTool[], text: string, parallel = false): boolean {
+  const matcher = new Matcher(compileToolChoice({ tools, parallel, syntax: "atem15" }));
+  return acceptBytesOneByOne(matcher, encodeAtem(text));
+}
+
+/** Validate the binary LTC2 table layout against constraint_request.loom invariants. */
+function assertValidLtc2Table(table: Uint8Array): void {
+  expect(table.byteLength % 4).toBe(0);
+  expect(table.byteLength).toBeLessThanOrEqual(MAX_TABLE_BYTES);
+  const view = new DataView(table.buffer, table.byteOffset, table.byteLength);
+  const magic = view.getUint32(0, true);
+  const states = view.getUint32(4, true);
+  const classes = view.getUint32(8, true);
+  const start = view.getUint32(12, true);
+  const words = view.getUint32(16, true);
+  expect(magic).toBe(TOOL_TABLE_MAGIC);
+  expect(states).toBeGreaterThan(0);
+  expect(states).toBeLessThanOrEqual(4096);
+  expect(classes).toBeGreaterThan(0);
+  expect(classes).toBeLessThanOrEqual(256);
+  expect(start).toBeLessThan(states);
+  const cells = states * (classes + 1);
+  expect(cells).toBeLessThanOrEqual(65464);
+  expect(words).toBe(72 + cells);
+  expect(words * 4).toBe(table.byteLength);
+  expect(words * 4).toBeLessThanOrEqual(262144);
+  for (let b = 0; b < 256; b += 1) {
+    expect(table[32 + b]!).toBeLessThan(classes);
+  }
+  for (let s = 0; s < states; s += 1) {
+    const rowBase = (72 + s * (classes + 1)) * 4;
+    const accept = view.getInt32(rowBase + classes * 4, true);
+    expect(accept === 0 || accept === 1).toBe(true);
+    for (let c = 0; c < classes; c += 1) {
+      const move = view.getUint32(rowBase + c * 4, true);
+      if (move === 0) continue;
+      const next = (move & 0x1fff) - 1;
+      const target = move >>> 16;
+      expect(next).toBeGreaterThanOrEqual(0);
+      expect(next).toBeLessThan(states);
+      if (target !== 0 && target !== 0xffff) {
+        expect(target - 1).toBeLessThan(states);
+      }
+    }
+  }
+}
+
+describe("ATEM 1.5 forced tool call compiler (INFER-790)", () => {
+  it.each<[JsonValue, string, boolean]>([
+    [{ type: "string" }, "a < b </b> </atem:param</atem:parameter\nå😀 \"q\"", true],
+    [{ type: "string" }, "", true],
+    [{ type: "string" }, "a\u0001", false],
+    [{ type: "string", minLength: 1 }, "<b>x</b>", true],
+    [{ type: "string", minLength: 1 }, "", false],
+    [{ type: "string", minLength: 1 }, "\n", false],
+    [{ type: "string", minLength: 1, maxLength: 3 }, "å😀b", true],
+    [{ type: "string", minLength: 1, maxLength: 3 }, "abcd", false],
+    [{ type: "integer" }, "-12", true],
+    [{ type: "integer" }, "1.5", false],
+    [{ type: "boolean" }, "true", true],
+    [{ type: "boolean" }, "True", false],
+    [{ type: ["integer", "null"] }, "null", true],
+    [{ type: ["string", "null"] }, "null", true],
+    [{ enum: ["fast", "slow", 3] }, "slow", true],
+    [{ enum: ["fast", "slow", 3] }, "3", false],
+    [{ enum: ["fast", "slow"] }, "slower", false],
+    [{ enum: ["ok", "bad</atem:parameter>x"] }, "ok", true],
+    [{ enum: ["ok", "bad</atem:parameter>x"] }, "bad</atem:parameter>x", false],
+    [{ enum: ["ok", "trail\r"] }, "trail\r", false],
+    [{ const: "fixed" }, "fixed", true],
+    [{ const: "fixed" }, "other", false],
+    [{ type: ["string", "null"], enum: ["null", "a"] }, "null", false],
+    [{ $ref: "#/$defs/Color" }, "red", true],
+    [{ $ref: "#/$defs/Color" }, "\"red\"", false],
+    [{ allOf: [{ $ref: "#/$defs/Color" }] }, "green", false],
+    [{ type: "array", items: { type: "string" } }, "[\"a </atem:parameter>\"]", false],
+    [{ type: "array", items: { type: "string" } }, "[\"a \\u003c/atem:parameter>\"]", true],
+    [{ type: "array", items: { $ref: "#/$defs/Point" } }, "[{\"x\":1}]", true],
+  ])("%j / %j -> %s", (schema, value, valid) => {
+    const compiled = compileToolChoice({ tools: [tool({ p: schema })], parallel: false, syntax: "atem15" });
+    assertValidLtc2Table(compiled.table);
+    const matcher = new Matcher(compiled);
+    const prefix = Buffer.concat([
+      Buffer.of(ATEM_START_BYTE),
+      Buffer.from("assistant to=f"),
+      Buffer.of(ATEM_MESSAGE_BYTE),
+      Buffer.from('<atem:function_calls>\n<atem:invoke name="f">\n<atem:parameter name="p">'),
+    ]);
+    const suffix = Buffer.from("</atem:parameter>\n</atem:invoke>\n</atem:function_calls>");
+    const bytes = Buffer.concat([prefix, Buffer.from(value), suffix]);
+    expect(acceptBytesOneByOne(matcher, bytes)).toBe(valid);
+  });
+
+  it("rejects raw sentinel bytes 0xfd, 0xfe, 0xff injected inside a parameter value", () => {
+    const compiled = compileToolChoice({ tools: [tool({ p: { type: "string" } })], parallel: false, syntax: "atem15" });
+    const prefix = Buffer.concat([
+      Buffer.of(ATEM_START_BYTE),
+      Buffer.from("assistant to=f"),
+      Buffer.of(ATEM_MESSAGE_BYTE),
+      Buffer.from('<atem:function_calls>\n<atem:invoke name="f">\n<atem:parameter name="p">a'),
+    ]);
+    const suffix = Buffer.from("b</atem:parameter>\n</atem:invoke>\n</atem:function_calls>");
+    for (const sentinel of [ATEM_EOM_BYTE, ATEM_MESSAGE_BYTE, ATEM_START_BYTE]) {
+      const matcher = new Matcher(compiled);
+      expect(acceptBytesOneByOne(matcher, Buffer.concat([prefix, Buffer.of(sentinel), suffix]))).toBe(false);
+    }
+  });
+
+  it("enforces required/optional/unknown/duplicate parameters, empty properties, and name matching", () => {
+    const tools = [tool({ a: { type: "integer" }, ab: { type: "integer" }, c: { type: "integer" } }, ["ab"])];
+    expect(acceptsAtem(tools, atemCall("f", { ab: "1" }))).toBe(true);
+    expect(acceptsAtem(tools, atemCall("f", { a: "1", ab: "2", c: "3" }))).toBe(true);
+    expect(acceptsAtem(tools, atemCall("f", { a: "1" }))).toBe(false);
+    expect(acceptsAtem(tools, atemCall("f", { ab: "1", x: "1" }))).toBe(false);
+    expect(acceptsAtem(
+      tools,
+      atemCall("f", { ab: "1" }).replace("</atem:invoke>", '<atem:parameter name="ab">1</atem:parameter>\n</atem:invoke>'),
+    )).toBe(false);
+    // Empty properties
+    expect(acceptsAtem([tool({})], atemCall("f", {}))).toBe(true);
+    // Mismatched channel target `to=f` vs `<atem:invoke name="g">`
+    const mismatched = '<|start|>assistant to=f<|message|><atem:function_calls>\n<atem:invoke name="g">\n</atem:invoke>\n</atem:function_calls>';
+    expect(acceptsAtem([tool({}), { ...tool({}), name: "g" }], mismatched)).toBe(false);
+    // Plain text rejected
+    expect(acceptsAtem(tools, "I will not call it.")).toBe(false);
+  });
+
+  it("enforces ATEM 1.5 parallel and <|eom|> separator rules", () => {
+    const tools = [tool({}), { ...tool({}), name: "fo" }];
+    const c1 = atemCall("f", {});
+    const c2 = atemCall("fo", {});
+
+    // parallel: false accepts call and call<|eom|>, rejects second call, double <|eom|>, leading <|eom|>, concatenated calls
+    expect(acceptsAtem(tools, c1, false)).toBe(true);
+    expect(acceptsAtem(tools, `${c1}<|eom|>`, false)).toBe(true);
+    expect(acceptsAtem(tools, `${c1}<|eom|>${c2}`, false)).toBe(false);
+    expect(acceptsAtem(tools, `${c1}<|eom|><|eom|>`, false)).toBe(false);
+    expect(acceptsAtem(tools, `<|eom|>${c1}`, false)).toBe(false);
+    expect(acceptsAtem(tools, `${c1}${c2}`, false)).toBe(false);
+
+    // parallel: true accepts call, call<|eom|>, call<|eom|>call, call<|eom|>call<|eom|>; rejects missing/double/leading <|eom|>
+    expect(acceptsAtem(tools, c1, true)).toBe(true);
+    expect(acceptsAtem(tools, `${c1}<|eom|>`, true)).toBe(true);
+    expect(acceptsAtem(tools, `${c1}<|eom|>${c2}`, true)).toBe(true);
+    expect(acceptsAtem(tools, `${c1}<|eom|>${c2}<|eom|>`, true)).toBe(true);
+    expect(acceptsAtem(tools, `${c1}${c2}`, true)).toBe(false);
+    expect(acceptsAtem(tools, `<|eom|>${c1}`, true)).toBe(false);
+    expect(acceptsAtem(tools, `${c1}<|eom|><|eom|>${c2}`, true)).toBe(false);
+  });
+
+  it("handles strict vs loose fallback, cache isolation, and anyOf null ambiguity", () => {
+    const pattern: JsonValue = { type: "string", pattern: "a" };
+    expect(() => acceptsAtem([tool({ p: pattern })], "")).toThrow(UnsupportedSchemaError);
+    const loose = [tool({ p: pattern, n: { type: "integer" } }, ["p"], false)];
+    expect(acceptsAtem(loose, atemCall("f", { p: "b", n: "1" }))).toBe(true);
+    expect(acceptsAtem(loose, atemCall("f", { p: "b", n: "x" }))).toBe(false);
+
+    const [looseTool, strictTool] = [{ ...tool({ p: pattern }, ["p"], false), name: "loose" }, { ...tool({ p: pattern }), name: "exact" }];
+    expect(() => compileToolChoice({ tools: [looseTool!, strictTool!], parallel: false, syntax: "atem15" })).toThrow(UnsupportedSchemaError);
+    expect(() => compileToolChoice({ tools: [strictTool!, looseTool!], parallel: false, syntax: "atem15" })).toThrow(UnsupportedSchemaError);
+
+    const ambiguous: JsonValue = { anyOf: [{ type: "string", minLength: 1 }, { type: ["string", "null"], enum: ["a"] }] };
+    expect(() => compileToolChoice({ tools: [tool({ p: ambiguous })], parallel: false, syntax: "atem15" })).toThrow(UnsupportedSchemaError);
+  });
+
+  it("enforces ATEM 1.5 name safety and rejects unknown runtime syntax", () => {
+    for (const badToolName of ["self", "user", "commentary", "developer", 'bad"name', "bad<name", "bad name", "a&b", "a'b"]) {
+      expect(() => compileToolChoice({ tools: [{ name: badToolName }], parallel: false, syntax: "atem15" })).toThrow(UnsupportedSchemaError);
+    }
+    // Declared parameter names containing '"', '&', or "'" are refused.
+    for (const badParam of ['bad"param', "bad&param", "bad'param"]) {
+      expect(() => compileToolChoice({
+        tools: [tool({ [badParam]: { type: "string" } })],
+        parallel: false,
+        syntax: "atem15",
+      })).toThrow(UnsupportedSchemaError);
+    }
+
+    // Free-parameter fallback rejects '"', '&', and "'" in parameter names.
+    const free: FunctionTool[] = [{ name: "f", parameters: { type: "object", additionalProperties: true } as JsonValue }];
+    expect(acceptsAtem(free, atemCall("f", { ok_param: "val" }))).toBe(true);
+    expect(acceptsAtem(free, atemCall("f", { 'bad"param': "val" }))).toBe(false);
+    expect(acceptsAtem(free, atemCall("f", { "bad&param": "val" }))).toBe(false);
+    expect(acceptsAtem(free, atemCall("f", { "bad'param": "val" }))).toBe(false);
+
+    // Unknown or null runtime syntax throws UnsupportedSchemaError.
+    for (const badSyntax of ["unknown", "toString", null]) {
+      expect(() => compileToolChoice({
+        tools: [tool({})],
+        parallel: false,
+        syntax: badSyntax as unknown as ToolCallSyntax,
+      })).toThrow(UnsupportedSchemaError);
+    }
+  });
+
+  it("fits 60-tool parallel: true fallback within LTC2 limits", () => {
+    const many = (strict: boolean): FunctionTool[] => Array.from({ length: 60 }, (_, i) => ({
+      name: `tool_${i}`,
+      strict,
+      parameters: {
+        type: "object",
+        properties: Object.fromEntries(Array.from({ length: 8 }, (__, j) => [`key${i * 7919 + j}`, { enum: [`v${i * j}`, `w${i + j}`] }])),
+      } as JsonValue,
+    }));
+    expect(() => compileToolChoice({ tools: many(true), parallel: true, syntax: "atem15" })).toThrow(UnsupportedSchemaError);
+    const compiled = compileToolChoice({ tools: many(false), parallel: true, syntax: "atem15" });
+    assertValidLtc2Table(compiled.table);
+    expect(acceptBytesOneByOne(new Matcher(compiled), encodeAtem(atemCall("tool_59", { anything: "x" })))).toBe(true);
+    expect(acceptBytesOneByOne(new Matcher(compiled), encodeAtem(atemCall("tool_60", {})))).toBe(false);
+  });
+});
+
+describe("ATEM 1.5 forced tool calls in the gateway (INFER-790)", () => {
+  const GLIMMER = "muse-glimmer-1.5-30b-thinkingless-loom";
+  const QWEN = "qwen4-35b-a3b-loom";
+  const glimmerIds = new Set([GLIMMER]);
+  const qwenIds = new Set([QWEN]);
+  const definition = (name: string) => ({ type: "function", function: { name, parameters: { type: "object", properties: {} } } });
+  const matcherOf = (body: Record<string, unknown>) => {
+    const table = new Uint8Array(Buffer.from(body["constraint"] as string, "base64"));
+    assertValidLtc2Table(table);
+    return new Matcher({ table, states: 0, classes: 0 });
+  };
+
+  it("is off without capability set", () => {
+    const body = { tools: [definition("f")], tool_choice: "required" };
+    expect(prepareLoomRequest(GLIMMER, body)).toMatchObject({ param: "tool_choice" });
+    expect(prepareLoomRequest(GLIMMER, body, glimmerIds)).toMatchObject({ param: "tool_choice" });
+  });
+
+  it("emits ATEM 1.5 LTC2 for required (parallel/single) and named function, and rejects invalid combos", () => {
+    const required: Record<string, unknown> = { tools: [definition("f"), definition("g")], tool_choice: "required" };
+    expect(prepareLoomRequest(GLIMMER, required, glimmerIds, glimmerIds)).toBeNull();
+    expect(acceptBytesOneByOne(matcherOf(required), encodeAtem(`${atemCall("f", {})}<|eom|>${atemCall("g", {})}`))).toBe(true);
+
+    const single: Record<string, unknown> = { tools: [definition("f"), definition("g")], tool_choice: "required", parallel_tool_calls: false };
+    expect(prepareLoomRequest(GLIMMER, single, glimmerIds, glimmerIds)).toBeNull();
+    expect(acceptBytesOneByOne(matcherOf(single), encodeAtem(atemCall("f", {})))).toBe(true);
+    expect(acceptBytesOneByOne(matcherOf(single), encodeAtem(`${atemCall("f", {})}<|eom|>${atemCall("g", {})}`))).toBe(false);
+
+    const named: Record<string, unknown> = { tools: [definition("f"), definition("g")], tool_choice: { type: "function", function: { name: "g" } } };
+    expect(prepareLoomRequest(GLIMMER, named, glimmerIds, glimmerIds)).toBeNull();
+    expect(acceptBytesOneByOne(matcherOf(named), encodeAtem(atemCall("g", {})))).toBe(true);
+    expect(acceptBytesOneByOne(matcherOf(named), encodeAtem(atemCall("f", {})))).toBe(false);
+
+    expect(prepareLoomRequest(GLIMMER, { tools: [definition("f")], tool_choice: "required", constraint: "x" }, glimmerIds, glimmerIds)).toMatchObject({ param: "constraint" });
+    expect(prepareLoomRequest(GLIMMER, { tools: [definition("f")], tool_choice: "required", response_format: { type: "json_object" } }, glimmerIds, glimmerIds)).toMatchObject({ param: "response_format" });
+  });
+
+  it("keeps Qwen 4 and Glimmer cache entries disjoint for identical tool definitions", () => {
+    const qwenBody: Record<string, unknown> = { tools: [definition("f")], tool_choice: "required" };
+    const glimmerBody: Record<string, unknown> = { tools: [definition("f")], tool_choice: "required" };
+    expect(prepareLoomRequest(QWEN, qwenBody, qwenIds, qwenIds)).toBeNull();
+    expect(prepareLoomRequest(GLIMMER, glimmerBody, glimmerIds, glimmerIds)).toBeNull();
+    expect(qwenBody["constraint"]).not.toBe(glimmerBody["constraint"]);
+    expect(matcherOf(qwenBody).accept(encode(call("f", {})))).toBe(true);
+    expect(acceptBytesOneByOne(matcherOf(glimmerBody), encodeAtem(atemCall("f", {})))).toBe(true);
+    expect(acceptBytesOneByOne(matcherOf(glimmerBody), encode(call("f", {})))).toBe(false);
   });
 });

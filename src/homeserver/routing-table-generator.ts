@@ -274,7 +274,7 @@ function isEffectiveThinking(
   taskType: string | undefined,
   meta: Record<string, ModelMeta>
 ): boolean {
-  if (taskType && LOOM_APPROVED_ROUTING_TASKS.has(taskType) && LOOM_MODEL_IDS.has(modelId)) {
+  if (isLoomRoutingApproved(modelId, taskType)) {
     return false;
   }
   return Boolean(meta[modelId]?.thinking);
@@ -305,8 +305,15 @@ function isUnsafe(modelId: string, taskType: string, meta: Record<string, ModelM
   return (meta[modelId]?.unsafeFor ?? []).includes(taskType);
 }
 
-/** INFER-760 / ADR 0026: lanes explicitly approved for qwen4-35b-a3b-loom (non-thinking). */
-const LOOM_APPROVED_ROUTING_TASKS: ReadonlySet<string> = new Set(["classify", "extract"]);
+/** INFER-760 / ADR 0026: per-model lanes explicitly approved for Loom routing (non-thinking). */
+const LOOM_APPROVED_ROUTING_TASKS_BY_MODEL: Readonly<Record<string, ReadonlySet<string>>> = {
+  "qwen4-35b-a3b-loom": new Set(["classify", "extract"]),
+};
+
+function isLoomRoutingApproved(modelId: string, taskType: string | undefined): boolean {
+  if (!taskType || !Object.hasOwn(LOOM_APPROVED_ROUTING_TASKS_BY_MODEL, modelId)) return false;
+  return LOOM_APPROVED_ROUTING_TASKS_BY_MODEL[modelId]!.has(taskType);
+}
 
 /** Select the routing entry for one task type from its ledger rows. */
 export function selectRoutingEntry(
@@ -316,9 +323,10 @@ export function selectRoutingEntry(
   minSamples: number,
   servableModelIds?: ReadonlySet<string>
 ): GeneratedRoutingEntry {
-  // INFER-685 / INFER-760: a Loom entry stays explicit-only outside the approved classify/extract lanes.
-  const allowLoom = LOOM_APPROVED_ROUTING_TASKS.has(taskType);
-  const forTypeAll = rows.filter((r) => r.taskType === taskType && (allowLoom || !LOOM_MODEL_IDS.has(r.modelId)));
+  // INFER-685 / INFER-760: a Loom entry stays explicit-only unless that specific model is approved for the lane.
+  const forTypeAll = rows.filter(
+    (r) => r.taskType === taskType && (!LOOM_MODEL_IDS.has(r.modelId) || isLoomRoutingApproved(r.modelId, taskType)),
+  );
   const forType = servableModelIds
     ? forTypeAll.filter((r) => servableModelIds.has(r.modelId))
     : forTypeAll;
