@@ -9,10 +9,13 @@ rest of its reasoning published as the answer, unchecked, before the constrained
 complete that text while a constrained row reasons. Requests without a constraint are not changed: there the text still
 ends the reasoning.
 
+One case is left, as in the live package: when the request's last message is from the assistant and ends in `<think>`,
+the constraint waits for the reasoning to end while the output parser already publishes text as the answer.
+
 Tested on a CPU with the package's own host code and an invented model that spells the marker in three or five tokens,
 at draft depth 0 and 7. Before: 28 and 35 of 48 constrained answers were finished with invalid content. After: none, and
 all answers that finished were valid. Forced tool calls had the same fault: text outside the call in 30 of 42 answers
-before, in none after. The GPU programs compile for gfx1151 but have not run, and speed is not measured.
+before, in none after; most of those then reached the token limit still reasoning. The GPU programs compile for gfx1151 but have not run, and speed is not measured.
 
 `../qwen4-35b-a3b-ud-q4-k-xl-tools-prefix-r3-sdk-0.3.0.json` pins every file and
 `../../infer-812-loom-qwen4-reasoning.json` measures the package. The gateway enforces nothing with it until its manifest
