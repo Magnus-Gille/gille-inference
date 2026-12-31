@@ -3665,7 +3665,10 @@ describe("an ask that outlasts the client while the gateway is up (INFER-806)", 
   const FREE = { residency: "not_resident", occupancy: { slots_max: 4, slots_in_use: 1, queued: 0, maintenance: "off" } };
 
   /** The ask never answers; `probe` decides what model_status does. Records every call. */
-  async function slowAsk(probe: (init?: RequestInit) => Promise<Response> | Response) {
+  async function slowAsk(
+    probe: (init?: RequestInit) => Promise<Response> | Response,
+    ping: (init?: RequestInit) => Promise<Response> | Response = probe,
+  ) {
     const calls: string[] = [];
     const client = await createM5Client({
       gatewayUrl: PRIMARY,
@@ -3674,9 +3677,11 @@ describe("an ask that outlasts the client while the gateway is up (INFER-806)", 
       credentialStore: { resolve: async () => SECRET },
       timeoutMs: 1_000,
       fetch: async (input, init) => {
-        const tool = JSON.parse(String(init?.body)).params.name as string;
+        const body = JSON.parse(String(init?.body));
+        const tool = body.params?.name ?? body.method as string;
         calls.push(`${new URL(String(input)).hostname.split(".")[0]}:${tool}`);
         if (tool === "model_status") return probe(init);
+        if (tool === "ping") return ping(init);
         return new Promise((_resolve, reject) => {
           init?.signal?.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")), { once: true });
         });
@@ -3693,7 +3698,7 @@ describe("an ask that outlasts the client while the gateway is up (INFER-806)", 
 
   it("says that the gateway is busy and when to look again, and does not send the ask twice", async () => {
     const { calls, error } = await slowAsk(() => status(FULL));
-    expect(calls).toEqual(["primary:ask", "primary:model_status"]);
+    expect(calls).toEqual(["primary:ask", "primary:model_status", "primary:ping"]);
     expect(error).toMatchObject({ code: "timeout", diagnosticCode: "gateway_busy", failureLayer: "gateway_health", retryable: true, retryAfterSeconds: 30 });
     expect(error.message).toContain("it is busy (4 of 4 slots in use; 2 queued; the model is not loaded)");
     expect(error.message).not.toMatch(/Cloudflare|private/);
@@ -3702,10 +3707,19 @@ describe("an ask that outlasts the client while the gateway is up (INFER-806)", 
 
   it("reports a slow answer, not a connect failure, when the gateway has room", async () => {
     const { calls, error } = await slowAsk(() => status(FREE));
-    expect(calls).toEqual(["primary:ask", "primary:model_status"]);
+    expect(calls).toEqual(["primary:ask", "primary:model_status", "primary:ping"]);
     expect(error).toMatchObject({ code: "timeout", diagnosticCode: "response_timeout" });
     expect(error.retryAfterSeconds).toBeUndefined();
     expect(error.message).toContain("1 of 4 slots in use");
+  });
+
+  it("counts as up on a ping alone, when model_status waits for a stalled backend", async () => {
+    const never = (init?: RequestInit) => new Promise<Response>((_resolve, reject) => {
+      init?.signal?.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")), { once: true });
+    });
+    const { calls, error } = await slowAsk(never, () => jsonResponse({ jsonrpc: "2.0", id: "slow-answer-ping", result: {} }));
+    expect(calls).toEqual(["primary:ask", "primary:model_status", "primary:ping"]);
+    expect(error).toMatchObject({ code: "timeout", diagnosticCode: "response_timeout" });
   });
 
   it("still counts as up when the answer to model_status is unusable", async () => {
@@ -3721,7 +3735,7 @@ describe("an ask that outlasts the client while the gateway is up (INFER-806)", 
     ["answers 403 JSON from a proxy", () => jsonResponse({ error: "denied" }, { status: 403 })],
   ])("keeps the transport diagnosis and the failover when the route %s", async (_label, probe) => {
     const { calls, error } = await slowAsk(probe);
-    expect(calls).toEqual(["primary:ask", "primary:model_status", "fallback:ask", "fallback:model_status"]);
+    expect(calls).toEqual(["primary:ask", "primary:model_status", "primary:ping", "fallback:ask", "fallback:model_status", "fallback:ping"]);
     expect(error).toMatchObject({ code: "timeout", diagnosticCode: "connect_timeout", failureLayer: "gateway_transport" });
   });
 

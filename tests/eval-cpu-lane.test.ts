@@ -388,6 +388,18 @@ describe("CPU eval lane through the gateway (INFER-597)", () => {
       expect(((await viaCloudflare.json()) as any).error.code).toBe("upstream_unavailable");
       const models = await (await fetch(url("/v1/models"), { headers: { authorization: `Bearer ${key.plaintextKey}` } })).json() as { data: Array<Record<string, any>> };
       expect(models.data.find((m) => m["id"] === "laya")).toMatchObject({ available: false });
+      // While the owner restarts it in an exclusive window, waiting does help.
+      const admin = { "content-type": "application/json", authorization: "Bearer admin-static-key" };
+      const fence = (body: object) => fetch(url("/admin/maintenance"), { method: "POST", headers: admin, body: JSON.stringify(body) });
+      expect((await fence({ on: true, mode: "exclusive", ttlSeconds: 60 })).status).toBe(200);
+      try {
+        const fenced = await decide(key.plaintextKey, "laya");
+        expect(fenced.status).toBe(503);
+        expect(fenced.headers.get("retry-after")).not.toBeNull();
+        expect(((await fenced.json()) as any).error.code).toBe("server_busy");
+      } finally {
+        await fence({ on: false });
+      }
     } finally {
       await listenSocket(evalSidecar2, join(socketDir, "laya", "llama.sock"));
     }

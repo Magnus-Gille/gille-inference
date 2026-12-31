@@ -254,8 +254,8 @@ describe("m5 stdio MCP conformance", () => {
 
   it("shows a host that a slow ask met a busy gateway, not a broken connector (INFER-806)", async () => {
     const bridge = await makeBridge(async (_input, init) => {
-      const request = JSON.parse(String(init?.body)) as { id: number; params: { name: string } };
-      if (request.params.name === "model_status") {
+      const request = JSON.parse(String(init?.body)) as { id: number; params?: { name: string } };
+      if (request.params?.name === "model_status") {
         return rpcResponse(request.id, {
           content: [], structuredContent: { residency: "resident", occupancy: { slots_max: 4, slots_in_use: 4, queued: 0, maintenance: "off" } },
         });
@@ -1110,7 +1110,7 @@ describe("mixed-health connector regression (#242)", () => {
         });
       }
       // The route is down when the first ask times out, so the follow-up check fails too (INFER-806).
-      if (request.params?.name === "model_status") throw new TypeError("fetch failed");
+      if (request.params?.name === "model_status" || request.method === "ping") throw new TypeError("fetch failed");
       return rpcResponse(request.id, { tools: [] });
     }) as typeof fetch;
     return { fetchImpl, asks: () => asks };

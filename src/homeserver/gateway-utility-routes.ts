@@ -140,9 +140,10 @@ export async function tryHandleUtilityInferenceRoute(deps: UtilityInferenceRoute
       lctx.admission = "n/a"; sendError(res, makeError("request_exceeds_quota")); return true;
     }
     // INFER-803: a stopped sidecar stays down until the owner starts it. Say so before the failure
-    // cooldown and the memory check, whose answers would invite retries.
+    // cooldown and the memory check, whose answers would invite retries. In an exclusive window the
+    // owner may be starting it right now: admission then answers with its maintenance Retry-After.
     const evalSocket = evalCpuSocketPath(cfg.evalCpuModels ?? [], parsed.model);
-    if (evalSocket !== null && !evalCpuRunning(evalSocket)) {
+    if (evalSocket !== null && controller.maintenanceScopeNow() !== "exclusive" && !evalCpuRunning(evalSocket)) {
       lctx.status = 502; lctx.outcome = "upstream_unavailable";
       lctx.errorClass = "upstream_unavailable"; lctx.admission = "n/a";
       sendError(res, makeError("upstream_unavailable", {

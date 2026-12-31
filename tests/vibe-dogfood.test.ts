@@ -317,6 +317,8 @@ describe("INFER-781 parseTransientVibeFailure", () => {
   it.each(["upstream_unavailable", "upstream_timeout"])("does not resume after %s, which is a 503 on the public route (INFER-804)", (code) => {
     expect(parseTransientVibeFailure(`HTTP 503 {"error":{"code":"${code}"}}`)).toBeNull();
     expect(parseTransientVibeFailure("HTTP 503 {}")).not.toBeNull();
+    // An earlier backend failure does not hide a retryable refusal that ended the run.
+    expect(parseTransientVibeFailure(`HTTP 503 {"code":"${code}"}\nHTTP 429 retry-after: 9`)).toEqual({ statusCode: 429, retryAfterSeconds: 9 });
   });
 
   it("detects a real-shaped 503 queue timeout with a Retry-After hint", () => {

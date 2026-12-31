@@ -132,6 +132,7 @@ const DOCTOR_DEFAULT_INFERENCE_PROBE_TIMEOUT_MS = 10_000;
 const DOCTOR_MODEL_STATUS_TIMEOUT_MS = 3_500;
 const SLOW_ANSWER_PROBE_TIMEOUT_MS = 3_000;
 const SLOW_ANSWER_PROBE_ID = "slow-answer-probe";
+const SLOW_ANSWER_PING_ID = "slow-answer-ping";
 const SLOW_ANSWER_RETRY_AFTER_SECONDS = 30;
 const DOCTOR_MODEL_STATUS_BUDGET_MS = 5_000;
 const MAX_DOCTOR_MODEL_STATUS_CHECKS = 16;
@@ -2020,12 +2021,27 @@ export async function createM5Client({
 
   /**
    * INFER-806: an ask ran into this client's own timeout before any response. Ask the same origin
-   * for model_status, which needs no inference slot. Returns null when the origin does not answer
-   * either; otherwise what it said about load. Never throws.
+   * for model_status, which needs no inference slot but does wait for the backend, and for a plain
+   * ping, which waits for nothing: either answer proves that the gateway is up. Returns null when
+   * neither comes; otherwise what is known about load. Never throws.
    */
   async function probeSlowAnswer(message, attemptOrigin) {
     const args = message.params.arguments;
     const model = message.params.name === "ask" ? args?.model : args?.tasks?.[0]?.model;
+    const [status, ping] = await Promise.all([
+      probeRpc(attemptOrigin, SLOW_ANSWER_PROBE_ID, "tools/call", { name: "model_status", arguments: { model } }),
+      probeRpc(attemptOrigin, SLOW_ANSWER_PING_ID, "ping"),
+    ]);
+    if (status === null && ping === null) return null;
+    try {
+      return describeSlowAnswer(toolPayload(status?.result));
+    } catch {
+      return describeSlowAnswer(null);
+    }
+  }
+
+  /** One bounded JSON-RPC call for the probe; null unless the gateway answered this very request. */
+  async function probeRpc(attemptOrigin, id, method, params) {
     const sessionId = sessionIds.get(attemptOrigin);
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), SLOW_ANSWER_PROBE_TIMEOUT_MS);
@@ -2041,23 +2057,13 @@ export async function createM5Client({
           ...(resolvedClientLabel === null ? {} : { "x-m5-client": resolvedClientLabel }),
           ...(sessionId === undefined ? {} : { "mcp-session-id": sessionId }),
         },
-        body: JSON.stringify({
-          jsonrpc: "2.0",
-          id: SLOW_ANSWER_PROBE_ID,
-          method: "tools/call",
-          params: { name: "model_status", arguments: { model } },
-        }),
+        body: JSON.stringify({ jsonrpc: "2.0", id, method, ...(params === undefined ? {} : { params }) }),
         signal: controller.signal,
       });
       // Only a JSON-RPC answer to this very request proves that the gateway is up. A status code or
       // a page can come from the tunnel or a proxy in front of a dead one.
       const parsed = await response.json();
-      if (parsed?.jsonrpc !== "2.0" || parsed.id !== SLOW_ANSWER_PROBE_ID) return null;
-      try {
-        return describeSlowAnswer(toolPayload(parsed.result));
-      } catch {
-        return describeSlowAnswer(null);
-      }
+      return parsed?.jsonrpc === "2.0" && parsed.id === id ? parsed : null;
     } catch {
       return null;
     } finally {

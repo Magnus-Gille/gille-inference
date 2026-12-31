@@ -615,6 +615,24 @@ describe("hs-cli — backend failures sent as 503 behind Cloudflare (INFER-804)"
   });
 });
 
+it("hs still says that a streamed answer was cut off when the model did not match", async () => {
+  const server = createServer((_req, res) => {
+    res.writeHead(200, { "content-type": "text/event-stream" });
+    res.end('data: {"choices":[{"delta":{"content":"par"}}]}\n\ndata: {"error":{"message":"m","type":"server_error","code":"upstream_model_mismatch"}}\n\n');
+  });
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+  try {
+    const home = mkdtempSync(join(tmpdir(), "hs-test-"));
+    saveConfig({ baseUrl: `http://127.0.0.1:${(server.address() as { port: number }).port}`, key: "hs_test" }, join(home, ".config", "hs"));
+    const stderr = await new Promise<string>((resolve) => {
+      execFile(process.execPath, ["client/hs.mjs", "ask", "hello", "--model", "m"], { env: { PATH: process.env["PATH"], HOME: home } }, (_e, _out, err) => resolve(err));
+    });
+    expect(stderr).toContain("Stream truncated: ");
+  } finally {
+    await new Promise((r) => server.close(r));
+  }
+});
+
 describe("hs-cli — config loading", () => {
   it("loadConfig returns null when no config exists", () => {
     const dir = mkdtempSync(join(tmpdir(), "hs-test-empty-"));
