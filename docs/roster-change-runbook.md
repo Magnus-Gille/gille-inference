@@ -100,6 +100,9 @@ backup, rollback, restoration and `roster recover` are the same as for a change.
   the runner died before writing a receipt and the entry is already gone from the live config),
   a rerun refuses because the entries are already gone. Run `op roster remove abort`, then delete
   `/etc/gille-inference/attestations/<model>.json` for each removed model as root with the owner's approval.
+- In the same pull request as `remove.json`, add the models to `RETIRED_MODEL_IDS` in
+  `src/homeserver/routing-table-generator.ts`: their old evidence must not win a route. Take an id out again if
+  the model comes back, or it is never routed.
 - Remove the model's `HOMESERVER_HOST_MEMORY_MODEL_BUDGETS_GIB` entry afterwards; a budget for a model
   that is not served is harmless but misleading.
 
