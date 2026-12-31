@@ -1422,6 +1422,8 @@ export interface ToolCallContext {
    * unchanged). Also run after admission, immediately before dispatch.
    */
   jobStillAuthorized?: () => boolean;
+  /** INFER-801: the same check for a single ask that may turn into a job: a token refreshed while it waits must not refuse it. */
+  askStillAuthorized?: () => boolean;
   /** INFER-575: final synchronous deadline/abort check immediately before fetch. */
   jobBeforeDispatch?: () => boolean;
   /** INFER-573: this gateway instance's async job store; absent = job tools unavailable. */
@@ -1739,7 +1741,7 @@ async function callTool(
       // attachments, re-checks its exact credential; the latter also re-checks the grant is unchanged.
       ...(ctx.signal !== undefined || ctx.jobStillAuthorized !== undefined || (filesAccess?.mode === "key" && files !== undefined && files.length > 0) ? {
         // A lookup that throws propagates, so the refund cause can tell it from a revoked key.
-        stillAuthorized: () => (ctx.jobStillAuthorized !== undefined ? ctx.jobStillAuthorized() : askBatchCredentialStillValid(ctx.principal))
+        stillAuthorized: () => (ctx.jobStillAuthorized ?? ctx.askStillAuthorized ?? (() => askBatchCredentialStillValid(ctx.principal)))()
           && (filesAccess?.mode !== "key" || files === undefined || files.length === 0
             || JSON.stringify(getKeyFileRootsByHash(ctx.principal.keyHash)) === JSON.stringify(filesAccess.roots)),
       } : {}),

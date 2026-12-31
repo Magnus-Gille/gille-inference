@@ -1354,6 +1354,8 @@ const ASK_REFUSAL_RETRYABLE = new Map([
   ["memory_admission_unavailable", false],
   ["server_busy", true],
   ["not_resident", false],
+  // INFER-801: the call goes on as a job; the message names the job id. Sending it again repeats the work.
+  ["answer_pending", false],
 ]);
 /**
  * The gateway's own machine-readable cause, when it sends one in the result's `_meta` (newer

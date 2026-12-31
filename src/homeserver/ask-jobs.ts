@@ -123,6 +123,8 @@ interface AskJob<R> {
   authorityFingerprint: string | null;
   /** Owner-only project or client label for the operator views (INFER-805); null when none was given. */
   client: string | null;
+  /** INFER-801: a single ask that turned into a job, not a submitted batch. */
+  adopted: boolean;
 }
 
 export interface AskJobSummary {
@@ -220,6 +222,7 @@ export class AskJobStore<R> {
     const refusal = this.makeRoom(owner);
     if (refusal !== null) return { ok: false, reason: refusal };
     const job = this.create(owner, [null], runner, abort, client, null, null);
+    job.adopted = true;
     const running: Promise<void> = this.runSafely(job).finally(() => { this.adopted.delete(running); });
     this.adopted.add(running);
     return { ok: true, summary: this.summarize(job) };
@@ -232,7 +235,9 @@ export class AskJobStore<R> {
     if (mineNow().filter(active).length >= this.limits.maxActivePerOwner) return "owner_active_limit";
     if ([...this.jobs.values()].filter(active).length >= this.limits.maxActiveGlobal) return "gateway_active_limit";
     // Make room by evicting this owner's own oldest finished jobs, never another owner's.
-    const evictable = mineNow().filter((job) => !active(job)).sort((a, b) => (a.finishedAt ?? 0) - (b.finishedAt ?? 0));
+    const evictable = mineNow().filter((job) => !active(job))
+      // A kept single ask goes before a submitted batch, whose results took more to produce.
+      .sort((a, b) => Number(b.adopted) - Number(a.adopted) || (a.finishedAt ?? 0) - (b.finishedAt ?? 0));
     const mustFree = Math.max(
       mineNow().length - this.limits.maxRetainedPerOwner + 1,
       this.jobs.size - this.limits.maxRetainedGlobal + 1,
@@ -274,6 +279,7 @@ export class AskJobStore<R> {
       idempotencyKey,
       authorityFingerprint,
       client,
+      adopted: false,
     };
     this.jobs.set(job.id, job);
     return job;

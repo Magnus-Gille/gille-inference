@@ -374,6 +374,9 @@ export async function runAskWithWait(
   const waitSeconds = requested ?? (principal.oauthGrantId !== undefined ? ASK_WAIT_OAUTH_DEFAULT_SECONDS : null);
   if (!canKeep || hasFiles || waitSeconds === null) return deps.callTool("ask", askArgs, ctx);
 
+  // The same identity rule as submit_batch: before dispatch, when the job starts and on every read.
+  const bound = { keyHash: principal.keyHash!, oauthGrantId: principal.oauthGrantId, scope: principal.scope, tier: principal.tier };
+  const stillAuthorized = (): boolean => jobCredentialRecord(bound) !== null;
   const abort = new AbortController();
   const clientClosed = ctx.clientClosed;
   const onClientClosed = (): void => abort.abort();
@@ -381,7 +384,7 @@ export async function runAskWithWait(
   else clientClosed?.addEventListener("abort", onClientClosed, { once: true });
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
-    const pending = deps.callTool("ask", askArgs, { ...ctx, clientClosed: abort.signal, signal: abort.signal });
+    const pending = deps.callTool("ask", askArgs, { ...ctx, clientClosed: abort.signal, signal: abort.signal, askStillAuthorized: stillAuthorized });
     const early = await Promise.race([
       pending,
       new Promise<null>((resolve) => { timer = setTimeout(() => resolve(null), waitSeconds * 1000); }),
@@ -389,10 +392,8 @@ export async function runAskWithWait(
     if (early !== null) return early;
     if (abort.signal.aborted) return await pending;
 
-    const { keyHash, oauthGrantId, scope, tier } = principal;
     const kept = store.adopt(owner, {
-      // Checked when the job starts and on every read: the same identity rule as submit_batch.
-      checkCredential: () => jobCredentialRecord({ keyHash: keyHash!, oauthGrantId, scope, tier }) === null ? null : 1,
+      checkCredential: () => (stillAuthorized() ? 1 : null),
       isOk: (entry) => entry.ok,
       sizeOf: (entry) => Buffer.byteLength(JSON.stringify(entry), "utf8"),
       notRun: askJobNotRunEntry,

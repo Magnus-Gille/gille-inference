@@ -641,7 +641,7 @@ the gateway, so the same **credit metering** (`reserveCredits`/`reconcileCredits
   the caller waits. After that, `ask` returns `isError: true` with `_meta.m5_code: "answer_pending"`
   and `_meta.job_id`, and the same call goes on without being sent again; read the answer with
   `job_result`. Such a job runs beside the FIFO queue, since it already holds its own admission
-  place, and counts against the caps below. If no job can be kept (caps reached, or `files`
+  place, and counts against the caps below; when a new job needs room, kept asks are dropped before finished batches. If no job can be kept (caps reached, or `files`
   attached), `ask` waits as before. `job_cancel` stops it; a caller that leaves before the job exists still aborts it.
   Instead of `tasks`, `template: {models, inputs, prompt?, …ask arguments}` runs every input on every
   model without repeating shared text (INFER-807): `prompt` contains `{{input}}` (default: the input

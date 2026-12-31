@@ -324,6 +324,34 @@ describe("asynchronous ask jobs", () => {
       }
     });
 
+    it("drops a kept ask before a finished batch when a new job needs room", async () => {
+      mcp.resetAskJobsForTests({ maxRetainedPerOwner: 2 });
+      const batch = await submit(keys["ask"]!, [task(0)]);
+      await mcp.askJobsIdleForTests();
+      const release = held();
+      const kept = (await slowAsk(keys["ask"]!)).result._meta.job_id as string;
+      release();
+      await mcp.askJobsIdleForTests();
+      const newest = await submit(keys["ask"]!, [task(1)]);
+      await mcp.askJobsIdleForTests();
+      const ids = (await tool(keys["ask"]!, "list_jobs", {})).result.structuredContent.jobs.map((job: any) => job.job_id);
+      expect(ids.sort()).toEqual([batch, newest].sort());
+      expect(ids).not.toContain(kept);
+    });
+
+    it("hides the answer once its key is narrowed after the job id was handed back", async () => {
+      const keystore = await import("../src/homeserver/keystore.js");
+      const key = keystore.mintKey({ alias: "jobs-kept-narrow", tier: "owner", scope: "agent" as never, maxParallel: 1, modelAllowList: [] },
+        { rpm: 1000, tpm: 1_000_000, dailyTokenBudget: 0, maxParallel: 1 }).plaintextKey;
+      const release = held();
+      const jobId = (await slowAsk(key)).result._meta.job_id as string;
+      keystore.restrictKey("jobs-kept-narrow", { scope: "ask" });
+      expect((await tool(key, "job_result", { job_id: jobId })).result._meta.m5_code).toBe("unknown_job");
+      release();
+      await mcp.askJobsIdleForTests();
+      expect((await tool(key, "job_result", { job_id: jobId })).result._meta.m5_code).toBe("unknown_job");
+    });
+
     it("goes on waiting when no job can be kept", async () => {
       mcp.resetAskJobsForTests({ maxActivePerOwner: 0 });
       const release = held();
