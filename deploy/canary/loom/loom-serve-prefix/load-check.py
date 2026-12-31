@@ -37,7 +37,17 @@ def fetch(entry: dict, root: Path) -> None:
         target.unlink()
     elif "repoFile" in entry:
         data = Path(entry["repoFile"]).read_bytes()
-    else:
+    elif "linkFrom" in entry and Path(entry["linkFrom"]).is_file():
+        source = Path(entry["linkFrom"])
+        if source.stat().st_size != entry["bytes"]:
+            raise SystemExit(f"{entry['path']}: {source} size does not match the manifest")
+        if entry["bytes"] > HEAD:
+            with source.open("rb") as src, target.open("wb") as out:
+                out.write(src.read(HEAD))
+                out.truncate(entry["bytes"])
+            return
+        data = source.read_bytes()
+    elif "url" in entry:
         sparse = entry["bytes"] > HEAD
         request = urllib.request.Request(entry["url"], headers={"Range": f"bytes=0-{HEAD - 1}"} if sparse else {})
         with urllib.request.urlopen(request, timeout=120) as response:
@@ -47,6 +57,8 @@ def fetch(entry: dict, root: Path) -> None:
                 out.write(data)
                 out.truncate(entry["bytes"])
             return
+    else:
+        raise SystemExit(f"{entry['path']}: local linkFrom is missing and manifest has no url")
     if hashlib.sha256(data).hexdigest() != entry["sha256"]:
         raise SystemExit(f"{entry['path']} does not match the manifest")
     target.write_bytes(data)
