@@ -43,7 +43,7 @@ import { evaluateConfirmedRegressions } from './lib/regressions.mjs';
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(HERE, '../..');
 const CONTRACT_ROOT = path.resolve(ROOT, 'contracts/grimnir-code-health-v1');
-const EXPECTED_CI_WORKFLOW_DIGEST = '641cf10fb3d1b8bb01c43195eea17ebf6a4d297ae631c482e24a35ff66c5eb48';
+const EXPECTED_CI_WORKFLOW_DIGEST = 'eda4f4123271723b7314806110ff63a9dfd918997d440e2610d2fa68c0d89c30';
 const EXPECTED_VENDOR_PROVENANCE_SHA256 = '56e42194e78510563d50e5102176680a3033f606b0fdb644498b2ace06299d2e';
 const COMPLEXITY_THRESHOLD = 20;
 const PROCESS_TIMEOUT_MS = 60_000;
@@ -58,10 +58,31 @@ const CI_ATTEMPT_POOL_WIDTH = 8;
 const COVERAGE_TARGET_BUDGET_MS = 180_000;
 const COVERAGE_BUDGET_MS = 600_000;
 const COVERAGE_SCOPE_PATH = 'research/code-health-402/coverage-scope.json';
-const EXPECTED_JOB_REFS = [refId('job-secret-scan'), refId('job-test')];
+const EXPECTED_JOB_REFS = [
+  refId('job-secret-scan'),
+  refId('job-typecheck-and-contracts'),
+  refId('job-gate-d-fixtures'),
+  refId('job-test-shard-1'),
+  refId('job-test-shard-2'),
+  refId('job-test-shard-3'),
+  refId('job-test-shard-4'),
+  refId('job-test'),
+];
 const JOB_NAME_TO_REF = {
   Gitleaks: refId('job-secret-scan'),
   'secret-scan': refId('job-secret-scan'),
+  'Typecheck and contracts': refId('job-typecheck-and-contracts'),
+  'typecheck-and-contracts': refId('job-typecheck-and-contracts'),
+  'Gate D fixtures': refId('job-gate-d-fixtures'),
+  'gate-d-fixtures': refId('job-gate-d-fixtures'),
+  'Vitest shard 1/4': refId('job-test-shard-1'),
+  'test-shard-1': refId('job-test-shard-1'),
+  'Vitest shard 2/4': refId('job-test-shard-2'),
+  'test-shard-2': refId('job-test-shard-2'),
+  'Vitest shard 3/4': refId('job-test-shard-3'),
+  'test-shard-3': refId('job-test-shard-3'),
+  'Vitest shard 4/4': refId('job-test-shard-4'),
+  'test-shard-4': refId('job-test-shard-4'),
   test: refId('job-test'),
 };
 const REASON_TEXT = {
