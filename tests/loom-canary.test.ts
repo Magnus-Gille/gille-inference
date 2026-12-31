@@ -7,7 +7,7 @@ import { join } from "node:path";
 
 import { describe, expect, it } from "vitest";
 
-import { buildCases, CASES_PATH } from "../scripts/build-loom-json-cases.js";
+import { ATEM15_CASES_PATH, buildCases, CASES_PATH } from "../scripts/build-loom-json-cases.js";
 import { boundFetch, portClosed, runArm, runCanaryArmLoop } from "../scripts/release-canary.js";
 import {
   LOOM_PROBLEM_PREFIX,
@@ -290,6 +290,7 @@ describe("Loom canary config", () => {
     expect(arm.required).toBe(true);
     expect(arm.suiteArgs).toContain("--json-constraint");
     expect(arm.suiteArgs[arm.suiteArgs.indexOf("--tool-cases") + 1]).toBe("tool-cases-atem15.json");
+    expect(arm.suiteArgs[arm.suiteArgs.indexOf("--json-tables") + 1]).toBe("json-cases-atem15.json");
     const onlyGroups = arm.suiteArgs[arm.suiteArgs.indexOf("--only") + 1]!.split(",");
     expect(onlyGroups).toEqual(["text", "speed", "parallel", "cache", "json", "forced"]);
   });
@@ -396,6 +397,7 @@ print("OK")
 
     it("keeps the suite's compiled constraints up to date with the gateway's compiler", () => {
       expect(readFileSync(CASES_PATH, "utf8")).toBe(buildCases());
+      expect(readFileSync(ATEM15_CASES_PATH, "utf8")).toBe(buildCases("atem15"));
     });
 
     it("refuses a baseline that is missing, unused, the same tree or other weights", () => {

@@ -5,7 +5,7 @@
 // order, undeclared properties are never produced, whitespace is bounded, and
 // surrogate \u escapes are left out in favour of plain UTF-8. The text
 // "<tool_call>" never appears unescaped, because the package would take it for
-// a tool call. A schema keyword that cannot be honoured is refused, never
+// a tool call (for Glimmer 1.5 "<|", which starts its channel markers). A schema keyword that cannot be honoured is refused, never
 // ignored.
 
 export class UnsupportedSchemaError extends Error {}
@@ -39,6 +39,8 @@ const MAX_NEED = 7;
 /** Frames that the device can push for one token. */
 const MAX_TOKEN_PUSHES = 4;
 const TOOL_MARKER = "<tool_call>";
+/** Text that a package's output parser would take for its own markup, by wire syntax. JSON answers escape it. */
+const RESPONSE_MARKERS = { qwen4: TOOL_MARKER, atem15: "<|" } as const;
 const TAIL_CALL = 0xffff;
 
 export interface Constraint {
@@ -760,10 +762,10 @@ export type ResponseFormat =
   | { type: "json_schema"; json_schema: { name?: string; strict?: boolean; schema: JsonValue } };
 
 /** Returns undefined for plain text. Throws UnsupportedSchemaError for a schema it cannot honour. */
-export function compileResponseFormat(format: ResponseFormat): Constraint | undefined {
+export function compileResponseFormat(format: ResponseFormat, syntax: keyof typeof RESPONSE_MARKERS = "qwen4"): Constraint | undefined {
   if (format.type === "text") return undefined;
   try {
-    const compiler = new Compiler(format.type === "json_schema" ? format.json_schema.schema : true);
+    const compiler = new Compiler(format.type === "json_schema" ? format.json_schema.schema : true, RESPONSE_MARKERS[syntax]);
     compiler.compile(format.type);
     return buildTable(compiler, TABLE_MAGIC);
   } catch (error) {

@@ -371,7 +371,9 @@ programs are in `deploy/canary/loom/qwen4-json-package/`; weights and engine are
   tokenizer. It refuses to download a file that the stock tree should hold.
 - **`json` group.** Every answer must finish and satisfy its schema. The suite talks to loom-serve without the
   gateway, so `--json-constraint` sends the table that the gateway would send. After a change to
-  `src/homeserver/json-constraint.ts`, run `npx tsx scripts/build-loom-json-cases.ts`.
+  `src/homeserver/json-constraint.ts`, run `npx tsx scripts/build-loom-json-cases.ts`. Glimmer 1.5
+  needs its own tables (`--json-tables json-cases-atem15.json`): its output parser takes `<|eom|>` or `<|start|>`
+  inside a string for a channel marker, so its JSON always escapes `<|`.
 - **What to read.** Validity in `json-*`. The cost of a format in `json-speed` (`decode_tps_constrained` against
   `decode_tps_free`). The cost for ordinary requests in `speed-*` and `parallel-4`, `loom-json` against
   `loom-stock`.

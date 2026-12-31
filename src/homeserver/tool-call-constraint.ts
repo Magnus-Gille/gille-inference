@@ -58,6 +58,10 @@ type Level = "schema" | "names" | "call";
 
 interface SyntaxSpec {
   endTag: string;
+  /** Text that the package's parser would also take for the end of a value. It cannot be written in plain text. */
+  forbidden: readonly string[];
+  /** What a value read as JSON escapes. It starts the end tag and every forbidden text. */
+  jsonMarker: string;
   parameterOpen: string;
   valueOpen: string;
   closing: string;
@@ -69,6 +73,8 @@ interface SyntaxSpec {
 const SYNTAX_SPECS: Record<ToolCallSyntax, SyntaxSpec> = {
   qwen4: {
     endTag: "</parameter>",
+    forbidden: [],
+    jsonMarker: "</parameter>",
     parameterOpen: "parameter=",
     valueOpen: ">\n",
     closing: "\n</parameter>",
@@ -78,6 +84,9 @@ const SYNTAX_SPECS: Record<ToolCallSyntax, SyntaxSpec> = {
   },
   atem15: {
     endTag: "</atem:parameter>",
+    // The package rewrites the call in Qwen 4's spelling before loom-serve parses it.
+    forbidden: ["</parameter>"],
+    jsonMarker: "</",
     parameterOpen: 'atem:parameter name="',
     valueOpen: '">',
     closing: "</atem:parameter>",
@@ -140,24 +149,36 @@ const optional = (fragment: Fragment): Fragment => (rule, from) => {
   return end;
 };
 
-/** Any text up to and including the first end tag. */
-function makeTextToEnd(endTag: string): Fragment {
+/** Any text without a forbidden one, up to and including the first end tag. */
+function makeTextToEnd(endTag: string, forbidden: readonly string[]): Fragment {
   return (rule, from) => {
     const loop = newState(rule);
-    // State i has just read the first i characters of the end tag. Only its first character is "<".
-    const progress = Array.from({ length: endTag.length + 1 }, (_, i) => (i === 0 ? loop : newState(rule)));
+    const end = newState(rule);
+    // A state for each text that starts the end tag or a forbidden text. Only their first character is "<".
+    const progress = new Map<string, number>([["", loop]]);
+    for (const tag of [endTag, ...forbidden]) {
+      for (let length = 1; length < tag.length; ++length) {
+        const read = tag.slice(0, length);
+        if (!progress.has(read)) progress.set(read, newState(rule));
+      }
+    }
     rule.nfa[from]!.epsilon.push(loop);
     // Shared, so that these sequences exist once and not once per state.
     const other = newState(rule);
     rule.nfa[alt(...multibyte)(rule, other)]!.epsilon.push(loop);
-    progress.slice(0, -1).forEach((at, i) => {
-      const next = endTag.charCodeAt(i);
-      rule.nfa[at]!.ranges.push({ low: next, high: next, target: progress[i + 1]! });
-      if (i > 0) rule.nfa[at]!.ranges.push({ low: LESS_THAN, high: LESS_THAN, target: progress[1]! });
+    for (const [read, at] of progress) {
+      const nexts = new Set([endTag, ...forbidden].filter((tag) => tag.startsWith(read)).map((tag) => tag.charCodeAt(read.length)));
+      for (const next of nexts) {
+        const text = read + String.fromCharCode(next);
+        // The last character of a forbidden text has no move.
+        const target = text === endTag ? end : progress.get(text);
+        if (target !== undefined) rule.nfa[at]!.ranges.push({ low: next, high: next, target });
+      }
+      if (read !== "") rule.nfa[at]!.ranges.push({ low: LESS_THAN, high: LESS_THAN, target: progress.get("<")! });
       rule.nfa[at]!.epsilon.push(other);
-      rule.nfa[ascii(LESS_THAN, next)(rule, at)]!.epsilon.push(loop);
-    });
-    return progress.at(-1)!;
+      rule.nfa[ascii(LESS_THAN, ...nexts)(rule, at)]!.epsilon.push(loop);
+    }
+    return end;
   };
 }
 
@@ -181,11 +202,11 @@ class ToolCompiler extends Compiler {
   private freeText = false;
 
   constructor(level: Level, syntax: ToolCallSyntax, spec: SyntaxSpec) {
-    super(true, spec.endTag);
+    super(true, spec.jsonMarker);
     this.level = level;
     this.syntax = syntax;
     this.spec = spec;
-    this.textToEnd = makeTextToEnd(spec.endTag);
+    this.textToEnd = makeTextToEnd(spec.endTag, spec.forbidden);
     this.closing = bytes(spec.closing);
     // Shared, because every parameter of every tool repeats them.
     this.parameterOpen = this.shared(true, bytes(spec.parameterOpen));
@@ -397,7 +418,7 @@ class ToolCompiler extends Compiler {
           this.admitsNull = true;
           return hints.null ? [nullText] : [];
         }
-        if (typeof value !== "string" || !writable(value, this.spec.endTag) || (hints.null && value.trim() === "null")) return [];
+        if (typeof value !== "string" || !writable(value, [this.spec.endTag, ...this.spec.forbidden]) || (hints.null && value.trim() === "null")) return [];
         return [seq(bytes(value), this.closing)];
       });
     }
@@ -444,8 +465,8 @@ class ToolCompiler extends Compiler {
 }
 
 /** Whether the parser gives the text back unchanged. */
-function writable(value: string, endTag: string): boolean {
-  return !/\p{Surrogate}/u.test(value) && !value.includes(endTag) && !value.endsWith("\r") && !/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/.test(value);
+function writable(value: string, tags: readonly string[]): boolean {
+  return !/\p{Surrogate}/u.test(value) && !tags.some((tag) => value.includes(tag)) && !value.endsWith("\r") && !/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/.test(value);
 }
 
 /** Throws UnsupportedSchemaError when the call, or the schema of a strict tool, cannot be enforced. */

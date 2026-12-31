@@ -28,6 +28,8 @@
         "--only",
         "text,speed,parallel,cache,json,forced",
         "--json-constraint",
+        "--json-tables",
+        "json-cases-atem15.json",
         "--tool-cases",
         "tool-cases-atem15.json",
         "--json-reps",
