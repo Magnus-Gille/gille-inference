@@ -48,8 +48,8 @@ python3 -I deploy/canary/loom/loom-serve-prefix/load-check.py <manifest.json> <w
 It loads the real package without a GPU and compares how far the release and the new build get.
 For manifests with `linkFrom`-only weight entries (such as INFER-789's
 `muse-glimmer-1.5-30b-thinkingless-q4-k-m-prefix-sdk-0.3.0.json`, which links the owner-verified
-`Muse-Glimmer-1.5-30B-Thinkingless-Q4_K_M.gguf` — `17366411808` bytes, sha256
-`0acd1cb62b6f9cbfd421e7ddaf9306a12818931addf1278238d7401f69dae5c2` — into the upstream
+`Muse-Glimmer-1.5-30B-Thinkingless-Q4_K-loom.gguf` — `15686273472` bytes, sha256
+`70b64b2e0ddd08511c980a7effb2a62bae18c9915ecf175ec56b39ccc5e9f3bc` (pure-`Q4_K` tensor layout matching `UD-Q4_K_XL` 1:1 across all 731 tensors) — into the upstream
 `model.json`'s `package/parameter/Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf` slot), `load-check.py`
 reads the first 40 MB of the local GGUF and verifies that `loom-serve --device=task` accepts its
 metadata and tensor layout against `weights.loom`/`llm.loom` offline before opening an exclusive

@@ -1,12 +1,12 @@
 {
   "ticket": "INFER-789",
   "model": "muse-glimmer-1.5-30b-thinkingless-loom",
-  "gguf": "/home/magnus/models/muse-glimmer-1.5-30b-thinkingless/Muse-Glimmer-1.5-30B-Thinkingless-Q4_K_M.gguf",
-  "ggufSha256": "0acd1cb62b6f9cbfd421e7ddaf9306a12818931addf1278238d7401f69dae5c2",
+  "gguf": "/home/magnus/models/muse-glimmer-1.5-30b-thinkingless/Muse-Glimmer-1.5-30B-Thinkingless-Q4_K-loom.gguf",
+  "ggufSha256": "70b64b2e0ddd08511c980a7effb2a62bae18c9915ecf175ec56b39ccc5e9f3bc",
   "runtimeBin": "/home/magnus/llama.cpp/releases/055a5ff6dc75d2d1bd8b98ea808ee3dac367a904/bin/llama-server",
   "loom": {
     "manifest": "deploy/canary/loom/muse-glimmer-1.5-30b-thinkingless-q4-k-m-prefix-sdk-0.3.0.json",
-    "manifestSha256": "f009948e740647f48c0579008129574689fa0cd649217629b25ebbdca12e2661",
+    "manifestSha256": "7f77fea1ee0cc45e1e8c2bfadaef26480abdad5b07cd8550a644503738d56ca5",
     "root": "/home/magnus/loom/muse-glimmer-1.5-30b-thinkingless-q4-k-m-prefix-sdk-0.3.0",
     "memoryGiB": 44
   },

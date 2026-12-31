@@ -219,8 +219,8 @@ describe("Loom canary config", () => {
     expect(c.ticket).toBe("INFER-789");
     expect(c.model).toBe("muse-glimmer-1.5-30b-thinkingless-loom");
     expect(isEvidenceOnly(c)).toBe(true);
-    expect(c.gguf).toBe("/home/magnus/models/muse-glimmer-1.5-30b-thinkingless/Muse-Glimmer-1.5-30B-Thinkingless-Q4_K_M.gguf");
-    expect(c.ggufSha256).toBe("0acd1cb62b6f9cbfd421e7ddaf9306a12818931addf1278238d7401f69dae5c2");
+    expect(c.gguf).toBe("/home/magnus/models/muse-glimmer-1.5-30b-thinkingless/Muse-Glimmer-1.5-30B-Thinkingless-Q4_K-loom.gguf");
+    expect(c.ggufSha256).toBe("70b64b2e0ddd08511c980a7effb2a62bae18c9915ecf175ec56b39ccc5e9f3bc");
     expect(c.mmproj).toBeNull();
     expect(c.mmprojSha256).toBeNull();
     expect(c.draftGguf).toBeNull();
@@ -232,9 +232,9 @@ describe("Loom canary config", () => {
     const targetEntry = rawManifest.files.find((f) => f.path === targetPath)!;
     expect(targetEntry).toEqual({
       path: targetPath,
-      bytes: 17366411808,
-      sha256: "0acd1cb62b6f9cbfd421e7ddaf9306a12818931addf1278238d7401f69dae5c2",
-      linkFrom: "/home/magnus/models/muse-glimmer-1.5-30b-thinkingless/Muse-Glimmer-1.5-30B-Thinkingless-Q4_K_M.gguf",
+      bytes: 15686273472,
+      sha256: "70b64b2e0ddd08511c980a7effb2a62bae18c9915ecf175ec56b39ccc5e9f3bc",
+      linkFrom: "/home/magnus/models/muse-glimmer-1.5-30b-thinkingless/Muse-Glimmer-1.5-30B-Thinkingless-Q4_K-loom.gguf",
     });
     expect(manifest.files.filter((f) => f.path !== targetPath)).toEqual(baseManifest.files.filter((f) => f.path !== targetPath));
     // Text-only: no mmproj or vision programs in the manifest.
