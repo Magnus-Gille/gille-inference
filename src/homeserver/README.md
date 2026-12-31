@@ -618,8 +618,9 @@ the gateway, so the same **credit metering** (`reserveCredits`/`reconcileCredits
   and the job's content-capture mode. The item schema omits `files`. Each task then runs in
   the gateway process through the `ask` handler itself, exactly like an `ask_batch` item, so the
   job adds no authority. One job runs at a time across the gateway (FIFO); inside a job at most
-  `min(key max_parallel - 1, HOMESERVER_MAX_INFLIGHT - 1, 4)` tasks run at once (at least 1), so
-  a key and the gateway with several slots keep one for interactive calls; with `max_parallel: 1` the job holds the key's only slot while a task
+  `min(key max_parallel - 1, HOMESERVER_MAX_INFLIGHT - 1, batch_model_cap, 4)` tasks run at once (at least 1), where
+  `batch_model_cap` is the minimum `effectiveModelCap` across the job's tasks (so mixed batches containing an `np: 1` task serialize conservatively), so
+  a key and the gateway with several slots keep one for interactive calls while `np: 1` batches stay serialized; with `max_parallel: 1` the job holds the key's only slot while a task
   runs, and the key's interactive calls get `server_busy` meanwhile. A task refused before dispatch as `server_busy`,
   `model_temporarily_unavailable`, `rate_limited` or `insufficient_memory` is retried up to three
   times (waiting `retry_after_seconds`, else 15/30/45 s, clamped to 1–120 s); any other failure,
@@ -1125,10 +1126,18 @@ and never persisted); lookup is timing-safe. Each request then passes the spine:
    retry delay for an empty zero-RPM bucket. `X-RateLimit-Remaining` is omitted for shared buckets to avoid
    disclosing other consumers' usage.
 4. **Admission (two lanes)** — a single GPU-slot budget (`HOMESERVER_MAX_INFLIGHT`) is
-   shared. **Guest** requests get an immediate `503 server_busy` when global slots are full
+   shared, with optional per-model caps (`HOMESERVER_MODEL_MAX_INFLIGHT` and
+   `HOMESERVER_DEFAULT_MODEL_MAX_INFLIGHT`, INFER-792): a request for model `M` is admitted when
+   `active < maxInflight && activeForModel(M) < effectiveModelCap(M)`, where
+   `effectiveModelCap(M) = min(maxInflight, modelMaxInflight[M] ?? defaultModelMaxInflight ?? maxInflight)`
+   (model-agnostic `requestedModel === null` requests share the `null` bucket capped at
+   `min(maxInflight, defaultModelMaxInflight ?? maxInflight)`). When a waiter at the head of the
+   queue is blocked by its per-model cap while global slots are free, queue wake-up skips ahead to
+   admit eligible waiters for other models (no head-of-line blocking) while still waking waiting
+   requests for that model first as soon as one of its slots releases. **Guest** requests get an immediate `503 server_busy` when global or per-model slots are full
    (`Retry-After: HOMESERVER_BUSY_RETRY_AFTER_S`) or their per-key `maxParallel` is hit
    (`Retry-After: 1`); both waits grow to 30 s while a minted key keeps being refused. **Owner** requests *queue* up to `HOMESERVER_OWNER_QUEUE_MAX_MS`
-   (code default `5000` ms) when global slots are full or their own positive, tracked per-key
+   (code default `5000` ms) when global or per-model slots are full or their own positive, tracked per-key
    `maxParallel` cap is reached (owner preempts guest under contention; other keys are not
    blocked while global slots are free; `maxParallel <= 0` rejects immediately as
    `key_parallel_cap`). Disconnecting while queued removes the waiter without consuming a
@@ -1728,6 +1737,8 @@ HOMESERVER_M5_MARGINAL_USD_PER_MTOK=0         # local marginal cost allocation p
 HOMESERVER_M5_AMORTIZED_USD_PER_MTOK=0        # hardware amortization allocation per 1M local tokens; 0 until calibrated
 HOMESERVER_USD_TO_SEK=10.5                    # dashboard conversion for savings panels
 HOMESERVER_MAX_INFLIGHT=2                      # GPU slot budget (concurrent requests)
+HOMESERVER_DEFAULT_MODEL_MAX_INFLIGHT=         # optional default per-model concurrent slot cap (1..64, fail-closed, clamped to HOMESERVER_MAX_INFLIGHT; unset inherits HOMESERVER_MAX_INFLIGHT)
+HOMESERVER_MODEL_MAX_INFLIGHT=                 # optional CSV model=cap per-model concurrent slot overrides (1..64, fail-closed, clamped to HOMESERVER_MAX_INFLIGHT)
 HOMESERVER_OWNER_QUEUE_MAX_MS=5000            # how long an owner may queue for a slot
 HOMESERVER_BUSY_RETRY_AFTER_S=2               # first Retry-After on a guest 503 at capacity, and on an owner queue timeout
 HOMESERVER_HOST_MEMORY_ADMISSION=off          # whole-host memory check before a model start (#350): off (default) | shadow (log only, never rejects) | enforce

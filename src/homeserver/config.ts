@@ -392,6 +392,10 @@ export interface HomeserverConfig {
   autoJsonResponseFormat: boolean;
   /** GPU slot budget — total concurrent in-flight inference requests across all keys. */
   maxInflight: number;
+  /** Per-model concurrent in-flight request caps (clamped to maxInflight). CSV env `model=cap,...`. */
+  modelMaxInflight?: Record<string, number>;
+  /** Default per-model concurrent in-flight cap for unlisted/null models (clamped to maxInflight). */
+  defaultModelMaxInflight?: number;
   /** How long an owner request may wait (queue) for a slot before a 503. */
   ownerQueueMaxMs: number;
   /** Retry-After (seconds) returned on a guest 503 when the box is at capacity. */
@@ -788,6 +792,78 @@ export function parseResidencyGeneration(raw: string | undefined): "off" | "proc
   return "off";
 }
 
+/** Upper bound for per-model concurrent in-flight caps (INFER-792). */
+export const MAX_MODEL_MAX_INFLIGHT = 64;
+
+const MODEL_MAX_INFLIGHT_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
+const MODEL_MAX_INFLIGHT_INT_RE = /^[1-9][0-9]*$/;
+const RESERVED_MODEL_MAX_INFLIGHT_KEYS = new Set([
+  "__proto__",
+  "constructor",
+  "prototype",
+  "toString",
+  "valueOf",
+  "hasOwnProperty",
+]);
+
+/**
+ * Strict fail-closed parser for `HOMESERVER_MODEL_MAX_INFLIGHT` (`model=cap,...`).
+ * Throws on any invalid, empty, duplicate, reserved, or out-of-range entry without echoing raw text.
+ */
+export function parseModelMaxInflight(raw: string | undefined): Record<string, number> {
+  if (raw === undefined || raw.trim() === "") return {};
+  const out: Record<string, number> = {};
+  const entries = raw.split(",");
+  for (let index = 0; index < entries.length; index++) {
+    const trimmed = entries[index]!.trim();
+    if (trimmed === "") {
+      throw new Error(`HOMESERVER_MODEL_MAX_INFLIGHT entry ${index + 1} is invalid: empty entry.`);
+    }
+    const eq = trimmed.indexOf("=");
+    if (eq <= 0 || trimmed.indexOf("=", eq + 1) !== -1) {
+      throw new Error(`HOMESERVER_MODEL_MAX_INFLIGHT entry ${index + 1} is invalid: expected model=cap.`);
+    }
+    const model = trimmed.slice(0, eq).trim();
+    const rawValue = trimmed.slice(eq + 1).trim();
+    if (!MODEL_MAX_INFLIGHT_ID_RE.test(model) || RESERVED_MODEL_MAX_INFLIGHT_KEYS.has(model)) {
+      throw new Error(`HOMESERVER_MODEL_MAX_INFLIGHT entry ${index + 1} is invalid: invalid model identifier.`);
+    }
+    if (Object.hasOwn(out, model)) {
+      throw new Error(`HOMESERVER_MODEL_MAX_INFLIGHT entry ${index + 1} is invalid: duplicate model identifier.`);
+    }
+    if (!MODEL_MAX_INFLIGHT_INT_RE.test(rawValue)) {
+      throw new Error(
+        `HOMESERVER_MODEL_MAX_INFLIGHT entry ${index + 1} is invalid: cap must be an integer from 1 to ${MAX_MODEL_MAX_INFLIGHT}.`,
+      );
+    }
+    const value = Number(rawValue);
+    if (!Number.isSafeInteger(value) || value < 1 || value > MAX_MODEL_MAX_INFLIGHT) {
+      throw new Error(
+        `HOMESERVER_MODEL_MAX_INFLIGHT entry ${index + 1} is invalid: cap must be an integer from 1 to ${MAX_MODEL_MAX_INFLIGHT}.`,
+      );
+    }
+    out[model] = value;
+  }
+  return out;
+}
+
+/**
+ * Strict fail-closed parser for `HOMESERVER_DEFAULT_MODEL_MAX_INFLIGHT`.
+ * Throws on any invalid or out-of-range value without echoing raw text.
+ */
+export function parseDefaultModelMaxInflight(raw: string | undefined): number | undefined {
+  if (raw === undefined || raw.trim() === "") return undefined;
+  const trimmed = raw.trim();
+  if (!MODEL_MAX_INFLIGHT_INT_RE.test(trimmed)) {
+    throw new Error(`HOMESERVER_DEFAULT_MODEL_MAX_INFLIGHT must be an integer from 1 to ${MAX_MODEL_MAX_INFLIGHT}.`);
+  }
+  const value = Number(trimmed);
+  if (!Number.isSafeInteger(value) || value < 1 || value > MAX_MODEL_MAX_INFLIGHT) {
+    throw new Error(`HOMESERVER_DEFAULT_MODEL_MAX_INFLIGHT must be an integer from 1 to ${MAX_MODEL_MAX_INFLIGHT}.`);
+  }
+  return value;
+}
+
 /** Parse `model=positive_integer,...`; malformed entries are ignored rather than weakening caps. */
 export function parseModelMaxTokens(raw: string | undefined): Record<string, number> {
   if (raw === undefined) return { ...DEFAULT_MODEL_MAX_TOKENS };
@@ -985,6 +1061,13 @@ export function loadConfig(): HomeserverConfig {
     // Default ON: grammar-constrain JSON-shaped task types unless an operator explicitly opts out.
     autoJsonResponseFormat: process.env["HOMESERVER_AUTO_JSON_RESPONSE_FORMAT"] !== "off",
     maxInflight: envNum("HOMESERVER_MAX_INFLIGHT", 2),
+    modelMaxInflight: parseModelMaxInflight(process.env["HOMESERVER_MODEL_MAX_INFLIGHT"]),
+    ...(() => {
+      const defaultModelMaxInflight = parseDefaultModelMaxInflight(
+        process.env["HOMESERVER_DEFAULT_MODEL_MAX_INFLIGHT"],
+      );
+      return defaultModelMaxInflight === undefined ? {} : { defaultModelMaxInflight };
+    })(),
     ownerQueueMaxMs: envNum("HOMESERVER_OWNER_QUEUE_MAX_MS", 5_000),
     busyRetryAfterSeconds: envNum("HOMESERVER_BUSY_RETRY_AFTER_S", 2),
     maintenanceRetryAfterSeconds: envNum("HOMESERVER_MAINTENANCE_RETRY_AFTER_S", 30),

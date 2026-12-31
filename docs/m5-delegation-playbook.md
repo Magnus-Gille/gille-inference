@@ -66,6 +66,14 @@ and `nemochonk-nano-95b-a7b-gufo` are explicit caller choices, not enforced `/de
     not recover the session.
   - Parallel bursts of small direct calls (e.g. 2–4 requests of ~1,000–2,000 tokens each) run
     cleanly within key concurrency limits (`max_parallel`) and scale aggregate throughput.
+- **Per-model gateway concurrency (`INFER-792` Alternative B):** the gateway supports per-model
+  slot caps (`HOMESERVER_MODEL_MAX_INFLIGHT`, `HOMESERVER_DEFAULT_MODEL_MAX_INFLIGHT`) beneath
+  `HOMESERVER_MAX_INFLIGHT`. When enabled on the M5 host (a separate owner-attended `.env` change
+  under ADR-010, distinct from merging gateway support), `qwen4-35b-a3b-loom` and
+  `nemochonk-nano-95b-a7b-gufo` accept up to 4 parallel gateway slots (bounded by key
+  `max_parallel` and TPM limits), while `np: 1` models stay serialized at 1 slot with
+  owner-preemption and queue control. Check live gateway config/occupancy before assuming 4-slot
+  parallelism is already active on M5.
 
 ---
 

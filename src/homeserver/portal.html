@@ -533,7 +533,8 @@
       and answers 404 until the owner has turned it on.
     </p>
     <p style="margin-top:4px;font-size:12.5px">
-      <strong>Sharing the box:</strong> one machine, one GPU &#8212; requests are handled roughly one at a time,
+      <strong>Sharing the box:</strong> one machine, one GPU &#8212; most models handle requests one at a time
+      (while supported engines such as Loom and Gufo can serve up to 4 parallel requests where enabled),
       and only one model is loaded at a time, so if people use different models the box swaps them in and out
       (a few-second pause). A handful of people at once is fine &#8212; you may just wait briefly in line. The
       owner&#8217;s work takes priority (when it&#8217;s busy a guest request may get a quick 503 &#8212; just

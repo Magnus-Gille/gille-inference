@@ -747,6 +747,115 @@ describe("asynchronous ask jobs", () => {
     expect(body.results).toHaveLength(1);
     expect(body.results[0]).toMatchObject({ ok: false, error: { m5_code: "server_busy", retryable: true } });
   });
+
+  it("INFER-792: caps submit_batch concurrency by minimum per-model cap (np:1 and mixed serialize at 1; loom runs up to 3)", async () => {
+    const { mintKey, hashKey } = await import("../src/homeserver/keystore.js");
+    const { loadConfig } = await import("../src/homeserver/config.js");
+    const { AdmissionController } = await import("../src/homeserver/admission.js");
+    const { runAskJobTool } = await import("../src/homeserver/mcp-ask-jobs.js");
+
+    const { plaintextKey } = mintKey(
+      {
+        alias: "infer-792-batch-cap",
+        scope: "inference",
+        tier: "owner",
+        maxParallel: 4,
+        rpm: 1000,
+        tpm: 1_000_000,
+        dailyTokenBudget: 0,
+      },
+      { rpm: 1000, tpm: 1_000_000, dailyTokenBudget: 0, maxParallel: 4 },
+    );
+    const keyHash = hashKey(plaintextKey);
+    const handle = mcp.openAskJobs();
+    try {
+      const runBatch = async (models: string[]): Promise<number> => {
+        let active = 0;
+        let peak = 0;
+        const cfg = {
+          ...loadConfig(),
+          askJobs: "on" as const,
+          maxInflight: 4,
+          defaultModelMaxInflight: 1,
+          modelMaxInflight: { loom: 4 },
+        };
+        const controller = new AdmissionController({
+          maxInflight: 4,
+          defaultModelMaxInflight: 1,
+          modelMaxInflight: { loom: 4 },
+          ownerQueueMaxMs: 5000,
+          retryAfterAtCapSeconds: 2,
+        });
+        const ctx = {
+          principal: {
+            alias: "infer-792-batch-cap",
+            keyHash,
+            scope: "inference" as const,
+            tier: "owner" as const,
+            modelAllowList: [],
+            limits: { rpm: 1000, tpm: 1_000_000, dailyTokenBudget: 0 },
+            maxParallel: 4,
+            creditLimit: 0,
+            revalidate: () => true,
+          },
+          cfg,
+          controller,
+          gatewayRequestId: "test:792",
+          userAgent: "test",
+          client: null,
+          learningTaskCapabilityEpoch: { epochId: "e", secret: "s" },
+          inflight: { inc() {}, dec() {}, current: () => 0 },
+          clientClosed: new AbortController().signal,
+          signal: new AbortController().signal,
+          askJobs: handle.store,
+        };
+        const out = await runAskJobTool(
+          "submit_batch",
+          {
+            tasks: models.map((model, i) => ({ prompt: `p-${i}`, model })),
+          },
+          ctx as never,
+          {
+            callTool: async (_name, args) => {
+              active++;
+              peak = Math.max(peak, active);
+              await new Promise((r) => setTimeout(r, 25));
+              active--;
+              return { text: "ok", isError: false, structuredContent: { model: String(args["model"]), text: "ok" } };
+            },
+            askBatchMaxConcurrency: 4,
+            askBatchNotRunMeta: { m5_code: "invalid_request", retryable: false },
+            completeWithinBudgetProfile: "complete-within-budget",
+            askBatchItemProblem: () => null,
+            askBatchEntry: (index) => ({
+              index,
+              ok: true,
+              model: models[index] ?? null,
+              text: "ok",
+              finish_reason: "stop",
+              truncated: false,
+              usage: null,
+              error: null,
+            }),
+            renderAskBatchText: () => "ok",
+            badRequestTrace: () => ({}),
+            faultClass: () => "internal_error",
+            isPlainObject: (v): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v),
+            safeCredentialCheck: () => true,
+          },
+        );
+        expect(out.isError).toBe(false);
+        await handle.store.idle();
+        return peak;
+      };
+
+      expect(await runBatch(["muse", "muse", "muse", "muse"])).toBe(1);
+      expect(await runBatch(["muse", "muse", "muse", "loom"])).toBe(1);
+      expect(await runBatch(["loom", "loom", "loom", "loom"])).toBe(3);
+    } finally {
+      await handle.close();
+    }
+  });
 });
 
 describe("ask job service allow-list (Codex round 9)", () => {

@@ -471,4 +471,57 @@ describe("AdmissionController rejection reasons", () => {
     await expect(aliceWait).rejects.toThrow();
     releaseAlice();
   });
+
+  it("INFER-792: callerOccupancy reflects per-model slot_free while keeping guest aggregate fields null", async () => {
+    const c = clock();
+    const ctrl = new AdmissionController({
+      maxInflight: 4,
+      defaultModelMaxInflight: 1,
+      modelMaxInflight: { loom: 4 },
+      ownerQueueMaxMs: 5000,
+      retryAfterAtCapSeconds: 2,
+      now: c.now,
+    });
+    const relMuse = await ctrl.acquire(ownerReq({ keyId: "alice", keyMaxParallel: 4, requestedModel: "muse" }));
+    // muse is at its per-model cap (1/1) while global inflight is 1/4
+    expect(ctrl.callerOccupancy("alice", "muse", "owner")).toMatchObject({
+      slot_free: false,
+      slots_max: 4,
+      slots_in_use: 1,
+      model_in_flight: 1,
+    });
+    // loom still has room (0/4) and global has room (1/4)
+    expect(ctrl.callerOccupancy("alice", "loom", "owner")).toMatchObject({
+      slot_free: true,
+      slots_max: 4,
+      slots_in_use: 1,
+      model_in_flight: 0,
+    });
+    // Guest sees slot_free per model without leaking global/model counts
+    expect(ctrl.callerOccupancy("guest-1", "muse", "guest")).toEqual({
+      slot_free: false,
+      slots_max: null,
+      slots_in_use: null,
+      queued: null,
+      maintenance: "off",
+      model_in_flight: null,
+      caller_key_in_flight: 0,
+      caller_key_queued: 0,
+      caller_key_holds_slot: false,
+      caller_key_oldest_inflight_ms: null,
+    });
+    expect(ctrl.callerOccupancy("guest-1", "loom", "guest")).toEqual({
+      slot_free: true,
+      slots_max: null,
+      slots_in_use: null,
+      queued: null,
+      maintenance: "off",
+      model_in_flight: null,
+      caller_key_in_flight: 0,
+      caller_key_queued: 0,
+      caller_key_holds_slot: false,
+      caller_key_oldest_inflight_ms: null,
+    });
+    relMuse();
+  });
 });
