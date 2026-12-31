@@ -3,6 +3,9 @@ import {
   type ExecutionTrafficPurpose,
 } from "./execution-feedback-contract.js";
 
+export const ASK_REASONING_EFFORT_VALUES = ["none", "low", "medium", "high"] as const;
+export type AskReasoningEffort = (typeof ASK_REASONING_EFFORT_VALUES)[number];
+
 export interface NormalizedAskArgs<OutputProfile extends string = string> {
   model: string;
   prompt: string;
@@ -15,6 +18,7 @@ export interface NormalizedAskArgs<OutputProfile extends string = string> {
   topP?: number;
   topK?: number;
   minP?: number;
+  reasoningEffort?: AskReasoningEffort;
 }
 
 export type AskArgumentNormalizationResult<OutputProfile extends string = string> =
@@ -93,6 +97,21 @@ export function normalizeAskArgs<OutputProfile extends string>(
     files = raw as string[];
   }
 
+  let reasoningEffort: AskReasoningEffort | undefined;
+  if (args["reasoning_effort"] !== undefined) {
+    const rawEffort = args["reasoning_effort"];
+    if (
+      typeof rawEffort !== "string" ||
+      !(ASK_REASONING_EFFORT_VALUES as readonly string[]).includes(rawEffort)
+    ) {
+      return {
+        ok: false,
+        message: `'reasoning_effort' must be one of: ${ASK_REASONING_EFFORT_VALUES.join(", ")}.`,
+      };
+    }
+    reasoningEffort = rawEffort as AskReasoningEffort;
+  }
+
   return {
     ok: true,
     value: {
@@ -107,6 +126,7 @@ export function normalizeAskArgs<OutputProfile extends string>(
       topP: typeof args["top_p"] === "number" ? args["top_p"] : undefined,
       topK: typeof args["top_k"] === "number" ? args["top_k"] : undefined,
       minP: typeof args["min_p"] === "number" ? args["min_p"] : undefined,
+      reasoningEffort,
     },
   };
 }

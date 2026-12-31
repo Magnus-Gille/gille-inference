@@ -36,7 +36,11 @@ import { recordRequestLog } from "./request-log.js";
 import { recordDelegation } from "./ledger.js";
 import { bindExecutionFeedback, executionFeedbackOwner } from "./execution-feedback.js";
 import { type ExecutionTrafficPurpose } from "./execution-feedback-contract.js";
-import { normalizeAskArgs } from "./mcp-ask-arguments.js";
+import {
+  ASK_REASONING_EFFORT_VALUES,
+  normalizeAskArgs,
+  type AskReasoningEffort,
+} from "./mcp-ask-arguments.js";
 import { buildDelegationCostTrace, tryRecordDelegationCost } from "./delegation-cost.js";
 import { evaluateDelegatePolicy } from "./delegate-policy.js";
 import { classifyTask } from "./taxonomy.js";
@@ -181,7 +185,9 @@ const ASK_DESCRIPTION =
   "Successful calls return the model text plus structuredContent {model,text,finish_reason,truncated,metered,usage}. " +
   "A token-limit finish (finish_reason=length) returns isError:true while preserving the partial text in content and the same structuredContent; the truncated call is already metered and any retry is a new billable call. " +
   "Any other failure returns isError:true with the reason as text and the cause in _meta {m5_code, retryable, retry_after_seconds}, plus busy_reason for server_busy; rate limits also include quota details {reason, scope, window, limit, requested, counted, retry_after_seconds}. Isolated keys also receive used_before; shared static tiers do not. Retry only when retryable is true, after retry_after_seconds when given. " +
-  "For multi-section work that must finish inside max_tokens, opt into output_profile='complete-within-budget'; it prioritizes structural completion and uses low reasoning effort on gpt-oss. " +
+  "For multi-section work that must finish inside max_tokens, opt into output_profile='complete-within-budget'; it prioritizes structural completion and uses low reasoning effort on gpt-oss unless reasoning_effort is explicitly specified. " +
+  "Pass optional reasoning_effort ('none'|'low'|'medium'|'high') to control thinking depth on models that support it (e.g. 'none' disables thinking on qwen4-35b-a3b-loom). " +
+  "If a model produces completion tokens but returns empty final content (e.g. reasoning consumed the output), ask returns isError:true with _meta.m5_code='empty_completion_output' (retryable:false, metered) while preserving structuredContent. " +
   "Use this liberally for bounded work to save cost and keep data local. " +
   "Call list_models for the live, content-blind ask.files capability state before using file " +
   "attachments. " +
@@ -672,6 +678,12 @@ function toolDefs(principal: McpPrincipal, cfg: HomeserverConfig, userAgent?: st
           top_p: { type: "number", minimum: 0, maximum: 1, description: "nucleus sampling probability" },
           top_k: { type: "integer", minimum: 0, description: "top-k cutoff; 0 disables it in llama.cpp" },
           min_p: { type: "number", minimum: 0, maximum: 1, description: "min-p cutoff; 0 disables it" },
+          reasoning_effort: {
+            type: "string",
+            enum: [...ASK_REASONING_EFFORT_VALUES],
+            description:
+              "optional reasoning effort forwarded upstream as reasoning_effort ('none' disables thinking on models that support it, e.g. qwen4-35b-a3b-loom; 'low' reduces thinking depth on always-thinking models)",
+          },
           delegator_model_id: {
             type: "string",
             description:
@@ -818,7 +830,7 @@ export interface RunChatArgs {
   topP?: number;
   topK?: number;
   minP?: number;
-  reasoningEffort?: "low";
+  reasoningEffort?: AskReasoningEffort;
   /** Explicit caller format, validated before the shared metered path. Omitted by default. */
   responseFormat?: ResponseFormat;
   /** Expose native reasoning only when true AND the authenticated caller is owner-tier. */
@@ -955,13 +967,38 @@ function isAskTokenLimitTruncation(result: Extract<RunChatResult, { ok: true }>)
 }
 
 function askTruncationWarningText(partialText: string): string {
+  if (partialText.trim().length === 0) {
+    return [
+      `WARNING: The model response was truncated at the token limit (finish_reason=${ASK_TRUNCATION_FINISH_REASON}) with empty final content.`,
+      "Reasoning tokens likely consumed the budget. Retry with reasoning_effort='none' (or 'low') or a higher max_tokens.",
+      "This call was metered, and any retry is a new billable call.",
+    ].join("\n");
+  }
   const prefix = [
     `WARNING: The model response was truncated at the token limit (finish_reason=${ASK_TRUNCATION_FINISH_REASON}).`,
     "This partial response was metered, and any retry is a new billable call.",
     "",
     "Partial response follows:",
   ].join("\n");
-  return partialText.length > 0 ? `${prefix}\n\n${partialText}` : prefix;
+  return `${prefix}\n\n${partialText}`;
+}
+
+/**
+ * INFER-782: detect a silent empty final answer when the backend produced completion tokens
+ * (for example, when reasoning consumed the completion on a thinking-by-default model).
+ */
+function isAskEmptyCompletionOutput(result: Extract<RunChatResult, { ok: true }>): boolean {
+  return result.text.trim().length === 0 && (result.usage.completionTokens ?? 0) > 0;
+}
+
+function askEmptyOutputWarningText(result: Extract<RunChatResult, { ok: true }>): string {
+  const tokens = result.usage.completionTokens ?? 0;
+  const finish = result.finishReason ?? "unknown";
+  return [
+    `WARNING: The model produced ${tokens} completion token(s) (finish_reason=${finish}) but returned empty final content.`,
+    "Reasoning tokens likely consumed the output. Retry with reasoning_effort='none' (or 'low') or a higher max_tokens.",
+    "This call was metered, and any retry is a new billable call.",
+  ].join("\n");
 }
 
 function toAskStructuredContent(
@@ -1921,7 +1958,7 @@ export async function runChatCompletion(
               owner: feedbackOwner,
               surface: "ask",
               trafficPurpose: args.trafficPurpose ?? "unknown",
-              outputAvailable: completedResult.truncated === false && completedResult.text.length > 0,
+              outputAvailable: completedResult.truncated === false && completedResult.text.trim().length > 0,
             });
             if (handle) completedResult.feedbackHandle = handle;
           } catch {
@@ -2219,6 +2256,7 @@ async function callTool(
       topP,
       topK,
       minP,
+      reasoningEffort,
     } = normalized.value;
 
     // #128 (blind-context delegation): `files` is OWNER-TIER ONLY, enforced HERE — the earliest
@@ -2300,9 +2338,10 @@ async function callTool(
             || JSON.stringify(getKeyFileRootsByHash(ctx.principal.keyHash)) === JSON.stringify(filesAccess.roots)),
       } : {}),
       reasoningEffort:
-        outputProfile === COMPLETE_WITHIN_BUDGET_PROFILE && supportsReasoningEffort(model)
+        reasoningEffort ??
+        (outputProfile === COMPLETE_WITHIN_BUDGET_PROFILE && supportsReasoningEffort(model)
           ? "low"
-          : undefined,
+          : undefined),
     }, ctx.hostMemoryAdmission, modelFailureBackoffFor(ctx.controller, ctx.principal));
     if (r.ok) {
       const structuredContent = toAskStructuredContent(model, r);
@@ -2312,6 +2351,19 @@ async function callTool(
           isError: true,
           structuredContent,
           ...(contentCapture === "suppressed" ? { meta: captureMeta } : {}),
+        };
+      }
+      if (isAskEmptyCompletionOutput(r)) {
+        return {
+          text: askEmptyOutputWarningText(r),
+          isError: true,
+          structuredContent,
+          meta: {
+            m5_code: "empty_completion_output",
+            retryable: false,
+            ...(r.requestId === undefined ? {} : { request_id: r.requestId }),
+            ...captureMeta,
+          },
         };
       }
       const successMeta = { ...(r.requestId === undefined ? {} : { request_id: r.requestId }), ...captureMeta };

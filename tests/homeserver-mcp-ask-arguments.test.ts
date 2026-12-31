@@ -193,4 +193,27 @@ describe("MCP ask argument validation priority", () => {
     expect(body.result).toMatchObject({ isError: false, content: [{ type: "text", text: "OK" }] });
     expect(upstreamHits).toBe(hitsBefore + 1);
   });
+
+  it("INFER-782: rejects invalid reasoning_effort without hitting upstream and keeps earlier checks first", async () => {
+    const hitsBefore = upstreamHits;
+    for (const invalid of ["max", "", 123, true, null]) {
+      const body = await ask({ model: MODEL, prompt: "effort check", reasoning_effort: invalid });
+      expect(body.result).toMatchObject({
+        isError: true,
+        content: [{ type: "text", text: "'reasoning_effort' must be one of: none, low, medium, high." }],
+      });
+    }
+    // Earlier validation checks (e.g. files) retain priority over reasoning_effort.
+    const filesFirst = await ask({
+      model: MODEL,
+      prompt: "priority check",
+      files: [],
+      reasoning_effort: "invalid",
+    });
+    expect(filesFirst.result).toMatchObject({
+      isError: true,
+      content: [{ type: "text", text: "'files' must be a non-empty array of absolute path strings." }],
+    });
+    expect(upstreamHits).toBe(hitsBefore);
+  });
 });

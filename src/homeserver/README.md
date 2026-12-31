@@ -692,7 +692,7 @@ the gateway, so the same **credit metering** (`reserveCredits`/`reconcileCredits
   bytes; decoding each separately can introduce replacement characters. The generic `m5` bridge
   forwards this tool without a client upgrade. After gateway rollout, refresh/reconnect the MCP
   session if the agent cached an older `tools/list` response.
-- `ask` — `{model, prompt, system?, max_tokens?, response_format?, output_profile?, temperature?, top_p?, top_k?, min_p?, delegator_model_id?, files?, include_reasoning?}` → runs a completion on the chosen
+- `ask` — `{model, prompt, system?, max_tokens?, response_format?, output_profile?, reasoning_effort?, temperature?, top_p?, top_k?, min_p?, delegator_model_id?, files?, include_reasoning?}` → runs a completion on the chosen
   local model. Successful calls keep the text in the content block and also attach
   `structuredContent {model,text,finish_reason,truncated,metered,usage}`. `metered` is always
   content-blind `true` for this tool; `usage` is content-blind prompt/input, completion/output,
@@ -713,11 +713,19 @@ the gateway, so the same **credit metering** (`reserveCredits`/`reconcileCredits
   The existing `m5 ask` JSON-stdin client and generic MCP bridge forward it without an upgrade.
   `output_profile: "complete-within-budget"` is an opt-in profile for bounded multi-section work:
   it adds a hard structural-completion instruction and requests low reasoning effort from
-  `gpt-oss` so required sections retain output budget. Other models receive only the completion
-  instruction, appended after any caller-supplied system text. The profile never hides
-  `finish_reason="length"`: truncation still returns `isError:true` with the paid partial content,
-  and it never retries a metered call. For bounded reviews it also requires the model to emit the
-  requested verdict and stop, rather than repeatedly reopening a candidate it already resolved.
+  `gpt-oss` (unless `reasoning_effort` is explicitly supplied) so required sections retain output budget.
+  Other models receive only the completion instruction, appended after any caller-supplied system text.
+  The profile never hides `finish_reason="length"`: truncation still returns `isError:true` with the
+  paid partial content, and it never retries a metered call. For bounded reviews it also requires
+  the model to emit the requested verdict and stop, rather than repeatedly reopening a candidate it
+  already resolved.
+  `reasoning_effort` (`"none"`, `"low"`, `"medium"`, or `"high"`) is forwarded upstream as
+  `reasoning_effort` (for example, `"none"` disables thinking on `qwen4-35b-a3b-loom`, and `"low"`
+  reduces thinking depth on always-thinking models); omission leaves the backend default untouched.
+  If the backend produces completion tokens (`completion_tokens > 0`) on a non-length finish but
+  returns empty or whitespace-only final content (typically because reasoning consumed the output),
+  `ask` returns `isError:true` with `_meta.m5_code: "empty_completion_output"`, `retryable: false`,
+  and an actionable warning while preserving `structuredContent` (metered, no feedback handle minted).
   `delegator_model_id` is optional telemetry:
   owner/cloud-agent callers should set it to the cloud brain that delegated the task so the
   content-blind savings ledger can estimate actual cloud spend avoided. It is not forwarded to the
