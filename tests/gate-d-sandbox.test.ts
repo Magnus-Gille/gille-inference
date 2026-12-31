@@ -172,6 +172,28 @@ report({ credential: read(${JSON.stringify(credential)}), solution: read(${JSON.
     expect(seen!.shell).toEqual([]);
   });
 
+  it("hands the arm the GATE_D_SANDBOX_RO paths without the variable itself (INFER-754)", () => {
+    const repo = fixtureRepo();
+    const { home, credential } = operatorHome("http://127.0.0.1:9/v1");
+    // A read-only helper outside the work dir and outside the system roots, named only by the env var.
+    const extra = tmp("gd-sbx-extra-");
+    const helper = join(extra, "helper.txt");
+    writeFileSync(helper, "extra-read-only\n");
+    const bin = stubArm("aider", `
+report({ helper: read(${JSON.stringify(helper)}), credential: read(${JSON.stringify(credential)}),
+  roVar: process.env.GATE_D_SANDBOX_RO ?? null });`);
+    const r = run(repo, "aider", bin, home, { GATE_D_SANDBOX_RO: extra });
+    expect(r.status, r.stderr).toBe(0);
+    expect(r.rows[0]).toMatchObject({ pass: true, exitClass: "pass" });
+    const [seen] = reports(r);
+    // The extra --ro path reached `sandbox.py arm`, so the arm can read the helper...
+    expect(seen!.helper).toBe("extra-read-only\n");
+    // ...the unset of GD_RUNNER_VARS still holds, so the arm never sees the variable itself...
+    expect(seen!.roVar).toBeNull();
+    // ...and nothing else opened up: the planted credential stays hidden.
+    expect(seen!.credential).toMatch(/^DENIED/);
+  });
+
   it("graded code cannot read a planted credential, even past the static gates", () => {
     const repo = fixtureRepo();
     // Stand in for a gap in G0-runtime: the static gate accepts everything.
@@ -460,6 +482,55 @@ sys.exit(sandbox.main(sys.argv[2:]))
   });
 });
 
+describe("Gate D sandbox brew roots (INFER-755)", () => {
+  // Pure path logic, so it runs on any host: no macOS and no working sandbox needed.
+  it("exposes gitconfig and the openssl fallbacks, and discovers versioned openssl@N dirs only", () => {
+    const prefix = tmp("gd-sbx-brew-");
+    const etc = join(prefix, "etc");
+    mkdirSync(etc);
+    mkdirSync(join(etc, "openssl@3")); // duplicate with static fallback — must dedupe
+    mkdirSync(join(etc, "openssl@5"));
+    mkdirSync(join(etc, "openssl@1.1"));
+    mkdirSync(join(etc, "openssl@evil"));
+    writeFileSync(join(etc, "openssl@6"), "regular file, not a directory\n");
+    writeFileSync(join(etc, "secret.conf"), "not a config directory\n");
+    // A symlink is not exposed, even when its name matches the versioned pattern.
+    symlinkSync(tmp("gd-sbx-brew-out-"), join(etc, "openssl@9"));
+    // A prefix whose etc/ is a symlink or absent is ignored safely.
+    const linkedPrefix = tmp("gd-sbx-brew-link-");
+    const outsideEtc = tmp("gd-sbx-brew-outside-etc-");
+    mkdirSync(join(outsideEtc, "openssl@7"));
+    symlinkSync(outsideEtc, join(linkedPrefix, "etc"));
+    const emptyPrefix = tmp("gd-sbx-brew-noetc-");
+    const code = `import json, runpy, sys
+m = runpy.run_path(sys.argv[1])
+roots = m["brew_roots"](prefixes=(sys.argv[2], sys.argv[3], sys.argv[4]))
+sys.platform = "darwin"
+sys_roots = m["system_roots"]()
+print(json.dumps({"roots": roots, "sys_roots": sys_roots, "nl_match": bool(m["OPENSSL_ETC"].match("openssl@3\\n"))}))`;
+    const res = spawnSync("python3", ["-I", "-c", code, SANDBOX, prefix, linkedPrefix, emptyPrefix], { encoding: "utf8" });
+    expect(res.status, res.stderr).toBe(0);
+    const parsed = JSON.parse(res.stdout) as { roots: string[]; sys_roots: string[]; nl_match: boolean };
+    const { roots, sys_roots, nl_match } = parsed;
+    expect(nl_match).toBe(false);
+    for (const d of ["gitconfig", "ca-certificates", "openssl@3", "openssl@4", "openssl@5", "openssl@1.1"]) {
+      expect(roots).toContain(join(etc, d));
+    }
+    expect(roots.filter((r) => r === join(etc, "openssl@3"))).toHaveLength(1);
+    expect(roots).not.toContain(join(etc, "openssl@6"));
+    expect(roots).not.toContain(join(etc, "secret.conf"));
+    expect(roots).not.toContain(join(etc, "openssl@evil"));
+    expect(roots).not.toContain(join(etc, "openssl@9"));
+    expect(roots).not.toContain(join(linkedPrefix, "etc", "openssl@7"));
+    expect(roots).not.toContain(etc);
+    for (const b of ["/opt/homebrew", "/usr/local"]) {
+      expect(sys_roots).toContain(`${b}/etc/gitconfig`);
+      expect(sys_roots).toContain(`${b}/etc/openssl@3`);
+      expect(sys_roots).toContain(`${b}/etc/openssl@4`);
+    }
+  });
+});
+
 describe("Gate D sandbox fails closed (INFER-526)", { timeout: 120_000 }, () => {
   it("writes no row when the sandbox does not hold or the setting is unknown", () => {
     const repo = fixtureRepo();
@@ -491,6 +562,46 @@ elif mode in ("arm", "run"): sys.exit(subprocess.run(sys.argv[sys.argv.index("--
       expect(r.status, `${mode}: ${r.stderr}`).toBe(3);
       expect(r.stderr).toContain("could not start");
       expect(r.rows).toEqual([]);
+    }
+  });
+
+  it("forwards GATE_D_SANDBOX_RO as --ro= args to both arm and grading while scrubbing the env var (INFER-754)", () => {
+    const repo = fixtureRepo();
+    const { home } = operatorHome("http://127.0.0.1:9/v1");
+    const logFile = join(tmp("gd-sbx-ro-log-"), "invocations.jsonl");
+    writeFileSync(join(repo, "gate-d", "sandbox.py"), `import json, os, subprocess, sys
+mode = sys.argv[1]
+if mode == "self-test":
+    print("bwrap")
+    sys.exit(0)
+if mode in ("arm", "run"):
+    with open(${JSON.stringify(logFile)}, "a", encoding="utf-8") as f:
+        f.write(json.dumps({
+            "mode": mode,
+            "argv": sys.argv[1:],
+            "has_ro_env": "GATE_D_SANDBOX_RO" in os.environ,
+        }) + "\\n")
+    sys.exit(subprocess.run(sys.argv[sys.argv.index("--") + 1:]).returncode)
+`);
+    commit(repo);
+    const bin = stubArm("aider", "report({ env: process.env.GATE_D_SANDBOX_RO ?? 'UNSET' });");
+    const rawRo = ":/path with space::/second:-dash:--:";
+    const r = run(repo, "aider", bin, home, { GATE_D_SANDBOX_RO: rawRo });
+    expect(r.status, r.stderr).toBe(0);
+    const lines = readFileSync(logFile, "utf8").trim().split("\n").map((l) => JSON.parse(l) as {
+      mode: string; argv: string[]; has_ro_env: boolean;
+    });
+    const armCall = lines.find((c) => c.mode === "arm");
+    const runCall = lines.find((c) => c.mode === "run");
+    expect(armCall, "expected sandbox.py arm invocation").toBeDefined();
+    expect(runCall, "expected sandbox.py run invocation").toBeDefined();
+    for (const call of [armCall!, runCall!]) {
+      expect(call.has_ro_env).toBe(false);
+      expect(call.argv).toContain("--ro=/path with space");
+      expect(call.argv).toContain("--ro=/second");
+      expect(call.argv).toContain("--ro=-dash");
+      expect(call.argv).toContain("--ro=--");
+      expect(call.argv).not.toContain("--ro=");
     }
   });
 });
