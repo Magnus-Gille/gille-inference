@@ -636,6 +636,13 @@ the gateway, so the same **credit metering** (`reserveCredits`/`reconcileCredits
   default 25, max 100; a page stops at the first unfinished task and `next_offset` points at it,
   so polling a running job never skips a task; `next_offset` is null once every task is read); `job_cancel` starts no further task;
   `list_jobs` lists the caller's jobs and `job_slots_free`, how many more it could submit now.
+  A single `ask` can also turn into a job (INFER-801): `wait_seconds` (1–50; 45 by default for OAuth
+  grants, because hosted MCP connectors give up at 60 s; no limit by default for keys) says how long
+  the caller waits. After that, `ask` returns `isError: true` with `_meta.m5_code: "answer_pending"`
+  and `_meta.job_id`, and the same call goes on without being sent again; read the answer with
+  `job_result`. Such a job runs beside the FIFO queue, since it already holds its own admission
+  place, and counts against the caps below. If no job can be kept (caps reached, or `files`
+  attached), `ask` waits as before. `job_cancel` stops it; a caller that leaves before the job exists still aborts it.
   Instead of `tasks`, `template: {models, inputs, prompt?, …ask arguments}` runs every input on every
   model without repeating shared text (INFER-807): `prompt` contains `{{input}}` (default: the input
   alone), and the other fields apply to all tasks. The gateway expands it to ordinary tasks, all

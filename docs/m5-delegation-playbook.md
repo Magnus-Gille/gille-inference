@@ -82,7 +82,9 @@ and `nemochonk-nano-95b-a7b-gufo` are explicit caller choices, not enforced `/de
   `submit_batch` (one task is fine; needs an owner minted key or OAuth grant, and jobs run one at a
   time across the gateway) and fetch it with `job_result`. After a timeout, do not repeat the `ask`
   until `caller_key_in_flight` and `caller_key_queued` in `model_status` are both 0. Other sessions on
-  the same key count too, and a shared static key always shows 0.
+  the same key count too, and a shared static key always shows 0. A gateway that lists `wait_seconds`
+  on `ask` returns `answer_pending` with a `job_id` instead (after 45 s for OAuth connectors): fetch
+  the answer with `job_result` and do not send the `ask` again.
 - **Many inputs, one or more models (`INFER-807`):** use `submit_batch` with
   `template: {models, inputs, prompt?, …}` so that shared text and inputs are written once, and check
   `job_slots_free` in `list_jobs` first. Needs a gateway that advertises `template` in `tools/list`.

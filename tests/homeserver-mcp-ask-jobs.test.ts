@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -166,7 +166,7 @@ describe("asynchronous ask jobs", () => {
     }
     const ask = tools.find((t) => t.name === "ask")!;
     const submitDef = tools.find((t) => t.name === "submit_batch")!;
-    const { content_capture: _jobOnly, files: _noFiles, project: _onJob, ...askProperties } = ask.inputSchema.properties;
+    const { content_capture: _jobOnly, files: _noFiles, wait_seconds: _askOnly, project: _onJob, ...askProperties } = ask.inputSchema.properties;
     expect(submitDef.inputSchema.properties.tasks.items).toEqual({ ...ask.inputSchema, properties: askProperties });
     // An owner agent key's ask advertises files; its submit_batch items never do.
     const agentTools = (await rpc(keys["other"]!, "tools/list")).result.tools as Array<{ name: string; inputSchema: any; _meta?: unknown }>;
@@ -267,6 +267,118 @@ describe("asynchronous ask jobs", () => {
     const r = (await tool(keys["ask"]!, "job_result", { job_id: body.result.structuredContent.job_id })).result.structuredContent.results;
     expect(r.slice(0, 2).map((e: any) => [e.model, e.text])).toEqual([["mellum", "ANSWER TASK-1"], ["mellum", "ANSWER TASK-2"]]);
     expect(r.slice(2).map((e: any) => e.error.m5_code)).toEqual(["model_not_allowed", "model_not_allowed"]);
+  });
+
+  describe("a slow ask becomes a job (INFER-801)", () => {
+    const slowAsk = (key: string, extra: Record<string, unknown> = {}) =>
+      tool(key, "ask", { model: "mellum", prompt: "TASK-7 HOLD", wait_seconds: 1, ...extra });
+    const held = (): (() => void) => {
+      let release!: () => void;
+      hold = new Promise<void>((resolve) => { release = resolve; });
+      return () => { hold = null; release(); };
+    };
+
+    it("hands back a job id, sends the prompt once, and keeps the answer for the same key only", async () => {
+      const release = held();
+      const before = upstreamHits;
+      try {
+        const { result } = await slowAsk(keys["ask"]!);
+        expect(result.isError).toBe(true);
+        expect(result.structuredContent).toBeUndefined();
+        expect(result._meta).toMatchObject({ m5_code: "answer_pending", retryable: false });
+        const jobId = result._meta.job_id as string;
+        expect((await tool(keys["ask"]!, "job_status", { job_id: jobId })).result.structuredContent).toMatchObject({ state: "running", done: 0 });
+        expect((await tool(keys["other"]!, "job_status", { job_id: jobId })).result._meta.m5_code).toBe("unknown_job");
+        release();
+        await mcp.askJobsIdleForTests();
+        const done = (await tool(keys["ask"]!, "job_result", { job_id: jobId })).result.structuredContent;
+        expect(done).toMatchObject({ state: "completed", succeeded: 1, next_offset: null });
+        expect(done.results[0]).toMatchObject({ ok: true, model: "mellum", text: "ANSWER TASK-7" });
+        expect(upstreamHits).toBe(before + 1);
+      } finally {
+        release();
+        await mcp.askJobsIdleForTests();
+      }
+    });
+
+    it("answers as usual when the model is quick, and leaves no job behind", async () => {
+      const { result } = await tool(keys["ask"]!, "ask", { model: "mellum", prompt: "TASK-1", wait_seconds: 1 });
+      expect(result).toMatchObject({ isError: false, structuredContent: { text: "ANSWER TASK-1" } });
+      expect((await tool(keys["ask"]!, "list_jobs", {})).result.structuredContent.jobs).toEqual([]);
+    });
+
+    it("does not wait behind a running batch, and job_cancel stops the model call", async () => {
+      const release = held();
+      try {
+        const batch = await submit(keys["hostA"]!, [task(0, { prompt: "TASK-0 HOLD" })]);
+        const jobId = (await slowAsk(keys["hostA"]!)).result._meta.job_id as string;
+        const list = (await tool(keys["hostA"]!, "list_jobs", {})).result.structuredContent;
+        expect(list.jobs.map((job: any) => [job.job_id, job.state])).toEqual([[batch, "running"], [jobId, "running"]]);
+        expect(list.job_slots_free).toBe(2);
+        expect((await tool(keys["hostA"]!, "job_cancel", { job_id: jobId })).result.structuredContent.state).toBe("cancelled");
+        await expect.poll(async () => (await tool(keys["hostA"]!, "job_status", { job_id: jobId })).result.structuredContent.finished_at).not.toBeNull();
+        expect((await tool(keys["hostA"]!, "job_status", { job_id: batch })).result.structuredContent.state).toBe("running");
+      } finally {
+        release();
+        await mcp.askJobsIdleForTests();
+      }
+    });
+
+    it("goes on waiting when no job can be kept", async () => {
+      mcp.resetAskJobsForTests({ maxActivePerOwner: 0 });
+      const release = held();
+      const answer = slowAsk(keys["ask"]!);
+      await new Promise((resolve) => setTimeout(resolve, 1_300));
+      release();
+      expect((await answer).result).toMatchObject({ isError: false, structuredContent: { text: "ANSWER TASK-7" } });
+    });
+
+    it("waits 45 s for an OAuth connector and without limit for a key, and aborts with a caller that leaves early", async () => {
+      const { runAskWithWait } = await import("../src/homeserver/mcp-ask-jobs.js");
+      const { AskJobStore } = await import("../src/homeserver/ask-jobs.js");
+      vi.useFakeTimers();
+      try {
+        const start = (principal: Record<string, unknown>, clientClosed?: AbortSignal) => {
+          let signal: AbortSignal | undefined;
+          let settled: any = null;
+          void runAskWithWait({ model: "mellum", prompt: "x" }, {
+            principal: { tier: "owner", scope: "ask", keyHash: "k", ...principal }, cfg: { askJobs: "on" }, askJobs: new AskJobStore(), clientClosed,
+          } as never, {
+            callTool: (_name: string, _args: unknown, ctx: { signal?: AbortSignal }) => { signal = ctx.signal; return new Promise(() => {}); },
+          } as never).then((out) => { settled = out; });
+          return { signal: () => signal, settled: () => settled };
+        };
+        const gone = new AbortController();
+        const [oauth, key, left] = [start({ oauthGrantId: "g" }), start({}), start({ oauthGrantId: "g" }, gone.signal)];
+        gone.abort();
+        expect(left.signal()?.aborted).toBe(true);
+        await vi.advanceTimersByTimeAsync(44_000);
+        expect(oauth.settled()).toBeNull();
+        await vi.advanceTimersByTimeAsync(2_000);
+        expect(oauth.settled().meta).toMatchObject({ m5_code: "answer_pending" });
+        await vi.advanceTimersByTimeAsync(600_000);
+        expect([key.settled(), left.settled()]).toEqual([null, null]);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("refuses a bad or unusable wait_seconds before anything runs, and offers it next to the job tools only", async () => {
+      const before = upstreamHits;
+      for (const [key, extra] of [["ask", { wait_seconds: 0 }], ["ask", { wait_seconds: 51 }], ["ask", { wait_seconds: "5" }],
+        ["other", { files: ["/x"] }], ["guest", {}]] as const) {
+        expect((await slowAsk(keys[key]!, extra)).result._meta.m5_code).toBe("invalid_request");
+      }
+      expect((await tool(keys["ask"]!, "submit_batch", { tasks: [task(0, { wait_seconds: 5 })] })).result.isError).toBe(true);
+      expect(upstreamHits).toBe(before);
+      const props = async (key: string, name: string) => {
+        const schema = (await rpc(key, "tools/list")).result.tools.find((t: any) => t.name === name).inputSchema;
+        return name === "ask" ? schema.properties : schema.properties.tasks.items.properties;
+      };
+      expect(await props(keys["other"]!, "ask")).toHaveProperty("wait_seconds");
+      expect(await props(keys["guest"]!, "ask")).not.toHaveProperty("wait_seconds");
+      for (const name of ["ask_batch", "submit_batch"]) expect(await props(keys["other"]!, name)).not.toHaveProperty("wait_seconds");
+    });
   });
 
   it("keeps the ask authorization per task: a model outside the key's allow-list fails on its own", async () => {

@@ -217,7 +217,7 @@
       <a href="/host" class="badge mono">/host</a> (data: <span class="badge mono">GET /ops/host</span>),
       with a minted owner key of scope agent or admin. Guest keys never see it.</p>
     <p><strong>Background batches:</strong> owner keys (and owner sign-ins through a connector) can
-      queue up to 100 <span class="badge mono">ask</span> tasks as one job with
+      queue up to 200 <span class="badge mono">ask</span> tasks as one job with
       <span class="badge mono">submit_batch</span> and collect the answers later, so a long run does
       not depend on the client&#8217;s timeout. One job runs at a time on the box. The job queue is kept in
       memory only, is visible only to the key or sign-in that submitted it, and is dropped 24 hours
@@ -1097,7 +1097,7 @@ for chunk in stream:
           </tr>
           <tr>
             <td><span class="badge mono">ask</span></td>
-            <td>Runs a completion: <span class="badge mono">{model, prompt, system?, max_tokens?, output_profile?, reasoning_effort?, temperature?, top_p?, top_k?, min_p?}</span> → returns the text. Pass <span class="badge mono">reasoning_effort</span> (<span class="badge mono">none</span>, <span class="badge mono">low</span>, <span class="badge mono">medium</span>, <span class="badge mono">high</span>) to control thinking depth on models that support it. For bounded multi-section work, <span class="badge mono">output_profile: "complete-within-budget"</span> prioritizes finishing every required section within the token cap (and uses low reasoning effort on gpt-oss, muse-glimmer-1.5, and nemochonk-nano unless overridden). A model outside your allow-list, exhausted credits, a quota hit, a busy box, or an empty completion whose budget was consumed by reasoning come back as a tool error with a clear message.</td>
+            <td>Runs a completion: <span class="badge mono">{model, prompt, system?, max_tokens?, output_profile?, reasoning_effort?, temperature?, top_p?, top_k?, min_p?}</span> → returns the text. Pass <span class="badge mono">reasoning_effort</span> (<span class="badge mono">none</span>, <span class="badge mono">low</span>, <span class="badge mono">medium</span>, <span class="badge mono">high</span>) to control thinking depth on models that support it. For bounded multi-section work, <span class="badge mono">output_profile: "complete-within-budget"</span> prioritizes finishing every required section within the token cap (and uses low reasoning effort on gpt-oss, muse-glimmer-1.5, and nemochonk-nano unless overridden). A model outside your allow-list, exhausted credits, a quota hit, a busy box, or an empty completion whose budget was consumed by reasoning come back as a tool error with a clear message. Owner keys can add <span class="badge mono">wait_seconds</span> (1&ndash;50; 45 by default for connector sign-ins): a slower answer comes back as <span class="badge mono">answer_pending</span> with a <span class="badge mono">job_id</span>, the same call goes on, and <span class="badge mono">job_result</span> returns the answer. Do not send it again.</td>
           </tr>
           <tr>
             <td><span class="badge mono">ask_batch</span></td>

@@ -66,6 +66,7 @@ import {
   askJobToolDefs,
   isAskJobToolName,
   runAskJobTool,
+  runAskWithWait,
   type AskJobStoreHandle,
 } from "./mcp-ask-jobs.js";
 export {
@@ -1969,7 +1970,10 @@ export async function handleMcpPost(rawBody: string, res: ServerResponse, ctx: T
     if (canWatch && !abort.signal.aborted) res.once("close", onClose);
     let out: Awaited<ReturnType<typeof callTool>>;
     try {
-      out = await callTool(name, toolArgs, name === "ask_batch"
+      // INFER-801: only a caller's own single ask may turn into a job; batch and job tasks may not.
+      out = name === "ask" ? await runAskWithWait(toolArgs, { ...ctx, clientClosed: abort.signal }, {
+        callTool, askBatchEntry, askBatchNotRunMeta: ASK_BATCH_NOT_RUN_META, badRequestTrace, faultClass,
+      }) : await callTool(name, toolArgs, name === "ask_batch"
         ? { ...ctx, signal: ctx.signal ?? abort.signal }
         : { ...ctx, clientClosed: abort.signal });
     } finally {

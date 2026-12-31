@@ -10,7 +10,7 @@ import {
 } from "./ask-jobs.js";
 import { CONTENT_CAPTURE_NONE, CONTENT_CAPTURE_SUPPRESSED } from "./content-capture.js";
 import { lookupActiveKeyByHash } from "./keystore.js";
-import { PROJECT_PROPERTY } from "./mcp-tool-defs.js";
+import { ASK_WAIT_MAX_SECONDS, ASK_WAIT_OAUTH_DEFAULT_SECONDS, PROJECT_PROPERTY } from "./mcp-tool-defs.js";
 import { normalizeAskArgs } from "./mcp-ask-arguments.js";
 import { isOAuthGrantUsable } from "./oauth.js";
 import { parseResponseFormat } from "./response-format.js";
@@ -151,6 +151,7 @@ function askJobItemProblem(task: unknown, deps: Pick<AskJobRunnerDeps, "askBatch
   // Stored answers outlive the dispatch, so a file grant removed later could not be enforced on
   // them: server-side attachments are refused in jobs (use ask or ask_batch for those).
   if (item["files"] !== undefined) return "'files' attachments are not available in asynchronous jobs; use ask or ask_batch.";
+  if ("wait_seconds" in item) return "'wait_seconds' is for a single ask; a job never waits.";
   if (item["response_format"] !== undefined) {
     const parsed = parseResponseFormat(item["response_format"], "response_format");
     if (!parsed.ok) return parsed.message;
@@ -345,6 +346,95 @@ export function askJobServices(ctx: ToolCallContext): AskJobServices {
   };
 }
 
+/**
+ * INFER-801: one `ask` whose caller stops waiting after `wait_seconds`. The ask runs exactly as it
+ * otherwise would. If it is still going then, the job store takes it over as a one-task job and the
+ * caller gets the job id. Nothing is sent twice, and a caller that leaves before that still aborts
+ * the ask. When no job can be kept (no credential to bind it to, store full, attachments), the call
+ * simply goes on waiting.
+ */
+export async function runAskWithWait(
+  args: Record<string, unknown>,
+  ctx: ToolCallContext,
+  deps: Pick<AskJobRunnerDeps, "callTool" | "askBatchEntry" | "askBatchNotRunMeta" | "badRequestTrace" | "faultClass">,
+): Promise<ToolCallOutcome> {
+  const { wait_seconds: requested, ...askArgs } = args;
+  const refuse = (text: string): ToolCallOutcome =>
+    ({ text: `${text} This call was not run.`, isError: true, meta: deps.askBatchNotRunMeta, trace: deps.badRequestTrace() });
+  if (requested !== undefined && (typeof requested !== "number" || !Number.isInteger(requested) || requested < 1 || requested > ASK_WAIT_MAX_SECONDS)) {
+    return refuse(`ask: 'wait_seconds' must be an integer 1–${ASK_WAIT_MAX_SECONDS}.`);
+  }
+  const { principal, askJobs: store } = ctx;
+  const owner = askJobOwner(principal);
+  const hasFiles = Array.isArray(askArgs["files"]) ? askArgs["files"].length > 0 : askArgs["files"] !== undefined;
+  const canKeep = ctx.cfg.askJobs === "on" && owner !== null && store !== undefined;
+  if (requested !== undefined && !canKeep) return refuse("ask: 'wait_seconds' needs an owner key or grant that can use asynchronous jobs.");
+  // As in submit_batch: a stored answer outlives its dispatch, so a file grant removed later could not be enforced on it.
+  if (requested !== undefined && hasFiles) return refuse("ask: 'wait_seconds' cannot be combined with 'files'.");
+  const waitSeconds = requested ?? (principal.oauthGrantId !== undefined ? ASK_WAIT_OAUTH_DEFAULT_SECONDS : null);
+  if (!canKeep || hasFiles || waitSeconds === null) return deps.callTool("ask", askArgs, ctx);
+
+  const abort = new AbortController();
+  const clientClosed = ctx.clientClosed;
+  const onClientClosed = (): void => abort.abort();
+  if (clientClosed?.aborted === true) abort.abort();
+  else clientClosed?.addEventListener("abort", onClientClosed, { once: true });
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const pending = deps.callTool("ask", askArgs, { ...ctx, clientClosed: abort.signal, signal: abort.signal });
+    const early = await Promise.race([
+      pending,
+      new Promise<null>((resolve) => { timer = setTimeout(() => resolve(null), waitSeconds * 1000); }),
+    ]);
+    if (early !== null) return early;
+    if (abort.signal.aborted) return await pending;
+
+    const { keyHash, oauthGrantId, scope, tier } = principal;
+    const kept = store.adopt(owner, {
+      // Checked when the job starts and on every read: the same identity rule as submit_batch.
+      checkCredential: () => jobCredentialRecord({ keyHash: keyHash!, oauthGrantId, scope, tier }) === null ? null : 1,
+      isOk: (entry) => entry.ok,
+      sizeOf: (entry) => Buffer.byteLength(JSON.stringify(entry), "utf8"),
+      notRun: askJobNotRunEntry,
+      onFault: (index, error) => {
+        console.warn("ask job: kept ask failed inside the gateway", { reason: deps.faultClass(error) });
+        return deps.askBatchEntry(index, { text: "This ask failed inside the gateway.", isError: true,
+          meta: { m5_code: "upstream_error", retryable: false } });
+      },
+      runTask: async (index, _task, signal) => {
+        const entry = deps.askBatchEntry(index, await pending);
+        return !entry.ok && entry.error?.m5_code === "client_closed" && signal.aborted ? null : entry;
+      },
+    }, abort, typeof askArgs["project"] === "string" ? askArgs["project"].trim() : ctx.client ?? null);
+    if (!kept.ok) return await pending;
+    pending.catch(() => {}); // a job stopped before its task started never awaits it
+    const suppressed = askArgs["content_capture"] === CONTENT_CAPTURE_NONE || ctx.contentCapture === "suppressed";
+    return {
+      text: `The answer is not ready after ${waitSeconds} s. The call goes on as job ${kept.summary.job_id}: do not send it again. ` +
+        "Poll job_status with that job_id, then read the answer with job_result.",
+      // An error with no structuredContent: a caller that expects ask's output must not read this as an answer.
+      isError: true,
+      meta: { m5_code: "answer_pending", retryable: false, job_id: kept.summary.job_id,
+        ...(suppressed ? { content_capture: CONTENT_CAPTURE_SUPPRESSED } : {}) },
+      trace: { traceOutcome: "ok" },
+    };
+  } finally {
+    clearTimeout(timer);
+    clientClosed?.removeEventListener("abort", onClientClosed);
+  }
+}
+
+/** The active key record a job is bound to, or null once the key or grant no longer carries the same authority. */
+function jobCredentialRecord(bound: { keyHash: string; oauthGrantId: string | undefined; scope: McpPrincipal["scope"]; tier: McpPrincipal["tier"] }) {
+  // OAuth: the grant must be active AND still hold a live access or refresh token, so a job
+  // survives access-token expiry while refresh is possible, but not a grant nobody can use.
+  if (bound.oauthGrantId !== undefined && !isOAuthGrantUsable(bound.oauthGrantId)) return null;
+  const rec = lookupActiveKeyByHash(bound.keyHash);
+  if (rec === null || rec.scope !== bound.scope || rec.tier !== bound.tier) return null;
+  // max_parallel 0 blocks inference for the key: the job has no authority left to run.
+  return rec.maxParallel <= 0 ? null : rec;
+}
+
 export async function runAskJobTool(
   name: AskJobToolName,
   args: Record<string, unknown>,
@@ -462,13 +552,8 @@ export async function runAskJobTool(
   }, ctx.cfg.maxInflight > 0 ? ctx.cfg.maxInflight : 1);
   const maxConcurrencyCap = Math.min(gatewaySlots, batchModelCap, deps.askBatchMaxConcurrency);
   const checkCredential = (): number | null => {
-    // OAuth: the grant must be active AND still hold a live access or refresh token, so a job
-    // survives access-token expiry while refresh is possible, but not a grant nobody can use.
-    if (grantId !== undefined && !isOAuthGrantUsable(grantId)) return null;
-    const rec = lookupActiveKeyByHash(keyHash);
-    if (rec === null || rec.scope !== submitted.scope || rec.tier !== submitted.tier) return null;
-    // max_parallel 0 blocks inference for the key: the job has no authority left to run.
-    if (rec.maxParallel <= 0) return null;
+    const rec = jobCredentialRecord({ keyHash, oauthGrantId: grantId, scope: submitted.scope, tier: submitted.tier });
+    if (rec === null) return null;
     current = {
       ...submitted,
       modelAllowList: rec.modelAllowList,
