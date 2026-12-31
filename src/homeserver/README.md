@@ -610,7 +610,7 @@ the gateway, so the same **credit metering** (`reserveCredits`/`reconcileCredits
   `include_reasoning` fields are passed through per result.
 - Asynchronous ask jobs (INFER-573): `submit_batch`, `job_status`, `job_result`, `job_cancel`,
   `list_jobs`. For work that outlasts an MCP client's timeout (an evaluation over many cases, a
-  cold model load). `submit_batch {tasks: [<ask arguments>, …], content_capture?, project?}` takes 1–100
+  cold model load). `submit_batch {tasks: [<ask arguments>, …], content_capture?, project?}` takes 1–200
   tasks, validates every item up front (a malformed item refuses the whole job, nothing queued) and
   returns at once with `{job_id, state, task_count, queue_position, …, replayed}`. An optional
   `idempotency_key` (1–128 of `[A-Za-z0-9_.:-]`) makes a retried submission (after a lost
@@ -631,11 +631,23 @@ the gateway, so the same **credit metering** (`reserveCredits`/`reconcileCredits
   Server-side `files` attachments are refused in job tasks (use `ask`/`ask_batch`): a stored
   answer outlives its dispatch, so a file grant removed later could not be enforced on it.
   `job_status {job_id}` reports `state` (`queued`, `running`, `completed`, `cancelled`, `stopped`
-  with `stop_reason` `cancelled`/`credential_revoked`/`credential_check_failed`/`time_limit`/`gateway_shutdown`/`internal_error`) and counts;
+  with `stop_reason` `cancelled`/`credential_revoked`/`credential_check_failed`/`time_limit`/`gateway_shutdown`/`internal_error`) and counts, and for a queued job `waiting_for: {models, tasks_left, running_seconds}`, what the running job still has to do (INFER-810; no id or owner);
   `job_result {job_id, offset?, limit?}` pages finished entries (the `ask_batch` entry shape,
   default 25, max 100; a page stops at the first unfinished task and `next_offset` points at it,
   so polling a running job never skips a task; `next_offset` is null once every task is read); `job_cancel` starts no further task;
-  `list_jobs` lists the caller's jobs.
+  `list_jobs` lists the caller's jobs and `job_slots_free`, how many more it could submit now.
+  A single `ask` can also turn into a job (INFER-801): `wait_seconds` (1–50; 45 by default for OAuth
+  grants, because hosted MCP connectors give up at 60 s; no limit by default for keys) says how long
+  the caller waits. After that, `ask` returns `isError: true` with `_meta.m5_code: "answer_pending"`
+  and `_meta.job_id`, and the same call goes on without being sent again; read the answer with
+  `job_result`. Such a job runs beside the FIFO queue, since it already holds its own admission
+  place, and counts against the caps below; when a new job needs room, kept asks are dropped before finished batches. If no job can be kept (caps reached, or `files`
+  attached), `ask` waits as before. `job_cancel` stops it; a caller that leaves before the job exists still aborts it.
+  Instead of `tasks`, `template: {models, inputs, prompt?, …ask arguments}` runs every input on every
+  model without repeating shared text (INFER-807): `prompt` contains `{{input}}` (default: the input
+  alone), and the other fields apply to all tasks. The gateway expands it to ordinary tasks, all
+  inputs on the first model and then on the next, so result index = model position × number of
+  inputs + input position. At most 8 models, 200 tasks and 8 million prompt characters after expansion.
   Security properties: jobs are advertised and served only to **owner-tier minted keys and OAuth
   grants** (not guests, not static keys). A job is bound to the exact OAuth grant, or the exact
   minted key, that submitted it (an OAuth job stops once its grant holds no live access or
@@ -651,7 +663,7 @@ the gateway, so the same **credit metering** (`reserveCredits`/`reconcileCredits
   revoking the grant or the key stops it. Content capture follows `ask`: a job-level
   `content_capture: "none"` (or the transport header) applies to every task and is echoed as
   `_meta.content_capture: "suppressed"` on acceptance; a per-item opt-out is refused.
-  Limits (hard): 100 tasks per job, 2 queued/running and 10 kept jobs per credential (at the cap a
+  Limits (hard): 200 tasks per job, 4 queued/running and 10 kept jobs per credential (at the cap a
   new job evicts that credential's own oldest finished job, never another's), 8
   queued/running and 32 kept per gateway, 6 h run time per job, 4 MiB stored results per job
   (an answer past the cap becomes a `result_too_large` entry; it was still metered).
@@ -1955,8 +1967,10 @@ loopback sidecar, one `gille-eval-cpu@<id>.service` per model (`-ngl 0`, no GPU 
 - A successful response carries `x-gille-model: <id>` and, when the same valid root-owned
   attestation (written by `install.sh add`) stood before dispatch and after the answer,
   `x-gille-model-sha256` (GGUF) and `x-gille-runtime-commit`. During an upgrade they are left out.
-  `GET /v1/models` lists the model only to keys granted it, with `lane: "eval-cpu"` and the same
-  `attestation` object as grant-only models.
+  `GET /v1/models` lists the model only to keys granted it, with `lane: "eval-cpu"`, the same
+  `attestation` object as grant-only models, and `available`: false while the sidecar is stopped. A
+  call then gets `502 upstream_unavailable` with a message that retrying will not help, and does not
+  start the model's failure cooldown (INFER-803).
 - Decision models return probabilities, not sampled text, so there are no sampling parameters to
   pin; the same request against the same attested build gives the same answer.
 

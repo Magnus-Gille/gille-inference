@@ -91,6 +91,18 @@ const ASK_DESCRIPTION =
   "needs an explicit per-key file-root grant. Secret, credential, VCS-internal and database " +
   "files are refused by a best-effort name and content backstop, so granted roots must be clean mirrors. A guest key supplying `files` is always rejected, never silently ignored.";
 
+/**
+ * INFER-801: how long an `ask` over an OAuth grant waits before it hands back a job id. Those callers
+ * are hosted MCP connectors, which give up at 60 s and lose the answer.
+ */
+export const ASK_WAIT_OAUTH_DEFAULT_SECONDS = 45;
+export const ASK_WAIT_MAX_SECONDS = 50;
+export const ASK_WAIT_PROPERTY = {
+  type: "integer", minimum: 1, maximum: ASK_WAIT_MAX_SECONDS,
+  description: "optional: if the answer is not ready after this many seconds, return isError:true with _meta.m5_code='answer_pending' and _meta.job_id " +
+    `instead of waiting; the call goes on and job_result returns the answer. Default ${ASK_WAIT_OAUTH_DEFAULT_SECONDS} for OAuth connectors, no limit for keys. Not with files`,
+} as const;
+
 /** INFER-525: one MCP call carrying several independent `ask` tasks. */
 export const ASK_BATCH_MAX_TASKS = 16;
 export const ASK_BATCH_MAX_CONCURRENCY = 4;
@@ -717,6 +729,11 @@ export function toolDefs(
   }
   if (buildAskJobTools !== undefined && advertiseAskJobs(principal, userAgent, clientFeatures)) {
     base.push(...buildAskJobTools(askDef));
+    // INFER-801: offered only next to the job tools that fetch the answer. Set last, so the item
+    // schemas of ask_batch and submit_batch (built from askDef above) do not get it.
+    askDef.inputSchema = { ...askDef.inputSchema, properties: { ...(askDef.inputSchema["properties"] as Record<string, unknown>), wait_seconds: ASK_WAIT_PROPERTY } };
+    askDef.description += " If an answer takes too long for your client, ask may return isError:true with _meta.m5_code='answer_pending' and a job_id: " +
+      "the call is still running, so do not repeat it; fetch the answer with job_result (see wait_seconds).";
   }
   if (isCodeLoopOwner(principal)) base.push(...(codeLoopToolDefs() as McpToolDef[]));
   // INFER-594: owner-only read-only host observer snapshot; invisible to everyone else.

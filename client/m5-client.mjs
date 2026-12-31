@@ -96,6 +96,9 @@ const NETWORK_DIAGNOSTIC_CODES = new Set([
   "gateway_http_error",
   "cloudflare_tunnel_unavailable",
   "cloudflare_origin_unresolved",
+  // INFER-806: the client gave up waiting, but the gateway itself still answers.
+  "gateway_busy",
+  "response_timeout",
 ]);
 const FAILURE_LAYERS = new Set([
   "authentication",
@@ -127,6 +130,10 @@ const DOCTOR_DEGRADED_NOT_CHECKED_REASONS = new Set([
 const DOCTOR_INFERENCE_PROBE_MODEL = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/;
 const DOCTOR_DEFAULT_INFERENCE_PROBE_TIMEOUT_MS = 10_000;
 const DOCTOR_MODEL_STATUS_TIMEOUT_MS = 3_500;
+const SLOW_ANSWER_PROBE_TIMEOUT_MS = 3_000;
+const SLOW_ANSWER_PROBE_ID = "slow-answer-probe";
+const SLOW_ANSWER_PING_ID = "slow-answer-ping";
+const SLOW_ANSWER_RETRY_AFTER_SECONDS = 30;
 const DOCTOR_MODEL_STATUS_BUDGET_MS = 5_000;
 const MAX_DOCTOR_MODEL_STATUS_CHECKS = 16;
 
@@ -388,6 +395,11 @@ export function transportRemediation(profile) {
   return `Retry the same operation once. If it still fails, run ${command}; the standalone doctor tests the configured profile path and explicitly reports that it cannot inspect the host connector session itself.`;
 }
 
+/** Recovery for an ask that outlasted this client's wait while the gateway is up (INFER-806). */
+export function slowAnswerRemediation() {
+  return "The call may still be running or queued on the gateway. Call model_status first: repeat the ask only when caller_key_in_flight and caller_key_queued are 0 (a shared static key always shows 0). For work that outlasts this client's timeout, raise the timeout, or use submit_batch and job_result if the key has them.";
+}
+
 export function gatewayHttpRemediation(profile, diagnosticCode) {
   const selected = safeProfileForDiagnostic(profile);
   const command = selected === "selected" ? "m5 doctor" : `m5 --profile ${selected} doctor`;
@@ -449,6 +461,37 @@ function gatewayTimeoutMessage(endpoint, preHeaders, operation) {
   }
   const route = endpoint === "private" ? "private" : "public";
   return `The ${route} ${operation} timed out before any HTTP response. The route or gateway did not answer before the deadline; the specific cause is unknown. Check ${route === "private" ? "tailnet and gateway listener" : "Cloudflare Tunnel and gateway"} status.`;
+}
+
+/**
+ * Load as model_status reports it, for a caller whose ask was slow (INFER-806). The payload is
+ * untrusted: the text holds only fixed words and bounded integers. Never throws.
+ */
+export function describeSlowAnswer(payload) {
+  const count = (value) => (Number.isSafeInteger(value) && value >= 0 && value <= 9_999 ? value : null);
+  const occupancy = payload?.occupancy;
+  const max = count(occupancy?.slots_max);
+  const used = count(occupancy?.slots_in_use);
+  const queued = count(occupancy?.queued);
+  const maintenance = occupancy?.maintenance === "exclusive";
+  const slotsKnown = max !== null && max > 0 && used !== null;
+  // The gateway's own verdict: guests get no counts, and a model can have its own lower cap.
+  const noSlot = occupancy?.slot_free === false;
+  return {
+    busy: maintenance || noSlot || (queued ?? 0) > 0 || (slotsKnown && used >= max),
+    text: [
+      ...(maintenance ? ["maintenance is on"] : []),
+      ...(noSlot && !(slotsKnown && used >= max) ? ["no free slot for this call"] : []),
+      ...(slotsKnown ? [`${used} of ${max} slots in use`] : []),
+      ...(queued === null ? [] : [`${queued} queued`]),
+      ...(payload?.residency === "not_resident" ? ["the model is not loaded"] : []),
+    ].join("; "),
+  };
+}
+
+function isAskCall(message) {
+  return message?.method === "tools/call" &&
+    (message.params?.name === "ask" || message.params?.name === "ask_batch");
 }
 
 function networkDiagnosticCode(error) {
@@ -1174,6 +1217,9 @@ function contentCaptureToolCall(message) {
   const args = message.params.arguments;
   if (!args || typeof args !== "object" || Array.isArray(args)) return null;
   const batchLevel = requestsContentSuppression(args);
+  if (args.template && typeof args.template === "object" && "content_capture" in args.template) {
+    throw guardError(`${message.params.name}: set content_capture 'none' on the batch, not in the template.`);
+  }
   if (BATCH_CAPTURE_TOOLS.has(message.params.name) && Array.isArray(args.tasks)) {
     // INFER-533: the gateway confirms the opt-out only for the whole batch, so an opt-out on a
     // single task (which it could not confirm) is refused here unless the batch carries it too.
@@ -1308,6 +1354,8 @@ const ASK_REFUSAL_RETRYABLE = new Map([
   ["memory_admission_unavailable", false],
   ["server_busy", true],
   ["not_resident", false],
+  // INFER-801: the call goes on as a job; the message names the job id. Sending it again repeats the work.
+  ["answer_pending", false],
 ]);
 /**
  * The gateway's own machine-readable cause, when it sends one in the result's `_meta` (newer
@@ -1973,6 +2021,58 @@ export async function createM5Client({
     throw new M5ClientError("client_error", "M5 client request failed.");
   }
 
+  /**
+   * INFER-806: an ask ran into this client's own timeout before any response. Ask the same origin
+   * for model_status, which needs no inference slot but does wait for the backend, and for a plain
+   * ping, which waits for nothing: either answer proves that the gateway is up. Returns null when
+   * neither comes; otherwise what is known about load. Never throws.
+   */
+  async function probeSlowAnswer(message, attemptOrigin) {
+    const args = message.params.arguments;
+    const model = message.params.name === "ask" ? args?.model : args?.tasks?.[0]?.model;
+    const [status, ping] = await Promise.all([
+      probeRpc(attemptOrigin, SLOW_ANSWER_PROBE_ID, "tools/call", { name: "model_status", arguments: { model } }),
+      probeRpc(attemptOrigin, SLOW_ANSWER_PING_ID, "ping"),
+    ]);
+    if (status === null && ping === null) return null;
+    try {
+      return describeSlowAnswer(toolPayload(status?.result));
+    } catch {
+      return describeSlowAnswer(null);
+    }
+  }
+
+  /** One bounded JSON-RPC call for the probe; null unless the gateway answered this very request. */
+  async function probeRpc(attemptOrigin, id, method, params) {
+    const sessionId = sessionIds.get(attemptOrigin);
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), SLOW_ANSWER_PROBE_TIMEOUT_MS);
+    try {
+      const response = await fetchImpl(`${attemptOrigin}/mcp`, {
+        method: "POST",
+        redirect: "error",
+        headers: {
+          "content-type": "application/json",
+          accept: "application/json",
+          authorization: `Bearer ${await resolveToken()}`,
+          "user-agent": `m5-cli/${M5_CLIENT_VERSION}`,
+          ...(resolvedClientLabel === null ? {} : { "x-m5-client": resolvedClientLabel }),
+          ...(sessionId === undefined ? {} : { "mcp-session-id": sessionId }),
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", id, method, ...(params === undefined ? {} : { params }) }),
+        signal: controller.signal,
+      });
+      // Only a JSON-RPC answer to this very request proves that the gateway is up. A status code or
+      // a page can come from the tunnel or a proxy in front of a dead one.
+      const parsed = await response.json();
+      return parsed?.jsonrpc === "2.0" && parsed.id === id ? parsed : null;
+    } catch {
+      return null;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
   async function requestViaOrigin(
     message,
     attemptOrigin,
@@ -2101,6 +2201,27 @@ export async function createM5Client({
       // A nested origin attempt (the stale-session retry below) may have signalled failover;
       // re-throw it so the origin loop acts on it instead of classifying it as a final error.
       if (error instanceof PreResponseTransportFailure) throw error;
+      // INFER-806: before calling a slow ask a transport failure, see whether this origin answers.
+      // If it does, the ask was probably accepted, so it is not sent again to the next origin either.
+      if (controller.signal.aborted && fetchStarted && preHeaders && isAskCall(message)) {
+        const slow = await probeSlowAnswer(message, attemptOrigin);
+        if (slow !== null) {
+          throw new M5ClientError(
+            "timeout",
+            `The M5 gateway is up but had not answered this ask after ${Math.round(timeoutMs / 1_000)} s` +
+              `${slow.busy ? "; it is busy" : ""}${slow.text === "" ? "" : ` (${slow.text})`}. ` +
+              "The call may still be running or queued." +
+              `${slow.busy ? ` Check model_status in about ${SLOW_ANSWER_RETRY_AFTER_SECONDS} s before retrying.` : " Check model_status before retrying."}`,
+            {
+              diagnosticCode: slow.busy ? "gateway_busy" : "response_timeout",
+              failureLayer: "gateway_health",
+              retryable: true,
+              ...(slow.busy ? { retryAfterSeconds: SLOW_ANSWER_RETRY_AFTER_SECONDS } : {}),
+              remediation: slowAnswerRemediation(),
+            },
+          );
+        }
+      }
       // INFER-769: fail over to the next configured origin only on a transport failure
       // before any HTTP response arrived. Any HTTP response — including 401/403/404/429/5xx —
       // and any post-header failure is fail-closed and classified below, never failed over.

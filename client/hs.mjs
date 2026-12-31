@@ -519,6 +519,14 @@ export async function main(argv) {
       process.stderr.write(`Memory admission unavailable (operator action needed, do not retry): ${err.message}\n`);
     } else if (status === 503 && err.code === "insufficient_memory") {
       process.stderr.write(`Not enough host memory to start this model right now: ${err.message}${retry}\n`);
+    } else if (err.midStream) {
+      // The response began streaming, then was truncated by a terminal error frame.
+      process.stderr.write(`Stream truncated: ${err.message}\n`);
+    } else if (err.code === "upstream_unavailable" || err.code === "upstream_model_mismatch") {
+      // Also sent as 503 on the public route, where Cloudflare would replace a 502's body (INFER-804).
+      process.stderr.write(`Backend unavailable: ${err.message}${retry}\n`);
+    } else if (err.code === "upstream_timeout") {
+      process.stderr.write(`Backend timeout: ${err.message}${retry}\n`);
     } else if (status === 503) {
       // Box busy — distinct, transient, retryable.
       process.stderr.write(`Server busy: ${err.message}${retry}\n`);
@@ -528,9 +536,6 @@ export async function main(argv) {
     } else if (status === 504) {
       // Model backend timed out (often a cold model load) — retryable.
       process.stderr.write(`Backend timeout: ${err.message}${retry}\n`);
-    } else if (err.midStream) {
-      // The response began streaming, then was truncated by a terminal error frame.
-      process.stderr.write(`Stream truncated: ${err.message}\n`);
     } else {
       process.stderr.write(`Error: ${err.message}${retry}\n`);
     }

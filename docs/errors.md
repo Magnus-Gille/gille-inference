@@ -32,6 +32,9 @@ so any OpenAI-compatible client (and the bundled `hs` CLI) can read it uniformly
 | **504** | `upstream_timeout` | Backend exceeded the call timeout — most often a **cold model load** swapping into VRAM | `Backend timeout: … (retry in Ns)` | **Yes** — wait `Retry-After` seconds, then retry |
 | **500** | `internal_error` | Unexpected gateway fault | `Error: internal error` | Maybe — report it |
 
+On the public route `502` and `504` arrive as **`503`** with the same `error.code` and the real status in
+`X-Gille-Status`, because Cloudflare would replace their body (INFER-804). Branch on `error.code`.
+
 `429`, `503`, and `504` carry a **`Retry-After`** header (seconds); the `hs` CLI shows it as `(retry in Ns)`. `502` carries none by default — "the backend is down" isn't a "wait exactly N seconds" condition; retry once it recovers.
 
 The temporary model refusal includes `backoff {scope:"key_model", retry_after_seconds,

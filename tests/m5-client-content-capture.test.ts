@@ -302,6 +302,11 @@ describe("generic client entry points cannot bypass the guard", () => {
     await expect((await client(perTask)).tool("submit_batch", { tasks: [{ model: "m1", prompt: CANARY, content_capture: "none" }] }))
       .rejects.toMatchObject({ code: "invalid_input" });
     expect(perTask.bodies.join("\n")).not.toContain(CANARY);
+    // INFER-807: the same for the compact form.
+    const inTemplate = stub({ advertised: true, echo: true });
+    await expect((await client(inTemplate)).tool("submit_batch", { template: { models: ["m1"], inputs: [CANARY], content_capture: "none" } }))
+      .rejects.toMatchObject({ code: "invalid_input" });
+    expect(inTemplate.bodies.join("\n")).not.toContain(CANARY);
   });
 
   it.each(["invalid_request", "content_capture_unavailable", "job_limit", "route_not_allowed", "invalid_api_key"])(

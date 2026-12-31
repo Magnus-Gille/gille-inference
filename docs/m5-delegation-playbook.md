@@ -26,6 +26,13 @@ All observations below are labeled honestly as **dogfooding measurements** from 
 | Long unattended batch (10–100 independent items) | MCP `submit_batch` / `job_status` / `job_result` | Runs asynchronously FIFO inside the gateway with bounded retries and proper `job_cancel` abort (`INFER-779`). |
 | Architecture, ambiguous requirements, cross-file PR review, gateway restarts/deploys | **Keep on L1** | Frontier judgment remains authoritative; never delegate final PR approval or live host/gateway mutations. |
 
+**From a cloud session with only the MCP connector** (`INFER-809`): everything sent and everything
+answered passes through the session's own context, so delegate work whose answer is much shorter than
+what you would otherwise reason through. Good: classify, extract or summarize text you already have,
+compare models on the same inputs, get a second opinion on a snippet. Poor: small edits to large files,
+or generated files that you must write out again. For those, edit directly, or run
+`scripts/vibe-dogfood.ts` from the operator workstation.
+
 **Name your project on every call** (`INFER-805`), so the owner can see in Heimdall whose work runs or
 waits: MCP `project: "<repository name>"` on `ask`, `ask_batch` and `submit_batch`, or the
 `X-M5-Client` header over HTTP. The `m5` CLI and `scripts/vibe-dogfood.ts` send it by themselves.
@@ -82,7 +89,12 @@ and `nemochonk-nano-95b-a7b-gufo` are explicit caller choices, not enforced `/de
   `submit_batch` (one task is fine; needs an owner minted key or OAuth grant, and jobs run one at a
   time across the gateway) and fetch it with `job_result`. After a timeout, do not repeat the `ask`
   until `caller_key_in_flight` and `caller_key_queued` in `model_status` are both 0. Other sessions on
-  the same key count too, and a shared static key always shows 0.
+  the same key count too, and a shared static key always shows 0. A gateway that lists `wait_seconds`
+  on `ask` returns `answer_pending` with a `job_id` instead (after 45 s for OAuth connectors): fetch
+  the answer with `job_result` and do not send the `ask` again.
+- **Many inputs, one or more models (`INFER-807`):** use `submit_batch` with
+  `template: {models, inputs, prompt?, …}` so that shared text and inputs are written once, and check
+  `job_slots_free` in `list_jobs` first. Needs a gateway that advertises `template` in `tools/list`.
 - **Per-model gateway concurrency (`INFER-792` Alternative B):** the gateway supports per-model
   slot caps (`HOMESERVER_MODEL_MAX_INFLIGHT`, `HOMESERVER_DEFAULT_MODEL_MAX_INFLIGHT`) beneath
   `HOMESERVER_MAX_INFLIGHT`. When enabled on the M5 host (a separate owner-attended `.env` change

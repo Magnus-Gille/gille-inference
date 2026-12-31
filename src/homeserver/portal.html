@@ -217,7 +217,7 @@
       <a href="/host" class="badge mono">/host</a> (data: <span class="badge mono">GET /ops/host</span>),
       with a minted owner key of scope agent or admin. Guest keys never see it.</p>
     <p><strong>Background batches:</strong> owner keys (and owner sign-ins through a connector) can
-      queue up to 100 <span class="badge mono">ask</span> tasks as one job with
+      queue up to 200 <span class="badge mono">ask</span> tasks as one job with
       <span class="badge mono">submit_batch</span> and collect the answers later, so a long run does
       not depend on the client&#8217;s timeout. One job runs at a time on the box. The job queue is kept in
       memory only, is visible only to the key or sign-in that submitted it, and is dropped 24 hours
@@ -766,7 +766,8 @@ EOF</pre>
           unsupported fields). Other <span class="badge mono">400</span> envelopes, such as
           <span class="badge mono">model_not_found</span>, have a different cause. A
           <span class="badge mono">502</span> means the gateway could not return a valid upstream
-          decision; it does not by itself prove that the request JSON caused the failure.
+          decision; it does not by itself prove that the request JSON caused the failure. On the public
+          address 502 and 504 arrive as 503 with the same error code.
         </p>
 
         <p><strong>Text or code embeddings (after model-list check):</strong></p>
@@ -993,8 +994,8 @@ for chunk in stream:
           <tr><td><span class="badge">503</span></td><td><span class="badge mono">insufficient_memory</span></td><td>Not enough host memory to start the requested model right now</td><td>Retry after the <span class="badge mono">Retry-After</span> seconds</td></tr>
           <tr><td><span class="badge">503</span></td><td><span class="badge mono">m5_memory_busy</span></td><td>The M5 is busy: batch jobs hold the memory a model start would need. Models that are already loaded keep working</td><td>Normal — retry after the <span class="badge mono">Retry-After</span> seconds (5–600)</td></tr>
           <tr><td><span class="badge">503</span></td><td><span class="badge mono">memory_admission_unavailable</span></td><td>The host cannot approve starting the requested model</td><td>Retrying will not help until the owner fixes it (no <span class="badge mono">Retry-After</span> is sent)</td></tr>
-          <tr><td><span class="badge">502</span></td><td><span class="badge mono">upstream_unavailable</span></td><td>Model backend is not reachable</td><td>Retry shortly (no <span class="badge mono">Retry-After</span> is sent)</td></tr>
-          <tr><td><span class="badge">504</span></td><td><span class="badge mono">upstream_timeout</span></td><td>Model took too long to respond</td><td>Retry after the <span class="badge mono">Retry-After</span> seconds</td></tr>
+          <tr><td><span class="badge">502</span></td><td><span class="badge mono">upstream_unavailable</span></td><td>Model backend is not reachable (arrives as 503 on the public address; go by the code)</td><td>Retry shortly (no <span class="badge mono">Retry-After</span> is sent)</td></tr>
+          <tr><td><span class="badge">504</span></td><td><span class="badge mono">upstream_timeout</span></td><td>Model took too long to respond (arrives as 503 on the public address; go by the code)</td><td>Retry after the <span class="badge mono">Retry-After</span> seconds</td></tr>
           <tr><td colspan="4" style="font-size:12px;color:var(--muted);padding-top:8px">Mid-stream failure: if a streaming response is cut short, a terminal error frame is sent so your client knows the stream was truncated — not cleanly finished. Retry the request.</td></tr>
           <tr><td colspan="4" style="font-size:12px;color:var(--muted)">Long wait: a streaming request that has waited more than 80 seconds is answered 200 and kept open with <span class="badge mono">: keepalive</span> comments. If it then fails, the last event carries the error with <span class="badge mono">error.status</span> (for example 503) and, when there is one, <span class="badge mono">error.retry_after_seconds</span>.</td></tr>
         </table>
@@ -1069,7 +1070,7 @@ for chunk in stream:
           </tr>
           <tr>
             <td><span class="badge mono">ask</span></td>
-            <td>Runs a completion: <span class="badge mono">{model, prompt, system?, max_tokens?, output_profile?, reasoning_effort?, temperature?, top_p?, top_k?, min_p?}</span> → returns the text. Pass <span class="badge mono">reasoning_effort</span> (<span class="badge mono">none</span>, <span class="badge mono">low</span>, <span class="badge mono">medium</span>, <span class="badge mono">high</span>) to control thinking depth on models that support it. For bounded multi-section work, <span class="badge mono">output_profile: "complete-within-budget"</span> prioritizes finishing every required section within the token cap (and uses low reasoning effort on gpt-oss, muse-glimmer-1.5, and nemochonk-nano unless overridden). A model outside your allow-list, exhausted credits, a quota hit, a busy box, or an empty completion whose budget was consumed by reasoning come back as a tool error with a clear message.</td>
+            <td>Runs a completion: <span class="badge mono">{model, prompt, system?, max_tokens?, output_profile?, reasoning_effort?, temperature?, top_p?, top_k?, min_p?}</span> → returns the text. Pass <span class="badge mono">reasoning_effort</span> (<span class="badge mono">none</span>, <span class="badge mono">low</span>, <span class="badge mono">medium</span>, <span class="badge mono">high</span>) to control thinking depth on models that support it. For bounded multi-section work, <span class="badge mono">output_profile: "complete-within-budget"</span> prioritizes finishing every required section within the token cap (and uses low reasoning effort on gpt-oss, muse-glimmer-1.5, and nemochonk-nano unless overridden). A model outside your allow-list, exhausted credits, a quota hit, a busy box, or an empty completion whose budget was consumed by reasoning come back as a tool error with a clear message. Owner keys can add <span class="badge mono">wait_seconds</span> (1&ndash;50; 45 by default for connector sign-ins): a slower answer comes back as <span class="badge mono">answer_pending</span> with a <span class="badge mono">job_id</span>, the same call goes on, and <span class="badge mono">job_result</span> returns the answer. Do not send it again.</td>
           </tr>
           <tr>
             <td><span class="badge mono">ask_batch</span></td>
@@ -1077,7 +1078,7 @@ for chunk in stream:
           </tr>
           <tr>
             <td><span class="badge mono">submit_batch</span> and <span class="badge mono">job_status</span>, <span class="badge mono">job_result</span>, <span class="badge mono">job_cancel</span>, <span class="badge mono">list_jobs</span></td>
-            <td><strong>Owner keys only.</strong> Asynchronous batches for work that would outlast your MCP client&#8217;s timeout: <span class="badge mono">{tasks: [ask arguments, &hellip;], content_capture?, project?}</span> takes 1&ndash;100 tasks and returns a <span class="badge mono">job_id</span> at once. Every task runs through <span class="badge mono">ask</span> with the same allow-list, credits, quotas and admission. One job runs at a time on the box; busy or rate-limited tasks are retried up to three times. Poll <span class="badge mono">job_status</span>, then page through <span class="badge mono">job_result</span> (input order). Only the key or sign-in that submitted a job can see it. Limits: 2 active and 10 kept jobs per key, 6 h per job. Results are kept in memory for 24 h after the job finishes and are lost if the gateway restarts; resubmit then.</td>
+            <td><strong>Owner keys only.</strong> Asynchronous batches for work that would outlast your MCP client&#8217;s timeout: <span class="badge mono">{tasks: [ask arguments, &hellip;], content_capture?, project?}</span> takes 1&ndash;200 tasks and returns a <span class="badge mono">job_id</span> at once. Every task runs through <span class="badge mono">ask</span> with the same allow-list, credits, quotas and admission. One job runs at a time on the box; busy or rate-limited tasks are retried up to three times. Poll <span class="badge mono">job_status</span>, then page through <span class="badge mono">job_result</span> (input order). Only the key or sign-in that submitted a job can see it. To run the same inputs on several models, send <span class="badge mono">template: {models, inputs, prompt?}</span> instead of <span class="badge mono">tasks</span>. <span class="badge mono">list_jobs</span> shows how many more jobs you can submit. Limits: 4 active and 10 kept jobs per key, 6 h per job. Results are kept in memory for 24 h after the job finishes and are lost if the gateway restarts; resubmit then.</td>
           </tr>
           <tr>
             <td><span class="badge mono">host_snapshot</span></td>

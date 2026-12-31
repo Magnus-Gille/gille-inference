@@ -66,6 +66,7 @@ import {
   askJobToolDefs,
   isAskJobToolName,
   runAskJobTool,
+  runAskWithWait,
   type AskJobStoreHandle,
 } from "./mcp-ask-jobs.js";
 export {
@@ -1421,6 +1422,8 @@ export interface ToolCallContext {
    * unchanged). Also run after admission, immediately before dispatch.
    */
   jobStillAuthorized?: () => boolean;
+  /** INFER-801: the same check for a single ask that may turn into a job: a token refreshed while it waits must not refuse it. */
+  askStillAuthorized?: () => boolean;
   /** INFER-575: final synchronous deadline/abort check immediately before fetch. */
   jobBeforeDispatch?: () => boolean;
   /** INFER-573: this gateway instance's async job store; absent = job tools unavailable. */
@@ -1738,7 +1741,7 @@ async function callTool(
       // attachments, re-checks its exact credential; the latter also re-checks the grant is unchanged.
       ...(ctx.signal !== undefined || ctx.jobStillAuthorized !== undefined || (filesAccess?.mode === "key" && files !== undefined && files.length > 0) ? {
         // A lookup that throws propagates, so the refund cause can tell it from a revoked key.
-        stillAuthorized: () => (ctx.jobStillAuthorized !== undefined ? ctx.jobStillAuthorized() : askBatchCredentialStillValid(ctx.principal))
+        stillAuthorized: () => (ctx.jobStillAuthorized ?? ctx.askStillAuthorized ?? (() => askBatchCredentialStillValid(ctx.principal)))()
           && (filesAccess?.mode !== "key" || files === undefined || files.length === 0
             || JSON.stringify(getKeyFileRootsByHash(ctx.principal.keyHash)) === JSON.stringify(filesAccess.roots)),
       } : {}),
@@ -1969,7 +1972,10 @@ export async function handleMcpPost(rawBody: string, res: ServerResponse, ctx: T
     if (canWatch && !abort.signal.aborted) res.once("close", onClose);
     let out: Awaited<ReturnType<typeof callTool>>;
     try {
-      out = await callTool(name, toolArgs, name === "ask_batch"
+      // INFER-801: only a caller's own single ask may turn into a job; batch and job tasks may not.
+      out = name === "ask" ? await runAskWithWait(toolArgs, { ...ctx, clientClosed: abort.signal }, {
+        callTool, askBatchEntry, askBatchNotRunMeta: ASK_BATCH_NOT_RUN_META, badRequestTrace, faultClass,
+      }) : await callTool(name, toolArgs, name === "ask_batch"
         ? { ...ctx, signal: ctx.signal ?? abort.signal }
         : { ...ctx, clientClosed: abort.signal });
     } finally {

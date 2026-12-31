@@ -7,6 +7,7 @@
  */
 
 import { describe, it, expect, beforeAll, afterAll } from "vitest";
+import { execFile } from "node:child_process";
 import { createServer, type Server, type IncomingMessage, type ServerResponse } from "node:http";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -607,6 +608,49 @@ describe("hs-cli — 502 upstream_unavailable with NO Retry-After (L1)", () => {
     // retryAfter should be absent (no Retry-After header was sent)
     expect(err.retryAfter).toBeUndefined();
   });
+});
+
+describe("hs-cli — backend failures sent as 503 behind Cloudflare (INFER-804)", () => {
+  it.each([
+    ["upstream_unavailable", "Backend unavailable: "],
+    ["upstream_model_mismatch", "Backend unavailable: "],
+    ["upstream_timeout", "Backend timeout: "],
+    ["server_busy", "Server busy: "],
+  ])("labels a 503 %s by its code", async (code, label) => {
+    const server = createServer((_req, res) => {
+      res.writeHead(503, { "content-type": "application/json" });
+      res.end(JSON.stringify({ error: { message: "m", type: "server_error", code } }));
+    });
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+    try {
+      const home = mkdtempSync(join(tmpdir(), "hs-test-"));
+      saveConfig({ baseUrl: `http://127.0.0.1:${(server.address() as { port: number }).port}`, key: "hs_test" }, join(home, ".config", "hs"));
+      const stderr = await new Promise<string>((resolve) => {
+        execFile(process.execPath, ["client/hs.mjs", "ask", "hello", "--model", "m"], { env: { PATH: process.env["PATH"], HOME: home } }, (_e, _out, err) => resolve(err));
+      });
+      expect(stderr).toContain(label);
+    } finally {
+      await new Promise((r) => server.close(r));
+    }
+  });
+});
+
+it("hs still says that a streamed answer was cut off when the model did not match", async () => {
+  const server = createServer((_req, res) => {
+    res.writeHead(200, { "content-type": "text/event-stream" });
+    res.end('data: {"choices":[{"delta":{"content":"par"}}]}\n\ndata: {"error":{"message":"m","type":"server_error","code":"upstream_model_mismatch"}}\n\n');
+  });
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+  try {
+    const home = mkdtempSync(join(tmpdir(), "hs-test-"));
+    saveConfig({ baseUrl: `http://127.0.0.1:${(server.address() as { port: number }).port}`, key: "hs_test" }, join(home, ".config", "hs"));
+    const stderr = await new Promise<string>((resolve) => {
+      execFile(process.execPath, ["client/hs.mjs", "ask", "hello", "--model", "m"], { env: { PATH: process.env["PATH"], HOME: home } }, (_e, _out, err) => resolve(err));
+    });
+    expect(stderr).toContain("Stream truncated: ");
+  } finally {
+    await new Promise((r) => server.close(r));
+  }
 });
 
 describe("hs-cli — config loading", () => {
