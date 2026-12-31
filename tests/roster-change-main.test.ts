@@ -194,7 +194,11 @@ describe("roster-change --dry-run for the PyTorch Nimble release (INFER-731)", (
   });
 });
 
+const DEPLOYED_ROUTES = "/home/magnus/home-server-eval/docs/m5-routing.json";
+const putRoutes = (model: string | null): void => put(DEPLOYED_ROUTES, JSON.stringify({ routing: { sql: { model }, classify: { model: "other" } } }));
+
 describe("roster-change --remove (INFER-750)", () => {
+  beforeEach(() => putRoutes(null));
   const putRemoval = (...models: string[]): void =>
     put(join(host.root, "roster.json"), JSON.stringify({ ticket: "INFER-750", action: "remove", models, windowSeconds: 1800 }));
   const TWO = `${LIVE_TEXT}  "gone-1":\n    cmd: /bin/gone\n    ttl: 60\n`;
@@ -215,6 +219,8 @@ describe("roster-change --remove (INFER-750)", () => {
     ["a model the config names elsewhere", () => put(LIVE_CONFIG, `hooks:\n  preload: [gone-1]\n${TWO}`), /still names/],
     ["an interrupted promotion", () => put(`${LIVE_CONFIG}.promote.pending`, `${BACKUP_ID}\n`), /earlier promotion was interrupted/],
     ["a stopped tunnel", () => { host.units["cloudflared.service"]!.active = "failed"; }, /cloudflared\.service is failed/],
+    ["a model the gateway still routes to", () => putRoutes("gone-1"), /still sends sql to gone-1/],
+    ["an unreadable routing table", () => fs.rmSync(DEPLOYED_ROUTES), /routing table cannot be read/],
   ])("refuses %s", async (_name, disturb, want) => {
     putRemoval("gone-1");
     put(LIVE_CONFIG, TWO);
@@ -229,6 +235,7 @@ describe("roster-change --remove real run, before the window (INFER-750)", () =>
   const TWO = `${LIVE_TEXT}  "gone-1":\n    cmd: /bin/gone\n    ttl: 60\n`;
   const start = (leftMs = 1800_000): Promise<void> => runMain("--remove", "--window-end", utc(Date.now() + leftMs), "--run-id", "r1");
   beforeEach(() => {
+    putRoutes(null);
     put(join(host.root, "roster.json"), JSON.stringify({ ticket: "INFER-750", action: "remove", models: ["gone-1"], windowSeconds: 1800 }));
     put(LIVE_CONFIG, TWO);
   });

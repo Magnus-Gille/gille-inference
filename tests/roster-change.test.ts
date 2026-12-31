@@ -6,6 +6,7 @@ import { join } from "node:path";
 
 import { describe, expect, it, vi } from "vitest";
 
+import { initializeConstitutionalRouteDatabase } from "../src/homeserver/constitutional-route-database.js";
 import { PromotionRolledBackError, renderManualEntry, type GufoServingSpec, type LlamaServingSpec } from "../src/homeserver/manual-promotion.js";
 import type { HostSample, ProtectedUnitState } from "../src/homeserver/gate-b-calibration.js";
 import type { MaintenanceWindowOpeningEvidence } from "../src/homeserver/maintenance-window-client.js";
@@ -46,6 +47,7 @@ import {
   llamaPinProblems,
   LLAMASWAP_ORIGIN,
   ownerGitEnv,
+  activeRouteProblem,
   readResidentSets,
   type RosterRecoverWindowDeps,
   type RosterRecoverWindowParams,
@@ -233,6 +235,22 @@ describe("removal config (INFER-750)", () => {
     expect(summary).toContain("- Config before the change: manual-promotion-backup-x.yaml");
     expect(summary).toContain("- Action: remove (weights and runtime stay on disk)");
     expect(summary).toContain("- Removed: yes");
+  });
+});
+
+describe("activeRouteProblem (INFER-773)", () => {
+  it("reads the adopted database that gateway.env names, and refuses one it cannot read", () => {
+    const dir = mkdtempSync(join(tmpdir(), "routes-"));
+    try {
+      const path = join(dir, "m5-routing.db");
+      const env = `HOMESERVER_ROUTING_TABLE_PATH=${path}\n`;
+      initializeConstitutionalRouteDatabase(path, JSON.stringify({ routing: { sql: { model: "gone-1" }, rewrite: { model: null } } }));
+      expect(activeRouteProblem(["gone-2", "gone-1"], env)).toMatch(/still sends sql to gone-1;/);
+      expect(activeRouteProblem(["gone-2"], env)).toBeNull();
+      expect(activeRouteProblem(["gone-2"], `${env}HOMESERVER_ROUTING_TABLE_PATH=${path}.absent\n`)).toMatch(/cannot be read/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
 
@@ -687,6 +705,8 @@ describe("executeRosterWindow state machine (INFER-609)", () => {
     promote?: RosterWindowDeps["promoteTransactionally"];
     /** Remove these models instead of changing the CONFIG entry (INFER-750). */
     removeModels?: string[];
+    /** What the gateway's routing table says inside the window (INFER-773). */
+    routed?: string;
     remove?: RosterWindowDeps["removeTransactionally"];
     /** Change the resident sets instead (INFER-746), from `liveSets`. */
     residents?: string[][];
@@ -812,6 +832,7 @@ describe("executeRosterWindow state machine (INFER-609)", () => {
       removeTransactionally,
       residentsTransactionally,
       readResidentSets: () => liveSets,
+      activeRouteProblem: () => opts.routed ?? null,
       promotionPending: () => opts.pendingAfterFail ?? false,
       readUnits: async (units) => {
         readUnitsCalls++;
@@ -1113,6 +1134,9 @@ describe("executeRosterWindow state machine (INFER-609)", () => {
     const unlisted = harness({ ...batch, modelsListed: [PREV_MODEL, "gone-1"] });
     expect(await unlisted.run()).toMatchObject({ verdict: "NO-GO", mutated: false, windowClosed: true });
     expect(unlisted.removeTransactionally).not.toHaveBeenCalled();
+    const routed = harness({ ...batch, routed: "the gateway's routing table still sends sql to gone-2" });
+    expect(await routed.run()).toMatchObject({ verdict: "NO-GO", mutated: false, windowClosed: true, childError: expect.stringContaining("still sends sql") as string });
+    expect(routed.removeTransactionally).not.toHaveBeenCalled();
     const left = harness({ ...batch, removeAttestation: (key) => { if (key === "gone-1") throw new Error("EROFS"); } });
     expect(await left.run()).toMatchObject({ verdict: "NO-GO", promoted: true, attestationRemoved: false });
     expect(left.removeAttestation).toHaveBeenCalledWith("gone-2");

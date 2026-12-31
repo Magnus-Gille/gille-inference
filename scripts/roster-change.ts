@@ -140,6 +140,7 @@ import {
   type RosterResidentsConfig,
   type RosterServingSpec,
 } from "../src/homeserver/roster-change.js";
+import { loadRoutingTable } from "../src/homeserver/routing-table.js";
 import { rootOnlyPathProblem, writableByOthers } from "../src/homeserver/root-only-path.js";
 import { assertKeyShape, checkKey, keyCheckProblems, readMaintenanceKey, type KeyCheck } from "./gate-b-calibration.js";
 import { gateBWarmupRequest } from "../src/homeserver/strix-residency.js";
@@ -830,6 +831,8 @@ export interface RosterWindowDeps {
   residentsTransactionally: typeof residentsTransactionally;
   /** The resident sets in the llama-swap config on disk right now (INFER-746). */
   readResidentSets: () => string[][];
+  /** Why these models may not leave the roster: the gateway's routing table still sends work to one (INFER-773). */
+  activeRouteProblem: (models: readonly string[]) => string | null;
   promotionPending: () => boolean;
   readUnits: (units: readonly string[]) => Promise<ProtectedUnitState[]>;
   readSample: () => Promise<HostSample>;
@@ -954,6 +957,9 @@ export async function executeRosterWindow(
       const listed = await listedModels(fetchImpl);
       const unlisted = removal.models.find((model) => !listed.includes(model));
       if (unlisted !== undefined) throw new GateBAbort(`llama-swap does not list ${unlisted}; it does not run the config on disk`);
+      // A route may have been adopted since the preflight looked.
+      const routed = deps.activeRouteProblem(removal.models);
+      if (routed !== null) throw new GateBAbort(routed);
     }
     if (change?.config.requireToolChoiceNoneStrip === true) {
       const res = await fetchImpl(`${gatewayOrigin}/admin/maintenance/window`, {
@@ -1471,6 +1477,22 @@ export function readResidentSets(configPath: string = PROMOTION_DEFAULTS.configP
   }
 }
 
+/**
+ * INFER-773: the gateway keeps following its routing table after a removal, so none of its routes may name
+ * a model that goes. That is the adopted database when gateway.env names one, otherwise the deployed JSON.
+ * Checked whether or not routing by table is switched on; a table that cannot be read refuses too.
+ */
+export function activeRouteProblem(models: readonly string[], envText: string): string | null {
+  const path = lastEnvValue(envText, "HOMESERVER_ROUTING_TABLE_PATH") ?? join(dirname(GATEWAY_DEPLOYED_COMMIT_PATH), "docs/m5-routing.json");
+  try {
+    const routes = Object.entries(loadRoutingTable(path).routing).filter(([, route]) => route?.model != null && models.includes(route.model));
+    if (routes.length === 0) return null;
+    return `the gateway's routing table still sends ${routes.map(([task, route]) => `${task} to ${route.model}`).join(", ")}; adopt a reviewed table without it first`;
+  } catch {
+    return "the gateway's routing table cannot be read, so a route to a removed model cannot be ruled out";
+  }
+}
+
 /** Read-only checks of a change without a spec: the live config can take it, and the host is as healthy as any change requires. */
 async function staticConfigProblems(config: RosterRemoveConfig | RosterResidentsConfig, configSha256: string, gatewayOrigin: string, envText: string): Promise<{
   problems: string[];
@@ -1499,6 +1521,10 @@ async function staticConfigProblems(config: RosterRemoveConfig | RosterResidents
   } catch (err) {
     // Written by our own guard: it names the model id and line numbers, never the config's content.
     problems.push(err instanceof Error ? err.message : "the live config cannot take the change");
+  }
+  if (config.action === "remove") {
+    const routed = activeRouteProblem(config.models, envText);
+    if (routed !== null) problems.push(routed);
   }
   // The gateway may never count on models staying loaded together that llama-swap would evict.
   if (config.action === "residents") try {
@@ -1691,6 +1717,7 @@ async function runWindow(
       removeTransactionally,
       residentsTransactionally,
       readResidentSets,
+      activeRouteProblem: (models) => activeRouteProblem(models, readFileSync(GATEWAY_ENV, "utf8")),
       promotionPending,
       readUnits,
       readSample,

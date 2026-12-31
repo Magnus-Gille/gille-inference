@@ -100,12 +100,10 @@ backup, rollback, restoration and `roster recover` are the same as for a change.
   the runner died before writing a receipt and the entry is already gone from the live config),
   a rerun refuses because the entries are already gone. Run `op roster remove abort`, then delete
   `/etc/gille-inference/attestations/<model>.json` for each removed model as root with the owner's approval.
-- **Check the live routing table before the run.** The tool does not. If `gateway.env` has
-  `HOMESERVER_USE_ROUTING_TABLE=on`, read the table the gateway uses: the adopted
-  `/var/lib/gille-inference/routing/m5-routing.db` when `HOMESERVER_ROUTING_TABLE_PATH` names it, otherwise
-  `docs/m5-routing.json` in the deployed tree. If a route still names one of the models, stop and adopt a
-  reviewed replacement first ([micro-routing](./constitutional-micro-routing.md)): a deploy keeps the adopted
-  table, and the gateway would go on sending work to a model that is gone.
+- **It refuses while the gateway's routing table names one of the models**, in the dry run and again inside the
+  window, whether or not `HOMESERVER_USE_ROUTING_TABLE` is on. It reads the adopted database when `gateway.env`
+  sets `HOMESERVER_ROUTING_TABLE_PATH`, otherwise `docs/m5-routing.json` in the deployed tree. Adopt a reviewed
+  replacement first ([micro-routing](./constitutional-micro-routing.md)): a deploy keeps the adopted table.
 - In the same pull request as `remove.json`, add the models to `RETIRED_MODEL_IDS` in
   `src/homeserver/routing-table-generator.ts`: their old evidence must not win a route. Take an id out again if
   the model comes back, or it is never routed.
