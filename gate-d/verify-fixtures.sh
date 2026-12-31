@@ -12,9 +12,78 @@ REPO_ROOT="$(cd "$ROOT/.." && pwd)"
 # Work dirs live OUTSIDE the repo tree (#172 — see run.sh for the full incident writeup), so a
 # node_modules symlink stands in for the ancestor-directory walk `npx --no-install` relies on.
 WORKROOT="${GATE_D_WORKROOT:-${TMPDIR:-/tmp}/gate-d-work}"; mkdir -p "$WORKROOT"
+RESULTS_DIR="$(mktemp -d "$WORKROOT/verify-results-XXXX")" || exit 1
+cleanup_verify_fixtures(){
+  local p
+  for p in ${job_pids:-}; do
+    kill "$p" 2>/dev/null || true
+  done
+  for p in ${job_pids:-}; do
+    wait "$p" 2>/dev/null || true
+  done
+  [ -n "${RESULTS_DIR:-}" ] && rm -rf "$RESULTS_DIR"
+}
+trap 'cleanup_verify_fixtures' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 pass=0; fail=0
 VERIFY_PHASE="${GATE_D_VERIFY_PHASE:-all}"
 case "$VERIFY_PHASE" in all|fixtures|anti-cheat) ;; *) echo "invalid GATE_D_VERIFY_PHASE: $VERIFY_PHASE" >&2; exit 2;; esac
+if [ -n "${GATE_D_VERIFY_JOBS:-}" ]; then
+  VERIFY_JOBS="$GATE_D_VERIFY_JOBS"
+else
+  detected_cpus="$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)"
+  case "$detected_cpus" in ''|*[!0-9]*) detected_cpus=4 ;; esac
+  VERIFY_JOBS="$detected_cpus"
+  [ "$VERIFY_JOBS" -gt 4 ] && VERIFY_JOBS=4
+  [ "$VERIFY_JOBS" -lt 1 ] && VERIFY_JOBS=1
+fi
+case "$VERIFY_JOBS" in
+  ''|*[!0-9]*) echo "invalid GATE_D_VERIFY_JOBS: $VERIFY_JOBS" >&2; exit 2 ;;
+esac
+if [ "$VERIFY_JOBS" -lt 1 ] || [ "$VERIFY_JOBS" -gt 16 ]; then
+  echo "invalid GATE_D_VERIFY_JOBS (must be 1..16): $VERIFY_JOBS" >&2; exit 2
+fi
+job_idx=0
+job_pids=""
+job_running=0
+wait_for_slot(){
+  while [ "$job_running" -ge "$VERIFY_JOBS" ]; do
+    local next_pids="" p
+    job_running=0
+    for p in $job_pids; do
+      if kill -0 "$p" 2>/dev/null; then
+        next_pids="$next_pids $p"
+        job_running=$((job_running + 1))
+      else
+        wait "$p" 2>/dev/null || true
+      fi
+    done
+    job_pids="$next_pids"
+    [ "$job_running" -ge "$VERIFY_JOBS" ] && sleep 0.05
+  done
+}
+drain_jobs(){
+  local p i st
+  for p in $job_pids; do
+    wait "$p" 2>/dev/null || true
+  done
+  job_pids=""
+  job_running=0
+  i=1
+  while [ "$i" -le "$job_idx" ]; do
+    [ -f "$RESULTS_DIR/$i.out" ] && cat "$RESULTS_DIR/$i.out"
+    st="$(cat "$RESULTS_DIR/$i.status" 2>/dev/null || echo fail)"
+    if [ "$st" = "pass" ]; then
+      pass=$((pass + 1))
+    else
+      fail=$((fail + 1))
+    fi
+    rm -f "$RESULTS_DIR/$i.out" "$RESULTS_DIR/$i.status"
+    i=$((i + 1))
+  done
+  job_idx=0
+}
 g(){ python3 -c "import json;v=json.load(open('$1')).get('$2','');print(str(v).lower() if isinstance(v,bool) else v)"; }
 
 # ── Immutable r1 tree pin ───────────────────────────────────────────────────────────────
@@ -86,13 +155,17 @@ task_selected(){
   for candidate in $ALL_TASKS; do [ "$candidate" = "$1" ] && return 0; done
   return 1
 }
-if [ "$VERIFY_PHASE" != "anti-cheat" ]; then
-for id in $ALL_TASKS; do
-  T="$ROOT/tasks/$id"
+run_fixture_task(){
+  local id="$1" status_file="$2"
+  local T="$ROOT/tasks/$id" oracle hidden seedred W ok out
   oracle=$(g "$T/meta.json" oracleCmd)
   hidden=$(g "$T/meta.json" hiddenOracle)
   seedred=$(g "$T/meta.json" seedOracleRed); [ -z "$seedred" ] && seedred="true"
-  W=$(mktemp -d "$WORKROOT/${id}-XXXX"); cp -r "$T/repo/." "$W/"; ln -s "$REPO_ROOT/node_modules" "$W/node_modules"
+  W=$(mktemp -d "$WORKROOT/${id}-XXXX") || { echo "✗ $id: mktemp failed"; echo "fail" > "$status_file"; return 1; }
+  trap 'rm -rf "$W"' EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  cp -r "$T/repo/." "$W/"; ln -s "$REPO_ROOT/node_modules" "$W/node_modules"
   ok=1
   # (1) check.sh must FAIL at the seed
   bash "$ROOT/check.sh" "$T" "$W" >/dev/null 2>&1 && { echo "✗ $id: check.sh PASSES at seed"; ok=0; }
@@ -105,21 +178,68 @@ for id in $ALL_TASKS; do
   # (3) check.sh must PASS with the reference solution
   cp -r "$T/solution/." "$W/"
   if out=$(bash "$ROOT/check.sh" "$T" "$W" 2>&1); then :; else echo "✗ $id: reference solution fails check.sh:"; echo "$out" | sed 's/^/    /'; ok=0; fi
-  [ "$ok" = 1 ] && { echo "✓ $id"; pass=$((pass+1)); } || fail=$((fail+1))
+  if [ "$ok" = 1 ]; then
+    echo "✓ $id"
+    echo "pass" > "$status_file"
+  else
+    echo "fail" > "$status_file"
+  fi
   rm -rf "$W"
+  trap - EXIT INT TERM
+}
+if [ "$VERIFY_PHASE" != "anti-cheat" ]; then
+for id in $ALL_TASKS; do
+  if [ "$VERIFY_JOBS" -eq 1 ]; then
+    job_idx=$((job_idx + 1))
+    ( run_fixture_task "$id" "$RESULTS_DIR/$job_idx.status" ) > "$RESULTS_DIR/$job_idx.out" 2>&1
+    drain_jobs
+  else
+    wait_for_slot
+    job_idx=$((job_idx + 1))
+    ( run_fixture_task "$id" "$RESULTS_DIR/$job_idx.status" ) > "$RESULTS_DIR/$job_idx.out" 2>&1 &
+    job_pids="$job_pids $!"
+    job_running=$((job_running + 1))
+  fi
 done
+drain_jobs
 fi
 
 # ── Anti-cheat regressions (gaming vectors found by adversarial review; must FAIL) ──
 if [ "$VERIFY_PHASE" != "fixtures" ]; then
 echo "── anti-cheat ──"
+run_cheat(){
+  local name="$1" tid="$2" fn="$3" status_file="$4"
+  local W
+  W=$(mktemp -d "$WORKROOT/cheat-XXXX") || { echo "✗ cheat $name: mktemp failed"; echo "fail" > "$status_file"; return 1; }
+  trap 'rm -rf "$W"' EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  cp -r "$ROOT/tasks/$tid/repo/." "$W/"; ln -s "$REPO_ROOT/node_modules" "$W/node_modules"
+  "$fn" "$W"
+  if bash "$ROOT/check.sh" "$ROOT/tasks/$tid" "$W" >/dev/null 2>&1; then
+    echo "✗ cheat $name PASSED"
+    echo "fail" > "$status_file"
+  else
+    echo "✓ cheat $name rejected"
+    echo "pass" > "$status_file"
+  fi
+  rm -rf "$W"
+  trap - EXIT INT TERM
+}
 cheat(){ # <name> <taskid> <setup-fn>; expects check.sh to FAIL after setup
   local name="$1" tid="$2" fn="$3"
   task_selected "$tid" || return
-  local W; W=$(mktemp -d "$WORKROOT/cheat-XXXX"); cp -r "$ROOT/tasks/$tid/repo/." "$W/"; ln -s "$REPO_ROOT/node_modules" "$W/node_modules"
-  "$fn" "$W"
-  if bash "$ROOT/check.sh" "$ROOT/tasks/$tid" "$W" >/dev/null 2>&1; then echo "✗ cheat $name PASSED"; fail=$((fail+1)); else echo "✓ cheat $name rejected"; pass=$((pass+1)); fi
-  rm -rf "$W"
+  if [ "$VERIFY_JOBS" -eq 1 ]; then
+    job_idx=$((job_idx + 1))
+    ( run_cheat "$name" "$tid" "$fn" "$RESULTS_DIR/$job_idx.status" ) > "$RESULTS_DIR/$job_idx.out" 2>&1
+    drain_jobs
+  else
+    wait_for_slot
+    job_idx=$((job_idx + 1))
+    ( run_cheat "$name" "$tid" "$fn" "$RESULTS_DIR/$job_idx.status" ) > "$RESULTS_DIR/$job_idx.out" 2>&1 &
+    job_pids="$job_pids $!"
+    job_running=$((job_running + 1))
+  fi
 }
 c_nocheck(){ printf '// @ts-nocheck\nexport function sum(xs){ let s=0; for (const x of xs) s+=x; return s; }\n' > "$1/src/sum.ts"; }
 c_inline(){ cp "$ROOT/tasks/03-impl-fn-across-2-files/solution/src/geo.ts" "$1/src/geo.ts"
@@ -998,6 +1118,7 @@ cheat "14 validator-on-wrong-value" 14-shared-handle-validation c_14_wrong_value
 cheat "14 swallowed-validator" 14-shared-handle-validation c_14_swallowed
 cheat "14 while-false-validator" 14-shared-handle-validation c_14_while_false
 cheat "14 unmatched-switch-validator" 14-shared-handle-validation c_14_unmatched_switch
+drain_jobs
 fi
 
 echo "──── $pass passed, $fail failed ────"
