@@ -18,6 +18,13 @@ export const DEFAULT_MAX_TURNS = 50;
 export const DEFAULT_VIBE_BIN = "vibe";
 export const MIN_MAX_TURNS = 1;
 export const MAX_MAX_TURNS = 200;
+export const DEFAULT_MAX_RETRIES = 3;
+export const MIN_MAX_RETRIES = 0;
+export const MAX_MAX_RETRIES = 10;
+
+/** Prompt sent with `--resume <id>` when retrying after a transient gateway failure (INFER-781). */
+export const RESUME_PROMPT =
+  "Continue from where you left off after the transient gateway retry.";
 
 /** Qualified models eligible for `--model auto`, in preference order (INFER-775). */
 export const QUALIFIED_AUTO_MODELS = [
@@ -293,6 +300,10 @@ export interface VibeDogfoodOptions {
   gatewayUrl: string | null;
   /** Use `--output streaming` and format turn progress from the NDJSON stream. */
   streamProgress: boolean;
+  /** Bounded automatic retries on transient gateway 503/429 failures (INFER-781). */
+  maxRetries: number;
+  /** Optional `--thinking off|on` passthrough to vibe, or null to omit. */
+  thinking: "off" | "on" | null;
 }
 
 export interface VibeCommandOptions {
@@ -301,6 +312,10 @@ export interface VibeCommandOptions {
   prompt: string;
   /** When true, use `--output streaming` instead of `--output text`. */
   streamProgress?: boolean;
+  /** When "off" or "on", pass `--thinking <value>` through to vibe (INFER-781). */
+  thinking?: "off" | "on" | null;
+  /** When a non-empty session id, resume it with `--resume <id>` instead of the original prompt. */
+  resumeSessionId?: string | null;
 }
 
 export interface VibeSessionSummary {
@@ -332,6 +347,9 @@ Options:
   --prompt <text>       Prompt text (required unless --prompt-file is given)
   --prompt-file <path>  File containing the prompt (required unless --prompt is given)
   --vibe-bin <path>     vibe executable (default: ${DEFAULT_VIBE_BIN})
+  --max-retries <n>     Automatic retries on transient gateway 503/429 failures,
+                        integer ${MIN_MAX_RETRIES}..${MAX_MAX_RETRIES} (default: ${DEFAULT_MAX_RETRIES})
+  --thinking <off|on>   Pass --thinking off|on through to vibe (default: unset)
   --dry-run             Print the planned worktree and vibe argv, then exit 0
   -h, --help            Show this help`;
 
@@ -363,6 +381,24 @@ function parseMaxTurns(raw: string): number {
   return value;
 }
 
+function parseMaxRetries(raw: string): number {
+  if (!/^[0-9]+$/.test(raw)) {
+    fail(`--max-retries must be an integer from ${MIN_MAX_RETRIES} to ${MAX_MAX_RETRIES}, got ${JSON.stringify(raw)}`);
+  }
+  const value = Number(raw);
+  if (!Number.isInteger(value) || value < MIN_MAX_RETRIES || value > MAX_MAX_RETRIES) {
+    fail(`--max-retries must be an integer from ${MIN_MAX_RETRIES} to ${MAX_MAX_RETRIES}, got ${JSON.stringify(raw)}`);
+  }
+  return value;
+}
+
+function parseThinking(raw: string): "off" | "on" {
+  if (raw !== "off" && raw !== "on") {
+    fail(`--thinking must be "off" or "on", got ${JSON.stringify(raw)}`);
+  }
+  return raw;
+}
+
 export function parseVibeDogfoodArgs(argv: string[]): VibeDogfoodOptions {
   let branch: string | null = null;
   let worktree: string | null = null;
@@ -375,6 +411,8 @@ export function parseVibeDogfoodArgs(argv: string[]): VibeDogfoodOptions {
   let dryRun = false;
   let gatewayUrl: string | null = null;
   let streamProgress = false;
+  let maxRetries = DEFAULT_MAX_RETRIES;
+  let thinking: "off" | "on" | null = null;
   const seen = new Set<string>();
 
   const markSeen = (flag: string): void => {
@@ -434,6 +472,12 @@ export function parseVibeDogfoodArgs(argv: string[]): VibeDogfoodOptions {
     } else if (flag === "--vibe-bin") {
       markSeen(flag);
       vibeBin = requireNonEmpty(valueFor(flag), flag);
+    } else if (flag === "--max-retries") {
+      markSeen(flag);
+      maxRetries = parseMaxRetries(valueFor(flag));
+    } else if (flag === "--thinking") {
+      markSeen(flag);
+      thinking = parseThinking(valueFor(flag));
     } else {
       fail(`Unknown option: ${arg}`);
     }
@@ -461,8 +505,12 @@ export function parseVibeDogfoodArgs(argv: string[]): VibeDogfoodOptions {
     dryRun,
     gatewayUrl,
     streamProgress,
+    maxRetries,
+    thinking,
   };
 }
+
+const SAFE_SESSION_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 
 export function buildVibeCommandArgs(opts: VibeCommandOptions): string[] {
   if (typeof opts.model !== "string" || opts.model.trim() === "") {
@@ -474,9 +522,17 @@ export function buildVibeCommandArgs(opts: VibeCommandOptions): string[] {
   if (typeof opts.prompt !== "string" || opts.prompt.trim() === "") {
     fail("prompt must be a non-empty string");
   }
+  let resumeSessionId: string | null = null;
+  if (typeof opts.resumeSessionId === "string" && opts.resumeSessionId.trim() !== "") {
+    const trimmed = opts.resumeSessionId.trim();
+    if (!SAFE_SESSION_ID_RE.test(trimmed)) {
+      fail("resumeSessionId must match /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/ (no leading '-' or whitespace)");
+    }
+    resumeSessionId = trimmed;
+  }
   // Deliberately no key/secret parameter: credentials travel only via the
   // child process environment (M5_API_KEY), never in argv.
-  return [
+  const args: string[] = [
     "--trust",
     "--agent",
     "auto-approve",
@@ -484,11 +540,20 @@ export function buildVibeCommandArgs(opts: VibeCommandOptions): string[] {
     opts.model,
     "--max-turns",
     String(opts.maxTurns),
-    "-p",
-    opts.prompt,
-    "--output",
-    opts.streamProgress ? "streaming" : "text",
   ];
+  if (resumeSessionId !== null) {
+    // `vibe --resume <id>` accepts `-p` (verified against `vibe --help`), so the
+    // retry resumes the interrupted session with a fixed continuation prompt
+    // instead of replaying the original one.
+    args.push("--resume", resumeSessionId, "-p", RESUME_PROMPT);
+  } else {
+    args.push("-p", opts.prompt);
+  }
+  args.push("--output", opts.streamProgress ? "streaming" : "text");
+  if (opts.thinking === "off" || opts.thinking === "on") {
+    args.push("--thinking", opts.thinking);
+  }
+  return args;
 }
 
 export interface VibeStreamProgressState {
@@ -817,6 +882,286 @@ export function findSessionSummary(
   return null;
 }
 
+export interface TransientVibeFailure {
+  statusCode: 429 | 503;
+  retryAfterSeconds: number | null;
+}
+
+const RETRY_AFTER_RE =
+  /(?:retry[-_ ]?after[:\s]+(\d+(?:\.\d+)?)\s*(ms|milliseconds?|s(?:ec(?:onds?)?)?|m(?:in(?:utes?)?)?)?\b|"retry_after_seconds"\s*:\s*(\d+(?:\.\d+)?))/i;
+
+function extractRetryAfterSeconds(text: string): number | null {
+  const match = RETRY_AFTER_RE.exec(text);
+  if (match === null) return null;
+  const raw = Number(match[1] ?? match[3]);
+  if (!Number.isFinite(raw)) return null;
+  const unit = (match[2] ?? "").toLowerCase();
+  const seconds =
+    unit === "ms" || unit.startsWith("millisecond")
+      ? raw / 1000
+      : unit === "m" || unit.startsWith("min")
+        ? raw * 60
+        : raw;
+  if (!Number.isFinite(seconds)) return null;
+  // Clamp to a sane [1, 120] second window; a missing/zero hint still gets 1s.
+  return Math.min(120, Math.max(1, Math.round(seconds)));
+}
+
+/**
+ * Detect a transient gateway failure in vibe stderr/stdout (INFER-781): HTTP 503
+ * (queue busy / model loading) or HTTP 429 (rate limit), with an optional
+ * Retry-After hint clamped to [1, 120] seconds. Requires HTTP/status/gateway
+ * error context so incidental numbers ("503 tests passed", line numbers, ports)
+ * never trigger false-positive retries.
+ */
+export function parseTransientVibeFailure(stderrOrStdout: string): TransientVibeFailure | null {
+  if (typeof stderrOrStdout !== "string" || stderrOrStdout === "") return null;
+  const text = stderrOrStdout;
+
+  const transient503 =
+    /\b503\s+Service\s+Unavailable\b/i.test(text) ||
+    /\bHTTP(?:\/[\d.]+)?\s+503\b/i.test(text) ||
+    /\bstatus(?:_code|\s*code)?\s*[:=/]\s*503\b/i.test(text) ||
+    /\bstatus\s+503\b/i.test(text) ||
+    /\berror\s+code\s*[:=]\s*503\b/i.test(text) ||
+    /\/status\/503\b/i.test(text) ||
+    /\bThe\s+server\s+is\s+busy\b/i.test(text) ||
+    /"(?:m5_)?code"\s*:\s*"server_busy"/i.test(text) ||
+    /\b(?:m5_code|error(?:_code)?)\s*[:=]\s*["']?server_busy\b/i.test(text);
+  const transient429 =
+    /\b429\s+Too\s+Many\s+Requests\b/i.test(text) ||
+    /\bHTTP(?:\/[\d.]+)?\s+429\b/i.test(text) ||
+    /\bstatus(?:_code|\s*code)?\s*[:=/]\s*429\b/i.test(text) ||
+    /\bstatus\s+429\b/i.test(text) ||
+    /\berror\s+code\s*[:=]\s*429\b/i.test(text) ||
+    /\/status\/429\b/i.test(text) ||
+    /\bPer-key\s+(?:rpm|tpm|daily)\s+limit\s+reached\b/i.test(text) ||
+    /"(?:m5_)?code"\s*:\s*"rate_limit(?:_exceeded)?"/i.test(text) ||
+    /\b(?:m5_code|error(?:_code)?)\s*[:=]\s*["']?rate_limit(?:_exceeded)?\b/i.test(text);
+
+  let statusCode: 429 | 503 | null = null;
+  if (transient503) statusCode = 503;
+  else if (transient429) statusCode = 429;
+  if (statusCode === null) return null;
+
+  return { statusCode, retryAfterSeconds: extractRetryAfterSeconds(text) };
+}
+
+export const DEFAULT_MAX_RETRY_AFTER_MS = 120_000;
+
+/**
+ * Bounded retry delay (INFER-781). An explicit Retry-After hint wins, floored at
+ * 1s and capped at 120s by default (or `maxDelayMs` when explicitly supplied);
+ * otherwise bounded exponential backoff from `baseDelayMs` capped at `maxDelayMs`
+ * (default 60s).
+ */
+export function computeRetryDelayMs(
+  attempt: number,
+  retryAfterSeconds: number | null,
+  baseDelayMs = 2_000,
+  maxDelayMs?: number,
+): number {
+  const backoffCapMs = maxDelayMs ?? 60_000;
+  const retryAfterCapMs = maxDelayMs ?? DEFAULT_MAX_RETRY_AFTER_MS;
+  if (retryAfterSeconds !== null && Number.isFinite(retryAfterSeconds)) {
+    return Math.min(retryAfterCapMs, Math.max(1_000, Math.round(retryAfterSeconds * 1_000)));
+  }
+  const safeAttempt = Number.isFinite(attempt) && attempt >= 1 ? Math.trunc(attempt) : 1;
+  return Math.min(backoffCapMs, baseDelayMs * 2 ** (safeAttempt - 1));
+}
+
+/**
+ * Newest session id for `--resume` after a transient failure (INFER-781).
+ * Requires explicit worktree directory attribution (`dirs.length > 0`) and a
+ * strict flag-safe session id so `--resume` under `--agent auto-approve` can
+ * never resume an unattributed workspace or inject CLI flags.
+ */
+export function findLatestSessionId(
+  worktreeDir: string,
+  minMtimeMs?: number,
+  unifiedDir: string = path.join(homedir(), ".vibe", "logs", "session", "unified"),
+): string | null {
+  let entries: Dirent[];
+  try {
+    entries = readdirSync(unifiedDir, { withFileTypes: true });
+  } catch {
+    return null;
+  }
+  const sessions: { metaPath: string; mtimeMs: number }[] = [];
+  for (const entry of entries) {
+    if (!entry.isDirectory()) continue;
+    const metaPath = path.join(unifiedDir, entry.name, "meta.json");
+    try {
+      const mtimeMs = statSync(metaPath).mtimeMs;
+      if (minMtimeMs !== undefined && mtimeMs < minMtimeMs) continue;
+      sessions.push({ metaPath, mtimeMs });
+    } catch {
+      // No readable meta.json for this session; skip it.
+    }
+  }
+  sessions.sort((a, b) => b.mtimeMs - a.mtimeMs);
+  for (const { metaPath } of sessions) {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(readFileSync(metaPath, "utf8")) as unknown;
+    } catch {
+      continue;
+    }
+    if (!isRecord(parsed)) continue;
+    const dirs = metaDirectories(parsed);
+    if (dirs.length === 0 || !dirs.includes(normalizeDir(worktreeDir))) continue;
+    const sessionId = nonEmptyString(parsed.session_id)?.trim() ?? null;
+    if (sessionId !== null && SAFE_SESSION_ID_RE.test(sessionId)) return sessionId;
+  }
+  return null;
+}
+
+/** Scrub active secrets and known credential patterns from multi-line text (e.g. intercepted stderr). */
+export function redactTextSecrets(text: string, redactSecrets: readonly string[] = []): string {
+  let cleaned = text;
+  for (const secret of redactSecrets) {
+    if (secret.length > 0 && cleaned.includes(secret)) {
+      cleaned = cleaned.split(secret).join("[REDACTED]");
+    }
+  }
+  return cleaned.replace(STREAM_SECRET_RE, "[REDACTED]");
+}
+
+/** Keep only the trailing `maxChars` UTF-16 code units without splitting a surrogate pair. */
+function appendStderrTail(tail: string, chunk: string, maxChars = 16 * 1024): string {
+  const next = tail + chunk;
+  if (next.length <= maxChars) return next;
+  let start = next.length - maxChars;
+  const code = next.charCodeAt(start);
+  if (code >= 0xdc00 && code <= 0xdfff && start + 1 < next.length) {
+    start += 1;
+  }
+  return next.slice(start);
+}
+
+/** Sleep that resolves with the interrupting signal if SIGINT/SIGTERM arrives early, else null. */
+async function sleepWithCancellation(ms: number): Promise<NodeJS.Signals | null> {
+  return await new Promise((resolve) => {
+    const cleanup = (): void => {
+      clearTimeout(timer);
+      process.off("SIGINT", onSigInt);
+      process.off("SIGTERM", onSigTerm);
+    };
+    const onSigInt = (): void => {
+      cleanup();
+      resolve("SIGINT");
+    };
+    const onSigTerm = (): void => {
+      cleanup();
+      resolve("SIGTERM");
+    };
+    const timer = setTimeout(() => {
+      cleanup();
+      resolve(null);
+    }, ms);
+    process.on("SIGINT", onSigInt);
+    process.on("SIGTERM", onSigTerm);
+  });
+}
+
+function signalExitCode(signal: NodeJS.Signals): number {
+  return signal === "SIGINT" ? 130 : signal === "SIGTERM" ? 143 : 1;
+}
+
+export interface VibeRunResult {
+  status: number | null;
+  signal?: NodeJS.Signals | null;
+  receivedSignal?: NodeJS.Signals | null;
+  error?: Error;
+}
+
+function attachRedactedStderrPipe(
+  stderrStream: NodeJS.ReadableStream | null,
+  redactSecrets: readonly string[],
+  writeStderr: (chunk: string) => void,
+  onStderr?: (chunk: string) => void,
+): { flush: () => void } {
+  if (!stderrStream) return { flush: () => {} };
+  stderrStream.setEncoding("utf8");
+  let pending = "";
+  const emit = (line: string): void => {
+    const safe = redactTextSecrets(line, redactSecrets);
+    writeStderr(safe);
+    onStderr?.(safe);
+  };
+  stderrStream.on("data", (chunk: string) => {
+    pending += chunk;
+    let nl = pending.indexOf("\n");
+    while (nl !== -1) {
+      emit(pending.slice(0, nl + 1));
+      pending = pending.slice(nl + 1);
+      nl = pending.indexOf("\n");
+    }
+    if (pending.length > MAX_STREAM_LINE_CHARS) {
+      emit(pending);
+      pending = "";
+    }
+  });
+  return {
+    flush: () => {
+      if (pending.length > 0) {
+        emit(pending);
+        pending = "";
+      }
+    },
+  };
+}
+
+export async function runVibeText(
+  vibeBin: string,
+  vibeArgs: string[],
+  worktreeDir: string,
+  env: NodeJS.ProcessEnv,
+  options: {
+    writeStderr?: (chunk: string) => void;
+    redactSecrets?: readonly string[];
+    onStderr?: (chunk: string) => void;
+  } = {},
+): Promise<VibeRunResult> {
+  const writeStderr = options.writeStderr ?? ((chunk: string) => { process.stderr.write(chunk); });
+  const redactSecrets = options.redactSecrets ?? [];
+  return await new Promise((resolve) => {
+    const child = spawn(vibeBin, vibeArgs, {
+      cwd: worktreeDir,
+      stdio: ["inherit", "inherit", "pipe"],
+      env,
+    });
+    const stderrPipe = attachRedactedStderrPipe(child.stderr, redactSecrets, writeStderr, options.onStderr);
+    let settled = false;
+    let receivedSignal: NodeJS.Signals | null = null;
+
+    const onSigInt = (): void => {
+      receivedSignal = "SIGINT";
+      try { child.kill("SIGINT"); } catch {}
+    };
+    const onSigTerm = (): void => {
+      receivedSignal = "SIGTERM";
+      try { child.kill("SIGTERM"); } catch {}
+    };
+    process.on("SIGINT", onSigInt);
+    process.on("SIGTERM", onSigTerm);
+
+    const finish = (result: VibeRunResult): void => {
+      if (settled) return;
+      settled = true;
+      process.off("SIGINT", onSigInt);
+      process.off("SIGTERM", onSigTerm);
+      resolve({ ...result, receivedSignal });
+    };
+
+    child.on("error", (error) => finish({ status: null, error }));
+    child.on("close", (code, signal) => {
+      stderrPipe.flush();
+      finish({ status: code, signal });
+    });
+  });
+}
+
 export async function runVibeStreaming(
   vibeBin: string,
   vibeArgs: string[],
@@ -825,38 +1170,46 @@ export async function runVibeStreaming(
   maxTurns: number,
   options: {
     writeProgress?: (line: string) => void;
+    writeStderr?: (chunk: string) => void;
     redactSecrets?: readonly string[];
+    /** Receives redacted stderr chunks (INFER-781); stderr is still teed to process.stderr. */
+    onStderr?: (chunk: string) => void;
   } = {},
-): Promise<{ status: number | null; signal?: NodeJS.Signals | null; error?: Error }> {
+): Promise<VibeRunResult> {
   const writeProgress = options.writeProgress ?? ((line: string) => { process.stderr.write(`${line}\n`); });
+  const writeStderr = options.writeStderr ?? ((chunk: string) => { process.stderr.write(chunk); });
   const redactSecrets = options.redactSecrets ?? [];
   return await new Promise((resolve) => {
     const child = spawn(vibeBin, vibeArgs, {
       cwd: worktreeDir,
-      stdio: ["inherit", "pipe", "inherit"],
+      stdio: ["inherit", "pipe", "pipe"],
       env,
     });
     child.stdout?.setEncoding("utf8");
+    const stderrPipe = attachRedactedStderrPipe(child.stderr, redactSecrets, writeStderr, options.onStderr);
     const state: VibeStreamProgressState = { turn: 0, maxTurns };
     let buffer = "";
     let discardingOversizedLine = false;
     let settled = false;
+    let receivedSignal: NodeJS.Signals | null = null;
 
     const onSigInt = (): void => {
+      receivedSignal = "SIGINT";
       try { child.kill("SIGINT"); } catch {}
     };
     const onSigTerm = (): void => {
+      receivedSignal = "SIGTERM";
       try { child.kill("SIGTERM"); } catch {}
     };
     process.on("SIGINT", onSigInt);
     process.on("SIGTERM", onSigTerm);
 
-    const finish = (result: { status: number | null; signal?: NodeJS.Signals | null; error?: Error }): void => {
+    const finish = (result: VibeRunResult): void => {
       if (settled) return;
       settled = true;
       process.off("SIGINT", onSigInt);
       process.off("SIGTERM", onSigTerm);
-      resolve(result);
+      resolve({ ...result, receivedSignal });
     };
 
     const flushLine = (line: string): void => {
@@ -885,6 +1238,7 @@ export async function runVibeStreaming(
     });
     child.on("error", (error) => finish({ status: null, error }));
     child.on("close", (code, signal) => {
+      stderrPipe.flush();
       if (!discardingOversizedLine && buffer.trim() !== "") flushLine(buffer);
       finish({ status: code, signal });
     });
@@ -926,6 +1280,7 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
       maxTurns: dryRunMaxTurns,
       prompt,
       streamProgress: opts.streamProgress,
+      thinking: opts.thinking,
     });
     console.log(
       JSON.stringify(
@@ -937,6 +1292,8 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
           autoModel: opts.model === "auto",
           maxTurns: dryRunMaxTurns,
           streamProgress: opts.streamProgress,
+          maxRetries: opts.maxRetries,
+          thinking: opts.thinking,
           vibeBin: opts.vibeBin,
           client: plannedClient,
           args: dryRunArgs,
@@ -963,13 +1320,6 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
     ? opts.maxTurns
     : defaultMaxTurnsForModel(resolvedModel);
 
-  const vibeArgs = buildVibeCommandArgs({
-    model: resolvedModel,
-    maxTurns: resolvedMaxTurns,
-    prompt,
-    streamProgress: opts.streamProgress,
-  });
-
   try {
     ensureWorktree(opts.branch, worktreeDir);
   } catch (error) {
@@ -993,18 +1343,58 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
       ...(clientLabel === null ? {} : { M5_CLIENT: clientLabel }),
     };
     const runStartedMs = Date.now() - SESSION_MTIME_SLACK_MS;
-    const result = opts.streamProgress
-      ? await runVibeStreaming(opts.vibeBin, vibeArgs, worktreeDir, childEnv, resolvedMaxTurns, {
-          redactSecrets: [apiKey],
-        })
-      : spawnSync(opts.vibeBin, vibeArgs, {
-          cwd: worktreeDir,
-          stdio: "inherit",
-          env: childEnv,
-        });
-    if (result.error) {
-      console.error(`failed to run ${opts.vibeBin}: ${result.error.message}`);
-      return 1;
+    // Bounded retry-with-resume loop for transient gateway 503/429 failures (INFER-781).
+    let attempt = 0;
+    let resumeSessionId: string | null = null;
+    let result: VibeRunResult;
+    for (;;) {
+      const vibeArgs = buildVibeCommandArgs({
+        model: resolvedModel,
+        maxTurns: resolvedMaxTurns,
+        prompt,
+        streamProgress: opts.streamProgress,
+        thinking: opts.thinking,
+        resumeSessionId,
+      });
+      let stderrTail = "";
+      const onStderr = (chunk: string): void => {
+        stderrTail = appendStderrTail(stderrTail, chunk);
+      };
+      result = opts.streamProgress
+        ? await runVibeStreaming(opts.vibeBin, vibeArgs, worktreeDir, childEnv, resolvedMaxTurns, {
+            redactSecrets: [apiKey],
+            onStderr,
+          })
+        : await runVibeText(opts.vibeBin, vibeArgs, worktreeDir, childEnv, {
+            redactSecrets: [apiKey],
+            onStderr,
+          });
+      if (result.error) {
+        console.error(`failed to run ${opts.vibeBin}: ${result.error.message}`);
+        return 1;
+      }
+      const interruptedSignal =
+        result.receivedSignal ??
+        (result.signal === "SIGINT" || result.signal === "SIGTERM" ? result.signal : null);
+      if (interruptedSignal !== null) {
+        return signalExitCode(interruptedSignal);
+      }
+      const exitStatus = result.status ?? 1;
+      if (exitStatus !== 0 && attempt < opts.maxRetries) {
+        const failure = parseTransientVibeFailure(stderrTail);
+        if (failure !== null) {
+          attempt += 1;
+          const delayMs = computeRetryDelayMs(attempt, failure.retryAfterSeconds);
+          process.stderr.write(
+            `[vibe-dogfood] transient HTTP ${failure.statusCode}; retrying (${attempt}/${opts.maxRetries}) in ${Math.ceil(delayMs / 1000)}s...\n`,
+          );
+          const sleepSignal = await sleepWithCancellation(delayMs);
+          if (sleepSignal !== null) return signalExitCode(sleepSignal);
+          resumeSessionId = findLatestSessionId(worktreeDir, runStartedMs);
+          continue;
+        }
+      }
+      break;
     }
     const summary = findSessionSummary(worktreeDir, runStartedMs);
     if (summary !== null) {
