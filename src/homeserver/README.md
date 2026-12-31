@@ -1596,19 +1596,18 @@ text-only (vision `mmproj` out of scope for `INFER-637`), and no MTP (`mtp2` A/B
 58.6 GiB, min usable 49.7 GiB, `oomKill` unchanged. The tool-call gate is **QUALIFIED**
 (`blockingCasePassRate` 1.0, `informationalCasePassRate` 0.667, `agenticSuccessRate` 1.0 across 9
 trials, median 5.0 steps, `parallel_calls` 3/3) behind the gateway's `strip-tools-v1` mode
-(`INFER-608`; not valid for `tool_reference` histories). A model being present in this roster
-does not make it a default or an enforced route.
+(`INFER-608`; not valid for `tool_reference` histories).
 `nemochonk-nano-95b-a7b-gufo` (`INFER-730`; spec
 [`deploy/specs/nemochonk-nano-95b-a7b-gufo.yaml`](../../deploy/specs/nemochonk-nano-95b-a7b-gufo.yaml)) is the
 same model as UD-Q4_K_XL on Gufo 0.45.0 with MTP, added beside the llama.cpp entry for a quality
-comparison that was never run, and conditional on live `GET /v1/models` readback. It has 131,072 context per request, up to 4
+comparison that was dropped, and conditional on live `GET /v1/models` readback. It has 131,072 context per request, up to 4
 parallel requests, and reads images. In the measurement `canary-20261228t153206z` it decoded 87–92 tok/s against 20,
 with 1.8 against 10.6 s to the first token at 4K and 7.0 against 42.1 s at 16K, and used 66.1 against 57.5 GiB
 of GPU memory. JSON formats and forced tool calls were valid in every case and the tool-call gate is QUALIFIED.
 The two entries used different weight files, so the speeds say nothing about answer quality. Thinking cannot be
 turned off: `reasoning_effort` takes `low`, `high` (the default) or `max`, and asking for no thinking gives `low`.
 Read in Gufo's source, not tested: a JSON schema whose root is an array, and a `strict` schema with an optional
-property, are answered with `400`. It is not a route and not a default. Before the add, give it a host-memory budget as
+property, are answered with `400`. It is not a route and not a default; being in this roster makes no model one. Before the add, give it a host-memory budget as
 for the Loom entry above; without one its starts are refused under `enforce` and while a batch job runs.
 `inkling-2-mini` (Thinking Machines Inkling 2 Mini, 26B-A3.4B looped MoE, Unsloth UD-Q4_K_XL plus
 BF16 projector; spec [`deploy/specs/inkling-2-mini.yaml`](../../deploy/specs/inkling-2-mini.yaml)) runs on the

@@ -278,7 +278,8 @@ Gufo always keeps earlier prompts, so the arm needs `--unique-prompts`. The verd
 
 `deploy/canary/infer-730-gufo-nemochonk.json` measures NemoChonk on Gufo 0.45.0 with MTP: text, images, 32K and
 100K prompts, speed on prose and code, 2 and 4 parallel streams, four conversations taking turns, JSON schemas,
-forced tool calls and the tool-call gate. Today's llama.cpp settings follow as an optional reference, for speed
+forced tool calls and the tool-call gate. (The llama.cpp entry is retired, INFER-773; this config and
+`infer-537-loom-nemochonk-xl.json` need its GGUF, so check that it still exists before a rerun.) Its llama.cpp settings follow as an optional reference, for speed
 only, at 4K and 16K. NemoChonk always reasons, so the Gufo arm asks for `effort-low`; the reference keeps its
 template's default effort, so compare its rates and waits, not its answers.
 

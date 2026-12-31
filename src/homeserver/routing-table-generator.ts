@@ -117,6 +117,7 @@ export const MODEL_FAMILY: Record<string, string> = {
   "qwen38-27b": "qwen",
   "qwen4-35b-a3b": "qwen",
   "qwen4-35b-a3b-loom": "qwen",
+  "nemochonk-nano-95b-a7b": "mistral", // retired, but its old rows must not be judged by the Gufo entry
   "nemochonk-nano-95b-a7b-gufo": "mistral",
   gemma4: "gemma",
   "gpt-oss-120b": "gpt-oss",

@@ -15,6 +15,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   generateRoutingTable,
+  modelFamilyOf,
   summarizeEvidence,
   MODEL_META,
   EXCLUDED_FROM_ROUTING,
@@ -142,6 +143,10 @@ describe("generateRoutingTable — per-task-type selection", () => {
       unsafeFor: [],
     });
     expect(MODEL_META["qwen38-27b"]?.role).toContain("multimodal");
+  });
+
+  it("keeps the retired NemoChonk entry in the family of the Gufo entry, so neither judges the other", () => {
+    expect(modelFamilyOf("nemochonk-nano-95b-a7b")).toBe(modelFamilyOf("nemochonk-nano-95b-a7b-gufo"));
   });
 
   it("never routes to a retired model, also without a live model list (INFER-773)", () => {
