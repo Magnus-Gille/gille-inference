@@ -252,6 +252,29 @@ describe("m5 stdio MCP conformance", () => {
     });
   });
 
+  it("shows a host that a slow ask met a busy gateway, not a broken connector (INFER-806)", async () => {
+    const bridge = await makeBridge(async (_input, init) => {
+      const request = JSON.parse(String(init?.body)) as { id: number; params: { name: string } };
+      if (request.params.name === "model_status") {
+        return rpcResponse(request.id, {
+          content: [], structuredContent: { residency: "resident", occupancy: { slots_max: 4, slots_in_use: 4, queued: 0, maintenance: "off" } },
+        });
+      }
+      return new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener("abort", () => reject(new Error("aborted")));
+      });
+    }, { timeoutMs: 1_000 });
+    const response = JSON.parse((await bridge.handleLine(JSON.stringify({
+      jsonrpc: "2.0", id: 12, method: "tools/call", params: { name: "ask", arguments: { model: "m", prompt: "p" } },
+    })))!);
+    expect(response.error.message).toContain("4 of 4 slots in use");
+    expect(response.error.message).toContain("[diagnostic_code=gateway_busy; failure_layer=gateway_health; retryable=true]");
+    expect(response.error.data).toMatchObject({
+      m5_code: "timeout", diagnostic_code: "gateway_busy", failure_layer: "gateway_health", retry_after_seconds: 30,
+      remediation: expect.stringContaining("model_status"),
+    });
+  });
+
   it("reports a redacted list_models connector timeout after fetch observes abort", async () => {
     let observedAbort = false;
     const bridge = await makeBridge(
@@ -1086,6 +1109,8 @@ describe("mixed-health connector regression (#242)", () => {
           _meta: { m5_code: "server_busy", request_id: BUSY_REQUEST_ID, retryable: true, retry_after_seconds: 5 },
         });
       }
+      // The route is down when the first ask times out, so the follow-up check fails too (INFER-806).
+      if (request.params?.name === "model_status") throw new TypeError("fetch failed");
       return rpcResponse(request.id, { tools: [] });
     }) as typeof fetch;
     return { fetchImpl, asks: () => asks };

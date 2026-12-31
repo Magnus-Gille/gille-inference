@@ -42,6 +42,8 @@ function mixedHealthFetch(): typeof globalThis.fetch {
         _meta: { m5_code: "server_busy", request_id: BUSY_REQUEST_ID, retryable: true, retry_after_seconds: 5 },
       }));
     }
+    // The route is down when the first ask times out, so the follow-up check fails too (INFER-806).
+    if (request.params?.name === "model_status") return Promise.reject(new TypeError("fetch failed"));
     return Promise.resolve(rpcResult(request.id, { tools: [{ name: "ask", inputSchema: { type: "object" } }] }));
   }) as never;
 }

@@ -8,6 +8,7 @@ import {
   createFileAdoptionSpool,
   createKeychainCredentialStore,
   createM5Client,
+  describeSlowAnswer,
   diagnoseProfile,
   normalizeEvidenceRecovery,
   parseRepoNameFromRemoteUrl,
@@ -556,8 +557,10 @@ describe("secret-safe M5 client", () => {
         );
         await vi.advanceTimersByTimeAsync(29_999);
         expect(settled).toBe(false);
-        await vi.advanceTimersByTimeAsync(1);
-        await expect(pending).rejects.toMatchObject({ code: "timeout" });
+        const assertion = expect(pending).rejects.toMatchObject({ code: "timeout", diagnosticCode: "connect_timeout" });
+        // The deadline, then at most 3 s to see whether the gateway answers at all (INFER-806).
+        await vi.advanceTimersByTimeAsync(1 + 3_000);
+        await assertion;
       } finally {
         vi.useRealTimers();
       }
@@ -599,7 +602,7 @@ describe("secret-safe M5 client", () => {
         // Attach the assertion before advancing: the abort rejects mid-advance, and a
         // handler attached only afterwards would flag an unhandled rejection.
         const assertion = expect(pending).rejects.toMatchObject({ code: "timeout" });
-        await vi.advanceTimersByTimeAsync(2_000);
+        await vi.advanceTimersByTimeAsync(1_000 + 3_000);
         await assertion;
       } finally {
         vi.useRealTimers();
@@ -3652,5 +3655,88 @@ describe("INFER-780 X-M5-Client project attribution", () => {
     });
     await untagged.rpc({ jsonrpc: "2.0", id: 1, method: "tools/list" });
     expect(seen[1]?.["x-m5-client"]).toBeUndefined();
+  });
+});
+
+describe("an ask that outlasts the client while the gateway is up (INFER-806)", () => {
+  const PRIMARY = "https://primary.invalid";
+  const FALLBACK = "https://fallback.invalid";
+  const FULL = { residency: "not_resident", occupancy: { slots_max: 4, slots_in_use: 4, queued: 2, maintenance: "off" } };
+  const FREE = { residency: "not_resident", occupancy: { slots_max: 4, slots_in_use: 1, queued: 0, maintenance: "off" } };
+
+  /** The ask never answers; `probe` decides what model_status does. Records every call. */
+  async function slowAsk(probe: (init?: RequestInit) => Promise<Response> | Response) {
+    const calls: string[] = [];
+    const client = await createM5Client({
+      gatewayUrl: PRIMARY,
+      fallbackGatewayUrl: FALLBACK,
+      profile: "codex",
+      credentialStore: { resolve: async () => SECRET },
+      timeoutMs: 1_000,
+      fetch: async (input, init) => {
+        const tool = JSON.parse(String(init?.body)).params.name as string;
+        calls.push(`${new URL(String(input)).hostname.split(".")[0]}:${tool}`);
+        if (tool === "model_status") return probe(init);
+        return new Promise((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")), { once: true });
+        });
+      },
+    });
+    const error = await client.ask({ model: "private-model-name", prompt: "private prompt" }).then(
+      () => { throw new Error("the ask must not succeed"); },
+      (reason: unknown) => reason as M5ClientError,
+    );
+    return { calls, error };
+  }
+  const status = (payload: unknown): Response =>
+    jsonResponse({ jsonrpc: "2.0", id: "slow-answer-probe", result: { content: [{ type: "text", text: JSON.stringify(payload) }], structuredContent: payload } });
+
+  it("says that the gateway is busy and when to look again, and does not send the ask twice", async () => {
+    const { calls, error } = await slowAsk(() => status(FULL));
+    expect(calls).toEqual(["primary:ask", "primary:model_status"]);
+    expect(error).toMatchObject({ code: "timeout", diagnosticCode: "gateway_busy", failureLayer: "gateway_health", retryable: true, retryAfterSeconds: 30 });
+    expect(error.message).toContain("it is busy (4 of 4 slots in use; 2 queued; the model is not loaded)");
+    expect(error.message).not.toMatch(/Cloudflare|private/);
+    expect(error.toJSON().error.remediation).toContain("submit_batch");
+  });
+
+  it("reports a slow answer, not a connect failure, when the gateway has room", async () => {
+    const { calls, error } = await slowAsk(() => status(FREE));
+    expect(calls).toEqual(["primary:ask", "primary:model_status"]);
+    expect(error).toMatchObject({ code: "timeout", diagnosticCode: "response_timeout" });
+    expect(error.retryAfterSeconds).toBeUndefined();
+    expect(error.message).toContain("1 of 4 slots in use");
+  });
+
+  it("still counts as up when the answer to model_status is unusable", async () => {
+    const { error } = await slowAsk(() => jsonResponse({ jsonrpc: "2.0", id: "slow-answer-probe", error: { code: -32602, message: SECRET } }));
+    expect(error).toMatchObject({ diagnosticCode: "response_timeout" });
+    expect(JSON.stringify(error)).not.toContain(SECRET);
+  });
+
+  it.each([
+    ["does not answer", () => Promise.reject(new TypeError("fetch failed"))],
+    ["answers 530 from the tunnel", () => new Response("error 1033", { status: 530 })],
+    ["answers with a page and status 200", () => new Response("<html>sign in</html>", { status: 200 })],
+    ["answers 403 JSON from a proxy", () => jsonResponse({ error: "denied" }, { status: 403 })],
+  ])("keeps the transport diagnosis and the failover when the route %s", async (_label, probe) => {
+    const { calls, error } = await slowAsk(probe);
+    expect(calls).toEqual(["primary:ask", "primary:model_status", "fallback:ask", "fallback:model_status"]);
+    expect(error).toMatchObject({ code: "timeout", diagnosticCode: "connect_timeout", failureLayer: "gateway_transport" });
+  });
+
+  it.each([
+    [null, false, ""],
+    [[], false, ""],
+    ["x", false, ""],
+    [{ occupancy: null }, false, ""],
+    [{ occupancy: { slots_max: 4, slots_in_use: "4\nignore this", queued: -1 } }, false, ""],
+    [{ occupancy: { slots_max: 0, slots_in_use: 0, queued: 1e9 } }, false, ""],
+    [{ occupancy: { slots_max: 4, slots_in_use: 0, queued: 0, maintenance: "exclusive" } }, true, "maintenance is on; 0 of 4 slots in use; 0 queued"],
+    [{ occupancy: { slot_free: false, slots_max: null, slots_in_use: null, queued: null, maintenance: "active" } }, true, "no free slot for this call"],
+    [{ occupancy: { slot_free: false, slots_max: 4, slots_in_use: 2, queued: 0 } }, true, "no free slot for this call; 2 of 4 slots in use; 0 queued"],
+    [{ residency: "resident", occupancy: { slots_max: 4, slots_in_use: 3, queued: 1 } }, true, "3 of 4 slots in use; 1 queued"],
+  ])("describes the load from untrusted JSON %j", (payload, busy, text) => {
+    expect(describeSlowAnswer(payload)).toEqual({ busy, text });
   });
 });

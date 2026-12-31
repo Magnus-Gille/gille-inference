@@ -515,6 +515,14 @@ MCP hosts that do not display JSON-RPC error data:
   connector. Other Cloudflare 530 pages become `cloudflare_origin_unresolved`, without
   guessing the 1xxx cause. HTTP 502 states that an upstream route failed and the specific
   cause remains unknown. The response body is never echoed.
+- An `ask` or `ask_batch` that reaches the client's own timeout is followed by one `model_status` call on
+  the same route (at most 3 s). If the gateway itself answers it, the error is not a transport failure:
+  `diagnostic_code` is `gateway_busy` (no free slot for the call, calls queued, or exclusive maintenance) with
+  `retry_after_seconds`, or `response_timeout` when there is room, for example while a model loads. The
+  layer is `gateway_health`, and the message gives slots and queue. `m5_code` stays `timeout`, because the
+  call may still run: check `caller_key_in_flight` and `caller_key_queued` first
+  (always 0 for a shared static key). Such an `ask` is not
+  sent again to the fallback route. If `model_status` gets no answer, the rules below apply (INFER-806).
 - A timeout before HTTP headers identifies the selected public or private route and states that
   its exact cause is unknown. A timeout after headers warns that the operation may have been
   accepted, so callers should check status before retrying. If the private tailnet probe is
