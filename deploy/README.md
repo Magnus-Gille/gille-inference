@@ -457,8 +457,8 @@ probes local health (best-effort) and tailnet health plus an authenticated capab
 and writes `.deployed-commit` with the exact 40-char SHA **only** after every check passes — any
 failure leaves the marker absent rather than certifying an ambiguous state.
 
-After a successful deploy the script prints a `NEXT:` line with the exact command that records the
-deployment (commit and UTC time) in `research/code-health-402/gateway-releases.json`. Run it in a checkout
+After a successful deploy the script (or the guide, for a release from before the script did) prints a
+`NEXT:` line and the command that records the deployment (commit and UTC time) in `research/code-health-402/gateway-releases.json`. Run it in a checkout
 of `main` and merge the change through a normal PR; whoever deployed owns that step. A deployment that is
 missing there makes the release regression count wrong (INFER-718).
 

@@ -925,7 +925,7 @@ cmd_verify() {
 
 cmd_deploy() (
   local expected_sha="${1:-}" sha remote_dir rsync_out post_sha
-  local payload_parent="" payload_root="" payload_changed=0
+  local payload_parent="" payload_root="" payload_changed=0 published_at
 
   # shellcheck disable=SC2329 # invoked indirectly by the EXIT trap below
   cleanup_deploy_payload() {
@@ -1046,8 +1046,10 @@ cmd_deploy() (
   remote_run DEPLOY_WRITE_MARKER_CMD "printf '%s\n' '$sha' > '$remote_dir/.deployed-commit.tmp' && mv '$remote_dir/.deployed-commit.tmp' '$remote_dir/.deployed-commit'"
   echo "Deployed $sha to $remote_dir."
   # INFER-718: the release regression count is only right if every deployment is in the registry.
+  # The id holds the time too, because one commit can be deployed twice in a day (rollback).
+  published_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
   echo "NEXT: record this deployment in research/code-health-402/gateway-releases.json through a normal PR, from a checkout of main:"
-  echo "  node research/code-health-402/release-regressions-cli.mjs record --commit $sha --published-at $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  echo "  node research/code-health-402/release-regressions-cli.mjs record --commit $sha --published-at $published_at --release-id gw-$(tr -d ':Z-' <<<"$published_at" | tr 'T' '-')-${sha:0:8}"
 )
 
 usage() {

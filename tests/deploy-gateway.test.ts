@@ -956,7 +956,7 @@ describe("scripts/deploy-gateway.sh", () => {
     expect(marker).toBe(sha);
 
     // INFER-718: the printed command must be one the record tool accepts as it stands.
-    const next = /^  node (research\/\S+) (record --commit \S+ --published-at \S+)$/m.exec(r.stdout);
+    const next = /^  node (research\/\S+) (record --commit \S+ --published-at \S+ --release-id gw-\d{8}-\d{6}-[0-9a-f]{8})$/m.exec(r.stdout);
     const registry = join(tmpDir("dg-registry-"), "gateway-releases.json");
     writeFileSync(registry, readFileSync(join(import.meta.dirname, "../research/code-health-402/gateway-releases.json")));
     execFileSync("node", [join(import.meta.dirname, "..", next![1]!), ...next![2]!.split(" "), "--registry", registry]);
