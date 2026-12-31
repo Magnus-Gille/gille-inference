@@ -42,9 +42,19 @@ M5 capability ledger owns node/model/task/verifier evidence; Hugin owns durable 
 fleet-operational state. See `docs/architecture.md`, `docs/nomenclature.md`, and
 `docs/adr-004-m5-routing-ownership.md`.
 
-**M5 is also the code under change here.** While the gateway is being edited, restarted, or
-deployed, the global M5 delegation default may be degraded or self-referential. Keep such work on
-L1 and say so instead of delegating into the component being modified.
+**Dogfood M5 by default for bounded work.** Actively delegate bounded implementation, refactors,
+test drafting, classification/extraction, and isolated analysis to the M5 via
+`scripts/vibe-dogfood.ts` (`vibe`, operator workstation or isolated code sandbox only — never on
+the M5 host per ADR-010), `m5` MCP `ask`, or `/v1/chat/completions` — batching work in waves per
+warm resident model and running parallel worktrees on the same warm model within key
+TPM/concurrency limits (see `docs/m5-delegation-playbook.md`). Keep L1 responsible for scoping,
+integration, and independent adversarial code review of every delegated diff.
+
+**M5 is also the code under change here.** While the live gateway is being edited in place,
+restarted, or deployed, the global M5 delegation default may be degraded or self-referential. Keep
+such work on L1 and say so instead of delegating into the component being modified; isolated
+workstation or sandbox worktree edits running against an unmodified live gateway remain eligible
+for M5 delegation.
 
 When asked whether the Grimnir/M5 vision is true, blog-ready, or worth claiming, follow the
 principle → mechanism → evidence → gap method in `docs/vision-evidence-map.md` and label every
@@ -123,6 +133,8 @@ Start with `README.md`, then load only the references needed for the task:
 - `docs/nomenclature.md` — L1/L2/L3/harness vocabulary.
 - `docs/vision-evidence-map.md` — maturity of public-facing claims and the audit method.
 - `docs/trust-and-routing-policy.md` — trust zones and routing precedence.
+- `docs/m5-delegation-playbook.md` — operational L1-to-M5 dogfooding playbook (models, thinking
+  controls, worktree hygiene, and L1 review checklist).
 - `docs/gateway-api-contract.md` and `src/homeserver/README.md` — concrete API/operator surface.
 - `docs/observability.md` — content and telemetry boundaries.
 - `docs/adr-005-hybrid-steady-state.md` — why frontier L1 plus local leaves is current policy.
