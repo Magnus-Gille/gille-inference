@@ -144,6 +144,17 @@ describe("generateRoutingTable — per-task-type selection", () => {
     expect(MODEL_META["qwen4-35b-a3b"]?.role).toContain("multimodal");
   });
 
+  it("never routes to a retired model, also without a live model list (INFER-773)", () => {
+    for (const retired of ["qwen38-27b", "qwen36-a3b", "qwen35-122b-a10b"]) {
+      const inputs = baseInputs([
+        row("code-edit", retired, { successRate: 1, attempts: 50, recommendation: "delegate-local" }),
+        row("code-edit", "qwen3-coder-next-80b", { successRate: 0.9, attempts: 50, recommendation: "delegate-local" }),
+      ]);
+      delete inputs.servableModelIds;
+      expect(generateRoutingTable(inputs).routing["code-edit"]?.model, retired).toBe("qwen3-coder-next-80b");
+    }
+  });
+
   it("never routes to the Loom comparison entry, however good its evidence", () => {
     const evidence = { attempts: 12, recommendation: "delegate-local" as const, avgTokPerSec: 60 };
     const doc = generateRoutingTable(baseInputs([

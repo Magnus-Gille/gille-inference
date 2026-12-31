@@ -818,12 +818,16 @@ export function replaceEntryBlock(configText: string, key: string, block: string
 export function removeEntryBlocks(configText: string, keys: readonly string[]): string {
   const code = (text: string[]): string[] => text.filter((line) => !/^\s*#/.test(line));
   let result = configText;
+  /** The line number in `configText` of each line that is left. */
+  const numbers = configText.split("\n").map((_, index) => index + 1);
   const blocks = keys.map((key) => {
     const cut = cutEntry(result, key);
     result = cut.rest;
+    numbers.splice(cut.start, cut.block.length);
     return { key, block: code(cut.block) };
   });
-  const rest = code(result.split("\n"));
+  const left = result.split("\n");
+  const rest = code(left);
   const lineNaming = (name: string): string | undefined => {
     const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
     const mention = new RegExp(`(?<![A-Za-z0-9._-])${escaped}(?![A-Za-z0-9._-])`);
@@ -833,7 +837,7 @@ export function removeEntryBlocks(configText: string, keys: readonly string[]): 
     const naming = [key, ...entryAliases(block)].map(lineNaming).find((line) => line !== undefined);
     if (naming !== undefined) {
       // A directory with the model's name counts too; the line number tells the operator which it is.
-      fail(`the config still names '${key}' or one of its aliases outside the removed entries (line ${configText.split("\n").indexOf(naming) + 1}) — refusing to remove it`);
+      fail(`the config still names '${key}' or one of its aliases outside the removed entries (line ${numbers[left.indexOf(naming)]}) — refusing to remove it`);
     }
     const anchors = block.flatMap((line) => [...line.matchAll(/(?:^|[\s:,[{])&([A-Za-z0-9_-]+)/g)].map((m) => m[1] as string));
     if (anchors.some((anchor) => rest.some((line) => new RegExp(`\\*${anchor}(?![A-Za-z0-9_-])`).test(line)))) {
@@ -844,8 +848,8 @@ export function removeEntryBlocks(configText: string, keys: readonly string[]): 
   return result;
 }
 
-/** The text without one entry, and the entry's own lines. */
-function cutEntry(configText: string, key: string): { rest: string; block: string[] } {
+/** The text without one entry, and the entry's own lines with the index of the first. */
+function cutEntry(configText: string, key: string): { rest: string; start: number; block: string[] } {
   const located = locateEntry(configText, key);
   const { lines, start } = located;
   let { end } = located;
@@ -854,7 +858,7 @@ function cutEntry(configText: string, key: string): { rest: string; block: strin
   for (let i = end; i < lines.length && /^(?:\s*|\s{3,}#.*)$/.test(lines[i] as string); i += 1) {
     if (/^\s{3,}#/.test(lines[i] as string)) end = i + 1;
   }
-  return { rest: spliceEntry(lines, start, end, []), block: lines.slice(start, end) };
+  return { rest: spliceEntry(lines, start, end, []), start, block: lines.slice(start, end) };
 }
 
 /** What `op roster residents` changes (INFER-746): the sets kept loaded together, and entry idle timeouts. */

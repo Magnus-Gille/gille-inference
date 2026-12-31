@@ -99,7 +99,7 @@ export interface RosterConfig {
   requireToolChoiceNoneStrip?: boolean;
 }
 
-/** Remove one served entry (INFER-750). Names only the model: its files stay on disk. */
+/** Remove served entries (INFER-750). Names only the models: their files stay on disk. */
 export interface RosterRemoveConfig {
   ticket: string;
   action: "remove";
@@ -364,6 +364,8 @@ export function parseRosterRemoveConfig(text: string): RosterRemoveConfig {
   ) {
     fail("models must be a list of 1–8 different served model ids");
   }
+  // `op --expect model=<list>` takes at most 300 characters, so a longer list could never be approved.
+  if (removedModelsText(models as string[]).length > 300) fail("models must be at most 300 characters together");
   if (
     typeof windowSeconds !== "number" || !Number.isInteger(windowSeconds) ||
     windowSeconds < ROSTER_LIMITS.minWindowSeconds || windowSeconds > ROSTER_LIMITS.maxWindowSeconds

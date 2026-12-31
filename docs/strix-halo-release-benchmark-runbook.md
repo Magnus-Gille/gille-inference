@@ -1,5 +1,8 @@
 # Strix Halo release ingestion and benchmark runbook
 
+> The examples below name `qwen36-a3b` and `qwen38-27b`, which are retired (INFER-773). Use a model that
+> `GET /v1/models` lists.
+
 This runbook owns the reproducible, non-deploying first steps for new model releases on the
 128 GB Ryzen AI Max+ 395 / Radeon 8060S (`gfx1151`) node:
 

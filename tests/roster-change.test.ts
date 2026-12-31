@@ -202,6 +202,7 @@ describe("removal config (INFER-750)", () => {
     for (const models of [undefined, "a", [], ["../x"], ["a", 1], ["a", "a"], Array.from({ length: 9 }, (_, i) => `m${i}`)]) {
       expect(() => parseRosterRemoveConfig(bad({ models })), JSON.stringify(models)).toThrow(/models must be/);
     }
+    expect(() => parseRosterRemoveConfig(bad({ models: Array.from({ length: 5 }, (_, i) => `${i}${"m".repeat(62)}`) }))).toThrow(/300 characters/);
     expect(() => parseRosterRemoveConfig(bad({ model: "a" }))).toThrow(/unknown field/);
     expect(() => parseRosterRemoveConfig(bad({ windowSeconds: 60 }))).toThrow(/windowSeconds/);
     expect(() => parseRosterRemoveConfig(bad({ spec: "deploy/specs/x.yaml" }))).toThrow(/unknown field/);

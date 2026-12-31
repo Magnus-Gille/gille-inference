@@ -85,6 +85,14 @@ export const MODEL_META: Record<string, ModelMeta> = {
   },
 };
 
+/**
+ * Models that left the roster (INFER-750, INFER-773). Their ledger rows remain, and without a live model
+ * list to filter by they could otherwise win a route again.
+ */
+const RETIRED_MODEL_IDS: ReadonlySet<string> = new Set([
+  "qwen35-122b-a10b", "nemotron-3.5-lightning-30b-a3b", "ornith-1.5-35b", "qwen36-a3b", "qwen38-27b", "muse-glimmer-30b",
+]);
+
 // ── Model family map (issue #48) ──────────────────────────────────────────────────
 //
 // Family-diversity is a no-self-grading rule for anchored-calibration.ts: an adjudicator/judge whose
@@ -313,7 +321,7 @@ export function selectRoutingEntry(
 ): GeneratedRoutingEntry {
   // INFER-685 / INFER-760: a Loom entry stays explicit-only unless that specific model is approved for the lane.
   const forTypeAll = rows.filter(
-    (r) => r.taskType === taskType && (!LOOM_MODEL_IDS.has(r.modelId) || isLoomRoutingApproved(r.modelId, taskType)),
+    (r) => r.taskType === taskType && !RETIRED_MODEL_IDS.has(r.modelId) && (!LOOM_MODEL_IDS.has(r.modelId) || isLoomRoutingApproved(r.modelId, taskType)),
   );
   const forType = servableModelIds
     ? forTypeAll.filter((r) => servableModelIds.has(r.modelId))

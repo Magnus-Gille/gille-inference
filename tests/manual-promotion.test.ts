@@ -1418,6 +1418,9 @@ describe("removing an entry (INFER-750)", () => {
       expect(() => removeEntryBlocks(FOUR, ["keep-a", "keep-b", ...both])).toThrow(/no other entry/);
       expect(() => removeEntryBlocks(`hooks:\n  preload: [gone-2]\n${FOUR}`, both)).toThrow(/still names 'gone-2'.*line 2/);
       expect(() => removeEntryBlocks(FOUR.replace("/bin/b", "/bin/b --draft old-1"), both)).toThrow(/still names 'gone-1' or one of its aliases/);
+      // The same line in a removed entry is not the one that blocks.
+      const twice = 'models:\n  gone-1:\n    cmd: x --draft gone-2\n  keep-a:\n    cmd: x --draft gone-2\n  gone-2:\n    cmd: y\n';
+      expect(() => removeEntryBlocks(twice, both)).toThrow(/still names 'gone-2'.*line 5/);
       expect(() => removeEntryBlocks(FOUR.replace("/bin/b", "*c"), both)).toThrow(/YAML anchor defined in 'gone-1'/);
     });
 
