@@ -57,6 +57,43 @@ async function getMacOsMemoryStats(): Promise<MemoryStats | null> {
   }
 }
 
+// ─── Ollama model name matching ───────────────────────────────────────────────
+
+/**
+ * Normalize an Ollama model name for exact comparison.
+ * Trims whitespace and appends `:latest` when the name has no explicit tag or
+ * digest (`@`). A tag is a `:` after the last `/`, so registry hosts with ports
+ * (e.g. `localhost:5000/model`) are not mistaken for tagged names. Empty names
+ * and names with an empty trailing tag (`model:`) normalize to `""` (fail-closed).
+ */
+export function normalizeOllamaModelName(name: string): string {
+  const trimmed = name.trim();
+  if (trimmed === '' || trimmed.endsWith(':') || trimmed.endsWith('@')) {
+    return '';
+  }
+  const atIndex = trimmed.indexOf('@');
+  if (atIndex !== -1) {
+    return atIndex === 0 ? '' : trimmed;
+  }
+  const lastSlash = trimmed.lastIndexOf('/');
+  const lastColon = trimmed.lastIndexOf(':');
+  if (lastColon <= lastSlash) {
+    return trimmed + ':latest';
+  }
+  return trimmed;
+}
+
+/**
+ * Find the pulled model entry that exactly matches `requiredName`
+ * after normalization (exact model and tag match, with omitted tags defaulting to `:latest`).
+ * Returns the matching entry from `pulledModels`, or `undefined`.
+ */
+export function findPulledOllamaModel(requiredName: string, pulledModels: readonly string[]): string | undefined {
+  const normalizedRequired = normalizeOllamaModelName(requiredName);
+  if (normalizedRequired === '') return undefined;
+  return pulledModels.find((m) => normalizeOllamaModelName(m) === normalizedRequired);
+}
+
 // ─── Check results ────────────────────────────────────────────────────────────
 
 interface CheckResult {
@@ -122,12 +159,13 @@ export async function runPreflight(options: PreflightOptions): Promise<Preflight
   // 4. Required models are pulled
   const pulledModels = await listOllamaModels();
   for (const requiredName of requiredModelNames) {
-    // Match by prefix — "gemma4:e2b" matches "gemma4:e2b" or "gemma4:e2b-..." etc.
-    const isPulled = pulledModels.some((m) => m === requiredName || m.startsWith(requiredName + ':') || m.startsWith(requiredName.split(':')[0]!));
+    // Exact match after normalization — tagless names default to ":latest" (INFER-736).
+    const matchedModel = findPulledOllamaModel(requiredName, pulledModels);
+    const isPulled = matchedModel !== undefined;
     checks.push({
       name: `Model pulled: ${requiredName}`,
       pass: isPulled,
-      message: isPulled ? `Found: ${pulledModels.find((m) => m.startsWith(requiredName.split(':')[0]!)) ?? requiredName}` : `Not found in local library`,
+      message: isPulled ? `Found: ${matchedModel}` : `Not found in local library`,
       hint: isPulled ? undefined : `Pull it: ollama pull ${requiredName}`,
     });
   }
