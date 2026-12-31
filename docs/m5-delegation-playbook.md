@@ -26,6 +26,10 @@ All observations below are labeled honestly as **dogfooding measurements** from 
 | Long unattended batch (10–100 independent items) | MCP `submit_batch` / `job_status` / `job_result` | Runs asynchronously FIFO inside the gateway with bounded retries and proper `job_cancel` abort (`INFER-779`). |
 | Architecture, ambiguous requirements, cross-file PR review, gateway restarts/deploys | **Keep on L1** | Frontier judgment remains authoritative; never delegate final PR approval or live host/gateway mutations. |
 
+**Name your project on every call** (`INFER-805`), so the owner can see in Heimdall whose work runs or
+waits: MCP `project: "<repository name>"` on `ask`, `ask_batch` and `submit_batch`, or the
+`X-M5-Client` header over HTTP. The `m5` CLI and `scripts/vibe-dogfood.ts` send it by themselves.
+
 ---
 
 ## 2. Model selection, thinking control & co-residency discipline

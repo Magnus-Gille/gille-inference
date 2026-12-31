@@ -20,6 +20,7 @@ import { quotaScopeForPrincipal, describeQuotaFailure, type QuotaFailureDetail }
 import { reconcileCredits, recordUsage as recordCreditUsage } from "./keystore.js";
 import { reserveCreditsAndQuota } from "./credit-quota-reservation.js";
 import { recordOwnerRequest, shouldCaptureOwnerContent } from "./owner-log.js";
+import { OWNER_CLIENT_HEADER_RE } from "./gateway-principal.js";
 import { HOST_SNAPSHOT_BUSY, HOST_SNAPSHOT_SEND_DEADLINE_MS, HOST_SNAPSHOT_SEND_IDLE_MS, hostSnapshotArgumentProblem, HOST_SNAPSHOT_TOOL_NAME, acquireHostSnapshotSlot, isHostSnapshotReader, readHostSnapshot } from "./host-snapshot.js";
 import { isKeyedExposureFingerprintAvailable } from "./task-exposure.js";
 import {
@@ -1400,7 +1401,7 @@ export interface ToolCallContext {
   controller: AdmissionController;
   gatewayRequestId: string;
   userAgent: string | null;
-  /** Owner-only bounded client label for `GET /admin/admission` (INFER-663); never copied into async jobs. */
+  /** Owner-only bounded client label for `GET /admin/admission` (INFER-663) and the live queue; an MCP `project` argument replaces it (INFER-805). */
   client?: string | null;
   learningTaskCapabilityEpoch: LearningTaskCapabilityEpoch;
   /** #350 whole-host memory admission readers; absent in tests that predate it (feature then inert). */
@@ -1435,6 +1436,20 @@ async function callTool(
   ctx: ToolCallContext
 ): Promise<ToolCallOutcome> {
   if (name === "tokenize") return runTokenize(args, ctx);
+  if ((name === "ask" || name === "ask_batch" || name === "submit_batch") && args["project"] !== undefined) {
+    // INFER-805: a label for the owner's own views. A guest's is dropped unread, so guests stay anonymous.
+    const { project: raw, ...rest } = args;
+    // null means "not given": the header's label, if any, stands. Trimmed like the header.
+    if (ctx.principal.tier === "owner" && raw !== null) {
+      const project = typeof raw === "string" ? raw.trim() : "";
+      if (!OWNER_CLIENT_HEADER_RE.test(project)) {
+        return { text: `${name}: 'project' must be 1–64 characters of A–Z, a–z, 0–9, '.', '_', ':', '@', '/' or '-'. This call was not run.`,
+          isError: true, meta: ASK_BATCH_NOT_RUN_META, trace: badRequestTrace() };
+      }
+      ctx = { ...ctx, client: project };
+    }
+    args = rest;
+  }
   if (name === "ask_batch") return runAskBatch(args, ctx, (taskArgs, taskCtx) => callTool("ask", taskArgs, taskCtx));
   if (isAskJobToolName(name)) {
     return runAskJobTool(name, args, ctx, {

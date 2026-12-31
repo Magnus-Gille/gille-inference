@@ -166,7 +166,7 @@ describe("asynchronous ask jobs", () => {
     }
     const ask = tools.find((t) => t.name === "ask")!;
     const submitDef = tools.find((t) => t.name === "submit_batch")!;
-    const { content_capture: _jobOnly, files: _noFiles, ...askProperties } = ask.inputSchema.properties;
+    const { content_capture: _jobOnly, files: _noFiles, project: _onJob, ...askProperties } = ask.inputSchema.properties;
     expect(submitDef.inputSchema.properties.tasks.items).toEqual({ ...ask.inputSchema, properties: askProperties });
     // An owner agent key's ask advertises files; its submit_batch items never do.
     const agentTools = (await rpc(keys["other"]!, "tools/list")).result.tools as Array<{ name: string; inputSchema: any; _meta?: unknown }>;
@@ -181,6 +181,63 @@ describe("asynchronous ask jobs", () => {
     const guest = await tool(keys["guest"]!, "submit_batch", { tasks: [task(0)] });
     expect(guest.result.isError).toBe(true);
     expect(guest.result.content[0].text).toMatch(/Unknown tool/);
+  });
+
+  it("INFER-805: shows the named project with the job and its model calls, and keeps guests anonymous", async () => {
+    const admin = async (path: string) =>
+      (await fetch(`http://127.0.0.1:${gatewayPort}${path}`, { headers: { authorization: `Bearer ${keys["admin"]}` } })).json() as Promise<any>;
+    let release!: () => void;
+    hold = new Promise<void>((r) => { release = r; });
+    try {
+      const named = await tool(keys["ask"]!, "submit_batch", { project: "munin-memory", tasks: [task(0, { prompt: "HOLD" })] });
+      expect(named.result.isError).toBe(false);
+      await submit(keys["other"]!, [task(1)]); // no project: the calling program's name, as in INFER-780
+      const direct = tool(keys["hostA"]!, "ask", { ...task(2, { prompt: "HOLD" }), project: "heimdall" });
+      const batch = tool(keys["hostA"]!, "ask_batch", { project: "hugin", tasks: [task(3, { prompt: "HOLD" })] });
+      const guest = tool(keys["guest"]!, "ask", { ...task(4, { prompt: "HOLD" }), project: "guest-secret" });
+      await expect.poll(async () => (await admin("/admin/admission")).slots.length).toBe(4);
+
+      const queue = await admin("/ops/queue");
+      expect(queue.items.map((i: any) => [i.source, i.state, i.client])).toEqual([
+        ["ask", "running", "munin-memory"], ["ask", "waiting", "node"],
+      ]);
+      const live = await admin("/admin/admission");
+      expect(live.slots.map((a: any) => `${a.lane}:${a.client}`).sort())
+        .toEqual(["guest:null", "owner:heimdall", "owner:hugin", "owner:munin-memory"]);
+      expect(JSON.stringify([queue, live])).not.toContain("guest-secret");
+      release();
+      for (const done of await Promise.all([direct, batch, guest])) expect(done.result.isError).toBe(false);
+    } finally {
+      release();
+      hold = null;
+      await mcp.askJobsIdleForTests();
+    }
+  });
+
+  it("INFER-805: offers project to owners only and refuses a malformed one before anything runs", async () => {
+    const schemas = async (key: string) => Object.fromEntries(
+      ((await rpc(key, "tools/list")).result.tools as Array<{ name: string; inputSchema: any }>).map((t) => [t.name, t.inputSchema]));
+    const owner = await schemas(keys["ask"]!);
+    for (const name of ["ask", "ask_batch", "submit_batch"]) expect(owner[name].properties).toHaveProperty("project");
+    for (const name of ["ask_batch", "submit_batch"]) expect(owner[name].properties.tasks.items.properties).not.toHaveProperty("project");
+    expect(JSON.stringify(await schemas(keys["guest"]!))).not.toContain('"project"');
+
+    const before = upstreamHits;
+    for (const [name, args] of [
+      ["ask", task(0, { project: "two words" })],
+      ["ask_batch", { project: "", tasks: [task(0)] }],
+      ["submit_batch", { project: "x".repeat(65), tasks: [task(0)] }],
+      ["submit_batch", { tasks: [task(0, { project: "on-a-task" })] }],
+    ] as const) {
+      const out = await tool(keys["ask"]!, name, args);
+      expect(out.result.isError).toBe(true);
+      expect(out.result.content[0].text).toContain("project");
+    }
+    expect(upstreamHits).toBe(before);
+    // Not given, or only padded: runs, like the header would.
+    for (const project of [null, " heimdall "]) {
+      expect((await tool(keys["ask"]!, "ask", task(0, { project }))).result.isError).toBe(false);
+    }
   });
 
   it("accepts at once, runs every task through ask, and returns results in input order", async () => {

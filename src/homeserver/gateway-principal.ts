@@ -199,7 +199,8 @@ export function keyLimits(cfg: HomeserverConfig): QuotaLimits {
   };
 }
 
-const OWNER_CLIENT_HEADER_RE = /^[A-Za-z0-9._:@/-]{1,64}$/;
+/** A project slug: the `X-M5-Client` header and the MCP `project` argument (INFER-805). */
+export const OWNER_CLIENT_HEADER_RE = /^[A-Za-z0-9._:@/-]{1,64}$/;
 const OWNER_USER_AGENT_TOKEN_RE = /^[A-Za-z0-9._/-]{1,48}$/;
 
 /**

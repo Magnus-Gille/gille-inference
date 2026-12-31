@@ -473,11 +473,13 @@ describe("POST /delegate/jobs", () => {
   it("shows waiting jobs in the admin view without content", async () => {
     const owner = mintOwner();
     holdBackend();
-    const { jobId } = await (await post("/delegate/jobs", owner, await stamped(owner))).json() as { jobId: string };
+    const { jobId } = await (await fetch(url("/delegate/jobs"), {
+      method: "POST", headers: { ...headers(owner.plaintextKey), "x-m5-client": "hugin" }, body: JSON.stringify(await stamped(owner)),
+    })).json() as { jobId: string };
     const view = await (await fetch(url("/admin/admission"), { headers: headers(ADMIN) })).json() as Record<string, any>;
     expect(view["asyncJobs"].delegate).toEqual({
       enabled: true,
-      jobs: [{ id: jobId, state: expect.stringMatching(/^(queued|running)$/), createdAt: expect.any(String), startedAt: expect.anything() }],
+      jobs: [{ id: jobId, state: expect.stringMatching(/^(queued|running)$/), createdAt: expect.any(String), startedAt: expect.anything(), client: "hugin" }],
     });
     releaseBackend();
     await finished(owner, jobId);

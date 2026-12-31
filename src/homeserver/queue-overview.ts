@@ -4,10 +4,12 @@
  * Two kinds of source: the host observer's snapshot (the heavy-job queue and the eval queue, both
  * outside the gateway) and the gateway's own jobs, model calls and closures. The result is a
  * closed projection for a monitor key: project and plan names, trusted model ids, states, counts
- * and times. Never a prompt, an answer, a job id, a key alias or who sent the work. A source that
- * could not be read is named in `unknown`, so an empty list is never mistaken for an idle machine.
+ * and times. Never a prompt, an answer, a job id or a key alias. The gateway's own jobs also carry
+ * the owner's project label (INFER-805); a guest's never do. A source that could not be read is
+ * named in `unknown`, so an empty list is never mistaken for an idle machine.
  */
 import { HOST_SNAPSHOT_STALE_SECONDS, loadObserverSnapshot, type ObserverSnapshot } from "./host-snapshot.js";
+import { OWNER_CLIENT_HEADER_RE } from "./gateway-principal.js";
 import type { ModelHoldStatus } from "./admission.js";
 
 const MAX_ITEMS = 100;
@@ -18,6 +20,7 @@ type Rec = Record<string, unknown>;
 const rec = (v: unknown): Rec => (v !== null && typeof v === "object" && !Array.isArray(v) ? (v as Rec) : {});
 const list = (v: unknown): Rec[] => (Array.isArray(v) ? v.map(rec) : []);
 const label = (v: unknown): string | null => (typeof v === "string" && LABEL.test(v) ? v : null);
+const client = (v: unknown): string | null => (typeof v === "string" && OWNER_CLIENT_HEADER_RE.test(v) ? v : null);
 const count = (v: unknown): number => (typeof v === "number" && Number.isSafeInteger(v) && v >= 0 ? v : 0);
 /** Epoch seconds from the observer as ISO time; null for anything no clock could have said. */
 const iso = (v: unknown): string | null =>
@@ -29,6 +32,11 @@ export interface QueueItem {
   source: QueueSource;
   /** Eval plan, project of a heavy job, or image model; null where the source has no public name. */
   name: string | null;
+  /**
+   * Project an owner named for a gateway job, else the program that sent it (its User-Agent). Null
+   * for guests, for an unlabelled caller, and for work outside the gateway, whose project is `name`.
+   */
+  client: string | null;
   /** `unknown`: the queue lists it, but its state could not be read. */
   state: "running" | "waiting" | "unknown";
   queuedAt: string | null;
@@ -57,9 +65,9 @@ export interface QueueOverview {
 }
 
 export interface GatewayQueueState {
-  ask: { state: string; tasks: number; done: number; createdAt: string; startedAt: string | null }[];
-  delegate: { state: string; createdAt: string; startedAt: string | null }[];
-  image: { total: number; jobs: { model: string; state: string; createdAt: string }[] };
+  ask: { state: string; tasks: number; done: number; createdAt: string; startedAt: string | null; client: string | null }[];
+  delegate: { state: string; createdAt: string; startedAt: string | null; client: string | null }[];
+  image: { total: number; jobs: { model: string; state: string; createdAt: string; client: string | null }[] };
   codeLoopActive: boolean;
   modelCalls: { running: number; waiting: number };
   modelHold: ModelHoldStatus | null;
@@ -68,7 +76,7 @@ export interface GatewayQueueState {
 }
 
 const item = (source: QueueSource, name: string | null, state: QueueItem["state"], more: Partial<QueueItem> = {}): QueueItem =>
-  ({ source, name, state, queuedAt: null, startedAt: null, endsBy: null, waitsFor: null, progress: null, ...more });
+  ({ source, name, client: null, state, queuedAt: null, startedAt: null, endsBy: null, waitsFor: null, progress: null, ...more });
 const jobState = (state: string): QueueItem["state"] => (state === "running" ? "running" : "waiting");
 
 export function buildQueueOverview(observer: ObserverSnapshot | { problem: string }, own: GatewayQueueState, nowMs: number): QueueOverview {
@@ -117,10 +125,10 @@ export function buildQueueOverview(observer: ObserverSnapshot | { problem: strin
   } else if (evals["status"] !== "absent") unknown.push("evals");
 
   for (const j of own.ask) {
-    items.push(item("ask", null, jobState(j.state), { queuedAt: j.createdAt, startedAt: j.startedAt, progress: { done: j.done, total: j.tasks } }));
+    items.push(item("ask", null, jobState(j.state), { client: client(j.client), queuedAt: j.createdAt, startedAt: j.startedAt, progress: { done: j.done, total: j.tasks } }));
   }
-  for (const j of own.delegate) items.push(item("delegate", null, jobState(j.state), { queuedAt: j.createdAt, startedAt: j.startedAt }));
-  for (const j of own.image.jobs) items.push(item("image", label(j.model), jobState(j.state), { queuedAt: j.createdAt }));
+  for (const j of own.delegate) items.push(item("delegate", null, jobState(j.state), { client: client(j.client), queuedAt: j.createdAt, startedAt: j.startedAt }));
+  for (const j of own.image.jobs) items.push(item("image", label(j.model), jobState(j.state), { client: client(j.client), queuedAt: j.createdAt }));
   hidden += Math.max(0, own.image.total - own.image.jobs.length);
   if (own.codeLoopActive) items.push(item("code_loop", null, "running"));
 

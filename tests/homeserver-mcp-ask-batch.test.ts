@@ -129,7 +129,7 @@ describe("ask_batch", () => {
     const ask = tools.find((t) => t.name === "ask")!;
     // INFER-533: the item schema is ask's minus content_capture (set on the batch only, and
     // advertised on ask only when the gateway can honour it).
-    const { content_capture: _batchOnly, ...askProperties } = ask.inputSchema.properties;
+    const { content_capture: _batchOnly, project: _onBatch, ...askProperties } = ask.inputSchema.properties;
     expect(def.inputSchema.properties.tasks.items).toEqual({ ...ask.inputSchema, properties: askProperties });
     expect(def.inputSchema.properties.tasks.maxItems).toBe(16);
   });
