@@ -31,14 +31,28 @@ function estimateCost(modelId: string, promptTokens: number, completionTokens: n
  * sub-task outputs. Sub-task IDs are normalised: dashes → underscores, uppercase.
  *
  * Example: "ct-001-a" → "CT_001_A_OUTPUT"
+ *
+ * Replacement is a single pass over the template with a callback, so:
+ * - `$`-patterns (`$$`, `$&`, `` $` ``, `$'`) inside an output are inserted verbatim
+ *   instead of being interpreted as replacement patterns;
+ * - a placeholder literal inside one sub-task's output is never overwritten by a
+ *   later sub-task's output;
+ * - unknown placeholders are left untouched.
  */
-function injectOutputs(template: string, outputs: Map<string, string>): string {
-  let result = template;
+export function injectOutputs(template: string, outputs: Map<string, string>): string {
+  if (outputs.size === 0) return template;
+  const byPlaceholder = new Map<string, string>();
   for (const [subTaskId, output] of outputs) {
     const placeholder = `{{${subTaskId.replace(/-/g, "_").toUpperCase()}_OUTPUT}}`;
-    result = result.replaceAll(placeholder, output);
+    byPlaceholder.set(placeholder, output);
   }
-  return result;
+  const keys = [...byPlaceholder.keys()].sort((a, b) => b.length - a.length);
+  const pattern = new RegExp(keys.map(escapeRegExp).join("|"), "g");
+  return template.replace(pattern, (match) => byPlaceholder.get(match) ?? match);
+}
+
+function escapeRegExp(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
 // ─── Single inference call ────────────────────────────────────────────────────
