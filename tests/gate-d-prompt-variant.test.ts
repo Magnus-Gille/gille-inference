@@ -1,4 +1,4 @@
-import { describe, expect, it, afterEach } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, afterEach } from "vitest";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
@@ -74,20 +74,40 @@ function git(cwd: string, ...args: string[]): string {
   return res.stdout;
 }
 
+// The fixture tree is identical for every case, so it is built once (INFER-785) and copied into
+// each test's temp dir; the node_modules symlink is per-test because it points at this checkout.
+let cachedFixtureTemplate: string | null = null;
+beforeAll(() => {
+  const template = realpathSync(mkdtempSync(join(TMP_PARENT, "gd-fixture-template-")));
+  try {
+    cpSync(join(REAL_ROOT, "gate-d"), join(template, "gate-d"), { recursive: true });
+    mkdirSync(join(template, "scripts"));
+    for (const f of ["pi-benchmark-telemetry.ts", "pi-verification-telemetry.ts"]) cpSync(join(REAL_ROOT, "scripts", f), join(template, "scripts", f));
+    // The real package.json declares ESM; without it tsx would load the telemetry collector as CJS.
+    cpSync(join(REAL_ROOT, "package.json"), join(template, "package.json"));
+    writeFileSync(join(template, ".gitignore"), "node_modules\ndata/\n");
+    git(template, "init", "-q", "--template=");
+    const top = realpathSync(git(template, "rev-parse", "--show-toplevel").trim());
+    if (top !== template) throw new Error(`fixture git top level escaped to ${top}`);
+    git(template, "add", "-A");
+    git(template, "commit", "-q", "-m", "fixture");
+    cachedFixtureTemplate = template;
+  } catch (err) {
+    rmSync(template, { recursive: true, force: true });
+    throw err;
+  }
+});
+afterAll(() => {
+  if (cachedFixtureTemplate) {
+    rmSync(cachedFixtureTemplate, { recursive: true, force: true });
+    cachedFixtureTemplate = null;
+  }
+});
+
 function fixtureRepo(): string {
   const repo = tmp("gd-fixture-");
-  cpSync(join(REAL_ROOT, "gate-d"), join(repo, "gate-d"), { recursive: true });
-  mkdirSync(join(repo, "scripts"));
-  for (const f of ["pi-benchmark-telemetry.ts", "pi-verification-telemetry.ts"]) cpSync(join(REAL_ROOT, "scripts", f), join(repo, "scripts", f));
+  cpSync(cachedFixtureTemplate!, repo, { recursive: true });
   symlinkSync(join(REAL_ROOT, "node_modules"), join(repo, "node_modules"));
-  // The real package.json declares ESM; without it tsx would load the telemetry collector as CJS.
-  cpSync(join(REAL_ROOT, "package.json"), join(repo, "package.json"));
-  writeFileSync(join(repo, ".gitignore"), "node_modules\ndata/\n");
-  git(repo, "init", "-q", "--template=");
-  const top = realpathSync(git(repo, "rev-parse", "--show-toplevel").trim());
-  if (top !== repo) throw new Error(`fixture git top level escaped to ${top}`);
-  git(repo, "add", "-A");
-  git(repo, "commit", "-q", "-m", "fixture");
   return repo;
 }
 

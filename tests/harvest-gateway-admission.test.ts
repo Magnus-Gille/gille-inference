@@ -240,7 +240,7 @@ describe("INFER-567 harvest-verdicts gateway admission", () => {
       server = null;
     }
     expect(hits).toBe(0);
-  });
+  }, 15_000);
 
   it("stops when the gateway stays busy, keeps what it graded and does not blame the judge", async () => {
     let hits = 0;

@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import { execFile, spawn, spawnSync } from "node:child_process";
 import {
   chmodSync,
@@ -52,21 +52,44 @@ function cleanEnv(extra: Record<string, string>): NodeJS.ProcessEnv {
   return { ...env, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null", ...extra };
 }
 
+// The fixture tree is identical for every case, so it is built once (INFER-785) and copied into
+// each test's temp dir; the node_modules symlink is per-test because it points at this checkout.
+let cachedFixtureTemplate: string | null = null;
+beforeAll(() => {
+  const template = realpathSync(mkdtempSync(join(TMP_BASE, "gd-sbx-template-")));
+  try {
+    cpSync(join(REAL_ROOT, "gate-d"), join(template, "gate-d"), { recursive: true });
+    mkdirSync(join(template, "scripts"));
+    for (const f of ["pi-benchmark-telemetry.ts", "pi-verification-telemetry.ts", "gate-d-code-loop.py"]) {
+      cpSync(join(REAL_ROOT, "scripts", f), join(template, "scripts", f));
+    }
+    cpSync(join(REAL_ROOT, "package.json"), join(template, "package.json"));
+    writeFileSync(join(template, ".gitignore"), "node_modules\n");
+    commit(template);
+    cachedFixtureTemplate = template;
+  } catch (err) {
+    rmSync(template, { recursive: true, force: true });
+    throw err;
+  }
+});
+afterAll(() => {
+  if (cachedFixtureTemplate) {
+    rmSync(cachedFixtureTemplate, { recursive: true, force: true });
+    cachedFixtureTemplate = null;
+  }
+});
+
 function fixtureRepo(): string {
   const repo = tmp("gd-sbx-repo-");
-  cpSync(join(REAL_ROOT, "gate-d"), join(repo, "gate-d"), { recursive: true });
-  mkdirSync(join(repo, "scripts"));
-  for (const f of ["pi-benchmark-telemetry.ts", "pi-verification-telemetry.ts", "gate-d-code-loop.py"]) {
-    cpSync(join(REAL_ROOT, "scripts", f), join(repo, "scripts", f));
-  }
+  cpSync(cachedFixtureTemplate!, repo, { recursive: true });
   symlinkSync(join(REAL_ROOT, "node_modules"), join(repo, "node_modules"));
-  cpSync(join(REAL_ROOT, "package.json"), join(repo, "package.json"));
-  writeFileSync(join(repo, ".gitignore"), "node_modules\n");
-  commit(repo);
   return repo;
 }
 function commit(repo: string): void {
-  for (const args of [["init", "-q", "--template="], ["add", "-A"], ["-c", "user.email=t@local", "-c", "user.name=t", "commit", "-qm", "fixture"]]) {
+  const steps = existsSync(join(repo, ".git"))
+    ? [["add", "-A"], ["-c", "user.email=t@local", "-c", "user.name=t", "commit", "-qm", "fixture"]]
+    : [["init", "-q", "--template="], ["add", "-A"], ["-c", "user.email=t@local", "-c", "user.name=t", "commit", "-qm", "fixture"]];
+  for (const args of steps) {
     const res = spawnSync("git", args, { cwd: repo, encoding: "utf8", env: cleanEnv({}) });
     if (res.status !== 0) throw new Error(res.stderr);
   }

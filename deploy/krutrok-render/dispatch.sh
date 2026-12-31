@@ -268,7 +268,7 @@ lease_take() {
     fi
     [ "$st" != granted ] || return 0
     if [ "$detail" != "$shown" ]; then set_status waiting "$detail"; shown=$detail; fi
-    sleep 5
+    sleep "$LEASE_POLL"
   done
 }
 requeue() {
@@ -771,6 +771,7 @@ probe_phase() {
 }
 
 POLL=${POLL:-1}
+LEASE_POLL=${LEASE_POLL:-5}
 phase_pid=""
 # Nothing of ours runs while we hold the lock: units left by a stopped dispatcher are stopped and
 # their jobs marked failed. Whatever happens to this script, no unit of ours outlives it unguarded.
