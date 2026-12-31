@@ -491,7 +491,7 @@ class RosterRecoverM5 extends FakeM5 {
 
 describe("op roster remove (INFER-750)", () => {
   const REMOVE = readFileSync(new URL("../deploy/roster/remove.json", import.meta.url), "utf8");
-  const REMOVED = "nemotron-3.5-lightning-30b-a3b,ornith-1.5-35b,qwen36-a3b,qwen38-27b,muse-glimmer-30b";
+  const REMOVED = "nemotron-3.5-lightning-30b-a3b,ornith-1.5-35b,qwen36-a3b,muse-glimmer-30b";
   const REMOVE_SHA256 = createHash("sha256").update(REMOVE).digest("hex");
   const removeEngine = (host: FakeM5, extra: Partial<EngineOptions> = {}) =>
     new Engine(createRosterRemoveProcedure(), { host, repo: REPO, node: NODE, pollMs: 1_000, progressMs: 60_000, ...extra });

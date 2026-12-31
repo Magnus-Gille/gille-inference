@@ -12,6 +12,7 @@ const servedModelIds = [
   "qwen3-coder-next-80b",
   "gpt-oss-120b",
   "muse-glimmer-1.5-30b",
+  "qwen38-27b",
   "qwen4-35b-a3b",
   "qwen4-35b-a3b-loom",
   "nemochonk-nano-95b-a7b",
@@ -32,7 +33,7 @@ describe("production roster documentation", () => {
     // Retired (INFER-750, INFER-773): the portal may not offer them, nor the README's list of ids.
     const readmeIds = readmeRoster.match(/The chat roster IDs are [\s\S]*?\)\./)?.[0] ?? "";
     expect(readmeIds).toContain("qwen4-35b-a3b");
-    for (const modelId of ["qwen35-122b-a10b", "nemotron-3.5-lightning-30b-a3b", "ornith-1.5-35b", "qwen36-a3b", "qwen38-27b", "muse-glimmer-30b"]) {
+    for (const modelId of ["qwen35-122b-a10b", "nemotron-3.5-lightning-30b-a3b", "ornith-1.5-35b", "qwen36-a3b", "muse-glimmer-30b"]) {
       expect(portal, modelId).not.toContain(modelId);
       expect(readmeIds, modelId).not.toContain(modelId);
     }

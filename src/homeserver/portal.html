@@ -319,6 +319,12 @@
         <td>~14<br><span style="font-size:11px;color:var(--muted)">INT4-Q4_K canary</span></td>
       </tr>
       <tr>
+        <td><span class="badge mono">qwen38-27b</span></td>
+        <td>Qwen3.8-27B — dense Q4_K_M, multimodal, thinking-capable, native MTP</td>
+        <td>New-generation coding, reasoning, image understanding and release evaluation</td>
+        <td>~21&#8211;25 MTP<br><span style="font-size:11px;color:var(--muted)">~13 direct</span></td>
+      </tr>
+      <tr>
         <td><span class="badge mono">qwen4-35b-a3b</span></td>
         <td>Qwen 4 35B-A3B — newest Qwen generation (Dec 2026), Q4_K_M MoE with 3B active, multimodal, thinking-capable, 128K context per slot (up to 2 parallel slots once enabled)</td>
         <td>General chat, coding, reasoning and image understanding (tool calls not yet qualified); request a direct answer with <span class="badge mono">chat_template_kwargs.enable_thinking=false</span> (the canary showed no visible reasoning; reasoning-token usage was unverified)</td>
@@ -467,7 +473,7 @@
       <span class="badge mono">gemma4</span>,
       <span class="badge mono">qwen3-30b-instruct</span>,
       <span class="badge mono">qwen3-coder-next-80b</span>, <span class="badge mono">qwen4-35b-a3b</span>, <span class="badge mono">nemochonk-nano-95b-a7b</span>, and <span class="badge mono">nemochonk-nano-95b-a7b-gufo</span>; <span class="badge mono">vibethinker-3b</span>,
-      <span class="badge mono">gpt-oss-120b</span>, and <span class="badge mono">inkling-2-mini</span> provide 65,536 per request. The
+      <span class="badge mono">gpt-oss-120b</span>, <span class="badge mono">qwen38-27b</span>, and <span class="badge mono">inkling-2-mini</span> provide 65,536 per request. The
       <span class="badge mono">flint</span> configuration uses 262,144 tokens. Prompt and completion tokens share that window; the output limits documented below
       still apply. VibeThinker works best on
       answer-verifiable reasoning with sampling enabled: <span class="badge mono">temperature: 1.0</span>,
@@ -477,7 +483,7 @@
       Guest keys keep these output limits. The owner&rsquo;s unbudgeted keys may explicitly request up to the
       configured owner ceiling (262,144 by default) on any model; the context window, shared with the prompt,
       still bounds what is generated.
-      Qwen 4 thinking is on by default; callers can request a direct answer with
+      Qwen3.8 and Qwen 4 thinking is on by default; callers can request a direct answer with
       <span class="badge mono">chat_template_kwargs: {"enable_thinking": false}</span>.
     </p>
     <p style="margin-top:4px;font-size:12.5px">

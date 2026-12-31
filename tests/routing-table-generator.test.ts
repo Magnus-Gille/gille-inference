@@ -136,16 +136,16 @@ describe("generateRoutingTable — per-task-type selection", () => {
     expect(doc.routing["reason-hard"]?.model).toBe("qwen3-coder-next-80b");
   });
 
-  it("classifies Qwen 4 as a thinking multimodal candidate without promoting it", () => {
-    expect(MODEL_META["qwen4-35b-a3b"]).toMatchObject({
+  it("classifies Qwen3.8 as a thinking multimodal candidate without promoting it", () => {
+    expect(MODEL_META["qwen38-27b"]).toMatchObject({
       thinking: true,
       unsafeFor: [],
     });
-    expect(MODEL_META["qwen4-35b-a3b"]?.role).toContain("multimodal");
+    expect(MODEL_META["qwen38-27b"]?.role).toContain("multimodal");
   });
 
   it("never routes to a retired model, also without a live model list (INFER-773)", () => {
-    for (const retired of ["qwen38-27b", "qwen36-a3b", "qwen35-122b-a10b"]) {
+    for (const retired of ["muse-glimmer-30b", "qwen36-a3b", "qwen35-122b-a10b"]) {
       const inputs = baseInputs([
         row("code-edit", retired, { successRate: 1, attempts: 50, recommendation: "delegate-local" }),
         row("code-edit", "qwen3-coder-next-80b", { successRate: 0.9, attempts: 50, recommendation: "delegate-local" }),

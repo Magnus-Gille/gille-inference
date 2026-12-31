@@ -104,11 +104,16 @@ backup, rollback, restoration and `roster recover` are the same as for a change.
   window, whether or not `HOMESERVER_USE_ROUTING_TABLE` is on. It reads the adopted database when `gateway.env`
   sets `HOMESERVER_ROUTING_TABLE_PATH`, otherwise `docs/m5-routing.json` in the deployed tree. Adopt a reviewed
   replacement first ([micro-routing](./constitutional-micro-routing.md)): a deploy keeps the adopted table.
+  The check does not see a route to an entry's alias, a path set in a systemd drop-in, a JSON table edited without
+  a gateway reload, or an older table that a rollback or an expired candidate brings back. Rule those out by hand,
+  and do not roll back to a table from before the removal.
 - In the same pull request as `remove.json`, add the models to `RETIRED_MODEL_IDS` in
   `src/homeserver/routing-table-generator.ts`: their old evidence must not win a route. Take an id out again if
   the model comes back, or it is never routed.
 - Remove the model's `HOMESERVER_HOST_MEMORY_MODEL_BUDGETS_GIB` entry afterwards; a budget for a model
-  that is not served is harmless but misleading.
+  that is not served is harmless but misleading. Before the removal, check that no other line in `gateway.env`
+  names the model (`HOMESERVER_REVIEW_CASCADE_*_MODEL`, `HOMESERVER_SHADOW_LANE_MODEL`,
+  `HOMESERVER_DISAGREEMENT_GATE_MODEL`, `HOMESERVER_CODE_LOOP_MODEL`).
 
 An agent start after the owner's yes uses these facts and no `spec`, `gguf` or `runtime`:
 

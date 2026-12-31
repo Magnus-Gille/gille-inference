@@ -1,6 +1,6 @@
 # Strix Halo release ingestion and benchmark runbook
 
-> The examples below name `qwen36-a3b` and `qwen38-27b`, which are retired (INFER-773). Use a model that
+> The examples below name `qwen36-a3b`, which is retired (INFER-773). Use a model that
 > `GET /v1/models` lists.
 
 This runbook owns the reproducible, non-deploying first steps for new model releases on the

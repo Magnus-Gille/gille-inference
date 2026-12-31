@@ -141,6 +141,7 @@ import {
   type RosterServingSpec,
 } from "../src/homeserver/roster-change.js";
 import { loadRoutingTable } from "../src/homeserver/routing-table.js";
+import { ConstitutionalRouteBlockedError } from "../src/homeserver/constitutional-route-database.js";
 import { rootOnlyPathProblem, writableByOthers } from "../src/homeserver/root-only-path.js";
 import { assertKeyShape, checkKey, keyCheckProblems, readMaintenanceKey, type KeyCheck } from "./gate-b-calibration.js";
 import { gateBWarmupRequest } from "../src/homeserver/strix-residency.js";
@@ -1487,8 +1488,10 @@ export function activeRouteProblem(models: readonly string[], envText: string): 
   try {
     const routes = Object.entries(loadRoutingTable(path).routing).filter(([, route]) => route?.model != null && models.includes(route.model));
     if (routes.length === 0) return null;
-    return `the gateway's routing table still sends ${routes.map(([task, route]) => `${task} to ${route.model}`).join(", ")}; adopt a reviewed table without it first`;
-  } catch {
+    const shown = routes.slice(0, 3).map(([task, route]) => `${task} to ${route.model}`); // op hides a longer detail
+    return `the gateway's routing table still sends ${shown.join(", ")}${routes.length > shown.length ? ` and ${routes.length - shown.length} more` : ""}; adopt a reviewed table without it first`;
+  } catch (err) {
+    if (err instanceof ConstitutionalRouteBlockedError) return "the gateway's routing database is blocked, so its routes cannot be checked; resolve the block first";
     return "the gateway's routing table cannot be read, so a route to a removed model cannot be ruled out";
   }
 }

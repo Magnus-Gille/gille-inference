@@ -137,7 +137,7 @@ exclusive maintenance window through cleanup.
 
 1. Fill in [`deploy/specs/qwen4-27b.yaml`](../deploy/specs/qwen4-27b.yaml): key, paths, hashes, and
    any settings the canary changed. Write a short decision record next to the Qwen3.8 one.
-2. Add the served ID where it is hand-maintained (`rg -n '"qwen4-35b-a3b"' src/homeserver`):
+2. Add the served ID where it is hand-maintained (`rg -n '"qwen38-27b"' src/homeserver`):
    `MODEL_META` and `MODEL_FAMILY` in `routing-table-generator.ts`, `MODEL_IDS` in
    `execution-feedback-report.ts`, and `KNOWN_MODEL_IDS` in `adoption-evidence-bundle.ts`.
 3. Update `src/homeserver/portal.html` ("What's running", "How to use it") and

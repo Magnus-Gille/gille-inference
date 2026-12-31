@@ -836,14 +836,14 @@ export function removeEntryBlocks(configText: string, keys: readonly string[]): 
     const naming = [key, ...entryAliases(block)].map(lineNaming).find((line) => line !== undefined);
     if (naming !== undefined) {
       // A directory with the model's name counts too; the line number tells the operator which it is.
-      fail(`the config still names '${key}' or one of its aliases outside the removed entries (line ${lines.findIndex((line, i) => line === naming && !removed.has(i)) + 1}) — refusing to remove it`);
+      fail(`the config still names '${key}' or one of its aliases outside the removed entries (line ${lines.findIndex((line, i) => line === naming && !removed.has(i)) + 1}): refusing to remove it`);
     }
     const anchors = block.flatMap((line) => [...line.matchAll(/(?:^|[\s:,[{])&([A-Za-z0-9_-]+)/g)].map((m) => m[1] as string));
     if (anchors.some((anchor) => rest.some((line) => new RegExp(`\\*${anchor}(?![A-Za-z0-9_-])`).test(line)))) {
-      fail(`the config still uses a YAML anchor defined in '${key}' — refusing to remove it`);
+      fail(`the config still uses a YAML anchor defined in '${key}': refusing to remove it`);
     }
   }
-  if (existingKeys(result).size === 0) fail(`${keys.map((key) => `'${key}'`).join(", ")}: no other entry — refusing to empty the roster`);
+  if (existingKeys(result).size === 0) fail(`${keys.map((key) => `'${key}'`).join(", ")}: no other entry; refusing to empty the roster`);
   return result;
 }
 
@@ -959,7 +959,7 @@ function locateEntry(configText: string, key: string): { lines: string[]; start:
   const anywhereRe = new RegExp(`^\\s*(?:"${escaped}"|'${escaped}'|${escaped}):`);
   const span = entrySpan(lines, key);
   lines.forEach((line, index) => {
-    if (index !== span.start && anywhereRe.test(line)) fail(`key '${key}' also appears outside a models entry header (line ${index + 1}) — refusing`);
+    if (index !== span.start && anywhereRe.test(line)) fail(`key '${key}' also appears outside a models entry header (line ${index + 1}): refusing`);
   });
   return { lines, ...span };
 }

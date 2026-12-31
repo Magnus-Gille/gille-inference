@@ -7,6 +7,7 @@ import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 
 import { initializeConstitutionalRouteDatabase } from "../src/homeserver/constitutional-route-database.js";
+import { safeValue } from "../src/homeserver/op/journal.js";
 import { PromotionRolledBackError, renderManualEntry, type GufoServingSpec, type LlamaServingSpec } from "../src/homeserver/manual-promotion.js";
 import type { HostSample, ProtectedUnitState } from "../src/homeserver/gate-b-calibration.js";
 import type { MaintenanceWindowOpeningEvidence } from "../src/homeserver/maintenance-window-client.js";
@@ -197,7 +198,7 @@ describe("removal config (INFER-750)", () => {
   it("parses the reviewed removal and refuses anything else", () => {
     expect(parseRosterRemoveConfig(TEXT)).toEqual({
       ticket: "INFER-773", action: "remove", windowSeconds: 1800,
-      models: ["nemotron-3.5-lightning-30b-a3b", "ornith-1.5-35b", "qwen36-a3b", "qwen38-27b", "muse-glimmer-30b"],
+      models: ["nemotron-3.5-lightning-30b-a3b", "ornith-1.5-35b", "qwen36-a3b", "muse-glimmer-30b"],
     });
     const bad = (patch: Record<string, unknown>): string => JSON.stringify({ ...JSON.parse(TEXT), ...patch });
     expect(() => parseRosterRemoveConfig(bad({ action: "replace" }))).toThrow(/action/);
@@ -247,6 +248,12 @@ describe("activeRouteProblem (INFER-773)", () => {
       initializeConstitutionalRouteDatabase(path, JSON.stringify({ routing: { sql: { model: "gone-1" }, rewrite: { model: null } } }));
       expect(activeRouteProblem(["gone-2", "gone-1"], env)).toMatch(/still sends sql to gone-1;/);
       expect(activeRouteProblem(["gone-2"], env)).toBeNull();
+      // op hides a detail over 400 characters, so a long list of routes is shortened.
+      const many = join(dir, "many.json");
+      writeFileSync(many, JSON.stringify({ routing: Object.fromEntries(Array.from({ length: 20 }, (_, i) => [`task-type-${i}`, { model: "nemotron-3.5-lightning-30b-a3b" }])) }));
+      const long = activeRouteProblem(["nemotron-3.5-lightning-30b-a3b"], `HOMESERVER_ROUTING_TABLE_PATH=${many}\n`) ?? "";
+      expect(long).toMatch(/and 17 more;/);
+      expect(safeValue(long)).toBe(long);
       expect(activeRouteProblem(["gone-2"], `${env}HOMESERVER_ROUTING_TABLE_PATH=${path}.absent\n`)).toMatch(/cannot be read/);
     } finally {
       rmSync(dir, { recursive: true, force: true });
