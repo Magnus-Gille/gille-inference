@@ -201,7 +201,7 @@ describe("constraints follow the served package (INFER-701)", () => {
           : part === "<|message|>" ? Buffer.of(ATEM_MESSAGE_BYTE)
             : part === "<|eom|>" ? Buffer.of(ATEM_EOM_BYTE)
               : Buffer.from(part)));
-    const expectedCall = '<|start|>assistant to=get_weather<|message|><atem:function_calls>\n<atem:invoke name="get_weather">\n</atem:invoke>\n</atem:function_calls>';
+    const expectedCall = ' to=get_weather<|message|><atem:function_calls>\n<atem:invoke name="get_weather">\n</atem:invoke>\n</atem:function_calls>';
 
     for (const toolChoice of ["required", { type: "function", function: { name: "get_weather" } }] as const) {
       const toolBody: Record<string, unknown> = { tools: [toolDef], tool_choice: toolChoice };

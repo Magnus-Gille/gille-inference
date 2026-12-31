@@ -258,6 +258,42 @@ describe("Loom canary config", () => {
     });
   });
 
+  it("INFER-790: pins Glimmer 1.5 Thinkingless constrained Loom package (JSON + ATEM 1.5 forced tool calls)", () => {
+    const c = parseCanaryConfig(readFileSync("deploy/canary/infer-790-loom-glimmer-tools.json", "utf8"));
+    const manifestText = readFileSync(c.loom!.manifest, "utf8");
+    const manifest = parseLoomManifest(manifestText, c.loom!.manifestSha256);
+    const rawManifest = JSON.parse(manifestText) as {
+      files: Array<{ path: string; bytes: number; sha256: string; repoFile?: string; generator?: string }>;
+    };
+
+    expect(c.ticket).toBe("INFER-790");
+    expect(c.model).toBe("muse-glimmer-1.5-30b-thinkingless-loom");
+    expect(isEvidenceOnly(c)).toBe(true);
+    expect(manifest.preset).toBe("chat-64k");
+    expect(manifest.files.some((f) => /mmproj|vision/i.test(f.path))).toBe(false);
+
+    // Every repoFile entry in the manifest must exist on disk and match its pinned byte size and SHA-256.
+    const repoEntries = rawManifest.files.filter((f) => f.repoFile !== undefined);
+    expect(repoEntries.length).toBeGreaterThanOrEqual(8);
+    for (const entry of repoEntries) {
+      const bytes = readFileSync(entry.repoFile!);
+      expect(bytes.byteLength, entry.repoFile).toBe(entry.bytes);
+      expect(sha(bytes), entry.repoFile).toBe(entry.sha256);
+    }
+
+    // Both generators (vocabulary + llm.loom patcher) are wired.
+    expect(rawManifest.files.find((f) => f.path === "package/program/constraint_vocabulary.loom")?.generator).toBe("constraint-vocabulary-glimmer15");
+    expect(rawManifest.files.find((f) => f.path === "package/program/llm.loom")?.generator).toBe("patch-glimmer15-llm");
+
+    const arm = c.arms[0]!;
+    expect(arm.label).toBe("loom-tools");
+    expect(arm.required).toBe(true);
+    expect(arm.suiteArgs).toContain("--json-constraint");
+    expect(arm.suiteArgs[arm.suiteArgs.indexOf("--tool-cases") + 1]).toBe("tool-cases-atem15.json");
+    const onlyGroups = arm.suiteArgs[arm.suiteArgs.indexOf("--only") + 1]!.split(",");
+    expect(onlyGroups).toEqual(["text", "speed", "parallel", "cache", "json", "forced"]);
+  });
+
   it("INFER-789: load-check.py supports linkFrom-only weight entries without KeyError", () => {
     const dir = mkdtempSync(join(tmpdir(), "loom-load-check-"));
     const smallSrc = join(dir, "small.gguf");

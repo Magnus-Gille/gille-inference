@@ -207,9 +207,11 @@ class ToolCompiler extends Compiler {
           throw new UnsupportedSchemaError(`tool name ${JSON.stringify(tool.name)} is reserved in ATEM 1.5`);
         }
       }
-      const call = seq(
-        range(ATEM_START_BYTE, ATEM_START_BYTE),
-        bytes("assistant to="),
+      // Glimmer 1.5's @chat_end emits `<|start|>assistant` (and the GPU constraint state machine
+      // also consumes `<|start|>assistant` after a reasoning block), so the first call starts with
+      // ` to=<tool><|message|>...` and subsequent parallel calls re-open with `<|eom|><|start|>assistant`.
+      const callBody = seq(
+        bytes(" to="),
         alt(...tools.map((tool) => seq(
           bytes(tool.name),
           range(ATEM_MESSAGE_BYTE, ATEM_MESSAGE_BYTE),
@@ -219,16 +221,17 @@ class ToolCompiler extends Compiler {
         ))),
       );
       if (!parallel) {
-        this.define(0, seq(call, optional(range(ATEM_EOM_BYTE, ATEM_EOM_BYTE))));
+        this.define(0, seq(callBody, optional(range(ATEM_EOM_BYTE, ATEM_EOM_BYTE))));
         return;
       }
-      // Single-copy loop avoids duplicating `call` in the NFA and doubling pre-minimization DFA states.
+      // Single-copy loop avoids duplicating `callBody` in the NFA and doubling pre-minimization DFA states.
       const calls: Fragment = (rule, from) => {
         const loop = newState(rule);
         rule.nfa[from]!.epsilon.push(loop);
-        const afterCall = call(rule, loop);
+        const afterCall = callBody(rule, loop);
         const afterEom = range(ATEM_EOM_BYTE, ATEM_EOM_BYTE)(rule, afterCall);
-        rule.nfa[afterEom]!.epsilon.push(loop);
+        const afterNextHeader = seq(range(ATEM_START_BYTE, ATEM_START_BYTE), bytes("assistant"))(rule, afterEom);
+        rule.nfa[afterNextHeader]!.epsilon.push(loop);
         const end = newState(rule);
         rule.nfa[afterCall]!.epsilon.push(end);
         rule.nfa[afterEom]!.epsilon.push(end);
