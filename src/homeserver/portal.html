@@ -884,7 +884,8 @@ EOF</pre>
         <p>
           <strong>Always use <span class="badge mono">stream: true</span></strong> for longer
           completions — non-streaming requests are cut off after ~100 seconds by the network
-          layer. Streaming keeps the connection alive and tokens arrive as they are generated.
+          layer. Streaming keeps the connection alive, also while a request waits for a slot or a model
+          load, and tokens arrive as they are generated.
         </p>
 
         <p>
@@ -996,6 +997,7 @@ for chunk in stream:
           <tr><td><span class="badge">502</span></td><td><span class="badge mono">upstream_unavailable</span></td><td>Model backend is not reachable (arrives as 503 on the public address; go by the code)</td><td>Retry shortly (no <span class="badge mono">Retry-After</span> is sent)</td></tr>
           <tr><td><span class="badge">504</span></td><td><span class="badge mono">upstream_timeout</span></td><td>Model took too long to respond (arrives as 503 on the public address; go by the code)</td><td>Retry after the <span class="badge mono">Retry-After</span> seconds</td></tr>
           <tr><td colspan="4" style="font-size:12px;color:var(--muted);padding-top:8px">Mid-stream failure: if a streaming response is cut short, a terminal error frame is sent so your client knows the stream was truncated — not cleanly finished. Retry the request.</td></tr>
+          <tr><td colspan="4" style="font-size:12px;color:var(--muted)">Long wait: a streaming request that has waited more than 80 seconds is answered 200 and kept open with <span class="badge mono">: keepalive</span> comments. If it then fails, the last event carries the error with <span class="badge mono">error.status</span> (for example 503) and, when there is one, <span class="badge mono">error.retry_after_seconds</span>.</td></tr>
         </table>
 
         <p>

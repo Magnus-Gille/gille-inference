@@ -26,6 +26,7 @@ import { ensureRequestLogSchema } from "./request-log.js";
 import { readUpstreamGenerations } from "./residency-generation.js";
 import { ensureRosterProposalSchema, expireRosterProposals, type RosterAdmissionDependencies } from "./roster-proposal.js";
 import { unknownAliasRosterIds } from "./served-model-identity.js";
+import { sseKeepaliveFor } from "./sse-keepalive.js";
 import { StartLeaseFile } from "./start-lease-file.js";
 import { countOverlappingStaticValues, effectiveStaticCounts, staticKeyStartupLine } from "./static-keys.js";
 import { configureTaskExposureFingerprintKey, initializeTaskExposureRegistry, runTaskExposureBackfillChunked } from "./task-exposure.js";
@@ -374,7 +375,7 @@ export function startGatewayServer(requestHandler: GatewayRequestHandler, compos
       // Never leak raw error detail (SQLite internals, stack traces, etc.) to the client.
       // Log the detail server-side; return a generic uniform envelope.
       console.error("[gateway] unhandled request error:", err);
-      if (!res.headersSent) sendError(res, makeError("internal_error"));
+      if (!res.headersSent || sseKeepaliveFor(res)?.committed) sendError(res, makeError("internal_error"));
       else res.end();
     });
   });

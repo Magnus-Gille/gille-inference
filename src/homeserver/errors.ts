@@ -1,4 +1,5 @@
 import type { QuotaFailureDetail } from "./quota-error.js";
+import { sseKeepaliveFor } from "./sse-keepalive.js";
 
 /**
  * Uniform OpenAI-shaped error envelope for the gateway.
@@ -434,6 +435,13 @@ export function sendError(
   },
   env: ErrorEnvelope,
 ): void {
+  // INFER-793: a keepalive already answered 200, so the error goes out as the stream's last event.
+  const keepalive = sseKeepaliveFor(res);
+  if (keepalive?.committed) {
+    keepalive.failLate(env); // no-op when the stream already ended
+    return;
+  }
+  keepalive?.stop();
   if ((env.status === 502 || env.status === 504) && res.req?.headers["cf-ray"] !== undefined) {
     res.writeHead(503, { ...env.headers, "X-Gille-Status": String(env.status), "Cache-Control": "no-store" });
   } else {

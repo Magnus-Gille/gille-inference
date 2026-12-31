@@ -12,6 +12,7 @@ import { AdmissionCancelled, AdmissionController, AdmissionRejected, type Lane }
 import { makeError, sendError, toBusyReason } from "./errors.js";
 import { recordAdmissionRejection, recordRateLimited, recordTtft, inflightInc, inflightDec } from "./metrics.js";
 import type { DelegateJobUsage } from "./delegate-jobs.js";
+import { sseKeepaliveFor } from "./sse-keepalive.js";
 import { beginTraceSpan, withTraceSpan } from "./tracing.js";
 
 // ─── Per-key in-flight tracking ──────────────────────────────────────────────────────
@@ -407,7 +408,9 @@ export async function runAdmitted(input: {
     // handler() (handleChatProxy or handleDelegate) writes its own status before returning.
     // Best-effort: read res.statusCode if it was set.
     if (!handlerOwned) {
-      lctx.status = res.statusCode > 0 ? res.statusCode : 200;
+      // A late error went out inside a 200 stream (INFER-793): log the real status.
+      const sent = sseKeepaliveFor(res)?.lateErrorStatus ?? res.statusCode;
+      lctx.status = sent > 0 ? sent : 200;
       lctx.outcome = lctx.status < 400 ? "ok" : "error";
     }
     // M3: carry the real prompt/completion breakdown so the token + credit Prometheus counters

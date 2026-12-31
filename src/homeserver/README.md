@@ -1152,7 +1152,10 @@ and never persisted); lookup is timing-safe. Each request then passes the spine:
    (code default `5000` ms) when global or per-model slots are full or their own positive, tracked per-key
    `maxParallel` cap is reached (owner preempts guest under contention; other keys are not
    blocked while global slots are free; `maxParallel <= 0` rejects immediately as
-   `key_parallel_cap`). Disconnecting while queued removes the waiter without consuming a
+   `key_parallel_cap`). A streaming chat call that came
+   through Cloudflare is kept alive with SSE comments after 80 s of silence, so a long queue, model
+   load or prefill does not end in HTTP 524; later errors then arrive as the stream's last event
+   ([contract](../../docs/gateway-api-contract.md#keepalive-while-a-streaming-call-waits-infer-793)). Disconnecting while queued removes the waiter without consuming a
    slot or counting a refusal. If the queue deadline expires on either global capacity or
    per-key `maxParallel`, the gateway records `owner_queue_timeout` in `GET /admin/admission`
    and returns `503 server_busy` with `Retry-After: HOMESERVER_BUSY_RETRY_AFTER_S`, because a
@@ -1758,6 +1761,8 @@ HOMESERVER_MAX_INFLIGHT=2                      # GPU slot budget (concurrent req
 HOMESERVER_DEFAULT_MODEL_MAX_INFLIGHT=         # optional default per-model concurrent slot cap (1..64, fail-closed, clamped to HOMESERVER_MAX_INFLIGHT; unset inherits HOMESERVER_MAX_INFLIGHT)
 HOMESERVER_MODEL_MAX_INFLIGHT=                 # optional CSV model=cap per-model concurrent slot overrides (1..64, fail-closed, clamped to HOMESERVER_MAX_INFLIGHT)
 HOMESERVER_OWNER_QUEUE_MAX_MS=5000            # how long an owner may queue for a slot
+HOMESERVER_SSE_KEEPALIVE_AFTER_MS=80000       # silence before a streaming chat call via Cloudflare (peer in HOMESERVER_TRUSTED_PROXIES) is answered 200 and kept alive (0 = off)
+HOMESERVER_SSE_KEEPALIVE_INTERVAL_MS=15000    # silence between keepalive comments after that
 HOMESERVER_BUSY_RETRY_AFTER_S=2               # first Retry-After on a guest 503 at capacity, and on an owner queue timeout
 HOMESERVER_HOST_MEMORY_ADMISSION=off          # whole-host memory check before a model start (#350): off (default) | shadow (log only, never rejects) | enforce
 HOMESERVER_HOST_MEMORY_MODEL_BUDGETS_GIB=     # comma-separated modelId=peakGiB[:reclaimGiB] (decimals ok): peak host memory a start may need, and optionally a conservative lower bound on what evicting the model releases (<= peak; absent = no eviction credit); invalid entries, and every entry for a model id listed twice, are dropped and counted (never named, so pasted secret text cannot reach shared logs) at startup; check the local env file to find them; uncalibrated
