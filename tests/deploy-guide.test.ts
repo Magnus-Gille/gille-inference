@@ -18,6 +18,7 @@ set -eu
 if [ "$1" = deploy ]; then
   echo "leaky line: $HOMESERVER_OWNER_KEY"
   echo "$2" > "$HOME/live"
+  [ ! -e "$HOME/prints-record" ] || echo "  node research/code-health-402/release-regressions-cli.mjs record --commit $2"
 fi
 echo "$1 ok"
 `;
@@ -157,10 +158,20 @@ describe("guided gateway deploy", () => {
     expect(log[0]).toContain("key=none");
     expect(log[2]).toContain("key=none");
     expect(s.lines.join("\n")).toContain("leaky line: [REDACTED]");
+    expect(s.lines.at(-1)).toContain("gateway-releases.json");
+    // The fake deploy script prints no record command, like a release from before INFER-718.
+    expect(s.lines.join("\n")).toMatch(new RegExp(`record --commit ${s.second} --published-at \\d{4}-\\d\\d-\\d\\dT[\\d:]{8}Z --release-id gw-\\d{8}-\\d{6}-${s.second.slice(0, 8)}`));
     expect(s.lines.join("\n") + JSON.stringify(s.journal())).not.toContain(KEY);
     expect(s.journal().map((event) => event.event)).toEqual(["prepared", "deploying", "deployed", "verified"]);
     expect(s.worktrees()).toBe(1);
     expect(existsSync(join(s.stateDir, "lock"))).toBe(false);
+  });
+
+  it("leaves the record command to a deploy script that prints it", async () => {
+    const s = setup();
+    writeFileSync(join(s.home, "prints-record"), "");
+    await s.guide(["run", s.second, "--live", live12(s.first)]);
+    expect(s.lines.filter((line) => line.includes("release-regressions-cli.mjs record"))).toHaveLength(1);
   });
 
   it("stops before the M5 changes when a check fails", async () => {
