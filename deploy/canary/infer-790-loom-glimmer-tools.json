@@ -6,7 +6,7 @@
   "runtimeBin": "/home/magnus/llama.cpp/releases/055a5ff6dc75d2d1bd8b98ea808ee3dac367a904/bin/llama-server",
   "loom": {
     "manifest": "deploy/canary/loom/muse-glimmer-1.5-30b-thinkingless-q4-k-m-tools-prefix-sdk-0.3.0.json",
-    "manifestSha256": "ad7e54b0e32076bda0a21c86c29032e2e885df5c3f151339212f92a3712f53e1",
+    "manifestSha256": "2e88cc44cb2b0a6dd015c8f0f102a6bd4958bfab7b32437b3157bf3d1be4c95c",
     "root": "/home/magnus/loom/muse-glimmer-1.5-30b-thinkingless-q4-k-m-tools-prefix-sdk-0.3.0",
     "memoryGiB": 44
   },

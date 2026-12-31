@@ -13,7 +13,8 @@
 // Phases in record[0] (low byte; published records pack resident << 8 above it):
 //   0 = unconstrained
 //   1 = inside constrained document (LJC2 JSON or LTC2 ATEM 1.5 tool call)
-//   2 = inside reasoning block (to=self<|message|> ... <|eom|>)
+//   2 = inside reasoning block (to=self<|message|> ... <|eom|>); sub 1 when the text so far ends in "<".
+//       Text never spells "<|": the host parser reads channel markers from the text, not from the tokens.
 //   3 = failed (only <|eot|> allowed)
 //   4 = initial channel header after <|start|>assistant (sub in record[3]: 0..4)
 //   5 = post-reasoning header after <|eom|> (sub in record[3]: 0..4)
@@ -123,6 +124,42 @@ func.def inline @glimmer15_permits_dfa(%metadata: buffer, %row: index, %record: 
   func.return %ok : i1
 }
 
+// Reads a text token of the reasoning block: 0 = nothing pending, 1 = the text ends in "<", 2 = it spells "<|".
+func.def inline @glimmer15_reason_text(%metadata: buffer, %token: i32, %pending: i32) -> (i32) {
+  %c0 = scalar.constant 0 : i32
+  %c1 = scalar.constant 1 : i32
+  %c2 = scalar.constant 2 : i32
+  %mask = scalar.constant 255 : i32
+  %less = scalar.constant 60 : i32
+  %bar = scalar.constant 124 : i32
+  %begin, %end = func.call @glimmer15_vocab_text(%metadata, %token) : (buffer, i32) -> (i32, i32)
+  %size = index.constant 1412646 : index
+  %bytes_origin = func.call @glimmer15_vocab_bytes_origin() : () -> (offset)
+  %bytes = buffer.view %metadata[%bytes_origin] : buffer -> view<[%size]xi8>
+  %last, %result = scf.while(%at = %begin : i32, %state = %pending : i32) -> (i32, i32) {
+    %more = scalar.cmpi ult, %at, %end : i32
+    %open = scalar.cmpi ne, %state, %c2 : i32
+    %run = scalar.andi %more, %open : i1
+    scf.condition %run, %at, %state : i1, i32, i32
+  } do(%at: i32, %state: i32) {
+    %at_bound = scalar.assume %at [range(%at, 0, 1412645)] : i32
+    %at_value = index.cast %at_bound : i32 to index
+    %at_index = index.assume %at_value [lt(%at_value, %size)] : index
+    %byte8 = view.load %bytes[%at_index] : view<[%size]xi8> -> i8
+    %byte32 = scalar.extui %byte8 : i8 to i32
+    %byte = scalar.andi %byte32, %mask : i32
+    %is_less = scalar.cmpi eq, %byte, %less : i32
+    %is_bar = scalar.cmpi eq, %byte, %bar : i32
+    %was_less = scalar.cmpi eq, %state, %c1 : i32
+    %spells = scalar.andi %is_bar, %was_less : i1
+    %plain = scf.select %is_less, %c1, %c0 : i32
+    %next_state = scf.select %spells, %c2, %plain : i32
+    %next = scalar.addi %at, %c1 : i32
+    scf.yield %next, %next_state : i32, i32
+  }
+  func.return %result : i32
+}
+
 // Advances a Glimmer 1.5 constraint record by one generated token.
 func.def inline @glimmer15_constraint_advance(%metadata: buffer, %row: index, %record: view<36xi32>, %token: i32) {
   %c0 = scalar.constant 0 : i32
@@ -157,6 +194,14 @@ func.def inline @glimmer15_constraint_advance(%metadata: buffer, %row: index, %r
       scf.if %ends_reason {
         view.store %c5, %record[0] : i32, view<36xi32>
         view.store %c0, %record[3] : i32, view<36xi32>
+      } else {
+        %read = func.call @glimmer15_reason_text(%metadata, %token, %sub) : (buffer, i32, i32) -> (i32)
+        %spelled = scalar.cmpi eq, %read, %c2 : i32
+        scf.if %spelled {
+          view.store %c3, %record[0] : i32, view<36xi32>
+        } else {
+          view.store %read, %record[3] : i32, view<36xi32>
+        }
       }
     } else {
       scf.if %is_hdr0 {
@@ -363,7 +408,14 @@ func.def inline @glimmer15_token_allowed(%metadata: buffer, %row: index, %record
     scf.yield %doc_ok : i1
   } else {
     %r2 = scf.if %is_reason -> (i1) {
-      %cont = scalar.ori %is_text, %is_eom : i1
+      %clean = scf.if %is_text -> (i1) {
+        %read = func.call @glimmer15_reason_text(%metadata, %token, %sub) : (buffer, i32, i32) -> (i32)
+        %ok = scalar.cmpi ne, %read, %c2 : i32
+        scf.yield %ok : i1
+      } else {
+        scf.yield %false : i1
+      }
+      %cont = scalar.ori %clean, %is_eom : i1
       scf.yield %cont : i1
     } else {
       %r3 = scf.if %is_hdr0 -> (i1) {
@@ -633,8 +685,8 @@ kernel.def export("g_constraint_states_verify") @g_constraint_states_verify(%liv
     %selects = scalar.cmpi ne, %sel_bits, %zero : i32
     %spec_bits = scalar.andi %flags, %c4_i32 : i32
     %spec = scalar.cmpi ne, %spec_bits, %zero : i32
-    %length_b = scalar.assume %length32 [range(%length32, 0, 8)] : i32
-    %spec_rows32 = scf.select %spec, %length_b, %c1_i32 : i32
+    // Only a speculative span is short: an ordinary one in the same epoch can be a whole prefill chunk.
+    %spec_rows32 = scf.select %spec, %length32, %c1_i32 : i32
     %n32 = scf.select %selects, %spec_rows32, %zero : i32
     %n_b = scalar.assume %n32 [range(%n32, 0, 8)] : i32
     %n = index.cast %n_b : i32 to index

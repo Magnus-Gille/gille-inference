@@ -60,8 +60,8 @@
     },
     {
       "path": "package/program/constraint_device.loom",
-      "bytes": 40880,
-      "sha256": "6590b0dd428f4abc834d285a262d1104ef29d67a1060a2aef1979c54930ca8a4",
+      "bytes": 43447,
+      "sha256": "d163c204dfdb80fedaab7c5ef74da34d1447e5f6188aa099b7804fafaa67b291",
       "repoFile": "deploy/canary/loom/glimmer-tools-package/program/constraint_device.loom"
     },
     {
