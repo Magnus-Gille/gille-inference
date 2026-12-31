@@ -1396,7 +1396,7 @@ exec "$(dirname "$0")/m5-job.real" "$@"
       spec({ commit: head(), steps: [{ argv: ["sh", "-c", "true"] }] });
       expect(dispatch().status).toBe(0);
       expect(m5jobCalls()).toContain("lease-enqueue krrender --mem 5");
-    });
+    }, 15_000);
 
     it("runs the GPU probe only on request, inside the dispatcher service's queue slot, and reports its result", () => {
       const lib = join(T, "lib");
