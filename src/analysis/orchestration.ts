@@ -10,10 +10,10 @@
  */
 
 import { loadEnv } from "../env.js";
-loadEnv();
 
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 import { initDb } from "../db.js";
 import { averageScores } from "./stats.js";
 import { COMPOUND_TASKS } from "../tasks/compound.js";
@@ -44,7 +44,7 @@ interface JudgeRow {
 
 // ─── Aggregation helpers ──────────────────────────────────────────────────────
 
-interface StrategyStats {
+export interface StrategyStats {
   strategyId: string;
   label: string;
   tasksCompleted: number;
@@ -81,7 +81,19 @@ function parseArgs(argv: string[]): { batchId: string; outputDir: string } {
 
 // ─── Markdown generation ──────────────────────────────────────────────────────
 
-function buildStrategyComparisonMarkdown(
+/**
+ * Format a score delta with an explicit sign, matching the "+"/"-" sign style
+ * used across the comparison report. Normalizes any value that formats as
+ * "-0.00" or "0.00" to "+0.00" so "-0.00" never appears.
+ */
+export function formatSignedDelta(delta: number): string {
+  if (!Number.isFinite(delta)) return String(delta);
+  const fixed = delta.toFixed(2);
+  if (fixed === "-0.00" || fixed === "0.00") return "+0.00";
+  return delta > 0 ? `+${fixed}` : fixed;
+}
+
+export function buildStrategyComparisonMarkdown(
   batchId: string,
   statsMap: Map<string, StrategyStats>,
   taskIds: string[]
@@ -121,10 +133,9 @@ function buildStrategyComparisonMarkdown(
       const costSavingsPct = baseline.avgCostUsd > 0
         ? ((baseline.avgCostUsd - s.avgCostUsd) / baseline.avgCostUsd * 100).toFixed(0)
         : "N/A";
-      const scoreSign = scoreDelta >= 0 ? "+" : "";
       const costSign = costDelta >= 0 ? "+" : "";
       lines.push(
-        `| ${s.label} | ${scoreSign}${scoreDelta.toFixed(2)} | ${costSign}$${costDelta.toFixed(4)} | ${costSavingsPct}% |`
+        `| ${s.label} | ${formatSignedDelta(scoreDelta)} | ${costSign}$${costDelta.toFixed(4)} | ${costSavingsPct}% |`
       );
     }
   }
@@ -175,15 +186,19 @@ function buildStrategyComparisonMarkdown(
     lines.push("");
     lines.push("The hardware investment is justified if:");
     lines.push("");
-    lines.push("1. **Quality gate:** Hybrid strategy scores within **0.3 points** of cloud-only on the 0-2 scale");
+    lines.push("1. **Quality gate:** Hybrid strategy scores within **0.3 points** of (or above) cloud-only on the 0-2 scale");
     lines.push("2. **Cost gate:** Hybrid saves **>50%** vs cloud-only per task");
     lines.push("3. **Coverage gate:** At least **5/7 tasks** show consistent quality");
     lines.push("");
 
     for (const s of stats) {
       if (s.strategyId === "cloud-only") continue;
-      const scoreDelta = Math.abs(s.avgScore - baseline.avgScore);
-      const qualityPass = scoreDelta <= 0.3;
+      // Signed delta: positive means the strategy beats cloud-only. The gate
+      // fails only when the strategy is more than 0.3 points WORSE than the
+      // baseline; the 1e-9 epsilon absorbs floating-point noise (e.g.
+      // 1.0 - 1.3 = -0.30000000000000004) so an exact -0.30 still passes.
+      const scoreDelta = s.avgScore - baseline.avgScore;
+      const qualityPass = Number.isFinite(scoreDelta) && scoreDelta >= -0.3 - 1e-9;
       const costSavingsPct = baseline.avgCostUsd > 0
         ? (baseline.avgCostUsd - s.avgCostUsd) / baseline.avgCostUsd * 100
         : 0;
@@ -192,7 +207,7 @@ function buildStrategyComparisonMarkdown(
       const coveragePass = coverageCount >= 5;
 
       lines.push(`**${s.label}:**`);
-      lines.push(`- Quality: ${qualityPass ? "✓" : "✗"} delta = ${scoreDelta.toFixed(2)} (threshold: 0.30)`);
+      lines.push(`- Quality: ${qualityPass ? "✓" : "✗"} delta = ${formatSignedDelta(scoreDelta)} (threshold: >= -0.30)`);
       lines.push(`- Cost savings: ${costPass ? "✓" : "✗"} ${costSavingsPct.toFixed(0)}% (threshold: 50%)`);
       lines.push(`- Coverage: ${coveragePass ? "✓" : "✗"} ${coverageCount}/7 tasks with data`);
       lines.push(`- **Verdict: ${qualityPass && costPass && coveragePass ? "JUSTIFIED" : qualityPass || costPass ? "BORDERLINE" : "NOT JUSTIFIED"}**`);
@@ -206,6 +221,7 @@ function buildStrategyComparisonMarkdown(
 // ─── Main ─────────────────────────────────────────────────────────────────────
 
 async function main(): Promise<void> {
+  loadEnv();
   const { batchId, outputDir } = parseArgs(process.argv);
   const resolvedOutput = resolve(join(outputDir, batchId));
   mkdirSync(resolvedOutput, { recursive: true });
@@ -361,7 +377,9 @@ async function main(): Promise<void> {
   console.log("\nDone.");
 }
 
-main().catch((err) => {
-  console.error(err);
-  process.exit(1);
-});
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  main().catch((err) => {
+    console.error(err);
+    process.exit(1);
+  });
+}
