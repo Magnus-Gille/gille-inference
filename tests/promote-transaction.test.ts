@@ -75,11 +75,12 @@ describe("promotion transaction on real files", () => {
     expect(leftovers()).toEqual([]);
   });
 
-  it("removes an entry with the same lock, backup and record, and puts it back when the restart fails (INFER-750)", async () => {
-    const both = `${BASE}${renderManualEntry(spec())}`;
+  it("removes entries with the same lock, backup and record, and puts them back when the restart fails (INFER-750)", async () => {
+    const second = "second-model";
+    const both = `${BASE}${renderManualEntry(spec())}${renderManualEntry({ ...spec(), key: second })}`;
     writeFileSync(config, both);
     const restartCommand = [join(dir, "restart.sh")];
-    expect(await promote.removeTransactionally("new-model", { restartCommand })).toMatchObject({ key: "new-model", restored: false });
+    expect(await promote.removeTransactionally(["new-model", second], { restartCommand })).toMatchObject({ key: "new-model,second-model", restored: false });
     expect(readFileSync(config, "utf8")).toBe(BASE);
     expect(backups().map((f) => readFileSync(join(dir, f), "utf8"))).toEqual([both]);
     expect(restarts()).toBe(1);
@@ -88,7 +89,7 @@ describe("promotion transaction on real files", () => {
 
     writeFileSync(config, both);
     writeFileSync(join(dir, "restart-fails"), "");
-    await expect(promote.removeTransactionally("new-model", { restartCommand })).rejects.toThrow();
+    await expect(promote.removeTransactionally(["new-model", second], { restartCommand })).rejects.toThrow(/restart/i);
     expect(readFileSync(config, "utf8")).toBe(both);
     expect(promote.promotionPending()).toBe(true); // the rollback's own restart failed too
   });

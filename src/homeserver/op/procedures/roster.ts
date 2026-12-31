@@ -25,7 +25,7 @@ import { dirname, join } from "node:path";
 
 import { GATE_B_LIMITS, parseHostSample } from "../../gate-b-calibration.js";
 import {
-  parseRosterConfig, parseRosterRemoveConfig, parseRosterResidentsConfig, residentSetsText, resolvedRosterSpec, ROSTER_LIMITS, ROSTER_RECOVER_WINDOW_SECONDS, ROSTER_RUNS_ROOT, rosterFinishChecks,
+  parseRosterConfig, parseRosterRemoveConfig, parseRosterResidentsConfig, removedModelsText, residentSetsText, resolvedRosterSpec, ROSTER_LIMITS, ROSTER_RECOVER_WINDOW_SECONDS, ROSTER_RUNS_ROOT, rosterFinishChecks,
   runtimeIdentity, type RosterConfig, type RosterReceipt, type RosterRemoveConfig, type RosterResidentsConfig, type RosterServingSpec,
 } from "../../roster-change.js";
 import type { ErrorEntry } from "../errors.js";
@@ -101,7 +101,7 @@ export function createRosterProcedure(paths: RosterPaths = DEFAULT_ROSTER_PATHS)
 }
 
 /**
- * Take one entry out of the roster (INFER-750): the same steps, window, approval and finish check as
+ * Take one or more entries out of the roster (INFER-750): the same steps, window, approval and finish check as
  * a change. It has no spec, GGUF or runtime to verify, and it deletes no model file.
  */
 export function createRosterRemoveProcedure(paths: RosterPaths = DEFAULT_ROSTER_REMOVE_PATHS): Procedure {
@@ -146,10 +146,10 @@ function rosterProcedure(paths: RosterPaths, kind: "change" | "remove" | "reside
     }
   };
 
-  /** The model a removal names, or the sets, as the runner reports them. */
-  const subject = (e: RosterRemoveConfig | RosterResidentsConfig): string => (e.action === "remove" ? e.model : residentSetsText(e.sets));
+  /** The models a removal names, or the sets, as the runner reports them. */
+  const subject = (e: RosterRemoveConfig | RosterResidentsConfig): string => (e.action === "remove" ? removedModelsText(e.models) : residentSetsText(e.sets));
   const describe = (e: RosterRemoveConfig | RosterResidentsConfig): string =>
-    e.action === "remove" ? `ta bort ${e.model} (${e.ticket})` : `modeller som ligger laddade ihop: ${e.sets.length === 0 ? "inga" : subject(e)} (${e.ticket})`;
+    e.action === "remove" ? `ta bort ${e.models.join(", ")} (${e.ticket})` : `modeller som ligger laddade ihop: ${e.sets.length === 0 ? "inga" : subject(e)} (${e.ticket})`;
 
   const windowSeconds = (): number => (config ?? edit)?.windowSeconds ?? MAX_WINDOW_SECONDS;
 
@@ -197,7 +197,7 @@ function rosterProcedure(paths: RosterPaths, kind: "change" | "remove" | "reside
   return {
     name: { change: "roster", remove: "roster-rm", residents: "roster-res" }[kind],
     title: removing
-      ? "Ta bort en modell ur llama-swap (GPU-fönster med återställning, INFER-750)"
+      ? "Ta bort modeller ur llama-swap (GPU-fönster med återställning, INFER-750)"
       : kind === "residents"
       ? "Modeller som ligger laddade ihop i llama-swap (GPU-fönster med återställning, INFER-746)"
       : "Modelländring i llama-swap (GPU-fönster med återställning, INFER-607)",
@@ -237,13 +237,13 @@ function rosterProcedure(paths: RosterPaths, kind: "change" | "remove" | "reside
         },
         {
           title: "Torrkörning som root i enhetens exakta miljö, med --check-key (GET /admin/maintenance/window, och för grant-only GET /admin/models/grant-only).",
-          why: removing ? "Bevisar att nyckeln når underhållsrutterna, att inget fönster är aktivt, att modellen finns i rostern och att inget annat i configen pekar på den." : kind === "residents" ? "Bevisar att nyckeln når underhållsrutterna, att inget fönster är aktivt, att modellerna finns i rostern och att gatewayens egen inställning inte lovar mer än den nya." : "Bevisar att nyckeln når underhållsrutterna, att inget fönster är aktivt, GGUF-hashen, runtime-versionen, rättigheter och att rostern tillåter ändringen innan något startas.",
+          why: removing ? "Bevisar att nyckeln når underhållsrutterna, att inget fönster är aktivt, att modellerna finns i rostern och att inget annat i configen pekar på dem." : kind === "residents" ? "Bevisar att nyckeln når underhållsrutterna, att inget fönster är aktivt, att modellerna finns i rostern och att gatewayens egen inställning inte lovar mer än den nya." : "Bevisar att nyckeln når underhållsrutterna, att inget fönster är aktivt, GGUF-hashen, runtime-versionen, rättigheter och att rostern tillåter ändringen innan något startas.",
           root: [`systemd-run --unit=<körning>-dryrun --pipe --wait --collect --uid=root -p LoadCredential=maintenance-key:… node --import tsx scripts/roster-change.ts${specless ? ` --${kind}` : ""} --dry-run --check-key`],
         },
         { title: `Du skriver ${specless ? kind : "roster"} för att starta.`, why: "En enda medveten bekräftelse." },
         {
           title: `Start av <körning>.service: RuntimeMaxSec=${win - 120}s, TimeoutStopSec=${STOP_TIMEOUT_SECONDS / 60}min, KillMode=mixed, NoNewPrivileges, nyckeln via LoadCredential.`,
-          why: `Runnern öppnar fönstret, ${removing ? "tar bort modellen ur configen (filerna ligger kvar)" : kind === "residents" ? "skriver vilka modeller som ligger laddade ihop, laddar den första uppsättningen och kontrollerar minnet," : "gör ändringen"} med promote-manuals transaktion (automatisk återställning vid fel), laddar tillbaka modellen som låg i minnet före, och släpper fönstret först när det är bevisat; senast ${win / 60} min efter start.`,
+          why: `Runnern öppnar fönstret, ${removing ? "tar bort modellerna ur configen (filerna ligger kvar)" : kind === "residents" ? "skriver vilka modeller som ligger laddade ihop, laddar den första uppsättningen och kontrollerar minnet," : "gör ändringen"} med promote-manuals transaktion (automatisk återställning vid fel), laddar tillbaka modellen som låg i minnet före, och släpper fönstret först när det är bevisat; senast ${win / 60} min efter start.`,
           root: [`systemd-run --unit=<körning> --uid=root … --window-end <start+${win / 60}min> --run-id <körning>   (bevis i ${ROSTER_RUNS_ROOT}/<körning>, root-ägt, läsbart)`, "/bin/sh -s -- remove-key <körning> maintenance-key"],
         },
         {
@@ -365,7 +365,7 @@ function rosterProcedure(paths: RosterPaths, kind: "change" | "remove" | "reside
       for (const p of Array.isArray(r["problems"]) ? r["problems"] : []) problems.push(`runnern: ${v(p)}`);
       const wanted = config ?? edit;
       if (wanted === null || r["model"] !== (edit === null ? spec?.key : subject(edit)) || r["action"] !== wanted.action) problems.push("modell eller åtgärd skiljer sig från configen");
-      if (removing && r["removable"] !== true) problems.push("modellen går inte att ta bort ur den aktuella configen");
+      if (removing && r["removable"] !== true) problems.push("modellerna går inte att ta bort ur den aktuella configen");
       if (kind === "residents" && r["applicable"] !== true) problems.push("den aktuella configen kan inte ta emot ändringen");
       if (!specless && r["ggufSha256Ok"] !== true) problems.push("GGUF-hashen stämmer inte");
       if (!specless && r["runtimeCommitOk"] !== true) problems.push("runtimen stämmer inte med den pinnade versionen");
@@ -396,7 +396,7 @@ function rosterProcedure(paths: RosterPaths, kind: "change" | "remove" | "reside
       const startMs = ctx.host.now();
       const out = [
         "Nyckel: bekräftad, inget fönster aktivt.",
-        removing ? `Ändring: ta bort ${v(r["model"])}, modeller i rostern nu: ${v(r["rosterSize"])}. Modellens filer ligger kvar.` : edit?.action === "residents" ? `Ändring: laddade ihop blir ${v(r["model"])}, nu ${v(r["liveSets"])}. Minst ${v(edit.minFreeGib)} GiB ska vara ledigt med den första uppsättningen laddad, annars återställs allt.` : `Ändring: ${v(r["action"])} ${v(r["model"])}, GGUF-hash OK: ${v(r["ggufSha256Ok"] === true)}, runtime OK: ${v(r["runtimeCommitOk"] === true)}, modeller i rostern nu: ${v(r["rosterSize"])}.`,
+        removing ? `Ändring: ta bort ${v(r["model"])}, modeller i rostern nu: ${v(r["rosterSize"])}. Modellernas filer ligger kvar.` : edit?.action === "residents" ? `Ändring: laddade ihop blir ${v(r["model"])}, nu ${v(r["liveSets"])}. Minst ${v(edit.minFreeGib)} GiB ska vara ledigt med den första uppsättningen laddad, annars återställs allt.` : `Ändring: ${v(r["action"])} ${v(r["model"])}, GGUF-hash OK: ${v(r["ggufSha256Ok"] === true)}, runtime OK: ${v(r["runtimeCommitOk"] === true)}, modeller i rostern nu: ${v(r["rosterSize"])}.`,
         `Användbart minne: ${v(r["usableGiB"])} GiB. Runner ${v(ctx.state.sha.slice(0, 12))}.`,
         `Om du startar nu: M5:ans modeller är upptagna för alla andra från ca ${v(swedishTime(startMs))} till senast ${v(swedishTime(startMs + (windowSeconds() - 120) * 1000))} (svensk tid), oftast bara några minuter. Nyckeln gäller till ${v(ctx.state.keyExpiresAt === null ? "-" : swedishTime(ctx.state.keyExpiresAt))}.`,
       ];
