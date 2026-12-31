@@ -158,7 +158,6 @@ describe("sse-keepalive", () => {
     const res = makeRes();
     const keepalive = start(res);
     vi.advanceTimersByTime(1000); // committed
-    keepalive.streaming();
     keepalive.observe('data: {"a"');
 
     // Mid-event: no comment however long it takes.
@@ -173,7 +172,6 @@ describe("sse-keepalive", () => {
     expect(res.writes).toHaveLength(2);
 
     // A boundary split over two chunks still counts.
-    keepalive.streaming();
     keepalive.observe('data: b\n');
     vi.advanceTimersByTime(10_000);
     expect(res.writes).toHaveLength(2);
@@ -182,7 +180,6 @@ describe("sse-keepalive", () => {
     expect(res.writes).toHaveLength(3);
 
     // CRLF terminators count as boundaries too.
-    keepalive.streaming();
     keepalive.observe('data: c\r\n\r\n');
     vi.advanceTimersByTime(5000);
     expect(res.writes).toHaveLength(4);
@@ -193,7 +190,6 @@ describe("sse-keepalive", () => {
     const res = makeRes();
     const keepalive = start(res);
     vi.advanceTimersByTime(1000); // committed
-    keepalive.streaming();
 
     for (let i = 0; i < 30; i++) {
       vi.advanceTimersByTime(1000);
@@ -253,5 +249,28 @@ describe("sse-keepalive", () => {
     expect(keepalive.lateErrorStatus).toBeNull();
     expect(res.writes).toHaveLength(0);
     expect(res.ended).toBe(false);
+  });
+
+  it("keeps the first deadline when the head was written but no byte followed", () => {
+    vi.useFakeTimers();
+    const res = makeRes();
+    const keepalive = start(res);
+    vi.advanceTimersByTime(900);
+    // Node holds the head back until the first body write, so the client has still seen nothing.
+    res.writeHead(200, HEADERS);
+    vi.advanceTimersByTime(99);
+    expect(res.writes).toHaveLength(0);
+    // The deadline is 1000 ms after the start, although intervalMs is 5000.
+    vi.advanceTimersByTime(1);
+    expect(res.writes).toEqual([SSE_KEEPALIVE_COMMENT]);
+    expect(keepalive.committed).toBe(false);
+  });
+
+  it("an oversized interval does not turn into a busy loop", () => {
+    vi.useFakeTimers();
+    const res = makeRes();
+    start(res, 1000, 2 ** 40);
+    vi.advanceTimersByTime(60_000);
+    expect(res.writes).toHaveLength(1);
   });
 });

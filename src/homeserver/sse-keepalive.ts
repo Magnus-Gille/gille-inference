@@ -26,6 +26,8 @@ export const SSE_KEEPALIVE_COMMENT = ": keepalive\n\n";
 const EVENT_BOUNDARY = /\n\r?\n$/;
 
 const MIN_INTERVAL_MS = 10;
+/** setTimeout fires at once above this. */
+const MAX_TIMER_MS = 2_147_483_647;
 
 export class SseKeepalive {
   private readonly res: ServerResponse;
@@ -35,6 +37,7 @@ export class SseKeepalive {
   private stopped = false;
   private committedFlag = false;
   private lateErrorStatusValue: number | null = null;
+  /** 0 = the client has not seen a byte yet, so the first tick is always due. */
   private lastWriteMs = 0;
   private tail = "";
   private atBoundary = true;
@@ -42,9 +45,8 @@ export class SseKeepalive {
   constructor(res: ServerResponse, opts: SseKeepaliveOptions) {
     this.res = res;
     this.opts = opts;
-    this.intervalMs = Math.max(MIN_INTERVAL_MS, opts.intervalMs);
-    this.lastWriteMs = Date.now();
-    this.schedule(opts.afterMs);
+    this.intervalMs = Math.min(MAX_TIMER_MS, Math.max(MIN_INTERVAL_MS, opts.intervalMs));
+    this.schedule(Math.min(MAX_TIMER_MS, opts.afterMs));
   }
 
   /** True once the TIMER wrote the 200 head. False when somebody else wrote the head. */
@@ -55,13 +57,6 @@ export class SseKeepalive {
   /** The status of the envelope delivered by failLate, else null. */
   get lateErrorStatus(): number | null {
     return this.lateErrorStatusValue;
-  }
-
-  /** The response head is out and the relay starts: restart the silence window from now. */
-  streaming(): void {
-    if (this.stopped) return;
-    this.lastWriteMs = Date.now();
-    this.schedule(this.intervalMs);
   }
 
   /** Note a chunk forwarded to the client; track whether output ends at an SSE event boundary. */

@@ -387,7 +387,6 @@ export async function handleStreamingChatResponse(
       ...(ctx.servedModelHeader !== null ? { "x-served-model": ctx.servedModelHeader } : {}),
     });
   }
-  keepalive?.streaming();
 
   if (!upstream.body) {
     // L2 (billing invariant C2): no completion was produced — charge ZERO, not effectiveMax.

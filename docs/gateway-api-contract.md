@@ -220,7 +220,7 @@ Mid-stream failures (`stream:true`) cannot change the already-sent `200`; the ga
 
 Cloudflare answers HTTP 524 when a response stays silent for about 100 seconds, which queueing, a
 model load or a long prefill can exceed. For `POST /v1/chat/completions` with `stream:true` that
-arrived through Cloudflare (a `CF-Ray` or `CF-Connecting-IP` header), the gateway therefore:
+arrived through Cloudflare (a `CF-Ray` or `CF-Connecting-IP` header from a trusted proxy peer), the gateway therefore:
 
 - sends nothing for the first `HOMESERVER_SSE_KEEPALIVE_AFTER_MS` (default 80 s). Every error in that
   time keeps its real HTTP status, headers and `Retry-After`;
@@ -235,9 +235,12 @@ data: {"error":{"message":"…","type":"server_error","code":"server_busy","para
 ```
 
 `error.status` is always present on such an event; `error.retry_after_seconds` only when the error
-has a `Retry-After`. Treat them exactly like the HTTP status and header. Billing is the same as for
-the HTTP error, and the request log and metrics record the error status, not the `200`. Requests
-that do not pass Cloudflare, non-streaming requests and MCP are unchanged.
+has a `Retry-After`. Treat them exactly like the HTTP status and header: a client that retries only
+on HTTP status does not see this error, but without the keepalive it would have received a 524 with
+no wait at all. Billing is the same as for the HTTP error, and the request log records the error
+status, not the `200`. A failure of the model's own stream after it started keeps the frame
+described under mid-stream failures above, without `error.status`. Requests that do not pass
+Cloudflare, non-streaming requests and MCP are unchanged.
 
 ### Admission queue and `503 server_busy`
 

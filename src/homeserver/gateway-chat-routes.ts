@@ -7,6 +7,7 @@ import { isEmbeddingModel } from "./embedding-request.js";
 import { makeError, sendError } from "./errors.js";
 import type { MeteredResult, ParsedChatBody } from "./gateway.js";
 import { handleChatProxy, type ChatProxyDeps } from "./gateway-chat-proxy.js";
+import { isTrustedProxy } from "./gateway-http-utils.js";
 import type { PrincipalContext } from "./gateway-principal.js";
 import type { LogCtx } from "./gateway-telemetry.js";
 import { autoExcludedModels, grantOnlyDenied } from "./grant-only-models.js";
@@ -228,7 +229,8 @@ function startKeepalive(
   lctx: LogCtx,
 ): SseKeepalive | null {
   const afterMs = cfg.sseKeepaliveAfterMs ?? 0;
-  const viaCloudflare = req.headers["cf-ray"] !== undefined || req.headers["cf-connecting-ip"] !== undefined;
+  const viaCloudflare = isTrustedProxy(req.socket.remoteAddress ?? "", cfg.trustedProxies) &&
+    (req.headers["cf-ray"] !== undefined || req.headers["cf-connecting-ip"] !== undefined);
   if (!parsed.stream || afterMs <= 0 || !viaCloudflare || lctx.node === "orin") return null;
   const servedModel = cfg.servedModelIdentity !== "off" ? rosterIdentityOf(lctx.model) : null;
   return startSseKeepalive(res, {
