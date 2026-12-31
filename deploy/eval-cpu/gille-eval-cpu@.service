@@ -15,12 +15,16 @@
 # EnvironmentFile and LoadCredential are read by systemd before the sandbox applies.
 # Lower CPU priority than production.
 #
-# Loading a model is an owner step inside the exclusive maintenance window (install.sh add), so the
-# unit never restarts itself and is not enabled at boot: after a crash or a reboot the gateway
-# answers 502 for this model until the owner runs `add` again.
+# While the host is up, loading a model is an owner step inside the exclusive maintenance window
+# (install.sh add), so the unit never restarts itself: after a crash the gateway answers 502 for
+# this model until the owner runs `add` again. At boot it does start (INFER-803): `add` enables the
+# instance once every check has passed. Before= holds the gateway until this start has ended, and the
+# start ends when the model answers /health, when its process ends, or after 60 s (then at most 10 s
+# more to stop it), so the load is over before any request can be admitted. A failed start never blocks the gateway: Before= only orders, it requires nothing.
 [Unit]
 Description=Gille CPU eval lane sidecar %i (INFER-597)
 After=network.target
+Before=home-gateway.service
 ConditionPathExists=/etc/gille-inference/eval-cpu/%i.env
 
 [Service]
@@ -34,6 +38,9 @@ RuntimeDirectoryMode=0750
 UMask=0007
 LoadCredential=apikey:/etc/gille-inference/eval-cpu/keys/%i.key
 ExecStart=/opt/gille-inference/eval-cpu/instances/%i/llama-server --api-key-file %d/apikey --model ${MODEL} --alias %i --host /run/gille-eval-cpu/%i/llama.sock -c ${CTX} -b ${CTX} -ub ${CTX} -ngl 0 -np 1 -t ${THREADS} -tb ${THREADS} --threads-http 4 --log-disable --no-slots --no-webui
+ExecStartPost=/usr/bin/timeout 60 /bin/sh -c 'until /usr/bin/curl -fsS --max-time 2 --unix-socket /run/gille-eval-cpu/%i/llama.sock http://eval-cpu/health >/dev/null 2>&1; do kill -0 "$MAINPID" || exit 1; sleep 0.5; done'
+TimeoutStartSec=75
+TimeoutStopSec=10
 Restart=no
 Nice=10
 CPUWeight=20
@@ -64,3 +71,6 @@ SystemCallArchitectures=native
 CapabilityBoundingSet=
 RestrictAddressFamilies=AF_UNIX
 IPAddressDeny=any
+
+[Install]
+WantedBy=multi-user.target

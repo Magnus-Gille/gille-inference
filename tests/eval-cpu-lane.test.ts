@@ -1,9 +1,10 @@
 import { describe, it, expect, beforeAll, afterAll, beforeEach } from "vitest";
 import { createServer, type Server, type IncomingMessage, type ServerResponse } from "node:http";
-import { chmodSync, mkdirSync, mkdtempSync, renameSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
+import { spawnSync } from "node:child_process";
 import { initDb } from "../src/db.js";
 import type { HostMemoryReadResult } from "../src/homeserver/host-memory-admission.js";
 import {
@@ -407,5 +408,39 @@ describe("CPU eval lane through the gateway (INFER-597)", () => {
       await fetch(url("/admin/maintenance"), { method: "POST", headers: admin, body: JSON.stringify({ on: false }) });
     }
     expect((await decide(key.plaintextKey, "laya")).status).toBe(200);
+  });
+});
+
+describe("CPU eval lane sidecars across a reboot (INFER-803)", () => {
+  const read = (file: string): string => readFileSync(new URL(`../deploy/eval-cpu/${file}`, import.meta.url), "utf8");
+
+  it("starts at boot and holds the gateway until it answers, but never restarts itself", () => {
+    const unit = read("gille-eval-cpu@.service").split("\n");
+    expect(unit).toContain("WantedBy=multi-user.target");
+    expect(unit).toContain("Before=home-gateway.service");
+    expect(unit).toContain("Restart=no");
+    expect(unit.some((line) => line.startsWith("ExecStartPost=/usr/bin/timeout 60 ") && line.includes("/health"))).toBe(true);
+  });
+
+  // "static" is what a unit installed before INFER-803 reports, and is-enabled exits 0 for it: the
+  // first upgrade on a live host must not mistake it for enabled.
+  it.each([["enabled", 0, true], ["enabled-runtime", 0, true], ["static", 0, false], ["disabled", 1, false], ["not-found", 4, false]] as const)(
+    "reads the boot state %s (exit %i) as starts at boot = %s", (state, code, expected) => {
+      const helper = read("install.sh").split("\n").find((line) => line.startsWith("starts_at_boot()"));
+      const run = spawnSync("bash", ["-c", `set -euo pipefail\nsystemctl() { echo ${state}; return ${code}; }\n${helper}\nif starts_at_boot x; then echo yes; else echo no; fi`], { encoding: "utf8" });
+      expect(run.stdout.trim()).toBe(expected ? "yes" : "no");
+    });
+
+  it("is enabled only once attested, and disabled before a new run, on failure and on removal", () => {
+    const script = read("install.sh");
+    const add = script.slice(script.indexOf("\nadd)"), script.indexOf("\nremove)"));
+    expect(add.slice(add.indexOf("  fail() {"), add.indexOf("  set -E\n"))).toContain('systemctl disable "$unit"');
+    const run = add.slice(add.indexOf("  ARMED=1\n"));
+    const order = ['systemctl disable "$unit"', 'systemctl restart "$unit"', "returned no noul probability",
+      "an OOM kill happened during start", 'mv -f "$tmp" "$ATT/$id.json"', 'systemctl enable "$unit"', "trap - ERR TERM INT HUP"];
+    const at = order.map((step) => run.indexOf(step));
+    expect(at.every((index) => index >= 0)).toBe(true);
+    expect(at).toEqual([...at].sort((a, b) => a - b));
+    expect(script.slice(script.indexOf("\nremove)"))).toContain('systemctl disable "gille-eval-cpu@$id"');
   });
 });
