@@ -1354,6 +1354,24 @@ e.g. `gille-inference`, `munin-memory`, `mariefred-lidar`). The gateway surfaces
   headers; when `User-Agent` still identifies the harness (e.g. `mistral-vibe/...`, `opencode/...`),
   the gateway preserves `workloadSurface = "harness"` while attributing the project in `client`.
 
+### Public HTTPS edge client contract (`INFER-786`, `INFER-787`)
+
+- **Explicit `User-Agent` (`INFER-786`):** The public HTTPS tunnel endpoint behind Cloudflare/edge
+  WAF rejects Python stdlib `urllib`'s default `Python-urllib/*` `User-Agent` with `HTTP 403`.
+  Python `urllib` clients targeting the public HTTPS gateway MUST send an explicit `User-Agent`
+  header (e.g. `<client-name>/<version>`).
+- **`HTTPS_PROXY` & no-redirect (`INFER-787`):** Python `urllib` clients that disable proxies
+  (`ProxyHandler({})`) for local LAN or loopback `http://` endpoints should honor
+  `https_proxy`/`HTTPS_PROXY` (lowercase `https_proxy` takes precedence, and an explicit empty
+  `https_proxy=""` clears `HTTPS_PROXY`, matching `urllib`/`curl`) via an explicit
+  `{"https": <proxy>}` proxy map only when targeting a non-loopback `https://` gateway URL from a
+  proxied sandbox (keeping `ProxyHandler({})` for `http://` and loopback `https://`), while ALWAYS
+  preserving a no-redirect handler so bearer tokens are never forwarded across redirects.
+  **Stdlib limitation:** Python `urllib.request.ProxyHandler` only supports `http://` CONNECT
+  proxies and silently downgrades `https://` or non-HTTP proxy URLs (such as `socks5://`) to
+  plaintext TCP `CONNECT` (exposing any `Proxy-Authorization` header in cleartext); clients MUST
+  fail closed unless the configured proxy URL scheme is `http://`.
+
 ### Production text roster
 
 llama-swap serves one model at a time. The production roster, including `qwen4-35b-a3b` and `nemochonk-nano-95b-a7b` once authenticated `GET /v1/models`
