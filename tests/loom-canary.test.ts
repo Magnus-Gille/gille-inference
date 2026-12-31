@@ -190,6 +190,18 @@ describe("Loom canary config", () => {
     for (const arm of c.arms) expect(arm.suiteArgs.join(" ")).toMatch(/^--only text,speed,parallel,cache,json,forced --json-constraint .*--speed-prompts 100000 .*--parallel 4,6 --cache-k 12,40 --cache-clients 5/);
   });
 
+  it("INFER-812: measures the live Qwen 4 package with one changed program, at the live settings", () => {
+    const live = parseCanaryConfig(readFileSync("deploy/canary/infer-745-loom-qwen4-cache-r2.json", "utf8"));
+    const c = parseCanaryConfig(readFileSync("deploy/canary/infer-812-loom-qwen4-reasoning.json", "utf8"));
+    const files = (loom: { manifest: string; manifestSha256: string }) => parseLoomManifest(readFileSync(loom.manifest, "utf8"), loom.manifestSha256).files;
+    const before = files(live.loom!);
+    const changed = files(c.loom!).filter((f, i) => JSON.stringify(f) !== JSON.stringify(before[i]));
+    expect(files(c.loom!)).toHaveLength(before.length);
+    expect(changed.map((f) => f.path)).toEqual(["package/program/shared/motif/sequence/qwen3_8/constraint.loom"]);
+    expect(c.loom!.root).not.toBe(live.loom!.root);
+    expect(c.arms).toEqual([live.arms[0]]);
+  });
+
   it("INFER-744: compares production Glimmer, its drafter and Loom with the repaired prefix cache", () => {
     const c = parseCanaryConfig(readFileSync("deploy/canary/infer-744-glimmer-draft-and-loom.json", "utf8"));
     const before = parseCanaryConfig(readFileSync("deploy/canary/infer-537-loom-glimmer-xl.json", "utf8"));

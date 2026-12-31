@@ -409,7 +409,7 @@ several steps. Its `tool_choice_required` case sends no table, so it is expected
 above. Any other failed case counts. The run has no arm with the unmodified package, so it does not measure what the
 constraint kernels cost ordinary requests.
 
-**Run** (`canary-20261228t095529z`, 2026-12-28). All 28 checks passed on the changed package, 8 of 8 on the stock
+**INFER-701 run** (`canary-20261228t095529z`, 2026-12-28). All 28 checks passed on the changed package, 8 of 8 on the stock
 one and 25 of 27 on production llama.cpp, which made no call in `forced-reluctant` and the wrong one in `forced-named`.
 
 - **Validity.** 32 of 32 forced calls and 24 of 24 JSON answers.
@@ -419,6 +419,13 @@ one and 25 of 27 on production llama.cpp, which made no call in `forced-reluctan
 - **Memory.** Peak 59.0 GiB on the GPU, 57.8 for stock.
 - **Content is not guaranteed.** `forced-reluctant` got a valid call with an invented city, and two of four
   `forced-several` answers called the tool for one city of two.
+
+**Qwen 4 with closed reasoning (INFER-812, not run yet).** `deploy/canary/infer-812-loom-qwen4-reasoning.json` repeats
+the live arm of INFER-745's second run with one changed program (`deploy/canary/loom/qwen4-reasoning-package/`). Compare
+it with that run's `loom-dense`. `json-*` and `forced-*` must pass. The mask now also reads each token's text while a
+constrained row reasons, and `speed-*`, `json-speed` and `forced-speed` all run with thinking off, so they do not show
+that cost. Compare completion tokens per `wall_s` in the runs of `json-*` and `forced-*` with thinking on instead. The
+verdict is NO-GO on `tool_choice_required` alone, as above. The run does not provoke the fault itself.
 
 `deploy/canary/infer-744-glimmer-draft-and-loom.json` (INFER-744) compares three ways to serve
 Glimmer 1.5: Loom with a repaired prefix cache, production llama.cpp as it is, and production llama.cpp with
