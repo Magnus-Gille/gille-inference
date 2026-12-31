@@ -21,10 +21,13 @@ import { createHash } from "node:crypto";
 
 import { compileResponseFormat, UnsupportedSchemaError, type JsonValue, type ResponseFormat } from "./json-constraint.js";
 import { readAttestedManifest } from "./grant-only-models.js";
-import { compileToolChoice, type FunctionTool, type ToolChoice } from "./tool-call-constraint.js";
+import { compileToolChoice, type FunctionTool, type ToolCallSyntax, type ToolChoice } from "./tool-call-constraint.js";
 
 /** Served ids whose engine is Loom. Update together with the roster. */
-export const LOOM_MODEL_IDS: ReadonlySet<string> = new Set(["qwen4-35b-a3b-loom"]);
+export const LOOM_MODEL_IDS: ReadonlySet<string> = new Set([
+  "qwen4-35b-a3b-loom",
+  "muse-glimmer-1.5-30b-thinkingless-loom",
+]);
 
 /**
  * Package manifests whose programs enforce JSON formats and forced tool calls, by sha256:
@@ -39,13 +42,35 @@ export const LOOM_CONSTRAINT_MANIFESTS: ReadonlySet<string> = new Set([
 
 const NONE: ReadonlySet<string> = new Set<string>();
 
+/** Per-model verified manifests. Kept empty until each model's own M5 measurement passes. */
+export const LOOM_CONSTRAINT_MANIFESTS_BY_MODEL: Readonly<Record<string, ReadonlySet<string>>> = {
+  "qwen4-35b-a3b-loom": LOOM_CONSTRAINT_MANIFESTS,
+  "muse-glimmer-1.5-30b-thinkingless-loom": NONE,
+};
+
+const LOOM_TOOL_CALL_SYNTAX: Readonly<Record<string, ToolCallSyntax>> = {
+  "qwen4-35b-a3b-loom": "qwen4",
+  "muse-glimmer-1.5-30b-thinkingless-loom": "atem15",
+};
+
+/** Returns the forced tool-call wire syntax configured for a Loom model, failing closed if unknown. */
+export function loomToolCallSyntax(model: string): ToolCallSyntax {
+  const syntax = Object.hasOwn(LOOM_TOOL_CALL_SYNTAX, model) ? LOOM_TOOL_CALL_SYNTAX[model] : undefined;
+  if (syntax === undefined) throw new UnsupportedSchemaError(`no tool-call syntax configured for '${model}'`);
+  return syntax;
+}
+
 /** `model` when the package served for it now enforces constraints, otherwise nothing. */
 export function loomConstraintIds(
-  cfg: { modelAttestationDir?: string; modelAttestationOwnerUid?: number }, model: string | null | undefined,
+  cfg: { modelAttestationDir?: string; modelAttestationOwnerUid?: number },
+  model: string | null | undefined,
+  verifiedManifests: Readonly<Record<string, ReadonlySet<string>>> = LOOM_CONSTRAINT_MANIFESTS_BY_MODEL,
 ): ReadonlySet<string> {
   if (model === null || model === undefined || !LOOM_MODEL_IDS.has(model)) return NONE;
+  const allowed = Object.hasOwn(verifiedManifests, model) ? verifiedManifests[model] : undefined;
+  if (!allowed || allowed.size === 0) return NONE;
   const manifest = readAttestedManifest(cfg.modelAttestationDir ?? "", model, cfg.modelAttestationOwnerUid ?? 0);
-  return manifest !== null && LOOM_CONSTRAINT_MANIFESTS.has(manifest) ? new Set([model]) : NONE;
+  return manifest !== null && allowed.has(manifest) ? new Set([model]) : NONE;
 }
 
 function present(value: unknown): boolean {
@@ -122,7 +147,13 @@ function prepareToolChoice(model: string, body: Record<string, unknown>): LoomRe
     if (choices.length === 0) return refuse("tool_choice", "'tool_choice' names a function that is not in 'tools'.");
   }
   try {
-    body["constraint"] = constraintFor({ choice: { tools: choices, parallel: choice === "required" && body["parallel_tool_calls"] !== false } });
+    body["constraint"] = constraintFor({
+      choice: {
+        tools: choices,
+        parallel: choice === "required" && body["parallel_tool_calls"] !== false,
+        syntax: loomToolCallSyntax(model),
+      },
+    });
   } catch (error) {
     if (!(error instanceof UnsupportedSchemaError)) throw error;
     return refuse("tools", `'${model}' cannot enforce this call: ${error.message}`);

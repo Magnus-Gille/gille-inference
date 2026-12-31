@@ -1,10 +1,11 @@
 // Compiles a forced tool call (tool_choice "required" or a named function) to
-// the automaton table of json-constraint.ts, in Qwen 4's own spelling:
+// the automaton table of json-constraint.ts, in Qwen 4's XML spelling or
+// Glimmer 1.5's ATEM 1.5 spelling:
 //
-//   <tool_call>\n<function=NAME>\n<parameter=KEY>\nVALUE\n</parameter>\n</function>\n</tool_call>
+//   qwen4:  <tool_call>\n<function=NAME>\n<parameter=KEY>\nVALUE\n</parameter>\n</function>\n</tool_call>
+//   atem15: <|start|>assistant to=NAME<|message|><atem:function_calls>\n<atem:invoke name="NAME">\n<atem:parameter name="KEY">VALUE</atem:parameter>\n</atem:invoke>\n</atem:function_calls>
 //
-// Several calls follow each other without a separator. The two outer tags are
-// tokens of their own. The table names them with bytes that no UTF-8 text
+// Control tokens are named with sentinel bytes (>= 0xf5) that no UTF-8 text
 // contains, so the model cannot spell them with ordinary tokens.
 //
 // loom-serve turns the text into JSON arguments (tool_xml.c). A parameter whose
@@ -27,7 +28,13 @@ import {
 export const CALL_OPEN_BYTE = 0xff;
 export const CALL_CLOSE_BYTE = 0xfe;
 
-const PARAMETER_END = "</parameter>";
+/** The bytes that stand for the ATEM 1.5 tokens <|start|>, <|message|>, and <|eom|>. */
+export const ATEM_START_BYTE = 0xff;
+export const ATEM_MESSAGE_BYTE = 0xfe;
+export const ATEM_EOM_BYTE = 0xfd;
+
+export type ToolCallSyntax = "qwen4" | "atem15";
+
 const MAX_LENGTH = 256;
 const TAB = 0x09, LINE_FEED = 0x0a, RETURN = 0x0d, LESS_THAN = 0x3c;
 
@@ -42,10 +49,46 @@ export interface ToolChoice {
   tools: readonly FunctionTool[];
   /** Whether more calls may follow the first. */
   parallel: boolean;
+  /** Wire spelling of the forced tool call; defaults to "qwen4". */
+  syntax?: ToolCallSyntax;
 }
 
 /** What is enforced for tools that are not strict. */
 type Level = "schema" | "names" | "call";
+
+interface SyntaxSpec {
+  endTag: string;
+  parameterOpen: string;
+  valueOpen: string;
+  closing: string;
+  functionClose: Fragment;
+  nameAllowed: (name: string) => boolean;
+  freeNameCharacter: Fragment;
+}
+
+const SYNTAX_SPECS: Record<ToolCallSyntax, SyntaxSpec> = {
+  qwen4: {
+    endTag: "</parameter>",
+    parameterOpen: "parameter=",
+    valueOpen: ">\n",
+    closing: "\n</parameter>",
+    functionClose: seq(bytes("/function>\n"), range(CALL_CLOSE_BYTE, CALL_CLOSE_BYTE)),
+    nameAllowed: (name) => /^[^\s<>\p{Cc}]+$/u.test(name) && !/\p{Surrogate}/u.test(name),
+    freeNameCharacter: alt(range(0x21, 0x3b), range(0x3d, 0x3d), range(0x3f, 0x7e)),
+  },
+  atem15: {
+    endTag: "</atem:parameter>",
+    parameterOpen: 'atem:parameter name="',
+    valueOpen: '">',
+    closing: "</atem:parameter>",
+    functionClose: bytes("/atem:invoke>\n</atem:function_calls>"),
+    nameAllowed: (name) => /^[^\s<>"&'\p{Cc}]+$/u.test(name) && !/\p{Surrogate}/u.test(name),
+    freeNameCharacter: alt(range(0x21, 0x21), range(0x23, 0x25), range(0x28, 0x3b), range(0x3d, 0x3d), range(0x3f, 0x7e)),
+  },
+};
+
+/** Reserved ATEM 1.5 channel targets that must never be used as tool names. */
+const ATEM_RESERVED_TOOL_NAMES: ReadonlySet<string> = new Set(["self", "user", "commentary", "developer"]);
 
 const isObject = (value: JsonValue | undefined): value is JsonObject =>
   value !== null && typeof value === "object" && !Array.isArray(value);
@@ -89,50 +132,111 @@ const ascii = (...except: number[]): Fragment => {
 /** One character of plain text, except the given ASCII ones. */
 const plain = (...except: number[]): Fragment => alt(ascii(...except), ...multibyte);
 
-/** Any text up to and including the first end tag. */
-const textToEnd: Fragment = (rule, from) => {
-  const loop = newState(rule);
-  // State i has just read the first i characters of the end tag. Only its first character is "<".
-  const progress = Array.from({ length: PARAMETER_END.length + 1 }, (_, i) => (i === 0 ? loop : newState(rule)));
-  rule.nfa[from]!.epsilon.push(loop);
-  // Shared, so that these sequences exist once and not once per state.
-  const other = newState(rule);
-  rule.nfa[alt(...multibyte)(rule, other)]!.epsilon.push(loop);
-  progress.slice(0, -1).forEach((at, i) => {
-    const next = PARAMETER_END.charCodeAt(i);
-    rule.nfa[at]!.ranges.push({ low: next, high: next, target: progress[i + 1]! });
-    if (i > 0) rule.nfa[at]!.ranges.push({ low: LESS_THAN, high: LESS_THAN, target: progress[1]! });
-    rule.nfa[at]!.epsilon.push(other);
-    rule.nfa[ascii(LESS_THAN, next)(rule, at)]!.epsilon.push(loop);
-  });
-  return progress.at(-1)!;
+/** Zero or one repetition of a fragment. */
+const optional = (fragment: Fragment): Fragment => (rule, from) => {
+  const end = newState(rule);
+  rule.nfa[from]!.epsilon.push(end);
+  rule.nfa[fragment(rule, from)]!.epsilon.push(end);
+  return end;
 };
-const closing = bytes(`\n${PARAMETER_END}`);
+
+/** Any text up to and including the first end tag. */
+function makeTextToEnd(endTag: string): Fragment {
+  return (rule, from) => {
+    const loop = newState(rule);
+    // State i has just read the first i characters of the end tag. Only its first character is "<".
+    const progress = Array.from({ length: endTag.length + 1 }, (_, i) => (i === 0 ? loop : newState(rule)));
+    rule.nfa[from]!.epsilon.push(loop);
+    // Shared, so that these sequences exist once and not once per state.
+    const other = newState(rule);
+    rule.nfa[alt(...multibyte)(rule, other)]!.epsilon.push(loop);
+    progress.slice(0, -1).forEach((at, i) => {
+      const next = endTag.charCodeAt(i);
+      rule.nfa[at]!.ranges.push({ low: next, high: next, target: progress[i + 1]! });
+      if (i > 0) rule.nfa[at]!.ranges.push({ low: LESS_THAN, high: LESS_THAN, target: progress[1]! });
+      rule.nfa[at]!.epsilon.push(other);
+      rule.nfa[ascii(LESS_THAN, next)(rule, at)]!.epsilon.push(loop);
+    });
+    return progress.at(-1)!;
+  };
+}
+
 /** A character that neither starts a tag nor belongs to the line break that the parser removes. */
 const counted = plain(LESS_THAN, LINE_FEED, RETURN);
 
 class ToolCompiler extends Compiler {
   private readonly level: Level;
+  private readonly syntax: ToolCallSyntax;
+  private readonly spec: SyntaxSpec;
   private readonly values = new Map<string, Fragment>();
+  private readonly textToEnd: Fragment;
+  private readonly closing: Fragment;
   private readonly parameterOpen: Fragment;
   private readonly functionClose: Fragment;
   private readonly anyText: Fragment;
   private readonly countedCall: Fragment;
+  private readonly atemCallsOpen?: Fragment;
   /** Set by texts(): whether null itself is allowed, and whether some text is not a fixed literal. */
   private admitsNull = false;
   private freeText = false;
 
-  constructor(level: Level) {
-    super(true, PARAMETER_END);
+  constructor(level: Level, syntax: ToolCallSyntax, spec: SyntaxSpec) {
+    super(true, spec.endTag);
     this.level = level;
+    this.syntax = syntax;
+    this.spec = spec;
+    this.textToEnd = makeTextToEnd(spec.endTag);
+    this.closing = bytes(spec.closing);
     // Shared, because every parameter of every tool repeats them.
-    this.parameterOpen = this.shared(true, bytes("parameter="));
-    this.functionClose = this.shared(true, seq(bytes("/function>\n"), range(CALL_CLOSE_BYTE, CALL_CLOSE_BYTE)));
-    this.anyText = this.shared(true, seq(bytes(">\n"), textToEnd, bytes("\n")));
+    this.parameterOpen = this.shared(true, bytes(spec.parameterOpen));
+    this.functionClose = this.shared(true, spec.functionClose);
+    this.anyText = this.shared(true, seq(bytes(spec.valueOpen), this.textToEnd, bytes("\n")));
     this.countedCall = this.shared(true, counted);
+    if (syntax === "atem15") {
+      this.atemCallsOpen = this.shared(true, bytes('<atem:function_calls>\n<atem:invoke name="'));
+    }
   }
 
   compileCalls({ tools, parallel }: ToolChoice): void {
+    if (this.syntax === "atem15") {
+      for (const tool of tools) {
+        if (!this.spec.nameAllowed(tool.name)) {
+          throw new UnsupportedSchemaError(`tool name ${JSON.stringify(tool.name)} cannot be written in an ATEM 1.5 tool call`);
+        }
+        if (ATEM_RESERVED_TOOL_NAMES.has(tool.name)) {
+          throw new UnsupportedSchemaError(`tool name ${JSON.stringify(tool.name)} is reserved in ATEM 1.5`);
+        }
+      }
+      const call = seq(
+        range(ATEM_START_BYTE, ATEM_START_BYTE),
+        bytes("assistant to="),
+        alt(...tools.map((tool) => seq(
+          bytes(tool.name),
+          range(ATEM_MESSAGE_BYTE, ATEM_MESSAGE_BYTE),
+          this.atemCallsOpen!,
+          bytes(`${tool.name}">\n<`),
+          this.parameters(tool),
+        ))),
+      );
+      if (!parallel) {
+        this.define(0, seq(call, optional(range(ATEM_EOM_BYTE, ATEM_EOM_BYTE))));
+        return;
+      }
+      // Single-copy loop avoids duplicating `call` in the NFA and doubling pre-minimization DFA states.
+      const calls: Fragment = (rule, from) => {
+        const loop = newState(rule);
+        rule.nfa[from]!.epsilon.push(loop);
+        const afterCall = call(rule, loop);
+        const afterEom = range(ATEM_EOM_BYTE, ATEM_EOM_BYTE)(rule, afterCall);
+        rule.nfa[afterEom]!.epsilon.push(loop);
+        const end = newState(rule);
+        rule.nfa[afterCall]!.epsilon.push(end);
+        rule.nfa[afterEom]!.epsilon.push(end);
+        return end;
+      };
+      this.define(0, calls);
+      return;
+    }
     const call = seq(
       range(CALL_OPEN_BYTE, CALL_OPEN_BYTE), bytes("\n<function="),
       alt(...tools.map((tool) => seq(bytes(`${tool.name}>\n<`), this.parameters(tool)))),
@@ -163,7 +267,7 @@ class ToolCompiler extends Compiler {
   }
 
   private freeParameters(): Fragment {
-    const nameCharacter = alt(range(0x21, 0x3b), range(0x3d, 0x3d), range(0x3f, 0x7e));
+    const nameCharacter = this.spec.freeNameCharacter;
     return seq(star(seq(this.parameterOpen, nameCharacter, star(nameCharacter), this.anyText, bytes("<"))), this.functionClose);
   }
 
@@ -191,8 +295,7 @@ class ToolCompiler extends Compiler {
       throw new UnsupportedSchemaError(`${path}: strict parameters must be declared in "properties"`);
     }
     const members = names.map((name) => {
-      // The name is spelled out in a tag that ends at the first ">".
-      if (!/^[^\s<>\p{Cc}]+$/u.test(name) || /\p{Surrogate}/u.test(name)) {
+      if (!this.spec.nameAllowed(name)) {
         throw new UnsupportedSchemaError(`${path}/properties: the name ${JSON.stringify(name)} cannot be written in a tool call`);
       }
       const value = level === "schema" ? this.value(properties[name]!, `${path}/properties/${name}`, tool.strict === true) : this.anyText;
@@ -232,7 +335,7 @@ class ToolCompiler extends Compiler {
   private spelled(schema: JsonValue, path: string): Fragment {
     const hints = hintsOf(schema);
     if (hints.json && !hints.text) {
-      return this.shared(false, seq(bytes(">\n"), this.schema(schema, path), closing, bytes("\n")));
+      return this.shared(false, seq(bytes(this.spec.valueOpen), this.schema(schema, path), this.closing, bytes("\n")));
     }
     this.admitsNull = this.freeText = false;
     const options = this.texts(schema, path, hints, true, 0);
@@ -242,8 +345,8 @@ class ToolCompiler extends Compiler {
     if (options.length === 0) {
       throw new UnsupportedSchemaError(`${path}: the engine reads this parameter as text, which the schema does not allow`);
     }
-    if (options.includes(textToEnd)) return this.anyText;
-    return this.shared(false, seq(bytes(">\n"), alt(...options), bytes("\n")));
+    if (options.includes(this.textToEnd)) return this.anyText;
+    return this.shared(false, seq(bytes(this.spec.valueOpen), alt(...options), bytes("\n")));
   }
 
   /**
@@ -255,7 +358,7 @@ class ToolCompiler extends Compiler {
     if (depth > 16) throw new UnsupportedSchemaError(TOO_LARGE);
     const anything = (): Fragment[] => {
       this.admitsNull = true;
-      return [textToEnd];
+      return [this.textToEnd];
     };
     if (schema === true) return anything();
     if (!isObject(schema)) throw new UnsupportedSchemaError(`${path}: a schema must be an object or true`);
@@ -278,7 +381,7 @@ class ToolCompiler extends Compiler {
       return branches.flatMap((branch, i) => this.texts(branch, `${path}/${key}/${i}`, hints, alone && branches.length === 1, depth + 1));
     }
     const types = this.types(schema, path);
-    const nullText = seq(bytes("null"), closing);
+    const nullText = seq(bytes("null"), this.closing);
     if ("const" in schema || "enum" in schema) {
       const key = "const" in schema ? "const" : "enum";
       const other = keys.find((candidate) => candidate !== key && candidate !== "type");
@@ -291,8 +394,8 @@ class ToolCompiler extends Compiler {
           this.admitsNull = true;
           return hints.null ? [nullText] : [];
         }
-        if (typeof value !== "string" || !writable(value) || (hints.null && value.trim() === "null")) return [];
-        return [seq(bytes(value), closing)];
+        if (typeof value !== "string" || !writable(value, this.spec.endTag) || (hints.null && value.trim() === "null")) return [];
+        return [seq(bytes(value), this.closing)];
       });
     }
     const implied = TYPES.filter((type) => KEYWORDS[type].some((key) => key in schema));
@@ -327,26 +430,31 @@ class ToolCompiler extends Compiler {
     const maximum = bound("maxLength", Infinity);
     if (minimum > maximum) throw new UnsupportedSchemaError(`${path}: minLength exceeds maxLength`);
     const one = alone ? this.countedCall : counted;
-    if (maximum !== Infinity) return seq(repeat(one, minimum, maximum), closing);
-    if (minimum === 0) return textToEnd;
+    if (maximum !== Infinity) return seq(repeat(one, minimum, maximum), this.closing);
+    if (minimum === 0) return this.textToEnd;
     const start = repeat(one, minimum, minimum);
-    if (minimum > 1) return seq(start, textToEnd);
+    if (minimum > 1) return seq(start, this.textToEnd);
     // One character is often asked for, and markup often starts with "<". It must not start the end tag.
     const tag = seq(bytes("<"), star(bytes("<")), plain(LESS_THAN, 0x2f));
-    return seq(alt(start, tag), textToEnd);
+    return seq(alt(start, tag), this.textToEnd);
   }
 }
 
 /** Whether the parser gives the text back unchanged. */
-function writable(value: string): boolean {
-  return !/\p{Surrogate}/u.test(value) && !value.includes(PARAMETER_END) && !value.endsWith("\r") && !/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/.test(value);
+function writable(value: string, endTag: string): boolean {
+  return !/\p{Surrogate}/u.test(value) && !value.includes(endTag) && !value.endsWith("\r") && !/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/.test(value);
 }
 
 /** Throws UnsupportedSchemaError when the call, or the schema of a strict tool, cannot be enforced. */
 export function compileToolChoice(choice: ToolChoice): Constraint {
+  const syntax = choice.syntax === undefined ? "qwen4" : choice.syntax;
+  if (typeof syntax !== "string" || !Object.hasOwn(SYNTAX_SPECS, syntax)) {
+    throw new UnsupportedSchemaError(`unsupported tool call syntax: ${String(syntax)}`);
+  }
+  const spec = SYNTAX_SPECS[syntax as ToolCallSyntax];
   for (const level of ["schema", "names", "call"] as const) {
     try {
-      const compiler = new ToolCompiler(level);
+      const compiler = new ToolCompiler(level, syntax as ToolCallSyntax, spec);
       compiler.compileCalls(choice);
       return buildTable(compiler, TOOL_TABLE_MAGIC, true);
     } catch (error) {
