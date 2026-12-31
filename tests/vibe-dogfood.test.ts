@@ -19,6 +19,7 @@ import {
   findSessionSummary,
   formatVibeStreamEvent,
   linkNodeModules,
+  nodeModulesProblem,
   parseRepoNameFromRemoteUrl,
   parseTransientVibeFailure,
   parseVibeDogfoodArgs,
@@ -940,7 +941,7 @@ describe("INFER-775 resolveM5ApiKey", () => {
 
 describe("INFER-779 formatVibeStreamEvent", () => {
   it("formats real vibe effect and assistant events and ignores reasoning/user/malformed lines", () => {
-    const state = { turn: 0, maxTurns: 45 };
+    const state = { step: 0 };
     const effectLine = JSON.stringify({
       type: "effect",
       title: "file_system.edit",
@@ -950,7 +951,7 @@ describe("INFER-779 formatVibeStreamEvent", () => {
       },
     });
     expect(formatVibeStreamEvent(effectLine, state)).toBe(
-      "[turn 1/45] Edited scripts/vibe-dogfood.ts",
+      "[step 1] Edited scripts/vibe-dogfood.ts",
     );
 
     const failedEffect = JSON.stringify({
@@ -959,7 +960,7 @@ describe("INFER-779 formatVibeStreamEvent", () => {
       state: { status: "failed" },
     });
     expect(formatVibeStreamEvent(failedEffect, state)).toBe(
-      "[turn 2/45] Ran npm test (failed)",
+      "[step 2] Ran npm test (failed)",
     );
 
     const fakeBearer = ["Bear", "er ", "sentinel", "12345"].join("");
@@ -969,7 +970,7 @@ describe("INFER-779 formatVibeStreamEvent", () => {
       command: `curl -H 'Authorization: ${fakeBearer}' https://inference.example.com`,
     });
     const scrubbed = formatVibeStreamEvent(toolCall, state);
-    expect(scrubbed).toContain("[turn 3/45] bash:");
+    expect(scrubbed).toContain("[step 3] bash:");
     expect(scrubbed).toContain("[REDACTED]");
     expect(scrubbed).not.toContain("sentinel12345");
 
@@ -977,11 +978,11 @@ describe("INFER-779 formatVibeStreamEvent", () => {
     expect(formatVibeStreamEvent(JSON.stringify({ type: "message", role: "user", content: [] }), state)).toBeNull();
     expect(formatVibeStreamEvent("not json", state)).toBeNull();
     expect(formatVibeStreamEvent("", state)).toBeNull();
-    expect(state.turn).toBe(3);
+    expect(state.step).toBe(3);
   });
 
-  it("scrubs M5 hs_owner_ keys, active secrets, ANSI codes, and dedupes turnId across events", () => {
-    const state = { turn: 0, maxTurns: 45 };
+  it("scrubs M5 hs_owner_ keys, active secrets, ANSI codes, and numbers entries although turnId stays the same", () => {
+    const state = { step: 0 };
     const syntheticM5 = ["hs", "owner", "a".repeat(20)].join("_");
     const customRuntimeVal = ["custom", "runtime", "val", "9999"].join("-");
     const line1 = JSON.stringify({
@@ -990,28 +991,35 @@ describe("INFER-779 formatVibeStreamEvent", () => {
       detail: { display: { settledVerb: "Ran", settledMessage: `\x1b[31mecho ${syntheticM5} ${customRuntimeVal}\x1b[0m` } },
     });
     const out1 = formatVibeStreamEvent(line1, state, [customRuntimeVal]);
-    expect(out1).toBe("[turn 1/45] Ran echo [REDACTED] [REDACTED]");
+    expect(out1).toBe("[step 1] Ran echo [REDACTED] [REDACTED]");
 
-    // Same turnId on assistant text should NOT increment turn count again.
+    // vibe keeps one turnId for the whole prompt (INFER-811), so every entry counts.
     const line2 = JSON.stringify({
       type: "message",
       role: "assistant",
       turnId: "turn-1",
       content: [{ type: "text", text: "Finished editing." }],
     });
-    expect(formatVibeStreamEvent(line2, state, [customRuntimeVal])).toBe("[turn 1/45] Finished editing.");
+    expect(formatVibeStreamEvent(line2, state, [customRuntimeVal])).toBe("[step 2] Finished editing.");
 
-    // New turnId increments turn count to 2.
-    const line3 = JSON.stringify({
+        const line3 = JSON.stringify({
       type: "message",
       role: "assistant",
       turnId: "turn-2",
       text: "x".repeat(200),
     });
     const out3 = formatVibeStreamEvent(line3, state);
-    expect(out3?.startsWith("[turn 2/45] ")).toBe(true);
+    expect(out3?.startsWith("[step 3] ")).toBe(true);
     expect(out3?.endsWith("…")).toBe(true);
-    expect(out3!.length).toBeLessThanOrEqual("[turn 2/45] ".length + 120);
+    expect(out3!.length).toBeLessThanOrEqual("[step 3] ".length + 120);
+
+    // An update of the entry shown last keeps its number; a call that did not complete is marked.
+    const write = (status: string) => formatVibeStreamEvent(JSON.stringify({
+      type: "effect", id: "e9", turnId: "turn-2", title: "file_system.write_file", state: { status },
+      detail: { toolName: "file_system.write_file", display: { message: "file_system.write_file" } },
+    }), state);
+    expect(write("running")).toBe("[step 4] file_system.write_file (running)");
+    expect(write("skipped")).toBe("[step 4] file_system.write_file (skipped)");
   });
 });
 
@@ -1037,14 +1045,14 @@ setTimeout(() => {
 `,
       );
       const lines: string[] = [];
-      const res = await runVibeStreaming(process.execPath, [fakeBin], dir, process.env, 45, {
+      const res = await runVibeStreaming(process.execPath, [fakeBin], dir, process.env, {
         writeProgress: (line) => lines.push(line),
         redactSecrets: [syntheticToken],
       });
       expect(res.status).toBe(0);
       expect(lines).toEqual([
-        "[turn 1/45] Edited åäö-fil.ts [REDACTED]",
-        "[turn 2/45] Klart!",
+        "[step 1] Edited åäö-fil.ts [REDACTED]",
+        "[step 2] Klart!",
       ]);
       expect(lines.join("\n")).not.toContain(syntheticToken);
     } finally {
@@ -1138,5 +1146,29 @@ describe("PR #886 hardenings: linkNodeModules & findSessionSummary mtime filteri
     } finally {
       rmSync(base, { recursive: true, force: true });
     }
+  });
+});
+
+describe("INFER-811 nodeModulesProblem", () => {
+  const worktree = (entry: string | null): string => {
+    const dir = mkdtempSync(join(tmpdir(), "vibe-modules-"));
+    if (entry !== null) {
+      mkdirSync(join(dir, "node_modules", "vitest"), { recursive: true });
+      writeFileSync(join(dir, "node_modules", "vitest", "package.json"), JSON.stringify({ name: "vitest", type: "module", exports: { "./node": "./node.js" } }));
+      writeFileSync(join(dir, "node_modules", "vitest", "node.js"), entry);
+    }
+    return dir;
+  };
+
+  it("names the cause and the repair when the test runner cannot load", () => {
+    const problem = nodeModulesProblem(worktree("import '@rolldown/binding-wasm32-wasi';"));
+    expect(problem).toContain("@rolldown/binding-wasm32-wasi");
+    expect(problem).toMatch(/npm ci/);
+  });
+
+  it("is silent for a working install and for a project without vitest", () => {
+    expect(nodeModulesProblem(worktree("export {};"))).toBeNull();
+    expect(nodeModulesProblem(worktree(null))).toBeNull();
+    expect(nodeModulesProblem(process.cwd())).toBeNull();
   });
 });
