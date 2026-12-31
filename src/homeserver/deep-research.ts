@@ -162,8 +162,40 @@ export function claimSimilarity(a: string, b: string): number {
 }
 
 const NEG = /\b(no|not|never|cannot|can't|isn't|aren't|wasn't|don't|doesn't|didn't|none|fails?|false|incorrect)\b/i;
+
+/** Numeric-literal matcher shared by `numbersIn` and the `stripNums` similarity guard (INFER-734).
+ *  - An optional unary minus only when NOT directly preceded by a word char, dot, unit, or closing
+ *    bracket, so hyphens in ranges (`2024-2025`, `5%-10%`, `10°-20°`, `(2024)-2025`) are separators
+ *    rather than negative signs, while `-5`, `(-5)`, and `-.5` stay negative.
+ *  - Commas are accepted only in valid thousands groups (`1,000`), never collapsing `"1,2"` or
+ *    `"2024,2025"` or capturing a trailing comma (`"2025,"`).
+ *  - The fractional part requires ≥1 digit after the dot, so a sentence-ending `.` (`"2025."`) is
+ *    never captured; a bare `.5` or `-.5` is accepted as a fraction of one. */
+const NUMBER_RE = /(?:(?<![\w.%°)\]}])-)?(?:(?:\d{1,3}(?:,\d{3})+(?!\d)|\d+)(?:\.\d+)?|(?<![\w.])\.\d+)/g;
+
+/** Canonical string form of a numeric literal (INFER-734): strip thousands separators, trailing
+ *  fractional zeros and a trailing dot, leading zeros on the integer part (keeping a single `0`),
+ *  and normalize `-0` to `0`. String-based, so large integers keep full precision. */
+function normalizeNumber(raw: string): string {
+  let s = raw.replace(/,/g, "");
+  let negative = false;
+  if (s.startsWith("-")) {
+    negative = true;
+    s = s.slice(1);
+  }
+  const dot = s.indexOf(".");
+  let intPart = dot === -1 ? s : s.slice(0, dot);
+  let fracPart = dot === -1 ? "" : s.slice(dot + 1);
+  intPart = intPart.replace(/^0+(?=\d)/, "");
+  if (intPart === "") intPart = "0";
+  fracPart = fracPart.replace(/0+$/, "");
+  const out = fracPart === "" ? intPart : `${intPart}.${fracPart}`;
+  if (out === "0") return "0";
+  return negative ? `-${out}` : out;
+}
+
 function numbersIn(s: string): string[] {
-  return (s.match(/-?\d[\d,]*\.?\d*/g) ?? []).map((n) => n.replace(/,/g, ""));
+  return (s.match(NUMBER_RE) ?? []).map(normalizeNumber);
 }
 
 /** Strip negation words for polarity-conflict detection. */
@@ -184,7 +216,7 @@ function isPairContradictory(a: string, b: string): boolean {
   if (numsA.length > 0 && numsB.length > 0) {
     const numsDiffer = numsA.sort().join(",") !== numsB.sort().join(",");
     if (numsDiffer) {
-      const stripNums = (s: string) => s.replace(/-?\d[\d,]*\.?\d*/g, " ").replace(/\s+/g, " ").trim();
+      const stripNums = (s: string) => s.replace(NUMBER_RE, " ").replace(/\s+/g, " ").trim();
       const nonNumSim = claimSimilarity(stripNums(a), stripNums(b));
       if (nonNumSim >= 0.7) return true;
     }
@@ -417,11 +449,21 @@ export function buildPopularPrompt(query: string, reportMarkdown: string): { sys
 }
 
 export function splitPopular(text: string): PopularSummary {
-  const cleaned = text.replace(/<think>[\s\S]*?<\/think>/gi, "").trim();
-  const lines = cleaned.split("\n");
-  let title = lines[0]?.replace(/^#+\s*/, "").trim() ?? "Research summary";
-  if (title.length > 140) title = title.slice(0, 140);
-  return { title, markdown: cleaned };
+  const cleaned = stripThink(text);
+  if (cleaned.length === 0) return { title: "Research summary", markdown: "" };
+  const lines = cleaned.split(/\r?\n/);
+  const firstLine = lines[0]!.replace(/^#+\s*/, "").trim();
+  if (firstLine.length > 140) {
+    // A full opening paragraph rather than a short single-line title: slice the title to 140 chars
+    // but keep the FULL first line in the body so no text is lost (INFER-738).
+    return { title: firstLine.slice(0, 140), markdown: lines.join("\n") };
+  }
+  const title = firstLine.length > 0 ? firstLine : "Research summary";
+  // Strip the title line (and any blank lines immediately after it) from the body so the CLI's
+  // `# ${title}\n\n${markdown}` render does not duplicate the title (INFER-738).
+  const rest = lines.slice(1);
+  while (rest.length > 0 && rest[0]!.trim() === "") rest.shift();
+  return { title, markdown: rest.join("\n") };
 }
 
 // ─── Source assembly (deterministic: dedup + id + tier + hash) ───────────────────
