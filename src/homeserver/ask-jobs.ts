@@ -55,8 +55,8 @@ export interface AskJobLimits {
 }
 
 export const DEFAULT_ASK_JOB_LIMITS: Readonly<AskJobLimits> = Object.freeze({
-  maxTasks: 100,
-  maxActivePerOwner: 2,
+  maxTasks: 200,
+  maxActivePerOwner: 4,
   maxActiveGlobal: 8,
   maxRetainedPerOwner: 10,
   maxRetainedGlobal: 32,
@@ -245,6 +245,25 @@ export class AskJobStore<R> {
     // while its job runs must not read results produced under its former authority. A failing
     // lookup also refuses (fail closed) without deleting anything.
     return typeof safeCheck(job.runner) === "number" ? job : null;
+  }
+
+  /**
+   * How many more jobs `owner` could submit now (INFER-807), so a caller can check before it writes
+   * out a large submission. Finished jobs make room by eviction; the answer is not a reservation.
+   */
+  freeSlots(owner: string): number {
+    this.sweep();
+    if (this.closed) return 0;
+    const all = [...this.jobs.values()];
+    const mine = all.filter((job) => job.owner === owner);
+    const active = (jobs: AskJob<R>[]) => jobs.filter((job) => job.state === "queued" || job.state === "running").length;
+    const evictable = mine.length - active(mine);
+    return Math.max(0, Math.min(
+      this.limits.maxActivePerOwner - active(mine),
+      this.limits.maxActiveGlobal - active(all),
+      this.limits.maxRetainedPerOwner - mine.length + evictable,
+      this.limits.maxRetainedGlobal - all.length + evictable,
+    ));
   }
 
   status(owner: string, id: unknown): AskJobSummary | null {

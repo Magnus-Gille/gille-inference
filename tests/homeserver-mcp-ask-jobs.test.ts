@@ -174,7 +174,7 @@ describe("asynchronous ask jobs", () => {
     const agentSubmit = agentTools.find((t) => t.name === "submit_batch")!;
     expect(agentSubmit.inputSchema.properties.tasks.items.properties).not.toHaveProperty("files");
     expect(agentSubmit._meta).toBeUndefined();
-    expect(submitDef.inputSchema.properties.tasks.maxItems).toBe(100);
+    expect(submitDef.inputSchema.properties.tasks.maxItems).toBe(200);
 
     const guestTools = (await rpc(keys["guest"]!, "tools/list")).result.tools as Array<{ name: string }>;
     expect(guestTools.some((t) => t.name === "submit_batch")).toBe(false);
@@ -202,6 +202,16 @@ describe("asynchronous ask jobs", () => {
     expect(page2.results[0]).toMatchObject({ ok: true, model: "mellum", finish_reason: "stop", error: null });
   });
 
+  it("expands a template model by model, with the same authorization per task (INFER-807)", async () => {
+    const template = { models: ["mellum", "other"], inputs: ["TASK-1", "TASK-2"], prompt: "Do {{input}} now", max_tokens: 20 };
+    const body = await tool(keys["ask"]!, "submit_batch", { template });
+    expect(body.result.structuredContent.task_count).toBe(4);
+    await mcp.askJobsIdleForTests();
+    const r = (await tool(keys["ask"]!, "job_result", { job_id: body.result.structuredContent.job_id })).result.structuredContent.results;
+    expect(r.slice(0, 2).map((e: any) => [e.model, e.text])).toEqual([["mellum", "ANSWER TASK-1"], ["mellum", "ANSWER TASK-2"]]);
+    expect(r.slice(2).map((e: any) => e.error.m5_code)).toEqual(["model_not_allowed", "model_not_allowed"]);
+  });
+
   it("keeps the ask authorization per task: a model outside the key's allow-list fails on its own", async () => {
     const id = await submit(keys["ask"]!, [task(0), task(1, { model: "other" }), task(2)]);
     await mcp.askJobsIdleForTests();
@@ -227,7 +237,12 @@ describe("asynchronous ask jobs", () => {
   it.each([
     ["no tasks", {}],
     ["empty tasks", { tasks: [] }],
-    ["101 tasks", { tasks: Array.from({ length: 101 }, (_, n) => task(n)) }],
+    ["201 tasks", { tasks: Array.from({ length: 201 }, (_, n) => task(n)) }],
+    ["tasks and a template together", { tasks: [task(0)], template: { models: ["mellum"], inputs: ["a"] } }],
+    ["a template over the task limit", { template: { models: ["mellum", "other"], inputs: Array.from({ length: 101 }, (_, n) => `${n}`) } }],
+    ["a template with files", { template: { models: ["mellum"], inputs: ["a"], files: ["/tmp/x"] } }],
+    ["a template with content_capture", { template: { models: ["mellum"], inputs: ["a"], content_capture: "none" } }],
+    ["a template with a bad shared field", { template: { models: ["mellum"], inputs: ["a"], max_tokens: "10" } }],
     ["unknown argument", { tasks: [task(0)], model: "mellum" }],
     ["an item without a prompt", { tasks: [task(0), { model: "mellum" }] }],
     ["a mistyped item field", { tasks: [task(0), task(1, { max_tokens: "10" })] }],
@@ -257,9 +272,14 @@ describe("asynchronous ask jobs", () => {
     const queued = (await tool(keys["serial"]!, "job_status", { job_id: second })).result.structuredContent;
     expect(queued).toMatchObject({ state: "queued", queue_position: 1 });
     const rejectionsBefore = await admissionRejections();
-    const third = await tool(keys["serial"]!, "submit_batch", { tasks: [task(5)] });
-    expect(third.result.isError).toBe(true);
-    expect(third.result._meta).toMatchObject({ m5_code: "job_limit", retryable: true });
+    const free = async () => (await tool(keys["serial"]!, "list_jobs", {})).result.structuredContent.job_slots_free;
+    expect(await free()).toBe(2);
+    await submit(keys["serial"]!, [task(5)]);
+    await submit(keys["serial"]!, [task(6)]);
+    expect(await free()).toBe(0);
+    const fifth = await tool(keys["serial"]!, "submit_batch", { tasks: [task(7)] });
+    expect(fifth.result.isError).toBe(true);
+    expect(fifth.result._meta).toMatchObject({ m5_code: "job_limit", retryable: true });
     // INFER-638: the per-credential cap refusal is counted once in the admin view.
     const rejectionsAfter = await admissionRejections();
     expect(rejectionsAfter.byReason.job_key_limit).toBe(rejectionsBefore.byReason.job_key_limit + 1);

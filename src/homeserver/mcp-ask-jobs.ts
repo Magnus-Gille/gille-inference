@@ -1,3 +1,4 @@
+import { ASK_JOB_TEMPLATE_MAX_MODELS, expandAskJobTemplate } from "./ask-job-template.js";
 import { createHash, randomUUID } from "node:crypto";
 import { effectiveModelCap, type AdmissionRejectionReason } from "./admission.js";
 import {
@@ -165,6 +166,7 @@ function submitBatchDescription(askBatchMaxConcurrency: number): string {
     "Use it for work that would outlast an MCP client timeout (an evaluation over many cases, a cold model load). " +
     "Each item takes the ask tool's arguments and runs through exactly the same authorization, model allow-list, " +
     "credits, quotas, admission and content capture as a single ask (set content_capture on the job, not on items). " +
+    "Give 'tasks', or 'template' to run the same inputs on one or more models without repeating shared text. " +
     "Server-side `files` attachments are not available in jobs (use ask or ask_batch). Pass an idempotency_key to make a retried submission safe. " +
     "Only the job store is memory-only: each task is an ordinary ask, so owner content logging applies unless content_capture is 'none'. " +
     "One job runs at a time on the gateway (FIFO); inside a job tasks run at most min(key max_parallel - 1, " +
@@ -197,6 +199,19 @@ export function askJobToolDefs(askDef: McpToolDef, deps: AskJobToolDefDeps): Mcp
             // Attachments are refused in jobs (see askJobItemProblem), so they are not advertised.
             items: deps.withoutProperty(deps.withoutProperty(askDef.inputSchema, "content_capture"), "files"),
           },
+          template: {
+            type: "object",
+            description: "instead of 'tasks': run every input on every model without repeating anything. Other ask arguments (system, max_tokens, " +
+              "temperature, reasoning_effort, response_format, …) apply to all tasks. Order: all inputs on the first model, then on the next, " +
+              "so result index = model position × number of inputs + input position",
+            properties: {
+              models: { type: "array", minItems: 1, maxItems: ASK_JOB_TEMPLATE_MAX_MODELS, items: { type: "string" }, description: "model ids" },
+              inputs: { type: "array", minItems: 1, maxItems: DEFAULT_ASK_JOB_LIMITS.maxTasks, items: { type: "string" },
+                description: `models × inputs may be at most ${DEFAULT_ASK_JOB_LIMITS.maxTasks} tasks` },
+              prompt: { type: "string", description: "optional prompt around each input; must contain {{input}}. Default: the input alone" },
+            },
+            required: ["models", "inputs"],
+          },
           idempotency_key: {
             type: "string",
             pattern: "^[A-Za-z0-9_.:-]{1,128}$",
@@ -210,7 +225,6 @@ export function askJobToolDefs(askDef: McpToolDef, deps: AskJobToolDefDeps): Mcp
             },
           } : {}),
         },
-        required: ["tasks"],
       },
     },
     {
@@ -242,7 +256,7 @@ export function askJobToolDefs(askDef: McpToolDef, deps: AskJobToolDefDeps): Mcp
     },
     {
       name: "list_jobs",
-      description: "Your asynchronous ask jobs still held by the gateway (oldest first), with the same fields as job_status.",
+      description: "Your asynchronous ask jobs still held by the gateway (oldest first), with the same fields as job_status, and job_slots_free: how many more jobs you could submit now (check it before writing out a large submit_batch; it is not a reservation).",
       inputSchema: { type: "object", additionalProperties: false, properties: {} },
     },
   ];
@@ -350,7 +364,7 @@ export async function runAskJobTool(
   if (name === "list_jobs") {
     const bad = askJobOnlyArgs(args, [], name, deps);
     if (bad !== null) return bad;
-    const structuredContent = { jobs: store.list(owner) };
+    const structuredContent = { jobs: store.list(owner), job_slots_free: store.freeSlots(owner) };
     return { text: JSON.stringify(structuredContent), isError: false, structuredContent };
   }
 
@@ -381,14 +395,24 @@ export async function runAskJobTool(
   }
 
   // submit_batch
-  const bad = askJobOnlyArgs(args, ["tasks", "content_capture", "idempotency_key"], name, deps);
+  const bad = askJobOnlyArgs(args, ["tasks", "template", "content_capture", "idempotency_key"], name, deps);
   if (bad !== null) return bad;
   const idempotencyKey = args["idempotency_key"];
   if (idempotencyKey !== undefined && (typeof idempotencyKey !== "string" || !/^[A-Za-z0-9_.:-]{1,128}$/.test(idempotencyKey))) {
     return { text: "submit_batch: 'idempotency_key' must be 1–128 characters of A–Z, a–z, 0–9, '_', '.', ':' or '-'.",
       isError: true, meta: deps.askBatchNotRunMeta, trace: deps.badRequestTrace() };
   }
-  const tasks = args["tasks"];
+  if ((args["tasks"] === undefined) === (args["template"] === undefined)) {
+    return { text: "submit_batch: give either 'tasks' or 'template'. Nothing was queued.", isError: true, meta: deps.askBatchNotRunMeta, trace: deps.badRequestTrace() };
+  }
+  let tasks = args["tasks"];
+  if (args["template"] !== undefined) {
+    const expanded = expandAskJobTemplate(args["template"], store.jobLimits.maxTasks);
+    if (!expanded.ok) {
+      return { text: `submit_batch: ${expanded.message} Nothing was queued.`, isError: true, meta: deps.askBatchNotRunMeta, trace: deps.badRequestTrace() };
+    }
+    tasks = expanded.tasks;
+  }
   if (!Array.isArray(tasks) || tasks.length === 0 || tasks.length > store.jobLimits.maxTasks) {
     return { text: askJobRefusalText("too_many_tasks", store.jobLimits), isError: true, meta: deps.askBatchNotRunMeta, trace: deps.badRequestTrace() };
   }

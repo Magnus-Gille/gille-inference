@@ -79,6 +79,9 @@ and `nemochonk-nano-95b-a7b-gufo` are explicit caller choices, not enforced `/de
   time across the gateway) and fetch it with `job_result`. After a timeout, do not repeat the `ask`
   until `caller_key_in_flight` and `caller_key_queued` in `model_status` are both 0. Other sessions on
   the same key count too, and a shared static key always shows 0.
+- **Many inputs, one or more models (`INFER-807`):** use `submit_batch` with
+  `template: {models, inputs, prompt?, …}` so that shared text and inputs are written once, and check
+  `job_slots_free` in `list_jobs` first. Needs a gateway that advertises `template` in `tools/list`.
 - **Per-model gateway concurrency (`INFER-792` Alternative B):** the gateway supports per-model
   slot caps (`HOMESERVER_MODEL_MAX_INFLIGHT`, `HOMESERVER_DEFAULT_MODEL_MAX_INFLIGHT`) beneath
   `HOMESERVER_MAX_INFLIGHT`. When enabled on the M5 host (a separate owner-attended `.env` change

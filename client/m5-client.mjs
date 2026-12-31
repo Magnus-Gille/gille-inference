@@ -1216,6 +1216,9 @@ function contentCaptureToolCall(message) {
   const args = message.params.arguments;
   if (!args || typeof args !== "object" || Array.isArray(args)) return null;
   const batchLevel = requestsContentSuppression(args);
+  if (args.template && typeof args.template === "object" && "content_capture" in args.template) {
+    throw guardError(`${message.params.name}: set content_capture 'none' on the batch, not in the template.`);
+  }
   if (BATCH_CAPTURE_TOOLS.has(message.params.name) && Array.isArray(args.tasks)) {
     // INFER-533: the gateway confirms the opt-out only for the whole batch, so an opt-out on a
     // single task (which it could not confirm) is refused here unless the batch carries it too.

@@ -610,7 +610,7 @@ the gateway, so the same **credit metering** (`reserveCredits`/`reconcileCredits
   `include_reasoning` fields are passed through per result.
 - Asynchronous ask jobs (INFER-573): `submit_batch`, `job_status`, `job_result`, `job_cancel`,
   `list_jobs`. For work that outlasts an MCP client's timeout (an evaluation over many cases, a
-  cold model load). `submit_batch {tasks: [<ask arguments>, …], content_capture?}` takes 1–100
+  cold model load). `submit_batch {tasks: [<ask arguments>, …], content_capture?}` takes 1–200
   tasks, validates every item up front (a malformed item refuses the whole job, nothing queued) and
   returns at once with `{job_id, state, task_count, queue_position, …, replayed}`. An optional
   `idempotency_key` (1–128 of `[A-Za-z0-9_.:-]`) makes a retried submission (after a lost
@@ -635,7 +635,12 @@ the gateway, so the same **credit metering** (`reserveCredits`/`reconcileCredits
   `job_result {job_id, offset?, limit?}` pages finished entries (the `ask_batch` entry shape,
   default 25, max 100; a page stops at the first unfinished task and `next_offset` points at it,
   so polling a running job never skips a task; `next_offset` is null once every task is read); `job_cancel` starts no further task;
-  `list_jobs` lists the caller's jobs.
+  `list_jobs` lists the caller's jobs and `job_slots_free`, how many more it could submit now.
+  Instead of `tasks`, `template: {models, inputs, prompt?, …ask arguments}` runs every input on every
+  model without repeating shared text (INFER-807): `prompt` contains `{{input}}` (default: the input
+  alone), and the other fields apply to all tasks. The gateway expands it to ordinary tasks, all
+  inputs on the first model and then on the next, so result index = model position × number of
+  inputs + input position. At most 8 models, 200 tasks and 8 million prompt characters after expansion.
   Security properties: jobs are advertised and served only to **owner-tier minted keys and OAuth
   grants** (not guests, not static keys). A job is bound to the exact OAuth grant, or the exact
   minted key, that submitted it (an OAuth job stops once its grant holds no live access or
@@ -651,7 +656,7 @@ the gateway, so the same **credit metering** (`reserveCredits`/`reconcileCredits
   revoking the grant or the key stops it. Content capture follows `ask`: a job-level
   `content_capture: "none"` (or the transport header) applies to every task and is echoed as
   `_meta.content_capture: "suppressed"` on acceptance; a per-item opt-out is refused.
-  Limits (hard): 100 tasks per job, 2 queued/running and 10 kept jobs per credential (at the cap a
+  Limits (hard): 200 tasks per job, 4 queued/running and 10 kept jobs per credential (at the cap a
   new job evicts that credential's own oldest finished job, never another's), 8
   queued/running and 32 kept per gateway, 6 h run time per job, 4 MiB stored results per job
   (an answer past the cap becomes a `result_too_large` entry; it was still metered).
