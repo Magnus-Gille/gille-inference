@@ -226,19 +226,54 @@ if hasattr(http.client, "HTTPSConnection") and hasattr(urllib.request, "HTTPSHan
     BOUNDED_HANDLERS.append(BoundedHTTPSHandler)
 
 
-# Direct connections only: an inherited HTTP(S) proxy would see the request (and any bearer token)
-# even for a loopback URL, so proxies from the environment are never used. Name resolution is
-# bounded by each request's deadline (see resolve_bounded).
-OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect, *BOUNDED_HANDLERS)
+USER_AGENT = "gille-release-canary/1.0"
 
 
 def is_loopback(host: str) -> bool:
-    if host in {"localhost"}:
+    if host.lower() == "localhost":
         return True
     try:
         return ipaddress.ip_address(host).is_loopback
     except ValueError:
         return False
+
+
+def _https_proxy_from_env() -> str | None:
+    """Resolve HTTPS proxy from env with urllib/curl precedence (lowercase https_proxy wins,
+    and an explicit empty https_proxy='' clears HTTPS_PROXY). Fail closed unless the proxy URL
+    uses http://: Python stdlib urllib.request.ProxyHandler only supports HTTP CONNECT and
+    silently downgrades https:// or non-HTTP proxy schemes to plaintext TCP CONNECT."""
+    for name in ("https_proxy", "HTTPS_PROXY"):
+        if name in os.environ:
+            value = os.environ[name].strip()
+            if not value:
+                return None
+            parsed = urllib.parse.urlparse(value)
+            if parsed.scheme.lower() != "http" or not parsed.hostname:
+                raise ValueError(
+                    "unsupported HTTPS_PROXY/https_proxy URL: Python urllib only supports http:// CONNECT proxies"
+                )
+            _ = parsed.port
+            return value
+    return None
+
+
+def build_opener_for_url(url: str) -> urllib.request.OpenerDirector:
+    """Keep http:// and loopback requests direct (ProxyHandler({})) so an inherited proxy never
+    sees local loopback/LAN traffic. For non-loopback https://, honor https_proxy/HTTPS_PROXY
+    (http:// CONNECT proxies only) via an explicit {"https": ...} proxy map so proxied sandboxes
+    can reach the public HTTPS gateway, while always keeping NoRedirect and bounded name
+    resolution (INFER-787)."""
+    parsed = urllib.parse.urlparse(url)
+    scheme = parsed.scheme.lower()
+    host = parsed.hostname or ""
+    proxy = _https_proxy_from_env() if (scheme == "https" and host and not is_loopback(host)) else None
+    proxies = {"https": proxy} if proxy else {}
+    return urllib.request.build_opener(urllib.request.ProxyHandler(proxies), NoRedirect, *BOUNDED_HANDLERS)
+
+
+# Direct-only default opener (retained for compatibility).
+OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect, *BOUNDED_HANDLERS)
 
 
 def validate_endpoint(base_url: str) -> None:
@@ -250,12 +285,16 @@ def validate_endpoint(base_url: str) -> None:
 
 
 def post(base: str, body: dict, timeout: float, suite_end: float = math.inf):
-    headers = {"Content-Type": "application/json"}
+    headers = {
+        "Content-Type": "application/json",
+        "User-Agent": USER_AGENT,
+    }
     key = os.environ.get("CANARY_API_KEY")
     if key:
         headers["Authorization"] = f"Bearer {key}"
+    url = base.rstrip("/") + "/v1/chat/completions"
     req = urllib.request.Request(
-        base.rstrip("/") + "/v1/chat/completions",
+        url,
         data=json.dumps(body).encode(),
         headers=headers,
         method="POST",
@@ -263,7 +302,7 @@ def post(base: str, body: dict, timeout: float, suite_end: float = math.inf):
     # Last check before the transport opens, after serialization: never start a POST past cutoff.
     if time.monotonic() >= suite_end:
         raise ResponseLimit("suite_deadline", "suite deadline reached before the request was sent")
-    return OPENER.open(req, timeout=timeout)
+    return build_opener_for_url(url).open(req, timeout=timeout)
 
 
 class ResponseLimit(RuntimeError):

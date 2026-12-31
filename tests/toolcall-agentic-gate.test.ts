@@ -818,4 +818,167 @@ return {
     const dupRes = py(`g.latest_runs(x)[1]`, [dupLine]) as string[];
     expect(dupRes.join()).toContain("corrupt JSON");
   });
+
+  it("sends explicit non-Python-urllib User-Agent and honors https_proxy/HTTPS_PROXY only on non-loopback https:// with _NoRedirect (INFER-786, INFER-787)", () => {
+    const res = pyStmt(
+      `
+import email.message, http.server, io, os, threading, urllib.error, urllib.request, urllib.response
+ENV_KEYS = ("HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "NO_PROXY", "no_proxy")
+def with_env(env, fn):
+    old = {k: os.environ.get(k) for k in ENV_KEYS}
+    try:
+        for k in ENV_KEYS:
+            os.environ.pop(k, None)
+        os.environ.update(env)
+        return fn()
+    finally:
+        for k, v in old.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+def inspect(url, env):
+    seen_proxy_args = []
+    real_ph = urllib.request.ProxyHandler
+    class SpyProxyHandler(real_ph):
+        def __init__(self, proxies=None):
+            seen_proxy_args.append(None if proxies is None else dict(proxies))
+            super().__init__(proxies)
+    def _run():
+        urllib.request.ProxyHandler = SpyProxyHandler
+        try:
+            opener = g._build_opener_for_url(url)
+        finally:
+            urllib.request.ProxyHandler = real_ph
+        nr = any(isinstance(h, g._NoRedirect) for h in opener.handlers)
+        return {"proxyArgs": seen_proxy_args, "noRedirect": nr}
+    return with_env(env, _run)
+
+captured = {}
+class FakeResp(io.BytesIO):
+    def __enter__(self): return self
+    def __exit__(self, *a): return False
+class FakeOpener:
+    def open(self, req, timeout=None):
+        captured["ua"] = req.get_header("User-agent")
+        return FakeResp(json.dumps({"model": "m", "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}]}).encode())
+
+orig = g._build_opener_for_url
+try:
+    out = {
+        "httpWithProxies": inspect("http://127.0.0.1:8080/v1/chat/completions", {"HTTP_PROXY": "http://proxy.invalid:3128", "HTTPS_PROXY": "http://proxy.invalid:3128"}),
+        "httpsLoopbackIp": inspect("https://127.0.0.1:8443/v1/chat/completions", {"HTTPS_PROXY": "http://proxy.invalid:3128", "NO_PROXY": ""}),
+        "httpsLoopbackHost": inspect("https://localhost:8443/v1/chat/completions", {"HTTPS_PROXY": "http://proxy.invalid:3128", "NO_PROXY": "127.0.0.0/8,::1"}),
+        "httpsLoopbackIpv6": inspect("https://[::1]:8443/v1/chat/completions", {"HTTPS_PROXY": "http://proxy.invalid:3128", "NO_PROXY": "::1"}),
+        "httpsWithUpper": inspect("https://inference.example.com/v1/chat/completions", {"HTTP_PROXY": "http://http.invalid:3128", "HTTPS_PROXY": "http://upper.invalid:3128"}),
+        "httpsLowerPrecedence": inspect("https://inference.example.com/v1/chat/completions", {"HTTPS_PROXY": "http://upper.invalid:3128", "https_proxy": "http://lower.invalid:3128"}),
+        "httpsEmptyOptOut": inspect("https://inference.example.com/v1/chat/completions", {"HTTPS_PROXY": "http://upper.invalid:3128", "https_proxy": ""}),
+        "httpsWithoutProxy": inspect("https://inference.example.com/v1/chat/completions", {}),
+    }
+    bad_results = []
+    for bp in ("https://secretuser:secretpass@proxy.invalid:443", "socks5://127.0.0.1:1080", "proxy.invalid:3128", "http://", "http://proxy.invalid:notaport"):
+        try:
+            with_env({"HTTPS_PROXY": bp}, lambda: g._build_opener_for_url("https://inference.example.com/v1/chat/completions"))
+            bad_results.append("allowed")
+        except ValueError as exc:
+            msg = str(exc)
+            bad_results.append("leaked" if ("secretuser" in msg or "secretpass" in msg) else "rejected")
+    out["badProxies"] = bad_results
+
+    def spy_builder(url):
+        captured["openerUrl"] = url
+        return FakeOpener()
+    g._build_opener_for_url = spy_builder
+    c = g.Client("https://inference.example.com/v1", "m", "", 5, 0.0, 1, 16, None)
+    c.chat([{"role": "user", "content": "hi"}], [])
+    out["openerUrl"] = captured["openerUrl"]
+    out["ua"] = captured["ua"]
+finally:
+    g._build_opener_for_url = orig
+
+# End-to-end HTTP_PROXY bypass + wire User-Agent on http://.
+wire = {"ua": None, "proxyHits": 0}
+class TargetHandler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def do_POST(self):
+        _ = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+        wire["ua"] = self.headers.get("User-Agent")
+        payload = json.dumps({"model": "m", "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}]}).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+class ProxyHandlerStub(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def do_POST(self):
+        wire["proxyHits"] += 1
+        self.send_response(502); self.end_headers()
+    do_GET = do_POST
+    do_CONNECT = do_POST
+
+target_srv = http.server.HTTPServer(("127.0.0.1", 0), TargetHandler)
+proxy_srv = http.server.HTTPServer(("127.0.0.1", 0), ProxyHandlerStub)
+t1 = threading.Thread(target=target_srv.serve_forever, daemon=True); t1.start()
+t2 = threading.Thread(target=proxy_srv.serve_forever, daemon=True); t2.start()
+try:
+    proxy_url = f"http://127.0.0.1:{proxy_srv.server_port}"
+    target_url = f"http://127.0.0.1:{target_srv.server_port}/v1"
+    with_env(
+        {"HTTP_PROXY": proxy_url, "http_proxy": proxy_url, "HTTPS_PROXY": proxy_url, "https_proxy": proxy_url, "NO_PROXY": "", "no_proxy": ""},
+        lambda: g.Client(target_url, "m", "secret", 5, 0.0, 1, 16, None).chat([{"role": "user", "content": "hi"}], []),
+    )
+finally:
+    target_srv.shutdown(); target_srv.server_close()
+    proxy_srv.shutdown(); proxy_srv.server_close()
+out["wire"] = wire
+
+# Redirect refusal (301/302/307/308) when HTTPS_PROXY is active.
+def check_proxied_redirects():
+    opener = g._build_opener_for_url("https://inference.example.com/v1/chat/completions")
+    https_handler = next(h for h in opener.handlers if isinstance(h, urllib.request.HTTPSHandler))
+    results = []
+    for code in (301, 302, 307, 308):
+        calls = []
+        def fake_https_open(req, c=code):
+            calls.append([req.host, req.get_header("User-agent")])
+            hdrs = email.message.Message()
+            hdrs["Location"] = "https://evil.example.com/steal"
+            resp = urllib.response.addinfourl(io.BytesIO(b""), hdrs, req.full_url, code=c)
+            resp.msg = "Redirect"
+            return resp
+        https_handler.https_open = fake_https_open
+        req = urllib.request.Request("https://inference.example.com/v1/chat/completions", data=b"{}", headers={"User-Agent": g.USER_AGENT}, method="POST")
+        try:
+            opener.open(req, timeout=5)
+            results.append(["followed", calls])
+        except urllib.error.HTTPError as exc:
+            results.append([exc.code, calls])
+    return results
+out["proxiedRedirects"] = with_env({"HTTPS_PROXY": "http://127.0.0.1:3128"}, check_proxied_redirects)
+return out
+`,
+      null,
+    ) as Record<string, unknown>;
+    expect(res.httpWithProxies).toEqual({ proxyArgs: [{}], noRedirect: true });
+    expect(res.httpsLoopbackIp).toEqual({ proxyArgs: [{}], noRedirect: true });
+    expect(res.httpsLoopbackHost).toEqual({ proxyArgs: [{}], noRedirect: true });
+    expect(res.httpsLoopbackIpv6).toEqual({ proxyArgs: [{}], noRedirect: true });
+    expect(res.httpsWithUpper).toEqual({ proxyArgs: [{ https: "http://upper.invalid:3128" }], noRedirect: true });
+    expect(res.httpsLowerPrecedence).toEqual({ proxyArgs: [{ https: "http://lower.invalid:3128" }], noRedirect: true });
+    expect(res.httpsEmptyOptOut).toEqual({ proxyArgs: [{}], noRedirect: true });
+    expect(res.httpsWithoutProxy).toEqual({ proxyArgs: [{}], noRedirect: true });
+    expect(res.badProxies).toEqual(["rejected", "rejected", "rejected", "rejected", "rejected"]);
+    expect(res.openerUrl).toBe("https://inference.example.com/v1/chat/completions");
+    expect(res.ua).toBe("gille-toolcall-agentic-gate/2.0");
+    expect(String(res.ua).startsWith("Python-urllib")).toBe(false);
+    expect(res.wire).toEqual({ ua: "gille-toolcall-agentic-gate/2.0", proxyHits: 0 });
+    expect(res.proxiedRedirects).toEqual([
+      [301, [["127.0.0.1:3128", "gille-toolcall-agentic-gate/2.0"]]],
+      [302, [["127.0.0.1:3128", "gille-toolcall-agentic-gate/2.0"]]],
+      [307, [["127.0.0.1:3128", "gille-toolcall-agentic-gate/2.0"]]],
+      [308, [["127.0.0.1:3128", "gille-toolcall-agentic-gate/2.0"]]],
+    ]);
+  });
 });

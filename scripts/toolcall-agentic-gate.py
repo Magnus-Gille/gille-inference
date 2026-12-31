@@ -64,6 +64,7 @@ import argparse
 import ast
 import functools
 import http.client
+import ipaddress
 import json
 import math
 import os
@@ -71,6 +72,7 @@ import re
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 from typing import Any, Callable
@@ -1038,7 +1040,52 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         raise urllib.error.HTTPError(req.full_url, code, "redirect refused", headers, fp)
 
 
-_OPENER = urllib.request.build_opener(_NoRedirect)
+USER_AGENT = "gille-toolcall-agentic-gate/2.0"
+
+
+def _is_loopback(host: str) -> bool:
+    if host.lower() == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def _https_proxy_from_env() -> str | None:
+    """Resolve HTTPS proxy from env with urllib/curl precedence (lowercase https_proxy wins,
+    and an explicit empty https_proxy='' clears HTTPS_PROXY). Fail closed unless the proxy URL
+    uses http://: Python stdlib urllib.request.ProxyHandler only supports HTTP CONNECT and
+    silently downgrades https:// or non-HTTP proxy schemes to plaintext TCP CONNECT."""
+    for name in ("https_proxy", "HTTPS_PROXY"):
+        if name in os.environ:
+            value = os.environ[name].strip()
+            if not value:
+                return None
+            parsed = urllib.parse.urlparse(value)
+            if parsed.scheme.lower() != "http" or not parsed.hostname:
+                raise ValueError(
+                    "unsupported HTTPS_PROXY/https_proxy URL: Python urllib only supports http:// CONNECT proxies"
+                )
+            _ = parsed.port
+            return value
+    return None
+
+
+def _build_opener_for_url(url: str) -> urllib.request.OpenerDirector:
+    """Keep http:// and loopback requests direct (ProxyHandler({})) so local LAN/loopback traffic
+    never routes through an inherited proxy. For non-loopback https://, honor
+    https_proxy/HTTPS_PROXY (http:// CONNECT proxies only) via an explicit {"https": ...} proxy
+    map so proxied sandboxes can reach the public HTTPS gateway, while always preserving
+    _NoRedirect so bearer tokens are never forwarded across redirects (INFER-787)."""
+    parsed = urllib.parse.urlparse(url)
+    scheme = parsed.scheme.lower()
+    host = parsed.hostname or ""
+    proxy = _https_proxy_from_env() if (scheme == "https" and host and not _is_loopback(host)) else None
+    proxies = {"https": proxy} if proxy else {}
+    return urllib.request.build_opener(urllib.request.ProxyHandler(proxies), _NoRedirect)
+
+
 MAX_ERROR_BODY = 65536
 
 
@@ -1095,11 +1142,12 @@ class Client:
             payload["reasoning_effort"] = effort
         req = urllib.request.Request(self.url, data=json.dumps(payload, allow_nan=False).encode(), method="POST")
         req.add_header("Content-Type", "application/json")
+        req.add_header("User-Agent", USER_AGENT)
         if self.api_key:
             req.add_header("Authorization", f"Bearer {self.api_key}")
         t0 = time.time()
         try:
-            resp_cm = _OPENER.open(req, timeout=self.timeout)
+            resp_cm = _build_opener_for_url(self.url).open(req, timeout=self.timeout)
         except urllib.error.HTTPError as e:
             raise HttpRejected(e.code, _read_error_body(e)) from None
         with resp_cm as resp:
