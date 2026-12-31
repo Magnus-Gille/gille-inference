@@ -25,6 +25,7 @@ import {
   ServedIdentityMismatchError,
   type IdentitySubject,
 } from "./served-model-identity.js";
+import { sseKeepaliveFor } from "./sse-keepalive.js";
 import { recordCompletedSpan } from "./tracing.js";
 
 export interface ChatStreamContext {
@@ -119,6 +120,7 @@ async function relayChatSseStream(
   let streamFailed = false;
   let identityMismatch = false;
   let detachInjector = (): void => {};
+  const keepalive = sseKeepaliveFor(res);
   try {
     await new Promise<void>((resolve, reject) => {
       nodeStream.on("error", reject);
@@ -169,12 +171,15 @@ async function relayChatSseStream(
       }
       relay.on("end", resolve);
       relay.pipe(res, { end: false });
+      // Sees exactly the bytes the client gets, so a comment never lands inside an event.
+      if (keepalive !== undefined) relay.on("data", (chunk: Buffer | string) => keepalive.observe(chunk));
     });
   } catch (relayErr) {
     detachInjector();
     if (relayErr instanceof ServedIdentityMismatchError) identityMismatch = true;
     else streamFailed = true;
   }
+  keepalive?.stop();
 
   // The last line may lack a newline: account for it in TTFT, assembly and the watchdog before
   // the verdict. The response is still open, so a trip here can still tell the client to retry.
@@ -373,12 +378,16 @@ export async function handleStreamingChatResponse(
   emitInferenceTrace: (outcome: string) => void,
   emitResponseTrace: (outcome: string) => void,
 ): Promise<MeteredResult> {
-  res.writeHead(upstream.status, {
-    "content-type": "text/event-stream",
-    "cache-control": "no-cache, no-transform",
-    connection: "keep-alive",
-    ...(ctx.servedModelHeader !== null ? { "x-served-model": ctx.servedModelHeader } : {}),
-  });
+  const keepalive = sseKeepaliveFor(res);
+  if (!res.headersSent) {
+    res.writeHead(upstream.status, {
+      "content-type": "text/event-stream",
+      "cache-control": "no-cache, no-transform",
+      connection: "keep-alive",
+      ...(ctx.servedModelHeader !== null ? { "x-served-model": ctx.servedModelHeader } : {}),
+    });
+  }
+  keepalive?.streaming();
 
   if (!upstream.body) {
     // L2 (billing invariant C2): no completion was produced — charge ZERO, not effectiveMax.
@@ -391,7 +400,7 @@ export async function handleStreamingChatResponse(
     ctx.lctx.errorClass = "upstream_unavailable";
     emitInferenceTrace("upstream_unavailable");
     emitResponseTrace("upstream_unavailable");
-    res.end();
+    if (!keepalive?.failLate(makeError("upstream_unavailable"))) res.end();
     return ZERO_RESULT;
   }
 
