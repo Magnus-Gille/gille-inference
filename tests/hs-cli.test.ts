@@ -305,6 +305,23 @@ describe("hs stream parser", () => {
     await expect(pending).rejects.toMatchObject({ message: "upstream failed", code: "upstream_error", midStream: true });
   });
 
+  it("reads the real status and wait from an error sent after a kept-alive 200 (INFER-793)", async () => {
+    const pending = ask({
+      prompt: "test",
+      model: "test-model",
+      configDir: streamConfigDir,
+      fetch: makeStreamingFetch((controller) => {
+        controller.enqueue(encodeSse(": keepalive\n\n"));
+        controller.enqueue(encodeSse('data: {"error":{"message":"busy","code":"server_busy","status":503,"retry_after_seconds":2}}\n\n'));
+        controller.enqueue(encodeSse("data: [DONE]\n\n"));
+        controller.close();
+      }),
+      out: { write: (_value: string) => {} } as any,
+    });
+
+    await expect(pending).rejects.toMatchObject({ message: "busy", code: "server_busy", httpStatus: 503, retryAfter: "2" });
+  });
+
   it("keeps a terminal error frame authoritative when followed by [DONE]", async () => {
     const pending = ask({
       prompt: "test",

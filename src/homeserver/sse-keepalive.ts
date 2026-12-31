@@ -26,6 +26,7 @@ export const SSE_KEEPALIVE_COMMENT = ": keepalive\n\n";
 const EVENT_BOUNDARY = /\n\r?\n$/;
 
 const MIN_INTERVAL_MS = 10;
+const DEFAULT_INTERVAL_MS = 15_000;
 /** setTimeout fires at once above this. */
 const MAX_TIMER_MS = 2_147_483_647;
 
@@ -45,7 +46,9 @@ export class SseKeepalive {
   constructor(res: ServerResponse, opts: SseKeepaliveOptions) {
     this.res = res;
     this.opts = opts;
-    this.intervalMs = Math.min(MAX_TIMER_MS, Math.max(MIN_INTERVAL_MS, opts.intervalMs));
+    this.intervalMs = opts.intervalMs > 0
+      ? Math.min(MAX_TIMER_MS, Math.max(MIN_INTERVAL_MS, opts.intervalMs))
+      : DEFAULT_INTERVAL_MS; // 0 means "off" for afterMs only, never "as often as possible"
     this.schedule(Math.min(MAX_TIMER_MS, opts.afterMs));
   }
 

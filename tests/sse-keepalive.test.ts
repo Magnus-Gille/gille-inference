@@ -266,6 +266,16 @@ describe("sse-keepalive", () => {
     expect(keepalive.committed).toBe(false);
   });
 
+  it("an interval of 0 falls back to 15 s", () => {
+    vi.useFakeTimers();
+    const res = makeRes();
+    start(res, 1000, 0);
+    vi.advanceTimersByTime(15_999);
+    expect(res.writes).toHaveLength(1);
+    vi.advanceTimersByTime(1);
+    expect(res.writes).toHaveLength(2);
+  });
+
   it("an oversized interval does not turn into a busy loop", () => {
     vi.useFakeTimers();
     const res = makeRes();

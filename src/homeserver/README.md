@@ -1743,7 +1743,7 @@ HOMESERVER_MAX_INFLIGHT=2                      # GPU slot budget (concurrent req
 HOMESERVER_DEFAULT_MODEL_MAX_INFLIGHT=         # optional default per-model concurrent slot cap (1..64, fail-closed, clamped to HOMESERVER_MAX_INFLIGHT; unset inherits HOMESERVER_MAX_INFLIGHT)
 HOMESERVER_MODEL_MAX_INFLIGHT=                 # optional CSV model=cap per-model concurrent slot overrides (1..64, fail-closed, clamped to HOMESERVER_MAX_INFLIGHT)
 HOMESERVER_OWNER_QUEUE_MAX_MS=5000            # how long an owner may queue for a slot
-HOMESERVER_SSE_KEEPALIVE_AFTER_MS=80000       # silence before a streaming chat call via Cloudflare is answered 200 and kept alive (0 = off)
+HOMESERVER_SSE_KEEPALIVE_AFTER_MS=80000       # silence before a streaming chat call via Cloudflare (peer in HOMESERVER_TRUSTED_PROXIES) is answered 200 and kept alive (0 = off)
 HOMESERVER_SSE_KEEPALIVE_INTERVAL_MS=15000    # silence between keepalive comments after that
 HOMESERVER_BUSY_RETRY_AFTER_S=2               # first Retry-After on a guest 503 at capacity, and on an owner queue timeout
 HOMESERVER_HOST_MEMORY_ADMISSION=off          # whole-host memory check before a model start (#350): off (default) | shadow (log only, never rejects) | enforce

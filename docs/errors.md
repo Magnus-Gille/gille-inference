@@ -56,6 +56,19 @@ The `hs` CLI prints whatever partial content arrived, then `Stream truncated: �
 
 This case is recorded in the content-blind request log with `outcome = "stream_failed"` (HTTP `200`, since that's what the client received).
 
+### Error after a kept-alive wait
+
+A streaming call through Cloudflare that waits more than about 80 s gets a `200` and SSE comments, so that Cloudflare does not cut it with a 524. If the call then fails, the table above still applies, but the status and wait come in the last event:
+
+```
+data: {"error":{"message":"…","type":"server_error","code":"server_busy","param":null,"status":503,"retry_after_seconds":2}}
+
+data: [DONE]
+
+```
+
+The `hs` CLI shows this as the ordinary error, for example `Server busy: … (retry in 2s)`. The request log records the error status. Details: [API contract](gateway-api-contract.md).
+
 ## Billing invariant under failure
 
 A request that does **not** produce a successful completion is **never billed**. On any upstream failure (refused / reset / timeout) or mid-stream abort, the credit reservation and the daily-quota estimate are reconciled to **zero** (the "C2" invariant). Failed calls cost the caller nothing. The same holds if the **client disconnects** mid-call: the gateway aborts the upstream generation (freeing the GPU rather than running it to completion) and bills `0`, recorded as the content-blind `client_closed` outcome.
