@@ -749,10 +749,6 @@ export function toolDefs(
 // ─── Model strength hints (substring-matched against the live model ids) ───────────────
 
 /**
- * One-line capability hint per model. Matched on substrings of the model key so it survives
- * minor id/version drift (qwen3-coder-next-80b-mlx etc.) without a hardcoded id list.
- */
-/**
  * Served ids that take `image_url` parts in chat requests (INFER-814): exactly the ids whose
  * deploy/specs entry has an `mmproj` or `image: true` (Loom), plus gemma4 and qwen38-27b, which
  * are configured with one in deploy/*.yaml. Text-only siblings (for example qwen38-27b-pi) are left out on purpose.
@@ -769,6 +765,10 @@ export const IMAGE_INPUT_MODELS: ReadonlySet<string> = new Set([
   "qwen4-35b-a3b-loom",
 ]);
 
+/**
+ * One-line capability hint per model. Matched on substrings of the model key so it survives
+ * minor id/version drift (qwen3-coder-next-80b-mlx etc.) without a hardcoded id list.
+ */
 function strengthHint(modelKey: string): string {
   const strength = textStrengthHint(modelKey);
   return IMAGE_INPUT_MODELS.has(modelKey)
