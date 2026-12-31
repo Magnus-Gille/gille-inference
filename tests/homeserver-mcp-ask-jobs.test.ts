@@ -772,11 +772,13 @@ describe("ask job service allow-list (Codex round 9)", () => {
 
   it("hands MCP a module-scoped in-flight tracker, not a closure inside the request handler", async () => {
     const { readFileSync } = await import("node:fs");
-    const src = readFileSync(new URL("../src/homeserver/gateway.ts", import.meta.url), "utf8");
-    const call = src.slice(src.indexOf("const mcpResult = await handleMcpPost("));
+    const gatewaySrc = readFileSync(new URL("../src/homeserver/gateway.ts", import.meta.url), "utf8");
+    const spineSrc = readFileSync(new URL("../src/homeserver/gateway-admission-spine.ts", import.meta.url), "utf8");
+    const call = gatewaySrc.slice(gatewaySrc.indexOf("const mcpResult = await handleMcpPost("));
     const ctxLiteral = call.slice(0, call.indexOf("});"));
     expect(ctxLiteral).toContain("inflight: MCP_KEY_INFLIGHT,");
     expect(ctxLiteral).not.toMatch(/=>/);
-    expect(src).toMatch(/^const MCP_KEY_INFLIGHT = \{/m);
+    expect(gatewaySrc).toMatch(/\bMCP_KEY_INFLIGHT\b[\s\S]*from\s+["']\.\/gateway-admission-spine\.js["']/);
+    expect(spineSrc).toMatch(/^export const MCP_KEY_INFLIGHT = \{/m);
   });
 });
