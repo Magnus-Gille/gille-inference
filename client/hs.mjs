@@ -511,6 +511,11 @@ export async function main(argv) {
       process.stderr.write(`Memory admission unavailable (operator action needed, do not retry): ${err.message}\n`);
     } else if (status === 503 && err.code === "insufficient_memory") {
       process.stderr.write(`Not enough host memory to start this model right now: ${err.message}${retry}\n`);
+    } else if (err.code === "upstream_unavailable") {
+      // Also sent as 503 on the public route, where Cloudflare would replace a 502's body (INFER-804).
+      process.stderr.write(`Backend unavailable: ${err.message}${retry}\n`);
+    } else if (err.code === "upstream_timeout") {
+      process.stderr.write(`Backend timeout: ${err.message}${retry}\n`);
     } else if (status === 503) {
       // Box busy — distinct, transient, retryable.
       process.stderr.write(`Server busy: ${err.message}${retry}\n`);

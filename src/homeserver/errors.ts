@@ -418,11 +418,26 @@ export function classifyUpstreamError(err: unknown): UpstreamErrorKind | null {
   return null;
 }
 
-/** Write an ErrorEnvelope to a ServerResponse, applying all envelope headers. */
+/**
+ * Write an ErrorEnvelope to a ServerResponse, applying all envelope headers.
+ *
+ * INFER-804: Cloudflare replaces the body of an origin 502 or 504 with its own error page, so a
+ * client on the public route never sees the error code. A request that came through Cloudflare
+ * (`cf-ray`) gets 503 instead, whose body passes, with the real status in `X-Gille-Status`. A
+ * forged header only changes the sender's own status. Logs and metrics keep the real status.
+ */
 export function sendError(
-  res: { writeHead(status: number, headers?: Record<string, string>): unknown; end(payload?: string): unknown },
+  res: {
+    writeHead(status: number, headers?: Record<string, string>): unknown;
+    end(payload?: string): unknown;
+    req?: { headers: Record<string, string | string[] | undefined> };
+  },
   env: ErrorEnvelope,
 ): void {
-  res.writeHead(env.status, env.headers);
+  if ((env.status === 502 || env.status === 504) && res.req?.headers["cf-ray"] !== undefined) {
+    res.writeHead(503, { ...env.headers, "X-Gille-Status": String(env.status), "Cache-Control": "no-store" });
+  } else {
+    res.writeHead(env.status, env.headers);
+  }
   res.end(JSON.stringify(env.body));
 }

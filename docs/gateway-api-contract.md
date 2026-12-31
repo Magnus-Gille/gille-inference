@@ -214,6 +214,13 @@ A few **protocol/admin** endpoints intentionally keep their own structured shape
 | 504 | `upstream_timeout` | Backend exceeded the call timeout (often a cold model load); carries `Retry-After` |
 | 500 | `internal_error` | Uniform envelope; raw detail (SQLite/stack) is logged server-side, never leaked |
 
+**502 and 504 on the public route (INFER-804).** Cloudflare replaces the body of an origin 502 or 504
+with its own error page. A request that arrives through Cloudflare (header `cf-ray`) therefore gets
+**503** with the same JSON body, and the real status in the header `X-Gille-Status`. Branch on
+`error.code`, not on the status: `upstream_unavailable` and `upstream_timeout` keep their meaning. The
+tailnet route still answers 502 and 504. A Cloudflare page without JSON now means that the tunnel or
+the gateway itself did not answer.
+
 Mid-stream failures (`stream:true`) cannot change the already-sent `200`; the gateway emits a terminal `data: {"error":{…,"code":"upstream_error"}}` frame then `data: [DONE]` so clients detect truncation. A stream that closes cleanly without a finish reason or a `[DONE]` marker, or that carries a backend error frame, is failed too: same terminal frame, billed `0` (INFER-640). A **client disconnect** mid-call aborts the upstream generation (the GPU is freed) and is billed `0` — recorded as the content-blind `client_closed` outcome. See `docs/errors.md` for the full user-facing table.
 
 ### Admission queue and `503 server_busy`
