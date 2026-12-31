@@ -220,13 +220,22 @@ function readRow(id: string): ImageJobDbRow | undefined {
 /** Most image jobs one admin read returns; `total` still counts the whole backlog. */
 export const ADMIN_IMAGE_JOB_LIST_LIMIT = 50;
 
+/** INFER-805: the project label an owner gave with a job this process holds; null for guests. */
+function ownerClientOf(id: string): string | null {
+  for (const { specs } of workers.values()) {
+    const sub = specs.get(id)?.submission;
+    if (sub !== undefined) return sub.lane === "owner" ? (sub.client ?? null) : null;
+  }
+  return null;
+}
+
 /**
  * INFER-638: the oldest queued/running image jobs across every key, content-blind (alias, model,
  * status, timing), bounded so a large backlog cannot inflate one admin read.
  */
 export function listActiveImageJobs(limit = ADMIN_IMAGE_JOB_LIST_LIMIT): {
   total: number;
-  jobs: Array<{ id: string; key: string | null; model: string; state: string; n: number; createdAt: string }>;
+  jobs: Array<{ id: string; key: string | null; model: string; state: string; n: number; createdAt: string; client: string | null }>;
 } {
   const total = (db()
     .prepare(`SELECT COUNT(*) AS n FROM image_jobs WHERE status IN ('queued','running')`)
@@ -243,6 +252,7 @@ export function listActiveImageJobs(limit = ADMIN_IMAGE_JOB_LIST_LIMIT): {
       state: row.status,
       n: row.n,
       createdAt: new Date(row.ts).toISOString(),
+      client: ownerClientOf(row.id),
     })),
   };
 }
