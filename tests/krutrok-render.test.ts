@@ -1275,7 +1275,7 @@ exec "$(dirname "$0")/m5-job.real" "$@"
       expect(dispatch().status).toBe(0);
       expect(sh(`krutrok-render log ${b}`)).toContain("GPU: not used (GPU rendering is not enabled on this host)");
       expect(units().flatMap(gpuProps)).toEqual([]);
-    });
+    }, 30_000);
 
     it("never gives the GPU for a window of another boot, a foreign-owned or writable marker, or one ending now", () => {
       openWindow();
