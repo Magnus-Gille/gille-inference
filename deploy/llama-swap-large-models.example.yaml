@@ -11,6 +11,7 @@ models:
       -ngl 99 -ub 512 -c 65536 -np 1 --jinja -fa on
       --cache-ram 2048 -ctk f16 -ctv f16
     ttl: 1800
+  # Retired from the M5 (INFER-773); kept as an example of the shape.
   "qwen38-27b":
     cmd: |
       <runtime-root>/releases/9b05354ec/bin/llama-server

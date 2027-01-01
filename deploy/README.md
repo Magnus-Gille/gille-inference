@@ -334,7 +334,7 @@ dependencies must all resolve inside the rendered
 `<runtime-root>/releases/9a3bf2b84/bin`.
 
 **Retired (INFER-773, owner decision 2026-12-31):** `qwen36-a3b`, `ornith-1.5-35b`, `muse-glimmer-30b` and
-`nemotron-3.5-lightning-30b-a3b` leave the roster together.
+`nemotron-3.5-lightning-30b-a3b` left the roster on 2027-01-01.
 
 `qwen38-27b` is retired too (INFER-773). Its 2026-08-14 release candidate used official model revision
 `1d4bf0f2ff6012fd82039f2fa52739d0dd7c60c0` and pinned llama.cpp
