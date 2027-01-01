@@ -85,6 +85,25 @@ while read -r pid uid m cwd; do
   fi
 done <<<"$servers"
 
+# This script restarts the server, and a server without a login cannot start again. A running one goes
+# on after its login is gone, so "active" proves nothing. Checks that the fields are filled, prints none.
+set +e
+sudo -n -u claude-op python3 -I -c '
+import json, sys
+try:
+    login = json.load(open(sys.argv[1]))["claudeAiOauth"]
+    ok = all(isinstance(login[k], str) and login[k].strip() for k in ("accessToken", "refreshToken"))
+except (OSError, ValueError, KeyError, TypeError):
+    ok = False
+sys.exit(0 if ok else 10)' "$CO_HOME/.claude/.credentials.json"
+rc=$?
+set -e
+case $rc in
+  0) echo "login present" ;;
+  10) echo "ABORT: claude-op is not logged in; nothing was changed. The owner logs in first (runbook, Re-login)"; exit 1 ;;
+  *) echo "ABORT: could not check claude-op's login (rc=$rc); nothing was changed"; exit 1 ;;
+esac
+
 echo "== 1. OS boundary check"
 fail=0
 probe() { sudo -n -u claude-op /bin/sh -c 'if test "$1" "$2"; then exit 10; else exit 20; fi' _ "$1" "$2"; }

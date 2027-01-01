@@ -717,6 +717,8 @@ keep the server alive and hide the exit from systemd.
   installed binary matches the accepted digest above, then runs only `~/.local/bin/claude auth login`
   as `claude-op` (the ADR-010 owner carve-out for install and login; no session), then
   `sudo systemctl restart claude-rc`.
+  A running server can outlive its login and then fails at the next start, so `active` is no proof of a
+  login. `harden.sh` stops before it changes anything when the login fields are empty.
 - **Network loss:** server mode exits after roughly ten minutes offline; the unit restarts it.
 - **Removal:** finish or hand over open sessions, base and project alike. Then
   `project-rc.sh remove <name>` for every installed project (see `/etc/claude-op/projects/`),
