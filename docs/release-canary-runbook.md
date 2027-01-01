@@ -437,12 +437,26 @@ one and 25 of 27 on production llama.cpp, which made no call in `forced-reluctan
 - **Content is not guaranteed.** `forced-reluctant` got a valid call with an invented city, and two of four
   `forced-several` answers called the tool for one city of two.
 
-**Qwen 4 with closed reasoning (INFER-812, not run yet).** `deploy/canary/infer-812-loom-qwen4-reasoning.json` repeats
-the live arm of INFER-745's second run with one changed program (`deploy/canary/loom/qwen4-reasoning-package/`). Compare
+**Qwen 4 with closed reasoning (INFER-812).** `deploy/canary/infer-812-loom-qwen4-reasoning.json` repeats
+the then-live arm of INFER-745's second run with one changed program (`deploy/canary/loom/qwen4-reasoning-package/`). Compare
 it with that run's `loom-dense`. `json-*` and `forced-*` must pass. The mask now also reads each token's text while a
 constrained row reasons, and `speed-*`, `json-speed` and `forced-speed` all run with thinking off, so they do not show
 that cost. Compare completion tokens per `wall_s` in the runs of `json-*` and `forced-*` with thinking on instead. The
 verdict is NO-GO on `tool_choice_required` alone, as above. The run does not provoke the fault itself.
+
+**INFER-812 run** (`canary-20270101t134043z`, 2027-01-01). All 37 checks passed; only `tool_choice_required` failed in the
+tool gate, 2 of 2, as in the earlier run. Every repetition of the single JSON and forced cases gave the same number of tokens as
+in `canary-20261228t160858z`, so they compare directly; the two speed cases do not, see below. Completion tokens per second of wall time, before and after:
+
+| | JSON | Forced calls |
+| --- | --- | --- |
+| Thinking on | 103.8 / 104.0 | 88.7 / 89.0 |
+| Thinking off | 106.6 / 107.1 | 74.6 / 74.2 |
+
+Decode at 4K / 16K / 100K was 80.5 / 84.2 / 83.2 tok/s (81.7 / 86.2 / 83.7 before), four parallel requests 168.1 (168.3),
+peak GPU memory 48.4 GiB (48.5). `forced-speed` fell from 136 to 114 tok/s. Its prompts begin with a random line and its
+answers differed in length, so its three repetitions do not compare between runs; `forced-code`, the same question
+without that line, ran at 110 to 116 tok/s in both.
 
 `deploy/canary/infer-744-glimmer-draft-and-loom.json` (INFER-744) compares three ways to serve
 Glimmer 1.5: Loom with a repaired prefix cache, production llama.cpp as it is, and production llama.cpp with

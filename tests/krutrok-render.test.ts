@@ -553,7 +553,7 @@ describe.skipIf(!HAS_TOOLS)("krutrok render runner (INFER-562)", () => {
       writeFileSync(join(template, "etc/tools.json"), JSON.stringify({ sh: "/bin/sh", bash: "/bin/bash", python3: "/usr/bin/python3" }));
       const templateOrigin = join(template, "origin");
       sh(`git init -q -b main ${templateOrigin} && cd ${templateOrigin} && echo base >file.txt && mkdir -p game && echo scene >game/scene.txt`
-        + ` && git add . && git -c user.name=t -c user.email=t@t commit -qm base`);
+        + ` && git add . && git -c maintenance.auto=false -c user.name=t -c user.email=t@t commit -qm base`);
       sh(`git init -q --bare ${join(template, "state/mirror.git")} && git -C ${join(template, "state/mirror.git")} remote add origin __ORIGIN__`);
       fixtureTemplate = template;
     } catch (err) {
