@@ -63,6 +63,14 @@
       "review": {
         "status": "pending"
       }
+    },
+    {
+      "release_id": "gw-20270101-144924-dd636fca",
+      "commit": "dd636fca384e7a82a860bbb17cb2eab0319c0cdd",
+      "published_at": "2027-01-01T14:49:24Z",
+      "review": {
+        "status": "pending"
+      }
     }
   ]
 }
