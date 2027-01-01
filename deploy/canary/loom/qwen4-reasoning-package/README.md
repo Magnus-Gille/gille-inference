@@ -17,7 +17,8 @@ at draft depth 0 and 7. Before: 28 and 35 of 48 constrained answers were finishe
 all answers that finished were valid. Forced tool calls had the same fault: text outside the call in 30 of 42 answers
 before, in none after; most of those then reached the token limit still reasoning.
 
-Measured on the M5 in `canary-20270101t134043z` (2027-01-01): all 37 checks passed and the speed is unchanged; see
+Measured on the M5 in `canary-20270101t134043z` (2027-01-01): all 37 checks passed, with no slowdown in the JSON and forced
+cases that compare directly; see
 [release-canary-runbook.md](../../../../docs/release-canary-runbook.md). That run does not provoke the fault, so how
 often the real model spelled the marker with ordinary tokens is not known.
 

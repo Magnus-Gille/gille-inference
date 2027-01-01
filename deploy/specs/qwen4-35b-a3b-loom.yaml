@@ -15,7 +15,7 @@
 #   ordinary requests -0.21 % decode against stock over 45 paired runs; peak GPU memory 59.0 GiB.
 #   INFER-812: while a constrained row reasons, no ordinary token may spell `</think>`, which published the rest of
 #   the reasoning as the answer (deploy/canary/loom/qwen4-reasoning-package/). Evidence: canary-20270101t134043z
-#   (2027-01-01): 37/37 checks; the timed JSON and forced answers have the same token counts and speed as in
+#   (2027-01-01): 37/37 checks; the single JSON and forced cases have the same token counts and speed as in
 #   canary-20261228t160858z (thinking on: JSON 104.0 vs 103.8, forced 89.0 vs 88.7 tok/s); peak GPU memory 48.4 GiB.
 # Server: loom-serve 0.3.0 with three later upstream commits that repair its prefix cache (INFER-744,
 #   deploy/canary/loom/loom-serve-prefix/). It saves 16 prompt prefixes, one per 4,096 tokens, so that a long
