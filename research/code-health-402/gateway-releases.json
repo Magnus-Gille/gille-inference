@@ -23,6 +23,46 @@
       "review": {
         "status": "pending"
       }
+    },
+    {
+      "release_id": "gw-20261230-7729bf99",
+      "commit": "7729bf99c37aa052ddbf75c0e41d38a52ed6580f",
+      "published_at": "2026-12-30T16:10:39Z",
+      "review": {
+        "status": "pending"
+      }
+    },
+    {
+      "release_id": "gw-20261231-79bfb982",
+      "commit": "79bfb982b676f6dbf25266d9c01b3d0e10d3310e",
+      "published_at": "2026-12-31T08:55:33Z",
+      "review": {
+        "status": "pending"
+      }
+    },
+    {
+      "release_id": "gw-20261231-5212fd90",
+      "commit": "5212fd90594099e27c06e733e212ecf943f2dd83",
+      "published_at": "2026-12-31T09:42:04Z",
+      "review": {
+        "status": "pending"
+      }
+    },
+    {
+      "release_id": "gw-20261231-739d8b77",
+      "commit": "739d8b7750668c779dfd16a12f07a264fdbdc023",
+      "published_at": "2026-12-31T13:57:55Z",
+      "review": {
+        "status": "pending"
+      }
+    },
+    {
+      "release_id": "gw-20261231-fb372947",
+      "commit": "fb372947ae1752ff5e02b3a1204c8f8a73835702",
+      "published_at": "2026-12-31T22:00:44Z",
+      "review": {
+        "status": "pending"
+      }
     }
   ]
 }
