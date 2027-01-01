@@ -34,6 +34,7 @@ OpenMDW 1.1, and that is the one to follow. Keep Nemotron's `LICENSE` and `NOTIC
 - **Nemotron** reads the text in both directions, so a whole prompt must fit in one batch (`--ubatch-size`). In the
   default mode the text is read again for each question. In the shared mode (`state_sees_no_questions`) the text
   never looks at the questions, so it can be read once and reused. llama.cpp 1.2.0 has only the default mode.
+  `experiments/loom-nemotron` has a Loom package for the shared mode. It has not run on a GPU yet.
 - **Clef 2** answers all questions of a request in one joint prompt.
 - **Decider v1.3 must not be converted with llama.cpp 1.2.0**, or with its main branch as of 2027-01-01. They know only the
   v1 format: text read forwards and the answer taken from the last token. v1.3 reads in both directions and answers
