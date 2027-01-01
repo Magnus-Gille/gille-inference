@@ -29,6 +29,9 @@ export const LOOM_MODEL_IDS: ReadonlySet<string> = new Set([
   "muse-glimmer-1.5-30b-thinkingless-loom",
 ]);
 
+/** The ones served without an image projector: the rest must be in IMAGE_INPUT_MODELS (mcp-tool-defs.ts). */
+export const TEXT_ONLY_LOOM_IDS: ReadonlySet<string> = new Set(["muse-glimmer-1.5-30b-thinkingless-loom"]);
+
 /**
  * Package manifests whose programs enforce JSON formats and forced tool calls, by sha256:
  * deploy/canary/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-sdk-0.3.0.json, and the same package with the repaired
@@ -127,6 +130,12 @@ export interface LoomRefusal {
   message: string;
 }
 
+/** Whether a message carries an image (INFER-830). */
+function hasImage(messages: unknown): boolean {
+  return Array.isArray(messages) && messages.some((message: { content?: unknown } | null) =>
+    Array.isArray(message?.content) && message.content.some((part: { type?: unknown } | null) => part?.type === "image_url"));
+}
+
 /** Whether `tool_choice` demands a call. */
 function forcesCall(choice: unknown): boolean {
   return choice === "required"
@@ -184,6 +193,9 @@ export function prepareLoomRequest(
   if (model === null || !LOOM_MODEL_IDS.has(model)) return null;
   if (body["constraint"] !== undefined) {
     return { param: "constraint", message: "'constraint' is set by the gateway. Send 'response_format' or 'tool_choice' instead." };
+  }
+  if (TEXT_ONLY_LOOM_IDS.has(model) && hasImage(body["messages"])) {
+    return { param: "messages", message: `'${model}' takes text only, and this request has an image ('image_url'). Use 'qwen4-35b-a3b' or another model that accepts images, or leave the image out.` };
   }
   const format = body["response_format"] as { type?: unknown; json_schema?: { schema?: unknown } | null } | null | undefined;
   const enforce = constrainedIds.has(model) && present(format) && format!.type !== "text";
