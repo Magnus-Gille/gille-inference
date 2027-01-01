@@ -218,6 +218,13 @@ INFER-745 replaces the package's server with one that has a repaired prefix cach
 entry served before. No revert PR is needed first, but `main` must follow. The earlier release
 (`…-tools-sdk-0.3.0-6a12716d98d2`, with its own launcher) stays on disk until the owner says otherwise.
 
+INFER-812 changes one model program of that package. Order: gateway with manifest `23336b5e82f8` approved, then the
+release, then the entry. Give the release it replaces (`…-r2-sdk-0.3.0-e7b8fa65faaa`) as the last argument to
+`install-loom-runtime.py`, so that the weights are linked, not copied. To go back, run `op roster run` from a clean
+checkout of `affd8408`, whose config and spec are the entry served before; both manifests stay approved, so the gateway
+need not change. `replace` writes the spec's idle timeout, so when the resident set is in use, run
+`op roster residents` once more after either change.
+
 To return to the stock package, restore this config and the spec from commit `9ddee873` with action `replace`, and
 keep its release directory (`…-123d03a713ca`) on disk until the owner says otherwise.
 
