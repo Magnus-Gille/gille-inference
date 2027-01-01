@@ -11,7 +11,7 @@ import {
   CONTENT_CAPTURE_OPT_OUT_CONTRACT,
   CONTENT_CAPTURE_SUPPRESSED,
 } from "./content-capture.js";
-import { ASK_REASONING_EFFORT_VALUES } from "./mcp-ask-arguments.js";
+import { ASK_REASONING_EFFORT_VALUES, limitedReasoningEfforts } from "./mcp-ask-arguments.js";
 import { ASK_REASONING_MAX_BYTES } from "./mcp-chat-response.js";
 import { isKeyedExposureFingerprintAvailable } from "./task-exposure.js";
 import { codeLoopToolDefs } from "./code-loop.js";
@@ -770,7 +770,8 @@ export const IMAGE_INPUT_MODELS: ReadonlySet<string> = new Set([
  * minor id/version drift (qwen3-coder-next-80b-mlx etc.) without a hardcoded id list.
  */
 function strengthHint(modelKey: string): string {
-  const strength = textStrengthHint(modelKey);
+  const levels = limitedReasoningEfforts(modelKey);
+  const strength = textStrengthHint(modelKey) + (levels ? `; reasoning_effort: ${levels.join(", ")} only` : "");
   return IMAGE_INPUT_MODELS.has(modelKey)
     ? `${strength}; accepts images as image_url parts in POST /v1/chat/completions, not in ask`
     : strength;

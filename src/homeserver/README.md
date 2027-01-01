@@ -736,6 +736,9 @@ the gateway, so the same **credit metering** (`reserveCredits`/`reconcileCredits
   `reasoning_effort` (`"none"`, `"low"`, `"medium"`, or `"high"`) is forwarded upstream as
   `reasoning_effort` (for example, `"none"` disables thinking on `qwen4-35b-a3b-loom`, and `"low"`
   reduces thinking depth on always-thinking models); omission leaves the backend default untouched.
+  `qwen4-35b-a3b` does not accept `"medium"` (INFER-815): the call is refused before the queue with the levels
+  that work, and `list_models` names them. On `gpt-oss-120b`, `muse-glimmer-1.5-30b`,
+  `nemochonk-nano-95b-a7b-gufo` and `inkling-2-mini`, `"none"` is accepted but the model still reasons.
   If the backend produces completion tokens (`completion_tokens > 0`) on a non-length finish but
   returns empty or whitespace-only final content (typically because reasoning consumed the output),
   `ask` returns `isError:true` with `_meta.m5_code: "empty_completion_output"`, `retryable: false`,
