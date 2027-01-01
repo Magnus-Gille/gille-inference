@@ -1,14 +1,14 @@
 {
-  "ticket": "INFER-745",
-  "action": "replace",
-  "spec": "deploy/specs/qwen4-35b-a3b-loom.yaml",
+  "ticket": "INFER-791",
+  "action": "add",
+  "spec": "deploy/specs/muse-glimmer-1.5-30b-thinkingless-loom.yaml",
   "resolve": {},
-  "ggufSha256": "df7f699db92f4950ec820c89925eb40d912ea6a4c3f0388610b37ffe8a9421e6",
+  "ggufSha256": "70b64b2e0ddd08511c980a7effb2a62bae18c9915ecf175ec56b39ccc5e9f3bc",
   "loom": {
-    "manifestSha256": "e7b8fa65faaa3cc7f71b70f88b2c3814e29c44aab873d6051fe51a5fc69868cd",
+    "manifestSha256": "2e88cc44cb2b0a6dd015c8f0f102a6bd4958bfab7b32437b3157bf3d1be4c95c",
     "launcherSha256": "a64fc1889c6e91d7ef52e653ece46277e532025dde532a3e95f1379399ce0f8f"
   },
   "windowSeconds": 1800,
-  "maxServed": 26,
+  "maxServed": 27,
   "grantOnly": false
 }

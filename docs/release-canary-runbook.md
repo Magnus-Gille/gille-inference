@@ -409,6 +409,23 @@ several steps. Its `tool_choice_required` case sends no table, so it is expected
 above. Any other failed case counts. The run has no arm with the unmodified package, so it does not measure what the
 constraint kernels cost ordinary requests.
 
+**INFER-790 run** (`canary-20270101t130900z`, 2027-01-01, gateway `fb372947ae17`, code `7aa5b474c555`). All 30 suite
+checks passed. The verdict is NO-GO for one blocking case, the expected `tool_choice_required`.
+
+- **Validity.** 30 of 30 JSON answers and 40 of 40 forced calls. The suite sent the tables itself, so the way through
+  the gateway is not covered.
+- **Ordinary requests.** Code 55.6 / 58.1 and prose 23.2 / 22.3 tok/s at 4K / 16K, medians of two. The package without
+  our change gave 55.6 / 57.9 and 23.1 / 22.3 the day before (`canary-20261231t161810z`). Those are two separate runs,
+  not pairs, so a small cost would not show.
+- **With a constraint.** JSON 41.3 against 44.5 tok/s, 7 % slower. Forced calls 55.8 against 53.5, but the two forced
+  runs were 49.7 and 61.9, so that shows no difference.
+- **Parallel.** 36.3 tok/s over two streams and 50.2 over four.
+- **Second turn.** 1.1 s on a 20K conversation, against 36.5 s for the first.
+- **Memory.** Peak 22.8 GiB on the GPU, with short parallel requests. Four long conversations were not tried; the
+  server may use up to 44 GiB.
+- **Tool gate.** 16 of 18 cases passed both tries. Besides `tool_choice_required`, the raw `tool_choice: "none"` case
+  failed; it does not count, and passes the way the gateway sends it.
+
 **INFER-701 run** (`canary-20261228t095529z`, 2026-12-28). All 28 checks passed on the changed package, 8 of 8 on the stock
 one and 25 of 27 on production llama.cpp, which made no call in `forced-reluctant` and the wrong one in `forced-named`.
 

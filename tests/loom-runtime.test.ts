@@ -85,10 +85,10 @@ describe("Loom roster spec", () => {
 
   it("renders, pins, probes, and attests muse-glimmer-1.5-30b-thinkingless-loom (INFER-791)", () => {
     const glimmerSpecText = readFileSync("deploy/specs/muse-glimmer-1.5-30b-thinkingless-loom.yaml", "utf8");
-    const glimmerManifestText = readFileSync("deploy/canary/loom/muse-glimmer-1.5-30b-thinkingless-q4-k-m-prefix-sdk-0.3.0.json", "utf8");
-    const glimmerManifestSha = "7f77fea1ee0cc45e1e8c2bfadaef26480abdad5b07cd8550a644503738d56ca5";
+    const glimmerManifestText = readFileSync("deploy/canary/loom/muse-glimmer-1.5-30b-thinkingless-q4-k-m-tools-prefix-sdk-0.3.0.json", "utf8");
+    const glimmerManifestSha = "2e88cc44cb2b0a6dd015c8f0f102a6bd4958bfab7b32437b3157bf3d1be4c95c";
     const glimmerGgufSha = "70b64b2e0ddd08511c980a7effb2a62bae18c9915ecf175ec56b39ccc5e9f3bc";
-    const glimmerRelease = "/opt/gille-inference/loom/muse-glimmer-1.5-30b-thinkingless-q4-k-m-prefix-sdk-0.3.0-7f77fea1ee0c";
+    const glimmerRelease = "/opt/gille-inference/loom/muse-glimmer-1.5-30b-thinkingless-q4-k-m-tools-prefix-sdk-0.3.0-2e88cc44cb2b";
     expect(sha(glimmerManifestText)).toBe(glimmerManifestSha);
 
     const parsedManual = parseManualSpec(glimmerSpecText) as LoomServingSpec;

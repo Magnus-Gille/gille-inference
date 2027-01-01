@@ -22,6 +22,7 @@ afterEach(() => vi.unstubAllGlobals());
 
 const GLIMMER_MODEL = "muse-glimmer-1.5-30b-thinkingless-loom";
 const GLIMMER_STAGE1_MANIFEST = "7f77fea1ee0cc45e1e8c2bfadaef26480abdad5b07cd8550a644503738d56ca5";
+const GLIMMER_MANIFEST = "2e88cc44cb2b0a6dd015c8f0f102a6bd4958bfab7b32437b3157bf3d1be4c95c";
 
 describe("Loom request guard (INFER-685)", () => {
   it("covers every deployment spec that serves on Loom", () => {
@@ -128,7 +129,9 @@ describe("constraints follow the served package (INFER-701)", () => {
       .map((f) => createHash("sha256").update(readFileSync(new URL(f, folder))).digest("hex"));
     for (const digest of LOOM_CONSTRAINT_MANIFESTS) expect(manifests).toContain(digest);
     expect(LOOM_CONSTRAINT_MANIFESTS.has(GLIMMER_STAGE1_MANIFEST)).toBe(false);
-    expect(LOOM_CONSTRAINT_MANIFESTS_BY_MODEL[GLIMMER_MODEL]?.size).toBe(0);
+    expect([...LOOM_CONSTRAINT_MANIFESTS_BY_MODEL[GLIMMER_MODEL]!]).toEqual([GLIMMER_MANIFEST]);
+    expect(manifests).toContain(GLIMMER_MANIFEST);
+    expect(LOOM_CONSTRAINT_MANIFESTS.has(GLIMMER_MANIFEST)).toBe(false);
   });
 
   it("is on only for a safe attestation of an enforcing package", () => {
@@ -160,7 +163,9 @@ describe("constraints follow the served package (INFER-701)", () => {
     expect(loomConstraintIds(on, MODEL).size).toBe(0);
   });
 
-  it("keeps Glimmer constraints fail-closed until its own manifest is verified (INFER-790)", () => {
+  it("enforces for Glimmer only with its own verified manifest (INFER-790)", () => {
+    expect([...loomConstraintIds(attested({}, GLIMMER_MODEL, GLIMMER_MANIFEST), GLIMMER_MODEL)]).toEqual([GLIMMER_MODEL]);
+    expect(loomConstraintIds(attested({}, MODEL, GLIMMER_MANIFEST), MODEL).size).toBe(0);
     const stage1 = attested({}, GLIMMER_MODEL, GLIMMER_STAGE1_MANIFEST);
     expect(loomConstraintIds(stage1, GLIMMER_MODEL).size).toBe(0);
 

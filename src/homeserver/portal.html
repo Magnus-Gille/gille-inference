@@ -337,6 +337,12 @@
         <td>~70&#8211;80<br><span style="font-size:11px;color:var(--muted)">release canary</span></td>
       </tr>
       <tr>
+        <td><span class="badge mono">muse-glimmer-1.5-30b-thinkingless-loom</span></td>
+        <td>Muse Glimmer 1.5 30B Thinkingless on the AMD Loom engine &#8212; Q4_K, text-only, 128K context per request, up to 4 parallel requests</td>
+        <td>Coding and tool use. Thinks briefly despite its name; set <span class="badge mono">reasoning_effort</span> to <span class="badge mono">low</span>. Enforces JSON with <span class="badge mono">response_format</span> (describe the fields in the prompt too) and forced tool calls with <span class="badge mono">tool_choice</span>, unless <span class="badge mono">max_tokens</span> cuts the answer off; what it cannot enforce is answered with 400. No images, no exact token counting and no <span class="badge mono">stop</span> (400). Check <span class="badge mono">/v1/models</span> for live availability</td>
+        <td>~55&#8211;58 code<br><span style="font-size:11px;color:var(--muted)">~22&#8211;23 prose; release canary</span></td>
+      </tr>
+      <tr>
         <td><span class="badge mono">nemochonk-nano-95b-a7b</span></td>
         <td>Mistral x NVIDIA NemoChonk Nano 95B-A7B — MXFP4 MoE (7B active), 128K context, text-only (served without MTP)</td>
         <td>Explicit authenticated choice for long-context reasoning and tool-calling (tool-call gate qualified behind gateway strip-tools-v1; not valid for histories with <span class="badge mono">tool_reference</span> parts); check <span class="badge mono">/v1/models</span> for live availability</td>
