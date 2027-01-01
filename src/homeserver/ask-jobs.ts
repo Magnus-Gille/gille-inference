@@ -55,8 +55,8 @@ export interface AskJobLimits {
 }
 
 export const DEFAULT_ASK_JOB_LIMITS: Readonly<AskJobLimits> = Object.freeze({
-  maxTasks: 100,
-  maxActivePerOwner: 2,
+  maxTasks: 200,
+  maxActivePerOwner: 4,
   maxActiveGlobal: 8,
   maxRetainedPerOwner: 10,
   maxRetainedGlobal: 32,
@@ -123,6 +123,16 @@ interface AskJob<R> {
   authorityFingerprint: string | null;
   /** Owner-only project or client label for the operator views (INFER-805); null when none was given. */
   client: string | null;
+  /** INFER-801: a single ask that turned into a job, not a submitted batch. */
+  adopted: boolean;
+}
+
+/** The running job as a waiting caller may see it: no id, owner or content. */
+export interface AskJobAhead {
+  /** Models of its unfinished tasks. */
+  models: string[];
+  tasks_left: number;
+  running_seconds: number;
 }
 
 export interface AskJobSummary {
@@ -134,6 +144,8 @@ export interface AskJobSummary {
   succeeded: number;
   failed: number;
   queue_position: number | null;
+  /** INFER-810: while queued, what the job that runs now still has to do; null otherwise. */
+  waiting_for: AskJobAhead | null;
   created_at: string;
   started_at: string | null;
   finished_at: string | null;
@@ -148,6 +160,8 @@ export class AskJobStore<R> {
   private readonly queue: string[] = [];
   private running: string | null = null;
   private pumping: Promise<void> | null = null;
+  /** INFER-801: running jobs that were asks already in flight; they never went through the queue. */
+  private readonly adopted = new Set<Promise<void>>();
   private closed = false;
 
   constructor(
@@ -158,7 +172,7 @@ export class AskJobStore<R> {
 
   /** Tests only: forget every job and use new limits/clock/sleep. The store must be idle. */
   resetForTests(limits: AskJobLimits, now?: () => number, sleep?: (ms: number, signal: AbortSignal) => Promise<void>): void {
-    if (this.pumping !== null) throw new Error("ask job store is busy");
+    if (this.pumping !== null || this.adopted.size > 0) throw new Error("ask job store is busy");
     this.jobs.clear();
     this.queue.length = 0;
     this.limits = limits;
@@ -196,22 +210,65 @@ export class AskJobStore<R> {
       }
     }
     if (tasks.length < 1 || tasks.length > this.limits.maxTasks) return { ok: false, reason: "too_many_tasks" };
+    const refusal = this.makeRoom(owner);
+    if (refusal !== null) return { ok: false, reason: refusal };
+    const job = this.create(owner, tasks, runner, new AbortController(), client, idempotencyKey, authorityFingerprint);
+    this.queue.push(job.id);
+    this.kick();
+    return { ok: true, summary: this.summarize(job), replayed: false };
+  }
+
+  /**
+   * INFER-801: keep the answer of a single ask that is already in flight as a one-task job, so its
+   * caller can stop waiting and fetch it later. It runs at once beside the queue, because it already
+   * holds its own admission slot (or its place in line for one). `abort` must stop that ask; the
+   * runner's `runTask` waits for it. Same caps, credential checks, run-time limit and retention as
+   * a submitted job.
+   */
+  adopt(owner: string, runner: AskJobRunner<R>, abort: AbortController, client: string | null = null):
+    { ok: true; summary: AskJobSummary } | { ok: false; reason: AskJobSubmitRefusal } {
+    if (this.closed) return { ok: false, reason: "gateway_active_limit" };
+    this.sweep();
+    const refusal = this.makeRoom(owner);
+    if (refusal !== null) return { ok: false, reason: refusal };
+    const job = this.create(owner, [null], runner, abort, client, null, null);
+    job.adopted = true;
+    const running: Promise<void> = this.runSafely(job).finally(() => { this.adopted.delete(running); });
+    this.adopted.add(running);
+    return { ok: true, summary: this.summarize(job) };
+  }
+
+  /** Check the caps for one more job of `owner`, evicting its own oldest finished jobs if needed. */
+  private makeRoom(owner: string): AskJobSubmitRefusal | null {
     const active = (job: AskJob<R>) => job.state === "queued" || job.state === "running";
     const mineNow = () => [...this.jobs.values()].filter((job) => job.owner === owner);
-    if (mineNow().filter(active).length >= this.limits.maxActivePerOwner) return { ok: false, reason: "owner_active_limit" };
-    if ([...this.jobs.values()].filter(active).length >= this.limits.maxActiveGlobal) return { ok: false, reason: "gateway_active_limit" };
+    if (mineNow().filter(active).length >= this.limits.maxActivePerOwner) return "owner_active_limit";
+    if ([...this.jobs.values()].filter(active).length >= this.limits.maxActiveGlobal) return "gateway_active_limit";
     // Make room by evicting this owner's own oldest finished jobs, never another owner's.
-    const evictable = mineNow().filter((job) => !active(job)).sort((a, b) => (a.finishedAt ?? 0) - (b.finishedAt ?? 0));
+    const evictable = mineNow().filter((job) => !active(job))
+      // A kept single ask goes before a submitted batch, whose results took more to produce.
+      .sort((a, b) => Number(b.adopted) - Number(a.adopted) || (a.finishedAt ?? 0) - (b.finishedAt ?? 0));
     const mustFree = Math.max(
       mineNow().length - this.limits.maxRetainedPerOwner + 1,
       this.jobs.size - this.limits.maxRetainedGlobal + 1,
       0,
     );
     if (mustFree > evictable.length) {
-      return { ok: false, reason: mineNow().length >= this.limits.maxRetainedPerOwner ? "owner_retained_limit" : "gateway_retained_limit" };
+      return mineNow().length >= this.limits.maxRetainedPerOwner ? "owner_retained_limit" : "gateway_retained_limit";
     }
     for (const job of evictable.slice(0, mustFree)) this.jobs.delete(job.id);
+    return null;
+  }
 
+  private create(
+    owner: string,
+    tasks: unknown[],
+    runner: AskJobRunner<R>,
+    abort: AbortController,
+    client: string | null,
+    idempotencyKey: string | null,
+    authorityFingerprint: string | null,
+  ): AskJob<R> {
     const job: AskJob<R> = {
       id: `job_${randomBytes(18).toString("base64url")}`,
       owner,
@@ -227,16 +284,15 @@ export class AskJobStore<R> {
       startedAt: null,
       finishedAt: null,
       cancelRequested: false,
-      abort: new AbortController(),
+      abort,
       runner,
       idempotencyKey,
       authorityFingerprint,
       client,
+      adopted: false,
     };
     this.jobs.set(job.id, job);
-    this.queue.push(job.id);
-    this.kick();
-    return { ok: true, summary: this.summarize(job), replayed: false };
+    return job;
   }
 
   /** The job if it exists AND belongs to `owner`; a foreign id is indistinguishable from an unknown one. */
@@ -249,6 +305,25 @@ export class AskJobStore<R> {
     // while its job runs must not read results produced under its former authority. A failing
     // lookup also refuses (fail closed) without deleting anything.
     return typeof safeCheck(job.runner) === "number" ? job : null;
+  }
+
+  /**
+   * How many more jobs `owner` could submit now (INFER-807), so a caller can check before it writes
+   * out a large submission. Finished jobs make room by eviction; the answer is not a reservation.
+   */
+  freeSlots(owner: string): number {
+    this.sweep();
+    if (this.closed) return 0;
+    const all = [...this.jobs.values()];
+    const mine = all.filter((job) => job.owner === owner);
+    const active = (jobs: AskJob<R>[]) => jobs.filter((job) => job.state === "queued" || job.state === "running").length;
+    const evictable = mine.length - active(mine);
+    return Math.max(0, Math.min(
+      this.limits.maxActivePerOwner - active(mine),
+      this.limits.maxActiveGlobal - active(all),
+      this.limits.maxRetainedPerOwner - mine.length + evictable,
+      this.limits.maxRetainedGlobal - all.length + evictable,
+    ));
   }
 
   status(owner: string, id: unknown): AskJobSummary | null {
@@ -333,13 +408,14 @@ export class AskJobStore<R> {
       this.fillNotRun(job, "gateway_shutdown");
       this.finish(job, "stopped", "gateway_shutdown");
     }
-    if (this.running !== null) this.jobs.get(this.running)?.abort.abort();
-    if (this.pumping === null) return true;
+    // The queued ones are finished above, so what is still running is the pump's job and adopted asks.
+    for (const job of this.jobs.values()) if (job.state === "running") job.abort.abort();
+    if (this.pumping === null && this.adopted.size === 0) return true;
     if (drainTimeoutMs <= 0) return false;
     let drained = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
     await Promise.race([
-      this.pumping.then(() => { drained = true; }),
+      Promise.all([this.pumping, ...this.adopted]).then(() => { drained = true; }),
       new Promise<void>((resolve) => {
         timer = setTimeout(resolve, drainTimeoutMs);
         timer.unref?.();
@@ -351,7 +427,7 @@ export class AskJobStore<R> {
 
   /** Resolves once the queue is drained (tests). */
   async idle(): Promise<void> {
-    while (this.pumping !== null) await this.pumping;
+    while (this.pumping !== null || this.adopted.size > 0) await Promise.all([this.pumping, ...this.adopted]);
   }
 
   private kick(): void {
@@ -365,30 +441,33 @@ export class AskJobStore<R> {
           const job = this.jobs.get(id);
           if (job === undefined || job.state !== "queued") continue;
           this.running = id;
-          try {
-            await this.run(job);
-          } catch {
-            // A defect in a runner callback must not leave the job "running" (and counted as
-            // active) forever, nor surface as an unhandled rejection. Content-free on purpose.
-            console.warn("ask job: run failed inside the gateway", { reason: "internal_error" });
-            for (let index = 0; index < job.taskCount; index++) {
-              if (job.results[index] === undefined) {
-                try {
-                  this.record(job, index, job.runner.notRun(index, "internal_error"), true);
-                } catch {
-                  // leave the index empty; the job is still finished below
-                }
-              }
-            }
-            this.finish(job, "stopped", "internal_error");
-          } finally {
-            this.running = null;
-          }
+          await this.runSafely(job);
+          this.running = null;
         }
       } finally {
         this.pumping = null;
       }
     })());
+  }
+
+  private async runSafely(job: AskJob<R>): Promise<void> {
+    try {
+      await this.run(job);
+    } catch {
+      // A defect in a runner callback must not leave the job "running" (and counted as
+      // active) forever, nor surface as an unhandled rejection. Content-free on purpose.
+      console.warn("ask job: run failed inside the gateway", { reason: "internal_error" });
+      for (let index = 0; index < job.taskCount; index++) {
+        if (job.results[index] === undefined) {
+          try {
+            this.record(job, index, job.runner.notRun(index, "internal_error"), true);
+          } catch {
+            // leave the index empty; the job is still finished below
+          }
+        }
+      }
+      this.finish(job, "stopped", "internal_error");
+    }
   }
 
   private async run(job: AskJob<R>): Promise<void> {
@@ -544,6 +623,22 @@ export class AskJobStore<R> {
     }
   }
 
+  private ahead(): AskJobAhead | null {
+    const job = this.running === null ? undefined : this.jobs.get(this.running);
+    if (job === undefined) return null;
+    const models = new Set<string>();
+    (job.tasks ?? []).forEach((task, index) => {
+      const model = job.results[index] === undefined ? (task as { model?: unknown } | null)?.model : undefined;
+      // A model id is caller input: show another caller only what looks like one.
+      if (typeof model === "string" && /^[A-Za-z0-9._:/-]{1,128}$/.test(model)) models.add(model);
+    });
+    return {
+      models: [...models],
+      tasks_left: job.taskCount - job.done,
+      running_seconds: Math.max(0, Math.round((this.now() - (job.startedAt ?? this.now())) / 1000)),
+    };
+  }
+
   private summarize(job: AskJob<R>): AskJobSummary {
     const position = job.state === "queued" ? this.queue.indexOf(job.id) : -1;
     const iso = (ms: number | null) => (ms === null ? null : new Date(ms).toISOString());
@@ -561,6 +656,7 @@ export class AskJobStore<R> {
       failed: job.done - job.succeeded,
       // 0 = next to run; counts the running job as ahead of every queued one.
       queue_position: position < 0 ? null : position + (this.running !== null ? 1 : 0),
+      waiting_for: job.state === "queued" ? this.ahead() : null,
       created_at: iso(job.createdAt)!,
       started_at: iso(job.startedAt),
       finished_at: iso(job.finishedAt),

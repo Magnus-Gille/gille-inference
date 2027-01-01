@@ -32,6 +32,9 @@ so any OpenAI-compatible client (and the bundled `hs` CLI) can read it uniformly
 | **504** | `upstream_timeout` | Backend exceeded the call timeout — most often a **cold model load** swapping into VRAM | `Backend timeout: … (retry in Ns)` | **Yes** — wait `Retry-After` seconds, then retry |
 | **500** | `internal_error` | Unexpected gateway fault | `Error: internal error` | Maybe — report it |
 
+On the public route `502` and `504` arrive as **`503`** with the same `error.code` and the real status in
+`X-Gille-Status`, because Cloudflare would replace their body (INFER-804). Branch on `error.code`.
+
 `429`, `503`, and `504` carry a **`Retry-After`** header (seconds); the `hs` CLI shows it as `(retry in Ns)`. `502` carries none by default — "the backend is down" isn't a "wait exactly N seconds" condition; retry once it recovers.
 
 The temporary model refusal includes `backoff {scope:"key_model", retry_after_seconds,
@@ -55,6 +58,19 @@ data: [DONE]
 The `hs` CLI prints whatever partial content arrived, then `Stream truncated: …` on stderr and exits non-zero — the partial answer is never silently presented as complete. Other OpenAI-compatible clients should treat a `data:` frame carrying an `error` object as a failed completion.
 
 This case is recorded in the content-blind request log with `outcome = "stream_failed"` (HTTP `200`, since that's what the client received).
+
+### Error after a kept-alive wait
+
+A streaming call through Cloudflare that waits more than about 80 s gets a `200` and SSE comments, so that Cloudflare does not cut it with a 524. If the call then fails, the table above still applies, but the status and wait come in the last event:
+
+```
+data: {"error":{"message":"…","type":"server_error","code":"server_busy","param":null,"status":503,"retry_after_seconds":2}}
+
+data: [DONE]
+
+```
+
+The `hs` CLI shows this as the ordinary error, for example `Server busy: … (retry in 2s)`. The request log records the error status. Details: [API contract](gateway-api-contract.md).
 
 ## Billing invariant under failure
 

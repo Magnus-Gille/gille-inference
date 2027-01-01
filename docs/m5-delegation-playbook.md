@@ -26,6 +26,13 @@ All observations below are labeled honestly as **dogfooding measurements** from 
 | Long unattended batch (10–100 independent items) | MCP `submit_batch` / `job_status` / `job_result` | Runs asynchronously FIFO inside the gateway with bounded retries and proper `job_cancel` abort (`INFER-779`). |
 | Architecture, ambiguous requirements, cross-file PR review, gateway restarts/deploys | **Keep on L1** | Frontier judgment remains authoritative; never delegate final PR approval or live host/gateway mutations. |
 
+**From a cloud session with only the MCP connector** (`INFER-809`): everything sent and everything
+answered passes through the session's own context, so delegate work whose answer is much shorter than
+what you would otherwise reason through. Good: classify, extract or summarize text you already have,
+compare models on the same inputs, get a second opinion on a snippet. Poor: small edits to large files,
+or generated files that you must write out again. For those, edit directly, or run
+`scripts/vibe-dogfood.ts` from the operator workstation.
+
 **Name your project on every call** (`INFER-805`), so the owner can see in Heimdall whose work runs or
 waits: MCP `project: "<repository name>"` on `ask`, `ask_batch` and `submit_batch`, or the
 `X-M5-Client` header over HTTP. The `m5` CLI and `scripts/vibe-dogfood.ts` send it by themselves.
@@ -43,7 +50,7 @@ Use `--model auto` in `scripts/vibe-dogfood.ts` (`INFER-775`) with `--gateway-ur
 whichever qualified model in `QUALIFIED_AUTO_MODELS` (`muse-glimmer-1.5-30b-thinkingless`,
 `qwen4-35b-a3b-loom`, in preference order) is already resident. If neither URL source is set or
 the GPU is idle, it falls back safely to `muse-glimmer-1.5-30b-thinkingless` (`nemochonk-nano-95b-a7b-gufo`
-and the staged `muse-glimmer-1.5-30b-thinkingless-loom` are not auto-selected; invoke the latter
+and `muse-glimmer-1.5-30b-thinkingless-loom` are not auto-selected; invoke the latter
 explicitly via `--model muse-glimmer-1.5-30b-thinkingless-loom` for smoke testing until qualified).
 
 ### Observed model roles (2026-12-30 – 2026-12-31 dogfooding runs)
@@ -56,8 +63,22 @@ and `nemochonk-nano-95b-a7b-gufo` are explicit caller choices, not enforced `/de
 |---|---|---|---|
 | `qwen4-35b-a3b-loom` | AMD Loom (`sessions: 4`) | Fast `classify`, `extract`, `RESEARCH_DISTILL_MODEL` (`INFER-760`), parallel bounded bug fixes, unit-test drafting & small/medium single-file refactors | **Thinking is ON by default.** Pass `reasoning_effort: "none"` on MCP `ask` (`INFER-782`) or `POST /v1/chat/completions` (`chat_template_kwargs.enable_thinking=false` is also accepted on raw `/v1/chat/completions` only) — measured ~125 tok/s (999 completion tokens in 8 s) and <1 s on 2-token `classify`. In `vibe`, pass `--thinking off` (exposed in `scripts/vibe-dogfood.ts --thinking off`, `INFER-781`): cuts verbosity ~3× (285 vs 848 tok/step) and completed 7/7 bounded bug/refactor tracks one-shot in 1–5 min with 95.2%–97.4% prefix-cache hit across 2–3 parallel worktrees. **Caveat:** on very large extractions (~450+ lines from a >2,000-line file, as `gateway.ts` was then), Loom can loop reading without emitting edits; prefer `muse-glimmer-1.5-30b-thinkingless` for large multi-file TS refactors. Tight `max_tokens` with thinking enabled can exhaust output inside reasoning: MCP `ask` then returns `isError: true` + `m5_code: "empty_completion_output"`, `retryable: false` (`INFER-782`), whereas raw `/v1/chat/completions` still returns empty `content`. Default `vibe-dogfood.ts` budget: `60` turns. Give exact line numbers to prevent excessive tiny reads/greps. |
 | `muse-glimmer-1.5-30b-thinkingless` | llama.cpp + DFlash draft6 (`np: 1`, 16 GiB RAM cache) | Larger clean multi-file TypeScript refactors (`INFER-712` stage 15: 476 extracted lines with 0 char diffs) & bounded multi-file edit/test loops inside `vibe` | Produces clean, idiomatic code in `vibe` (measured 92.9%–95.7% cache hit, 26–29 tok/s decode, 35–41% DFlash acceptance). Under `np: 1`, concurrent calls serialize cleanly FIFO and reuse prefix cache (97.2% hit on queued call B; 5.7× faster prefill: 389 ms vs 2,219 ms) — run one heavy `vibe` track at a time on Glimmer. **Caveat (`INFER-783`):** "Thinkingless" is a reduced-thinking checkpoint (not zero-thinking); llama.cpp ignores `reasoning_effort: "none"` / `enable_thinking: false` and rejects `chat_template_kwargs: { reasoning_effort: "none" }` (surfaced as HTTP 502 by the gateway). Pass top-level `reasoning_effort: "low"` (or MCP `output_profile: "complete-within-budget"`, which defaults to `reasoning_effort: "low"` on `gpt-oss`, `muse-glimmer-1.5`, and `nemochonk-nano`): measured 4.8× faster latency (64.1 s → 13.4 s) and 5.2× fewer completion tokens (1,579 → 304) on a 3-bug code prompt at `max_tokens: 2048`. Default `vibe-dogfood.ts` budget: `45` turns. |
-| `muse-glimmer-1.5-30b-thinkingless-loom` *(staged / Stage 1 canary only — `canary-20261231t161810z`, NOT yet live or `vibe`-dogfooded)* | AMD Loom (`sessions: 4`, `ctx: 131072`, `draft_depth: 7`, `memory_gib: 44`, text-only) | Staged Loom sibling of `muse-glimmer-1.5-30b-thinkingless` (`INFER-791`; pending rollout and `vibe` smoke test) | **Stage 1 canary measurements (`INFER-789`):** 4 s load, 22.8 GiB peak GTT, 55.6–57.9 tok/s code decode, 49.4 tok/s N=4 aggregate, 20,480/20,784 prefix-cached tokens (TTFT 36.44 s → 0.987 s), 9/9 agentic `tool_choice: "auto"`. **Caveats:** text-only (`image: false` — keep `muse-glimmer-1.5-30b-thinkingless` for images); `response_format`, `stop`, and `tool_choice: "required"`/named return HTTP 400 (`loom-request-guard.ts`) until `INFER-790` Part 2 lands; reduced-thinking checkpoint (pass `reasoning_effort: "low"` or MCP `output_profile: "complete-within-budget"`); default `vibe-dogfood.ts` budget: `45` turns; not routed for `INFER-760` `classify`/`extract` (`qwen4-35b-a3b-loom` remains the sole Loom route). |
+| `muse-glimmer-1.5-30b-thinkingless-loom` *(measured in canaries; live only if `GET /v1/models` lists it; not `vibe`-dogfooded)* | AMD Loom (`sessions: 4`, `ctx: 131072`, `draft_depth: 7`, `memory_gib: 44`, text-only) | Candidate for the same work as `muse-glimmer-1.5-30b-thinkingless`, several tracks at a time, and for JSON and forced tool calls (`INFER-790`, `INFER-791`) | **Canary `canary-20270101t130900z`:** code 55.6–58.1 tok/s, prose 22.3–23.2, 50.2 tok/s over four streams, 1.1 s to the second turn of a 20K conversation, 22.8 GiB peak GPU memory, 4 s load. 30/30 JSON answers and 40/40 forced calls valid; a JSON format costs about 7 % speed. **Caveats:** text-only (keep `muse-glimmer-1.5-30b-thinkingless` for images); `stop` returns HTTP 400; `response_format` and a forced `tool_choice` are enforced only while the package from `INFER-790` is attested, otherwise HTTP 400; describe the JSON fields in the prompt too; reduced-thinking checkpoint (pass `reasoning_effort: "low"` or MCP `output_profile: "complete-within-budget"`); default `vibe-dogfood.ts` budget: `45` turns; not routed for `INFER-760` `classify`/`extract` (`qwen4-35b-a3b-loom` remains the sole Loom route). |
 | `nemochonk-nano-95b-a7b-gufo` | Gufo + MTP (`sessions: 4`) | Isolated high-complexity reasoning, tricky bug-finding on bounded code snippets, parallel small/medium bursts | Fast decode: measured 83.8–91.4 tok/s single-stream and 119.5–123.3 aggregate tok/s across 2 concurrent slots (90.4% prefix-cache hit). Caught 7/8 real subtle bugs on an isolated async-retry snippet. **Always thinks** (cannot disable): on `/v1/chat/completions` Gufo accepts `low`/`high`/`max` (mapping `"none"` to `"low"`); on MCP `ask` (`INFER-782`), valid values are `none`/`low`/`medium`/`high` (`"max"` is rejected). Always set `max_tokens >= 4096` (6,000–8,192 for diff analysis) even at `reasoning_effort: "low"` or thinking exhausts the budget before emitting `content`. **Not a substitute for L1 PR review:** diff-only runs miss cross-file invariants and can hallucinate control-flow issues on partial hunks. |
+
+### Images
+
+MCP `ask`, `ask_batch` and `submit_batch` take text only. For an image task (`INFER-814`):
+
+- **Model:** pick one that `list_models` marks as accepting images. Text-only siblings such as
+  `muse-glimmer-1.5-30b-thinkingless-loom` are not marked.
+- **Route:** `POST /v1/chat/completions` with an `image_url` part (a base64 `data:image/png;base64,…`
+  URL works), or a harness that sends images the same way. An ask-only key cannot use this route. `pi --provider inference-gille --model
+  qwen38-27b` was used for this on 2026-12-31; that model is retired (INFER-773). Each image part reserves 4,096 tokens before admission.
+- **Time:** not measured properly. In that run (`qwen38-27b`, 1600×350 PNG, about 100 words of JSON per
+  answer, two requests at a time) five of six cards answered; the sixth gave nothing within 150 s, and
+  nothing within 110 s when sent alone. The cause is unknown, so set a longer client limit.
+- **Review:** check each answer against the image. One of the five contradicted its picture.
 
 ### Concurrency & TPM budget discipline
 
@@ -82,7 +103,12 @@ and `nemochonk-nano-95b-a7b-gufo` are explicit caller choices, not enforced `/de
   `submit_batch` (one task is fine; needs an owner minted key or OAuth grant, and jobs run one at a
   time across the gateway) and fetch it with `job_result`. After a timeout, do not repeat the `ask`
   until `caller_key_in_flight` and `caller_key_queued` in `model_status` are both 0. Other sessions on
-  the same key count too, and a shared static key always shows 0.
+  the same key count too, and a shared static key always shows 0. A gateway that lists `wait_seconds`
+  on `ask` returns `answer_pending` with a `job_id` instead (after 45 s for OAuth connectors): fetch
+  the answer with `job_result` and do not send the `ask` again.
+- **Many inputs, one or more models (`INFER-807`):** use `submit_batch` with
+  `template: {models, inputs, prompt?, …}` so that shared text and inputs are written once, and check
+  `job_slots_free` in `list_jobs` first. Needs a gateway that advertises `template` in `tools/list`.
 - **Per-model gateway concurrency (`INFER-792` Alternative B):** the gateway supports per-model
   slot caps (`HOMESERVER_MODEL_MAX_INFLIGHT`, `HOMESERVER_DEFAULT_MODEL_MAX_INFLIGHT`) beneath
   `HOMESERVER_MAX_INFLIGHT`. When enabled on the M5 host (a separate owner-attended `.env` change

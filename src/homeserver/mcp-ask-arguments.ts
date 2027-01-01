@@ -6,6 +6,22 @@ import {
 export const ASK_REASONING_EFFORT_VALUES = ["none", "low", "medium", "high"] as const;
 export type AskReasoningEffort = (typeof ASK_REASONING_EFFORT_VALUES)[number];
 
+/**
+ * INFER-815: levels a model's backend refuses with HTTP 400, measured 2027-01-01 over `ask` with all four
+ * levels on qwen4-35b-a3b, its Loom sibling, muse-glimmer-1.5-30b, qwen38-27b, gpt-oss-120b,
+ * nemochonk-nano-95b-a7b-gufo and inkling-2-mini. Only this pair was refused. A model not listed here is
+ * either fine or unmeasured; the backend then decides.
+ */
+const REFUSED_REASONING_EFFORTS: ReadonlyMap<string, readonly AskReasoningEffort[]> = new Map([
+  ["qwen4-35b-a3b", ["medium"]],
+]);
+
+/** The levels `model` accepts when some are known to be refused, otherwise undefined. */
+export function limitedReasoningEfforts(model: string): readonly AskReasoningEffort[] | undefined {
+  const refused = REFUSED_REASONING_EFFORTS.get(model);
+  return refused && ASK_REASONING_EFFORT_VALUES.filter((level) => !refused.includes(level));
+}
+
 export interface NormalizedAskArgs<OutputProfile extends string = string> {
   model: string;
   prompt: string;
@@ -110,6 +126,13 @@ export function normalizeAskArgs<OutputProfile extends string>(
       };
     }
     reasoningEffort = rawEffort as AskReasoningEffort;
+    const accepted = limitedReasoningEfforts(model);
+    if (accepted && !accepted.includes(reasoningEffort)) {
+      return {
+        ok: false,
+        message: `The model '${model}' does not accept reasoning_effort '${reasoningEffort}'. Use one of: ${accepted.join(", ")}, or omit it.`,
+      };
+    }
   }
 
   return {

@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { makeError, classifyUpstreamError, projectUpstreamError, toBusyReason, type ErrorCode } from "../src/homeserver/errors.js";
+import { makeError, classifyUpstreamError, projectUpstreamError, sendError, toBusyReason, type ErrorCode } from "../src/homeserver/errors.js";
 
 describe("error envelope", () => {
   it("server_busy: mandated message, type server_error, Retry-After and Cache-Control: no-store", () => {
@@ -231,5 +231,29 @@ describe("error envelope", () => {
       message: "Your API key is not permitted to use model 'm2'.",
     });
     expect(env.body.error.message).toContain("m2");
+  });
+});
+
+describe("sendError behind Cloudflare (INFER-804)", () => {
+  const send = (code: ErrorCode, headers: Record<string, string>) => {
+    const out: { status?: number; headers?: Record<string, string>; body?: any } = {};
+    sendError({
+      req: { headers },
+      writeHead: (status, h) => { out.status = status; out.headers = h; },
+      end: (body) => { out.body = JSON.parse(body ?? ""); },
+    }, makeError(code, { retryAfterSeconds: 7 }));
+    return out;
+  };
+
+  it.each([["upstream_unavailable", 502], ["upstream_timeout", 504]] as const)("sends %s as 503 with its code and real status", (code, status) => {
+    const out = send(code, { "cf-ray": "abc" });
+    expect(out).toMatchObject({ status: 503, headers: { "X-Gille-Status": String(status), "Retry-After": "7" }, body: { error: { code } } });
+    expect(send(code, {}).status).toBe(status);
+    expect(send(code, {}).headers).not.toHaveProperty("X-Gille-Status");
+  });
+
+  it("leaves other statuses alone", () => {
+    expect(send("server_busy", { "cf-ray": "abc" }).headers).not.toHaveProperty("X-Gille-Status");
+    expect(send("internal_error", { "cf-ray": "abc" }).status).toBe(500);
   });
 });

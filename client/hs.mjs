@@ -210,7 +210,7 @@ export async function ask({ prompt, model, system, maxTokens, temperature, topP,
   // truncates after streaming began (the gateway emits it before [DONE]). We surface that as a
   // clear thrown error AFTER flushing whatever partial content already streamed — so the user
   // never silently gets a half-answer that looks complete.
-  /** @type {{ message: string; code?: string } | null} */
+  /** @type {{ message: string; code?: string; httpStatus?: number; retryAfter?: string } | null} */
   let streamError = null;
 
   /** Handle one "data:" payload: stream a delta, detect a terminal error frame, or [DONE]. */
@@ -229,6 +229,12 @@ export async function ask({ prompt, model, system, maxTokens, temperature, topP,
             ? chunk.error.message
             : "The model response was truncated. Please retry.",
         code: chunk.error.code,
+        // The gateway had already sent 200 to keep the connection alive, so the real status and
+        // Retry-After come in the event instead.
+        ...(typeof chunk.error.status === "number" ? { httpStatus: chunk.error.status } : {}),
+        ...(typeof chunk.error.retry_after_seconds === "number"
+          ? { retryAfter: String(chunk.error.retry_after_seconds) }
+          : {}),
       };
       return "done";
     }
@@ -281,7 +287,9 @@ export async function ask({ prompt, model, system, maxTokens, temperature, topP,
 
   // If the stream carried a terminal error frame, raise it now (partial content was already shown).
   if (streamError) {
-    throw Object.assign(new Error(streamError.message), { code: streamError.code, midStream: true });
+    const { message, ...details } = streamError;
+    // With a status it is an ordinary error that came late; without one the answer was cut off.
+    throw Object.assign(new Error(message), details.httpStatus === undefined ? { ...details, midStream: true } : details);
   }
   if (!done) throw new Error("Incomplete response stream: missing [DONE] marker.");
 
@@ -511,6 +519,14 @@ export async function main(argv) {
       process.stderr.write(`Memory admission unavailable (operator action needed, do not retry): ${err.message}\n`);
     } else if (status === 503 && err.code === "insufficient_memory") {
       process.stderr.write(`Not enough host memory to start this model right now: ${err.message}${retry}\n`);
+    } else if (err.midStream) {
+      // The response began streaming, then was truncated by a terminal error frame.
+      process.stderr.write(`Stream truncated: ${err.message}\n`);
+    } else if (err.code === "upstream_unavailable" || err.code === "upstream_model_mismatch") {
+      // Also sent as 503 on the public route, where Cloudflare would replace a 502's body (INFER-804).
+      process.stderr.write(`Backend unavailable: ${err.message}${retry}\n`);
+    } else if (err.code === "upstream_timeout") {
+      process.stderr.write(`Backend timeout: ${err.message}${retry}\n`);
     } else if (status === 503) {
       // Box busy — distinct, transient, retryable.
       process.stderr.write(`Server busy: ${err.message}${retry}\n`);
@@ -520,9 +536,6 @@ export async function main(argv) {
     } else if (status === 504) {
       // Model backend timed out (often a cold model load) — retryable.
       process.stderr.write(`Backend timeout: ${err.message}${retry}\n`);
-    } else if (err.midStream) {
-      // The response began streaming, then was truncated by a terminal error frame.
-      process.stderr.write(`Stream truncated: ${err.message}\n`);
     } else {
       process.stderr.write(`Error: ${err.message}${retry}\n`);
     }

@@ -12,7 +12,9 @@ import type { JsonValue } from "../src/homeserver/json-constraint.js";
 import { prepareLoomRequest } from "../src/homeserver/loom-request-guard.js";
 
 export const TOOL_CASES_PATH = "deploy/canary/loom/tool-cases.json";
+export const ATEM15_TOOL_CASES_PATH = "deploy/canary/loom/tool-cases-atem15.json";
 const MODEL = "qwen4-35b-a3b-loom";
+const ATEM15_MODEL = "muse-glimmer-1.5-30b-thinkingless-loom";
 
 type Properties = { [key: string]: JsonValue };
 const text: JsonValue = { type: "string" };
@@ -59,10 +61,10 @@ const CASES: Array<{ name: string; prompt: string; request: Record<string, unkno
   { name: "many", prompt: "Show me what is in ticket T-1042.", request: { tools: many, tool_choice: "required" } },
 ];
 
-export function buildToolCases(): string {
+export function buildToolCases(model = MODEL): string {
   const cases = CASES.map(({ name, prompt, request }) => {
     const body: Record<string, unknown> = structuredClone(request);
-    const refusal = prepareLoomRequest(MODEL, body, new Set(), new Set([MODEL]));
+    const refusal = prepareLoomRequest(model, body, new Set(), new Set([model]));
     if (refusal !== null) throw new Error(`${name}: ${refusal.message}`);
     const { constraint, ...sent } = body;
     return { name, prompt, request: sent, constraint };
@@ -70,4 +72,7 @@ export function buildToolCases(): string {
   return `${JSON.stringify(cases, null, 1)}\n`;
 }
 
-if (process.argv[1] === fileURLToPath(import.meta.url)) writeFileSync(TOOL_CASES_PATH, buildToolCases());
+if (process.argv[1] === fileURLToPath(import.meta.url)) {
+  writeFileSync(TOOL_CASES_PATH, buildToolCases(MODEL));
+  writeFileSync(ATEM15_TOOL_CASES_PATH, buildToolCases(ATEM15_MODEL));
+}

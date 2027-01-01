@@ -373,7 +373,9 @@ programs are in `deploy/canary/loom/qwen4-json-package/`; weights and engine are
   tokenizer. It refuses to download a file that the stock tree should hold.
 - **`json` group.** Every answer must finish and satisfy its schema. The suite talks to loom-serve without the
   gateway, so `--json-constraint` sends the table that the gateway would send. After a change to
-  `src/homeserver/json-constraint.ts`, run `npx tsx scripts/build-loom-json-cases.ts`.
+  `src/homeserver/json-constraint.ts`, run `npx tsx scripts/build-loom-json-cases.ts`. Glimmer 1.5
+  needs its own tables (`--json-tables json-cases-atem15.json`): its output parser takes `<|eom|>` or `<|start|>`
+  inside a string for a channel marker, so its JSON always escapes `<|`.
 - **What to read.** Validity in `json-*`. The cost of a format in `json-speed` (`decode_tps_constrained` against
   `decode_tps_free`). The cost for ordinary requests in `speed-*` and `parallel-4`, `loom-json` against
   `loom-stock`.
@@ -402,7 +404,31 @@ which adds demanded tool calls to the JSON support. Arms, baseline and staging a
   `--paired-prompts` therefore gives both Loom arms the same prompts: compare run by run where `filler_chars`
   agree, not only the medians. `parallel-4` and an engine with another chat template are not paired.
 
-**Run** (`canary-20261228t095529z`, 2026-12-28). All 28 checks passed on the changed package, 8 of 8 on the stock
+**Glimmer 1.5 (INFER-790).** `deploy/canary/infer-790-loom-glimmer-tools.json` measures
+`deploy/canary/loom/glimmer-tools-package/` in one arm. Read it the same way: `json-*` and `forced-*` decide, with
+Glimmer's own tables. The tool-call gate stays in the arm because it is the only check of `tool_choice: "auto"` over
+several steps. Its `tool_choice_required` case sends no table, so it is expected to fail and the run then says NO-GO, as
+above. Any other failed case counts. The run has no arm with the unmodified package, so it does not measure what the
+constraint kernels cost ordinary requests.
+
+**INFER-790 run** (`canary-20270101t130900z`, 2027-01-01, gateway `fb372947ae17`, code `7aa5b474c555`). All 30 suite
+checks passed. The verdict is NO-GO for one blocking case, the expected `tool_choice_required`.
+
+- **Validity.** 30 of 30 JSON answers and 40 of 40 forced calls. The suite sent the tables itself, so the way through
+  the gateway is not covered.
+- **Ordinary requests.** Code 55.6 / 58.1 and prose 23.2 / 22.3 tok/s at 4K / 16K, medians of two. The package without
+  our change gave 55.6 / 57.9 and 23.1 / 22.3 the day before (`canary-20261231t161810z`). Those are two separate runs,
+  not pairs, so a small cost would not show.
+- **With a constraint.** JSON 41.3 against 44.5 tok/s, 7 % slower. Forced calls 55.8 against 53.5, but the two forced
+  runs were 49.7 and 61.9, so that shows no difference.
+- **Parallel.** 36.3 tok/s over two streams and 50.2 over four.
+- **Second turn.** 1.1 s on a 20K conversation, against 36.5 s for the first.
+- **Memory.** Peak 22.8 GiB on the GPU, with short parallel requests. Four long conversations were not tried; the
+  server may use up to 44 GiB.
+- **Tool gate.** 16 of 18 cases passed both tries. Besides `tool_choice_required`, the raw `tool_choice: "none"` case
+  failed; it does not count, and passes the way the gateway sends it.
+
+**INFER-701 run** (`canary-20261228t095529z`, 2026-12-28). All 28 checks passed on the changed package, 8 of 8 on the stock
 one and 25 of 27 on production llama.cpp, which made no call in `forced-reluctant` and the wrong one in `forced-named`.
 
 - **Validity.** 32 of 32 forced calls and 24 of 24 JSON answers.
@@ -412,6 +438,27 @@ one and 25 of 27 on production llama.cpp, which made no call in `forced-reluctan
 - **Memory.** Peak 59.0 GiB on the GPU, 57.8 for stock.
 - **Content is not guaranteed.** `forced-reluctant` got a valid call with an invented city, and two of four
   `forced-several` answers called the tool for one city of two.
+
+**Qwen 4 with closed reasoning (INFER-812).** `deploy/canary/infer-812-loom-qwen4-reasoning.json` repeats
+the then-live arm of INFER-745's second run with one changed program (`deploy/canary/loom/qwen4-reasoning-package/`). Compare
+it with that run's `loom-dense`. `json-*` and `forced-*` must pass. The mask now also reads each token's text while a
+constrained row reasons, and `speed-*`, `json-speed` and `forced-speed` all run with thinking off, so they do not show
+that cost. Compare completion tokens per `wall_s` in the runs of `json-*` and `forced-*` with thinking on instead. The
+verdict is NO-GO on `tool_choice_required` alone, as above. The run does not provoke the fault itself.
+
+**INFER-812 run** (`canary-20270101t134043z`, 2027-01-01). All 37 checks passed; only `tool_choice_required` failed in the
+tool gate, 2 of 2, as in the earlier run. Every repetition of the single JSON and forced cases gave the same number of tokens as
+in `canary-20261228t160858z`, so they compare directly; the two speed cases do not, see below. Completion tokens per second of wall time, before and after:
+
+| | JSON | Forced calls |
+| --- | --- | --- |
+| Thinking on | 103.8 / 104.0 | 88.7 / 89.0 |
+| Thinking off | 106.6 / 107.1 | 74.6 / 74.2 |
+
+Decode at 4K / 16K / 100K was 80.5 / 84.2 / 83.2 tok/s (81.7 / 86.2 / 83.7 before), four parallel requests 168.1 (168.3),
+peak GPU memory 48.4 GiB (48.5). `forced-speed` fell from 136 to 114 tok/s. Its prompts begin with a random line and its
+answers differed in length, so its three repetitions do not compare between runs; `forced-code`, the same question
+without that line, ran at 110 to 116 tok/s in both.
 
 `deploy/canary/infer-744-glimmer-draft-and-loom.json` (INFER-744) compares three ways to serve
 Glimmer 1.5: Loom with a repaired prefix cache, production llama.cpp as it is, and production llama.cpp with

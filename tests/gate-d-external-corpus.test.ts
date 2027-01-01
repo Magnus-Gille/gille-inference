@@ -100,7 +100,8 @@ function cleanEnv(extra: Record<string, string> = {}): NodeJS.ProcessEnv {
 }
 
 function git(cwd: string, ...args: string[]): string {
-  const isolation = ["-c", "core.attributesFile=/dev/null", "-c", "core.excludesFile=/dev/null", "-c", "core.hooksPath=/dev/null"];
+  // No background maintenance: it makes and removes files in .git/objects while the fixture is being copied.
+  const isolation = ["-c", "core.attributesFile=/dev/null", "-c", "core.excludesFile=/dev/null", "-c", "core.hooksPath=/dev/null", "-c", "maintenance.auto=false"];
   const res = spawnSync("git", [...isolation, "-c", "user.email=t@local", "-c", "user.name=t", ...args], {
     cwd,
     encoding: "utf8",

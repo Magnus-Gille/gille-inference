@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeAll, afterAll } from "vitest";
+import { describe, it, expect, beforeAll, afterAll, vi } from "vitest";
 import { createServer, type Server, type IncomingMessage, type ServerResponse } from "node:http";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -416,11 +416,16 @@ describe("read-only monitor scope (#35)", () => {
   });
 
   it("INFER-753: monitor key CAN read the content-blind queue; others cannot", async () => {
-    const res = await fetch(url("/ops/queue"), { headers: auth(MONITOR_KEY) });
+    // Whatever this machine runs, the test sees no observer: its queues are then unknown, not empty.
+    const noObserver = mkdtempSync(join(tmpdir(), "hs-no-snapshot-"));
+    vi.stubEnv("HOMESERVER_HOST_SNAPSHOT_DIR", noObserver);
+    const res = await fetch(url("/ops/queue"), { headers: auth(MONITOR_KEY) }).finally(() => {
+      vi.unstubAllEnvs();
+      rmSync(noObserver, { recursive: true });
+    });
     expect(res.status).toBe(200);
     expect(res.headers.get("cache-control")).toBe("private, no-store");
     const body = (await res.json()) as Record<string, unknown>;
-    // No observer runs here: its queues are unknown, not empty.
     expect(body).toMatchObject({ schema: "m5-queue/v1", items: [], total: 0, modelCalls: { running: 0, waiting: 0 }, blocks: [], unknown: ["jobs", "evals"] });
     expect((await fetch(url("/ops/queue"), { method: "POST", headers: auth(MONITOR_KEY) })).status).toBe(403);
     expect((await fetch(url("/ops/queue"), { headers: auth(USER_KEY) })).status).toBe(403);

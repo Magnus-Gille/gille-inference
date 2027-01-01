@@ -7,7 +7,7 @@ import { join } from "node:path";
 
 import { describe, expect, it } from "vitest";
 
-import { buildCases, CASES_PATH } from "../scripts/build-loom-json-cases.js";
+import { ATEM15_CASES_PATH, buildCases, CASES_PATH } from "../scripts/build-loom-json-cases.js";
 import { boundFetch, portClosed, runArm, runCanaryArmLoop } from "../scripts/release-canary.js";
 import {
   LOOM_PROBLEM_PREFIX,
@@ -190,6 +190,18 @@ describe("Loom canary config", () => {
     for (const arm of c.arms) expect(arm.suiteArgs.join(" ")).toMatch(/^--only text,speed,parallel,cache,json,forced --json-constraint .*--speed-prompts 100000 .*--parallel 4,6 --cache-k 12,40 --cache-clients 5/);
   });
 
+  it("INFER-812: measures the live Qwen 4 package with one changed program, at the live settings", () => {
+    const live = parseCanaryConfig(readFileSync("deploy/canary/infer-745-loom-qwen4-cache-r2.json", "utf8"));
+    const c = parseCanaryConfig(readFileSync("deploy/canary/infer-812-loom-qwen4-reasoning.json", "utf8"));
+    const files = (loom: { manifest: string; manifestSha256: string }) => parseLoomManifest(readFileSync(loom.manifest, "utf8"), loom.manifestSha256).files;
+    const before = files(live.loom!);
+    const changed = files(c.loom!).filter((f, i) => JSON.stringify(f) !== JSON.stringify(before[i]));
+    expect(files(c.loom!)).toHaveLength(before.length);
+    expect(changed.map((f) => f.path)).toEqual(["package/program/shared/motif/sequence/qwen3_8/constraint.loom"]);
+    expect(c.loom!.root).not.toBe(live.loom!.root);
+    expect(c.arms).toEqual([live.arms[0]]);
+  });
+
   it("INFER-744: compares production Glimmer, its drafter and Loom with the repaired prefix cache", () => {
     const c = parseCanaryConfig(readFileSync("deploy/canary/infer-744-glimmer-draft-and-loom.json", "utf8"));
     const before = parseCanaryConfig(readFileSync("deploy/canary/infer-537-loom-glimmer-xl.json", "utf8"));
@@ -256,6 +268,64 @@ describe("Loom canary config", () => {
       name: "muse-glimmer-1.5-30b-thinkingless-loom",
       definition: { kind: "text", rows: 4, context_capacity: 131072, draft_depth: 7 },
     });
+  });
+
+  it("INFER-790: pins Glimmer 1.5 Thinkingless constrained Loom package (JSON + ATEM 1.5 forced tool calls)", () => {
+    const c = parseCanaryConfig(readFileSync("deploy/canary/infer-790-loom-glimmer-tools.json", "utf8"));
+    const manifestText = readFileSync(c.loom!.manifest, "utf8");
+    const manifest = parseLoomManifest(manifestText, c.loom!.manifestSha256);
+    const rawManifest = JSON.parse(manifestText) as {
+      files: Array<{ path: string; bytes: number; sha256: string; repoFile?: string; generator?: string }>;
+    };
+
+    expect(c.ticket).toBe("INFER-790");
+    expect(c.model).toBe("muse-glimmer-1.5-30b-thinkingless-loom");
+    expect(isEvidenceOnly(c)).toBe(true);
+    expect(manifest.preset).toBe("chat-64k");
+    expect(manifest.files.some((f) => /mmproj|vision/i.test(f.path))).toBe(false);
+
+    // Every repoFile entry in the manifest must exist on disk and match its pinned byte size and SHA-256.
+    const repoEntries = rawManifest.files.filter((f) => f.repoFile !== undefined);
+    expect(repoEntries.length).toBeGreaterThanOrEqual(8);
+    for (const entry of repoEntries) {
+      const bytes = readFileSync(entry.repoFile!);
+      expect(bytes.byteLength, entry.repoFile).toBe(entry.bytes);
+      expect(sha(bytes), entry.repoFile).toBe(entry.sha256);
+    }
+
+    // Both generators (vocabulary + llm.loom patcher) are wired.
+    expect(rawManifest.files.find((f) => f.path === "package/program/constraint_vocabulary.loom")?.generator).toBe("constraint-vocabulary-glimmer15");
+    expect(rawManifest.files.find((f) => f.path === "package/program/llm.loom")?.generator).toBe("patch-glimmer15-llm");
+
+    const arm = c.arms[0]!;
+    expect(arm.label).toBe("loom-tools");
+    expect(arm.required).toBe(true);
+    expect(arm.suiteArgs).toContain("--json-constraint");
+    expect(arm.suiteArgs[arm.suiteArgs.indexOf("--tool-cases") + 1]).toBe("tool-cases-atem15.json");
+    expect(arm.suiteArgs[arm.suiteArgs.indexOf("--json-tables") + 1]).toBe("json-cases-atem15.json");
+    const onlyGroups = arm.suiteArgs[arm.suiteArgs.indexOf("--only") + 1]!.split(",");
+    expect(onlyGroups).toEqual(["text", "speed", "parallel", "cache", "json", "forced"]);
+  });
+
+  it("INFER-790: the run with Unsloth's ordinary weights changes only the weight file", () => {
+    const load = (name: string) => {
+      const c = parseCanaryConfig(readFileSync(`deploy/canary/${name}.json`, "utf8"));
+      const text = readFileSync(c.loom!.manifest, "utf8");
+      parseLoomManifest(text, c.loom!.manifestSha256);
+      return { c, files: (JSON.parse(text) as { files: Array<{ path: string; sha256: string; url?: string }> }).files };
+    };
+    const measured = load("infer-790-loom-glimmer-tools");
+    const ordinary = load("infer-790-loom-glimmer-ud-tools");
+    const weights = "package/parameter/Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf";
+    expect(ordinary.files.filter((f) => f.path !== weights)).toEqual(measured.files.filter((f) => f.path !== weights));
+    const file = ordinary.files.find((f) => f.path === weights)!;
+    expect(file.sha256).toBe(ordinary.c.ggufSha256);
+    expect(file.url).toContain("https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF/resolve/");
+    expect(ordinary.c.gguf).toBe(`${ordinary.c.loom!.root}/${weights}`);
+    expect(ordinary.c.arms[0]!.loom).toEqual(measured.c.arms[0]!.loom);
+    // Ordinary Glimmer reasons more, so the suite may take longer. Nothing else differs.
+    const args = (c: typeof ordinary.c) => c.arms[0]!.suiteArgs.filter((_, i, all) => all[i - 1] !== "--suite-deadline");
+    expect(args(ordinary.c)).toEqual(args(measured.c));
   });
 
   it("INFER-789: load-check.py supports linkFrom-only weight entries without KeyError", () => {
@@ -360,6 +430,7 @@ print("OK")
 
     it("keeps the suite's compiled constraints up to date with the gateway's compiler", () => {
       expect(readFileSync(CASES_PATH, "utf8")).toBe(buildCases());
+      expect(readFileSync(ATEM15_CASES_PATH, "utf8")).toBe(buildCases("atem15"));
     });
 
     it("refuses a baseline that is missing, unused, the same tree or other weights", () => {

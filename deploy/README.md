@@ -336,7 +336,7 @@ dependencies must all resolve inside the rendered
 **Retired (INFER-773, owner decision 2026-12-31):** `qwen36-a3b`, `ornith-1.5-35b`, `muse-glimmer-30b` and
 `nemotron-3.5-lightning-30b-a3b` leave the roster together.
 
-The 2026-08-14 `qwen38-27b` release candidate uses official model revision
+`qwen38-27b` is retired too (INFER-773). Its 2026-08-14 release candidate used official model revision
 `1d4bf0f2ff6012fd82039f2fa52739d0dd7c60c0` and pinned llama.cpp
 `9b05354ec6fb58b4e665e9a39ebc40285c015638`. Its reviewed serving contract is 64K context,
 Q4_K_M weights plus the BF16 multimodal projector, Q8 KV, one slot, a 2 GiB prompt cache,
@@ -456,6 +456,11 @@ restarting (issue #30 — see below), restarts the unit only when the payload ac
 probes local health (best-effort) and tailnet health plus an authenticated capability endpoint,
 and writes `.deployed-commit` with the exact 40-char SHA **only** after every check passes — any
 failure leaves the marker absent rather than certifying an ambiguous state.
+
+After a successful deploy the script (or the guide, for a release from before the script did) prints a
+`NEXT:` line and the command that records the deployment (commit and UTC time) in `research/code-health-402/gateway-releases.json`. Run it in a checkout
+of `main` and merge the change through a normal PR; whoever deployed owns that step. A deployment that is
+missing there makes the release regression count wrong (INFER-718).
 
 A real deploy needs three env vars with no safe default (the script refuses to "certify" a
 deployment it did not actually probe):
@@ -1278,6 +1283,8 @@ The ones that shape best-effort behaviour:
 | `HOMESERVER_DEFAULT_MODEL_MAX_INFLIGHT` | unset | optional default per-model concurrent slot cap for unlisted or model-agnostic requests (integer `1–64`, fail-closed, clamped to `HOMESERVER_MAX_INFLIGHT`; unset inherits `HOMESERVER_MAX_INFLIGHT`); live `.env` activation is a separate owner-attended change under ADR-010 / INFER-792 |
 | `HOMESERVER_MODEL_MAX_INFLIGHT` | empty | optional comma-separated `model=cap` per-model concurrent slot overrides (integer `1–64`, fail-closed, clamped to `HOMESERVER_MAX_INFLIGHT`), e.g. `qwen4-35b-a3b-loom=4,muse-glimmer-1.5-30b-thinkingless-loom=4,nemochonk-nano-95b-a7b-gufo=4`; live `.env` activation is a separate owner-attended change under ADR-010 / INFER-792 |
 | `HOMESERVER_OWNER_QUEUE_MAX_MS` | `5000` | how long an owner request may queue before `503` |
+| `HOMESERVER_SSE_KEEPALIVE_AFTER_MS` | `80000` | silence after which a streaming chat call that came through Cloudflare (peer in `HOMESERVER_TRUSTED_PROXIES`) is answered `200` and kept alive with SSE comments; must stay below Cloudflare's ~100 s limit; `0` turns it off |
+| `HOMESERVER_SSE_KEEPALIVE_INTERVAL_MS` | `15000` | silence between those comments; `0` or less means the default |
 | `HOMESERVER_RESIDENT_SETS` / `HOMESERVER_RESIDENT_LANE_MODEL` | empty | models that stay loaded together, and the decision model with its own slot; must match the `matrix` in the live llama-swap config, see [`src/homeserver/README.md`](../src/homeserver/README.md#resident-decision-model-infer-746) |
 | `HOMESERVER_DELEGATE_JOBS` | `on` | `off` refuses new `POST /delegate/jobs`; accepted jobs can still be read |
 | `HOMESERVER_DELEGATE_JOB_QUEUE_MAX_MS` | `900000` | how long an accepted delegate job may wait for a slot before it fails with `queue_timeout`; at most `2147483647` (about 24 days) |

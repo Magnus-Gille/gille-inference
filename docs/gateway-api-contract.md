@@ -214,7 +214,41 @@ A few **protocol/admin** endpoints intentionally keep their own structured shape
 | 504 | `upstream_timeout` | Backend exceeded the call timeout (often a cold model load); carries `Retry-After` |
 | 500 | `internal_error` | Uniform envelope; raw detail (SQLite/stack) is logged server-side, never leaked |
 
+**502 and 504 on the public route (INFER-804).** Cloudflare replaces the body of an origin 502 or 504
+with its own error page. A request that arrives through Cloudflare (header `cf-ray`) therefore gets
+**503** with the same JSON body, and the real status in the header `X-Gille-Status`. Branch on
+`error.code`, not on the status: `upstream_unavailable`, `upstream_timeout` and
+`upstream_model_mismatch` keep their meaning. The
+tailnet route still answers 502 and 504. A Cloudflare page without JSON now means that the tunnel or
+the gateway itself did not answer.
+
 Mid-stream failures (`stream:true`) cannot change the already-sent `200`; the gateway emits a terminal `data: {"error":{…,"code":"upstream_error"}}` frame then `data: [DONE]` so clients detect truncation. A stream that closes cleanly without a finish reason or a `[DONE]` marker, or that carries a backend error frame, is failed too: same terminal frame, billed `0` (INFER-640). A **client disconnect** mid-call aborts the upstream generation (the GPU is freed) and is billed `0` — recorded as the content-blind `client_closed` outcome. See `docs/errors.md` for the full user-facing table.
+
+#### Keepalive while a streaming call waits (INFER-793)
+
+Cloudflare answers HTTP 524 when a response stays silent for about 100 seconds, which queueing, a
+model load or a long prefill can exceed. For `POST /v1/chat/completions` with `stream:true` that
+arrived through Cloudflare (a `CF-Ray` or `CF-Connecting-IP` header from a trusted proxy peer), the gateway therefore:
+
+- sends nothing for the first `HOMESERVER_SSE_KEEPALIVE_AFTER_MS` (default 80 s). Every error in that
+  time keeps its real HTTP status, headers and `Retry-After`;
+- then answers `200` with `Content-Type: text/event-stream` and the SSE comment `: keepalive`, and
+  repeats the comment after each `HOMESERVER_SSE_KEEPALIVE_INTERVAL_MS` (default 15 s) of silence,
+  also between events of a running stream. SSE clients ignore comment lines;
+- sends a later error as the last event, because the status is already on the wire. It is the normal
+  envelope plus the status and wait the headers would have carried, followed by `data: [DONE]`:
+
+```
+data: {"error":{"message":"…","type":"server_error","code":"server_busy","param":null,"busy_reason":"owner_queue_timeout","status":503,"retry_after_seconds":2}}
+```
+
+`error.status` is always present on such an event; `error.retry_after_seconds` only when the error
+has a `Retry-After`. Treat them exactly like the HTTP status and header: a client that retries only
+on HTTP status does not see this error, but without the keepalive it would have received a 524 with
+no wait at all. Billing is the same as for the HTTP error, and the request log records the error
+status, not the `200`. A failure of the model's own stream after it started keeps the frame
+described under mid-stream failures above, without `error.status`. Requests that do not pass
+Cloudflare, non-streaming requests and MCP are unchanged.
 
 ### Admission queue and `503 server_busy`
 

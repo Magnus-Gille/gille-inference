@@ -512,7 +512,7 @@ Operator flow:
 ```bash
 # 1. Mint the backing key (ask scope: list_models, model_status, tokenize, ask; nothing else).
 tsx src/homeserver/cli.ts keys mint --alias cloud-claude --tier owner --scope ask \
-  --models qwen38-27b,mellum --credits 2000000 --ttl 2592000
+  --models qwen4-35b-a3b,mellum --credits 2000000 --ttl 2592000
 #    The plaintext key it prints is not needed for OAuth; do not store it anywhere.
 # 2. Mint a one-time consent code (default 15 minutes).
 tsx src/homeserver/cli.ts oauth consent-code --key cloud-claude
@@ -610,7 +610,7 @@ the gateway, so the same **credit metering** (`reserveCredits`/`reconcileCredits
   `include_reasoning` fields are passed through per result.
 - Asynchronous ask jobs (INFER-573): `submit_batch`, `job_status`, `job_result`, `job_cancel`,
   `list_jobs`. For work that outlasts an MCP client's timeout (an evaluation over many cases, a
-  cold model load). `submit_batch {tasks: [<ask arguments>, …], content_capture?, project?}` takes 1–100
+  cold model load). `submit_batch {tasks: [<ask arguments>, …], content_capture?, project?}` takes 1–200
   tasks, validates every item up front (a malformed item refuses the whole job, nothing queued) and
   returns at once with `{job_id, state, task_count, queue_position, …, replayed}`. An optional
   `idempotency_key` (1–128 of `[A-Za-z0-9_.:-]`) makes a retried submission (after a lost
@@ -631,11 +631,23 @@ the gateway, so the same **credit metering** (`reserveCredits`/`reconcileCredits
   Server-side `files` attachments are refused in job tasks (use `ask`/`ask_batch`): a stored
   answer outlives its dispatch, so a file grant removed later could not be enforced on it.
   `job_status {job_id}` reports `state` (`queued`, `running`, `completed`, `cancelled`, `stopped`
-  with `stop_reason` `cancelled`/`credential_revoked`/`credential_check_failed`/`time_limit`/`gateway_shutdown`/`internal_error`) and counts;
+  with `stop_reason` `cancelled`/`credential_revoked`/`credential_check_failed`/`time_limit`/`gateway_shutdown`/`internal_error`) and counts, and for a queued job `waiting_for: {models, tasks_left, running_seconds}`, what the running job still has to do (INFER-810; no id or owner);
   `job_result {job_id, offset?, limit?}` pages finished entries (the `ask_batch` entry shape,
   default 25, max 100; a page stops at the first unfinished task and `next_offset` points at it,
   so polling a running job never skips a task; `next_offset` is null once every task is read); `job_cancel` starts no further task;
-  `list_jobs` lists the caller's jobs.
+  `list_jobs` lists the caller's jobs and `job_slots_free`, how many more it could submit now.
+  A single `ask` can also turn into a job (INFER-801): `wait_seconds` (1–50; 45 by default for OAuth
+  grants, because hosted MCP connectors give up at 60 s; no limit by default for keys) says how long
+  the caller waits. After that, `ask` returns `isError: true` with `_meta.m5_code: "answer_pending"`
+  and `_meta.job_id`, and the same call goes on without being sent again; read the answer with
+  `job_result`. Such a job runs beside the FIFO queue, since it already holds its own admission
+  place, and counts against the caps below; when a new job needs room, kept asks are dropped before finished batches. If no job can be kept (caps reached, or `files`
+  attached), `ask` waits as before. `job_cancel` stops it; a caller that leaves before the job exists still aborts it.
+  Instead of `tasks`, `template: {models, inputs, prompt?, …ask arguments}` runs every input on every
+  model without repeating shared text (INFER-807): `prompt` contains `{{input}}` (default: the input
+  alone), and the other fields apply to all tasks. The gateway expands it to ordinary tasks, all
+  inputs on the first model and then on the next, so result index = model position × number of
+  inputs + input position. At most 8 models, 200 tasks and 8 million prompt characters after expansion.
   Security properties: jobs are advertised and served only to **owner-tier minted keys and OAuth
   grants** (not guests, not static keys). A job is bound to the exact OAuth grant, or the exact
   minted key, that submitted it (an OAuth job stops once its grant holds no live access or
@@ -651,7 +663,7 @@ the gateway, so the same **credit metering** (`reserveCredits`/`reconcileCredits
   revoking the grant or the key stops it. Content capture follows `ask`: a job-level
   `content_capture: "none"` (or the transport header) applies to every task and is echoed as
   `_meta.content_capture: "suppressed"` on acceptance; a per-item opt-out is refused.
-  Limits (hard): 100 tasks per job, 2 queued/running and 10 kept jobs per credential (at the cap a
+  Limits (hard): 200 tasks per job, 4 queued/running and 10 kept jobs per credential (at the cap a
   new job evicts that credential's own oldest finished job, never another's), 8
   queued/running and 32 kept per gateway, 6 h run time per job, 4 MiB stored results per job
   (an answer past the cap becomes a `result_too_large` entry; it was still metered).
@@ -724,6 +736,9 @@ the gateway, so the same **credit metering** (`reserveCredits`/`reconcileCredits
   `reasoning_effort` (`"none"`, `"low"`, `"medium"`, or `"high"`) is forwarded upstream as
   `reasoning_effort` (for example, `"none"` disables thinking on `qwen4-35b-a3b-loom`, and `"low"`
   reduces thinking depth on always-thinking models); omission leaves the backend default untouched.
+  `qwen4-35b-a3b` does not accept `"medium"` (INFER-815): the call is refused before the queue with the levels
+  that work, and `list_models` names them. On `gpt-oss-120b`, `muse-glimmer-1.5-30b`,
+  `nemochonk-nano-95b-a7b-gufo` and `inkling-2-mini`, `"none"` is accepted but the model still reasons.
   If the backend produces completion tokens (`completion_tokens > 0`) on a non-length finish but
   returns empty or whitespace-only final content (typically because reasoning consumed the output),
   `ask` returns `isError:true` with `_meta.m5_code: "empty_completion_output"`, `retryable: false`,
@@ -1140,7 +1155,10 @@ and never persisted); lookup is timing-safe. Each request then passes the spine:
    (code default `5000` ms) when global or per-model slots are full or their own positive, tracked per-key
    `maxParallel` cap is reached (owner preempts guest under contention; other keys are not
    blocked while global slots are free; `maxParallel <= 0` rejects immediately as
-   `key_parallel_cap`). Disconnecting while queued removes the waiter without consuming a
+   `key_parallel_cap`). A streaming chat call that came
+   through Cloudflare is kept alive with SSE comments after 80 s of silence, so a long queue, model
+   load or prefill does not end in HTTP 524; later errors then arrive as the stream's last event
+   ([contract](../../docs/gateway-api-contract.md#keepalive-while-a-streaming-call-waits-infer-793)). Disconnecting while queued removes the waiter without consuming a
    slot or counting a refusal. If the queue deadline expires on either global capacity or
    per-key `maxParallel`, the gateway records `owner_queue_timeout` in `GET /admin/admission`
    and returns `503 server_busy` with `Retry-After: HOMESERVER_BUSY_RETRY_AFTER_S`, because a
@@ -1396,7 +1414,7 @@ readback confirms it (approved 2026-12-04), has
 the chat models below plus three separately gated System One entries. The chat roster IDs are `mellum`,
 `qwen3-30b-instruct`, `gemma4`, `vibethinker-3b`,
 `qwen3-coder-next-80b`, `gpt-oss-120b`, `muse-glimmer-1.5-30b`,
-`qwen38-27b`, `qwen4-35b-a3b`, `qwen4-35b-a3b-loom` (not live until readback confirms it)
+`qwen4-35b-a3b`, `qwen4-35b-a3b-loom` and `muse-glimmer-1.5-30b-thinkingless-loom` (neither live until readback confirms it)
 and `nemochonk-nano-95b-a7b-gufo` (not live until readback confirms it).
 The additional ordinary chat entry `flint` uses the official
 Recursive Flint 40B-A2.5B INT4/Q4_1 model at revision
@@ -1472,9 +1490,7 @@ it only with the verified sidecar and gateway settings, then verify the rendered
 The authenticated `GET /v1/models` response is the customer-facing availability check.
 
 `gpt-oss-120b` remains the standard large reasoning model and a preferred 64K tier.
-`qwen38-27b` is a 64K multimodal Q4_K_M model served with Q8 KV and native
-MTP; thinking is on by default and can be disabled per request with
-`chat_template_kwargs.enable_thinking=false`. `qwen4-35b-a3b` (Qwen4-35B-A3B, released 2026-12-04; spec
+`qwen4-35b-a3b` (Qwen4-35B-A3B, released 2026-12-04; spec
 [`deploy/specs/qwen4-35b-a3b.yaml`](../../deploy/specs/qwen4-35b-a3b.yaml)) is a multimodal
 Q4_K_M MoE on llama.cpp `74e7f446` with Q8 KV and no speculation (the vendor's MTP sidecar
 reached only ~25 % draft acceptance and slowed decode); its serving spec targets
@@ -1518,8 +1534,8 @@ for this id relies on a field that would be ignored (`INFER-685`): a non-empty `
 `tool_choice` that demands a call. Use `qwen4-35b-a3b` for `stop`. A request that names no model is never given this id.
 
 **When constraints are on (`INFER-701`).** The stock package ignores the compiled `constraint` without an error, so
-the gateway sends one only while `/etc/gille-inference/attestations/<id>.json` names a manifest in
-`LOOM_CONSTRAINT_MANIFESTS`. The roster runner removes that file before it changes the entry and writes it after a
+the gateway sends one only while `/etc/gille-inference/attestations/<id>.json` names a manifest that
+`LOOM_CONSTRAINT_MANIFESTS_BY_MODEL` lists for that id. The roster runner removes that file before it changes the entry and writes it after a
 verified change, so the switch follows the served package in both directions, with no setting and no gateway
 restart. An entry changed by hand, outside the runner, breaks that link. With
 `HOMESERVER_MODEL_ATTESTATION_DIR` empty or the file unreadable, constraints are off and such requests get `400`.
@@ -1542,11 +1558,20 @@ to the model, and a list of tools that is too large for the table loses first th
 those for parameter names. A forced call cannot be combined with a JSON `response_format`. `max_tokens` can
 cut the answer off before the call is complete. A call forced where none was needed gets invented arguments.
 
+`muse-glimmer-1.5-30b-thinkingless-loom` (`INFER-791`; spec
+[`deploy/specs/muse-glimmer-1.5-30b-thinkingless-loom.yaml`](../../deploy/specs/muse-glimmer-1.5-30b-thinkingless-loom.yaml))
+is Glimmer 1.5 Thinkingless on the same engine, beside `muse-glimmer-1.5-30b-thinkingless` and conditional on live
+`GET /v1/models` readback. It is text-only, with 131,072 context per request and up to 4 parallel requests. The rules
+above for JSON formats, forced tool calls, `stop` and requests that name no model hold for it too, with its own
+package manifest and its own tool-call syntax. Measured 2027-01-01: 55.6–58.1 tok/s on code, 22.3–23.2 on prose and
+22.8 GiB peak GPU memory ([canary runbook](../../docs/release-canary-runbook.md#forced-tool-calls-infer-701)). Before the
+add it needs a `HOMESERVER_HOST_MEMORY_MODEL_BUDGETS_GIB` entry and `HOMESERVER_MODEL_MAX_INFLIGHT` `=4`.
+
 **Turning thinking off from pi (`INFER-678`).** pi sends no thinking field unless the model entry has
 `"compat": { "thinkingFormat": "qwen-chat-template" }`, so `--thinking off` alone changes nothing.
-Set it for `qwen38-27b`, `qwen4-35b-a3b` and `gemma4`; the owner template is
+Set it for `qwen4-35b-a3b` and `gemma4`; the owner template is
 `pi/m5-provider.json` in `claude-config`. Measured 2026-12-25 on scanned handwritten pages, one run
-each: `qwen38-27b` with thinking on ran to a 420 s client timeout with no answer on two pages; with
+each: `qwen38-27b` (retired in INFER-773) with thinking on ran to a 420 s client timeout with no answer on two pages; with
 `enable_thinking=false` the same pages finished in 58 s and 59 s, `finish_reason: "stop"`, no
 reasoning content. To keep thinking on but bounded, send llama.cpp's `reasoning_budget_tokens`:
 2,048 gave a complete answer in 146 s on one of those pages. The gateway passes that field through
@@ -1744,6 +1769,8 @@ HOMESERVER_MAX_INFLIGHT=2                      # GPU slot budget (concurrent req
 HOMESERVER_DEFAULT_MODEL_MAX_INFLIGHT=         # optional default per-model concurrent slot cap (1..64, fail-closed, clamped to HOMESERVER_MAX_INFLIGHT; unset inherits HOMESERVER_MAX_INFLIGHT)
 HOMESERVER_MODEL_MAX_INFLIGHT=                 # optional CSV model=cap per-model concurrent slot overrides (1..64, fail-closed, clamped to HOMESERVER_MAX_INFLIGHT)
 HOMESERVER_OWNER_QUEUE_MAX_MS=5000            # how long an owner may queue for a slot
+HOMESERVER_SSE_KEEPALIVE_AFTER_MS=80000       # silence before a streaming chat call via Cloudflare (peer in HOMESERVER_TRUSTED_PROXIES) is answered 200 and kept alive (0 = off)
+HOMESERVER_SSE_KEEPALIVE_INTERVAL_MS=15000    # silence between keepalive comments after that
 HOMESERVER_BUSY_RETRY_AFTER_S=2               # first Retry-After on a guest 503 at capacity, and on an owner queue timeout
 HOMESERVER_HOST_MEMORY_ADMISSION=off          # whole-host memory check before a model start (#350): off (default) | shadow (log only, never rejects) | enforce
 HOMESERVER_HOST_MEMORY_MODEL_BUDGETS_GIB=     # comma-separated modelId=peakGiB[:reclaimGiB] (decimals ok): peak host memory a start may need, and optionally a conservative lower bound on what evicting the model releases (<= peak; absent = no eviction credit); invalid entries, and every entry for a model id listed twice, are dropped and counted (never named, so pasted secret text cannot reach shared logs) at startup; check the local env file to find them; uncalibrated
@@ -1948,8 +1975,10 @@ loopback sidecar, one `gille-eval-cpu@<id>.service` per model (`-ngl 0`, no GPU 
 - A successful response carries `x-gille-model: <id>` and, when the same valid root-owned
   attestation (written by `install.sh add`) stood before dispatch and after the answer,
   `x-gille-model-sha256` (GGUF) and `x-gille-runtime-commit`. During an upgrade they are left out.
-  `GET /v1/models` lists the model only to keys granted it, with `lane: "eval-cpu"` and the same
-  `attestation` object as grant-only models.
+  `GET /v1/models` lists the model only to keys granted it, with `lane: "eval-cpu"`, the same
+  `attestation` object as grant-only models, and `available`: false while the sidecar is stopped. A
+  call then gets `502 upstream_unavailable` with a message that retrying will not help, and does not
+  start the model's failure cooldown (INFER-803).
 - Decision models return probabilities, not sampled text, so there are no sampling parameters to
   pin; the same request against the same attested build gives the same answer.
 

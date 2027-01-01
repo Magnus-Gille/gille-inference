@@ -12,7 +12,7 @@ import {
   type EmbeddingRequest,
 } from "./embedding-request.js";
 import { makeError, sendError } from "./errors.js";
-import { evalCpuSocketPath } from "./eval-cpu-lane.js";
+import { evalCpuRunning, evalCpuSocketPath } from "./eval-cpu-lane.js";
 import { recordRateLimited } from "./metrics.js";
 import { modelFailureBackoffFor } from "./model-failure-backoff-state.js";
 import { matchPromptUtilityRoute, runPromptUtility } from "./prompt-utils.js";
@@ -139,6 +139,19 @@ export async function tryHandleUtilityInferenceRoute(deps: UtilityInferenceRoute
       lctx.status = 400; lctx.outcome = "bad_request"; lctx.errorClass = "request_exceeds_quota";
       lctx.admission = "n/a"; sendError(res, makeError("request_exceeds_quota")); return true;
     }
+    // INFER-803: a stopped sidecar stays down until the owner starts it. Say so before the failure
+    // cooldown and the memory check, whose answers would invite retries. In an exclusive window the
+    // owner may be starting it right now: admission then answers with its maintenance Retry-After.
+    const evalSocket = evalCpuSocketPath(cfg.evalCpuModels ?? [], parsed.model);
+    if (evalSocket !== null && controller.maintenanceScopeNow() !== "exclusive" && !evalCpuRunning(evalSocket)) {
+      lctx.status = 502; lctx.outcome = "upstream_unavailable";
+      lctx.errorClass = "upstream_unavailable"; lctx.admission = "n/a";
+      sendError(res, makeError("upstream_unavailable", {
+        message: "This evaluation model is not running on the M5. Retrying will not help until the operator starts it.",
+        upstreamReason: "connection_failed",
+      }));
+      return true;
+    }
     const failureBackoff = modelFailureBackoffFor(controller, principal, cfg.systemOneModels);
     const backoff = failureBackoff?.observe(parsed.model);
     if (backoff) {
@@ -148,7 +161,7 @@ export async function tryHandleUtilityInferenceRoute(deps: UtilityInferenceRoute
         backoff: { scope: "key_model", retry_after_seconds: backoff.retry_after_seconds, unavailable_until: backoff.unavailable_until } }));
       return true;
     }
-    const laneController = evalCpuSocketPath(cfg.evalCpuModels ?? [], parsed.model) !== null
+    const laneController = evalSocket !== null
       ? evalLaneController(controller, cfg) : residentLaneFor(controller, cfg, parsed.model) ?? controller;
     await admitAndMeterLogged(res, laneController, principal, parsed.model, estimatedTokens, lctx,
       () => handleSystemOneProxy(parsed, res, cfg, lctx, hostMemoryDeps), "systemone", undefined,

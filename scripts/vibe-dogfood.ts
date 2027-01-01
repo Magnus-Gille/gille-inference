@@ -2,6 +2,7 @@ import { spawn, spawnSync } from "node:child_process";
 import {
   existsSync,
   lstatSync,
+  realpathSync,
   type Dirent,
   readFileSync,
   readdirSync,
@@ -344,7 +345,7 @@ Options:
   --max-turns <n>       Turn bound, integer ${MIN_MAX_TURNS}..${MAX_MAX_TURNS}
                         (default: model-aware, see defaultMaxTurnsForModel)
   --gateway-url <url>   Gateway URL for --model auto (default: $M5_GATEWAY_URL)
-  --stream-progress     Use --output streaming and print concise turn progress
+  --stream-progress     Use --output streaming and print one numbered line per step
   --prompt <text>       Prompt text (required unless --prompt-file is given)
   --prompt-file <path>  File containing the prompt (required unless --prompt is given)
   --vibe-bin <path>     vibe executable (default: ${DEFAULT_VIBE_BIN})
@@ -558,9 +559,9 @@ export function buildVibeCommandArgs(opts: VibeCommandOptions): string[] {
 }
 
 export interface VibeStreamProgressState {
-  turn: number;
-  maxTurns: number;
-  lastTurnId?: string;
+  /** Displayed events so far. vibe gives the whole prompt one turnId and no per-call marker, so its turns cannot be counted. */
+  step: number;
+  lastEntryId?: string;
 }
 
 const ANSI_ESCAPE_RE = /\x1B(?:\[[0-?]*[ -/]*[@-~]|[@-Z\\-_])/g;
@@ -585,15 +586,11 @@ function sanitizeStreamSnippet(raw: string, redactSecrets: readonly string[] = [
   return `${cleaned.slice(0, maxLen - 1)}…`;
 }
 
-function advanceTurn(state: VibeStreamProgressState, turnId: string | null): void {
-  if (turnId !== null) {
-    if (state.lastTurnId !== turnId) {
-      state.turn += 1;
-      state.lastTurnId = turnId;
-    }
-    return;
-  }
-  state.turn += 1;
+/** `[step N]` moves with every new entry; an update of the entry shown last keeps its number. */
+function stepLabel(state: VibeStreamProgressState, entryId: string | null): string {
+  if (entryId === null || state.lastEntryId !== entryId) state.step += 1;
+  state.lastEntryId = entryId ?? undefined;
+  return `[step ${state.step}]`;
 }
 
 /**
@@ -618,7 +615,7 @@ export function formatVibeStreamEvent(
   if (!isRecord(parsed)) return null;
   const eventType = nonEmptyString(parsed.type);
   if (eventType === null) return null;
-  const turnId = nonEmptyString(parsed.turnId) ?? nonEmptyString(parsed.turn_id);
+  const entryId = nonEmptyString(parsed.id);
 
   // Real vibe --output streaming tool execution events (`type: "effect"`).
   if (eventType === "effect") {
@@ -640,11 +637,13 @@ export function formatVibeStreamEvent(
       "";
     if (verb === null && msg === "") return null;
 
-    const failed = displayObj?.success === false || stateObj?.status === "error" || stateObj?.status === "failed";
-    const body = sanitizeStreamSnippet([verb, msg].filter(Boolean).join(" "), redactSecrets);
+    // Anything but a completed call is marked, so that a write that never happened does not look done.
+    const status = nonEmptyString(stateObj?.status);
+    const mark = displayObj?.success === false || status === "error" ? "failed"
+      : status !== null && status !== "completed" ? sanitizeStreamSnippet(status, redactSecrets, 20) : null;
+    const body = sanitizeStreamSnippet([verb, msg === verb ? null : msg].filter(Boolean).join(" "), redactSecrets);
     if (body === "") return null;
-    advanceTurn(state, turnId);
-    return `[turn ${state.turn}/${state.maxTurns}] ${body}${failed ? " (failed)" : ""}`;
+    return `${stepLabel(state, entryId)} ${body}${mark === null ? "" : ` (${mark})`}`;
   }
 
   // Generic tool_call / tool_result shapes for cross-version resilience.
@@ -664,12 +663,10 @@ export function formatVibeStreamEvent(
       redactSecrets,
     );
     if (body === "") return null;
-    // Only increment on tool_call (or when turnId changes, or when turn is still 0) so
-    // a tool_call + tool_result pair within one turn does not double-count.
-    if (eventType === "tool_call" || turnId !== null || state.turn === 0) {
-      advanceTurn(state, turnId);
-    }
-    return `[turn ${state.turn}/${state.maxTurns}] ${body}`;
+    // A tool_call and its tool_result are two entries of one call.
+    const callId = nonEmptyString(parsed.toolCallId) ?? nonEmptyString(parsed.tool_call_id) ?? entryId;
+    const failed = isRecord(parsed.error) || nonEmptyString(parsed.error) !== null;
+    return `${stepLabel(state, callId)} ${body}${failed ? " (failed)" : ""}`;
   }
 
   // Concise assistant text message (never leak user prompts or raw reasoning events).
@@ -686,8 +683,7 @@ export function formatVibeStreamEvent(
     }
     const snippet = sanitizeStreamSnippet(text, redactSecrets);
     if (snippet === "") return null;
-    advanceTurn(state, turnId);
-    return `[turn ${state.turn}/${state.maxTurns}] ${snippet}`;
+    return `${stepLabel(state, entryId)} ${snippet}`;
   }
 
   return null;
@@ -837,6 +833,25 @@ export function linkNodeModules(repoRoot: string, worktreeDir: string): boolean 
   return true;
 }
 
+/**
+ * INFER-811: load the test runner in the worktree before the model starts. A node_modules built for
+ * another platform exists and looks complete, but every test then fails at startup and the model
+ * spends its turns on the environment. Returns null when it loads or the project has no vitest.
+ */
+export function nodeModulesProblem(worktreeDir: string): string | null {
+  const modules = path.join(worktreeDir, "node_modules");
+  if (!existsSync(path.join(modules, "vitest", "package.json"))) return null;
+  // vitest/node pulls in vite and its native bundler, which `vitest --version` does not.
+  const run = spawnSync(process.execPath, ["--input-type=module", "-e", "await import('vitest/node'); process.exit(0)"], {
+    cwd: worktreeDir, encoding: "utf8", timeout: 60_000, stdio: ["ignore", "ignore", "pipe"],
+  });
+  if (run.status === 0) return null;
+  const reason = run.error?.message
+    ?? run.stderr.split("\n").find((line) => /^(?:\w*Error|\s*\[cause\])/.test(line))?.trim() ?? `exit ${run.status ?? run.signal}`;
+  const owner = path.dirname(realpathSync(modules));
+  return `vitest does not load on this machine (${reason}). Run \`npm ci\` in ${owner} and start again. The model was not started.`;
+}
+
 export function unlinkNodeModules(worktreeDir: string): void {
   const target = path.join(worktreeDir, "node_modules");
   try {
@@ -917,7 +932,11 @@ function extractRetryAfterSeconds(text: string): number | null {
  */
 export function parseTransientVibeFailure(stderrOrStdout: string): TransientVibeFailure | null {
   if (typeof stderrOrStdout !== "string" || stderrOrStdout === "") return null;
-  const text = stderrOrStdout;
+  // On the public route these arrive as 503 too (INFER-804). A backend that is down, or a call that
+  // used its whole timeout, is not a busy server: a resume could hold the GPU for as long again.
+  // Only what follows the last such line can still be a retryable refusal.
+  const backendFailure = [...stderrOrStdout.matchAll(/\bupstream_(?:unavailable|timeout|model_mismatch)\b[^\n]*/gi)].at(-1);
+  const text = backendFailure === undefined ? stderrOrStdout : stderrOrStdout.slice(backendFailure.index + backendFailure[0].length);
 
   const transient503 =
     /\b503\s+Service\s+Unavailable\b/i.test(text) ||
@@ -1168,7 +1187,6 @@ export async function runVibeStreaming(
   vibeArgs: string[],
   worktreeDir: string,
   env: NodeJS.ProcessEnv,
-  maxTurns: number,
   options: {
     writeProgress?: (line: string) => void;
     writeStderr?: (chunk: string) => void;
@@ -1188,7 +1206,7 @@ export async function runVibeStreaming(
     });
     child.stdout?.setEncoding("utf8");
     const stderrPipe = attachRedactedStderrPipe(child.stderr, redactSecrets, writeStderr, options.onStderr);
-    const state: VibeStreamProgressState = { turn: 0, maxTurns };
+    const state: VibeStreamProgressState = { step: 0 };
     let buffer = "";
     let discardingOversizedLine = false;
     let settled = false;
@@ -1338,6 +1356,11 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
   let linkedNodeModules = false;
   try {
     linkedNodeModules = linkNodeModules(repoRoot, worktreeDir);
+    const modulesProblem = nodeModulesProblem(worktreeDir);
+    if (modulesProblem !== null) {
+      console.error(modulesProblem);
+      return 1;
+    }
     const childEnv: NodeJS.ProcessEnv = {
       ...process.env,
       M5_API_KEY: apiKey,
@@ -1362,7 +1385,7 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
         stderrTail = appendStderrTail(stderrTail, chunk);
       };
       result = opts.streamProgress
-        ? await runVibeStreaming(opts.vibeBin, vibeArgs, worktreeDir, childEnv, resolvedMaxTurns, {
+        ? await runVibeStreaming(opts.vibeBin, vibeArgs, worktreeDir, childEnv, {
             redactSecrets: [apiKey],
             onStderr,
           })

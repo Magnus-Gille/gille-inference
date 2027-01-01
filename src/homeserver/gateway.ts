@@ -17,6 +17,7 @@ import {
 } from "./gateway-http-utils.js";
 export { serializeJsonResponse, isTrustedProxy, clientIp, readBody } from "./gateway-http-utils.js";
 export type { JsonSink, BoundedJsonBodyResult } from "./gateway-http-utils.js";
+import { sseKeepaliveFor } from "./sse-keepalive.js";
 import { tryHandleChatRoute } from "./gateway-chat-routes.js";
 import { readHostModels, readModelResidency } from "./gateway-residency.js";
 import {
@@ -772,7 +773,7 @@ export async function handleRequest(
     // #15: a client-side body error (invalid JSON / oversized body) is a 4xx, not a 500.
     // Map it to the uniform envelope here BEFORE the generic 500 fallthrough.
     if (err instanceof BodyTooLargeError) {
-      if (!res.headersSent) sendError(res, makeError("payload_too_large"));
+      if (!res.headersSent || sseKeepaliveFor(res)?.committed) sendError(res, makeError("payload_too_large"));
       lctx.status = 413;
       lctx.outcome = "bad_request";
       lctx.errorClass = "payload_too_large";
@@ -781,7 +782,7 @@ export async function handleRequest(
     if (err instanceof SyntaxError) {
       // JSON.parse of a request body threw — a malformed body is the client's fault (400),
       // never a server 500. Content-blind: we do not echo the parser's message.
-      if (!res.headersSent) {
+      if (!res.headersSent || sseKeepaliveFor(res)?.committed) {
         sendError(
           res,
           makeError("invalid_request_error", { message: "Request body must be valid JSON." })

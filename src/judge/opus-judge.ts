@@ -59,51 +59,66 @@ export async function judgeWithOpus(
   task: TaskDefinition,
   response: string
 ): Promise<JudgeResult> {
-  const client = createOpenAIClient({
-    baseURL: "https://openrouter.ai/api/v1",
-    apiKey: process.env["OPENROUTER_API_KEY"] ?? "",
-  });
-
-  const userPrompt = buildJudgePrompt(task, response);
-
-  async function callModel(extraInstruction?: string): Promise<string> {
-    const messages: OpenAI.ChatCompletionMessageParam[] = [
-      {
-        role: "user",
-        content: extraInstruction
-          ? `${userPrompt}\n\nIMPORTANT: ${extraInstruction}`
-          : userPrompt,
-      },
-    ];
-
-    const completion = await client.chat.completions.create({
-      model: "anthropic/claude-opus-4-5",
-      messages,
-      system: JUDGE_SYSTEM_PROMPT,
-      temperature: 0.0,
-      max_tokens: 512,
-      stream: false,
-    } as Parameters<typeof client.chat.completions.create>[0] & { stream: false });
-
-    const nonStreamCompletion = completion as OpenAI.ChatCompletion;
-    return nonStreamCompletion.choices[0]?.message?.content ?? "";
-  }
-
-  // First attempt
-  const firstRaw = await callModel();
-  const firstResult = parseScores(firstRaw);
-  if (firstResult.ok) return firstResult;
-
-  // Retry once with explicit JSON instruction
+  // INFER-796: anything that throws while a call is made and its reply is
+  // read — an HTTP error, a lost connection, a reply without `choices`
+  // (OpenRouter can send that with status 200), or a client that cannot be
+  // constructed — fails this judgment at once with the error's message, so
+  // main prints `ERROR: <message>`, counts it, and keeps judging the
+  // remaining runs instead of ending the process. The retry below stays
+  // reserved for an answer that is not valid JSON, so a thrown first call
+  // does not trigger a second call.
   try {
-    const retryRaw = await callModel(
-      "You MUST respond with ONLY valid JSON. No markdown, no code fences, no explanation. Just the raw JSON object."
-    );
-    return parseScores(retryRaw);
+    const client = createOpenAIClient({
+      baseURL: "https://openrouter.ai/api/v1",
+      apiKey: process.env["OPENROUTER_API_KEY"] ?? "",
+    });
+
+    const userPrompt = buildJudgePrompt(task, response);
+
+    async function callModel(extraInstruction?: string): Promise<string> {
+      const messages: OpenAI.ChatCompletionMessageParam[] = [
+        {
+          role: "user",
+          content: extraInstruction
+            ? `${userPrompt}\n\nIMPORTANT: ${extraInstruction}`
+            : userPrompt,
+        },
+      ];
+
+      const completion = await client.chat.completions.create({
+        model: "anthropic/claude-opus-4-5",
+        messages,
+        system: JUDGE_SYSTEM_PROMPT,
+        temperature: 0.0,
+        max_tokens: 512,
+        stream: false,
+      } as Parameters<typeof client.chat.completions.create>[0] & { stream: false });
+
+      const nonStreamCompletion = completion as OpenAI.ChatCompletion;
+      return nonStreamCompletion.choices[0]?.message?.content ?? "";
+    }
+
+    // First attempt
+    const firstRaw = await callModel();
+    const firstResult = parseScores(firstRaw);
+    if (firstResult.ok) return firstResult;
+
+    // Retry once with explicit JSON instruction
+    try {
+      const retryRaw = await callModel(
+        "You MUST respond with ONLY valid JSON. No markdown, no code fences, no explanation. Just the raw JSON object."
+      );
+      return parseScores(retryRaw);
+    } catch (err) {
+      return {
+        ok: false,
+        error: `Retry failed: ${err instanceof Error ? err.message : String(err)}`,
+      };
+    }
   } catch (err) {
     return {
       ok: false,
-      error: `Retry failed: ${err instanceof Error ? err.message : String(err)}`,
+      error: err instanceof Error ? err.message : String(err),
     };
   }
 }

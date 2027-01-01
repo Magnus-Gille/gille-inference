@@ -8,7 +8,8 @@
  *   --batch <id>              Required. Batch identifier.
  *   --models <list>|all       Comma-separated model IDs, or "all". Default: all.
  *   --tasks <list>|all        Comma-separated task IDs, or "all". Default: all.
- *   --concurrency <n>         Max parallel inference calls. Default: 3.
+ *   --concurrency <n>         Max parallel inference calls, a whole number of at least 1
+ *                             written with digits only. Default: 3.
  *   --resume                  Skip runs that are already completed.
  *   --dry-run                 Print what would run without calling the API.
  *   --provider <name>         "openrouter" (default) or "local".
@@ -91,9 +92,21 @@ function parseArgs(argv: string[]): {
         taskIds = val === 'all' ? null : val.split(',').map((s) => s.trim()).filter(Boolean);
         break;
       }
-      case '--concurrency':
-        concurrency = parseInt(takeValue(args, ++i) ?? '3', 10);
+      case '--concurrency': {
+        // Fail closed (INFER-798): parseInt() turns "abc"/"" into NaN, reads "2.5"/"3x" as 2/3,
+        // and accepts 0/-2 — all of which start no workers, so the run printed "Run complete."
+        // with 0 completed runs and exited 0. Every given value (the option may repeat) must be
+        // a whole number of at least 1 written with digits only; leading zeros are fine ("007").
+        const raw = takeValue(args, ++i);
+        if (raw === undefined || !/^\d+$/.test(raw) || parseInt(raw, 10) < 1) {
+          console.error(
+            `Error: --concurrency must be a whole number of at least 1 written with digits only, got: ${raw === undefined ? '<missing>' : JSON.stringify(raw)}`
+          );
+          process.exit(1);
+        }
+        concurrency = parseInt(raw, 10);
         break;
+      }
       case '--resume':
         resume = true;
         break;

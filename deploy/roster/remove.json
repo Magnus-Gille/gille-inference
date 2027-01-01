@@ -1,6 +1,6 @@
 {
   "ticket": "INFER-773",
   "action": "remove",
-  "models": ["nemochonk-nano-95b-a7b"],
+  "models": ["nemochonk-nano-95b-a7b", "qwen38-27b"],
   "windowSeconds": 1800
 }

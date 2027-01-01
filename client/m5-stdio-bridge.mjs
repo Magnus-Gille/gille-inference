@@ -89,7 +89,7 @@ function isRetryableResultTransport(error) {
 const VISIBLE_DIAGNOSTICS = new Set([
   "dns_failure", "connection_refused", "route_unreachable", "connection_reset",
   "connect_timeout", "tls_failure", "network_failure", "gateway_http_error",
-  "cloudflare_tunnel_unavailable", "cloudflare_origin_unresolved",
+  "cloudflare_tunnel_unavailable", "cloudflare_origin_unresolved", "gateway_busy", "response_timeout",
 ]);
 const VISIBLE_LAYERS = new Set([
   "authentication", "gateway_transport", "gateway_health", "gateway_protocol",
@@ -116,7 +116,9 @@ async function bridgeError(error, profile, message, { resultRetryAttempted = fal
   const serializedError = M5ClientError.prototype.toJSON.call(error).error;
   const modelBackoff = error.code === "model_temporarily_unavailable";
   const credentialFailure = error.code === "missing_credential" || error.code === "rejected_credential";
-  const gatewayTransportFailure = error.code === "network_failure" || error.code === "timeout";
+  // INFER-806: the client gave up waiting, but the gateway answers. Not a transport failure.
+  const slowAnswer = error.diagnosticCode === "gateway_busy" || error.diagnosticCode === "response_timeout";
+  const gatewayTransportFailure = !slowAnswer && (error.code === "network_failure" || error.code === "timeout");
   const transportFailure = gatewayTransportFailure || error.code === "upstream_http_error";
   const remediation = credentialFailure
     ? credentialRemediation(profile)
@@ -158,7 +160,7 @@ async function bridgeError(error, profile, message, { resultRetryAttempted = fal
       ...(error.httpStatus === undefined ? {} : { http_status: error.httpStatus }),
       ...(error.retryable === undefined ? {} : { retryable: error.retryable }),
       ...(serializedError.request_id === undefined ? {} : { request_id: serializedError.request_id }),
-      ...(modelBackoff && serializedError.retry_after_seconds !== undefined
+      ...((modelBackoff || slowAnswer) && serializedError.retry_after_seconds !== undefined
         ? { retry_after_seconds: serializedError.retry_after_seconds }
         : {}),
       ...(modelBackoff && serializedError.backoff !== undefined

@@ -11,7 +11,7 @@ import {
   CONTENT_CAPTURE_OPT_OUT_CONTRACT,
   CONTENT_CAPTURE_SUPPRESSED,
 } from "./content-capture.js";
-import { ASK_REASONING_EFFORT_VALUES } from "./mcp-ask-arguments.js";
+import { ASK_REASONING_EFFORT_VALUES, limitedReasoningEfforts } from "./mcp-ask-arguments.js";
 import { ASK_REASONING_MAX_BYTES } from "./mcp-chat-response.js";
 import { isKeyedExposureFingerprintAvailable } from "./task-exposure.js";
 import { codeLoopToolDefs } from "./code-loop.js";
@@ -79,8 +79,9 @@ const ASK_DESCRIPTION =
   "A token-limit finish (finish_reason=length) returns isError:true while preserving the partial text in content and the same structuredContent; the truncated call is already metered and any retry is a new billable call. " +
   "Any other failure returns isError:true with the reason as text and the cause in _meta {m5_code, retryable, retry_after_seconds}, plus busy_reason for server_busy; rate limits also include quota details {reason, scope, window, limit, requested, counted, retry_after_seconds}. Isolated keys also receive used_before; shared static tiers do not. Retry only when retryable is true, after retry_after_seconds when given. " +
   "For multi-section work that must finish inside max_tokens, opt into output_profile='complete-within-budget'; it prioritizes structural completion and uses low reasoning effort on gpt-oss, muse-glimmer-1.5, and nemochonk-nano models unless reasoning_effort is explicitly specified. " +
-  "Pass optional reasoning_effort ('none'|'low'|'medium'|'high') to control thinking depth on models that support it (e.g. 'none' disables thinking on qwen4-35b-a3b-loom). " +
+  "Pass optional reasoning_effort ('none'|'low'|'medium'|'high') to control thinking depth on models that support it (e.g. 'none' disables thinking on qwen4-35b-a3b-loom). Not every model accepts every level; a refusal names the argument. " +
   "If a model produces completion tokens but returns empty final content (e.g. reasoning consumed the output), ask returns isError:true with _meta.m5_code='empty_completion_output' (retryable:false, metered) while preserving structuredContent. " +
+  "Text only: ask takes no images. Send those as image_url parts to POST /v1/chat/completions, with a model that list_models marks as accepting images and a key with inference access (an ask-only key cannot use that route). " +
   "Use this liberally for bounded work to save cost and keep data local. " +
   "Call list_models for the live, content-blind ask.files capability state before using file " +
   "attachments. " +
@@ -90,6 +91,18 @@ const ASK_DESCRIPTION =
   "HOMESERVER_BLIND_CONTEXT_ROOTS to be configured (disabled by default); an ask-scope key also " +
   "needs an explicit per-key file-root grant. Secret, credential, VCS-internal and database " +
   "files are refused by a best-effort name and content backstop, so granted roots must be clean mirrors. A guest key supplying `files` is always rejected, never silently ignored.";
+
+/**
+ * INFER-801: how long an `ask` over an OAuth grant waits before it hands back a job id. Those callers
+ * are hosted MCP connectors, which give up at 60 s and lose the answer.
+ */
+export const ASK_WAIT_OAUTH_DEFAULT_SECONDS = 45;
+export const ASK_WAIT_MAX_SECONDS = 50;
+export const ASK_WAIT_PROPERTY = {
+  type: "integer", minimum: 1, maximum: ASK_WAIT_MAX_SECONDS,
+  description: "optional: if the answer is not ready after this many seconds, return isError:true with _meta.m5_code='answer_pending' and _meta.job_id " +
+    `instead of waiting; the call goes on and job_result returns the answer. Default ${ASK_WAIT_OAUTH_DEFAULT_SECONDS} for OAuth connectors, no limit for keys. Not with files`,
+} as const;
 
 /** INFER-525: one MCP call carrying several independent `ask` tasks. */
 export const ASK_BATCH_MAX_TASKS = 16;
@@ -717,6 +730,11 @@ export function toolDefs(
   }
   if (buildAskJobTools !== undefined && advertiseAskJobs(principal, userAgent, clientFeatures)) {
     base.push(...buildAskJobTools(askDef));
+    // INFER-801: offered only next to the job tools that fetch the answer. Set last, so the item
+    // schemas of ask_batch and submit_batch (built from askDef above) do not get it.
+    askDef.inputSchema = { ...askDef.inputSchema, properties: { ...(askDef.inputSchema["properties"] as Record<string, unknown>), wait_seconds: ASK_WAIT_PROPERTY } };
+    askDef.description += " If an answer takes too long for your client, ask may return isError:true with _meta.m5_code='answer_pending' and a job_id: " +
+      "the call is still running, so do not repeat it; fetch the answer with job_result (see wait_seconds).";
   }
   if (isCodeLoopOwner(principal)) base.push(...(codeLoopToolDefs() as McpToolDef[]));
   // INFER-594: owner-only read-only host observer snapshot; invisible to everyone else.
@@ -731,15 +749,39 @@ export function toolDefs(
 // ─── Model strength hints (substring-matched against the live model ids) ───────────────
 
 /**
+ * Served ids that take `image_url` parts in chat requests (INFER-814): exactly the ids whose
+ * deploy/specs entry has an `mmproj` or `image: true` (Loom), plus gemma4, which
+ * is configured with one in deploy/*.yaml. Text-only siblings (for example qwen38-27b-pi) are left out on purpose.
+ */
+export const IMAGE_INPUT_MODELS: ReadonlySet<string> = new Set([
+  "gemma4",
+  "inkling-2-mini",
+  "muse-glimmer-1.5-30b",
+  "muse-glimmer-1.5-30b-thinkingless",
+  "nemochonk-nano-95b-a7b-gufo",
+  "qwen4-27b",
+  "qwen4-35b-a3b",
+  "qwen4-35b-a3b-loom",
+]);
+
+/**
  * One-line capability hint per model. Matched on substrings of the model key so it survives
  * minor id/version drift (qwen3-coder-next-80b-mlx etc.) without a hardcoded id list.
  */
 function strengthHint(modelKey: string): string {
+  const levels = limitedReasoningEfforts(modelKey);
+  const strength = textStrengthHint(modelKey) + (levels ? `; reasoning_effort: ${levels.join(", ")} only` : "");
+  return IMAGE_INPUT_MODELS.has(modelKey)
+    ? `${strength}; accepts images as image_url parts in POST /v1/chat/completions, not in ask`
+    : strength;
+}
+
+function textStrengthHint(modelKey: string): string {
   const k = modelKey.toLowerCase();
   if (k.includes("vibethinker")) return "verifiable math, code, and STEM reasoning";
   if (k.includes("coder")) return "best for hard agentic coding";
   if (k.includes("mellum")) return "very fast, simple code completions";
-  if (k.includes("gemma")) return "general / multimodal-capable";
+  if (k.includes("gemma")) return "general";
   if (k.includes("qwen3") || k.includes("a3b")) return "general";
   return "general";
 }

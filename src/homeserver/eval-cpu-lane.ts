@@ -15,7 +15,7 @@
  * clear 503 when the host has too little free memory. Each response names the model and, when
  * its root-owned attestation is present, the GGUF sha256 and runtime commit it was served by.
  */
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 
 /** One CPU eval model: its gateway id and the UNIX socket its sidecar serves on. */
@@ -73,6 +73,14 @@ export function parseEvalCpuModels(raw: string | undefined, reserved: readonly s
 /** The sidecar socket for `model`, or null when it is not a CPU eval model. */
 export function evalCpuSocketPath(models: readonly EvalCpuModel[], model: string): string | null {
   return models.find((m) => m.id === model)?.socketPath ?? null;
+}
+
+/**
+ * Whether a sidecar is up (INFER-803). systemd removes its socket directory when the unit stops, so
+ * the socket's presence is enough; it says nothing about whether the model has finished loading.
+ */
+export function evalCpuRunning(socketPath: string): boolean {
+  return existsSync(socketPath);
 }
 
 /** Positive integer env setting with a default; anything else aborts startup. */

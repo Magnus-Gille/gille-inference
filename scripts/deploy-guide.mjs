@@ -485,13 +485,28 @@ export async function runGuide(argv, {
         phase = "deploying";
         record("deploying", approval ? { approval } : {});
         out("Driftsätter:");
+        let recordLine = false;
         const deployed = await deployScript(worktree, ["deploy", args.sha], {
           ...planned,
           HOMESERVER_OWNER_KEY: key,
-        }, { secret: key, onSpawn: state.addProcess });
+        }, {
+          secret: key,
+          onSpawn: state.addProcess,
+          echo: (line) => {
+            recordLine ||= line.includes("release-regressions-cli.mjs record");
+            out(`  │ ${line}`);
+          },
+        });
         if (deployed.code !== 0) throw new GuideError("DEPLOY_FAILED", live === "none" ? undefined : `Förra versionen: ${live}`);
         phase = "deployed";
         record("deployed");
+        // INFER-718: a release from before the deploy script printed this line still has to be recorded.
+        if (!recordLine) {
+          const at = new Date().toISOString().replace(/\.\d{3}Z$/, "Z");
+          const id = `gw-${at.replace(/[-:Z]/g, "").replace("T", "-")}-${args.sha.slice(0, 8)}`;
+          out("NEXT:");
+          out(`  node research/code-health-402/release-regressions-cli.mjs record --commit ${args.sha} --published-at ${at} --release-id ${id}`);
+        }
         out("Efterkontroll:");
         if ((await deployScript(worktree, ["verify"], publicEnv())).code !== 0) throw new GuideError("VERIFY_FAILED");
         if ((await readLive()) !== args.sha) throw new GuideError("VERIFY_FAILED", "Gatewayens version är inte den som driftsattes.");
@@ -504,6 +519,7 @@ export async function runGuide(argv, {
       throw error;
     }
     out(`✓ Klart: gatewayen kör ${args.sha}.${live === "none" ? "" : ` Förra versionen: ${live}.`}`);
+    out("Kvar att göra: anteckna driftsättningen i gateway-releases.json via en PR. Kommandot står efter NEXT ovan.");
     return 0;
   } finally {
     state.release();

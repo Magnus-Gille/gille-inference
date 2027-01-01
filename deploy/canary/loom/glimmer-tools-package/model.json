@@ -1,0 +1,113 @@
+{
+ "schema_version": 1,
+ "model": {
+  "id": "meta-models/Muse-Glimmer-1.5-30B",
+  "name": "Muse-Glimmer-1.5-30B (Loom port, GGUF, constraints)"
+ },
+ "programs": {
+  "source": {
+   "inputs": [
+    {
+     "path": "program/prepare.loom",
+     "data": [
+      "weights.loom",
+      "draft_weights.loom",
+      "llm_config.json"
+     ]
+    },
+    "program/constraint_request.loom",
+    "program/constraint_vocabulary.loom",
+    "program/constraint_host.loom",
+    "program/control.loom",
+    "program/storage.loom",
+    "program/service.loom"
+   ],
+   "libraries": [
+    "program/constraint_automaton.loom",
+    "program/constraint_device.loom",
+    "program/llm.loom"
+   ]
+  }
+ },
+ "services": {
+  "chat": {
+   "kind": "text",
+   "version": 1
+  }
+ },
+ "variants": {
+  "gguf": {
+   "services": {
+    "chat": {
+     "programs": [
+      "source"
+     ],
+     "config": {
+      "llm.card": true,
+      "llm.logits": false
+     },
+     "parameters": {
+      "model": {
+       "files": [
+        {
+         "path": "parameter/Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf",
+         "format": "gguf",
+         "origin": "@checkpoint/Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf"
+        }
+       ]
+      },
+      "draft": {
+       "files": [
+        {
+         "path": "parameter/dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf",
+         "format": "gguf",
+         "origin": "@checkpoint/dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf"
+        }
+       ]
+      }
+     },
+     "tokenizers": {
+      "text": "tokenizer.json"
+     }
+    }
+   }
+  }
+ },
+ "presets": {
+  "chat": {
+   "service": "chat",
+   "variant": "gguf",
+   "programs": "source",
+   "execution": {
+    "rows": 4,
+    "context_capacity": 524288,
+    "prefill_capacity": 1536,
+    "max_tokens": 4096,
+    "draft_depth": 7,
+    "max_sessions": 4,
+    "pending_requests": 32
+   }
+  },
+  "chat-64k": {
+   "service": "chat",
+   "variant": "gguf",
+   "programs": "source",
+   "execution": {
+    "rows": 4,
+    "context_capacity": 65536,
+    "prefill_capacity": 512,
+    "max_tokens": 4096,
+    "draft_depth": 7,
+    "max_sessions": 4,
+    "pending_requests": 32
+   }
+  }
+ },
+ "origins": {
+  "checkpoint": {
+   "kind": "hf",
+   "repository": "unsloth/Muse-Glimmer-1.5-30B-GGUF",
+   "revision": "3fd47b689ebdc2e160b537717cae869a85e1811a"
+  }
+ }
+}
