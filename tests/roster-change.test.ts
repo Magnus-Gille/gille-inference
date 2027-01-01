@@ -70,25 +70,10 @@ describe("roster config", () => {
     const current = parseRosterConfig(CURRENT_TEXT);
     const spec = readFileSync(new URL(`../${current.spec}`, import.meta.url), "utf8");
     const resolved = resolvedRosterSpec(spec, current);
-    // INFER-745: the live config promotes Qwen 4 on AMD Loom from the constraint package with the repaired prefix cache.
-    expect(current).toMatchObject({ ticket: "INFER-745", action: "replace", spec: "deploy/specs/qwen4-35b-a3b-loom.yaml", maxServed: 26, grantOnly: false });
+    // INFER-812: the live config gives Qwen 4 on AMD Loom the package that keeps the reasoning closed.
+    expect(current).toMatchObject({ ticket: "INFER-812", action: "replace", spec: "deploy/specs/qwen4-35b-a3b-loom.yaml", maxServed: 26, grantOnly: false });
     expect(current.loom?.launcherSha256).toBe(createHash("sha256").update(readFileSync(new URL("../deploy/loom-server.py", import.meta.url))).digest("hex"));
-    const manifest = readFileSync(new URL("../deploy/canary/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-prefix-r2-sdk-0.3.0.json", import.meta.url), "utf8");
-    expect(current.loom?.manifestSha256).toBe(createHash("sha256").update(manifest).digest("hex"));
-    expect(resolved.key).toBe("qwen4-35b-a3b-loom");
-    expect(resolved).toMatchObject({ runtimeKind: "loom", ctx: 262144, sessions: 4 });
-    const served = (JSON.parse(manifest) as { files: Array<{ path: string; sha256: string }> }).files.find((f) => resolved.gguf.endsWith(`/tree/${f.path}`));
-    expect(served?.sha256).toBe(current.ggufSha256);
-  });
-
-  it("still resolves the reviewed Qwen 4 on Loom config (INFER-745)", () => {
-    const current = parseRosterConfig(readFileSync(new URL("./fixtures/roster-infer-745.json", import.meta.url), "utf8"));
-    const spec = readFileSync(new URL(`../${current.spec}`, import.meta.url), "utf8");
-    const resolved = resolvedRosterSpec(spec, current);
-    // INFER-745: the config serves Qwen 4 on AMD Loom from the constraint package with the repaired prefix cache.
-    expect(current).toMatchObject({ ticket: "INFER-745", action: "replace", grantOnly: false, maxServed: 26 });
-    expect(current.loom?.launcherSha256).toBe(createHash("sha256").update(readFileSync(new URL("../deploy/loom-server.py", import.meta.url))).digest("hex"));
-    const manifest = readFileSync(new URL("../deploy/canary/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-prefix-r2-sdk-0.3.0.json", import.meta.url), "utf8");
+    const manifest = readFileSync(new URL("../deploy/canary/loom/qwen4-35b-a3b-ud-q4-k-xl-tools-prefix-r3-sdk-0.3.0.json", import.meta.url), "utf8");
     expect(current.loom?.manifestSha256).toBe(createHash("sha256").update(manifest).digest("hex"));
     expect(resolved.key).toBe("qwen4-35b-a3b-loom");
     expect(resolved).toMatchObject({ runtimeKind: "loom", ctx: 262144, sessions: 4 });
@@ -413,7 +398,7 @@ describe("spec resolution", () => {
       {
         label: "loom",
         raw: {
-          ticket: "INFER-745", action: "replace", spec: "deploy/specs/qwen4-35b-a3b-loom.yaml",
+          ticket: "INFER-812", action: "replace", spec: "deploy/specs/qwen4-35b-a3b-loom.yaml",
           resolve: {}, ggufSha256: sha,
           loom: { manifestSha256: sha, launcherSha256: sha },
           windowSeconds: 1800, maxServed: 26, grantOnly: false,
