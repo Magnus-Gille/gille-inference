@@ -35,6 +35,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self): self.reply(200, {})
     def do_POST(self):
         value = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        if "--model" in sys.argv and value["model"] != sys.argv[sys.argv.index("--model") + 1]: return self.reply(400, {})
         if FAIL_AT and len(value["questions"]) == FAIL_AT and len(value["state"]) > 20000: return self.reply(503, {})
         count = len(value["questions"]); each = len(value["state"]) // 3 + 40 * count
         if each > 8192: return self.reply(400, {})
@@ -59,6 +60,10 @@ class NimbleBenchTest(unittest.TestCase):
                                 capture_output=True, text=True, timeout=60)
         path = root / "out/summary.json"
         return result, json.loads(path.read_text()) if path.exists() else None
+
+    def reset(self):
+        shutil.rmtree(self.root / "scripts")
+        shutil.rmtree(self.root / "benchmarks")
 
     def script(self, path, text):
         path.write_text(f"#!/bin/sh\n{text}\n")
@@ -93,13 +98,25 @@ class NimbleBenchTest(unittest.TestCase):
         self.assertIn("--shared", summary["arms"]["loom"]["command"])
         self.assertIn('"runtime": "loom"', (self.root / "out/loom.jsonl").read_text())
 
+    def test_another_model_gets_its_own_name_in_the_request(self):
+        server = self.root / "third.py"
+        server.write_text(ADAPTER % ("0.6", 0))
+        extra = ("--extra-arm", f"other={sys.executable} {server} --model other-8b --port {{port}}", "--arm-model", "other=other-8b",
+                 "--arms", "llama.cpp,other")
+        result, summary = self.run_bench(self.root, extra=extra)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual([arm["model"] for arm in summary["arms"].values()], [bench.MODEL, "other-8b"])
+        self.assertIn('"model": "other-8b"', (self.root / "out/other.jsonl").read_text())
+
     def test_refuses_an_unknown_adapter_and_a_missing_program(self):
         result, _ = self.run_bench(self.root, extra=("--arms", "pytorch,loom"))
         self.assertIn("--arms must name", result.stderr)
+        self.reset()
+        result, _ = self.run_bench(self.root, extra=("--arm-model", "llama.cpp=other-8b"))
+        self.assertIn("--arm-model must name", result.stderr)
         for extra, message in (("loom=/gone --port {port}", "not an absolute path to a program"), ("loom=/bin/true", "with {port} in it"),
                                ("pytorch=/bin/true {port}", "a new name")):
-            shutil.rmtree(self.root / "scripts")
-            shutil.rmtree(self.root / "benchmarks")
+            self.reset()
             result, summary = self.run_bench(self.root, extra=("--extra-arm", extra))
             self.assertIn(message, result.stderr)
             self.assertIsNone(summary)

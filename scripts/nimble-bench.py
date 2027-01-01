@@ -10,7 +10,8 @@ and starts the next. It changes no roster entry and sends nothing to the gateway
 A third server can take part with `--extra-arm loom='/absolute/launcher --port {port}'`. It must answer
 GET /health and POST /v1/systemone like the adapters do. `--arms` picks which ones run, in that order;
 the first that answers the test set is what the others are compared with. Three adapters need a longer
-window than two, or a lower `--arm-seconds`. Never put a secret in the command: it is stored in the summary.
+window than two, or a lower `--arm-seconds`. To compare another decision model (INFER-823), add it as such an
+arm, with `--arm-model NAME=ID` if its server checks the model name. Never put a secret in the command: it is stored in the summary.
 
 `--check` tests the paths and the Python environment and stops; run it before the window opens.
 `summary.json` is written after every step, and one failing adapter does not stop the others. Answers go to `<arm>.jsonl`, in the format that
@@ -172,7 +173,7 @@ def questions(count: int) -> dict[str, dict[str, Any]]:
 
 
 def speed(port: int, filler: str, calls: int, cell_seconds: float, arm_seconds: float, lengths: dict[tuple[int, int], int],
-          rows: list[dict[str, Any]], save: Callable[[], None]) -> None:
+          rows: list[dict[str, Any]], save: Callable[[], None], model: str = MODEL) -> None:
     """Every call has its own first words, so no arm can reuse the state of an earlier call. The first arm
     fills `lengths`, and the others get the same texts even if they count tokens in another way."""
     serial = 0
@@ -181,7 +182,7 @@ def speed(port: int, filler: str, calls: int, cell_seconds: float, arm_seconds: 
     def ask(characters: int, count: int) -> tuple[dict[str, Any], float]:
         nonlocal serial
         serial += 1
-        value, elapsed = post(port, {"model": MODEL, "state": f"Ärende {serial}. {filler[:characters]}", "questions": questions(count)})
+        value, elapsed = post(port, {"model": model, "state": f"Ärende {serial}. {filler[:characters]}", "questions": questions(count)})
         return value["usage"], elapsed
 
     def prompt_tokens(characters: int, count: int) -> float:
@@ -220,19 +221,19 @@ def speed(port: int, filler: str, calls: int, cell_seconds: float, arm_seconds: 
             save()
 
 
-def answer_test_set(port: int, raw: bytes, runtime: str, out: Path) -> dict[str, dict[str, float]]:
+def answer_test_set(port: int, raw: bytes, runtime: str, out: Path, model: str = MODEL) -> dict[str, dict[str, float]]:
     answers: dict[str, dict[str, float]] = {}
     set_hash = hashlib.sha256(raw).hexdigest()
     with out.open("x", encoding="utf-8") as output:
         for domain in json.loads(raw)["domains"]:
             for case in domain["cases"]:
-                value, elapsed = post(port, {"model": MODEL, "state": case["state"], "questions": domain["questions"]})
+                value, elapsed = post(port, {"model": model, "state": case["state"], "questions": domain["questions"]})
                 for name in domain["questions"]:
                     answer = value["answers"][name]
                     probabilities = ({"false": 1 - answer["noul"], "true": answer["noul"]} if answer["type"] == "noul"
                                      else answer["probabilities"])
                     answers[f"{case['id']}.{name}"] = probabilities
-                    output.write(json.dumps({"setSha256": set_hash, "model": MODEL, "runtime": runtime, "mode": "joint",
+                    output.write(json.dumps({"setSha256": set_hash, "model": model, "runtime": runtime, "mode": "joint",
                                              "caseId": case["id"], "question": name, "probabilities": probabilities,
                                              "callMs": round(elapsed)}, ensure_ascii=False) + "\n")
     return answers
@@ -312,6 +313,13 @@ def extra_arm(text: str) -> tuple[str, list[str]]:
     return name, words
 
 
+def arm_model(text: str) -> tuple[str, str]:
+    name, _, model = text.partition("=")
+    if not name or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", model):
+        raise argparse.ArgumentTypeError("must be name=model-id")
+    return name, model
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--runtime-python", required=True, type=Path)
@@ -325,6 +333,8 @@ def main() -> None:
     parser.add_argument("--cell-seconds", type=float, default=15, help="stop a cell after this long, but not before three calls")
     parser.add_argument("--arm-seconds", type=float, default=720, help="start no new cell of an adapter after this long")
     parser.add_argument("--extra-arm", type=extra_arm, action="append", default=[], metavar="NAME=COMMAND")
+    parser.add_argument("--arm-model", type=arm_model, action="append", default=[], metavar="NAME=ID",
+                        help=f"model name to send to that --extra-arm; default: {MODEL}")
     parser.add_argument("--arms", help="comma list of the adapters to run; default: all")
     parser.add_argument("--check", action="store_true", help="only test that everything is in place")
     args = parser.parse_args()
@@ -332,6 +342,12 @@ def main() -> None:
     chosen = known if args.arms is None else args.arms.split(",")
     if len(set(known)) != len(known) or len(set(chosen)) != len(chosen) or not set(chosen) <= set(known):
         parser.error(f"--arms must name each adapter at most once, from: {', '.join(known)}")
+    models = dict(args.arm_model)
+    if len(models) != len(args.arm_model) or not set(models) <= {name for name, _ in args.extra_arm}:
+        parser.error("--arm-model must name each --extra-arm at most once")
+    for name in chosen:
+        if name not in ADAPTERS and name not in models:
+            print(f"{name}: results are labelled {MODEL}; use --arm-model for another model", file=sys.stderr)
     found = problems(args)
     if args.check and not found:
         found = [problem for problem in (python_problem(args.runtime_python, args.checkpoint, args.out / "cache", "pytorch" in chosen),) if problem]
@@ -365,22 +381,23 @@ def main() -> None:
     for name in chosen:
         command = arms[name]
         print(name, flush=True)
-        arm: dict[str, Any] = {"command": command, "speed": []}
+        model = models.get(name, MODEL)
+        arm: dict[str, Any] = {"command": command, "model": model, "speed": []}
         summary["arms"][name] = arm
         try:
             arm["host_missing_before_mib"] = memory.wait_until_released()
             memory.reset()
             child, load_seconds = start(command, args.port, args.out / f"{name}.log", args.out / "cache")
             try:
-                _, first_ms = post(args.port, {"model": MODEL, "state": filler[:600], "questions": questions(3)})
+                _, first_ms = post(args.port, {"model": model, "state": filler[:600], "questions": questions(3)})
                 arm.update({"load_seconds": round(load_seconds, 1), "first_call_ms": round(first_ms, 1)})
                 # The test set first: it decides more than the speed table if the window ends early.
-                answers[name] = answer_test_set(args.port, raw, name, args.out / f"{name}.jsonl")
+                answers[name] = answer_test_set(args.port, raw, name, args.out / f"{name}.jsonl", model)
                 reference = summary["reference"] = summary["reference"] or name
                 if name != reference:
                     summary["comparisons"][name] = compare(answers[reference], answers[name])
                 save()
-                speed(args.port, filler, args.calls, args.cell_seconds, args.arm_seconds, lengths, arm["speed"], save)
+                speed(args.port, filler, args.calls, args.cell_seconds, args.arm_seconds, lengths, arm["speed"], save, model)
                 if child.poll() is not None:
                     raise RuntimeError(f"the adapter stopped with code {child.returncode} during the measurement")
             finally:
