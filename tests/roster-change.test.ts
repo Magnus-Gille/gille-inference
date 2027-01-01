@@ -71,7 +71,7 @@ describe("roster config", () => {
     const spec = readFileSync(new URL(`../${current.spec}`, import.meta.url), "utf8");
     const resolved = resolvedRosterSpec(spec, current);
     // INFER-791: the live config adds Glimmer 1.5 Thinkingless on AMD Loom from its constraint package.
-    expect(current).toMatchObject({ ticket: "INFER-791", action: "add", spec: "deploy/specs/muse-glimmer-1.5-30b-thinkingless-loom.yaml", maxServed: 27, grantOnly: false });
+    expect(current).toMatchObject({ ticket: "INFER-791", action: "add", spec: "deploy/specs/muse-glimmer-1.5-30b-thinkingless-loom.yaml", maxServed: 26, grantOnly: false });
     expect(current.loom?.launcherSha256).toBe(createHash("sha256").update(readFileSync(new URL("../deploy/loom-server.py", import.meta.url))).digest("hex"));
     const manifest = readFileSync(new URL("../deploy/canary/loom/muse-glimmer-1.5-30b-thinkingless-q4-k-m-tools-prefix-sdk-0.3.0.json", import.meta.url), "utf8");
     expect(current.loom?.manifestSha256).toBe(createHash("sha256").update(manifest).digest("hex"));
