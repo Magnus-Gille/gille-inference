@@ -1,0 +1,8 @@
+{
+  "name": "loom-constraint-compiler",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "scripts": { "build": "tsc", "check": "node check-cases.mjs" },
+  "devDependencies": { "@types/node": "^22", "typescript": "^5.9" }
+}

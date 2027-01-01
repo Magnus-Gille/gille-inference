@@ -1,0 +1,337 @@
+diff --git a/a/model.json b/b/model.json
+index 5436874..337cdb0 100644
+--- a/a/model.json
++++ b/b/model.json
+@@ -2,7 +2,7 @@
+  "schema_version": 1,
+  "model": {
+   "id": "meta-models/Muse-Glimmer-1.5-30B",
+-  "name": "Muse-Glimmer-1.5-30B (Loom port, GGUF)"
++  "name": "Muse-Glimmer-1.5-30B (Loom port, GGUF, constraints)"
+  },
+  "programs": {
+   "source": {
+@@ -15,11 +15,16 @@
+       "llm_config.json"
+      ]
+     },
++    "program/constraint_request.loom",
++    "program/constraint_vocabulary.loom",
++    "program/constraint_host.loom",
+     "program/control.loom",
+     "program/storage.loom",
+     "program/service.loom"
+    ],
+    "libraries": [
++    "program/constraint_automaton.loom",
++    "program/constraint_device.loom",
+     "program/llm.loom"
+    ]
+   }
+diff --git a/a/program/control.loom b/b/program/control.loom
+index f7dd7d0..ecd446b 100644
+--- a/a/program/control.loom
++++ b/b/program/control.loom
+@@ -12,6 +12,16 @@ func.decl import("json") @unescape(%source: buffer, %offset: i64, %length: i64,
+ 
+ func.decl import("tools") @parse_xml(%schemas: buffer, %response: buffer, %truncated: i64) -> (buffer)
+ 
++func.decl @glimmer15_constraint_options(%configuration: buffer, %request: buffer, %nonce: i64) -> (buffer)
++
++func.decl @glimmer15_constraint_bind(%state: buffer, %row: i32, %options: buffer)
++
++func.decl @glimmer15_constraint_encode(%control_state: buffer, %metadata: buffer, %plan: buffer, %first_count: i32, %meta_len: i64, %input_len: i64) -> (i64, i64)
++
++func.decl pure @glimmer15_constraint_control_bytes() -> (offset)
++
++func.decl pure @glimmer15_constraint_transfer_bytes() -> (offset)
++
+ func.decl import("runner") @execute_5(%stage: i32, %b0: hal.buffer, %b1: hal.buffer, %b2: hal.buffer, %b3: hal.buffer, %b4: hal.buffer) -> (i64)
+ 
+ func.decl import("runner") @execute_7(%stage: i32, %b0: hal.buffer, %b1: hal.buffer, %b2: hal.buffer, %b3: hal.buffer, %b4: hal.buffer, %b5: hal.buffer, %b6: hal.buffer) -> (i64)
+@@ -340,7 +350,8 @@ func.def public @request_options(%defaults: buffer, %request: buffer, %nonce: i6
+   view.store %nonce32, %view[3] : i32, view<8xi32>
+   %fields, %type, %count = func.call @members(%request) : (buffer) -> (buffer, i32, i64)
+   func.call @apply_sampling(%record, %request, %fields, %count) : (buffer, buffer, buffer, i64)
+-  func.return %record : buffer
++  %extended = func.call @glimmer15_constraint_options(%record, %request, %nonce) : (buffer, buffer, i64) -> (buffer)
++  func.return %extended : buffer
+ }
+ 
+ // The sampling fields among the members %fields (%count of them) of an object in %request, written into the 32-byte %record.
+@@ -501,6 +512,7 @@ func.def public @bind_request(%state: buffer, %row: i32, %options: buffer) {
+       view.store %c0_i32, %tail[3] : i32, view<4xi32>
+     }
+   }
++  func.call @glimmer15_constraint_bind(%state, %row, %options) : (buffer, i32, buffer)
+   func.return
+ }
+ 
+@@ -3122,13 +3134,28 @@ func.def public @resize_state(%old_state: buffer, %rows: i64) -> (buffer, buffer
+   %bounded_rows = scalar.assume %rows [range(%rows, 1, 1048576)] : i64
+   %row_count = index.cast %bounded_rows : i64 to index
+   %table = index.scale %row_count, %record_bytes : index, offset -> offset
+-  %wanted = index.add %header, %table : offset
++  %new_ctrl_base = index.add %header, %table : offset
++  %ctrl_bytes = func.call pure @glimmer15_constraint_control_bytes() : () -> (offset)
++  %new_xfer_base = index.add %new_ctrl_base, %ctrl_bytes : offset
++  %xfer_bytes = func.call pure @glimmer15_constraint_transfer_bytes() : () -> (offset)
++  %wanted = index.add %new_xfer_base, %xfer_bytes : offset
+   %old_length = buffer.length %old_state
+   %grow = index.cmp ugt, %wanted, %old_length : offset
+   %state = scf.if %grow -> (buffer) {
+     %grown = buffer.alloca<private> align(8) %wanted : buffer
+     buffer.fill %c0_fill, %grown[%origin], %wanted : i32
+-    buffer.copy %old_state[%origin], %grown[%origin], %old_length
++    %offs_at = index.constant 1976 : offset
++    %old_offs = buffer.view %old_state[%offs_at] : buffer -> view<3xi64>
++    %old_ctrl64 = view.load %old_offs[1] : view<3xi64> -> i64
++    %old_ctrl_b = scalar.assume %old_ctrl64 [range(%old_ctrl64, 2048, 2147483647)] : i64
++    %old_ctrl = index.cast %old_ctrl_b : i64 to offset
++    buffer.copy %old_state[%origin], %grown[%origin], %old_ctrl
++    buffer.copy %old_state[%old_ctrl], %grown[%new_ctrl_base], %ctrl_bytes
++    %new_offs = buffer.view %grown[%offs_at] : buffer -> view<3xi64>
++    %new_ctrl64 = index.cast %new_ctrl_base : offset to i64
++    %new_xfer64 = index.cast %new_xfer_base : offset to i64
++    view.store %new_ctrl64, %new_offs[1] : i64, view<3xi64>
++    view.store %new_xfer64, %new_offs[2] : i64, view<3xi64>
+     scf.yield %grown : buffer
+   } else {
+     scf.yield %old_state : buffer
+@@ -4361,6 +4388,18 @@ func.def @ch_calls_text(%response: buffer) -> (buffer) {
+   func.return %result : buffer
+ }
+ 
++// Exact suffix match for ATEM 1.5 recipient headers (so tools named self_check / user_info
++// are not misclassified as to=self / to=user).
++func.def @ch_ends_with(%response: buffer, %begin: offset, %end: offset, %needle: buffer) -> (i1) {
++  %nlen = buffer.length %needle
++  %found = func.call @find(%response, %begin, %end, %needle) : (buffer, offset, offset, buffer) -> (offset)
++  %hit = index.cmp ult, %found, %end : offset
++  %after = index.add %found, %nlen : offset
++  %at_end = index.cmp eq, %after, %end : offset
++  %exact = scalar.andi %hit, %at_end : i1
++  func.return %exact : i1
++}
++
+ // Output state after a complete header (" to=<recipient>"): 2 reasoning (to=self), 4 a tool call (any recipient
+ // other than self, commentary and user), 3 visible text (to=user, to=commentary or no recipient).
+ func.def @ch_header_state(%response: buffer, %begin: offset, %end: offset) -> (i64) {
+@@ -4371,10 +4410,10 @@ func.def @ch_header_state(%response: buffer, %begin: offset, %end: offset) -> (i
+   %self = global.load @t_to_self : buffer
+   %user = global.load @t_to_user : buffer
+   %to = global.load @t_to : buffer
+-  %is_self = func.call @ch_contains(%response, %begin, %end, %self) : (buffer, offset, offset, buffer) -> (i1)
+-  %is_user = func.call @ch_contains(%response, %begin, %end, %user) : (buffer, offset, offset, buffer) -> (i1)
++  %is_self = func.call @ch_ends_with(%response, %begin, %end, %self) : (buffer, offset, offset, buffer) -> (i1)
++  %is_user = func.call @ch_ends_with(%response, %begin, %end, %user) : (buffer, offset, offset, buffer) -> (i1)
+   %commentary = global.load @a15_to_commentary : buffer
+-  %is_commentary = func.call @ch_contains(%response, %begin, %end, %commentary) : (buffer, offset, offset, buffer) -> (i1)
++  %is_commentary = func.call @ch_ends_with(%response, %begin, %end, %commentary) : (buffer, offset, offset, buffer) -> (i1)
+   %not_commentary = scalar.cmpi eq, %is_commentary, %false : i1
+   %has_to = func.call @ch_contains(%response, %begin, %end, %to) : (buffer, offset, offset, buffer) -> (i1)
+   %not_user = scalar.cmpi eq, %is_user, %false : i1
+@@ -4599,7 +4638,9 @@ func.def public @encode_epoch(%control_state: buffer, %plan: buffer, %inputs: bu
+   %transfer_offset = index.constant 8 : offset
+   %transfers = buffer.view %state[%transfer_offset] : buffer -> view<2x5xi64>
+   view.store %input_length, %transfers[1, 4] : i64, view<2x5xi64>
+-  func.return %count, %state, %transfer_begin, %transfer_length : i32, buffer, i64, i64
++  %meta_len = view.load %transfers[0, 4] : view<2x5xi64> -> i64
++  %c_begin, %c_length = func.call @glimmer15_constraint_encode(%state, %metadata, %plan, %first_count, %meta_len, %input_length) : (buffer, buffer, buffer, i32, i64, i64) -> (i64, i64)
++  func.return %count, %state, %c_begin, %c_length : i32, buffer, i64, i64
+ }
+ 
+ // Verified epochs: semantic progress comes from device acceptance (records of 10 i32:
+diff --git a/a/program/llm.loom b/b/program/llm.loom
+index 024a2cc..219981b 100644
+--- a/a/program/llm.loom
++++ b/b/program/llm.loom
+@@ -57883,6 +57883,18 @@ config.decl @llm.tokens : %value: index where [range(%value, 1, 8192)]
+ 
+ config.decl @llm.pool : %value: index where [range(%value, 16, 2147483584)]
+ 
++func.decl readonly @glimmer15_constrained(%metadata: buffer) -> (i1)
++
++kernel.decl @g_constraint_states_advance(%spans: index) launch(%spans_arg: index, %metadata: buffer, %states: buffer)
++
++kernel.decl @g_constraint_states_verify(%live: index) launch(%spans_arg: index, %rows_arg: index, %tokens_arg: index, %metadata: buffer, %ids: buffer, %tree: buffer, %states: buffer)
++
++kernel.decl @g_constraint_mask(%live_rows: index) launch(%rows_arg: index, %metadata: buffer, %states: buffer, %logits: buffer)
++
++kernel.decl @g_constraint_commit_advance(%spans: index) launch(%spans_arg: index, %metadata: buffer, %outputs: buffer)
++
++kernel.decl @g_constraint_commit_verify(%spans: index) launch(%spans_arg: index, %metadata: buffer, %results: buffer)
++
+ command.def public @llm_advance() launch(%weights: buffer, %features: buffer, %metadata: buffer, %origins: buffer, %arena: buffer, %tokens: buffer, %outputs: buffer) {
+   %t = config.get @llm.tokens : index
+   %c5_mm = index.constant 9 : index
+@@ -75336,8 +75348,21 @@ command.def public @llm_advance() launch(%weights: buffer, %features: buffer, %m
+     }
+   }
+   kernel.launch @g_hist_penalize[%spans](%spans, %t, %metadata, %tokens, %origins, %arena, %logits) : [index](index, index, buffer, buffer, buffer, buffer, buffer)
++  %cstate_b = index.constant 144 : offset
++  %cstate_sz = index.scale %spans, %cstate_b : index, offset -> offset
++  %cstates = buffer.alloca<global> align(256) %cstate_sz : buffer
++  %c_no_rows = index.constant 0 : index
++  %c_adv0 = func.call readonly @glimmer15_constrained(%metadata) : (buffer) -> (i1)
++  %c_adv_spans0 = scf.select %c_adv0, %spans, %c_no_rows : index
++  kernel.launch @g_constraint_states_advance[%c_adv_spans0](%spans, %metadata, %cstates) : [index](index, buffer, buffer)
++  %c_adv1 = func.call readonly @glimmer15_constrained(%metadata) : (buffer) -> (i1)
++  %c_adv_spans1 = scf.select %c_adv1, %spans, %c_no_rows : index
++  kernel.launch @g_constraint_mask[%c_adv_spans1](%spans, %metadata, %cstates, %logits) : [index](index, buffer, buffer, buffer)
+   kernel.launch @g_head_topk[%spans](%spans, %metadata, %logits, %partials) : [index](index, buffer, buffer, buffer)
+   kernel.launch @g_head_select[%spans](%spans, %metadata, %partials, %logits, %outputs) : [index](index, buffer, buffer, buffer, buffer)
++  %c_adv2 = func.call readonly @glimmer15_constrained(%metadata) : (buffer) -> (i1)
++  %c_adv_spans2 = scf.select %c_adv2, %spans, %c_no_rows : index
++  kernel.launch @g_constraint_commit_advance[%c_adv_spans2](%spans, %metadata, %outputs) : [index](index, buffer, buffer)
+   // Opt-in logits readback: folded away unless the card config sets llm.logits (default stages are identical without it).
+   %logits_on = config.get @llm.logits : i1
+   scf.if %logits_on {
+@@ -91871,9 +91896,23 @@ command.def public @llm_verify() launch(%weights: buffer, %features: buffer, %me
+   }
+   kernel.launch @g_hist[%spans](%spans, %t, %metadata, %tokens, %origins, %arena) : [index](index, index, buffer, buffer, buffer, buffer)
+   kernel.launch @g_penalize[%rows](%rows, %rows_meta, %origins, %arena, %vlogits) : [index](index, buffer, buffer, buffer, buffer)
++  %cstate_vb = index.constant 144 : offset
++  %cstate_vsz = index.scale %rows, %cstate_vb : index, offset -> offset
++  %cstates_v = buffer.alloca<global> align(256) %cstate_vsz : buffer
++  %cv_zero = index.constant 0 : index
++  %cv_one = index.constant 1 : index
++  %c_ver0 = func.call readonly @glimmer15_constrained(%metadata) : (buffer) -> (i1)
++  %c_ver_live = scf.select %c_ver0, %cv_one, %cv_zero : index
++  kernel.launch @g_constraint_states_verify[%c_ver_live](%spans, %rows, %t, %metadata, %tokens, %tree, %cstates_v) : [index](index, index, index, buffer, buffer, buffer, buffer)
++  %c_ver1 = func.call readonly @glimmer15_constrained(%metadata) : (buffer) -> (i1)
++  %c_ver_rows = scf.select %c_ver1, %rows, %cv_zero : index
++  kernel.launch @g_constraint_mask[%c_ver_rows](%rows, %metadata, %cstates_v, %vlogits) : [index](index, buffer, buffer, buffer)
+   kernel.launch @g_head_topk[%rows](%rows, %rows_meta, %vlogits, %vpartials) : [index](index, buffer, buffer, buffer)
+   kernel.launch @g_head_select[%rows](%rows, %rows_meta, %vpartials, %vlogits, %predictions) : [index](index, buffer, buffer, buffer, buffer)
+   kernel.launch @g_spec_accept(%spans, %rows, %t, %metadata, %tokens, %predictions, %results, %committed, %replay, %tree, %paths) : (index, index, index, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
++  %c_ver2 = func.call readonly @glimmer15_constrained(%metadata) : (buffer) -> (i1)
++  %c_ver_spans = scf.select %c_ver2, %spans, %cv_zero : index
++  kernel.launch @g_constraint_commit_verify[%c_ver_spans](%spans, %metadata, %results) : [index](index, buffer, buffer)
+   scf.if %not_gated {
+     kernel.launch @g_tree_commit[%spans](%spans, %t, %context, %pool, %metadata, %paths, %tokens, %origins, %arena, %features) : [index](index, index, index, index, buffer, buffer, buffer, buffer, buffer, buffer)
+   }
+diff --git a/a/program/prepare.loom b/b/program/prepare.loom
+index 1976916..e6fa17a 100644
+--- a/a/program/prepare.loom
++++ b/b/program/prepare.loom
+@@ -39,6 +39,13 @@ global.rodata.def @pool_key = bytes("6c6c6d2e706f6f6c")
+ global.rodata.def @logit_slots_key = bytes("6c6c6d2e6c6f6769745f736c6f7473")
+ // logits:end
+ 
++// "llm.constraint_origin": byte offset of the constraint region in Allocation 2 (%metadata, INFER-790).
++global.rodata.def @constraint_origin_key = bytes("6c6c6d2e636f6e73747261696e745f6f726967696e")
++
++func.decl pure @glimmer15_constraint_control_bytes() -> (offset)
++
++func.decl pure @glimmer15_constraint_transfer_bytes() -> (offset)
++
+ // "llm_verify", "llm_dflash_warm", "llm_dflash_propose", "llm.width", "llm.gated", "llm.epoch_spans", "llm.epoch_tokens"
+ global.rodata.def @verify_root = bytes("6c6c6d5f766572696679")
+ 
+@@ -117,12 +124,17 @@ func.def public @prepare(%prefill: i64, %context: i64, %pool: i64, %rows: i64, %
+   %stage_bytes = index.scale %stage_slots, %c4_off : index, offset -> offset
+   %header_bytes = index.constant 128 : offset
+   %control_bytes = index.constant 2048 : offset
+-  // Then one 32-byte sampling record per resident row (control.loom @bind_request).
++  // Then one 32-byte sampling record per resident row (control.loom @bind_request),
++  // followed by the host constraint control area and expanded transfer table (INFER-790).
+   %bounded_rows = scalar.assume %rows [range(%rows, 1, 1048576)] : i64
+   %row_count = index.cast %bounded_rows : i64 to index
+   %record_bytes = index.constant 32 : offset
+   %sampling_bytes = index.scale %row_count, %record_bytes : index, offset -> offset
+-  %state_bytes = index.add %control_bytes, %sampling_bytes : offset
++  %constraint_control_base = index.add %control_bytes, %sampling_bytes : offset
++  %constraint_ctrl_bytes = func.call pure @glimmer15_constraint_control_bytes() : () -> (offset)
++  %constraint_transfer_base = index.add %constraint_control_base, %constraint_ctrl_bytes : offset
++  %constraint_xfer_bytes = func.call pure @glimmer15_constraint_transfer_bytes() : () -> (offset)
++  %state_bytes = index.add %constraint_transfer_base, %constraint_xfer_bytes : offset
+   %state = buffer.alloca<private> align(8) %state_bytes : buffer
+   buffer.fill %c0_i32, %state[%origin], %state_bytes : i32
+   %stage_view = buffer.view %state[%header_bytes] : buffer -> view<[%count]xi32>
+@@ -150,6 +162,30 @@ func.def public @prepare(%prefill: i64, %context: i64, %pool: i64, %rows: i64, %
+   %logit_slots_key = global.load @logit_slots_key : buffer
+   // logits:end
+   %shape_view = buffer.view %shapes[%origin] : buffer -> view<[%count]x2xi64>
++  // Pre-compute span_capacity so every advance/verify stage receives the exact llm.constraint_origin.
++  %pre_spans = scf.for %i = [%c0 to %count step %c1](%prev = %c0_i64 : i64) -> (i64) {
++    %sp = view.load %shape_view[%i, 1] : view<[%count]x2xi64> -> i64
++    %more = scalar.cmpi ugt, %sp, %prev : i64
++    %nxt = scf.select %more, %sp, %prev : i64
++    scf.yield %nxt : i64
++  }
++  %c16_m = scalar.constant 16 : i64
++  %c56_m = scalar.constant 56 : i64
++  %c255_m = scalar.constant 255 : i64
++  %c256_m = scalar.constant 256 : i64
++  %plan_m = scalar.muli %pre_spans, %c56_m : i64
++  %base_m = scalar.addi %c16_m, %plan_m : i64
++  %bias_m = scalar.addi %base_m, %c255_m : i64
++  %slots_m = scalar.divui %bias_m, %c256_m : i64
++  %constraint_origin = scalar.muli %slots_m, %c256_m : i64
++  %constraint_origin_key = global.load @constraint_origin_key : buffer
++  %coffs_at = index.constant 1976 : offset
++  %coffs_view = buffer.view %state[%coffs_at] : buffer -> view<3xi64>
++  %ctrl_base64 = index.cast %constraint_control_base : offset to i64
++  %xfer_base64 = index.cast %constraint_transfer_base : offset to i64
++  view.store %constraint_origin, %coffs_view[0] : i64, view<3xi64>
++  view.store %ctrl_base64, %coffs_view[1] : i64, view<3xi64>
++  view.store %xfer_base64, %coffs_view[2] : i64, view<3xi64>
+   %maximum, %span_capacity = scf.for %i = [%c0 to %count step %c1](%previous = %c0_i64 : i64, %previous_spans = %c0_i64 : i64) -> (i64, i64) {
+     %tokens = view.load %shape_view[%i, 0] : view<[%count]x2xi64> -> i64
+     %spans = view.load %shape_view[%i, 1] : view<[%count]x2xi64> -> i64
+@@ -159,6 +195,7 @@ func.def public @prepare(%prefill: i64, %context: i64, %pool: i64, %rows: i64, %
+     func.call @config_i64(%stage, %pool_key, %pool) : (i32, buffer, i64)
+     func.call @config_i64(%stage, %tokens_key, %tokens) : (i32, buffer, i64)
+     func.call @config_i64(%stage, %spans_key, %spans) : (i32, buffer, i64)
++    func.call @config_i64(%stage, %constraint_origin_key, %constraint_origin) : (i32, buffer, i64)
+     // logits:begin
+     scf.if %logits_cfg {
+       %logit_slots = scalar.minsi %spans, %rows : i64
+@@ -267,6 +304,7 @@ func.def public @prepare(%prefill: i64, %context: i64, %pool: i64, %rows: i64, %
+       func.call @config_i64(%vstage, %spans_key, %spans) : (i32, buffer, i64)
+       func.call @config_i64(%vstage, %width_key, %width) : (i32, buffer, i64)
+       func.call @config_i64(%vstage, %gated_key, %gated_off) : (i32, buffer, i64)
++      func.call @config_i64(%vstage, %constraint_origin_key, %constraint_origin) : (i32, buffer, i64)
+       func.call @parameter(%vstage, %c0_i32, %c0_source, %checkpoint, %policy) : (i32, i32, i32, i32, buffer)
+       view.store %vstage, %verify_view[%i] : i32, view<[%count]xi32>
+       %wstage = func.call @stage(%warm_root, %tag) : (buffer, i64) -> (i32)
+@@ -300,6 +338,7 @@ func.def public @prepare(%prefill: i64, %context: i64, %pool: i64, %rows: i64, %
+         func.call @config_i64(%gvstage, %spans_key, %spans) : (i32, buffer, i64)
+         func.call @config_i64(%gvstage, %width_key, %width) : (i32, buffer, i64)
+         func.call @config_i64(%gvstage, %gated_key, %gated_on) : (i32, buffer, i64)
++        func.call @config_i64(%gvstage, %constraint_origin_key, %constraint_origin) : (i32, buffer, i64)
+         func.call @parameter(%gvstage, %c0_i32, %c0_source, %checkpoint, %policy) : (i32, i32, i32, i32, buffer)
+         %gate_shift = scalar.constant 8 : i32
+         %gv_high = scalar.shli %gvstage, %gate_shift : i32
+diff --git a/a/program/storage.loom b/b/program/storage.loom
+index bf8c989..63b4fe8 100644
+--- a/a/program/storage.loom
++++ b/b/program/storage.loom
+@@ -81,17 +81,23 @@ func.def public @llm_storage(%maximum: i64, %span_capacity: i64, %context: i64,
+   %span_floor = scalar.muli %span_capacity, %c4_i64 : i64
+   %feedback_bytes = scalar.maxui %residual_bytes, %span_floor : i64
+   %header_bytes = scalar.constant 16 : i64
+-  // per span: the 36-byte plan record, a 4-byte table entry (M-RoPE offsets) and a 16-byte penalty record
++  // per span: the 36-byte plan record, a 4-byte table entry (M-RoPE offsets) and a 16-byte penalty record,
++  // followed by the 256-byte-aligned Glimmer 1.5 constraint region (6,419,456 bytes, INFER-790).
+   %record_bytes = scalar.constant 56 : i64
+   %plan_bytes = scalar.muli %span_capacity, %record_bytes : i64
+-  %metadata_bytes = scalar.addi %header_bytes, %plan_bytes : i64
++  %metadata_base = scalar.addi %header_bytes, %plan_bytes : i64
++  %meta_biased = scalar.addi %metadata_base, %alignment_bias : i64
++  %meta_slots = scalar.divui %meta_biased, %slot_stride : i64
++  %constraint_origin = scalar.muli %meta_slots, %slot_stride : i64
++  %constraint_bytes = scalar.constant 6419456 : i64
++  %metadata_bytes = scalar.addi %constraint_origin, %constraint_bytes : i64
+   %c2 = index.constant 2 : index
+   %c3 = index.constant 3 : index
+   %c4 = index.constant 4 : index
+   %c5 = index.constant 5 : index
+   func.call @allocation(%allocations, %c0, %feedback_bytes, %c0_i64) : (buffer, index, i64, i64)
+   func.call @allocation(%allocations, %c1, %arena_bytes, %c0_i64) : (buffer, index, i64, i64)
+-  func.call @allocation(%allocations, %c2, %metadata_bytes, %c0_i64) : (buffer, index, i64, i64)
++  func.call @allocation(%allocations, %c2, %metadata_bytes, %metadata_bytes) : (buffer, index, i64, i64)
+   func.call @allocation(%allocations, %c3, %table_bytes, %c0_i64) : (buffer, index, i64, i64)
+   func.call @allocation(%allocations, %c4, %token_bytes, %c0_i64) : (buffer, index, i64, i64)
+   func.call @allocation(%allocations, %c5, %span_floor, %c0_i64) : (buffer, index, i64, i64)

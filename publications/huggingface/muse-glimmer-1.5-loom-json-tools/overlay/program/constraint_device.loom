@@ -1,0 +1,923 @@
+// Device-side per-row output constraints for Glimmer 1.5 (ATEM 1.5 + DFlash, INFER-790).
+//
+// The constraint region lives at the end of Allocation 2 (%metadata) at @llm.constraint_origin:
+//   [0..64)               flag word (i32, nonzero when any span in this epoch is constrained)
+//   [64..808260)          vocabulary offsets: 202,049 i32 byte offsets
+//   [808268..2220914)     vocabulary text: 1,412,646 UTF-8 / sentinel bytes
+//   [2221056..6419456)    16 slots of 262,400 bytes, indexed by resident row (0..15):
+//     [0..16)             {request_lo: i32, request_hi: i32, mode: i32, table_bytes: i32}
+//     [16..262160)        validated LJC2/LTC2 automaton table (up to 256 KiB)
+//     [262160..262176)    device-only {held_lo: i32, held_hi: i32, r0: i32, r1: i32}
+//     [262176..262320)    device-only persistent automaton record (36 x i32 = 144 bytes)
+//
+// Phases in record[0] (low byte; published records pack resident << 8 above it):
+//   0 = unconstrained
+//   1 = inside constrained document (LJC2 JSON or LTC2 ATEM 1.5 tool call)
+//   2 = inside reasoning block (to=self<|message|> ... <|eom|>); sub 1 when the text so far ends in "<".
+//       Text never spells "<|": the host parser reads channel markers from the text, not from the tokens.
+//   3 = failed (only <|eot|> allowed)
+//   4 = initial channel header after <|start|>assistant (sub in record[3]: 0..4)
+//   5 = post-reasoning header after <|eom|> (sub in record[3]: 0..4)
+
+config.def @llm.constraint_origin = 0 : index
+
+func.decl @constraint_permits(%table: buffer, %origin: offset, %record: view<36xi32>, %size: index, %bytes: view<[%size]xi8>, %begin: i32, %end: i32) -> (i1)
+
+func.decl @constraint_complete(%table: buffer, %origin: offset, %record: view<36xi32>) -> (i1)
+
+func.decl @constraint_commit(%table: buffer, %origin: offset, %record: view<36xi32>, %size: index, %bytes: view<[%size]xi8>, %begin: i32, %end: i32) -> (i1)
+
+func.def public readonly inline @glimmer15_constrained(%metadata: buffer) -> (i1) {
+  %origin_ix = config.get @llm.constraint_origin : index
+  %c1_off = index.constant 1 : offset
+  %origin = index.scale %origin_ix, %c1_off : index, offset -> offset
+  %flag_view = buffer.view %metadata[%origin] : buffer -> view<1xi32>
+  %flag = view.load %flag_view[0] : view<1xi32> -> i32
+  %zero = scalar.constant 0 : i32
+  %result = scalar.cmpi ne, %flag, %zero : i32
+  func.return %result : i1
+}
+
+func.def inline @glimmer15_region_origin() -> (offset) {
+  %origin_ix = config.get @llm.constraint_origin : index
+  %c1_off = index.constant 1 : offset
+  %origin = index.scale %origin_ix, %c1_off : index, offset -> offset
+  func.return %origin : offset
+}
+
+func.def inline @glimmer15_slot_origin(%row: index) -> (offset) {
+  %region = func.call @glimmer15_region_origin() : () -> (offset)
+  %slots = index.constant 2221056 : offset
+  %first = index.add %region, %slots : offset
+  %stride = index.constant 262400 : offset
+  %rel = index.scale %row, %stride : index, offset -> offset
+  %origin = index.add %first, %rel : offset
+  func.return %origin : offset
+}
+
+func.def inline @glimmer15_table_origin(%row: index) -> (offset) {
+  %slot = func.call @glimmer15_slot_origin(%row) : (index) -> (offset)
+  %key = index.constant 16 : offset
+  %origin = index.add %slot, %key : offset
+  func.return %origin : offset
+}
+
+func.def inline @glimmer15_vocab_text(%metadata: buffer, %token: i32) -> (i32, i32) {
+  %region = func.call @glimmer15_region_origin() : () -> (offset)
+  %hdr = index.constant 64 : offset
+  %origin = index.add %region, %hdr : offset
+  %offsets = buffer.view %metadata[%origin] : buffer -> view<202049xi32>
+  %last = scalar.constant 202047 : i32
+  %clamped = scalar.minui %token, %last : i32
+  %bounded = scalar.assume %clamped [range(%clamped, 0, 202047)] : i32
+  %first = index.cast %bounded : i32 to index
+  %c1 = index.constant 1 : index
+  %next = index.add %first, %c1 : index
+  %begin = view.load %offsets[%first] : view<202049xi32> -> i32
+  %end = view.load %offsets[%next] : view<202049xi32> -> i32
+  func.return %begin, %end : i32, i32
+}
+
+func.def inline @glimmer15_vocab_bytes_origin() -> (offset) {
+  %region = func.call @glimmer15_region_origin() : () -> (offset)
+  %rel = index.constant 808268 : offset
+  %origin = index.add %region, %rel : offset
+  func.return %origin : offset
+}
+
+func.def inline @glimmer15_is_tool_table(%metadata: buffer, %row: index) -> (i1) {
+  %table = func.call @glimmer15_table_origin(%row) : (index) -> (offset)
+  %head = buffer.view %metadata[%table] : buffer -> view<8xi32>
+  %magic = view.load %head[0] : view<8xi32> -> i32
+  %tool_magic = scalar.constant 843273292 : i32
+  %is_tool = scalar.cmpi eq, %magic, %tool_magic : i32
+  func.return %is_tool : i1
+}
+
+func.def inline @glimmer15_reset_dfa(%metadata: buffer, %row: index, %record: view<36xi32>) {
+  %table = func.call @glimmer15_table_origin(%row) : (index) -> (offset)
+  %head = buffer.view %metadata[%table] : buffer -> view<8xi32>
+  %initial = view.load %head[3] : view<8xi32> -> i32
+  %c0 = scalar.constant 0 : i32
+  view.store %initial, %record[1] : i32, view<36xi32>
+  view.store %c0, %record[2] : i32, view<36xi32>
+  func.return
+}
+
+func.def inline @glimmer15_commit_dfa(%metadata: buffer, %row: index, %record: view<36xi32>, %token: i32) -> (i1) {
+  %table = func.call @glimmer15_table_origin(%row) : (index) -> (offset)
+  %begin, %end = func.call @glimmer15_vocab_text(%metadata, %token) : (buffer, i32) -> (i32, i32)
+  %size = index.constant 1412646 : index
+  %bytes_origin = func.call @glimmer15_vocab_bytes_origin() : () -> (offset)
+  %bytes = buffer.view %metadata[%bytes_origin] : buffer -> view<[%size]xi8>
+  %alive = func.call @constraint_commit(%metadata, %table, %record, %size, %bytes, %begin, %end) : (buffer, offset, view<36xi32>, index, view<[%size]xi8>, i32, i32) -> (i1)
+  func.return %alive : i1
+}
+
+func.def inline @glimmer15_permits_dfa(%metadata: buffer, %row: index, %record: view<36xi32>, %token: i32) -> (i1) {
+  %table = func.call @glimmer15_table_origin(%row) : (index) -> (offset)
+  %begin, %end = func.call @glimmer15_vocab_text(%metadata, %token) : (buffer, i32) -> (i32, i32)
+  %size = index.constant 1412646 : index
+  %bytes_origin = func.call @glimmer15_vocab_bytes_origin() : () -> (offset)
+  %bytes = buffer.view %metadata[%bytes_origin] : buffer -> view<[%size]xi8>
+  %ok = func.call @constraint_permits(%metadata, %table, %record, %size, %bytes, %begin, %end) : (buffer, offset, view<36xi32>, index, view<[%size]xi8>, i32, i32) -> (i1)
+  func.return %ok : i1
+}
+
+// Reads a text token of the reasoning block: 0 = nothing pending, 1 = the text ends in "<", 2 = it spells "<|".
+func.def inline @glimmer15_reason_text(%metadata: buffer, %token: i32, %pending: i32) -> (i32) {
+  %c0 = scalar.constant 0 : i32
+  %c1 = scalar.constant 1 : i32
+  %c2 = scalar.constant 2 : i32
+  %mask = scalar.constant 255 : i32
+  %less = scalar.constant 60 : i32
+  %bar = scalar.constant 124 : i32
+  %begin, %end = func.call @glimmer15_vocab_text(%metadata, %token) : (buffer, i32) -> (i32, i32)
+  %size = index.constant 1412646 : index
+  %bytes_origin = func.call @glimmer15_vocab_bytes_origin() : () -> (offset)
+  %bytes = buffer.view %metadata[%bytes_origin] : buffer -> view<[%size]xi8>
+  %last, %result = scf.while(%at = %begin : i32, %state = %pending : i32) -> (i32, i32) {
+    %more = scalar.cmpi ult, %at, %end : i32
+    %open = scalar.cmpi ne, %state, %c2 : i32
+    %run = scalar.andi %more, %open : i1
+    scf.condition %run, %at, %state : i1, i32, i32
+  } do(%at: i32, %state: i32) {
+    %at_bound = scalar.assume %at [range(%at, 0, 1412645)] : i32
+    %at_value = index.cast %at_bound : i32 to index
+    %at_index = index.assume %at_value [lt(%at_value, %size)] : index
+    %byte8 = view.load %bytes[%at_index] : view<[%size]xi8> -> i8
+    %byte32 = scalar.extui %byte8 : i8 to i32
+    %byte = scalar.andi %byte32, %mask : i32
+    %is_less = scalar.cmpi eq, %byte, %less : i32
+    %is_bar = scalar.cmpi eq, %byte, %bar : i32
+    %was_less = scalar.cmpi eq, %state, %c1 : i32
+    %spells = scalar.andi %is_bar, %was_less : i1
+    %plain = scf.select %is_less, %c1, %c0 : i32
+    %next_state = scf.select %spells, %c2, %plain : i32
+    %next = scalar.addi %at, %c1 : i32
+    scf.yield %next, %next_state : i32, i32
+  }
+  func.return %result : i32
+}
+
+// Advances a Glimmer 1.5 constraint record by one generated token.
+func.def inline @glimmer15_constraint_advance(%metadata: buffer, %row: index, %record: view<36xi32>, %token: i32) {
+  %c0 = scalar.constant 0 : i32
+  %c1 = scalar.constant 1 : i32
+  %c2 = scalar.constant 2 : i32
+  %c3 = scalar.constant 3 : i32
+  %c4 = scalar.constant 4 : i32
+  %c5 = scalar.constant 5 : i32
+  %true = scalar.constant true : i1
+  %tok_to = scalar.constant 328 : i32
+  %tok_eq_self = scalar.constant 19669 : i32
+  %tok_eq_user = scalar.constant 76976 : i32
+  %tok_assistant = scalar.constant 140680 : i32
+  %tok_eom = scalar.constant 200007 : i32
+  %tok_start = scalar.constant 200022 : i32
+  %tok_message = scalar.constant 200023 : i32
+  %phase = view.load %record[0] : view<36xi32> -> i32
+  %sub = view.load %record[3] : view<36xi32> -> i32
+  %is_doc = scalar.cmpi eq, %phase, %c1 : i32
+  %is_reason = scalar.cmpi eq, %phase, %c2 : i32
+  %is_hdr0 = scalar.cmpi eq, %phase, %c4 : i32
+  %is_hdr1 = scalar.cmpi eq, %phase, %c5 : i32
+  scf.if %is_doc {
+    %alive = func.call @glimmer15_commit_dfa(%metadata, %row, %record, %token) : (buffer, index, view<36xi32>, i32) -> (i1)
+    %failed = scalar.xori %alive, %true : i1
+    scf.if %failed {
+      view.store %c3, %record[0] : i32, view<36xi32>
+    }
+  } else {
+    scf.if %is_reason {
+      %ends_reason = scalar.cmpi eq, %token, %tok_eom : i32
+      scf.if %ends_reason {
+        view.store %c5, %record[0] : i32, view<36xi32>
+        view.store %c0, %record[3] : i32, view<36xi32>
+      } else {
+        %read = func.call @glimmer15_reason_text(%metadata, %token, %sub) : (buffer, i32, i32) -> (i32)
+        %spelled = scalar.cmpi eq, %read, %c2 : i32
+        scf.if %spelled {
+          view.store %c3, %record[0] : i32, view<36xi32>
+        } else {
+          view.store %read, %record[3] : i32, view<36xi32>
+        }
+      }
+    } else {
+      scf.if %is_hdr0 {
+        %is_tool = func.call @glimmer15_is_tool_table(%metadata, %row) : (buffer, index) -> (i1)
+        %s0 = scalar.cmpi eq, %sub, %c0 : i32
+        %s1 = scalar.cmpi eq, %sub, %c1 : i32
+        %s2 = scalar.cmpi eq, %sub, %c2 : i32
+        %s3 = scalar.cmpi eq, %sub, %c3 : i32
+        %s4 = scalar.cmpi eq, %sub, %c4 : i32
+        scf.if %s0 {
+          %ok_to = scalar.cmpi eq, %token, %tok_to : i32
+          scf.if %ok_to {
+            scf.if %is_tool {
+              %alive_to = func.call @glimmer15_commit_dfa(%metadata, %row, %record, %token) : (buffer, index, view<36xi32>, i32) -> (i1)
+              scf.if %alive_to {
+                view.store %c1, %record[3] : i32, view<36xi32>
+              } else {
+                view.store %c3, %record[0] : i32, view<36xi32>
+              }
+            } else {
+              view.store %c1, %record[3] : i32, view<36xi32>
+            }
+          } else {
+            view.store %c3, %record[0] : i32, view<36xi32>
+          }
+        } else {
+          scf.if %s1 {
+            %is_self = scalar.cmpi eq, %token, %tok_eq_self : i32
+            scf.if %is_tool {
+              scf.if %is_self {
+                // If a tool name starts with "self" (e.g. self_check), DFA permits =self too.
+                %dfa_ok = func.call @glimmer15_commit_dfa(%metadata, %row, %record, %token) : (buffer, index, view<36xi32>, i32) -> (i1)
+                scf.if %dfa_ok {
+                  view.store %c4, %record[3] : i32, view<36xi32>
+                } else {
+                  func.call @glimmer15_reset_dfa(%metadata, %row, %record) : (buffer, index, view<36xi32>)
+                  view.store %c3, %record[3] : i32, view<36xi32>
+                }
+              } else {
+                %alive_t = func.call @glimmer15_commit_dfa(%metadata, %row, %record, %token) : (buffer, index, view<36xi32>, i32) -> (i1)
+                scf.if %alive_t {
+                  view.store %c1, %record[0] : i32, view<36xi32>
+                  view.store %c0, %record[3] : i32, view<36xi32>
+                } else {
+                  view.store %c3, %record[0] : i32, view<36xi32>
+                }
+              }
+            } else {
+              %is_user = scalar.cmpi eq, %token, %tok_eq_user : i32
+              scf.if %is_user {
+                view.store %c2, %record[3] : i32, view<36xi32>
+              } else {
+                scf.if %is_self {
+                  view.store %c3, %record[3] : i32, view<36xi32>
+                } else {
+                  view.store %c3, %record[0] : i32, view<36xi32>
+                }
+              }
+            }
+          } else {
+            %is_msg = scalar.cmpi eq, %token, %tok_message : i32
+            scf.if %s2 {
+              scf.if %is_msg {
+                view.store %c1, %record[0] : i32, view<36xi32>
+                view.store %c0, %record[3] : i32, view<36xi32>
+              } else {
+                view.store %c3, %record[0] : i32, view<36xi32>
+              }
+            } else {
+              scf.if %s3 {
+                scf.if %is_msg {
+                  view.store %c2, %record[0] : i32, view<36xi32>
+                  view.store %c0, %record[3] : i32, view<36xi32>
+                } else {
+                  view.store %c3, %record[0] : i32, view<36xi32>
+                }
+              } else {
+                scf.if %s4 {
+                  scf.if %is_msg {
+                    func.call @glimmer15_reset_dfa(%metadata, %row, %record) : (buffer, index, view<36xi32>)
+                    view.store %c2, %record[0] : i32, view<36xi32>
+                    view.store %c0, %record[3] : i32, view<36xi32>
+                  } else {
+                    %alive_s4 = func.call @glimmer15_commit_dfa(%metadata, %row, %record, %token) : (buffer, index, view<36xi32>, i32) -> (i1)
+                    scf.if %alive_s4 {
+                      view.store %c1, %record[0] : i32, view<36xi32>
+                      view.store %c0, %record[3] : i32, view<36xi32>
+                    } else {
+                      view.store %c3, %record[0] : i32, view<36xi32>
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      } else {
+        scf.if %is_hdr1 {
+          %is_tool = func.call @glimmer15_is_tool_table(%metadata, %row) : (buffer, index) -> (i1)
+          %s0 = scalar.cmpi eq, %sub, %c0 : i32
+          %s1 = scalar.cmpi eq, %sub, %c1 : i32
+          %s2 = scalar.cmpi eq, %sub, %c2 : i32
+          %s3 = scalar.cmpi eq, %sub, %c3 : i32
+          %s4 = scalar.cmpi eq, %sub, %c4 : i32
+          scf.if %s0 {
+            %ok = scalar.cmpi eq, %token, %tok_start : i32
+            scf.if %ok {
+              view.store %c1, %record[3] : i32, view<36xi32>
+            } else {
+              view.store %c3, %record[0] : i32, view<36xi32>
+            }
+          } else {
+            scf.if %s1 {
+              %ok = scalar.cmpi eq, %token, %tok_assistant : i32
+              scf.if %ok {
+                scf.if %is_tool {
+                  view.store %c1, %record[0] : i32, view<36xi32>
+                  view.store %c0, %record[3] : i32, view<36xi32>
+                } else {
+                  view.store %c2, %record[3] : i32, view<36xi32>
+                }
+              } else {
+                view.store %c3, %record[0] : i32, view<36xi32>
+              }
+            } else {
+              scf.if %s2 {
+                %ok = scalar.cmpi eq, %token, %tok_to : i32
+                scf.if %ok {
+                  view.store %c3, %record[3] : i32, view<36xi32>
+                } else {
+                  view.store %c3, %record[0] : i32, view<36xi32>
+                }
+              } else {
+                scf.if %s3 {
+                  %ok = scalar.cmpi eq, %token, %tok_eq_user : i32
+                  scf.if %ok {
+                    view.store %c4, %record[3] : i32, view<36xi32>
+                  } else {
+                    view.store %c3, %record[0] : i32, view<36xi32>
+                  }
+                } else {
+                  scf.if %s4 {
+                    %ok = scalar.cmpi eq, %token, %tok_message : i32
+                    scf.if %ok {
+                      view.store %c1, %record[0] : i32, view<36xi32>
+                      view.store %c0, %record[3] : i32, view<36xi32>
+                    } else {
+                      view.store %c3, %record[0] : i32, view<36xi32>
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  func.return
+}
+
+// True when a published record permits the token.
+func.def inline @glimmer15_token_allowed(%metadata: buffer, %row: index, %record: view<36xi32>, %complete: i1, %is_tool: i1, %token: i32) -> (i1) {
+  %c0 = scalar.constant 0 : i32
+  %c1 = scalar.constant 1 : i32
+  %c2 = scalar.constant 2 : i32
+  %c3 = scalar.constant 3 : i32
+  %c4 = scalar.constant 4 : i32
+  %c5 = scalar.constant 5 : i32
+  %low = scalar.constant 255 : i32
+  %control = scalar.constant 200000 : i32
+  %tok_to = scalar.constant 328 : i32
+  %tok_eq_self = scalar.constant 19669 : i32
+  %tok_eq_user = scalar.constant 76976 : i32
+  %tok_assistant = scalar.constant 140680 : i32
+  %tok_eom = scalar.constant 200007 : i32
+  %tok_eot = scalar.constant 200008 : i32
+  %tok_start = scalar.constant 200022 : i32
+  %tok_message = scalar.constant 200023 : i32
+  %false = scalar.constant false : i1
+  %tag = view.load %record[0] : view<36xi32> -> i32
+  %phase = scalar.andi %tag, %low : i32
+  %sub = view.load %record[3] : view<36xi32> -> i32
+  %is_doc = scalar.cmpi eq, %phase, %c1 : i32
+  %is_reason = scalar.cmpi eq, %phase, %c2 : i32
+  %is_hdr0 = scalar.cmpi eq, %phase, %c4 : i32
+  %is_hdr1 = scalar.cmpi eq, %phase, %c5 : i32
+  %stops = scalar.cmpi eq, %token, %tok_eot : i32
+  %is_text = scalar.cmpi ult, %token, %control : i32
+  %is_start = scalar.cmpi eq, %token, %tok_start : i32
+  %is_msg = scalar.cmpi eq, %token, %tok_message : i32
+  %is_eom = scalar.cmpi eq, %token, %tok_eom : i32
+  %ctrl1 = scalar.ori %is_start, %is_msg : i1
+  %is_atem_ctrl = scalar.ori %ctrl1, %is_eom : i1
+  %in_doc = scalar.ori %is_text, %is_atem_ctrl : i1
+  %allowed = scf.if %is_doc -> (i1) {
+    %doc_ok = scf.if %in_doc -> (i1) {
+      %fits = func.call @glimmer15_permits_dfa(%metadata, %row, %record, %token) : (buffer, index, view<36xi32>, i32) -> (i1)
+      scf.yield %fits : i1
+    } else {
+      %ends = scalar.andi %stops, %complete : i1
+      scf.yield %ends : i1
+    }
+    scf.yield %doc_ok : i1
+  } else {
+    %r2 = scf.if %is_reason -> (i1) {
+      %clean = scf.if %is_text -> (i1) {
+        %read = func.call @glimmer15_reason_text(%metadata, %token, %sub) : (buffer, i32, i32) -> (i32)
+        %ok = scalar.cmpi ne, %read, %c2 : i32
+        scf.yield %ok : i1
+      } else {
+        scf.yield %false : i1
+      }
+      %cont = scalar.ori %clean, %is_eom : i1
+      scf.yield %cont : i1
+    } else {
+      %r3 = scf.if %is_hdr0 -> (i1) {
+        %s0 = scalar.cmpi eq, %sub, %c0 : i32
+        %s1 = scalar.cmpi eq, %sub, %c1 : i32
+        %s2 = scalar.cmpi eq, %sub, %c2 : i32
+        %s3 = scalar.cmpi eq, %sub, %c3 : i32
+        %s4 = scalar.cmpi eq, %sub, %c4 : i32
+        %h0 = scf.if %s0 -> (i1) {
+          %ok = scalar.cmpi eq, %token, %tok_to : i32
+          scf.yield %ok : i1
+        } else {
+          %h1 = scf.if %s1 -> (i1) {
+            %is_self = scalar.cmpi eq, %token, %tok_eq_self : i32
+            %ok1 = scf.if %is_tool -> (i1) {
+              %dfa_p = scf.if %in_doc -> (i1) {
+                %f = func.call @glimmer15_permits_dfa(%metadata, %row, %record, %token) : (buffer, index, view<36xi32>, i32) -> (i1)
+                scf.yield %f : i1
+              } else {
+                scf.yield %false : i1
+              }
+              %either = scalar.ori %is_self, %dfa_p : i1
+              scf.yield %either : i1
+            } else {
+              %is_user = scalar.cmpi eq, %token, %tok_eq_user : i32
+              %either = scalar.ori %is_self, %is_user : i1
+              scf.yield %either : i1
+            }
+            scf.yield %ok1 : i1
+          } else {
+            %h23 = scalar.ori %s2, %s3 : i1
+            %h2 = scf.if %h23 -> (i1) {
+              scf.yield %is_msg : i1
+            } else {
+              %h4 = scf.if %s4 -> (i1) {
+                %dfa_p = scf.if %in_doc -> (i1) {
+                  %f = func.call @glimmer15_permits_dfa(%metadata, %row, %record, %token) : (buffer, index, view<36xi32>, i32) -> (i1)
+                  scf.yield %f : i1
+                } else {
+                  scf.yield %false : i1
+                }
+                %either = scalar.ori %is_msg, %dfa_p : i1
+                scf.yield %either : i1
+              } else {
+                scf.yield %false : i1
+              }
+              scf.yield %h4 : i1
+            }
+            scf.yield %h2 : i1
+          }
+          scf.yield %h1 : i1
+        }
+        scf.yield %h0 : i1
+      } else {
+        %r4 = scf.if %is_hdr1 -> (i1) {
+          %s0 = scalar.cmpi eq, %sub, %c0 : i32
+          %s1 = scalar.cmpi eq, %sub, %c1 : i32
+          %s2 = scalar.cmpi eq, %sub, %c2 : i32
+          %s3 = scalar.cmpi eq, %sub, %c3 : i32
+          %s4 = scalar.cmpi eq, %sub, %c4 : i32
+          %e0 = scf.select %s0, %is_start, %false : i1
+          %is_asst = scalar.cmpi eq, %token, %tok_assistant : i32
+          %e1 = scf.select %s1, %is_asst, %e0 : i1
+          %is_to = scalar.cmpi eq, %token, %tok_to : i32
+          %e2 = scf.select %s2, %is_to, %e1 : i1
+          %is_user = scalar.cmpi eq, %token, %tok_eq_user : i32
+          %e3 = scf.select %s3, %is_user, %e2 : i1
+          %e4 = scf.select %s4, %is_msg, %e3 : i1
+          scf.yield %e4 : i1
+        } else {
+          scf.yield %stops : i1
+        }
+        scf.yield %r4 : i1
+      }
+      scf.yield %r3 : i1
+    }
+    scf.yield %r2 : i1
+  }
+  func.return %allowed : i1
+}
+
+// Publishes a 36-word record to states[output], tagging word 0 with resident << 8.
+func.def inline @glimmer15_publish_record(%output: index, %output_capacity: index, %resident: i32, %record: view<36xi32>, %states: buffer) {
+  %origin = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c36 = index.constant 36 : index
+  %zero = scalar.constant 0 : i32
+  %eight = scalar.constant 8 : i32
+  %row = index.assume %output [ge(%output, 0), lt(%output, %output_capacity)] : index
+  %target = buffer.view %states[%origin] : buffer -> view<[%output_capacity]x36xi32>
+  scf.for %i = [%c0 to %c36 step %c1] {
+    %w = view.load %record[%i] : view<36xi32> -> i32
+    view.store %w, %target[%row, %i] : i32, view<[%output_capacity]x36xi32>
+  }
+  %phase = view.load %record[0] : view<36xi32> -> i32
+  %shifted = scalar.shli %resident, %eight : i32
+  %tagged = scalar.ori %phase, %shifted : i32
+  %free = scalar.cmpi eq, %phase, %zero : i32
+  %tag = scf.select %free, %zero, %tagged : i32
+  view.store %tag, %target[%row, 0] : i32, view<[%output_capacity]x36xi32>
+  func.return
+}
+
+// Initializes saved state for a new request or loads the existing saved state for a resident row.
+func.def inline @glimmer15_load_or_init(%metadata: buffer, %row: index, %selects: i1, %work: view<36xi32>) -> (i1) {
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c36 = index.constant 36 : index
+  %zero = scalar.constant 0 : i32
+  %c4 = scalar.constant 4 : i32
+  %false = scalar.constant false : i1
+  %true = scalar.constant true : i1
+  %slot = func.call @glimmer15_slot_origin(%row) : (index) -> (offset)
+  %key = buffer.view %metadata[%slot] : buffer -> view<4xi32>
+  %mode = view.load %key[2] : view<4xi32> -> i32
+  %requested = scalar.cmpi ne, %mode, %zero : i32
+  %active = scf.if %requested -> (i1) {
+    %fields_rel = index.constant 262160 : offset
+    %fields_origin = index.add %slot, %fields_rel : offset
+    %fields = buffer.view %metadata[%fields_origin] : buffer -> view<4xi32>
+    %saved_rel = index.constant 262176 : offset
+    %saved_origin = index.add %slot, %saved_rel : offset
+    %saved = buffer.view %metadata[%saved_origin] : buffer -> view<36xi32>
+    %key0 = view.load %key[0] : view<4xi32> -> i32
+    %key1 = view.load %key[1] : view<4xi32> -> i32
+    %held0 = view.load %fields[0] : view<4xi32> -> i32
+    %held1 = view.load %fields[1] : view<4xi32> -> i32
+    %held_init = view.load %fields[2] : view<4xi32> -> i32
+    %c1_i32 = scalar.constant 1 : i32
+    %same0 = scalar.cmpi eq, %key0, %held0 : i32
+    %same1 = scalar.cmpi eq, %key1, %held1 : i32
+    %inited = scalar.cmpi eq, %held_init, %c1_i32 : i32
+    %same01 = scalar.andi %same0, %same1 : i1
+    %known = scalar.andi %same01, %inited : i1
+    %ready = scf.if %known -> (i1) {
+      scf.for %i = [%c0 to %c36 step %c1] {
+        %w = view.load %saved[%i] : view<36xi32> -> i32
+        view.store %w, %work[%i] : i32, view<36xi32>
+      }
+      scf.yield %true : i1
+    } else {
+      %init = scf.if %selects -> (i1) {
+        scf.for %i = [%c0 to %c36 step %c1] {
+          view.store %zero, %work[%i] : i32, view<36xi32>
+        }
+        view.store %c4, %work[0] : i32, view<36xi32>
+        func.call @glimmer15_reset_dfa(%metadata, %row, %work) : (buffer, index, view<36xi32>)
+        view.store %key0, %fields[0] : i32, view<4xi32>
+        view.store %key1, %fields[1] : i32, view<4xi32>
+        view.store %c1_i32, %fields[2] : i32, view<4xi32>
+        scf.for %i = [%c0 to %c36 step %c1] {
+          %w = view.load %work[%i] : view<36xi32> -> i32
+          view.store %w, %saved[%i] : i32, view<36xi32>
+        }
+        scf.yield %true : i1
+      } else {
+        scf.yield %false : i1
+      }
+      scf.yield %init : i1
+    }
+    scf.yield %ready : i1
+  } else {
+    scf.yield %false : i1
+  }
+  func.return %active : i1
+}
+
+// Publishes constraint state per span for @llm_advance.
+kernel.def export("g_constraint_states_advance") @g_constraint_states_advance(%spans: index) {
+  %c1 = index.constant 1 : index
+  kernel.launch.config workgroups(%spans, %c1, %c1) workgroup_size(%c1, %c1, %c1) : index
+} launch(%spans_arg: index, %metadata: buffer, %states: buffer) {
+  %spans = index.assume %spans_arg [range(%spans_arg, 1, 8192)] : index
+  %span_id = kernel.workgroup.id<x> : index
+  %span = index.assume %span_id [lt(%span_id, %spans)] : index
+  %zero_off = index.constant 0 : offset
+  %c16 = index.constant 16 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c36 = index.constant 36 : index
+  %zero = scalar.constant 0 : i32
+  %c1_i32 = scalar.constant 1 : i32
+  %row_limit = scalar.constant 15 : i32
+  %rec_bytes = index.constant 144 : offset
+  %scratch = buffer.alloca<workgroup> align(16) %rec_bytes : buffer
+  %work = buffer.view %scratch[%zero_off] : buffer -> view<36xi32>
+  scf.for %i = [%c0 to %c36 step %c1] {
+    view.store %zero, %work[%i] : i32, view<36xi32>
+  }
+  %header = buffer.view %metadata[%zero_off] : buffer -> view<4xi32>
+  %count32 = view.load %header[0] : view<4xi32> -> i32
+  %count_b = scalar.assume %count32 [range(%count32, 0, 8192)] : i32
+  %count = index.cast %count_b : i32 to index
+  %live = index.cmp ult, %span, %count : index
+  scf.if %live {
+    %packets = buffer.view %metadata[%c16] : buffer -> view<[%spans]x9xi32>
+    %row32 = view.load %packets[%span, 3] : view<[%spans]x9xi32> -> i32
+    %flags = view.load %packets[%span, 6] : view<[%spans]x9xi32> -> i32
+    %sel_bits = scalar.andi %flags, %c1_i32 : i32
+    %selects = scalar.cmpi ne, %sel_bits, %zero : i32
+    %has_slot = scalar.cmpi ule, %row32, %row_limit : i32
+    %go = scalar.andi %selects, %has_slot : i1
+    scf.if %go {
+      %row_b = scalar.assume %row32 [range(%row32, 0, 15)] : i32
+      %row = index.cast %row_b : i32 to index
+      %active = func.call @glimmer15_load_or_init(%metadata, %row, %selects, %work) : (buffer, index, i1, view<36xi32>) -> (i1)
+      scf.if %active {
+        func.call @glimmer15_publish_record(%span, %spans, %row32, %work, %states) : (index, index, i32, view<36xi32>, buffer)
+      } else {
+        view.store %zero, %work[0] : i32, view<36xi32>
+        func.call @glimmer15_publish_record(%span, %spans, %zero, %work, %states) : (index, index, i32, view<36xi32>, buffer)
+      }
+    } else {
+      func.call @glimmer15_publish_record(%span, %spans, %zero, %work, %states) : (index, index, i32, view<36xi32>, buffer)
+    }
+  } else {
+    func.call @glimmer15_publish_record(%span, %spans, %zero, %work, %states) : (index, index, i32, view<36xi32>, buffer)
+  }
+  kernel.return
+}
+
+// Publishes tree-aware constraint states per expanded row for @llm_verify.
+kernel.def export("g_constraint_states_verify") @g_constraint_states_verify(%live: index) {
+  %c1 = index.constant 1 : index
+  kernel.launch.config workgroups(%live, %c1, %c1) workgroup_size(%c1, %c1, %c1) : index
+} launch(%spans_arg: index, %rows_arg: index, %tokens_arg: index, %metadata: buffer, %ids: buffer, %tree: buffer, %states: buffer) {
+  %spans = index.assume %spans_arg [range(%spans_arg, 1, 8192)] : index
+  %rows = index.assume %rows_arg [range(%rows_arg, 1, 65536)] : index
+  %tokens = index.assume %tokens_arg [range(%tokens_arg, 1, 8192)] : index
+  %zero_off = index.constant 0 : offset
+  %c16 = index.constant 16 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c8 = index.constant 8 : index
+  %c36 = index.constant 36 : index
+  %zero = scalar.constant 0 : i32
+  %c1_i32 = scalar.constant 1 : i32
+  %c4_i32 = scalar.constant 4 : i32
+  %row_limit = scalar.constant 15 : i32
+  // 8 node states x 144 bytes = 1152 bytes in workgroup scratch.
+  %nodes_bytes = index.constant 1152 : offset
+  %nodes_buf = buffer.alloca<workgroup> align(16) %nodes_bytes : buffer
+  %nodes = buffer.view %nodes_buf[%zero_off] : buffer -> view<8x36xi32>
+  %rec_bytes = index.constant 144 : offset
+  %work_buf = buffer.alloca<workgroup> align(16) %rec_bytes : buffer
+  %work = buffer.view %work_buf[%zero_off] : buffer -> view<36xi32>
+  %header = buffer.view %metadata[%zero_off] : buffer -> view<4xi32>
+  %count32 = view.load %header[0] : view<4xi32> -> i32
+  %mixed_word = view.load %header[2] : view<4xi32> -> i32
+  %mixed = scalar.cmpi ne, %mixed_word, %zero : i32
+  %id_stride = scf.select %mixed, %c8, %c1 : index
+  %n_ids = index.mul %tokens, %id_stride : index
+  %ids_flat = buffer.view %ids[%zero_off] : buffer -> view<[%n_ids]xi32>
+  %tree_view = buffer.view %tree[%zero_off] : buffer -> view<[%tokens]x2xi32>
+  %count_b = scalar.assume %count32 [range(%count32, 0, 8192)] : i32
+  %count_v = index.cast %count_b : i32 to index
+  %count = index.min %count_v, %spans : index
+  %records = buffer.view %metadata[%c16] : buffer -> view<[%spans]x9xi32>
+  %end_r = scf.for %s = [%c0 to %count step %c1](%r = %c0 : index) -> (index) {
+    %sb = index.assume %s [range(%s, 0, 2147483646), lt(%s, %spans)] : index
+    %length32 = view.load %records[%sb, 0] : view<[%spans]x9xi32> -> i32
+    %row32 = view.load %records[%sb, 3] : view<[%spans]x9xi32> -> i32
+    %cursor32 = view.load %records[%sb, 4] : view<[%spans]x9xi32> -> i32
+    %flags = view.load %records[%sb, 6] : view<[%spans]x9xi32> -> i32
+    %sel_bits = scalar.andi %flags, %c1_i32 : i32
+    %selects = scalar.cmpi ne, %sel_bits, %zero : i32
+    %spec_bits = scalar.andi %flags, %c4_i32 : i32
+    %spec = scalar.cmpi ne, %spec_bits, %zero : i32
+    // Only a speculative span is short: an ordinary one in the same epoch can be a whole prefill chunk.
+    %spec_rows32 = scf.select %spec, %length32, %c1_i32 : i32
+    %n32 = scf.select %selects, %spec_rows32, %zero : i32
+    %n_b = scalar.assume %n32 [range(%n32, 0, 8)] : i32
+    %n = index.cast %n_b : i32 to index
+    %has_slot = scalar.cmpi ule, %row32, %row_limit : i32
+    %check = scalar.andi %selects, %has_slot : i1
+    %active = scf.if %check -> (i1) {
+      %row_b = scalar.assume %row32 [range(%row32, 0, 15)] : i32
+      %row = index.cast %row_b : i32 to index
+      %ok = func.call @glimmer15_load_or_init(%metadata, %row, %selects, %work) : (buffer, index, i1, view<36xi32>) -> (i1)
+      scf.yield %ok : i1
+    } else {
+      %false = scalar.constant false : i1
+      scf.yield %false : i1
+    }
+    %cursor_b = scalar.assume %cursor32 [range(%cursor32, 0, 8191)] : i32
+    %cursor = index.cast %cursor_b : i32 to index
+    %next_r = scf.for %j = [%c0 to %n step %c1](%rr = %r : index) -> (index) {
+      %fits = index.cmp ult, %rr, %rows : index
+      scf.if %fits {
+        %jb = index.assume %j [range(%j, 0, 7)] : index
+        scf.if %active {
+          %row_b = scalar.assume %row32 [range(%row32, 0, 15)] : i32
+          %row = index.cast %row_b : i32 to index
+          %is_root = index.cmp eq, %jb, %c0 : index
+          scf.if %is_root {
+            scf.for %i = [%c0 to %c36 step %c1] {
+              %w = view.load %work[%i] : view<36xi32> -> i32
+              view.store %w, %nodes[%jb, %i] : i32, view<8x36xi32>
+            }
+            func.call @glimmer15_publish_record(%rr, %rows, %row32, %work, %states) : (index, index, i32, view<36xi32>, buffer)
+          } else {
+            %t_raw = index.add %cursor, %jb : index
+            %t_idx = index.assume %t_raw [range(%t_raw, 0, 8191), lt(%t_raw, %tokens)] : index
+            %p32 = view.load %tree_view[%t_idx, 0] : view<[%tokens]x2xi32> -> i32
+            %p_b = scalar.assume %p32 [range(%p32, 0, 7)] : i32
+            %p_ix = index.cast %p_b : i32 to index
+            scf.for %i = [%c0 to %c36 step %c1] {
+              %pw = view.load %nodes[%p_ix, %i] : view<8x36xi32> -> i32
+              view.store %pw, %work[%i] : i32, view<36xi32>
+            }
+            %e_raw = index.mul %t_idx, %id_stride : index
+            %e_idx = index.assume %e_raw [lt(%e_raw, %n_ids)] : index
+            %tok = view.load %ids_flat[%e_idx] : view<[%n_ids]xi32> -> i32
+            func.call @glimmer15_constraint_advance(%metadata, %row, %work, %tok) : (buffer, index, view<36xi32>, i32)
+            scf.for %i = [%c0 to %c36 step %c1] {
+              %nw = view.load %work[%i] : view<36xi32> -> i32
+              view.store %nw, %nodes[%jb, %i] : i32, view<8x36xi32>
+            }
+            func.call @glimmer15_publish_record(%rr, %rows, %row32, %work, %states) : (index, index, i32, view<36xi32>, buffer)
+          }
+        } else {
+          view.store %zero, %work[0] : i32, view<36xi32>
+          func.call @glimmer15_publish_record(%rr, %rows, %zero, %work, %states) : (index, index, i32, view<36xi32>, buffer)
+        }
+      }
+      %rn = index.add %rr, %c1 : index
+      scf.yield %rn : index
+    }
+    scf.yield %next_r : index
+  }
+  // Zero any remaining unused rows up to %rows.
+  scf.for %rem = [%end_r to %rows step %c1] {
+    view.store %zero, %work[0] : i32, view<36xi32>
+    func.call @glimmer15_publish_record(%rem, %rows, %zero, %work, %states) : (index, index, i32, view<36xi32>, buffer)
+  }
+  kernel.return
+}
+
+// Masks disallowed f32 logits in-place to -inf for every constrained row.
+// 790 workgroups x 128 threads x 2 tokens = 202,240 >= 202,048 vocabulary tokens.
+kernel.def export("g_constraint_mask") @g_constraint_mask(%live_rows: index) {
+  %c1 = index.constant 1 : index
+  %groups = index.constant 790 : index
+  %threads = index.constant 128 : index
+  kernel.launch.config workgroups(%groups, %live_rows, %c1) workgroup_size(%threads, %c1, %c1) : index
+} launch(%rows_arg: index, %metadata: buffer, %states: buffer, %logits: buffer) {
+  %rows = index.assume %rows_arg [range(%rows_arg, 1, 65536)] : index
+  %group = kernel.workgroup.id<x> : index
+  %row_id = kernel.workgroup.id<y> : index
+  %row = index.assume %row_id [lt(%row_id, %rows)] : index
+  %thread = kernel.workitem.id<x> : index
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %threads = index.constant 128 : index
+  %pairs = index.constant 101024 : index
+  %last_pair = index.constant 101023 : index
+  %columns = index.constant 202048 : index
+  %zero = scalar.constant 0 : i32
+  %eight = scalar.constant 8 : i32
+  %true = scalar.constant true : i1
+  %removed = scalar.constant -inf : f32
+  %pair_value = index.madd %group, %threads, %thread : index
+  %pair_live = index.cmp ult, %pair_value, %pairs : index
+  %pair_clamped = index.min %pair_value, %last_pair : index
+  %pair = index.assume %pair_clamped [ge(%pair_clamped, 0), lt(%pair_clamped, %pairs)] : index
+  %base = index.mul %pair, %c2 : index
+  %record_stride = index.constant 144 : offset
+  %record_origin = index.scale %row, %record_stride : index, offset -> offset
+  %record = buffer.view %states[%record_origin] : buffer -> view<36xi32>
+  %tag = view.load %record[0] : view<36xi32> -> i32
+  %constrained = scalar.cmpi ne, %tag, %zero : i32
+  %works = scalar.andi %constrained, %pair_live : i1
+  scf.if %works {
+    %resident32 = scalar.shrui %tag, %eight : i32
+    %resident_b = scalar.assume %resident32 [range(%resident32, 0, 15)] : i32
+    %resident = index.cast %resident_b : i32 to index
+    %table = func.call @glimmer15_table_origin(%resident) : (index) -> (offset)
+    %complete = func.call @constraint_complete(%metadata, %table, %record) : (buffer, offset, view<36xi32>) -> (i1)
+    %is_tool = func.call @glimmer15_is_tool_table(%metadata, %resident) : (buffer, index) -> (i1)
+    %row_bytes = index.constant 808448 : offset
+    %logits_origin = index.scale %row, %row_bytes : index, offset -> offset
+    %row_view = buffer.view %logits[%logits_origin] : buffer -> view<101056x2xf32>
+    scf.for %lane = [%c0 to %c2 step %c1] {
+      %column = index.add %base, %lane : index
+      %live = index.cmp ult, %column, %columns : index
+      %token = index.cast %column : index to i32
+      %allowed = scf.if %live -> (i1) {
+        %res = func.call @glimmer15_token_allowed(%metadata, %resident, %record, %complete, %is_tool, %token) : (buffer, index, view<36xi32>, i1, i1, i32) -> (i1)
+        scf.yield %res : i1
+      } else {
+        scf.yield %true : i1
+      }
+      %rejected = scalar.xori %allowed, %true : i1
+      scf.if %rejected {
+        %lane_ok = index.assume %lane [range(%lane, 0, 1)] : index
+        view.store %removed, %row_view[%pair, %lane_ok] : f32, view<101056x2xf32>
+      }
+    }
+  }
+  kernel.return
+}
+
+// Advances persistent saved state after @g_head_select in @llm_advance.
+kernel.def export("g_constraint_commit_advance") @g_constraint_commit_advance(%spans: index) {
+  %c1 = index.constant 1 : index
+  kernel.launch.config workgroups(%spans, %c1, %c1) workgroup_size(%c1, %c1, %c1) : index
+} launch(%spans_arg: index, %metadata: buffer, %outputs: buffer) {
+  %spans = index.assume %spans_arg [range(%spans_arg, 1, 8192)] : index
+  %span_id = kernel.workgroup.id<x> : index
+  %span = index.assume %span_id [lt(%span_id, %spans)] : index
+  %zero_off = index.constant 0 : offset
+  %c16 = index.constant 16 : offset
+  %zero = scalar.constant 0 : i32
+  %c1_i32 = scalar.constant 1 : i32
+  %row_limit = scalar.constant 15 : i32
+  %header = buffer.view %metadata[%zero_off] : buffer -> view<4xi32>
+  %count32 = view.load %header[0] : view<4xi32> -> i32
+  %count_b = scalar.assume %count32 [range(%count32, 0, 8192)] : i32
+  %count = index.cast %count_b : i32 to index
+  %live = index.cmp ult, %span, %count : index
+  scf.if %live {
+    %packets = buffer.view %metadata[%c16] : buffer -> view<[%spans]x9xi32>
+    %row32 = view.load %packets[%span, 3] : view<[%spans]x9xi32> -> i32
+    %flags = view.load %packets[%span, 6] : view<[%spans]x9xi32> -> i32
+    %sel_bits = scalar.andi %flags, %c1_i32 : i32
+    %selects = scalar.cmpi ne, %sel_bits, %zero : i32
+    %has_slot = scalar.cmpi ule, %row32, %row_limit : i32
+    %go = scalar.andi %selects, %has_slot : i1
+    scf.if %go {
+      %row_b = scalar.assume %row32 [range(%row32, 0, 15)] : i32
+      %row = index.cast %row_b : i32 to index
+      %slot = func.call @glimmer15_slot_origin(%row) : (index) -> (offset)
+      %key = buffer.view %metadata[%slot] : buffer -> view<4xi32>
+      %mode = view.load %key[2] : view<4xi32> -> i32
+      %requested = scalar.cmpi ne, %mode, %zero : i32
+      scf.if %requested {
+        %saved_rel = index.constant 262176 : offset
+        %saved_origin = index.add %slot, %saved_rel : offset
+        %saved = buffer.view %metadata[%saved_origin] : buffer -> view<36xi32>
+        %out_view = buffer.view %outputs[%zero_off] : buffer -> view<[%spans]xi32>
+        %tok = view.load %out_view[%span] : view<[%spans]xi32> -> i32
+        func.call @glimmer15_constraint_advance(%metadata, %row, %saved, %tok) : (buffer, index, view<36xi32>, i32)
+      }
+    }
+  }
+  kernel.return
+}
+
+// Advances persistent saved state by all accepted tokens after @g_spec_accept in @llm_verify.
+kernel.def export("g_constraint_commit_verify") @g_constraint_commit_verify(%spans: index) {
+  %c1 = index.constant 1 : index
+  kernel.launch.config workgroups(%spans, %c1, %c1) workgroup_size(%c1, %c1, %c1) : index
+} launch(%spans_arg: index, %metadata: buffer, %results: buffer) {
+  %spans = index.assume %spans_arg [range(%spans_arg, 1, 8192)] : index
+  %span_id = kernel.workgroup.id<x> : index
+  %span = index.assume %span_id [lt(%span_id, %spans)] : index
+  %zero_off = index.constant 0 : offset
+  %c16 = index.constant 16 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %zero = scalar.constant 0 : i32
+  %c1_i32 = scalar.constant 1 : i32
+  %row_limit = scalar.constant 15 : i32
+  %header = buffer.view %metadata[%zero_off] : buffer -> view<4xi32>
+  %count32 = view.load %header[0] : view<4xi32> -> i32
+  %count_b = scalar.assume %count32 [range(%count32, 0, 8192)] : i32
+  %count = index.cast %count_b : i32 to index
+  %live = index.cmp ult, %span, %count : index
+  scf.if %live {
+    %packets = buffer.view %metadata[%c16] : buffer -> view<[%spans]x9xi32>
+    %row32 = view.load %packets[%span, 3] : view<[%spans]x9xi32> -> i32
+    %flags = view.load %packets[%span, 6] : view<[%spans]x9xi32> -> i32
+    %sel_bits = scalar.andi %flags, %c1_i32 : i32
+    %selects = scalar.cmpi ne, %sel_bits, %zero : i32
+    %has_slot = scalar.cmpi ule, %row32, %row_limit : i32
+    %go = scalar.andi %selects, %has_slot : i1
+    scf.if %go {
+      %row_b = scalar.assume %row32 [range(%row32, 0, 15)] : i32
+      %row = index.cast %row_b : i32 to index
+      %slot = func.call @glimmer15_slot_origin(%row) : (index) -> (offset)
+      %key = buffer.view %metadata[%slot] : buffer -> view<4xi32>
+      %mode = view.load %key[2] : view<4xi32> -> i32
+      %requested = scalar.cmpi ne, %mode, %zero : i32
+      scf.if %requested {
+        %saved_rel = index.constant 262176 : offset
+        %saved_origin = index.add %slot, %saved_rel : offset
+        %saved = buffer.view %metadata[%saved_origin] : buffer -> view<36xi32>
+        %res_view = buffer.view %results[%zero_off] : buffer -> view<[%spans]x10xi32>
+        %emitted32 = view.load %res_view[%span, 1] : view<[%spans]x10xi32> -> i32
+        %emitted_b = scalar.assume %emitted32 [range(%emitted32, 0, 8)] : i32
+        %emitted = index.cast %emitted_b : i32 to index
+        scf.for %j = [%c0 to %emitted step %c1] {
+          %slot_ix = index.add %j, %c2 : index
+          %slot_b = index.assume %slot_ix [range(%slot_ix, 2, 9)] : index
+          %tok = view.load %res_view[%span, %slot_b] : view<[%spans]x10xi32> -> i32
+          func.call @glimmer15_constraint_advance(%metadata, %row, %saved, %tok) : (buffer, index, view<36xi32>, i32)
+        }
+      }
+    }
+  }
+  kernel.return
+}
