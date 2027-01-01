@@ -85,11 +85,10 @@ function fixtureRepo(): string {
   symlinkSync(join(REAL_ROOT, "node_modules"), join(repo, "node_modules"));
   return repo;
 }
-// No background maintenance: it makes and removes files in .git/objects while the fixture is being copied.
 function commit(repo: string): void {
   const steps = existsSync(join(repo, ".git"))
-    ? [["add", "-A"], ["-c", "maintenance.auto=false", "-c", "user.email=t@local", "-c", "user.name=t", "commit", "-qm", "fixture"]]
-    : [["init", "-q", "--template="], ["add", "-A"], ["-c", "maintenance.auto=false", "-c", "user.email=t@local", "-c", "user.name=t", "commit", "-qm", "fixture"]];
+    ? [["add", "-A"], ["-c", "user.email=t@local", "-c", "user.name=t", "commit", "-qm", "fixture"]]
+    : [["init", "-q", "--template="], ["add", "-A"], ["-c", "user.email=t@local", "-c", "user.name=t", "commit", "-qm", "fixture"]];
   for (const args of steps) {
     const res = spawnSync("git", args, { cwd: repo, encoding: "utf8", env: cleanEnv({}) });
     if (res.status !== 0) throw new Error(res.stderr);
