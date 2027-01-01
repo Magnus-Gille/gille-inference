@@ -1565,7 +1565,8 @@ cut the answer off before the call is complete. A call forced where none was nee
 is Glimmer 1.5 Thinkingless on the same engine, beside `muse-glimmer-1.5-30b-thinkingless` and conditional on live
 `GET /v1/models` readback. It is text-only, with 131,072 context per request and up to 4 parallel requests. The rules
 above for JSON formats, forced tool calls, `stop` and requests that name no model hold for it too, with its own
-package manifest and its own tool-call syntax. Measured 2027-01-01: 55.6–58.1 tok/s on code, 22.3–23.2 on prose and
+package manifest and its own tool-call syntax. An image gets `400` with `param: "messages"`. A JSON string cannot hold
+the characters `<|` next to each other, because the package would read them as a control marker. Measured 2027-01-01: 55.6–58.1 tok/s on code, 22.3–23.2 on prose and
 22.8 GiB peak GPU memory ([canary runbook](../../docs/release-canary-runbook.md#forced-tool-calls-infer-701)). Before the
 add it needs a `HOMESERVER_HOST_MEMORY_MODEL_BUDGETS_GIB` entry and `HOMESERVER_MODEL_MAX_INFLIGHT` `=4`.
 
