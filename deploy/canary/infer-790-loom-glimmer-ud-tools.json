@@ -57,7 +57,7 @@
         "--decode-clock",
         "client",
         "--suite-deadline",
-        "3600"
+        "3000"
       ],
       "toolcallTrials": 2
     }
