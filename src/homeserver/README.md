@@ -1414,7 +1414,7 @@ readback confirms each entry (`qwen4-35b-a3b` approved 2026-12-04; `nemochonk-na
 the chat models below plus three separately gated System One entries. The chat roster IDs are `mellum`,
 `qwen3-30b-instruct`, `gemma4`, `vibethinker-3b`,
 `qwen3-coder-next-80b`, `gpt-oss-120b`, `muse-glimmer-1.5-30b`,
-`qwen38-27b`, `qwen4-35b-a3b`, `qwen4-35b-a3b-loom` (not live until readback confirms it), `nemochonk-nano-95b-a7b`
+`qwen38-27b`, `qwen4-35b-a3b`, `qwen4-35b-a3b-loom` and `muse-glimmer-1.5-30b-thinkingless-loom` (neither live until readback confirms it), `nemochonk-nano-95b-a7b`
 and `nemochonk-nano-95b-a7b-gufo` (not live until readback confirms it).
 The additional ordinary chat entry `flint` uses the official
 Recursive Flint 40B-A2.5B INT4/Q4_1 model at revision
@@ -1536,8 +1536,8 @@ for this id relies on a field that would be ignored (`INFER-685`): a non-empty `
 `tool_choice` that demands a call. Use `qwen4-35b-a3b` for `stop`. A request that names no model is never given this id.
 
 **When constraints are on (`INFER-701`).** The stock package ignores the compiled `constraint` without an error, so
-the gateway sends one only while `/etc/gille-inference/attestations/<id>.json` names a manifest in
-`LOOM_CONSTRAINT_MANIFESTS`. The roster runner removes that file before it changes the entry and writes it after a
+the gateway sends one only while `/etc/gille-inference/attestations/<id>.json` names a manifest that
+`LOOM_CONSTRAINT_MANIFESTS_BY_MODEL` lists for that id. The roster runner removes that file before it changes the entry and writes it after a
 verified change, so the switch follows the served package in both directions, with no setting and no gateway
 restart. An entry changed by hand, outside the runner, breaks that link. With
 `HOMESERVER_MODEL_ATTESTATION_DIR` empty or the file unreadable, constraints are off and such requests get `400`.
@@ -1559,6 +1559,15 @@ arguments satisfy the schema, or the request gets `400`. Without it, a rule that
 to the model, and a list of tools that is too large for the table loses first the rules for values and then
 those for parameter names. A forced call cannot be combined with a JSON `response_format`. `max_tokens` can
 cut the answer off before the call is complete. A call forced where none was needed gets invented arguments.
+
+`muse-glimmer-1.5-30b-thinkingless-loom` (`INFER-791`; spec
+[`deploy/specs/muse-glimmer-1.5-30b-thinkingless-loom.yaml`](../../deploy/specs/muse-glimmer-1.5-30b-thinkingless-loom.yaml))
+is Glimmer 1.5 Thinkingless on the same engine, beside `muse-glimmer-1.5-30b-thinkingless` and conditional on live
+`GET /v1/models` readback. It is text-only, with 131,072 context per request and up to 4 parallel requests. The rules
+above for JSON formats, forced tool calls, `stop` and requests that name no model hold for it too, with its own
+package manifest and its own tool-call syntax. Measured 2027-01-01: 55.6–58.1 tok/s on code, 22.3–23.2 on prose and
+22.8 GiB peak GPU memory ([canary runbook](../../docs/release-canary-runbook.md#forced-tool-calls-infer-701)). Before the
+add it needs a `HOMESERVER_HOST_MEMORY_MODEL_BUDGETS_GIB` entry and `HOMESERVER_MODEL_MAX_INFLIGHT` `=4`.
 
 **Turning thinking off from pi (`INFER-678`).** pi sends no thinking field unless the model entry has
 `"compat": { "thinkingFormat": "qwen-chat-template" }`, so `--thinking off` alone changes nothing.

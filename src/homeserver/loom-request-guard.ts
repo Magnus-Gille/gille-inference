@@ -44,10 +44,18 @@ export const LOOM_CONSTRAINT_MANIFESTS: ReadonlySet<string> = new Set([
 
 const NONE: ReadonlySet<string> = new Set<string>();
 
-/** Per-model verified manifests. Kept empty until each model's own M5 measurement passes. */
+/**
+ * deploy/canary/loom/muse-glimmer-1.5-30b-thinkingless-q4-k-m-tools-prefix-sdk-0.3.0.json (INFER-790). Its tables use
+ * Glimmer's own tool-call syntax, so a Qwen 4 manifest never counts for it, nor this one for Qwen 4.
+ */
+const GLIMMER_CONSTRAINT_MANIFESTS: ReadonlySet<string> = new Set([
+  "2e88cc44cb2b0a6dd015c8f0f102a6bd4958bfab7b32437b3157bf3d1be4c95c",
+]);
+
+/** Per-model verified manifests. A model is listed with an empty set until its own M5 measurement passes. */
 export const LOOM_CONSTRAINT_MANIFESTS_BY_MODEL: Readonly<Record<string, ReadonlySet<string>>> = {
   "qwen4-35b-a3b-loom": LOOM_CONSTRAINT_MANIFESTS,
-  "muse-glimmer-1.5-30b-thinkingless-loom": NONE,
+  "muse-glimmer-1.5-30b-thinkingless-loom": GLIMMER_CONSTRAINT_MANIFESTS,
 };
 
 const LOOM_TOOL_CALL_SYNTAX: Readonly<Record<string, ToolCallSyntax>> = {

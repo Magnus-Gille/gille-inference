@@ -12,6 +12,7 @@ const servedModelIds = [
   "qwen3-coder-next-80b",
   "gpt-oss-120b",
   "muse-glimmer-1.5-30b",
+  "muse-glimmer-1.5-30b-thinkingless-loom",
   "qwen38-27b",
   "qwen4-35b-a3b",
   "qwen4-35b-a3b-loom",

@@ -53,8 +53,9 @@ For manifests with `linkFrom`-only weight entries (such as INFER-789's
 `model.json`'s `package/parameter/Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf` slot), `load-check.py`
 reads the first 40 MB of the local GGUF and verifies that `loom-serve --device=task` accepts its
 metadata and tensor layout against `weights.loom`/`llm.loom` offline before opening an exclusive
-GPU window. If promoted to production (Stage 3 / INFER-791), rename the parameter slot via a
-patched `model.json` so `--model` provenance is explicit.
+GPU window. Production keeps that slot name (INFER-791), so the command line and the attestation say
+`UD-Q4_K_XL` although the weights are Thinkingless `Q4_K`; their sha256 identifies them. Renaming the slot
+changes the manifest and needs a new measurement.
 
 It does not compile the GPU kernels. `compile-check.c` does that, also without a GPU, for one program and one set of
 config values at a time. Run it when a deployment setting that reaches the package changes.
