@@ -18,6 +18,23 @@ interface CliArgs {
   dryRun: boolean;
 }
 
+/**
+ * Read the value at `args[i]` for a value-taking option. Fail closed (INFER-795, as in the
+ * runner's takeValue, INFER-722) when the next argument looks like an option, i.e. a dash not
+ * followed by a digit: `--dryrun` and `-dry-run` must not be swallowed as a value, so the run
+ * names the argument and exits 1 here, before the database is opened or a judge is called.
+ * A dash followed by a digit is a value (`--batch -1`) and goes on to the option's own
+ * validation. Every occurrence of a repeated option is checked the same way.
+ */
+function takeValue(args: string[], i: number): string | undefined {
+  const val = args[i];
+  if (val !== undefined && /^-(?!\d)/.test(val)) {
+    console.error(`Error: unknown argument: ${val}`);
+    process.exit(1);
+  }
+  return val;
+}
+
 function parseArgs(argv: string[]): CliArgs {
   const args = argv.slice(2);
   let batchId: string | undefined;
@@ -26,12 +43,13 @@ function parseArgs(argv: string[]): CliArgs {
   let dryRun = false;
 
   for (let i = 0; i < args.length; i++) {
-    switch (args[i]) {
+    const arg = args[i];
+    switch (arg) {
       case "--batch":
-        batchId = args[++i];
+        batchId = takeValue(args, ++i);
         break;
       case "--judge": {
-        const val = args[++i];
+        const val = takeValue(args, ++i);
         if (val !== "opus" && val !== "o4mini" && val !== "both") {
           throw new Error(`--judge must be one of: opus, o4mini, both`);
         }
@@ -39,11 +57,17 @@ function parseArgs(argv: string[]): CliArgs {
         break;
       }
       case "--task-filter":
-        taskFilter = args[++i] as TaskCategory;
+        taskFilter = takeValue(args, ++i) as TaskCategory;
         break;
       case "--dry-run":
         dryRun = true;
         break;
+      default:
+        // Fail closed (INFER-795): an unknown option or stray word — wherever it stands, also
+        // next to --dry-run — must stop the run here, before the database is opened or a judge
+        // is called. Warn-and-continue could start paid calls from a misspelling like --dryrun.
+        console.error(`Error: unknown argument: ${arg}`);
+        process.exit(1);
     }
   }
 
