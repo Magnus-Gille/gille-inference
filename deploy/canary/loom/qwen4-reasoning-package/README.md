@@ -15,7 +15,7 @@ the constraint waits for the reasoning to end while the output parser already pu
 Tested on a CPU with the package's own host code and an invented model that spells the marker in three or five tokens,
 at draft depth 0 and 7. Before: 28 and 35 of 48 constrained answers were finished with invalid content. After: none, and
 all answers that finished were valid. Forced tool calls had the same fault: text outside the call in 30 of 42 answers
-before, in none after; most of those then reached the token limit still reasoning. 
+before, in none after; most of those then reached the token limit still reasoning.
 
 Measured on the M5 in `canary-20270101t134043z` (2027-01-01): all 37 checks passed and the speed is unchanged; see
 [release-canary-runbook.md](../../../../docs/release-canary-runbook.md). That run does not provoke the fault, so how
