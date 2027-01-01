@@ -17,8 +17,51 @@ const LEADING_ARTICLES = new Set(["the", "a", "an"]);
  */
 const FRAMING_PREFIX_RE = /^(this was|it was|the answer is|the answer was|that was|it is|his name is|her name is|their name is)\s+/i;
 
-/** Regex matching a purely-numeric string (digits, optional decimal point). */
-const PURE_NUMERIC_RE = /^\d+(\.\d+)?$/;
+/** Regex matching a purely-numeric string (optional leading minus, digits, optional decimal point). */
+const PURE_NUMERIC_RE = /^-?\d+(\.\d+)?$/;
+
+/**
+ * Sentinel that carries a sign minus through normalizeAnswer's punctuation-stripping
+ * step; restored to "-" at the end. Literal NULs in the input are pre-converted to
+ * spaces so they cannot collide with the sentinel and keep behaving as punctuation.
+ */
+const SIGN_SENTINEL = "\u0000";
+
+/**
+ * Replace sign-position minus signs with SIGN_SENTINEL so they survive normalization.
+ *
+ * A `-` (or Unicode minus `−` U+2212) is a sign when it stands directly before a
+ * digit and is at the start of the text, after whitespace, after an opening bracket
+ * (`(`, `[`, `{`), or after a quotation mark (`'` or `"`) that itself stands in one
+ * of those places. Everywhere else the character is a hyphen (`2019-2020`, `5%-10%`,
+ * `5'-6'`) and is left untouched so the existing punctuation strip applies.
+ */
+function markSignMinus(t: string): string {
+  // Literal NULs in the input become spaces — exactly what the punctuation strip
+  // would have done to them — so they can't be mistaken for the sentinel.
+  let out = t.replace(/\u0000/g, " ");
+  let result = "";
+  // True while the next character position is one where a sign minus may stand.
+  let qualifies = true; // position 0 is the start of the text
+  for (let j = 0; j < out.length; j++) {
+    const c = out[j]!;
+    const isMinus = c === "-" || c === "\u2212";
+    if (isMinus && qualifies && /\d/.test(out[j + 1] ?? "")) {
+      result += SIGN_SENTINEL;
+      qualifies = false; // a minus is not whitespace/bracket/quote: next position does not qualify
+      continue;
+    }
+    result += c;
+    if (/\s/.test(c) || c === "(" || c === "[" || c === "{") {
+      qualifies = true;
+    } else if (c !== "'" && c !== '"') {
+      qualifies = false;
+    }
+    // A quote keeps the current qualification: a quote standing in a qualifying
+    // position lets the character after it be a sign position too.
+  }
+  return result;
+}
 
 function isPureNumeric(s: string): boolean {
   return PURE_NUMERIC_RE.test(s.replace(/\s/g, ""));
@@ -28,6 +71,9 @@ function isPureNumeric(s: string): boolean {
  * Normalize an answer string for loose comparison:
  *   - Normalize unicode spaces / narrow-no-break-space to regular space
  *   - Normalize curly/fancy quotes → ASCII equivalents before NFKD fold
+ *   - Keep sign-position minus signs (`-`/`−` directly before a digit, at the start
+ *     of the text, after whitespace, after an opening bracket, or after a quote in
+ *     one of those places) as ASCII "-"; every other `-`/`−` stays punctuation
  *   - NFKD-fold diacritics (Ö→O, é→e, etc.) then drop non-ASCII
  *   - Lowercase
  *   - Strip leading framing phrases ("This was", "Her name is", …)
@@ -43,6 +89,9 @@ export function normalizeAnswer(s: string): string {
   // Normalize fancy apostrophes/quotes → ASCII before NFKD so d'Or and d'Or map the same
   t = t.replace(/['‘’‚‛′‵`´]/g, "'");
   t = t.replace(/["“”„‟″‶]/g, '"');
+  // Mark sign-position minus signs so they survive as signs; hyphens elsewhere
+  // (e.g. "2019-2020") are left for the punctuation strip below.
+  t = markSignMinus(t);
   // NFKD diacritic fold: decompose into base chars + combining marks, then keep only ASCII
   t = [...t.normalize("NFKD")].filter((c) => c.charCodeAt(0) < 128).join("");
   t = t.toLowerCase().trim();
@@ -51,8 +100,8 @@ export function normalizeAnswer(s: string): string {
   // Thousands-grouped comma strip: "1,234" → "1234", "506,000" → "506000"
   // Pattern: 1–3 digits followed by one or more groups of exactly 3 digits after a comma
   t = t.replace(/\d{1,3}(?:,\d{3})+/g, (m) => m.replace(/,/g, ""));
-  // Strip all non-alphanumeric except space and period
-  t = t.replace(/[^a-z0-9 .]/g, " ");
+  // Strip all non-alphanumeric except space, period, and the sign sentinel
+  t = t.replace(/[^a-z0-9 .\u0000]/g, " ");
   // Remove isolated periods (sentence-final dots, etc.) — keep only decimal points (digit.digit)
   t = t.replace(/(?<!\d)\.(?!\d)/g, " ");
   // Collapse whitespace
@@ -62,7 +111,9 @@ export function normalizeAnswer(s: string): string {
   if (parts.length > 1 && LEADING_ARTICLES.has(parts[0]!)) {
     t = parts.slice(1).join(" ");
   }
-  return t;
+  // Restore sign sentinels to ASCII minus so signed numbers keep their sign
+  // ("-5"/"−5" stay negative) and no longer compare equal to their positive form
+  return t.replace(/\u0000/g, "-");
 }
 
 /**
@@ -111,7 +162,7 @@ function isNegated(subjectWords: string[], haystackWords: string[]): boolean {
  *   - Empty predicted → false (never a match)
  *   - After normalization, exact match → true
  *   - Numeric equality: parse both as floats; if both parse, compare numerically
- *     (decimal points preserved, so 3.14 ≠ 314)
+ *     (decimal points preserved, so 3.14 ≠ 314; sign preserved, so -5 ≠ 5)
  *   - Word-level substring gold-in-predicted → true, unless gold is negated in predicted
  *   - Word-level substring predicted-in-gold → true, with guards:
  *       · purely-numeric predicted in non-numeric gold phrase → false (guard vs "10" in "10 years")

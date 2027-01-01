@@ -122,3 +122,113 @@ describe("looseAnswerMatch", () => {
     expect(looseAnswerMatch("Reve d’Or", "Reve d'Or")).toBe(true);
   });
 });
+
+// INFER-799: sign-aware grading — a number and its negative must not match.
+describe("normalizeAnswer keeps sign minus signs", () => {
+  it("preserves a leading minus sign", () => {
+    expect(normalizeAnswer("-5")).toBe("-5");
+  });
+  it("normalizes Unicode minus U+2212 to ASCII minus", () => {
+    expect(normalizeAnswer("−5")).toBe("-5");
+  });
+  it("preserves the sign through framing prefixes", () => {
+    expect(normalizeAnswer("The answer is -5")).toBe("-5");
+    expect(normalizeAnswer("This was −5")).toBe("-5");
+  });
+  it("preserves the sign after an opening bracket", () => {
+    expect(normalizeAnswer("(-5)")).toBe("-5");
+    expect(normalizeAnswer("[−5]")).toBe("-5");
+    expect(normalizeAnswer("{-5}")).toBe("-5");
+  });
+  it("preserves the sign after a qualifying quote (straight or curly)", () => {
+    expect(normalizeAnswer("\"-5\"")).toBe("-5");
+    expect(normalizeAnswer("‘−5’")).toBe("-5");
+    expect(normalizeAnswer("(\"-5\")")).toBe("-5");
+  });
+  it("keeps thousands stripping and decimals under the sign", () => {
+    expect(normalizeAnswer("-1,234")).toBe("-1234");
+    expect(normalizeAnswer("-5.0")).toBe("-5.0");
+  });
+  it("keeps suffixes that follow the signed number", () => {
+    // "°" is non-ASCII and is dropped by the NFKD fold, as today for "5°C" → "5c"
+    expect(normalizeAnswer("-5°C")).toBe("-5c");
+    expect(normalizeAnswer("-10kg")).toBe("-10kg");
+  });
+  it("treats hyphens as before: 2019-2020, 5%-10%, 5'-6', 2019 - 2020", () => {
+    expect(normalizeAnswer("2019-2020")).toBe("2019 2020");
+    expect(normalizeAnswer("5%-10%")).toBe("5 10");
+    expect(normalizeAnswer("5'-6'")).toBe("5 6");
+    expect(normalizeAnswer("2019 - 2020")).toBe("2019 2020");
+  });
+});
+
+describe("looseAnswerMatch is sign-aware (INFER-799)", () => {
+  it("-5 does not match 5", () => {
+    expect(looseAnswerMatch("-5", "5")).toBe(false);
+  });
+  it("5 does not match \"The answer is -5\"", () => {
+    expect(looseAnswerMatch("5", "The answer is -5")).toBe(false);
+  });
+  it("either order: 5 vs -5 → false", () => {
+    expect(looseAnswerMatch("5", "-5")).toBe(false);
+  });
+  it("same sign still matches, alone and in a sentence", () => {
+    expect(looseAnswerMatch("-5", "-5")).toBe(true);
+    expect(looseAnswerMatch("-5", "the answer is -5")).toBe(true);
+    expect(looseAnswerMatch("-5", "It was -5")).toBe(true);
+    expect(looseAnswerMatch("-5", "This was -5")).toBe(true);
+    expect(looseAnswerMatch("−5", "−5")).toBe(true);
+    expect(looseAnswerMatch("-5", "−5")).toBe(true);
+    expect(looseAnswerMatch("−5", "5")).toBe(false);
+    expect(looseAnswerMatch("5", "−5")).toBe(false);
+  });
+  it("sign positions: opening brackets and qualifying quotes", () => {
+    expect(looseAnswerMatch("-5", "(-5)")).toBe(true);
+    expect(looseAnswerMatch("-5", "[-5]")).toBe(true);
+    expect(looseAnswerMatch("-5", "{-5}")).toBe(true);
+    expect(looseAnswerMatch("-5", "‘-5’")).toBe(true);
+    expect(looseAnswerMatch("-5", "“−5”")).toBe(true);
+    expect(looseAnswerMatch("-5", "(\"-5\")")).toBe(true);
+  });
+  it("what follows the number does not matter: the sign survives, and matching follows the same word rules as positive numbers", () => {
+    // "-5" is negative (sign survives); "-5c" is not the word "-5", exactly as
+    // "5" does not match "5°C" today — such pairs fall through to the LLM judge.
+    expect(normalizeAnswer("-5°C")).toBe("-5c");
+    expect(looseAnswerMatch("5", "5°C")).toBe(false);
+    expect(looseAnswerMatch("-5", "-5°C")).toBe(false);
+    expect(looseAnswerMatch("-10", "-10kg")).toBe(false);
+  });
+  it("negative numbers follow the same rules as positive ones", () => {
+    expect(looseAnswerMatch("-1,234", "-1234")).toBe(true);
+    expect(looseAnswerMatch("-5.0", "-5")).toBe(true);
+    expect(looseAnswerMatch("-5", "It fell to -5 that night")).toBe(true);
+    expect(looseAnswerMatch("-5", "answer:\n-5")).toBe(true);
+    expect(looseAnswerMatch("-5", "-5 -5")).toBe(true);
+  });
+  it("negation guards still apply to signed numbers", () => {
+    expect(looseAnswerMatch("-5", "It was not -5")).toBe(false);
+    expect(looseAnswerMatch("-5", "never -5")).toBe(false);
+  });
+  it("a signed numeric predicted does not match a numeric gold phrase (mirrors the unsigned rule)", () => {
+    // predicted "-10" must not score against gold "-10 years", just as "10" does not match "10 years"
+    expect(looseAnswerMatch("-10 years", "-10")).toBe(false);
+    // the other direction is unchanged from today: gold "-10" is found inside
+    // predicted "-10 years", exactly as gold "10" is found inside "10 years"
+    expect(looseAnswerMatch("10", "10 years")).toBe(true);
+    expect(looseAnswerMatch("-10", "-10 years")).toBe(true);
+  });
+  it("empty and whitespace-only predicted never match", () => {
+    expect(looseAnswerMatch("-5", "")).toBe(false);
+    expect(looseAnswerMatch("-5", "   ")).toBe(false);
+  });
+  it("hyphens in non-sign positions behave as before", () => {
+    expect(looseAnswerMatch("2019-2020", "2019 2020")).toBe(true);
+    expect(looseAnswerMatch("5%-10%", "5 10")).toBe(true);
+    expect(looseAnswerMatch("5'-6'", "5 6")).toBe(true);
+    expect(looseAnswerMatch("2019 - 2020", "2019 2020")).toBe(true);
+    // minus after "=" is not a sign position → stripped as punctuation, as today
+    expect(looseAnswerMatch("-5", "x=-5")).toBe(false);
+    // a quote after a digit is not a qualifying quote → hyphen → "5 5" ≠ "-5"
+    expect(looseAnswerMatch("-5", "5\"-5\"")).toBe(false);
+  });
+});
