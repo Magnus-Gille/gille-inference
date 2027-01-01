@@ -1,0 +1,17 @@
+{
+  "model": "bespoke-nimble-9b",
+  "state": "Hi, I was charged twice for order 4821. Please refund one of the payments today.",
+  "questions": {
+    "team": {
+      "type": "choice",
+      "instructions": "Which team should handle this?",
+      "criteria": {"billing": "Invoices and payments", "shipping": "Deliveries and tracking", "technical": "Bugs and outages"}
+    },
+    "refund": {"type": "noul", "instructions": "Does the customer ask for money back?"},
+    "urgency": {
+      "type": "score",
+      "instructions": "How urgent is this?",
+      "criteria": ["can wait", "this week", "today"]
+    }
+  }
+}

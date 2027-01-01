@@ -1,0 +1,464 @@
+// Host side of the Nimble decision package: requests, epochs and result rows.
+//
+// The adapter has already made the prompts with the checkpoint's own helpers and tokenizer, so a request carries
+// token IDs only: `state` is the array of tokens that all questions share, `instructions` the array of tokens after
+// them for one question, and `criteria` has one key per candidate answer, the decimal ID of its token.
+//
+// The shared text is read once, in epochs of at most 2048 tokens. Question endings fill up the last of them and, when
+// they do not all fit, further epochs that continue from the saved end of the shared text. nimble_gpu.loom describes
+// the input of an epoch.
+//
+// Request state: i64[8] header [shared tokens, questions, ending tokens, options, shared tokens done, questions done],
+// 64: i32[16][4] per question [first ending token, ending tokens, first option, options], 320: i32[4080] candidate
+// tokens, 16640: i32[8192] shared tokens, 49408: i32[32768] ending tokens.
+
+type.decl import("finite", "batch") @FiniteBatch
+type.decl import("hal", "buffer") @HalBuffer
+
+func.decl import("finite", "batch_state") @finite_batch_state(%batch: ptr<@FiniteBatch>, %ordinal: i64) -> (buffer)
+func.decl import("finite", "batch_offer") @finite_batch_offer(%batch: ptr<@FiniteBatch>, %ordinal: i64, %units: i64, %tag: i64)
+func.decl import("finite", "batch_release") @finite_batch_release(%batch: ptr<@FiniteBatch>, %ordinal: i64)
+func.decl import("finite", "batch_finish") @finite_batch_finish(%batch: ptr<@FiniteBatch>)
+func.decl import("input") @require(%condition: i32, %diagnostic: buffer)
+func.decl import("storage", "buffer") @storage_buffer(%ordinal: i32) -> (ref<@HalBuffer>)
+func.decl import("runner") @execute_3(%stage: i32, %input: ptr<@HalBuffer>, %output: ptr<@HalBuffer>, %storage: ptr<@HalBuffer>) -> (i64)
+
+func.def @check(%condition: i1, %message: buffer) {
+  %condition32 = scalar.extui %condition : i1 to i32
+  func.call @require(%condition32, %message) : (i32, buffer)
+  func.return
+}
+
+// Parse the decimal token IDs in %src[%at, %at + %length) into i32 slots from byte %base of %dst; returns the count.
+func.def @parse_ids(%src: buffer, %at: i64, %length: i64, %dst: buffer, %base: offset, %capacity: i64) -> (i64) {
+  %c0 = scalar.constant 0 : i64
+  %c1 = scalar.constant 1 : i64
+  %c10 = scalar.constant 10 : i64
+  %none = scalar.constant -1 : i64
+  %zero_char = scalar.constant 48 : i64
+  %vocabulary = scalar.constant 248320 : i64
+  %start = index.constant 0 : index
+  %one = index.constant 1 : index
+  %four = index.constant 4 : offset
+  %error = buffer.constant utf8("Nimble tokens must be decimal IDs of the vocabulary, within the size limit.") : buffer
+  %length_b = scalar.assume %length [range(%length, 0, 16777216)] : i64
+  %bytes = index.cast %length_b : i64 to index
+  %stop = index.add %bytes, %one : index
+  // One step past the end, read as a separator, closes the last number.
+  %count, %unused = scf.for %i = [%start to %stop step %one](%n = %c0 : i64, %value = %none : i64) -> (i64, i64) {
+    %inside = index.cmp ult, %i, %bytes : index
+    %digit = scf.if %inside -> (i64) {
+      %i64 = index.cast %i : index to i64
+      %byte_at = scalar.addi %at, %i64 : i64
+      %byte_at_b = scalar.assume %byte_at [range(%byte_at, 0, 9223372036854775806)] : i64
+      %byte_off = index.cast %byte_at_b : i64 to offset
+      %view = buffer.view %src[%byte_off] : buffer -> view<1xi8>
+      %byte = view.load %view[0] : view<1xi8> -> i8
+      %char = scalar.extui %byte : i8 to i64
+      %d = scalar.subi %char, %zero_char : i64
+      scf.yield %d : i64
+    } else {
+      scf.yield %none : i64
+    }
+    %is_digit = scalar.cmpi ult, %digit, %c10 : i64
+    %in_number = scalar.cmpi sge, %value, %c0 : i64
+    %next_n, %next_value = scf.if %is_digit -> (i64, i64) {
+      %before = scf.select %in_number, %value, %c0 : i64
+      %scaled = scalar.muli %before, %c10 : i64
+      %grown = scalar.addi %scaled, %digit : i64
+      %small = scalar.cmpi ult, %grown, %vocabulary : i64
+      func.call @check(%small, %error) : (i1, buffer)
+      scf.yield %n, %grown : i64, i64
+    } else {
+      %m = scf.if %in_number -> (i64) {
+        %fits = scalar.cmpi ult, %n, %capacity : i64
+        func.call @check(%fits, %error) : (i1, buffer)
+        %n_b = scalar.assume %n [range(%n, 0, 8191)] : i64
+        %slot = index.cast %n_b : i64 to index
+        %relative = index.scale %slot, %four : index, offset -> offset
+        %target = index.add %base, %relative : offset
+        %out = buffer.view %dst[%target] : buffer -> view<1xi32>
+        %value32 = scalar.trunci %value : i64 to i32
+        view.store %value32, %out[0] : i32, view<1xi32>
+        %more = scalar.addi %n, %c1 : i64
+        scf.yield %more : i64
+      } else {
+        scf.yield %n : i64
+      }
+      scf.yield %m, %none : i64, i64
+    }
+    scf.yield %next_n, %next_value : i64, i64
+  }
+  func.return %count : i64
+}
+
+func.def public @decision_prepare_request_v1(%state: buffer, %request: buffer) -> (buffer, i64, i64) {
+  %origin = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c0_i64 = scalar.constant 0 : i64
+  %c1_i64 = scalar.constant 1 : i64
+  %packet = buffer.view %request[%origin] : buffer -> view<4xi64>
+  %text_at = view.load %packet[0] : view<4xi64> -> i64
+  %text_length = view.load %packet[1] : view<4xi64> -> i64
+  %questions64 = view.load %packet[3] : view<4xi64> -> i64
+  %max_questions = scalar.constant 16 : i64
+  %questions_fit = scalar.cmpi ule, %questions64, %max_questions : i64
+  %error_questions = buffer.constant utf8("Nimble takes 1-16 questions per request.") : buffer
+  func.call @check(%questions_fit, %error_questions) : (i1, buffer)
+  %questions_b = scalar.assume %questions64 [range(%questions64, 1, 16)] : i64
+  %questions = index.cast %questions_b : i64 to index
+  %q_base = index.constant 32 : offset
+  %q_stride = index.constant 64 : offset
+  %q_bytes = index.scale %questions, %q_stride : index, offset -> offset
+  %o_base = index.add %q_base, %q_bytes : offset
+  %q_records = buffer.view %request[%q_base] : buffer -> view<[%questions]x8xi64>
+
+  %prepared_bytes = index.constant 205056 : offset
+  %prepared = buffer.alloca<private> align(16) %prepared_bytes : buffer
+  %words = index.constant 80 : index
+  %head = buffer.view %prepared[%origin] : buffer -> view<80xi32>
+  %c0_i32 = scalar.constant 0 : i32
+  scf.for %i = [%c0 to %words step %c1] {
+    view.store %c0_i32, %head[%i] : i32, view<80xi32>
+  }
+  %base_options = index.constant 320 : offset
+  %base_shared = index.constant 16640 : offset
+  %base_endings = index.constant 49408 : offset
+  %shared_capacity = scalar.constant 8191 : i64
+  %shared = func.call @parse_ids(%request, %text_at, %text_length, %prepared, %base_shared, %shared_capacity) : (buffer, i64, i64, buffer, offset, i64) -> (i64)
+  %shared_least = scalar.constant 16 : i64
+  %shared_ok = scalar.cmpi uge, %shared, %shared_least : i64
+  %error_shared = buffer.constant utf8("Nimble needs 16-8191 shared tokens.") : buffer
+  func.call @check(%shared_ok, %error_shared) : (i1, buffer)
+
+  %table_base = index.constant 64 : offset
+  %table = buffer.view %prepared[%table_base] : buffer -> view<16x4xi32>
+  %ending_capacity = scalar.constant 2048 : i64
+  %c5_i64 = scalar.constant 5 : i64
+  %c6_i64 = scalar.constant 6 : i64
+  %max_width = scalar.constant 255 : i64
+  %error_ending = buffer.constant utf8("Each Nimble question needs 1-2048 tokens of its own.") : buffer
+  %error_answer = buffer.constant utf8("Each Nimble answer must be one token ID, 1-255 per question.") : buffer
+  %four = index.constant 4 : offset
+  %o_stride = index.constant 40 : offset
+  %endings, %options = scf.for %i = [%c0 to %questions step %c1](%e = %c0_i64 : i64, %o = %c0_i64 : i64) -> (i64, i64) {
+    %qi = index.assume %i [lt(%i, %questions)] : index
+    %qt = index.assume %qi [range(%qi, 0, 15)] : index
+    %at = view.load %q_records[%qi, 3] : view<[%questions]x8xi64> -> i64
+    %length = view.load %q_records[%qi, 4] : view<[%questions]x8xi64> -> i64
+    %first = view.load %q_records[%qi, 6] : view<[%questions]x8xi64> -> i64
+    %width = view.load %q_records[%qi, 7] : view<[%questions]x8xi64> -> i64
+    %e_b = scalar.assume %e [range(%e, 0, 30720)] : i64
+    %e_i = index.cast %e_b : i64 to index
+    %e_relative = index.scale %e_i, %four : index, offset -> offset
+    %e_base = index.add %base_endings, %e_relative : offset
+    %n = func.call @parse_ids(%request, %at, %length, %prepared, %e_base, %ending_capacity) : (buffer, i64, i64, buffer, offset, i64) -> (i64)
+    %some = scalar.cmpi uge, %n, %c1_i64 : i64
+    func.call @check(%some, %error_ending) : (i1, buffer)
+    %width_ok = scalar.cmpi ule, %width, %max_width : i64
+    func.call @check(%width_ok, %error_answer) : (i1, buffer)
+    %e32 = scalar.trunci %e : i64 to i32
+    %n32 = scalar.trunci %n : i64 to i32
+    %o32 = scalar.trunci %o : i64 to i32
+    %width32 = scalar.trunci %width : i64 to i32
+    view.store %e32, %table[%qt, 0] : i32, view<16x4xi32>
+    view.store %n32, %table[%qt, 1] : i32, view<16x4xi32>
+    view.store %o32, %table[%qt, 2] : i32, view<16x4xi32>
+    view.store %width32, %table[%qt, 3] : i32, view<16x4xi32>
+    %width_b = scalar.assume %width [range(%width, 1, 255)] : i64
+    %width_i = index.cast %width_b : i64 to index
+    scf.for %j = [%c0 to %width_i step %c1] {
+      %j64 = index.cast %j : index to i64
+      %record64 = scalar.addi %first, %j64 : i64
+      %record_b = scalar.assume %record64 [range(%record64, 0, 4079)] : i64
+      %record_i = index.cast %record_b : i64 to index
+      %record_relative = index.scale %record_i, %o_stride : index, offset -> offset
+      %record_at = index.add %o_base, %record_relative : offset
+      %record = buffer.view %request[%record_at] : buffer -> view<5xi64>
+      %id_at = view.load %record[0] : view<5xi64> -> i64
+      %id_length = view.load %record[1] : view<5xi64> -> i64
+      %slot64 = scalar.addi %o, %j64 : i64
+      %slot_b = scalar.assume %slot64 [range(%slot64, 0, 4079)] : i64
+      %slot = index.cast %slot_b : i64 to index
+      %slot_relative = index.scale %slot, %four : index, offset -> offset
+      %slot_at = index.add %base_options, %slot_relative : offset
+      %one_id = func.call @parse_ids(%request, %id_at, %id_length, %prepared, %slot_at, %c1_i64) : (buffer, i64, i64, buffer, offset, i64) -> (i64)
+      %is_one = scalar.cmpi eq, %one_id, %c1_i64 : i64
+      func.call @check(%is_one, %error_answer) : (i1, buffer)
+    }
+    %next_e = scalar.addi %e, %n : i64
+    %next_o = scalar.addi %o, %width : i64
+    scf.yield %next_e, %next_o : i64, i64
+  }
+  %counts = buffer.view %prepared[%origin] : buffer -> view<8xi64>
+  view.store %shared, %counts[0] : i64, view<8xi64>
+  view.store %questions64, %counts[1] : i64, view<8xi64>
+  view.store %endings, %counts[2] : i64, view<8xi64>
+  view.store %options, %counts[3] : i64, view<8xi64>
+  func.return %prepared, %c1_i64, %c0_i64 : buffer, i64, i64
+}
+
+func.def public @nimble_request_demand(%state: buffer, %request: buffer) -> (i64) {
+  %c1 = scalar.constant 1 : i64
+  func.return %c1 : i64
+}
+
+// The next epoch: [shared tokens, questions, their ending tokens, 1 when later epochs need the state after it].
+// Preparation and collection both ask, so the plan depends only on the counters in the header.
+func.def @next_epoch(%request: buffer) -> (i64, i64, i64, i64) {
+  %origin = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c16 = index.constant 16 : index
+  %c0_i64 = scalar.constant 0 : i64
+  %c1_i64 = scalar.constant 1 : i64
+  %c3_i64 = scalar.constant 3 : i64
+  %cap = scalar.constant 2048 : i64
+  %short_cap = scalar.constant 2045 : i64
+  %counts = buffer.view %request[%origin] : buffer -> view<8xi64>
+  %shared = view.load %counts[0] : view<8xi64> -> i64
+  %questions = view.load %counts[1] : view<8xi64> -> i64
+  %shared_done = view.load %counts[4] : view<8xi64> -> i64
+  %questions_done = view.load %counts[5] : view<8xi64> -> i64
+  %rest = scalar.subi %shared, %shared_done : i64
+  %is_long = scalar.cmpi ugt, %rest, %cap : i64
+  %a, %b, %c, %d = scf.if %is_long -> (i64, i64, i64, i64) {
+    // The convolution tail is saved from one epoch, so no epoch gets only 1 or 2 shared tokens.
+    %after = scalar.subi %rest, %cap : i64
+    %enough = scalar.cmpi uge, %after, %c3_i64 : i64
+    %take = scf.select %enough, %cap, %short_cap : i64
+    scf.yield %take, %c0_i64, %c0_i64, %c1_i64 : i64, i64, i64, i64
+  } else {
+    %table_base = index.constant 64 : offset
+    %table = buffer.view %request[%table_base] : buffer -> view<16x4xi32>
+    %room = scalar.subi %cap, %rest : i64
+    %true = scalar.constant true : i1
+    %taken, %tokens, %unused = scf.for %i = [%c0 to %c16 step %c1](%q = %c0_i64 : i64, %n = %c0_i64 : i64, %open = %true : i1) -> (i64, i64, i1) {
+      %i64 = index.cast %i : index to i64
+      %waiting = scalar.cmpi uge, %i64, %questions_done : i64
+      %exists = scalar.cmpi ult, %i64, %questions : i64
+      %candidate = scalar.andi %waiting, %exists : i1
+      %qi = index.assume %i [range(%i, 0, 15)] : index
+      %length32 = view.load %table[%qi, 1] : view<16x4xi32> -> i32
+      %length = scalar.extui %length32 : i32 to i64
+      %sum = scalar.addi %n, %length : i64
+      %fits = scalar.cmpi ule, %sum, %room : i64
+      %may = scalar.andi %candidate, %open : i1
+      %take = scalar.andi %may, %fits : i1
+      %too_long = scalar.xori %fits, %true : i1
+      %blocked = scalar.andi %candidate, %too_long : i1
+      %not_blocked = scalar.xori %blocked, %true : i1
+      %still_open = scalar.andi %open, %not_blocked : i1
+      %q_more = scalar.addi %q, %c1_i64 : i64
+      %next_q = scf.select %take, %q_more, %q : i64
+      %next_n = scf.select %take, %sum, %n : i64
+      scf.yield %next_q, %next_n, %still_open : i64, i64, i1
+    }
+    %done = scalar.addi %questions_done, %taken : i64
+    %more = scalar.cmpi ult, %done, %questions : i64
+    %has_text = scalar.cmpi ugt, %rest, %c0_i64 : i64
+    %keep = scalar.andi %more, %has_text : i1
+    %keep64 = scalar.extui %keep : i1 to i64
+    scf.yield %rest, %taken, %tokens, %keep64 : i64, i64, i64, i64
+  }
+  func.return %a, %b, %c, %d : i64, i64, i64, i64
+}
+
+func.def public @decision_prepare_batch_v1(%state: buffer, %tags: buffer, %batch: ptr<@FiniteBatch>) -> (i32, buffer, buffer) {
+  %origin = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c0_i64 = scalar.constant 0 : i64
+  %c1_i64 = scalar.constant 1 : i64
+  %c4_i64 = scalar.constant 4 : i64
+  %c0_i32 = scalar.constant 0 : i32
+  %four = index.constant 4 : offset
+  // One request at a time owns the storage, so it is member 0.
+  %request = func.call @finite_batch_state(%batch, %c0_i64) : (ptr<@FiniteBatch>, i64) -> (buffer)
+  %shared, %questions, %ending_tokens, %save = func.call @next_epoch(%request) : (buffer) -> (i64, i64, i64, i64)
+  %counts = buffer.view %request[%origin] : buffer -> view<8xi64>
+  %shared_done = view.load %counts[4] : view<8xi64> -> i64
+  %questions_done = view.load %counts[5] : view<8xi64> -> i64
+  %live = scalar.addi %shared, %ending_tokens : i64
+
+  %payload_bytes = index.constant 49344 : offset
+  %payload = buffer.alloca<private> align(16) %payload_bytes : buffer
+  %payload_words = index.constant 12336 : index
+  %words = buffer.view %payload[%origin] : buffer -> view<12336xi32>
+  scf.for %i = [%c0 to %payload_words step %c1] {
+    view.store %c0_i32, %words[%i] : i32, view<12336xi32>
+  }
+
+  %base_tokens = index.constant 64 : offset
+  %base_shared = index.constant 16640 : offset
+  %has_text = scalar.cmpi ugt, %shared, %c0_i64 : i64
+  %shared_b = scalar.assume %shared [range(%shared, 0, 2048)] : i64
+  %shared_i = index.cast %shared_b : i64 to index
+  %shared_bytes = index.scale %shared_i, %four : index, offset -> offset
+  scf.if %has_text {
+    %done_b = scalar.assume %shared_done [range(%shared_done, 0, 8191)] : i64
+    %done_i = index.cast %done_b : i64 to index
+    %done_bytes = index.scale %done_i, %four : index, offset -> offset
+    %from = index.add %base_shared, %done_bytes : offset
+    buffer.copy %request[%from], %payload[%base_tokens], %shared_bytes
+  }
+
+  %table_base = index.constant 64 : offset
+  %table = buffer.view %request[%table_base] : buffer -> view<16x4xi32>
+  %base_options = index.constant 320 : offset
+  %base_endings = index.constant 49408 : offset
+  %candidates = buffer.view %request[%base_options] : buffer -> view<4080xi32>
+  %base_starts = index.constant 8256 : offset
+  %starts = buffer.view %payload[%base_starts] : buffer -> view<2048xi32>
+  %base_q = index.constant 16448 : offset
+  %out_q = buffer.view %payload[%base_q] : buffer -> view<16x4xi32>
+  %base_o = index.constant 16704 : offset
+  %out_o = buffer.view %payload[%base_o] : buffer -> view<4080x2xi32>
+
+  %plan_header = index.constant 56 : offset
+  %row_bytes = index.constant 16 : offset
+  %questions_b = scalar.assume %questions [range(%questions, 0, 16)] : i64
+  %questions_i = index.cast %questions_b : i64 to index
+  %rows_bytes = index.scale %questions_i, %row_bytes : index, offset -> offset
+  %plan_bytes = index.add %plan_header, %rows_bytes : offset
+  %plan = buffer.alloca<private> align(8) %plan_bytes : buffer
+
+  %end_token, %end_option = scf.for %i = [%c0 to %questions_i step %c1](%t = %shared : i64, %o = %c0_i64 : i64) -> (i64, i64) {
+    %i64 = index.cast %i : index to i64
+    %source64 = scalar.addi %questions_done, %i64 : i64
+    %source_b = scalar.assume %source64 [range(%source64, 0, 15)] : i64
+    %source = index.cast %source_b : i64 to index
+    %target = index.assume %i [range(%i, 0, 15)] : index
+    %ending32 = view.load %table[%source, 0] : view<16x4xi32> -> i32
+    %length32 = view.load %table[%source, 1] : view<16x4xi32> -> i32
+    %first32 = view.load %table[%source, 2] : view<16x4xi32> -> i32
+    %width32 = view.load %table[%source, 3] : view<16x4xi32> -> i32
+    %length64 = scalar.extui %length32 : i32 to i64
+    %width64 = scalar.extui %width32 : i32 to i64
+    %t_b = scalar.assume %t [range(%t, 0, 2047)] : i64
+    %t_i = index.cast %t_b : i64 to index
+    %t32 = scalar.trunci %t : i64 to i32
+    %ending_b = scalar.assume %ending32 [range(%ending32, 0, 32767)] : i32
+    %ending = index.cast %ending_b : i32 to index
+    %length_b = scalar.assume %length32 [range(%length32, 1, 2048)] : i32
+    %length = index.cast %length_b : i32 to index
+    %from_relative = index.scale %ending, %four : index, offset -> offset
+    %from = index.add %base_endings, %from_relative : offset
+    %to_relative = index.scale %t_i, %four : index, offset -> offset
+    %to = index.add %base_tokens, %to_relative : offset
+    %copy_bytes = index.scale %length, %four : index, offset -> offset
+    buffer.copy %request[%from], %payload[%to], %copy_bytes
+    scf.for %j = [%c0 to %length step %c1] {
+      %at_v = index.add %t_i, %j : index
+      %at = index.assume %at_v [range(%at_v, 0, 2047)] : index
+      view.store %t32, %starts[%at] : i32, view<2048xi32>
+    }
+    %next_t = scalar.addi %t, %length64 : i64
+    %last64 = scalar.subi %next_t, %c1_i64 : i64
+    %last32 = scalar.trunci %last64 : i64 to i32
+    %o32 = scalar.trunci %o : i64 to i32
+    view.store %last32, %out_q[%target, 0] : i32, view<16x4xi32>
+    view.store %o32, %out_q[%target, 1] : i32, view<16x4xi32>
+    view.store %width32, %out_q[%target, 2] : i32, view<16x4xi32>
+    %i32 = scalar.trunci %i64 : i64 to i32
+    %width_b = scalar.assume %width32 [range(%width32, 1, 255)] : i32
+    %width = index.cast %width_b : i32 to index
+    %first_b = scalar.assume %first32 [range(%first32, 0, 4079)] : i32
+    %first = index.cast %first_b : i32 to index
+    %o_b = scalar.assume %o [range(%o, 0, 4079)] : i64
+    %o_i = index.cast %o_b : i64 to index
+    scf.for %j = [%c0 to %width step %c1] {
+      %in_v = index.add %first, %j : index
+      %in = index.assume %in_v [range(%in_v, 0, 4079)] : index
+      %out_v = index.add %o_i, %j : index
+      %out = index.assume %out_v [range(%out_v, 0, 4079)] : index
+      %id = view.load %candidates[%in] : view<4080xi32> -> i32
+      view.store %id, %out_o[%out, 0] : i32, view<4080x2xi32>
+      view.store %i32, %out_o[%out, 1] : i32, view<4080x2xi32>
+    }
+    %row_relative = index.scale %i, %row_bytes : index, offset -> offset
+    %row_at = index.add %plan_header, %row_relative : offset
+    %row = buffer.view %plan[%row_at] : buffer -> view<2xi64>
+    %o_bytes = scalar.muli %o, %c4_i64 : i64
+    view.store %o_bytes, %row[0] : i64, view<2xi64>
+    view.store %width64, %row[1] : i64, view<2xi64>
+    %next_o = scalar.addi %o, %width64 : i64
+    scf.yield %next_t, %next_o : i64, i64
+  }
+
+  %header = buffer.view %payload[%origin] : buffer -> view<16xi32>
+  %live32 = scalar.trunci %live : i64 to i32
+  %shared32 = scalar.trunci %shared : i64 to i32
+  %questions32 = scalar.trunci %questions : i64 to i32
+  %options32 = scalar.trunci %end_option : i64 to i32
+  %cursor32 = scalar.trunci %shared_done : i64 to i32
+  %save32 = scalar.trunci %save : i64 to i32
+  view.store %live32, %header[0] : i32, view<16xi32>
+  view.store %shared32, %header[1] : i32, view<16xi32>
+  view.store %questions32, %header[2] : i32, view<16xi32>
+  view.store %options32, %header[3] : i32, view<16xi32>
+  view.store %cursor32, %header[4] : i32, view<16xi32>
+  view.store %save32, %header[6] : i32, view<16xi32>
+
+  // Result plan: sizes, one request, its rows in this epoch and the tokens read.
+  %plan_view = buffer.view %plan[%origin] : buffer -> view<7xi64>
+  %output_bytes = scalar.constant 16320 : i64
+  %result_bytes = scalar.muli %end_option, %c4_i64 : i64
+  view.store %output_bytes, %plan_view[0] : i64, view<7xi64>
+  view.store %result_bytes, %plan_view[1] : i64, view<7xi64>
+  view.store %c1_i64, %plan_view[2] : i64, view<7xi64>
+  view.store %questions, %plan_view[3] : i64, view<7xi64>
+  view.store %c0_i64, %plan_view[4] : i64, view<7xi64>
+  view.store %questions, %plan_view[5] : i64, view<7xi64>
+  view.store %live, %plan_view[6] : i64, view<7xi64>
+
+  // The smallest compiled size that holds the epoch; `state` lists [tokens, stage] in growing order.
+  %sizes = buffer.view %state[%origin] : buffer -> view<8x2xi32>
+  %c8 = index.constant 8 : index
+  %c7 = index.constant 7 : index
+  %largest = view.load %sizes[7, 1] : view<8x2xi32> -> i32
+  %stage = scf.for %i = [%c0 to %c8 step %c1](%best = %largest : i32) -> (i32) {
+    %back_v = index.sub %c7, %i : index
+    %back = index.assume %back_v [range(%back_v, 0, 7)] : index
+    %size = view.load %sizes[%back, 0] : view<8x2xi32> -> i32
+    %candidate = view.load %sizes[%back, 1] : view<8x2xi32> -> i32
+    %holds = scalar.cmpi uge, %size, %live32 : i32
+    %next = scf.select %holds, %candidate, %best : i32
+    scf.yield %next : i32
+  }
+  func.return %stage, %payload, %plan : i32, buffer, buffer
+}
+
+func.def public @decision_run_v1(%state: buffer, %stage: i32, %input: ptr<@HalBuffer>, %output: ptr<@HalBuffer>, %batch: ptr<@FiniteBatch>) {
+  %c0_i32 = scalar.constant 0 : i32
+  %storage = func.call @storage_buffer(%c0_i32) : (i32) -> (ref<@HalBuffer>)
+  %storage_ptr = ref.borrow %storage : ref<@HalBuffer> -> ptr<@HalBuffer>
+  %work = func.call @execute_3(%stage, %input, %output, %storage_ptr) : (i32, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>) -> (i64)
+  ref.release %storage : ref<@HalBuffer>
+  func.return
+}
+
+func.def public @decision_collect_batch_v1(%state: buffer, %batch: ptr<@FiniteBatch>) {
+  %origin = index.constant 0 : offset
+  %c0_i64 = scalar.constant 0 : i64
+  %c1_i64 = scalar.constant 1 : i64
+  %request = func.call @finite_batch_state(%batch, %c0_i64) : (ptr<@FiniteBatch>, i64) -> (buffer)
+  %shared, %questions, %tokens, %save = func.call @next_epoch(%request) : (buffer) -> (i64, i64, i64, i64)
+  %counts = buffer.view %request[%origin] : buffer -> view<8xi64>
+  %all = view.load %counts[1] : view<8xi64> -> i64
+  %shared_done = view.load %counts[4] : view<8xi64> -> i64
+  %questions_done = view.load %counts[5] : view<8xi64> -> i64
+  %shared_next = scalar.addi %shared_done, %shared : i64
+  %questions_next = scalar.addi %questions_done, %questions : i64
+  view.store %shared_next, %counts[4] : i64, view<8xi64>
+  view.store %questions_next, %counts[5] : i64, view<8xi64>
+  %more = scalar.cmpi ult, %questions_next, %all : i64
+  scf.if %more {
+    func.call @finite_batch_offer(%batch, %c0_i64, %c1_i64, %c0_i64) : (ptr<@FiniteBatch>, i64, i64, i64)
+  } else {
+    func.call @finite_batch_release(%batch, %c0_i64) : (ptr<@FiniteBatch>, i64)
+    func.call @finite_batch_finish(%batch) : (ptr<@FiniteBatch>)
+  }
+  func.return
+}

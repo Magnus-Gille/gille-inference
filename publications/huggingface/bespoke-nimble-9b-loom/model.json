@@ -1,0 +1,70 @@
+{
+  "$schema": "https://raw.githubusercontent.com/ROCm/hrx-system/main/loom/py/loom/model/model-card.v1.schema.json",
+  "schema_version": 1,
+  "model": {
+    "id": "bespokelabs/Bespoke-Nimble-9B",
+    "name": "Bespoke-Nimble-9B Q8_0 for Strix Halo",
+    "description": "Decision model on the Qwen3.5 9B backbone. Requests carry token IDs made by the adapter.",
+    "origin": {
+      "kind": "hf",
+      "repository": "bespokelabs/Bespoke-Nimble-9B",
+      "revision": "bd792f44ec8e265be861bfcdf4e05967ffe0e858"
+    },
+    "license": "Apache-2.0"
+  },
+  "programs": {
+    "source": {
+      "directory": "program",
+      "inputs": [
+        {
+          "path": "program/prepare.loom",
+          "data": [
+            "program/weights.loom"
+          ]
+        },
+        "program/control.loom"
+      ],
+      "libraries": [
+        "program/nimble_gpu.loom"
+      ]
+    }
+  },
+  "services": {
+    "decide": {
+      "kind": "decision",
+      "version": 1,
+      "options": []
+    }
+  },
+  "variants": {
+    "q8_0": {
+      "services": {
+        "decide": {
+          "programs": [
+            "source"
+          ],
+          "parameters": {
+            "model": {
+              "files": [
+                {
+                  "path": "parameter/Bespoke-Nimble-9B-Q8_0.gguf",
+                  "format": "gguf"
+                }
+              ]
+            }
+          }
+        }
+      }
+    }
+  },
+  "presets": {
+    "decision": {
+      "service": "decide",
+      "variant": "q8_0",
+      "programs": "source",
+      "execution": {
+        "pending_requests": 4
+      }
+    }
+  }
+}
