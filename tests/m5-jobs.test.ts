@@ -329,6 +329,8 @@ describe.skipIf(process.platform !== "linux")("m5-jobd daemon", () => {
     const b = cli("submit", "run", "--mem", "8", "--runtime", "10m");
     expect(b.code, b.text).toBe(0);
     await until(() => runLog().length === 1, "first start");
+    // The daemon writes why the second job waits on its next pass, later than 400 ms on a slow runner.
+    await until(() => ledger().blocked !== null, "the reason the second job waits");
     await sleep(400);
     expect(runLog()).toHaveLength(1); // one slot: the second waits
     let led = ledger();

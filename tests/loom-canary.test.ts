@@ -307,6 +307,27 @@ describe("Loom canary config", () => {
     expect(onlyGroups).toEqual(["text", "speed", "parallel", "cache", "json", "forced"]);
   });
 
+  it("INFER-790: the run with Unsloth's ordinary weights changes only the weight file", () => {
+    const load = (name: string) => {
+      const c = parseCanaryConfig(readFileSync(`deploy/canary/${name}.json`, "utf8"));
+      const text = readFileSync(c.loom!.manifest, "utf8");
+      parseLoomManifest(text, c.loom!.manifestSha256);
+      return { c, files: (JSON.parse(text) as { files: Array<{ path: string; sha256: string; url?: string }> }).files };
+    };
+    const measured = load("infer-790-loom-glimmer-tools");
+    const ordinary = load("infer-790-loom-glimmer-ud-tools");
+    const weights = "package/parameter/Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf";
+    expect(ordinary.files.filter((f) => f.path !== weights)).toEqual(measured.files.filter((f) => f.path !== weights));
+    const file = ordinary.files.find((f) => f.path === weights)!;
+    expect(file.sha256).toBe(ordinary.c.ggufSha256);
+    expect(file.url).toContain("https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF/resolve/");
+    expect(ordinary.c.gguf).toBe(`${ordinary.c.loom!.root}/${weights}`);
+    expect(ordinary.c.arms[0]!.loom).toEqual(measured.c.arms[0]!.loom);
+    // Ordinary Glimmer reasons more, so the suite may take longer. Nothing else differs.
+    const args = (c: typeof ordinary.c) => c.arms[0]!.suiteArgs.filter((_, i, all) => all[i - 1] !== "--suite-deadline");
+    expect(args(ordinary.c)).toEqual(args(measured.c));
+  });
+
   it("INFER-789: load-check.py supports linkFrom-only weight entries without KeyError", () => {
     const dir = mkdtempSync(join(tmpdir(), "loom-load-check-"));
     const smallSrc = join(dir, "small.gguf");

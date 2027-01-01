@@ -23,5 +23,10 @@ checkpoint pinned in `../muse-glimmer-1.5-30b-thinkingless-q4-k-m-tools-prefix-s
 - `package/program/llm.loom` is patched deterministically from the pinned upstream `llm.loom` by
   `scripts/loom-patch-glimmer-llm.py` during staging (avoiding a 6 MB duplicate blob in Git).
 
+`../../infer-790-loom-glimmer-ud-tools.json` measures the same package with Unsloth's ordinary `UD-Q4_K_XL` weights, which
+the public install steps use. As for Thinkingless, `tool_choice_required` is expected to fail because it sends no table,
+so the run says NO-GO; `json-*` and `forced-*` decide. Ordinary Glimmer reasons more: when one of them fails, look at
+`finish_reason` first, because an answer cut at the token limit is not a fault of the constraint.
+
 The changed upstream files stay under upstream's terms, and the new `constraint*.loom` files are
 under this repository's MIT License.
