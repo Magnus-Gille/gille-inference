@@ -77,55 +77,70 @@ export async function judgeWithO4Mini(
   task: TaskDefinition,
   response: string
 ): Promise<JudgeResult> {
-  const client = createOpenAIClient({
-    baseURL: "https://openrouter.ai/api/v1",
-    apiKey: process.env["OPENROUTER_API_KEY"] ?? "",
-  });
-
-  const userPrompt = buildJudgePrompt(task, response);
-
-  async function callModel(extraInstruction?: string): Promise<string> {
-    const messages: OpenAI.ChatCompletionMessageParam[] = [
-      {
-        role: "system",
-        content: JUDGE_SYSTEM_PROMPT,
-      },
-      {
-        role: "user",
-        content: extraInstruction
-          ? `${userPrompt}\n\nIMPORTANT: ${extraInstruction}`
-          : userPrompt,
-      },
-    ];
-
-    const completion = await client.chat.completions.create({
-      model: "openai/o4-mini",
-      messages,
-      max_tokens: 16384,
-      // Note: temperature and response_format omitted — o4-mini is a reasoning
-      // model that doesn't reliably support these via OpenRouter. We extract
-      // JSON from the response text instead.
+  // INFER-796: anything that throws while a call is made and its reply is
+  // read — an HTTP error, a lost connection, a reply without `choices`
+  // (OpenRouter can send that with status 200), or a client that cannot be
+  // constructed — fails this judgment at once with the error's message, so
+  // main prints `ERROR: <message>`, counts it, and keeps judging the
+  // remaining runs instead of ending the process. The retry below stays
+  // reserved for an answer that is not valid JSON, so a thrown first call
+  // does not trigger a second call.
+  try {
+    const client = createOpenAIClient({
+      baseURL: "https://openrouter.ai/api/v1",
+      apiKey: process.env["OPENROUTER_API_KEY"] ?? "",
     });
 
-    const msg = completion.choices[0]?.message as unknown as Record<string, unknown> | undefined;
-    return (msg?.content as string | null) ?? (msg?.reasoning_content as string | null) ?? "";
-  }
+    const userPrompt = buildJudgePrompt(task, response);
 
-  // First attempt
-  const firstRaw = await callModel();
-  const firstResult = parseScores(firstRaw);
-  if (firstResult.ok) return firstResult;
+    async function callModel(extraInstruction?: string): Promise<string> {
+      const messages: OpenAI.ChatCompletionMessageParam[] = [
+        {
+          role: "system",
+          content: JUDGE_SYSTEM_PROMPT,
+        },
+        {
+          role: "user",
+          content: extraInstruction
+            ? `${userPrompt}\n\nIMPORTANT: ${extraInstruction}`
+            : userPrompt,
+        },
+      ];
 
-  // Retry once with explicit JSON instruction
-  try {
-    const retryRaw = await callModel(
-      "You MUST respond with ONLY valid JSON. No markdown, no code fences, no explanation. Just the raw JSON object."
-    );
-    return parseScores(retryRaw);
+      const completion = await client.chat.completions.create({
+        model: "openai/o4-mini",
+        messages,
+        max_tokens: 16384,
+        // Note: temperature and response_format omitted — o4-mini is a reasoning
+        // model that doesn't reliably support these via OpenRouter. We extract
+        // JSON from the response text instead.
+      });
+
+      const msg = completion.choices[0]?.message as unknown as Record<string, unknown> | undefined;
+      return (msg?.content as string | null) ?? (msg?.reasoning_content as string | null) ?? "";
+    }
+
+    // First attempt
+    const firstRaw = await callModel();
+    const firstResult = parseScores(firstRaw);
+    if (firstResult.ok) return firstResult;
+
+    // Retry once with explicit JSON instruction
+    try {
+      const retryRaw = await callModel(
+        "You MUST respond with ONLY valid JSON. No markdown, no code fences, no explanation. Just the raw JSON object."
+      );
+      return parseScores(retryRaw);
+    } catch (err) {
+      return {
+        ok: false,
+        error: `Retry failed: ${err instanceof Error ? err.message : String(err)}`,
+      };
+    }
   } catch (err) {
     return {
       ok: false,
-      error: `Retry failed: ${err instanceof Error ? err.message : String(err)}`,
+      error: err instanceof Error ? err.message : String(err),
     };
   }
 }
