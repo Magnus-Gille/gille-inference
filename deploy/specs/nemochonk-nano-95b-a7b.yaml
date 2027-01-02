@@ -21,7 +21,8 @@
 #   gateway strip-tools-v1 (INFER-608); not valid for tool_reference histories.
 #   Memory: peak GTT 58.6 GiB, min usable 49.7 GiB, peak RSS ~7.5 GiB (swapIn/Out delta ~184k
 #   pages during 120K run), oomKill unchanged at 8.
-# Status: rollout pending `npm run op -- roster run` (do not claim live until /v1/models confirms it).
+# Retired (INFER-773): kept as the record for a new add; check that the weights still exist.
+# Earlier status: rollout pending `npm run op -- roster run` (do not claim live until /v1/models confirms it).
 # /operator-resolve/ paths are resolved by deploy/roster/current.json.
 key: nemochonk-nano-95b-a7b
 api: chat

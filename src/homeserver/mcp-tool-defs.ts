@@ -750,12 +750,11 @@ export function toolDefs(
 
 /**
  * Served ids that take `image_url` parts in chat requests (INFER-814): exactly the ids whose
- * deploy/specs entry has an `mmproj` or `image: true` (Loom), plus gemma4 and qwen38-27b, which
- * are configured with one in deploy/*.yaml. Text-only siblings (for example qwen38-27b-pi) are left out on purpose.
+ * deploy/specs entry has an `mmproj` or `image: true` (Loom), plus gemma4, which
+ * is configured with one in deploy/*.yaml. Text-only siblings (for example qwen38-27b-pi) are left out on purpose.
  */
 export const IMAGE_INPUT_MODELS: ReadonlySet<string> = new Set([
   "gemma4",
-  "qwen38-27b",
   "inkling-2-mini",
   "muse-glimmer-1.5-30b",
   "muse-glimmer-1.5-30b-thinkingless",

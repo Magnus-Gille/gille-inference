@@ -198,7 +198,7 @@ describe("removal config (INFER-750)", () => {
   it("parses the reviewed removal and refuses anything else", () => {
     expect(parseRosterRemoveConfig(TEXT)).toEqual({
       ticket: "INFER-773", action: "remove", windowSeconds: 1800,
-      models: ["nemotron-3.5-lightning-30b-a3b", "ornith-1.5-35b", "qwen36-a3b", "muse-glimmer-30b"],
+      models: ["nemochonk-nano-95b-a7b", "qwen38-27b"],
     });
     const bad = (patch: Record<string, unknown>): string => JSON.stringify({ ...JSON.parse(TEXT), ...patch });
     expect(() => parseRosterRemoveConfig(bad({ action: "replace" }))).toThrow(/action/);

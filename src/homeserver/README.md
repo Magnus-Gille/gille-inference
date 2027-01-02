@@ -512,7 +512,7 @@ Operator flow:
 ```bash
 # 1. Mint the backing key (ask scope: list_models, model_status, tokenize, ask; nothing else).
 tsx src/homeserver/cli.ts keys mint --alias cloud-claude --tier owner --scope ask \
-  --models qwen38-27b,mellum --credits 2000000 --ttl 2592000
+  --models qwen4-35b-a3b,mellum --credits 2000000 --ttl 2592000
 #    The plaintext key it prints is not needed for OAuth; do not store it anywhere.
 # 2. Mint a one-time consent code (default 15 minutes).
 tsx src/homeserver/cli.ts oauth consent-code --key cloud-claude
@@ -1409,12 +1409,12 @@ e.g. `gille-inference`, `munin-memory`, `mariefred-lidar`). The gateway surfaces
 
 ### Production text roster
 
-llama-swap serves one model at a time. The production roster, including `qwen4-35b-a3b` and `nemochonk-nano-95b-a7b` once authenticated `GET /v1/models`
-readback confirms each entry (`qwen4-35b-a3b` approved 2026-12-04; `nemochonk-nano-95b-a7b` rollout pending `op roster`), has
+llama-swap serves one model at a time. The production roster, including `qwen4-35b-a3b` once authenticated `GET /v1/models`
+readback confirms it (approved 2026-12-04), has
 the chat models below plus three separately gated System One entries. The chat roster IDs are `mellum`,
 `qwen3-30b-instruct`, `gemma4`, `vibethinker-3b`,
 `qwen3-coder-next-80b`, `gpt-oss-120b`, `muse-glimmer-1.5-30b`,
-`qwen38-27b`, `qwen4-35b-a3b`, `qwen4-35b-a3b-loom` and `muse-glimmer-1.5-30b-thinkingless-loom` (neither live until readback confirms it), `nemochonk-nano-95b-a7b`
+`qwen4-35b-a3b`, `qwen4-35b-a3b-loom` and `muse-glimmer-1.5-30b-thinkingless-loom` (neither live until readback confirms it)
 and `nemochonk-nano-95b-a7b-gufo` (not live until readback confirms it).
 The additional ordinary chat entry `flint` uses the official
 Recursive Flint 40B-A2.5B INT4/Q4_1 model at revision
@@ -1490,9 +1490,7 @@ it only with the verified sidecar and gateway settings, then verify the rendered
 The authenticated `GET /v1/models` response is the customer-facing availability check.
 
 `gpt-oss-120b` remains the standard large reasoning model and a preferred 64K tier.
-`qwen38-27b` is a 64K multimodal Q4_K_M model served with Q8 KV and native
-MTP; thinking is on by default and can be disabled per request with
-`chat_template_kwargs.enable_thinking=false`. `qwen4-35b-a3b` (Qwen4-35B-A3B, released 2026-12-04; spec
+`qwen4-35b-a3b` (Qwen4-35B-A3B, released 2026-12-04; spec
 [`deploy/specs/qwen4-35b-a3b.yaml`](../../deploy/specs/qwen4-35b-a3b.yaml)) is a multimodal
 Q4_K_M MoE on llama.cpp `74e7f446` with Q8 KV and no speculation (the vendor's MTP sidecar
 reached only ~25 % draft acceptance and slowed decode); its serving spec targets
@@ -1573,9 +1571,9 @@ add it needs a `HOMESERVER_HOST_MEMORY_MODEL_BUDGETS_GIB` entry and `HOMESERVER_
 
 **Turning thinking off from pi (`INFER-678`).** pi sends no thinking field unless the model entry has
 `"compat": { "thinkingFormat": "qwen-chat-template" }`, so `--thinking off` alone changes nothing.
-Set it for `qwen38-27b`, `qwen4-35b-a3b` and `gemma4`; the owner template is
+Set it for `qwen4-35b-a3b` and `gemma4`; the owner template is
 `pi/m5-provider.json` in `claude-config`. Measured 2026-12-25 on scanned handwritten pages, one run
-each: `qwen38-27b` with thinking on ran to a 420 s client timeout with no answer on two pages; with
+each: `qwen38-27b` (retired in INFER-773) with thinking on ran to a 420 s client timeout with no answer on two pages; with
 `enable_thinking=false` the same pages finished in 58 s and 59 s, `finish_reason: "stop"`, no
 reasoning content. To keep thinking on but bounded, send llama.cpp's `reasoning_budget_tokens`:
 2,048 gave a complete answer in 146 s on one of those pages. The gateway passes that field through
@@ -1608,6 +1606,7 @@ Prior `Q8_0` gateway image smoke test (2026-12-21, 32×32 solid red PNG with
 `reasoning_effort: "low"`): HTTP 200, `"red"` in 8.3 s, `finish_reason: "stop"`, `oomKillCount`
 unchanged; earlier text-only `Q8_0` smoke test (2026-12-19, `87a9305f`): ~7.6 tok/s decode, ~120
 tok/s prefill.
+The llama.cpp entry `nemochonk-nano-95b-a7b` is retired (INFER-773); the Gufo entry below stays. Its record:
 `nemochonk-nano-95b-a7b` (Mistral x NVIDIA NemoChonk Nano 95B-A7B MXFP4, released 2026-12-17 under
 the Mistral 5 Ecosystem Open-Weight License / MEOW — free for personal and general commercial use;
 excludes commercial MaaS API resale and >$1B annual enterprise revenue without a separate agreement;
@@ -1624,21 +1623,18 @@ text-only (vision `mmproj` out of scope for `INFER-637`), and no MTP (`mtp2` A/B
 58.6 GiB, min usable 49.7 GiB, `oomKill` unchanged. The tool-call gate is **QUALIFIED**
 (`blockingCasePassRate` 1.0, `informationalCasePassRate` 0.667, `agenticSuccessRate` 1.0 across 9
 trials, median 5.0 steps, `parallel_calls` 3/3) behind the gateway's `strip-tools-v1` mode
-(`INFER-608`; not valid for `tool_reference` histories). It is an explicit authenticated choice, not a
-default or enforced route; availability is conditional on live `GET /v1/models` readback after
-`npm run op -- roster run`. A model being present in this roster
-does not make it a default or an enforced route.
+(`INFER-608`; not valid for `tool_reference` histories).
 `nemochonk-nano-95b-a7b-gufo` (`INFER-730`; spec
 [`deploy/specs/nemochonk-nano-95b-a7b-gufo.yaml`](../../deploy/specs/nemochonk-nano-95b-a7b-gufo.yaml)) is the
-same model as UD-Q4_K_XL on Gufo 0.45.0 with MTP, meant to stand beside `nemochonk-nano-95b-a7b` for a quality
-comparison and conditional on live `GET /v1/models` readback. It has 131,072 context per request, up to 4
+same model as UD-Q4_K_XL on Gufo 0.45.0 with MTP, added beside the llama.cpp entry for a quality
+comparison that was dropped, and conditional on live `GET /v1/models` readback. It has 131,072 context per request, up to 4
 parallel requests, and reads images. In the measurement `canary-20261228t153206z` it decoded 87–92 tok/s against 20,
 with 1.8 against 10.6 s to the first token at 4K and 7.0 against 42.1 s at 16K, and used 66.1 against 57.5 GiB
 of GPU memory. JSON formats and forced tool calls were valid in every case and the tool-call gate is QUALIFIED.
-The two entries use different weight files, so the speeds say nothing about answer quality. Thinking cannot be
+The two entries used different weight files, so the speeds say nothing about answer quality. Thinking cannot be
 turned off: `reasoning_effort` takes `low`, `high` (the default) or `max`, and asking for no thinking gives `low`.
 Read in Gufo's source, not tested: a JSON schema whose root is an array, and a `strict` schema with an optional
-property, are answered with `400`. It is not a route and not a default. Before the add, give it a host-memory budget as
+property, are answered with `400`. It is not a route and not a default; being in this roster makes no model one. Before the add, give it a host-memory budget as
 for the Loom entry above; without one its starts are refused under `enforce` and while a batch job runs.
 `inkling-2-mini` (Thinking Machines Inkling 2 Mini, 26B-A3.4B looped MoE, Unsloth UD-Q4_K_XL plus
 BF16 projector; spec [`deploy/specs/inkling-2-mini.yaml`](../../deploy/specs/inkling-2-mini.yaml)) runs on the

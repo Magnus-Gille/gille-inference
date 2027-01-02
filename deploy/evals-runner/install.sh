@@ -26,10 +26,10 @@ UNITS=/etc/systemd/system
 SOURCE_REPO=https://github.com/Magnus-Gille/gille-inference.git
 LIVE_TREE=/home/magnus/home-server-eval
 LIVE_DB=/var/lib/gille-inference/gateway/data/eval.db
-MODELS=qwen4-35b-a3b,muse-glimmer-1.5-30b,nemochonk-nano-95b-a7b
+MODELS=qwen4-35b-a3b,muse-glimmer-1.5-30b,nemochonk-nano-95b-a7b-gufo
 # For model tests (MODEL_TESTS in runner.py). A separate key, so that the one replays use stays as
 # narrow as it is and need not be replaced.
-TEST_MODELS=$MODELS,nemochonk-nano-95b-a7b-gufo,qwen38-27b,qwen4-35b-a3b-loom,mellum,clef-flash,vibethinker-3b
+TEST_MODELS=$MODELS,qwen4-35b-a3b-loom,mellum,clef-flash,vibethinker-3b
 KEY_TTL=7776000   # 90 days
 # Defaults for the M5; CI installs with other values.
 OWNER=${OWNER:-magnus}

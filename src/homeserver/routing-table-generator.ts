@@ -63,11 +63,6 @@ export const MODEL_META: Record<string, ModelMeta> = {
     role: "solid but slower; reasons efficiently. multimodal-capable.",
     unsafeFor: [],
   },
-  "qwen38-27b": {
-    thinking: true,
-    role: "dense multimodal release candidate with native MTP; explicit use until task evidence qualifies routing.",
-    unsafeFor: [],
-  },
   "qwen4-35b-a3b": {
     thinking: true,
     role: "Qwen 4 35B-A3B multimodal MoE, served without MTP; explicit use until task evidence qualifies routing.",
@@ -78,14 +73,9 @@ export const MODEL_META: Record<string, ModelMeta> = {
     role: "Qwen 4 35B-A3B on AMD Loom; approved in non-thinking mode for classify and extract (INFER-760 / ADR 0026), explicit use elsewhere.",
     unsafeFor: [],
   },
-  "nemochonk-nano-95b-a7b": {
-    thinking: true,
-    role: "Mistral x NVIDIA NemoChonk Nano 95B-A7B MXFP4 MoE (text-only, served without MTP); explicit use until task evidence qualifies routing.",
-    unsafeFor: [],
-  },
   "nemochonk-nano-95b-a7b-gufo": {
     thinking: true,
-    role: "NemoChonk Nano 95B-A7B on Gufo with MTP, a comparison entry beside nemochonk-nano-95b-a7b; explicit use only.",
+    role: "NemoChonk Nano 95B-A7B on Gufo with MTP; explicit use only.",
     unsafeFor: [],
   },
 };
@@ -96,6 +86,7 @@ export const MODEL_META: Record<string, ModelMeta> = {
  */
 const RETIRED_MODEL_IDS: ReadonlySet<string> = new Set([
   "qwen35-122b-a10b", "nemotron-3.5-lightning-30b-a3b", "ornith-1.5-35b", "qwen36-a3b", "muse-glimmer-30b",
+  "nemochonk-nano-95b-a7b", "qwen38-27b",
 ]);
 
 // ── Model family map (issue #48) ──────────────────────────────────────────────────
@@ -118,10 +109,9 @@ const RETIRED_MODEL_IDS: ReadonlySet<string> = new Set([
 export const MODEL_FAMILY: Record<string, string> = {
   mellum: "mellum",
   "qwen3-coder-next-80b": "qwen",
-  "qwen38-27b": "qwen",
   "qwen4-35b-a3b": "qwen",
   "qwen4-35b-a3b-loom": "qwen",
-  "nemochonk-nano-95b-a7b": "mistral",
+  "nemochonk-nano-95b-a7b": "mistral", // retired, but its old rows must not be judged by the Gufo entry
   "nemochonk-nano-95b-a7b-gufo": "mistral",
   gemma4: "gemma",
   "gpt-oss-120b": "gpt-oss",

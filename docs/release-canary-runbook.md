@@ -174,7 +174,8 @@ llama.cpp `87a9305`, start floor 72 GiB): required `bf16-mxfp4` (text, long 32K/
 2048-token needle budget because the template always thinks, speed, tool-call gate), then optional
 `mtp2` and its matched control `nomtp`, which differ only by `--spec-type draft-mtp
 --spec-draft-n-max 2`. Run it only after the INFER-608 gateway is live, so the dry run shows the
-gateway tool_choice none mode. Earlier configs are kept as test fixtures: INFER-647 Glimmer 1.5
+gateway tool_choice none mode. The model is retired (INFER-773) and its GGUF may be deleted: choose a new
+config before the next run. Earlier configs are kept as test fixtures: INFER-647 Glimmer 1.5
 (`tests/fixtures/canary-glimmer15.json`), NemoChonk canary 1 from 2026-12-19
 (`tests/fixtures/canary-nemochonk.json`) and INFER-583 LFM3 (`tests/fixtures/canary-lfm3.json`).
 
@@ -277,7 +278,8 @@ Gufo always keeps earlier prompts, so the arm needs `--unique-prompts`. The verd
 
 `deploy/canary/infer-730-gufo-nemochonk.json` measures NemoChonk on Gufo 0.45.0 with MTP: text, images, 32K and
 100K prompts, speed on prose and code, 2 and 4 parallel streams, four conversations taking turns, JSON schemas,
-forced tool calls and the tool-call gate. Today's llama.cpp settings follow as an optional reference, for speed
+forced tool calls and the tool-call gate. (The llama.cpp entry is retired, INFER-773; this config and
+`infer-537-loom-nemochonk-xl.json` need its GGUF, so check that it still exists before a rerun.) Its llama.cpp settings follow as an optional reference, for speed
 only, at 4K and 16K. NemoChonk always reasons, so the Gufo arm asks for `effort-low`; the reference keeps its
 template's default effort, so compare its rates and waits, not its answers.
 

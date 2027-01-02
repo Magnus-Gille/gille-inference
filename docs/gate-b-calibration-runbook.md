@@ -118,7 +118,7 @@ five cycles of exactly those and nothing else, and each must already have a decl
 before unloading anything if the model that is loaded has no budget and is not in the list:
 
 ```bash
-npm run op -- gate-b run --models qwen4-35b-a3b-loom,nemochonk-nano-95b-a7b,qwen4-35b-a3b
+npm run op -- gate-b run --models qwen4-35b-a3b-loom,nemochonk-nano-95b-a7b-gufo,qwen4-35b-a3b
 ```
 
 An agent start then also needs `--expect models=<the same list>`. The load is one short request, so
