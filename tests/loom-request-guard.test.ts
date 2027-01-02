@@ -8,6 +8,7 @@ import {
   LOOM_CONSTRAINT_MANIFESTS,
   LOOM_CONSTRAINT_MANIFESTS_BY_MODEL,
   LOOM_MODEL_IDS,
+  TEXT_ONLY_LOOM_IDS,
   delegatedFormat,
   loomConstraintIds,
   loomToolCallSyntax,
@@ -15,6 +16,7 @@ import {
   unsupportedLoomField,
 } from "../src/homeserver/loom-request-guard.js";
 import { ATEM_EOM_BYTE, ATEM_MESSAGE_BYTE, ATEM_START_BYTE } from "../src/homeserver/tool-call-constraint.js";
+import { IMAGE_INPUT_MODELS } from "../src/homeserver/mcp-tool-defs.js";
 import { currentModel } from "../src/homeserver/orchestrator.js";
 import { selectRoutingEntry } from "../src/homeserver/routing-table-generator.js";
 
@@ -51,6 +53,21 @@ describe("Loom request guard (INFER-685)", () => {
     expect(unsupportedLoomField("qwen4-35b-a3b-loom", body)).toBe(field);
     expect(unsupportedLoomField(GLIMMER_MODEL, body)).toBe(field);
     expect(unsupportedLoomField("qwen4-35b-a3b", body)).toBeNull();
+  });
+
+  it("names the image when a text-only model gets one (INFER-830)", () => {
+    expect([...TEXT_ONLY_LOOM_IDS]).toEqual([...LOOM_MODEL_IDS].filter((id) => !IMAGE_INPUT_MODELS.has(id)));
+    const text = { type: "text", text: "What is this?" };
+    const image = { type: "image_url", image_url: { url: "data:image/png;base64,AAAA" } };
+    const ask = (content: unknown) => ({ messages: [{ role: "system", content: "Be brief." }, { role: "user", content }] });
+    const refusal = prepareLoomRequest(GLIMMER_MODEL, ask([text, image]));
+    expect(refusal).toMatchObject({ param: "messages" });
+    expect(refusal!.message).toContain("image");
+    for (const body of [ask("image_url"), ask([text]), ask([null]), { messages: [null] }, {}]) {
+      expect(prepareLoomRequest(GLIMMER_MODEL, body)).toBeNull();
+    }
+    expect(prepareLoomRequest("qwen4-35b-a3b-loom", ask([text, image]))).toBeNull();
+    expect(prepareLoomRequest("muse-glimmer-1.5-30b-thinkingless", ask([text, image]))).toBeNull();
   });
 
   it("is never picked for a request that names no model, but stays an explicit choice", async () => {

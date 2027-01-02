@@ -1,0 +1,311 @@
+// Kernels of the Nemotron 3.5 Decision package (INFER-823): one reading of the state serves every question.
+//
+// The model has no causal mask. In its layout `state_sees_no_questions` the state sees itself in both directions, so all of
+// it must be in one epoch, and each question ("segment") sees the state and its whole self. An epoch holds first %prefix
+// tokens of the state (all of it in the first epoch, 0 in later ones), then whole segments. A segment's positions continue
+// from the end of the state, whatever stands between them. build-package.py fills in the names in double braces.
+//
+// Input buffer, little-endian:
+//   0                  i32[16]      [0] live tokens, [1] prefix tokens, [2] questions, [3] options, [4] KV slot of token 0
+//   64                 i32[{{MAX_TOKENS}}]    token IDs
+//   {{OFF_SEGMENTS}}              i32[{{MAX_TOKENS}}]    the token's segment: first token + 65536 * end; the state is the segment from 0 to %prefix
+//   {{OFF_QUESTIONS}}              i32[16][4]   per question: last token, first option, options, 0
+//   {{OFF_OPTIONS}}              i32[4080][2] per option: candidate token ID, question
+//
+// Storage: per layer the keys, then the values, f16[{{KV_SLOTS}}][8][128] each.
+// The answer kernels are those of ../loom-nimble/kernels.loom.
+
+// [first token, end, state tokens before it in this epoch] of the segment of one token.
+func.def inline @g_segment(%input: buffer, %tok: index) -> (i32, i32, i32) {
+  %zero = index.constant 0 : offset
+  %off_seg = index.constant {{OFF_SEGMENTS}} : offset
+  %c0_i32 = scalar.constant 0 : i32
+  %c16_i32 = scalar.constant 16 : i32
+  %low_mask = scalar.constant 65535 : i32
+  %hdr = buffer.view %input[%zero] : buffer -> view<16xi32>
+  %prefix = view.load %hdr[1] : view<16xi32> -> i32
+  %segs = buffer.view %input[%off_seg] : buffer -> view<{{MAX_TOKENS}}xi32>
+  %tok_b = index.assume %tok [range(%tok, 0, {{LAST_TOKEN}})] : index
+  %packed = view.load %segs[%tok_b] : view<{{MAX_TOKENS}}xi32> -> i32
+  %start_raw = scalar.andi %packed, %low_mask : i32
+  %end_raw = scalar.shrui %packed, %c16_i32 : i32
+  %start = scalar.assume %start_raw [range(%start_raw, 0, {{LAST_TOKEN}})] : i32
+  %end = scalar.assume %end_raw [range(%end_raw, 0, {{MAX_TOKENS}})] : i32
+  %tok32 = index.cast %tok_b : index to i32
+  %in_prefix = scalar.cmpi ult, %tok32, %prefix : i32
+  %before_raw = scf.select %in_prefix, %c0_i32, %prefix : i32
+  %before = scalar.assume %before_raw [range(%before_raw, 0, {{MAX_TOKENS}})] : i32
+  func.return %start, %end, %before : i32, i32, i32
+}
+
+// One pair of channels turned by an angle.
+func.def inline @g_turn(%x: vector<2xf32>, %cos: f32, %sin: f32) -> (vector<2xf16>) {
+  %a = vector.extract %x[0] : vector<2xf32> -> f32
+  %b = vector.extract %x[1] : vector<2xf32> -> f32
+  %ac = scalar.mulf %a, %cos : f32
+  %bs = scalar.mulf %b, %sin : f32
+  %first = scalar.subf %ac, %bs : f32
+  %bc = scalar.mulf %b, %cos : f32
+  %second = scalar.fmaf %a, %sin, %bc : f32
+  %both = vector.from_elements %first, %second : vector<2xf32>
+  %half = vector.fptrunc %both : vector<2xf32> to vector<2xf16>
+  func.return %half : vector<2xf16>
+}
+
+// Rotary embedding of the 32 query and 8 key heads, and the keys and values to the KV cache in f16. The GGUF stores the
+// matrices for pairs of neighbours: channels 2i and 2i+1 turn by position * frequency(i).
+kernel.def export("g_rotate_store") @g_rotate_store(%tokens: index) {
+  %c1 = index.constant 1 : index
+  %c256 = index.constant 256 : index
+  kernel.launch.config workgroups(%tokens, %c1, %c1) workgroup_size(%c256, %c1, %c1) : index
+} launch(%tokens_arg: index, %input: buffer, %q: buffer, %k: buffer, %v: buffer, %q_out: buffer, %storage: buffer, %layer_arg: index) {
+  %tokens = index.assume %tokens_arg [range(%tokens_arg, 64, {{MAX_TOKENS}})] : index
+  %layer = index.assume %layer_arg [range(%layer_arg, 0, {{LAST_LAYER}})] : index
+  %tok_id = kernel.workgroup.id<x> : index
+  %tok = index.assume %tok_id [lt(%tok_id, %tokens)] : index
+  %tid_id = kernel.workitem.id<x> : index
+  %tid = index.assume %tid_id [range(%tid_id, 0, 255)] : index
+  %zero = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c64 = index.constant 64 : index
+  %c256 = index.constant 256 : index
+  %c512 = index.constant 512 : index
+  %c2048 = index.constant 2048 : index
+  %hdr = buffer.view %input[%zero] : buffer -> view<16xi32>
+  %active32 = view.load %hdr[0] : view<16xi32> -> i32
+  %cursor32 = view.load %hdr[4] : view<16xi32> -> i32
+  %active_b = scalar.assume %active32 [range(%active32, 1, {{MAX_TOKENS}})] : i32
+  %cursor_b = scalar.assume %cursor32 [range(%cursor32, 0, {{LAST_TOKEN}})] : i32
+  %active = index.cast %active_b : i32 to index
+  %cursor = index.cast %cursor_b : i32 to index
+  %is_live = index.cmp ult, %tok, %active : index
+  scf.if %is_live {
+    %slot_v = index.add %cursor, %tok : index
+    %slot = index.assume %slot_v [range(%slot_v, 0, {{LAST_SLOT}})] : index
+    %slot32 = index.cast %slot : index to i32
+    %start, %end, %before = func.call @g_segment(%input, %tok) : (buffer, index) -> (i32, i32, i32)
+    %skipped = scalar.subi %start, %before : i32
+    %pos32 = scalar.subi %slot32, %skipped : i32
+    %pos = scalar.sitofp %pos32 : i32 to f32
+
+    // YaRN: theta^(-i/64), divided by the factor above a ramp over i.
+    %pair_of = index.rem %tid, %c64 : index
+    %i32 = index.cast %pair_of : index to i32
+    %i = scalar.sitofp %i32 : i32 to f32
+    %zero_f = scalar.constant 0.0 : f32
+    %one_f = scalar.constant 1.0 : f32
+    %step = scalar.constant {{ROPE_STEP}} : f32
+    %low = scalar.constant {{ROPE_LOW}} : f32
+    %slope = scalar.constant {{ROPE_SLOPE}} : f32
+    %drop = scalar.constant {{ROPE_DROP}} : f32
+    %exponent = scalar.mulf %i, %step : f32
+    %base = scalar.expf<afn> %exponent : f32
+    %over = scalar.subf %i, %low : f32
+    %ramp_v = scalar.mulf %over, %slope : f32
+    %ramp_low = scalar.maxnumf %ramp_v, %zero_f : f32
+    %ramp = scalar.minnumf %ramp_low, %one_f : f32
+    %loss = scalar.mulf %ramp, %drop : f32
+    %keep = scalar.subf %one_f, %loss : f32
+    %frequency = scalar.mulf %base, %keep : f32
+    %angle = scalar.mulf %pos, %frequency : f32
+    %cos = scalar.cosf<afn> %angle : f32
+    %sin = scalar.sinf<afn> %angle : f32
+
+    %q_view = buffer.view %q[%zero] : buffer -> view<[%tokens]x2048x2xf32>
+    %qo_view = buffer.view %q_out[%zero] : buffer -> view<[%tokens]x2048x2xf16>
+    scf.for %p = [%tid to %c2048 step %c256] {
+      %bp = index.assume %p [range(%p, 0, 2047)] : index
+      %x = vector.load %q_view[%tok, %bp, %c0] : view<[%tokens]x2048x2xf32> -> vector<2xf32>
+      %turned = func.call @g_turn(%x, %cos, %sin) : (vector<2xf32>, f32, f32) -> (vector<2xf16>)
+      vector.store %turned, %qo_view[%tok, %bp, %c0] : vector<2xf16>, view<[%tokens]x2048x2xf16>
+    }
+
+    %layer_bytes = index.constant {{KV_LAYER}} : offset
+    %plane_bytes = index.constant {{KV_PLANE}} : offset
+    %k_off = index.scale %layer, %layer_bytes : index, offset -> offset
+    %v_off = index.add %k_off, %plane_bytes : offset
+    %k_view = buffer.view %k[%zero] : buffer -> view<[%tokens]x512x2xf32>
+    %v_view = buffer.view %v[%zero] : buffer -> view<[%tokens]x512x2xf32>
+    %kc_view = buffer.view %storage[%k_off] : buffer -> view<{{KV_SLOTS}}x512x2xf16>
+    %vc_view = buffer.view %storage[%v_off] : buffer -> view<{{KV_SLOTS}}x512x2xf16>
+    scf.for %p = [%tid to %c512 step %c256] {
+      %bp = index.assume %p [range(%p, 0, 511)] : index
+      %x = vector.load %k_view[%tok, %bp, %c0] : view<[%tokens]x512x2xf32> -> vector<2xf32>
+      %turned = func.call @g_turn(%x, %cos, %sin) : (vector<2xf32>, f32, f32) -> (vector<2xf16>)
+      vector.store %turned, %kc_view[%slot, %bp, %c0] : vector<2xf16>, view<{{KV_SLOTS}}x512x2xf16>
+      %y = vector.load %v_view[%tok, %bp, %c0] : view<[%tokens]x512x2xf32> -> vector<2xf32>
+      %yh = vector.fptrunc %y : vector<2xf32> to vector<2xf16>
+      vector.store %yh, %vc_view[%slot, %bp, %c0] : vector<2xf16>, view<{{KV_SLOTS}}x512x2xf16>
+    }
+  }
+  kernel.return
+}
+
+// RMSNorm (eps=1e-5) of the last token of every question: hq[question, 0..4095].
+kernel.def export("g_answer_norm") @g_answer_norm() {
+  %c1 = index.constant 1 : index
+  %c16 = index.constant 16 : index
+  %c256 = index.constant 256 : index
+  kernel.launch.config workgroups(%c16, %c1, %c1) workgroup_size(%c256, %c1, %c1) : index
+} launch(%tokens_arg: index, %input: buffer, %x: buffer, %w: buffer, %out: buffer) {
+  %tokens = index.assume %tokens_arg [range(%tokens_arg, 64, {{MAX_TOKENS}})] : index
+  %q_id = kernel.workgroup.id<x> : index
+  %q = index.assume %q_id [range(%q_id, 0, 15)] : index
+  %tid_id = kernel.workitem.id<x> : index
+  %tid = index.assume %tid_id [range(%tid_id, 0, 255)] : index
+  %zero = index.constant 0 : offset
+  %off_q = index.constant {{OFF_QUESTIONS}} : offset
+  %c0 = index.constant 0 : index
+  %c256 = index.constant 256 : index
+  %c1024 = index.constant 1024 : index
+  %zero_f = scalar.constant 0.0 : f32
+  %hdr = buffer.view %input[%zero] : buffer -> view<16xi32>
+  %count32 = view.load %hdr[2] : view<16xi32> -> i32
+  %q32 = index.cast %q : index to i32
+  %is_live = scalar.cmpi ult, %q32, %count32 : i32
+  scf.if %is_live {
+    %questions = buffer.view %input[%off_q] : buffer -> view<16x4xi32>
+    %last32 = view.load %questions[%q, 0] : view<16x4xi32> -> i32
+    %last_b = scalar.assume %last32 [range(%last32, 0, {{LAST_TOKEN}})] : i32
+    %last_i = index.cast %last_b : i32 to index
+    %last = index.assume %last_i [lt(%last_i, %tokens)] : index
+    %x_view = buffer.view %x[%zero] : buffer -> view<[%tokens]x1024x4xf32>
+    %w_view = buffer.view %w[%zero] : buffer -> view<1024x4xf32>
+    %o_view = buffer.view %out[%zero] : buffer -> view<16x1024x4xf32>
+    %loc = scf.for %g = [%tid to %c1024 step %c256](%acc = %zero_f : f32) -> (f32) {
+      %bg = index.assume %g [range(%g, 0, 1023)] : index
+      %v = vector.load %x_view[%last, %bg, %c0] : view<[%tokens]x1024x4xf32> -> vector<4xf32>
+      %sq = vector.mulf %v, %v : vector<4xf32>
+      %s = vector.reduce<addf> %sq, %acc : vector<4xf32>, f32
+      scf.yield %s : f32
+    }
+    %tot = kernel.workgroup.reduce<addf> %loc : f32
+    %inv_n = scalar.constant 0.000244140625 : f32
+    %eps = scalar.constant 1e-05 : f32
+    %mean_sq = scalar.fmaf %tot, %inv_n, %eps : f32
+    %inv = scalar.rsqrtf %mean_sq : f32
+    %inv4 = vector.splat %inv : vector<4xf32>
+    scf.for %g = [%tid to %c1024 step %c256] {
+      %bg = index.assume %g [range(%g, 0, 1023)] : index
+      %v = vector.load %x_view[%last, %bg, %c0] : view<[%tokens]x1024x4xf32> -> vector<4xf32>
+      %wv = vector.load %w_view[%bg, %c0] : view<1024x4xf32> -> vector<4xf32>
+      %vn = vector.mulf %v, %inv4 : vector<4xf32>
+      %vo = vector.mulf %vn, %wv : vector<4xf32>
+      vector.store %vo, %o_view[%q, %bg, %c0] : vector<4xf32>, view<16x1024x4xf32>
+    }
+  }
+  kernel.return
+}
+
+// logits[option] = hq[its question] . output.weight[its token] (Q8_0 row: 128 blocks of 34 bytes, 4 per lane).
+kernel.def export("g_answer_logits") @g_answer_logits() {
+  %c1 = index.constant 1 : index
+  %c32 = index.constant 32 : index
+  %options = index.constant 4080 : index
+  kernel.launch.config workgroups(%options, %c1, %c1) workgroup_size(%c32, %c1, %c1) : index
+} launch(%input: buffer, %hq: buffer, %table: buffer, %logits: buffer) {
+  %o_id = kernel.workgroup.id<x> : index
+  %o = index.assume %o_id [range(%o_id, 0, 4079)] : index
+  %lane_id = kernel.workitem.id<x> : index
+  %lane = index.assume %lane_id [range(%lane_id, 0, 31)] : index
+  %zero = index.constant 0 : offset
+  %off_o = index.constant {{OFF_OPTIONS}} : offset
+  %c0 = index.constant 0 : index
+  %c32 = index.constant 32 : index
+  %c128 = index.constant 128 : index
+  %zero_f = scalar.constant 0.0 : f32
+  %hdr = buffer.view %input[%zero] : buffer -> view<16xi32>
+  %count32 = view.load %hdr[3] : view<16xi32> -> i32
+  %o32 = index.cast %o : index to i32
+  %is_live = scalar.cmpi ult, %o32, %count32 : i32
+  scf.if %is_live {
+    %options = buffer.view %input[%off_o] : buffer -> view<4080x2xi32>
+    %id32 = view.load %options[%o, 0] : view<4080x2xi32> -> i32
+    %q32 = view.load %options[%o, 1] : view<4080x2xi32> -> i32
+    %id_b = scalar.assume %id32 [range(%id32, 0, {{LAST_ID}})] : i32
+    %q_b = scalar.assume %q32 [range(%q32, 0, 15)] : i32
+    %id = index.cast %id_b : i32 to index
+    %q = index.cast %q_b : i32 to index
+    %row_stride = index.constant 4352 : offset
+    %blk_stride = index.constant 34 : offset
+    %row_off = index.scale %id, %row_stride : index, offset -> offset
+    %h_view = buffer.view %hq[%zero] : buffer -> view<16x128x32xf32>
+    %l_view = buffer.view %logits[%zero] : buffer -> view<4080xf32>
+    %loc = scf.for %b = [%lane to %c128 step %c32](%acc = %zero_f : f32) -> (f32) {
+      %blk = index.assume %b [range(%b, 0, 127)] : index
+      %blk_off = index.scale %blk, %blk_stride : index, offset -> offset
+      %src = index.add %row_off, %blk_off : offset
+      %row = func.call @g_q8_0_values(%table, %src) : (buffer, offset) -> (vector<32xf32>)
+      %h = vector.load %h_view[%q, %blk, %c0] : view<16x128x32xf32> -> vector<32xf32>
+      %prod = vector.mulf %row, %h : vector<32xf32>
+      %s = vector.reduce<addf> %prod, %acc : vector<32xf32>, f32
+      scf.yield %s : f32
+    }
+    %tot = kernel.subgroup.reduce<addf> %loc : f32
+    %first = index.cmp eq, %lane, %c0 : index
+    scf.if %first {
+      view.store %tot, %l_view[%o] : f32, view<4080xf32>
+    }
+  }
+  kernel.return
+}
+
+// Softmax over each question's own options, in request order.
+kernel.def export("g_answer_softmax") @g_answer_softmax() {
+  %c1 = index.constant 1 : index
+  %c16 = index.constant 16 : index
+  %c32 = index.constant 32 : index
+  kernel.launch.config workgroups(%c16, %c1, %c1) workgroup_size(%c32, %c1, %c1) : index
+} launch(%input: buffer, %logits: buffer, %out: buffer) {
+  %q_id = kernel.workgroup.id<x> : index
+  %q = index.assume %q_id [range(%q_id, 0, 15)] : index
+  %lane_id = kernel.workitem.id<x> : index
+  %lane = index.assume %lane_id [range(%lane_id, 0, 31)] : index
+  %zero = index.constant 0 : offset
+  %off_q = index.constant {{OFF_QUESTIONS}} : offset
+  %c32 = index.constant 32 : index
+  %zero_f = scalar.constant 0.0 : f32
+  %low = scalar.constant -3.0e38 : f32
+  %hdr = buffer.view %input[%zero] : buffer -> view<16xi32>
+  %count32 = view.load %hdr[2] : view<16xi32> -> i32
+  %q32 = index.cast %q : index to i32
+  %is_live = scalar.cmpi ult, %q32, %count32 : i32
+  scf.if %is_live {
+    %questions = buffer.view %input[%off_q] : buffer -> view<16x4xi32>
+    %first32 = view.load %questions[%q, 1] : view<16x4xi32> -> i32
+    %width32 = view.load %questions[%q, 2] : view<16x4xi32> -> i32
+    %first_b = scalar.assume %first32 [range(%first32, 0, 4079)] : i32
+    %width_b = scalar.assume %width32 [range(%width32, 1, 255)] : i32
+    %first = index.cast %first_b : i32 to index
+    %width = index.cast %width_b : i32 to index
+    %end = index.add %first, %width : index
+    %from = index.add %first, %lane : index
+    %l_view = buffer.view %logits[%zero] : buffer -> view<4080xf32>
+    %o_view = buffer.view %out[%zero] : buffer -> view<4080xf32>
+    %max_loc = scf.for %i = [%from to %end step %c32](%acc = %low : f32) -> (f32) {
+      %o = index.assume %i [range(%i, 0, 4079)] : index
+      %v = view.load %l_view[%o] : view<4080xf32> -> f32
+      %m = scalar.maxnumf %acc, %v : f32
+      scf.yield %m : f32
+    }
+    %max = kernel.subgroup.reduce<maxnumf> %max_loc : f32
+    %sum_loc = scf.for %i = [%from to %end step %c32](%acc = %zero_f : f32) -> (f32) {
+      %o = index.assume %i [range(%i, 0, 4079)] : index
+      %v = view.load %l_view[%o] : view<4080xf32> -> f32
+      %d = scalar.subf %v, %max : f32
+      %e = scalar.expf<afn> %d : f32
+      %s = scalar.addf %acc, %e : f32
+      scf.yield %s : f32
+    }
+    %sum = kernel.subgroup.reduce<addf> %sum_loc : f32
+    scf.for %i = [%from to %end step %c32] {
+      %o = index.assume %i [range(%i, 0, 4079)] : index
+      %v = view.load %l_view[%o] : view<4080xf32> -> f32
+      %d = scalar.subf %v, %max : f32
+      %e = scalar.expf<afn> %d : f32
+      %p = scalar.divf %e, %sum : f32
+      view.store %p, %o_view[%o] : f32, view<4080xf32>
+    }
+  }
+  kernel.return
+}

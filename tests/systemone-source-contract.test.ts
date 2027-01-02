@@ -28,3 +28,15 @@ it.skipIf(process.platform !== "linux")("compares the two Nimble adapters (INFER
   const result = spawnSync("python3", [script], { encoding: "utf8", timeout: 60_000 });
   expect(result.status, result.stderr).toBe(0);
 }, 70_000);
+
+it("keeps the contract of the Decider v1.3 adapter (INFER-823)", () => {
+  const script = new URL("./test_systemone_decider_v13.py", import.meta.url).pathname;
+  const result = spawnSync("python3", [script], { encoding: "utf8", timeout: 60_000 });
+  expect(result.status, result.stderr).toBe(0);
+}, 70_000);
+
+it("keeps the contract of the Loom Nemotron adapter and package (INFER-823)", () => {
+  const script = new URL("./test_systemone_nemotron_loom.py", import.meta.url).pathname;
+  const result = spawnSync("python3", [script], { encoding: "utf8", timeout: 60_000 });
+  expect(result.status, result.stderr).toBe(0);
+}, 70_000);

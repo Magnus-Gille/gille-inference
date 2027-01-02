@@ -82,6 +82,31 @@ print(tcp("127.0.0.1", 8080), tcp("203.0.113.9", 8080), tcp("127.0.0.1", 8091), 
     rmSync(dir, { recursive: true, force: true });
   });
 
+  it("stops before any change when the account is logged out, and prints no token", () => {
+    const start = src.indexOf("# This script restarts the server");
+    const end = src.indexOf('echo "== 1. OS boundary check"');
+    expect(start).toBeGreaterThan(0);
+    expect(end).toBeGreaterThan(start);
+    expect(src.slice(0, start)).not.toMatch(/^\s*sudo (tee|install|mv|systemctl)\b/m);
+    const home = mkdtempSync(join(tmpdir(), "claude-op-login-"));
+    mkdirSync(join(home, ".claude"));
+    const run = (content?: string) => {
+      const file = join(home, ".claude/.credentials.json");
+      rmSync(file, { force: true });
+      if (content !== undefined) writeFileSync(file, content);
+      const script = `set -euo pipefail\nCO_HOME=${home}\nsudo() { shift 3; "$@"; }\n${src.slice(start, end)}`;
+      return spawnSync("bash", ["-c", script], { encoding: "utf8" });
+    };
+    const login = (accessToken: unknown, refreshToken: unknown) => JSON.stringify({ claudeAiOauth: { accessToken, refreshToken } });
+    expect(run(login("made-up-a", "made-up-r"))).toMatchObject({ status: 0, stdout: "login present\n", stderr: "" });
+    for (const bad of [undefined, "", "{}", "[]", '{"claudeAiOauth":null}', login("", ""), login("made-up-a", ""), login(" ", "made-up-r"), login("made-up-a", null)]) {
+      const r = run(bad);
+      expect(r, String(bad)).toMatchObject({ status: 1, stdout: expect.stringContaining("not logged in"), stderr: "" });
+      expect(r.stdout).not.toContain("made-up");
+    }
+    rmSync(home, { recursive: true, force: true });
+  });
+
   it("leaves no scheduler that could run as the account outside the unit, and loads the rules at boot (INFER-561)", () => {
     const start = src.indexOf('echo "== 1b.');
     const block = src.slice(start, src.indexOf('echo "== 2.'));
